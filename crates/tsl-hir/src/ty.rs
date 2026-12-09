@@ -47,6 +47,10 @@ pub enum TyKind {
     Func(Vec<Ty>, Ty),
     /// The type of `null` / `undefined` (one runtime value).
     Null,
+    /// `any`: any value, checked at run time (design doc 3.9).
+    Any,
+    /// `unknown`: any value; must be narrowed or cast before use.
+    Unknown,
     /// A union of two or more distinct non-union types, sorted by handle.
     /// Its values are references: `null` is 0, reference members are
     /// stored as they are and value members (numbers, booleans) are boxed.
@@ -57,7 +61,7 @@ pub enum TyKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassUid(pub u32);
 
-const PRIMITIVES: [TyKind; 11] = [
+const PRIMITIVES: [TyKind; 13] = [
     TyKind::F64,
     TyKind::F32,
     TyKind::I32,
@@ -69,6 +73,8 @@ const PRIMITIVES: [TyKind; 11] = [
     TyKind::Never,
     TyKind::Error,
     TyKind::Null,
+    TyKind::Any,
+    TyKind::Unknown,
 ];
 
 struct Interner {
@@ -107,6 +113,8 @@ impl Ty {
     pub const Never: Ty = Ty(8);
     pub const Error: Ty = Ty(9);
     pub const Null: Ty = Ty(10);
+    pub const Any: Ty = Ty(11);
+    pub const Unknown: Ty = Ty(12);
 
     /// Interns a type.
     pub fn intern(kind: TyKind) -> Ty {
@@ -195,16 +203,27 @@ impl Ty {
 
     /// Whether `null` is a value of this type.
     pub fn is_nullable(self) -> bool {
-        self == Ty::Null || self.members().contains(&Ty::Null)
+        self == Ty::Null || self.is_dynamic() || self.members().contains(&Ty::Null)
     }
 
     /// The type without `null`.
     pub fn non_null(self) -> Ty {
+        if self.is_dynamic() {
+            return self;
+        }
         Ty::union(self.members().into_iter().filter(|t| *t != Ty::Null))
+    }
+
+    /// `any` or `unknown`.
+    pub fn is_dynamic(self) -> bool {
+        self == Ty::Any || self == Ty::Unknown
     }
 
     /// The type without `remove`'s members.
     pub fn without(self, remove: Ty) -> Ty {
+        if self.is_dynamic() {
+            return self;
+        }
         let r = remove.members();
         Ty::union(self.members().into_iter().filter(|t| !r.contains(t)))
     }
@@ -259,6 +278,7 @@ impl Ty {
     pub fn is_reference(self) -> bool {
         self == Ty::Str
             || self == Ty::Null
+            || self.is_dynamic()
             || matches!(
                 self.kind(),
                 TyKind::Array(_)
@@ -310,6 +330,8 @@ impl fmt::Display for Ty {
             TyKind::Void => f.write_str("void"),
             TyKind::Never => f.write_str("never"),
             TyKind::Error => f.write_str("{error}"),
+            TyKind::Any => f.write_str("any"),
+            TyKind::Unknown => f.write_str("unknown"),
             TyKind::Array(e) => match e.kind() {
                 TyKind::Union(_) | TyKind::Func(..) => write!(f, "({e})[]"),
                 _ => write!(f, "{e}[]"),

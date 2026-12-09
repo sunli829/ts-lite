@@ -76,6 +76,7 @@ fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
             .map(|(o, _)| *o)
             .collect();
         let l = ClassLayout {
+            field_names: class.fields.iter().map(|f| f.name.clone()).collect(),
             name: class.name.clone(),
             parent: class.parent.map(|p| p.0),
             size,
@@ -182,6 +183,7 @@ pub fn lower_program(prog: &hir::Program) -> Program {
             .iter()
             .map(|g| mty(g.ty).unwrap_or(MTy::I32))
             .collect(),
+        casts: std::mem::take(&mut strings.casts),
         strings: strings.list,
         init: FuncId(prog.init.0),
         hosts: prog
@@ -200,6 +202,8 @@ pub fn lower_program(prog: &hir::Program) -> Program {
 struct Strings {
     list: Vec<String>,
     index: HashMap<String, u32>,
+    /// Targets of checked casts (shared by all functions too).
+    casts: Vec<CastTarget>,
 }
 
 impl Strings {
@@ -249,6 +253,22 @@ struct FnBuilder<'a> {
 }
 
 impl<'a> FnBuilder<'a> {
+    fn cast_target(&self, t: Ty) -> CastTarget {
+        match t {
+            Ty::Str => CastTarget::Str,
+            Ty::Null => CastTarget::Null,
+            t if !t.is_reference() => CastTarget::Prim(prim_kind(t)),
+            t if t.is_nullable() => CastTarget::OrNull(Box::new(self.cast_target(t.non_null()))),
+            t => CastTarget::Class(
+                self._prog
+                    .classes
+                    .iter()
+                    .position(|c| c.ty == t)
+                    .expect("a class type") as u32,
+            ),
+        }
+    }
+
     fn new(
         prog: &'a hir::Program,
         classes: &'a [ClassLayout],
@@ -959,6 +979,34 @@ impl<'a> FnBuilder<'a> {
                 });
                 Some(dst)
             }
+            ExprKind::CheckedCast(inner) => {
+                let src = self.expr(inner).expect("any value");
+                let t = self.cast_target(e.ty);
+                let target = match self.strings.casts.iter().position(|c| *c == t) {
+                    Some(i) => i as u32,
+                    None => {
+                        self.strings.casts.push(t);
+                        self.strings.casts.len() as u32 - 1
+                    }
+                };
+                let dst = self.new_var(mty(e.ty).expect("cast target"));
+                self.emit(Inst::CheckedCast { dst, src, target });
+                Some(dst)
+            }
+            ExprKind::DynGet { object, name } => {
+                let object = self.expr(object).expect("any value");
+                let name = self.strings.intern(name);
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DynGet { dst, object, name });
+                Some(dst)
+            }
+            ExprKind::DynAdd(l, r) => {
+                let lhs = self.expr(l).expect("any value");
+                let rhs = self.expr(r).expect("any value");
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DynAdd { dst, lhs, rhs });
+                Some(dst)
+            }
             ExprKind::UnboxValue(inner) => {
                 let src = self.expr(inner).expect("union value");
                 let dst = self.new_var(ty.expect("unboxed value"));
@@ -1381,8 +1429,10 @@ impl<'a> FnBuilder<'a> {
             (Ty::F32, Ty::Bool) => &[(F32ToBool, MTy::Bool)],
             (Ty::F64, Ty::Bool) => &[(F64ToBool, MTy::Bool)],
             (Ty::Str, Ty::Bool) => &[(StrToBool, MTy::Bool)],
-            (u, Ty::Bool) if u.is_union() => &[(UnionToBool, MTy::Bool)],
-            (u, Ty::Str) if u.is_union() || u == Ty::Null => &[(UnionToStr, MTy::Str)],
+            (u, Ty::Bool) if u.is_union() || u.is_dynamic() => &[(UnionToBool, MTy::Bool)],
+            (u, Ty::Str) if u.is_union() || u == Ty::Null || u.is_dynamic() => {
+                &[(UnionToStr, MTy::Str)]
+            }
             (r, Ty::Bool) if r.is_reference() => &[(RefToBool, MTy::Bool)],
             (Ty::Bool, Ty::Str) => &[(BoolToStr, MTy::Str)],
             (Ty::U8 | Ty::I32, Ty::Str) => &[(I32ToStr, MTy::Str)],
@@ -1408,6 +1458,8 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::BoxOf(_)
         | ExprKind::CaptureBoxOf(_) => false,
         ExprKind::Closure { captures, .. } => captures.iter().any(has_side_effects),
+        ExprKind::CheckedCast(_) | ExprKind::DynGet { .. } => true,
+        ExprKind::DynAdd(..) => true,
         ExprKind::BoxValue(e)
         | ExprKind::UnboxValue(e)
         | ExprKind::TypeOf(e)

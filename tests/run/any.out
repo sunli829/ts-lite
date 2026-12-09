@@ -1,0 +1,22 @@
+number 2.5
+number 8
+string of 3
+yes
+null
+point a
+other object
+41.5 42 41
+text!
+p3 3
+41 null
+TypeError: cannot convert a number to `string`
+TypeError: cannot convert an object to `Point3`
+3 4 true p3 null
+3 5
+TypeError: cannot read property `x` of null
+3 1w w2 1
+6 8 true true
+true true true false
+template p3 1
+FTFTFFT
+4 9 -1

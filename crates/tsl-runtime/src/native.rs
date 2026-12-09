@@ -237,6 +237,12 @@ helpers! {
     /// The fuel slice ran out: checks interrupts and limits and refills it;
     /// may set the pending error.
     Tick = "tsl_tick"(Ptr) -> Void;
+    /// `(ctx, any value, cast index) -> raw`; fails with a `TypeError`.
+    CheckedCast = "tsl_checked_cast"(Ptr, Ptr, I32) -> Ptr;
+    /// `(ctx, any value, name string index) -> any`; fails on `null`.
+    DynGet = "tsl_dyn_get"(Ptr, Ptr, I32) -> Ptr;
+    /// `(ctx, a, b) -> any`
+    DynAdd = "tsl_dyn_add"(Ptr, Ptr, Ptr) -> Ptr;
 }
 
 /// Errors recorded by [`Helper::Fail`].

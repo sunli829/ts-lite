@@ -541,6 +541,24 @@ pub enum Op {
     CheckNonNull {
         s: Reg,
     },
+    /// Converts an `any` value with `Program::casts[t]`.
+    CheckedCast {
+        d: Reg,
+        s: Reg,
+        t: u32,
+    },
+    /// Property `strings[name]` of an `any` value.
+    DynGet {
+        d: Reg,
+        o: Reg,
+        name: u32,
+    },
+    /// `+` on `any` values.
+    DynAdd {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
     /// Concatenates `n` string registers listed in the argument pool.
     Concat {
         d: Reg,
@@ -633,6 +651,9 @@ pub struct Class {
     pub size: u32,
     pub ptr_offsets: Vec<u32>,
     pub vtable: Vec<u32>,
+    /// Name, offset and representation of each field (for dynamic
+    /// access).
+    pub fields: Vec<(String, u32, tsl_mir::ElemKind)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -659,4 +680,6 @@ pub struct Program {
     pub globals: Vec<MTy>,
     pub init: u32,
     pub hosts: Vec<HostSig>,
+    /// Targets of `CheckedCast`.
+    pub casts: Vec<tsl_mir::CastTarget>,
 }

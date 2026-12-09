@@ -934,6 +934,26 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let r = c.b.ins().icmp_imm_s(cc, r, 0);
             c.set(*dst, r);
         }
+        Inst::CheckedCast { dst, src, target } => {
+            let v = c.get(*src);
+            let k = c.i32c(*target as i64);
+            let r = c.rt1(Helper::CheckedCast, &[ctx, v, k]);
+            c.check_pending();
+            c.set_raw(*dst, r);
+        }
+        Inst::DynGet { dst, object, name } => {
+            let o = c.get(*object);
+            let n = c.i32c(name.0 as i64);
+            let r = c.rt1(Helper::DynGet, &[ctx, o, n]);
+            c.check_pending();
+            c.set(*dst, r);
+        }
+        Inst::DynAdd { dst, lhs, rhs } => {
+            let a = c.get(*lhs);
+            let b = c.get(*rhs);
+            let r = c.rt1(Helper::DynAdd, &[ctx, a, b]);
+            c.set(*dst, r);
+        }
         Inst::CheckNonNull { src } => {
             let v = c.get(*src);
             let is_null = c.b.ins().icmp_imm_s(IntCC::Equal, v, 0);

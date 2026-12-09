@@ -67,6 +67,31 @@ impl Checker<'_> {
         if e.ty == target || matches!(e.ty, Ty::Error | Ty::Never) || target == Ty::Error {
             return e;
         }
+        if target.is_dynamic() {
+            // Any value becomes `any` / `unknown`; primitives are boxed.
+            if e.ty.is_dynamic() || e.ty.is_reference() {
+                // Same representation; wrapped so that the expression keeps
+                // its own type (array literals need their element type).
+                let span = e.span;
+                return mk(
+                    ExprKind::Seq {
+                        stmts: Vec::new(),
+                        value: Box::new(e),
+                    },
+                    target,
+                    span,
+                );
+            }
+            if e.ty == Ty::Void {
+                self.error(codes::TYPE_MISMATCH, "`void` is not a value", e.span);
+                return error_expr(e.span);
+            }
+            let span = e.span;
+            return mk(ExprKind::BoxValue(Box::new(e)), target, span);
+        }
+        if e.ty.is_dynamic() {
+            return self.cast_dynamic(e, target);
+        }
         if target.is_union() || target == Ty::Null {
             return match self.coerce_to_union(e, target) {
                 Ok(e) => e,
@@ -141,7 +166,12 @@ impl Checker<'_> {
     fn stringify(&mut self, e: hir::Expr) -> hir::Expr {
         match e.ty {
             Ty::Str | Ty::Error | Ty::Never => e,
-            t if t.is_numeric() || t == Ty::Bool || t.is_union() || t == Ty::Null => {
+            t if t.is_numeric()
+                || t == Ty::Bool
+                || t.is_union()
+                || t == Ty::Null
+                || t.is_dynamic() =>
+            {
                 let span = e.span;
                 mk(ExprKind::Convert(Box::new(e)), Ty::Str, span)
             }
@@ -435,6 +465,27 @@ impl Checker<'_> {
         property: &ast::Ident,
         span: Span,
     ) -> hir::Expr {
+        if obj.ty == Ty::Unknown {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::NO_PROPERTY,
+                    format!("`{}` cannot be read from `unknown`", property.name),
+                )
+                .with_span(property.span)
+                .with_help("narrow the value first, e.g. with `typeof` or `instanceof`"),
+            );
+            return error_expr(span);
+        }
+        if obj.ty == Ty::Any {
+            return mk(
+                ExprKind::DynGet {
+                    object: Box::new(obj),
+                    name: property.name.clone(),
+                },
+                Ty::Any,
+                span,
+            );
+        }
         {
             {
                 if obj.ty.is_nullable() && obj.ty != Ty::Null {
@@ -872,6 +923,9 @@ impl Checker<'_> {
             }
             return mk(ExprKind::Concat(parts), Ty::Str, span);
         }
+        if l.ty.is_dynamic() || r.ty.is_dynamic() {
+            return self.dynamic_binary(op, l, r, span);
+        }
         let (l, r, ty) = match self.unify(l, r) {
             Ok(v) => v,
             Err((a, b)) => {
@@ -952,6 +1006,124 @@ impl Checker<'_> {
             ty,
             span,
         )
+    }
+
+    /// Converts an `any` value to a static type with a run-time check.
+    pub(crate) fn cast_dynamic(&mut self, e: hir::Expr, target: Ty) -> hir::Expr {
+        if e.ty == Ty::Unknown {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    format!("a value of type `unknown` cannot be used as `{target}`"),
+                )
+                .with_span(e.span)
+                .with_help("narrow it first, e.g. with `typeof` or `instanceof`"),
+            );
+            return error_expr(e.span);
+        }
+        if !self.castable(target) {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!("converting `any` to `{target}` is not implemented yet"),
+                e.span,
+            );
+            return error_expr(e.span);
+        }
+        let span = e.span;
+        mk(ExprKind::CheckedCast(Box::new(e)), target, span)
+    }
+
+    /// Whether an `any` value can be checked and converted to `t`.
+    pub(crate) fn castable(&self, t: Ty) -> bool {
+        let simple = |t: Ty| {
+            t.is_numeric() || t == Ty::Bool || t == Ty::Str || self.class_index(t).is_some()
+        };
+        if t == Ty::Null || simple(t) {
+            return true;
+        }
+        t.is_nullable()
+            && !t.is_dynamic()
+            && t.non_null().members().len() == 1
+            && simple(t.non_null())
+    }
+
+    /// A binary operator with an `any` operand (design doc 1.2.2, P2).
+    fn dynamic_binary(
+        &mut self,
+        op: ast::BinaryOp,
+        l: hir::Expr,
+        r: hir::Expr,
+        span: Span,
+    ) -> hir::Expr {
+        if l.ty == Ty::Unknown || r.ty == Ty::Unknown {
+            let u = if l.ty == Ty::Unknown { &l } else { &r };
+            self.diags.push(
+                Diagnostic::error(
+                    codes::BAD_OPERANDS,
+                    format!("operator `{}` cannot be applied to `unknown`", op.as_str()),
+                )
+                .with_span(u.span)
+                .with_help("narrow the value first, e.g. with `typeof`"),
+            );
+            return error_expr(span);
+        }
+        match op {
+            ast::BinaryOp::Eq | ast::BinaryOp::Ne => {
+                let l = self.coerce(l, Ty::Any);
+                let r = self.coerce(r, Ty::Any);
+                mk(
+                    ExprKind::ValueEq {
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                        equal: op == ast::BinaryOp::Eq,
+                    },
+                    Ty::Bool,
+                    span,
+                )
+            }
+            ast::BinaryOp::Add => {
+                let l = self.coerce(l, Ty::Any);
+                let r = self.coerce(r, Ty::Any);
+                mk(ExprKind::DynAdd(Box::new(l), Box::new(r)), Ty::Any, span)
+            }
+            _ if op.is_comparison() => {
+                let target = if l.ty == Ty::Str || r.ty == Ty::Str {
+                    Ty::Str
+                } else {
+                    Ty::F64
+                };
+                let l = self.coerce(l, target);
+                let r = self.coerce(r, target);
+                let op = match op {
+                    ast::BinaryOp::Lt => CmpOp::Lt,
+                    ast::BinaryOp::Le => CmpOp::Le,
+                    ast::BinaryOp::Gt => CmpOp::Gt,
+                    _ => CmpOp::Ge,
+                };
+                mk(
+                    ExprKind::Compare {
+                        op,
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                    },
+                    Ty::Bool,
+                    span,
+                )
+            }
+            _ => {
+                let l = self.coerce(l, Ty::F64);
+                let r = self.coerce(r, Ty::F64);
+                mk(
+                    ExprKind::Binary {
+                        op: bin_op(op),
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                    },
+                    Ty::F64,
+                    span,
+                )
+            }
+        }
     }
 
     fn bad_operands(&mut self, op: ast::BinaryOp, a: Ty, b: Ty, span: Span) {
@@ -1296,6 +1468,17 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         if obj.ty == Ty::Error {
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        }
+        if obj.ty.is_dynamic() {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!("calling a method of `{}` is not implemented yet", obj.ty),
+                method.span,
+            );
             for a in args {
                 self.check_expr(ctx, a, None);
             }

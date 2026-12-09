@@ -481,6 +481,18 @@ pub enum ExprKind {
     /// Converts a union value known to hold the expression's primitive
     /// type back to that type.
     UnboxValue(Box<Expr>),
+    /// Converts an `any` value to the expression's type, checking at run
+    /// time (numbers convert between numeric types); fails with a
+    /// `TypeError`.
+    CheckedCast(Box<Expr>),
+    /// `object.name` on an `any` value (`null` when there is no such
+    /// property).
+    DynGet {
+        object: Box<Expr>,
+        name: String,
+    },
+    /// `+` on `any` values: numeric addition or string concatenation.
+    DynAdd(Box<Expr>, Box<Expr>),
     /// Tests the runtime type of a union value.
     TypeTest {
         expr: Box<Expr>,

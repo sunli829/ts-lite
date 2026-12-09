@@ -775,6 +775,8 @@ impl Lowerer {
             o::TSType::TSStringKeyword(k) => keyword("string", k.span),
             o::TSType::TSVoidKeyword(k) => keyword("void", k.span),
             o::TSType::TSNullKeyword(k) => keyword("null", k.span),
+            o::TSType::TSAnyKeyword(k) => keyword("any", k.span),
+            o::TSType::TSUnknownKeyword(k) => keyword("unknown", k.span),
             o::TSType::TSUndefinedKeyword(k) => keyword("null", k.span),
             o::TSType::TSArrayType(a) => {
                 let elem = self.type_expr(&a.element_type)?;

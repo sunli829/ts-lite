@@ -96,6 +96,19 @@ pub enum PrimKind {
     Bool,
 }
 
+/// The target of a checked conversion from `any`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CastTarget {
+    /// A primitive (numbers convert between numeric types).
+    Prim(PrimKind),
+    Str,
+    Null,
+    /// An instance of the class or a subclass.
+    Class(u32),
+    /// `null` or the inner target (the result is a union value).
+    OrNull(Box<CastTarget>),
+}
+
 /// A runtime type test on a union value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeTest {
@@ -426,6 +439,25 @@ pub enum Inst {
     CheckNonNull {
         src: Var,
     },
+    /// Converts an `any` value to `Program::casts[target]`; fails with a
+    /// `TypeError`.
+    CheckedCast {
+        dst: Var,
+        src: Var,
+        target: u32,
+    },
+    /// Property `name` of an `any` value, as `any`.
+    DynGet {
+        dst: Var,
+        object: Var,
+        name: StrId,
+    },
+    /// `+` on `any` values.
+    DynAdd {
+        dst: Var,
+        lhs: Var,
+        rhs: Var,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -487,6 +519,8 @@ pub struct ClassLayout {
     pub fields: Vec<(u32, ElemKind)>,
     /// Offsets of reference fields (for the collector).
     pub ptr_offsets: Vec<u32>,
+    /// Field names (in `fields` order), for dynamic access.
+    pub field_names: Vec<String>,
     pub vtable: Vec<FuncId>,
 }
 
@@ -519,4 +553,6 @@ pub struct Program {
     pub strings: Vec<String>,
     pub init: FuncId,
     pub hosts: Vec<HostSig>,
+    /// Targets of `CheckedCast`.
+    pub casts: Vec<CastTarget>,
 }

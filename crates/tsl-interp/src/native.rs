@@ -576,6 +576,45 @@ unsafe fn chain_names<'p>(ctx: *mut VmCtx, out: &mut Vec<&'p str>) {
     }
 }
 
+unsafe extern "C" fn checked_cast(ctx: *mut VmCtx, v: u64, t: u32) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let target = &e.prog.casts[t as usize];
+        match crate::dynamic::checked_cast(e.heap, e.prog, e.first_class, v, target) {
+            Ok(r) => {
+                let is_ref = !matches!(target, tsl_mir::CastTarget::Prim(_));
+                safepoint(ctx, if is_ref { r } else { 0 });
+                r
+            }
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn dyn_get(ctx: *mut VmCtx, obj: u64, name: u32) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let name = &e.prog.strings[name as usize];
+        match crate::dynamic::dyn_get(e.heap, e.prog, e.first_class, obj, name) {
+            Ok(r) => safepoint(ctx, r),
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn dyn_add(ctx: *mut VmCtx, a: u64, b: u64) -> u64 {
+    unsafe {
+        let r = crate::dynamic::dyn_add(env(ctx).heap, a, b);
+        safepoint(ctx, r)
+    }
+}
+
 unsafe extern "C" fn tick(ctx: *mut VmCtx) {
     unsafe {
         if let Err(err) = env(ctx).limits.tick(&mut *ctx) {
@@ -672,6 +711,9 @@ pub fn helper_table() -> HelperTable {
                 Helper::Catch => catch as *const u8,
                 Helper::Throw => throw as *const u8,
                 Helper::Tick => tick as *const u8,
+                Helper::CheckedCast => checked_cast as *const u8,
+                Helper::DynGet => dyn_get as *const u8,
+                Helper::DynAdd => dyn_add as *const u8,
             })
             .collect(),
     )

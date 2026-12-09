@@ -95,6 +95,9 @@ impl Checker<'_> {
             return e;
         }
         let span = e.span;
+        if e.ty.is_dynamic() && !to.is_dynamic() {
+            return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
+        }
         if !to.is_union() && to != Ty::Null && is_boxed_in_union(to) && e.ty.is_union() {
             return mk(ExprKind::UnboxValue(Box::new(e)), to, span);
         }
@@ -353,6 +356,15 @@ impl Checker<'_> {
         let Some((key, ty)) = self.path_of(ctx, e) else {
             return (Vec::new(), Vec::new());
         };
+        if ty.is_dynamic() {
+            let t = match tag {
+                "number" => Ty::F64,
+                "string" => Ty::Str,
+                "boolean" => Ty::Bool,
+                _ => return (Vec::new(), Vec::new()),
+            };
+            return (vec![(key, t)], Vec::new());
+        }
         let matched: Vec<Ty> = ty
             .members()
             .into_iter()
@@ -394,7 +406,7 @@ impl Checker<'_> {
 
     /// `typeof e` as a string.
     pub(crate) fn type_of(&mut self, e: hir::Expr, span: Span) -> hir::Expr {
-        if e.ty.is_union() || e.ty == Ty::Null {
+        if e.ty.is_union() || e.ty == Ty::Null || e.ty.is_dynamic() {
             return mk(ExprKind::TypeOf(Box::new(e)), Ty::Str, span);
         }
         let tag = typeof_tag(e.ty).to_string();
@@ -694,7 +706,7 @@ fn is_null_literal(e: &ast::Expr) -> bool {
 
 /// Whether a value of this type can be falsy besides being null.
 fn is_falsy_able(t: Ty) -> bool {
-    t.is_numeric() || t == Ty::Bool || t == Ty::Str
+    t.is_numeric() || t == Ty::Bool || t == Ty::Str || t.is_dynamic()
 }
 
 /// The result of `typeof` for a value of a (non-union) type.

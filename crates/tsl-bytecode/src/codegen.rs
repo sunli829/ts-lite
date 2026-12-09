@@ -61,12 +61,19 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
                 size: c.size,
                 ptr_offsets: c.ptr_offsets.clone(),
                 vtable: c.vtable.iter().map(|f| f.0).collect(),
+                fields: c
+                    .field_names
+                    .iter()
+                    .zip(&c.fields)
+                    .map(|(n, (off, k))| (n.clone(), *off, *k))
+                    .collect(),
             })
             .collect(),
         consts,
         strings: prog.strings.clone(),
         globals: prog.globals.clone(),
         init: prog.init.0,
+        casts: prog.casts.clone(),
         hosts: prog
             .hosts
             .iter()
@@ -372,6 +379,21 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     equal: *equal,
                 }),
                 Inst::CheckNonNull { src } => code.push(Op::CheckNonNull { s: reg(*src) }),
+                Inst::CheckedCast { dst, src, target } => code.push(Op::CheckedCast {
+                    d: reg(*dst),
+                    s: reg(*src),
+                    t: *target,
+                }),
+                Inst::DynGet { dst, object, name } => code.push(Op::DynGet {
+                    d: reg(*dst),
+                    o: reg(*object),
+                    name: name.0,
+                }),
+                Inst::DynAdd { dst, lhs, rhs } => code.push(Op::DynAdd {
+                    d: reg(*dst),
+                    a: reg(*lhs),
+                    b: reg(*rhs),
+                }),
                 Inst::CallClosure { dst, args } => {
                     let args = pool(args, &mut arg_pool);
                     code.push(Op::CallClo {

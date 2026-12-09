@@ -471,6 +471,8 @@ impl<'a> Checker<'a> {
             "void" => Ty::Void,
             "never" => Ty::Never,
             "null" => Ty::Null,
+            "any" => Ty::Any,
+            "unknown" => Ty::Unknown,
             other
                 if matches!(
                     self.module_scope.get(other),

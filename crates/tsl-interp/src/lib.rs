@@ -3,6 +3,7 @@
 //! Frames live on one contiguous register stack; calls between TypeScript
 //! functions do not recurse on the Rust stack.
 
+mod dynamic;
 mod native;
 
 pub use native::helper_table;
@@ -1443,6 +1444,37 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let eq = unsafe { value_eq(heap, r!(a), r!(b)) };
                 set_bool!(d, eq == equal);
             }
+            Op::CheckedCast { d, s, t } => {
+                // SAFETY: `any` registers hold 0 or live objects.
+                let r = unsafe {
+                    dynamic::checked_cast(heap, prog, first_class, r!(s), &prog.casts[t as usize])
+                };
+                match r {
+                    Ok(v) => {
+                        r!(d) = v;
+                        safepoint!();
+                    }
+                    Err(e) => fail!(e),
+                }
+            }
+            Op::DynGet { d, o, name } => {
+                // SAFETY: as above.
+                let r = unsafe {
+                    dynamic::dyn_get(heap, prog, first_class, r!(o), &prog.strings[name as usize])
+                };
+                match r {
+                    Ok(v) => {
+                        r!(d) = v;
+                        safepoint!();
+                    }
+                    Err(e) => fail!(e),
+                }
+            }
+            Op::DynAdd { d, a, b } => {
+                // SAFETY: as above.
+                r!(d) = unsafe { dynamic::dyn_add(heap, r!(a), r!(b)) };
+                safepoint!();
+            }
             Op::CheckNonNull { s } => {
                 if r!(s) == 0 {
                     fail!(RuntimeError::new(
@@ -1750,6 +1782,10 @@ unsafe fn value_eq(heap: &Heap, a: Raw, b: Raw) -> bool {
                     1 => f32::from_bits(va as u32) == f32::from_bits(vb as u32),
                     _ => va == vb,
                 }
+            }
+            // Numbers of different kinds (from `any`) compare by value.
+            (ValueKind::Prim(x), ValueKind::Prim(y)) if x != 5 && y != 5 => {
+                dynamic::to_f64(x, field::<u64>(a, 8)) == dynamic::to_f64(y, field::<u64>(b, 8))
             }
             _ => false,
         }

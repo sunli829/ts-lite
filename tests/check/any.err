@@ -1,0 +1,35 @@
+error[TSL2001]: a value of type `unknown` cannot be used as `number`
+ --> any.ts:3:21
+  |
+3 |   const n: number = u;
+  |                     ^
+  |
+  = help: narrow it first, e.g. with `typeof` or `instanceof`
+
+error[TSL2004]: operator `+` cannot be applied to `unknown`
+ --> any.ts:4:13
+  |
+4 |   const m = u + 1;
+  |             ^
+  |
+  = help: narrow the value first, e.g. with `typeof`
+
+error[TSL2010]: `length` cannot be read from `unknown`
+ --> any.ts:5:15
+  |
+5 |   const l = u.length;
+  |               ^^^^^^
+  |
+  = help: narrow the value first, e.g. with `typeof` or `instanceof`
+
+error[TSL0900]: calling a method of `any` is not implemented yet
+ --> any.ts:6:5
+  |
+6 |   a.go();
+  |     ^^
+
+error[TSL0900]: converting `any` to `number[]` is not implemented yet
+ --> any.ts:7:24
+  |
+7 |   const xs: number[] = a;
+  |                        ^
