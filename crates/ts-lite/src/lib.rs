@@ -1,0 +1,210 @@
+//! ts-lite: an embeddable TypeScript virtual machine.
+//!
+//! ```
+//! use ts_lite::{Type, Vm};
+//!
+//! let mut vm = Vm::new();
+//! vm.register_fn("log", &[Type::Str], Type::Void, |cx, args| {
+//!     println!("{}", cx.str(args[0]));
+//!     Ok(0)
+//! })
+//! .unwrap();
+//! vm.load(
+//!     "main.ts",
+//!     "export function add(a: i32, b: i32): i32 { return a + b; }",
+//! )
+//! .unwrap();
+//! let add = vm.get_func::<(i32, i32), i32>("add").unwrap();
+//! assert_eq!(add.call(&mut vm, (1, 2)).unwrap(), 3);
+//! ```
+
+mod value;
+
+use std::{collections::HashMap, fmt, marker::PhantomData};
+
+pub use tsl_diagnostics::{Diagnostic, Diagnostics, SourceMap};
+use tsl_driver::ExportInfo;
+use tsl_hir::HostSig;
+pub use tsl_hir::Ty as Type;
+use tsl_interp::Machine;
+pub use tsl_interp::{HostCx, HostFn};
+pub use tsl_runtime::{ErrorKind, Raw, RuntimeError};
+pub use value::{Args, Ret, TsValue};
+
+/// Errors returned by the embedding API.
+#[derive(Debug)]
+pub enum Error {
+    /// The source did not compile; `rendered` is the human-readable report.
+    Compile {
+        diagnostics: Diagnostics,
+        rendered: String,
+    },
+    /// TypeScript code failed at run time.
+    Runtime(RuntimeError),
+    /// No exported function with this name.
+    NotFound(String),
+    /// The Rust signature does not match the TypeScript one.
+    Signature(String),
+    /// The call is not valid in the VM's current state.
+    State(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Compile { rendered, .. } => f.write_str(rendered),
+            Error::Runtime(e) => write!(f, "{e}"),
+            Error::NotFound(name) => write!(f, "no exported function named `{name}`"),
+            Error::Signature(msg) | Error::State(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<RuntimeError> for Error {
+    fn from(e: RuntimeError) -> Self {
+        Error::Runtime(e)
+    }
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// A virtual machine running one TypeScript module.
+pub struct Vm {
+    sources: SourceMap,
+    host_sigs: Vec<HostSig>,
+    host_fns: Vec<HostFn>,
+    machine: Option<Machine>,
+    exports: HashMap<String, ExportInfo>,
+    warnings: Diagnostics,
+}
+
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Vm {
+    pub fn new() -> Self {
+        Self {
+            sources: SourceMap::new(),
+            host_sigs: Vec::new(),
+            host_fns: Vec::new(),
+            machine: None,
+            exports: HashMap::new(),
+            warnings: Diagnostics::new(),
+        }
+    }
+
+    /// Registers a Rust function that TypeScript code can call by `name`.
+    /// Must be called before [`Vm::load`].
+    pub fn register_fn(
+        &mut self,
+        name: &str,
+        params: &[Type],
+        ret: Type,
+        f: impl FnMut(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError> + 'static,
+    ) -> Result<()> {
+        if self.machine.is_some() {
+            return Err(Error::State(
+                "host functions must be registered before loading a module".into(),
+            ));
+        }
+        self.host_sigs.push(HostSig {
+            name: name.to_string(),
+            params: params.to_vec(),
+            ret,
+        });
+        self.host_fns.push(Box::new(f));
+        Ok(())
+    }
+
+    /// Compiles `source` and runs its top-level code.
+    pub fn load(&mut self, name: &str, source: &str) -> Result<()> {
+        if self.machine.is_some() {
+            return Err(Error::State(
+                "this version supports one module per VM".into(),
+            ));
+        }
+        let file = self.sources.add(name, source);
+        let compiled =
+            tsl_driver::compile(&self.sources, file, &self.host_sigs).map_err(|diagnostics| {
+                Error::Compile {
+                    rendered: self.sources.render_all(&diagnostics),
+                    diagnostics,
+                }
+            })?;
+        self.exports = compiled
+            .exports
+            .into_iter()
+            .map(|e| (e.name.clone(), e))
+            .collect();
+        self.warnings = compiled.warnings;
+        let hosts = std::mem::take(&mut self.host_fns);
+        let machine = self.machine.insert(Machine::new(compiled.bytecode, hosts));
+        machine.run_init()?;
+        Ok(())
+    }
+
+    /// Warnings produced while compiling the loaded module.
+    pub fn warnings(&self) -> &Diagnostics {
+        &self.warnings
+    }
+
+    /// The source files known to the VM, for rendering diagnostics.
+    pub fn sources(&self) -> &SourceMap {
+        &self.sources
+    }
+
+    /// Looks up an exported function and checks its signature against the
+    /// Rust types `A` (a tuple of arguments) and `R`.
+    pub fn get_func<A: Args, R: Ret>(&self, name: &str) -> Result<TypedFunc<A, R>> {
+        let info = self
+            .exports
+            .get(name)
+            .ok_or_else(|| Error::NotFound(name.to_string()))?;
+        let params = A::types();
+        if params != info.params || R::TYPE != info.ret {
+            let show = |ts: &[Type]| ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ");
+            return Err(Error::Signature(format!(
+                "`{name}` is `({}) => {}` in TypeScript, but `({}) => {}` was requested",
+                show(&info.params),
+                info.ret,
+                show(&params),
+                R::TYPE
+            )));
+        }
+        Ok(TypedFunc {
+            func: info.func,
+            _marker: PhantomData,
+        })
+    }
+}
+
+/// A handle to an exported TypeScript function with a checked signature.
+pub struct TypedFunc<A, R> {
+    func: u32,
+    _marker: PhantomData<fn(A) -> R>,
+}
+
+impl<A, R> Clone for TypedFunc<A, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<A, R> Copy for TypedFunc<A, R> {}
+
+impl<A: Args, R: Ret> TypedFunc<A, R> {
+    pub fn call(&self, vm: &mut Vm, args: A) -> Result<R> {
+        let machine = vm
+            .machine
+            .as_mut()
+            .ok_or_else(|| Error::State("no module is loaded".into()))?;
+        let raw = args.to_raws(machine.heap());
+        let out = machine.call(self.func, &raw)?;
+        Ok(R::from_raw(out))
+    }
+}

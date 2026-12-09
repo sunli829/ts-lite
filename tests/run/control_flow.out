@@ -1,0 +1,8 @@
+00 10 11 20 21 22 
+do-while ran 5 times
+inside block
+short-circuit: false true calls=2
+--! s- sx
+postfix 0, prefix 2, now 2
+left operand is read before the assignment: 11
+string comparison: true

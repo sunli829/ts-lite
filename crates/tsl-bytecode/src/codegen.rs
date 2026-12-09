@@ -1,0 +1,296 @@
+//! MIR to bytecode.
+
+use std::fmt;
+
+use tsl_mir::{self as mir, BinOp, CmpOp, Const, Inst, MTy, Terminator, UnOp};
+
+use crate::{Function, HostSig, Op, Program, Reg, NO_REG};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodegenError(pub String);
+
+impl fmt::Display for CodegenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CodegenError {}
+
+/// Generates bytecode for a whole program.
+pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
+    let mut consts = Vec::new();
+    let funcs = prog
+        .funcs
+        .iter()
+        .map(|f| gen_function(f, &mut consts))
+        .collect::<Result<_, _>>()?;
+    Ok(Program {
+        funcs,
+        consts,
+        strings: prog.strings.clone(),
+        globals: prog.globals.clone(),
+        init: prog.init.0,
+        hosts: prog
+            .hosts
+            .iter()
+            .map(|h| HostSig {
+                name: h.name.clone(),
+                params: h.params.clone(),
+                ret: h.ret,
+            })
+            .collect(),
+    })
+}
+
+fn reg(v: mir::Var) -> Reg {
+    v.0 as Reg
+}
+
+fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, CodegenError> {
+    if f.vars.len() >= NO_REG as usize {
+        return Err(CodegenError(format!(
+            "function `{}` needs {} registers; the limit is {}",
+            f.name,
+            f.vars.len(),
+            NO_REG
+        )));
+    }
+    let mut code: Vec<Op> = Vec::new();
+    let mut arg_pool: Vec<Reg> = Vec::new();
+    let mut block_start = vec![0u32; f.blocks.len()];
+    // (instruction index, target block) of jumps to patch.
+    let mut fixups: Vec<(usize, usize)> = Vec::new();
+
+    let pool = |regs: &[mir::Var], arg_pool: &mut Vec<Reg>| -> u32 {
+        let start = arg_pool.len() as u32;
+        arg_pool.extend(regs.iter().map(|&v| reg(v)));
+        start
+    };
+
+    for (bi, block) in f.blocks.iter().enumerate() {
+        block_start[bi] = code.len() as u32;
+        for inst in &block.insts {
+            match inst {
+                Inst::Const { dst, value } => {
+                    let d = reg(*dst);
+                    code.push(match *value {
+                        Const::Bool(b) => Op::ConstI32 { d, v: b as i32 },
+                        Const::I32(v) => Op::ConstI32 { d, v },
+                        Const::I64(v) => const_k(consts, d, v as u64),
+                        Const::F64(v) => const_k(consts, d, v.to_bits()),
+                        Const::F32(v) => const_k(consts, d, v.to_bits() as u64),
+                        Const::Str(s) => Op::ConstStr { d, s: s.0 },
+                    });
+                }
+                Inst::Copy { dst, src } => {
+                    if dst != src {
+                        code.push(Op::Mov {
+                            d: reg(*dst),
+                            s: reg(*src),
+                        });
+                    }
+                }
+                Inst::Unary { dst, op, ty, src } => {
+                    let (d, s) = (reg(*dst), reg(*src));
+                    code.push(match (op, ty) {
+                        (UnOp::Neg, MTy::I32) => Op::NegI32 { d, s },
+                        (UnOp::Neg, MTy::I64) => Op::NegI64 { d, s },
+                        (UnOp::Neg, MTy::F64) => Op::NegF64 { d, s },
+                        (UnOp::Neg, MTy::F32) => Op::NegF32 { d, s },
+                        (UnOp::BitNot, MTy::I32) => Op::BitNotI32 { d, s },
+                        (UnOp::BitNot, MTy::I64) => Op::BitNotI64 { d, s },
+                        (UnOp::Not, MTy::Bool) => Op::NotBool { d, s },
+                        _ => return Err(unsupported(&f.name, inst)),
+                    });
+                }
+                Inst::Binary {
+                    dst,
+                    op,
+                    ty,
+                    lhs,
+                    rhs,
+                } => {
+                    let (d, a, b) = (reg(*dst), reg(*lhs), reg(*rhs));
+                    code.push(binary(*op, *ty, d, a, b).ok_or_else(|| unsupported(&f.name, inst))?);
+                }
+                Inst::Compare {
+                    dst,
+                    op,
+                    ty,
+                    lhs,
+                    rhs,
+                } => {
+                    let d = reg(*dst);
+                    let (op, a, b) = match op {
+                        CmpOp::Gt => (CmpOp::Lt, reg(*rhs), reg(*lhs)),
+                        CmpOp::Ge => (CmpOp::Le, reg(*rhs), reg(*lhs)),
+                        op => (*op, reg(*lhs), reg(*rhs)),
+                    };
+                    code.push(compare(op, *ty, d, a, b).ok_or_else(|| unsupported(&f.name, inst))?);
+                }
+                Inst::Convert { dst, op, src } => code.push(Op::Conv {
+                    op: *op,
+                    d: reg(*dst),
+                    s: reg(*src),
+                }),
+                Inst::Concat { dst, parts } => {
+                    let args = pool(parts, &mut arg_pool);
+                    code.push(Op::Concat {
+                        d: reg(*dst),
+                        args,
+                        n: parts.len() as u16,
+                    });
+                }
+                Inst::GlobalGet { dst, global } => code.push(Op::GlobalGet {
+                    d: reg(*dst),
+                    g: *global,
+                }),
+                Inst::GlobalSet { global, src } => code.push(Op::GlobalSet {
+                    g: *global,
+                    s: reg(*src),
+                }),
+                Inst::Call { dst, func, args } => {
+                    let args = pool(args, &mut arg_pool);
+                    code.push(Op::Call {
+                        d: dst.map(reg).unwrap_or(NO_REG),
+                        func: func.0,
+                        args,
+                    });
+                }
+                Inst::CallHost { dst, host, args } => {
+                    let args = pool(args, &mut arg_pool);
+                    code.push(Op::CallHost {
+                        d: dst.map(reg).unwrap_or(NO_REG),
+                        host: *host,
+                        args,
+                    });
+                }
+            }
+        }
+        let next = bi + 1;
+        match &block.term {
+            Terminator::Jump(t) => {
+                if t.0 as usize != next {
+                    fixups.push((code.len(), t.0 as usize));
+                    code.push(Op::Jmp { t: 0 });
+                }
+            }
+            Terminator::Branch { cond, then, else_ } => {
+                let c = reg(*cond);
+                if then.0 as usize == next {
+                    fixups.push((code.len(), else_.0 as usize));
+                    code.push(Op::JmpIfNot { c, t: 0 });
+                } else {
+                    fixups.push((code.len(), then.0 as usize));
+                    code.push(Op::JmpIf { c, t: 0 });
+                    if else_.0 as usize != next {
+                        fixups.push((code.len(), else_.0 as usize));
+                        code.push(Op::Jmp { t: 0 });
+                    }
+                }
+            }
+            Terminator::Return(Some(v)) => code.push(Op::Ret { s: reg(*v) }),
+            Terminator::Return(None) => code.push(Op::RetVoid),
+            Terminator::Unreachable => code.push(Op::Unreachable),
+        }
+    }
+    for (at, block) in fixups {
+        let target = block_start[block];
+        match &mut code[at] {
+            Op::Jmp { t } | Op::JmpIf { t, .. } | Op::JmpIfNot { t, .. } => *t = target,
+            _ => unreachable!("fixup on a non-jump"),
+        }
+    }
+    Ok(Function {
+        name: f.name.clone(),
+        n_regs: f.vars.len() as u32,
+        n_params: f.params.len() as u32,
+        ret: f.ret,
+        code,
+        arg_pool,
+    })
+}
+
+fn const_k(consts: &mut Vec<u64>, d: Reg, bits: u64) -> Op {
+    let k = match consts.iter().position(|&c| c == bits) {
+        Some(i) => i as u32,
+        None => {
+            consts.push(bits);
+            consts.len() as u32 - 1
+        }
+    };
+    Op::ConstK { d, k }
+}
+
+fn unsupported(func: &str, inst: &Inst) -> CodegenError {
+    CodegenError(format!("in `{func}`: no bytecode for {inst:?}"))
+}
+
+fn binary(op: BinOp, ty: MTy, d: Reg, a: Reg, b: Reg) -> Option<Op> {
+    use BinOp::*;
+    Some(match (ty, op) {
+        (MTy::I32, Add) => Op::AddI32 { d, a, b },
+        (MTy::I32, Sub) => Op::SubI32 { d, a, b },
+        (MTy::I32, Mul) => Op::MulI32 { d, a, b },
+        (MTy::I32, Div) => Op::DivI32 { d, a, b },
+        (MTy::I32, Rem) => Op::RemI32 { d, a, b },
+        (MTy::I32, Shl) => Op::ShlI32 { d, a, b },
+        (MTy::I32, Shr) => Op::ShrI32 { d, a, b },
+        (MTy::I32, UShr) => Op::UShrI32 { d, a, b },
+        (MTy::I32, And) => Op::AndI32 { d, a, b },
+        (MTy::I32, Or) => Op::OrI32 { d, a, b },
+        (MTy::I32, Xor) => Op::XorI32 { d, a, b },
+        (MTy::I64, Add) => Op::AddI64 { d, a, b },
+        (MTy::I64, Sub) => Op::SubI64 { d, a, b },
+        (MTy::I64, Mul) => Op::MulI64 { d, a, b },
+        (MTy::I64, Div) => Op::DivI64 { d, a, b },
+        (MTy::I64, Rem) => Op::RemI64 { d, a, b },
+        (MTy::I64, Shl) => Op::ShlI64 { d, a, b },
+        (MTy::I64, Shr) => Op::ShrI64 { d, a, b },
+        (MTy::I64, UShr) => Op::UShrI64 { d, a, b },
+        (MTy::I64, And) => Op::AndI64 { d, a, b },
+        (MTy::I64, Or) => Op::OrI64 { d, a, b },
+        (MTy::I64, Xor) => Op::XorI64 { d, a, b },
+        (MTy::F64, Add) => Op::AddF64 { d, a, b },
+        (MTy::F64, Sub) => Op::SubF64 { d, a, b },
+        (MTy::F64, Mul) => Op::MulF64 { d, a, b },
+        (MTy::F64, Div) => Op::DivF64 { d, a, b },
+        (MTy::F64, Rem) => Op::RemF64 { d, a, b },
+        (MTy::F64, Pow) => Op::PowF64 { d, a, b },
+        (MTy::F32, Add) => Op::AddF32 { d, a, b },
+        (MTy::F32, Sub) => Op::SubF32 { d, a, b },
+        (MTy::F32, Mul) => Op::MulF32 { d, a, b },
+        (MTy::F32, Div) => Op::DivF32 { d, a, b },
+        (MTy::F32, Rem) => Op::RemF32 { d, a, b },
+        (MTy::F32, Pow) => Op::PowF32 { d, a, b },
+        _ => return None,
+    })
+}
+
+fn compare(op: CmpOp, ty: MTy, d: Reg, a: Reg, b: Reg) -> Option<Op> {
+    use CmpOp::*;
+    Some(match (ty, op) {
+        (MTy::I32 | MTy::Bool, Eq) => Op::EqI32 { d, a, b },
+        (MTy::I32 | MTy::Bool, Ne) => Op::NeI32 { d, a, b },
+        (MTy::I32, Lt) => Op::LtI32 { d, a, b },
+        (MTy::I32, Le) => Op::LeI32 { d, a, b },
+        (MTy::I64, Eq) => Op::EqI64 { d, a, b },
+        (MTy::I64, Ne) => Op::NeI64 { d, a, b },
+        (MTy::I64, Lt) => Op::LtI64 { d, a, b },
+        (MTy::I64, Le) => Op::LeI64 { d, a, b },
+        (MTy::F64, Eq) => Op::EqF64 { d, a, b },
+        (MTy::F64, Ne) => Op::NeF64 { d, a, b },
+        (MTy::F64, Lt) => Op::LtF64 { d, a, b },
+        (MTy::F64, Le) => Op::LeF64 { d, a, b },
+        (MTy::F32, Eq) => Op::EqF32 { d, a, b },
+        (MTy::F32, Ne) => Op::NeF32 { d, a, b },
+        (MTy::F32, Lt) => Op::LtF32 { d, a, b },
+        (MTy::F32, Le) => Op::LeF32 { d, a, b },
+        (MTy::Str, Eq) => Op::EqStr { d, a, b },
+        (MTy::Str, Ne) => Op::NeStr { d, a, b },
+        (MTy::Str, Lt) => Op::LtStr { d, a, b },
+        (MTy::Str, Le) => Op::LeStr { d, a, b },
+        _ => return None,
+    })
+}

@@ -1,0 +1,14 @@
+0.30000000000000004
+Infinity -Infinity NaN
+1e+21 123456789012 0
+1024 1 -1 1.5
+i32 wraps: -2147483648
+i32 division truncates: -3 -1
+u8 wraps: 4
+f64 -> i32: 3 -3 1 0
+i64 -> i32: 5
+f32: 0.1 0.10000000149011612
+bitwise on number: 7 4294967295 -2147483648 -6
+bitwise on i64: 1099511627776
+Number(): 42 16 NaN 3.5
+String(): true -9007199254740992

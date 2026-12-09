@@ -1,0 +1,15 @@
+[package]
+name = "tsl-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tsl"
+path = "src/main.rs"
+
+[dependencies]
+ts-lite.workspace = true
+tsl-driver.workspace = true
+tsl-hir.workspace = true

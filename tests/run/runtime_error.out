@@ -1,0 +1,5 @@
+before
+uncaught RangeError: integer division by zero
+    at divide
+    at compute
+    at <module>

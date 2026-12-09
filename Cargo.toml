@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+oxc_allocator = "0.162"
+oxc_ast = "0.162"
+oxc_parser = "0.162"
+oxc_span = "0.162"
+tsl-diagnostics = { path = "crates/tsl-diagnostics" }
+tsl-syntax = { path = "crates/tsl-syntax" }
+tsl-hir = { path = "crates/tsl-hir" }
+tsl-types = { path = "crates/tsl-types" }
+tsl-mir = { path = "crates/tsl-mir" }
+tsl-bytecode = { path = "crates/tsl-bytecode" }
+tsl-runtime = { path = "crates/tsl-runtime" }
+tsl-interp = { path = "crates/tsl-interp" }
+tsl-driver = { path = "crates/tsl-driver" }
+ts-lite = { path = "crates/ts-lite" }
+ryu-js = "1"

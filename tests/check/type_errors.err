@@ -1,0 +1,55 @@
+error[TSL2001]: expected `i32`, found `number`
+ --> type_errors.ts:2:10
+  |
+2 |   return n / 2;
+  |          ^^^^^
+  |
+  = help: `number` does not convert to `i32` without loss; convert explicitly with `i32(...)`
+
+error[TSL2009]: the literal `300` does not fit in `u8`
+ --> type_errors.ts:5:17
+  |
+5 | let small: u8 = 300;
+  |                 ^^^
+
+error[TSL3001]: cannot assign to `fixed` because it is a constant
+ --> type_errors.ts:7:1
+  |
+7 | fixed = 2;
+  | ^^^^^
+  |
+  = help: declare it with `let` instead of `const`
+
+error[TSL2004]: operator `+` cannot be applied to `i64` and `number`
+ --> type_errors.ts:9:13
+  |
+9 | let mixed = i64(1) + 1.5;
+  |             ^^^^^^^^^^^^
+  |
+  = help: the operands have different numeric types; convert one explicitly, e.g. with `f64(...)` or `i32(...)`
+
+error[TSL2003]: cannot find `missing` in this scope
+  --> type_errors.ts:10:7
+   |
+10 | print(missing);
+   |       ^^^^^^^
+
+error[TSL2006]: `print` takes 1 argument but 2 were given
+  --> type_errors.ts:11:1
+   |
+11 | print("a", "b");
+   | ^^^^^^^^^^^^^^^
+
+error[TSL2008]: function `noReturn` must return a value of type `number` on every path
+  --> type_errors.ts:13:10
+   |
+13 | function noReturn(x: number): number {
+   |          ^^^^^^^^
+
+error[TSL2007]: function `recurse` needs an explicit return type
+  --> type_errors.ts:20:18
+   |
+20 |   return n > 0 ? recurse(n - 1) : 0;
+   |                  ^^^^^^^^^^^^^^
+   |
+   = note: `recurse` is called recursively before its return type is known

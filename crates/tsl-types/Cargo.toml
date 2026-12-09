@@ -1,0 +1,11 @@
+[package]
+name = "tsl-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tsl-diagnostics.workspace = true
+tsl-hir.workspace = true
+tsl-syntax.workspace = true

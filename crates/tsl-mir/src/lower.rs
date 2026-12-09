@@ -1,0 +1,651 @@
+//! Lowering from typed HIR to MIR.
+
+use std::collections::HashMap;
+
+use tsl_hir::{self as hir, ExprKind, LabelId, Place, Ty};
+
+use crate::*;
+
+/// Machine type of a HIR type; `None` for types without values.
+fn mty(ty: Ty) -> Option<MTy> {
+    match ty {
+        Ty::F64 => Some(MTy::F64),
+        Ty::F32 => Some(MTy::F32),
+        Ty::I32 | Ty::U8 => Some(MTy::I32),
+        Ty::I64 => Some(MTy::I64),
+        Ty::Bool => Some(MTy::Bool),
+        Ty::Str => Some(MTy::Str),
+        Ty::Void | Ty::Never | Ty::Error => None,
+    }
+}
+
+/// Lowers a type-checked program. The program must not contain errors.
+pub fn lower_program(prog: &hir::Program) -> Program {
+    let mut strings = Strings::default();
+    let funcs = prog
+        .funcs
+        .iter()
+        .map(|f| FnBuilder::new(prog, &mut strings, f).build(f))
+        .collect();
+    Program {
+        funcs,
+        globals: prog
+            .globals
+            .iter()
+            .map(|g| mty(g.ty).unwrap_or(MTy::I32))
+            .collect(),
+        strings: strings.list,
+        init: FuncId(prog.init.0),
+        hosts: prog
+            .hosts
+            .iter()
+            .map(|h| HostSig {
+                name: h.name.clone(),
+                params: h.params.iter().filter_map(|&t| mty(t)).collect(),
+                ret: mty(h.ret),
+            })
+            .collect(),
+    }
+}
+
+#[derive(Default)]
+struct Strings {
+    list: Vec<String>,
+    index: HashMap<String, u32>,
+}
+
+impl Strings {
+    fn intern(&mut self, s: &str) -> StrId {
+        if let Some(&i) = self.index.get(s) {
+            return StrId(i);
+        }
+        let i = self.list.len() as u32;
+        self.list.push(s.to_string());
+        self.index.insert(s.to_string(), i);
+        StrId(i)
+    }
+}
+
+struct PartialBlock {
+    insts: Vec<Inst>,
+    term: Option<Terminator>,
+}
+
+struct FnBuilder<'a> {
+    strings: &'a mut Strings,
+    vars: Vec<MTy>,
+    blocks: Vec<PartialBlock>,
+    cur: BlockId,
+    locals: Vec<Var>,
+    /// `label -> (break target, continue target)`.
+    jumps: HashMap<LabelId, (BlockId, Option<BlockId>)>,
+    _prog: &'a hir::Program,
+}
+
+impl<'a> FnBuilder<'a> {
+    fn new(prog: &'a hir::Program, strings: &'a mut Strings, f: &hir::Function) -> Self {
+        let mut b = Self {
+            strings,
+            vars: Vec::new(),
+            blocks: Vec::new(),
+            cur: BlockId(0),
+            locals: Vec::new(),
+            jumps: HashMap::new(),
+            _prog: prog,
+        };
+        // Parameters come first so that they are `Var(0)..Var(n)`.
+        for &p in &f.params {
+            let ty = mty(f.locals[p.0 as usize].ty).unwrap_or(MTy::I32);
+            let v = b.new_var(ty);
+            debug_assert_eq!(v.0, p.0);
+        }
+        for (i, l) in f.locals.iter().enumerate() {
+            if i < f.params.len() {
+                b.locals.push(Var(i as u32));
+            } else {
+                let v = b.new_var(mty(l.ty).unwrap_or(MTy::I32));
+                b.locals.push(v);
+            }
+        }
+        b.cur = b.new_block();
+        b
+    }
+
+    fn build(mut self, f: &hir::Function) -> Function {
+        self.stmts(&f.body);
+        if self.blocks[self.cur.0 as usize].term.is_none() {
+            let term = if mty(f.ret).is_none() {
+                Terminator::Return(None)
+            } else {
+                Terminator::Unreachable
+            };
+            self.terminate(term);
+        }
+        Function {
+            name: f.name.clone(),
+            params: (0..f.params.len() as u32).map(Var).collect(),
+            ret: mty(f.ret),
+            vars: self.vars,
+            blocks: self
+                .blocks
+                .into_iter()
+                .map(|b| Block {
+                    insts: b.insts,
+                    term: b.term.unwrap_or(Terminator::Unreachable),
+                })
+                .collect(),
+        }
+    }
+
+    fn new_var(&mut self, ty: MTy) -> Var {
+        self.vars.push(ty);
+        Var(self.vars.len() as u32 - 1)
+    }
+
+    fn new_block(&mut self) -> BlockId {
+        self.blocks.push(PartialBlock {
+            insts: Vec::new(),
+            term: None,
+        });
+        BlockId(self.blocks.len() as u32 - 1)
+    }
+
+    fn emit(&mut self, inst: Inst) {
+        self.blocks[self.cur.0 as usize].insts.push(inst);
+    }
+
+    /// Ends the current block and continues in a fresh (unreachable) one.
+    fn terminate(&mut self, term: Terminator) {
+        let b = &mut self.blocks[self.cur.0 as usize];
+        if b.term.is_none() {
+            b.term = Some(term);
+        }
+    }
+
+    fn switch_to(&mut self, block: BlockId) {
+        self.cur = block;
+    }
+
+    fn jump(&mut self, target: BlockId) {
+        self.terminate(Terminator::Jump(target));
+    }
+
+    fn after_jump(&mut self) {
+        let dead = self.new_block();
+        self.switch_to(dead);
+    }
+
+    fn stmts(&mut self, stmts: &[hir::Stmt]) {
+        for s in stmts {
+            self.stmt(s);
+        }
+    }
+
+    fn stmt(&mut self, s: &hir::Stmt) {
+        match s {
+            hir::Stmt::Let { local, init } => {
+                let dst = self.locals[local.0 as usize];
+                if let Some(v) = self.expr(init) {
+                    self.emit(Inst::Copy { dst, src: v });
+                }
+            }
+            hir::Stmt::InitGlobal { global, init } => {
+                if let Some(v) = self.expr(init) {
+                    self.emit(Inst::GlobalSet {
+                        global: global.0,
+                        src: v,
+                    });
+                }
+            }
+            hir::Stmt::Expr(e) => {
+                self.expr(e);
+            }
+            hir::Stmt::Return(value) => {
+                let v = value.as_ref().and_then(|e| self.expr(e));
+                self.terminate(Terminator::Return(v));
+                self.after_jump();
+            }
+            hir::Stmt::If { cond, then, else_ } => {
+                let c = self.expr(cond).expect("condition value");
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: c,
+                    then: then_bb,
+                    else_: else_bb,
+                });
+                self.switch_to(then_bb);
+                self.stmts(then);
+                self.jump(join);
+                self.switch_to(else_bb);
+                self.stmts(else_);
+                self.jump(join);
+                self.switch_to(join);
+            }
+            hir::Stmt::Loop {
+                label,
+                pre_cond,
+                body,
+                update,
+                post_cond,
+            } => {
+                let head = self.new_block();
+                let body_bb = self.new_block();
+                let cont = self.new_block();
+                let exit = self.new_block();
+                self.jumps.insert(*label, (exit, Some(cont)));
+                self.jump(head);
+                self.switch_to(head);
+                match pre_cond {
+                    Some(c) => {
+                        let c = self.expr(c).expect("condition value");
+                        self.terminate(Terminator::Branch {
+                            cond: c,
+                            then: body_bb,
+                            else_: exit,
+                        });
+                    }
+                    None => self.jump(body_bb),
+                }
+                self.switch_to(body_bb);
+                self.stmts(body);
+                self.jump(cont);
+                self.switch_to(cont);
+                if let Some(u) = update {
+                    self.expr(u);
+                }
+                match post_cond {
+                    Some(c) => {
+                        let c = self.expr(c).expect("condition value");
+                        self.terminate(Terminator::Branch {
+                            cond: c,
+                            then: head,
+                            else_: exit,
+                        });
+                    }
+                    None => self.jump(head),
+                }
+                self.switch_to(exit);
+            }
+            hir::Stmt::Labeled { label, body } => {
+                let exit = self.new_block();
+                self.jumps.insert(*label, (exit, None));
+                self.stmts(body);
+                self.jump(exit);
+                self.switch_to(exit);
+            }
+            hir::Stmt::Break(label) => {
+                let (target, _) = self.jumps[label];
+                self.jump(target);
+                self.after_jump();
+            }
+            hir::Stmt::Continue(label) => {
+                let target = self.jumps[label].1.expect("continue target is a loop");
+                self.jump(target);
+                self.after_jump();
+            }
+            hir::Stmt::Block(b) => self.stmts(b),
+        }
+    }
+
+    fn konst(&mut self, value: Const, ty: MTy) -> Var {
+        let dst = self.new_var(ty);
+        self.emit(Inst::Const { dst, value });
+        dst
+    }
+
+    /// Lowers operands left to right. A variable read is copied when a
+    /// later operand has side effects that could change it.
+    fn operands(&mut self, exprs: &[&hir::Expr]) -> Vec<Var> {
+        let mut out = Vec::with_capacity(exprs.len());
+        for (i, e) in exprs.iter().enumerate() {
+            let v = self.expr(e).expect("operand value");
+            let reads_local = matches!(e.kind, ExprKind::Load(Place::Local(_)));
+            if reads_local && exprs[i + 1..].iter().any(|x| has_side_effects(x)) {
+                let copy = self.new_var(self.vars[v.0 as usize]);
+                self.emit(Inst::Copy { dst: copy, src: v });
+                out.push(copy);
+            } else {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    fn expr(&mut self, e: &hir::Expr) -> Option<Var> {
+        let ty = mty(e.ty);
+        match &e.kind {
+            ExprKind::Const(c) => Some(match c {
+                hir::Const::F64(v) => self.konst(Const::F64(*v), MTy::F64),
+                hir::Const::F32(v) => self.konst(Const::F32(*v), MTy::F32),
+                hir::Const::I32(v) => self.konst(Const::I32(*v), MTy::I32),
+                hir::Const::U8(v) => self.konst(Const::I32(*v as i32), MTy::I32),
+                hir::Const::I64(v) => self.konst(Const::I64(*v), MTy::I64),
+                hir::Const::Bool(v) => self.konst(Const::Bool(*v), MTy::Bool),
+                hir::Const::Str(s) => {
+                    let id = self.strings.intern(s);
+                    self.konst(Const::Str(id), MTy::Str)
+                }
+            }),
+            ExprKind::Load(Place::Local(l)) => Some(self.locals[l.0 as usize]),
+            ExprKind::Load(Place::Global(g)) => {
+                let dst = self.new_var(ty.expect("global value"));
+                self.emit(Inst::GlobalGet { dst, global: g.0 });
+                Some(dst)
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let vs = self.operands(&[lhs, rhs]);
+                Some(self.binary(*op, e.ty, vs[0], vs[1]))
+            }
+            ExprKind::Unary { op, expr } => {
+                let v = self.expr(expr).expect("operand value");
+                Some(self.unary(*op, e.ty, v))
+            }
+            ExprKind::Compare { op, lhs, rhs } => {
+                let vs = self.operands(&[lhs, rhs]);
+                let dst = self.new_var(MTy::Bool);
+                let op = match op {
+                    hir::CmpOp::Eq => CmpOp::Eq,
+                    hir::CmpOp::Ne => CmpOp::Ne,
+                    hir::CmpOp::Lt => CmpOp::Lt,
+                    hir::CmpOp::Le => CmpOp::Le,
+                    hir::CmpOp::Gt => CmpOp::Gt,
+                    hir::CmpOp::Ge => CmpOp::Ge,
+                };
+                self.emit(Inst::Compare {
+                    dst,
+                    op,
+                    ty: mty(lhs.ty).expect("comparable"),
+                    lhs: vs[0],
+                    rhs: vs[1],
+                });
+                Some(dst)
+            }
+            ExprKind::Logical { and, lhs, rhs } => {
+                let dst = self.new_var(MTy::Bool);
+                let l = self.expr(lhs).expect("operand value");
+                self.emit(Inst::Copy { dst, src: l });
+                let rhs_bb = self.new_block();
+                let join = self.new_block();
+                let (then, else_) = if *and { (rhs_bb, join) } else { (join, rhs_bb) };
+                self.terminate(Terminator::Branch {
+                    cond: l,
+                    then,
+                    else_,
+                });
+                self.switch_to(rhs_bb);
+                let r = self.expr(rhs).expect("operand value");
+                self.emit(Inst::Copy { dst, src: r });
+                self.jump(join);
+                self.switch_to(join);
+                Some(dst)
+            }
+            ExprKind::Convert(inner) => {
+                let v = self.expr(inner).expect("operand value");
+                Some(self.convert(inner.ty, e.ty, v))
+            }
+            ExprKind::Concat(parts) => {
+                let refs: Vec<&hir::Expr> = parts.iter().collect();
+                let parts = self.operands(&refs);
+                let dst = self.new_var(MTy::Str);
+                self.emit(Inst::Concat { dst, parts });
+                Some(dst)
+            }
+            ExprKind::Assign { place, value } => {
+                let v = self.expr(value).expect("assigned value");
+                self.store(*place, v);
+                Some(v)
+            }
+            ExprKind::Update {
+                place,
+                increment,
+                prefix,
+            } => {
+                let m = ty.expect("numeric");
+                let old = match place {
+                    Place::Local(l) => {
+                        let local = self.locals[l.0 as usize];
+                        if *prefix {
+                            local
+                        } else {
+                            let copy = self.new_var(m);
+                            self.emit(Inst::Copy {
+                                dst: copy,
+                                src: local,
+                            });
+                            copy
+                        }
+                    }
+                    Place::Global(g) => {
+                        let dst = self.new_var(m);
+                        self.emit(Inst::GlobalGet { dst, global: g.0 });
+                        dst
+                    }
+                };
+                let one = match e.ty {
+                    Ty::F64 => self.konst(Const::F64(1.0), m),
+                    Ty::F32 => self.konst(Const::F32(1.0), m),
+                    Ty::I64 => self.konst(Const::I64(1), m),
+                    _ => self.konst(Const::I32(1), m),
+                };
+                let op = if *increment {
+                    hir::BinOp::Add
+                } else {
+                    hir::BinOp::Sub
+                };
+                let new = self.binary(op, e.ty, old, one);
+                self.store(*place, new);
+                Some(if *prefix { new } else { old })
+            }
+            ExprKind::Call { func, args } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let args = self.operands(&refs);
+                let dst = ty.map(|t| self.new_var(t));
+                self.emit(Inst::Call {
+                    dst,
+                    func: FuncId(func.0),
+                    args,
+                });
+                dst
+            }
+            ExprKind::CallHost { host, args } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let args = self.operands(&refs);
+                let dst = ty.map(|t| self.new_var(t));
+                self.emit(Inst::CallHost {
+                    dst,
+                    host: host.0,
+                    args,
+                });
+                dst
+            }
+            ExprKind::Cond { cond, then, else_ } => {
+                let c = self.expr(cond).expect("condition value");
+                let dst = ty.map(|t| self.new_var(t));
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: c,
+                    then: then_bb,
+                    else_: else_bb,
+                });
+                for (bb, branch) in [(then_bb, then), (else_bb, else_)] {
+                    self.switch_to(bb);
+                    let v = self.expr(branch);
+                    if let (Some(dst), Some(v)) = (dst, v) {
+                        self.emit(Inst::Copy { dst, src: v });
+                    }
+                    self.jump(join);
+                }
+                self.switch_to(join);
+                dst
+            }
+        }
+    }
+
+    fn store(&mut self, place: Place, v: Var) {
+        match place {
+            Place::Local(l) => {
+                let dst = self.locals[l.0 as usize];
+                self.emit(Inst::Copy { dst, src: v });
+            }
+            Place::Global(g) => self.emit(Inst::GlobalSet {
+                global: g.0,
+                src: v,
+            }),
+        }
+    }
+
+    fn binary(&mut self, op: hir::BinOp, ty: Ty, lhs: Var, rhs: Var) -> Var {
+        let op = match op {
+            hir::BinOp::Add => BinOp::Add,
+            hir::BinOp::Sub => BinOp::Sub,
+            hir::BinOp::Mul => BinOp::Mul,
+            hir::BinOp::Div => BinOp::Div,
+            hir::BinOp::Rem => BinOp::Rem,
+            hir::BinOp::Pow => BinOp::Pow,
+            hir::BinOp::Shl => BinOp::Shl,
+            hir::BinOp::Shr => BinOp::Shr,
+            hir::BinOp::UShr => BinOp::UShr,
+            hir::BinOp::BitAnd => BinOp::And,
+            hir::BinOp::BitOr => BinOp::Or,
+            hir::BinOp::BitXor => BinOp::Xor,
+        };
+        let bitwise = matches!(
+            op,
+            BinOp::Shl | BinOp::Shr | BinOp::UShr | BinOp::And | BinOp::Or | BinOp::Xor
+        );
+        if ty == Ty::F64 && bitwise {
+            // JavaScript semantics: operate on the 32-bit integer values.
+            let a = self.conv(ConvOp::F64ToI32, MTy::I32, lhs);
+            let b = self.conv(ConvOp::F64ToI32, MTy::I32, rhs);
+            let r = self.new_var(MTy::I32);
+            self.emit(Inst::Binary {
+                dst: r,
+                op,
+                ty: MTy::I32,
+                lhs: a,
+                rhs: b,
+            });
+            let back = if op == BinOp::UShr {
+                ConvOp::U32ToF64
+            } else {
+                ConvOp::I32ToF64
+            };
+            return self.conv(back, MTy::F64, r);
+        }
+        let m = mty(ty).expect("numeric");
+        let dst = self.new_var(m);
+        self.emit(Inst::Binary {
+            dst,
+            op,
+            ty: m,
+            lhs,
+            rhs,
+        });
+        if ty == Ty::U8 {
+            return self.conv(ConvOp::WrapU8, MTy::I32, dst);
+        }
+        dst
+    }
+
+    fn unary(&mut self, op: hir::UnOp, ty: Ty, v: Var) -> Var {
+        if ty == Ty::F64 && op == hir::UnOp::BitNot {
+            let i = self.conv(ConvOp::F64ToI32, MTy::I32, v);
+            let r = self.new_var(MTy::I32);
+            self.emit(Inst::Unary {
+                dst: r,
+                op: UnOp::BitNot,
+                ty: MTy::I32,
+                src: i,
+            });
+            return self.conv(ConvOp::I32ToF64, MTy::F64, r);
+        }
+        let m = mty(ty).expect("value");
+        let dst = self.new_var(m);
+        self.emit(Inst::Unary {
+            dst,
+            op: match op {
+                hir::UnOp::Neg => UnOp::Neg,
+                hir::UnOp::Not => UnOp::Not,
+                hir::UnOp::BitNot => UnOp::BitNot,
+            },
+            ty: m,
+            src: v,
+        });
+        if ty == Ty::U8 {
+            return self.conv(ConvOp::WrapU8, MTy::I32, dst);
+        }
+        dst
+    }
+
+    fn conv(&mut self, op: ConvOp, ty: MTy, src: Var) -> Var {
+        let dst = self.new_var(ty);
+        self.emit(Inst::Convert { dst, op, src });
+        dst
+    }
+
+    /// Converts between HIR types (see `hir::ExprKind::Convert`).
+    fn convert(&mut self, from: Ty, to: Ty, v: Var) -> Var {
+        use ConvOp::*;
+        use Ty::*;
+        let steps: &[(ConvOp, MTy)] = match (from, to) {
+            (a, b) if a == b => return v,
+            (U8, I32) => return v,
+            (U8 | I32, I64) => &[(I32ToI64, MTy::I64)],
+            (U8 | I32, F64) => &[(I32ToF64, MTy::F64)],
+            (U8 | I32, F32) => &[(I32ToF32, MTy::F32)],
+            (I32, U8) => &[(WrapU8, MTy::I32)],
+            (I64, I32) => &[(I64ToI32, MTy::I32)],
+            (I64, U8) => &[(I64ToI32, MTy::I32), (WrapU8, MTy::I32)],
+            (I64, F64) => &[(I64ToF64, MTy::F64)],
+            (I64, F32) => &[(I64ToF32, MTy::F32)],
+            (F64, I32) => &[(F64ToI32, MTy::I32)],
+            (F64, U8) => &[(F64ToI32, MTy::I32), (WrapU8, MTy::I32)],
+            (F64, I64) => &[(F64ToI64, MTy::I64)],
+            (F64, F32) => &[(F64ToF32, MTy::F32)],
+            (F32, F64) => &[(F32ToF64, MTy::F64)],
+            (F32, I32) => &[(F32ToI32, MTy::I32)],
+            (F32, U8) => &[(F32ToI32, MTy::I32), (WrapU8, MTy::I32)],
+            (F32, I64) => &[(F32ToI64, MTy::I64)],
+            (Bool, F64) => &[(BoolToI32, MTy::I32), (I32ToF64, MTy::F64)],
+            (Str, F64) => &[(StrToF64, MTy::F64)],
+            (U8 | I32, Bool) => &[(I32ToBool, MTy::Bool)],
+            (I64, Bool) => &[(I64ToBool, MTy::Bool)],
+            (F32, Bool) => &[(F32ToBool, MTy::Bool)],
+            (F64, Bool) => &[(F64ToBool, MTy::Bool)],
+            (Str, Bool) => &[(StrToBool, MTy::Bool)],
+            (Bool, Str) => &[(BoolToStr, MTy::Str)],
+            (U8 | I32, Str) => &[(I32ToStr, MTy::Str)],
+            (I64, Str) => &[(I64ToStr, MTy::Str)],
+            (F32, Str) => &[(F32ToStr, MTy::Str)],
+            (F64, Str) => &[(F64ToStr, MTy::Str)],
+            (a, b) => panic!("no conversion from {a} to {b}"),
+        };
+        let mut v = v;
+        for &(op, ty) in steps {
+            v = self.conv(op, ty, v);
+        }
+        v
+    }
+}
+
+fn has_side_effects(e: &hir::Expr) -> bool {
+    match &e.kind {
+        ExprKind::Const(_) | ExprKind::Load(_) => false,
+        ExprKind::Assign { .. }
+        | ExprKind::Update { .. }
+        | ExprKind::Call { .. }
+        | ExprKind::CallHost { .. } => true,
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Compare { lhs, rhs, .. }
+        | ExprKind::Logical { lhs, rhs, .. } => has_side_effects(lhs) || has_side_effects(rhs),
+        ExprKind::Unary { expr, .. } | ExprKind::Convert(expr) => has_side_effects(expr),
+        ExprKind::Concat(parts) => parts.iter().any(has_side_effects),
+        ExprKind::Cond { cond, then, else_ } => {
+            has_side_effects(cond) || has_side_effects(then) || has_side_effects(else_)
+        }
+    }
+}

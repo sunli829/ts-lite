@@ -1,0 +1,799 @@
+//! Name resolution and type checking.
+//!
+//! [`check`] turns a parsed [`ast::Module`] into a typed [`hir::Program`].
+//! The rules are the ones in the design document (sections 1.3 and 1.5):
+//! integer types are built in, only lossless numeric conversions are
+//! implicit, numeric literals take their type from context.
+
+mod expr;
+
+use std::collections::HashMap;
+
+use tsl_diagnostics::{codes, Diagnostic, Diagnostics, Span};
+use tsl_hir::{self as hir, FuncId, GlobalId, HostFnId, HostSig, LabelId, LocalId, Ty};
+use tsl_syntax::ast;
+
+/// Type checks a module. The program is only meaningful when the returned
+/// diagnostics contain no errors.
+pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnostics) {
+    let mut c = Checker::new(module, hosts);
+    c.collect();
+    c.check_init();
+    for i in 0..c.funcs.len() {
+        c.ensure_checked(FuncId(i as u32), None);
+    }
+    let mut diags = std::mem::take(&mut c.diags);
+    diags.sort();
+    (c.finish(), diags)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Binding {
+    Local { id: LocalId, mutable: bool },
+    Global { id: GlobalId, mutable: bool },
+    Func(FuncId),
+    Host(HostFnId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckState {
+    Pending,
+    InProgress,
+    Done,
+}
+
+struct FuncInfo {
+    name: String,
+    decl: Option<usize>,
+    params: Vec<Ty>,
+    /// Declared or inferred return type; `None` until inferred.
+    ret: Option<Ty>,
+    state: CheckState,
+    hir: Option<hir::Function>,
+    exported: bool,
+}
+
+struct GlobalInfo {
+    name: String,
+    ty: Option<Ty>,
+    span: Span,
+}
+
+struct Checker<'a> {
+    module: &'a ast::Module,
+    hosts: Vec<HostSig>,
+    diags: Diagnostics,
+    funcs: Vec<FuncInfo>,
+    globals: Vec<GlobalInfo>,
+    module_scope: HashMap<String, Binding>,
+    init: Option<hir::Function>,
+    next_label: u32,
+}
+
+struct Label {
+    name: Option<String>,
+    id: LabelId,
+    is_loop: bool,
+}
+
+enum RetMode {
+    Known(Ty),
+    Infer(Option<Ty>),
+}
+
+/// Per-function checking state.
+struct FnCtx {
+    locals: Vec<hir::Local>,
+    scopes: Vec<HashMap<String, Binding>>,
+    ret: RetMode,
+    labels: Vec<Label>,
+    /// Labels written just before the next loop, e.g. `outer: for (...)`.
+    pending_labels: Vec<String>,
+    /// True while checking module-level statements of the init function.
+    is_init: bool,
+    /// Globals whose declaration has been checked (for use-before-declare).
+    declared_globals: Vec<bool>,
+}
+
+impl FnCtx {
+    fn new(ret: RetMode, is_init: bool, n_globals: usize) -> Self {
+        Self {
+            locals: Vec::new(),
+            scopes: vec![HashMap::new()],
+            ret,
+            labels: Vec::new(),
+            pending_labels: Vec::new(),
+            is_init,
+            declared_globals: vec![false; n_globals],
+        }
+    }
+
+    fn add_local(&mut self, name: &str, ty: Ty) -> LocalId {
+        self.locals.push(hir::Local {
+            name: name.to_string(),
+            ty,
+        });
+        LocalId(self.locals.len() as u32 - 1)
+    }
+}
+
+impl<'a> Checker<'a> {
+    fn new(module: &'a ast::Module, hosts: &[HostSig]) -> Self {
+        Self {
+            module,
+            hosts: hosts.to_vec(),
+            diags: Diagnostics::new(),
+            funcs: Vec::new(),
+            globals: Vec::new(),
+            module_scope: HashMap::new(),
+            init: None,
+            next_label: 0,
+        }
+    }
+
+    fn error(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
+        self.diags
+            .push(Diagnostic::error(code, msg).with_span(span));
+    }
+
+    fn new_label(&mut self) -> LabelId {
+        self.next_label += 1;
+        LabelId(self.next_label - 1)
+    }
+
+    /// Resolves a type annotation.
+    fn resolve_type(&mut self, t: &ast::TypeExpr) -> Ty {
+        let ast::TypeExpr::Named(id) = t;
+        match id.name.as_str() {
+            "number" | "f64" => Ty::F64,
+            "f32" => Ty::F32,
+            "i32" => Ty::I32,
+            "i64" => Ty::I64,
+            "u8" => Ty::U8,
+            "boolean" => Ty::Bool,
+            "string" => Ty::Str,
+            "void" => Ty::Void,
+            "never" => Ty::Never,
+            other => {
+                self.error(
+                    codes::UNKNOWN_TYPE,
+                    format!("cannot find type `{other}`"),
+                    id.span,
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    /// Declares hosts, functions and module-level variables.
+    fn collect(&mut self) {
+        for (i, h) in self.hosts.iter().enumerate() {
+            self.module_scope
+                .insert(h.name.clone(), Binding::Host(HostFnId(i as u32)));
+        }
+        let module = self.module;
+        for (index, item) in module.items.iter().enumerate() {
+            match item {
+                ast::Item::Function(f) => {
+                    let mut params = Vec::new();
+                    for p in &f.params {
+                        let ty = match &p.ty {
+                            Some(t) => self.resolve_type(t),
+                            None => {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        codes::IMPLICIT_ANY,
+                                        format!(
+                                            "parameter `{}` needs a type annotation",
+                                            p.name.name
+                                        ),
+                                    )
+                                    .with_span(p.span)
+                                    .with_help(
+                                        "implicit `any` is not supported; write the type, or \
+                                         `any` explicitly",
+                                    ),
+                                );
+                                Ty::Error
+                            }
+                        };
+                        if ty == Ty::Void {
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                "a parameter cannot have type `void`",
+                                p.span,
+                            );
+                        }
+                        params.push(ty);
+                    }
+                    let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
+                    let id = FuncId(self.funcs.len() as u32);
+                    self.funcs.push(FuncInfo {
+                        name: f.name.name.clone(),
+                        decl: Some(index),
+                        params,
+                        ret,
+                        state: CheckState::Pending,
+                        hir: None,
+                        exported: f.exported,
+                    });
+                    self.declare_module_name(&f.name, Binding::Func(id));
+                }
+                ast::Item::Stmt(ast::Stmt {
+                    kind: ast::StmtKind::Let { kind, name, ty, .. },
+                    span,
+                }) => {
+                    let ty = ty.as_ref().map(|t| self.resolve_type(t));
+                    let id = GlobalId(self.globals.len() as u32);
+                    self.globals.push(GlobalInfo {
+                        name: name.name.clone(),
+                        ty,
+                        span: *span,
+                    });
+                    self.declare_module_name(
+                        name,
+                        Binding::Global {
+                            id,
+                            mutable: *kind == ast::LetKind::Let,
+                        },
+                    );
+                }
+                ast::Item::Stmt(_) => {}
+            }
+        }
+    }
+
+    fn declare_module_name(&mut self, name: &ast::Ident, binding: Binding) {
+        let shadows_host = matches!(self.module_scope.get(&name.name), Some(Binding::Host(_)));
+        if self.module_scope.contains_key(&name.name) && !shadows_host {
+            self.error(
+                codes::DUPLICATE,
+                format!("`{}` is declared more than once", name.name),
+                name.span,
+            );
+            return;
+        }
+        self.module_scope.insert(name.name.clone(), binding);
+    }
+
+    /// Checks the module's top-level statements as the init function.
+    fn check_init(&mut self) {
+        let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
+        let module = self.module;
+        let mut body = Vec::new();
+        let mut next_global = 0u32;
+        for item in &module.items {
+            let ast::Item::Stmt(stmt) = item else {
+                continue;
+            };
+            if let ast::StmtKind::Let { name, ty, init, .. } = &stmt.kind {
+                let id = GlobalId(next_global);
+                next_global += 1;
+                let declared = self.globals[id.0 as usize].ty;
+                let Some(init) = init else {
+                    self.uninitialized(name);
+                    continue;
+                };
+                let value = match declared {
+                    Some(t) => self.check_expr_coerce(&mut ctx, init, t),
+                    None => {
+                        let e = self.check_expr(&mut ctx, init, None);
+                        self.check_storable(&e, ty.as_ref().map(|t| t.span()).unwrap_or(name.span));
+                        e
+                    }
+                };
+                if declared.is_none() {
+                    self.globals[id.0 as usize].ty = Some(value.ty);
+                }
+                ctx.declared_globals[id.0 as usize] = true;
+                body.push(hir::Stmt::InitGlobal {
+                    global: id,
+                    init: value,
+                });
+            } else {
+                self.check_stmt(&mut ctx, stmt, &mut body);
+            }
+        }
+        self.init = Some(hir::Function {
+            name: "<module>".to_string(),
+            params: Vec::new(),
+            ret: Ty::Void,
+            locals: ctx.locals,
+            body,
+            span: Span::default(),
+        });
+    }
+
+    fn uninitialized(&mut self, name: &ast::Ident) {
+        self.diags.push(
+            Diagnostic::error(
+                codes::NOT_IMPLEMENTED,
+                format!(
+                    "declaring `{}` without an initializer is not implemented yet",
+                    name.name
+                ),
+            )
+            .with_span(name.span)
+            .with_help("give the variable an initial value"),
+        );
+    }
+
+    /// Variables cannot hold `void` / `never` values.
+    fn check_storable(&mut self, e: &hir::Expr, span: Span) {
+        if matches!(e.ty, Ty::Void) {
+            self.error(
+                codes::TYPE_MISMATCH,
+                "a `void` value cannot be stored in a variable",
+                span,
+            );
+        }
+    }
+
+    /// Checks a function body on demand. `call_span` is the call that
+    /// needs the function's return type, if any.
+    fn ensure_checked(&mut self, id: FuncId, call_span: Option<Span>) {
+        let info = &self.funcs[id.0 as usize];
+        match info.state {
+            CheckState::Done => return,
+            CheckState::InProgress => {
+                if info.ret.is_none() {
+                    let name = info.name.clone();
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::NEEDS_RETURN_TYPE,
+                            format!("function `{name}` needs an explicit return type"),
+                        )
+                        .with_span(call_span.unwrap_or_default())
+                        .with_note(format!(
+                            "`{name}` is called recursively before its return type is known"
+                        )),
+                    );
+                    self.funcs[id.0 as usize].ret = Some(Ty::Error);
+                }
+                return;
+            }
+            CheckState::Pending => {}
+        }
+        self.funcs[id.0 as usize].state = CheckState::InProgress;
+        let module = self.module;
+        let decl_index = self.funcs[id.0 as usize].decl.expect("user function");
+        let ast::Item::Function(f) = &module.items[decl_index] else {
+            unreachable!()
+        };
+        let ret_mode = match self.funcs[id.0 as usize].ret {
+            Some(t) => RetMode::Known(t),
+            None => RetMode::Infer(None),
+        };
+        let mut ctx = FnCtx::new(ret_mode, false, self.globals.len());
+        let mut params = Vec::new();
+        for (p, &ty) in f
+            .params
+            .iter()
+            .zip(&self.funcs[id.0 as usize].params.clone())
+        {
+            let local = ctx.add_local(&p.name.name, ty);
+            params.push(local);
+            self.declare_local(
+                &mut ctx,
+                &p.name,
+                Binding::Local {
+                    id: local,
+                    mutable: true,
+                },
+            );
+        }
+        let mut body = Vec::new();
+        ctx.scopes.push(HashMap::new());
+        for s in &f.body.stmts {
+            self.check_stmt(&mut ctx, s, &mut body);
+        }
+        let ret = match ctx.ret {
+            RetMode::Known(t) => t,
+            RetMode::Infer(t) => t.unwrap_or(Ty::Void),
+        };
+        if !matches!(ret, Ty::Void | Ty::Error | Ty::Never) && !terminates(&body) {
+            self.error(
+                codes::MISSING_RETURN,
+                format!(
+                    "function `{}` must return a value of type `{ret}` on every path",
+                    f.name.name
+                ),
+                f.name.span,
+            );
+        }
+        let info = &mut self.funcs[id.0 as usize];
+        info.ret = Some(ret);
+        info.state = CheckState::Done;
+        info.hir = Some(hir::Function {
+            name: f.name.name.clone(),
+            params,
+            ret,
+            locals: ctx.locals,
+            body,
+            span: f.span,
+        });
+    }
+
+    fn declare_local(&mut self, ctx: &mut FnCtx, name: &ast::Ident, binding: Binding) {
+        let scope = ctx.scopes.last_mut().expect("scope");
+        if scope.contains_key(&name.name) {
+            self.error(
+                codes::DUPLICATE,
+                format!("`{}` is declared more than once", name.name),
+                name.span,
+            );
+            return;
+        }
+        scope.insert(name.name.clone(), binding);
+    }
+
+    fn lookup(&self, ctx: &FnCtx, name: &str) -> Option<Binding> {
+        for scope in ctx.scopes.iter().rev() {
+            if let Some(b) = scope.get(name) {
+                return Some(*b);
+            }
+        }
+        self.module_scope.get(name).copied()
+    }
+
+    fn check_block(&mut self, ctx: &mut FnCtx, stmts: &[ast::Stmt]) -> Vec<hir::Stmt> {
+        ctx.scopes.push(HashMap::new());
+        let mut out = Vec::new();
+        for s in stmts {
+            self.check_stmt(ctx, s, &mut out);
+        }
+        ctx.scopes.pop();
+        out
+    }
+
+    /// Checks a statement used as the body of `if` / loops.
+    fn check_body(&mut self, ctx: &mut FnCtx, stmt: &ast::Stmt) -> Vec<hir::Stmt> {
+        match &stmt.kind {
+            ast::StmtKind::Block(b) => self.check_block(ctx, &b.stmts),
+            _ => self.check_block(ctx, std::slice::from_ref(stmt)),
+        }
+    }
+
+    fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: &ast::Stmt, out: &mut Vec<hir::Stmt>) {
+        let labels = std::mem::take(&mut ctx.pending_labels);
+        match &stmt.kind {
+            ast::StmtKind::Let {
+                kind,
+                name,
+                ty,
+                init,
+            } => {
+                let declared = ty.as_ref().map(|t| self.resolve_type(t));
+                let Some(init) = init else {
+                    self.uninitialized(name);
+                    return;
+                };
+                let value = match declared {
+                    Some(t) => self.check_expr_coerce(ctx, init, t),
+                    None => {
+                        let e = self.check_expr(ctx, init, None);
+                        self.check_storable(&e, name.span);
+                        e
+                    }
+                };
+                let local = ctx.add_local(&name.name, value.ty);
+                self.declare_local(
+                    ctx,
+                    name,
+                    Binding::Local {
+                        id: local,
+                        mutable: *kind == ast::LetKind::Let,
+                    },
+                );
+                out.push(hir::Stmt::Let { local, init: value });
+            }
+            ast::StmtKind::Expr(e) => {
+                let e = self.check_expr(ctx, e, None);
+                out.push(hir::Stmt::Expr(e));
+            }
+            ast::StmtKind::Return(value) => self.check_return(ctx, value.as_ref(), stmt.span, out),
+            ast::StmtKind::If { cond, then, else_ } => {
+                let cond = self.check_cond(ctx, cond);
+                let then = self.check_body(ctx, then);
+                let else_ = match else_ {
+                    Some(e) => self.check_body(ctx, e),
+                    None => Vec::new(),
+                };
+                out.push(hir::Stmt::If { cond, then, else_ });
+            }
+            ast::StmtKind::While { cond, body } => {
+                let cond = self.check_cond(ctx, cond);
+                let label = self.push_loop(ctx, labels);
+                let body = self.check_body(ctx, body);
+                ctx.labels.retain(|l| l.id != label);
+                out.push(hir::Stmt::Loop {
+                    label,
+                    pre_cond: Some(cond),
+                    body,
+                    update: None,
+                    post_cond: None,
+                });
+            }
+            ast::StmtKind::DoWhile { body, cond } => {
+                let label = self.push_loop(ctx, labels);
+                let body = self.check_body(ctx, body);
+                ctx.labels.retain(|l| l.id != label);
+                let cond = self.check_cond(ctx, cond);
+                out.push(hir::Stmt::Loop {
+                    label,
+                    pre_cond: None,
+                    body,
+                    update: None,
+                    post_cond: Some(cond),
+                });
+            }
+            ast::StmtKind::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                ctx.scopes.push(HashMap::new());
+                let mut stmts = Vec::new();
+                if let Some(init) = init {
+                    self.check_stmt(ctx, init, &mut stmts);
+                }
+                let cond = cond.as_ref().map(|c| self.check_cond(ctx, c));
+                let update = update.as_ref().map(|u| self.check_expr(ctx, u, None));
+                let label = self.push_loop(ctx, labels);
+                let body = self.check_body(ctx, body);
+                ctx.labels.retain(|l| l.id != label);
+                ctx.scopes.pop();
+                stmts.push(hir::Stmt::Loop {
+                    label,
+                    pre_cond: cond,
+                    body,
+                    update,
+                    post_cond: None,
+                });
+                out.push(hir::Stmt::Block(stmts));
+            }
+            ast::StmtKind::Break(label) => match self.find_label(ctx, label.as_ref(), false) {
+                Some(id) => out.push(hir::Stmt::Break(id)),
+                None => self.bad_jump(label.as_ref(), "break", stmt.span),
+            },
+            ast::StmtKind::Continue(label) => match self.find_label(ctx, label.as_ref(), true) {
+                Some(id) => out.push(hir::Stmt::Continue(id)),
+                None => self.bad_jump(label.as_ref(), "continue", stmt.span),
+            },
+            ast::StmtKind::Block(b) => {
+                let stmts = self.check_block(ctx, &b.stmts);
+                out.push(hir::Stmt::Block(stmts));
+            }
+            ast::StmtKind::Labeled { label, body } => {
+                let is_loop = matches!(
+                    body.kind,
+                    ast::StmtKind::While { .. }
+                        | ast::StmtKind::DoWhile { .. }
+                        | ast::StmtKind::For { .. }
+                        | ast::StmtKind::Labeled { .. }
+                );
+                if is_loop {
+                    let mut labels = labels;
+                    labels.push(label.name.clone());
+                    ctx.pending_labels = labels;
+                    self.check_stmt(ctx, body, out);
+                } else {
+                    let id = self.new_label();
+                    ctx.labels.push(Label {
+                        name: Some(label.name.clone()),
+                        id,
+                        is_loop: false,
+                    });
+                    let body = self.check_body(ctx, body);
+                    ctx.labels.pop();
+                    out.push(hir::Stmt::Labeled { label: id, body });
+                }
+            }
+            ast::StmtKind::Empty => {}
+        }
+    }
+
+    /// Pushes the labels of a loop: one unnamed entry plus one per label
+    /// written before it. All share the same [`LabelId`].
+    fn push_loop(&mut self, ctx: &mut FnCtx, names: Vec<String>) -> LabelId {
+        let id = self.new_label();
+        for name in names {
+            ctx.labels.push(Label {
+                name: Some(name),
+                id,
+                is_loop: true,
+            });
+        }
+        ctx.labels.push(Label {
+            name: None,
+            id,
+            is_loop: true,
+        });
+        id
+    }
+
+    fn find_label(
+        &self,
+        ctx: &FnCtx,
+        name: Option<&ast::Ident>,
+        continue_: bool,
+    ) -> Option<LabelId> {
+        ctx.labels
+            .iter()
+            .rev()
+            .find(|l| match name {
+                Some(n) => l.name.as_deref() == Some(n.name.as_str()) && (!continue_ || l.is_loop),
+                None => l.name.is_none() && l.is_loop,
+            })
+            .map(|l| l.id)
+    }
+
+    fn bad_jump(&mut self, label: Option<&ast::Ident>, what: &str, span: Span) {
+        let msg = match label {
+            Some(l) => format!(
+                "`{what} {}` does not refer to an enclosing loop or label",
+                l.name
+            ),
+            None => format!("`{what}` outside of a loop"),
+        };
+        self.error(codes::BAD_JUMP, msg, span);
+    }
+
+    fn check_return(
+        &mut self,
+        ctx: &mut FnCtx,
+        value: Option<&ast::Expr>,
+        span: Span,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        if ctx.is_init {
+            self.error(codes::BAD_JUMP, "`return` outside of a function", span);
+            return;
+        }
+        match (&ctx.ret, value) {
+            (RetMode::Known(Ty::Void), Some(v)) => {
+                let e = self.check_expr(ctx, v, None);
+                if !matches!(e.ty, Ty::Void | Ty::Error | Ty::Never) {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!(
+                            "this function returns `void`, but a `{}` is returned here",
+                            e.ty
+                        ),
+                        v.span,
+                    );
+                }
+                out.push(hir::Stmt::Expr(e));
+                out.push(hir::Stmt::Return(None));
+            }
+            (RetMode::Known(t), Some(v)) => {
+                let t = *t;
+                let e = self.check_expr_coerce(ctx, v, t);
+                out.push(hir::Stmt::Return(Some(e)));
+            }
+            (RetMode::Known(t), None) => {
+                if !matches!(t, Ty::Void | Ty::Error) {
+                    let t = *t;
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!("a value of type `{t}` must be returned"),
+                        span,
+                    );
+                }
+                out.push(hir::Stmt::Return(None));
+            }
+            (RetMode::Infer(prev), Some(v)) => {
+                let e = match prev {
+                    Some(t) => {
+                        let t = *t;
+                        self.check_expr_coerce(ctx, v, t)
+                    }
+                    None => {
+                        let e = self.check_expr(ctx, v, None);
+                        ctx.ret = RetMode::Infer(Some(e.ty));
+                        e
+                    }
+                };
+                if e.ty == Ty::Void {
+                    out.push(hir::Stmt::Expr(e));
+                    out.push(hir::Stmt::Return(None));
+                } else {
+                    out.push(hir::Stmt::Return(Some(e)));
+                }
+            }
+            (RetMode::Infer(prev), None) => {
+                match prev {
+                    None => ctx.ret = RetMode::Infer(Some(Ty::Void)),
+                    Some(Ty::Void) => {}
+                    Some(t) => {
+                        let t = *t;
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            format!("a value of type `{t}` must be returned"),
+                            span,
+                        );
+                    }
+                }
+                out.push(hir::Stmt::Return(None));
+            }
+        }
+    }
+
+    fn finish(mut self) -> hir::Program {
+        let mut funcs: Vec<hir::Function> = Vec::new();
+        let mut exports = Vec::new();
+        for (i, info) in self.funcs.iter_mut().enumerate() {
+            if info.exported {
+                exports.push(hir::Export {
+                    name: info.name.clone(),
+                    func: FuncId(i as u32),
+                });
+            }
+            funcs.push(info.hir.take().unwrap_or_else(|| hir::Function {
+                name: info.name.clone(),
+                params: Vec::new(),
+                ret: Ty::Error,
+                locals: Vec::new(),
+                body: Vec::new(),
+                span: Span::default(),
+            }));
+        }
+        let init = FuncId(funcs.len() as u32);
+        funcs.push(self.init.take().expect("init checked"));
+        hir::Program {
+            funcs,
+            globals: self
+                .globals
+                .iter()
+                .map(|g| hir::Global {
+                    name: g.name.clone(),
+                    ty: g.ty.unwrap_or(Ty::Error),
+                })
+                .collect(),
+            init,
+            exports,
+            hosts: self.hosts,
+        }
+    }
+}
+
+/// Whether control never falls off the end of `stmts`.
+fn terminates(stmts: &[hir::Stmt]) -> bool {
+    stmts.iter().any(stmt_terminates)
+}
+
+fn stmt_terminates(s: &hir::Stmt) -> bool {
+    match s {
+        hir::Stmt::Return(_) => true,
+        hir::Stmt::Block(b) => terminates(b),
+        hir::Stmt::If { then, else_, .. } => terminates(then) && terminates(else_),
+        hir::Stmt::Loop {
+            label,
+            pre_cond,
+            body,
+            ..
+        } => {
+            let infinite = match pre_cond {
+                None => true,
+                Some(c) => matches!(c.kind, hir::ExprKind::Const(hir::Const::Bool(true))),
+            };
+            infinite && !breaks_to(body, *label)
+        }
+        hir::Stmt::Expr(e) => e.ty == Ty::Never,
+        _ => false,
+    }
+}
+
+fn breaks_to(stmts: &[hir::Stmt], label: LabelId) -> bool {
+    stmts.iter().any(|s| match s {
+        hir::Stmt::Break(l) => *l == label,
+        hir::Stmt::Block(b) | hir::Stmt::Labeled { body: b, .. } => breaks_to(b, label),
+        hir::Stmt::If { then, else_, .. } => breaks_to(then, label) || breaks_to(else_, label),
+        hir::Stmt::Loop { body, .. } => breaks_to(body, label),
+        _ => false,
+    })
+}
+
+#[cfg(test)]
+mod tests;

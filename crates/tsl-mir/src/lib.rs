@@ -1,0 +1,227 @@
+//! Mid-level IR.
+//!
+//! A control-flow graph of basic blocks over typed virtual registers
+//! ([`Var`]). In this first version variables may be assigned more than
+//! once (it is not SSA); the JIT builds SSA with `cranelift-frontend`, and
+//! optimization passes will introduce SSA when they need it.
+
+mod lower;
+
+pub use lower::lower_program;
+
+/// Machine-level type of a [`Var`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MTy {
+    /// `boolean`, stored as 0 / 1.
+    Bool,
+    /// `i32`, and `u8` (kept in range by explicit wrapping).
+    I32,
+    I64,
+    F32,
+    F64,
+    /// A reference to a runtime string.
+    Str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Var(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlockId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FuncId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StrId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Const {
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Str(StrId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnOp {
+    Neg,
+    Not,
+    BitNot,
+}
+
+/// Binary operations; the operand type is given by the instruction.
+/// `Div` / `Rem` on integers fail with a `RangeError` when dividing by zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    Shl,
+    Shr,
+    UShr,
+    And,
+    Or,
+    Xor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Value conversions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConvOp {
+    I32ToI64,
+    I32ToF32,
+    I32ToF64,
+    I64ToI32,
+    I64ToF32,
+    I64ToF64,
+    F32ToF64,
+    F64ToF32,
+    /// Truncates toward zero and wraps modulo 2^32 (NaN and infinities
+    /// become 0), like JavaScript's `ToInt32`.
+    F64ToI32,
+    /// Truncates toward zero and wraps modulo 2^64 (NaN and infinities
+    /// become 0).
+    F64ToI64,
+    F32ToI32,
+    F32ToI64,
+    /// Interprets the bits of an `i32` as unsigned (for `>>>` on numbers).
+    U32ToF64,
+    /// Keeps the low 8 bits (for `u8`).
+    WrapU8,
+    BoolToI32,
+    /// Truthiness.
+    I32ToBool,
+    I64ToBool,
+    F32ToBool,
+    F64ToBool,
+    StrToBool,
+    /// Formatting to a string.
+    BoolToStr,
+    I32ToStr,
+    I64ToStr,
+    F32ToStr,
+    F64ToStr,
+    /// `Number(string)` semantics.
+    StrToF64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Inst {
+    Const {
+        dst: Var,
+        value: Const,
+    },
+    Copy {
+        dst: Var,
+        src: Var,
+    },
+    Unary {
+        dst: Var,
+        op: UnOp,
+        ty: MTy,
+        src: Var,
+    },
+    Binary {
+        dst: Var,
+        op: BinOp,
+        ty: MTy,
+        lhs: Var,
+        rhs: Var,
+    },
+    Compare {
+        dst: Var,
+        op: CmpOp,
+        ty: MTy,
+        lhs: Var,
+        rhs: Var,
+    },
+    Convert {
+        dst: Var,
+        op: ConvOp,
+        src: Var,
+    },
+    /// Concatenates string operands.
+    Concat {
+        dst: Var,
+        parts: Vec<Var>,
+    },
+    GlobalGet {
+        dst: Var,
+        global: u32,
+    },
+    GlobalSet {
+        global: u32,
+        src: Var,
+    },
+    Call {
+        dst: Option<Var>,
+        func: FuncId,
+        args: Vec<Var>,
+    },
+    CallHost {
+        dst: Option<Var>,
+        host: u32,
+        args: Vec<Var>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Terminator {
+    Jump(BlockId),
+    Branch {
+        cond: Var,
+        then: BlockId,
+        else_: BlockId,
+    },
+    Return(Option<Var>),
+    /// Control cannot reach this point.
+    Unreachable,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Block {
+    pub insts: Vec<Inst>,
+    pub term: Terminator,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    pub name: String,
+    /// The first `params.len()` variables are the parameters.
+    pub params: Vec<Var>,
+    pub ret: Option<MTy>,
+    pub vars: Vec<MTy>,
+    /// `blocks[0]` is the entry block.
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostSig {
+    pub name: String,
+    pub params: Vec<MTy>,
+    pub ret: Option<MTy>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub funcs: Vec<Function>,
+    pub globals: Vec<MTy>,
+    pub strings: Vec<String>,
+    pub init: FuncId,
+    pub hosts: Vec<HostSig>,
+}

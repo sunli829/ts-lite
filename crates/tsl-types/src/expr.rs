@@ -1,0 +1,806 @@
+//! Expression checking.
+
+use tsl_diagnostics::{codes, Diagnostic, Span};
+use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Place, Ty, UnOp};
+use tsl_syntax::ast;
+
+use crate::{Binding, Checker, FnCtx};
+
+fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
+    hir::Expr { kind, ty, span }
+}
+
+fn error_expr(span: Span) -> hir::Expr {
+    mk(ExprKind::Const(Const::Bool(false)), Ty::Error, span)
+}
+
+/// A numeric literal, possibly negated.
+fn numeric_literal(e: &ast::Expr) -> Option<(f64, bool)> {
+    match &e.kind {
+        ast::ExprKind::Number { value, is_int } => Some((*value, *is_int)),
+        ast::ExprKind::Unary {
+            op: ast::UnaryOp::Neg,
+            expr,
+        } => numeric_literal(expr).map(|(v, i)| (-v, i)),
+        _ => None,
+    }
+}
+
+impl Checker<'_> {
+    /// Checks `e` and converts it to `target`, reporting a mismatch.
+    pub(crate) fn check_expr_coerce(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        target: Ty,
+    ) -> hir::Expr {
+        let x = self.check_expr(ctx, e, Some(target));
+        self.coerce(x, target)
+    }
+
+    /// Checks a condition and applies truthiness (design doc 1.5).
+    pub(crate) fn check_cond(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> hir::Expr {
+        let x = self.check_expr(ctx, e, None);
+        self.truthy(x)
+    }
+
+    fn truthy(&mut self, e: hir::Expr) -> hir::Expr {
+        match e.ty {
+            Ty::Bool | Ty::Error | Ty::Never => e,
+            t if t.is_numeric() || t == Ty::Str => {
+                let span = e.span;
+                mk(ExprKind::Convert(Box::new(e)), Ty::Bool, span)
+            }
+            t => {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!("a value of type `{t}` cannot be used as a condition"),
+                    e.span,
+                );
+                error_expr(e.span)
+            }
+        }
+    }
+
+    /// Applies an implicit conversion to `target`, or reports a mismatch.
+    pub(crate) fn coerce(&mut self, e: hir::Expr, target: Ty) -> hir::Expr {
+        if e.ty == target || matches!(e.ty, Ty::Error | Ty::Never) || target == Ty::Error {
+            return e;
+        }
+        if e.ty.widens_to(target) {
+            let span = e.span;
+            return mk(ExprKind::Convert(Box::new(e)), target, span);
+        }
+        let mut d = Diagnostic::error(
+            codes::TYPE_MISMATCH,
+            format!("expected `{target}`, found `{}`", e.ty),
+        )
+        .with_span(e.span);
+        if e.ty.is_numeric() && target.is_numeric() {
+            let conv = match target {
+                Ty::F64 => "f64",
+                t => t.name(),
+            };
+            d = d.with_help(format!(
+                "`{}` does not convert to `{target}` without loss; convert explicitly with \
+                 `{conv}(...)`",
+                e.ty
+            ));
+        }
+        self.diags.push(d);
+        error_expr(e.span)
+    }
+
+    fn stringify(&mut self, e: hir::Expr) -> hir::Expr {
+        match e.ty {
+            Ty::Str | Ty::Error | Ty::Never => e,
+            t if t.is_numeric() || t == Ty::Bool => {
+                let span = e.span;
+                mk(ExprKind::Convert(Box::new(e)), Ty::Str, span)
+            }
+            t => {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!("a value of type `{t}` cannot be converted to a string"),
+                    e.span,
+                );
+                error_expr(e.span)
+            }
+        }
+    }
+
+    pub(crate) fn check_expr(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        expected: Option<Ty>,
+    ) -> hir::Expr {
+        let span = e.span;
+        if let Some((value, is_int)) = numeric_literal(e) {
+            return self.literal(value, is_int, expected, span);
+        }
+        match &e.kind {
+            ast::ExprKind::Number { .. } => unreachable!("handled above"),
+            ast::ExprKind::Bool(b) => mk(ExprKind::Const(Const::Bool(*b)), Ty::Bool, span),
+            ast::ExprKind::Str(s) => mk(ExprKind::Const(Const::Str(s.clone())), Ty::Str, span),
+            ast::ExprKind::Template { quasis, exprs } => {
+                let mut parts = Vec::new();
+                for (i, q) in quasis.iter().enumerate() {
+                    if !q.is_empty() {
+                        parts.push(mk(ExprKind::Const(Const::Str(q.clone())), Ty::Str, span));
+                    }
+                    if let Some(x) = exprs.get(i) {
+                        let x = self.check_expr(ctx, x, None);
+                        parts.push(self.stringify(x));
+                    }
+                }
+                mk(ExprKind::Concat(parts), Ty::Str, span)
+            }
+            ast::ExprKind::Ident(id) => self.ident(ctx, id),
+            ast::ExprKind::Unary { op, expr } => self.unary(ctx, *op, expr, expected, span),
+            ast::ExprKind::Binary { op, lhs, rhs } => {
+                self.binary(ctx, *op, lhs, rhs, expected, span)
+            }
+            ast::ExprKind::Logical { op, lhs, rhs } => {
+                let lhs = self.check_cond(ctx, lhs);
+                let rhs = self.check_cond(ctx, rhs);
+                mk(
+                    ExprKind::Logical {
+                        and: *op == ast::LogicalOp::And,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    Ty::Bool,
+                    span,
+                )
+            }
+            ast::ExprKind::Cond { cond, then, else_ } => {
+                let cond = self.check_cond(ctx, cond);
+                let (then, else_) = self.check_pair(ctx, then, else_, expected);
+                match self.unify(then, else_) {
+                    Ok((then, else_, ty)) => mk(
+                        ExprKind::Cond {
+                            cond: Box::new(cond),
+                            then: Box::new(then),
+                            else_: Box::new(else_),
+                        },
+                        ty,
+                        span,
+                    ),
+                    Err((a, b)) => {
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            format!("the branches have different types: `{a}` and `{b}`"),
+                            span,
+                        );
+                        error_expr(span)
+                    }
+                }
+            }
+            ast::ExprKind::Assign { op, target, value } => {
+                self.assign(ctx, *op, target, value, span)
+            }
+            ast::ExprKind::Update { op, prefix, target } => {
+                let Some((place, ty)) = self.place(ctx, target) else {
+                    return error_expr(span);
+                };
+                if !ty.is_numeric() && ty != Ty::Error {
+                    self.error(
+                        codes::BAD_OPERANDS,
+                        format!("`++`/`--` needs a numeric variable, found `{ty}`"),
+                        target.span,
+                    );
+                    return error_expr(span);
+                }
+                mk(
+                    ExprKind::Update {
+                        place,
+                        increment: *op == ast::UpdateOp::Inc,
+                        prefix: *prefix,
+                    },
+                    ty,
+                    span,
+                )
+            }
+            ast::ExprKind::Call { callee, args } => self.call(ctx, callee, args, span),
+        }
+    }
+
+    fn literal(&mut self, value: f64, is_int: bool, expected: Option<Ty>, span: Span) -> hir::Expr {
+        let out_of_range = |this: &mut Self, ty: Ty| {
+            this.error(
+                codes::LITERAL_RANGE,
+                format!("the literal `{value}` does not fit in `{ty}`"),
+                span,
+            );
+            error_expr(span)
+        };
+        match expected {
+            Some(Ty::I32) if is_int => {
+                if value < i32::MIN as f64 || value > i32::MAX as f64 {
+                    return out_of_range(self, Ty::I32);
+                }
+                mk(ExprKind::Const(Const::I32(value as i32)), Ty::I32, span)
+            }
+            Some(Ty::I64) if is_int => {
+                // 2^63 is the first value that does not fit.
+                if value < -9.223_372_036_854_776e18 || value >= 9.223_372_036_854_776e18 {
+                    return out_of_range(self, Ty::I64);
+                }
+                mk(ExprKind::Const(Const::I64(value as i64)), Ty::I64, span)
+            }
+            Some(Ty::U8) if is_int => {
+                if !(0.0..=255.0).contains(&value) {
+                    return out_of_range(self, Ty::U8);
+                }
+                mk(ExprKind::Const(Const::U8(value as u8)), Ty::U8, span)
+            }
+            Some(Ty::F32) => mk(ExprKind::Const(Const::F32(value as f32)), Ty::F32, span),
+            _ => mk(ExprKind::Const(Const::F64(value)), Ty::F64, span),
+        }
+    }
+
+    fn ident(&mut self, ctx: &mut FnCtx, id: &ast::Ident) -> hir::Expr {
+        let span = id.span;
+        match self.lookup(ctx, &id.name) {
+            Some(Binding::Local { id: local, .. }) => {
+                let ty = ctx.locals[local.0 as usize].ty;
+                mk(ExprKind::Load(Place::Local(local)), ty, span)
+            }
+            Some(Binding::Global { id: global, .. }) => {
+                if ctx.is_init && !ctx.declared_globals[global.0 as usize] {
+                    self.error(
+                        codes::UNINITIALIZED,
+                        format!("`{}` is used before its declaration", id.name),
+                        span,
+                    );
+                    return error_expr(span);
+                }
+                match self.globals[global.0 as usize].ty {
+                    Some(ty) => mk(ExprKind::Load(Place::Global(global)), ty, span),
+                    None => {
+                        let decl = self.globals[global.0 as usize].span;
+                        self.diags.push(
+                            Diagnostic::error(
+                                codes::NEEDS_RETURN_TYPE,
+                                format!(
+                                    "the type of `{}` is not known yet; add a type annotation",
+                                    id.name
+                                ),
+                            )
+                            .with_span(span)
+                            .with_note(format!(
+                                "`{}` is declared at offset {} without a type annotation",
+                                id.name, decl.start
+                            )),
+                        );
+                        error_expr(span)
+                    }
+                }
+            }
+            Some(Binding::Func(_)) | Some(Binding::Host(_)) => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    "using a function as a value is not implemented yet",
+                    span,
+                );
+                error_expr(span)
+            }
+            None => match id.name.as_str() {
+                "NaN" => mk(ExprKind::Const(Const::F64(f64::NAN)), Ty::F64, span),
+                "Infinity" => mk(ExprKind::Const(Const::F64(f64::INFINITY)), Ty::F64, span),
+                "undefined" => {
+                    self.error(
+                        codes::NOT_IMPLEMENTED,
+                        "`undefined` is not implemented yet",
+                        span,
+                    );
+                    error_expr(span)
+                }
+                _ => {
+                    self.error(
+                        codes::UNRESOLVED_NAME,
+                        format!("cannot find `{}` in this scope", id.name),
+                        span,
+                    );
+                    error_expr(span)
+                }
+            },
+        }
+    }
+
+    fn unary(
+        &mut self,
+        ctx: &mut FnCtx,
+        op: ast::UnaryOp,
+        expr: &ast::Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        match op {
+            ast::UnaryOp::Not => {
+                let x = self.check_cond(ctx, expr);
+                mk(
+                    ExprKind::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(x),
+                    },
+                    Ty::Bool,
+                    span,
+                )
+            }
+            ast::UnaryOp::Plus => {
+                let x = self.check_expr(ctx, expr, expected.filter(|t| t.is_numeric()));
+                match x.ty {
+                    t if t.is_numeric() || t == Ty::Error => x,
+                    Ty::Str | Ty::Bool => mk(ExprKind::Convert(Box::new(x)), Ty::F64, span),
+                    t => {
+                        self.error(
+                            codes::BAD_OPERANDS,
+                            format!("unary `+` cannot be applied to `{t}`"),
+                            span,
+                        );
+                        error_expr(span)
+                    }
+                }
+            }
+            ast::UnaryOp::Neg | ast::UnaryOp::BitNot => {
+                let x = self.check_expr(ctx, expr, expected.filter(|t| t.is_numeric()));
+                let ok = match op {
+                    ast::UnaryOp::Neg => x.ty.is_numeric() && x.ty != Ty::U8,
+                    _ => x.ty.is_integer() || x.ty == Ty::F64,
+                };
+                if x.ty == Ty::Error {
+                    return x;
+                }
+                if !ok {
+                    let sym = if op == ast::UnaryOp::Neg { "-" } else { "~" };
+                    self.error(
+                        codes::BAD_OPERANDS,
+                        format!("unary `{sym}` cannot be applied to `{}`", x.ty),
+                        span,
+                    );
+                    return error_expr(span);
+                }
+                let ty = x.ty;
+                mk(
+                    ExprKind::Unary {
+                        op: if op == ast::UnaryOp::Neg {
+                            UnOp::Neg
+                        } else {
+                            UnOp::BitNot
+                        },
+                        expr: Box::new(x),
+                    },
+                    ty,
+                    span,
+                )
+            }
+        }
+    }
+
+    /// Checks two operands so that a bare numeric literal takes the type of
+    /// the other operand.
+    fn check_pair(
+        &mut self,
+        ctx: &mut FnCtx,
+        a: &ast::Expr,
+        b: &ast::Expr,
+        expected: Option<Ty>,
+    ) -> (hir::Expr, hir::Expr) {
+        let hint = |t: Ty| if t.is_numeric() { Some(t) } else { expected };
+        if numeric_literal(a).is_some() && numeric_literal(b).is_none() {
+            let rb = self.check_expr(ctx, b, expected);
+            let ra = self.check_expr(ctx, a, hint(rb.ty));
+            (ra, rb)
+        } else {
+            let ra = self.check_expr(ctx, a, expected);
+            let rb = self.check_expr(ctx, b, hint(ra.ty));
+            (ra, rb)
+        }
+    }
+
+    /// Brings two operands to a common type using implicit widening.
+    #[allow(clippy::result_large_err)]
+    fn unify(
+        &mut self,
+        a: hir::Expr,
+        b: hir::Expr,
+    ) -> Result<(hir::Expr, hir::Expr, Ty), (Ty, Ty)> {
+        if a.ty == b.ty {
+            let t = a.ty;
+            return Ok((a, b, t));
+        }
+        if a.ty == Ty::Error || b.ty == Ty::Error {
+            return Ok((a, b, Ty::Error));
+        }
+        if a.ty == Ty::Never {
+            let t = b.ty;
+            return Ok((a, b, t));
+        }
+        if b.ty == Ty::Never {
+            let t = a.ty;
+            return Ok((a, b, t));
+        }
+        if a.ty.widens_to(b.ty) {
+            let t = b.ty;
+            let a = self.coerce(a, t);
+            return Ok((a, b, t));
+        }
+        if b.ty.widens_to(a.ty) {
+            let t = a.ty;
+            let b = self.coerce(b, t);
+            return Ok((a, b, t));
+        }
+        Err((a.ty, b.ty))
+    }
+
+    fn binary(
+        &mut self,
+        ctx: &mut FnCtx,
+        op: ast::BinaryOp,
+        lhs: &ast::Expr,
+        rhs: &ast::Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let expected = if op.is_comparison() {
+            None
+        } else {
+            expected.filter(|t| t.is_numeric())
+        };
+        let (l, r) = self.check_pair(ctx, lhs, rhs, expected);
+        if op == ast::BinaryOp::Add && (l.ty == Ty::Str || r.ty == Ty::Str) {
+            let mut parts = Vec::new();
+            for x in [l, r] {
+                let x = self.stringify(x);
+                match x.kind {
+                    ExprKind::Concat(inner) => parts.extend(inner),
+                    _ => parts.push(x),
+                }
+            }
+            return mk(ExprKind::Concat(parts), Ty::Str, span);
+        }
+        let (l, r, ty) = match self.unify(l, r) {
+            Ok(v) => v,
+            Err((a, b)) => {
+                self.bad_operands(op, a, b, span);
+                return error_expr(span);
+            }
+        };
+        if ty == Ty::Error {
+            return error_expr(span);
+        }
+        if op.is_comparison() {
+            let ordered = !matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne);
+            let ok = ty.is_numeric() || ty == Ty::Str || (!ordered && ty == Ty::Bool);
+            if !ok {
+                self.bad_operands(op, ty, ty, span);
+                return error_expr(span);
+            }
+            let op = match op {
+                ast::BinaryOp::Eq => CmpOp::Eq,
+                ast::BinaryOp::Ne => CmpOp::Ne,
+                ast::BinaryOp::Lt => CmpOp::Lt,
+                ast::BinaryOp::Le => CmpOp::Le,
+                ast::BinaryOp::Gt => CmpOp::Gt,
+                _ => CmpOp::Ge,
+            };
+            return mk(
+                ExprKind::Compare {
+                    op,
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                },
+                Ty::Bool,
+                span,
+            );
+        }
+        let ok = if op.is_bitwise() {
+            ty.is_integer() || ty == Ty::F64
+        } else if op == ast::BinaryOp::Exp {
+            ty.is_float()
+        } else {
+            ty.is_numeric()
+        };
+        if !ok {
+            if op == ast::BinaryOp::Exp && ty.is_integer() {
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::BAD_OPERANDS,
+                        format!("`**` is not defined for `{ty}`"),
+                    )
+                    .with_span(span)
+                    .with_help("convert the operands to `number` with `f64(...)`"),
+                );
+            } else {
+                self.bad_operands(op, ty, ty, span);
+            }
+            return error_expr(span);
+        }
+        let op = match op {
+            ast::BinaryOp::Add => BinOp::Add,
+            ast::BinaryOp::Sub => BinOp::Sub,
+            ast::BinaryOp::Mul => BinOp::Mul,
+            ast::BinaryOp::Div => BinOp::Div,
+            ast::BinaryOp::Rem => BinOp::Rem,
+            ast::BinaryOp::Exp => BinOp::Pow,
+            ast::BinaryOp::Shl => BinOp::Shl,
+            ast::BinaryOp::Shr => BinOp::Shr,
+            ast::BinaryOp::UShr => BinOp::UShr,
+            ast::BinaryOp::BitAnd => BinOp::BitAnd,
+            ast::BinaryOp::BitOr => BinOp::BitOr,
+            ast::BinaryOp::BitXor => BinOp::BitXor,
+            _ => unreachable!("comparisons handled above"),
+        };
+        mk(
+            ExprKind::Binary {
+                op,
+                lhs: Box::new(l),
+                rhs: Box::new(r),
+            },
+            ty,
+            span,
+        )
+    }
+
+    fn bad_operands(&mut self, op: ast::BinaryOp, a: Ty, b: Ty, span: Span) {
+        let mut d = Diagnostic::error(
+            codes::BAD_OPERANDS,
+            format!(
+                "operator `{}` cannot be applied to `{a}` and `{b}`",
+                op.as_str()
+            ),
+        )
+        .with_span(span);
+        if a.is_numeric() && b.is_numeric() {
+            d = d.with_help(
+                "the operands have different numeric types; convert one explicitly, e.g. with \
+                 `f64(...)` or `i32(...)`",
+            );
+        }
+        self.diags.push(d);
+    }
+
+    /// Resolves an assignable name.
+    fn place(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> Option<(Place, Ty)> {
+        let ast::ExprKind::Ident(id) = &target.kind else {
+            self.error(
+                codes::INVALID_TARGET,
+                "invalid assignment target",
+                target.span,
+            );
+            return None;
+        };
+        match self.lookup(ctx, &id.name) {
+            Some(Binding::Local { id: local, mutable }) => {
+                if !mutable {
+                    self.assign_const(id);
+                    return None;
+                }
+                Some((Place::Local(local), ctx.locals[local.0 as usize].ty))
+            }
+            Some(Binding::Global {
+                id: global,
+                mutable,
+            }) => {
+                if !mutable {
+                    self.assign_const(id);
+                    return None;
+                }
+                // Reuse the checks of a plain read (type known, declared).
+                let read = self.ident(ctx, id);
+                if read.ty == Ty::Error {
+                    return None;
+                }
+                Some((Place::Global(global), read.ty))
+            }
+            Some(Binding::Func(_)) | Some(Binding::Host(_)) => {
+                self.error(
+                    codes::INVALID_TARGET,
+                    format!("cannot assign to function `{}`", id.name),
+                    id.span,
+                );
+                None
+            }
+            None => {
+                self.error(
+                    codes::UNRESOLVED_NAME,
+                    format!("cannot find `{}` in this scope", id.name),
+                    id.span,
+                );
+                None
+            }
+        }
+    }
+
+    fn assign_const(&mut self, id: &ast::Ident) {
+        self.diags.push(
+            Diagnostic::error(
+                codes::ASSIGN_CONST,
+                format!("cannot assign to `{}` because it is a constant", id.name),
+            )
+            .with_span(id.span)
+            .with_help("declare it with `let` instead of `const`"),
+        );
+    }
+
+    fn assign(
+        &mut self,
+        ctx: &mut FnCtx,
+        op: Option<ast::BinaryOp>,
+        target: &ast::Expr,
+        value: &ast::Expr,
+        span: Span,
+    ) -> hir::Expr {
+        let Some((place, ty)) = self.place(ctx, target) else {
+            return error_expr(span);
+        };
+        let value = match op {
+            None => self.check_expr_coerce(ctx, value, ty),
+            Some(op) => {
+                let combined = ast::Expr {
+                    kind: ast::ExprKind::Binary {
+                        op,
+                        lhs: Box::new(target.clone()),
+                        rhs: Box::new(value.clone()),
+                    },
+                    span,
+                };
+                let x = self.check_expr(ctx, &combined, Some(ty));
+                self.coerce(x, ty)
+            }
+        };
+        mk(
+            ExprKind::Assign {
+                place,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        )
+    }
+
+    fn call(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: &ast::Expr,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let ast::ExprKind::Ident(name) = &callee.kind else {
+            self.error(
+                codes::NOT_CALLABLE,
+                "this expression is not callable",
+                callee.span,
+            );
+            return error_expr(span);
+        };
+        match self.lookup(ctx, &name.name) {
+            Some(Binding::Func(id)) => {
+                let params = self.funcs[id.0 as usize].params.clone();
+                let args = self.check_args(ctx, &name.name, &params, args, span);
+                if self.funcs[id.0 as usize].ret.is_none() {
+                    self.ensure_checked(id, Some(span));
+                }
+                let ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
+                mk(ExprKind::Call { func: id, args }, ret, span)
+            }
+            Some(Binding::Host(id)) => {
+                let sig = self.hosts[id.0 as usize].clone();
+                let args = self.check_args(ctx, &name.name, &sig.params, args, span);
+                mk(ExprKind::CallHost { host: id, args }, sig.ret, span)
+            }
+            Some(Binding::Local { .. }) | Some(Binding::Global { .. }) => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    "calling a function value is not implemented yet",
+                    callee.span,
+                );
+                error_expr(span)
+            }
+            None => self.builtin_call(ctx, name, args, span),
+        }
+    }
+
+    fn check_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        params: &[Ty],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Vec<hir::Expr> {
+        if params.len() != args.len() {
+            self.error(
+                codes::ARG_COUNT,
+                format!(
+                    "`{name}` takes {} argument{} but {} {} given",
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
+                    args.len(),
+                    if args.len() == 1 { "was" } else { "were" }
+                ),
+                span,
+            );
+        }
+        args.iter()
+            .enumerate()
+            .map(|(i, a)| match params.get(i) {
+                Some(&t) => self.check_expr_coerce(ctx, a, t),
+                None => self.check_expr(ctx, a, None),
+            })
+            .collect()
+    }
+
+    /// Built-in conversion functions: `i32(x)`, `f64(x)`, `String(x)`, ...
+    fn builtin_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let target = match name.name.as_str() {
+            "i32" => Ty::I32,
+            "i64" => Ty::I64,
+            "u8" => Ty::U8,
+            "f32" => Ty::F32,
+            "f64" | "Number" => Ty::F64,
+            "String" => Ty::Str,
+            "Boolean" => Ty::Bool,
+            _ => {
+                self.error(
+                    codes::UNRESOLVED_NAME,
+                    format!("cannot find function `{}` in this scope", name.name),
+                    name.span,
+                );
+                for a in args {
+                    self.check_expr(ctx, a, None);
+                }
+                return error_expr(span);
+            }
+        };
+        if args.len() != 1 {
+            self.error(
+                codes::ARG_COUNT,
+                format!(
+                    "`{}` takes 1 argument but {} were given",
+                    name.name,
+                    args.len()
+                ),
+                span,
+            );
+            return error_expr(span);
+        }
+        // The argument is checked on its own: `i32(4294967297)` converts the
+        // `number` 4294967297 rather than requiring the literal to fit.
+        let x = self.check_expr(ctx, &args[0], None);
+        match (x.ty, target) {
+            (Ty::Error, _) => error_expr(span),
+            (from, to) if from == to => x,
+            (_, Ty::Str) => self.stringify(x),
+            (_, Ty::Bool) => self.truthy(x),
+            (from, to) if (from.is_numeric() || from == Ty::Bool || from == Ty::Str) => {
+                let x = if from == Ty::Str || from == Ty::Bool {
+                    mk(ExprKind::Convert(Box::new(x)), Ty::F64, span)
+                } else {
+                    x
+                };
+                if x.ty == to {
+                    x
+                } else {
+                    mk(ExprKind::Convert(Box::new(x)), to, span)
+                }
+            }
+            (from, to) => {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!("cannot convert `{from}` to `{to}`"),
+                    span,
+                );
+                error_expr(span)
+            }
+        }
+    }
+}

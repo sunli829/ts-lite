@@ -1,0 +1,77 @@
+//! The `tsl` command line tool.
+
+use std::process::ExitCode;
+
+use ts_lite::{Error, Type, Vm};
+
+const USAGE: &str = "usage: tsl <run|check> <file.ts>";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (cmd, path) = match args.as_slice() {
+        [cmd, path] => (cmd.as_str(), path.as_str()),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let source = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match cmd {
+        "run" => run(path, &source),
+        "check" => check(path, &source),
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn new_vm() -> Vm {
+    let mut vm = Vm::new();
+    vm.register_fn("print", &[Type::Str], Type::Void, |cx, args| {
+        println!("{}", cx.str(args[0]));
+        Ok(0)
+    })
+    .expect("register print");
+    vm
+}
+
+fn run(path: &str, source: &str) -> ExitCode {
+    let mut vm = new_vm();
+    match vm.load(path, source) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Compile { rendered, .. }) => {
+            eprint!("{rendered}");
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("uncaught {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn check(path: &str, source: &str) -> ExitCode {
+    let mut sources = ts_lite::SourceMap::new();
+    let file = sources.add(path, source);
+    let hosts = [tsl_hir::HostSig {
+        name: "print".into(),
+        params: vec![Type::Str],
+        ret: Type::Void,
+    }];
+    let diags = tsl_driver::check(&sources, file, &hosts);
+    if !diags.is_empty() {
+        eprint!("{}", sources.render_all(&diags));
+    }
+    if diags.has_errors() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}

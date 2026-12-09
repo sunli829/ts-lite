@@ -1,0 +1,39 @@
+error[TSL1008]: parameter `x` needs a type annotation
+ --> declarations.ts:1:18
+  |
+1 | function untyped(x) {
+  |                  ^
+  |
+  = help: implicit `any` is not supported; write the type, or `any` explicitly
+
+error[TSL3003]: `dup` is declared more than once
+ --> declarations.ts:8:10
+  |
+8 | function dup(a: number): number {
+  |          ^^^
+
+error[TSL0900]: declaring `notYet` without an initializer is not implemented yet
+  --> declarations.ts:12:5
+   |
+12 | let notYet: number;
+   |     ^^^^^^
+   |
+   = help: give the variable an initial value
+
+error[TSL2002]: cannot find type `wat`
+  --> declarations.ts:13:10
+   |
+13 | const n: wat = 1;
+   |          ^^^
+
+error[TSL3004]: `break nowhere` does not refer to an enclosing loop or label
+  --> declarations.ts:16:3
+   |
+16 |   break nowhere;
+   |   ^^^^^^^^^^^^^^
+
+error[TSL3004]: `continue` outside of a loop
+  --> declarations.ts:18:1
+   |
+18 | continue;
+   | ^^^^^^^^^

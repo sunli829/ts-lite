@@ -1,0 +1,111 @@
+//! Tests of the embedding API.
+
+use ts_lite::{Error, RuntimeError, Type, Vm};
+
+const SRC: &str = r#"
+export function add(a: i32, b: i32): i32 { return a + b; }
+export function scale(x: number, k: f32): number { return x * k; }
+export function greet(name: string): string { return "hello, " + name; }
+export function isBig(n: i64): boolean { return n > i64(1000); }
+export function nothing(): void {}
+function hidden(): i32 { return 1; }
+"#;
+
+fn vm() -> Vm {
+    let mut vm = Vm::new();
+    vm.load("api.ts", SRC).unwrap();
+    vm
+}
+
+#[test]
+fn calls_exported_functions_with_typed_signatures() {
+    let mut vm = vm();
+    let add = vm.get_func::<(i32, i32), i32>("add").unwrap();
+    assert_eq!(add.call(&mut vm, (40, 2)).unwrap(), 42);
+    assert_eq!(add.call(&mut vm, (i32::MAX, 1)).unwrap(), i32::MIN);
+
+    let scale = vm.get_func::<(f64, f32), f64>("scale").unwrap();
+    assert_eq!(scale.call(&mut vm, (1.5, 2.0)).unwrap(), 3.0);
+
+    let greet = vm.get_func::<(String,), String>("greet").unwrap();
+    assert_eq!(greet.call(&mut vm, ("ts".into(),)).unwrap(), "hello, ts");
+
+    let is_big = vm.get_func::<(i64,), bool>("isBig").unwrap();
+    assert!(is_big.call(&mut vm, (5000,)).unwrap());
+    assert!(!is_big.call(&mut vm, (5,)).unwrap());
+
+    let nothing = vm.get_func::<(), ()>("nothing").unwrap();
+    nothing.call(&mut vm, ()).unwrap();
+}
+
+#[test]
+fn rejects_wrong_signatures_and_unknown_names() {
+    let vm = vm();
+    match vm.get_func::<(f64, f64), f64>("add") {
+        Err(Error::Signature(msg)) => {
+            assert!(msg.contains("(i32, i32) => i32"), "{msg}");
+        }
+        other => panic!("expected a signature error, got {:?}", other.err()),
+    }
+    assert!(matches!(
+        vm.get_func::<(), i32>("hidden"),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[test]
+fn host_functions_receive_and_return_values() {
+    let mut vm = Vm::new();
+    vm.register_fn("twice", &[Type::Str], Type::Str, |cx, args| {
+        let s = cx.str(args[0]).repeat(2);
+        Ok(cx.alloc_str(s))
+    })
+    .unwrap();
+    vm.register_fn("fail", &[], Type::Void, |_, _| {
+        Err(RuntimeError::host("boom"))
+    })
+    .unwrap();
+    vm.load(
+        "host.ts",
+        "export function run(): string { return twice(\"ab\"); }\nexport function bad(): void \
+         { fail(); }",
+    )
+    .unwrap();
+    let run = vm.get_func::<(), String>("run").unwrap();
+    assert_eq!(run.call(&mut vm, ()).unwrap(), "abab");
+    let bad = vm.get_func::<(), ()>("bad").unwrap();
+    match bad.call(&mut vm, ()) {
+        Err(Error::Runtime(e)) => {
+            assert_eq!(e.message, "boom");
+            assert_eq!(e.stack, vec!["bad".to_string()]);
+        }
+        other => panic!("expected a runtime error, got {other:?}"),
+    }
+}
+
+#[test]
+fn compile_errors_are_rendered() {
+    let mut vm = Vm::new();
+    match vm.load("bad.ts", "let x: i32 = 1.5;") {
+        Err(Error::Compile { rendered, .. }) => {
+            assert!(rendered.contains("error[TSL2001]"), "{rendered}");
+            assert!(rendered.contains("bad.ts:1:14"), "{rendered}");
+        }
+        other => panic!("expected a compile error, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn deep_recursion_reports_range_error() {
+    let mut vm = Vm::new();
+    vm.load(
+        "deep.ts",
+        "export function down(n: number): number { return down(n + 1); }",
+    )
+    .unwrap();
+    let down = vm.get_func::<(f64,), f64>("down").unwrap();
+    match down.call(&mut vm, (0.0,)) {
+        Err(Error::Runtime(e)) => assert!(e.message.contains("call stack"), "{e}"),
+        other => panic!("expected stack overflow error, got {other:?}"),
+    }
+}

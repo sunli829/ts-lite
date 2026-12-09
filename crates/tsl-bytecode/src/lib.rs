@@ -1,0 +1,424 @@
+//! Register bytecode for the interpreter, and its generator from MIR.
+//!
+//! Instructions are type specialized (`AddI32`, `AddF64`, ...), so the
+//! interpreter never inspects value tags. Every MIR variable becomes one
+//! register of the frame; registers hold raw 64-bit values.
+
+mod codegen;
+
+pub use codegen::{generate, CodegenError};
+pub use tsl_mir::{ConvOp, MTy};
+
+/// A register index inside the current frame.
+pub type Reg = u16;
+
+/// Marker for "no destination register" (calls of `void` functions).
+pub const NO_REG: Reg = Reg::MAX;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Op {
+    ConstI32 {
+        d: Reg,
+        v: i32,
+    },
+    /// Loads a 64-bit constant from [`Program::consts`].
+    ConstK {
+        d: Reg,
+        k: u32,
+    },
+    /// Loads a string from [`Program::strings`].
+    ConstStr {
+        d: Reg,
+        s: u32,
+    },
+    Mov {
+        d: Reg,
+        s: Reg,
+    },
+
+    AddI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    SubI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    MulI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    DivI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    RemI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    ShlI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    ShrI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    UShrI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    AndI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    OrI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    XorI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    NegI32 {
+        d: Reg,
+        s: Reg,
+    },
+    BitNotI32 {
+        d: Reg,
+        s: Reg,
+    },
+
+    AddI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    SubI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    MulI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    DivI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    RemI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    ShlI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    ShrI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    UShrI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    AndI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    OrI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    XorI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    NegI64 {
+        d: Reg,
+        s: Reg,
+    },
+    BitNotI64 {
+        d: Reg,
+        s: Reg,
+    },
+
+    AddF64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    SubF64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    MulF64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    DivF64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    RemF64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    PowF64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    NegF64 {
+        d: Reg,
+        s: Reg,
+    },
+
+    AddF32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    SubF32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    MulF32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    DivF32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    RemF32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    PowF32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    NegF32 {
+        d: Reg,
+        s: Reg,
+    },
+
+    NotBool {
+        d: Reg,
+        s: Reg,
+    },
+
+    // Comparisons. `>` and `>=` are emitted as `<` / `<=` with swapped
+    // operands.
+    EqI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    NeI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    LtI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    LeI32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    EqI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    NeI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    LtI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    LeI64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    EqF64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    NeF64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    LtF64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    LeF64 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    EqF32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    NeF32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    LtF32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    LeF32 {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    EqStr {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    NeStr {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    LtStr {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    LeStr {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+
+    Conv {
+        op: ConvOp,
+        d: Reg,
+        s: Reg,
+    },
+    /// Concatenates `n` string registers listed in the argument pool.
+    Concat {
+        d: Reg,
+        args: u32,
+        n: u16,
+    },
+
+    GlobalGet {
+        d: Reg,
+        g: u32,
+    },
+    GlobalSet {
+        g: u32,
+        s: Reg,
+    },
+
+    /// Calls `func`; its arguments are listed in the argument pool starting
+    /// at `args` (the callee's parameter count gives their number).
+    Call {
+        d: Reg,
+        func: u32,
+        args: u32,
+    },
+    CallHost {
+        d: Reg,
+        host: u32,
+        args: u32,
+    },
+
+    Jmp {
+        t: u32,
+    },
+    JmpIf {
+        c: Reg,
+        t: u32,
+    },
+    JmpIfNot {
+        c: Reg,
+        t: u32,
+    },
+    Ret {
+        s: Reg,
+    },
+    RetVoid,
+    Unreachable,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Function {
+    pub name: String,
+    pub n_regs: u32,
+    pub n_params: u32,
+    pub ret: Option<MTy>,
+    pub code: Vec<Op>,
+    /// Argument registers of calls, host calls and concatenations.
+    pub arg_pool: Vec<Reg>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostSig {
+    pub name: String,
+    pub params: Vec<MTy>,
+    pub ret: Option<MTy>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub funcs: Vec<Function>,
+    /// 64-bit constants as raw bits.
+    pub consts: Vec<u64>,
+    pub strings: Vec<String>,
+    pub globals: Vec<MTy>,
+    pub init: u32,
+    pub hosts: Vec<HostSig>,
+}

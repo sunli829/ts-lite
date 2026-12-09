@@ -1,0 +1,443 @@
+//! The bytecode interpreter.
+//!
+//! Frames live on one contiguous register stack; calls between TypeScript
+//! functions do not recurse on the Rust stack.
+
+use tsl_bytecode::{ConvOp, Op, Program, Reg, NO_REG};
+use tsl_runtime::{num, str_ref, ErrorKind, Heap, Raw, RuntimeError};
+
+/// Maximum number of nested TypeScript calls.
+pub const MAX_CALL_DEPTH: usize = 100_000;
+
+/// What host functions can access while they run.
+pub struct HostCx<'a> {
+    heap: &'a mut Heap,
+}
+
+impl HostCx<'_> {
+    /// Reads a `string` argument.
+    pub fn str(&self, raw: Raw) -> &str {
+        // SAFETY: string registers always hold references created by this
+        // VM's heap, which outlives `self`.
+        unsafe { str_ref(raw) }
+    }
+
+    /// Creates a `string` to return to TypeScript.
+    pub fn alloc_str(&mut self, text: impl Into<Box<str>>) -> Raw {
+        self.heap.alloc_str(text)
+    }
+}
+
+/// A function provided by the Rust host. Arguments and the result are raw
+/// values whose meaning follows the declared signature.
+pub type HostFn = Box<dyn FnMut(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError>>;
+
+struct Frame {
+    func: u32,
+    pc: usize,
+    base: usize,
+    ret_dst: Reg,
+}
+
+/// One program loaded into an interpreter.
+pub struct Machine {
+    prog: Program,
+    heap: Heap,
+    globals: Vec<Raw>,
+    strings: Vec<Raw>,
+    hosts: Vec<HostFn>,
+    regs: Vec<Raw>,
+}
+
+impl Machine {
+    /// Prepares `prog` for execution. `hosts` must match `prog.hosts`.
+    pub fn new(prog: Program, hosts: Vec<HostFn>) -> Self {
+        assert_eq!(prog.hosts.len(), hosts.len(), "host functions do not match");
+        let mut heap = Heap::new();
+        let strings = prog
+            .strings
+            .iter()
+            .map(|s| heap.alloc_str(s.as_str()))
+            .collect();
+        let globals = vec![0; prog.globals.len()];
+        Self {
+            prog,
+            heap,
+            globals,
+            strings,
+            hosts,
+            regs: Vec::new(),
+        }
+    }
+
+    pub fn program(&self) -> &Program {
+        &self.prog
+    }
+
+    pub fn heap(&mut self) -> &mut Heap {
+        &mut self.heap
+    }
+
+    /// Runs the module's top-level code.
+    pub fn run_init(&mut self) -> Result<(), RuntimeError> {
+        let init = self.prog.init;
+        self.call(init, &[]).map(|_| ())
+    }
+
+    /// Calls function `func` with raw arguments.
+    pub fn call(&mut self, func: u32, args: &[Raw]) -> Result<Option<Raw>, RuntimeError> {
+        let f = &self.prog.funcs[func as usize];
+        assert_eq!(f.n_params as usize, args.len(), "argument count");
+        run(self, func, args)
+    }
+}
+
+fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, RuntimeError> {
+    let Machine {
+        prog,
+        heap,
+        globals,
+        strings,
+        hosts,
+        regs,
+    } = m;
+    let prog: &Program = prog;
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut cur = entry;
+    let mut func = &prog.funcs[cur as usize];
+    let mut base = 0usize;
+    if regs.len() < func.n_regs as usize {
+        regs.resize(func.n_regs as usize, 0);
+    }
+    regs[..args.len()].copy_from_slice(args);
+    let mut pc = 0usize;
+
+    macro_rules! r {
+        ($x:expr) => {
+            regs[base + $x as usize]
+        };
+    }
+    macro_rules! i32_ {
+        ($x:expr) => {
+            r!($x) as u32 as i32
+        };
+    }
+    macro_rules! i64_ {
+        ($x:expr) => {
+            r!($x) as i64
+        };
+    }
+    macro_rules! f64_ {
+        ($x:expr) => {
+            f64::from_bits(r!($x))
+        };
+    }
+    macro_rules! f32_ {
+        ($x:expr) => {
+            f32::from_bits(r!($x) as u32)
+        };
+    }
+    macro_rules! set_i32 {
+        ($d:expr, $v:expr) => {
+            r!($d) = ($v) as u32 as u64
+        };
+    }
+    macro_rules! set_i64 {
+        ($d:expr, $v:expr) => {
+            r!($d) = ($v) as u64
+        };
+    }
+    macro_rules! set_f64 {
+        ($d:expr, $v:expr) => {
+            r!($d) = ($v).to_bits()
+        };
+    }
+    macro_rules! set_f32 {
+        ($d:expr, $v:expr) => {
+            r!($d) = ($v).to_bits() as u64
+        };
+    }
+    macro_rules! set_bool {
+        ($d:expr, $v:expr) => {
+            r!($d) = ($v) as u64
+        };
+    }
+    macro_rules! s {
+        ($x:expr) => {
+            // SAFETY: string registers hold references from `heap`.
+            unsafe { str_ref(r!($x)) }
+        };
+    }
+    macro_rules! fail {
+        ($e:expr) => {{
+            let mut err: RuntimeError = $e;
+            err.stack.push(prog.funcs[cur as usize].name.clone());
+            for f in frames.iter().rev() {
+                err.stack.push(prog.funcs[f.func as usize].name.clone());
+            }
+            return Err(err);
+        }};
+    }
+
+    loop {
+        let op = func.code[pc];
+        pc += 1;
+        match op {
+            Op::ConstI32 { d, v } => set_i32!(d, v),
+            Op::ConstK { d, k } => r!(d) = prog.consts[k as usize],
+            Op::ConstStr { d, s } => r!(d) = strings[s as usize],
+            Op::Mov { d, s } => r!(d) = r!(s),
+
+            Op::AddI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_add(i32_!(b))),
+            Op::SubI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_sub(i32_!(b))),
+            Op::MulI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_mul(i32_!(b))),
+            Op::DivI32 { d, a, b } => {
+                let y = i32_!(b);
+                if y == 0 {
+                    fail!(RuntimeError::range("integer division by zero"));
+                }
+                set_i32!(d, i32_!(a).wrapping_div(y));
+            }
+            Op::RemI32 { d, a, b } => {
+                let y = i32_!(b);
+                if y == 0 {
+                    fail!(RuntimeError::range("integer remainder by zero"));
+                }
+                set_i32!(d, i32_!(a).wrapping_rem(y));
+            }
+            Op::ShlI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_shl(i32_!(b) as u32)),
+            Op::ShrI32 { d, a, b } => set_i32!(d, i32_!(a).wrapping_shr(i32_!(b) as u32)),
+            Op::UShrI32 { d, a, b } => {
+                set_i32!(d, (i32_!(a) as u32).wrapping_shr(i32_!(b) as u32) as i32)
+            }
+            Op::AndI32 { d, a, b } => set_i32!(d, i32_!(a) & i32_!(b)),
+            Op::OrI32 { d, a, b } => set_i32!(d, i32_!(a) | i32_!(b)),
+            Op::XorI32 { d, a, b } => set_i32!(d, i32_!(a) ^ i32_!(b)),
+            Op::NegI32 { d, s } => set_i32!(d, i32_!(s).wrapping_neg()),
+            Op::BitNotI32 { d, s } => set_i32!(d, !i32_!(s)),
+
+            Op::AddI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_add(i64_!(b))),
+            Op::SubI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_sub(i64_!(b))),
+            Op::MulI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_mul(i64_!(b))),
+            Op::DivI64 { d, a, b } => {
+                let y = i64_!(b);
+                if y == 0 {
+                    fail!(RuntimeError::range("integer division by zero"));
+                }
+                set_i64!(d, i64_!(a).wrapping_div(y));
+            }
+            Op::RemI64 { d, a, b } => {
+                let y = i64_!(b);
+                if y == 0 {
+                    fail!(RuntimeError::range("integer remainder by zero"));
+                }
+                set_i64!(d, i64_!(a).wrapping_rem(y));
+            }
+            Op::ShlI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_shl(i64_!(b) as u32)),
+            Op::ShrI64 { d, a, b } => set_i64!(d, i64_!(a).wrapping_shr(i64_!(b) as u32)),
+            Op::UShrI64 { d, a, b } => {
+                set_i64!(d, (i64_!(a) as u64).wrapping_shr(i64_!(b) as u32) as i64)
+            }
+            Op::AndI64 { d, a, b } => set_i64!(d, i64_!(a) & i64_!(b)),
+            Op::OrI64 { d, a, b } => set_i64!(d, i64_!(a) | i64_!(b)),
+            Op::XorI64 { d, a, b } => set_i64!(d, i64_!(a) ^ i64_!(b)),
+            Op::NegI64 { d, s } => set_i64!(d, i64_!(s).wrapping_neg()),
+            Op::BitNotI64 { d, s } => set_i64!(d, !i64_!(s)),
+
+            Op::AddF64 { d, a, b } => set_f64!(d, f64_!(a) + f64_!(b)),
+            Op::SubF64 { d, a, b } => set_f64!(d, f64_!(a) - f64_!(b)),
+            Op::MulF64 { d, a, b } => set_f64!(d, f64_!(a) * f64_!(b)),
+            Op::DivF64 { d, a, b } => set_f64!(d, f64_!(a) / f64_!(b)),
+            Op::RemF64 { d, a, b } => set_f64!(d, f64_!(a) % f64_!(b)),
+            Op::PowF64 { d, a, b } => set_f64!(d, num::js_pow(f64_!(a), f64_!(b))),
+            Op::NegF64 { d, s } => set_f64!(d, -f64_!(s)),
+
+            Op::AddF32 { d, a, b } => set_f32!(d, f32_!(a) + f32_!(b)),
+            Op::SubF32 { d, a, b } => set_f32!(d, f32_!(a) - f32_!(b)),
+            Op::MulF32 { d, a, b } => set_f32!(d, f32_!(a) * f32_!(b)),
+            Op::DivF32 { d, a, b } => set_f32!(d, f32_!(a) / f32_!(b)),
+            Op::RemF32 { d, a, b } => set_f32!(d, f32_!(a) % f32_!(b)),
+            Op::PowF32 { d, a, b } => {
+                set_f32!(d, num::js_pow(f32_!(a) as f64, f32_!(b) as f64) as f32)
+            }
+            Op::NegF32 { d, s } => set_f32!(d, -f32_!(s)),
+
+            Op::NotBool { d, s } => set_bool!(d, r!(s) == 0),
+
+            Op::EqI32 { d, a, b } => set_bool!(d, i32_!(a) == i32_!(b)),
+            Op::NeI32 { d, a, b } => set_bool!(d, i32_!(a) != i32_!(b)),
+            Op::LtI32 { d, a, b } => set_bool!(d, i32_!(a) < i32_!(b)),
+            Op::LeI32 { d, a, b } => set_bool!(d, i32_!(a) <= i32_!(b)),
+            Op::EqI64 { d, a, b } => set_bool!(d, i64_!(a) == i64_!(b)),
+            Op::NeI64 { d, a, b } => set_bool!(d, i64_!(a) != i64_!(b)),
+            Op::LtI64 { d, a, b } => set_bool!(d, i64_!(a) < i64_!(b)),
+            Op::LeI64 { d, a, b } => set_bool!(d, i64_!(a) <= i64_!(b)),
+            Op::EqF64 { d, a, b } => set_bool!(d, f64_!(a) == f64_!(b)),
+            Op::NeF64 { d, a, b } => set_bool!(d, f64_!(a) != f64_!(b)),
+            Op::LtF64 { d, a, b } => set_bool!(d, f64_!(a) < f64_!(b)),
+            Op::LeF64 { d, a, b } => set_bool!(d, f64_!(a) <= f64_!(b)),
+            Op::EqF32 { d, a, b } => set_bool!(d, f32_!(a) == f32_!(b)),
+            Op::NeF32 { d, a, b } => set_bool!(d, f32_!(a) != f32_!(b)),
+            Op::LtF32 { d, a, b } => set_bool!(d, f32_!(a) < f32_!(b)),
+            Op::LeF32 { d, a, b } => set_bool!(d, f32_!(a) <= f32_!(b)),
+            Op::EqStr { d, a, b } => set_bool!(d, s!(a) == s!(b)),
+            Op::NeStr { d, a, b } => set_bool!(d, s!(a) != s!(b)),
+            Op::LtStr { d, a, b } => set_bool!(d, s!(a) < s!(b)),
+            Op::LeStr { d, a, b } => set_bool!(d, s!(a) <= s!(b)),
+
+            Op::Conv { op, d, s } => {
+                let v = r!(s);
+                r!(d) = convert(op, v, heap);
+            }
+            Op::Concat { d, args, n } => {
+                let mut text = String::new();
+                for i in 0..n as usize {
+                    let reg = func.arg_pool[args as usize + i];
+                    text.push_str(s!(reg));
+                }
+                r!(d) = heap.alloc_str(text);
+            }
+
+            Op::GlobalGet { d, g } => r!(d) = globals[g as usize],
+            Op::GlobalSet { g, s } => globals[g as usize] = r!(s),
+
+            Op::Call {
+                d,
+                func: callee_id,
+                args,
+            } => {
+                let callee = &prog.funcs[callee_id as usize];
+                let new_base = base + func.n_regs as usize;
+                let needed = new_base + callee.n_regs as usize;
+                if regs.len() < needed {
+                    regs.resize(needed.max(regs.len() * 2), 0);
+                }
+                for i in 0..callee.n_params as usize {
+                    let src = func.arg_pool[args as usize + i];
+                    regs[new_base + i] = regs[base + src as usize];
+                }
+                if frames.len() >= MAX_CALL_DEPTH {
+                    fail!(RuntimeError::range("maximum call stack size exceeded"));
+                }
+                frames.push(Frame {
+                    func: cur,
+                    pc,
+                    base,
+                    ret_dst: d,
+                });
+                cur = callee_id;
+                func = callee;
+                base = new_base;
+                pc = 0;
+            }
+            Op::CallHost { d, host, args } => {
+                let sig = &prog.hosts[host as usize];
+                let mut argv: [Raw; 8] = [0; 8];
+                let n = sig.params.len();
+                let mut big = Vec::new();
+                let argv: &[Raw] = if n <= argv.len() {
+                    for (i, slot) in argv.iter_mut().enumerate().take(n) {
+                        *slot = r!(func.arg_pool[args as usize + i]);
+                    }
+                    &argv[..n]
+                } else {
+                    big.extend((0..n).map(|i| r!(func.arg_pool[args as usize + i])));
+                    &big
+                };
+                let mut cx = HostCx { heap: &mut *heap };
+                match (hosts[host as usize])(&mut cx, argv) {
+                    Ok(v) => {
+                        if d != NO_REG {
+                            r!(d) = v;
+                        }
+                    }
+                    Err(e) => fail!(e),
+                }
+            }
+
+            Op::Jmp { t } => pc = t as usize,
+            Op::JmpIf { c, t } => {
+                if r!(c) != 0 {
+                    pc = t as usize;
+                }
+            }
+            Op::JmpIfNot { c, t } => {
+                if r!(c) == 0 {
+                    pc = t as usize;
+                }
+            }
+            Op::Ret { s } => {
+                let v = r!(s);
+                match frames.pop() {
+                    None => return Ok(Some(v)),
+                    Some(f) => {
+                        cur = f.func;
+                        func = &prog.funcs[cur as usize];
+                        pc = f.pc;
+                        base = f.base;
+                        if f.ret_dst != NO_REG {
+                            r!(f.ret_dst) = v;
+                        }
+                    }
+                }
+            }
+            Op::RetVoid => match frames.pop() {
+                None => return Ok(None),
+                Some(f) => {
+                    cur = f.func;
+                    func = &prog.funcs[cur as usize];
+                    pc = f.pc;
+                    base = f.base;
+                }
+            },
+            Op::Unreachable => fail!(RuntimeError::new(
+                ErrorKind::InternalError,
+                "reached unreachable code"
+            )),
+        }
+    }
+}
+
+fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
+    let i32_ = |v: Raw| v as u32 as i32;
+    let f64_ = f64::from_bits;
+    let f32_ = |v: Raw| f32::from_bits(v as u32);
+    let from_i32 = |x: i32| x as u32 as u64;
+    let from_f32 = |x: f32| x.to_bits() as u64;
+    match op {
+        ConvOp::I32ToI64 => i32_(v) as i64 as u64,
+        ConvOp::I32ToF32 => from_f32(i32_(v) as f32),
+        ConvOp::I32ToF64 => (i32_(v) as f64).to_bits(),
+        ConvOp::I64ToI32 => from_i32(v as i64 as i32),
+        ConvOp::I64ToF32 => from_f32(v as i64 as f32),
+        ConvOp::I64ToF64 => (v as i64 as f64).to_bits(),
+        ConvOp::F32ToF64 => (f32_(v) as f64).to_bits(),
+        ConvOp::F64ToF32 => from_f32(f64_(v) as f32),
+        ConvOp::F64ToI32 => from_i32(num::f64_to_i32(f64_(v))),
+        ConvOp::F64ToI64 => num::f64_to_i64(f64_(v)) as u64,
+        ConvOp::F32ToI32 => from_i32(num::f64_to_i32(f32_(v) as f64)),
+        ConvOp::F32ToI64 => num::f64_to_i64(f32_(v) as f64) as u64,
+        ConvOp::U32ToF64 => (v as u32 as f64).to_bits(),
+        ConvOp::WrapU8 => v & 0xff,
+        ConvOp::BoolToI32 => v,
+        ConvOp::I32ToBool => (i32_(v) != 0) as u64,
+        ConvOp::I64ToBool => (v != 0) as u64,
+        ConvOp::F32ToBool => {
+            let x = f32_(v);
+            (x != 0.0 && !x.is_nan()) as u64
+        }
+        ConvOp::F64ToBool => {
+            let x = f64_(v);
+            (x != 0.0 && !x.is_nan()) as u64
+        }
+        // SAFETY: string registers hold references from `heap`.
+        ConvOp::StrToBool => (!unsafe { str_ref(v) }.is_empty()) as u64,
+        ConvOp::BoolToStr => heap.alloc_str(if v != 0 { "true" } else { "false" }),
+        ConvOp::I32ToStr => heap.alloc_str(i32_(v).to_string()),
+        ConvOp::I64ToStr => heap.alloc_str((v as i64).to_string()),
+        ConvOp::F32ToStr => heap.alloc_str(num::f32_to_string(f32_(v))),
+        ConvOp::F64ToStr => heap.alloc_str(num::f64_to_string(f64_(v))),
+        // SAFETY: as above.
+        ConvOp::StrToF64 => num::str_to_f64(unsafe { str_ref(v) }).to_bits(),
+    }
+}

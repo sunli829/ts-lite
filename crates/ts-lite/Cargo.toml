@@ -1,0 +1,13 @@
+[package]
+name = "ts-lite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tsl-diagnostics.workspace = true
+tsl-driver.workspace = true
+tsl-hir.workspace = true
+tsl-interp.workspace = true
+tsl-runtime.workspace = true
