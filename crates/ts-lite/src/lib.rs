@@ -172,6 +172,15 @@ impl Vm {
         Ok(())
     }
 
+    /// Names of the loaded module's natively compiled functions and of its
+    /// interpreted functions.
+    pub fn function_tiers(&self) -> (Vec<&str>, Vec<&str>) {
+        self.machine
+            .as_ref()
+            .map(|m| m.function_tiers())
+            .unwrap_or_default()
+    }
+
     /// Number of functions of the loaded module that run as native code.
     pub fn native_functions(&self) -> usize {
         self.machine
@@ -245,7 +254,7 @@ impl<A: Args, R: Ret> TypedFunc<A, R> {
 /// JIT is unavailable on this platform or fails.
 #[cfg(feature = "jit")]
 fn compile_native(mir: &tsl_mir::Program) -> Option<tsl_runtime::native::NativeCode> {
-    tsl_jit::compile(mir).ok()
+    tsl_jit::compile(mir, &tsl_interp::helper_table()).ok()
 }
 
 #[cfg(not(feature = "jit"))]

@@ -1,11 +1,12 @@
 //! Native code generation with Cranelift (design doc 5.3).
 //!
-//! This version compiles functions whose code is purely numeric (numbers,
-//! booleans, control flow, numeric globals and calls) and whose callees are
-//! compiled too; everything else stays interpreted. Native functions use
-//! the platform calling convention with the
-//! [`VmCtx`](tsl_runtime::native::VmCtx) pointer as their first parameter;
-//! errors are reported through
+//! This version compiles functions without exception handlers, closures and
+//! dynamically dispatched calls whose direct callees are compiled too;
+//! everything else stays interpreted. Strings, arrays, objects and unions
+//! are handled inline or by runtime helpers provided by the interpreter
+//! ([`HelperTable`]). Native functions use the platform calling convention
+//! with the [`VmCtx`](tsl_runtime::native::VmCtx) pointer as their first
+//! parameter; errors are reported through
 //! [`VmCtx::pending`](tsl_runtime::native::VmCtx::pending) and every caller
 //! returns as soon as it sees one. A trampoline per function adapts the
 //! interpreter's raw-value calling convention.
@@ -21,8 +22,8 @@ use cranelift_codegen::{
 };
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
-use tsl_mir::{self as mir, ConvOp, Inst, MTy, Terminator};
-use tsl_runtime::native::{NativeCode, NativeFn};
+use tsl_mir::{self as mir, Inst, MTy, Terminator};
+use tsl_runtime::native::{Arg, Helper, HelperTable, NativeCode, NativeFn};
 
 /// Errors while generating native code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +44,8 @@ pub(crate) struct Helpers {
     pub fmodf: FuncId,
     pub f64_to_i32: FuncId,
     pub f64_to_i64: FuncId,
+    /// Indexed by [`Helper`].
+    pub rt: Vec<FuncId>,
 }
 
 extern "C" fn rt_pow(a: f64, b: f64) -> f64 {
@@ -61,51 +64,42 @@ extern "C" fn rt_f64_to_i64(x: f64) -> i64 {
     tsl_runtime::num::f64_to_i64(x)
 }
 
-/// The machine type of a MIR value type, if native code supports it.
-pub(crate) fn clif_ty(t: MTy) -> Option<types::Type> {
-    Some(match t {
+/// The machine type of a MIR value type.
+pub(crate) fn clif_ty(t: MTy) -> types::Type {
+    match t {
         MTy::Bool => types::I8,
         MTy::I32 => types::I32,
-        MTy::I64 => types::I64,
+        MTy::I64 | MTy::Str | MTy::Ref => types::I64,
         MTy::F32 => types::F32,
         MTy::F64 => types::F64,
-        MTy::Str | MTy::Ref => return None,
-    })
+    }
+}
+
+fn arg_ty(a: Arg) -> types::Type {
+    match a {
+        Arg::Ptr => types::I64,
+        Arg::I32 => types::I32,
+        Arg::F64 => types::F64,
+    }
 }
 
 /// Whether a function only uses what this version compiles.
 fn supported(f: &mir::Function) -> bool {
-    if f.captures.is_some() || f.vars.iter().any(|t| clif_ty(*t).is_none()) {
+    if f.captures.is_some() {
         return false;
     }
     f.blocks.iter().all(|b| {
         b.handler.is_none()
             && !matches!(b.term, Terminator::Throw(_))
-            && b.insts.iter().all(|i| match i {
-                Inst::Const { value, .. } => {
-                    !matches!(value, mir::Const::Str(_) | mir::Const::Null)
-                }
-                Inst::Copy { .. }
-                | Inst::Unary { .. }
-                | Inst::Binary { .. }
-                | Inst::Compare { .. }
-                | Inst::GlobalGet { .. }
-                | Inst::GlobalSet { .. }
-                | Inst::Call { .. } => true,
-                Inst::Convert { op, .. } => !matches!(
-                    op,
-                    ConvOp::StrToBool
-                        | ConvOp::BoolToStr
-                        | ConvOp::I32ToStr
-                        | ConvOp::I64ToStr
-                        | ConvOp::F32ToStr
-                        | ConvOp::F64ToStr
-                        | ConvOp::StrToF64
-                        | ConvOp::RefToBool
-                        | ConvOp::UnionToBool
-                        | ConvOp::UnionToStr
-                ),
-                _ => false,
+            && b.insts.iter().all(|i| {
+                !matches!(
+                    i,
+                    Inst::CallVirtual { .. }
+                        | Inst::CallIface { .. }
+                        | Inst::CallClosure { .. }
+                        | Inst::NewClosure { .. }
+                        | Inst::CaptureGet { .. }
+                )
             })
     })
 }
@@ -140,19 +134,18 @@ fn signature(call_conv: CallConv, f: &mir::Function) -> Signature {
     let mut sig = Signature::new(call_conv);
     sig.params.push(AbiParam::new(types::I64));
     for &p in &f.params {
-        sig.params.push(AbiParam::new(
-            clif_ty(f.vars[p.0 as usize]).expect("supported"),
-        ));
+        sig.params
+            .push(AbiParam::new(clif_ty(f.vars[p.0 as usize])));
     }
     if let Some(r) = f.ret {
-        sig.returns
-            .push(AbiParam::new(clif_ty(r).expect("supported")));
+        sig.returns.push(AbiParam::new(clif_ty(r)));
     }
     sig
 }
 
-/// Compiles every compilable function of `prog` to native code.
-pub fn compile(prog: &mir::Program) -> Result<NativeCode, JitError> {
+/// Compiles every compilable function of `prog` to native code that calls
+/// the runtime through `rt`.
+pub fn compile(prog: &mir::Program, rt: &HelperTable) -> Result<NativeCode, JitError> {
     let ok = compilable(prog);
     let mut flags = settings::builder();
     let set = |b: &mut settings::Builder, k: &str, v: &str| {
@@ -173,6 +166,9 @@ pub fn compile(prog: &mir::Program) -> Result<NativeCode, JitError> {
     builder.symbol("tsl_fmodf", rt_fmodf as *const u8);
     builder.symbol("tsl_f64_to_i32", rt_f64_to_i32 as *const u8);
     builder.symbol("tsl_f64_to_i64", rt_f64_to_i64 as *const u8);
+    for &h in Helper::ALL {
+        builder.symbol(h.symbol(), rt.get(h));
+    }
     let mut module = JITModule::new(builder);
 
     let mut helper = |name: &str, params: &[types::Type], ret: types::Type| {
@@ -189,7 +185,21 @@ pub fn compile(prog: &mir::Program) -> Result<NativeCode, JitError> {
         fmodf: helper("tsl_fmodf", &[types::F32, types::F32], types::F32)?,
         f64_to_i32: helper("tsl_f64_to_i32", &[types::F64], types::I32)?,
         f64_to_i64: helper("tsl_f64_to_i64", &[types::F64], types::I64)?,
+        rt: Vec::new(),
     };
+    let mut helpers = helpers;
+    for &h in Helper::ALL {
+        let mut sig = Signature::new(call_conv);
+        sig.params
+            .extend(h.params().iter().map(|a| AbiParam::new(arg_ty(*a))));
+        if let Some(r) = h.ret() {
+            sig.returns.push(AbiParam::new(arg_ty(r)));
+        }
+        let id = module
+            .declare_function(h.symbol(), Linkage::Import, &sig)
+            .map_err(|e| JitError(format!("declaring {}: {e}", h.symbol())))?;
+        helpers.rt.push(id);
+    }
 
     // Declare all compiled functions first so they can call each other.
     let mut ids: HashMap<u32, FuncId> = HashMap::new();

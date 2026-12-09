@@ -4,13 +4,16 @@ use std::process::ExitCode;
 
 use ts_lite::{Error, Type, Vm};
 
-const USAGE: &str = "usage: tsl <run|check> [--no-jit] <file.ts>";
+const USAGE: &str = "usage: tsl <run|check> [--no-jit] [--jit-report] <file.ts>";
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let before = args.len();
     args.retain(|a| a != "--no-jit");
     let jit = args.len() == before;
+    let before = args.len();
+    args.retain(|a| a != "--jit-report");
+    let report = args.len() != before;
     let (cmd, path) = match args.as_slice() {
         [cmd, path] => (cmd.as_str(), path.as_str()),
         _ => {
@@ -26,7 +29,7 @@ fn main() -> ExitCode {
         }
     };
     match cmd {
-        "run" => run(path, &source, jit),
+        "run" => run(path, &source, jit, report),
         "check" => check(path, &source),
         _ => {
             eprintln!("{USAGE}");
@@ -48,9 +51,19 @@ fn new_vm(jit: bool) -> Vm {
     vm
 }
 
-fn run(path: &str, source: &str, jit: bool) -> ExitCode {
+fn run(path: &str, source: &str, jit: bool, report: bool) -> ExitCode {
     let mut vm = new_vm(jit);
-    match vm.load(path, source) {
+    let result = vm.load(path, source);
+    if report {
+        let (native, interpreted) = vm.function_tiers();
+        eprintln!("native ({}): {}", native.len(), native.join(", "));
+        eprintln!(
+            "interpreted ({}): {}",
+            interpreted.len(),
+            interpreted.join(", ")
+        );
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Compile { rendered, .. }) => {
             eprint!("{rendered}");

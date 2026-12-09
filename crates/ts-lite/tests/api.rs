@@ -111,6 +111,33 @@ fn deep_recursion_reports_range_error() {
 }
 
 #[test]
+fn deep_recursion_with_references_reports_range_error() {
+    // Native frames keep references on the shadow stack; running out of it
+    // is a stack overflow too.
+    let mut vm = Vm::new();
+    vm.load(
+        "deep.ts",
+        r#"
+export function down(s: string, n: i32): i32 {
+  const a = s + "x";
+  const b: string[] = [a, s];
+  return down(b[1], n + 1);
+}
+export function twice(s: string): string { const t = s + s; return t; }
+"#,
+    )
+    .unwrap();
+    let down = vm.get_func::<(String, i32), i32>("down").unwrap();
+    match down.call(&mut vm, ("".into(), 0)) {
+        Err(Error::Runtime(e)) => assert!(e.message.contains("call stack"), "{e}"),
+        other => panic!("expected stack overflow error, got {other:?}"),
+    }
+    // The shadow stack was unwound: the VM stays usable.
+    let twice = vm.get_func::<(String,), String>("twice").unwrap();
+    assert_eq!(twice.call(&mut vm, ("ab".into(),)).unwrap(), "abab");
+}
+
+#[test]
 fn garbage_is_collected_and_memory_stays_bounded() {
     let mut vm = Vm::with_config(ts_lite::VmConfig {
         gc: ts_lite::GcConfig {
@@ -186,12 +213,13 @@ export function negative(i: i32): number { const a = [1, 2]; return a[i]; }
 
 #[cfg(feature = "jit")]
 #[test]
-fn jit_compiles_numeric_functions_and_matches_the_interpreter() {
+fn jit_compiles_functions_and_matches_the_interpreter() {
     let src = r#"
 export function fib(n: i32): i32 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 export function hypot(x: number, y: number): number { return (x * x + y * y) ** 0.5; }
 export function label(n: i32): string { return "n=" + n; }
 export function div(a: i32, b: i32): i32 { return a / b; }
+export function apply(n: i32): i32 { const f = (x: i32): i32 => x + n; return f(1); }
 "#;
     let run = |jit: bool| {
         let mut vm = Vm::with_config(ts_lite::VmConfig {
@@ -203,23 +231,28 @@ export function div(a: i32, b: i32): i32 { return a / b; }
         let hypot = vm.get_func::<(f64, f64), f64>("hypot").unwrap();
         let label = vm.get_func::<(i32,), String>("label").unwrap();
         let div = vm.get_func::<(i32, i32), i32>("div").unwrap();
+        let apply = vm.get_func::<(i32,), i32>("apply").unwrap();
         let out = (
             fib.call(&mut vm, (20,)).unwrap(),
             hypot.call(&mut vm, (3.0, 4.0)).unwrap(),
             label.call(&mut vm, (7,)).unwrap(),
             div.call(&mut vm, (i32::MIN, -1)).unwrap(),
             div.call(&mut vm, (1, 0)).unwrap_err().to_string(),
+            apply.call(&mut vm, (41,)).unwrap(),
         );
         (out, vm.native_functions())
     };
     let (interp, n0) = run(false);
     let (jit, n1) = run(true);
     assert_eq!(n0, 0);
-    // fib, hypot, div and the (empty) module body; `label` builds a
-    // string and stays interpreted.
-    assert_eq!(n1, 4);
+    // fib, hypot, label, div, the (empty) module body and the constructors
+    // of the prelude's error classes; `apply` and its closure stay
+    // interpreted.
+    assert_eq!(n1, 8);
     assert_eq!(interp, jit);
     assert_eq!(jit.0, 6765);
     assert_eq!(jit.1, 5.0);
+    assert_eq!(jit.2, "n=7");
     assert_eq!(jit.3, i32::MIN);
+    assert_eq!(jit.5, 42);
 }

@@ -1,21 +1,38 @@
 //! MIR to Cranelift IR.
+//!
+//! Reference variables (strings, arrays, objects, unions) live in Cranelift
+//! variables like all others, and every assignment is also written to the
+//! function's area of the shadow stack ([`VmCtx::roots`]), where the
+//! collector finds them. The collector does not move objects, so the copies
+//! in machine registers stay valid.
+//!
+//! [`VmCtx::roots`]: tsl_runtime::native::VmCtx::roots
 
 use std::collections::HashMap;
 
 use cranelift_codegen::ir::{
     self,
     condcodes::{FloatCC, IntCC},
-    types, BlockArg, InstBuilder, MemFlagsData, Value,
+    types, BlockArg, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Value,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Module};
-use tsl_mir::{self as mir, BinOp, CmpOp, Const, ConvOp, Inst, MTy, Terminator, UnOp};
-use tsl_runtime::native::{ctx_offset, pending};
+use tsl_mir::{
+    self as mir, BinOp, CmpOp, Const, ConvOp, ElemKind, Inst, MTy, PrimKind, Terminator, TypeTest,
+    UnOp,
+};
+use tsl_runtime::native::{ctx_offset, fail, pending, type_test as tt, Helper};
 
 use crate::{clif_ty, Helpers};
 
 const NO_ARGS: &[BlockArg] = &[];
+
+/// Byte offset of `aux` (the length of strings and arrays) in an object.
+const AUX: i32 = 4;
+/// Byte offset of the first byte of a string, of an array's buffer
+/// pointer, of the elements in a buffer, and of the value in a box.
+const BODY: i32 = 8;
 
 fn mem() -> MemFlagsData {
     MemFlagsData::trusted()
@@ -24,7 +41,7 @@ fn mem() -> MemFlagsData {
 /// Converts a raw 64-bit value to a typed value.
 fn from_raw(b: &mut FunctionBuilder<'_>, t: MTy, raw: Value) -> Value {
     match t {
-        MTy::I64 => raw,
+        MTy::I64 | MTy::Str | MTy::Ref => raw,
         MTy::I32 => b.ins().ireduce(types::I32, raw),
         MTy::Bool => b.ins().ireduce(types::I8, raw),
         MTy::F64 => b.ins().bitcast(types::F64, MemFlagsData::new(), raw),
@@ -32,7 +49,6 @@ fn from_raw(b: &mut FunctionBuilder<'_>, t: MTy, raw: Value) -> Value {
             let bits = b.ins().ireduce(types::I32, raw);
             b.ins().bitcast(types::F32, MemFlagsData::new(), bits)
         }
-        MTy::Str | MTy::Ref => unreachable!("references are not compiled"),
     }
 }
 
@@ -40,14 +56,13 @@ fn from_raw(b: &mut FunctionBuilder<'_>, t: MTy, raw: Value) -> Value {
 /// stores it: integers zero-extended, floats as bits).
 fn to_raw(b: &mut FunctionBuilder<'_>, t: MTy, v: Value) -> Value {
     match t {
-        MTy::I64 => v,
+        MTy::I64 | MTy::Str | MTy::Ref => v,
         MTy::I32 | MTy::Bool => b.ins().uextend(types::I64, v),
         MTy::F64 => b.ins().bitcast(types::I64, MemFlagsData::new(), v),
         MTy::F32 => {
             let bits = b.ins().bitcast(types::I32, MemFlagsData::new(), v);
             b.ins().uextend(types::I64, bits)
         }
-        MTy::Str | MTy::Ref => unreachable!("references are not compiled"),
     }
 }
 
@@ -59,10 +74,30 @@ fn zero(b: &mut FunctionBuilder<'_>, t: types::Type) -> Value {
     }
 }
 
+/// The runtime's index of a primitive kind (as in boxed primitives).
+fn prim_index(k: PrimKind) -> i64 {
+    match k {
+        PrimKind::F64 => 0,
+        PrimKind::F32 => 1,
+        PrimKind::I32 => 2,
+        PrimKind::I64 => 3,
+        PrimKind::U8 => 4,
+        PrimKind::Bool => 5,
+    }
+}
+
 struct Ctx<'a, 'b> {
     b: FunctionBuilder<'b>,
+    m: &'a mut JITModule,
+    h: &'a Helpers,
+    ids: &'a HashMap<u32, FuncId>,
     f: &'a mir::Function,
     vars: Vec<Variable>,
+    /// Byte offset of each reference variable in the frame's root area.
+    slots: Vec<Option<i32>>,
+    /// The frame's root area and the shadow stack top to restore when
+    /// returning (if the function has reference variables).
+    roots: Option<(Value, Value)>,
     blocks: Vec<ir::Block>,
     /// Returns a dummy value; used after an error was recorded.
     bail: ir::Block,
@@ -80,11 +115,41 @@ impl Ctx<'_, '_> {
 
     fn set(&mut self, v: mir::Var, x: Value) {
         self.b.def_var(self.vars[v.0 as usize], x);
+        if let (Some(off), Some((area, _))) = (self.slots[v.0 as usize], self.roots) {
+            self.b.ins().store(mem(), x, area, off);
+        }
+    }
+
+    /// The raw form of a variable's value.
+    fn get_raw(&mut self, v: mir::Var) -> Value {
+        let t = self.ty(v);
+        let x = self.get(v);
+        to_raw(&mut self.b, t, x)
+    }
+
+    /// Assigns a raw value to a variable of any type.
+    fn set_raw(&mut self, v: mir::Var, raw: Value) {
+        let t = self.ty(v);
+        let x = from_raw(&mut self.b, t, raw);
+        self.set(v, x);
+    }
+
+    fn i32c(&mut self, x: i64) -> Value {
+        self.b.ins().iconst(types::I32, x)
+    }
+
+    /// Restores the shadow stack top before leaving the function.
+    fn pop_roots(&mut self) {
+        if let Some((_, top)) = self.roots {
+            self.b
+                .ins()
+                .store(mem(), top, self.ctx, ctx_offset::ROOTS_TOP);
+        }
     }
 
     /// Records a pending error and leaves the function.
     fn fail(&mut self, code: u32) {
-        let c = self.b.ins().iconst(types::I32, code as i64);
+        let c = self.i32c(code as i64);
         self.b.ins().store(mem(), c, self.ctx, ctx_offset::PENDING);
         self.b.ins().jump(self.bail, NO_ARGS);
     }
@@ -100,6 +165,18 @@ impl Ctx<'_, '_> {
         self.b.switch_to_block(ok);
     }
 
+    /// When `cond` is set, calls helper `h` (which records an error) and
+    /// leaves the function.
+    fn fail_call(&mut self, cond: Value, h: Helper, args: &[Value]) {
+        let err = self.b.create_block();
+        let ok = self.b.create_block();
+        self.b.ins().brif(cond, err, NO_ARGS, ok, NO_ARGS);
+        self.b.switch_to_block(err);
+        self.rt(h, args);
+        self.b.ins().jump(self.bail, NO_ARGS);
+        self.b.switch_to_block(ok);
+    }
+
     /// Leaves the function if a callee recorded an error.
     fn check_pending(&mut self) {
         let p = self
@@ -111,10 +188,85 @@ impl Ctx<'_, '_> {
         self.b.switch_to_block(ok);
     }
 
-    fn call_helper(&mut self, module: &mut JITModule, id: FuncId, args: &[Value]) -> Value {
-        let fref = module.declare_func_in_func(id, self.b.func);
+    fn call_helper(&mut self, id: FuncId, args: &[Value]) -> Value {
+        let fref = self.m.declare_func_in_func(id, self.b.func);
         let call = self.b.ins().call(fref, args);
         self.b.inst_results(call)[0]
+    }
+
+    /// Calls a runtime helper; returns its result, if any.
+    fn rt(&mut self, h: Helper, args: &[Value]) -> Option<Value> {
+        let fref = self
+            .m
+            .declare_func_in_func(self.h.rt[h as usize], self.b.func);
+        let call = self.b.ins().call(fref, args);
+        self.b.inst_results(call).first().copied()
+    }
+
+    fn rt1(&mut self, h: Helper, args: &[Value]) -> Value {
+        self.rt(h, args).expect("helper result")
+    }
+
+    /// A helper's `I32` result as a boolean.
+    fn nonzero(&mut self, x: Value) -> Value {
+        self.b.ins().icmp_imm_s(IntCC::NotEqual, x, 0)
+    }
+
+    /// Stores raw values in a new stack array and returns its address.
+    fn raw_array(&mut self, vars: &[mir::Var]) -> Value {
+        let size = (vars.len().max(1) * 8) as u32;
+        let slot = self.b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            size,
+            3,
+        ));
+        for (i, v) in vars.iter().enumerate() {
+            let raw = self.get_raw(*v);
+            self.b
+                .ins()
+                .stack_store(types::I64, raw, slot, (i * 8) as i32);
+        }
+        self.b.ins().stack_addr(types::I64, slot, 0)
+    }
+
+    fn load_elem(&mut self, elem: ElemKind, addr: Value, off: i32) -> Value {
+        let ins = self.b.ins();
+        match elem {
+            ElemKind::U8 => ins.uload8(types::I32, mem(), addr, off),
+            ElemKind::Bool => ins.load(types::I8, mem(), addr, off),
+            ElemKind::I32 => ins.load(types::I32, mem(), addr, off),
+            ElemKind::F32 => ins.load(types::F32, mem(), addr, off),
+            ElemKind::F64 => ins.load(types::F64, mem(), addr, off),
+            ElemKind::I64 | ElemKind::Ref | ElemKind::NullableRef => {
+                ins.load(types::I64, mem(), addr, off)
+            }
+        }
+    }
+
+    fn store_elem(&mut self, elem: ElemKind, v: Value, addr: Value, off: i32) {
+        if elem == ElemKind::U8 {
+            self.b.ins().istore8(mem(), v, addr, off);
+        } else {
+            self.b.ins().store(mem(), v, addr, off);
+        }
+    }
+
+    /// Address of element `index` (an `I32` known to be in bounds), minus
+    /// the buffer header.
+    fn elem_addr(&mut self, arr: Value, index: Value, elem: ElemKind) -> Value {
+        let buf = self.b.ins().load(types::I64, mem(), arr, BODY);
+        let wide = self.b.ins().uextend(types::I64, index);
+        let off = self.b.ins().imul_imm_u(wide, elem.size() as i64);
+        self.b.ins().iadd(buf, off)
+    }
+
+    /// Whether `index` (an `I32`) is outside `0..length` of a string or
+    /// array.
+    fn out_of_bounds(&mut self, obj: Value, index: Value) -> Value {
+        let len = self.b.ins().load(types::I32, mem(), obj, AUX);
+        self.b
+            .ins()
+            .icmp(IntCC::UnsignedGreaterThanOrEqual, index, len)
     }
 }
 
@@ -134,43 +286,92 @@ pub(crate) fn function(
     b.switch_to_block(entry);
     let params: Vec<Value> = b.block_params(entry).to_vec();
     let ctx = params[0];
-    let vars: Vec<Variable> = f
-        .vars
-        .iter()
-        .map(|t| b.declare_var(clif_ty(*t).expect("supported")))
-        .collect();
+    let vars: Vec<Variable> = f.vars.iter().map(|t| b.declare_var(clif_ty(*t))).collect();
     for (i, v) in vars.iter().enumerate() {
         let x = if i < f.params.len() {
             params[i + 1]
         } else {
-            zero(&mut b, clif_ty(f.vars[i]).unwrap())
+            zero(&mut b, clif_ty(f.vars[i]))
         };
         b.def_var(*v, x);
     }
+    let mut n_roots: i32 = 0;
+    let slots: Vec<Option<i32>> = f
+        .vars
+        .iter()
+        .map(|t| {
+            t.is_ref().then(|| {
+                n_roots += 1;
+                (n_roots - 1) * 8
+            })
+        })
+        .collect();
     let blocks: Vec<ir::Block> = f.blocks.iter().map(|_| b.create_block()).collect();
     let bail = b.create_block();
     let mut c = Ctx {
         b,
+        m: module,
+        h: helpers,
+        ids,
         f,
         vars,
+        slots,
+        roots: None,
         blocks,
         bail,
         ctx,
     };
 
-    // Stack overflow check.
+    // The shadow stack top on entry is restored on every exit (including
+    // `bail`), so it is loaded before anything can fail.
+    let top = (n_roots > 0).then(|| {
+        c.b.ins()
+            .load(types::I32, mem(), ctx, ctx_offset::ROOTS_TOP)
+    });
+    if let Some(top) = top {
+        // The area is set below; only the top is used until then.
+        c.roots = Some((top, top));
+    }
+
+    // Stack overflow checks.
     let sp = c.b.ins().get_stack_pointer(types::I64);
     let limit =
         c.b.ins()
             .load(types::I64, mem(), ctx, ctx_offset::STACK_LIMIT);
     let low = c.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
     c.fail_if(low, pending::STACK_OVERFLOW);
+    if let Some(top) = top {
+        let cap =
+            c.b.ins()
+                .load(types::I32, mem(), ctx, ctx_offset::ROOTS_CAP);
+        let new_top = c.b.ins().iadd_imm_u(top, n_roots as i64);
+        let full = c.b.ins().icmp(IntCC::UnsignedGreaterThan, new_top, cap);
+        c.fail_if(full, pending::STACK_OVERFLOW);
+        c.b.ins().store(mem(), new_top, ctx, ctx_offset::ROOTS_TOP);
+        let base = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::ROOTS);
+        let wide = c.b.ins().uextend(types::I64, top);
+        let off = c.b.ins().imul_imm_u(wide, 8);
+        let area = c.b.ins().iadd(base, off);
+        c.roots = Some((area, top));
+        // Parameters go to their slots; other slots are cleared so the
+        // collector never sees stale values.
+        for (i, slot) in c.slots.clone().iter().enumerate() {
+            if let Some(off) = slot {
+                let x = if i < f.params.len() {
+                    params[i + 1]
+                } else {
+                    c.b.ins().iconst(types::I64, 0)
+                };
+                c.b.ins().store(mem(), x, area, *off);
+            }
+        }
+    }
     c.b.ins().jump(c.blocks[0], NO_ARGS);
 
     for (bi, block) in f.blocks.iter().enumerate() {
         c.b.switch_to_block(c.blocks[bi]);
         for inst in &block.insts {
-            translate_inst(&mut c, module, inst, ids, helpers);
+            translate_inst(&mut c, inst);
         }
         match &block.term {
             Terminator::Jump(t) => {
@@ -188,9 +389,11 @@ pub(crate) fn function(
             }
             Terminator::Return(Some(v)) => {
                 let x = c.get(*v);
+                c.pop_roots();
                 c.b.ins().return_(&[x]);
             }
             Terminator::Return(None) => {
+                c.pop_roots();
                 c.b.ins().return_(&[]);
             }
             Terminator::Unreachable => c.fail(pending::UNREACHABLE),
@@ -200,6 +403,7 @@ pub(crate) fn function(
 
     // Leaving because of an error: record this frame for the stack trace.
     c.b.switch_to_block(bail);
+    c.pop_roots();
     let len =
         c.b.ins()
             .load(types::I32, mem(), ctx, ctx_offset::TRACE_LEN);
@@ -215,7 +419,7 @@ pub(crate) fn function(
     let wide = c.b.ins().uextend(types::I64, len);
     let off = c.b.ins().imul_imm_u(wide, 4);
     let addr = c.b.ins().iadd(buf, off);
-    let id = c.b.ins().iconst(types::I32, index as i64);
+    let id = c.i32c(index as i64);
     c.b.ins().store(mem(), id, addr, 0);
     let next = c.b.ins().iadd_imm_u(len, 1);
     c.b.ins().store(mem(), next, ctx, ctx_offset::TRACE_LEN);
@@ -223,7 +427,7 @@ pub(crate) fn function(
     c.b.switch_to_block(done);
     match f.ret {
         Some(t) => {
-            let z = zero(&mut c.b, clif_ty(t).unwrap());
+            let z = zero(&mut c.b, clif_ty(t));
             c.b.ins().return_(&[z]);
         }
         None => {
@@ -231,25 +435,25 @@ pub(crate) fn function(
         }
     }
     c.b.seal_all_blocks();
-    c.b.finalize(module.target_config());
+    let config = c.m.target_config();
+    c.b.finalize(config);
 }
 
-fn translate_inst(
-    c: &mut Ctx<'_, '_>,
-    module: &mut JITModule,
-    inst: &Inst,
-    ids: &HashMap<u32, FuncId>,
-    helpers: &Helpers,
-) {
+fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
+    let ctx = c.ctx;
     match inst {
         Inst::Const { dst, value } => {
             let x = match *value {
                 Const::Bool(v) => c.b.ins().iconst(types::I8, v as i64),
-                Const::I32(v) => c.b.ins().iconst(types::I32, v as i64),
+                Const::I32(v) => c.i32c(v as i64),
                 Const::I64(v) => c.b.ins().iconst(types::I64, v),
                 Const::F32(v) => c.b.ins().f32const(v),
                 Const::F64(v) => c.b.ins().f64const(v),
-                Const::Str(_) | Const::Null => unreachable!("not compiled"),
+                Const::Null => c.b.ins().iconst(types::I64, 0),
+                Const::Str(s) => {
+                    let table = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::STRINGS);
+                    c.b.ins().load(types::I64, mem(), table, (s.0 * 8) as i32)
+                }
             };
             c.set(*dst, x);
         }
@@ -276,7 +480,7 @@ fn translate_inst(
         } => {
             let a = c.get(*lhs);
             let b = c.get(*rhs);
-            let r = binary(c, module, helpers, *op, *ty, a, b);
+            let r = binary(c, *op, *ty, a, b);
             c.set(*dst, r);
         }
         Inst::Compare {
@@ -288,58 +492,37 @@ fn translate_inst(
         } => {
             let a = c.get(*lhs);
             let b = c.get(*rhs);
-            let r = if matches!(ty, MTy::F64 | MTy::F32) {
-                let cc = match op {
-                    CmpOp::Eq => FloatCC::Equal,
-                    CmpOp::Ne => FloatCC::NotEqual,
-                    CmpOp::Lt => FloatCC::LessThan,
-                    CmpOp::Le => FloatCC::LessThanOrEqual,
-                    CmpOp::Gt => FloatCC::GreaterThan,
-                    CmpOp::Ge => FloatCC::GreaterThanOrEqual,
-                };
-                c.b.ins().fcmp(cc, a, b)
-            } else {
-                let cc = match op {
-                    CmpOp::Eq => IntCC::Equal,
-                    CmpOp::Ne => IntCC::NotEqual,
-                    CmpOp::Lt => IntCC::SignedLessThan,
-                    CmpOp::Le => IntCC::SignedLessThanOrEqual,
-                    CmpOp::Gt => IntCC::SignedGreaterThan,
-                    CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
-                };
-                c.b.ins().icmp(cc, a, b)
-            };
+            let r = compare(c, *op, *ty, a, b);
             c.set(*dst, r);
         }
         Inst::Convert { dst, op, src } => {
+            let t = c.ty(*src);
             let x = c.get(*src);
-            let r = convert(c, module, helpers, *op, x);
+            let r = convert(c, *op, t, x);
             c.set(*dst, r);
         }
+        Inst::Concat { dst, parts } => {
+            let addr = c.raw_array(parts);
+            let n = c.i32c(parts.len() as i64);
+            let s = c.rt1(Helper::Concat, &[ctx, addr, n]);
+            c.set(*dst, s);
+        }
         Inst::GlobalGet { dst, global } => {
-            let base =
-                c.b.ins()
-                    .load(types::I64, mem(), c.ctx, ctx_offset::GLOBALS);
+            let base = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::GLOBALS);
             let raw =
                 c.b.ins()
                     .load(types::I64, mem(), base, (*global * 8) as i32);
-            let t = c.ty(*dst);
-            let x = from_raw(&mut c.b, t, raw);
-            c.set(*dst, x);
+            c.set_raw(*dst, raw);
         }
         Inst::GlobalSet { global, src } => {
-            let t = c.ty(*src);
-            let x = c.get(*src);
-            let raw = to_raw(&mut c.b, t, x);
-            let base =
-                c.b.ins()
-                    .load(types::I64, mem(), c.ctx, ctx_offset::GLOBALS);
+            let raw = c.get_raw(*src);
+            let base = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::GLOBALS);
             c.b.ins().store(mem(), raw, base, (*global * 8) as i32);
         }
         Inst::Call { dst, func, args } => {
-            let id = ids[&func.0];
-            let fref = module.declare_func_in_func(id, c.b.func);
-            let mut vals = vec![c.ctx];
+            let id = c.ids[&func.0];
+            let fref = c.m.declare_func_in_func(id, c.b.func);
+            let mut vals = vec![ctx];
             for a in args {
                 vals.push(c.get(*a));
             }
@@ -350,32 +533,319 @@ fn translate_inst(
                 c.set(*d, r);
             }
         }
-        _ => unreachable!("not compiled: {inst:?}"),
+        Inst::CallHost { dst, host, args } => {
+            let addr = c.raw_array(args);
+            let h = c.i32c(*host as i64);
+            let n = c.i32c(args.len() as i64);
+            let r = c.rt1(Helper::CallHost, &[ctx, h, addr, n]);
+            c.check_pending();
+            if let Some(d) = dst {
+                c.set_raw(*d, r);
+            }
+        }
+        Inst::StrLen { dst, string } => {
+            let s = c.get(*string);
+            let len = c.b.ins().load(types::I32, mem(), s, AUX);
+            c.set(*dst, len);
+        }
+        Inst::StrByte { dst, string, index } => {
+            let s = c.get(*string);
+            let i = c.get(*index);
+            if c.ty(*index) == MTy::F64 {
+                let r = c.rt1(Helper::StrByte, &[ctx, s, i]);
+                c.check_pending();
+                c.set(*dst, r);
+            } else {
+                let oob = c.out_of_bounds(s, i);
+                let x = c.b.ins().fcvt_from_sint(types::F64, i);
+                c.fail_call(oob, Helper::StrByte, &[ctx, s, x]);
+                let wide = c.b.ins().uextend(types::I64, i);
+                let addr = c.b.ins().iadd(s, wide);
+                let r = c.b.ins().uload8(types::I32, mem(), addr, BODY);
+                c.set(*dst, r);
+            }
+        }
+        Inst::StrCharAt { dst, string, index } => {
+            let s = c.get(*string);
+            let i = c.get(*index);
+            let r = c.rt1(Helper::StrCharAt, &[ctx, s, i]);
+            c.check_pending();
+            c.set(*dst, r);
+        }
+        Inst::StrCharLen { dst, string, index } => {
+            let s = c.get(*string);
+            let i = c.get(*index);
+            let r = c.rt1(Helper::StrCharLen, &[ctx, s, i]);
+            c.check_pending();
+            c.set(*dst, r);
+        }
+        Inst::ToIndex { dst, src } => {
+            let x = c.get(*src);
+            let t = c.b.ins().trunc(x);
+            let whole = c.b.ins().fcmp(FloatCC::Equal, x, t);
+            let lo = c.b.ins().f64const(i32::MIN as f64);
+            let hi = c.b.ins().f64const(i32::MAX as f64);
+            let above = c.b.ins().fcmp(FloatCC::GreaterThanOrEqual, x, lo);
+            let below = c.b.ins().fcmp(FloatCC::LessThanOrEqual, x, hi);
+            let ok = c.b.ins().band(whole, above);
+            let ok = c.b.ins().band(ok, below);
+            let bad = c.b.ins().bxor_imm_u(ok, 1);
+            c.fail_call(bad, Helper::IndexFail, &[ctx, x]);
+            let r = c.b.ins().fcvt_to_sint(types::I32, x);
+            c.set(*dst, r);
+        }
+        Inst::ArrayNew { dst, elem, items } => {
+            let addr = c.raw_array(items);
+            let size = c.i32c(elem.size() as i64);
+            let is_ref = c.i32c(elem.is_ref() as i64);
+            let n = c.i32c(items.len() as i64);
+            let a = c.rt1(Helper::ArrayNew, &[ctx, size, is_ref, addr, n]);
+            c.set(*dst, a);
+        }
+        Inst::ArrayLen { dst, array } => {
+            let a = c.get(*array);
+            let len = c.b.ins().load(types::I32, mem(), a, AUX);
+            c.set(*dst, len);
+        }
+        Inst::ArrayGet {
+            dst,
+            array,
+            index,
+            elem,
+        } => {
+            let a = c.get(*array);
+            let i = c.get(*index);
+            let oob = c.out_of_bounds(a, i);
+            let wide = c.b.ins().sextend(types::I64, i);
+            c.fail_call(oob, Helper::ArrayIndexFail, &[ctx, a, wide]);
+            let addr = c.elem_addr(a, i, *elem);
+            let v = c.load_elem(*elem, addr, BODY);
+            c.set(*dst, v);
+        }
+        Inst::ArraySet {
+            array,
+            index,
+            value,
+            elem,
+        } => {
+            let a = c.get(*array);
+            let i = c.get(*index);
+            let v = c.get(*value);
+            let raw = c.get_raw(*value);
+            let oob = c.out_of_bounds(a, i);
+            let fast = c.b.create_block();
+            let slow = c.b.create_block();
+            let join = c.b.create_block();
+            c.b.ins().brif(oob, slow, NO_ARGS, fast, NO_ARGS);
+            c.b.switch_to_block(fast);
+            let addr = c.elem_addr(a, i, *elem);
+            c.store_elem(*elem, v, addr, BODY);
+            c.b.ins().jump(join, NO_ARGS);
+            c.b.switch_to_block(slow);
+            let wide = c.b.ins().sextend(types::I64, i);
+            c.rt(Helper::ArraySetSlow, &[ctx, a, wide, raw]);
+            c.check_pending();
+            c.b.ins().jump(join, NO_ARGS);
+            c.b.switch_to_block(join);
+        }
+        Inst::ArrayPush {
+            dst, array, value, ..
+        } => {
+            let a = c.get(*array);
+            let raw = c.get_raw(*value);
+            let len = c.rt1(Helper::ArrayPush, &[ctx, a, raw]);
+            if let Some(d) = dst {
+                c.set(*d, len);
+            }
+        }
+        Inst::ArrayPop { dst, array, .. } => {
+            let a = c.get(*array);
+            let raw = c.rt1(Helper::ArrayPop, &[ctx, a]);
+            c.check_pending();
+            c.set_raw(*dst, raw);
+        }
+        Inst::NewObject { dst, class } => {
+            let k = c.i32c(*class as i64);
+            let o = c.rt1(Helper::NewObject, &[ctx, k]);
+            c.set(*dst, o);
+        }
+        Inst::FieldGet {
+            dst,
+            object,
+            offset,
+            elem,
+        } => {
+            let o = c.get(*object);
+            let v = c.load_elem(*elem, o, *offset as i32);
+            if *elem == ElemKind::Ref {
+                let is_null = c.b.ins().icmp_imm_s(IntCC::Equal, v, 0);
+                let what = c.i32c(fail::UNINIT_FIELD as i64);
+                c.fail_call(is_null, Helper::Fail, &[ctx, what]);
+            }
+            c.set(*dst, v);
+        }
+        Inst::FieldSet {
+            object,
+            offset,
+            value,
+            elem,
+        } => {
+            let o = c.get(*object);
+            let v = c.get(*value);
+            c.store_elem(*elem, v, o, *offset as i32);
+        }
+        Inst::InstanceOf { dst, object, class } => {
+            let o = c.get(*object);
+            let k = c.i32c(*class as i64);
+            let r = c.rt1(Helper::InstanceOf, &[ctx, o, k]);
+            let r = c.nonzero(r);
+            c.set(*dst, r);
+        }
+        Inst::IfaceGet {
+            dst,
+            object,
+            iface,
+            member,
+        } => {
+            let o = c.get(*object);
+            let i = c.i32c(*iface as i64);
+            let mbr = c.i32c(*member as i64);
+            let raw = c.rt1(Helper::IfaceGet, &[ctx, o, i, mbr]);
+            c.check_pending();
+            c.set_raw(*dst, raw);
+        }
+        Inst::IfaceSet {
+            object,
+            iface,
+            member,
+            value,
+        } => {
+            let o = c.get(*object);
+            let i = c.i32c(*iface as i64);
+            let mbr = c.i32c(*member as i64);
+            let raw = c.get_raw(*value);
+            c.rt(Helper::IfaceSet, &[ctx, o, i, mbr, raw]);
+            c.check_pending();
+        }
+        Inst::BoxNew { dst, is_ref } => {
+            let r = c.i32c(*is_ref as i64);
+            let b = c.rt1(Helper::BoxNew, &[ctx, r]);
+            c.set(*dst, b);
+        }
+        Inst::BoxGet { dst, boxed } | Inst::UnboxPrim { dst, src: boxed } => {
+            let b = c.get(*boxed);
+            let raw = c.b.ins().load(types::I64, mem(), b, BODY);
+            c.set_raw(*dst, raw);
+        }
+        Inst::BoxSet { boxed, value } => {
+            let b = c.get(*boxed);
+            let raw = c.get_raw(*value);
+            c.b.ins().store(mem(), raw, b, BODY);
+        }
+        Inst::BoxPrim { dst, kind, src } => {
+            let k = c.i32c(prim_index(*kind));
+            let raw = c.get_raw(*src);
+            let b = c.rt1(Helper::BoxPrim, &[ctx, k, raw]);
+            c.set(*dst, b);
+        }
+        Inst::TypeTest { dst, src, test } => {
+            let v = c.get(*src);
+            let (code, arg) = match *test {
+                TypeTest::Null => (tt::NULL, 0),
+                TypeTest::Prim(k) => (tt::PRIM, prim_index(k)),
+                TypeTest::Str => (tt::STR, 0),
+                TypeTest::Array => (tt::ARRAY, 0),
+                TypeTest::Function => (tt::FUNCTION, 0),
+                TypeTest::Class(k) => (tt::CLASS, k as i64),
+                TypeTest::Object => (tt::OBJECT, 0),
+            };
+            let code = c.i32c(code as i64);
+            let arg = c.i32c(arg);
+            let r = c.rt1(Helper::TypeTest, &[ctx, v, code, arg]);
+            let r = c.nonzero(r);
+            c.set(*dst, r);
+        }
+        Inst::TypeOf { dst, src } => {
+            let v = c.get(*src);
+            let s = c.rt1(Helper::TypeOf, &[ctx, v]);
+            c.set(*dst, s);
+        }
+        Inst::ValueEq {
+            dst,
+            lhs,
+            rhs,
+            equal,
+        } => {
+            let a = c.get(*lhs);
+            let b = c.get(*rhs);
+            let r = c.rt1(Helper::ValueEq, &[ctx, a, b]);
+            let cc = if *equal {
+                IntCC::NotEqual
+            } else {
+                IntCC::Equal
+            };
+            let r = c.b.ins().icmp_imm_s(cc, r, 0);
+            c.set(*dst, r);
+        }
+        Inst::CheckNonNull { src } => {
+            let v = c.get(*src);
+            let is_null = c.b.ins().icmp_imm_s(IntCC::Equal, v, 0);
+            let what = c.i32c(fail::NULL as i64);
+            c.fail_call(is_null, Helper::Fail, &[ctx, what]);
+        }
+        Inst::CallVirtual { .. }
+        | Inst::CallIface { .. }
+        | Inst::CaptureGet { .. }
+        | Inst::NewClosure { .. }
+        | Inst::CallClosure { .. } => unreachable!("not compiled: {inst:?}"),
     }
 }
 
-fn binary(
-    c: &mut Ctx<'_, '_>,
-    module: &mut JITModule,
-    helpers: &Helpers,
-    op: BinOp,
-    ty: MTy,
-    a: Value,
-    b: Value,
-) -> Value {
+fn compare(c: &mut Ctx<'_, '_>, op: CmpOp, ty: MTy, a: Value, b: Value) -> Value {
+    let int_cc = match op {
+        CmpOp::Eq => IntCC::Equal,
+        CmpOp::Ne => IntCC::NotEqual,
+        CmpOp::Lt => IntCC::SignedLessThan,
+        CmpOp::Le => IntCC::SignedLessThanOrEqual,
+        CmpOp::Gt => IntCC::SignedGreaterThan,
+        CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
+    };
+    match ty {
+        MTy::F64 | MTy::F32 => {
+            let cc = match op {
+                CmpOp::Eq => FloatCC::Equal,
+                CmpOp::Ne => FloatCC::NotEqual,
+                CmpOp::Lt => FloatCC::LessThan,
+                CmpOp::Le => FloatCC::LessThanOrEqual,
+                CmpOp::Gt => FloatCC::GreaterThan,
+                CmpOp::Ge => FloatCC::GreaterThanOrEqual,
+            };
+            c.b.ins().fcmp(cc, a, b)
+        }
+        MTy::Str => {
+            let ord = c.rt1(Helper::StrCmp, &[a, b]);
+            c.b.ins().icmp_imm_s(int_cc, ord, 0)
+        }
+        // References compare by identity.
+        _ => c.b.ins().icmp(int_cc, a, b),
+    }
+}
+
+fn binary(c: &mut Ctx<'_, '_>, op: BinOp, ty: MTy, a: Value, b: Value) -> Value {
     let float = matches!(ty, MTy::F64 | MTy::F32);
+    let h = c.h;
     match op {
         BinOp::Add if float => c.b.ins().fadd(a, b),
         BinOp::Sub if float => c.b.ins().fsub(a, b),
         BinOp::Mul if float => c.b.ins().fmul(a, b),
         BinOp::Div if float => c.b.ins().fdiv(a, b),
-        BinOp::Rem if ty == MTy::F64 => c.call_helper(module, helpers.fmod, &[a, b]),
-        BinOp::Rem if ty == MTy::F32 => c.call_helper(module, helpers.fmodf, &[a, b]),
-        BinOp::Pow if ty == MTy::F64 => c.call_helper(module, helpers.pow, &[a, b]),
+        BinOp::Rem if ty == MTy::F64 => c.call_helper(h.fmod, &[a, b]),
+        BinOp::Rem if ty == MTy::F32 => c.call_helper(h.fmodf, &[a, b]),
+        BinOp::Pow if ty == MTy::F64 => c.call_helper(h.pow, &[a, b]),
         BinOp::Pow if ty == MTy::F32 => {
             let a64 = c.b.ins().fpromote(types::F64, a);
             let b64 = c.b.ins().fpromote(types::F64, b);
-            let r = c.call_helper(module, helpers.pow, &[a64, b64]);
+            let r = c.call_helper(h.pow, &[a64, b64]);
             c.b.ins().fdemote(types::F32, r)
         }
         BinOp::Add => c.b.ins().iadd(a, b),
@@ -391,7 +861,7 @@ fn binary(
                 pending::REM_ZERO
             };
             c.fail_if(is_zero, code);
-            let int_ty = clif_ty(ty).unwrap();
+            let int_ty = clif_ty(ty);
             let is_m1 = c.b.ins().icmp_imm_s(IntCC::Equal, b, -1);
             let one = c.b.ins().iconst(int_ty, 1);
             let safe = c.b.ins().select(is_m1, one, b);
@@ -415,51 +885,63 @@ fn binary(
     }
 }
 
-fn convert(
-    c: &mut Ctx<'_, '_>,
-    module: &mut JITModule,
-    helpers: &Helpers,
-    op: ConvOp,
-    x: Value,
-) -> Value {
-    macro_rules! ins {
-        ($c:expr) => {
-            $c.b.ins()
-        };
-    }
+fn convert(c: &mut Ctx<'_, '_>, op: ConvOp, src_ty: MTy, x: Value) -> Value {
+    let ctx = c.ctx;
+    let h = c.h;
+    let prim_to_str = |c: &mut Ctx<'_, '_>, kind: i64| {
+        let raw = to_raw(&mut c.b, src_ty, x);
+        let k = c.i32c(kind);
+        c.rt1(Helper::PrimToStr, &[ctx, k, raw])
+    };
     match op {
-        ConvOp::I32ToI64 => ins!(c).sextend(types::I64, x),
-        ConvOp::I32ToF32 => ins!(c).fcvt_from_sint(types::F32, x),
-        ConvOp::I32ToF64 => ins!(c).fcvt_from_sint(types::F64, x),
-        ConvOp::I64ToI32 => ins!(c).ireduce(types::I32, x),
-        ConvOp::I64ToF32 => ins!(c).fcvt_from_sint(types::F32, x),
-        ConvOp::I64ToF64 => ins!(c).fcvt_from_sint(types::F64, x),
-        ConvOp::F32ToF64 => ins!(c).fpromote(types::F64, x),
-        ConvOp::F64ToF32 => ins!(c).fdemote(types::F32, x),
-        ConvOp::F64ToI32 => c.call_helper(module, helpers.f64_to_i32, &[x]),
-        ConvOp::F64ToI64 => c.call_helper(module, helpers.f64_to_i64, &[x]),
+        ConvOp::I32ToI64 => c.b.ins().sextend(types::I64, x),
+        ConvOp::I32ToF32 => c.b.ins().fcvt_from_sint(types::F32, x),
+        ConvOp::I32ToF64 => c.b.ins().fcvt_from_sint(types::F64, x),
+        ConvOp::I64ToI32 => c.b.ins().ireduce(types::I32, x),
+        ConvOp::I64ToF32 => c.b.ins().fcvt_from_sint(types::F32, x),
+        ConvOp::I64ToF64 => c.b.ins().fcvt_from_sint(types::F64, x),
+        ConvOp::F32ToF64 => c.b.ins().fpromote(types::F64, x),
+        ConvOp::F64ToF32 => c.b.ins().fdemote(types::F32, x),
+        ConvOp::F64ToI32 => c.call_helper(h.f64_to_i32, &[x]),
+        ConvOp::F64ToI64 => c.call_helper(h.f64_to_i64, &[x]),
         ConvOp::F32ToI32 => {
-            let d = ins!(c).fpromote(types::F64, x);
-            c.call_helper(module, helpers.f64_to_i32, &[d])
+            let d = c.b.ins().fpromote(types::F64, x);
+            c.call_helper(h.f64_to_i32, &[d])
         }
         ConvOp::F32ToI64 => {
-            let d = ins!(c).fpromote(types::F64, x);
-            c.call_helper(module, helpers.f64_to_i64, &[d])
+            let d = c.b.ins().fpromote(types::F64, x);
+            c.call_helper(h.f64_to_i64, &[d])
         }
-        ConvOp::U32ToF64 => ins!(c).fcvt_from_uint(types::F64, x),
-        ConvOp::WrapU8 => ins!(c).band_imm_u(x, 0xff),
-        ConvOp::BoolToI32 => ins!(c).uextend(types::I32, x),
-        ConvOp::I32ToBool | ConvOp::I64ToBool => ins!(c).icmp_imm_s(IntCC::NotEqual, x, 0),
+        ConvOp::U32ToF64 => c.b.ins().fcvt_from_uint(types::F64, x),
+        ConvOp::WrapU8 => c.b.ins().band_imm_u(x, 0xff),
+        ConvOp::BoolToI32 => c.b.ins().uextend(types::I32, x),
+        ConvOp::I32ToBool | ConvOp::I64ToBool | ConvOp::RefToBool => {
+            c.b.ins().icmp_imm_s(IntCC::NotEqual, x, 0)
+        }
         ConvOp::F64ToBool | ConvOp::F32ToBool => {
             let z = if op == ConvOp::F64ToBool {
-                ins!(c).f64const(0.0)
+                c.b.ins().f64const(0.0)
             } else {
-                ins!(c).f32const(0.0)
+                c.b.ins().f32const(0.0)
             };
             // Ordered "not equal": false for NaN.
-            ins!(c).fcmp(FloatCC::OrderedNotEqual, x, z)
+            c.b.ins().fcmp(FloatCC::OrderedNotEqual, x, z)
         }
-        other => unreachable!("not compiled: {other:?}"),
+        ConvOp::StrToBool => {
+            let len = c.b.ins().load(types::I32, mem(), x, AUX);
+            c.b.ins().icmp_imm_s(IntCC::NotEqual, len, 0)
+        }
+        ConvOp::UnionToBool => {
+            let r = c.rt1(Helper::UnionTruthy, &[ctx, x]);
+            c.nonzero(r)
+        }
+        ConvOp::UnionToStr => c.rt1(Helper::UnionToStr, &[ctx, x]),
+        ConvOp::StrToF64 => c.rt1(Helper::StrToF64, &[x]),
+        ConvOp::F64ToStr => prim_to_str(c, 0),
+        ConvOp::F32ToStr => prim_to_str(c, 1),
+        ConvOp::I32ToStr => prim_to_str(c, 2),
+        ConvOp::I64ToStr => prim_to_str(c, 3),
+        ConvOp::BoolToStr => prim_to_str(c, 5),
     }
 }
 

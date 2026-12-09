@@ -18,6 +18,17 @@ pub struct VmCtx {
     pub trace: *mut u32,
     pub trace_len: u32,
     pub trace_cap: u32,
+    /// The program's string constants.
+    pub strings: *const u64,
+    /// The shadow stack of GC roots of native frames: each native frame
+    /// keeps its reference variables in `roots[top..top + n]` and restores
+    /// `roots_top` when it returns. The collector scans `roots[..top]`.
+    pub roots: *mut u64,
+    pub roots_top: u32,
+    pub roots_cap: u32,
+    /// The runtime state behind the helper functions (owned by the
+    /// interpreter).
+    pub env: *mut std::ffi::c_void,
 }
 
 impl Default for VmCtx {
@@ -30,6 +41,11 @@ impl Default for VmCtx {
             trace: std::ptr::null_mut(),
             trace_len: 0,
             trace_cap: 0,
+            strings: std::ptr::null(),
+            roots: std::ptr::null_mut(),
+            roots_top: 0,
+            roots_cap: 0,
+            env: std::ptr::null_mut(),
         }
     }
 }
@@ -42,6 +58,11 @@ pub mod ctx_offset {
     pub const TRACE: i32 = 24;
     pub const TRACE_LEN: i32 = 32;
     pub const TRACE_CAP: i32 = 36;
+    pub const STRINGS: i32 = 40;
+    pub const ROOTS: i32 = 48;
+    pub const ROOTS_TOP: i32 = 56;
+    pub const ROOTS_CAP: i32 = 60;
+    pub const ENV: i32 = 64;
 
     use std::mem::offset_of;
 
@@ -53,6 +74,11 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, trace) == TRACE as usize);
         assert!(offset_of!(VmCtx, trace_len) == TRACE_LEN as usize);
         assert!(offset_of!(VmCtx, trace_cap) == TRACE_CAP as usize);
+        assert!(offset_of!(VmCtx, strings) == STRINGS as usize);
+        assert!(offset_of!(VmCtx, roots) == ROOTS as usize);
+        assert!(offset_of!(VmCtx, roots_top) == ROOTS_TOP as usize);
+        assert!(offset_of!(VmCtx, roots_cap) == ROOTS_CAP as usize);
+        assert!(offset_of!(VmCtx, env) == ENV as usize);
     };
 }
 
@@ -63,6 +89,129 @@ pub mod pending {
     pub const REM_ZERO: u32 = 2;
     pub const STACK_OVERFLOW: u32 = 3;
     pub const UNREACHABLE: u32 = 4;
+    /// A runtime helper stored the error in its environment.
+    pub const ERROR: u32 = 5;
+}
+
+/// A parameter or result type of a runtime helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arg {
+    /// 64 bits: the context, references, raw values, `i64`.
+    Ptr,
+    I32,
+    F64,
+}
+
+macro_rules! helpers {
+    ($($(#[$doc:meta])* $name:ident = $sym:literal ($($p:ident),*) -> $r:ident;)*) => {
+        /// Runtime functions called by native code. The first parameter of
+        /// most is the [`VmCtx`]. Helpers that can fail set
+        /// [`VmCtx::pending`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum Helper {
+            $($(#[$doc])* $name,)*
+        }
+
+        impl Helper {
+            pub const ALL: &'static [Helper] = &[$(Helper::$name),*];
+
+            pub fn symbol(self) -> &'static str {
+                match self {
+                    $(Helper::$name => $sym,)*
+                }
+            }
+
+            pub fn params(self) -> &'static [Arg] {
+                match self {
+                    $(Helper::$name => &[$(Arg::$p),*],)*
+                }
+            }
+
+            pub fn ret(self) -> Option<Arg> {
+                match self {
+                    $(Helper::$name => helpers!(@ret $r),)*
+                }
+            }
+        }
+    };
+    (@ret Void) => { None };
+    (@ret $t:ident) => { Some(Arg::$t) };
+}
+
+helpers! {
+    /// `(ctx, parts: *const u64, n) -> string`
+    Concat = "tsl_concat"(Ptr, Ptr, I32) -> Ptr;
+    /// `(ctx, prim kind, raw) -> string`
+    PrimToStr = "tsl_prim_to_str"(Ptr, I32, Ptr) -> Ptr;
+    UnionToStr = "tsl_union_to_str"(Ptr, Ptr) -> Ptr;
+    UnionTruthy = "tsl_union_truthy"(Ptr, Ptr) -> I32;
+    StrToF64 = "tsl_str_to_f64"(Ptr) -> F64;
+    /// Byte-wise comparison: -1, 0 or 1.
+    StrCmp = "tsl_str_cmp"(Ptr, Ptr) -> I32;
+    /// `(ctx, s, index)`; fails out of range.
+    StrCharAt = "tsl_str_char_at"(Ptr, Ptr, I32) -> Ptr;
+    StrCharLen = "tsl_str_char_len"(Ptr, Ptr, I32) -> I32;
+    /// `(ctx, s, index)`; fails out of range or for a non-integer index.
+    StrByte = "tsl_str_byte"(Ptr, Ptr, F64) -> I32;
+    /// Records the error for an invalid array index (`ToIndex`).
+    IndexFail = "tsl_index_fail"(Ptr, F64) -> Void;
+    /// `(ctx, elem size, elem is ref, items: *const u64, n) -> array`
+    ArrayNew = "tsl_array_new"(Ptr, I32, I32, Ptr, I32) -> Ptr;
+    /// Records an out-of-range error: `(ctx, array, index)`.
+    ArrayIndexFail = "tsl_array_index_fail"(Ptr, Ptr, Ptr) -> Void;
+    /// A write outside `0..length`: appends at `length`, fails otherwise.
+    ArraySetSlow = "tsl_array_set_slow"(Ptr, Ptr, Ptr, Ptr) -> Void;
+    /// Returns the new length.
+    ArrayPush = "tsl_array_push"(Ptr, Ptr, Ptr) -> I32;
+    /// Fails on an empty array.
+    ArrayPop = "tsl_array_pop"(Ptr, Ptr) -> Ptr;
+    NewObject = "tsl_new_object"(Ptr, I32) -> Ptr;
+    /// Records a [`fail`] error.
+    Fail = "tsl_fail"(Ptr, I32) -> Void;
+    /// `(ctx, object, class) -> bool`
+    InstanceOf = "tsl_instance_of"(Ptr, Ptr, I32) -> I32;
+    /// `(ctx, object, iface, member) -> raw`
+    IfaceGet = "tsl_iface_get"(Ptr, Ptr, I32, I32) -> Ptr;
+    IfaceSet = "tsl_iface_set"(Ptr, Ptr, I32, I32, Ptr) -> Void;
+    /// `(ctx, is_ref) -> box`
+    BoxNew = "tsl_box_new"(Ptr, I32) -> Ptr;
+    /// `(ctx, prim kind, raw) -> boxed primitive`
+    BoxPrim = "tsl_box_prim"(Ptr, I32, Ptr) -> Ptr;
+    /// `(ctx, value, test, class) -> bool`; see [`type_test`].
+    TypeTest = "tsl_type_test"(Ptr, Ptr, I32, I32) -> I32;
+    TypeOf = "tsl_type_of"(Ptr, Ptr) -> Ptr;
+    /// `(ctx, a, b) -> bool`
+    ValueEq = "tsl_value_eq"(Ptr, Ptr, Ptr) -> I32;
+    /// `(ctx, host, args: *const u64, n) -> raw`
+    CallHost = "tsl_call_host"(Ptr, I32, Ptr, I32) -> Ptr;
+}
+
+/// Errors recorded by [`Helper::Fail`].
+pub mod fail {
+    pub const UNINIT_FIELD: u32 = 0;
+    pub const NULL: u32 = 1;
+}
+
+/// Codes of [`Helper::TypeTest`] (the class or primitive kind is passed
+/// separately).
+pub mod type_test {
+    pub const NULL: u32 = 0;
+    pub const PRIM: u32 = 1;
+    pub const STR: u32 = 2;
+    pub const ARRAY: u32 = 3;
+    pub const FUNCTION: u32 = 4;
+    pub const CLASS: u32 = 5;
+    pub const OBJECT: u32 = 6;
+}
+
+/// Addresses of the runtime helpers, indexed by [`Helper`].
+#[derive(Debug, Clone)]
+pub struct HelperTable(pub Vec<*const u8>);
+
+impl HelperTable {
+    pub fn get(&self, h: Helper) -> *const u8 {
+        self.0[h as usize]
+    }
 }
 
 /// Entry point of a natively compiled function: takes the context and
