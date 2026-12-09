@@ -57,6 +57,10 @@ pub struct Options {
     /// Compile functions to native code when possible (requires the `jit`
     /// feature of `ts-lite`; ignored otherwise).
     pub jit: bool,
+    /// Chooses the functions to compile by index and name (all when not
+    /// set); the others are interpreted. For testing calls between native
+    /// and interpreted code.
+    pub jit_select: Option<fn(u32, &str) -> bool>,
 }
 
 impl Default for Options {
@@ -65,6 +69,7 @@ impl Default for Options {
             gc: GcConfig::default(),
             gc_stress: false,
             jit: true,
+            jit_select: None,
         }
     }
 }

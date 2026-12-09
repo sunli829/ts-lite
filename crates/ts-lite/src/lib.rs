@@ -158,7 +158,7 @@ impl Vm {
         self.warnings = compiled.warnings;
         let hosts = std::mem::take(&mut self.host_fns);
         let native = if self.config.jit {
-            compile_native(&compiled.mir)
+            compile_native(&compiled.mir, self.config.jit_select)
         } else {
             None
         };
@@ -253,11 +253,22 @@ impl<A: Args, R: Ret> TypedFunc<A, R> {
 /// Compiles native code; falls back to interpreting everything when the
 /// JIT is unavailable on this platform or fails.
 #[cfg(feature = "jit")]
-fn compile_native(mir: &tsl_mir::Program) -> Option<tsl_runtime::native::NativeCode> {
-    tsl_jit::compile(mir, &tsl_interp::helper_table()).ok()
+fn compile_native(
+    mir: &tsl_mir::Program,
+    select: Option<fn(u32, &str) -> bool>,
+) -> Option<tsl_runtime::native::NativeCode> {
+    let all = |_: u32, _: &str| true;
+    let select: &dyn Fn(u32, &str) -> bool = match &select {
+        Some(f) => f,
+        None => &all,
+    };
+    tsl_jit::compile(mir, &tsl_interp::helper_table(), select).ok()
 }
 
 #[cfg(not(feature = "jit"))]
-fn compile_native(_: &tsl_mir::Program) -> Option<tsl_runtime::native::NativeCode> {
+fn compile_native(
+    _: &tsl_mir::Program,
+    _: Option<fn(u32, &str) -> bool>,
+) -> Option<tsl_runtime::native::NativeCode> {
     None
 }

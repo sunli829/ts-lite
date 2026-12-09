@@ -1,13 +1,12 @@
 //! Native code generation with Cranelift (design doc 5.3).
 //!
-//! This version compiles every function without exception handlers and
-//! `throw`; the others stay interpreted. Calls to interpreted functions and
-//! dynamically dispatched calls go through runtime helpers, which may run
-//! the interpreter. Strings, arrays, objects and unions
-//! are handled inline or by runtime helpers provided by the interpreter
-//! ([`HelperTable`]). Native functions use the platform calling convention
-//! with the [`VmCtx`](tsl_runtime::native::VmCtx) pointer as their first
-//! parameter; errors are reported through
+//! Every function is compiled. Calls to interpreted functions (when a
+//! function could not be compiled) and dynamically dispatched calls go
+//! through runtime helpers, which may run the interpreter. Strings, arrays,
+//! objects and unions are handled inline or by runtime helpers provided by the
+//! interpreter ([`HelperTable`]). Native functions use the platform calling
+//! convention with the [`VmCtx`](tsl_runtime::native::VmCtx) pointer as their
+//! first parameter; errors are reported through
 //! [`VmCtx::pending`](tsl_runtime::native::VmCtx::pending) and every caller
 //! returns as soon as it sees one. A trampoline per function adapts the
 //! interpreter's raw-value calling convention.
@@ -84,17 +83,11 @@ fn arg_ty(a: Arg) -> types::Type {
     }
 }
 
-/// Whether a function only uses what this version compiles.
-fn supported(f: &mir::Function) -> bool {
-    f.blocks
-        .iter()
-        .all(|b| b.handler.is_none() && !matches!(b.term, Terminator::Throw(_)))
-}
-
-/// Compiled functions that may call the interpreter (directly, through a
-/// dynamically dispatched call, or through a compiled callee that may).
-/// Their frames are recorded on the frame stack for stack traces.
-fn reentrant(prog: &mir::Program, ok: &[bool]) -> Vec<bool> {
+/// Compiled functions whose frames are recorded on the frame stack, so that
+/// errors created while they are active get complete stack traces: those
+/// that handle or throw errors, may call the interpreter (directly or
+/// through a dynamically dispatched call), or call such a function.
+fn on_frame_stack(prog: &mir::Program, ok: &[bool]) -> Vec<bool> {
     fn insts(f: &mir::Function) -> impl Iterator<Item = &Inst> {
         f.blocks.iter().flat_map(|b| &b.insts)
     }
@@ -102,13 +95,18 @@ fn reentrant(prog: &mir::Program, ok: &[bool]) -> Vec<bool> {
         .funcs
         .iter()
         .map(|f| {
-            insts(f).any(|i| match i {
-                Inst::CallVirtual { .. } | Inst::CallIface { .. } | Inst::CallClosure { .. } => {
-                    true
-                }
-                Inst::Call { func, .. } => !ok[func.0 as usize],
-                _ => false,
-            })
+            let handles = f
+                .blocks
+                .iter()
+                .any(|b| b.handler.is_some() || matches!(b.term, Terminator::Throw(_)));
+            handles
+                || insts(f).any(|i| match i {
+                    Inst::CallVirtual { .. }
+                    | Inst::CallIface { .. }
+                    | Inst::CallClosure { .. } => true,
+                    Inst::Call { func, .. } => !ok[func.0 as usize],
+                    _ => false,
+                })
         })
         .collect();
     loop {
@@ -143,11 +141,20 @@ fn signature(call_conv: CallConv, f: &mir::Function) -> Signature {
     sig
 }
 
-/// Compiles every compilable function of `prog` to native code that calls
-/// the runtime through `rt`.
-pub fn compile(prog: &mir::Program, rt: &HelperTable) -> Result<NativeCode, JitError> {
-    let ok: Vec<bool> = prog.funcs.iter().map(supported).collect();
-    let reenter = reentrant(prog, &ok);
+/// Compiles the functions of `prog` that `select` chooses (by index and
+/// name) to native code that calls the runtime through `rt`.
+pub fn compile(
+    prog: &mir::Program,
+    rt: &HelperTable,
+    select: &dyn Fn(u32, &str) -> bool,
+) -> Result<NativeCode, JitError> {
+    let ok: Vec<bool> = prog
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| select(i as u32, &f.name))
+        .collect();
+    let reenter = on_frame_stack(prog, &ok);
     let mut flags = settings::builder();
     let set = |b: &mut settings::Builder, k: &str, v: &str| {
         b.set(k, v)

@@ -102,8 +102,12 @@ struct Ctx<'a, 'b> {
     /// records itself there).
     ftop: Option<Value>,
     blocks: Vec<ir::Block>,
-    /// Returns a dummy value; used after an error was recorded.
-    bail: ir::Block,
+    /// Where errors go from the current block: the block that returns
+    /// after an error was recorded (`bail`), or the landing
+    /// block of its exception handler.
+    err: ir::Block,
+    /// Landing blocks per (handler block, variable receiving the error).
+    landings: HashMap<(u32, u32), ir::Block>,
     ctx: Value,
 }
 
@@ -178,11 +182,11 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// Records a pending error and leaves the function.
+    /// Records a pending error and continues at the error target.
     fn fail(&mut self, code: u32) {
         let c = self.i32c(code as i64);
         self.b.ins().store(mem(), c, self.ctx, ctx_offset::PENDING);
-        self.b.ins().jump(self.bail, NO_ARGS);
+        self.b.ins().jump(self.err, NO_ARGS);
     }
 
     /// Branches to a fresh block that records `code` when `cond` is set;
@@ -197,25 +201,25 @@ impl Ctx<'_, '_> {
     }
 
     /// When `cond` is set, calls helper `h` (which records an error) and
-    /// leaves the function.
+    /// continues at the error target.
     fn fail_call(&mut self, cond: Value, h: Helper, args: &[Value]) {
         let err = self.b.create_block();
         let ok = self.b.create_block();
         self.b.ins().brif(cond, err, NO_ARGS, ok, NO_ARGS);
         self.b.switch_to_block(err);
         self.rt(h, args);
-        self.b.ins().jump(self.bail, NO_ARGS);
+        self.b.ins().jump(self.err, NO_ARGS);
         self.b.switch_to_block(ok);
     }
 
-    /// Leaves the function if a callee recorded an error.
+    /// Continues at the error target if a callee recorded an error.
     fn check_pending(&mut self) {
         let p = self
             .b
             .ins()
             .load(types::I32, mem(), self.ctx, ctx_offset::PENDING);
         let ok = self.b.create_block();
-        self.b.ins().brif(p, self.bail, NO_ARGS, ok, NO_ARGS);
+        self.b.ins().brif(p, self.err, NO_ARGS, ok, NO_ARGS);
         self.b.switch_to_block(ok);
     }
 
@@ -352,7 +356,8 @@ pub(crate) fn function(
         roots: None,
         ftop: None,
         blocks,
-        bail,
+        err: bail,
+        landings: HashMap::new(),
         ctx,
     };
 
@@ -425,6 +430,13 @@ pub(crate) fn function(
 
     for (bi, block) in f.blocks.iter().enumerate() {
         c.b.switch_to_block(c.blocks[bi]);
+        c.err = match block.handler {
+            Some((h, v)) => *c
+                .landings
+                .entry((h.0, v.0))
+                .or_insert_with(|| c.b.create_block()),
+            None => bail,
+        };
         for inst in &block.insts {
             translate_inst(&mut c, inst);
         }
@@ -452,8 +464,23 @@ pub(crate) fn function(
                 c.b.ins().return_(&[]);
             }
             Terminator::Unreachable => c.fail(pending::UNREACHABLE),
-            Terminator::Throw(_) => unreachable!("not compiled"),
+            Terminator::Throw(v) => {
+                let x = c.get(*v);
+                c.rt(Helper::Throw, &[ctx, x]);
+                c.b.ins().jump(c.err, NO_ARGS);
+            }
         }
+    }
+
+    // Exception handlers receive the error object.
+    let mut landings: Vec<_> = c.landings.iter().map(|(k, b)| (*k, *b)).collect();
+    landings.sort();
+    c.err = bail;
+    for ((handler, var), block) in landings {
+        c.b.switch_to_block(block);
+        let obj = c.rt1(Helper::Catch, &[ctx]);
+        c.set(mir::Var(var), obj);
+        c.b.ins().jump(c.blocks[handler as usize], NO_ARGS);
     }
 
     // Leaving because of an error: record this frame for the stack trace.

@@ -232,6 +232,9 @@ export function trace(): string {
     let run = |jit: bool| {
         let mut vm = Vm::with_config(ts_lite::VmConfig {
             jit,
+            // Interpret two functions to test calls between native and
+            // interpreted code.
+            jit_select: Some(|_, name| name != "safeDiv" && name != "trace"),
             ..ts_lite::VmConfig::default()
         });
         vm.load("jit.ts", src).unwrap();
@@ -274,8 +277,6 @@ export function trace(): string {
     ] {
         assert!(n1.iter().any(|n| n == f), "{f} is not compiled: {n1:?}");
     }
-    // Functions with exception handlers stay interpreted (and are called
-    // from native code).
     assert_eq!(i1, ["safeDiv", "trace"]);
     assert_eq!(interp, jit);
     assert_eq!(jit.0, 6765);

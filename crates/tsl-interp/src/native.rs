@@ -15,9 +15,10 @@ use tsl_runtime::{
 };
 
 use crate::{
-    array_index_error, char_at, collect, field, index_error, instance_of, itable,
-    native_stack_limit, no_itable, run, set_field, union_to_string, union_truthy, value_eq, HostCx,
-    HostFn, Outer, State, Unwind, MAX_REENTRIES, RED_ZONE, STACK_SEGMENT,
+    array_index_error, char_at, collect, field, fill_stack, has_stack, index_error, instance_of,
+    itable, make_error, native_stack_limit, no_itable, outer_names, run, set_field,
+    union_to_string, union_truthy, value_eq, HostCx, HostFn, Outer, State, Unwind, MAX_REENTRIES,
+    RED_ZONE, STACK_SEGMENT,
 };
 
 /// The interpreter state reachable from native code.
@@ -528,6 +529,68 @@ unsafe extern "C" fn new_closure(ctx: *mut VmCtx, func: u32, caps: *const u64, n
     }
 }
 
+/// Names of the frames from the innermost native frame on the frame stack
+/// down to the bottom of the call stack.
+///
+/// # Safety
+///
+/// As for [`env`].
+unsafe fn chain_names<'p>(ctx: *mut VmCtx, out: &mut Vec<&'p str>) {
+    unsafe {
+        let e = env(ctx);
+        let prog: &'p Program = &*(e.prog as *const Program);
+        outer_names(prog, ctx, Some((*ctx).fstack_top), Some(&e.seg), out);
+    }
+}
+
+unsafe extern "C" fn catch(ctx: *mut VmCtx) -> u64 {
+    unsafe {
+        let c = &mut *ctx;
+        let code = std::mem::take(&mut c.pending);
+        let e = env(ctx);
+        if code == pending::THROWN {
+            c.trace_len = 0;
+            return e.thrown;
+        }
+        let err = if code == pending::ERROR {
+            e.error.take().expect("a recorded error")
+        } else {
+            tsl_runtime::native::pending_error(code)
+        };
+        let info = e.prog.errors.as_ref().expect("error classes");
+        let obj = make_error(e.heap, e.prog, e.class_types, info, &err);
+        // The frames that returned because of the error, then the rest of
+        // the call stack.
+        let trace = std::slice::from_raw_parts(c.trace, c.trace_len as usize);
+        let mut names: Vec<&str> = trace
+            .iter()
+            .map(|f| e.prog.funcs[*f as usize].name.as_str())
+            .collect();
+        chain_names(ctx, &mut names);
+        fill_stack(e.heap, info, obj, &names);
+        (*ctx).trace_len = 0;
+        safepoint(ctx, obj)
+    }
+}
+
+unsafe extern "C" fn throw(ctx: *mut VmCtx, obj: u64) {
+    unsafe {
+        let e = env(ctx);
+        let info = e.prog.errors.as_ref().expect("error classes");
+        if !has_stack(info, obj) {
+            let mut names = Vec::new();
+            chain_names(ctx, &mut names);
+            fill_stack(e.heap, info, obj, &names);
+            safepoint(ctx, obj);
+        }
+        let e = env(ctx);
+        e.thrown = obj;
+        let c = &mut *ctx;
+        c.trace_len = 0;
+        c.pending = pending::THROWN;
+    }
+}
+
 /// Addresses of all runtime helpers, for the JIT.
 pub fn helper_table() -> HelperTable {
     HelperTable(
@@ -565,6 +628,8 @@ pub fn helper_table() -> HelperTable {
                 Helper::CallIface => call_iface as *const u8,
                 Helper::CallClosure => call_closure as *const u8,
                 Helper::NewClosure => new_closure as *const u8,
+                Helper::Catch => catch as *const u8,
+                Helper::Throw => throw as *const u8,
             })
             .collect(),
     )

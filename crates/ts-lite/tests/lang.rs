@@ -41,21 +41,29 @@ fn file_name(path: &Path) -> String {
 }
 
 fn run_case(path: &Path) -> String {
-    // The interpreter alone, then with native code; each also with a
-    // collection after every allocation. All four must print the same.
+    // The interpreter alone, then with native code, then with every other
+    // function compiled (so that native and interpreted frames alternate);
+    // some also with a collection after every allocation. All must print
+    // the same.
+    type Select = Option<fn(u32, &str) -> bool>;
+    let even: Select = Some(|i, _| i % 2 == 0);
+    let odd: Select = Some(|i, _| i % 2 == 1);
     let modes = [
-        ("interpreter", false, false),
-        ("interpreter + gc_stress", false, true),
-        ("jit", true, false),
-        ("jit + gc_stress", true, true),
+        ("interpreter", false, false, None),
+        ("interpreter + gc_stress", false, true, None),
+        ("jit", true, false, None),
+        ("jit + gc_stress", true, true, None),
+        ("mixed (even) + gc_stress", true, true, even),
+        ("mixed (odd)", true, false, odd),
     ];
     let mut first: Option<String> = None;
-    for (name, jit, gc_stress) in modes {
+    for (name, jit, gc_stress, jit_select) in modes {
         let out = run_with(
             path,
             VmConfig {
                 jit,
                 gc_stress,
+                jit_select,
                 ..VmConfig::default()
             },
         );

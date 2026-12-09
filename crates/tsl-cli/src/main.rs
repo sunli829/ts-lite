@@ -6,7 +6,22 @@ use ts_lite::{Error, Type, Vm};
 
 const USAGE: &str = "usage: tsl <run|check> [--no-jit] [--jit-report] <file.ts>";
 
+/// Stack size of the thread that runs programs: natively compiled code
+/// recurses on the machine stack (reserved address space; memory is only
+/// committed when used).
+const STACK_SIZE: usize = 256 << 20;
+
 fn main() -> ExitCode {
+    std::thread::Builder::new()
+        .name("tsl".into())
+        .stack_size(STACK_SIZE)
+        .spawn(real_main)
+        .expect("start the main thread")
+        .join()
+        .unwrap_or(ExitCode::FAILURE)
+}
+
+fn real_main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let before = args.len();
     args.retain(|a| a != "--no-jit");

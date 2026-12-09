@@ -215,6 +215,11 @@ helpers! {
     CallClosure = "tsl_call_closure"(Ptr, Ptr, I32) -> Ptr;
     /// `(ctx, func, captures, n) -> closure`
     NewClosure = "tsl_new_closure"(Ptr, I32, Ptr, I32) -> Ptr;
+    /// Turns the pending error into an error object for a handler (and
+    /// clears it): `(ctx) -> error object`.
+    Catch = "tsl_catch"(Ptr) -> Ptr;
+    /// Throws an error object: `(ctx, object)`; sets the pending error.
+    Throw = "tsl_throw"(Ptr, Ptr) -> Void;
 }
 
 /// Errors recorded by [`Helper::Fail`].
