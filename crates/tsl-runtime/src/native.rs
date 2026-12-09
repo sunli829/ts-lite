@@ -70,6 +70,13 @@ pub struct VmCtx {
     /// The heap's allocation runs ([`tsl_gc::Heap::runs_ptr`]), for inline
     /// allocation.
     pub alloc_runs: *mut tsl_gc::Run,
+    /// The heap's inline caches ([`crate::Heap::ics`]).
+    pub ics: *mut [u32; 2],
+    /// GC type id of dynamic objects.
+    pub dyn_ty: u32,
+    /// GC type id of boxed `f64`s, followed by the other boxed primitives
+    /// ([`crate::Heap::prim_box_base`]).
+    pub prim_box: u32,
 }
 
 impl Default for VmCtx {
@@ -105,6 +112,9 @@ impl Default for VmCtx {
             direct: std::ptr::null(),
             sigs: std::ptr::null(),
             alloc_runs: std::ptr::null_mut(),
+            ics: std::ptr::null_mut(),
+            dyn_ty: 0,
+            prim_box: 0,
         }
     }
 }
@@ -137,6 +147,9 @@ pub mod ctx_offset {
     pub const DIRECT: i32 = 152;
     pub const SIGS: i32 = 160;
     pub const ALLOC_RUNS: i32 = 168;
+    pub const ICS: i32 = 176;
+    pub const DYN_TY: i32 = 184;
+    pub const PRIM_BOX: i32 = 188;
 
     use std::mem::offset_of;
 
@@ -168,6 +181,9 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, direct) == DIRECT as usize);
         assert!(offset_of!(VmCtx, sigs) == SIGS as usize);
         assert!(offset_of!(VmCtx, alloc_runs) == ALLOC_RUNS as usize);
+        assert!(offset_of!(VmCtx, ics) == ICS as usize);
+        assert!(offset_of!(VmCtx, dyn_ty) == DYN_TY as usize);
+        assert!(offset_of!(VmCtx, prim_box) == PRIM_BOX as usize);
     };
 }
 

@@ -498,7 +498,7 @@ impl Machine {
     ) -> Self {
         assert_eq!(prog.hosts.len(), hosts.len(), "host functions do not match");
         let mut heap = Heap::new(options.gc);
-        heap.ics = vec![(u32::MAX, 0); prog.n_ics as usize];
+        heap.ics = vec![[u32::MAX, 0]; prog.n_ics as usize];
         let strings = prog
             .strings
             .iter()
@@ -552,6 +552,9 @@ impl Machine {
             direct: native.as_ref().map_or(std::ptr::null(), |n| n.direct_ptr()),
             sigs: native.as_ref().map_or(std::ptr::null(), |n| n.sigs_ptr()),
             alloc_runs: heap.runs_ptr(),
+            ics: heap.ics_ptr(),
+            dyn_ty: heap.dyn_type_id(),
+            prim_box: heap.prim_box_base(),
             ..VmCtx::default()
         };
         Self {

@@ -174,14 +174,14 @@ unsafe fn dyn_slot(heap: &mut Heap, obj: Raw, name: &str, ic: u32) -> Option<u32
     // SAFETY: guaranteed by the caller.
     let shape = unsafe { tsl_runtime::dyn_shape(obj) };
     let key = DYN_KEY | shape;
-    if let Some(&(k, slot)) = heap.ics.get(ic as usize) {
+    if let Some(&[k, slot]) = heap.ics.get(ic as usize) {
         if k == key {
             return Some(slot);
         }
     }
     let slot = heap.shapes().slot(shape, name)?;
     if let Some(entry) = heap.ics.get_mut(ic as usize) {
-        *entry = (key, slot);
+        *entry = [key, slot];
     }
     Some(slot)
 }
@@ -195,14 +195,14 @@ fn class_field(
     name: &str,
     ic: u32,
 ) -> Option<usize> {
-    if let Some(&(k, i)) = heap.ics.get(ic as usize) {
+    if let Some(&[k, i]) = heap.ics.get(ic as usize) {
         if k == t {
             return Some(i as usize);
         }
     }
     let i = class.fields.iter().position(|f| f.0 == name)?;
     if let Some(entry) = heap.ics.get_mut(ic as usize) {
-        *entry = (t, i as u32);
+        *entry = [t, i as u32];
     }
     Some(i)
 }

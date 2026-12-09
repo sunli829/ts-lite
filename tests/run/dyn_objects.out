@@ -10,3 +10,6 @@ delete class field: TypeError: cannot delete property `message` of an object
 call missing: TypeError: `fly` is not a function
 call non-function: TypeError: `size` is not a function
 null prop: TypeError: cannot read property `x` of null
+mixed sites: 75
+after a transition: 1 2
+TypeError: cannot read property `x` of null

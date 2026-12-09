@@ -129,8 +129,9 @@ pub struct Heap {
     shapes: Shapes,
     /// Inline caches of dynamic property accesses, per site: the shape
     /// (with the top bit set) or class type id seen last, and its slot or
-    /// field index.
-    pub ics: Vec<(u32, u32)>,
+    /// field index. Generated code reads them ([`Heap::ics_ptr`]), so the
+    /// vector is sized once and never grows.
+    pub ics: Vec<[u32; 2]>,
     /// A reusable buffer for building strings.
     scratch: Vec<u8>,
 }
@@ -195,7 +196,9 @@ impl Heap {
         });
         let leaf_box_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let ref_box_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
-        let prim_tys = std::array::from_fn(|_| gc.register_type(tsl_gc::Trace::Leaf));
+        let prim_tys: [tsl_gc::TypeId; 6] =
+            std::array::from_fn(|_| gc.register_type(tsl_gc::Trace::Leaf));
+        debug_assert!((0..6).all(|i| prim_tys[i].0 == prim_tys[0].0 + i as u32));
         let host_ty = gc.register_finalized_type(tsl_gc::Trace::Leaf, finalize_host);
         let dyn_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
         let dict_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 16, 24].into_boxed_slice()));
@@ -293,6 +296,22 @@ impl Heap {
             tsl_gc::Trace::Fields(ptr_offsets.into())
         };
         self.gc.register_type(trace)
+    }
+
+    /// The inline caches, for generated code (see [`Heap::ics`]).
+    pub fn ics_ptr(&mut self) -> *mut [u32; 2] {
+        self.ics.as_mut_ptr()
+    }
+
+    /// The GC type id of dynamic objects.
+    pub fn dyn_type_id(&self) -> u32 {
+        self.dyn_ty.0
+    }
+
+    /// The GC type id of boxed `f64`s; the other boxed primitives follow in
+    /// `PrimKind` order (f64, f32, i32, i64, u8, boolean).
+    pub fn prim_box_base(&self) -> u32 {
+        self.prim_tys[0].0
     }
 
     /// The allocation runs, for inline allocation by generated code

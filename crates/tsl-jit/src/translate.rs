@@ -252,6 +252,47 @@ impl Ctx<'_, '_> {
         self.b.block_params(join)[0]
     }
 
+    /// The address of the value slot of a dynamic object `o` whose shape
+    /// is the one cached at inline cache `ic`; branches to `slow`
+    /// otherwise (`null`, other objects, other shapes).
+    fn dyn_slot_addr(&mut self, o: Value, ic: u32, slow: ir::Block) -> Value {
+        let ctx = self.ctx;
+        let obj = self.b.create_block();
+        let dynamic = self.b.create_block();
+        let hit = self.b.create_block();
+        self.b.ins().brif(o, obj, NO_ARGS, slow, NO_ARGS);
+
+        self.b.switch_to_block(obj);
+        let tid = self.b.ins().load(types::I32, mem(), o, 0);
+        let dyn_ty = self
+            .b
+            .ins()
+            .load(types::I32, mem(), ctx, ctx_offset::DYN_TY);
+        let is_dyn = self.b.ins().icmp(IntCC::Equal, tid, dyn_ty);
+        self.b.ins().brif(is_dyn, dynamic, NO_ARGS, slow, NO_ARGS);
+
+        self.b.switch_to_block(dynamic);
+        let ics = self.b.ins().load(types::I64, mem(), ctx, ctx_offset::ICS);
+        let off = (ic * 8) as i32;
+        let key = self.b.ins().load(types::I32, mem(), ics, off);
+        let slot = self.b.ins().load(types::I32, mem(), ics, off + 4);
+        let shape = self.b.ins().load(types::I32, mem(), o, AUX);
+        let shape_key = self.b.ins().bor_imm_u(shape, 1i64 << 31);
+        let same = self.b.ins().icmp(IntCC::Equal, shape_key, key);
+        let slots = self.b.ins().load(types::I64, mem(), o, 8);
+        let len = self.b.ins().load(types::I32, mem(), slots, AUX);
+        let inside = self.b.ins().icmp(IntCC::UnsignedLessThan, slot, len);
+        let ok = self.b.ins().band(same, inside);
+        self.b.ins().brif(ok, hit, NO_ARGS, slow, NO_ARGS);
+
+        self.b.switch_to_block(hit);
+        let buf = self.b.ins().load(types::I64, mem(), slots, 8);
+        let wide = self.b.ins().uextend(types::I64, slot);
+        let byte = self.b.ins().ishl_imm_u(wide, 3);
+        let at = self.b.ins().iadd(buf, byte);
+        self.b.ins().iadd_imm_s(at, 8)
+    }
+
     /// The class index of object `obj` (clamped to 0) and whether it is a
     /// class instance.
     fn class_of(&mut self, obj: Value) -> (Value, Value) {
@@ -1200,8 +1241,32 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         }
         Inst::CheckedCast { dst, src, target } => {
             let v = c.get(*src);
+            let join = c.b.create_block();
+            c.b.append_block_param(join, types::I64);
+            let slow = c.b.create_block();
+            if let mir::CastTarget::Prim(kind) = c.h.casts[*target as usize] {
+                // A box of exactly this primitive: take its value.
+                let fast = c.b.create_block();
+                let boxed = c.b.create_block();
+                c.b.ins().brif(v, boxed, NO_ARGS, slow, NO_ARGS);
+                c.b.switch_to_block(boxed);
+                let tid = c.b.ins().load(types::I32, mem(), v, 0);
+                let base = c.b.ins().load(types::I32, mem(), ctx, ctx_offset::PRIM_BOX);
+                let want = c.b.ins().iadd_imm_s(base, prim_index(kind));
+                let same = c.b.ins().icmp(IntCC::Equal, tid, want);
+                c.b.ins().brif(same, fast, NO_ARGS, slow, NO_ARGS);
+                c.b.switch_to_block(fast);
+                let raw = c.b.ins().load(types::I64, mem(), v, 8);
+                c.b.ins().jump(join, &[BlockArg::Value(raw)]);
+            } else {
+                c.b.ins().jump(slow, NO_ARGS);
+            }
+            c.b.switch_to_block(slow);
             let k = c.i32c(*target as i64);
             let r = c.rt1(Helper::CheckedCast, &[ctx, v, k]);
+            c.b.ins().jump(join, &[BlockArg::Value(r)]);
+            c.b.switch_to_block(join);
+            let r = c.b.block_params(join)[0];
             c.check_pending();
             c.set_raw(*dst, r);
         }
@@ -1212,9 +1277,20 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             ic,
         } => {
             let o = c.get(*object);
+            let join = c.b.create_block();
+            c.b.append_block_param(join, types::I64);
+            let slow = c.b.create_block();
+            // A dynamic object of the shape cached at this site.
+            let at = c.dyn_slot_addr(o, *ic, slow);
+            let v = c.b.ins().load(types::I64, mem(), at, 0);
+            c.b.ins().jump(join, &[BlockArg::Value(v)]);
+            c.b.switch_to_block(slow);
             let n = c.i32c(name.0 as i64);
             let k = c.i32c(*ic as i64);
             let r = c.rt1(Helper::DynGet, &[ctx, o, n, k]);
+            c.b.ins().jump(join, &[BlockArg::Value(r)]);
+            c.b.switch_to_block(join);
+            let r = c.b.block_params(join)[0];
             c.check_pending();
             c.set(*dst, r);
         }
@@ -1240,10 +1316,19 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             ic,
         } => {
             let o = c.get(*object);
-            let k = c.i32c(name.0 as i64);
             let v = c.get(*value);
+            let join = c.b.create_block();
+            let slow = c.b.create_block();
+            // An existing property of a dynamic object of the cached shape.
+            let at = c.dyn_slot_addr(o, *ic, slow);
+            c.b.ins().store(mem(), v, at, 0);
+            c.b.ins().jump(join, NO_ARGS);
+            c.b.switch_to_block(slow);
+            let k = c.i32c(name.0 as i64);
             let cache = c.i32c(*ic as i64);
             c.rt(Helper::DynSet, &[ctx, o, k, v, cache]);
+            c.b.ins().jump(join, NO_ARGS);
+            c.b.switch_to_block(join);
             c.check_pending();
         }
         Inst::DynObject { dst, keys, values } => {

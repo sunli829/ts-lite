@@ -55,6 +55,8 @@ pub(crate) struct Helpers {
     pub inline_alloc: bool,
     /// Size and "has reference fields" of each class's objects.
     pub classes: Vec<(u32, bool)>,
+    /// The program's checked cast targets.
+    pub casts: Vec<mir::CastTarget>,
 }
 
 extern "C" fn rt_pow(a: f64, b: f64) -> f64 {
@@ -246,6 +248,7 @@ impl Jit {
                 .iter()
                 .map(|c| (c.size, !c.ptr_offsets.is_empty()))
                 .collect(),
+            casts: prog.casts.clone(),
         };
         for &h in Helper::ALL {
             let mut sig = Signature::new(call_conv);

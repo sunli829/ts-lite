@@ -69,3 +69,33 @@ for (const bad of ["delete class field", "call missing", "call non-function", "n
     print(bad + ": " + e.name + ": " + e.message);
   }
 }
+
+// One cache site seeing class instances, dynamic objects of different
+// shapes (with `x` in different slots), and writes that hit or miss.
+class HasX {
+  constructor(public x: number) {}
+}
+function readX(o: any): number {
+  const x: number = o.x;
+  return x;
+}
+function bumpX(o: any): void {
+  o.x = readX(o) + 1;
+}
+const mixed: any[] = [new HasX(1), { x: 2 }, { y: 0, x: 3 }, new HasX(4), { x: 5 }];
+let xs = 0;
+for (let round: i32 = 0; round < 3; round++) {
+  for (const m of mixed) {
+    bumpX(m);
+    xs += readX(m);
+  }
+}
+print("mixed sites: " + xs);
+const late: any = { x: 1 };
+late.y = 2;
+print("after a transition: " + readX(late) + " " + late.y);
+try {
+  readX(null);
+} catch (e) {
+  print(e.name + ": " + e.message);
+}
