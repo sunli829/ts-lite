@@ -30,7 +30,7 @@ use std::{collections::HashMap, fmt, marker::PhantomData};
 pub use callback::{GcRef, Root, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
-pub use tsl_diagnostics::{Diagnostic, Diagnostics, SourceMap};
+pub use tsl_diagnostics::{Diagnostic, Diagnostics, Severity, SourceMap};
 use tsl_driver::ExportInfo;
 pub use tsl_hir::Ty as Type;
 use tsl_hir::{HostKind, HostSig};
@@ -317,12 +317,32 @@ impl Vm {
         }
         let file = self.sources.add(name, source);
         let start = std::time::Instant::now();
-        let compiled = tsl_driver::compile(&mut self.sources, file, &self.host_sigs).map_err(
-            |diagnostics| Error::Compile {
-                rendered: self.sources.render_all(&diagnostics),
-                diagnostics,
-            },
-        )?;
+        let deny = self.config.deny_dynamic;
+        // P1 notes are only shown by `tsl check --perf-verbose`.
+        let prepare = |diags: &mut Diagnostics| {
+            diags.retain(|d| !(d.is_perf() && d.severity == Severity::Info));
+            if deny {
+                tsl_driver::deny_dynamic(diags);
+            }
+        };
+        let compiled = match tsl_driver::compile(&mut self.sources, file, &self.host_sigs) {
+            Ok(mut c) => {
+                prepare(&mut c.warnings);
+                if c.warnings.has_errors() {
+                    Err(c.warnings)
+                } else {
+                    Ok(c)
+                }
+            }
+            Err(mut diags) => {
+                prepare(&mut diags);
+                Err(diags)
+            }
+        }
+        .map_err(|diagnostics| Error::Compile {
+            rendered: self.sources.render_all(&diagnostics),
+            diagnostics,
+        })?;
         self.exports = compiled
             .exports
             .into_iter()

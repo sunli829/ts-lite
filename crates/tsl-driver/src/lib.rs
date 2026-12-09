@@ -57,6 +57,106 @@ pub fn host_declarations(sources: &SourceMap, file: FileId) -> (Vec<HostSig>, Di
     (sigs, diags)
 }
 
+/// Drops performance warnings allowed in the source: `// @tsl-allow CODE`
+/// on the line before, or `// @tsl-allow-file CODE` anywhere in the file
+/// (design doc 1.2.4).
+pub fn apply_allows(sources: &SourceMap, diags: &mut Diagnostics) {
+    diags.retain(|d| {
+        if !d.is_perf() {
+            return true;
+        }
+        let Some(span) = d.span else { return true };
+        let file = sources.file(span.file);
+        if file
+            .text
+            .lines()
+            .any(|l| l.contains("@tsl-allow-file") && l.contains(d.code))
+        {
+            return false;
+        }
+        let (line, _) = file.line_col(span.start);
+        !(line > 0 && {
+            let prev = file.line_text(line - 1);
+            prev.contains("@tsl-allow ") && prev.contains(d.code)
+        })
+    });
+}
+
+/// Turns P2 performance warnings into errors (`--deny-dynamic`).
+pub fn deny_dynamic(diags: &mut Diagnostics) {
+    for d in diags.iter_mut() {
+        if d.code.starts_with("TSL-P2") {
+            d.severity = tsl_diagnostics::Severity::Error;
+        }
+    }
+}
+
+/// A summary of the performance warnings in `file`, grouped by the
+/// top-level function or method they are in (`tsl check --perf-report`).
+pub fn perf_report(sources: &SourceMap, file: FileId, diags: &Diagnostics) -> String {
+    let (module, _) = tsl_syntax::parse(file, &sources.file(file).text);
+    let mut scopes: Vec<(String, tsl_diagnostics::Span)> = Vec::new();
+    for item in &module.items {
+        match item {
+            tsl_syntax::ast::Item::Function(f) => scopes.push((f.name.name.clone(), f.span)),
+            tsl_syntax::ast::Item::Class(c) => {
+                if let Some(ctor) = &c.ctor {
+                    scopes.push((format!("{}.constructor", c.name.name), ctor.span));
+                }
+                for m in &c.methods {
+                    scopes.push((format!("{}.{}", c.name.name, m.name.name), m.span));
+                }
+            }
+            _ => {}
+        }
+    }
+    // (scope, P1 count, P2 count, line), in order of appearance.
+    let mut groups: Vec<(String, usize, usize, usize)> = Vec::new();
+    for d in diags.iter() {
+        let Some(span) = d.span.filter(|s| d.is_perf() && s.file == file) else {
+            continue;
+        };
+        let scope = scopes
+            .iter()
+            .find(|(_, s)| s.start <= span.start && span.end <= s.end)
+            .map_or("<top level>", |(n, _)| n.as_str());
+        let at = scopes
+            .iter()
+            .find(|(n, _)| n == scope)
+            .map_or(span.start, |(_, s)| s.start);
+        let line = sources.file(file).line_col(at).0 + 1;
+        let i = match groups.iter().position(|g| g.0 == scope) {
+            Some(i) => i,
+            None => {
+                groups.push((scope.to_string(), 0, 0, line));
+                groups.len() - 1
+            }
+        };
+        if d.code.starts_with("TSL-P1") {
+            groups[i].1 += 1;
+        } else {
+            groups[i].2 += 1;
+        }
+    }
+    let mut out = String::from(
+        "performance report:
+",
+    );
+    if groups.is_empty() {
+        out.push_str(
+            "  no dynamic operations
+",
+        );
+    }
+    for (scope, p1, p2, line) in groups {
+        out.push_str(&format!(
+            "  {scope} (line {line}): {p2} P2, {p1} P1
+"
+        ));
+    }
+    out
+}
+
 /// Parses and type checks a file without generating code.
 pub fn check(sources: &mut SourceMap, file: FileId, hosts: &[HostSig]) -> Diagnostics {
     let (module, mut diags) = parse_with_prelude(sources, file);
@@ -65,6 +165,7 @@ pub fn check(sources: &mut SourceMap, file: FileId, hosts: &[HostSig]) -> Diagno
     }
     let (_, type_diags) = tsl_types::check(&module, hosts);
     diags.extend(type_diags);
+    apply_allows(sources, &mut diags);
     diags
 }
 
@@ -80,6 +181,7 @@ pub fn compile(
     }
     let (hir, type_diags) = tsl_types::check(&module, hosts);
     diags.extend(type_diags);
+    apply_allows(sources, &mut diags);
     if diags.has_errors() {
         return Err(diags);
     }

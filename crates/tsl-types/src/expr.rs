@@ -192,6 +192,7 @@ impl Checker<'_> {
         e: &ast::Expr,
         expected: Option<Ty>,
     ) -> hir::Expr {
+        self.in_loop = ctx.labels.iter().any(|l| l.is_loop);
         let span = e.span;
         let ast_expr = e;
         if let Some((value, is_int)) = numeric_literal(e) {
@@ -517,6 +518,12 @@ impl Checker<'_> {
             return error_expr(span);
         }
         if obj.ty == Ty::Any {
+            self.perf(
+                codes::PERF_DYN_ACCESS,
+                format!("reading `{}` from `any` uses dynamic lookup", property.name),
+                span,
+                "give the value a type, e.g. an interface",
+            );
             return mk(
                 ExprKind::DynGet {
                     object: Box::new(obj),
@@ -1175,12 +1182,42 @@ impl Checker<'_> {
         if target.is_structural() || target.non_null().is_structural() {
             self.iface_id(target.non_null());
         }
+        self.perf(
+            codes::PERF_FROM_ANY,
+            format!("converting `any` to `{target}` is checked at run time"),
+            e.span,
+            "",
+        );
         let span = e.span;
         mk(ExprKind::CheckedCast(Box::new(e)), target, span)
     }
 
+    /// Reports a use of the dynamic layer (design doc 1.2.4).
+    pub(crate) fn perf(&mut self, code: &'static str, message: String, span: Span, help: &str) {
+        let p1 = code.starts_with("TSL-P1");
+        let mut d = if p1 {
+            Diagnostic::info(code, message)
+        } else {
+            Diagnostic::warning(code, message)
+        }
+        .with_span(span)
+        .with_note(if p1 {
+            "cost: P1, a hash lookup"
+        } else {
+            "cost: P2, about 5-20x slower than typed code"
+        });
+        if self.in_loop {
+            d = d.with_note("this is inside a loop");
+        }
+        if !help.is_empty() {
+            d = d.with_help(help.to_string());
+        }
+        self.diags.push(d);
+    }
+
     /// `dict[key]` as `T | null`.
     fn dict_get(&mut self, dict: hir::Expr, key: hir::Expr, value: Ty, span: Span) -> hir::Expr {
+        self.perf(codes::PERF_DICT, "dictionary lookup".into(), span, "");
         mk(
             ExprKind::DictGet {
                 dict: Box::new(dict),
@@ -1204,6 +1241,14 @@ impl Checker<'_> {
         for a in args {
             let x = self.check_expr(ctx, a, None);
             out.push(self.coerce(x, Ty::Any));
+        }
+        if callee.ty == Ty::Any {
+            self.perf(
+                codes::PERF_DYN_CALL,
+                "a call through `any` checks and converts its arguments at run time".into(),
+                span,
+                "give the callee a type",
+            );
         }
         if callee.ty == Ty::Unknown {
             self.diags.push(
@@ -1252,6 +1297,12 @@ impl Checker<'_> {
             if target.is_structural() {
                 self.iface_id(target);
             }
+            self.perf(
+                codes::PERF_CHECKED_AS,
+                format!("`as {target}` is checked at run time"),
+                span,
+                "",
+            );
             let mut d = mk(ExprKind::CheckedCast(Box::new(x)), target, span);
             d.span = span;
             return d;
@@ -1327,6 +1378,15 @@ impl Checker<'_> {
             );
             return error_expr(span);
         }
+        self.perf(
+            codes::PERF_DYN_OP,
+            format!(
+                "operator `{}` on `any` is resolved at run time",
+                op.as_str()
+            ),
+            span,
+            "",
+        );
         match op {
             ast::BinaryOp::Eq | ast::BinaryOp::Ne => {
                 let l = self.coerce(l, Ty::Any);
@@ -1564,6 +1624,7 @@ impl Checker<'_> {
                         _ => unreachable!(),
                     };
                     let value = self.check_expr_coerce(ctx, value, v);
+                    self.perf(codes::PERF_DICT, "dictionary update".into(), span, "");
                     return mk(
                         ExprKind::DictSet {
                             dict: Box::new(dict),

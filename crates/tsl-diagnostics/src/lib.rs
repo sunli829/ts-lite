@@ -77,6 +77,18 @@ impl Diagnostic {
         }
     }
 
+    /// A note that is only shown on request (performance level P1).
+    pub fn info(code: &'static str, message: impl Into<String>) -> Self {
+        let mut d = Self::warning(code, message);
+        d.severity = Severity::Info;
+        d
+    }
+
+    /// Whether this is a performance warning (`TSL-P...`).
+    pub fn is_perf(&self) -> bool {
+        self.code.starts_with("TSL-P")
+    }
+
     pub fn warning(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             severity: Severity::Warning,
@@ -122,6 +134,15 @@ impl Diagnostics {
 
     pub fn extend(&mut self, other: Diagnostics) {
         self.items.extend(other.items);
+    }
+
+    /// Keeps the diagnostics for which `f` holds.
+    pub fn retain(&mut self, f: impl FnMut(&Diagnostic) -> bool) {
+        self.items.retain(f);
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Diagnostic> {
+        self.items.iter_mut()
     }
 
     /// Drops the diagnostics after the first `len`.
@@ -373,4 +394,20 @@ pub mod codes {
     pub const DUPLICATE: &str = "TSL3003";
     pub const BAD_JUMP: &str = "TSL3004";
     pub const UNINITIALIZED: &str = "TSL3005";
+
+    // Performance warnings (design doc 1.2.4).
+    /// A dictionary access (P1).
+    pub const PERF_DICT: &str = "TSL-P1001";
+    /// A property read or write on `any`.
+    pub const PERF_DYN_ACCESS: &str = "TSL-P2001";
+    /// A call or method call through `any`.
+    pub const PERF_DYN_CALL: &str = "TSL-P2002";
+    /// An `any` value converted to a static type.
+    pub const PERF_FROM_ANY: &str = "TSL-P2003";
+    /// An object literal that becomes a dynamic object.
+    pub const PERF_DYN_OBJECT: &str = "TSL-P2004";
+    /// An `as` checked at run time.
+    pub const PERF_CHECKED_AS: &str = "TSL-P2005";
+    /// An operator on `any`.
+    pub const PERF_DYN_OP: &str = "TSL-P2006";
 }

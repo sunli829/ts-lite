@@ -516,6 +516,12 @@ impl Checker<'_> {
         }
         if expected == Some(Ty::Any) {
             // A dynamic object (design doc 3.9).
+            self.perf(
+                codes::PERF_DYN_OBJECT,
+                "an object literal in an `any` context is a dynamic object".into(),
+                span,
+                "declare an interface for the object",
+            );
             let mut out: Vec<(String, hir::Expr)> = Vec::new();
             for (k, v) in props {
                 let x = self.check_expr(ctx, v, None);

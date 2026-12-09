@@ -278,6 +278,9 @@ struct GlobalInfo {
 }
 
 struct Checker<'a> {
+    /// Whether the expression being checked is inside a loop (for
+    /// performance warnings).
+    in_loop: bool,
     module: &'a ast::Module,
     hosts: Vec<HostSig>,
     diags: Diagnostics,
@@ -391,6 +394,7 @@ impl FnCtx {
 impl<'a> Checker<'a> {
     fn new(module: &'a ast::Module, hosts: &[HostSig]) -> Self {
         Self {
+            in_loop: false,
             module,
             hosts: hosts.to_vec(),
             diags: Diagnostics::new(),

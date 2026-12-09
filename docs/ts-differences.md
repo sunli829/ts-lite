@@ -173,4 +173,5 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 
 - 不使用 tsc 与 Node.js；类型检查、诊断由 ts-lite 自己完成，错误码为 `TSLxxxx`（不是 tsc 的 `TSxxxx`）。
 - 没有全局对象与内置 API（`console`、`setTimeout`、`globalThis` 等）；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行提供 `print(s: string)`）。
+- 动态用法（`any` 的属性访问、调用、运算与转换，动态对象，运行时检查的 `as`）会报性能警告 `TSL-P2xxx`，字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。`--deny-dynamic` / `VmConfig::deny_dynamic` 下 P2 是错误，合法的 TS 代码会因此被拒绝（`design.md` 1.2.4）。
 - 在 VS Code 中编辑时需关闭内置的 TypeScript 检查，否则 `i32` 等扩展类型会被报为错误（`design.md` 1.4）。

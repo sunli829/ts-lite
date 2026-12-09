@@ -6,7 +6,7 @@ use ts_lite::{Error, Type, Vm};
 
 const USAGE: &str = "\
 usage: tsl run [--no-jit] [--jit-report] [--time] <file.ts>
-       tsl check [--decl <host.d.ts>]... <file.ts>
+       tsl check [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] <file.ts>
        tsl dts";
 
 /// Stack size of the thread that runs programs: natively compiled code
@@ -35,6 +35,16 @@ fn real_main() -> ExitCode {
     let before = args.len();
     args.retain(|a| a != "--time");
     let time = args.len() != before;
+    let mut perf = Perf::default();
+    for (flag, on) in [
+        ("--deny-dynamic", &mut perf.deny),
+        ("--perf-report", &mut perf.report),
+        ("--perf-verbose", &mut perf.verbose),
+    ] {
+        let before = args.len();
+        args.retain(|a| a != flag);
+        *on = args.len() != before;
+    }
     let mut decls = Vec::new();
     while let Some(i) = args.iter().position(|a| a == "--decl") {
         if i + 1 >= args.len() {
@@ -64,7 +74,7 @@ fn real_main() -> ExitCode {
     };
     match cmd {
         "run" => run(path, &source, jit, report, time),
-        "check" => check(path, &source, &decls),
+        "check" => check(path, &source, &decls, perf),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -123,7 +133,18 @@ fn run(path: &str, source: &str, jit: bool, report: bool, time: bool) -> ExitCod
 
 /// Checks a script against the host functions of `tsl run` and those in
 /// the declaration files.
-fn check(path: &str, source: &str, decls: &[String]) -> ExitCode {
+/// Performance warning options of `tsl check` (design doc 1.2.4).
+#[derive(Default, Clone, Copy)]
+struct Perf {
+    /// Treat P2 warnings as errors.
+    deny: bool,
+    /// Print a summary per function.
+    report: bool,
+    /// Also show P1 notes.
+    verbose: bool,
+}
+
+fn check(path: &str, source: &str, decls: &[String], perf: Perf) -> ExitCode {
     let mut sources = ts_lite::SourceMap::new();
     let mut hosts = vec![tsl_hir::HostSig {
         module: None,
@@ -151,7 +172,16 @@ fn check(path: &str, source: &str, decls: &[String]) -> ExitCode {
         hosts.extend(sigs);
     }
     let file = sources.add(path, source);
-    let diags = tsl_driver::check(&mut sources, file, &hosts);
+    let mut diags = tsl_driver::check(&mut sources, file, &hosts);
+    if perf.report {
+        eprint!("{}", tsl_driver::perf_report(&sources, file, &diags));
+    }
+    if !perf.verbose {
+        diags.retain(|d| !(d.is_perf() && d.severity == ts_lite::Severity::Info));
+    }
+    if perf.deny {
+        tsl_driver::deny_dynamic(&mut diags);
+    }
     if !diags.is_empty() {
         eprint!("{}", sources.render_all(&diags));
     }
