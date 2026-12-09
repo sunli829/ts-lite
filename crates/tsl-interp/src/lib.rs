@@ -1527,6 +1527,48 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 r!(d) = dynamic::dyn_new(heap, &keys, &values);
                 safepoint!();
             }
+            Op::DictNew {
+                d,
+                size,
+                is_ref,
+                prim,
+                keys,
+                args,
+                n,
+            } => {
+                let keys: Vec<Raw> = prog.key_lists[keys as usize]
+                    .iter()
+                    .map(|k| strings[*k as usize])
+                    .collect();
+                let values: Vec<Raw> = (0..n as usize)
+                    .map(|i| r!(func.arg_pool[args as usize + i]))
+                    .collect();
+                let layout = ElemLayout { size, is_ref, prim };
+                r!(d) = dynamic::dict_new(heap, layout, &keys, &values);
+                safepoint!();
+            }
+            // SAFETY (dictionary ops): the type checker guarantees a live
+            // dictionary and a string key.
+            Op::DictGet { d, o, k } => {
+                r!(d) = unsafe { dynamic::dict_get(heap, r!(o), r!(k)) };
+                safepoint!();
+            }
+            Op::DictSet { o, k, v } => {
+                unsafe { dynamic::dict_set(heap, r!(o), r!(k), r!(v)) };
+                safepoint!();
+            }
+            Op::DictDelete { d, o, k } => {
+                let key = s!(k);
+                set_bool!(d, unsafe { tsl_runtime::dict_delete(r!(o), key) });
+            }
+            Op::DictHas { d, o, k } => {
+                let key = s!(k);
+                set_bool!(d, unsafe { tsl_runtime::dict_get(r!(o), key) }.is_some());
+            }
+            Op::DictKeys { d, o } => {
+                r!(d) = unsafe { heap.dict_keys(r!(o)) };
+                safepoint!();
+            }
             Op::DynDelete { d, o, name } => {
                 // SAFETY: as above.
                 match unsafe { dynamic::dyn_delete(heap, r!(o), &prog.strings[name as usize]) } {

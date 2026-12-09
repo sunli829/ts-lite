@@ -344,6 +344,8 @@ pub enum BinaryOp {
     Le,
     Gt,
     Ge,
+    /// `key in dict`
+    In,
 }
 
 impl BinaryOp {
@@ -386,6 +388,7 @@ impl BinaryOp {
             BinaryOp::Le => "<=",
             BinaryOp::Gt => ">",
             BinaryOp::Ge => ">=",
+            BinaryOp::In => "in",
         }
     }
 }

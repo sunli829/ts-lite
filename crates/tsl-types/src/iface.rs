@@ -505,6 +505,15 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
+        if let Some(v) = expected.and_then(|t| t.dict_value()) {
+            let mut out: Vec<(String, hir::Expr)> = Vec::new();
+            for (k, e) in props {
+                let x = self.check_expr_coerce(ctx, e, v);
+                out.retain(|(name, _)| *name != k.name);
+                out.push((k.name.clone(), x));
+            }
+            return mk(ExprKind::DictNew(out), expected.expect("dictionary"), span);
+        }
         if expected == Some(Ty::Any) {
             // A dynamic object (design doc 3.9).
             let mut out: Vec<(String, hir::Expr)> = Vec::new();

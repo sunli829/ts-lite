@@ -1087,6 +1087,59 @@ impl<'a> FnBuilder<'a> {
                 self.emit(Inst::DynObject { dst, keys, values });
                 Some(dst)
             }
+            ExprKind::DictNew(entries) => {
+                let refs: Vec<&hir::Expr> = entries.iter().map(|(_, v)| v).collect();
+                let values = self.operands(&refs);
+                let list: Vec<StrId> = entries
+                    .iter()
+                    .map(|(k, _)| self.strings.intern(k))
+                    .collect();
+                self.strings.key_lists.push(list);
+                let keys = self.strings.key_lists.len() as u32 - 1;
+                let elem = elem_kind(e.ty.dict_value().expect("dictionary"));
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DictNew {
+                    dst,
+                    elem,
+                    keys,
+                    values,
+                });
+                Some(dst)
+            }
+            ExprKind::DictGet { dict, key } => {
+                let dict = self.expr(dict).expect("dictionary");
+                let key = self.expr(key).expect("key");
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DictGet { dst, dict, key });
+                Some(dst)
+            }
+            ExprKind::DictSet { dict, key, value } => {
+                let dict = self.expr(dict).expect("dictionary");
+                let key = self.expr(key).expect("key");
+                let value = self.expr(value).expect("value");
+                self.emit(Inst::DictSet { dict, key, value });
+                Some(value)
+            }
+            ExprKind::DictDelete { dict, key } => {
+                let dict = self.expr(dict).expect("dictionary");
+                let key = self.expr(key).expect("key");
+                let dst = self.new_var(MTy::Bool);
+                self.emit(Inst::DictDelete { dst, dict, key });
+                Some(dst)
+            }
+            ExprKind::DictHas { dict, key } => {
+                let dict = self.expr(dict).expect("dictionary");
+                let key = self.expr(key).expect("key");
+                let dst = self.new_var(MTy::Bool);
+                self.emit(Inst::DictHas { dst, dict, key });
+                Some(dst)
+            }
+            ExprKind::DictKeys(dict) => {
+                let dict = self.expr(dict).expect("dictionary");
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DictKeys { dst, dict });
+                Some(dst)
+            }
             ExprKind::DynDelete { object, name } => {
                 let object = self.expr(object).expect("any value");
                 let name = self.strings.intern(name);
@@ -1613,7 +1666,13 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::DynIndex { .. }
         | ExprKind::DynSetIndex { .. }
         | ExprKind::DynObject(_)
-        | ExprKind::DynDelete { .. } => true,
+        | ExprKind::DynDelete { .. }
+        | ExprKind::DictNew(_)
+        | ExprKind::DictGet { .. }
+        | ExprKind::DictSet { .. }
+        | ExprKind::DictDelete { .. }
+        | ExprKind::DictHas { .. }
+        | ExprKind::DictKeys(_) => true,
         ExprKind::BoxValue(e)
         | ExprKind::UnboxValue(e)
         | ExprKind::TypeOf(e)

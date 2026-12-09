@@ -529,3 +529,48 @@ pub(crate) unsafe fn dyn_set_index(
         Ok(())
     }
 }
+
+/// A dictionary literal: `keys` are string values.
+pub(crate) fn dict_new(
+    heap: &mut Heap,
+    layout: tsl_runtime::ElemLayout,
+    keys: &[Raw],
+    values: &[Raw],
+) -> Raw {
+    let d = heap.alloc_dict(layout);
+    for (k, v) in keys.iter().zip(values) {
+        // SAFETY: a new dictionary; `k` is a live string; `v` a value of
+        // the value type.
+        unsafe { heap.dict_set(d, *k, str_ref(*k), *v) };
+    }
+    d
+}
+
+/// `d[key]` as a union value: the value (boxed when primitive) or `null`.
+///
+/// # Safety
+///
+/// `d` must be a live dictionary and `key` a live string.
+pub(crate) unsafe fn dict_get(heap: &mut Heap, d: Raw, key: Raw) -> Raw {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match tsl_runtime::dict_get(d, str_ref(key)) {
+            None => 0,
+            Some(v) => match tsl_runtime::dict_value_prim(d) {
+                PRIM_REF => v,
+                tag => heap.alloc_prim(tag, v),
+            },
+        }
+    }
+}
+
+/// `d[key] = v`.
+///
+/// # Safety
+///
+/// `d` must be a live dictionary, `key` a live string and `v` a value of
+/// the value type.
+pub(crate) unsafe fn dict_set(heap: &mut Heap, d: Raw, key: Raw, v: Raw) {
+    // SAFETY: guaranteed by the caller.
+    unsafe { heap.dict_set(d, key, str_ref(key), v) }
+}

@@ -508,6 +508,42 @@ pub enum Inst {
         keys: u32,
         values: Vec<Var>,
     },
+    /// A dictionary with values of `elem` and entries
+    /// `key_lists[keys]` -> `values`.
+    DictNew {
+        dst: Var,
+        elem: ElemKind,
+        keys: u32,
+        values: Vec<Var>,
+    },
+    /// `dict[key]` as a union value (`null` when missing).
+    DictGet {
+        dst: Var,
+        dict: Var,
+        key: Var,
+    },
+    DictSet {
+        dict: Var,
+        key: Var,
+        value: Var,
+    },
+    /// Removes `key` (a boolean).
+    DictDelete {
+        dst: Var,
+        dict: Var,
+        key: Var,
+    },
+    /// `key in dict`
+    DictHas {
+        dst: Var,
+        dict: Var,
+        key: Var,
+    },
+    /// The keys as a `string[]`.
+    DictKeys {
+        dst: Var,
+        dict: Var,
+    },
     /// `delete object.name` (a boolean).
     DynDelete {
         dst: Var,

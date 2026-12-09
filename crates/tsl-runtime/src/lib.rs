@@ -11,8 +11,10 @@ pub mod num;
 
 use std::fmt;
 
+mod dict;
 mod dynobj;
 pub use array::{array_get, array_len, array_pop, array_prim, array_set, ElemLayout, PRIM_REF};
+pub use dict::{dict_delete, dict_get, dict_value_prim};
 pub use dynobj::{dyn_shape, dyn_slots, set_dyn, Shapes};
 
 /// A raw 64-bit register value. Its meaning depends on the static type.
@@ -122,6 +124,8 @@ pub struct Heap {
     host_ty: tsl_gc::TypeId,
     /// Dynamic objects (see `dynobj`).
     dyn_ty: tsl_gc::TypeId,
+    /// Dictionaries (see `dict`).
+    dict_ty: tsl_gc::TypeId,
     shapes: Shapes,
     /// Inline caches of dynamic property accesses, per site: the shape
     /// (with the top bit set) or class type id seen last, and its slot or
@@ -192,6 +196,7 @@ impl Heap {
         let prim_tys = std::array::from_fn(|_| gc.register_type(tsl_gc::Trace::Leaf));
         let host_ty = gc.register_finalized_type(tsl_gc::Trace::Leaf, finalize_host);
         let dyn_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
+        let dict_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 16, 24].into_boxed_slice()));
         Self {
             gc,
             str_ty,
@@ -203,6 +208,7 @@ impl Heap {
             prim_tys,
             host_ty,
             dyn_ty,
+            dict_ty,
             shapes: Shapes::default(),
             ics: Vec::new(),
         }

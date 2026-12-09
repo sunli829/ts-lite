@@ -445,6 +445,10 @@ impl Checker<'_> {
                         span,
                     );
                 }
+                if let Some(v) = obj.ty.dict_value() {
+                    let key = self.check_expr_coerce(ctx, index, Ty::Str);
+                    return self.dict_get(obj, key, v, span);
+                }
                 if obj.ty == Ty::Unknown {
                     self.diags.push(
                         Diagnostic::error(
@@ -509,6 +513,14 @@ impl Checker<'_> {
                 Ty::Any,
                 span,
             );
+        }
+        if let Some(v) = obj.ty.dict_value() {
+            let key = mk(
+                ExprKind::Const(hir::Const::Str(property.name.clone())),
+                Ty::Str,
+                property.span,
+            );
+            return self.dict_get(obj, key, v, span);
         }
         {
             {
@@ -749,6 +761,44 @@ impl Checker<'_> {
                 self.type_of(x, span)
             }
             ast::UnaryOp::Delete => {
+                let dict_target = match &expr.kind {
+                    ast::ExprKind::Index {
+                        object,
+                        index,
+                        optional: false,
+                    } => Some((object, Some(index), None)),
+                    ast::ExprKind::Member {
+                        object,
+                        property,
+                        optional: false,
+                    } => Some((object, None, Some(property))),
+                    _ => None,
+                };
+                if let Some((object, index, property)) = dict_target {
+                    if self
+                        .path_of(ctx, object)
+                        .is_some_and(|(_, t)| t.dict_value().is_some())
+                    {
+                        let dict = self.check_expr(ctx, object, None);
+                        let key = match (index, property) {
+                            (Some(i), _) => self.check_expr_coerce(ctx, i, Ty::Str),
+                            (_, Some(p)) => mk(
+                                ExprKind::Const(hir::Const::Str(p.name.clone())),
+                                Ty::Str,
+                                p.span,
+                            ),
+                            _ => unreachable!(),
+                        };
+                        return mk(
+                            ExprKind::DictDelete {
+                                dict: Box::new(dict),
+                                key: Box::new(key),
+                            },
+                            Ty::Bool,
+                            span,
+                        );
+                    }
+                }
                 if let ast::ExprKind::Member {
                     object,
                     property,
@@ -967,6 +1017,31 @@ impl Checker<'_> {
                 return self.null_compare(x, op == ast::BinaryOp::Eq, span);
             }
         }
+        if op == ast::BinaryOp::In {
+            let key = self.check_expr_coerce(ctx, lhs, Ty::Str);
+            let dict = self.check_expr(ctx, rhs, None);
+            if dict.ty.dict_value().is_none() {
+                if dict.ty != Ty::Error {
+                    self.error(
+                        codes::NOT_IMPLEMENTED,
+                        format!(
+                            "`in` on `{}` is not implemented yet (only dictionaries)",
+                            dict.ty
+                        ),
+                        rhs.span,
+                    );
+                }
+                return error_expr(span);
+            }
+            return mk(
+                ExprKind::DictHas {
+                    dict: Box::new(dict),
+                    key: Box::new(key),
+                },
+                Ty::Bool,
+                span,
+            );
+        }
         let (l, r) = self.check_pair(ctx, lhs, rhs, expected);
         if op == ast::BinaryOp::Add && (l.ty == Ty::Str || r.ty == Ty::Str) {
             let mut parts = Vec::new();
@@ -1087,6 +1162,18 @@ impl Checker<'_> {
         }
         let span = e.span;
         mk(ExprKind::CheckedCast(Box::new(e)), target, span)
+    }
+
+    /// `dict[key]` as `T | null`.
+    fn dict_get(&mut self, dict: hir::Expr, key: hir::Expr, value: Ty, span: Span) -> hir::Expr {
+        mk(
+            ExprKind::DictGet {
+                dict: Box::new(dict),
+                key: Box::new(key),
+            },
+            Ty::union([value, Ty::Null]),
+            span,
+        )
     }
 
     /// Calls an `any` value or its method (design doc 3.9, P2).
@@ -1371,6 +1458,46 @@ impl Checker<'_> {
         value: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
+        // `d[k] = value` / `d.k = value` on a dictionary.
+        if op.is_none() {
+            let parts = match &target.kind {
+                ast::ExprKind::Index {
+                    object,
+                    index,
+                    optional: false,
+                } => Some((object, Some(index), None)),
+                ast::ExprKind::Member {
+                    object,
+                    property,
+                    optional: false,
+                } => Some((object, None, Some(property))),
+                _ => None,
+            };
+            if let Some((object, index, property)) = parts {
+                if let Some(v) = self.path_of(ctx, object).and_then(|(_, t)| t.dict_value()) {
+                    let dict = self.check_expr(ctx, object, None);
+                    let key = match (index, property) {
+                        (Some(i), _) => self.check_expr_coerce(ctx, i, Ty::Str),
+                        (_, Some(p)) => mk(
+                            ExprKind::Const(hir::Const::Str(p.name.clone())),
+                            Ty::Str,
+                            p.span,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let value = self.check_expr_coerce(ctx, value, v);
+                    return mk(
+                        ExprKind::DictSet {
+                            dict: Box::new(dict),
+                            key: Box::new(key),
+                            value: Box::new(value),
+                        },
+                        v,
+                        span,
+                    );
+                }
+            }
+        }
         // `a[i] = value` on an `any` object.
         if let ast::ExprKind::Index { object, index, .. } = &target.kind {
             if self.path_of(ctx, object).is_some_and(|(_, t)| t == Ty::Any) && op.is_none() {
@@ -1602,6 +1729,23 @@ impl Checker<'_> {
         if let ast::ExprKind::Ident(id) = &object.kind {
             if let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) {
                 return self.static_call(ctx, c, method, args, span);
+            }
+            if id.name == "Object" && self.lookup(ctx, "Object").is_none() && method.name == "keys"
+            {
+                if let [arg] = args {
+                    let d = self.check_expr(ctx, arg, None);
+                    if d.ty.dict_value().is_some() {
+                        return mk(ExprKind::DictKeys(Box::new(d)), Ty::array(Ty::Str), span);
+                    }
+                    if d.ty != Ty::Error {
+                        self.error(
+                            codes::NOT_IMPLEMENTED,
+                            format!("`Object.keys` of `{}` is not implemented yet", d.ty),
+                            arg.span,
+                        );
+                    }
+                    return error_expr(span);
+                }
             }
         }
         let obj = self.check_expr(ctx, object, None);

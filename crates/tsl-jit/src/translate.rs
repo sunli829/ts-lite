@@ -990,6 +990,50 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let r = c.rt1(Helper::DynObject, &[ctx, k, addr, n]);
             c.set(*dst, r);
         }
+        Inst::DictNew {
+            dst,
+            elem,
+            keys,
+            values,
+        } => {
+            let addr = c.raw_array(values);
+            let size = c.i32c(elem.size() as i64);
+            let is_ref = c.i32c(elem.is_ref() as i64);
+            let prim = c.i32c(elem.prim_tag() as i64);
+            let k = c.i32c(*keys as i64);
+            let n = c.i32c(values.len() as i64);
+            let r = c.rt1(Helper::DictNew, &[ctx, size, is_ref, prim, k, addr, n]);
+            c.set(*dst, r);
+        }
+        Inst::DictGet { dst, dict, key } => {
+            let d = c.get(*dict);
+            let k = c.get(*key);
+            let r = c.rt1(Helper::DictGet, &[ctx, d, k]);
+            c.set(*dst, r);
+        }
+        Inst::DictSet { dict, key, value } => {
+            let d = c.get(*dict);
+            let k = c.get(*key);
+            let v = c.get_raw(*value);
+            c.rt(Helper::DictSet, &[ctx, d, k, v]);
+        }
+        Inst::DictDelete { dst, dict, key } | Inst::DictHas { dst, dict, key } => {
+            let h = if matches!(inst, Inst::DictDelete { .. }) {
+                Helper::DictDelete
+            } else {
+                Helper::DictHas
+            };
+            let d = c.get(*dict);
+            let k = c.get(*key);
+            let r = c.rt1(h, &[ctx, d, k]);
+            let b = c.nonzero(r);
+            c.set(*dst, b);
+        }
+        Inst::DictKeys { dst, dict } => {
+            let d = c.get(*dict);
+            let r = c.rt1(Helper::DictKeys, &[ctx, d]);
+            c.set(*dst, r);
+        }
         Inst::DynDelete { dst, object, name } => {
             let o = c.get(*object);
             let k = c.i32c(name.0 as i64);

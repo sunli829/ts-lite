@@ -111,6 +111,9 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 | 对象转字符串 | `[object Object]` | `[object]` |
 | 对象字面量的表示 | 都是普通对象 | 写在 `any` 位置上的是动态对象（可增删属性），赋给静态类型的是固定布局的结构体（不能增加属性） |
 | `any` 上调用函数值属性 `o.f()` | `this` 为 `o` | 不绑定 `this` |
+| 读字典 `d[k]`（`Record<string, T>`） | 类型为 `T`（缺失时运行时为 `undefined`） | 类型为 `T \| null`（相当于开启 `noUncheckedIndexedAccess`），缺失时为 `null`；需要 `?? 默认值` 或先检查 |
+| 字典的键类型 | `string`、`number`、`symbol` | 只有 `string` |
+| `in` 运算符 | 任何对象 | 只用于字典 |
 | `any` 转为数组类型 | 不检查 | 检查数组元素：原始元素的种类必须一致（例如 `i32[]` 不能当作 `number[]`），引用元素逐个检查 |
 
 ### 3.7 异常

@@ -36,6 +36,23 @@ pub struct ElemLayout {
 /// [`ElemLayout::prim`] of arrays of references.
 pub const PRIM_REF: u8 = 0xff;
 
+/// The element layout of an array.
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`].
+pub(crate) unsafe fn layout_of(arr: Raw) -> ElemLayout {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let a = &*obj(arr);
+        ElemLayout {
+            size: a.elem_size,
+            is_ref: a.is_ref != 0,
+            prim: a.prim,
+        }
+    }
+}
+
 /// The element kind tag of an array ([`ElemLayout::prim`]).
 ///
 /// # Safety

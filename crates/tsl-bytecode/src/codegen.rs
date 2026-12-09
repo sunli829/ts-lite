@@ -413,6 +413,47 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         n: values.len() as u16,
                     });
                 }
+                Inst::DictNew {
+                    dst,
+                    elem,
+                    keys,
+                    values,
+                } => {
+                    let args = pool(values, &mut arg_pool);
+                    code.push(Op::DictNew {
+                        d: reg(*dst),
+                        size: elem.size(),
+                        is_ref: elem.is_ref(),
+                        prim: elem.prim_tag(),
+                        keys: *keys,
+                        args,
+                        n: values.len() as u16,
+                    });
+                }
+                Inst::DictGet { dst, dict, key } => code.push(Op::DictGet {
+                    d: reg(*dst),
+                    o: reg(*dict),
+                    k: reg(*key),
+                }),
+                Inst::DictSet { dict, key, value } => code.push(Op::DictSet {
+                    o: reg(*dict),
+                    k: reg(*key),
+                    v: reg(*value),
+                }),
+                Inst::DictDelete { dst, dict, key } => code.push(Op::DictDelete {
+                    d: reg(*dst),
+                    o: reg(*dict),
+                    k: reg(*key),
+                }),
+                Inst::DictHas { dst, dict, key } => code.push(Op::DictHas {
+                    d: reg(*dst),
+                    o: reg(*dict),
+                    k: reg(*key),
+                }),
+                Inst::DictKeys { dst, dict } => code.push(Op::DictKeys {
+                    d: reg(*dst),
+                    o: reg(*dict),
+                }),
                 Inst::DynDelete { dst, object, name } => code.push(Op::DynDelete {
                     d: reg(*dst),
                     o: reg(*object),

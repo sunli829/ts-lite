@@ -563,6 +563,40 @@ pub enum Op {
         args: u32,
         n: u16,
     },
+    /// A dictionary: keys `key_lists[keys]`, values in `n` pool registers.
+    DictNew {
+        d: Reg,
+        size: u8,
+        is_ref: bool,
+        prim: u8,
+        keys: u32,
+        args: u32,
+        n: u16,
+    },
+    DictGet {
+        d: Reg,
+        o: Reg,
+        k: Reg,
+    },
+    DictSet {
+        o: Reg,
+        k: Reg,
+        v: Reg,
+    },
+    DictDelete {
+        d: Reg,
+        o: Reg,
+        k: Reg,
+    },
+    DictHas {
+        d: Reg,
+        o: Reg,
+        k: Reg,
+    },
+    DictKeys {
+        d: Reg,
+        o: Reg,
+    },
     /// `delete o.strings[name]`
     DynDelete {
         d: Reg,

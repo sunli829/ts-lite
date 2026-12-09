@@ -610,6 +610,26 @@ impl Checker<'_> {
                 self.not_generic(name, span);
                 None
             }
+            None if name.name == "Record" => match tys.as_slice() {
+                [Ty::Str, v] => Some(Ty::dict(*v)),
+                [Ty::Error, _] | [_, Ty::Error] => None,
+                [_, _] => {
+                    self.error(
+                        codes::NOT_IMPLEMENTED,
+                        "dictionary keys other than `string` are not implemented yet",
+                        span,
+                    );
+                    None
+                }
+                _ => {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        "`Record` takes a key type and a value type",
+                        span,
+                    );
+                    None
+                }
+            },
             _ => {
                 self.error(
                     codes::UNKNOWN_TYPE,

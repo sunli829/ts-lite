@@ -514,6 +514,32 @@ pub enum ExprKind {
         object: Box<Expr>,
         name: String,
     },
+    /// A dictionary with these entries (values of the value type).
+    DictNew(Vec<(String, Expr)>),
+    /// `dict[key]`: the value, or `null` when there is no such key (the
+    /// expression's type is `T | null`).
+    DictGet {
+        dict: Box<Expr>,
+        key: Box<Expr>,
+    },
+    /// `dict[key] = value`; the value of the expression is `value`.
+    DictSet {
+        dict: Box<Expr>,
+        key: Box<Expr>,
+        value: Box<Expr>,
+    },
+    /// `delete dict[key]` (`true`).
+    DictDelete {
+        dict: Box<Expr>,
+        key: Box<Expr>,
+    },
+    /// `key in dict`
+    DictHas {
+        dict: Box<Expr>,
+        key: Box<Expr>,
+    },
+    /// `Object.keys(dict)`: the keys in insertion order.
+    DictKeys(Box<Expr>),
     /// `object[index]` on `any` values (the result is `any`).
     DynIndex {
         object: Box<Expr>,

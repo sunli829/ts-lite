@@ -1,0 +1,47 @@
+// Dictionaries: `Record<string, T>` and index signatures.
+
+const counts: Record<string, i32> = {};
+const words = ["b", "a", "b", "c", "b", "a"];
+for (const w of words) {
+  counts[w] = (counts[w] ?? 0) + 1;
+}
+const keys = Object.keys(counts);
+let line = "";
+for (const k of keys) {
+  line += k + "=" + counts[k] + " ";
+}
+print(line + keys.length);
+
+const ages: { [name: string]: number } = { ann: 31, bob: 27 };
+ages.cy = 40;
+ages["bob"] = 28;
+print("" + ages.ann + " " + ages["bob"] + " " + ages.cy + " " + ages.zed);
+print("" + ("ann" in ages) + " " + ("zed" in ages) + " " + delete ages.ann + " " + ("ann" in ages));
+print("" + delete ages["nobody"] + " " + Object.keys(ages).length);
+const a = ages.ann;
+print(a === null ? "ann is gone" : "ann is " + a);
+
+// Values keep their types: strings, objects, booleans.
+class Item {
+  constructor(public name: string) {}
+}
+const items: Record<string, Item> = { x: new Item("first") };
+items.y = new Item("second");
+const y = items.y;
+print(y === null ? "none" : y.name);
+const flags: Record<string, boolean> = { on: true, off: false };
+print("" + flags.on + " " + flags.off + " " + flags.other);
+
+// Many entries: growth, deletes and garbage.
+const big: Record<string, i32> = {};
+for (let i: i32 = 0; i < 1000; i++) {
+  big["k" + i] = i;
+  if (i % 3 == 0) {
+    delete big["k" + (i / 2)];
+  }
+}
+let sum: i32 = 0;
+for (const k of Object.keys(big)) {
+  sum += big[k] ?? 0;
+}
+print("" + Object.keys(big).length + " " + sum + " " + big.k999 + " " + big.k0);

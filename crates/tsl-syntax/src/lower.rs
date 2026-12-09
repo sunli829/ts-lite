@@ -842,6 +842,20 @@ impl Lowerer {
                 })
             }
             o::TSType::TSTypeLiteral(l) => {
+                // `{ [k: string]: T }` is `Record<string, T>`.
+                if let [o::TSSignature::TSIndexSignature(sig)] = l.members.as_slice() {
+                    let key = self.type_expr(&sig.parameter.type_annotation.type_annotation)?;
+                    let value = self.type_expr(&sig.type_annotation.type_annotation)?;
+                    let span = self.span(l.span);
+                    return Some(TypeExpr::Generic {
+                        name: Ident {
+                            name: "Record".into(),
+                            span,
+                        },
+                        args: vec![key, value],
+                        span,
+                    });
+                }
                 let members = self.member_sigs(&l.members)?;
                 Some(TypeExpr::Object(members, self.span(l.span)))
             }
@@ -1280,10 +1294,7 @@ impl Lowerer {
                     o::BinaryOperator::LessEqualThan => BinaryOp::Le,
                     o::BinaryOperator::GreaterThan => BinaryOp::Gt,
                     o::BinaryOperator::GreaterEqualThan => BinaryOp::Ge,
-                    o::BinaryOperator::In => {
-                        self.not_implemented("the `in` operator", b.span);
-                        return None;
-                    }
+                    o::BinaryOperator::In => BinaryOp::In,
                     o::BinaryOperator::Instanceof => {
                         let o::Expression::Identifier(class) = &b.right else {
                             self.not_implemented("`instanceof` with a non-class operand", b.span);

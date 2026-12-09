@@ -247,6 +247,19 @@ helpers! {
     DynObject = "tsl_dyn_object"(Ptr, I32, Ptr, I32) -> Ptr;
     /// `(ctx, object, name string index) -> bool`
     DynDelete = "tsl_dyn_delete"(Ptr, Ptr, I32) -> I32;
+    /// `(ctx, elem size, elem is ref, elem tag, key list, values, n) ->
+    /// dictionary`
+    DictNew = "tsl_dict_new"(Ptr, I32, I32, I32, I32, Ptr, I32) -> Ptr;
+    /// `(ctx, dict, key) -> union value`
+    DictGet = "tsl_dict_get"(Ptr, Ptr, Ptr) -> Ptr;
+    /// `(ctx, dict, key, raw value)`
+    DictSet = "tsl_dict_set"(Ptr, Ptr, Ptr, Ptr) -> Void;
+    /// `(ctx, dict, key) -> bool`
+    DictDelete = "tsl_dict_delete"(Ptr, Ptr, Ptr) -> I32;
+    /// `(ctx, dict, key) -> bool`
+    DictHas = "tsl_dict_has"(Ptr, Ptr, Ptr) -> I32;
+    /// `(ctx, dict) -> string[]`
+    DictKeys = "tsl_dict_keys"(Ptr, Ptr) -> Ptr;
     /// `(ctx, a, b) -> any`
     DynAdd = "tsl_dyn_add"(Ptr, Ptr, Ptr) -> Ptr;
     /// `(ctx, name string index or u32::MAX, args, n) -> any`; `args[0]` is

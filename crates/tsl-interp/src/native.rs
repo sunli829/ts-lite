@@ -775,6 +775,61 @@ unsafe extern "C" fn dyn_object(ctx: *mut VmCtx, keys: u32, values: *const u64, 
     }
 }
 
+unsafe extern "C" fn dict_new(
+    ctx: *mut VmCtx,
+    size: u32,
+    is_ref: u32,
+    prim: u32,
+    keys: u32,
+    values: *const u64,
+    n: u32,
+) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let layout = ElemLayout {
+            size: size as u8,
+            is_ref: is_ref != 0,
+            prim: prim as u8,
+        };
+        let keys: Vec<u64> = e.prog.key_lists[keys as usize]
+            .iter()
+            .map(|k| e.strings[*k as usize])
+            .collect();
+        let values = std::slice::from_raw_parts(values, n as usize);
+        let d = crate::dynamic::dict_new(e.heap, layout, &keys, values);
+        safepoint(ctx, d)
+    }
+}
+
+unsafe extern "C" fn dict_get_h(ctx: *mut VmCtx, d: u64, key: u64) -> u64 {
+    unsafe {
+        let r = crate::dynamic::dict_get(env(ctx).heap, d, key);
+        safepoint(ctx, r)
+    }
+}
+
+unsafe extern "C" fn dict_set_h(ctx: *mut VmCtx, d: u64, key: u64, v: u64) {
+    unsafe {
+        crate::dynamic::dict_set(env(ctx).heap, d, key, v);
+        safepoint(ctx, 0);
+    }
+}
+
+unsafe extern "C" fn dict_delete_h(_: *mut VmCtx, d: u64, key: u64) -> u32 {
+    unsafe { tsl_runtime::dict_delete(d, str_ref(key)) as u32 }
+}
+
+unsafe extern "C" fn dict_has(_: *mut VmCtx, d: u64, key: u64) -> u32 {
+    unsafe { tsl_runtime::dict_get(d, str_ref(key)).is_some() as u32 }
+}
+
+unsafe extern "C" fn dict_keys(ctx: *mut VmCtx, d: u64) -> u64 {
+    unsafe {
+        let r = env(ctx).heap.dict_keys(d);
+        safepoint(ctx, r)
+    }
+}
+
 unsafe extern "C" fn dyn_delete(ctx: *mut VmCtx, obj: u64, name: u32) -> u32 {
     unsafe {
         let e = env(ctx);
@@ -927,6 +982,12 @@ pub fn helper_table() -> HelperTable {
                 Helper::DynSet => dyn_set as *const u8,
                 Helper::DynObject => dyn_object as *const u8,
                 Helper::DynDelete => dyn_delete as *const u8,
+                Helper::DictNew => dict_new as *const u8,
+                Helper::DictGet => dict_get_h as *const u8,
+                Helper::DictSet => dict_set_h as *const u8,
+                Helper::DictDelete => dict_delete_h as *const u8,
+                Helper::DictHas => dict_has as *const u8,
+                Helper::DictKeys => dict_keys as *const u8,
                 Helper::DynIndex => dyn_index as *const u8,
                 Helper::DynSetIndex => dyn_set_index as *const u8,
             })

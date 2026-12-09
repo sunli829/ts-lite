@@ -47,6 +47,9 @@ pub enum TyKind {
     Func(Vec<Ty>, Ty),
     /// The type of `null` / `undefined` (one runtime value).
     Null,
+    /// `Record<string, T>` / `{ [k: string]: T }`: a hash table with
+    /// string keys (design doc 1.2.2).
+    Dict(Ty),
     /// `any`: any value, checked at run time (design doc 3.9).
     Any,
     /// `unknown`: any value; must be narrowed or cast before use.
@@ -214,6 +217,19 @@ impl Ty {
         Ty::union(self.members().into_iter().filter(|t| *t != Ty::Null))
     }
 
+    /// `Record<string, T>`.
+    pub fn dict(value: Ty) -> Ty {
+        Ty::intern(TyKind::Dict(value))
+    }
+
+    /// The value type of a dictionary type.
+    pub fn dict_value(self) -> Option<Ty> {
+        match self.kind() {
+            TyKind::Dict(v) => Some(v),
+            _ => None,
+        }
+    }
+
     /// `any` or `unknown`.
     pub fn is_dynamic(self) -> bool {
         self == Ty::Any || self == Ty::Unknown
@@ -282,6 +298,7 @@ impl Ty {
             || matches!(
                 self.kind(),
                 TyKind::Array(_)
+                    | TyKind::Dict(_)
                     | TyKind::Class(_)
                     | TyKind::Interface(_)
                     | TyKind::Object(_)
@@ -331,6 +348,7 @@ impl fmt::Display for Ty {
             TyKind::Never => f.write_str("never"),
             TyKind::Error => f.write_str("{error}"),
             TyKind::Any => f.write_str("any"),
+            TyKind::Dict(v) => write!(f, "Record<string, {v}>"),
             TyKind::Unknown => f.write_str("unknown"),
             TyKind::Array(e) => match e.kind() {
                 TyKind::Union(_) | TyKind::Func(..) => write!(f, "({e})[]"),
