@@ -880,6 +880,28 @@ export function add(a: i32, b: i32): i32 { return a + b; }
 | `ts_lite::Value` | `any` / `unknown` | 值（16 字节）；可用 `value.get("field")`、`value.call(...)` 动态访问 |
 | `TsFunc<Args, Ret>` | 函数类型 `(…) => Ret` | 句柄，可在 Rust 中回调 |
 
+**当前实现（M3.1）**：宏尚未提供（M3.2），宿主模块用构建器注册：
+
+```rust
+use ts_lite::{HostCx, HostError, HostModule, Vm};
+
+let mut vm = Vm::new();
+vm.register_module(
+    HostModule::new("host:math")
+        .func("clamp", |x: f64, lo: f64, hi: f64| x.max(lo).min(hi))
+        .func("parse", |s: String| -> Result<i32, HostError> { s.parse().map_err(HostError::from) })
+        .func("bump", |cx: &mut HostCx, by: i32| { let c = cx.data::<Counter>().unwrap(); c.0 += by; c.0 }),
+)?;
+vm.set_data(Counter(0));
+vm.load("main.ts", r#"import { clamp, parse as toInt } from "host:math"; ..."#)?;
+```
+
+- TS 侧只支持具名导入 `import { a, b as c } from "模块名"`；模块不存在报 `TSL2020`，没有该导出报 `TSL2021`，导入名与其他声明重复报 `TSL3003`。模块中的函数只有导入后可见；`Vm::register_fn` 注册的全局宿主函数仍然直接可见，且可被同名声明遮蔽。导入的函数也可以当作值传递。
+- `HostModule::func` 接受普通 Rust 闭包，参数与返回值的 TS 类型由 Rust 类型推出（`TsValue` trait，与 `TypedFunc` 共用）：`bool`、`i32`、`i64`、`u8`、`f32`、`f64`、`String`、`Option<T>`（`T | null`，原始类型自动装箱 / 拆箱）、`Vec<T>`（`T[]`，复制）；返回值另可为 `()` 与 `Result<T, E: Into<HostError>>`。闭包可以把 `&mut HostCx` 作为第一个参数，用 `cx.data::<T>()` 取宿主数据（`Vm::set_data` 设置、`Vm::data` 读取，加载前后都可设置）。`raw_func` 保留原始值接口。TS 名字按给定字符串原样使用（`snake_case` 到 `camelCase` 的转换由 M3.2 的宏完成）。
+- `HostError`：`HostError::msg` 为 `Error`（`name` 为 `HostError`），`type_error` / `range_error` 为对应的错误类；任何 `std::error::Error` 可经 `?` 或 `HostError::from` 转换（`RuntimeError` 保留其种类）。宿主错误在 TS 中可被 `catch`。
+- 宿主函数中的 panic 在调用边界（解释器与原生代码的辅助函数各一处）被 `catch_unwind` 捕获，变成“host function `x` panicked: …”错误，不会展开穿过 JIT 栈帧。
+- 参数中的 `&str` 零拷贝借用、`&[T]` 借用、宿主对象等留给 M3.2（宏生成的胶水）与 M3.3。
+
 ### 6.4 宿主对象与句柄
 
 ```rust
@@ -1118,7 +1140,7 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 | M0 骨架 | **已完成** | 30 个测试全部通过：语法降级与不支持特性检测（`tsl-syntax`）、类型规则（`tsl-types`）、数值格式化与转换（`tsl-runtime`）、语言快照测试 `tests/run`（fib、数值语义、控制流、全局变量、运行时错误）与诊断快照测试 `tests/check`、嵌入 API 测试；`cargo clippy -D warnings` 无警告 |
 | M1 核心语言 | **已完成**（M1.1~M1.6b，见 11.4） | M1.1：`tsl-gc` 单元测试（回收、复用、追踪、循环引用、大/超大对象、阈值、50 轮回收后数据完整）；所有 `tests/run` 程序在正常模式与 `gc_stress` 模式下输出一致；字符串语言测试与诊断测试；20 万次循环、约 120 万个临时字符串后堆的 arena 内存不超过 2 MiB。M1.2：运行时数组单元测试（读写、扩容、弹出、引用元素在回收后存活且存活字节数精确符合预期）；数组语言测试（排序、筛法、二维数组、字符串数组、带标签的 `for...of`、字符串按码点迭代、复合赋值只求值一次、引用相等）与错误测试，均在 `gc_stress` 下复测；数组诊断测试；嵌入 API 的数组运行时错误测试。性能参考：release 解释器对 1000 万规模的 `u8[]` 筛法约 0.96 秒。M1.3a：类的语言测试（抽象类与虚分派、`super` 调用、静态成员、`instanceof`、私有字段与初始化器、对象链表在 `gc_stress` 下存活、对象相等、不同大小字段的布局）与诊断测试（抽象类实例化、未实现抽象方法、访问控制、只读字段、字段未初始化、缺少 `super`、`this` 位置、非类基类、类型不兼容）。M1.3b：接口语言测试（经接口调用方法、接口间转换、对象字面量推断与按序求值、类实例按结构匹配对象类型、类型别名、嵌套对象赋值、引用相等、2000 个临时对象在 `gc_stress` 下运行）与诊断测试（`implements` 校验、缺少/多余/类型不符的属性、对象字面量赋给类、只读属性、自引用别名、类型当值使用）。M1.4：闭包语言测试（上下文推断参数类型、共享与独立的计数器、两层嵌套捕获、组合与高阶函数、顶层与宿主函数作为值、嵌套函数与具名函数表达式递归、箭头函数的 `this`、字段与对象字面量中的函数值、`for...of` 每次迭代独立的变量、500 个闭包在 `gc_stress` 下存活）与诊断测试。M1.5：泛型语言测试（显式与推断的类型实参、从 lambda 返回值推断、`map`/`reduce`、泛型递归、泛型栈、互相引用的 `Pair` 实例、继承泛型类与具体实例、泛型接口与别名、约束、嵌套实例）与诊断测试（类型实参个数、违反约束、无法推断、缺少类型实参、实例不兼容、非泛型类型）。M1.6a：联合类型语言测试（链表遍历与查找、提前返回收窄、`?.`/`??`/可选参数、`typeof` 与 `instanceof` 收窄、联合值相等与真值、可选属性、`this` 字段收窄、条件表达式合成联合、`typeof null`、`!` 失败）与诊断测试。M1.6b：异常语言测试（捕获运行时错误、多层回退与调用栈、`finally` 在 return/catch/continue/break 路径上执行、穿过 `finally` 的异常、自定义错误类、无绑定的 catch、闭包中抛出、catch 中再抛出、未捕获的自定义错误）与诊断测试 |
 | M2 JIT | **已完成**（M2.1~M2.3b，见 11.5；基准目标在计算类基准上达成，分配、动态分派、字符串留给 M5，见 5.3） | M2.1：所有 `tests/run` 程序在解释 / JIT 及各自的 `gc_stress` 模式下输出一致（含运行时错误的调用栈）；嵌入 API 测试检查已编译函数个数、与解释器结果一致、`MIN / -1` 回绕、除零错误、深递归报栈溢出；关闭 `jit` feature 时测试照常通过。性能参考（release，Windows）：`fib(32)`（`number`）JIT 约 15~20 ms，解释器约 130 ms；1 亿次 `i32` 循环 JIT 0.16 s，解释器 1.99 s（命令行测得的时间另含约 80 ms：经查是本机创建进程本身的开销——`tsl` 只打印用法、`git --version` 同样约 80 ms；VM 自身加载空程序约 1 ms）。M2.2a：同样的四模式测试（`tests/run` 中除闭包、虚调用、异常处理所在的函数外基本都以原生代码运行，包括各模块的顶层代码）；嵌入 API 测试增加字符串函数、闭包仍解释执行、含引用的深递归报栈溢出且之后 VM 仍可用。性能参考：1000 万规模 `u8[]` 筛法 JIT 约 0.21 s（解释器 1.0 s），1000 万次创建小对象 0.15 s（0.53 s），200 万次数字转字符串并拼接 0.24 s（0.29 s，主要花在格式化与分配）。M2.2b：除含异常处理的函数外全部编译；新的语言测试 `mixed_calls`（解释执行的函数抛出的自定义错误穿过原生帧被外层捕获且字段与调用栈完整、原生代码创建并调用闭包、接口与虚方法调用到解释执行的实现、300 层原生 / 解释交替递归并分配、交替帧深处出错的完整调用栈），四模式输出一致；嵌入 API 测试检查各函数的执行方式、原生代码调用含 `try` 的函数并在其中捕获原生错误。5000 层交替递归结果正确，无限交替递归报栈溢出而不崩溃。顺带修正解释器每次重新抛出都重建调用链名单的二次方开销（10 万层逐层重抛由 6.3 s 降到 0.09 s）。M2.3a：所有函数都编译；语言测试增加两种“交替编译”模式（共六种模式）且全部一致；嵌入 API 测试用 `jit_select` 让两个函数解释执行以继续覆盖双向调用；5000 层含 `try` 的交替递归在 `tsl` 命令中结果正确。M2.3b：语言测试的六种模式中 Lazy 与 Eager 交替出现；嵌入 API 测试检查 Lazy 只在第一次调用时编译函数及其直接调用的函数、从未调用的函数不编译；基准套件 7 个基准三方输出一致（结果见 5.3） |
-| M3 嵌入 API 与工具 | 未开始 | — |
+| M3 嵌入 API 与工具 | **进行中**（M3.1 已完成，见 11.6） | M3.1：宿主模块测试 `tests/host.rs` 在解释 / JIT 及各自 `gc_stress` 下运行：所有映射类型双向传递（含 `Option` 的原始类型装箱、`Vec<Option<String>>`）、宿主错误在 TS 中被捕获并保留错误类、未捕获错误与 panic 的调用栈、宿主数据的读写、导入的各种错误、导入函数作为值；`HostModule` 的文档示例 |
 | M4 动态层 | 未开始 | — |
 | M5 优化 | 未开始 | — |
 | M6 扩展 | 未开始 | — |
@@ -1161,6 +1183,17 @@ M1 拆成以下子阶段，每个子阶段单独测试、更新文档、提交�
 | M2.3a | 原生代码中的异常处理块与 `throw`（着陆块、`tsl_catch` / `tsl_throw`）；所有函数都编译；`VmConfig::jit_select` 与六模式差异测试；`tsl` 在大栈线程上运行 | 已完成 |
 | M2.3b | Lazy 编译（按批）、`Vm::load_timings` 与 `tsl run --time`、`TSL_JIT_DUMP`、基准测试套件（`benchmarks/`，对比 Go）、浮点转整数与 `push` 的内联快速路径 | 已完成 |
 
+
+### 11.6 M3 实现记录
+
+| 子阶段 | 内容 | 状态 |
+|--------|------|------|
+| M3.1 | 具名导入；`HostModule` 与 `Vm::register_module`；类型化的 Rust 闭包作为宿主函数（`TsValue` 增加 `Option<T>`、`Vec<T>`，`HostResult`、`HostError`）；panic 捕获；`Vm::set_data` / `cx.data::<T>()` | 已完成 |
+| M3.2 | 过程宏 `#[ts_module]` / `#[ts_fn]`（`tsl-macros`，`camelCase` 命名、`&str` 借用）；`.d.ts` 导出（`Vm::emit_dts`、`tsl dts`）；`tsl check` 读取声明文件 | 未开始 |
+| M3.3 | 宿主对象（`TsClass`，回收时析构）；`Root<T>` 句柄；`TsFunc`（Rust 回调 TS 函数）；`TsValue` 结构体与接口 | 未开始 |
+| M3.4 | 资源限制：燃料、堆上限、中断句柄；`Vm: Send` | 未开始 |
+| M3.5 | 动态链接：`tsl-abi`、`tsl-native`、`tsl-loader`、`Vm::load_native`；同一套宏按 feature 切换 | 未开始 |
+| M3.6 | `tsl-lsp`：诊断、悬停、跳转到定义 | 未开始 |
 
 ---
 

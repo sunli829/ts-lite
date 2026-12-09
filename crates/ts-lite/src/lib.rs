@@ -18,16 +18,18 @@
 //! assert_eq!(add.call(&mut vm, (1, 2)).unwrap(), 3);
 //! ```
 
+mod host;
 mod value;
 
 use std::{collections::HashMap, fmt, marker::PhantomData};
 
+pub use host::{HostError, HostModule, HostResult, IntoHostFn};
 pub use tsl_diagnostics::{Diagnostic, Diagnostics, SourceMap};
 use tsl_driver::ExportInfo;
 use tsl_hir::HostSig;
 pub use tsl_hir::Ty as Type;
 use tsl_interp::Machine;
-pub use tsl_interp::{HostCx, HostFn, Options as VmConfig};
+pub use tsl_interp::{HostCx, HostData, HostFn, Options as VmConfig};
 pub use tsl_runtime::{ErrorKind, GcConfig, GcStats, Raw, RuntimeError};
 pub use value::{Args, Ret, TsValue};
 
@@ -75,6 +77,10 @@ pub struct Vm {
     sources: SourceMap,
     host_sigs: Vec<HostSig>,
     host_fns: Vec<HostFn>,
+    /// Host data set before a module is loaded.
+    data: HostData,
+    /// Names of the registered host modules.
+    modules: Vec<String>,
     machine: Option<Machine>,
     exports: HashMap<String, ExportInfo>,
     warnings: Diagnostics,
@@ -109,6 +115,8 @@ impl Vm {
             sources: SourceMap::new(),
             host_sigs: Vec::new(),
             host_fns: Vec::new(),
+            data: HostData::new(),
+            modules: Vec::new(),
             machine: None,
             exports: HashMap::new(),
             warnings: Diagnostics::new(),
@@ -141,12 +149,59 @@ impl Vm {
             ));
         }
         self.host_sigs.push(HostSig {
+            module: None,
             name: name.to_string(),
             params: params.to_vec(),
             ret,
         });
         self.host_fns.push(Box::new(f));
         Ok(())
+    }
+
+    /// Registers a module of host functions that TypeScript code can import.
+    pub fn register_module(&mut self, module: HostModule) -> Result<()> {
+        if self.machine.is_some() {
+            return Err(Error::State(
+                "host modules must be registered before loading a module".into(),
+            ));
+        }
+        if self.modules.contains(&module.name) {
+            return Err(Error::State(format!(
+                "host module `{}` is already registered",
+                module.name
+            )));
+        }
+        self.modules.push(module.name.clone());
+        for f in module.funcs {
+            self.host_sigs.push(HostSig {
+                module: Some(module.name.clone()),
+                name: f.name,
+                params: f.params,
+                ret: f.ret,
+            });
+            self.host_fns.push(f.f);
+        }
+        Ok(())
+    }
+
+    /// Makes `value` available to host functions as `cx.data::<T>()`
+    /// (replacing an earlier value of the same type).
+    pub fn set_data<T: 'static>(&mut self, value: T) {
+        let data = match &mut self.machine {
+            Some(m) => m.data_mut(),
+            None => &mut self.data,
+        };
+        data.insert(std::any::TypeId::of::<T>(), Box::new(value));
+    }
+
+    /// The host's value of type `T`.
+    pub fn data<T: 'static>(&mut self) -> Option<&mut T> {
+        let data = match &mut self.machine {
+            Some(m) => m.data_mut(),
+            None => &mut self.data,
+        };
+        data.get_mut(&std::any::TypeId::of::<T>())
+            .and_then(|b| b.downcast_mut())
     }
 
     /// Compiles `source` and runs its top-level code.
@@ -184,6 +239,7 @@ impl Vm {
             self.config,
             native,
         ));
+        *machine.data_mut() = std::mem::take(&mut self.data);
         let result = machine.run_init();
         self.timings = LoadTimings {
             compile: compiled_at - start,
@@ -234,14 +290,14 @@ impl Vm {
             .get(name)
             .ok_or_else(|| Error::NotFound(name.to_string()))?;
         let params = A::types();
-        if params != info.params || R::TYPE != info.ret {
+        if params != info.params || R::ts_type() != info.ret {
             let show = |ts: &[Type]| ts.iter().map(|t| t.name()).collect::<Vec<_>>().join(", ");
             return Err(Error::Signature(format!(
                 "`{name}` is `({}) => {}` in TypeScript, but `({}) => {}` was requested",
                 show(&info.params),
                 info.ret,
                 show(&params),
-                R::TYPE
+                R::ts_type()
             )));
         }
         Ok(TypedFunc {

@@ -101,7 +101,11 @@ impl Lowerer {
                 }
                 other => self.not_implemented("exporting this declaration", other.span()),
             },
-            o::Statement::ImportDeclaration(i) => self.not_implemented("`import`", i.span),
+            o::Statement::ImportDeclaration(i) => {
+                if let Some(d) = self.import(i) {
+                    items.push(Item::Import(d));
+                }
+            }
             o::Statement::TSInterfaceDeclaration(d) => {
                 if let Some(i) = self.interface(d) {
                     items.push(Item::Interface(i));
@@ -118,6 +122,52 @@ impl Lowerer {
                 items.extend(out.into_iter().map(Item::Stmt));
             }
         }
+    }
+
+    fn import(&mut self, i: &o::ImportDeclaration<'_>) -> Option<ImportDecl> {
+        if i.import_kind.is_type() {
+            self.not_implemented("`import type`", i.span);
+            return None;
+        }
+        if i.phase.is_some() || i.with_clause.is_some() {
+            self.not_implemented("import phases and attributes", i.span);
+            return None;
+        }
+        let Some(specifiers) = &i.specifiers else {
+            self.not_implemented("imports without names", i.span);
+            return None;
+        };
+        let mut names = Vec::new();
+        for s in specifiers {
+            match s {
+                o::ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                    if s.import_kind.is_type() {
+                        self.not_implemented("type-only import names", s.span);
+                        continue;
+                    }
+                    names.push(ImportName {
+                        imported: self.ident(&s.imported.name(), s.imported.span()),
+                        local: self.ident(&s.local.name, s.local.span),
+                    });
+                }
+                o::ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                    self.not_implemented("default imports", s.span)
+                }
+                o::ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                    self.not_implemented("namespace imports", s.span)
+                }
+            }
+        }
+        let Some(source) = i.source.value.as_str() else {
+            self.not_implemented("module names with lone surrogates", i.source.span);
+            return None;
+        };
+        Some(ImportDecl {
+            source: source.to_string(),
+            source_span: self.span(i.source.span),
+            names,
+            span: self.span(i.span),
+        })
     }
 
     fn function(&mut self, f: &o::Function<'_>, exported: bool) -> Option<FnDecl> {

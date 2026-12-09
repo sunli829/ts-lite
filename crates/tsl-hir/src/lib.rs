@@ -73,6 +73,9 @@ pub struct Field {
 /// The signature of a function provided by the Rust host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSig {
+    /// The module that provides the function (imported with `import`), or
+    /// `None` for a global function.
+    pub module: Option<String>,
     pub name: String,
     pub params: Vec<Ty>,
     pub ret: Ty,

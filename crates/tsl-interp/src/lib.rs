@@ -17,12 +17,29 @@ use tsl_runtime::{
 /// Maximum number of nested TypeScript calls.
 pub const MAX_CALL_DEPTH: usize = 100_000;
 
+/// Values of any type the host makes available to its functions, one per
+/// type ([`HostCx::data`]).
+pub type HostData = std::collections::HashMap<std::any::TypeId, Box<dyn std::any::Any>>;
+
 /// What host functions can access while they run.
 pub struct HostCx<'a> {
     heap: &'a mut Heap,
+    data: &'a mut HostData,
 }
 
 impl HostCx<'_> {
+    /// The host's value of type `T` (set with `Vm::set_data`).
+    pub fn data<T: 'static>(&mut self) -> Option<&mut T> {
+        self.data
+            .get_mut(&std::any::TypeId::of::<T>())
+            .and_then(|b| b.downcast_mut())
+    }
+
+    /// The VM's heap, for converting values.
+    pub fn heap(&mut self) -> &mut Heap {
+        self.heap
+    }
+
     /// Reads a `string` argument.
     pub fn str(&self, raw: Raw) -> &str {
         // SAFETY: string registers always hold references created by this
@@ -107,6 +124,7 @@ pub struct Machine {
     roots: Box<[u64]>,
     /// Function indices of native frames that may call the interpreter.
     fstack: Box<[u32]>,
+    data: HostData,
 }
 
 /// How a run ends abnormally.
@@ -140,6 +158,7 @@ pub(crate) struct State<'a> {
     pub ptr_globals: &'a [u32],
     pub strings: &'a [Raw],
     pub hosts: &'a mut [HostFn],
+    pub data: &'a mut HostData,
     pub regs: &'a mut Vec<Raw>,
     pub gc_stress: bool,
     pub class_types: &'a [tsl_runtime::GcTypeId],
@@ -357,6 +376,7 @@ impl Machine {
             trace: Box::new([0; TRACE_CAP]),
             roots: vec![0; ROOTS_CAP].into_boxed_slice(),
             fstack: vec![0; FSTACK_CAP].into_boxed_slice(),
+            data: HostData::new(),
         }
     }
 
@@ -382,6 +402,11 @@ impl Machine {
         let n = n.into_iter().map(|(_, f)| f.name.as_str()).collect();
         let i = i.into_iter().map(|(_, f)| f.name.as_str()).collect();
         (n, i)
+    }
+
+    /// The values the host makes available to its functions.
+    pub fn data_mut(&mut self) -> &mut HostData {
+        &mut self.data
     }
 
     /// Statistics of the garbage collector.
@@ -434,6 +459,7 @@ impl Machine {
                 ptr_globals: &self.ptr_globals,
                 strings: &self.strings,
                 hosts: &mut self.hosts,
+                data: &mut self.data,
                 seg: Outer {
                     regs: &[],
                     frames: &[],
@@ -463,6 +489,7 @@ impl Machine {
                     ptr_globals: &self.ptr_globals,
                     strings: &self.strings,
                     hosts: &mut self.hosts,
+                    data: &mut self.data,
                     regs: &mut self.regs,
                     gc_stress: self.gc_stress,
                     class_types: &self.class_types,
@@ -496,6 +523,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         ptr_globals,
         strings,
         hosts,
+        data,
         regs,
         gc_stress,
         class_types,
@@ -714,6 +742,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     ptr_globals,
                     strings,
                     hosts: &mut *hosts,
+                    data: &mut *data,
                     seg: Outer {
                         regs: &regs[..],
                         frames: &frames,
@@ -1185,8 +1214,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     big.extend((0..n).map(|i| r!(func.arg_pool[args as usize + i])));
                     &big
                 };
-                let mut cx = HostCx { heap: &mut *heap };
-                match (hosts[host as usize])(&mut cx, argv) {
+                let mut cx = HostCx {
+                    heap: &mut *heap,
+                    data: &mut *data,
+                };
+                match call_host_fn(&mut hosts[host as usize], &mut cx, argv, &sig.name) {
                     Ok(v) => {
                         if d != NO_REG {
                             r!(d) = v;
@@ -1237,6 +1269,28 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 ErrorKind::InternalError,
                 "reached unreachable code"
             )),
+        }
+    }
+}
+
+/// Calls a host function; a panic becomes a host error.
+pub(crate) fn call_host_fn(
+    f: &mut HostFn,
+    cx: &mut HostCx<'_>,
+    args: &[Raw],
+    name: &str,
+) -> Result<Raw, RuntimeError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx, args))) {
+        Ok(r) => r,
+        Err(panic) => {
+            let message = panic
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(RuntimeError::host(format!(
+                "host function `{name}` panicked: {message}"
+            )))
         }
     }
 }

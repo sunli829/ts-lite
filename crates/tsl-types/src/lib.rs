@@ -358,12 +358,15 @@ impl<'a> Checker<'a> {
     /// Declares hosts, functions and module-level variables.
     fn collect(&mut self) {
         for (i, h) in self.hosts.iter().enumerate() {
-            self.module_scope
-                .insert(h.name.clone(), Binding::Host(HostFnId(i as u32)));
+            if h.module.is_none() {
+                self.module_scope
+                    .insert(h.name.clone(), Binding::Host(HostFnId(i as u32)));
+            }
         }
         let module = self.module;
         for (index, item) in module.items.iter().enumerate() {
             match item {
+                ast::Item::Import(d) => self.declare_import(d),
                 ast::Item::Class(c) => self.declare_class(index, c),
                 ast::Item::Interface(d) => self.declare_interface(d),
                 ast::Item::TypeAlias { name, .. } => {
@@ -435,7 +438,10 @@ impl<'a> Checker<'a> {
                     });
                     self.declare_module_name(&f.name, Binding::Func(id));
                 }
-                ast::Item::Class(_) | ast::Item::Interface(_) | ast::Item::TypeAlias { .. } => {}
+                ast::Item::Class(_)
+                | ast::Item::Interface(_)
+                | ast::Item::TypeAlias { .. }
+                | ast::Item::Import(_) => {}
                 ast::Item::Stmt(ast::Stmt {
                     kind: ast::StmtKind::Let { kind, name, ty, .. },
                     span,
@@ -498,8 +504,42 @@ impl<'a> Checker<'a> {
         );
     }
 
+    /// Binds the names imported from a host module.
+    fn declare_import(&mut self, d: &ast::ImportDecl) {
+        let in_module = |h: &HostSig| h.module.as_deref() == Some(d.source.as_str());
+        if !self.hosts.iter().any(in_module) {
+            self.error(
+                codes::UNKNOWN_MODULE,
+                format!("cannot find module `{}`", d.source),
+                d.source_span,
+            );
+            return;
+        }
+        for n in &d.names {
+            let found = self
+                .hosts
+                .iter()
+                .position(|h| in_module(h) && h.name == n.imported.name);
+            match found {
+                Some(i) => self.declare_module_name(&n.local, Binding::Host(HostFnId(i as u32))),
+                None => self.error(
+                    codes::NO_EXPORT,
+                    format!(
+                        "module `{}` has no export named `{}`",
+                        d.source, n.imported.name
+                    ),
+                    n.imported.span,
+                ),
+            }
+        }
+    }
+
     fn declare_module_name(&mut self, name: &ast::Ident, binding: Binding) {
-        let shadows_host = matches!(self.module_scope.get(&name.name), Some(Binding::Host(_)));
+        // Declarations may shadow global host functions, but not imports.
+        let shadows_host = matches!(
+            self.module_scope.get(&name.name),
+            Some(Binding::Host(h)) if self.hosts[h.0 as usize].module.is_none()
+        );
         if self.module_scope.contains_key(&name.name) && !shadows_host {
             self.error(
                 codes::DUPLICATE,

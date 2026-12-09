@@ -30,7 +30,7 @@
 
 | 类别 | 尚未实现 |
 |------|----------|
-| 声明 | `var`；没有初始值的 `let x: T;`；`enum`；`namespace`；类表达式、块内或函数内的类声明；`import` / `export { ... }` 列表（每个 VM 只加载一个模块）；`export default` |
+| 声明 | `var`；没有初始值的 `let x: T;`；`enum`；`namespace`；类表达式、块内或函数内的类声明；`import` 只支持从宿主模块具名导入（`import { a, b as c } from "host:x"`），不支持 TS 文件之间的导入、默认导入、命名空间导入、`import type` 与只有副作用的导入（每个 VM 只加载一个模块）；`export { ... }` 列表；`export default` |
 | 函数 | 默认参数值；剩余参数；`this` 参数；生成器；`async` / `await` |
 | 类 | getter / setter；把方法当作值（`obj.method` 不调用）；泛型方法；泛型类的静态成员；`accessor`、静态块、索引签名；`declare` 字段与 `!` 确定赋值断言 |
 | 类型 | `any` / `unknown`；字面量类型与可辨识联合；元组；`keyof`、`typeof` 类型查询、映射类型、条件类型、模板字面量类型；泛型接口的 `extends`；类型参数默认值；交叉类型 |

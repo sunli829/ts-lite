@@ -26,6 +26,24 @@ pub enum Item {
     },
     /// A top-level statement; these run in order when the module is loaded.
     Stmt(Stmt),
+    /// `import { a, b as c } from "source";`
+    Import(ImportDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportDecl {
+    /// The module specifier, e.g. `host:math`.
+    pub source: String,
+    pub source_span: Span,
+    pub names: Vec<ImportName>,
+    pub span: Span,
+}
+
+/// One imported name: `imported` or `imported as local`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportName {
+    pub imported: Ident,
+    pub local: Ident,
 }
 
 #[derive(Debug, Clone, PartialEq)]

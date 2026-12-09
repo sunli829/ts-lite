@@ -109,6 +109,7 @@ fn check(path: &str, source: &str) -> ExitCode {
     let mut sources = ts_lite::SourceMap::new();
     let file = sources.add(path, source);
     let hosts = [tsl_hir::HostSig {
+        module: None,
         name: "print".into(),
         params: vec![Type::Str],
         ret: Type::Void,

@@ -360,6 +360,8 @@ pub mod codes {
     pub const OVERRIDE: &str = "TSL2017";
     pub const NOT_A_CLASS: &str = "TSL2018";
     pub const SUPER: &str = "TSL2019";
+    pub const UNKNOWN_MODULE: &str = "TSL2020";
+    pub const NO_EXPORT: &str = "TSL2021";
 
     pub const ASSIGN_CONST: &str = "TSL3001";
     pub const INVALID_TARGET: &str = "TSL3002";

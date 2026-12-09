@@ -7,6 +7,7 @@ fn check_src(src: &str) -> (hir::Program, Diagnostics) {
     let (module, diags) = tsl_syntax::parse(FileId(0), src);
     assert!(!diags.has_errors(), "parse errors: {diags:?}");
     let hosts = [HostSig {
+        module: None,
         name: "print".into(),
         params: vec![Ty::Str],
         ret: Ty::Void,

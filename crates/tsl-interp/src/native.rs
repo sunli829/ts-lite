@@ -15,10 +15,10 @@ use tsl_runtime::{
 };
 
 use crate::{
-    array_index_error, char_at, collect, field, fill_stack, has_stack, index_error, instance_of,
-    itable, make_error, native_stack_limit, no_itable, outer_names, run, set_field,
-    union_to_string, union_truthy, value_eq, HostCx, HostFn, Outer, State, Unwind, MAX_REENTRIES,
-    RED_ZONE, STACK_SEGMENT,
+    array_index_error, call_host_fn, char_at, collect, field, fill_stack, has_stack, index_error,
+    instance_of, itable, make_error, native_stack_limit, no_itable, outer_names, run, set_field,
+    union_to_string, union_truthy, value_eq, HostCx, HostData, HostFn, Outer, State, Unwind,
+    MAX_REENTRIES, RED_ZONE, STACK_SEGMENT,
 };
 
 /// The interpreter state reachable from native code.
@@ -28,6 +28,7 @@ pub(crate) struct Env<'a> {
     pub ptr_globals: &'a [u32],
     pub strings: &'a [Raw],
     pub hosts: &'a mut [HostFn],
+    pub data: &'a mut HostData,
     /// The interpreter frames below the native code.
     pub seg: Outer<'a>,
     pub class_types: &'a [GcTypeId],
@@ -389,8 +390,12 @@ unsafe extern "C" fn call_host(ctx: *mut VmCtx, host: u32, args: *const u64, n: 
         let e = env(ctx);
         let argv = std::slice::from_raw_parts(args, n as usize);
         let returns_ref = e.prog.hosts[host as usize].ret.is_some_and(|t| t.is_ref());
-        let mut cx = HostCx { heap: &mut *e.heap };
-        match (e.hosts[host as usize])(&mut cx, argv) {
+        let mut cx = HostCx {
+            heap: &mut *e.heap,
+            data: &mut *e.data,
+        };
+        let name = &e.prog.hosts[host as usize].name;
+        match call_host_fn(&mut e.hosts[host as usize], &mut cx, argv, name) {
             Ok(v) => {
                 safepoint(ctx, if returns_ref { v } else { 0 });
                 v
@@ -431,6 +436,7 @@ unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u64 {
             ptr_globals: e.ptr_globals,
             strings: e.strings,
             hosts: &mut *e.hosts,
+            data: &mut *e.data,
             regs: &mut regs,
             gc_stress: e.gc_stress,
             class_types: e.class_types,
