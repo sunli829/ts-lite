@@ -1470,6 +1470,74 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     Err(e) => fail!(e),
                 }
             }
+            Op::DynSet { o, name, v } => {
+                // SAFETY: `any` registers hold 0 or live objects.
+                let r = unsafe {
+                    dynamic::dyn_set(
+                        heap,
+                        prog,
+                        first_class,
+                        r!(o),
+                        &prog.strings[name as usize],
+                        r!(v),
+                    )
+                };
+                if let Err(e) = r {
+                    fail!(e);
+                }
+            }
+            Op::DynCall { d, args, n, name } => {
+                let argv: Vec<Raw> = (0..n as usize)
+                    .map(|i| r!(func.arg_pool[args as usize + i]))
+                    .collect();
+                // SAFETY: `ctx` is the machine's context.
+                let fbase = unsafe { (*ctx).fstack_top };
+                let mut env = Env {
+                    prog,
+                    heap: &mut *heap,
+                    ptr_globals,
+                    strings,
+                    hosts,
+                    data: &mut *data,
+                    pins,
+                    limits: &mut *limits,
+                    seg: Outer {
+                        regs: &regs[..],
+                        frames: &frames,
+                        cur: Some((cur, base)),
+                        fbase,
+                        entered_at,
+                        parent: outer,
+                    },
+                    class_types,
+                    first_class,
+                    closure_types,
+                    closure_range,
+                    native,
+                    gc_stress,
+                    error: None,
+                    thrown: 0,
+                };
+                let name = (name != u32::MAX).then(|| prog.strings[name as usize].as_str());
+                let r = in_env(ctx, &mut env, globals, || {
+                    // SAFETY: the environment is set for this call.
+                    unsafe { native::dyn_call(ctx, name, &argv) }
+                });
+                // SAFETY: as above.
+                let c = unsafe { &mut *ctx };
+                let code = std::mem::take(&mut c.pending);
+                c.trace_len = 0;
+                let (thrown, error) = (env.thrown, env.error.take());
+                match code {
+                    0 => r!(d) = r,
+                    tsl_runtime::native::pending::THROWN => throw_value!(thrown),
+                    tsl_runtime::native::pending::ERROR
+                    | tsl_runtime::native::pending::INTERRUPTED => {
+                        fail!(error.expect("a recorded error"))
+                    }
+                    code => fail!(tsl_runtime::native::pending_error(code)),
+                }
+            }
             Op::DynAdd { d, a, b } => {
                 // SAFETY: as above.
                 r!(d) = unsafe { dynamic::dyn_add(heap, r!(a), r!(b)) };
@@ -1604,6 +1672,15 @@ fn host_call(
     host: u32,
     args: &[Raw],
 ) -> Result<Raw, RuntimeError> {
+    // SAFETY: the context is set up for this call.
+    in_env(ctx, env, globals, || unsafe {
+        native::call_host_raw(ctx, host, args)
+    })
+}
+
+/// Runs `f` with `ctx` set up for code that may call back into
+/// TypeScript (host functions, dynamic calls).
+fn in_env<R>(ctx: *mut VmCtx, env: &mut Env<'_>, globals: &mut [Raw], f: impl FnOnce() -> R) -> R {
     // SAFETY: `ctx` is the machine's context.
     let c = unsafe { &mut *ctx };
     let saved = (c.env, c.globals, c.stack_limit);
@@ -1612,8 +1689,7 @@ fn host_call(
     if saved.0.is_null() {
         c.stack_limit = native_stack_limit();
     }
-    // SAFETY: the context is set up for this call.
-    let r = unsafe { native::call_host_raw(ctx, host, args) };
+    let r = f();
     // SAFETY: as above.
     let c = unsafe { &mut *ctx };
     (c.env, c.globals, c.stack_limit) = saved;

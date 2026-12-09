@@ -608,6 +608,132 @@ unsafe extern "C" fn dyn_get(ctx: *mut VmCtx, obj: u64, name: u32) -> u64 {
     }
 }
 
+/// Calls `args[0]` (an `any` value), or its method `name`, with the other
+/// arguments converted to the parameter types; returns the result as
+/// `any`. Errors are left pending.
+///
+/// # Safety
+///
+/// As for [`env`]; the arguments are `any` values.
+pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64]) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        let callee = args[0];
+        let kind = e.heap.kind_of(callee);
+        let type_error = |ctx, m: String| {
+            raise(ctx, RuntimeError::new(ErrorKind::TypeError, m));
+            0
+        };
+        let func = match (name, kind) {
+            (Some(n), ValueKind::Object(t))
+                if t >= e.first_class && t - e.first_class < prog.classes.len() as u32 =>
+            {
+                let class = &prog.classes[(t - e.first_class) as usize];
+                match class.methods.iter().find(|m| m.0 == n) {
+                    Some((_, slot)) => class.vtable[*slot as usize],
+                    None => {
+                        return type_error(
+                            ctx,
+                            format!("`{n}` is not a method of class `{}`", class.name),
+                        )
+                    }
+                }
+            }
+            (Some(n), k) => {
+                return type_error(
+                    ctx,
+                    format!(
+                        "`{n}` is not a method of {}",
+                        crate::dynamic::describe_kind(k)
+                    ),
+                )
+            }
+            (None, ValueKind::Object(t)) if t >= e.closure_range.0 && t < e.closure_range.1 => {
+                aux_of(callee)
+            }
+            (None, k) => {
+                return type_error(
+                    ctx,
+                    format!("{} is not a function", crate::dynamic::describe_kind(k)),
+                )
+            }
+        };
+        let sig = &prog.funcs[func as usize].dyn_sig;
+        if sig.params.len() != args.len() {
+            return type_error(
+                ctx,
+                format!(
+                    "`{}` expects {} arguments, got {}",
+                    prog.funcs[func as usize].name,
+                    sig.params.len() - 1,
+                    args.len() - 1
+                ),
+            );
+        }
+        let mut all = vec![callee];
+        for (a, p) in args[1..].iter().zip(&sig.params[1..]) {
+            match p {
+                tsl_mir::DynParam::Any => all.push(*a),
+                tsl_mir::DynParam::Cast(i) => {
+                    let e = env(ctx);
+                    match crate::dynamic::checked_cast(
+                        e.heap,
+                        prog,
+                        e.first_class,
+                        *a,
+                        &prog.casts[*i as usize],
+                    ) {
+                        Ok(v) => all.push(v),
+                        Err(err) => {
+                            raise(ctx, err);
+                            return 0;
+                        }
+                    }
+                }
+                tsl_mir::DynParam::Unsupported => {
+                    return type_error(
+                        ctx,
+                        format!(
+                            "`{}` cannot be called through `any` (parameter type)",
+                            prog.funcs[func as usize].name
+                        ),
+                    )
+                }
+            }
+        }
+        let r = call_func(ctx, func, &all);
+        if (*ctx).pending != 0 {
+            return 0;
+        }
+        let boxed = match sig.ret {
+            tsl_mir::DynRet::Void => 0,
+            tsl_mir::DynRet::Prim(k) => env(ctx).heap.alloc_prim(crate::prim_index(k), r),
+            tsl_mir::DynRet::Ref => r,
+        };
+        safepoint(ctx, boxed)
+    }
+}
+
+unsafe extern "C" fn dyn_call_h(ctx: *mut VmCtx, name: u32, args: *const u64, n: u32) -> u64 {
+    unsafe {
+        let args = std::slice::from_raw_parts(args, n as usize);
+        let prog: &Program = env(ctx).prog;
+        let name = (name != u32::MAX).then(|| prog.strings[name as usize].as_str());
+        dyn_call(ctx, name, args)
+    }
+}
+
+unsafe extern "C" fn dyn_set(ctx: *mut VmCtx, obj: u64, name: u32, v: u64) {
+    unsafe {
+        let e = env(ctx);
+        let name = &e.prog.strings[name as usize];
+        if let Err(err) = crate::dynamic::dyn_set(e.heap, e.prog, e.first_class, obj, name, v) {
+            raise(ctx, err);
+        }
+    }
+}
+
 unsafe extern "C" fn dyn_add(ctx: *mut VmCtx, a: u64, b: u64) -> u64 {
     unsafe {
         let r = crate::dynamic::dyn_add(env(ctx).heap, a, b);
@@ -714,6 +840,8 @@ pub fn helper_table() -> HelperTable {
                 Helper::CheckedCast => checked_cast as *const u8,
                 Helper::DynGet => dyn_get as *const u8,
                 Helper::DynAdd => dyn_add as *const u8,
+                Helper::DynCall => dyn_call_h as *const u8,
+                Helper::DynSet => dyn_set as *const u8,
             })
             .collect(),
     )

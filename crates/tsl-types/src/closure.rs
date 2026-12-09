@@ -730,6 +730,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if callee.ty.is_dynamic() {
+            return self.dyn_call(ctx, callee, None, args, span);
+        }
         let Some((params, ret)) = callee.ty.signature() else {
             if callee.ty != Ty::Error {
                 self.diags.push(

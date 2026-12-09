@@ -33,7 +33,7 @@
 | 声明 | `var`；没有初始值的 `let x: T;`；`enum`；`namespace`；类表达式、块内或函数内的类声明；`import` 只支持从宿主模块具名导入（`import { a, b as c } from "host:x"`），不支持 TS 文件之间的导入、默认导入、命名空间导入、`import type` 与只有副作用的导入（每个 VM 只加载一个模块）；`export { ... }` 列表；`export default` |
 | 函数 | 默认参数值；剩余参数；`this` 参数；生成器；`async` / `await` |
 | 类 | getter / setter；把方法当作值（`obj.method` 不调用）；泛型方法；泛型类的静态成员；`accessor`、静态块、索引签名；`declare` 字段与 `!` 确定赋值断言 |
-| 类型 | `any` 上的方法调用、函数调用、写属性与下标，`any` 转为数组 / 接口 / 函数类型（M4 中逐步实现）；字面量类型与可辨识联合；元组；`keyof`、`typeof` 类型查询、映射类型、条件类型、模板字面量类型；泛型接口的 `extends`；类型参数默认值；交叉类型 |
+| 类型 | `any` 上的下标访问，`any` 转为数组 / 接口 / 函数类型，经 `any` 给对象新增属性（M4 中逐步实现）；字面量类型与可辨识联合；元组；`keyof`、`typeof` 类型查询、映射类型、条件类型、模板字面量类型；泛型接口的 `extends`；类型参数默认值；交叉类型 |
 | 表达式 | `as` / `satisfies` / `<T>x` 类型断言；解构；展开（数组、对象、参数）；`switch`；`for...in`；`delete`；`void`；`in` 运算符；逗号表达式；对象字面量中的方法与计算属性名；`new` 非类名的表达式；把泛型函数当作值 |
 | 其他 | `bigint`、`symbol`、正则表达式；标准库（`Map`、`Set`、`Math` 的大部分、`JSON`、`Object.keys`、字符串与数组的方法等，见 `design.md` 8.2） |
 

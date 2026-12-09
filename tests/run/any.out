@@ -20,3 +20,13 @@ true true true false
 template p3 1
 FTFTFFT
 4 9 -1
+5 7 c greets you
+42 counter greets me null 0
+42 hello any
+8 hello there
+c.add("x"): TypeError: cannot convert a string to `i32`
+c.fly(): TypeError: `fly` is not a method of class `Counter`
+c.extra = 1: TypeError: cannot add property `extra` to an object of class `Counter`
+c.count = "no": TypeError: cannot convert a string to `i32`
+twice(): TypeError: `<lambda>` expects 1 arguments, got 0
+c(1): TypeError: an object is not a function

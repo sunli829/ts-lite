@@ -243,6 +243,11 @@ helpers! {
     DynGet = "tsl_dyn_get"(Ptr, Ptr, I32) -> Ptr;
     /// `(ctx, a, b) -> any`
     DynAdd = "tsl_dyn_add"(Ptr, Ptr, Ptr) -> Ptr;
+    /// `(ctx, name string index or u32::MAX, args, n) -> any`; `args[0]` is
+    /// the callee (or the object of a method call).
+    DynCall = "tsl_dyn_call"(Ptr, I32, Ptr, I32) -> Ptr;
+    /// `(ctx, object, name string index, value)`
+    DynSet = "tsl_dyn_set"(Ptr, Ptr, I32, Ptr) -> Void;
 }
 
 /// Errors recorded by [`Helper::Fail`].

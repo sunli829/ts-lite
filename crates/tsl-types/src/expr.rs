@@ -1033,6 +1033,42 @@ impl Checker<'_> {
         mk(ExprKind::CheckedCast(Box::new(e)), target, span)
     }
 
+    /// Calls an `any` value or its method (design doc 3.9, P2).
+    pub(crate) fn dyn_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: hir::Expr,
+        method: Option<&ast::Ident>,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let mut out = Vec::new();
+        for a in args {
+            let x = self.check_expr(ctx, a, None);
+            out.push(self.coerce(x, Ty::Any));
+        }
+        if callee.ty == Ty::Unknown {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::NOT_CALLABLE,
+                    "a value of type `unknown` cannot be called",
+                )
+                .with_span(callee.span)
+                .with_help("narrow the value first, e.g. with `instanceof`"),
+            );
+            return error_expr(span);
+        }
+        mk(
+            ExprKind::DynCall {
+                callee: Box::new(callee),
+                name: method.map(|m| m.name.clone()),
+                args: out,
+            },
+            Ty::Any,
+            span,
+        )
+    }
+
     /// Whether an `any` value can be checked and converted to `t`.
     pub(crate) fn castable(&self, t: Ty) -> bool {
         let simple = |t: Ty| {
@@ -1276,6 +1312,42 @@ impl Checker<'_> {
         value: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
+        // `a.name = value` on an `any` object.
+        if let ast::ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = &target.kind
+        {
+            if self
+                .path_of(ctx, object)
+                .is_some_and(|(_, t)| t.is_dynamic())
+            {
+                let obj = self.check_expr(ctx, object, None);
+                if obj.ty == Ty::Any && op.is_none() {
+                    let v = self.check_expr(ctx, value, None);
+                    let v = self.coerce(v, Ty::Any);
+                    return mk(
+                        ExprKind::DynSet {
+                            object: Box::new(obj),
+                            name: property.name.clone(),
+                            value: Box::new(v),
+                        },
+                        Ty::Any,
+                        span,
+                    );
+                }
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    format!(
+                        "this assignment to a property of `{}` is not implemented yet",
+                        obj.ty
+                    ),
+                    span,
+                );
+                return error_expr(span);
+            }
+        }
         let Some((place, ty)) = self.place(ctx, target) else {
             return error_expr(span);
         };
@@ -1474,15 +1546,7 @@ impl Checker<'_> {
             return error_expr(span);
         }
         if obj.ty.is_dynamic() {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                format!("calling a method of `{}` is not implemented yet", obj.ty),
-                method.span,
-            );
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
-            return error_expr(span);
+            return self.dyn_call(ctx, obj, Some(method), args, span);
         }
         if obj.ty.is_nullable() {
             self.diags.push(

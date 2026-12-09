@@ -5,7 +5,7 @@
 //! an array, an object, or a boxed primitive.
 
 use tsl_bytecode::Program;
-use tsl_mir::{CastTarget, ElemKind};
+use tsl_mir::{CastTarget, DynParam, ElemKind};
 use tsl_runtime::{array_len, num, str_ref, ErrorKind, Heap, Raw, RuntimeError, ValueKind};
 
 use crate::{field, instance_of, prim_index, union_to_string};
@@ -156,7 +156,7 @@ pub(crate) unsafe fn dyn_get(
         }
         ValueKind::Object(t) if t >= first_class && t - first_class < prog.classes.len() as u32 => {
             let class = &prog.classes[(t - first_class) as usize];
-            let Some((_, off, elem)) = class.fields.iter().find(|f| f.0 == name) else {
+            let Some((_, off, elem, _)) = class.fields.iter().find(|f| f.0 == name) else {
                 return Ok(0);
             };
             let off = *off as u16;
@@ -199,4 +199,66 @@ pub(crate) unsafe fn dyn_add(heap: &mut Heap, a: Raw, b: Raw) -> Raw {
         let x = number(ka, a) + number(kb, b);
         heap.alloc_prim(0, x.to_bits())
     }
+}
+
+/// `obj.name = v` on an `any` object: a declared field of a class
+/// instance, with the value converted to the field's type.
+///
+/// # Safety
+///
+/// `obj` and `v` must be 0 or live objects of `heap`.
+pub(crate) unsafe fn dyn_set(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    obj: Raw,
+    name: &str,
+    v: Raw,
+) -> Result<(), RuntimeError> {
+    // SAFETY: guaranteed by the caller.
+    let kind = unsafe { heap.kind_of(obj) };
+    let type_error = |m: String| Err(RuntimeError::new(ErrorKind::TypeError, m));
+    let ValueKind::Object(t) = kind else {
+        return type_error(format!(
+            "cannot set property `{name}` of {}",
+            describe(kind)
+        ));
+    };
+    if t < first_class || t - first_class >= prog.classes.len() as u32 {
+        return type_error(format!(
+            "cannot set property `{name}` of {}",
+            describe(kind)
+        ));
+    }
+    let class = &prog.classes[(t - first_class) as usize];
+    let Some((_, off, elem, cast)) = class.fields.iter().find(|f| f.0 == name) else {
+        return type_error(format!(
+            "cannot add property `{name}` to an object of class `{}`",
+            class.name
+        ));
+    };
+    let raw = match cast {
+        DynParam::Any => v,
+        // SAFETY: as above.
+        DynParam::Cast(i) => {
+            unsafe { checked_cast(heap, prog, first_class, v, &prog.casts[*i as usize]) }?
+        }
+        DynParam::Unsupported => {
+            return type_error(format!("field `{name}` cannot be set through `any`"))
+        }
+    };
+    let off = *off as u16;
+    // SAFETY: the class layout has this field.
+    unsafe {
+        match elem {
+            ElemKind::U8 | ElemKind::Bool => crate::set_field::<u8>(obj, off, raw as u8),
+            ElemKind::I32 | ElemKind::F32 => crate::set_field::<u32>(obj, off, raw as u32),
+            _ => crate::set_field::<u64>(obj, off, raw),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn describe_kind(kind: ValueKind) -> &'static str {
+    describe(kind)
 }

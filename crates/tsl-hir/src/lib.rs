@@ -493,6 +493,19 @@ pub enum ExprKind {
     },
     /// `+` on `any` values: numeric addition or string concatenation.
     DynAdd(Box<Expr>, Box<Expr>),
+    /// Calls an `any` value (`name: None`) or its method `name`; the
+    /// arguments are `any`, the result is `any`.
+    DynCall {
+        callee: Box<Expr>,
+        name: Option<String>,
+        args: Vec<Expr>,
+    },
+    /// `object.name = value` on an `any` object; the value is `any`.
+    DynSet {
+        object: Box<Expr>,
+        name: String,
+        value: Box<Expr>,
+    },
     /// Tests the runtime type of a union value.
     TypeTest {
         expr: Box<Expr>,

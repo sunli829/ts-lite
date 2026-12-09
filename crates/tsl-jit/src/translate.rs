@@ -948,6 +948,32 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             c.check_pending();
             c.set(*dst, r);
         }
+        Inst::DynCall {
+            dst,
+            callee,
+            name,
+            args,
+        } => {
+            let mut all = vec![*callee];
+            all.extend_from_slice(args);
+            let addr = c.raw_array(&all);
+            let k = c.i32c(name.map(|n| n.0 as i64).unwrap_or(u32::MAX as i64));
+            let n = c.i32c(all.len() as i64);
+            let r = c.rt1(Helper::DynCall, &[ctx, k, addr, n]);
+            c.check_pending();
+            c.set(*dst, r);
+        }
+        Inst::DynSet {
+            object,
+            name,
+            value,
+        } => {
+            let o = c.get(*object);
+            let k = c.i32c(name.0 as i64);
+            let v = c.get(*value);
+            c.rt(Helper::DynSet, &[ctx, o, k, v]);
+            c.check_pending();
+        }
         Inst::DynAdd { dst, lhs, rhs } => {
             let a = c.get(*lhs);
             let b = c.get(*rhs);

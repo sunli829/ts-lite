@@ -22,12 +22,6 @@ error[TSL2010]: `length` cannot be read from `unknown`
   |
   = help: narrow the value first, e.g. with `typeof` or `instanceof`
 
-error[TSL0900]: calling a method of `any` is not implemented yet
- --> any.ts:6:5
-  |
-6 |   a.go();
-  |     ^^
-
 error[TSL0900]: converting `any` to `number[]` is not implemented yet
  --> any.ts:7:24
   |

@@ -96,6 +96,37 @@ pub enum PrimKind {
     Bool,
 }
 
+/// How an `any` value is passed to a parameter (or stored in a field)
+/// through a dynamic call (or write).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DynParam {
+    /// The parameter is `any`: passed as it is.
+    Any,
+    /// Converted with `Program::casts[i]`.
+    Cast(u32),
+    /// Not possible through `any` (yet).
+    Unsupported,
+}
+
+/// How the result of a dynamic call becomes `any`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DynRet {
+    Void,
+    /// Boxed.
+    Prim(PrimKind),
+    /// A reference, as it is.
+    Ref,
+}
+
+/// A function's signature for calls through `any`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DynSig {
+    /// All parameters (for closures and methods, `params[0]` is the
+    /// closure object or `this`).
+    pub params: Vec<DynParam>,
+    pub ret: DynRet,
+}
+
 /// The target of a checked conversion from `any`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CastTarget {
@@ -458,6 +489,20 @@ pub enum Inst {
         lhs: Var,
         rhs: Var,
     },
+    /// Calls `callee` (an `any` value), or its method `name`; `any`
+    /// arguments and result.
+    DynCall {
+        dst: Var,
+        callee: Var,
+        name: Option<StrId>,
+        args: Vec<Var>,
+    },
+    /// `object.name = value` on an `any` object.
+    DynSet {
+        object: Var,
+        name: StrId,
+        value: Var,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -495,6 +540,8 @@ pub struct Function {
     pub blocks: Vec<Block>,
     /// For closures: whether each captured slot holds a reference.
     pub captures: Option<Vec<bool>>,
+    /// The signature for calls through `any`.
+    pub dyn_sig: DynSig,
 }
 
 /// How objects of `class` implement interface `iface`.
@@ -521,6 +568,10 @@ pub struct ClassLayout {
     pub ptr_offsets: Vec<u32>,
     /// Field names (in `fields` order), for dynamic access.
     pub field_names: Vec<String>,
+    /// How `any` values are stored in each field.
+    pub field_casts: Vec<DynParam>,
+    /// Method names and their vtable slots, for dynamic calls.
+    pub methods: Vec<(String, u32)>,
     pub vtable: Vec<FuncId>,
 }
 

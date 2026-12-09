@@ -65,8 +65,10 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
                     .field_names
                     .iter()
                     .zip(&c.fields)
-                    .map(|(n, (off, k))| (n.clone(), *off, *k))
+                    .zip(&c.field_casts)
+                    .map(|((n, (off, k)), cast)| (n.clone(), *off, *k, cast.clone()))
                     .collect(),
+                methods: c.methods.clone(),
             })
             .collect(),
         consts,
@@ -389,6 +391,31 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     o: reg(*object),
                     name: name.0,
                 }),
+                Inst::DynCall {
+                    dst,
+                    callee,
+                    name,
+                    args,
+                } => {
+                    let mut all = vec![*callee];
+                    all.extend_from_slice(args);
+                    let pooled = pool(&all, &mut arg_pool);
+                    code.push(Op::DynCall {
+                        d: reg(*dst),
+                        args: pooled,
+                        n: all.len() as u16,
+                        name: name.map(|n| n.0).unwrap_or(u32::MAX),
+                    });
+                }
+                Inst::DynSet {
+                    object,
+                    name,
+                    value,
+                } => code.push(Op::DynSet {
+                    o: reg(*object),
+                    name: name.0,
+                    v: reg(*value),
+                }),
                 Inst::DynAdd { dst, lhs, rhs } => code.push(Op::DynAdd {
                     d: reg(*dst),
                     a: reg(*lhs),
@@ -510,6 +537,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
         }
     }
     Ok(Function {
+        dyn_sig: f.dyn_sig.clone(),
         name: f.name.clone(),
         n_regs: f.vars.len() as u32,
         n_params: f.params.len() as u32,

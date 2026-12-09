@@ -559,6 +559,21 @@ pub enum Op {
         a: Reg,
         b: Reg,
     },
+    /// Calls the `any` value in the first of `n` pool registers (or its
+    /// method `strings[name]`, unless `name` is `u32::MAX`) with the
+    /// others.
+    DynCall {
+        d: Reg,
+        args: u32,
+        n: u16,
+        name: u32,
+    },
+    /// `o.strings[name] = v` on an `any` object.
+    DynSet {
+        o: Reg,
+        name: u32,
+        v: Reg,
+    },
     /// Concatenates `n` string registers listed in the argument pool.
     Concat {
         d: Reg,
@@ -623,6 +638,8 @@ pub struct Function {
     pub ptr_regs: Vec<Reg>,
     /// For closures: whether each captured slot holds a reference.
     pub captures: Option<Vec<bool>>,
+    /// The signature for calls through `any`.
+    pub dyn_sig: tsl_mir::DynSig,
     /// Exception handlers: an error raised by an instruction in
     /// `start..end` continues at `target` with the error in `reg`.
     pub handlers: Vec<Handler>,
@@ -651,9 +668,11 @@ pub struct Class {
     pub size: u32,
     pub ptr_offsets: Vec<u32>,
     pub vtable: Vec<u32>,
-    /// Name, offset and representation of each field (for dynamic
-    /// access).
-    pub fields: Vec<(String, u32, tsl_mir::ElemKind)>,
+    /// Name, offset, representation and `any` conversion of each field
+    /// (for dynamic access).
+    pub fields: Vec<(String, u32, tsl_mir::ElemKind, tsl_mir::DynParam)>,
+    /// Method names and vtable slots (for dynamic calls).
+    pub methods: Vec<(String, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -76,6 +76,17 @@ fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
             .map(|(o, _)| *o)
             .collect();
         let l = ClassLayout {
+            field_casts: Vec::new(),
+            methods: class
+                .vtable
+                .iter()
+                .enumerate()
+                .map(|(slot, f)| {
+                    let name = &prog.funcs[f.0 as usize].name;
+                    let short = name.rsplit('.').next().unwrap_or(name);
+                    (short.to_string(), slot as u32)
+                })
+                .collect(),
             field_names: class.fields.iter().map(|f| f.name.clone()).collect(),
             name: class.name.clone(),
             parent: class.parent.map(|p| p.0),
@@ -137,7 +148,14 @@ enum PlaceRef {
 /// Lowers a type-checked program. The program must not contain errors.
 pub fn lower_program(prog: &hir::Program) -> Program {
     let mut strings = Strings::default();
-    let classes = layouts(prog);
+    let mut classes = layouts(prog);
+    for (c, l) in classes.iter_mut().enumerate() {
+        l.field_casts = prog.classes[c]
+            .fields
+            .iter()
+            .map(|f| dyn_param(prog, f.ty, &mut strings.casts))
+            .collect();
+    }
     let funcs = prog
         .funcs
         .iter()
@@ -198,6 +216,46 @@ pub fn lower_program(prog: &hir::Program) -> Program {
     }
 }
 
+/// The checked conversion from `any` to `t`, if supported.
+fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
+    Some(match t {
+        Ty::Str => CastTarget::Str,
+        Ty::Null => CastTarget::Null,
+        t if t.is_dynamic() => return None,
+        t if t.is_numeric() || t == Ty::Bool => CastTarget::Prim(prim_kind(t)),
+        t if !t.is_reference() => return None,
+        t if t.is_nullable() => {
+            let inner = t.non_null();
+            if inner.is_union() {
+                return None;
+            }
+            CastTarget::OrNull(Box::new(cast_target_of(prog, inner)?))
+        }
+        t => CastTarget::Class(prog.classes.iter().position(|c| c.ty == t)? as u32),
+    })
+}
+
+/// How an `any` value reaches a parameter or field of type `t`.
+fn dyn_param(prog: &hir::Program, t: Ty, casts: &mut Vec<CastTarget>) -> DynParam {
+    if t.is_dynamic() {
+        return DynParam::Any;
+    }
+    match cast_target_of(prog, t) {
+        Some(c) => DynParam::Cast(intern_cast(casts, c)),
+        None => DynParam::Unsupported,
+    }
+}
+
+fn intern_cast(casts: &mut Vec<CastTarget>, c: CastTarget) -> u32 {
+    match casts.iter().position(|x| *x == c) {
+        Some(i) => i as u32,
+        None => {
+            casts.push(c);
+            casts.len() as u32 - 1
+        }
+    }
+}
+
 #[derive(Default)]
 struct Strings {
     list: Vec<String>,
@@ -254,19 +312,7 @@ struct FnBuilder<'a> {
 
 impl<'a> FnBuilder<'a> {
     fn cast_target(&self, t: Ty) -> CastTarget {
-        match t {
-            Ty::Str => CastTarget::Str,
-            Ty::Null => CastTarget::Null,
-            t if !t.is_reference() => CastTarget::Prim(prim_kind(t)),
-            t if t.is_nullable() => CastTarget::OrNull(Box::new(self.cast_target(t.non_null()))),
-            t => CastTarget::Class(
-                self._prog
-                    .classes
-                    .iter()
-                    .position(|c| c.ty == t)
-                    .expect("a class type") as u32,
-            ),
-        }
+        cast_target_of(self._prog, t).expect("a castable type")
     }
 
     fn new(
@@ -329,7 +375,23 @@ impl<'a> FnBuilder<'a> {
             };
             self.terminate(term);
         }
+        let dyn_sig = DynSig {
+            params: f
+                .params
+                .iter()
+                .map(|p| {
+                    let t = f.locals[p.0 as usize].ty;
+                    dyn_param(self._prog, t, &mut self.strings.casts)
+                })
+                .collect(),
+            ret: match f.ret {
+                t if t.is_numeric() || t == Ty::Bool => DynRet::Prim(prim_kind(t)),
+                t if !t.is_reference() => DynRet::Void,
+                _ => DynRet::Ref,
+            },
+        };
         Function {
+            dyn_sig,
             name: f.name.clone(),
             params: (0..f.params.len() as u32).map(Var).collect(),
             ret: mty(f.ret),
@@ -982,13 +1044,7 @@ impl<'a> FnBuilder<'a> {
             ExprKind::CheckedCast(inner) => {
                 let src = self.expr(inner).expect("any value");
                 let t = self.cast_target(e.ty);
-                let target = match self.strings.casts.iter().position(|c| *c == t) {
-                    Some(i) => i as u32,
-                    None => {
-                        self.strings.casts.push(t);
-                        self.strings.casts.len() as u32 - 1
-                    }
-                };
+                let target = intern_cast(&mut self.strings.casts, t);
                 let dst = self.new_var(mty(e.ty).expect("cast target"));
                 self.emit(Inst::CheckedCast { dst, src, target });
                 Some(dst)
@@ -999,6 +1055,35 @@ impl<'a> FnBuilder<'a> {
                 let dst = self.new_var(MTy::Ref);
                 self.emit(Inst::DynGet { dst, object, name });
                 Some(dst)
+            }
+            ExprKind::DynCall { callee, name, args } => {
+                let callee = self.expr(callee).expect("any value");
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let args = self.operands(&refs);
+                let name = name.as_ref().map(|n| self.strings.intern(n));
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DynCall {
+                    dst,
+                    callee,
+                    name,
+                    args,
+                });
+                Some(dst)
+            }
+            ExprKind::DynSet {
+                object,
+                name,
+                value,
+            } => {
+                let object = self.expr(object).expect("any value");
+                let value = self.expr(value).expect("any value");
+                let name = self.strings.intern(name);
+                self.emit(Inst::DynSet {
+                    object,
+                    name,
+                    value,
+                });
+                Some(value)
             }
             ExprKind::DynAdd(l, r) => {
                 let lhs = self.expr(l).expect("any value");
@@ -1459,7 +1544,7 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::CaptureBoxOf(_) => false,
         ExprKind::Closure { captures, .. } => captures.iter().any(has_side_effects),
         ExprKind::CheckedCast(_) | ExprKind::DynGet { .. } => true,
-        ExprKind::DynAdd(..) => true,
+        ExprKind::DynAdd(..) | ExprKind::DynCall { .. } | ExprKind::DynSet { .. } => true,
         ExprKind::BoxValue(e)
         | ExprKind::UnboxValue(e)
         | ExprKind::TypeOf(e)

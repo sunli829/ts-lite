@@ -110,3 +110,52 @@ function size(u: unknown): number {
   return -1;
 }
 print("" + size("four") + " " + size(new Point(9, 0, "")) + " " + size(3));
+
+// Calls, method calls and property writes through `any`.
+class Counter {
+  count: i32 = 0;
+  name: string = "c";
+  constructor() {}
+  add(by: i32): i32 {
+    this.count += by;
+    return this.count;
+  }
+  greet(other: string): string {
+    return this.name + " greets " + other;
+  }
+  reset(): void {
+    this.count = 0;
+  }
+}
+const c: any = new Counter();
+print("" + c.add(5) + " " + c.add(2.0) + " " + c.greet("you"));
+c.name = "counter";
+c.count = 40;
+print("" + c.add(2) + " " + c.greet("me") + " " + c.reset() + " " + c.count);
+const twice: any = (x: number): number => x * 2;
+const hello: any = (s: string): string => "hello " + s;
+print("" + twice(21) + " " + hello("any"));
+function apply(f: any, x: any): any {
+  return f(x);
+}
+print("" + apply(twice, 4) + " " + apply(hello, "there"));
+for (const bad of ["c.add(\"x\")", "c.fly()", "c.extra = 1", "c.count = \"no\"", "twice()", "c(1)"]) {
+  try {
+    if (bad == "c.add(\"x\")") {
+      c.add("x");
+    } else if (bad == "c.fly()") {
+      c.fly();
+    } else if (bad == "c.extra = 1") {
+      c.extra = 1;
+    } else if (bad == "c.count = \"no\"") {
+      c.count = "no";
+    } else if (bad == "twice()") {
+      twice();
+    } else {
+      c(1);
+    }
+    print(bad + ": no error");
+  } catch (e) {
+    print(bad + ": " + e.name + ": " + e.message);
+  }
+}
