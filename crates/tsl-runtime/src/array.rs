@@ -1,0 +1,287 @@
+//! Arrays (design doc 3.8).
+//!
+//! An array is a 24-byte object pointing to a separate element buffer, so
+//! that growing the array does not move the array object itself:
+//!
+//! ```text
+//! array object                      buffer object
+//! +0  header (aux = length)         +0  header (aux = capacity)
+//! +8  buffer pointer (0 if empty)   +8  elements, stored inline by type
+//! +16 capacity: u32                     (1, 4 or 8 bytes each)
+//! +20 element size: u8
+//! +21 elements are references: u8
+//! ```
+//!
+//! Buffers of reference elements are traced slot by slot (`aux` slots);
+//! unused slots are always zero.
+
+use tsl_gc::{ObjHeader, HEADER_SIZE};
+
+use crate::{Heap, Raw};
+
+pub(crate) const ARRAY_SIZE: usize = 24;
+
+/// Element layout of an array type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElemLayout {
+    /// 1, 4 or 8 bytes.
+    pub size: u8,
+    /// Elements are heap references.
+    pub is_ref: bool,
+}
+
+#[repr(C)]
+struct ArrayObj {
+    header: ObjHeader,
+    buffer: u64,
+    cap: u32,
+    elem_size: u8,
+    is_ref: u8,
+}
+
+fn obj(arr: Raw) -> *mut ArrayObj {
+    arr as *mut ArrayObj
+}
+
+/// Length of an array.
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`].
+pub unsafe fn array_len(arr: Raw) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { (*obj(arr)).header.aux }
+}
+
+/// Address of element `i` (no bounds check).
+///
+/// # Safety
+///
+/// `arr` must be a live array and `i < capacity`.
+unsafe fn slot(arr: Raw, i: u32) -> *mut u8 {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let a = &*obj(arr);
+        (a.buffer as *mut u8).add(HEADER_SIZE + i as usize * a.elem_size as usize)
+    }
+}
+
+/// Reads element `i`, or `None` when out of bounds.
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`].
+pub unsafe fn array_get(arr: Raw, i: i64) -> Option<Raw> {
+    // SAFETY: guaranteed by the caller; the index is checked.
+    unsafe {
+        if i < 0 || i >= array_len(arr) as i64 {
+            return None;
+        }
+        Some(read(slot(arr, i as u32), (*obj(arr)).elem_size))
+    }
+}
+
+/// Writes element `i < length`. Returns false when out of bounds.
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`].
+pub unsafe fn array_set(arr: Raw, i: i64, v: Raw) -> bool {
+    // SAFETY: guaranteed by the caller; the index is checked.
+    unsafe {
+        if i < 0 || i >= array_len(arr) as i64 {
+            return false;
+        }
+        write(slot(arr, i as u32), (*obj(arr)).elem_size, v);
+        true
+    }
+}
+
+/// Removes and returns the last element, or `None` when empty.
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`].
+pub unsafe fn array_pop(arr: Raw) -> Option<Raw> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let len = array_len(arr);
+        if len == 0 {
+            return None;
+        }
+        let a = &mut *obj(arr);
+        let p = slot(arr, len - 1);
+        let v = read(p, a.elem_size);
+        // Unused slots stay zero so the collector never sees stale
+        // references.
+        write(p, a.elem_size, 0);
+        a.header.aux = len - 1;
+        Some(v)
+    }
+}
+
+/// # Safety
+///
+/// `p` must point to an element of `size` bytes.
+unsafe fn read(p: *const u8, size: u8) -> Raw {
+    // SAFETY: guaranteed by the caller; buffers are 8-byte aligned and
+    // elements are naturally aligned.
+    unsafe {
+        match size {
+            1 => *p as Raw,
+            4 => *(p as *const u32) as Raw,
+            _ => *(p as *const u64),
+        }
+    }
+}
+
+/// # Safety
+///
+/// `p` must point to an element of `size` bytes.
+unsafe fn write(p: *mut u8, size: u8, v: Raw) {
+    // SAFETY: as for `read`.
+    unsafe {
+        match size {
+            1 => *p = v as u8,
+            4 => *(p as *mut u32) = v as u32,
+            _ => *(p as *mut u64) = v,
+        }
+    }
+}
+
+impl Heap {
+    /// Allocates an array of `len` zero elements.
+    pub fn alloc_array(&mut self, layout: ElemLayout, len: u32) -> Raw {
+        let arr = self.gc.alloc(self.array_ty, ARRAY_SIZE, 0).as_ptr() as Raw;
+        // SAFETY: freshly allocated array object.
+        unsafe {
+            let a = &mut *obj(arr);
+            a.elem_size = layout.size;
+            a.is_ref = layout.is_ref as u8;
+        }
+        if len > 0 {
+            let buffer = self.alloc_buffer(layout, len);
+            // SAFETY: as above.
+            unsafe {
+                let a = &mut *obj(arr);
+                a.buffer = buffer;
+                a.cap = len;
+                a.header.aux = len;
+            }
+        }
+        arr
+    }
+
+    fn alloc_buffer(&mut self, layout: ElemLayout, cap: u32) -> Raw {
+        let ty = if layout.is_ref {
+            self.ref_buffer_ty
+        } else {
+            self.leaf_buffer_ty
+        };
+        let bytes = HEADER_SIZE + cap as usize * layout.size as usize;
+        self.gc.alloc(ty, bytes, cap).as_ptr() as Raw
+    }
+
+    /// Appends `v` and returns the new length.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_push(&mut self, arr: Raw, v: Raw) -> u32 {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let (len, cap, layout) = {
+                let a = &*obj(arr);
+                (
+                    a.header.aux,
+                    a.cap,
+                    ElemLayout {
+                        size: a.elem_size,
+                        is_ref: a.is_ref != 0,
+                    },
+                )
+            };
+            if len == cap {
+                let new_cap = (cap.saturating_mul(2)).max(4);
+                let buffer = self.alloc_buffer(layout, new_cap);
+                let a = &mut *obj(arr);
+                if a.buffer != 0 {
+                    std::ptr::copy_nonoverlapping(
+                        (a.buffer as *const u8).add(HEADER_SIZE),
+                        (buffer as *mut u8).add(HEADER_SIZE),
+                        len as usize * layout.size as usize,
+                    );
+                }
+                a.buffer = buffer;
+                a.cap = new_cap;
+            }
+            write(slot(arr, len), layout.size, v);
+            (*obj(arr)).header.aux = len + 1;
+            len + 1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GcConfig;
+
+    #[test]
+    fn push_get_set_pop() {
+        let mut heap = Heap::new(GcConfig::default());
+        let layout = ElemLayout {
+            size: 4,
+            is_ref: false,
+        };
+        let arr = heap.alloc_array(layout, 2);
+        // SAFETY: `arr` is alive for the whole test.
+        unsafe {
+            assert_eq!(array_len(arr), 2);
+            assert_eq!(array_get(arr, 1), Some(0));
+            for i in 0..100u32 {
+                assert_eq!(heap.array_push(arr, (i as i32 - 50) as u32 as Raw), i + 3);
+            }
+            assert!(array_set(arr, 0, 7));
+            assert!(!array_set(arr, 102, 1));
+            assert_eq!(array_get(arr, 0), Some(7));
+            assert_eq!(array_get(arr, 2), Some((-50i32) as u32 as Raw));
+            assert_eq!(array_get(arr, 102), None);
+            assert_eq!(array_get(arr, -1), None);
+            assert_eq!(array_pop(arr), Some(49));
+            assert_eq!(array_len(arr), 101);
+        }
+    }
+
+    #[test]
+    fn reference_elements_keep_objects_alive() {
+        let mut heap = Heap::new(GcConfig {
+            gc_percent: 100,
+            min_heap: 0,
+        });
+        let layout = ElemLayout {
+            size: 8,
+            is_ref: true,
+        };
+        let arr = heap.alloc_array(layout, 0);
+        for i in 0..1000 {
+            let s = heap.alloc_str(format!("s{i}"));
+            // SAFETY: `arr` is alive.
+            unsafe { heap.array_push(arr, s) };
+            heap.alloc_str("garbage");
+        }
+        // SAFETY: as above.
+        let popped = unsafe { array_pop(arr) }.unwrap();
+        heap.collect(|m| m.mark(arr));
+        // SAFETY: elements are reachable from `arr`.
+        unsafe {
+            assert_eq!(crate::str_ref(array_get(arr, 998).unwrap()), "s998");
+            assert_eq!(crate::str_ref(array_get(arr, 0).unwrap()), "s0");
+        }
+        let _ = popped;
+        // Exactly 999 strings (16-byte slots), the array object (32-byte
+        // slot) and its buffer (1024 slots of 8 bytes plus the header: a
+        // large object of two 8 KiB pages) remain; the garbage is gone.
+        assert_eq!(heap.stats().bytes_in_use, 999 * 16 + 32 + 2 * 8192);
+    }
+}

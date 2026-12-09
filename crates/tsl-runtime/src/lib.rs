@@ -5,9 +5,12 @@
 //! are freed when the VM is dropped; the garbage-collected heap (design doc
 //! section 4) replaces it in a later stage.
 
+mod array;
 pub mod num;
 
 use std::fmt;
+
+pub use array::{array_get, array_len, array_pop, array_set, ElemLayout};
 
 /// A raw 64-bit register value. Its meaning depends on the static type.
 pub type Raw = u64;
@@ -83,6 +86,9 @@ pub use tsl_gc::{Config as GcConfig, Marker, ObjHeader, Stats as GcStats};
 pub struct Heap {
     gc: tsl_gc::Heap,
     str_ty: tsl_gc::TypeId,
+    array_ty: tsl_gc::TypeId,
+    leaf_buffer_ty: tsl_gc::TypeId,
+    ref_buffer_ty: tsl_gc::TypeId,
 }
 
 impl Default for Heap {
@@ -95,7 +101,18 @@ impl Heap {
     pub fn new(config: GcConfig) -> Self {
         let mut gc = tsl_gc::Heap::new(config);
         let str_ty = gc.register_type(tsl_gc::Trace::Leaf);
-        Self { gc, str_ty }
+        let array_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
+        let leaf_buffer_ty = gc.register_type(tsl_gc::Trace::Leaf);
+        let ref_buffer_ty = gc.register_type(tsl_gc::Trace::Slots {
+            start: tsl_gc::HEADER_SIZE as u32,
+        });
+        Self {
+            gc,
+            str_ty,
+            array_ty,
+            leaf_buffer_ty,
+            ref_buffer_ty,
+        }
     }
 
     /// Allocates a string and returns its raw reference.

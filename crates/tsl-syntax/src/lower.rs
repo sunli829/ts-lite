@@ -193,21 +193,34 @@ impl Lowerer {
             o::TSType::TSBooleanKeyword(k) => keyword("boolean", k.span),
             o::TSType::TSStringKeyword(k) => keyword("string", k.span),
             o::TSType::TSVoidKeyword(k) => keyword("void", k.span),
+            o::TSType::TSArrayType(a) => {
+                let elem = self.type_expr(&a.element_type)?;
+                Some(TypeExpr::Array(Box::new(elem), self.span(a.span)))
+            }
             o::TSType::TSTypeReference(r) => {
-                if r.type_arguments.is_some() {
-                    self.not_implemented("generic type arguments", r.span);
-                    return None;
-                }
-                match &r.type_name {
-                    o::TSTypeName::IdentifierReference(id) => {
-                        Some(TypeExpr::Named(self.ident(id.name.as_str(), id.span)))
-                    }
+                let name = match &r.type_name {
+                    o::TSTypeName::IdentifierReference(id) => self.ident(id.name.as_str(), id.span),
                     other => {
                         self.not_implemented("qualified type names", other.span());
-                        None
+                        return None;
+                    }
+                };
+                match &r.type_arguments {
+                    None => Some(TypeExpr::Named(name)),
+                    Some(args) => {
+                        let mut out = Vec::new();
+                        for a in &args.params {
+                            out.push(self.type_expr(a)?);
+                        }
+                        Some(TypeExpr::Generic {
+                            name,
+                            args: out,
+                            span: self.span(r.span),
+                        })
                     }
                 }
             }
+            o::TSType::TSParenthesizedType(p) => self.type_expr(&p.type_annotation),
             other => {
                 self.not_implemented("this kind of type", other.span());
                 None
@@ -385,8 +398,44 @@ impl Lowerer {
                 return;
             }
             o::Statement::ForOfStatement(s) => {
-                self.not_implemented("`for...of` loops", s.span);
-                return;
+                if s.r#await {
+                    self.not_implemented("`for await` loops", s.span);
+                    return;
+                }
+                let o::ForStatementLeft::VariableDeclaration(d) = &s.left else {
+                    self.not_implemented("`for...of` without a declaration", s.span);
+                    return;
+                };
+                let kind = match d.kind {
+                    o::VariableDeclarationKind::Let => LetKind::Let,
+                    o::VariableDeclarationKind::Const => LetKind::Const,
+                    _ => {
+                        self.not_implemented("this `for...of` declaration", d.span);
+                        return;
+                    }
+                };
+                let [decl] = d.declarations.as_slice() else {
+                    self.not_implemented("several declarations in `for...of`", d.span);
+                    return;
+                };
+                let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
+                    self.not_implemented("destructuring in `for...of`", decl.span);
+                    return;
+                };
+                if decl.type_annotation.is_some() {
+                    self.not_implemented("a type annotation in `for...of`", decl.span);
+                    return;
+                }
+                let (Some(iterable), Some(body)) = (self.expr(&s.right), self.stmt_boxed(&s.body))
+                else {
+                    return;
+                };
+                StmtKind::ForOf {
+                    kind,
+                    name: self.ident(id.name.as_str(), id.span),
+                    iterable,
+                    body,
+                }
             }
             o::Statement::ForInStatement(s) => {
                 self.not_implemented("`for...in` loops", s.span);
@@ -635,6 +684,7 @@ impl Lowerer {
                         self.member_assignment(m);
                         return None;
                     }
+                    o::AssignmentTarget::ComputedMemberExpression(m) => self.computed_member(m)?,
                     other => {
                         self.not_implemented("this assignment target", other.span());
                         return None;
@@ -652,6 +702,9 @@ impl Lowerer {
                         kind: ExprKind::Ident(self.ident(id.name.as_str(), id.span)),
                         span: self.span(id.span),
                     },
+                    o::SimpleAssignmentTarget::ComputedMemberExpression(m) => {
+                        self.computed_member(m)?
+                    }
                     other => {
                         self.not_implemented("this update target", other.span());
                         return None;
@@ -753,16 +806,7 @@ impl Lowerer {
                     property: self.ident(m.property.name.as_str(), m.property.span),
                 }
             }
-            o::Expression::ComputedMemberExpression(m) => {
-                if m.optional {
-                    self.not_implemented("optional chaining", m.span);
-                    return None;
-                }
-                ExprKind::Index {
-                    object: self.boxed(&m.object)?,
-                    index: self.boxed(&m.expression)?,
-                }
-            }
+            o::Expression::ComputedMemberExpression(m) => return self.computed_member(m),
             o::Expression::ArrowFunctionExpression(a) => {
                 self.not_implemented("arrow functions", a.span);
                 return None;
@@ -780,8 +824,21 @@ impl Lowerer {
                 return None;
             }
             o::Expression::ArrayExpression(a) => {
-                self.not_implemented("array literals", a.span);
-                return None;
+                let mut items = Vec::new();
+                for el in &a.elements {
+                    match el {
+                        o::ArrayExpressionElement::SpreadElement(s) => {
+                            self.not_implemented("spread in array literals", s.span);
+                            return None;
+                        }
+                        o::ArrayExpressionElement::Elision(e) => {
+                            self.not_implemented("holes in array literals", e.span);
+                            return None;
+                        }
+                        other => items.push(self.expr(other.to_expression())?),
+                    }
+                }
+                ExprKind::Array(items)
             }
             o::Expression::ObjectExpression(a) => {
                 self.not_implemented("object literals", a.span);
@@ -801,6 +858,20 @@ impl Lowerer {
             }
         };
         Some(Expr { kind, span })
+    }
+
+    fn computed_member(&mut self, m: &o::ComputedMemberExpression<'_>) -> Option<Expr> {
+        if m.optional {
+            self.not_implemented("optional chaining", m.span);
+            return None;
+        }
+        Some(Expr {
+            kind: ExprKind::Index {
+                object: self.boxed(&m.object)?,
+                index: self.boxed(&m.expression)?,
+            },
+            span: self.span(m.span),
+        })
     }
 
     fn member_assignment(&mut self, m: &o::StaticMemberExpression<'_>) {

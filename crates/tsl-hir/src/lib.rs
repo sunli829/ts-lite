@@ -4,79 +4,10 @@
 //! expression carries its [`Ty`], implicit conversions are explicit
 //! ([`ExprKind::Convert`]) and compound operators are desugared.
 
-use std::fmt;
+mod ty;
 
 use tsl_diagnostics::Span;
-
-/// A ts-lite type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Ty {
-    /// `number` / `f64`.
-    F64,
-    F32,
-    I32,
-    I64,
-    U8,
-    Bool,
-    Str,
-    Void,
-    /// The type of expressions that never complete (e.g. calls to functions
-    /// that always fail). Assignable to every type.
-    Never,
-    /// Produced after a type error so that checking can continue without
-    /// cascading errors. Assignable to and from every type.
-    Error,
-}
-
-impl Ty {
-    pub fn is_numeric(self) -> bool {
-        matches!(self, Ty::F64 | Ty::F32 | Ty::I32 | Ty::I64 | Ty::U8)
-    }
-
-    pub fn is_integer(self) -> bool {
-        matches!(self, Ty::I32 | Ty::I64 | Ty::U8)
-    }
-
-    pub fn is_float(self) -> bool {
-        matches!(self, Ty::F64 | Ty::F32)
-    }
-
-    /// Whether `self` converts to `to` implicitly and without loss
-    /// (design doc 1.3).
-    pub fn widens_to(self, to: Ty) -> bool {
-        matches!(
-            (self, to),
-            (Ty::U8, Ty::I32)
-                | (Ty::U8, Ty::I64)
-                | (Ty::U8, Ty::F32)
-                | (Ty::U8, Ty::F64)
-                | (Ty::I32, Ty::I64)
-                | (Ty::I32, Ty::F64)
-                | (Ty::F32, Ty::F64)
-        )
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Ty::F64 => "number",
-            Ty::F32 => "f32",
-            Ty::I32 => "i32",
-            Ty::I64 => "i64",
-            Ty::U8 => "u8",
-            Ty::Bool => "boolean",
-            Ty::Str => "string",
-            Ty::Void => "void",
-            Ty::Never => "never",
-            Ty::Error => "{error}",
-        }
-    }
-}
-
-impl fmt::Display for Ty {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
-    }
-}
+pub use ty::{Ty, TyKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FuncId(pub u32);
@@ -208,10 +139,26 @@ pub enum Const {
     Str(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Something that can be read and assigned.
+#[derive(Debug, Clone)]
 pub enum Place {
     Local(LocalId),
     Global(GlobalId),
+    /// `array[index]`; `index` is an `i32` or a `number` (which must hold
+    /// an integer). Reading out of bounds is a `RangeError`; writing at
+    /// `index == length` appends.
+    Elem {
+        array: Box<Expr>,
+        index: Box<Expr>,
+    },
+}
+
+/// The operator of a compound assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompoundOp {
+    Arith(BinOp),
+    /// `s += x` on a string (the value is already a string).
+    Concat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +232,13 @@ pub enum ExprKind {
         place: Place,
         value: Box<Expr>,
     },
+    /// `place op= value`; the place is evaluated once. `value` already has
+    /// the place's type (or `string` for [`CompoundOp::Concat`]).
+    CompoundAssign {
+        place: Place,
+        op: CompoundOp,
+        value: Box<Expr>,
+    },
     /// `++x`, `x--`, ... on a numeric place.
     Update {
         place: Place,
@@ -306,6 +260,28 @@ pub enum ExprKind {
     },
     /// Byte length of a `string` (an `i32`).
     StrLen(Box<Expr>),
+    /// The code point starting at byte `index` of a `string`, as a
+    /// `string` (used by `for...of` over strings).
+    StrCharAt {
+        string: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// The UTF-8 length in bytes of the code point starting at `index`.
+    StrCharLen {
+        string: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// An array literal; the expression's type is the array type.
+    ArrayLit(Vec<Expr>),
+    /// Length of an array (an `i32`).
+    ArrayLen(Box<Expr>),
+    /// `array.push(values...)`, returns the new length (`i32`).
+    ArrayPush {
+        array: Box<Expr>,
+        values: Vec<Expr>,
+    },
+    /// `array.pop()`; popping an empty array is a `RangeError`.
+    ArrayPop(Box<Expr>),
     /// The byte at `index` of a `string` (a `u8`). `index` is an `i32` or
     /// a `number`; a non-integer or out-of-range index is a `RangeError`.
     StrByte {

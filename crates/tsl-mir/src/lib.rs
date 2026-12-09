@@ -21,6 +21,43 @@ pub enum MTy {
     F64,
     /// A reference to a runtime string.
     Str,
+    /// A reference to another heap object (arrays, ...).
+    Ref,
+}
+
+impl MTy {
+    /// Whether values of this type are heap references (GC roots).
+    pub fn is_ref(self) -> bool {
+        matches!(self, MTy::Str | MTy::Ref)
+    }
+}
+
+/// Element representation of an array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ElemKind {
+    U8,
+    Bool,
+    I32,
+    F32,
+    I64,
+    F64,
+    /// A heap reference (strings, arrays, ...).
+    Ref,
+}
+
+impl ElemKind {
+    /// Size of one element in bytes.
+    pub fn size(self) -> u8 {
+        match self {
+            ElemKind::U8 | ElemKind::Bool => 1,
+            ElemKind::I32 | ElemKind::F32 => 4,
+            ElemKind::I64 | ElemKind::F64 | ElemKind::Ref => 8,
+        }
+    }
+
+    pub fn is_ref(self) -> bool {
+        self == ElemKind::Ref
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -188,6 +225,59 @@ pub enum Inst {
         dst: Var,
         string: Var,
         index: Var,
+    },
+    /// The code point at byte `index` of a string, as a new string.
+    StrCharAt {
+        dst: Var,
+        string: Var,
+        index: Var,
+    },
+    /// UTF-8 length of the code point at byte `index`.
+    StrCharLen {
+        dst: Var,
+        string: Var,
+        index: Var,
+    },
+    /// Converts a `number` index to `i32`; a non-integer is a `RangeError`.
+    ToIndex {
+        dst: Var,
+        src: Var,
+    },
+    ArrayNew {
+        dst: Var,
+        elem: ElemKind,
+        items: Vec<Var>,
+    },
+    ArrayLen {
+        dst: Var,
+        array: Var,
+    },
+    /// Out of bounds is a `RangeError`.
+    ArrayGet {
+        dst: Var,
+        array: Var,
+        index: Var,
+        elem: ElemKind,
+    },
+    /// Writing at `index == length` appends; beyond is a `RangeError`.
+    ArraySet {
+        array: Var,
+        index: Var,
+        value: Var,
+        elem: ElemKind,
+    },
+    /// Appends; `dst` receives the new length.
+    ArrayPush {
+        dst: Option<Var>,
+        array: Var,
+        value: Var,
+        elem: ElemKind,
+    },
+    /// Removes the last element; an empty array is a `RangeError`.
+    ArrayPop {
+        dst: Var,
+        array: Var,
+        elem: ElemKind,
     },
 }
 

@@ -1,0 +1,198 @@
+//! Types.
+//!
+//! A [`Ty`] is a small copyable handle into a process-wide interner, so
+//! composite types (arrays, and later classes, functions, ...) can be
+//! compared with `==` and passed around freely. Primitive types have fixed
+//! handles and are used like enum variants: `Ty::F64`, `Ty::Str`, ...
+
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{OnceLock, RwLock},
+};
+
+/// A ts-lite type.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ty(u32);
+
+/// The structure of a type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TyKind {
+    /// `number` / `f64`.
+    F64,
+    F32,
+    I32,
+    I64,
+    U8,
+    Bool,
+    Str,
+    Void,
+    /// The type of expressions that never complete. Assignable to every
+    /// type.
+    Never,
+    /// Produced after a type error so that checking can continue without
+    /// cascading errors. Assignable to and from every type.
+    Error,
+    /// `T[]`
+    Array(Ty),
+}
+
+const PRIMITIVES: [TyKind; 10] = [
+    TyKind::F64,
+    TyKind::F32,
+    TyKind::I32,
+    TyKind::I64,
+    TyKind::U8,
+    TyKind::Bool,
+    TyKind::Str,
+    TyKind::Void,
+    TyKind::Never,
+    TyKind::Error,
+];
+
+struct Interner {
+    kinds: Vec<TyKind>,
+    index: HashMap<TyKind, u32>,
+}
+
+fn interner() -> &'static RwLock<Interner> {
+    static INTERNER: OnceLock<RwLock<Interner>> = OnceLock::new();
+    INTERNER.get_or_init(|| {
+        let kinds = PRIMITIVES.to_vec();
+        let index = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.clone(), i as u32))
+            .collect();
+        RwLock::new(Interner { kinds, index })
+    })
+}
+
+#[allow(non_upper_case_globals)]
+impl Ty {
+    pub const F64: Ty = Ty(0);
+    pub const F32: Ty = Ty(1);
+    pub const I32: Ty = Ty(2);
+    pub const I64: Ty = Ty(3);
+    pub const U8: Ty = Ty(4);
+    pub const Bool: Ty = Ty(5);
+    pub const Str: Ty = Ty(6);
+    pub const Void: Ty = Ty(7);
+    pub const Never: Ty = Ty(8);
+    pub const Error: Ty = Ty(9);
+
+    /// Interns a type.
+    pub fn intern(kind: TyKind) -> Ty {
+        if let Some(&i) = interner().read().expect("type interner").index.get(&kind) {
+            return Ty(i);
+        }
+        let mut w = interner().write().expect("type interner");
+        if let Some(&i) = w.index.get(&kind) {
+            return Ty(i);
+        }
+        let i = w.kinds.len() as u32;
+        w.kinds.push(kind.clone());
+        w.index.insert(kind, i);
+        Ty(i)
+    }
+
+    pub fn array(elem: Ty) -> Ty {
+        Ty::intern(TyKind::Array(elem))
+    }
+
+    pub fn kind(self) -> TyKind {
+        interner().read().expect("type interner").kinds[self.0 as usize].clone()
+    }
+
+    /// The element type of an array type.
+    pub fn elem(self) -> Option<Ty> {
+        match self.kind() {
+            TyKind::Array(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn is_numeric(self) -> bool {
+        matches!(self, Ty::F64 | Ty::F32 | Ty::I32 | Ty::I64 | Ty::U8)
+    }
+
+    pub fn is_integer(self) -> bool {
+        matches!(self, Ty::I32 | Ty::I64 | Ty::U8)
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Ty::F64 | Ty::F32)
+    }
+
+    /// Whether values of this type are references to heap objects.
+    pub fn is_reference(self) -> bool {
+        self == Ty::Str || matches!(self.kind(), TyKind::Array(_))
+    }
+
+    /// Whether values of this type can be stored in variables, passed and
+    /// returned.
+    pub fn is_value(self) -> bool {
+        !matches!(self, Ty::Void | Ty::Never)
+    }
+
+    /// Whether `self` converts to `to` implicitly and without loss
+    /// (design doc 1.3).
+    pub fn widens_to(self, to: Ty) -> bool {
+        matches!(
+            (self, to),
+            (Ty::U8, Ty::I32)
+                | (Ty::U8, Ty::I64)
+                | (Ty::U8, Ty::F32)
+                | (Ty::U8, Ty::F64)
+                | (Ty::I32, Ty::I64)
+                | (Ty::I32, Ty::F64)
+                | (Ty::F32, Ty::F64)
+        )
+    }
+
+    /// The name written in source code.
+    pub fn name(self) -> String {
+        self.to_string()
+    }
+}
+
+impl fmt::Display for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind() {
+            TyKind::F64 => f.write_str("number"),
+            TyKind::F32 => f.write_str("f32"),
+            TyKind::I32 => f.write_str("i32"),
+            TyKind::I64 => f.write_str("i64"),
+            TyKind::U8 => f.write_str("u8"),
+            TyKind::Bool => f.write_str("boolean"),
+            TyKind::Str => f.write_str("string"),
+            TyKind::Void => f.write_str("void"),
+            TyKind::Never => f.write_str("never"),
+            TyKind::Error => f.write_str("{error}"),
+            TyKind::Array(e) => write!(f, "{e}[]"),
+        }
+    }
+}
+
+impl fmt::Debug for Ty {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Ty({self})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interning_gives_identical_handles() {
+        let a = Ty::array(Ty::I32);
+        let b = Ty::array(Ty::I32);
+        assert_eq!(a, b);
+        assert_ne!(a, Ty::array(Ty::F64));
+        assert_eq!(a.elem(), Some(Ty::I32));
+        assert_eq!(Ty::array(a).to_string(), "i32[][]");
+        assert_eq!(Ty::Str.kind(), TyKind::Str);
+        assert!(a.is_reference() && Ty::Str.is_reference() && !Ty::F64.is_reference());
+    }
+}

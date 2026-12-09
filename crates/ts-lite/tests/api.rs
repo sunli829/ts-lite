@@ -146,3 +146,40 @@ export function churn(n: i32): i32 {
     // a few hundred kilobytes.
     assert!(stats.arena_bytes <= 2 << 20, "{stats:?}");
 }
+
+#[test]
+fn array_runtime_errors() {
+    let mut vm = Vm::new();
+    vm.load(
+        "arr.ts",
+        r#"
+export function popEmpty(): string { const e: string[] = []; return e.pop(); }
+export function fractional(): number { const a = [1, 2]; return a[0.5]; }
+export function negative(i: i32): number { const a = [1, 2]; return a[i]; }
+"#,
+    )
+    .unwrap();
+    let pop = vm.get_func::<(), String>("popEmpty").unwrap();
+    match pop.call(&mut vm, ()) {
+        Err(Error::Runtime(e)) => assert_eq!(e.message, "pop() on an empty array"),
+        other => panic!("{other:?}"),
+    }
+    let frac = vm.get_func::<(), f64>("fractional").unwrap();
+    match frac.call(&mut vm, ()) {
+        Err(Error::Runtime(e)) => {
+            assert_eq!(e.message, "index 0.5 is not a valid integer index")
+        }
+        other => panic!("{other:?}"),
+    }
+    let neg = vm.get_func::<(i32,), f64>("negative").unwrap();
+    match neg.call(&mut vm, (-1,)) {
+        Err(Error::Runtime(e)) => {
+            assert_eq!(
+                e.message,
+                "index -1 is out of range for an array of length 2"
+            )
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(neg.call(&mut vm, (1,)).unwrap(), 2.0);
+}

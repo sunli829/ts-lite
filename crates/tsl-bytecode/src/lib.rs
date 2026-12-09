@@ -363,6 +363,55 @@ pub enum Op {
         s: Reg,
         i: Reg,
     },
+    /// The code point at byte `i` of `s`, as a new string.
+    StrCharAt {
+        d: Reg,
+        s: Reg,
+        i: Reg,
+    },
+    /// UTF-8 length of the code point at byte `i` of `s`.
+    StrCharLen {
+        d: Reg,
+        s: Reg,
+        i: Reg,
+    },
+    /// `number` index to `i32`; a non-integer is a `RangeError`.
+    ToIndex {
+        d: Reg,
+        s: Reg,
+    },
+    /// A new array with `n` elements from the argument pool.
+    ArrNew {
+        d: Reg,
+        size: u8,
+        is_ref: bool,
+        args: u32,
+        n: u16,
+    },
+    ArrLen {
+        d: Reg,
+        a: Reg,
+    },
+    ArrGet {
+        d: Reg,
+        a: Reg,
+        i: Reg,
+    },
+    ArrSet {
+        a: Reg,
+        i: Reg,
+        v: Reg,
+    },
+    /// Appends `v`; `d` (if any) receives the new length.
+    ArrPush {
+        d: Reg,
+        a: Reg,
+        v: Reg,
+    },
+    ArrPop {
+        d: Reg,
+        a: Reg,
+    },
     /// Concatenates `n` string registers listed in the argument pool.
     Concat {
         d: Reg,

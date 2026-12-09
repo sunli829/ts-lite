@@ -78,7 +78,7 @@ impl Checker<'_> {
         .with_span(e.span);
         if e.ty.is_numeric() && target.is_numeric() {
             let conv = match target {
-                Ty::F64 => "f64",
+                Ty::F64 => "f64".to_string(),
                 t => t.name(),
             };
             d = d.with_help(format!(
@@ -203,11 +203,15 @@ impl Checker<'_> {
                 )
             }
             ast::ExprKind::Call { callee, args } => self.call(ctx, callee, args, span),
+            ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Member { object, property } => {
                 let obj = self.check_expr(ctx, object, None);
                 match (obj.ty, property.name.as_str()) {
                     (Ty::Error, _) => error_expr(span),
                     (Ty::Str, "length") => mk(ExprKind::StrLen(Box::new(obj)), Ty::I32, span),
+                    (t, "length") if t.elem().is_some() => {
+                        mk(ExprKind::ArrayLen(Box::new(obj)), Ty::I32, span)
+                    }
                     (t, name) => {
                         self.error(
                             codes::NO_PROPERTY,
@@ -220,23 +224,25 @@ impl Checker<'_> {
             }
             ast::ExprKind::Index { object, index } => {
                 let obj = self.check_expr(ctx, object, None);
-                let idx = self.check_expr(ctx, index, Some(Ty::I32));
+                let idx = self.check_index(ctx, index);
                 match obj.ty {
                     Ty::Error => error_expr(span),
-                    Ty::Str => {
-                        let idx = match idx.ty {
-                            Ty::F64 | Ty::Error => idx,
-                            _ => self.coerce(idx, Ty::I32),
-                        };
-                        mk(
-                            ExprKind::StrByte {
-                                string: Box::new(obj),
-                                index: Box::new(idx),
-                            },
-                            Ty::U8,
-                            span,
-                        )
-                    }
+                    t if t.elem().is_some() => mk(
+                        ExprKind::Load(Place::Elem {
+                            array: Box::new(obj),
+                            index: Box::new(idx),
+                        }),
+                        t.elem().unwrap(),
+                        span,
+                    ),
+                    Ty::Str => mk(
+                        ExprKind::StrByte {
+                            string: Box::new(obj),
+                            index: Box::new(idx),
+                        },
+                        Ty::U8,
+                        span,
+                    ),
                     t => {
                         self.error(
                             codes::NOT_INDEXABLE,
@@ -517,7 +523,9 @@ impl Checker<'_> {
         }
         if op.is_comparison() {
             let ordered = !matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne);
-            let ok = ty.is_numeric() || ty == Ty::Str || (!ordered && ty == Ty::Bool);
+            let ok = ty.is_numeric()
+                || ty == Ty::Str
+                || (!ordered && (ty == Ty::Bool || ty.is_reference()));
             if !ok {
                 self.bad_operands(op, ty, ty, span);
                 return error_expr(span);
@@ -562,21 +570,7 @@ impl Checker<'_> {
             }
             return error_expr(span);
         }
-        let op = match op {
-            ast::BinaryOp::Add => BinOp::Add,
-            ast::BinaryOp::Sub => BinOp::Sub,
-            ast::BinaryOp::Mul => BinOp::Mul,
-            ast::BinaryOp::Div => BinOp::Div,
-            ast::BinaryOp::Rem => BinOp::Rem,
-            ast::BinaryOp::Exp => BinOp::Pow,
-            ast::BinaryOp::Shl => BinOp::Shl,
-            ast::BinaryOp::Shr => BinOp::Shr,
-            ast::BinaryOp::UShr => BinOp::UShr,
-            ast::BinaryOp::BitAnd => BinOp::BitAnd,
-            ast::BinaryOp::BitOr => BinOp::BitOr,
-            ast::BinaryOp::BitXor => BinOp::BitXor,
-            _ => unreachable!("comparisons handled above"),
-        };
+        let op = bin_op(op);
         mk(
             ExprKind::Binary {
                 op,
@@ -608,6 +602,36 @@ impl Checker<'_> {
 
     /// Resolves an assignable name.
     fn place(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> Option<(Place, Ty)> {
+        if let ast::ExprKind::Index { object, index } = &target.kind {
+            let obj = self.check_expr(ctx, object, None);
+            let idx = self.check_index(ctx, index);
+            return match obj.ty {
+                Ty::Error => None,
+                t if t.elem().is_some() => Some((
+                    Place::Elem {
+                        array: Box::new(obj),
+                        index: Box::new(idx),
+                    },
+                    t.elem().unwrap(),
+                )),
+                Ty::Str => {
+                    self.error(
+                        codes::INVALID_TARGET,
+                        "strings are immutable; their bytes cannot be assigned",
+                        target.span,
+                    );
+                    None
+                }
+                t => {
+                    self.error(
+                        codes::NOT_INDEXABLE,
+                        format!("a value of type `{t}` cannot be indexed"),
+                        object.span,
+                    );
+                    None
+                }
+            };
+        }
         let ast::ExprKind::Ident(id) = &target.kind else {
             self.error(
                 codes::INVALID_TARGET,
@@ -680,29 +704,205 @@ impl Checker<'_> {
         let Some((place, ty)) = self.place(ctx, target) else {
             return error_expr(span);
         };
-        let value = match op {
-            None => self.check_expr_coerce(ctx, value, ty),
-            Some(op) => {
-                let combined = ast::Expr {
-                    kind: ast::ExprKind::Binary {
-                        op,
-                        lhs: Box::new(target.clone()),
-                        rhs: Box::new(value.clone()),
-                    },
-                    span,
-                };
-                let x = self.check_expr(ctx, &combined, Some(ty));
-                self.coerce(x, ty)
+        let Some(op) = op else {
+            let value = self.check_expr_coerce(ctx, value, ty);
+            return mk(
+                ExprKind::Assign {
+                    place,
+                    value: Box::new(value),
+                },
+                ty,
+                span,
+            );
+        };
+        if ty == Ty::Error {
+            self.check_expr(ctx, value, None);
+            return error_expr(span);
+        }
+        let (op, value) = if op == ast::BinaryOp::Add && ty == Ty::Str {
+            let v = self.check_expr(ctx, value, None);
+            (hir::CompoundOp::Concat, self.stringify(v))
+        } else {
+            let ok = if op.is_bitwise() {
+                ty.is_integer() || ty == Ty::F64
+            } else if op == ast::BinaryOp::Exp {
+                ty.is_float()
+            } else {
+                ty.is_numeric() && !op.is_comparison()
+            };
+            if !ok {
+                self.bad_operands(op, ty, ty, span);
+                return error_expr(span);
             }
+            let v = self.check_expr_coerce(ctx, value, ty);
+            (hir::CompoundOp::Arith(bin_op(op)), v)
         };
         mk(
-            ExprKind::Assign {
+            ExprKind::CompoundAssign {
                 place,
+                op,
                 value: Box::new(value),
             },
             ty,
             span,
         )
+    }
+
+    /// Checks an index: an integer (converted to `i32`) or a `number`.
+    fn check_index(&mut self, ctx: &mut FnCtx, index: &ast::Expr) -> hir::Expr {
+        let idx = self.check_expr(ctx, index, Some(Ty::I32));
+        match idx.ty {
+            Ty::F64 | Ty::Error | Ty::I32 => idx,
+            Ty::U8 => self.coerce(idx, Ty::I32),
+            t => {
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::TYPE_MISMATCH,
+                        format!("an index must be an `i32` or a `number`, found `{t}`"),
+                    )
+                    .with_span(index.span)
+                    .with_help("convert it with `i32(...)`"),
+                );
+                error_expr(index.span)
+            }
+        }
+    }
+
+    fn array_literal(
+        &mut self,
+        ctx: &mut FnCtx,
+        items: &[ast::Expr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        if expected == Some(Ty::Error) {
+            // The annotation was already reported.
+            for item in items {
+                self.check_expr(ctx, item, None);
+            }
+            return error_expr(span);
+        }
+        let expected_elem = expected.and_then(|t| t.elem());
+        if items.is_empty() {
+            return match expected_elem {
+                Some(e) => mk(ExprKind::ArrayLit(Vec::new()), Ty::array(e), span),
+                None => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::CANNOT_INFER,
+                            "cannot infer the element type of an empty array",
+                        )
+                        .with_span(span)
+                        .with_help("add a type annotation, e.g. `let a: number[] = [];`"),
+                    );
+                    error_expr(span)
+                }
+            };
+        }
+        let mut out: Vec<hir::Expr> = Vec::new();
+        match expected_elem {
+            Some(e) => {
+                for item in items {
+                    out.push(self.check_expr_coerce(ctx, item, e));
+                }
+            }
+            None => {
+                // Infer: check each item with the type found so far as a
+                // hint, then widen everything to a common type.
+                let mut ty: Option<Ty> = None;
+                for item in items {
+                    let x = self.check_expr(ctx, item, ty.filter(|t| t.is_numeric()));
+                    ty = Some(match ty {
+                        None => x.ty,
+                        Some(t) if t == x.ty || x.ty.widens_to(t) || x.ty == Ty::Error => t,
+                        Some(t) if t.widens_to(x.ty) || t == Ty::Error => x.ty,
+                        Some(t) => {
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                format!(
+                                    "array elements have different types: `{t}` and `{}`",
+                                    x.ty
+                                ),
+                                x.span,
+                            );
+                            return error_expr(span);
+                        }
+                    });
+                    out.push(x);
+                }
+                let t = ty.expect("non-empty");
+                if !t.is_value() {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!("arrays cannot hold `{t}` values"),
+                        span,
+                    );
+                    return error_expr(span);
+                }
+                out = out.into_iter().map(|x| self.coerce(x, t)).collect();
+            }
+        }
+        let elem = out.first().map(|x| x.ty).unwrap_or(Ty::Error);
+        let elem = expected_elem.unwrap_or(elem);
+        if elem == Ty::Error {
+            return error_expr(span);
+        }
+        mk(ExprKind::ArrayLit(out), Ty::array(elem), span)
+    }
+
+    fn method_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let obj = self.check_expr(ctx, object, None);
+        if obj.ty == Ty::Error {
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        }
+        if let Some(elem) = obj.ty.elem() {
+            match method.name.as_str() {
+                "push" => {
+                    let values = args
+                        .iter()
+                        .map(|a| self.check_expr_coerce(ctx, a, elem))
+                        .collect();
+                    return mk(
+                        ExprKind::ArrayPush {
+                            array: Box::new(obj),
+                            values,
+                        },
+                        Ty::I32,
+                        span,
+                    );
+                }
+                "pop" => {
+                    if !args.is_empty() {
+                        self.error(codes::ARG_COUNT, "`pop` takes no arguments", span);
+                    }
+                    return mk(ExprKind::ArrayPop(Box::new(obj)), elem, span);
+                }
+                _ => {}
+            }
+        }
+        let mut d = Diagnostic::error(
+            codes::NO_PROPERTY,
+            format!("type `{}` has no method `{}`", obj.ty, method.name),
+        )
+        .with_span(method.span);
+        if obj.ty == Ty::Str || obj.ty.elem().is_some() {
+            d = d.with_note("only the language built-ins are available; the standard library is planned for the next stage");
+        }
+        self.diags.push(d);
+        for a in args {
+            self.check_expr(ctx, a, None);
+        }
+        error_expr(span)
     }
 
     fn call(
@@ -712,6 +912,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if let ast::ExprKind::Member { object, property } = &callee.kind {
+            return self.method_call(ctx, object, property, args, span);
+        }
         let ast::ExprKind::Ident(name) = &callee.kind else {
             self.error(
                 codes::NOT_CALLABLE,
@@ -846,5 +1049,24 @@ impl Checker<'_> {
                 error_expr(span)
             }
         }
+    }
+}
+
+/// The HIR operator of an arithmetic or bitwise AST operator.
+fn bin_op(op: ast::BinaryOp) -> BinOp {
+    match op {
+        ast::BinaryOp::Add => BinOp::Add,
+        ast::BinaryOp::Sub => BinOp::Sub,
+        ast::BinaryOp::Mul => BinOp::Mul,
+        ast::BinaryOp::Div => BinOp::Div,
+        ast::BinaryOp::Rem => BinOp::Rem,
+        ast::BinaryOp::Exp => BinOp::Pow,
+        ast::BinaryOp::Shl => BinOp::Shl,
+        ast::BinaryOp::Shr => BinOp::Shr,
+        ast::BinaryOp::UShr => BinOp::UShr,
+        ast::BinaryOp::BitAnd => BinOp::BitAnd,
+        ast::BinaryOp::BitOr => BinOp::BitOr,
+        ast::BinaryOp::BitXor => BinOp::BitXor,
+        _ => unreachable!("not an arithmetic operator: {op:?}"),
     }
 }

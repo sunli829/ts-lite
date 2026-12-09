@@ -338,6 +338,8 @@ pub mod codes {
     pub const LITERAL_RANGE: &str = "TSL2009";
     pub const NO_PROPERTY: &str = "TSL2010";
     pub const NOT_INDEXABLE: &str = "TSL2011";
+    pub const CANNOT_INFER: &str = "TSL2012";
+    pub const NOT_ITERABLE: &str = "TSL2013";
 
     pub const ASSIGN_CONST: &str = "TSL3001";
     pub const INVALID_TARGET: &str = "TSL3002";

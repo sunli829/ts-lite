@@ -3,8 +3,11 @@
 //! Frames live on one contiguous register stack; calls between TypeScript
 //! functions do not recurse on the Rust stack.
 
-use tsl_bytecode::{ConvOp, MTy, Op, Program, Reg, NO_REG};
-use tsl_runtime::{num, str_ref, ErrorKind, GcConfig, Heap, Raw, RuntimeError};
+use tsl_bytecode::{ConvOp, Op, Program, Reg, NO_REG};
+use tsl_runtime::{
+    array_get, array_len, array_pop, array_set, num, str_ref, ElemLayout, ErrorKind, GcConfig,
+    Heap, Raw, RuntimeError,
+};
 
 /// Maximum number of nested TypeScript calls.
 pub const MAX_CALL_DEPTH: usize = 100_000;
@@ -77,7 +80,7 @@ impl Machine {
             .globals
             .iter()
             .enumerate()
-            .filter(|(_, t)| **t == MTy::Str)
+            .filter(|(_, t)| t.is_ref())
             .map(|(i, _)| i as u32)
             .collect();
         Self {
@@ -350,6 +353,78 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                     None => fail!(index_error(r!(s), index as f64)),
                 }
             }
+            Op::StrCharAt { d, s, i } => match char_at(r!(s), i32_!(i)) {
+                Some(c) => {
+                    let mut buf = [0u8; 4];
+                    r!(d) = heap.alloc_str(c.encode_utf8(&mut buf));
+                    safepoint!();
+                }
+                None => fail!(index_error(r!(s), i32_!(i) as f64)),
+            },
+            Op::StrCharLen { d, s, i } => match char_at(r!(s), i32_!(i)) {
+                Some(c) => set_i32!(d, c.len_utf8() as i32),
+                None => fail!(index_error(r!(s), i32_!(i) as f64)),
+            },
+            Op::ToIndex { d, s } => {
+                let x = f64_!(s);
+                if x.fract() != 0.0 || !(i32::MIN as f64..=i32::MAX as f64).contains(&x) {
+                    fail!(RuntimeError::range(format!(
+                        "index {} is not a valid integer index",
+                        num::f64_to_string(x)
+                    )));
+                }
+                set_i32!(d, x as i32);
+            }
+            Op::ArrNew {
+                d,
+                size,
+                is_ref,
+                args,
+                n,
+            } => {
+                let arr = heap.alloc_array(ElemLayout { size, is_ref }, n as u32);
+                for k in 0..n as usize {
+                    let v = r!(func.arg_pool[args as usize + k]);
+                    // SAFETY: `arr` was just allocated with `n` elements.
+                    unsafe { array_set(arr, k as i64, v) };
+                }
+                r!(d) = arr;
+                safepoint!();
+            }
+            // SAFETY (array ops): reference registers hold live objects of
+            // `heap`; the type checker guarantees they are arrays.
+            Op::ArrLen { d, a } => set_i32!(d, unsafe { array_len(r!(a)) } as i32),
+            Op::ArrGet { d, a, i } => {
+                let index = i32_!(i) as i64;
+                match unsafe { array_get(r!(a), index) } {
+                    Some(v) => r!(d) = v,
+                    None => fail!(array_index_error(r!(a), index)),
+                }
+            }
+            Op::ArrSet { a, i, v } => {
+                let index = i32_!(i) as i64;
+                let arr = r!(a);
+                let value = r!(v);
+                if !unsafe { array_set(arr, index, value) } {
+                    if index == unsafe { array_len(arr) } as i64 {
+                        unsafe { heap.array_push(arr, value) };
+                        safepoint!();
+                    } else {
+                        fail!(array_index_error(arr, index));
+                    }
+                }
+            }
+            Op::ArrPush { d, a, v } => {
+                let len = unsafe { heap.array_push(r!(a), r!(v)) };
+                if d != NO_REG {
+                    set_i32!(d, len as i32);
+                }
+                safepoint!();
+            }
+            Op::ArrPop { d, a } => match unsafe { array_pop(r!(a)) } {
+                Some(v) => r!(d) = v,
+                None => fail!(RuntimeError::range("pop() on an empty array")),
+            },
             Op::StrByteF64 { d, s, i } => {
                 let x = f64_!(i);
                 let index = if x.fract() == 0.0 && x.abs() < 9e15 {
@@ -528,6 +603,23 @@ fn byte_at(s: Raw, index: i64) -> Option<u8> {
     usize::try_from(index)
         .ok()
         .and_then(|i| text.as_bytes().get(i).copied())
+}
+
+/// The code point starting at byte `index`, if `index` is a code point
+/// boundary inside the string.
+fn char_at(s: Raw, index: i32) -> Option<char> {
+    // SAFETY: string registers hold live strings of the machine's heap.
+    let text = unsafe { str_ref(s) };
+    let i = usize::try_from(index).ok()?;
+    text.get(i..)?.chars().next()
+}
+
+fn array_index_error(arr: Raw, index: i64) -> RuntimeError {
+    // SAFETY: reference registers hold live arrays.
+    let len = unsafe { array_len(arr) };
+    RuntimeError::range(format!(
+        "index {index} is out of range for an array of length {len}"
+    ))
 }
 
 fn index_error(s: Raw, index: f64) -> RuntimeError {

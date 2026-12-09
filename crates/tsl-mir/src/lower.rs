@@ -16,7 +16,34 @@ fn mty(ty: Ty) -> Option<MTy> {
         Ty::Bool => Some(MTy::Bool),
         Ty::Str => Some(MTy::Str),
         Ty::Void | Ty::Never | Ty::Error => None,
+        t if t.is_reference() => Some(MTy::Ref),
+        t => panic!("no machine type for {t}"),
     }
+}
+
+fn elem_kind(ty: Ty) -> ElemKind {
+    match ty {
+        Ty::U8 => ElemKind::U8,
+        Ty::Bool => ElemKind::Bool,
+        Ty::I32 => ElemKind::I32,
+        Ty::F32 => ElemKind::F32,
+        Ty::I64 => ElemKind::I64,
+        Ty::F64 => ElemKind::F64,
+        t if t.is_reference() => ElemKind::Ref,
+        t => panic!("arrays cannot hold {t}"),
+    }
+}
+
+/// A place whose sub-expressions have been evaluated.
+enum PlaceRef {
+    Local(Var),
+    Global(u32, MTy),
+    Elem {
+        array: Var,
+        index: Var,
+        elem: ElemKind,
+        ty: MTy,
+    },
 }
 
 /// Lowers a type-checked program. The program must not contain errors.
@@ -329,10 +356,9 @@ impl<'a> FnBuilder<'a> {
                 }
             }),
             ExprKind::Load(Place::Local(l)) => Some(self.locals[l.0 as usize]),
-            ExprKind::Load(Place::Global(g)) => {
-                let dst = self.new_var(ty.expect("global value"));
-                self.emit(Inst::GlobalGet { dst, global: g.0 });
-                Some(dst)
+            ExprKind::Load(place) => {
+                let p = self.place_ref(place, e.ty);
+                Some(self.load(&p))
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let vs = self.operands(&[lhs, rhs]);
@@ -393,9 +419,36 @@ impl<'a> FnBuilder<'a> {
                 Some(dst)
             }
             ExprKind::Assign { place, value } => {
+                let p = self.place_ref(place, e.ty);
                 let v = self.expr(value).expect("assigned value");
-                self.store(*place, v);
+                self.store(&p, v);
                 Some(v)
+            }
+            ExprKind::CompoundAssign { place, op, value } => {
+                let p = self.place_ref(place, e.ty);
+                let mut old = self.load(&p);
+                if matches!(p, PlaceRef::Local(_)) && has_side_effects(value) {
+                    let copy = self.new_var(self.vars[old.0 as usize]);
+                    self.emit(Inst::Copy {
+                        dst: copy,
+                        src: old,
+                    });
+                    old = copy;
+                }
+                let v = self.expr(value).expect("operand value");
+                let new = match op {
+                    hir::CompoundOp::Arith(op) => self.binary(*op, e.ty, old, v),
+                    hir::CompoundOp::Concat => {
+                        let dst = self.new_var(MTy::Str);
+                        self.emit(Inst::Concat {
+                            dst,
+                            parts: vec![old, v],
+                        });
+                        dst
+                    }
+                };
+                self.store(&p, new);
+                Some(new)
             }
             ExprKind::Update {
                 place,
@@ -403,25 +456,17 @@ impl<'a> FnBuilder<'a> {
                 prefix,
             } => {
                 let m = ty.expect("numeric");
-                let old = match place {
-                    Place::Local(l) => {
-                        let local = self.locals[l.0 as usize];
-                        if *prefix {
-                            local
-                        } else {
-                            let copy = self.new_var(m);
-                            self.emit(Inst::Copy {
-                                dst: copy,
-                                src: local,
-                            });
-                            copy
-                        }
-                    }
-                    Place::Global(g) => {
-                        let dst = self.new_var(m);
-                        self.emit(Inst::GlobalGet { dst, global: g.0 });
-                        dst
-                    }
+                let p = self.place_ref(place, e.ty);
+                let loaded = self.load(&p);
+                let old = if matches!(p, PlaceRef::Local(_)) && !*prefix {
+                    let copy = self.new_var(m);
+                    self.emit(Inst::Copy {
+                        dst: copy,
+                        src: loaded,
+                    });
+                    copy
+                } else {
+                    loaded
                 };
                 let one = match e.ty {
                     Ty::F64 => self.konst(Const::F64(1.0), m),
@@ -435,7 +480,7 @@ impl<'a> FnBuilder<'a> {
                     hir::BinOp::Sub
                 };
                 let new = self.binary(op, e.ty, old, one);
-                self.store(*place, new);
+                self.store(&p, new);
                 Some(if *prefix { new } else { old })
             }
             ExprKind::Call { func, args } => {
@@ -483,6 +528,69 @@ impl<'a> FnBuilder<'a> {
                 dst
             }
             ExprKind::StrLen(s) => Some(self.str_len(s)),
+            ExprKind::StrCharAt { string, index } => {
+                let vs = self.operands(&[string, index]);
+                let dst = self.new_var(MTy::Str);
+                self.emit(Inst::StrCharAt {
+                    dst,
+                    string: vs[0],
+                    index: vs[1],
+                });
+                Some(dst)
+            }
+            ExprKind::StrCharLen { string, index } => {
+                let vs = self.operands(&[string, index]);
+                let dst = self.new_var(MTy::I32);
+                self.emit(Inst::StrCharLen {
+                    dst,
+                    string: vs[0],
+                    index: vs[1],
+                });
+                Some(dst)
+            }
+            ExprKind::ArrayLit(items) => {
+                let refs: Vec<&hir::Expr> = items.iter().collect();
+                let items = self.operands(&refs);
+                let dst = self.new_var(MTy::Ref);
+                let elem = elem_kind(e.ty.elem().expect("array type"));
+                self.emit(Inst::ArrayNew { dst, elem, items });
+                Some(dst)
+            }
+            ExprKind::ArrayLen(a) => {
+                let array = self.expr(a).expect("array value");
+                let dst = self.new_var(MTy::I32);
+                self.emit(Inst::ArrayLen { dst, array });
+                Some(dst)
+            }
+            ExprKind::ArrayPush { array, values } => {
+                let elem = elem_kind(array.ty.elem().expect("array type"));
+                let mut refs: Vec<&hir::Expr> = vec![array];
+                refs.extend(values.iter());
+                let vs = self.operands(&refs);
+                let len = self.new_var(MTy::I32);
+                if vs.len() == 1 {
+                    self.emit(Inst::ArrayLen {
+                        dst: len,
+                        array: vs[0],
+                    });
+                }
+                for &v in &vs[1..] {
+                    self.emit(Inst::ArrayPush {
+                        dst: Some(len),
+                        array: vs[0],
+                        value: v,
+                        elem,
+                    });
+                }
+                Some(len)
+            }
+            ExprKind::ArrayPop(a) => {
+                let elem = elem_kind(a.ty.elem().expect("array type"));
+                let array = self.expr(a).expect("array value");
+                let dst = self.new_var(ty.expect("element value"));
+                self.emit(Inst::ArrayPop { dst, array, elem });
+                Some(dst)
+            }
             ExprKind::StrByte { string, index } => {
                 let vs = self.operands(&[string, index]);
                 let dst = self.new_var(MTy::I32);
@@ -503,15 +611,73 @@ impl<'a> FnBuilder<'a> {
         dst
     }
 
-    fn store(&mut self, place: Place, v: Var) {
+    /// Evaluates the sub-expressions of a place (array, then index).
+    fn place_ref(&mut self, place: &Place, ty: Ty) -> PlaceRef {
+        let m = mty(ty).expect("place value");
         match place {
-            Place::Local(l) => {
-                let dst = self.locals[l.0 as usize];
-                self.emit(Inst::Copy { dst, src: v });
+            Place::Local(l) => PlaceRef::Local(self.locals[l.0 as usize]),
+            Place::Global(g) => PlaceRef::Global(g.0, m),
+            Place::Elem { array, index } => {
+                let vs = self.operands(&[array, index]);
+                let index = self.index(vs[1]);
+                PlaceRef::Elem {
+                    array: vs[0],
+                    index,
+                    elem: elem_kind(ty),
+                    ty: m,
+                }
             }
-            Place::Global(g) => self.emit(Inst::GlobalSet {
-                global: g.0,
-                src: v,
+        }
+    }
+
+    /// An `i32` index from an `i32` or `number` variable.
+    fn index(&mut self, v: Var) -> Var {
+        if self.vars[v.0 as usize] == MTy::F64 {
+            let dst = self.new_var(MTy::I32);
+            self.emit(Inst::ToIndex { dst, src: v });
+            dst
+        } else {
+            v
+        }
+    }
+
+    fn load(&mut self, p: &PlaceRef) -> Var {
+        match *p {
+            PlaceRef::Local(v) => v,
+            PlaceRef::Global(g, ty) => {
+                let dst = self.new_var(ty);
+                self.emit(Inst::GlobalGet { dst, global: g });
+                dst
+            }
+            PlaceRef::Elem {
+                array,
+                index,
+                elem,
+                ty,
+            } => {
+                let dst = self.new_var(ty);
+                self.emit(Inst::ArrayGet {
+                    dst,
+                    array,
+                    index,
+                    elem,
+                });
+                dst
+            }
+        }
+    }
+
+    fn store(&mut self, p: &PlaceRef, v: Var) {
+        match *p {
+            PlaceRef::Local(dst) => self.emit(Inst::Copy { dst, src: v }),
+            PlaceRef::Global(global, _) => self.emit(Inst::GlobalSet { global, src: v }),
+            PlaceRef::Elem {
+                array, index, elem, ..
+            } => self.emit(Inst::ArraySet {
+                array,
+                index,
+                value: v,
+                elem,
             }),
         }
     }
@@ -608,38 +774,37 @@ impl<'a> FnBuilder<'a> {
     /// Converts between HIR types (see `hir::ExprKind::Convert`).
     fn convert(&mut self, from: Ty, to: Ty, v: Var) -> Var {
         use ConvOp::*;
-        use Ty::*;
         let steps: &[(ConvOp, MTy)] = match (from, to) {
             (a, b) if a == b => return v,
-            (U8, I32) => return v,
-            (U8 | I32, I64) => &[(I32ToI64, MTy::I64)],
-            (U8 | I32, F64) => &[(I32ToF64, MTy::F64)],
-            (U8 | I32, F32) => &[(I32ToF32, MTy::F32)],
-            (I32, U8) => &[(WrapU8, MTy::I32)],
-            (I64, I32) => &[(I64ToI32, MTy::I32)],
-            (I64, U8) => &[(I64ToI32, MTy::I32), (WrapU8, MTy::I32)],
-            (I64, F64) => &[(I64ToF64, MTy::F64)],
-            (I64, F32) => &[(I64ToF32, MTy::F32)],
-            (F64, I32) => &[(F64ToI32, MTy::I32)],
-            (F64, U8) => &[(F64ToI32, MTy::I32), (WrapU8, MTy::I32)],
-            (F64, I64) => &[(F64ToI64, MTy::I64)],
-            (F64, F32) => &[(F64ToF32, MTy::F32)],
-            (F32, F64) => &[(F32ToF64, MTy::F64)],
-            (F32, I32) => &[(F32ToI32, MTy::I32)],
-            (F32, U8) => &[(F32ToI32, MTy::I32), (WrapU8, MTy::I32)],
-            (F32, I64) => &[(F32ToI64, MTy::I64)],
-            (Bool, F64) => &[(BoolToI32, MTy::I32), (I32ToF64, MTy::F64)],
-            (Str, F64) => &[(StrToF64, MTy::F64)],
-            (U8 | I32, Bool) => &[(I32ToBool, MTy::Bool)],
-            (I64, Bool) => &[(I64ToBool, MTy::Bool)],
-            (F32, Bool) => &[(F32ToBool, MTy::Bool)],
-            (F64, Bool) => &[(F64ToBool, MTy::Bool)],
-            (Str, Bool) => &[(StrToBool, MTy::Bool)],
-            (Bool, Str) => &[(BoolToStr, MTy::Str)],
-            (U8 | I32, Str) => &[(I32ToStr, MTy::Str)],
-            (I64, Str) => &[(I64ToStr, MTy::Str)],
-            (F32, Str) => &[(F32ToStr, MTy::Str)],
-            (F64, Str) => &[(F64ToStr, MTy::Str)],
+            (Ty::U8, Ty::I32) => return v,
+            (Ty::U8 | Ty::I32, Ty::I64) => &[(I32ToI64, MTy::I64)],
+            (Ty::U8 | Ty::I32, Ty::F64) => &[(I32ToF64, MTy::F64)],
+            (Ty::U8 | Ty::I32, Ty::F32) => &[(I32ToF32, MTy::F32)],
+            (Ty::I32, Ty::U8) => &[(WrapU8, MTy::I32)],
+            (Ty::I64, Ty::I32) => &[(I64ToI32, MTy::I32)],
+            (Ty::I64, Ty::U8) => &[(I64ToI32, MTy::I32), (WrapU8, MTy::I32)],
+            (Ty::I64, Ty::F64) => &[(I64ToF64, MTy::F64)],
+            (Ty::I64, Ty::F32) => &[(I64ToF32, MTy::F32)],
+            (Ty::F64, Ty::I32) => &[(F64ToI32, MTy::I32)],
+            (Ty::F64, Ty::U8) => &[(F64ToI32, MTy::I32), (WrapU8, MTy::I32)],
+            (Ty::F64, Ty::I64) => &[(F64ToI64, MTy::I64)],
+            (Ty::F64, Ty::F32) => &[(F64ToF32, MTy::F32)],
+            (Ty::F32, Ty::F64) => &[(F32ToF64, MTy::F64)],
+            (Ty::F32, Ty::I32) => &[(F32ToI32, MTy::I32)],
+            (Ty::F32, Ty::U8) => &[(F32ToI32, MTy::I32), (WrapU8, MTy::I32)],
+            (Ty::F32, Ty::I64) => &[(F32ToI64, MTy::I64)],
+            (Ty::Bool, Ty::F64) => &[(BoolToI32, MTy::I32), (I32ToF64, MTy::F64)],
+            (Ty::Str, Ty::F64) => &[(StrToF64, MTy::F64)],
+            (Ty::U8 | Ty::I32, Ty::Bool) => &[(I32ToBool, MTy::Bool)],
+            (Ty::I64, Ty::Bool) => &[(I64ToBool, MTy::Bool)],
+            (Ty::F32, Ty::Bool) => &[(F32ToBool, MTy::Bool)],
+            (Ty::F64, Ty::Bool) => &[(F64ToBool, MTy::Bool)],
+            (Ty::Str, Ty::Bool) => &[(StrToBool, MTy::Bool)],
+            (Ty::Bool, Ty::Str) => &[(BoolToStr, MTy::Str)],
+            (Ty::U8 | Ty::I32, Ty::Str) => &[(I32ToStr, MTy::Str)],
+            (Ty::I64, Ty::Str) => &[(I64ToStr, MTy::Str)],
+            (Ty::F32, Ty::Str) => &[(F32ToStr, MTy::Str)],
+            (Ty::F64, Ty::Str) => &[(F64ToStr, MTy::Str)],
             (a, b) => panic!("no conversion from {a} to {b}"),
         };
         let mut v = v;
@@ -652,11 +817,22 @@ impl<'a> FnBuilder<'a> {
 
 fn has_side_effects(e: &hir::Expr) -> bool {
     match &e.kind {
-        ExprKind::Const(_) | ExprKind::Load(_) => false,
+        ExprKind::Const(_) | ExprKind::Load(Place::Local(_) | Place::Global(_)) => false,
+        ExprKind::Load(Place::Elem { array, index }) => {
+            has_side_effects(array) || has_side_effects(index)
+        }
         ExprKind::Assign { .. }
+        | ExprKind::CompoundAssign { .. }
         | ExprKind::Update { .. }
         | ExprKind::Call { .. }
-        | ExprKind::CallHost { .. } => true,
+        | ExprKind::CallHost { .. }
+        | ExprKind::ArrayPush { .. }
+        | ExprKind::ArrayPop(_) => true,
+        ExprKind::ArrayLit(items) => items.iter().any(has_side_effects),
+        ExprKind::ArrayLen(a) => has_side_effects(a),
+        ExprKind::StrCharAt { string, index } | ExprKind::StrCharLen { string, index } => {
+            has_side_effects(string) || has_side_effects(index)
+        }
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Compare { lhs, rhs, .. }
         | ExprKind::Logical { lhs, rhs, .. } => has_side_effects(lhs) || has_side_effects(rhs),

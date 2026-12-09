@@ -1,0 +1,59 @@
+error[TSL2012]: cannot infer the element type of an empty array
+ --> arrays.ts:1:15
+  |
+1 | const empty = [];
+  |               ^^
+  |
+  = help: add a type annotation, e.g. `let a: number[] = [];`
+
+error[TSL2001]: array elements have different types: `number` and `string`
+ --> arrays.ts:2:19
+  |
+2 | const mixed = [1, "a"];
+  |                   ^^^
+
+error[TSL2001]: expected `number`, found `string`
+ --> arrays.ts:3:22
+  |
+3 | const n: number[] = ["x"];
+  |                      ^^^
+
+error[TSL3002]: strings are immutable; their bytes cannot be assigned
+ --> arrays.ts:5:1
+  |
+5 | s[0] = 1;
+  | ^^^^
+
+error[TSL2001]: expected `number`, found `string`
+ --> arrays.ts:7:9
+  |
+7 | xs.push("four");
+  |         ^^^^^^
+
+error[TSL2010]: type `number[]` has no method `sort`
+ --> arrays.ts:8:4
+  |
+8 | xs.sort();
+  |    ^^^^
+  |
+  = note: only the language built-ins are available; the standard library is planned for the next stage
+
+error[TSL2001]: an index must be an `i32` or a `number`, found `i64`
+  --> arrays.ts:10:15
+   |
+10 | print("" + xs[k]);
+   |               ^
+   |
+   = help: convert it with `i32(...)`
+
+error[TSL2013]: a value of type `number` cannot be iterated with `for...of`
+  --> arrays.ts:11:17
+   |
+11 | for (const c of 5) {
+   |                 ^
+
+error[TSL2001]: arrays cannot hold `void` values
+  --> arrays.ts:13:8
+   |
+13 | let v: void[] = [];
+   |        ^^^^

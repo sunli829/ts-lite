@@ -128,6 +128,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         op => (*op, reg(*lhs), reg(*rhs)),
                     };
                     code.push(compare(op, *ty, d, a, b).ok_or_else(|| unsupported(&f.name, inst))?);
+                    // References compare by identity.
                 }
                 Inst::Convert { dst, op, src } => code.push(Op::Conv {
                     op: *op,
@@ -169,6 +170,67 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         _ => Op::StrByte { d, s, i },
                     });
                 }
+                Inst::StrCharAt { dst, string, index } => code.push(Op::StrCharAt {
+                    d: reg(*dst),
+                    s: reg(*string),
+                    i: reg(*index),
+                }),
+                Inst::StrCharLen { dst, string, index } => code.push(Op::StrCharLen {
+                    d: reg(*dst),
+                    s: reg(*string),
+                    i: reg(*index),
+                }),
+                Inst::ToIndex { dst, src } => code.push(Op::ToIndex {
+                    d: reg(*dst),
+                    s: reg(*src),
+                }),
+                Inst::ArrayNew { dst, elem, items } => {
+                    let args = pool(items, &mut arg_pool);
+                    code.push(Op::ArrNew {
+                        d: reg(*dst),
+                        size: elem.size(),
+                        is_ref: elem.is_ref(),
+                        args,
+                        n: u16::try_from(items.len()).map_err(|_| {
+                            CodegenError(format!(
+                                "in `{}`: array literal with more than 65535 elements",
+                                f.name
+                            ))
+                        })?,
+                    });
+                }
+                Inst::ArrayLen { dst, array } => code.push(Op::ArrLen {
+                    d: reg(*dst),
+                    a: reg(*array),
+                }),
+                Inst::ArrayGet {
+                    dst, array, index, ..
+                } => code.push(Op::ArrGet {
+                    d: reg(*dst),
+                    a: reg(*array),
+                    i: reg(*index),
+                }),
+                Inst::ArraySet {
+                    array,
+                    index,
+                    value,
+                    ..
+                } => code.push(Op::ArrSet {
+                    a: reg(*array),
+                    i: reg(*index),
+                    v: reg(*value),
+                }),
+                Inst::ArrayPush {
+                    dst, array, value, ..
+                } => code.push(Op::ArrPush {
+                    d: dst.map(reg).unwrap_or(NO_REG),
+                    a: reg(*array),
+                    v: reg(*value),
+                }),
+                Inst::ArrayPop { dst, array, .. } => code.push(Op::ArrPop {
+                    d: reg(*dst),
+                    a: reg(*array),
+                }),
                 Inst::CallHost { dst, host, args } => {
                     let args = pool(args, &mut arg_pool);
                     code.push(Op::CallHost {
@@ -224,7 +286,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
             .vars
             .iter()
             .enumerate()
-            .filter(|(_, t)| **t == MTy::Str)
+            .filter(|(_, t)| t.is_ref())
             .map(|(i, _)| i as Reg)
             .collect(),
     })
@@ -293,8 +355,8 @@ fn compare(op: CmpOp, ty: MTy, d: Reg, a: Reg, b: Reg) -> Option<Op> {
         (MTy::I32 | MTy::Bool, Ne) => Op::NeI32 { d, a, b },
         (MTy::I32, Lt) => Op::LtI32 { d, a, b },
         (MTy::I32, Le) => Op::LeI32 { d, a, b },
-        (MTy::I64, Eq) => Op::EqI64 { d, a, b },
-        (MTy::I64, Ne) => Op::NeI64 { d, a, b },
+        (MTy::I64 | MTy::Ref, Eq) => Op::EqI64 { d, a, b },
+        (MTy::I64 | MTy::Ref, Ne) => Op::NeI64 { d, a, b },
         (MTy::I64, Lt) => Op::LtI64 { d, a, b },
         (MTy::I64, Le) => Op::LeI64 { d, a, b },
         (MTy::F64, Eq) => Op::EqF64 { d, a, b },

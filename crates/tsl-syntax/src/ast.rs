@@ -47,12 +47,21 @@ pub enum TypeExpr {
     /// A named type: keywords (`number`, `boolean`, ...) are lowered to
     /// their names as well.
     Named(Ident),
+    /// `T[]`
+    Array(Box<TypeExpr>, Span),
+    /// `Name<A, B>`
+    Generic {
+        name: Ident,
+        args: Vec<TypeExpr>,
+        span: Span,
+    },
 }
 
 impl TypeExpr {
     pub fn span(&self) -> Span {
         match self {
             TypeExpr::Named(id) => id.span,
+            TypeExpr::Array(_, span) | TypeExpr::Generic { span, .. } => *span,
         }
     }
 }
@@ -109,6 +118,13 @@ pub enum StmtKind {
     Block(Block),
     Labeled {
         label: Ident,
+        body: Box<Stmt>,
+    },
+    /// `for (const name of iterable) body`
+    ForOf {
+        kind: LetKind,
+        name: Ident,
+        iterable: Expr,
         body: Box<Stmt>,
     },
     Empty,
@@ -266,4 +282,6 @@ pub enum ExprKind {
         object: Box<Expr>,
         index: Box<Expr>,
     },
+    /// `[a, b, c]`
+    Array(Vec<Expr>),
 }

@@ -1,0 +1,16 @@
+length 8, first 3, last 6
+sorted: 1 1 2 3 4 5 6 9 
+25 primes below 100, the last is 97
+grid[1] = 10,11,112,13
+words: 300, total length 1090, words[299] = w299
+pop: w299 w298 -> 298
+grow: 2 15
+v 0
+v 2
+v 10
+v 11
+[a][é][世][!]
+counts 0,6 calls=2
+identity true false flags true false
+uncaught RangeError: index 8 is out of range for an array of length 8
+    at <module>

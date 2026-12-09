@@ -143,7 +143,21 @@ impl<'a> Checker<'a> {
 
     /// Resolves a type annotation.
     fn resolve_type(&mut self, t: &ast::TypeExpr) -> Ty {
-        let ast::TypeExpr::Named(id) = t;
+        let id = match t {
+            ast::TypeExpr::Named(id) => id,
+            ast::TypeExpr::Array(elem, _) => return self.array_type(elem),
+            ast::TypeExpr::Generic { name, args, span } => {
+                if name.name == "Array" && args.len() == 1 {
+                    return self.array_type(&args[0]);
+                }
+                self.error(
+                    codes::UNKNOWN_TYPE,
+                    format!("cannot find generic type `{}`", name.name),
+                    *span,
+                );
+                return Ty::Error;
+            }
+        };
         match id.name.as_str() {
             "number" | "f64" => Ty::F64,
             "f32" => Ty::F32,
@@ -163,6 +177,22 @@ impl<'a> Checker<'a> {
                 Ty::Error
             }
         }
+    }
+
+    fn array_type(&mut self, elem: &ast::TypeExpr) -> Ty {
+        let e = self.resolve_type(elem);
+        if !e.is_value() {
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!("arrays cannot hold `{e}` values"),
+                elem.span(),
+            );
+            return Ty::Error;
+        }
+        if e == Ty::Error {
+            return Ty::Error;
+        }
+        Ty::array(e)
     }
 
     /// Declares hosts, functions and module-level variables.
@@ -320,7 +350,7 @@ impl<'a> Checker<'a> {
 
     /// Variables cannot hold `void` / `never` values.
     fn check_storable(&mut self, e: &hir::Expr, span: Span) {
-        if matches!(e.ty, Ty::Void) {
+        if e.ty == Ty::Void {
             self.error(
                 codes::TYPE_MISMATCH,
                 "a `void` value cannot be stored in a variable",
@@ -571,6 +601,7 @@ impl<'a> Checker<'a> {
                     ast::StmtKind::While { .. }
                         | ast::StmtKind::DoWhile { .. }
                         | ast::StmtKind::For { .. }
+                        | ast::StmtKind::ForOf { .. }
                         | ast::StmtKind::Labeled { .. }
                 );
                 if is_loop {
@@ -590,8 +621,146 @@ impl<'a> Checker<'a> {
                     out.push(hir::Stmt::Labeled { label: id, body });
                 }
             }
+            ast::StmtKind::ForOf {
+                kind,
+                name,
+                iterable,
+                body,
+            } => {
+                let it = self.check_expr(ctx, iterable, None);
+                let elem_ty = match it.ty {
+                    Ty::Error => Ty::Error,
+                    Ty::Str => Ty::Str,
+                    t => match t.elem() {
+                        Some(e) => e,
+                        None => {
+                            self.error(
+                                codes::NOT_ITERABLE,
+                                format!("a value of type `{t}` cannot be iterated with `for...of`"),
+                                iterable.span,
+                            );
+                            Ty::Error
+                        }
+                    },
+                };
+                out.push(self.for_of(ctx, labels, *kind, name, it, elem_ty, body, stmt.span));
+            }
             ast::StmtKind::Empty => {}
         }
+    }
+
+    /// Lowers `for (const x of it) body` to an index loop:
+    ///
+    /// ```text
+    /// { let tmp = it; let i: i32 = 0;
+    ///   loop (i < length(tmp); i += step) { let x = tmp[i]; body } }
+    /// ```
+    ///
+    /// Strings step by code point.
+    #[allow(clippy::too_many_arguments)]
+    fn for_of(
+        &mut self,
+        ctx: &mut FnCtx,
+        labels: Vec<String>,
+        kind: ast::LetKind,
+        name: &ast::Ident,
+        it: hir::Expr,
+        elem_ty: Ty,
+        body: &ast::Stmt,
+        span: Span,
+    ) -> hir::Stmt {
+        use hir::{CmpOp, CompoundOp, Const, ExprKind, Place};
+        let mk = |kind: ExprKind, ty: Ty| hir::Expr { kind, ty, span };
+        let is_str = it.ty == Ty::Str;
+        let it_ty = it.ty;
+        let tmp = ctx.add_local("<iterable>", it_ty);
+        let idx = ctx.add_local("<index>", Ty::I32);
+        let load_tmp = || mk(ExprKind::Load(Place::Local(tmp)), it_ty);
+        let load_idx = || mk(ExprKind::Load(Place::Local(idx)), Ty::I32);
+        let len = if is_str {
+            mk(ExprKind::StrLen(Box::new(load_tmp())), Ty::I32)
+        } else {
+            mk(ExprKind::ArrayLen(Box::new(load_tmp())), Ty::I32)
+        };
+        let cond = mk(
+            ExprKind::Compare {
+                op: CmpOp::Lt,
+                lhs: Box::new(load_idx()),
+                rhs: Box::new(len),
+            },
+            Ty::Bool,
+        );
+        let element = if is_str {
+            mk(
+                ExprKind::StrCharAt {
+                    string: Box::new(load_tmp()),
+                    index: Box::new(load_idx()),
+                },
+                Ty::Str,
+            )
+        } else {
+            mk(
+                ExprKind::Load(Place::Elem {
+                    array: Box::new(load_tmp()),
+                    index: Box::new(load_idx()),
+                }),
+                elem_ty,
+            )
+        };
+        let step = if is_str {
+            mk(
+                ExprKind::StrCharLen {
+                    string: Box::new(load_tmp()),
+                    index: Box::new(load_idx()),
+                },
+                Ty::I32,
+            )
+        } else {
+            mk(ExprKind::Const(Const::I32(1)), Ty::I32)
+        };
+        let update = mk(
+            ExprKind::CompoundAssign {
+                place: Place::Local(idx),
+                op: CompoundOp::Arith(hir::BinOp::Add),
+                value: Box::new(step),
+            },
+            Ty::I32,
+        );
+        let label = self.push_loop(ctx, labels);
+        ctx.scopes.push(HashMap::new());
+        let var = ctx.add_local(&name.name, elem_ty);
+        self.declare_local(
+            ctx,
+            name,
+            Binding::Local {
+                id: var,
+                mutable: kind == ast::LetKind::Let,
+            },
+        );
+        let mut stmts = vec![hir::Stmt::Let {
+            local: var,
+            init: element,
+        }];
+        stmts.extend(self.check_body(ctx, body));
+        ctx.scopes.pop();
+        ctx.labels.retain(|l| l.id != label);
+        hir::Stmt::Block(vec![
+            hir::Stmt::Let {
+                local: tmp,
+                init: it,
+            },
+            hir::Stmt::Let {
+                local: idx,
+                init: mk(ExprKind::Const(Const::I32(0)), Ty::I32),
+            },
+            hir::Stmt::Loop {
+                label,
+                pre_cond: Some(cond),
+                body: stmts,
+                update: Some(update),
+                post_cond: None,
+            },
+        ])
     }
 
     /// Pushes the labels of a loop: one unnamed entry plus one per label
@@ -673,7 +842,7 @@ impl<'a> Checker<'a> {
                 out.push(hir::Stmt::Return(Some(e)));
             }
             (RetMode::Known(t), None) => {
-                if !matches!(t, Ty::Void | Ty::Error) {
+                if !matches!(*t, Ty::Void | Ty::Error) {
                     let t = *t;
                     self.error(
                         codes::TYPE_MISMATCH,
