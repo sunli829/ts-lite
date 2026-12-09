@@ -260,6 +260,8 @@ helpers! {
     DictHas = "tsl_dict_has"(Ptr, Ptr, Ptr) -> I32;
     /// `(ctx, dict) -> string[]`
     DictKeys = "tsl_dict_keys"(Ptr, Ptr) -> Ptr;
+    /// `(ctx, thrown value) -> error object`
+    ToError = "tsl_to_error"(Ptr, Ptr) -> Ptr;
     /// `(ctx, a, b) -> any`
     DynAdd = "tsl_dyn_add"(Ptr, Ptr, Ptr) -> Ptr;
     /// `(ctx, name string index or u32::MAX, args, n) -> any`; `args[0]` is

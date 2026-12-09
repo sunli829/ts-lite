@@ -514,6 +514,10 @@ pub enum ExprKind {
         object: Box<Expr>,
         name: String,
     },
+    /// The thrown value as an error object: an `Error` instance as it is,
+    /// any other value (an `any` value) wrapped in an `Error` whose message
+    /// is its string form.
+    ToError(Box<Expr>),
     /// A dictionary with these entries (values of the value type).
     DictNew(Vec<(String, Expr)>),
     /// `dict[key]`: the value, or `null` when there is no such key (the

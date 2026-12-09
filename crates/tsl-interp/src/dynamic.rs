@@ -63,6 +63,7 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
         CastTarget::Class(c) => prog.classes[*c as usize].name.clone(),
         CastTarget::OrNull(inner) => format!("{} | null", target_name(prog, inner)),
         CastTarget::Array(None) => "any[]".into(),
+        CastTarget::Iface(_, name) => name.clone(),
         CastTarget::Array(Some(e)) => match **e {
             CastTarget::OrNull(_) => format!("({})[]", target_name(prog, e)),
             _ => format!("{}[]", target_name(prog, e)),
@@ -138,6 +139,12 @@ pub(crate) unsafe fn checked_cast(
             } else {
                 Err(fail())
             }
+        }
+        CastTarget::Iface(i, _)
+            if matches!(kind, ValueKind::Object(_))
+                && crate::itable(prog, v, first_class, *i as u16).is_some() =>
+        {
+            Ok(v)
         }
         CastTarget::OrNull(_) if v == 0 => Ok(0),
         CastTarget::OrNull(inner) => {
@@ -573,4 +580,27 @@ pub(crate) unsafe fn dict_get(heap: &mut Heap, d: Raw, key: Raw) -> Raw {
 pub(crate) unsafe fn dict_set(heap: &mut Heap, d: Raw, key: Raw, v: Raw) {
     // SAFETY: guaranteed by the caller.
     unsafe { heap.dict_set(d, key, str_ref(key), v) }
+}
+
+/// A thrown value as an error object: `Error` instances as they are, other
+/// values wrapped in an `Error` with their string form as the message.
+///
+/// # Safety
+///
+/// `v` must be 0 or a live object of `heap`.
+pub(crate) unsafe fn to_error(
+    heap: &mut Heap,
+    prog: &Program,
+    class_types: &[tsl_runtime::GcTypeId],
+    first_class: u32,
+    v: Raw,
+) -> Raw {
+    let info = prog.errors.as_ref().expect("error classes");
+    if instance_of(prog, v, first_class, prog.classes.len() as u32, info.error) {
+        return v;
+    }
+    // SAFETY: guaranteed by the caller.
+    let message = unsafe { union_to_string(heap, v) };
+    let err = RuntimeError::new(ErrorKind::Error, message);
+    crate::make_error(heap, prog, class_types, info, &err)
 }

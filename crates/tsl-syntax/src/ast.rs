@@ -409,6 +409,16 @@ pub enum UpdateOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
+    /// `expr as T` (and `<T>expr`).
+    As {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+    },
+    /// `expr satisfies T`
+    Satisfies {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+    },
     /// A numeric literal. `is_int` is true when it was written without a
     /// fraction or exponent, so it may take an integer type from context.
     Number {

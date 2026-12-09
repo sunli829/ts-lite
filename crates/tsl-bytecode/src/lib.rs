@@ -563,6 +563,11 @@ pub enum Op {
         args: u32,
         n: u16,
     },
+    /// A thrown value as an error object (see `hir::ExprKind::ToError`).
+    ToError {
+        d: Reg,
+        s: Reg,
+    },
     /// A dictionary: keys `key_lists[keys]`, values in `n` pool registers.
     DictNew {
         d: Reg,

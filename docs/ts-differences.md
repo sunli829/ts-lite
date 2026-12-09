@@ -34,7 +34,7 @@
 | 函数 | 默认参数值；剩余参数；`this` 参数；生成器；`async` / `await` |
 | 类 | getter / setter；把方法当作值（`obj.method` 不调用）；泛型方法；泛型类的静态成员；`accessor`、静态块、索引签名；`declare` 字段与 `!` 确定赋值断言 |
 | 类型 | `any` 转为接口 / 函数类型，经 `any` 给类实例新增属性、对非 `any` 对象使用 `delete`、对字符串下标、写引用元素的数组（M4 中逐步实现）；字面量类型与可辨识联合；元组；`keyof`、`typeof` 类型查询、映射类型、条件类型、模板字面量类型；泛型接口的 `extends`；类型参数默认值；交叉类型 |
-| 表达式 | `as` / `satisfies` / `<T>x` 类型断言；解构；展开（数组、对象、参数）；`switch`；`for...in`；`delete`；`void`；`in` 运算符；逗号表达式；对象字面量中的方法与计算属性名；`new` 非类名的表达式；把泛型函数当作值 |
+| 表达式 | 解构；展开（数组、对象、参数）；`switch`；`for...in`；`delete`；`void`；`in` 运算符；逗号表达式；对象字面量中的方法与计算属性名；`new` 非类名的表达式；把泛型函数当作值 |
 | 其他 | `bigint`、`symbol`、正则表达式；标准库（`Map`、`Set`、`Math` 的大部分、`JSON`、`Object.keys`、字符串与数组的方法等，见 `design.md` 8.2） |
 
 ## 3. 运行时语义差异 ⚠️
@@ -114,13 +114,14 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 | 读字典 `d[k]`（`Record<string, T>`） | 类型为 `T`（缺失时运行时为 `undefined`） | 类型为 `T \| null`（相当于开启 `noUncheckedIndexedAccess`），缺失时为 `null`；需要 `?? 默认值` 或先检查 |
 | 字典的键类型 | `string`、`number`、`symbol` | 只有 `string` |
 | `in` 运算符 | 任何对象 | 只用于字典 |
+| `x as T` | 只在编译期起作用，运行时不检查 | 静态转换不成立时在运行时检查，类型不符抛 `TypeError`；数值类型之间不能用 `as`（用 `i32(x)` 等） |
+| 抛出非 `Error` 的值 | 原样抛出，`catch` 得到原值 | 包装为 `Error`，`message` 为该值的字符串形式 |
 | `any` 转为数组类型 | 不检查 | 检查数组元素：原始元素的种类必须一致（例如 `i32[]` 不能当作 `number[]`），引用元素逐个检查 |
 
 ### 3.7 异常
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| 可抛出的值 | 任意值 | 只能抛 `Error` 及其子类的实例 |
 | 运行时错误 | 各引擎自己的错误类型与消息 | `RangeError` / `TypeError`，消息文本由 ts-lite 定义（如 `integer division by zero`） |
 | `error.stack` 的格式 | 各引擎不同 | `"Name: message"` 后接每行 `    at 函数名`（不含文件与行号） |
 | 调用栈溢出 | `RangeError: Maximum call stack size exceeded` | `RangeError: maximum call stack size exceeded`。解释执行时上限 100 000 层；JIT 编译的函数按线程剩余的机器栈（留出 128 KiB；`tsl` 命令的线程栈为 256 MiB，嵌入时取决于宿主线程）、存放引用变量的影子栈和记录帧的帧栈（各 65 536 个槽位）判断，原生代码与解释执行的函数交替递归时最多嵌套 10 000 次重入，所以同一个程序的最大递归深度在两种模式下不同。溢出时 `stack` 只保留最内层 64 个原生帧 |

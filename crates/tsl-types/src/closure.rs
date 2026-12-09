@@ -198,7 +198,7 @@ impl Walker {
             E::Object(props) => props.iter().for_each(|(_, x)| self.expr(x)),
             E::New { args, .. } => args.iter().for_each(|x| self.expr(x)),
             E::InstanceOf { expr, .. } => self.expr(expr),
-            E::NonNull(x) => self.expr(x),
+            E::NonNull(x) | E::As { expr: x, .. } | E::Satisfies { expr: x, .. } => self.expr(x),
             E::Number { .. } | E::Bool(_) | E::Str(_) | E::This | E::Super | E::Null => {}
         }
     }

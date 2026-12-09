@@ -1029,6 +1029,11 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let b = c.nonzero(r);
             c.set(*dst, b);
         }
+        Inst::ToError { dst, src } => {
+            let v = c.get(*src);
+            let r = c.rt1(Helper::ToError, &[ctx, v]);
+            c.set(*dst, r);
+        }
         Inst::DictKeys { dst, dict } => {
             let d = c.get(*dict);
             let r = c.rt1(Helper::DictKeys, &[ctx, d]);

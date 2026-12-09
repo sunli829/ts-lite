@@ -233,6 +233,10 @@ fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
             }
             CastTarget::OrNull(Box::new(cast_target_of(prog, inner)?))
         }
+        t if t.is_structural() => CastTarget::Iface(
+            prog.ifaces.iter().position(|i| i.ty == t)? as u32,
+            t.to_string(),
+        ),
         t if t.elem().is_some() => {
             let e = t.elem().expect("element");
             if e.is_dynamic() {
@@ -1134,6 +1138,12 @@ impl<'a> FnBuilder<'a> {
                 self.emit(Inst::DictHas { dst, dict, key });
                 Some(dst)
             }
+            ExprKind::ToError(inner) => {
+                let src = self.expr(inner).expect("thrown value");
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::ToError { dst, src });
+                Some(dst)
+            }
             ExprKind::DictKeys(dict) => {
                 let dict = self.expr(dict).expect("dictionary");
                 let dst = self.new_var(MTy::Ref);
@@ -1672,7 +1682,8 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::DictSet { .. }
         | ExprKind::DictDelete { .. }
         | ExprKind::DictHas { .. }
-        | ExprKind::DictKeys(_) => true,
+        | ExprKind::DictKeys(_)
+        | ExprKind::ToError(_) => true,
         ExprKind::BoxValue(e)
         | ExprKind::UnboxValue(e)
         | ExprKind::TypeOf(e)

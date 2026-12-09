@@ -1513,6 +1513,18 @@ impl Lowerer {
             }
             o::Expression::NullLiteral(_) => ExprKind::Null,
             o::Expression::TSNonNullExpression(n) => ExprKind::NonNull(self.boxed(&n.expression)?),
+            o::Expression::TSAsExpression(a) => ExprKind::As {
+                expr: self.boxed(&a.expression)?,
+                ty: self.type_expr(&a.type_annotation)?,
+            },
+            o::Expression::TSTypeAssertion(a) => ExprKind::As {
+                expr: self.boxed(&a.expression)?,
+                ty: self.type_expr(&a.type_annotation)?,
+            },
+            o::Expression::TSSatisfiesExpression(a) => ExprKind::Satisfies {
+                expr: self.boxed(&a.expression)?,
+                ty: self.type_expr(&a.type_annotation)?,
+            },
             o::Expression::ChainExpression(c) => match &c.expression {
                 o::ChainElement::CallExpression(call) => self.call_expr(call)?,
                 o::ChainElement::TSNonNullExpression(n) => {

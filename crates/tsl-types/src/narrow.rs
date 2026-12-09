@@ -609,7 +609,10 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
             }
             E::Update { target: t, .. } => target(t, l, f),
             E::Template { exprs, .. } => exprs.iter().for_each(|x| expr(x, l, f)),
-            E::Unary { expr: x, .. } | E::NonNull(x) => expr(x, l, f),
+            E::Unary { expr: x, .. }
+            | E::NonNull(x)
+            | E::As { expr: x, .. }
+            | E::Satisfies { expr: x, .. } => expr(x, l, f),
             E::Binary { lhs, rhs, .. } | E::Logical { lhs, rhs, .. } => {
                 expr(lhs, l, f);
                 expr(rhs, l, f);

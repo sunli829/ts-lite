@@ -216,6 +216,18 @@ impl Checker<'_> {
             }
             ast::ExprKind::Ident(id) => self.ident(ctx, id),
             ast::ExprKind::Unary { op, expr } => self.unary(ctx, *op, expr, expected, span),
+            ast::ExprKind::As { expr, ty } => {
+                let target = self.resolve_type(ty);
+                let x = self.check_expr(ctx, expr, Some(target));
+                self.as_cast(x, target, span)
+            }
+            ast::ExprKind::Satisfies { expr, ty } => {
+                let target = self.resolve_type(ty);
+                let x = self.check_expr(ctx, expr, Some(target));
+                // Only checked: the expression keeps its own type.
+                let _ = self.coerce(x.clone(), target);
+                x
+            }
             ast::ExprKind::Binary { op, lhs, rhs } => {
                 self.binary(ctx, *op, lhs, rhs, expected, span)
             }
@@ -1160,6 +1172,9 @@ impl Checker<'_> {
             );
             return error_expr(e.span);
         }
+        if target.is_structural() || target.non_null().is_structural() {
+            self.iface_id(target.non_null());
+        }
         let span = e.span;
         mk(ExprKind::CheckedCast(Box::new(e)), target, span)
     }
@@ -1212,10 +1227,73 @@ impl Checker<'_> {
         )
     }
 
+    /// `x as target` (design doc 1.2.2): a static conversion when one
+    /// exists, otherwise a run-time checked cast of a reference.
+    fn as_cast(&mut self, x: hir::Expr, target: Ty, span: Span) -> hir::Expr {
+        if x.ty == Ty::Error || target == Ty::Error {
+            return error_expr(span);
+        }
+        if x.ty == target {
+            return x;
+        }
+        if target.is_dynamic() || x.ty == Ty::Any {
+            return self.coerce(x, target);
+        }
+        if x.ty != Ty::Unknown {
+            let mark = self.diags.len();
+            let y = self.coerce(x.clone(), target);
+            if self.diags.len() == mark {
+                return y;
+            }
+            self.diags.truncate(mark);
+        }
+        let overlaps = x.ty == Ty::Unknown || self.may_overlap(x.ty, target.non_null());
+        if x.ty.is_reference() && overlaps && self.castable(target) {
+            if target.is_structural() {
+                self.iface_id(target);
+            }
+            let mut d = mk(ExprKind::CheckedCast(Box::new(x)), target, span);
+            d.span = span;
+            return d;
+        }
+        let mut diag = Diagnostic::error(
+            codes::TYPE_MISMATCH,
+            format!("cannot convert `{}` to `{target}` with `as`", x.ty),
+        )
+        .with_span(span);
+        if x.ty.is_numeric() && target.is_numeric() {
+            diag = diag.with_help(format!("convert numbers explicitly, e.g. `{target}(x)`"));
+        }
+        self.diags.push(diag);
+        error_expr(span)
+    }
+
+    /// Whether a value of type `src` may also be a `target` (a checked
+    /// `as` can succeed): a union with such a member, a class and one of
+    /// its subclasses, or an interface or object type and a class or
+    /// another such type.
+    fn may_overlap(&self, src: Ty, target: Ty) -> bool {
+        if src.is_union() {
+            return src
+                .members()
+                .iter()
+                .any(|m| *m == target || self.may_overlap(*m, target));
+        }
+        match (self.class_index(src), self.class_index(target)) {
+            (Some(a), Some(b)) => self.is_subclass(b, a),
+            (_, b) if src.is_structural() => b.is_some() || target.is_structural(),
+            _ => false,
+        }
+    }
+
     /// Whether an `any` value can be checked and converted to `t`.
     pub(crate) fn castable(&self, t: Ty) -> bool {
         let simple = |t: Ty| {
-            t.is_numeric() || t == Ty::Bool || t == Ty::Str || self.class_index(t).is_some()
+            t.is_numeric()
+                || t == Ty::Bool
+                || t == Ty::Str
+                || self.class_index(t).is_some()
+                || t.is_structural()
         };
         if t == Ty::Null || simple(t) {
             return true;

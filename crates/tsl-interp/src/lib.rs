@@ -1565,6 +1565,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let key = s!(k);
                 set_bool!(d, unsafe { tsl_runtime::dict_get(r!(o), key) }.is_some());
             }
+            Op::ToError { d, s } => {
+                // SAFETY: the thrown value is 0 or a live object.
+                r!(d) = unsafe { dynamic::to_error(heap, prog, class_types, first_class, r!(s)) };
+                safepoint!();
+            }
             Op::DictKeys { d, o } => {
                 r!(d) = unsafe { heap.dict_keys(r!(o)) };
                 safepoint!();

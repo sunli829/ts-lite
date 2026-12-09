@@ -124,6 +124,11 @@ impl Diagnostics {
         self.items.extend(other.items);
     }
 
+    /// Drops the diagnostics after the first `len`.
+    pub fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
+    }
+
     pub fn has_errors(&self) -> bool {
         self.items.iter().any(|d| d.severity == Severity::Error)
     }

@@ -154,6 +154,9 @@ pub enum CastTarget {
     /// An array whose elements have the target (`None`: `any`); the array
     /// is not converted, so primitive elements must match exactly.
     Array(Option<Box<CastTarget>>),
+    /// An object whose class implements interface (or object type) `0`
+    /// (an index into the program's interfaces), named `1`.
+    Iface(u32, String),
 }
 
 /// A runtime type test on a union value.
@@ -543,6 +546,11 @@ pub enum Inst {
     DictKeys {
         dst: Var,
         dict: Var,
+    },
+    /// See `hir::ExprKind::ToError`.
+    ToError {
+        dst: Var,
+        src: Var,
     },
     /// `delete object.name` (a boolean).
     DynDelete {

@@ -830,6 +830,14 @@ unsafe extern "C" fn dict_keys(ctx: *mut VmCtx, d: u64) -> u64 {
     }
 }
 
+unsafe extern "C" fn to_error(ctx: *mut VmCtx, v: u64) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let r = crate::dynamic::to_error(e.heap, e.prog, e.class_types, e.first_class, v);
+        safepoint(ctx, r)
+    }
+}
+
 unsafe extern "C" fn dyn_delete(ctx: *mut VmCtx, obj: u64, name: u32) -> u32 {
     unsafe {
         let e = env(ctx);
@@ -988,6 +996,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::DictDelete => dict_delete_h as *const u8,
                 Helper::DictHas => dict_has as *const u8,
                 Helper::DictKeys => dict_keys as *const u8,
+                Helper::ToError => to_error as *const u8,
                 Helper::DynIndex => dyn_index as *const u8,
                 Helper::DynSetIndex => dyn_set_index as *const u8,
             })

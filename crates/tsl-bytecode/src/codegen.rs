@@ -450,6 +450,10 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     o: reg(*dict),
                     k: reg(*key),
                 }),
+                Inst::ToError { dst, src } => code.push(Op::ToError {
+                    d: reg(*dst),
+                    s: reg(*src),
+                }),
                 Inst::DictKeys { dst, dict } => code.push(Op::DictKeys {
                     d: reg(*dst),
                     o: reg(*dict),

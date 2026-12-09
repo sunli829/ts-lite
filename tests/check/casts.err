@@ -1,0 +1,19 @@
+error[TSL2001]: cannot convert `number` to `i32` with `as`
+ --> casts.ts:4:11
+  |
+4 | const i = x as i32;
+  |           ^^^^^^^^
+  |
+  = help: convert numbers explicitly, e.g. `i32(x)`
+
+error[TSL2001]: cannot convert `string` to `A` with `as`
+ --> casts.ts:5:11
+  |
+5 | const s = "s" as A;
+  |           ^^^^^^^^
+
+error[TSL2001]: expected `string`, found `number`
+ --> casts.ts:6:11
+  |
+6 | const t = 1 satisfies string;
+  |           ^
