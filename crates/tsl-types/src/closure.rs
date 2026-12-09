@@ -124,6 +124,20 @@ impl Walker {
                 self.stmts(&f.body.stmts);
                 self.depth -= 1;
             }
+            S::Throw(e) => self.expr(e),
+            S::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                self.stmts(&body.stmts);
+                if let Some(c) = catch {
+                    self.stmts(&c.body.stmts);
+                }
+                if let Some(b) = finally {
+                    self.stmts(&b.stmts);
+                }
+            }
             S::Break(_) | S::Continue(_) | S::Empty => {}
         }
     }

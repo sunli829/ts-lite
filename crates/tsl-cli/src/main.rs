@@ -65,7 +65,7 @@ fn check(path: &str, source: &str) -> ExitCode {
         params: vec![Type::Str],
         ret: Type::Void,
     }];
-    let diags = tsl_driver::check(&sources, file, &hosts);
+    let diags = tsl_driver::check(&mut sources, file, &hosts);
     if !diags.is_empty() {
         eprint!("{}", sources.render_all(&diags));
     }

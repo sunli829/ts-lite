@@ -244,6 +244,12 @@ pub enum StmtKind {
     },
     /// A function declared inside a block or function.
     Function(FnDecl),
+    Throw(Expr),
+    Try {
+        body: Block,
+        catch: Option<CatchClause>,
+        finally: Option<Block>,
+    },
     /// `for (const name of iterable) body`
     ForOf {
         kind: LetKind,
@@ -440,6 +446,14 @@ pub enum ExprKind {
     },
     /// An arrow function or function expression.
     Lambda(Box<Lambda>),
+}
+
+/// `catch (param: Type) { body }`
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatchClause {
+    /// The variable and its optional type annotation.
+    pub param: Option<(Ident, Option<TypeExpr>)>,
+    pub body: Block,
 }
 
 #[derive(Debug, Clone, PartialEq)]

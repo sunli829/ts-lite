@@ -661,6 +661,20 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
             }
             S::Block(b) => b.stmts.iter().for_each(|x| stmt(x, l, f)),
             S::Labeled { body, .. } => stmt(body, l, f),
+            S::Throw(e) => expr(e, l, f),
+            S::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                body.stmts.iter().for_each(|x| stmt(x, l, f));
+                if let Some(c) = catch {
+                    c.body.stmts.iter().for_each(|x| stmt(x, l, f));
+                }
+                if let Some(b) = finally {
+                    b.stmts.iter().for_each(|x| stmt(x, l, f));
+                }
+            }
             _ => {}
         }
     }

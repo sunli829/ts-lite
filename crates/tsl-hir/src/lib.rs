@@ -90,6 +90,7 @@ pub struct Program {
     pub init: FuncId,
     pub exports: Vec<Export>,
     pub hosts: Vec<HostSig>,
+    pub errors: Option<ErrorClasses>,
 }
 
 impl Program {
@@ -196,6 +197,26 @@ pub enum Stmt {
     Break(LabelId),
     Continue(LabelId),
     Block(Vec<Stmt>),
+    /// Throws an `Error` object.
+    Throw(Expr),
+    Try {
+        body: Vec<Stmt>,
+        /// The catch clause: the local receiving the error (if named) and
+        /// the body.
+        catch: Option<(Option<LocalId>, Vec<Stmt>)>,
+        /// Runs whenever the statement is left: normally, by `return`,
+        /// `break`, `continue`, or by an exception (which is then thrown
+        /// again).
+        finally: Option<Vec<Stmt>>,
+    },
+}
+
+/// The built-in error classes (from the prelude).
+#[derive(Debug, Clone, Copy)]
+pub struct ErrorClasses {
+    pub error: ClassId,
+    pub type_error: ClassId,
+    pub range_error: ClassId,
 }
 
 #[derive(Debug, Clone)]

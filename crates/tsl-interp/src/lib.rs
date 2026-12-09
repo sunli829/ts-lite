@@ -300,14 +300,62 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
             clear_ptr_regs(func, regs, base);
         }};
     }
+    // Throws an error object: fills in its stack trace if empty, then
+    // continues at the innermost handler, unwinding frames as needed.
+    macro_rules! throw_value {
+        ($exc:expr) => {{
+            let exc: Raw = $exc;
+            if let Some(info) = &prog.errors {
+                let mut names = vec![prog.funcs[cur as usize].name.as_str()];
+                names.extend(
+                    frames
+                        .iter()
+                        .rev()
+                        .map(|f| prog.funcs[f.func as usize].name.as_str()),
+                );
+                fill_stack(heap, info, exc, &names);
+            }
+            loop {
+                let at = pc.wrapping_sub(1) as u32;
+                if let Some(h) = func.handlers.iter().find(|h| at >= h.start && at < h.end) {
+                    regs[base + h.reg as usize] = exc;
+                    pc = h.target as usize;
+                    break;
+                }
+                match frames.pop() {
+                    Some(f) => {
+                        cur = f.func;
+                        func = &prog.funcs[cur as usize];
+                        pc = f.pc;
+                        base = f.base;
+                    }
+                    None => {
+                        let info = prog.errors.as_ref().expect("error classes");
+                        return Err(error_of_object(info, exc));
+                    }
+                }
+            }
+            continue;
+        }};
+    }
+    // A runtime error: thrown as a TypeScript error object when the error
+    // classes exist, otherwise returned to the host directly.
     macro_rules! fail {
         ($e:expr) => {{
             let mut err: RuntimeError = $e;
-            err.stack.push(prog.funcs[cur as usize].name.clone());
-            for f in frames.iter().rev() {
-                err.stack.push(prog.funcs[f.func as usize].name.clone());
+            match &prog.errors {
+                Some(info) => {
+                    let exc = make_error(heap, prog, class_types, info, &err);
+                    throw_value!(exc)
+                }
+                None => {
+                    err.stack.push(prog.funcs[cur as usize].name.clone());
+                    for f in frames.iter().rev() {
+                        err.stack.push(prog.funcs[f.func as usize].name.clone());
+                    }
+                    return Err(err);
+                }
             }
-            return Err(err);
         }};
     }
 
@@ -769,11 +817,90 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                     base = f.base;
                 }
             },
+            Op::Throw { s } => throw_value!(r!(s)),
             Op::Unreachable => fail!(RuntimeError::new(
                 ErrorKind::InternalError,
                 "reached unreachable code"
             )),
         }
+    }
+}
+
+/// Creates a TypeScript error object for a runtime error.
+fn make_error(
+    heap: &mut Heap,
+    prog: &Program,
+    class_types: &[tsl_runtime::GcTypeId],
+    info: &tsl_bytecode::ErrorInfo,
+    err: &RuntimeError,
+) -> Raw {
+    let class = match err.kind {
+        ErrorKind::RangeError => info.range_error,
+        ErrorKind::TypeError => info.type_error,
+        _ => info.error,
+    };
+    // Subclasses of `Error` keep its fields at the same offsets.
+    let size = prog.classes[class as usize].size;
+    let obj = heap.alloc_object(class_types[class as usize], size);
+    let name = heap.alloc_str(&err.name);
+    let message = heap.alloc_str(&err.message);
+    let empty = heap.alloc_str("");
+    // SAFETY: the object has the `Error` fields at these offsets.
+    unsafe {
+        set_field::<u64>(obj, info.name_offset as u16, name);
+        set_field::<u64>(obj, info.message_offset as u16, message);
+        set_field::<u64>(obj, info.stack_offset as u16, empty);
+    }
+    obj
+}
+
+/// Sets `stack` of an error object to "Name: message" and the call stack,
+/// unless it is already set.
+fn fill_stack(heap: &mut Heap, info: &tsl_bytecode::ErrorInfo, exc: Raw, names: &[&str]) {
+    // SAFETY: thrown values are live error objects.
+    unsafe {
+        let stack = field::<u64>(exc, info.stack_offset as u16);
+        if stack != 0 && !str_ref(stack).is_empty() {
+            return;
+        }
+        let name = str_ref(field::<u64>(exc, info.name_offset as u16));
+        let message = str_ref(field::<u64>(exc, info.message_offset as u16));
+        let mut text = format!("{name}: {message}");
+        for n in names {
+            text.push_str("\n    at ");
+            text.push_str(n);
+        }
+        let s = heap.alloc_str(text);
+        set_field::<u64>(exc, info.stack_offset as u16, s);
+    }
+}
+
+/// Converts an uncaught error object to a [`RuntimeError`].
+fn error_of_object(info: &tsl_bytecode::ErrorInfo, exc: Raw) -> RuntimeError {
+    // SAFETY: thrown values are live error objects.
+    let (name, message, stack) = unsafe {
+        (
+            str_ref(field::<u64>(exc, info.name_offset as u16)).to_string(),
+            str_ref(field::<u64>(exc, info.message_offset as u16)).to_string(),
+            str_ref(field::<u64>(exc, info.stack_offset as u16)).to_string(),
+        )
+    };
+    let kind = match name.as_str() {
+        "RangeError" => ErrorKind::RangeError,
+        "TypeError" => ErrorKind::TypeError,
+        "HostError" => ErrorKind::HostError,
+        "InternalError" => ErrorKind::InternalError,
+        _ => ErrorKind::Error,
+    };
+    RuntimeError {
+        kind,
+        name,
+        message,
+        stack: stack
+            .lines()
+            .filter_map(|l| l.strip_prefix("    at "))
+            .map(str::to_string)
+            .collect(),
     }
 }
 

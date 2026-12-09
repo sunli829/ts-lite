@@ -21,9 +21,32 @@ pub struct Compiled {
     pub warnings: Diagnostics,
 }
 
+/// The built-in declarations compiled with every module (design doc 8.1).
+pub const PRELUDE: &str = include_str!("../../../prelude/errors.ts");
+const PRELUDE_NAME: &str = "<prelude>";
+
+/// Parses `file` with the prelude's declarations in front.
+fn parse_with_prelude(
+    sources: &mut SourceMap,
+    file: FileId,
+) -> (tsl_syntax::ast::Module, Diagnostics) {
+    let prelude = (0..)
+        .map(FileId)
+        .take_while(|id| (id.0 as usize) < sources.len())
+        .find(|id| sources.file(*id).name == PRELUDE_NAME)
+        .unwrap_or_else(|| sources.add(PRELUDE_NAME, PRELUDE));
+    let (prelude_module, mut diags) = tsl_syntax::parse(prelude, &sources.file(prelude).text);
+    let (mut module, user_diags) = tsl_syntax::parse(file, &sources.file(file).text);
+    diags.extend(user_diags);
+    let mut items = prelude_module.items;
+    items.append(&mut module.items);
+    module.items = items;
+    (module, diags)
+}
+
 /// Parses and type checks a file without generating code.
-pub fn check(sources: &SourceMap, file: FileId, hosts: &[HostSig]) -> Diagnostics {
-    let (module, mut diags) = tsl_syntax::parse(file, &sources.file(file).text);
+pub fn check(sources: &mut SourceMap, file: FileId, hosts: &[HostSig]) -> Diagnostics {
+    let (module, mut diags) = parse_with_prelude(sources, file);
     if diags.has_errors() {
         return diags;
     }
@@ -34,11 +57,11 @@ pub fn check(sources: &SourceMap, file: FileId, hosts: &[HostSig]) -> Diagnostic
 
 /// Compiles a file to bytecode.
 pub fn compile(
-    sources: &SourceMap,
+    sources: &mut SourceMap,
     file: FileId,
     hosts: &[HostSig],
 ) -> Result<Compiled, Diagnostics> {
-    let (module, mut diags) = tsl_syntax::parse(file, &sources.file(file).text);
+    let (module, mut diags) = parse_with_prelude(sources, file);
     if diags.has_errors() {
         return Err(diags);
     }

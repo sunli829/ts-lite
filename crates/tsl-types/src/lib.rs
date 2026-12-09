@@ -1024,6 +1024,77 @@ impl<'a> Checker<'a> {
                 out.push(self.for_of(ctx, labels, *kind, name, it, elem_ty, body, stmt.span));
             }
             ast::StmtKind::Function(f) => self.check_nested_fn(ctx, f, out),
+            ast::StmtKind::Throw(e) => {
+                let x = self.check_expr(ctx, e, None);
+                let is_error = match (self.error_class(), self.class_index(x.ty)) {
+                    (Some(err), Some(c)) => self.is_subclass(c, err),
+                    _ => x.ty == Ty::Error,
+                };
+                if !is_error && x.ty != Ty::Error {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::TYPE_MISMATCH,
+                            format!("only `Error` objects can be thrown, found `{}`", x.ty),
+                        )
+                        .with_span(e.span)
+                        .with_help(
+                            "throw `new Error(...)` or an instance of a subclass of `Error`",
+                        ),
+                    );
+                }
+                out.push(hir::Stmt::Throw(x));
+            }
+            ast::StmtKind::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                self.forget_assigned(ctx, std::slice::from_ref(stmt));
+                let entry = ctx.narrow.clone();
+                let body = self.check_block(ctx, &body.stmts);
+                ctx.narrow = entry.clone();
+                let catch = catch
+                    .as_ref()
+                    .map(|ast::CatchClause { param, body: block }| {
+                        ctx.scopes.push(HashMap::new());
+                        let local = param.as_ref().map(|(name, ty)| {
+                            let err_ty = self
+                                .error_class()
+                                .map(|c| self.classes[c].ty)
+                                .unwrap_or(Ty::Error);
+                            if let Some(t) = ty {
+                                let declared = self.resolve_type(t);
+                                if declared != err_ty && declared != Ty::Error {
+                                    self.error(
+                                        codes::TYPE_MISMATCH,
+                                        "a catch variable has type `Error`",
+                                        t.span(),
+                                    );
+                                }
+                            }
+                            let local = ctx.add_local(&name.name, err_ty);
+                            self.declare_local(
+                                ctx,
+                                name,
+                                Binding::Local {
+                                    id: local,
+                                    mutable: true,
+                                },
+                            );
+                            local
+                        });
+                        let stmts = self.check_block(ctx, &block.stmts);
+                        ctx.scopes.pop();
+                        (local, stmts)
+                    });
+                ctx.narrow = entry;
+                let finally = finally.as_ref().map(|b| self.check_block(ctx, &b.stmts));
+                out.push(hir::Stmt::Try {
+                    body,
+                    catch,
+                    finally,
+                });
+            }
             ast::StmtKind::Empty => {}
         }
     }
@@ -1140,6 +1211,26 @@ impl<'a> Checker<'a> {
                 post_cond: None,
             },
         ])
+    }
+
+    /// The built-in `Error` class.
+    fn error_class(&self) -> Option<usize> {
+        match self.module_scope.get("Error") {
+            Some(Binding::Class(c)) => Some(*c),
+            _ => None,
+        }
+    }
+
+    fn error_classes(&self) -> Option<hir::ErrorClasses> {
+        let class = |name: &str| match self.module_scope.get(name) {
+            Some(Binding::Class(c)) => Some(hir::ClassId(*c as u32)),
+            _ => None,
+        };
+        Some(hir::ErrorClasses {
+            error: class("Error")?,
+            type_error: class("TypeError")?,
+            range_error: class("RangeError")?,
+        })
     }
 
     /// Drops narrowing facts about paths assigned in `stmts` (before a
@@ -1369,6 +1460,7 @@ impl<'a> Checker<'a> {
                 .collect(),
             init,
             exports,
+            errors: self.error_classes(),
             hosts: self.hosts,
         }
     }
@@ -1397,6 +1489,15 @@ fn stmt_terminates(s: &hir::Stmt) -> bool {
             infinite && !breaks_to(body, *label)
         }
         hir::Stmt::Expr(e) => e.ty == Ty::Never,
+        hir::Stmt::Throw(_) => true,
+        hir::Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            finally.as_ref().is_some_and(|f| terminates(f))
+                || (terminates(body) && catch.as_ref().is_none_or(|(_, c)| terminates(c)))
+        }
         _ => false,
     }
 }
@@ -1428,6 +1529,19 @@ fn contains_break(s: &ast::Stmt) -> bool {
         | S::For { body, .. }
         | S::ForOf { body, .. } => contains_break(body),
         S::Labeled { body, .. } => contains_break(body),
+        S::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            body.stmts.iter().any(contains_break)
+                || catch
+                    .as_ref()
+                    .is_some_and(|c| c.body.stmts.iter().any(contains_break))
+                || finally
+                    .as_ref()
+                    .is_some_and(|b| b.stmts.iter().any(contains_break))
+        }
         _ => false,
     }
 }

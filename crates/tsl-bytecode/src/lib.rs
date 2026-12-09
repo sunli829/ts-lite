@@ -7,7 +7,7 @@
 mod codegen;
 
 pub use codegen::{generate, CodegenError};
-pub use tsl_mir::{ConvOp, MTy, PrimKind, TypeTest};
+pub use tsl_mir::{ConvOp, ErrorInfo, MTy, PrimKind, TypeTest};
 
 /// A register index inside the current frame.
 pub type Reg = u16;
@@ -585,6 +585,10 @@ pub enum Op {
         s: Reg,
     },
     RetVoid,
+    /// Throws the error object in `s`.
+    Throw {
+        s: Reg,
+    },
     Unreachable,
 }
 
@@ -601,6 +605,17 @@ pub struct Function {
     pub ptr_regs: Vec<Reg>,
     /// For closures: whether each captured slot holds a reference.
     pub captures: Option<Vec<bool>>,
+    /// Exception handlers: an error raised by an instruction in
+    /// `start..end` continues at `target` with the error in `reg`.
+    pub handlers: Vec<Handler>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Handler {
+    pub start: u32,
+    pub end: u32,
+    pub target: u32,
+    pub reg: Reg,
 }
 
 /// How a class implements an interface.
@@ -631,6 +646,8 @@ pub struct HostSig {
 pub struct Program {
     pub funcs: Vec<Function>,
     pub classes: Vec<Class>,
+    /// The built-in error classes, used for runtime errors.
+    pub errors: Option<ErrorInfo>,
     pub n_ifaces: u32,
     pub itables: Vec<ITable>,
     /// `itable_index[class * n_ifaces + iface]`: index into `itables`, or

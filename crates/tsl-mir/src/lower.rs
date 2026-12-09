@@ -156,8 +156,24 @@ pub fn lower_program(prog: &hir::Program) -> Program {
             methods: t.methods.iter().map(|f| FuncId(f.0)).collect(),
         })
         .collect();
+    let errors = prog.errors.and_then(|e| {
+        let base = &prog.classes[e.error.0 as usize];
+        let offset = |name: &str| {
+            let i = base.fields.iter().position(|f| f.name == name)?;
+            Some(classes[e.error.0 as usize].fields[i].0)
+        };
+        Some(ErrorInfo {
+            error: e.error.0,
+            type_error: e.type_error.0,
+            range_error: e.range_error.0,
+            name_offset: offset("name")?,
+            message_offset: offset("message")?,
+            stack_offset: offset("stack")?,
+        })
+    });
     Program {
         funcs,
+        errors,
         classes,
         n_ifaces: prog.ifaces.len() as u32,
         itables,
@@ -201,6 +217,15 @@ impl Strings {
 struct PartialBlock {
     insts: Vec<Inst>,
     term: Option<Terminator>,
+    handler: Option<(BlockId, Var)>,
+}
+
+/// An enclosing `finally` block: its statements and the depth of the
+/// handler stack outside its `try`.
+#[derive(Clone)]
+struct Finally {
+    stmts: Vec<hir::Stmt>,
+    handler_depth: usize,
 }
 
 struct FnBuilder<'a> {
@@ -214,8 +239,12 @@ struct FnBuilder<'a> {
     boxed: Vec<bool>,
     /// Boxed parameters: (value variable, box variable).
     boxed_params: Vec<(Var, Var, bool)>,
-    /// `label -> (break target, continue target)`.
-    jumps: HashMap<LabelId, (BlockId, Option<BlockId>)>,
+    /// `label -> (break target, continue target, finally depth)`.
+    jumps: HashMap<LabelId, (BlockId, Option<BlockId>, usize)>,
+    /// Active exception handlers, innermost last.
+    handlers: Vec<(BlockId, Var)>,
+    /// Active `finally` blocks, innermost last.
+    finallies: Vec<Finally>,
     _prog: &'a hir::Program,
 }
 
@@ -236,6 +265,8 @@ impl<'a> FnBuilder<'a> {
             boxed: f.locals.iter().map(|l| l.boxed).collect(),
             boxed_params: Vec::new(),
             jumps: HashMap::new(),
+            handlers: Vec::new(),
+            finallies: Vec::new(),
             _prog: prog,
         };
         // Parameters come first so that they are `Var(0)..Var(n)`.
@@ -289,6 +320,7 @@ impl<'a> FnBuilder<'a> {
                 .map(|b| Block {
                     insts: b.insts,
                     term: b.term.unwrap_or(Terminator::Unreachable),
+                    handler: b.handler,
                 })
                 .collect(),
             captures: f.captures.as_ref().map(|cs| {
@@ -308,6 +340,7 @@ impl<'a> FnBuilder<'a> {
         self.blocks.push(PartialBlock {
             insts: Vec::new(),
             term: None,
+            handler: self.handlers.last().copied(),
         });
         BlockId(self.blocks.len() as u32 - 1)
     }
@@ -374,10 +407,29 @@ impl<'a> FnBuilder<'a> {
                 self.expr(e);
             }
             hir::Stmt::Return(value) => {
-                let v = value.as_ref().and_then(|e| self.expr(e));
+                let mut v = value.as_ref().and_then(|e| self.expr(e));
+                if !self.finallies.is_empty() {
+                    if let Some(x) = v {
+                        // The value is computed before `finally` runs.
+                        let copy = self.new_var(self.vars[x.0 as usize]);
+                        self.emit(Inst::Copy { dst: copy, src: x });
+                        v = Some(copy);
+                    }
+                    self.run_finallies(0);
+                }
                 self.terminate(Terminator::Return(v));
                 self.after_jump();
             }
+            hir::Stmt::Throw(e) => {
+                let v = self.expr(e).expect("error value");
+                self.terminate(Terminator::Throw(v));
+                self.after_jump();
+            }
+            hir::Stmt::Try {
+                body,
+                catch,
+                finally,
+            } => self.try_stmt(body, catch.as_ref(), finally.as_ref()),
             hir::Stmt::If { cond, then, else_ } => {
                 let c = self.expr(cond).expect("condition value");
                 let then_bb = self.new_block();
@@ -407,7 +459,8 @@ impl<'a> FnBuilder<'a> {
                 let body_bb = self.new_block();
                 let cont = self.new_block();
                 let exit = self.new_block();
-                self.jumps.insert(*label, (exit, Some(cont)));
+                self.jumps
+                    .insert(*label, (exit, Some(cont), self.finallies.len()));
                 self.jump(head);
                 self.switch_to(head);
                 match pre_cond {
@@ -443,23 +496,137 @@ impl<'a> FnBuilder<'a> {
             }
             hir::Stmt::Labeled { label, body } => {
                 let exit = self.new_block();
-                self.jumps.insert(*label, (exit, None));
+                self.jumps
+                    .insert(*label, (exit, None, self.finallies.len()));
                 self.stmts(body);
                 self.jump(exit);
                 self.switch_to(exit);
             }
             hir::Stmt::Break(label) => {
-                let (target, _) = self.jumps[label];
+                let (target, _, depth) = self.jumps[label];
+                self.run_finallies(depth);
                 self.jump(target);
                 self.after_jump();
             }
             hir::Stmt::Continue(label) => {
-                let target = self.jumps[label].1.expect("continue target is a loop");
-                self.jump(target);
+                let (_, target, depth) = self.jumps[label];
+                self.run_finallies(depth);
+                self.jump(target.expect("continue target is a loop"));
                 self.after_jump();
             }
             hir::Stmt::Block(b) => self.stmts(b),
         }
+    }
+
+    /// Emits the code of the active `finally` blocks above `depth`
+    /// (innermost first), each outside its own `try`.
+    fn run_finallies(&mut self, depth: usize) {
+        for i in (depth..self.finallies.len()).rev() {
+            let fin = self.finallies[i].clone();
+            let saved_handlers = self.handlers.clone();
+            let saved_finallies = self.finallies.split_off(i);
+            self.handlers.truncate(fin.handler_depth);
+            let bb = self.new_block();
+            self.jump(bb);
+            self.switch_to(bb);
+            self.stmts(&fin.stmts);
+            self.finallies.extend(saved_finallies);
+            self.handlers = saved_handlers;
+            // Continue in a block that has the original handler again.
+            let next = self.new_block();
+            self.jump(next);
+            self.switch_to(next);
+        }
+    }
+
+    /// Stores the caught error in the catch variable.
+    fn bind_catch(&mut self, local: Option<hir::LocalId>, exc: Var) {
+        let Some(l) = local else {
+            return;
+        };
+        let dst = self.locals[l.0 as usize];
+        if self.boxed[l.0 as usize] {
+            self.emit(Inst::BoxNew { dst, is_ref: true });
+            self.emit(Inst::BoxSet {
+                boxed: dst,
+                value: exc,
+            });
+        } else {
+            self.emit(Inst::Copy { dst, src: exc });
+        }
+    }
+
+    fn try_stmt(
+        &mut self,
+        body: &[hir::Stmt],
+        catch: Option<&(Option<hir::LocalId>, Vec<hir::Stmt>)>,
+        finally: Option<&Vec<hir::Stmt>>,
+    ) {
+        let after = self.new_block();
+        // An outer region that catches everything for `finally`.
+        let fin = finally.map(|stmts| {
+            let handler = self.new_block();
+            let exc = self.new_var(MTy::Ref);
+            let depth = self.handlers.len();
+            self.handlers.push((handler, exc));
+            self.finallies.push(Finally {
+                stmts: stmts.clone(),
+                handler_depth: depth,
+            });
+            (handler, exc)
+        });
+        let join = self.new_block();
+        match catch {
+            Some((local, catch_body)) => {
+                // Created before the catch handler is pushed: the catch body
+                // is protected only by the outer handlers.
+                let catch_bb = self.new_block();
+                let exc = self.new_var(MTy::Ref);
+                self.handlers.push((catch_bb, exc));
+                let body_bb = self.new_block();
+                self.jump(body_bb);
+                self.switch_to(body_bb);
+                self.stmts(body);
+                self.jump(join);
+                self.handlers.pop();
+                self.switch_to(catch_bb);
+                self.bind_catch(*local, exc);
+                self.stmts(catch_body);
+                self.jump(join);
+            }
+            None => {
+                let body_bb = self.new_block();
+                self.jump(body_bb);
+                self.switch_to(body_bb);
+                self.stmts(body);
+                self.jump(join);
+            }
+        }
+        match (fin, finally) {
+            (Some((handler, exc)), Some(stmts)) => {
+                self.handlers.pop();
+                self.finallies.pop();
+                // Normal completion.
+                let normal = self.new_block();
+                self.switch_to(join);
+                self.jump(normal);
+                self.switch_to(normal);
+                self.stmts(stmts);
+                self.jump(after);
+                // Exceptional completion: run `finally`, then rethrow.
+                let fin_bb = self.new_block();
+                self.switch_to(handler);
+                self.jump(fin_bb);
+                self.switch_to(fin_bb);
+                self.stmts(stmts);
+                self.terminate(Terminator::Throw(exc));
+            }
+            _ => {
+                self.switch_to(join);
+                self.jump(after);
+            }
+        }
+        self.switch_to(after);
     }
 
     fn konst(&mut self, value: Const, ty: MTy) -> Var {

@@ -831,13 +831,44 @@ impl Lowerer {
                 self.not_implemented("`switch` statements", s.span);
                 return;
             }
-            o::Statement::ThrowStatement(s) => {
-                self.not_implemented("`throw`", s.span);
-                return;
-            }
+            o::Statement::ThrowStatement(s) => match self.expr(&s.argument) {
+                Some(e) => StmtKind::Throw(e),
+                None => return,
+            },
             o::Statement::TryStatement(s) => {
-                self.not_implemented("`try` statements", s.span);
-                return;
+                let body = self.block(&s.block);
+                let catch = match &s.handler {
+                    None => None,
+                    Some(h) => {
+                        let param = match &h.param {
+                            None => None,
+                            Some(p) => {
+                                let o::BindingPattern::BindingIdentifier(id) = &p.pattern else {
+                                    self.not_implemented("destructuring in `catch`", p.span);
+                                    return;
+                                };
+                                let ty = match &p.type_annotation {
+                                    Some(t) => match self.type_expr(&t.type_annotation) {
+                                        Some(t) => Some(t),
+                                        None => return,
+                                    },
+                                    None => None,
+                                };
+                                Some((self.ident(id.name.as_str(), id.span), ty))
+                            }
+                        };
+                        Some(CatchClause {
+                            param,
+                            body: self.block(&h.body),
+                        })
+                    }
+                };
+                let finally = s.finalizer.as_ref().map(|f| self.block(f));
+                StmtKind::Try {
+                    body,
+                    catch,
+                    finally,
+                }
             }
             o::Statement::ForOfStatement(s) => {
                 if s.r#await {
@@ -889,6 +920,17 @@ impl Lowerer {
             }
         };
         out.push(Stmt { kind, span });
+    }
+
+    fn block(&mut self, b: &o::BlockStatement<'_>) -> Block {
+        let mut stmts = Vec::new();
+        for s in &b.body {
+            self.stmt_into(s, &mut stmts);
+        }
+        Block {
+            stmts,
+            span: self.span(b.span),
+        }
     }
 
     fn stmt_boxed(&mut self, stmt: &o::Statement<'_>) -> Option<Box<Stmt>> {

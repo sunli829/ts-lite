@@ -437,6 +437,8 @@ pub enum Terminator {
         else_: BlockId,
     },
     Return(Option<Var>),
+    /// Throws the error object in the variable.
+    Throw(Var),
     /// Control cannot reach this point.
     Unreachable,
 }
@@ -445,6 +447,9 @@ pub enum Terminator {
 pub struct Block {
     pub insts: Vec<Inst>,
     pub term: Terminator,
+    /// Where an exception raised in this block goes: the handler block
+    /// and the variable that receives the error object.
+    pub handler: Option<(BlockId, Var)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -492,9 +497,21 @@ pub struct HostSig {
     pub ret: Option<MTy>,
 }
 
+/// The built-in error classes and the byte offsets of their fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorInfo {
+    pub error: u32,
+    pub type_error: u32,
+    pub range_error: u32,
+    pub name_offset: u32,
+    pub message_offset: u32,
+    pub stack_offset: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub funcs: Vec<Function>,
+    pub errors: Option<ErrorInfo>,
     pub classes: Vec<ClassLayout>,
     pub n_ifaces: u32,
     pub itables: Vec<ITable>,

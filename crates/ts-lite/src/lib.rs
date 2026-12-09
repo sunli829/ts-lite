@@ -144,13 +144,12 @@ impl Vm {
             ));
         }
         let file = self.sources.add(name, source);
-        let compiled =
-            tsl_driver::compile(&self.sources, file, &self.host_sigs).map_err(|diagnostics| {
-                Error::Compile {
-                    rendered: self.sources.render_all(&diagnostics),
-                    diagnostics,
-                }
-            })?;
+        let compiled = tsl_driver::compile(&mut self.sources, file, &self.host_sigs).map_err(
+            |diagnostics| Error::Compile {
+                rendered: self.sources.render_all(&diagnostics),
+                diagnostics,
+            },
+        )?;
         self.exports = compiled
             .exports
             .into_iter()

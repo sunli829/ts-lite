@@ -24,6 +24,8 @@ pub enum ErrorKind {
     HostError,
     /// The VM reached a state the compiler guarantees impossible.
     InternalError,
+    /// Any other error thrown by TypeScript code.
+    Error,
 }
 
 impl fmt::Display for ErrorKind {
@@ -33,6 +35,7 @@ impl fmt::Display for ErrorKind {
             ErrorKind::TypeError => "TypeError",
             ErrorKind::HostError => "HostError",
             ErrorKind::InternalError => "InternalError",
+            ErrorKind::Error => "Error",
         })
     }
 }
@@ -41,6 +44,9 @@ impl fmt::Display for ErrorKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeError {
     pub kind: ErrorKind,
+    /// The name of the TypeScript error (`RangeError`, a user class
+    /// name, ...).
+    pub name: String,
     pub message: String,
     /// Function names, innermost first.
     pub stack: Vec<String>,
@@ -50,6 +56,7 @@ impl RuntimeError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
+            name: kind.to_string(),
             message: message.into(),
             stack: Vec::new(),
         }
@@ -66,7 +73,7 @@ impl RuntimeError {
 
 impl fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.kind, self.message)?;
+        write!(f, "{}: {}", self.name, self.message)?;
         for frame in &self.stack {
             write!(f, "\n    at {frame}")?;
         }

@@ -4,7 +4,7 @@ use std::fmt;
 
 use tsl_mir::{self as mir, BinOp, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp};
 
-use crate::{Class, Function, HostSig, Op, Program, Reg, NO_REG};
+use crate::{Class, Function, Handler, HostSig, Op, Program, Reg, NO_REG};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodegenError(pub String);
@@ -48,6 +48,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     }
     Ok(Program {
         funcs,
+        errors: prog.errors,
         n_ifaces,
         itables,
         itable_index,
@@ -94,6 +95,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
     let mut code: Vec<Op> = Vec::new();
     let mut arg_pool: Vec<Reg> = Vec::new();
     let mut block_start = vec![0u32; f.blocks.len()];
+    let mut block_end = vec![0u32; f.blocks.len()];
     // (instruction index, target block) of jumps to patch.
     let mut fixups: Vec<(usize, usize)> = Vec::new();
 
@@ -452,7 +454,30 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
             }
             Terminator::Return(Some(v)) => code.push(Op::Ret { s: reg(*v) }),
             Terminator::Return(None) => code.push(Op::RetVoid),
+            Terminator::Throw(v) => code.push(Op::Throw { s: reg(*v) }),
             Terminator::Unreachable => code.push(Op::Unreachable),
+        }
+        block_end[bi] = code.len() as u32;
+    }
+    let mut handlers: Vec<Handler> = Vec::new();
+    for (bi, block) in f.blocks.iter().enumerate() {
+        let Some((target, var)) = block.handler else {
+            continue;
+        };
+        let h = Handler {
+            start: block_start[bi],
+            end: block_end[bi],
+            target: block_start[target.0 as usize],
+            reg: reg(var),
+        };
+        if h.start == h.end {
+            continue;
+        }
+        match handlers.last_mut() {
+            Some(last) if last.end == h.start && last.target == h.target && last.reg == h.reg => {
+                last.end = h.end;
+            }
+            _ => handlers.push(h),
         }
     }
     for (at, block) in fixups {
@@ -477,6 +502,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
             .map(|(i, _)| i as Reg)
             .collect(),
         captures: f.captures.clone(),
+        handlers,
     })
 }
 
