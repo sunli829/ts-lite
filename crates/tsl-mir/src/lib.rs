@@ -5,9 +5,11 @@
 //! once (it is not SSA); the JIT builds SSA with `cranelift-frontend`, and
 //! optimization passes will introduce SSA when they need it.
 
+mod inline;
 pub mod live;
 mod lower;
 
+pub use inline::inline_small_functions;
 pub use lower::lower_program;
 
 /// Machine-level type of a [`Var`].

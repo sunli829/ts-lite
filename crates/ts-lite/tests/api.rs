@@ -298,8 +298,10 @@ fn lazy_jit_compiles_functions_on_first_call() {
     let src = r#"
 export function fib(n: i32): i32 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 export function twice(n: i32): i32 { return double(n); }
-function double(n: i32): i32 { return n * 2; }
+function double(n: i32): i32 { return n > 0 ? n * 2 : n + n; }
 export function never(): i32 { return 0; }
+export function small(n: i32): i32 { return triple(n) + 1; }
+function triple(n: i32): i32 { return n * 3; }
 "#;
     let mut vm = Vm::new();
     vm.load("lazy.ts", src).unwrap();
@@ -322,4 +324,8 @@ export function never(): i32 { return 0; }
     let twice = vm.get_func::<(i32,), i32>("twice").unwrap();
     assert_eq!(twice.call(&mut vm, (21,)).unwrap(), 42);
     assert_eq!(native(&vm), ["<module>", "double", "fib", "twice"]);
+    // Small functions that cannot fail are inlined instead.
+    let small = vm.get_func::<(i32,), i32>("small").unwrap();
+    assert_eq!(small.call(&mut vm, (5,)).unwrap(), 16);
+    assert_eq!(native(&vm), ["<module>", "double", "fib", "small", "twice"]);
 }

@@ -609,12 +609,17 @@ pub(crate) fn function(
         b.def_var(*v, x);
     }
     let leaf = !helpers.limits && is_leaf(f);
+    // Only references that are live across a point where the collector may
+    // run get a GC root slot.
+    let live = (!leaf).then(|| tsl_mir::live::liveness(f));
+    let rooted = live.as_ref().map(|l| rooted_vars(f, l));
     let mut n_roots: i32 = 0;
     let slots: Vec<Option<i32>> = f
         .vars
         .iter()
-        .map(|t| {
-            (t.is_ref() && !leaf).then(|| {
+        .enumerate()
+        .map(|(i, t)| {
+            (t.is_ref() && rooted.as_ref().is_some_and(|r| r[i])).then(|| {
                 n_roots += 1;
                 (n_roots - 1) * 8
             })
@@ -711,7 +716,7 @@ pub(crate) fn function(
 
     // Root slots of dead references are cleared so that the collector
     // does not keep their objects alive.
-    let live = c.roots.is_some().then(|| tsl_mir::live::liveness(f));
+    let live = live.filter(|_| c.roots.is_some());
     let mut entering: Vec<Option<tsl_mir::live::VarSet>> = vec![None; f.blocks.len()];
     if let Some(l) = &live {
         for (bi, block) in f.blocks.iter().enumerate() {
@@ -1702,32 +1707,70 @@ pub(crate) fn trampoline(
 /// stack check. Errors it raises (bounds, `null`) may allocate, so it must
 /// not catch them.
 fn is_leaf(f: &mir::Function) -> bool {
-    f.blocks.iter().all(|b| {
-        b.handler.is_none()
-            && b.insts.iter().all(|i| match i {
-                Inst::Const { .. }
-                | Inst::Copy { .. }
-                | Inst::Unary { .. }
-                | Inst::Binary { .. }
-                | Inst::Compare { .. }
-                | Inst::GlobalGet { .. }
-                | Inst::GlobalSet { .. }
-                | Inst::StrLen { .. }
-                | Inst::ArrayLen { .. }
-                | Inst::ArrayGet { .. }
-                | Inst::ArraySet { .. }
-                | Inst::FieldGet { .. }
-                | Inst::FieldSet { .. }
-                | Inst::BoxGet { .. }
-                | Inst::BoxSet { .. }
-                | Inst::CaptureGet { .. }
-                | Inst::CheckNonNull { .. }
-                | Inst::TypeTest {
-                    test: TypeTest::Null,
-                    ..
-                } => true,
-                Inst::Convert { dst, .. } => !f.vars[dst.0 as usize].is_ref(),
-                _ => false,
-            })
-    })
+    f.blocks
+        .iter()
+        .all(|b| b.handler.is_none() && b.insts.iter().all(|i| !may_collect(f, i)))
+}
+
+/// Whether the collector may run during `inst` (it calls or allocates).
+fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
+    match inst {
+        Inst::Const { .. }
+        | Inst::Copy { .. }
+        | Inst::Unary { .. }
+        | Inst::Binary { .. }
+        | Inst::Compare { .. }
+        | Inst::GlobalGet { .. }
+        | Inst::GlobalSet { .. }
+        | Inst::StrLen { .. }
+        | Inst::ArrayLen { .. }
+        | Inst::ArrayGet { .. }
+        | Inst::FieldGet { .. }
+        | Inst::FieldSet { .. }
+        | Inst::BoxGet { .. }
+        | Inst::BoxSet { .. }
+        | Inst::CaptureGet { .. }
+        | Inst::CheckNonNull { .. }
+        | Inst::TypeTest {
+            test: TypeTest::Null,
+            ..
+        } => false,
+        Inst::Convert { dst, .. } => f.vars[dst.0 as usize].is_ref(),
+        // Includes `ArraySet`, which appends (and allocates) at the end.
+        _ => true,
+    }
+}
+
+/// The variables that need a GC root slot: those read by, or live across,
+/// a point where the collector may run (including the creation of the
+/// error object when a handler catches an error).
+fn rooted_vars(f: &mir::Function, live: &tsl_mir::live::Liveness) -> Vec<bool> {
+    let mut rooted = vec![false; f.vars.len()];
+    for (bi, block) in f.blocks.iter().enumerate() {
+        let after =
+            tsl_mir::live::live_after(block, &live.live_out[bi], live.handler_live[bi].as_ref());
+        for (i, inst) in block.insts.iter().enumerate() {
+            if may_collect(f, inst) {
+                let def = inst.def();
+                for v in after[i].iter() {
+                    if Some(v) != def {
+                        rooted[v.0 as usize] = true;
+                    }
+                }
+                inst.uses(|v| rooted[v.0 as usize] = true);
+            }
+        }
+        if let Some(h) = &live.handler_live[bi] {
+            for v in h.iter() {
+                rooted[v.0 as usize] = true;
+            }
+        }
+        if let Terminator::Throw(v) = &block.term {
+            rooted[v.0 as usize] = true;
+            for v in live.live_out[bi].iter() {
+                rooted[v.0 as usize] = true;
+            }
+        }
+    }
+    rooted
 }

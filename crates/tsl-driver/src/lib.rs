@@ -185,7 +185,8 @@ pub fn compile(
     if diags.has_errors() {
         return Err(diags);
     }
-    let mir = tsl_mir::lower_program(&hir);
+    let mut mir = tsl_mir::lower_program(&hir);
+    tsl_mir::inline_small_functions(&mut mir);
     let bytecode = match tsl_bytecode::generate(&mir) {
         Ok(b) => b,
         Err(e) => {
