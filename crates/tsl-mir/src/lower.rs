@@ -828,7 +828,13 @@ impl<'a> FnBuilder<'a> {
                 Some(self.convert(inner.ty, e.ty, v))
             }
             ExprKind::Concat(parts) => {
-                let refs: Vec<&hir::Expr> = parts.iter().collect();
+                // Numbers and booleans are formatted by the concatenation
+                // itself, without a temporary string each.
+                let fuse = parts.len() <= crate::MAX_MIXED_CONCAT;
+                let refs: Vec<&hir::Expr> = parts
+                    .iter()
+                    .map(|p| if fuse { concat_operand(p) } else { p })
+                    .collect();
                 let parts = self.operands(&refs);
                 let dst = self.new_var(MTy::Str);
                 self.emit(Inst::Concat { dst, parts });
@@ -851,6 +857,10 @@ impl<'a> FnBuilder<'a> {
                     });
                     old = copy;
                 }
+                let value = match op {
+                    hir::CompoundOp::Concat => concat_operand(value),
+                    _ => value,
+                };
                 let v = self.expr(value).expect("operand value");
                 let new = match op {
                     hir::CompoundOp::Arith(op) => self.binary(*op, e.ty, old, v),
@@ -1670,6 +1680,15 @@ impl<'a> FnBuilder<'a> {
             v = self.conv(op, ty, v);
         }
         v
+    }
+}
+
+/// A string operand of a concatenation: a number or boolean converted to a
+/// string is passed unconverted ([`Inst::Concat`] formats it).
+fn concat_operand(e: &hir::Expr) -> &hir::Expr {
+    match &e.kind {
+        ExprKind::Convert(inner) if inner.ty.is_numeric() || inner.ty == Ty::Bool => inner,
+        _ => e,
     }
 }
 

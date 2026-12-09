@@ -877,7 +877,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         Inst::Concat { dst, parts } => {
             let addr = c.raw_array(parts);
             let n = c.i32c(parts.len() as i64);
-            let s = c.rt1(Helper::Concat, &[ctx, addr, n]);
+            let kinds = mir::concat_kinds(parts.iter().map(|p| c.ty(*p)));
+            let kinds = c.b.ins().iconst(types::I64, kinds as i64);
+            let s = c.rt1(Helper::Concat, &[ctx, addr, n, kinds]);
             c.set(*dst, s);
         }
         Inst::GlobalGet { dst, global } => {

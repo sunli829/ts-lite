@@ -642,7 +642,9 @@ pub enum Op {
         i: Reg,
         v: Reg,
     },
-    /// Concatenates `n` string registers listed in the argument pool.
+    /// Concatenates `n` registers listed in the argument pool, followed in
+    /// the pool by four entries holding the operand kinds
+    /// ([`tsl_mir::concat_kinds`], low 16 bits first).
     Concat {
         d: Reg,
         args: u32,

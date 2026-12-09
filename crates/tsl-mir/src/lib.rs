@@ -253,6 +253,32 @@ pub enum ConvOp {
     StrToF64,
 }
 
+/// The most operands of a [`Inst::Concat`] that formats numbers itself.
+pub const MAX_MIXED_CONCAT: usize = 16;
+
+/// The kinds of [`Inst::Concat`] operands, 4 bits each (operand `i` at bit
+/// `4 * i`): 0 string, 1 `i32`, 2 `i64`, 3 `f64`, 4 `f32`, 5 boolean. All
+/// strings give 0.
+pub fn concat_kinds(types: impl Iterator<Item = MTy>) -> u64 {
+    let mut kinds = 0;
+    for (i, t) in types.enumerate() {
+        let k: u64 = match t {
+            // A reference operand is a string (e.g. a narrowed union).
+            MTy::Str | MTy::Ref => 0,
+            MTy::I32 => 1,
+            MTy::I64 => 2,
+            MTy::F64 => 3,
+            MTy::F32 => 4,
+            MTy::Bool => 5,
+        };
+        if k != 0 {
+            assert!(i < MAX_MIXED_CONCAT, "too many Concat operands");
+            kinds |= k << (4 * i);
+        }
+    }
+    kinds
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Inst {
     Const {
@@ -288,7 +314,9 @@ pub enum Inst {
         op: ConvOp,
         src: Var,
     },
-    /// Concatenates string operands.
+    /// Concatenates the operands: strings, and numbers and booleans
+    /// formatted as by [`ConvOp::I32ToStr`] etc. (at most
+    /// [`MAX_MIXED_CONCAT`] operands when any is not a string).
     Concat {
         dst: Var,
         parts: Vec<Var>,

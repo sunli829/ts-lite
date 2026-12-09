@@ -113,28 +113,25 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
 // guarantees the kinds); the context's `env` is set by the interpreter for
 // the duration of the native call.
 
-unsafe extern "C" fn concat(ctx: *mut VmCtx, parts: *const u64, n: u32) -> u64 {
+unsafe extern "C" fn concat(ctx: *mut VmCtx, parts: *const u64, n: u32, kinds: u64) -> u64 {
     unsafe {
         let parts = std::slice::from_raw_parts(parts, n as usize);
-        let mut text = String::new();
-        for &p in parts {
-            text.push_str(str_ref(p));
-        }
-        let s = env(ctx).heap.alloc_str(text);
+        let s = env(ctx).heap.concat(parts, kinds);
         safepoint(ctx, s)
     }
 }
 
 unsafe extern "C" fn prim_to_str(ctx: *mut VmCtx, kind: u32, v: u64) -> u64 {
     unsafe {
-        let text = match kind {
-            0 => num::f64_to_string(f64::from_bits(v)),
-            1 => num::f32_to_string(f32::from_bits(v as u32)),
-            2 | 4 => (v as u32 as i32).to_string(),
-            3 => (v as i64).to_string(),
-            _ => (if v != 0 { "true" } else { "false" }).to_string(),
+        // `PrimKind` order to the kinds of `tsl_mir::concat_kinds`.
+        let k = match kind {
+            0 => 3,
+            1 => 4,
+            2 | 4 => 1,
+            3 => 2,
+            _ => 5,
         };
-        let s = env(ctx).heap.alloc_str(text);
+        let s = env(ctx).heap.concat(&[v], k);
         safepoint(ctx, s)
     }
 }

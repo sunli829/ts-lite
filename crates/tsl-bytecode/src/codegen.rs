@@ -190,6 +190,10 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                 }),
                 Inst::Concat { dst, parts } => {
                     let args = pool(parts, &mut arg_pool);
+                    let kinds = mir::concat_kinds(parts.iter().map(|p| f.vars[p.0 as usize]));
+                    for k in 0..4 {
+                        arg_pool.push((kinds >> (16 * k)) as Reg);
+                    }
                     code.push(Op::Concat {
                         d: reg(*dst),
                         args,

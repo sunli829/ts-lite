@@ -7,6 +7,36 @@ pub fn f64_to_string(v: f64) -> String {
     buf.format(v).to_string()
 }
 
+/// Appends the decimal digits of `v`.
+pub fn push_i64(buf: &mut Vec<u8>, v: i64) {
+    let mut digits = [0u8; 20];
+    let mut n = v.unsigned_abs();
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if v < 0 {
+        buf.push(b'-');
+    }
+    buf.extend_from_slice(&digits[i..]);
+}
+
+/// Appends a `number` formatted as by [`f64_to_string`].
+pub fn push_f64(buf: &mut Vec<u8>, v: f64) {
+    // Integers below 2^53 print as their digits (`-0` as "0").
+    if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
+        push_i64(buf, v as i64);
+    } else {
+        let mut b = ryu_js::Buffer::new();
+        buf.extend_from_slice(b.format(v).as_bytes());
+    }
+}
+
 /// Formats an `f32` with the shortest representation that round-trips.
 pub fn f32_to_string(v: f32) -> String {
     if v.is_nan() {

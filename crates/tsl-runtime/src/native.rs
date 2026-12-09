@@ -235,7 +235,8 @@ macro_rules! helpers {
 
 helpers! {
     /// `(ctx, parts: *const u64, n) -> string`
-    Concat = "tsl_concat"(Ptr, Ptr, I32) -> Ptr;
+    /// `(ctx, operands, count, kinds)` ([`tsl_mir::concat_kinds`]).
+    Concat = "tsl_concat"(Ptr, Ptr, I32, Ptr) -> Ptr;
     /// `(ctx, prim kind, raw) -> string`
     PrimToStr = "tsl_prim_to_str"(Ptr, I32, Ptr) -> Ptr;
     UnionToStr = "tsl_union_to_str"(Ptr, Ptr) -> Ptr;

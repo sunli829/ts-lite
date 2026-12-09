@@ -1292,12 +1292,21 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 }
             }
             Op::Concat { d, args, n } => {
-                let mut text = String::new();
-                for i in 0..n as usize {
-                    let reg = func.arg_pool[args as usize + i];
-                    text.push_str(s!(reg));
-                }
-                r!(d) = heap.alloc_str(text);
+                let pool = &func.arg_pool[args as usize..];
+                let mut parts = [0; 16];
+                let kinds = (0..4).fold(0u64, |k, i| k | (pool[n as usize + i] as u64) << (16 * i));
+                let s = if n as usize <= parts.len() {
+                    for (i, p) in parts.iter_mut().enumerate().take(n as usize) {
+                        *p = r!(pool[i]);
+                    }
+                    // SAFETY: string operands are live strings.
+                    unsafe { heap.concat(&parts[..n as usize], kinds) }
+                } else {
+                    let all: Vec<Raw> = (0..n as usize).map(|i| r!(pool[i])).collect();
+                    // SAFETY: as above.
+                    unsafe { heap.concat(&all, kinds) }
+                };
+                r!(d) = s;
                 safepoint!();
             }
 
@@ -2253,10 +2262,11 @@ fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
         // SAFETY: string registers hold references from `heap`.
         ConvOp::StrToBool => (!unsafe { str_ref(v) }.is_empty()) as u64,
         ConvOp::BoolToStr => heap.alloc_str(if v != 0 { "true" } else { "false" }),
-        ConvOp::I32ToStr => heap.alloc_str(i32_(v).to_string()),
-        ConvOp::I64ToStr => heap.alloc_str((v as i64).to_string()),
-        ConvOp::F32ToStr => heap.alloc_str(num::f32_to_string(f32_(v))),
-        ConvOp::F64ToStr => heap.alloc_str(num::f64_to_string(f64_(v))),
+        // SAFETY: numeric operands only (kinds as in `tsl_mir::concat_kinds`).
+        ConvOp::I32ToStr => unsafe { heap.concat(&[v], 1) },
+        ConvOp::I64ToStr => unsafe { heap.concat(&[v], 2) },
+        ConvOp::F32ToStr => unsafe { heap.concat(&[v], 4) },
+        ConvOp::F64ToStr => unsafe { heap.concat(&[v], 3) },
         // SAFETY: as above.
         ConvOp::StrToF64 => num::str_to_f64(unsafe { str_ref(v) }).to_bits(),
     }

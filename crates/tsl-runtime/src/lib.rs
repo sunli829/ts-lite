@@ -131,6 +131,8 @@ pub struct Heap {
     /// (with the top bit set) or class type id seen last, and its slot or
     /// field index.
     pub ics: Vec<(u32, u32)>,
+    /// A reusable buffer for building strings.
+    scratch: Vec<u8>,
 }
 
 /// Drops the Rust value of a collected host object.
@@ -211,6 +213,7 @@ impl Heap {
             dict_ty,
             shapes: Shapes::default(),
             ics: Vec::new(),
+            scratch: Vec::new(),
         }
     }
 
@@ -250,6 +253,35 @@ impl Heap {
             std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
         }
         obj.as_ptr() as Raw
+    }
+
+    /// Concatenates `parts`: strings, and numbers and booleans formatted as
+    /// by `String(x)`, with operand `i`'s kind in bits `4 * i` of `kinds`
+    /// (0 string, 1 `i32`, 2 `i64`, 3 `f64`, 4 `f32`, 5 boolean; see
+    /// `tsl_mir::concat_kinds`).
+    ///
+    /// # Safety
+    ///
+    /// The string operands must be live strings.
+    pub unsafe fn concat(&mut self, parts: &[Raw], kinds: u64) -> Raw {
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.clear();
+        for (i, &p) in parts.iter().enumerate() {
+            let kind = if i < 16 { (kinds >> (4 * i)) & 15 } else { 0 };
+            match kind {
+                // SAFETY: guaranteed by the caller.
+                0 => buf.extend_from_slice(unsafe { str_ref(p) }.as_bytes()),
+                1 => num::push_i64(&mut buf, p as u32 as i32 as i64),
+                2 => num::push_i64(&mut buf, p as i64),
+                3 => num::push_f64(&mut buf, f64::from_bits(p)),
+                4 => buf.extend_from_slice(num::f32_to_string(f32::from_bits(p as u32)).as_bytes()),
+                _ => buf.extend_from_slice(if p as u8 != 0 { b"true" } else { b"false" }),
+            }
+        }
+        // SAFETY: the operands are valid UTF-8 and the numbers ASCII.
+        let s = self.alloc_str(unsafe { std::str::from_utf8_unchecked(&buf) });
+        self.scratch = buf;
+        s
     }
 
     /// Registers the object type of a class whose reference fields are at
