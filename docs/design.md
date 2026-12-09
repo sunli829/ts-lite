@@ -325,7 +325,16 @@ ts-lite/
 
 ### 2.3 工程规范
 
-- **Rust edition**：2021。构建只需要 stable Rust（在 workspace 中声明 MSRV）。
+- **Rust edition**：2021。
+- **工具链分工**：**只有格式化用 nightly，编译与测试一律用 stable**（在 workspace 中声明 MSRV）：
+
+  | 用途 | 工具链 | 命令 |
+  |------|--------|------|
+  | 编译 | stable | `cargo build --workspace` |
+  | 测试 | stable | `cargo test --workspace` |
+  | 静态检查 | stable | `cargo clippy --workspace --all-targets -- -D warnings` |
+  | 格式化 | nightly | `cargo +nightly fmt --all` |
+
 - **格式化**：使用 nightly 的 rustfmt，因为下面的配置项（`imports_granularity`、`group_imports`、`wrap_comments`、`normalize_comments`、`format_code_in_doc_comments`）都是 rustfmt 的不稳定选项，stable 版会忽略它们：
 
   ```sh
@@ -334,7 +343,7 @@ ts-lite/
   cargo +nightly fmt --all -- --check # CI 检查
   ```
 
-  只有格式化用 nightly，构建与测试仍然用 stable，因此仓库中不放 `rust-toolchain.toml`。
+  仓库中不放 `rust-toolchain.toml`，以免把编译和测试也锁到 nightly。
 
 - **`.rustfmt.toml`**（放在仓库根目录）：
 
@@ -971,6 +980,28 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 | **M6 扩展** | async/await、并发 GC（4.11 的 v2/v3）、指针压缩、代码缓存、Tiered 编译、`bigint` | GC 暂停 p99 < 200µs |
 
 建议从 M0 开始就建立“解释器 vs JIT”差异测试与语言快照测试框架，否则后期调试成本会非常高。
+
+### 11.1 实施方式
+
+每个阶段（上表的每个里程碑，必要时再细分为更小的阶段）都按同样的步骤完成：
+
+1. **实现**：只做本阶段范围内的功能。
+2. **测试验证**：为本阶段的成果编写测试（语言快照测试、诊断测试、单元测试等），用 stable 工具链运行 `cargo test --workspace` 全部通过，`cargo clippy` 无警告。测试是判断阶段是否完成的唯一依据。
+3. **格式化**：`cargo +nightly fmt --all`。
+4. **更新文档**：阶段完成后更新本文档——标记阶段状态（见 11.2），并把实现中与设计不一致的地方（做了取舍、推迟或改变的设计）写回对应章节，保证文档始终反映实际实现。
+5. **提交**：每个阶段单独提交（必要时多个提交），提交信息说明本阶段完成的内容和验证方式。
+
+### 11.2 阶段状态
+
+| 阶段 | 状态 | 验证方式 |
+|------|------|----------|
+| M0 骨架 | 未开始 | — |
+| M1 核心语言 | 未开始 | — |
+| M2 JIT | 未开始 | — |
+| M3 嵌入 API 与工具 | 未开始 | — |
+| M4 动态层 | 未开始 | — |
+| M5 优化 | 未开始 | — |
+| M6 扩展 | 未开始 | — |
 
 M0~M6 完成后，进入下一阶段：**标准库**（8.2）。
 
