@@ -190,8 +190,9 @@ helpers! {
     StrByte = "tsl_str_byte"(Ptr, Ptr, F64) -> I32;
     /// Records the error for an invalid array index (`ToIndex`).
     IndexFail = "tsl_index_fail"(Ptr, F64) -> Void;
-    /// `(ctx, elem size, elem is ref, items: *const u64, n) -> array`
-    ArrayNew = "tsl_array_new"(Ptr, I32, I32, Ptr, I32) -> Ptr;
+    /// `(ctx, elem size, elem is ref, elem tag, items: *const u64, n) ->
+    /// array`
+    ArrayNew = "tsl_array_new"(Ptr, I32, I32, I32, Ptr, I32) -> Ptr;
     /// Records an out-of-range error: `(ctx, array, index)`.
     ArrayIndexFail = "tsl_array_index_fail"(Ptr, Ptr, Ptr) -> Void;
     /// A write outside `0..length`: appends at `length`, fails otherwise.
@@ -248,6 +249,10 @@ helpers! {
     DynCall = "tsl_dyn_call"(Ptr, I32, Ptr, I32) -> Ptr;
     /// `(ctx, object, name string index, value)`
     DynSet = "tsl_dyn_set"(Ptr, Ptr, I32, Ptr) -> Void;
+    /// `(ctx, object, index) -> any`
+    DynIndex = "tsl_dyn_index"(Ptr, Ptr, Ptr) -> Ptr;
+    /// `(ctx, object, index, value)`
+    DynSetIndex = "tsl_dyn_set_index"(Ptr, Ptr, Ptr, Ptr) -> Void;
 }
 
 /// Errors recorded by [`Helper::Fail`].

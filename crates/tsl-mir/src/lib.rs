@@ -60,6 +60,19 @@ impl ElemKind {
     pub fn is_ref(self) -> bool {
         matches!(self, ElemKind::Ref | ElemKind::NullableRef)
     }
+
+    /// The runtime element tag (primitive kind, or 255 for references).
+    pub fn prim_tag(self) -> u8 {
+        match self {
+            ElemKind::F64 => 0,
+            ElemKind::F32 => 1,
+            ElemKind::I32 => 2,
+            ElemKind::I64 => 3,
+            ElemKind::U8 => 4,
+            ElemKind::Bool => 5,
+            ElemKind::Ref | ElemKind::NullableRef => 255,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -138,6 +151,9 @@ pub enum CastTarget {
     Class(u32),
     /// `null` or the inner target (the result is a union value).
     OrNull(Box<CastTarget>),
+    /// An array whose elements have the target (`None`: `any`); the array
+    /// is not converted, so primitive elements must match exactly.
+    Array(Option<Box<CastTarget>>),
 }
 
 /// A runtime type test on a union value.
@@ -501,6 +517,18 @@ pub enum Inst {
     DynSet {
         object: Var,
         name: StrId,
+        value: Var,
+    },
+    /// `object[index]` on `any` values.
+    DynIndex {
+        dst: Var,
+        object: Var,
+        index: Var,
+    },
+    /// `object[index] = value` on `any` values.
+    DynSetIndex {
+        object: Var,
+        index: Var,
         value: Var,
     },
 }

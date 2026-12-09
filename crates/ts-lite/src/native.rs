@@ -50,10 +50,17 @@ unsafe extern "C" fn api_array_get(_: *mut TslCx, a: TslRaw, i: u32) -> TslRaw {
     unsafe { array_get(a, i as i64) }.unwrap_or(0)
 }
 
-unsafe extern "C" fn array_new(cx: *mut TslCx, size: u32, is_ref: u32, len: u32) -> TslRaw {
+unsafe extern "C" fn array_new(
+    cx: *mut TslCx,
+    size: u32,
+    is_ref: u32,
+    prim: u32,
+    len: u32,
+) -> TslRaw {
     let layout = ElemLayout {
         size: size as u8,
         is_ref: is_ref != 0,
+        prim: prim as u8,
     };
     unsafe { host_cx(cx).heap().alloc_array(layout, len) }
 }

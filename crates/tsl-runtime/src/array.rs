@@ -28,6 +28,22 @@ pub struct ElemLayout {
     pub size: u8,
     /// Elements are heap references.
     pub is_ref: bool,
+    /// The kind of primitive elements (f64, f32, i32, i64, u8, boolean as
+    /// 0..=5), or [`PRIM_REF`] for references; used by `any` code.
+    pub prim: u8,
+}
+
+/// [`ElemLayout::prim`] of arrays of references.
+pub const PRIM_REF: u8 = 0xff;
+
+/// The element kind tag of an array ([`ElemLayout::prim`]).
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`].
+pub unsafe fn array_prim(arr: Raw) -> u8 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { (*obj(arr)).prim }
 }
 
 #[repr(C)]
@@ -37,6 +53,7 @@ struct ArrayObj {
     cap: u32,
     elem_size: u8,
     is_ref: u8,
+    prim: u8,
 }
 
 fn obj(arr: Raw) -> *mut ArrayObj {
@@ -158,6 +175,7 @@ impl Heap {
             let a = &mut *obj(arr);
             a.elem_size = layout.size;
             a.is_ref = layout.is_ref as u8;
+            a.prim = layout.prim;
         }
         if len > 0 {
             let buffer = self.alloc_buffer(layout, len);
@@ -198,6 +216,7 @@ impl Heap {
                     ElemLayout {
                         size: a.elem_size,
                         is_ref: a.is_ref != 0,
+                        prim: a.prim,
                     },
                 )
             };
@@ -233,6 +252,7 @@ mod tests {
         let layout = ElemLayout {
             size: 4,
             is_ref: false,
+            prim: 2,
         };
         let arr = heap.alloc_array(layout, 2);
         // SAFETY: `arr` is alive for the whole test.
@@ -262,6 +282,7 @@ mod tests {
         let layout = ElemLayout {
             size: 8,
             is_ref: true,
+            prim: PRIM_REF,
         };
         let arr = heap.alloc_array(layout, 0);
         for i in 0..1000 {

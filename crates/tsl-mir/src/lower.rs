@@ -231,6 +231,14 @@ fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
             }
             CastTarget::OrNull(Box::new(cast_target_of(prog, inner)?))
         }
+        t if t.elem().is_some() => {
+            let e = t.elem().expect("element");
+            if e.is_dynamic() {
+                CastTarget::Array(None)
+            } else {
+                CastTarget::Array(Some(Box::new(cast_target_of(prog, e)?)))
+            }
+        }
         t => CastTarget::Class(prog.classes.iter().position(|c| c.ty == t)? as u32),
     })
 }
@@ -1085,6 +1093,28 @@ impl<'a> FnBuilder<'a> {
                 });
                 Some(value)
             }
+            ExprKind::DynIndex { object, index } => {
+                let object = self.expr(object).expect("any value");
+                let index = self.expr(index).expect("any value");
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DynIndex { dst, object, index });
+                Some(dst)
+            }
+            ExprKind::DynSetIndex {
+                object,
+                index,
+                value,
+            } => {
+                let object = self.expr(object).expect("any value");
+                let index = self.expr(index).expect("any value");
+                let value = self.expr(value).expect("any value");
+                self.emit(Inst::DynSetIndex {
+                    object,
+                    index,
+                    value,
+                });
+                Some(value)
+            }
             ExprKind::DynAdd(l, r) => {
                 let lhs = self.expr(l).expect("any value");
                 let rhs = self.expr(r).expect("any value");
@@ -1544,7 +1574,11 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::CaptureBoxOf(_) => false,
         ExprKind::Closure { captures, .. } => captures.iter().any(has_side_effects),
         ExprKind::CheckedCast(_) | ExprKind::DynGet { .. } => true,
-        ExprKind::DynAdd(..) | ExprKind::DynCall { .. } | ExprKind::DynSet { .. } => true,
+        ExprKind::DynAdd(..)
+        | ExprKind::DynCall { .. }
+        | ExprKind::DynSet { .. }
+        | ExprKind::DynIndex { .. }
+        | ExprKind::DynSetIndex { .. } => true,
         ExprKind::BoxValue(e)
         | ExprKind::UnboxValue(e)
         | ExprKind::TypeOf(e)

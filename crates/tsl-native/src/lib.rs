@@ -228,7 +228,9 @@ impl<T: TsValue> TsValue for Vec<T> {
     fn to_raw(self, cx: &mut HostCx<'_>) -> Raw {
         let is_ref = T::PRIM.is_none() as u32;
         // SAFETY: a new array of this element layout.
-        let arr = unsafe { (cx.api.array_new)(cx.cx, T::ELEM_SIZE, is_ref, self.len() as u32) };
+        let prim = T::PRIM.unwrap_or(255);
+        let arr =
+            unsafe { (cx.api.array_new)(cx.cx, T::ELEM_SIZE, is_ref, prim, self.len() as u32) };
         for (i, v) in self.into_iter().enumerate() {
             let raw = v.to_raw(cx);
             // SAFETY: `i` is in bounds.

@@ -433,6 +433,30 @@ impl Checker<'_> {
                 optional,
             } => {
                 let obj = self.check_expr(ctx, object, None);
+                if obj.ty == Ty::Any && !*optional {
+                    let i = self.check_expr(ctx, index, None);
+                    let i = self.coerce(i, Ty::Any);
+                    return mk(
+                        ExprKind::DynIndex {
+                            object: Box::new(obj),
+                            index: Box::new(i),
+                        },
+                        Ty::Any,
+                        span,
+                    );
+                }
+                if obj.ty == Ty::Unknown {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::NOT_INDEXABLE,
+                            "a value of type `unknown` cannot be indexed",
+                        )
+                        .with_span(obj.span)
+                        .with_help("narrow the value first"),
+                    );
+                    self.check_expr(ctx, index, None);
+                    return error_expr(span);
+                }
                 if *optional {
                     return self.optional_access(ctx, obj, span, |this, ctx, o| {
                         this.index_access(ctx, o, index, object.span, span)
@@ -1077,6 +1101,9 @@ impl Checker<'_> {
         if t == Ty::Null || simple(t) {
             return true;
         }
+        if let Some(e) = t.elem() {
+            return e.is_dynamic() || self.castable(e);
+        }
         t.is_nullable()
             && !t.is_dynamic()
             && t.non_null().members().len() == 1
@@ -1312,6 +1339,25 @@ impl Checker<'_> {
         value: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
+        // `a[i] = value` on an `any` object.
+        if let ast::ExprKind::Index { object, index, .. } = &target.kind {
+            if self.path_of(ctx, object).is_some_and(|(_, t)| t == Ty::Any) && op.is_none() {
+                let obj = self.check_expr(ctx, object, None);
+                let i = self.check_expr(ctx, index, None);
+                let i = self.coerce(i, Ty::Any);
+                let v = self.check_expr(ctx, value, None);
+                let v = self.coerce(v, Ty::Any);
+                return mk(
+                    ExprKind::DynSetIndex {
+                        object: Box::new(obj),
+                        index: Box::new(i),
+                        value: Box::new(v),
+                    },
+                    Ty::Any,
+                    span,
+                );
+            }
+        }
         // `a.name = value` on an `any` object.
         if let ast::ExprKind::Member {
             object,

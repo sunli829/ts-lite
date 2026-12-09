@@ -30,3 +30,12 @@ c.extra = 1: TypeError: cannot add property `extra` to an object of class `Count
 c.count = "no": TypeError: cannot convert a string to `i32`
 twice(): TypeError: `<lambda>` expects 1 arguments, got 0
 c(1): TypeError: an object is not a function
+1.5 3 b 2
+10 3 3 7
+3 a 2
+2 q
+ints as number[]: TypeError: cannot convert an array to `number[]`
+names[0] = 1: TypeError: elements of an array of references cannot be set through `any`
+nums[9]: RangeError: index 9 is out of range for an array of length 3
+mixed as Point3[]: TypeError: cannot convert an array to `Point3[]`
+str[0]: TypeError: a string cannot be indexed through `any`

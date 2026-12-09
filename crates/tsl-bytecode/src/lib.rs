@@ -385,6 +385,7 @@ pub enum Op {
         d: Reg,
         size: u8,
         is_ref: bool,
+        prim: u8,
         args: u32,
         n: u16,
     },
@@ -572,6 +573,18 @@ pub enum Op {
     DynSet {
         o: Reg,
         name: u32,
+        v: Reg,
+    },
+    /// `o[i]` on `any` values.
+    DynIndex {
+        d: Reg,
+        o: Reg,
+        i: Reg,
+    },
+    /// `o[i] = v` on `any` values.
+    DynSetIndex {
+        o: Reg,
+        i: Reg,
         v: Reg,
     },
     /// Concatenates `n` string registers listed in the argument pool.

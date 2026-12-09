@@ -11,7 +11,7 @@ pub mod num;
 
 use std::fmt;
 
-pub use array::{array_get, array_len, array_pop, array_set, ElemLayout};
+pub use array::{array_get, array_len, array_pop, array_prim, array_set, ElemLayout, PRIM_REF};
 
 /// A raw 64-bit register value. Its meaning depends on the static type.
 pub type Raw = u64;

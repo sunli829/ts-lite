@@ -6,7 +6,10 @@
 
 use tsl_bytecode::Program;
 use tsl_mir::{CastTarget, DynParam, ElemKind};
-use tsl_runtime::{array_len, num, str_ref, ErrorKind, Heap, Raw, RuntimeError, ValueKind};
+use tsl_runtime::{
+    array_get, array_len, array_prim, array_set, num, str_ref, ErrorKind, Heap, Raw, RuntimeError,
+    ValueKind, PRIM_REF,
+};
 
 use crate::{field, instance_of, prim_index, union_to_string};
 
@@ -59,6 +62,11 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
         CastTarget::Null => "null".into(),
         CastTarget::Class(c) => prog.classes[*c as usize].name.clone(),
         CastTarget::OrNull(inner) => format!("{} | null", target_name(prog, inner)),
+        CastTarget::Array(None) => "any[]".into(),
+        CastTarget::Array(Some(e)) => match **e {
+            CastTarget::OrNull(_) => format!("({})[]", target_name(prog, e)),
+            _ => format!("{}[]", target_name(prog, e)),
+        },
     }
 }
 
@@ -107,6 +115,28 @@ pub(crate) unsafe fn checked_cast(
                 Err(fail())
             } else {
                 Ok(from_f64(want, to_f64(k, raw)))
+            }
+        }
+        CastTarget::Array(elem) if kind == ValueKind::Array => {
+            // SAFETY: an array of the heap.
+            let tag = unsafe { array_prim(v) };
+            let ok = match elem.as_deref() {
+                None => tag == PRIM_REF,
+                Some(CastTarget::Prim(p)) => tag == prim_index(*p),
+                Some(t) => {
+                    tag == PRIM_REF
+                        && (0..unsafe { array_len(v) } as i64).all(|i| {
+                            // SAFETY: `i` is in bounds; elements are 0 or
+                            // live objects.
+                            let x = unsafe { array_get(v, i) }.unwrap_or(0);
+                            (unsafe { checked_cast(heap, prog, first_class, x, t) }) == Ok(x)
+                        })
+                }
+            };
+            if ok {
+                Ok(v)
+            } else {
+                Err(fail())
             }
         }
         CastTarget::OrNull(_) if v == 0 => Ok(0),
@@ -261,4 +291,115 @@ pub(crate) unsafe fn dyn_set(
 
 pub(crate) fn describe_kind(kind: ValueKind) -> &'static str {
     describe(kind)
+}
+
+/// A number (an `any` value) as an index.
+///
+/// # Safety
+///
+/// `i` must be 0 or a live object of `heap`.
+unsafe fn index_of(heap: &mut Heap, prog: &Program, fc: u32, i: Raw) -> Result<i64, RuntimeError> {
+    let target = CastTarget::Prim(tsl_mir::PrimKind::F64);
+    // SAFETY: guaranteed by the caller.
+    let x = f64::from_bits(unsafe { checked_cast(heap, prog, fc, i, &target) }?);
+    if x.fract() != 0.0 || !(i32::MIN as f64..=i32::MAX as f64).contains(&x) {
+        return Err(RuntimeError::range(format!(
+            "index {} is not a valid integer index",
+            num::f64_to_string(x)
+        )));
+    }
+    Ok(x as i64)
+}
+
+fn kind_of_tag(tag: u8) -> tsl_mir::PrimKind {
+    use tsl_mir::PrimKind as P;
+    match tag {
+        0 => P::F64,
+        1 => P::F32,
+        2 => P::I32,
+        3 => P::I64,
+        4 => P::U8,
+        _ => P::Bool,
+    }
+}
+
+/// `obj[i]` on `any` values: elements of arrays (boxed when primitive).
+///
+/// # Safety
+///
+/// `obj` and `i` must be 0 or live objects of `heap`.
+pub(crate) unsafe fn dyn_index(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    obj: Raw,
+    i: Raw,
+) -> Result<Raw, RuntimeError> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let kind = heap.kind_of(obj);
+        if kind != ValueKind::Array {
+            return Err(RuntimeError::new(
+                ErrorKind::TypeError,
+                format!("{} cannot be indexed through `any`", describe(kind)),
+            ));
+        }
+        let index = index_of(heap, prog, first_class, i)?;
+        let Some(raw) = array_get(obj, index) else {
+            return Err(crate::array_index_error(obj, index));
+        };
+        Ok(match array_prim(obj) {
+            PRIM_REF => raw,
+            tag => heap.alloc_prim(tag, raw),
+        })
+    }
+}
+
+/// `obj[i] = v` on `any` values: elements of arrays of primitives (the
+/// value converted to the element type); writing at the length appends.
+///
+/// # Safety
+///
+/// All must be 0 or live objects of `heap`.
+pub(crate) unsafe fn dyn_set_index(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    obj: Raw,
+    i: Raw,
+    v: Raw,
+) -> Result<(), RuntimeError> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let kind = heap.kind_of(obj);
+        if kind != ValueKind::Array {
+            return Err(RuntimeError::new(
+                ErrorKind::TypeError,
+                format!("{} cannot be indexed through `any`", describe(kind)),
+            ));
+        }
+        let tag = array_prim(obj);
+        if tag == PRIM_REF {
+            return Err(RuntimeError::new(
+                ErrorKind::TypeError,
+                "elements of an array of references cannot be set through `any`",
+            ));
+        }
+        let index = index_of(heap, prog, first_class, i)?;
+        let raw = checked_cast(
+            heap,
+            prog,
+            first_class,
+            v,
+            &CastTarget::Prim(kind_of_tag(tag)),
+        )?;
+        if !array_set(obj, index, raw) {
+            if index == array_len(obj) as i64 {
+                heap.array_push(obj, raw);
+            } else {
+                return Err(crate::array_index_error(obj, index));
+            }
+        }
+        Ok(())
+    }
 }

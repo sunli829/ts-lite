@@ -237,6 +237,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         d: reg(*dst),
                         size: elem.size(),
                         is_ref: elem.is_ref(),
+                        prim: elem.prim_tag(),
                         args,
                         n: u16::try_from(items.len()).map_err(|_| {
                             CodegenError(format!(
@@ -407,6 +408,20 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         name: name.map(|n| n.0).unwrap_or(u32::MAX),
                     });
                 }
+                Inst::DynIndex { dst, object, index } => code.push(Op::DynIndex {
+                    d: reg(*dst),
+                    o: reg(*object),
+                    i: reg(*index),
+                }),
+                Inst::DynSetIndex {
+                    object,
+                    index,
+                    value,
+                } => code.push(Op::DynSetIndex {
+                    o: reg(*object),
+                    i: reg(*index),
+                    v: reg(*value),
+                }),
                 Inst::DynSet {
                     object,
                     name,

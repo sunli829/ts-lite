@@ -506,6 +506,17 @@ pub enum ExprKind {
         name: String,
         value: Box<Expr>,
     },
+    /// `object[index]` on `any` values (the result is `any`).
+    DynIndex {
+        object: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// `object[index] = value` on `any` values.
+    DynSetIndex {
+        object: Box<Expr>,
+        index: Box<Expr>,
+        value: Box<Expr>,
+    },
     /// Tests the runtime type of a union value.
     TypeTest {
         expr: Box<Expr>,

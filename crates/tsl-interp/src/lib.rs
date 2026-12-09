@@ -1206,10 +1206,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 d,
                 size,
                 is_ref,
+                prim,
                 args,
                 n,
             } => {
-                let arr = heap.alloc_array(ElemLayout { size, is_ref }, n as u32);
+                let arr = heap.alloc_array(ElemLayout { size, is_ref, prim }, n as u32);
                 for k in 0..n as usize {
                     let v = r!(func.arg_pool[args as usize + k]);
                     // SAFETY: `arr` was just allocated with `n` elements.
@@ -1467,6 +1468,25 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         r!(d) = v;
                         safepoint!();
                     }
+                    Err(e) => fail!(e),
+                }
+            }
+            Op::DynIndex { d, o, i } => {
+                // SAFETY: `any` registers hold 0 or live objects.
+                match unsafe { dynamic::dyn_index(heap, prog, first_class, r!(o), r!(i)) } {
+                    Ok(v) => {
+                        r!(d) = v;
+                        safepoint!();
+                    }
+                    Err(e) => fail!(e),
+                }
+            }
+            Op::DynSetIndex { o, i, v } => {
+                // SAFETY: as above.
+                match unsafe {
+                    dynamic::dyn_set_index(heap, prog, first_class, r!(o), r!(i), r!(v))
+                } {
+                    Ok(()) => safepoint!(),
                     Err(e) => fail!(e),
                 }
             }

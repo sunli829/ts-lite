@@ -100,9 +100,15 @@ pub struct TslHostApi {
     pub array_len: unsafe extern "C" fn(cx: *mut TslCx, array: TslRaw) -> u32,
     pub array_get: unsafe extern "C" fn(cx: *mut TslCx, array: TslRaw, index: u32) -> TslRaw,
     /// A new array of `len` zero elements of `elem_size` bytes (1, 4 or 8;
-    /// `is_ref` for references).
-    pub array_new:
-        unsafe extern "C" fn(cx: *mut TslCx, elem_size: u32, is_ref: u32, len: u32) -> TslRaw,
+    /// `is_ref` for references; `prim` is the primitive kind as for
+    /// `box_prim`, or 255 for references).
+    pub array_new: unsafe extern "C" fn(
+        cx: *mut TslCx,
+        elem_size: u32,
+        is_ref: u32,
+        prim: u32,
+        len: u32,
+    ) -> TslRaw,
     pub array_set: unsafe extern "C" fn(cx: *mut TslCx, array: TslRaw, index: u32, v: TslRaw),
     /// The array's elements, stored contiguously (valid during the call).
     pub array_data: unsafe extern "C" fn(cx: *mut TslCx, array: TslRaw) -> *mut u8,

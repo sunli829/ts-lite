@@ -722,8 +722,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let addr = c.raw_array(items);
             let size = c.i32c(elem.size() as i64);
             let is_ref = c.i32c(elem.is_ref() as i64);
+            let prim = c.i32c(elem.prim_tag() as i64);
             let n = c.i32c(items.len() as i64);
-            let a = c.rt1(Helper::ArrayNew, &[ctx, size, is_ref, addr, n]);
+            let a = c.rt1(Helper::ArrayNew, &[ctx, size, is_ref, prim, addr, n]);
             c.set(*dst, a);
         }
         Inst::ArrayLen { dst, array } => {
@@ -972,6 +973,24 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let k = c.i32c(name.0 as i64);
             let v = c.get(*value);
             c.rt(Helper::DynSet, &[ctx, o, k, v]);
+            c.check_pending();
+        }
+        Inst::DynIndex { dst, object, index } => {
+            let o = c.get(*object);
+            let i = c.get(*index);
+            let r = c.rt1(Helper::DynIndex, &[ctx, o, i]);
+            c.check_pending();
+            c.set(*dst, r);
+        }
+        Inst::DynSetIndex {
+            object,
+            index,
+            value,
+        } => {
+            let o = c.get(*object);
+            let i = c.get(*index);
+            let v = c.get(*value);
+            c.rt(Helper::DynSetIndex, &[ctx, o, i, v]);
             c.check_pending();
         }
         Inst::DynAdd { dst, lhs, rhs } => {

@@ -63,6 +63,7 @@ impl<T: TsValue> TsValue for Vec<T> {
         let layout = ElemLayout {
             size: T::ELEM_SIZE,
             is_ref: T::PRIM.is_none(),
+            prim: T::PRIM.unwrap_or(tsl_runtime::PRIM_REF),
         };
         let arr = heap.alloc_array(layout, self.len() as u32);
         for (i, v) in self.into_iter().enumerate() {

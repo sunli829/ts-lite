@@ -159,3 +159,43 @@ for (const bad of ["c.add(\"x\")", "c.fly()", "c.extra = 1", "c.count = \"no\"",
     print(bad + ": " + e.name + ": " + e.message);
   }
 }
+
+// Arrays through `any`.
+const nums: any = [1.5, 2.5];
+const ints: any = [i32(1), i32(2)];
+const names: any = ["a", "b"];
+print("" + nums[0] + " " + (ints[1] + 1) + " " + names[1] + " " + nums.length);
+nums[1] = 10;
+nums[2] = i32(3);
+ints[0] = 7.9;
+print("" + nums[1] + " " + nums[2] + " " + nums.length + " " + ints[0]);
+const back: number[] = nums;
+const backNames: string[] = names;
+const anyList: any[] = [1, "x"];
+const asAny: any = anyList;
+const again: any[] = asAny;
+print("" + back[2] + " " + backNames[0] + " " + again.length);
+const pointList: Point[] = [new Point3(1, 2, false), new Point(3, 4, "q")];
+const mixedPoints: any = pointList;
+const pts: Point[] = mixedPoints;
+print("" + pts.length + " " + pts[1].label);
+for (const bad of ["ints as number[]", "names[0] = 1", "nums[9]", "mixed as Point3[]", "str[0]"]) {
+  try {
+    if (bad == "ints as number[]") {
+      const x: number[] = ints;
+      print("" + x.length);
+    } else if (bad == "names[0] = 1") {
+      names[0] = 1;
+    } else if (bad == "nums[9]") {
+      print("" + nums[9]);
+    } else if (bad == "mixed as Point3[]") {
+      const x: Point3[] = mixedPoints;
+      print("" + x.length);
+    } else {
+      print("" + str[0]);
+    }
+    print(bad + ": no error");
+  } catch (e) {
+    print(bad + ": " + e.name + ": " + e.message);
+  }
+}

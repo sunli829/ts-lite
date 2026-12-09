@@ -217,6 +217,7 @@ unsafe extern "C" fn array_new(
     ctx: *mut VmCtx,
     size: u32,
     is_ref: u32,
+    prim: u32,
     items: *const u64,
     n: u32,
 ) -> u64 {
@@ -224,6 +225,7 @@ unsafe extern "C" fn array_new(
         let layout = ElemLayout {
             size: size as u8,
             is_ref: is_ref != 0,
+            prim: prim as u8,
         };
         let arr = env(ctx).heap.alloc_array(layout, n);
         for (k, &v) in std::slice::from_raw_parts(items, n as usize)
@@ -734,6 +736,31 @@ unsafe extern "C" fn dyn_set(ctx: *mut VmCtx, obj: u64, name: u32, v: u64) {
     }
 }
 
+unsafe extern "C" fn dyn_index(ctx: *mut VmCtx, obj: u64, i: u64) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        match crate::dynamic::dyn_index(e.heap, e.prog, e.first_class, obj, i) {
+            Ok(r) => safepoint(ctx, r),
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn dyn_set_index(ctx: *mut VmCtx, obj: u64, i: u64, v: u64) {
+    unsafe {
+        let e = env(ctx);
+        match crate::dynamic::dyn_set_index(e.heap, e.prog, e.first_class, obj, i, v) {
+            Ok(()) => {
+                safepoint(ctx, 0);
+            }
+            Err(err) => raise(ctx, err),
+        }
+    }
+}
+
 unsafe extern "C" fn dyn_add(ctx: *mut VmCtx, a: u64, b: u64) -> u64 {
     unsafe {
         let r = crate::dynamic::dyn_add(env(ctx).heap, a, b);
@@ -842,6 +869,8 @@ pub fn helper_table() -> HelperTable {
                 Helper::DynAdd => dyn_add as *const u8,
                 Helper::DynCall => dyn_call_h as *const u8,
                 Helper::DynSet => dyn_set as *const u8,
+                Helper::DynIndex => dyn_index as *const u8,
+                Helper::DynSetIndex => dyn_set_index as *const u8,
             })
             .collect(),
     )

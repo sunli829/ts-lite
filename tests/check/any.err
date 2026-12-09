@@ -21,9 +21,3 @@ error[TSL2010]: `length` cannot be read from `unknown`
   |               ^^^^^^
   |
   = help: narrow the value first, e.g. with `typeof` or `instanceof`
-
-error[TSL0900]: converting `any` to `number[]` is not implemented yet
- --> any.ts:7:24
-  |
-7 |   const xs: number[] = a;
-  |                        ^
