@@ -124,6 +124,81 @@ impl Lowerer {
         }
     }
 
+    /// The functions declared in a declaration file.
+    pub fn declarations(&mut self, program: &o::Program<'_>) -> Vec<DeclaredFn> {
+        let mut out = Vec::new();
+        for stmt in &program.body {
+            match stmt {
+                o::Statement::FunctionDeclaration(f) => self.declared_fn(f, None, &mut out),
+                o::Statement::TSExternalModuleDeclaration(m) => {
+                    let Some(name) = m.id.value.as_str() else {
+                        self.not_implemented("module names with lone surrogates", m.id.span);
+                        continue;
+                    };
+                    let Some(body) = &m.body else { continue };
+                    for s in &body.body {
+                        match s {
+                            o::Statement::FunctionDeclaration(f) => {
+                                self.declared_fn(f, Some(name), &mut out)
+                            }
+                            o::Statement::ExportDeclaration(e) => match &e.declaration {
+                                o::Declaration::FunctionDeclaration(f) => {
+                                    self.declared_fn(f, Some(name), &mut out)
+                                }
+                                other => self.not_implemented(
+                                    "a declaration other than a function",
+                                    other.span(),
+                                ),
+                            },
+                            other => self.not_implemented(
+                                "a declaration other than a function",
+                                other.span(),
+                            ),
+                        }
+                    }
+                }
+                other => self.not_implemented("a declaration other than a function", other.span()),
+            }
+        }
+        out
+    }
+
+    fn declared_fn(
+        &mut self,
+        f: &o::Function<'_>,
+        module: Option<&str>,
+        out: &mut Vec<DeclaredFn>,
+    ) {
+        let Some(id) = &f.id else { return };
+        if f.type_parameters.is_some() {
+            self.not_implemented("generic host functions", f.span);
+            return;
+        }
+        let Some(params) = self.params(&f.params) else {
+            return;
+        };
+        let Some(ret) = f.return_type.as_ref() else {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::NEEDS_RETURN_TYPE,
+                    "a declared function needs a return type",
+                )
+                .with_span(self.span(f.span)),
+            );
+            return;
+        };
+        let Some(ret) = self.type_expr(&ret.type_annotation) else {
+            return;
+        };
+        out.push(DeclaredFn {
+            module: module.map(str::to_string),
+            name: self.ident(&id.name, id.span),
+            params,
+            ret,
+            span: self.span(f.span),
+        });
+    }
+
     fn import(&mut self, i: &o::ImportDeclaration<'_>) -> Option<ImportDecl> {
         if i.import_kind.is_type() {
             self.not_implemented("`import type`", i.span);

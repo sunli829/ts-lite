@@ -46,6 +46,29 @@ pub fn parse(file: FileId, text: &str) -> (ast::Module, Diagnostics) {
     (module, diags)
 }
 
+/// Parses a declaration file: global `declare function`s and
+/// `declare module "name" { export function ... }` blocks.
+pub fn parse_declarations(file: FileId, text: &str) -> (Vec<ast::DeclaredFn>, Diagnostics) {
+    let allocator = Allocator::default();
+    let ret = Parser::new(&allocator, text, SourceType::d_ts()).parse();
+    let mut diags = Diagnostics::new();
+    for err in ret.diagnostics.into_vec() {
+        let mut d = Diagnostic::error(codes::SYNTAX, err.message.to_string());
+        if let Some(label) = err.labels.first() {
+            let start = label.offset();
+            d = d.with_span(Span::new(file, start, start + label.len()));
+        }
+        diags.push(d);
+    }
+    if diags.has_errors() {
+        return (Vec::new(), diags);
+    }
+    let mut lowerer = lower::Lowerer::new(file);
+    let decls = lowerer.declarations(&ret.program);
+    diags.extend(lowerer.diags);
+    (decls, diags)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

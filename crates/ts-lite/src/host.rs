@@ -45,6 +45,9 @@ pub(crate) struct HostFnDef {
     pub params: Vec<Type>,
     pub ret: Type,
     pub f: HostFn,
+    /// Parameter names and documentation, for declarations.
+    pub param_names: Vec<String>,
+    pub doc: Option<String>,
 }
 
 impl HostModule {
@@ -66,6 +69,8 @@ impl HostModule {
             params: f.params(),
             ret: f.ret(),
             f: f.into_host_fn(),
+            param_names: Vec::new(),
+            doc: None,
         });
         self
     }
@@ -83,7 +88,26 @@ impl HostModule {
             params: params.to_vec(),
             ret,
             f: Box::new(f),
+            param_names: Vec::new(),
+            doc: None,
         });
+        self
+    }
+
+    /// Names the parameters of the last added function (for
+    /// declarations).
+    pub fn with_param_names(mut self, names: &[&str]) -> Self {
+        if let Some(f) = self.funcs.last_mut() {
+            f.param_names = names.iter().map(|n| n.to_string()).collect();
+        }
+        self
+    }
+
+    /// Documents the last added function (for declarations).
+    pub fn with_doc(mut self, doc: &str) -> Self {
+        if let Some(f) = self.funcs.last_mut() {
+            f.doc = Some(doc.to_string());
+        }
         self
     }
 

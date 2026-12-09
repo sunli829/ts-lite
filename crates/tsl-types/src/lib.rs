@@ -22,6 +22,84 @@ use tsl_syntax::ast;
 
 /// Type checks a module. The program is only meaningful when the returned
 /// diagnostics contain no errors.
+/// Host function signatures from a declaration file. Only types that host
+/// functions can use are accepted: primitives, `string`, `void`, arrays and
+/// unions with `null`.
+pub fn host_sigs(decls: &[ast::DeclaredFn]) -> (Vec<HostSig>, Diagnostics) {
+    fn resolve(t: &ast::TypeExpr, diags: &mut Diagnostics) -> Option<Ty> {
+        Some(match t {
+            ast::TypeExpr::Named(n) => match n.name.as_str() {
+                "number" | "f64" => Ty::F64,
+                "f32" => Ty::F32,
+                "i32" => Ty::I32,
+                "i64" => Ty::I64,
+                "u8" => Ty::U8,
+                "boolean" => Ty::Bool,
+                "string" => Ty::Str,
+                "void" => Ty::Void,
+                "null" | "undefined" => Ty::Null,
+                other => {
+                    diags.push(
+                        Diagnostic::error(
+                            codes::UNKNOWN_TYPE,
+                            format!("`{other}` cannot be used in a host function declaration"),
+                        )
+                        .with_span(n.span),
+                    );
+                    return None;
+                }
+            },
+            ast::TypeExpr::Array(e, _) => Ty::array(resolve(e, diags)?),
+            ast::TypeExpr::Union(members, _) => {
+                let mut tys = Vec::new();
+                for m in members {
+                    tys.push(resolve(m, diags)?);
+                }
+                Ty::union(tys)
+            }
+            other => {
+                diags.push(
+                    Diagnostic::error(
+                        codes::UNKNOWN_TYPE,
+                        "this type cannot be used in a host function declaration",
+                    )
+                    .with_span(other.span()),
+                );
+                return None;
+            }
+        })
+    }
+    let mut diags = Diagnostics::new();
+    let mut sigs = Vec::new();
+    'decls: for d in decls {
+        let mut params = Vec::new();
+        for p in &d.params {
+            let Some(t) = &p.ty else {
+                diags.push(
+                    Diagnostic::error(codes::IMPLICIT_ANY, "parameters need a type")
+                        .with_span(p.span),
+                );
+                continue 'decls;
+            };
+            match resolve(t, &mut diags) {
+                Some(t) if p.optional => params.push(Ty::union([t, Ty::Null])),
+                Some(t) => params.push(t),
+                None => continue 'decls,
+            }
+        }
+        let Some(ret) = resolve(&d.ret, &mut diags) else {
+            continue;
+        };
+        sigs.push(HostSig {
+            module: d.module.clone(),
+            name: d.name.name.clone(),
+            params,
+            ret,
+        });
+    }
+    (sigs, diags)
+}
+
 pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnostics) {
     let mut c = Checker::new(module, hosts);
     c.collect();

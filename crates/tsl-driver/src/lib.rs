@@ -46,6 +46,17 @@ fn parse_with_prelude(
     (module, diags)
 }
 
+/// Reads host function signatures from a declaration file.
+pub fn host_declarations(sources: &SourceMap, file: FileId) -> (Vec<HostSig>, Diagnostics) {
+    let (decls, mut diags) = tsl_syntax::parse_declarations(file, &sources.file(file).text);
+    if diags.has_errors() {
+        return (Vec::new(), diags);
+    }
+    let (sigs, more) = tsl_types::host_sigs(&decls);
+    diags.extend(more);
+    (sigs, diags)
+}
+
 /// Parses and type checks a file without generating code.
 pub fn check(sources: &mut SourceMap, file: FileId, hosts: &[HostSig]) -> Diagnostics {
     let (module, mut diags) = parse_with_prelude(sources, file);

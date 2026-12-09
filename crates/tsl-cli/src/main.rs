@@ -4,7 +4,10 @@ use std::process::ExitCode;
 
 use ts_lite::{Error, Type, Vm};
 
-const USAGE: &str = "usage: tsl <run|check> [--no-jit] [--jit-report] [--time] <file.ts>";
+const USAGE: &str = "\
+usage: tsl run [--no-jit] [--jit-report] [--time] <file.ts>
+       tsl check [--decl <host.d.ts>]... <file.ts>
+       tsl dts";
 
 /// Stack size of the thread that runs programs: natively compiled code
 /// recurses on the machine stack (reserved address space; memory is only
@@ -32,6 +35,19 @@ fn real_main() -> ExitCode {
     let before = args.len();
     args.retain(|a| a != "--time");
     let time = args.len() != before;
+    let mut decls = Vec::new();
+    while let Some(i) = args.iter().position(|a| a == "--decl") {
+        if i + 1 >= args.len() {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        decls.push(args.remove(i + 1));
+        args.remove(i);
+    }
+    if args == ["dts"] {
+        print!("{}", new_vm(false).host_declarations());
+        return ExitCode::SUCCESS;
+    }
     let (cmd, path) = match args.as_slice() {
         [cmd, path] => (cmd.as_str(), path.as_str()),
         _ => {
@@ -48,7 +64,7 @@ fn real_main() -> ExitCode {
     };
     match cmd {
         "run" => run(path, &source, jit, report, time),
-        "check" => check(path, &source),
+        "check" => check(path, &source, &decls),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -105,15 +121,35 @@ fn run(path: &str, source: &str, jit: bool, report: bool, time: bool) -> ExitCod
     }
 }
 
-fn check(path: &str, source: &str) -> ExitCode {
+/// Checks a script against the host functions of `tsl run` and those in
+/// the declaration files.
+fn check(path: &str, source: &str, decls: &[String]) -> ExitCode {
     let mut sources = ts_lite::SourceMap::new();
-    let file = sources.add(path, source);
-    let hosts = [tsl_hir::HostSig {
+    let mut hosts = vec![tsl_hir::HostSig {
         module: None,
         name: "print".into(),
         params: vec![Type::Str],
         ret: Type::Void,
     }];
+    for d in decls {
+        let text = match std::fs::read_to_string(d) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: cannot read `{d}`: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let decl_file = sources.add(d, text);
+        let (sigs, diags) = tsl_driver::host_declarations(&sources, decl_file);
+        if !diags.is_empty() {
+            eprint!("{}", sources.render_all(&diags));
+        }
+        if diags.has_errors() {
+            return ExitCode::FAILURE;
+        }
+        hosts.extend(sigs);
+    }
+    let file = sources.add(path, source);
     let diags = tsl_driver::check(&mut sources, file, &hosts);
     if !diags.is_empty() {
         eprint!("{}", sources.render_all(&diags));

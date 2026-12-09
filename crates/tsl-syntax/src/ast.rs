@@ -30,6 +30,17 @@ pub enum Item {
     Import(ImportDecl),
 }
 
+/// A function declared in a declaration file (`.d.ts`): `declare function
+/// f(...): T;` or `export function f(...): T;` inside `declare module "m"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeclaredFn {
+    pub module: Option<String>,
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: TypeExpr,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
     /// The module specifier, e.g. `host:math`.

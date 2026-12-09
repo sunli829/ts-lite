@@ -1050,6 +1050,7 @@ dependencies = [
  "tsl-hir",
  "tsl-interp",
  "tsl-jit",
+ "tsl-macros",
  "tsl-mir",
  "tsl-runtime",
 ]
@@ -1117,6 +1118,15 @@ dependencies = [
  "cranelift-native",
  "tsl-mir",
  "tsl-runtime",
+]
+
+[[package]]
+name = "tsl-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

@@ -310,7 +310,10 @@ impl fmt::Display for Ty {
             TyKind::Void => f.write_str("void"),
             TyKind::Never => f.write_str("never"),
             TyKind::Error => f.write_str("{error}"),
-            TyKind::Array(e) => write!(f, "{e}[]"),
+            TyKind::Array(e) => match e.kind() {
+                TyKind::Union(_) | TyKind::Func(..) => write!(f, "({e})[]"),
+                _ => write!(f, "{e}[]"),
+            },
             TyKind::Class(c) | TyKind::Interface(c) => {
                 let name =
                     interner().read().expect("type interner").class_names[c.0 as usize].clone();

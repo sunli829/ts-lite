@@ -25,6 +25,7 @@ tsl-interp = { path = "crates/tsl-interp" }
 tsl-driver = { path = "crates/tsl-driver" }
 ts-lite = { path = "crates/ts-lite" }
 tsl-jit = { path = "crates/tsl-jit" }
+tsl-macros = { path = "crates/tsl-macros" }
 ryu-js = "1"
 stacker = "0.1"
 cranelift-codegen = "0.138"

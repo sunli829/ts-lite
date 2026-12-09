@@ -11,6 +11,7 @@ tsl-driver.workspace = true
 tsl-hir.workspace = true
 tsl-interp.workspace = true
 tsl-jit = { workspace = true, optional = true }
+tsl-macros.workspace = true
 tsl-mir.workspace = true
 tsl-runtime.workspace = true
 
