@@ -4,10 +4,13 @@ use std::process::ExitCode;
 
 use ts_lite::{Error, Type, Vm};
 
-const USAGE: &str = "usage: tsl <run|check> <file.ts>";
+const USAGE: &str = "usage: tsl <run|check> [--no-jit] <file.ts>";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let before = args.len();
+    args.retain(|a| a != "--no-jit");
+    let jit = args.len() == before;
     let (cmd, path) = match args.as_slice() {
         [cmd, path] => (cmd.as_str(), path.as_str()),
         _ => {
@@ -23,7 +26,7 @@ fn main() -> ExitCode {
         }
     };
     match cmd {
-        "run" => run(path, &source),
+        "run" => run(path, &source, jit),
         "check" => check(path, &source),
         _ => {
             eprintln!("{USAGE}");
@@ -32,8 +35,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn new_vm() -> Vm {
-    let mut vm = Vm::new();
+fn new_vm(jit: bool) -> Vm {
+    let mut vm = Vm::with_config(ts_lite::VmConfig {
+        jit,
+        ..ts_lite::VmConfig::default()
+    });
     vm.register_fn("print", &[Type::Str], Type::Void, |cx, args| {
         println!("{}", cx.str(args[0]));
         Ok(0)
@@ -42,8 +48,8 @@ fn new_vm() -> Vm {
     vm
 }
 
-fn run(path: &str, source: &str) -> ExitCode {
-    let mut vm = new_vm();
+fn run(path: &str, source: &str, jit: bool) -> ExitCode {
+    let mut vm = new_vm(jit);
     match vm.load(path, source) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Compile { rendered, .. }) => {

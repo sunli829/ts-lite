@@ -2,9 +2,9 @@
 //!
 //! * `tests/run/*.ts`: the program is run with a `print(s: string)` host
 //!   function; its output (plus an `uncaught ...` line for a runtime error)
-//!   must equal `*.out`. Every program runs twice, the second time with
-//!   `gc_stress` (a collection after every allocation); both runs must print
-//!   the same.
+//!   must equal `*.out`. Every program runs in four modes (interpreter or
+//!   native code, each with and without `gc_stress`, a collection after every
+//!   allocation); all must print the same.
 //! * `tests/check/*.ts`: the program must fail to compile; the rendered
 //!   diagnostics must equal `*.err`.
 //!
@@ -41,18 +41,37 @@ fn file_name(path: &Path) -> String {
 }
 
 fn run_case(path: &Path) -> String {
-    let normal = run_with(path, VmConfig::default());
-    let stressed = run_with(
-        path,
-        VmConfig {
-            gc_stress: true,
-            ..VmConfig::default()
-        },
-    );
-    if normal != stressed {
-        return format!("{normal}\n--- differs under gc_stress:\n{stressed}");
+    // The interpreter alone, then with native code; each also with a
+    // collection after every allocation. All four must print the same.
+    let modes = [
+        ("interpreter", false, false),
+        ("interpreter + gc_stress", false, true),
+        ("jit", true, false),
+        ("jit + gc_stress", true, true),
+    ];
+    let mut first: Option<String> = None;
+    for (name, jit, gc_stress) in modes {
+        let out = run_with(
+            path,
+            VmConfig {
+                jit,
+                gc_stress,
+                ..VmConfig::default()
+            },
+        );
+        match &first {
+            None => first = Some(out),
+            Some(expected) if *expected != out => {
+                return format!(
+                    "{expected}
+--- differs in mode `{name}`:
+{out}"
+                );
+            }
+            Some(_) => {}
+        }
     }
-    normal
+    first.unwrap()
 }
 
 fn run_with(path: &Path, config: VmConfig) -> String {

@@ -1,0 +1,270 @@
+//! Native code generation with Cranelift (design doc 5.3).
+//!
+//! This version compiles functions whose code is purely numeric (numbers,
+//! booleans, control flow, numeric globals and calls) and whose callees are
+//! compiled too; everything else stays interpreted. Native functions use
+//! the platform calling convention with the
+//! [`VmCtx`](tsl_runtime::native::VmCtx) pointer as their first parameter;
+//! errors are reported through
+//! [`VmCtx::pending`](tsl_runtime::native::VmCtx::pending) and every caller
+//! returns as soon as it sees one. A trampoline per function adapts the
+//! interpreter's raw-value calling convention.
+
+mod translate;
+
+use std::collections::HashMap;
+
+use cranelift_codegen::{
+    ir::{types, AbiParam, Signature},
+    isa::CallConv,
+    settings::{self, Configurable},
+};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
+use tsl_mir::{self as mir, ConvOp, Inst, MTy, Terminator};
+use tsl_runtime::native::{NativeCode, NativeFn};
+
+/// Errors while generating native code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JitError(pub String);
+
+impl std::fmt::Display for JitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JitError {}
+
+/// Runtime helpers called by generated code.
+pub(crate) struct Helpers {
+    pub pow: FuncId,
+    pub fmod: FuncId,
+    pub fmodf: FuncId,
+    pub f64_to_i32: FuncId,
+    pub f64_to_i64: FuncId,
+}
+
+extern "C" fn rt_pow(a: f64, b: f64) -> f64 {
+    tsl_runtime::num::js_pow(a, b)
+}
+extern "C" fn rt_fmod(a: f64, b: f64) -> f64 {
+    a % b
+}
+extern "C" fn rt_fmodf(a: f32, b: f32) -> f32 {
+    a % b
+}
+extern "C" fn rt_f64_to_i32(x: f64) -> i32 {
+    tsl_runtime::num::f64_to_i32(x)
+}
+extern "C" fn rt_f64_to_i64(x: f64) -> i64 {
+    tsl_runtime::num::f64_to_i64(x)
+}
+
+/// The machine type of a MIR value type, if native code supports it.
+pub(crate) fn clif_ty(t: MTy) -> Option<types::Type> {
+    Some(match t {
+        MTy::Bool => types::I8,
+        MTy::I32 => types::I32,
+        MTy::I64 => types::I64,
+        MTy::F32 => types::F32,
+        MTy::F64 => types::F64,
+        MTy::Str | MTy::Ref => return None,
+    })
+}
+
+/// Whether a function only uses what this version compiles.
+fn supported(f: &mir::Function) -> bool {
+    if f.captures.is_some() || f.vars.iter().any(|t| clif_ty(*t).is_none()) {
+        return false;
+    }
+    f.blocks.iter().all(|b| {
+        b.handler.is_none()
+            && !matches!(b.term, Terminator::Throw(_))
+            && b.insts.iter().all(|i| match i {
+                Inst::Const { value, .. } => {
+                    !matches!(value, mir::Const::Str(_) | mir::Const::Null)
+                }
+                Inst::Copy { .. }
+                | Inst::Unary { .. }
+                | Inst::Binary { .. }
+                | Inst::Compare { .. }
+                | Inst::GlobalGet { .. }
+                | Inst::GlobalSet { .. }
+                | Inst::Call { .. } => true,
+                Inst::Convert { op, .. } => !matches!(
+                    op,
+                    ConvOp::StrToBool
+                        | ConvOp::BoolToStr
+                        | ConvOp::I32ToStr
+                        | ConvOp::I64ToStr
+                        | ConvOp::F32ToStr
+                        | ConvOp::F64ToStr
+                        | ConvOp::StrToF64
+                        | ConvOp::RefToBool
+                        | ConvOp::UnionToBool
+                        | ConvOp::UnionToStr
+                ),
+                _ => false,
+            })
+    })
+}
+
+/// Functions that can be compiled: supported themselves, and calling only
+/// compiled functions.
+fn compilable(prog: &mir::Program) -> Vec<bool> {
+    let mut ok: Vec<bool> = prog.funcs.iter().map(supported).collect();
+    loop {
+        let mut changed = false;
+        for (i, f) in prog.funcs.iter().enumerate() {
+            if !ok[i] {
+                continue;
+            }
+            let calls_interpreted = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|inst| matches!(inst, Inst::Call { func, .. } if !ok[func.0 as usize]));
+            if calls_interpreted {
+                ok[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            return ok;
+        }
+    }
+}
+
+fn signature(call_conv: CallConv, f: &mir::Function) -> Signature {
+    let mut sig = Signature::new(call_conv);
+    sig.params.push(AbiParam::new(types::I64));
+    for &p in &f.params {
+        sig.params.push(AbiParam::new(
+            clif_ty(f.vars[p.0 as usize]).expect("supported"),
+        ));
+    }
+    if let Some(r) = f.ret {
+        sig.returns
+            .push(AbiParam::new(clif_ty(r).expect("supported")));
+    }
+    sig
+}
+
+/// Compiles every compilable function of `prog` to native code.
+pub fn compile(prog: &mir::Program) -> Result<NativeCode, JitError> {
+    let ok = compilable(prog);
+    let mut flags = settings::builder();
+    let set = |b: &mut settings::Builder, k: &str, v: &str| {
+        b.set(k, v)
+            .map_err(|e| JitError(format!("cranelift setting {k}: {e}")))
+    };
+    set(&mut flags, "opt_level", "speed")?;
+    set(&mut flags, "use_colocated_libcalls", "false")?;
+    set(&mut flags, "is_pic", "false")?;
+    let isa = cranelift_native::builder()
+        .map_err(|e| JitError(format!("unsupported host: {e}")))?
+        .finish(settings::Flags::new(flags))
+        .map_err(|e| JitError(format!("cranelift: {e}")))?;
+    let call_conv = isa.default_call_conv();
+    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+    builder.symbol("tsl_pow", rt_pow as *const u8);
+    builder.symbol("tsl_fmod", rt_fmod as *const u8);
+    builder.symbol("tsl_fmodf", rt_fmodf as *const u8);
+    builder.symbol("tsl_f64_to_i32", rt_f64_to_i32 as *const u8);
+    builder.symbol("tsl_f64_to_i64", rt_f64_to_i64 as *const u8);
+    let mut module = JITModule::new(builder);
+
+    let mut helper = |name: &str, params: &[types::Type], ret: types::Type| {
+        let mut sig = Signature::new(call_conv);
+        sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+        sig.returns.push(AbiParam::new(ret));
+        module
+            .declare_function(name, Linkage::Import, &sig)
+            .map_err(|e| JitError(format!("declaring {name}: {e}")))
+    };
+    let helpers = Helpers {
+        pow: helper("tsl_pow", &[types::F64, types::F64], types::F64)?,
+        fmod: helper("tsl_fmod", &[types::F64, types::F64], types::F64)?,
+        fmodf: helper("tsl_fmodf", &[types::F32, types::F32], types::F32)?,
+        f64_to_i32: helper("tsl_f64_to_i32", &[types::F64], types::I32)?,
+        f64_to_i64: helper("tsl_f64_to_i64", &[types::F64], types::I64)?,
+    };
+
+    // Declare all compiled functions first so they can call each other.
+    let mut ids: HashMap<u32, FuncId> = HashMap::new();
+    for (i, f) in prog.funcs.iter().enumerate() {
+        if !ok[i] {
+            continue;
+        }
+        let sig = signature(call_conv, f);
+        let id = module
+            .declare_function(&format!("f{i}"), Linkage::Local, &sig)
+            .map_err(|e| JitError(format!("declaring `{}`: {e}", f.name)))?;
+        ids.insert(i as u32, id);
+    }
+    let mut ctx = module.make_context();
+    let mut fctx = cranelift_frontend::FunctionBuilderContext::new();
+    let mut trampolines: HashMap<u32, FuncId> = HashMap::new();
+    for (i, f) in prog.funcs.iter().enumerate() {
+        let Some(&id) = ids.get(&(i as u32)) else {
+            continue;
+        };
+        ctx.func.signature = signature(call_conv, f);
+        translate::function(
+            &mut module,
+            &mut ctx.func,
+            &mut fctx,
+            i as u32,
+            f,
+            &ids,
+            &helpers,
+        );
+        module
+            .define_function(id, &mut ctx)
+            .map_err(|e| JitError(format!("compiling `{}`: {e:?}", f.name)))?;
+        module.clear_context(&mut ctx);
+
+        let mut tsig = Signature::new(call_conv);
+        tsig.params.push(AbiParam::new(types::I64));
+        tsig.params.push(AbiParam::new(types::I64));
+        tsig.returns.push(AbiParam::new(types::I64));
+        let tid = module
+            .declare_function(&format!("t{i}"), Linkage::Local, &tsig)
+            .map_err(|e| JitError(format!("declaring a trampoline: {e}")))?;
+        ctx.func.signature = tsig;
+        translate::trampoline(&mut module, &mut ctx.func, &mut fctx, f, id);
+        module
+            .define_function(tid, &mut ctx)
+            .map_err(|e| JitError(format!("compiling a trampoline: {e:?}")))?;
+        module.clear_context(&mut ctx);
+        trampolines.insert(i as u32, tid);
+    }
+    module
+        .finalize_definitions()
+        .map_err(|e| JitError(format!("finalizing: {e}")))?;
+    let mut entries: Vec<Option<NativeFn>> = vec![None; prog.funcs.len()];
+    for (i, tid) in trampolines {
+        let ptr = module.get_finalized_function(tid);
+        // SAFETY: the trampoline was generated with the `NativeFn`
+        // signature in the platform calling convention.
+        entries[i as usize] = Some(unsafe { std::mem::transmute::<*const u8, NativeFn>(ptr) });
+    }
+    Ok(NativeCode {
+        entries,
+        owner: Box::new(JitOwner(Some(module))),
+    })
+}
+
+/// Frees the executable memory when dropped.
+struct JitOwner(Option<JITModule>);
+
+impl Drop for JitOwner {
+    fn drop(&mut self) {
+        if let Some(m) = self.0.take() {
+            // SAFETY: the code is only reachable through `NativeCode`, which
+            // is being dropped.
+            unsafe { m.free_memory() };
+        }
+    }
+}

@@ -117,7 +117,7 @@ fn garbage_is_collected_and_memory_stays_bounded() {
             gc_percent: 100,
             min_heap: 256 << 10,
         },
-        gc_stress: false,
+        ..ts_lite::VmConfig::default()
     });
     vm.load(
         "churn.ts",
@@ -182,4 +182,44 @@ export function negative(i: i32): number { const a = [1, 2]; return a[i]; }
         other => panic!("{other:?}"),
     }
     assert_eq!(neg.call(&mut vm, (1,)).unwrap(), 2.0);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn jit_compiles_numeric_functions_and_matches_the_interpreter() {
+    let src = r#"
+export function fib(n: i32): i32 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+export function hypot(x: number, y: number): number { return (x * x + y * y) ** 0.5; }
+export function label(n: i32): string { return "n=" + n; }
+export function div(a: i32, b: i32): i32 { return a / b; }
+"#;
+    let run = |jit: bool| {
+        let mut vm = Vm::with_config(ts_lite::VmConfig {
+            jit,
+            ..ts_lite::VmConfig::default()
+        });
+        vm.load("jit.ts", src).unwrap();
+        let fib = vm.get_func::<(i32,), i32>("fib").unwrap();
+        let hypot = vm.get_func::<(f64, f64), f64>("hypot").unwrap();
+        let label = vm.get_func::<(i32,), String>("label").unwrap();
+        let div = vm.get_func::<(i32, i32), i32>("div").unwrap();
+        let out = (
+            fib.call(&mut vm, (20,)).unwrap(),
+            hypot.call(&mut vm, (3.0, 4.0)).unwrap(),
+            label.call(&mut vm, (7,)).unwrap(),
+            div.call(&mut vm, (i32::MIN, -1)).unwrap(),
+            div.call(&mut vm, (1, 0)).unwrap_err().to_string(),
+        );
+        (out, vm.native_functions())
+    };
+    let (interp, n0) = run(false);
+    let (jit, n1) = run(true);
+    assert_eq!(n0, 0);
+    // fib, hypot, div and the (empty) module body; `label` builds a
+    // string and stays interpreted.
+    assert_eq!(n1, 4);
+    assert_eq!(interp, jit);
+    assert_eq!(jit.0, 6765);
+    assert_eq!(jit.1, 5.0);
+    assert_eq!(jit.3, i32::MIN);
 }

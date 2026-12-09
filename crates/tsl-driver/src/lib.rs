@@ -16,6 +16,8 @@ pub struct ExportInfo {
 #[derive(Debug, Clone)]
 pub struct Compiled {
     pub bytecode: tsl_bytecode::Program,
+    /// The MIR the bytecode was generated from (input of the JIT).
+    pub mir: tsl_mir::Program,
     pub exports: Vec<ExportInfo>,
     /// Warnings (compilation succeeded).
     pub warnings: Diagnostics,
@@ -93,6 +95,7 @@ pub fn compile(
         .collect();
     Ok(Compiled {
         bytecode,
+        mir,
         exports,
         warnings: diags,
     })

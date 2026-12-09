@@ -1,0 +1,15 @@
+[package]
+name = "tsl-jit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-jit.workspace = true
+cranelift-module.workspace = true
+cranelift-native.workspace = true
+tsl-mir.workspace = true
+tsl-runtime.workspace = true

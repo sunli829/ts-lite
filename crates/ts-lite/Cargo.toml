@@ -10,4 +10,11 @@ tsl-diagnostics.workspace = true
 tsl-driver.workspace = true
 tsl-hir.workspace = true
 tsl-interp.workspace = true
+tsl-jit = { workspace = true, optional = true }
+tsl-mir.workspace = true
 tsl-runtime.workspace = true
+
+[features]
+default = ["jit"]
+# Native code generation with Cranelift; without it everything is interpreted.
+jit = ["dep:tsl-jit"]

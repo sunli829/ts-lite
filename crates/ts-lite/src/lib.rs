@@ -157,11 +157,27 @@ impl Vm {
             .collect();
         self.warnings = compiled.warnings;
         let hosts = std::mem::take(&mut self.host_fns);
-        let machine = self
-            .machine
-            .insert(Machine::new(compiled.bytecode, hosts, self.config));
+        let native = if self.config.jit {
+            compile_native(&compiled.mir)
+        } else {
+            None
+        };
+        let machine = self.machine.insert(Machine::with_native(
+            compiled.bytecode,
+            hosts,
+            self.config,
+            native,
+        ));
         machine.run_init()?;
         Ok(())
+    }
+
+    /// Number of functions of the loaded module that run as native code.
+    pub fn native_functions(&self) -> usize {
+        self.machine
+            .as_ref()
+            .map(|m| m.native_functions())
+            .unwrap_or(0)
     }
 
     /// Warnings produced while compiling the loaded module.
@@ -223,4 +239,16 @@ impl<A: Args, R: Ret> TypedFunc<A, R> {
         let out = machine.call(self.func, &raw)?;
         Ok(R::from_raw(out))
     }
+}
+
+/// Compiles native code; falls back to interpreting everything when the
+/// JIT is unavailable on this platform or fails.
+#[cfg(feature = "jit")]
+fn compile_native(mir: &tsl_mir::Program) -> Option<tsl_runtime::native::NativeCode> {
+    tsl_jit::compile(mir).ok()
+}
+
+#[cfg(not(feature = "jit"))]
+fn compile_native(_: &tsl_mir::Program) -> Option<tsl_runtime::native::NativeCode> {
+    None
 }

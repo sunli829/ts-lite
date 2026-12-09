@@ -5,8 +5,9 @@
 
 use tsl_bytecode::{ConvOp, Op, PrimKind, Program, Reg, TypeTest, NO_REG};
 use tsl_runtime::{
-    array_get, array_len, array_pop, array_set, aux_of, num, str_ref, type_id_of, ElemLayout,
-    ErrorKind, GcConfig, Heap, Raw, RuntimeError, ValueKind,
+    array_get, array_len, array_pop, array_set, aux_of,
+    native::{NativeCode, VmCtx},
+    num, str_ref, type_id_of, ElemLayout, ErrorKind, GcConfig, Heap, Raw, RuntimeError, ValueKind,
 };
 
 /// Maximum number of nested TypeScript calls.
@@ -43,12 +44,25 @@ struct Frame {
 }
 
 /// Machine options.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct Options {
     pub gc: GcConfig,
     /// Collect at every safepoint that follows an allocation. Slow; used by
     /// tests to expose missing GC roots.
     pub gc_stress: bool,
+    /// Compile functions to native code when possible (requires the `jit`
+    /// feature of `ts-lite`; ignored otherwise).
+    pub jit: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            gc: GcConfig::default(),
+            gc_stress: false,
+            jit: true,
+        }
+    }
 }
 
 /// One program loaded into an interpreter.
@@ -71,11 +85,67 @@ pub struct Machine {
     closure_types: Vec<Option<tsl_runtime::GcTypeId>>,
     /// GC type ids of closures: `first_closure..end_closure`.
     closure_range: (u32, u32),
+    /// Natively compiled functions, if any.
+    native: Option<NativeCode>,
+    ctx: VmCtx,
+    /// Function indices of native frames of the last native error.
+    trace: Box<[u32; TRACE_CAP]>,
+}
+
+const TRACE_CAP: usize = 64;
+
+/// How much native stack compiled code may use below the point where it
+/// is entered.
+const NATIVE_STACK_BUDGET: usize = 512 << 10;
+
+/// Calls native code for `func` if it has any. `Some(Err(code))` reports a
+/// pending error.
+fn call_native(
+    native: &Option<NativeCode>,
+    ctx: &mut VmCtx,
+    trace: &mut [u32; TRACE_CAP],
+    globals: &mut [Raw],
+    func: u32,
+    args: &[Raw],
+) -> Option<Result<Raw, u32>> {
+    let entry = native
+        .as_ref()?
+        .entries
+        .get(func as usize)
+        .copied()
+        .flatten()?;
+    ctx.globals = globals.as_mut_ptr();
+    ctx.trace = trace.as_mut_ptr();
+    ctx.trace_len = 0;
+    ctx.trace_cap = TRACE_CAP as u32;
+    let marker = 0u8;
+    let sp = std::ptr::addr_of!(marker) as usize;
+    ctx.stack_limit = sp.saturating_sub(NATIVE_STACK_BUDGET);
+    ctx.pending = 0;
+    // SAFETY: the entry was compiled for this program; `args` holds the
+    // function's parameters as raw values; `globals` matches its globals.
+    let r = unsafe { entry(ctx, args.as_ptr()) };
+    if ctx.pending != 0 {
+        let code = ctx.pending;
+        ctx.pending = 0;
+        return Some(Err(code));
+    }
+    Some(Ok(r))
 }
 
 impl Machine {
     /// Prepares `prog` for execution. `hosts` must match `prog.hosts`.
     pub fn new(prog: Program, hosts: Vec<HostFn>, options: Options) -> Self {
+        Self::with_native(prog, hosts, options, None)
+    }
+
+    /// Like [`Machine::new`], with natively compiled functions.
+    pub fn with_native(
+        prog: Program,
+        hosts: Vec<HostFn>,
+        options: Options,
+        native: Option<NativeCode>,
+    ) -> Self {
         assert_eq!(prog.hosts.len(), hosts.len(), "host functions do not match");
         let mut heap = Heap::new(options.gc);
         let strings = prog
@@ -135,7 +205,15 @@ impl Machine {
             class_types,
             first_class,
             closure_types,
+            native,
+            ctx: VmCtx::default(),
+            trace: Box::new([0; TRACE_CAP]),
         }
+    }
+
+    /// Number of natively compiled functions.
+    pub fn native_functions(&self) -> usize {
+        self.native.as_ref().map(|n| n.compiled()).unwrap_or(0)
     }
 
     /// Statistics of the garbage collector.
@@ -161,6 +239,24 @@ impl Machine {
     pub fn call(&mut self, func: u32, args: &[Raw]) -> Result<Option<Raw>, RuntimeError> {
         let f = &self.prog.funcs[func as usize];
         assert_eq!(f.n_params as usize, args.len(), "argument count");
+        let has_ret = f.ret.is_some();
+        if let Some(r) = call_native(
+            &self.native,
+            &mut self.ctx,
+            &mut self.trace,
+            &mut self.globals,
+            func,
+            args,
+        ) {
+            let mut err = match r {
+                Ok(v) => return Ok(has_ret.then_some(v)),
+                Err(code) => tsl_runtime::native::pending_error(code),
+            };
+            for &f in &self.trace[..self.ctx.trace_len as usize] {
+                err.stack.push(self.prog.funcs[f as usize].name.clone());
+            }
+            return Err(err);
+        }
         run(self, func, args)
     }
 }
@@ -179,6 +275,9 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
         first_class,
         closure_types,
         closure_range,
+        native,
+        ctx,
+        trace,
     } = m;
     let closure_range = *closure_range;
     let n_classes = prog.classes.len() as u32;
@@ -582,7 +681,53 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                 d,
                 func: callee_id,
                 args,
-            } => enter!(d, callee_id, args),
+            } => {
+                if native.is_some() {
+                    let callee = &prog.funcs[callee_id as usize];
+                    let mut argv = [0 as Raw; 16];
+                    let n = callee.n_params as usize;
+                    if n <= argv.len() {
+                        for (i, slot) in argv.iter_mut().enumerate().take(n) {
+                            *slot = r!(func.arg_pool[args as usize + i]);
+                        }
+                        // Make this frame visible to stack traces of errors
+                        // raised in native code.
+                        if let Some(res) =
+                            call_native(native, ctx, trace, globals, callee_id, &argv[..n])
+                        {
+                            match res {
+                                Ok(v) => {
+                                    if d != NO_REG {
+                                        r!(d) = v;
+                                    }
+                                }
+                                Err(code) => {
+                                    let err = tsl_runtime::native::pending_error(code);
+                                    let Some(info) = &prog.errors else { fail!(err) };
+                                    // The stack trace starts with the native
+                                    // frames.
+                                    let exc = make_error(heap, prog, class_types, info, &err);
+                                    let mut names: Vec<&str> = trace[..ctx.trace_len as usize]
+                                        .iter()
+                                        .map(|f| prog.funcs[*f as usize].name.as_str())
+                                        .collect();
+                                    names.push(prog.funcs[cur as usize].name.as_str());
+                                    names.extend(
+                                        frames
+                                            .iter()
+                                            .rev()
+                                            .map(|f| prog.funcs[f.func as usize].name.as_str()),
+                                    );
+                                    fill_stack(heap, info, exc, &names);
+                                    throw_value!(exc)
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+                enter!(d, callee_id, args)
+            }
             Op::CallVirt { d, slot, args } => {
                 let receiver = r!(func.arg_pool[args as usize]);
                 // SAFETY: the receiver is a live object of `heap`.

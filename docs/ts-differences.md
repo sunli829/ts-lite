@@ -109,7 +109,7 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 | 可抛出的值 | 任意值 | 只能抛 `Error` 及其子类的实例 |
 | 运行时错误 | 各引擎自己的错误类型与消息 | `RangeError` / `TypeError`，消息文本由 ts-lite 定义（如 `integer division by zero`） |
 | `error.stack` 的格式 | 各引擎不同 | `"Name: message"` 后接每行 `    at 函数名`（不含文件与行号） |
-| 调用栈溢出 | `RangeError: Maximum call stack size exceeded` | `RangeError: maximum call stack size exceeded`（上限 100 000 层） |
+| 调用栈溢出 | `RangeError: Maximum call stack size exceeded` | `RangeError: maximum call stack size exceeded`。解释执行时上限 100 000 层；JIT 编译的函数按原生栈预算（每次从解释器进入原生代码 512 KiB）判断，所以同一个程序的最大递归深度在两种模式下不同。溢出时 `stack` 只保留最内层 64 个原生帧 |
 | 模块顶层在声明前使用 `let` 变量 | 运行时 `ReferenceError`（TDZ） | 编译错误 |
 
 ## 4. 类型规则差异

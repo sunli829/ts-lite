@@ -24,4 +24,10 @@ tsl-gc = { path = "crates/tsl-gc" }
 tsl-interp = { path = "crates/tsl-interp" }
 tsl-driver = { path = "crates/tsl-driver" }
 ts-lite = { path = "crates/ts-lite" }
+tsl-jit = { path = "crates/tsl-jit" }
 ryu-js = "1"
+cranelift-codegen = "0.138"
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
