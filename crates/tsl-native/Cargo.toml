@@ -1,0 +1,11 @@
+[package]
+name = "tsl-native"
+description = "SDK for ts-lite native modules (cdylib), without the VM"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tsl-abi.workspace = true
+tsl-macros.workspace = true

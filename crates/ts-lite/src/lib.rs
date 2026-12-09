@@ -21,6 +21,8 @@
 mod callback;
 mod class;
 mod host;
+#[cfg(feature = "native-dylib")]
+mod native;
 mod value;
 
 use std::{collections::HashMap, fmt, marker::PhantomData};
@@ -54,6 +56,8 @@ pub enum Error {
     Signature(String),
     /// The call is not valid in the VM's current state.
     State(String),
+    /// A native module could not be loaded.
+    Native(String),
 }
 
 impl fmt::Display for Error {
@@ -62,7 +66,7 @@ impl fmt::Display for Error {
             Error::Compile { rendered, .. } => f.write_str(rendered),
             Error::Runtime(e) => write!(f, "{e}"),
             Error::NotFound(name) => write!(f, "no exported function named `{name}`"),
-            Error::Signature(msg) | Error::State(msg) => f.write_str(msg),
+            Error::Signature(msg) | Error::State(msg) | Error::Native(msg) => f.write_str(msg),
         }
     }
 }
@@ -179,6 +183,10 @@ impl Vm {
         });
         self.host_fns.push(Box::new(f));
         Ok(())
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.machine.is_some()
     }
 
     /// Registers a module of host functions that TypeScript code can import.
@@ -465,6 +473,39 @@ fn compile_native(_: &tsl_mir::Program, _: &VmConfig) -> Option<tsl_runtime::nat
     None
 }
 
+/// A type in TypeScript declaration syntax (function types name their
+/// parameters).
+fn decl_type(t: Type) -> String {
+    use tsl_hir::TyKind;
+    let wrap = |t: Type| match t.kind() {
+        TyKind::Union(_) | TyKind::Func(..) => format!("({})", decl_type(t)),
+        _ => decl_type(t),
+    };
+    match t.kind() {
+        TyKind::Func(params, ret) => {
+            let ps: Vec<String> = params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("a{i}: {}", decl_type(*p)))
+                .collect();
+            format!("({}) => {}", ps.join(", "), decl_type(ret))
+        }
+        TyKind::Array(e) => format!("{}[]", wrap(e)),
+        TyKind::Union(members) => {
+            let mut parts: Vec<String> = members
+                .iter()
+                .filter(|m| **m != Type::Null)
+                .map(|m| wrap(*m))
+                .collect();
+            if members.contains(&Type::Null) {
+                parts.push("null".into());
+            }
+            parts.join(" | ")
+        }
+        _ => t.to_string(),
+    }
+}
+
 struct HostDecl<'a> {
     sig: &'a HostSig,
     param_names: &'a [String],
@@ -501,7 +542,7 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
                     .get(i)
                     .cloned()
                     .unwrap_or_else(|| format!("arg{i}"));
-                format!("{name}: {t}")
+                format!("{name}: {}", decl_type(*t))
             })
             .collect();
         match d.sig.kind {
@@ -514,7 +555,7 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
                     "{indent}{prefix}{}({}): {};",
                     d.sig.name,
                     params.join(", "),
-                    d.sig.ret
+                    decl_type(d.sig.ret)
                 );
             }
         }
@@ -590,9 +631,36 @@ pub mod __private {
     ///
     /// `raw` must be a string argument of a running host function; the
     /// result must not outlive the call.
-    pub unsafe fn str_arg<'a>(raw: crate::Raw) -> &'a str {
+    pub unsafe fn str_arg<'a>(_: &mut crate::HostCx<'_>, raw: crate::Raw) -> &'a str {
         // SAFETY: guaranteed by the caller.
         unsafe { tsl_runtime::str_ref(raw) }
+    }
+
+    pub fn ty<T: crate::TsValue>() -> crate::Type {
+        T::ts_type()
+    }
+
+    pub fn str_ty() -> crate::Type {
+        crate::Type::Str
+    }
+
+    pub fn slice_ty<T: crate::ArrayElem>() -> crate::Type {
+        crate::Type::array(T::ts_type())
+    }
+
+    pub fn ret_ty<R: crate::HostResult>() -> crate::Type {
+        R::ts_type()
+    }
+
+    pub fn arg<T: crate::TsValue>(_: &mut crate::HostCx<'_>, raw: crate::Raw) -> T {
+        T::from_raw(raw)
+    }
+
+    pub fn ret<R: crate::HostResult>(
+        cx: &mut crate::HostCx<'_>,
+        r: R,
+    ) -> Result<crate::Raw, crate::RuntimeError> {
+        r.into_result(cx.heap())
     }
 
     /// The elements of an array argument, borrowed.
@@ -602,7 +670,10 @@ pub mod __private {
     /// `raw` must be an array argument of type `T[]` of a running host
     /// function; the result must not outlive the call, and no other
     /// reference to the elements may be in use.
-    pub unsafe fn slice_arg<'a, T: crate::ArrayElem>(raw: crate::Raw) -> &'a mut [T] {
+    pub unsafe fn slice_arg<'a, T: crate::ArrayElem>(
+        _: &mut crate::HostCx<'_>,
+        raw: crate::Raw,
+    ) -> &'a mut [T] {
         // SAFETY: guaranteed by the caller; arrays of `T` store their
         // elements contiguously with `T`'s size (`ArrayElem`), after the
         // buffer header.

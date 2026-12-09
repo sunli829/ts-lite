@@ -43,9 +43,9 @@ use syn::{
 /// Turns an inline module into a ts-lite host module; see the crate docs.
 #[proc_macro_attribute]
 pub fn ts_module(args: TokenStream, input: TokenStream) -> TokenStream {
-    let args = match parse_name(args.into()) {
-        Ok(Some(name)) => name,
-        Ok(None) => {
+    let (name, krate) = match parse_args(args.into()) {
+        Ok((Some(name), krate)) => (name, krate),
+        Ok((None, _)) => {
             return syn::Error::new(
                 Span::call_site(),
                 "expected `#[ts_module(name = \"module-name\")]`",
@@ -56,7 +56,7 @@ pub fn ts_module(args: TokenStream, input: TokenStream) -> TokenStream {
         Err(e) => return e.to_compile_error().into(),
     };
     let module = parse_macro_input!(input as ItemMod);
-    match expand_module(args, module) {
+    match expand_module(name, krate, module) {
         Ok(t) => t.into(),
         Err(e) => e.to_compile_error().into(),
     }
@@ -104,24 +104,55 @@ pub fn ts_constructor(_args: TokenStream, input: TokenStream) -> TokenStream {
 
 /// Parses `name = "..."` (or nothing).
 fn parse_name(args: Tokens) -> syn::Result<Option<String>> {
+    let (name, krate) = parse_args(args)?;
+    if krate.is_some() {
+        return Err(syn::Error::new(
+            Span::call_site(),
+            "`crate` is not allowed here",
+        ));
+    }
+    Ok(name)
+}
+
+/// Parses `name = "..."` and `crate = "..."`.
+fn parse_args(args: Tokens) -> syn::Result<(Option<String>, Option<syn::Path>)> {
     let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(args)?;
     let mut name = None;
+    let mut krate = None;
     for meta in metas {
-        match &meta {
-            Meta::NameValue(nv) if nv.path.is_ident("name") => match &nv.value {
+        let (key, value) = match &meta {
+            Meta::NameValue(nv) => match &nv.value {
                 Expr::Lit(l) => match &l.lit {
-                    Lit::Str(s) => name = Some(s.value()),
+                    Lit::Str(s) => (&nv.path, s),
                     other => return Err(syn::Error::new(other.span(), "expected a string")),
                 },
                 other => return Err(syn::Error::new(other.span(), "expected a string")),
             },
             other => return Err(syn::Error::new(other.span(), "unknown argument")),
+        };
+        if key.is_ident("name") {
+            name = Some(value.value());
+        } else if key.is_ident("crate") {
+            krate = Some(syn::parse_str::<syn::Path>(&value.value())?);
+        } else {
+            return Err(syn::Error::new(key.span(), "unknown argument"));
         }
     }
-    Ok(name)
+    Ok((name, krate))
 }
 
-fn expand_module(name: String, mut module: ItemMod) -> syn::Result<Tokens> {
+fn expand_module(
+    name: String,
+    krate: Option<syn::Path>,
+    mut module: ItemMod,
+) -> syn::Result<Tokens> {
+    // The crate providing the host API: `ts_lite` (static linking) or
+    // `tsl_native` (dynamic linking); both offer the same `__private` API.
+    let is_static = krate.is_none();
+    let k = match krate {
+        Some(p) => quote! { ::#p },
+        None => quote! { ::ts_lite },
+    };
     let Some((_, items)) = &mut module.content else {
         return Err(syn::Error::new(
             module.span(),
@@ -143,6 +174,12 @@ fn expand_module(name: String, mut module: ItemMod) -> syn::Result<Tokens> {
                         "expected `#[ts_class(name = \"Name\")]`",
                     ));
                 };
+                if !is_static {
+                    return Err(syn::Error::new(
+                        attr.span(),
+                        "host classes are only supported with static linking for now",
+                    ));
+                }
                 funcs.push(expand_class(imp, &name)?);
             }
             continue;
@@ -162,20 +199,20 @@ fn expand_module(name: String, mut module: ItemMod) -> syn::Result<Tokens> {
                 ))
             }
         };
-        funcs.push(expand_fn(f, ts_name)?);
+        funcs.push(expand_fn(&k, f, ts_name)?);
     }
     let doc = format!("The `{name}` host module.");
     items.push(syn::parse2(quote! {
         #[doc = #doc]
-        pub fn module() -> ::ts_lite::HostModule {
-            ::ts_lite::HostModule::new(#name) #(#funcs)*
+        pub fn module() -> #k::HostModule {
+            #k::HostModule::new(#name) #(#funcs)*
         }
     })?);
     Ok(quote! { #module })
 }
 
 /// `.raw_func(...)` (and names and docs) for one function.
-fn expand_fn(f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tokens> {
+fn expand_fn(k: &Tokens, f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tokens> {
     let rust_name = &f.sig.ident;
     let ts_name = ts_name.unwrap_or_else(|| camel_case(&rust_name.to_string()));
     if !f.sig.generics.params.is_empty() || f.sig.asyncness.is_some() {
@@ -187,6 +224,7 @@ fn expand_fn(f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tokens> {
     let mut types = Vec::new();
     let mut names = Vec::new();
     let mut args = Vec::new();
+    let mut lets = Vec::new();
     let mut index = 0usize;
     for (i, input) in f.sig.inputs.iter().enumerate() {
         let FnArg::Typed(arg) = input else {
@@ -211,29 +249,29 @@ fn expand_fn(f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tokens> {
             _ => format!("arg{index}"),
         };
         names.push(camel_case(name.trim_start_matches('_')));
+        let v = syn::Ident::new(&format!("__a{index}"), Span::call_site());
         if let Some(elem) = slice_elem(ty) {
-            types.push(quote_spanned! {ty.span()=>
-                ::ts_lite::Type::array(<#elem as ::ts_lite::TsValue>::ts_type())
-            });
-            args.push(quote_spanned! {ty.span()=>
+            types.push(quote_spanned! {ty.span()=> #k::__private::slice_ty::<#elem>() });
+            lets.push(quote_spanned! {ty.span()=>
                 // SAFETY: the argument is an array of the VM's heap, which
                 // is not collected while the host function runs; each
                 // argument is a distinct borrow.
-                unsafe { ::ts_lite::__private::slice_arg::<#elem>(__args[#index]) }
+                let #v = unsafe { #k::__private::slice_arg::<#elem>(&mut *__cx, __args[#index]) };
             });
         } else if is_str_ref(ty) {
-            types.push(quote! { ::ts_lite::Type::Str });
-            args.push(quote_spanned! {ty.span()=>
+            types.push(quote! { #k::__private::str_ty() });
+            lets.push(quote_spanned! {ty.span()=>
                 // SAFETY: the argument is a string of the VM's heap, which
                 // is not collected while the host function runs.
-                unsafe { ::ts_lite::__private::str_arg(__args[#index]) }
+                let #v = unsafe { #k::__private::str_arg(&mut *__cx, __args[#index]) };
             });
         } else {
-            types.push(quote_spanned! {ty.span()=> <#ty as ::ts_lite::TsValue>::ts_type() });
-            args.push(quote_spanned! {ty.span()=>
-                <#ty as ::ts_lite::TsValue>::from_raw(__args[#index])
+            types.push(quote_spanned! {ty.span()=> #k::__private::ty::<#ty>() });
+            lets.push(quote_spanned! {ty.span()=>
+                let #v = #k::__private::arg::<#ty>(&mut *__cx, __args[#index]);
             });
         }
+        args.push(quote! { #v });
         index += 1;
     }
     let ret = match &f.sig.output {
@@ -246,10 +284,11 @@ fn expand_fn(f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tokens> {
         .raw_func(
             #ts_name,
             &[#(#types),*],
-            <#ret as ::ts_lite::HostResult>::ts_type(),
-            |__cx: &mut ::ts_lite::HostCx<'_>, __args: &[::ts_lite::Raw]| {
+            #k::__private::ret_ty::<#ret>(),
+            |__cx: &mut #k::HostCx<'_>, __args: &[#k::Raw]| {
+                #(#lets)*
                 let __r: #ret = #rust_name(#(#args),*);
-                ::ts_lite::HostResult::into_result(__r, __cx.heap())
+                #k::__private::ret(&mut *__cx, __r)
             },
         )
         .with_param_names(&[#(#names),*])

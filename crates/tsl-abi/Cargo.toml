@@ -1,0 +1,9 @@
+[package]
+name = "tsl-abi"
+description = "The stable C ABI between ts-lite and dynamically linked native modules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

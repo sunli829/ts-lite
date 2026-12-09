@@ -59,6 +59,13 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                 }
             },
             ast::TypeExpr::Array(e, _) => Ty::array(resolve(e, module, classes, diags)?),
+            ast::TypeExpr::Func { params, ret, .. } => {
+                let mut ps = Vec::new();
+                for p in params {
+                    ps.push(resolve(p, module, classes, diags)?);
+                }
+                Ty::func(ps, resolve(ret, module, classes, diags)?)
+            }
             ast::TypeExpr::Union(members, _) => {
                 let mut tys = Vec::new();
                 for m in members {
