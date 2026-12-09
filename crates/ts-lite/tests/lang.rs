@@ -45,24 +45,26 @@ fn run_case(path: &Path) -> String {
     // function compiled (so that native and interpreted frames alternate);
     // some also with a collection after every allocation. All must print
     // the same.
+    // Lazy and eager compilation alternate between the modes.
     type Select = Option<fn(u32, &str) -> bool>;
     let even: Select = Some(|i, _| i % 2 == 0);
     let odd: Select = Some(|i, _| i % 2 == 1);
     let modes = [
-        ("interpreter", false, false, None),
-        ("interpreter + gc_stress", false, true, None),
-        ("jit", true, false, None),
-        ("jit + gc_stress", true, true, None),
-        ("mixed (even) + gc_stress", true, true, even),
-        ("mixed (odd)", true, false, odd),
+        ("interpreter", false, false, true, None),
+        ("interpreter + gc_stress", false, true, true, None),
+        ("jit (lazy)", true, false, true, None),
+        ("jit (eager) + gc_stress", true, true, false, None),
+        ("mixed (even, lazy) + gc_stress", true, true, true, even),
+        ("mixed (odd, eager)", true, false, false, odd),
     ];
     let mut first: Option<String> = None;
-    for (name, jit, gc_stress, jit_select) in modes {
+    for (name, jit, gc_stress, jit_lazy, jit_select) in modes {
         let out = run_with(
             path,
             VmConfig {
                 jit,
                 gc_stress,
+                jit_lazy,
                 jit_select,
                 ..VmConfig::default()
             },

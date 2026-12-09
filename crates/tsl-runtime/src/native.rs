@@ -1,5 +1,7 @@
 //! The interface between the interpreter and natively compiled (JIT) code.
 
+use std::cell::{Cell, RefCell};
+
 /// Shared state passed to native code as its first argument.
 #[repr(C)]
 #[derive(Debug)]
@@ -254,18 +256,74 @@ impl HelperTable {
 /// the raw arguments, returns the raw result (0 for `void`).
 pub type NativeFn = unsafe extern "C" fn(*mut VmCtx, *const u64) -> u64;
 
-/// Natively compiled functions of a program.
+/// Generates native code on demand.
+pub trait Compiler {
+    /// Compiles `func` (and the functions it calls directly that are not
+    /// compiled yet); returns the entry points of the newly compiled
+    /// functions. Returns nothing when `func` is not compiled.
+    fn compile(&mut self, func: u32) -> Vec<(u32, NativeFn)>;
+}
+
+/// Natively compiled functions of a program, compiled ahead of time or on
+/// first use.
 pub struct NativeCode {
-    /// Entry point per function index, `None` for interpreted functions.
-    pub entries: Vec<Option<NativeFn>>,
-    /// Keeps the executable memory alive.
-    pub owner: Box<dyn std::any::Any>,
+    entries: Box<[Cell<Option<NativeFn>>]>,
+    /// Whether compiling the function was attempted.
+    tried: Box<[Cell<bool>]>,
+    /// Also owns the executable memory.
+    compiler: RefCell<Box<dyn Compiler>>,
 }
 
 impl NativeCode {
+    /// Native code for `n` functions with the `ready` ones already
+    /// compiled. When `lazy`, the others are compiled on first use.
+    pub fn new(
+        n: usize,
+        compiler: Box<dyn Compiler>,
+        ready: Vec<(u32, NativeFn)>,
+        lazy: bool,
+    ) -> Self {
+        let code = Self {
+            entries: (0..n).map(|_| Cell::new(None)).collect(),
+            tried: (0..n).map(|_| Cell::new(!lazy)).collect(),
+            compiler: RefCell::new(compiler),
+        };
+        code.install(ready);
+        code
+    }
+
+    fn install(&self, ready: Vec<(u32, NativeFn)>) {
+        for (f, e) in ready {
+            self.entries[f as usize].set(Some(e));
+            self.tried[f as usize].set(true);
+        }
+    }
+
+    /// The entry point of `func`, compiling it first if needed. `None` when
+    /// the function is interpreted.
+    pub fn entry(&self, func: u32) -> Option<NativeFn> {
+        let i = func as usize;
+        if let Some(e) = self.entries.get(i)?.get() {
+            return Some(e);
+        }
+        if self.tried[i].replace(true) {
+            return None;
+        }
+        let ready = self.compiler.try_borrow_mut().ok()?.compile(func);
+        self.install(ready);
+        self.entries[i].get()
+    }
+
+    /// Whether `func` is compiled (without compiling it).
+    pub fn is_compiled(&self, func: u32) -> bool {
+        self.entries
+            .get(func as usize)
+            .is_some_and(|e| e.get().is_some())
+    }
+
     /// Number of natively compiled functions.
     pub fn compiled(&self) -> usize {
-        self.entries.iter().filter(|e| e.is_some()).count()
+        self.entries.iter().filter(|e| e.get().is_some()).count()
     }
 }
 

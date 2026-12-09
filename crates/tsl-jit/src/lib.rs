@@ -1,8 +1,10 @@
 //! Native code generation with Cranelift (design doc 5.3).
 //!
-//! Every function is compiled. Calls to interpreted functions (when a
-//! function could not be compiled) and dynamically dispatched calls go
-//! through runtime helpers, which may run the interpreter. Strings, arrays,
+//! Functions are compiled ahead of time or on their first call, in batches:
+//! a function together with the not yet compiled functions it calls
+//! directly, so that direct calls stay direct. Calls to interpreted
+//! functions and dynamically dispatched calls go through runtime helpers,
+//! which may compile the callee or run the interpreter. Strings, arrays,
 //! objects and unions are handled inline or by runtime helpers provided by the
 //! interpreter ([`HelperTable`]). Native functions use the platform calling
 //! convention with the [`VmCtx`](tsl_runtime::native::VmCtx) pointer as their
@@ -23,7 +25,7 @@ use cranelift_codegen::{
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use tsl_mir::{self as mir, Inst, MTy, Terminator};
-use tsl_runtime::native::{Arg, Helper, HelperTable, NativeCode, NativeFn};
+use tsl_runtime::native::{Arg, Compiler, Helper, HelperTable, NativeCode, NativeFn};
 
 /// Errors while generating native code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,49 +85,24 @@ fn arg_ty(a: Arg) -> types::Type {
     }
 }
 
-/// Compiled functions whose frames are recorded on the frame stack, so that
-/// errors created while they are active get complete stack traces: those
-/// that handle or throw errors, may call the interpreter (directly or
-/// through a dynamically dispatched call), or call such a function.
-fn on_frame_stack(prog: &mir::Program, ok: &[bool]) -> Vec<bool> {
-    fn insts(f: &mir::Function) -> impl Iterator<Item = &Inst> {
-        f.blocks.iter().flat_map(|b| &b.insts)
-    }
-    let mut r: Vec<bool> = prog
-        .funcs
+fn insts(f: &mir::Function) -> impl Iterator<Item = &Inst> {
+    f.blocks.iter().flat_map(|b| &b.insts)
+}
+
+/// Whether the frames of a function must be recorded on the frame stack,
+/// so that errors created while it is active get complete stack traces,
+/// judging by its own code: it handles or throws errors, or may call the
+/// interpreter (a call to an interpreted function or a dynamically
+/// dispatched call). Callers of such functions are recorded too.
+fn needs_frame(f: &mir::Function, compiled: impl Fn(u32) -> bool) -> bool {
+    f.blocks
         .iter()
-        .map(|f| {
-            let handles = f
-                .blocks
-                .iter()
-                .any(|b| b.handler.is_some() || matches!(b.term, Terminator::Throw(_)));
-            handles
-                || insts(f).any(|i| match i {
-                    Inst::CallVirtual { .. }
-                    | Inst::CallIface { .. }
-                    | Inst::CallClosure { .. } => true,
-                    Inst::Call { func, .. } => !ok[func.0 as usize],
-                    _ => false,
-                })
+        .any(|b| b.handler.is_some() || matches!(b.term, Terminator::Throw(_)))
+        || insts(f).any(|i| match i {
+            Inst::CallVirtual { .. } | Inst::CallIface { .. } | Inst::CallClosure { .. } => true,
+            Inst::Call { func, .. } => !compiled(func.0),
+            _ => false,
         })
-        .collect();
-    loop {
-        let mut changed = false;
-        for (i, f) in prog.funcs.iter().enumerate() {
-            if r[i] {
-                continue;
-            }
-            let calls =
-                insts(f).any(|inst| matches!(inst, Inst::Call { func, .. } if r[func.0 as usize]));
-            if calls {
-                r[i] = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            return r;
-        }
-    }
 }
 
 fn signature(call_conv: CallConv, f: &mir::Function) -> Signature {
@@ -141,147 +118,282 @@ fn signature(call_conv: CallConv, f: &mir::Function) -> Signature {
     sig
 }
 
-/// Compiles the functions of `prog` that `select` chooses (by index and
-/// name) to native code that calls the runtime through `rt`.
+/// Native code for the functions of `prog` that `select` chooses (by index
+/// and name), calling the runtime through `rt`: all compiled now, or each
+/// on its first call when `lazy`.
 pub fn compile(
     prog: &mir::Program,
     rt: &HelperTable,
     select: &dyn Fn(u32, &str) -> bool,
+    lazy: bool,
 ) -> Result<NativeCode, JitError> {
-    let ok: Vec<bool> = prog
-        .funcs
-        .iter()
-        .enumerate()
-        .map(|(i, f)| select(i as u32, &f.name))
-        .collect();
-    let reenter = on_frame_stack(prog, &ok);
-    let mut flags = settings::builder();
-    let set = |b: &mut settings::Builder, k: &str, v: &str| {
-        b.set(k, v)
-            .map_err(|e| JitError(format!("cranelift setting {k}: {e}")))
+    let mut jit = Jit::new(prog.clone(), rt, select)?;
+    let n = prog.funcs.len();
+    let ready = if lazy {
+        Vec::new()
+    } else {
+        let all: Vec<u32> = (0..n as u32).collect();
+        jit.compile_batch(&all)?
     };
-    set(&mut flags, "opt_level", "speed")?;
-    set(&mut flags, "use_colocated_libcalls", "false")?;
-    set(&mut flags, "is_pic", "false")?;
-    let isa = cranelift_native::builder()
-        .map_err(|e| JitError(format!("unsupported host: {e}")))?
-        .finish(settings::Flags::new(flags))
-        .map_err(|e| JitError(format!("cranelift: {e}")))?;
-    let call_conv = isa.default_call_conv();
-    let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
-    builder.symbol("tsl_pow", rt_pow as *const u8);
-    builder.symbol("tsl_fmod", rt_fmod as *const u8);
-    builder.symbol("tsl_fmodf", rt_fmodf as *const u8);
-    builder.symbol("tsl_f64_to_i32", rt_f64_to_i32 as *const u8);
-    builder.symbol("tsl_f64_to_i64", rt_f64_to_i64 as *const u8);
-    for &h in Helper::ALL {
-        builder.symbol(h.symbol(), rt.get(h));
-    }
-    let mut module = JITModule::new(builder);
-
-    let mut helper = |name: &str, params: &[types::Type], ret: types::Type| {
-        let mut sig = Signature::new(call_conv);
-        sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
-        sig.returns.push(AbiParam::new(ret));
-        module
-            .declare_function(name, Linkage::Import, &sig)
-            .map_err(|e| JitError(format!("declaring {name}: {e}")))
-    };
-    let helpers = Helpers {
-        pow: helper("tsl_pow", &[types::F64, types::F64], types::F64)?,
-        fmod: helper("tsl_fmod", &[types::F64, types::F64], types::F64)?,
-        fmodf: helper("tsl_fmodf", &[types::F32, types::F32], types::F32)?,
-        f64_to_i32: helper("tsl_f64_to_i32", &[types::F64], types::I32)?,
-        f64_to_i64: helper("tsl_f64_to_i64", &[types::F64], types::I64)?,
-        rt: Vec::new(),
-    };
-    let mut helpers = helpers;
-    for &h in Helper::ALL {
-        let mut sig = Signature::new(call_conv);
-        sig.params
-            .extend(h.params().iter().map(|a| AbiParam::new(arg_ty(*a))));
-        if let Some(r) = h.ret() {
-            sig.returns.push(AbiParam::new(arg_ty(r)));
-        }
-        let id = module
-            .declare_function(h.symbol(), Linkage::Import, &sig)
-            .map_err(|e| JitError(format!("declaring {}: {e}", h.symbol())))?;
-        helpers.rt.push(id);
-    }
-
-    // Declare all compiled functions first so they can call each other.
-    let mut ids: HashMap<u32, FuncId> = HashMap::new();
-    for (i, f) in prog.funcs.iter().enumerate() {
-        if !ok[i] {
-            continue;
-        }
-        let sig = signature(call_conv, f);
-        let id = module
-            .declare_function(&format!("f{i}"), Linkage::Local, &sig)
-            .map_err(|e| JitError(format!("declaring `{}`: {e}", f.name)))?;
-        ids.insert(i as u32, id);
-    }
-    let mut ctx = module.make_context();
-    let mut fctx = cranelift_frontend::FunctionBuilderContext::new();
-    let mut trampolines: HashMap<u32, FuncId> = HashMap::new();
-    for (i, f) in prog.funcs.iter().enumerate() {
-        let Some(&id) = ids.get(&(i as u32)) else {
-            continue;
-        };
-        ctx.func.signature = signature(call_conv, f);
-        translate::function(
-            &mut module,
-            &mut ctx.func,
-            &mut fctx,
-            (i as u32, reenter[i]),
-            f,
-            &ids,
-            &helpers,
-        );
-        module
-            .define_function(id, &mut ctx)
-            .map_err(|e| JitError(format!("compiling `{}`: {e:?}", f.name)))?;
-        module.clear_context(&mut ctx);
-
-        let mut tsig = Signature::new(call_conv);
-        tsig.params.push(AbiParam::new(types::I64));
-        tsig.params.push(AbiParam::new(types::I64));
-        tsig.returns.push(AbiParam::new(types::I64));
-        let tid = module
-            .declare_function(&format!("t{i}"), Linkage::Local, &tsig)
-            .map_err(|e| JitError(format!("declaring a trampoline: {e}")))?;
-        ctx.func.signature = tsig;
-        translate::trampoline(&mut module, &mut ctx.func, &mut fctx, f, id);
-        module
-            .define_function(tid, &mut ctx)
-            .map_err(|e| JitError(format!("compiling a trampoline: {e:?}")))?;
-        module.clear_context(&mut ctx);
-        trampolines.insert(i as u32, tid);
-    }
-    module
-        .finalize_definitions()
-        .map_err(|e| JitError(format!("finalizing: {e}")))?;
-    let mut entries: Vec<Option<NativeFn>> = vec![None; prog.funcs.len()];
-    for (i, tid) in trampolines {
-        let ptr = module.get_finalized_function(tid);
-        // SAFETY: the trampoline was generated with the `NativeFn`
-        // signature in the platform calling convention.
-        entries[i as usize] = Some(unsafe { std::mem::transmute::<*const u8, NativeFn>(ptr) });
-    }
-    Ok(NativeCode {
-        entries,
-        owner: Box::new(JitOwner(Some(module))),
-    })
+    Ok(NativeCode::new(n, Box::new(jit), ready, lazy))
 }
 
-/// Frees the executable memory when dropped.
-struct JitOwner(Option<JITModule>);
+/// The code generator of one program.
+pub struct Jit {
+    prog: mir::Program,
+    module: Option<JITModule>,
+    call_conv: CallConv,
+    helpers: Helpers,
+    /// Declared native function of every MIR function.
+    ids: Vec<FuncId>,
+    selected: Vec<bool>,
+    compiled: Vec<bool>,
+    /// Whether each compiled function records its frames on the frame
+    /// stack.
+    frames: Vec<bool>,
+    /// A batch failed; nothing more is compiled.
+    broken: bool,
+    ctx: cranelift_codegen::Context,
+    fctx: cranelift_frontend::FunctionBuilderContext,
+}
 
-impl Drop for JitOwner {
+impl Jit {
+    /// Prepares code generation for `prog`; compiles nothing yet.
+    pub fn new(
+        prog: mir::Program,
+        rt: &HelperTable,
+        select: &dyn Fn(u32, &str) -> bool,
+    ) -> Result<Self, JitError> {
+        let mut flags = settings::builder();
+        let set = |b: &mut settings::Builder, k: &str, v: &str| {
+            b.set(k, v)
+                .map_err(|e| JitError(format!("cranelift setting {k}: {e}")))
+        };
+        set(&mut flags, "opt_level", "speed")?;
+        set(&mut flags, "use_colocated_libcalls", "false")?;
+        set(&mut flags, "is_pic", "false")?;
+        let isa = cranelift_native::builder()
+            .map_err(|e| JitError(format!("unsupported host: {e}")))?
+            .finish(settings::Flags::new(flags))
+            .map_err(|e| JitError(format!("cranelift: {e}")))?;
+        let call_conv = isa.default_call_conv();
+        let mut builder = JITBuilder::with_isa(isa, default_libcall_names());
+        builder.symbol("tsl_pow", rt_pow as *const u8);
+        builder.symbol("tsl_fmod", rt_fmod as *const u8);
+        builder.symbol("tsl_fmodf", rt_fmodf as *const u8);
+        builder.symbol("tsl_f64_to_i32", rt_f64_to_i32 as *const u8);
+        builder.symbol("tsl_f64_to_i64", rt_f64_to_i64 as *const u8);
+        for &h in Helper::ALL {
+            builder.symbol(h.symbol(), rt.get(h));
+        }
+        let mut module = JITModule::new(builder);
+
+        let mut helper = |name: &str, params: &[types::Type], ret: types::Type| {
+            let mut sig = Signature::new(call_conv);
+            sig.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+            sig.returns.push(AbiParam::new(ret));
+            module
+                .declare_function(name, Linkage::Import, &sig)
+                .map_err(|e| JitError(format!("declaring {name}: {e}")))
+        };
+        let mut helpers = Helpers {
+            pow: helper("tsl_pow", &[types::F64, types::F64], types::F64)?,
+            fmod: helper("tsl_fmod", &[types::F64, types::F64], types::F64)?,
+            fmodf: helper("tsl_fmodf", &[types::F32, types::F32], types::F32)?,
+            f64_to_i32: helper("tsl_f64_to_i32", &[types::F64], types::I32)?,
+            f64_to_i64: helper("tsl_f64_to_i64", &[types::F64], types::I64)?,
+            rt: Vec::new(),
+        };
+        for &h in Helper::ALL {
+            let mut sig = Signature::new(call_conv);
+            sig.params
+                .extend(h.params().iter().map(|a| AbiParam::new(arg_ty(*a))));
+            if let Some(r) = h.ret() {
+                sig.returns.push(AbiParam::new(arg_ty(r)));
+            }
+            let id = module
+                .declare_function(h.symbol(), Linkage::Import, &sig)
+                .map_err(|e| JitError(format!("declaring {}: {e}", h.symbol())))?;
+            helpers.rt.push(id);
+        }
+
+        // Declare every function up front; only compiled ones are defined.
+        let mut ids = Vec::with_capacity(prog.funcs.len());
+        for (i, f) in prog.funcs.iter().enumerate() {
+            let sig = signature(call_conv, f);
+            let id = module
+                .declare_function(&format!("f{i}"), Linkage::Local, &sig)
+                .map_err(|e| JitError(format!("declaring `{}`: {e}", f.name)))?;
+            ids.push(id);
+        }
+        let n = prog.funcs.len();
+        let selected = prog
+            .funcs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| select(i as u32, &f.name))
+            .collect();
+        let ctx = module.make_context();
+        Ok(Self {
+            prog,
+            module: Some(module),
+            call_conv,
+            helpers,
+            ids,
+            selected,
+            compiled: vec![false; n],
+            frames: vec![false; n],
+            broken: false,
+            ctx,
+            fctx: cranelift_frontend::FunctionBuilderContext::new(),
+        })
+    }
+
+    /// Compiles `roots` and the not yet compiled functions they call
+    /// directly (transitively); returns the trampolines of the new ones.
+    pub fn compile_batch(&mut self, roots: &[u32]) -> Result<Vec<(u32, NativeFn)>, JitError> {
+        let n = self.prog.funcs.len();
+        let mut in_batch = vec![false; n];
+        let mut batch = Vec::new();
+        let mut stack = roots.to_vec();
+        while let Some(f) = stack.pop() {
+            let i = f as usize;
+            if self.compiled[i] || in_batch[i] || !self.selected[i] {
+                continue;
+            }
+            in_batch[i] = true;
+            batch.push(f);
+            for inst in insts(&self.prog.funcs[i]) {
+                if let Inst::Call { func, .. } = inst {
+                    stack.push(func.0);
+                }
+            }
+        }
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        batch.sort_unstable();
+        let ok: Vec<bool> = (0..n).map(|i| self.compiled[i] || in_batch[i]).collect();
+
+        // Frame stack flags of the batch (a fixpoint over its calls).
+        for &f in &batch {
+            self.frames[f as usize] = needs_frame(&self.prog.funcs[f as usize], |g| ok[g as usize]);
+        }
+        loop {
+            let mut changed = false;
+            for &f in &batch {
+                let i = f as usize;
+                if !self.frames[i]
+                    && insts(&self.prog.funcs[i]).any(
+                        |inst| matches!(inst, Inst::Call { func, .. } if self.frames[func.0 as usize]),
+                    )
+                {
+                    self.frames[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let ids: HashMap<u32, FuncId> = (0..n)
+            .filter(|i| ok[*i])
+            .map(|i| (i as u32, self.ids[i]))
+            .collect();
+        let result = self.define_batch(&batch, &ids);
+        if result.is_err() {
+            self.broken = true;
+        }
+        let trampolines = result?;
+        let module = self.module.as_mut().expect("module");
+        module
+            .finalize_definitions()
+            .map_err(|e| JitError(format!("finalizing: {e}")))?;
+        let mut ready = Vec::with_capacity(trampolines.len());
+        for (f, tid) in trampolines {
+            let ptr = module.get_finalized_function(tid);
+            // SAFETY: the trampoline was generated with the `NativeFn`
+            // signature in the platform calling convention.
+            ready.push((f, unsafe {
+                std::mem::transmute::<*const u8, NativeFn>(ptr)
+            }));
+            self.compiled[f as usize] = true;
+        }
+        Ok(ready)
+    }
+
+    fn define_batch(
+        &mut self,
+        batch: &[u32],
+        ids: &HashMap<u32, FuncId>,
+    ) -> Result<Vec<(u32, FuncId)>, JitError> {
+        let module = self.module.as_mut().expect("module");
+        let ctx = &mut self.ctx;
+        let fctx = &mut self.fctx;
+        let mut trampolines = Vec::with_capacity(batch.len());
+        for &i in batch {
+            let f = &self.prog.funcs[i as usize];
+            let id = self.ids[i as usize];
+            ctx.func.signature = signature(self.call_conv, f);
+            translate::function(
+                module,
+                &mut ctx.func,
+                fctx,
+                (i, self.frames[i as usize]),
+                f,
+                ids,
+                &self.helpers,
+            );
+            if std::env::var_os("TSL_JIT_DUMP").is_some() {
+                eprintln!(
+                    "; {}
+{}",
+                    f.name,
+                    ctx.func.display()
+                );
+            }
+            let defined = module
+                .define_function(id, ctx)
+                .map_err(|e| JitError(format!("compiling `{}`: {e:?}", f.name)));
+            module.clear_context(ctx);
+            defined?;
+
+            let mut tsig = Signature::new(self.call_conv);
+            tsig.params.push(AbiParam::new(types::I64));
+            tsig.params.push(AbiParam::new(types::I64));
+            tsig.returns.push(AbiParam::new(types::I64));
+            let tid = module
+                .declare_function(&format!("t{i}"), Linkage::Local, &tsig)
+                .map_err(|e| JitError(format!("declaring a trampoline: {e}")))?;
+            ctx.func.signature = tsig;
+            translate::trampoline(module, &mut ctx.func, fctx, f, id);
+            let defined = module
+                .define_function(tid, ctx)
+                .map_err(|e| JitError(format!("compiling a trampoline: {e:?}")));
+            module.clear_context(ctx);
+            defined?;
+            trampolines.push((i, tid));
+        }
+        Ok(trampolines)
+    }
+}
+
+impl Compiler for Jit {
+    fn compile(&mut self, func: u32) -> Vec<(u32, NativeFn)> {
+        if self.broken {
+            return Vec::new();
+        }
+        // A failed batch stays interpreted (and stops compilation).
+        self.compile_batch(&[func]).unwrap_or_default()
+    }
+}
+
+impl Drop for Jit {
     fn drop(&mut self) {
-        if let Some(m) = self.0.take() {
-            // SAFETY: the code is only reachable through `NativeCode`, which
-            // is being dropped.
+        if let Some(m) = self.module.take() {
+            // SAFETY: the code is only reachable through the `NativeCode`
+            // that owns this compiler, which is being dropped.
             unsafe { m.free_memory() };
         }
     }

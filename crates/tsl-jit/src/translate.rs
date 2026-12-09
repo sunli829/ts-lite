@@ -33,6 +33,8 @@ const AUX: i32 = 4;
 /// Byte offset of the first byte of a string, of an array's buffer
 /// pointer, of the elements in a buffer, and of the value in a box.
 const BODY: i32 = 8;
+/// Byte offset of an array's capacity (`u32`).
+const ARRAY_CAP: i32 = 16;
 
 fn mem() -> MemFlagsData {
     MemFlagsData::trusted()
@@ -735,13 +737,36 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             c.b.switch_to_block(join);
         }
         Inst::ArrayPush {
-            dst, array, value, ..
+            dst,
+            array,
+            value,
+            elem,
         } => {
+            // With spare capacity, store the element and bump the length;
+            // otherwise the runtime grows the buffer.
             let a = c.get(*array);
+            let v = c.get(*value);
             let raw = c.get_raw(*value);
-            let len = c.rt1(Helper::ArrayPush, &[ctx, a, raw]);
+            let len = c.b.ins().load(types::I32, mem(), a, AUX);
+            let cap = c.b.ins().load(types::I32, mem(), a, ARRAY_CAP);
+            let room = c.b.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+            let fast = c.b.create_block();
+            let slow = c.b.create_block();
+            let join = c.b.create_block();
+            let new_len = c.b.append_block_param(join, types::I32);
+            c.b.ins().brif(room, fast, NO_ARGS, slow, NO_ARGS);
+            c.b.switch_to_block(fast);
+            let addr = c.elem_addr(a, len, *elem);
+            c.store_elem(*elem, v, addr, BODY);
+            let next = c.b.ins().iadd_imm_u(len, 1);
+            c.b.ins().store(mem(), next, a, AUX);
+            c.b.ins().jump(join, &[BlockArg::Value(next)]);
+            c.b.switch_to_block(slow);
+            let r = c.rt1(Helper::ArrayPush, &[ctx, a, raw]);
+            c.b.ins().jump(join, &[BlockArg::Value(r)]);
+            c.b.switch_to_block(join);
             if let Some(d) = dst {
-                c.set(*d, len);
+                c.set(*d, new_len);
             }
         }
         Inst::ArrayPop { dst, array, .. } => {
@@ -1001,7 +1026,6 @@ fn binary(c: &mut Ctx<'_, '_>, op: BinOp, ty: MTy, a: Value, b: Value) -> Value 
 
 fn convert(c: &mut Ctx<'_, '_>, op: ConvOp, src_ty: MTy, x: Value) -> Value {
     let ctx = c.ctx;
-    let h = c.h;
     let prim_to_str = |c: &mut Ctx<'_, '_>, kind: i64| {
         let raw = to_raw(&mut c.b, src_ty, x);
         let k = c.i32c(kind);
@@ -1016,15 +1040,15 @@ fn convert(c: &mut Ctx<'_, '_>, op: ConvOp, src_ty: MTy, x: Value) -> Value {
         ConvOp::I64ToF64 => c.b.ins().fcvt_from_sint(types::F64, x),
         ConvOp::F32ToF64 => c.b.ins().fpromote(types::F64, x),
         ConvOp::F64ToF32 => c.b.ins().fdemote(types::F32, x),
-        ConvOp::F64ToI32 => c.call_helper(h.f64_to_i32, &[x]),
-        ConvOp::F64ToI64 => c.call_helper(h.f64_to_i64, &[x]),
+        ConvOp::F64ToI32 => float_to_int(c, x, types::I32),
+        ConvOp::F64ToI64 => float_to_int(c, x, types::I64),
         ConvOp::F32ToI32 => {
             let d = c.b.ins().fpromote(types::F64, x);
-            c.call_helper(h.f64_to_i32, &[d])
+            float_to_int(c, d, types::I32)
         }
         ConvOp::F32ToI64 => {
             let d = c.b.ins().fpromote(types::F64, x);
-            c.call_helper(h.f64_to_i64, &[d])
+            float_to_int(c, d, types::I64)
         }
         ConvOp::U32ToF64 => c.b.ins().fcvt_from_uint(types::F64, x),
         ConvOp::WrapU8 => c.b.ins().band_imm_u(x, 0xff),
@@ -1057,6 +1081,41 @@ fn convert(c: &mut Ctx<'_, '_>, op: ConvOp, src_ty: MTy, x: Value) -> Value {
         ConvOp::I64ToStr => prim_to_str(c, 3),
         ConvOp::BoolToStr => prim_to_str(c, 5),
     }
+}
+
+/// JavaScript's `ToInt32` (or its 64-bit analogue) of an `f64`: truncation
+/// toward zero, wrapping modulo 2^32 (2^64), 0 for NaN and infinities.
+/// Values below 2^63 in magnitude are converted inline; others by a
+/// helper.
+fn float_to_int(c: &mut Ctx<'_, '_>, x: Value, ty: types::Type) -> Value {
+    let h = c.h;
+    let ax = c.b.ins().fabs(x);
+    let limit = c.b.ins().f64const(9_223_372_036_854_775_808.0_f64);
+    // False for NaN.
+    let small = c.b.ins().fcmp(FloatCC::LessThan, ax, limit);
+    let fast = c.b.create_block();
+    let slow = c.b.create_block();
+    let join = c.b.create_block();
+    let r = c.b.append_block_param(join, ty);
+    c.b.ins().brif(small, fast, NO_ARGS, slow, NO_ARGS);
+    c.b.switch_to_block(fast);
+    let t = c.b.ins().fcvt_to_sint_sat(types::I64, x);
+    let t = if ty == types::I32 {
+        c.b.ins().ireduce(types::I32, t)
+    } else {
+        t
+    };
+    c.b.ins().jump(join, &[BlockArg::Value(t)]);
+    c.b.switch_to_block(slow);
+    let id = if ty == types::I32 {
+        h.f64_to_i32
+    } else {
+        h.f64_to_i64
+    };
+    let v = c.call_helper(id, &[x]);
+    c.b.ins().jump(join, &[BlockArg::Value(v)]);
+    c.b.switch_to_block(join);
+    r
 }
 
 /// `trampoline(ctx, args) -> raw`: loads the raw arguments, calls the

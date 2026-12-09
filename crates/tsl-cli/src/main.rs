@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use ts_lite::{Error, Type, Vm};
 
-const USAGE: &str = "usage: tsl <run|check> [--no-jit] [--jit-report] <file.ts>";
+const USAGE: &str = "usage: tsl <run|check> [--no-jit] [--jit-report] [--time] <file.ts>";
 
 /// Stack size of the thread that runs programs: natively compiled code
 /// recurses on the machine stack (reserved address space; memory is only
@@ -29,6 +29,9 @@ fn real_main() -> ExitCode {
     let before = args.len();
     args.retain(|a| a != "--jit-report");
     let report = args.len() != before;
+    let before = args.len();
+    args.retain(|a| a != "--time");
+    let time = args.len() != before;
     let (cmd, path) = match args.as_slice() {
         [cmd, path] => (cmd.as_str(), path.as_str()),
         _ => {
@@ -44,7 +47,7 @@ fn real_main() -> ExitCode {
         }
     };
     match cmd {
-        "run" => run(path, &source, jit, report),
+        "run" => run(path, &source, jit, report, time),
         "check" => check(path, &source),
         _ => {
             eprintln!("{USAGE}");
@@ -66,9 +69,20 @@ fn new_vm(jit: bool) -> Vm {
     vm
 }
 
-fn run(path: &str, source: &str, jit: bool, report: bool) -> ExitCode {
+fn run(path: &str, source: &str, jit: bool, report: bool, time: bool) -> ExitCode {
     let mut vm = new_vm(jit);
     let result = vm.load(path, source);
+    if time {
+        let t = vm.load_timings();
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+        eprintln!(
+            "compile {:.2} ms, jit {:.2} ms ({} functions), run {:.2} ms",
+            ms(t.compile),
+            ms(t.jit),
+            vm.native_functions(),
+            ms(t.init)
+        );
+    }
     if report {
         let (native, interpreted) = vm.function_tiers();
         eprintln!("native ({}): {}", native.len(), native.join(", "));

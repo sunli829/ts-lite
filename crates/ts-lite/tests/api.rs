@@ -233,8 +233,9 @@ export function trace(): string {
         let mut vm = Vm::with_config(ts_lite::VmConfig {
             jit,
             // Interpret two functions to test calls between native and
-            // interpreted code.
+            // interpreted code; compile the others when loading.
             jit_select: Some(|_, name| name != "safeDiv" && name != "trace"),
+            jit_lazy: false,
             ..ts_lite::VmConfig::default()
         });
         vm.load("jit.ts", src).unwrap();
@@ -289,4 +290,36 @@ export function trace(): string {
         jit.7,
         "RangeError: integer division by zero\n    at div\n    at trace"
     );
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn lazy_jit_compiles_functions_on_first_call() {
+    let src = r#"
+export function fib(n: i32): i32 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+export function twice(n: i32): i32 { return double(n); }
+function double(n: i32): i32 { return n * 2; }
+export function never(): i32 { return 0; }
+"#;
+    let mut vm = Vm::new();
+    vm.load("lazy.ts", src).unwrap();
+    let native = |vm: &Vm| -> Vec<String> {
+        let mut v: Vec<String> = vm
+            .function_tiers()
+            .0
+            .into_iter()
+            .map(String::from)
+            .collect();
+        v.sort();
+        v
+    };
+    // Loading ran the module's top-level code only.
+    assert_eq!(native(&vm), ["<module>"]);
+    let fib = vm.get_func::<(i32,), i32>("fib").unwrap();
+    assert_eq!(fib.call(&mut vm, (20,)).unwrap(), 6765);
+    assert_eq!(native(&vm), ["<module>", "fib"]);
+    // A function is compiled with the functions it calls directly.
+    let twice = vm.get_func::<(i32,), i32>("twice").unwrap();
+    assert_eq!(twice.call(&mut vm, (21,)).unwrap(), 42);
+    assert_eq!(native(&vm), ["<module>", "double", "fib", "twice"]);
 }

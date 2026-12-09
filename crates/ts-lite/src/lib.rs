@@ -79,6 +79,18 @@ pub struct Vm {
     exports: HashMap<String, ExportInfo>,
     warnings: Diagnostics,
     config: VmConfig,
+    timings: LoadTimings,
+}
+
+/// Durations of the phases of [`Vm::load`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoadTimings {
+    /// Parsing, type checking and lowering to bytecode and MIR.
+    pub compile: std::time::Duration,
+    /// Generating native code.
+    pub jit: std::time::Duration,
+    /// Running the module's top-level code.
+    pub init: std::time::Duration,
 }
 
 impl Default for Vm {
@@ -101,6 +113,7 @@ impl Vm {
             exports: HashMap::new(),
             warnings: Diagnostics::new(),
             config,
+            timings: LoadTimings::default(),
         }
     }
 
@@ -144,6 +157,7 @@ impl Vm {
             ));
         }
         let file = self.sources.add(name, source);
+        let start = std::time::Instant::now();
         let compiled = tsl_driver::compile(&mut self.sources, file, &self.host_sigs).map_err(
             |diagnostics| Error::Compile {
                 rendered: self.sources.render_all(&diagnostics),
@@ -157,19 +171,32 @@ impl Vm {
             .collect();
         self.warnings = compiled.warnings;
         let hosts = std::mem::take(&mut self.host_fns);
+        let compiled_at = std::time::Instant::now();
         let native = if self.config.jit {
-            compile_native(&compiled.mir, self.config.jit_select)
+            compile_native(&compiled.mir, self.config.jit_select, self.config.jit_lazy)
         } else {
             None
         };
+        let jitted_at = std::time::Instant::now();
         let machine = self.machine.insert(Machine::with_native(
             compiled.bytecode,
             hosts,
             self.config,
             native,
         ));
-        machine.run_init()?;
+        let result = machine.run_init();
+        self.timings = LoadTimings {
+            compile: compiled_at - start,
+            jit: jitted_at - compiled_at,
+            init: jitted_at.elapsed(),
+        };
+        result?;
         Ok(())
+    }
+
+    /// How long the phases of the last [`Vm::load`] took.
+    pub fn load_timings(&self) -> LoadTimings {
+        self.timings
     }
 
     /// Names of the loaded module's natively compiled functions and of its
@@ -256,19 +283,21 @@ impl<A: Args, R: Ret> TypedFunc<A, R> {
 fn compile_native(
     mir: &tsl_mir::Program,
     select: Option<fn(u32, &str) -> bool>,
+    lazy: bool,
 ) -> Option<tsl_runtime::native::NativeCode> {
     let all = |_: u32, _: &str| true;
     let select: &dyn Fn(u32, &str) -> bool = match &select {
         Some(f) => f,
         None => &all,
     };
-    tsl_jit::compile(mir, &tsl_interp::helper_table(), select).ok()
+    tsl_jit::compile(mir, &tsl_interp::helper_table(), select, lazy).ok()
 }
 
 #[cfg(not(feature = "jit"))]
 fn compile_native(
     _: &tsl_mir::Program,
     _: Option<fn(u32, &str) -> bool>,
+    _: bool,
 ) -> Option<tsl_runtime::native::NativeCode> {
     None
 }

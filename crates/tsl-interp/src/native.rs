@@ -412,10 +412,7 @@ unsafe extern "C" fn call_host(ctx: *mut VmCtx, host: u32, args: *const u64, n: 
 unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u64 {
     unsafe {
         let e = env(ctx);
-        let entry = e
-            .native
-            .as_ref()
-            .and_then(|n| n.entries.get(callee as usize).copied().flatten());
+        let entry = e.native.as_ref().and_then(|n| n.entry(callee));
         if let Some(entry) = entry {
             return entry(ctx, args.as_ptr());
         }

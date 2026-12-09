@@ -57,6 +57,9 @@ pub struct Options {
     /// Compile functions to native code when possible (requires the `jit`
     /// feature of `ts-lite`; ignored otherwise).
     pub jit: bool,
+    /// Compile each function on its first call (with the functions it
+    /// calls directly) instead of all when the module is loaded.
+    pub jit_lazy: bool,
     /// Chooses the functions to compile by index and name (all when not
     /// set); the others are interpreted. For testing calls between native
     /// and interpreted code.
@@ -69,6 +72,7 @@ impl Default for Options {
             gc: GcConfig::default(),
             gc_stress: false,
             jit: true,
+            jit_lazy: true,
             jit_select: None,
         }
     }
@@ -193,12 +197,7 @@ fn call_native(
     func: u32,
     args: &[Raw],
 ) -> Option<Result<Raw, Unwind>> {
-    let entry = native
-        .as_ref()?
-        .entries
-        .get(func as usize)
-        .copied()
-        .flatten()?;
+    let entry = native.as_ref()?.entry(func)?;
     // SAFETY: `ctx` is the machine's context; no native code runs above
     // this point while it is borrowed.
     let c = unsafe { &mut *ctx };
@@ -372,7 +371,7 @@ impl Machine {
         let native = |i: usize| {
             self.native
                 .as_ref()
-                .is_some_and(|n| n.entries.get(i).is_some_and(|e| e.is_some()))
+                .is_some_and(|n| n.is_compiled(i as u32))
         };
         let (n, i): (Vec<_>, Vec<_>) = self
             .prog
@@ -427,7 +426,7 @@ impl Machine {
         let is_native = self
             .native
             .as_ref()
-            .is_some_and(|n| n.entries.get(func as usize).is_some_and(|e| e.is_some()));
+            .is_some_and(|n| n.entry(func).is_some());
         let result = if is_native {
             let mut env = Env {
                 prog: &self.prog,
@@ -698,11 +697,10 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             let callee_id: u32 = $callee;
             let args = $args;
             let n = prog.funcs[callee_id as usize].n_params as usize;
-            let compiled = native.as_ref().is_some_and(|c| {
-                c.entries
-                    .get(callee_id as usize)
-                    .is_some_and(|e| e.is_some())
-            });
+            // Compiles the callee on its first call (when lazy).
+            let compiled = native
+                .as_ref()
+                .is_some_and(|c| c.entry(callee_id).is_some());
             if compiled && n <= 16 {
                 let mut argv = [0 as Raw; 16];
                 for (i, slot) in argv.iter_mut().enumerate().take(n) {
