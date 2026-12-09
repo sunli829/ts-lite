@@ -506,6 +506,14 @@ pub enum ExprKind {
         name: String,
         value: Box<Expr>,
     },
+    /// An object literal in an `any` context: a dynamic object whose
+    /// properties can be added and deleted.
+    DynObject(Vec<(String, Expr)>),
+    /// `delete object.name` on an `any` object (`true`).
+    DynDelete {
+        object: Box<Expr>,
+        name: String,
+    },
     /// `object[index]` on `any` values (the result is `any`).
     DynIndex {
         object: Box<Expr>,

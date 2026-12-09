@@ -240,15 +240,20 @@ helpers! {
     Tick = "tsl_tick"(Ptr) -> Void;
     /// `(ctx, any value, cast index) -> raw`; fails with a `TypeError`.
     CheckedCast = "tsl_checked_cast"(Ptr, Ptr, I32) -> Ptr;
-    /// `(ctx, any value, name string index) -> any`; fails on `null`.
-    DynGet = "tsl_dyn_get"(Ptr, Ptr, I32) -> Ptr;
+    /// `(ctx, any value, name string index, cache) -> any`; fails on
+    /// `null`.
+    DynGet = "tsl_dyn_get"(Ptr, Ptr, I32, I32) -> Ptr;
+    /// `(ctx, key list index, values, n) -> dynamic object`
+    DynObject = "tsl_dyn_object"(Ptr, I32, Ptr, I32) -> Ptr;
+    /// `(ctx, object, name string index) -> bool`
+    DynDelete = "tsl_dyn_delete"(Ptr, Ptr, I32) -> I32;
     /// `(ctx, a, b) -> any`
     DynAdd = "tsl_dyn_add"(Ptr, Ptr, Ptr) -> Ptr;
     /// `(ctx, name string index or u32::MAX, args, n) -> any`; `args[0]` is
     /// the callee (or the object of a method call).
     DynCall = "tsl_dyn_call"(Ptr, I32, Ptr, I32) -> Ptr;
-    /// `(ctx, object, name string index, value)`
-    DynSet = "tsl_dyn_set"(Ptr, Ptr, I32, Ptr) -> Void;
+    /// `(ctx, object, name string index, value, cache)`
+    DynSet = "tsl_dyn_set"(Ptr, Ptr, I32, Ptr, I32) -> Void;
     /// `(ctx, object, index) -> any`
     DynIndex = "tsl_dyn_index"(Ptr, Ptr, Ptr) -> Ptr;
     /// `(ctx, object, index, value)`

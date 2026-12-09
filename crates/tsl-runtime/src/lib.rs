@@ -11,7 +11,9 @@ pub mod num;
 
 use std::fmt;
 
+mod dynobj;
 pub use array::{array_get, array_len, array_pop, array_prim, array_set, ElemLayout, PRIM_REF};
+pub use dynobj::{dyn_shape, dyn_slots, set_dyn, Shapes};
 
 /// A raw 64-bit register value. Its meaning depends on the static type.
 pub type Raw = u64;
@@ -118,6 +120,13 @@ pub struct Heap {
     /// Host objects: a header followed by a `*mut dyn Any` owning a Rust
     /// value, dropped when the object is collected.
     host_ty: tsl_gc::TypeId,
+    /// Dynamic objects (see `dynobj`).
+    dyn_ty: tsl_gc::TypeId,
+    shapes: Shapes,
+    /// Inline caches of dynamic property accesses, per site: the shape
+    /// (with the top bit set) or class type id seen last, and its slot or
+    /// field index.
+    pub ics: Vec<(u32, u32)>,
 }
 
 /// Drops the Rust value of a collected host object.
@@ -182,6 +191,7 @@ impl Heap {
         let ref_box_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
         let prim_tys = std::array::from_fn(|_| gc.register_type(tsl_gc::Trace::Leaf));
         let host_ty = gc.register_finalized_type(tsl_gc::Trace::Leaf, finalize_host);
+        let dyn_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
         Self {
             gc,
             str_ty,
@@ -192,6 +202,9 @@ impl Heap {
             ref_box_ty,
             prim_tys,
             host_ty,
+            dyn_ty,
+            shapes: Shapes::default(),
+            ics: Vec::new(),
         }
     }
 

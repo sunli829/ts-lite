@@ -320,6 +320,8 @@ pub enum UnaryOp {
     Not,
     BitNot,
     TypeOf,
+    /// `delete obj.p`
+    Delete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

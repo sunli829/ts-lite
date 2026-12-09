@@ -942,10 +942,16 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             c.check_pending();
             c.set_raw(*dst, r);
         }
-        Inst::DynGet { dst, object, name } => {
+        Inst::DynGet {
+            dst,
+            object,
+            name,
+            ic,
+        } => {
             let o = c.get(*object);
             let n = c.i32c(name.0 as i64);
-            let r = c.rt1(Helper::DynGet, &[ctx, o, n]);
+            let k = c.i32c(*ic as i64);
+            let r = c.rt1(Helper::DynGet, &[ctx, o, n, k]);
             c.check_pending();
             c.set(*dst, r);
         }
@@ -968,12 +974,29 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             object,
             name,
             value,
+            ic,
         } => {
             let o = c.get(*object);
             let k = c.i32c(name.0 as i64);
             let v = c.get(*value);
-            c.rt(Helper::DynSet, &[ctx, o, k, v]);
+            let cache = c.i32c(*ic as i64);
+            c.rt(Helper::DynSet, &[ctx, o, k, v, cache]);
             c.check_pending();
+        }
+        Inst::DynObject { dst, keys, values } => {
+            let addr = c.raw_array(values);
+            let k = c.i32c(*keys as i64);
+            let n = c.i32c(values.len() as i64);
+            let r = c.rt1(Helper::DynObject, &[ctx, k, addr, n]);
+            c.set(*dst, r);
+        }
+        Inst::DynDelete { dst, object, name } => {
+            let o = c.get(*object);
+            let k = c.i32c(name.0 as i64);
+            let r = c.rt1(Helper::DynDelete, &[ctx, o, k]);
+            c.check_pending();
+            let b = c.nonzero(r);
+            c.set(*dst, b);
         }
         Inst::DynIndex { dst, object, index } => {
             let o = c.get(*object);

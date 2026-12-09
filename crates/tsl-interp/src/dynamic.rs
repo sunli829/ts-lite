@@ -154,8 +154,102 @@ pub(crate) unsafe fn checked_cast(
     }
 }
 
-/// `obj.name` on an `any` value: fields of class instances, `length` of
-/// strings and arrays, otherwise `null`.
+/// Inline cache keys of dynamic objects have this bit set (class type ids
+/// do not).
+const DYN_KEY: u32 = 1 << 31;
+
+/// The slot of `name` in dynamic object `obj`, through cache `ic`.
+///
+/// # Safety
+///
+/// `obj` must be a live dynamic object.
+unsafe fn dyn_slot(heap: &mut Heap, obj: Raw, name: &str, ic: u32) -> Option<u32> {
+    // SAFETY: guaranteed by the caller.
+    let shape = unsafe { tsl_runtime::dyn_shape(obj) };
+    let key = DYN_KEY | shape;
+    if let Some(&(k, slot)) = heap.ics.get(ic as usize) {
+        if k == key {
+            return Some(slot);
+        }
+    }
+    let slot = heap.shapes().slot(shape, name)?;
+    if let Some(entry) = heap.ics.get_mut(ic as usize) {
+        *entry = (key, slot);
+    }
+    Some(slot)
+}
+
+/// The index of field `name` in class `class` (type id `t`), through
+/// cache `ic`.
+fn class_field(
+    heap: &mut Heap,
+    class: &tsl_bytecode::Class,
+    t: u32,
+    name: &str,
+    ic: u32,
+) -> Option<usize> {
+    if let Some(&(k, i)) = heap.ics.get(ic as usize) {
+        if k == t {
+            return Some(i as usize);
+        }
+    }
+    let i = class.fields.iter().position(|f| f.0 == name)?;
+    if let Some(entry) = heap.ics.get_mut(ic as usize) {
+        *entry = (t, i as u32);
+    }
+    Some(i)
+}
+
+/// A dynamic object literal.
+pub(crate) fn dyn_new(heap: &mut Heap, keys: &[&str], values: &[Raw]) -> Raw {
+    heap.alloc_dyn(keys, values)
+}
+
+/// `delete obj.name`: removes a property of a dynamic object.
+///
+/// # Safety
+///
+/// `obj` must be 0 or a live object of `heap`.
+pub(crate) unsafe fn dyn_delete(
+    heap: &mut Heap,
+    obj: Raw,
+    name: &str,
+) -> Result<bool, RuntimeError> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let kind = heap.kind_of(obj);
+        if kind == ValueKind::Null || !heap.is_dyn(obj) {
+            return Err(RuntimeError::new(
+                ErrorKind::TypeError,
+                format!("cannot delete property `{name}` of {}", describe(kind)),
+            ));
+        }
+        let shape = tsl_runtime::dyn_shape(obj);
+        let Some(removed) = heap.shapes().slot(shape, name) else {
+            return Ok(true);
+        };
+        let new_shape = heap.shapes().without(shape, name);
+        let old = tsl_runtime::dyn_slots(obj);
+        let values: Vec<Raw> = (0..array_len(old) as i64)
+            .filter(|i| *i != removed as i64)
+            .map(|i| array_get(old, i).unwrap_or(0))
+            .collect();
+        let layout = tsl_runtime::ElemLayout {
+            size: 8,
+            is_ref: true,
+            prim: PRIM_REF,
+        };
+        let slots = heap.alloc_array(layout, values.len() as u32);
+        for (i, v) in values.iter().enumerate() {
+            array_set(slots, i as i64, *v);
+        }
+        tsl_runtime::set_dyn(obj, new_shape, slots);
+        Ok(true)
+    }
+}
+
+/// `obj.name` on an `any` value: properties of dynamic objects, fields of
+/// class instances, `length` of strings and arrays, otherwise `null`.
 ///
 /// # Safety
 ///
@@ -166,9 +260,20 @@ pub(crate) unsafe fn dyn_get(
     first_class: u32,
     obj: Raw,
     name: &str,
+    ic: u32,
 ) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
     let kind = unsafe { heap.kind_of(obj) };
+    // SAFETY: as above.
+    if kind != ValueKind::Null && unsafe { heap.is_dyn(obj) } {
+        // SAFETY: a dynamic object.
+        return Ok(match unsafe { dyn_slot(heap, obj, name, ic) } {
+            Some(slot) => {
+                unsafe { array_get(tsl_runtime::dyn_slots(obj), slot as i64) }.unwrap_or(0)
+            }
+            None => 0,
+        });
+    }
     let number = |heap: &mut Heap, x: f64| heap.alloc_prim(0, x.to_bits());
     match kind {
         ValueKind::Null => Err(RuntimeError::new(
@@ -186,9 +291,10 @@ pub(crate) unsafe fn dyn_get(
         }
         ValueKind::Object(t) if t >= first_class && t - first_class < prog.classes.len() as u32 => {
             let class = &prog.classes[(t - first_class) as usize];
-            let Some((_, off, elem, _)) = class.fields.iter().find(|f| f.0 == name) else {
+            let Some(i) = class_field(heap, class, t, name, ic) else {
                 return Ok(0);
             };
+            let (_, off, elem, _) = &class.fields[i];
             let off = *off as u16;
             // SAFETY: the class layout has this field.
             unsafe {
@@ -244,10 +350,29 @@ pub(crate) unsafe fn dyn_set(
     obj: Raw,
     name: &str,
     v: Raw,
+    ic: u32,
 ) -> Result<(), RuntimeError> {
     // SAFETY: guaranteed by the caller.
     let kind = unsafe { heap.kind_of(obj) };
     let type_error = |m: String| Err(RuntimeError::new(ErrorKind::TypeError, m));
+    // SAFETY: as above.
+    if kind != ValueKind::Null && unsafe { heap.is_dyn(obj) } {
+        // SAFETY: a dynamic object; its slots array holds references.
+        unsafe {
+            let slots = tsl_runtime::dyn_slots(obj);
+            match dyn_slot(heap, obj, name, ic) {
+                Some(slot) => {
+                    array_set(slots, slot as i64, v);
+                }
+                None => {
+                    let shape = heap.shapes().add(tsl_runtime::dyn_shape(obj), name);
+                    heap.array_push(slots, v);
+                    tsl_runtime::set_dyn(obj, shape, slots);
+                }
+            }
+        }
+        return Ok(());
+    }
     let ValueKind::Object(t) = kind else {
         return type_error(format!(
             "cannot set property `{name}` of {}",
@@ -261,12 +386,13 @@ pub(crate) unsafe fn dyn_set(
         ));
     }
     let class = &prog.classes[(t - first_class) as usize];
-    let Some((_, off, elem, cast)) = class.fields.iter().find(|f| f.0 == name) else {
+    let Some(i) = class_field(heap, class, t, name, ic) else {
         return type_error(format!(
             "cannot add property `{name}` to an object of class `{}`",
             class.name
         ));
     };
+    let (_, off, elem, cast) = &class.fields[i];
     let raw = match cast {
         DynParam::Any => v,
         // SAFETY: as above.

@@ -596,11 +596,11 @@ unsafe extern "C" fn checked_cast(ctx: *mut VmCtx, v: u64, t: u32) -> u64 {
     }
 }
 
-unsafe extern "C" fn dyn_get(ctx: *mut VmCtx, obj: u64, name: u32) -> u64 {
+unsafe extern "C" fn dyn_get(ctx: *mut VmCtx, obj: u64, name: u32, ic: u32) -> u64 {
     unsafe {
         let e = env(ctx);
         let name = &e.prog.strings[name as usize];
-        match crate::dynamic::dyn_get(e.heap, e.prog, e.first_class, obj, name) {
+        match crate::dynamic::dyn_get(e.heap, e.prog, e.first_class, obj, name, ic) {
             Ok(r) => safepoint(ctx, r),
             Err(err) => {
                 raise(ctx, err);
@@ -627,6 +627,28 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
             raise(ctx, RuntimeError::new(ErrorKind::TypeError, m));
             0
         };
+        // A method of a dynamic object is a function-valued property.
+        let mut callee = callee;
+        let mut kind = kind;
+        if let (Some(n), ValueKind::Object(_)) = (name, kind) {
+            if e.heap.is_dyn(callee) {
+                match crate::dynamic::dyn_get(e.heap, prog, e.first_class, callee, n, u32::MAX) {
+                    Ok(f) => {
+                        callee = f;
+                        kind = e.heap.kind_of(f);
+                    }
+                    Err(err) => {
+                        raise(ctx, err);
+                        return 0;
+                    }
+                }
+                if !matches!(kind, ValueKind::Object(t) if t >= e.closure_range.0 && t < e.closure_range.1)
+                {
+                    return type_error(ctx, format!("`{n}` is not a function"));
+                }
+            }
+        }
+        let name = if callee != args[0] { None } else { name };
         let func = match (name, kind) {
             (Some(n), ValueKind::Object(t))
                 if t >= e.first_class && t - e.first_class < prog.classes.len() as u32 =>
@@ -726,12 +748,46 @@ unsafe extern "C" fn dyn_call_h(ctx: *mut VmCtx, name: u32, args: *const u64, n:
     }
 }
 
-unsafe extern "C" fn dyn_set(ctx: *mut VmCtx, obj: u64, name: u32, v: u64) {
+unsafe extern "C" fn dyn_set(ctx: *mut VmCtx, obj: u64, name: u32, v: u64, ic: u32) {
     unsafe {
         let e = env(ctx);
         let name = &e.prog.strings[name as usize];
-        if let Err(err) = crate::dynamic::dyn_set(e.heap, e.prog, e.first_class, obj, name, v) {
-            raise(ctx, err);
+        match crate::dynamic::dyn_set(e.heap, e.prog, e.first_class, obj, name, v, ic) {
+            Ok(()) => {
+                safepoint(ctx, 0);
+            }
+            Err(err) => raise(ctx, err),
+        }
+    }
+}
+
+unsafe extern "C" fn dyn_object(ctx: *mut VmCtx, keys: u32, values: *const u64, n: u32) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        let keys: Vec<&str> = prog.key_lists[keys as usize]
+            .iter()
+            .map(|k| prog.strings[*k as usize].as_str())
+            .collect();
+        let values = std::slice::from_raw_parts(values, n as usize);
+        let obj = crate::dynamic::dyn_new(e.heap, &keys, values);
+        safepoint(ctx, obj)
+    }
+}
+
+unsafe extern "C" fn dyn_delete(ctx: *mut VmCtx, obj: u64, name: u32) -> u32 {
+    unsafe {
+        let e = env(ctx);
+        let name = &e.prog.strings[name as usize];
+        match crate::dynamic::dyn_delete(e.heap, obj, name) {
+            Ok(r) => {
+                safepoint(ctx, 0);
+                r as u32
+            }
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
         }
     }
 }
@@ -869,6 +925,8 @@ pub fn helper_table() -> HelperTable {
                 Helper::DynAdd => dyn_add as *const u8,
                 Helper::DynCall => dyn_call_h as *const u8,
                 Helper::DynSet => dyn_set as *const u8,
+                Helper::DynObject => dyn_object as *const u8,
+                Helper::DynDelete => dyn_delete as *const u8,
                 Helper::DynIndex => dyn_index as *const u8,
                 Helper::DynSetIndex => dyn_set_index as *const u8,
             })

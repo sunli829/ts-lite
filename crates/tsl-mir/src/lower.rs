@@ -202,6 +202,8 @@ pub fn lower_program(prog: &hir::Program) -> Program {
             .map(|g| mty(g.ty).unwrap_or(MTy::I32))
             .collect(),
         casts: std::mem::take(&mut strings.casts),
+        n_ics: strings.n_ics,
+        key_lists: std::mem::take(&mut strings.key_lists),
         strings: strings.list,
         init: FuncId(prog.init.0),
         hosts: prog
@@ -270,6 +272,10 @@ struct Strings {
     index: HashMap<String, u32>,
     /// Targets of checked casts (shared by all functions too).
     casts: Vec<CastTarget>,
+    /// Inline cache sites allocated so far.
+    n_ics: u32,
+    /// Property names of dynamic object literals.
+    key_lists: Vec<Vec<StrId>>,
 }
 
 impl Strings {
@@ -1061,7 +1067,31 @@ impl<'a> FnBuilder<'a> {
                 let object = self.expr(object).expect("any value");
                 let name = self.strings.intern(name);
                 let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::DynGet { dst, object, name });
+                let ic = self.strings.n_ics;
+                self.strings.n_ics += 1;
+                self.emit(Inst::DynGet {
+                    dst,
+                    object,
+                    name,
+                    ic,
+                });
+                Some(dst)
+            }
+            ExprKind::DynObject(props) => {
+                let refs: Vec<&hir::Expr> = props.iter().map(|(_, v)| v).collect();
+                let values = self.operands(&refs);
+                let list: Vec<StrId> = props.iter().map(|(k, _)| self.strings.intern(k)).collect();
+                self.strings.key_lists.push(list);
+                let keys = self.strings.key_lists.len() as u32 - 1;
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DynObject { dst, keys, values });
+                Some(dst)
+            }
+            ExprKind::DynDelete { object, name } => {
+                let object = self.expr(object).expect("any value");
+                let name = self.strings.intern(name);
+                let dst = self.new_var(MTy::Bool);
+                self.emit(Inst::DynDelete { dst, object, name });
                 Some(dst)
             }
             ExprKind::DynCall { callee, name, args } => {
@@ -1086,10 +1116,13 @@ impl<'a> FnBuilder<'a> {
                 let object = self.expr(object).expect("any value");
                 let value = self.expr(value).expect("any value");
                 let name = self.strings.intern(name);
+                let ic = self.strings.n_ics;
+                self.strings.n_ics += 1;
                 self.emit(Inst::DynSet {
                     object,
                     name,
                     value,
+                    ic,
                 });
                 Some(value)
             }
@@ -1578,7 +1611,9 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::DynCall { .. }
         | ExprKind::DynSet { .. }
         | ExprKind::DynIndex { .. }
-        | ExprKind::DynSetIndex { .. } => true,
+        | ExprKind::DynSetIndex { .. }
+        | ExprKind::DynObject(_)
+        | ExprKind::DynDelete { .. } => true,
         ExprKind::BoxValue(e)
         | ExprKind::UnboxValue(e)
         | ExprKind::TypeOf(e)

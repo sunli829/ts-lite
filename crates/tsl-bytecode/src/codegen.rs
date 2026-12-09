@@ -76,6 +76,12 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         globals: prog.globals.clone(),
         init: prog.init.0,
         casts: prog.casts.clone(),
+        key_lists: prog
+            .key_lists
+            .iter()
+            .map(|l| l.iter().map(|k| k.0).collect())
+            .collect(),
+        n_ics: prog.n_ics,
         hosts: prog
             .hosts
             .iter()
@@ -387,7 +393,27 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     s: reg(*src),
                     t: *target,
                 }),
-                Inst::DynGet { dst, object, name } => code.push(Op::DynGet {
+                Inst::DynGet {
+                    dst,
+                    object,
+                    name,
+                    ic,
+                } => code.push(Op::DynGet {
+                    d: reg(*dst),
+                    o: reg(*object),
+                    name: name.0,
+                    ic: *ic,
+                }),
+                Inst::DynObject { dst, keys, values } => {
+                    let args = pool(values, &mut arg_pool);
+                    code.push(Op::DynObject {
+                        d: reg(*dst),
+                        keys: *keys,
+                        args,
+                        n: values.len() as u16,
+                    });
+                }
+                Inst::DynDelete { dst, object, name } => code.push(Op::DynDelete {
                     d: reg(*dst),
                     o: reg(*object),
                     name: name.0,
@@ -426,10 +452,12 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     object,
                     name,
                     value,
+                    ic,
                 } => code.push(Op::DynSet {
                     o: reg(*object),
                     name: name.0,
                     v: reg(*value),
+                    ic: *ic,
                 }),
                 Inst::DynAdd { dst, lhs, rhs } => code.push(Op::DynAdd {
                     d: reg(*dst),

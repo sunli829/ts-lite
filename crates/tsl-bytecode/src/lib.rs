@@ -548,8 +548,23 @@ pub enum Op {
         s: Reg,
         t: u32,
     },
-    /// Property `strings[name]` of an `any` value.
+    /// Property `strings[name]` of an `any` value (inline cache `ic`).
     DynGet {
+        d: Reg,
+        o: Reg,
+        name: u32,
+        ic: u32,
+    },
+    /// A dynamic object: keys `key_lists[keys]`, values in `n` pool
+    /// registers.
+    DynObject {
+        d: Reg,
+        keys: u32,
+        args: u32,
+        n: u16,
+    },
+    /// `delete o.strings[name]`
+    DynDelete {
         d: Reg,
         o: Reg,
         name: u32,
@@ -569,11 +584,12 @@ pub enum Op {
         n: u16,
         name: u32,
     },
-    /// `o.strings[name] = v` on an `any` object.
+    /// `o.strings[name] = v` on an `any` object (inline cache `ic`).
     DynSet {
         o: Reg,
         name: u32,
         v: Reg,
+        ic: u32,
     },
     /// `o[i]` on `any` values.
     DynIndex {
@@ -714,4 +730,8 @@ pub struct Program {
     pub hosts: Vec<HostSig>,
     /// Targets of `CheckedCast`.
     pub casts: Vec<tsl_mir::CastTarget>,
+    /// Property names of dynamic object literals (string indices).
+    pub key_lists: Vec<Vec<u32>>,
+    /// Number of inline cache sites.
+    pub n_ics: u32,
 }

@@ -1251,10 +1251,7 @@ impl Lowerer {
                         self.not_implemented("`void` expressions", u.span);
                         return None;
                     }
-                    o::UnaryOperator::Delete => {
-                        self.not_implemented("`delete`", u.span);
-                        return None;
-                    }
+                    o::UnaryOperator::Delete => UnaryOp::Delete,
                 };
                 ExprKind::Unary {
                     op,

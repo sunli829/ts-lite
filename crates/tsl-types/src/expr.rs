@@ -748,6 +748,38 @@ impl Checker<'_> {
                 let x = self.check_expr(ctx, expr, None);
                 self.type_of(x, span)
             }
+            ast::UnaryOp::Delete => {
+                if let ast::ExprKind::Member {
+                    object,
+                    property,
+                    optional: false,
+                } = &expr.kind
+                {
+                    let obj = self.check_expr(ctx, object, None);
+                    if obj.ty == Ty::Any {
+                        return mk(
+                            ExprKind::DynDelete {
+                                object: Box::new(obj),
+                                name: property.name.clone(),
+                            },
+                            Ty::Bool,
+                            span,
+                        );
+                    }
+                    if obj.ty == Ty::Error {
+                        return error_expr(span);
+                    }
+                }
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::NOT_IMPLEMENTED,
+                        "`delete` is only supported on properties of `any` objects for now",
+                    )
+                    .with_span(span)
+                    .with_help("for an optional property, assign `null` instead"),
+                );
+                error_expr(span)
+            }
             ast::UnaryOp::Not => {
                 let x = self.check_cond(ctx, expr);
                 mk(

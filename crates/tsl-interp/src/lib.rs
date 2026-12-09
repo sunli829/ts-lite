@@ -491,6 +491,7 @@ impl Machine {
     ) -> Self {
         assert_eq!(prog.hosts.len(), hosts.len(), "host functions do not match");
         let mut heap = Heap::new(options.gc);
+        heap.ics = vec![(u32::MAX, 0); prog.n_ics as usize];
         let strings = prog
             .strings
             .iter()
@@ -1458,10 +1459,17 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     Err(e) => fail!(e),
                 }
             }
-            Op::DynGet { d, o, name } => {
+            Op::DynGet { d, o, name, ic } => {
                 // SAFETY: as above.
                 let r = unsafe {
-                    dynamic::dyn_get(heap, prog, first_class, r!(o), &prog.strings[name as usize])
+                    dynamic::dyn_get(
+                        heap,
+                        prog,
+                        first_class,
+                        r!(o),
+                        &prog.strings[name as usize],
+                        ic,
+                    )
                 };
                 match r {
                     Ok(v) => {
@@ -1490,7 +1498,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     Err(e) => fail!(e),
                 }
             }
-            Op::DynSet { o, name, v } => {
+            Op::DynSet { o, name, v, ic } => {
                 // SAFETY: `any` registers hold 0 or live objects.
                 let r = unsafe {
                     dynamic::dyn_set(
@@ -1500,10 +1508,33 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         r!(o),
                         &prog.strings[name as usize],
                         r!(v),
+                        ic,
                     )
                 };
-                if let Err(e) = r {
-                    fail!(e);
+                match r {
+                    Ok(()) => safepoint!(),
+                    Err(e) => fail!(e),
+                }
+            }
+            Op::DynObject { d, keys, args, n } => {
+                let keys: Vec<&str> = prog.key_lists[keys as usize]
+                    .iter()
+                    .map(|k| prog.strings[*k as usize].as_str())
+                    .collect();
+                let values: Vec<Raw> = (0..n as usize)
+                    .map(|i| r!(func.arg_pool[args as usize + i]))
+                    .collect();
+                r!(d) = dynamic::dyn_new(heap, &keys, &values);
+                safepoint!();
+            }
+            Op::DynDelete { d, o, name } => {
+                // SAFETY: as above.
+                match unsafe { dynamic::dyn_delete(heap, r!(o), &prog.strings[name as usize]) } {
+                    Ok(b) => {
+                        set_bool!(d, b);
+                        safepoint!();
+                    }
+                    Err(e) => fail!(e),
                 }
             }
             Op::DynCall { d, args, n, name } => {

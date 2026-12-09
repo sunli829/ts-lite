@@ -493,8 +493,23 @@ pub enum Inst {
         src: Var,
         target: u32,
     },
-    /// Property `name` of an `any` value, as `any`.
+    /// Property `name` of an `any` value, as `any`; `ic` is the site's
+    /// inline cache.
     DynGet {
+        dst: Var,
+        object: Var,
+        name: StrId,
+        ic: u32,
+    },
+    /// A dynamic object with properties `Program::key_lists[keys]`
+    /// (`any` values).
+    DynObject {
+        dst: Var,
+        keys: u32,
+        values: Vec<Var>,
+    },
+    /// `delete object.name` (a boolean).
+    DynDelete {
         dst: Var,
         object: Var,
         name: StrId,
@@ -518,6 +533,7 @@ pub enum Inst {
         object: Var,
         name: StrId,
         value: Var,
+        ic: u32,
     },
     /// `object[index]` on `any` values.
     DynIndex {
@@ -634,4 +650,8 @@ pub struct Program {
     pub hosts: Vec<HostSig>,
     /// Targets of `CheckedCast`.
     pub casts: Vec<CastTarget>,
+    /// Number of inline cache sites (`DynGet` / `DynSet`).
+    pub n_ics: u32,
+    /// Property names of dynamic object literals.
+    pub key_lists: Vec<Vec<StrId>>,
 }
