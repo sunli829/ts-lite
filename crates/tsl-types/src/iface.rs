@@ -393,11 +393,11 @@ impl Checker<'_> {
     ) -> Option<hir::Expr> {
         let members = self.members_of(obj.ty)?;
         let Some(i) = members.methods.iter().position(|m| m.0 == method.name) else {
-            let msg = if members.fields.iter().any(|f| f.0 == method.name) {
-                "calling a field is not implemented yet".to_string()
-            } else {
-                format!("type `{}` has no method `{}`", obj.ty, method.name)
-            };
+            if members.fields.iter().any(|f| f.0 == method.name) {
+                let value = self.iface_field_read(obj, method, span)?;
+                return Some(self.call_value(ctx, value, args, span));
+            }
+            let msg = format!("type `{}` has no method `{}`", obj.ty, method.name);
             self.error(codes::NO_PROPERTY, msg, method.span);
             for a in args {
                 self.check_expr(ctx, a, None);

@@ -483,6 +483,37 @@ pub enum Op {
         method: u16,
         args: u32,
     },
+    BoxNew {
+        d: Reg,
+        is_ref: bool,
+    },
+    BoxGet {
+        d: Reg,
+        b: Reg,
+    },
+    BoxSet {
+        b: Reg,
+        v: Reg,
+    },
+    /// Captured slot `idx` of closure `env`.
+    CapGet {
+        d: Reg,
+        env: Reg,
+        idx: u16,
+    },
+    /// A closure of `func` with `n` captures from the argument pool.
+    NewClo {
+        d: Reg,
+        func: u32,
+        args: u32,
+        n: u16,
+    },
+    /// Calls closure `args[0]` (which is also passed as the first
+    /// argument).
+    CallClo {
+        d: Reg,
+        args: u32,
+    },
     /// Concatenates `n` string registers listed in the argument pool.
     Concat {
         d: Reg,
@@ -541,6 +572,8 @@ pub struct Function {
     pub arg_pool: Vec<Reg>,
     /// Registers that hold heap references: the GC roots of a frame.
     pub ptr_regs: Vec<Reg>,
+    /// For closures: whether each captured slot holds a reference.
+    pub captures: Option<Vec<bool>>,
 }
 
 /// How a class implements an interface.

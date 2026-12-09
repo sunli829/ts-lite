@@ -233,6 +233,19 @@ impl Checker<'_> {
             ast::ExprKind::Call { callee, args } => self.call(ctx, callee, args, span),
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Object(props) => self.object_literal(ctx, props, expected, span),
+            ast::ExprKind::Lambda(lam) => self.check_lambda(ctx, lam, expected),
+            ast::ExprKind::This if ctx.is_lambda => match self.capture(ctx, "this") {
+                Some(i) => self.read_capture(ctx, i, span),
+                None => {
+                    self.error(
+                        codes::NO_THIS,
+                        "`this` can only be used inside methods, constructors and arrow functions \
+                         within them",
+                        span,
+                    );
+                    error_expr(span)
+                }
+            },
             ast::ExprKind::This => match ctx.this_class {
                 Some(c) => mk(
                     ExprKind::Load(Place::Local(hir::LocalId(0))),
@@ -382,11 +395,27 @@ impl Checker<'_> {
 
     fn ident(&mut self, ctx: &mut FnCtx, id: &ast::Ident) -> hir::Expr {
         let span = id.span;
-        match self.lookup(ctx, &id.name) {
+        match self.resolve_name(ctx, &id.name) {
             Some(Binding::Local { id: local, .. }) => {
                 let ty = ctx.locals[local.0 as usize].ty;
                 mk(ExprKind::Load(Place::Local(local)), ty, span)
             }
+            Some(Binding::Captured(i)) => self.read_capture(ctx, i, span),
+            Some(Binding::SelfFn) => match ctx.self_name.as_ref().and_then(|(_, t)| *t) {
+                Some(ty) => mk(ExprKind::Load(Place::Local(hir::LocalId(0))), ty, span),
+                None => {
+                    self.error(
+                        codes::NEEDS_RETURN_TYPE,
+                        format!(
+                            "function `{}` needs an explicit return type to refer to itself",
+                            id.name
+                        ),
+                        span,
+                    );
+                    error_expr(span)
+                }
+            },
+            Some(b @ (Binding::Func(_) | Binding::Host(_))) => self.function_value(b, span),
             Some(Binding::Global { id: global, .. }) => {
                 if ctx.is_init && !ctx.declared_globals[global.0 as usize] {
                     self.error(
@@ -417,14 +446,6 @@ impl Checker<'_> {
                         error_expr(span)
                     }
                 }
-            }
-            Some(Binding::Func(_)) | Some(Binding::Host(_)) => {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    "using a function as a value is not implemented yet",
-                    span,
-                );
-                error_expr(span)
             }
             Some(Binding::Interface(_) | Binding::Alias(_)) => {
                 self.error(
@@ -772,7 +793,12 @@ impl Checker<'_> {
             );
             return None;
         };
-        match self.lookup(ctx, &id.name) {
+        match self.resolve_name(ctx, &id.name) {
+            Some(Binding::Captured(i)) => self.capture_place(ctx, i, id),
+            Some(Binding::SelfFn) => {
+                self.assign_const(id);
+                None
+            }
             Some(Binding::Local { id: local, mutable }) => {
                 if !mutable {
                     self.assign_const(id);
@@ -1079,14 +1105,19 @@ impl Checker<'_> {
             return error_expr(span);
         }
         let ast::ExprKind::Ident(name) = &callee.kind else {
-            self.error(
-                codes::NOT_CALLABLE,
-                "this expression is not callable",
-                callee.span,
-            );
-            return error_expr(span);
+            let value = self.check_expr(ctx, callee, None);
+            return self.call_value(ctx, value, args, span);
         };
-        match self.lookup(ctx, &name.name) {
+        match self.resolve_name(ctx, &name.name) {
+            Some(
+                Binding::Local { .. }
+                | Binding::Global { .. }
+                | Binding::Captured(_)
+                | Binding::SelfFn,
+            ) => {
+                let value = self.ident(ctx, name);
+                self.call_value(ctx, value, args, span)
+            }
             Some(Binding::Func(id)) => {
                 let params = self.funcs[id.0 as usize].params.clone();
                 let args = self.check_args(ctx, &name.name, &params, args, span);
@@ -1113,14 +1144,6 @@ impl Checker<'_> {
                 self.error(
                     codes::NOT_CALLABLE,
                     format!("class `{}` must be called with `new`", name.name),
-                    callee.span,
-                );
-                error_expr(span)
-            }
-            Some(Binding::Local { .. }) | Some(Binding::Global { .. }) => {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    "calling a function value is not implemented yet",
                     callee.span,
                 );
                 error_expr(span)
@@ -1516,11 +1539,11 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let Some(m) = self.classes[class].method(&method.name).cloned() else {
-            let what = if self.classes[class].field(&method.name).is_some() {
-                "calling a field is not implemented yet".to_string()
-            } else {
-                format!("type `{}` has no method `{}`", obj.ty, method.name)
-            };
+            if self.classes[class].field(&method.name).is_some() {
+                let value = self.field_read(ctx, obj, class, method, span);
+                return self.call_value(ctx, value, args, span);
+            }
+            let what = format!("type `{}` has no method `{}`", obj.ty, method.name);
             self.error(codes::NO_PROPERTY, what, method.span);
             for a in args {
                 self.check_expr(ctx, a, None);

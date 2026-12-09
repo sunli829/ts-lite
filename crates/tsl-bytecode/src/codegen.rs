@@ -303,6 +303,45 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         args,
                     });
                 }
+                Inst::BoxNew { dst, is_ref } => code.push(Op::BoxNew {
+                    d: reg(*dst),
+                    is_ref: *is_ref,
+                }),
+                Inst::BoxGet { dst, boxed } => code.push(Op::BoxGet {
+                    d: reg(*dst),
+                    b: reg(*boxed),
+                }),
+                Inst::BoxSet { boxed, value } => code.push(Op::BoxSet {
+                    b: reg(*boxed),
+                    v: reg(*value),
+                }),
+                Inst::CaptureGet { dst, env, index } => code.push(Op::CapGet {
+                    d: reg(*dst),
+                    env: reg(*env),
+                    idx: u16::try_from(*index)
+                        .map_err(|_| CodegenError("too many captured variables".into()))?,
+                }),
+                Inst::NewClosure {
+                    dst,
+                    func,
+                    captures,
+                } => {
+                    let args = pool(captures, &mut arg_pool);
+                    code.push(Op::NewClo {
+                        d: reg(*dst),
+                        func: func.0,
+                        args,
+                        n: u16::try_from(captures.len())
+                            .map_err(|_| CodegenError("too many captured variables".into()))?,
+                    });
+                }
+                Inst::CallClosure { dst, args } => {
+                    let args = pool(args, &mut arg_pool);
+                    code.push(Op::CallClo {
+                        d: dst.map(reg).unwrap_or(NO_REG),
+                        args,
+                    });
+                }
                 Inst::InstanceOf { dst, object, class } => code.push(Op::InstOf {
                     d: reg(*dst),
                     o: reg(*object),
@@ -402,6 +441,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
             .filter(|(_, t)| t.is_ref())
             .map(|(i, _)| i as Reg)
             .collect(),
+        captures: f.captures.clone(),
     })
 }
 

@@ -100,6 +100,11 @@ enum PlaceRef {
         elem: ElemKind,
         ty: MTy,
     },
+    /// A variable stored in a box.
+    Boxed {
+        boxed: Var,
+        ty: MTy,
+    },
     IfaceField {
         object: Var,
         iface: u32,
@@ -191,6 +196,10 @@ struct FnBuilder<'a> {
     blocks: Vec<PartialBlock>,
     cur: BlockId,
     locals: Vec<Var>,
+    /// Which locals live in a box (`locals[i]` is then the box).
+    boxed: Vec<bool>,
+    /// Boxed parameters: (value variable, box variable).
+    boxed_params: Vec<(Var, Var, bool)>,
     /// `label -> (break target, continue target)`.
     jumps: HashMap<LabelId, (BlockId, Option<BlockId>)>,
     _prog: &'a hir::Program,
@@ -210,6 +219,8 @@ impl<'a> FnBuilder<'a> {
             blocks: Vec::new(),
             cur: BlockId(0),
             locals: Vec::new(),
+            boxed: f.locals.iter().map(|l| l.boxed).collect(),
+            boxed_params: Vec::new(),
             jumps: HashMap::new(),
             _prog: prog,
         };
@@ -220,10 +231,18 @@ impl<'a> FnBuilder<'a> {
             debug_assert_eq!(v.0, p.0);
         }
         for (i, l) in f.locals.iter().enumerate() {
-            if i < f.params.len() {
+            let value_ty = mty(l.ty).unwrap_or(MTy::I32);
+            if l.boxed {
+                let boxv = b.new_var(MTy::Ref);
+                if i < f.params.len() {
+                    b.boxed_params
+                        .push((Var(i as u32), boxv, value_ty.is_ref()));
+                }
+                b.locals.push(boxv);
+            } else if i < f.params.len() {
                 b.locals.push(Var(i as u32));
             } else {
-                let v = b.new_var(mty(l.ty).unwrap_or(MTy::I32));
+                let v = b.new_var(value_ty);
                 b.locals.push(v);
             }
         }
@@ -232,6 +251,10 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn build(mut self, f: &hir::Function) -> Function {
+        for (value, boxv, is_ref) in std::mem::take(&mut self.boxed_params) {
+            self.emit(Inst::BoxNew { dst: boxv, is_ref });
+            self.emit(Inst::BoxSet { boxed: boxv, value });
+        }
         self.stmts(&f.body);
         if self.blocks[self.cur.0 as usize].term.is_none() {
             let term = if mty(f.ret).is_none() {
@@ -254,6 +277,11 @@ impl<'a> FnBuilder<'a> {
                     term: b.term.unwrap_or(Terminator::Unreachable),
                 })
                 .collect(),
+            captures: f.captures.as_ref().map(|cs| {
+                cs.iter()
+                    .map(|c| c.boxed || mty(c.ty).is_some_and(|m| m.is_ref()))
+                    .collect()
+            }),
         }
     }
 
@@ -306,7 +334,18 @@ impl<'a> FnBuilder<'a> {
             hir::Stmt::Let { local, init } => {
                 let dst = self.locals[local.0 as usize];
                 if let Some(v) = self.expr(init) {
-                    self.emit(Inst::Copy { dst, src: v });
+                    if self.boxed[local.0 as usize] {
+                        // A fresh box per execution of the declaration (each
+                        // loop iteration gets its own variable).
+                        let is_ref = self.vars[v.0 as usize].is_ref();
+                        self.emit(Inst::BoxNew { dst, is_ref });
+                        self.emit(Inst::BoxSet {
+                            boxed: dst,
+                            value: v,
+                        });
+                    } else {
+                        self.emit(Inst::Copy { dst, src: v });
+                    }
                 }
             }
             hir::Stmt::InitGlobal { global, init } => {
@@ -448,7 +487,9 @@ impl<'a> FnBuilder<'a> {
                     self.konst(Const::Str(id), MTy::Str)
                 }
             }),
-            ExprKind::Load(Place::Local(l)) => Some(self.locals[l.0 as usize]),
+            ExprKind::Load(Place::Local(l)) if !self.boxed[l.0 as usize] => {
+                Some(self.locals[l.0 as usize])
+            }
             ExprKind::Load(place) => {
                 let p = self.place_ref(place, e.ty);
                 Some(self.load(&p))
@@ -714,6 +755,35 @@ impl<'a> FnBuilder<'a> {
                 });
                 Some(dst)
             }
+            ExprKind::Closure { func, captures } => {
+                let refs: Vec<&hir::Expr> = captures.iter().collect();
+                let captures = self.operands(&refs);
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::NewClosure {
+                    dst,
+                    func: FuncId(func.0),
+                    captures,
+                });
+                Some(dst)
+            }
+            ExprKind::BoxOf(l) => Some(self.locals[l.0 as usize]),
+            ExprKind::CaptureBoxOf(i) => {
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::CaptureGet {
+                    dst,
+                    env: Var(0),
+                    index: *i,
+                });
+                Some(dst)
+            }
+            ExprKind::CallClosure { callee, args } => {
+                let mut refs: Vec<&hir::Expr> = vec![callee];
+                refs.extend(args.iter());
+                let args = self.operands(&refs);
+                let dst = ty.map(|t| self.new_var(t));
+                self.emit(Inst::CallClosure { dst, args });
+                dst
+            }
             ExprKind::CallIface {
                 iface,
                 method,
@@ -780,7 +850,29 @@ impl<'a> FnBuilder<'a> {
     fn place_ref(&mut self, place: &Place, ty: Ty) -> PlaceRef {
         let m = mty(ty).expect("place value");
         match place {
+            Place::Local(l) if self.boxed[l.0 as usize] => PlaceRef::Boxed {
+                boxed: self.locals[l.0 as usize],
+                ty: m,
+            },
             Place::Local(l) => PlaceRef::Local(self.locals[l.0 as usize]),
+            Place::Capture(i) => {
+                let dst = self.new_var(m);
+                self.emit(Inst::CaptureGet {
+                    dst,
+                    env: Var(0),
+                    index: *i,
+                });
+                PlaceRef::Local(dst)
+            }
+            Place::CaptureBox(i) => {
+                let boxed = self.new_var(MTy::Ref);
+                self.emit(Inst::CaptureGet {
+                    dst: boxed,
+                    env: Var(0),
+                    index: *i,
+                });
+                PlaceRef::Boxed { boxed, ty: m }
+            }
             Place::Global(g) => PlaceRef::Global(g.0, m),
             Place::Elem { array, index } => {
                 let vs = self.operands(&[array, index]);
@@ -871,6 +963,11 @@ impl<'a> FnBuilder<'a> {
                 });
                 dst
             }
+            PlaceRef::Boxed { boxed, ty } => {
+                let dst = self.new_var(ty);
+                self.emit(Inst::BoxGet { dst, boxed });
+                dst
+            }
             PlaceRef::IfaceField {
                 object,
                 iface,
@@ -912,6 +1009,7 @@ impl<'a> FnBuilder<'a> {
                 value: v,
                 elem,
             }),
+            PlaceRef::Boxed { boxed, .. } => self.emit(Inst::BoxSet { boxed, value: v }),
             PlaceRef::IfaceField {
                 object,
                 iface,
@@ -1061,7 +1159,14 @@ impl<'a> FnBuilder<'a> {
 
 fn has_side_effects(e: &hir::Expr) -> bool {
     match &e.kind {
-        ExprKind::Const(_) | ExprKind::Load(Place::Local(_) | Place::Global(_)) => false,
+        ExprKind::Const(_)
+        | ExprKind::Load(
+            Place::Local(_) | Place::Global(_) | Place::Capture(_) | Place::CaptureBox(_),
+        )
+        | ExprKind::BoxOf(_)
+        | ExprKind::CaptureBoxOf(_) => false,
+        ExprKind::Closure { captures, .. } => captures.iter().any(has_side_effects),
+        ExprKind::CallClosure { .. } => true,
         ExprKind::Load(Place::Elem { array, index }) => {
             has_side_effects(array) || has_side_effects(index)
         }

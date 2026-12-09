@@ -1,0 +1,43 @@
+error[TSL1008]: parameter `x` needs a type annotation
+ --> closures.ts:1:12
+  |
+1 | const f = (x) => x;
+  |            ^
+  |
+  = help: implicit `any` is not supported; write the type, or `any` explicitly
+
+error[TSL2001]: expected `(number) => number`, found `(string) => number`
+ --> closures.ts:2:34
+  |
+2 | const g: (x: number) => number = (x: string) => 1;
+  |                                  ^^^^^^^^^^^^^^^^
+
+error[TSL2001]: expected `string`, found `number`
+ --> closures.ts:4:19
+  |
+4 | const s: string = h();
+  |                   ^^^
+
+error[TSL2005]: a value of type `number` is not callable
+ --> closures.ts:6:1
+  |
+6 | n(1);
+  | ^
+
+error[TSL2007]: function `self` needs an explicit return type to refer to itself
+ --> closures.ts:9:12
+  |
+9 |     return self();
+  |            ^^^^
+
+error[TSL3001]: cannot assign to `c` because it is a constant
+  --> closures.ts:15:5
+   |
+15 |     c = 2;
+   |     ^
+
+error[TSL2001]: expected `(i32) => void`, found `(i32, i32) => void`
+  --> closures.ts:18:33
+   |
+18 | const wrong: (a: i32) => void = (a: i32, b: i32) => {};
+   |                                 ^^^^^^^^^^^^^^^^^^^^^^

@@ -126,11 +126,23 @@ pub struct Global {
 #[derive(Debug, Clone)]
 pub struct Function {
     pub name: String,
+    /// For closures, `params[0]` is the closure object itself, which holds
+    /// the captured values (see `captures`).
     pub params: Vec<LocalId>,
     pub ret: Ty,
     pub locals: Vec<Local>,
     pub body: Vec<Stmt>,
     pub span: Span,
+    /// `Some` for closures: what the closure object captures.
+    pub captures: Option<Vec<Capture>>,
+}
+
+/// A value captured by a closure: a copy of an immutable variable, or the
+/// box of a mutable one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capture {
+    pub ty: Ty,
+    pub boxed: bool,
 }
 
 impl Function {
@@ -143,6 +155,9 @@ impl Function {
 pub struct Local {
     pub name: String,
     pub ty: Ty,
+    /// Captured by a closure and assigned somewhere: stored in a heap box
+    /// shared with the closures.
+    pub boxed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -227,6 +242,10 @@ pub enum Place {
         iface: IfaceId,
         member: u32,
     },
+    /// Inside a closure: captured value `index` (read only).
+    Capture(u32),
+    /// Inside a closure: the variable in captured box `index`.
+    CaptureBox(u32),
 }
 
 /// The operator of a compound assignment.
@@ -380,6 +399,21 @@ pub enum ExprKind {
     CallIface {
         iface: IfaceId,
         method: u32,
+        args: Vec<Expr>,
+    },
+    /// Creates a closure of `func` holding `captures` (values, or boxes
+    /// for boxed captures; see [`Function::captures`]).
+    Closure {
+        func: FuncId,
+        captures: Vec<Expr>,
+    },
+    /// The box of a boxed local (to capture it).
+    BoxOf(LocalId),
+    /// Inside a closure: captured box `index` itself (to capture it again).
+    CaptureBoxOf(u32),
+    /// Calls a function value.
+    CallClosure {
+        callee: Box<Expr>,
         args: Vec<Expr>,
     },
     /// An object literal: a new object of (anonymous) class `class`; the

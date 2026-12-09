@@ -89,6 +89,8 @@ pub struct Heap {
     array_ty: tsl_gc::TypeId,
     leaf_buffer_ty: tsl_gc::TypeId,
     ref_buffer_ty: tsl_gc::TypeId,
+    leaf_box_ty: tsl_gc::TypeId,
+    ref_box_ty: tsl_gc::TypeId,
 }
 
 impl Default for Heap {
@@ -106,12 +108,16 @@ impl Heap {
         let ref_buffer_ty = gc.register_type(tsl_gc::Trace::Slots {
             start: tsl_gc::HEADER_SIZE as u32,
         });
+        let leaf_box_ty = gc.register_type(tsl_gc::Trace::Leaf);
+        let ref_box_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
         Self {
             gc,
             str_ty,
             array_ty,
             leaf_buffer_ty,
             ref_buffer_ty,
+            leaf_box_ty,
+            ref_box_ty,
         }
     }
 
@@ -146,6 +152,22 @@ impl Heap {
         self.gc.alloc(ty, size as usize, 0).as_ptr() as Raw
     }
 
+    /// Allocates a zeroed object with `aux` in its header.
+    pub fn alloc_object_aux(&mut self, ty: tsl_gc::TypeId, size: u32, aux: u32) -> Raw {
+        self.gc.alloc(ty, size as usize, aux).as_ptr() as Raw
+    }
+
+    /// Allocates a box: a 16-byte object whose slot at offset 8 holds one
+    /// raw value.
+    pub fn alloc_box(&mut self, is_ref: bool) -> Raw {
+        let ty = if is_ref {
+            self.ref_box_ty
+        } else {
+            self.leaf_box_ty
+        };
+        self.gc.alloc(ty, 16, 0).as_ptr() as Raw
+    }
+
     /// Whether the caller should collect at its next safepoint.
     pub fn should_collect(&self) -> bool {
         self.gc.should_collect()
@@ -169,6 +191,16 @@ impl Heap {
 pub unsafe fn type_id_of(raw: Raw) -> u32 {
     // SAFETY: guaranteed by the caller.
     unsafe { (*(raw as *const tsl_gc::ObjHeader)).type_id }
+}
+
+/// The `aux` field of an object's header.
+///
+/// # Safety
+///
+/// `raw` must be a live object of a [`Heap`].
+pub unsafe fn aux_of(raw: Raw) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { (*(raw as *const tsl_gc::ObjHeader)).aux }
 }
 
 /// Reads a string reference.

@@ -457,10 +457,12 @@ impl Checker<'_> {
         let mut locals = vec![hir::Local {
             name: "this".into(),
             ty: self.classes[class].ty,
+            boxed: false,
         }];
         locals.extend(params.iter().map(|&ty| hir::Local {
             name: "_".into(),
             ty,
+            boxed: false,
         }));
         let f = hir::Function {
             name: info.name.clone(),
@@ -469,6 +471,7 @@ impl Checker<'_> {
             locals,
             body: Vec::new(),
             span: Span::default(),
+            captures: None,
         };
         let info = &mut self.funcs[func.0 as usize];
         info.hir = Some(f);
@@ -540,6 +543,10 @@ impl Checker<'_> {
         let decl = self.class_decl(class).clone();
         let mut ctx = self.method_ctx(Some(class), Some(class), RetMode::Known(Ty::Void));
         ctx.in_ctor = true;
+        if let Some(c) = &decl.ctor {
+            let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
+            ctx.boxed_names = crate::closure::boxed_names(&params, &c.body.stmts);
+        }
         let param_tys = self.funcs[func.0 as usize].params.clone();
         let mut params = vec![hir::LocalId(0)];
         let param_names: Vec<ast::Ident> = match &decl.ctor {
@@ -676,6 +683,7 @@ impl Checker<'_> {
             locals: ctx.locals,
             body,
             span: decl.span,
+            captures: None,
         }
     }
 

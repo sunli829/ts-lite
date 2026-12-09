@@ -5,8 +5,8 @@
 
 use tsl_bytecode::{ConvOp, Op, Program, Reg, NO_REG};
 use tsl_runtime::{
-    array_get, array_len, array_pop, array_set, num, str_ref, type_id_of, ElemLayout, ErrorKind,
-    GcConfig, Heap, Raw, RuntimeError,
+    array_get, array_len, array_pop, array_set, aux_of, num, str_ref, type_id_of, ElemLayout,
+    ErrorKind, GcConfig, Heap, Raw, RuntimeError,
 };
 
 /// Maximum number of nested TypeScript calls.
@@ -67,6 +67,8 @@ pub struct Machine {
     class_types: Vec<tsl_runtime::GcTypeId>,
     /// GC type id of the first class; class `i` has id `first_class + i`.
     first_class: u32,
+    /// GC type of each closure function's closure objects.
+    closure_types: Vec<Option<tsl_runtime::GcTypeId>>,
 }
 
 impl Machine {
@@ -93,6 +95,21 @@ impl Machine {
             .map(|c| heap.register_class(&c.ptr_offsets))
             .collect();
         let first_class = class_types.first().map(|t| t.0).unwrap_or(0);
+        let closure_types = prog
+            .funcs
+            .iter()
+            .map(|f| {
+                f.captures.as_ref().map(|caps| {
+                    let offsets: Vec<u32> = caps
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| **r)
+                        .map(|(i, _)| 8 + 8 * i as u32)
+                        .collect();
+                    heap.register_class(&offsets)
+                })
+            })
+            .collect();
         debug_assert!(class_types
             .iter()
             .enumerate()
@@ -108,6 +125,7 @@ impl Machine {
             gc_stress: options.gc_stress,
             class_types,
             first_class,
+            closure_types,
         }
     }
 
@@ -150,6 +168,7 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
         gc_stress,
         class_types,
         first_class,
+        closure_types,
     } = m;
     let first_class = *first_class;
     let prog: &Program = prog;
@@ -594,6 +613,37 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                     fail!(no_itable());
                 };
                 let callee = t.methods[method as usize];
+                enter!(d, callee, args)
+            }
+            Op::BoxNew { d, is_ref } => {
+                r!(d) = heap.alloc_box(is_ref);
+                safepoint!();
+            }
+            // SAFETY (boxes and closures): reference registers hold live
+            // objects of `heap` of the kind the compiler expects.
+            Op::BoxGet { d, b } => r!(d) = unsafe { field::<u64>(r!(b), 8) },
+            Op::BoxSet { b, v } => unsafe { set_field::<u64>(r!(b), 8, r!(v)) },
+            Op::CapGet { d, env, idx } => {
+                r!(d) = unsafe { field::<u64>(r!(env), 8 + 8 * idx) };
+            }
+            Op::NewClo {
+                d,
+                func: f,
+                args,
+                n,
+            } => {
+                let ty = closure_types[f as usize].expect("closure function");
+                let obj = heap.alloc_object_aux(ty, 8 + 8 * n as u32, f);
+                for k in 0..n as usize {
+                    let v = r!(func.arg_pool[args as usize + k]);
+                    unsafe { set_field::<u64>(obj, 8 + 8 * k as u16, v) };
+                }
+                r!(d) = obj;
+                safepoint!();
+            }
+            Op::CallClo { d, args } => {
+                let closure = r!(func.arg_pool[args as usize]);
+                let callee = unsafe { aux_of(closure) };
                 enter!(d, callee, args)
             }
             Op::InstOf { d, o, class } => {

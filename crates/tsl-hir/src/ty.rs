@@ -43,6 +43,8 @@ pub enum TyKind {
     Interface(ClassUid),
     /// An object type literal: properties sorted by name. Structural.
     Object(Vec<(String, Ty)>),
+    /// A function type: parameters and return type.
+    Func(Vec<Ty>, Ty),
 }
 
 /// Process-wide unique identity of a class declaration.
@@ -144,6 +146,18 @@ impl Ty {
         Ty::intern(TyKind::Object(fields))
     }
 
+    pub fn func(params: Vec<Ty>, ret: Ty) -> Ty {
+        Ty::intern(TyKind::Func(params, ret))
+    }
+
+    /// Parameters and return type of a function type.
+    pub fn signature(self) -> Option<(Vec<Ty>, Ty)> {
+        match self.kind() {
+            TyKind::Func(p, r) => Some((p, r)),
+            _ => None,
+        }
+    }
+
     /// Whether compatibility with this type is structural (interfaces and
     /// object types).
     pub fn is_structural(self) -> bool {
@@ -187,7 +201,11 @@ impl Ty {
         self == Ty::Str
             || matches!(
                 self.kind(),
-                TyKind::Array(_) | TyKind::Class(_) | TyKind::Interface(_) | TyKind::Object(_)
+                TyKind::Array(_)
+                    | TyKind::Class(_)
+                    | TyKind::Interface(_)
+                    | TyKind::Object(_)
+                    | TyKind::Func(..)
             )
     }
 
@@ -236,6 +254,16 @@ impl fmt::Display for Ty {
                 let name =
                     interner().read().expect("type interner").class_names[c.0 as usize].clone();
                 f.write_str(&name)
+            }
+            TyKind::Func(params, ret) => {
+                f.write_str("(")?;
+                for (i, p) in params.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, ") => {ret}")
             }
             TyKind::Object(fields) => {
                 f.write_str("{ ")?;

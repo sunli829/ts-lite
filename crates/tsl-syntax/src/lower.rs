@@ -592,6 +592,34 @@ impl Lowerer {
                 }
             }
             o::TSType::TSParenthesizedType(p) => self.type_expr(&p.type_annotation),
+            o::TSType::TSFunctionType(f) => {
+                if f.type_parameters.is_some() || f.this_param.is_some() {
+                    self.not_implemented("generic function types", f.span);
+                    return None;
+                }
+                let params = self.params(&f.params)?;
+                let mut tys = Vec::new();
+                for p in params {
+                    match p.ty {
+                        Some(t) => tys.push(t),
+                        None => {
+                            self.unsupported(
+                                codes::IMPLICIT_ANY,
+                                "a parameter of a function type needs a type annotation",
+                                "write the type",
+                                p.span.into_oxc(),
+                            );
+                            return None;
+                        }
+                    }
+                }
+                let ret = self.type_expr(&f.return_type.type_annotation)?;
+                Some(TypeExpr::Func {
+                    params: tys,
+                    ret: Box::new(ret),
+                    span: self.span(f.span),
+                })
+            }
             o::TSType::TSTypeLiteral(l) => {
                 let members = self.member_sigs(&l.members)?;
                 Some(TypeExpr::Object(members, self.span(l.span)))
@@ -743,10 +771,10 @@ impl Lowerer {
                 );
                 return;
             }
-            o::Statement::FunctionDeclaration(f) => {
-                self.not_implemented("nested function declarations", f.span);
-                return;
-            }
+            o::Statement::FunctionDeclaration(f) => match self.function(f, false) {
+                Some(f) => StmtKind::Function(f),
+                None => return,
+            },
             o::Statement::ClassDeclaration(c) => {
                 if !c.decorators.is_empty() {
                     self.unsupported(
@@ -1219,12 +1247,59 @@ impl Lowerer {
             }
             o::Expression::ComputedMemberExpression(m) => return self.computed_member(m),
             o::Expression::ArrowFunctionExpression(a) => {
-                self.not_implemented("arrow functions", a.span);
-                return None;
+                if a.r#async || a.type_parameters.is_some() {
+                    self.not_implemented("async or generic arrow functions", a.span);
+                    return None;
+                }
+                let params = self.params(&a.params)?;
+                let ret = match &a.return_type {
+                    Some(t) => Some(self.type_expr(&t.type_annotation)?),
+                    None => None,
+                };
+                let body = match &a.body {
+                    o::ArrowFunctionBody::FunctionBody(b) => {
+                        LambdaBody::Block(self.function_body(b))
+                    }
+                    other => LambdaBody::Expr(Box::new(self.expr(other.to_expression())?)),
+                };
+                ExprKind::Lambda(Box::new(Lambda {
+                    name: None,
+                    params,
+                    ret,
+                    body,
+                    is_arrow: true,
+                    span,
+                }))
             }
             o::Expression::FunctionExpression(f) => {
-                self.not_implemented("function expressions", f.span);
-                return None;
+                if f.generator || f.r#async || f.type_parameters.is_some() || f.this_param.is_some()
+                {
+                    self.not_implemented(
+                        "generator, async, generic or `this`-typed function expressions",
+                        f.span,
+                    );
+                    return None;
+                }
+                let params = self.params(&f.params)?;
+                let ret = match &f.return_type {
+                    Some(t) => Some(self.type_expr(&t.type_annotation)?),
+                    None => None,
+                };
+                let Some(body) = &f.body else {
+                    self.not_implemented("function expressions without a body", f.span);
+                    return None;
+                };
+                ExprKind::Lambda(Box::new(Lambda {
+                    name: f
+                        .id
+                        .as_ref()
+                        .map(|id| self.ident(id.name.as_str(), id.span)),
+                    params,
+                    ret,
+                    body: LambdaBody::Block(self.function_body(body)),
+                    is_arrow: false,
+                    span,
+                }))
             }
             o::Expression::ClassExpression(c) => {
                 self.not_implemented("classes", c.span);
@@ -1382,5 +1457,15 @@ fn access(a: Option<o::TSAccessibility>) -> Access {
         Some(o::TSAccessibility::Private) => Access::Private,
         Some(o::TSAccessibility::Protected) => Access::Protected,
         _ => Access::Public,
+    }
+}
+
+trait IntoOxcSpan {
+    fn into_oxc(self) -> oxc_span::Span;
+}
+
+impl IntoOxcSpan for Span {
+    fn into_oxc(self) -> oxc_span::Span {
+        oxc_span::Span::new(self.start, self.end)
     }
 }

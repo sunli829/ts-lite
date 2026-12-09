@@ -147,6 +147,12 @@ pub enum TypeExpr {
     },
     /// `{ x: number; f(a: i32): void }`
     Object(Vec<MemberSig>, Span),
+    /// `(a: A, b: B) => R`
+    Func {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+        span: Span,
+    },
 }
 
 impl TypeExpr {
@@ -155,7 +161,8 @@ impl TypeExpr {
             TypeExpr::Named(id) => id.span,
             TypeExpr::Array(_, span)
             | TypeExpr::Generic { span, .. }
-            | TypeExpr::Object(_, span) => *span,
+            | TypeExpr::Object(_, span)
+            | TypeExpr::Func { span, .. } => *span,
         }
     }
 }
@@ -214,6 +221,8 @@ pub enum StmtKind {
         label: Ident,
         body: Box<Stmt>,
     },
+    /// A function declared inside a block or function.
+    Function(FnDecl),
     /// `for (const name of iterable) body`
     ForOf {
         kind: LetKind,
@@ -394,4 +403,24 @@ pub enum ExprKind {
         expr: Box<Expr>,
         class: Ident,
     },
+    /// An arrow function or function expression.
+    Lambda(Box<Lambda>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lambda {
+    /// The name of a named function expression (usable for recursion).
+    pub name: Option<Ident>,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub body: LambdaBody,
+    /// Arrow functions use the `this` of the enclosing code.
+    pub is_arrow: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LambdaBody {
+    Expr(Box<Expr>),
+    Block(Block),
 }

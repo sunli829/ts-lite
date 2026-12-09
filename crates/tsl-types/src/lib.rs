@@ -6,10 +6,11 @@
 //! implicit, numeric literals take their type from context.
 
 mod class;
+mod closure;
 mod expr;
 mod iface;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use class::ClassInfo;
 use iface::IfaceInfo;
@@ -51,6 +52,11 @@ enum Binding {
     Interface(usize),
     /// A type alias (module item index).
     Alias(usize),
+    /// Inside a closure: captured variable `index`.
+    Captured(u32),
+    /// Inside a named function expression or nested function: the
+    /// function itself (the closure object, local 0).
+    SelfFn,
 }
 
 /// Where a function's body comes from.
@@ -110,6 +116,10 @@ struct Checker<'a> {
     used_ifaces: Vec<Ty>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
+    /// Contexts of the functions enclosing the closure being checked.
+    outer: Vec<FnCtx>,
+    /// Adapters that make top-level and host functions usable as values.
+    adapters: HashMap<(u8, u32), FuncId>,
     globals: Vec<GlobalInfo>,
     module_scope: HashMap<String, Binding>,
     init: Option<hir::Function>,
@@ -150,6 +160,15 @@ struct FnCtx {
     /// In a derived constructor: the field setup to emit right after
     /// `super(...)`; `None` once `super` has been called.
     pending_setup: Option<Vec<hir::Stmt>>,
+    /// Checking a closure (local 0 is the closure object).
+    is_lambda: bool,
+    /// An arrow function: `this` is captured from the enclosing code.
+    lexical_this: bool,
+    captures: Vec<closure::CaptureInfo>,
+    /// Names of locals that must be boxed (see `closure::boxed_names`).
+    boxed_names: HashSet<String>,
+    /// The function's own name and type, for recursion.
+    self_name: Option<(String, Option<Ty>)>,
 }
 
 impl FnCtx {
@@ -167,6 +186,11 @@ impl FnCtx {
             in_ctor: false,
             ctor_body_depth: 0,
             pending_setup: None,
+            is_lambda: false,
+            lexical_this: false,
+            captures: Vec::new(),
+            boxed_names: HashSet::new(),
+            self_name: None,
         }
     }
 
@@ -174,6 +198,7 @@ impl FnCtx {
         self.locals.push(hir::Local {
             name: name.to_string(),
             ty,
+            boxed: self.boxed_names.contains(name),
         });
         LocalId(self.locals.len() as u32 - 1)
     }
@@ -192,6 +217,8 @@ impl<'a> Checker<'a> {
             resolving_aliases: Vec::new(),
             used_ifaces: Vec::new(),
             shape_classes: HashMap::new(),
+            outer: Vec::new(),
+            adapters: HashMap::new(),
             globals: Vec::new(),
             module_scope: HashMap::new(),
             init: None,
@@ -215,6 +242,11 @@ impl<'a> Checker<'a> {
             ast::TypeExpr::Named(id) => id,
             ast::TypeExpr::Array(elem, _) => return self.array_type(elem),
             ast::TypeExpr::Object(members, span) => return self.object_type(members, *span),
+            ast::TypeExpr::Func { params, ret, .. } => {
+                let ps = params.iter().map(|p| self.resolve_type(p)).collect();
+                let r = self.resolve_type(ret);
+                return Ty::func(ps, r);
+            }
             ast::TypeExpr::Generic { name, args, span } => {
                 if name.name == "Array" && args.len() == 1 {
                     return self.array_type(&args[0]);
@@ -394,6 +426,15 @@ impl<'a> Checker<'a> {
     fn check_init(&mut self) {
         let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
         let module = self.module;
+        let top: Vec<ast::Stmt> = module
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                ast::Item::Stmt(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        ctx.boxed_names = closure::boxed_names(&[], &top);
         let mut body = Vec::new();
         let mut next_global = 0u32;
         for item in &module.items {
@@ -439,6 +480,7 @@ impl<'a> Checker<'a> {
             locals: ctx.locals,
             body,
             span: Span::default(),
+            captures: None,
         });
     }
 
@@ -570,6 +612,7 @@ impl<'a> Checker<'a> {
             None => RetMode::Infer(None),
         };
         let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
+        ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
         let mut params: Vec<LocalId> = if this_class.is_some() {
             vec![LocalId(0)]
         } else {
@@ -620,6 +663,7 @@ impl<'a> Checker<'a> {
             locals: ctx.locals,
             body,
             span: fspan,
+            captures: None,
         });
     }
 
@@ -830,6 +874,7 @@ impl<'a> Checker<'a> {
                 };
                 out.push(self.for_of(ctx, labels, *kind, name, it, elem_ty, body, stmt.span));
             }
+            ast::StmtKind::Function(f) => self.check_nested_fn(ctx, f, out),
             ast::StmtKind::Empty => {}
         }
     }
@@ -1131,6 +1176,7 @@ impl<'a> Checker<'a> {
                 locals: Vec::new(),
                 body: Vec::new(),
                 span: Span::default(),
+                captures: None,
             }));
         }
         let init = FuncId(funcs.len() as u32);

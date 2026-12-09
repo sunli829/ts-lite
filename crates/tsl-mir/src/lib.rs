@@ -331,6 +331,37 @@ pub enum Inst {
         method: u32,
         args: Vec<Var>,
     },
+    /// A new box (a one-slot heap cell for a captured mutable variable).
+    BoxNew {
+        dst: Var,
+        is_ref: bool,
+    },
+    BoxGet {
+        dst: Var,
+        boxed: Var,
+    },
+    BoxSet {
+        boxed: Var,
+        value: Var,
+    },
+    /// Captured value `index` of closure object `env`.
+    CaptureGet {
+        dst: Var,
+        env: Var,
+        index: u32,
+    },
+    /// A closure of `func` holding `captures`.
+    NewClosure {
+        dst: Var,
+        func: FuncId,
+        captures: Vec<Var>,
+    },
+    /// Calls the function of closure `args[0]`, passing the closure as the
+    /// first argument.
+    CallClosure {
+        dst: Option<Var>,
+        args: Vec<Var>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -361,6 +392,8 @@ pub struct Function {
     pub vars: Vec<MTy>,
     /// `blocks[0]` is the entry block.
     pub blocks: Vec<Block>,
+    /// For closures: whether each captured slot holds a reference.
+    pub captures: Option<Vec<bool>>,
 }
 
 /// How objects of `class` implement interface `iface`.
