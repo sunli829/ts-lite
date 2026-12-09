@@ -347,6 +347,22 @@ pub enum Op {
         d: Reg,
         s: Reg,
     },
+    StrLen {
+        d: Reg,
+        s: Reg,
+    },
+    /// `d = s[i]` with an `i32` index.
+    StrByte {
+        d: Reg,
+        s: Reg,
+        i: Reg,
+    },
+    /// `d = s[i]` with a `number` index (must be an integer).
+    StrByteF64 {
+        d: Reg,
+        s: Reg,
+        i: Reg,
+    },
     /// Concatenates `n` string registers listed in the argument pool.
     Concat {
         d: Reg,
@@ -403,6 +419,8 @@ pub struct Function {
     pub code: Vec<Op>,
     /// Argument registers of calls, host calls and concatenations.
     pub arg_pool: Vec<Reg>,
+    /// Registers that hold heap references: the GC roots of a frame.
+    pub ptr_regs: Vec<Reg>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

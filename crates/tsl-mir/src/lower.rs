@@ -482,7 +482,25 @@ impl<'a> FnBuilder<'a> {
                 self.switch_to(join);
                 dst
             }
+            ExprKind::StrLen(s) => Some(self.str_len(s)),
+            ExprKind::StrByte { string, index } => {
+                let vs = self.operands(&[string, index]);
+                let dst = self.new_var(MTy::I32);
+                self.emit(Inst::StrByte {
+                    dst,
+                    string: vs[0],
+                    index: vs[1],
+                });
+                Some(dst)
+            }
         }
+    }
+
+    fn str_len(&mut self, s: &hir::Expr) -> Var {
+        let string = self.expr(s).expect("string value");
+        let dst = self.new_var(MTy::I32);
+        self.emit(Inst::StrLen { dst, string });
+        dst
     }
 
     fn store(&mut self, place: Place, v: Var) {
@@ -642,7 +660,10 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Compare { lhs, rhs, .. }
         | ExprKind::Logical { lhs, rhs, .. } => has_side_effects(lhs) || has_side_effects(rhs),
-        ExprKind::Unary { expr, .. } | ExprKind::Convert(expr) => has_side_effects(expr),
+        ExprKind::Unary { expr, .. } | ExprKind::Convert(expr) | ExprKind::StrLen(expr) => {
+            has_side_effects(expr)
+        }
+        ExprKind::StrByte { string, index } => has_side_effects(string) || has_side_effects(index),
         ExprKind::Concat(parts) => parts.iter().any(has_side_effects),
         ExprKind::Cond { cond, then, else_ } => {
             has_side_effects(cond) || has_side_effects(then) || has_side_effects(else_)

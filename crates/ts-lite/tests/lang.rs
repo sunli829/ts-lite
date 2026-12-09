@@ -2,7 +2,9 @@
 //!
 //! * `tests/run/*.ts`: the program is run with a `print(s: string)` host
 //!   function; its output (plus an `uncaught ...` line for a runtime error)
-//!   must equal `*.out`.
+//!   must equal `*.out`. Every program runs twice, the second time with
+//!   `gc_stress` (a collection after every allocation); both runs must print
+//!   the same.
 //! * `tests/check/*.ts`: the program must fail to compile; the rendered
 //!   diagnostics must equal `*.err`.
 //!
@@ -15,7 +17,7 @@ use std::{
     rc::Rc,
 };
 
-use ts_lite::{Error, Type, Vm};
+use ts_lite::{Error, Type, Vm, VmConfig};
 
 fn tests_dir(kind: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -39,10 +41,25 @@ fn file_name(path: &Path) -> String {
 }
 
 fn run_case(path: &Path) -> String {
+    let normal = run_with(path, VmConfig::default());
+    let stressed = run_with(
+        path,
+        VmConfig {
+            gc_stress: true,
+            ..VmConfig::default()
+        },
+    );
+    if normal != stressed {
+        return format!("{normal}\n--- differs under gc_stress:\n{stressed}");
+    }
+    normal
+}
+
+fn run_with(path: &Path, config: VmConfig) -> String {
     let source = fs::read_to_string(path).expect("read test");
     let out = Rc::new(RefCell::new(String::new()));
     let sink = out.clone();
-    let mut vm = Vm::new();
+    let mut vm = Vm::with_config(config);
     vm.register_fn("print", &[Type::Str], Type::Void, move |cx, args| {
         let mut o = sink.borrow_mut();
         o.push_str(cx.str(args[0]));

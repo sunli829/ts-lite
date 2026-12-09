@@ -203,6 +203,50 @@ impl Checker<'_> {
                 )
             }
             ast::ExprKind::Call { callee, args } => self.call(ctx, callee, args, span),
+            ast::ExprKind::Member { object, property } => {
+                let obj = self.check_expr(ctx, object, None);
+                match (obj.ty, property.name.as_str()) {
+                    (Ty::Error, _) => error_expr(span),
+                    (Ty::Str, "length") => mk(ExprKind::StrLen(Box::new(obj)), Ty::I32, span),
+                    (t, name) => {
+                        self.error(
+                            codes::NO_PROPERTY,
+                            format!("type `{t}` has no property `{name}`"),
+                            property.span,
+                        );
+                        error_expr(span)
+                    }
+                }
+            }
+            ast::ExprKind::Index { object, index } => {
+                let obj = self.check_expr(ctx, object, None);
+                let idx = self.check_expr(ctx, index, Some(Ty::I32));
+                match obj.ty {
+                    Ty::Error => error_expr(span),
+                    Ty::Str => {
+                        let idx = match idx.ty {
+                            Ty::F64 | Ty::Error => idx,
+                            _ => self.coerce(idx, Ty::I32),
+                        };
+                        mk(
+                            ExprKind::StrByte {
+                                string: Box::new(obj),
+                                index: Box::new(idx),
+                            },
+                            Ty::U8,
+                            span,
+                        )
+                    }
+                    t => {
+                        self.error(
+                            codes::NOT_INDEXABLE,
+                            format!("a value of type `{t}` cannot be indexed"),
+                            object.span,
+                        );
+                        error_expr(span)
+                    }
+                }
+            }
         }
     }
 

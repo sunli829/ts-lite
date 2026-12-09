@@ -27,8 +27,8 @@ use tsl_driver::ExportInfo;
 use tsl_hir::HostSig;
 pub use tsl_hir::Ty as Type;
 use tsl_interp::Machine;
-pub use tsl_interp::{HostCx, HostFn};
-pub use tsl_runtime::{ErrorKind, Raw, RuntimeError};
+pub use tsl_interp::{HostCx, HostFn, Options as VmConfig};
+pub use tsl_runtime::{ErrorKind, GcConfig, GcStats, Raw, RuntimeError};
 pub use value::{Args, Ret, TsValue};
 
 /// Errors returned by the embedding API.
@@ -78,6 +78,7 @@ pub struct Vm {
     machine: Option<Machine>,
     exports: HashMap<String, ExportInfo>,
     warnings: Diagnostics,
+    config: VmConfig,
 }
 
 impl Default for Vm {
@@ -88,6 +89,10 @@ impl Default for Vm {
 
 impl Vm {
     pub fn new() -> Self {
+        Self::with_config(VmConfig::default())
+    }
+
+    pub fn with_config(config: VmConfig) -> Self {
         Self {
             sources: SourceMap::new(),
             host_sigs: Vec::new(),
@@ -95,7 +100,17 @@ impl Vm {
             machine: None,
             exports: HashMap::new(),
             warnings: Diagnostics::new(),
+            config,
         }
+    }
+
+    /// Statistics of the garbage collector (all zero before a module is
+    /// loaded).
+    pub fn gc_stats(&self) -> GcStats {
+        self.machine
+            .as_ref()
+            .map(|m| m.gc_stats())
+            .unwrap_or_default()
     }
 
     /// Registers a Rust function that TypeScript code can call by `name`.
@@ -143,7 +158,9 @@ impl Vm {
             .collect();
         self.warnings = compiled.warnings;
         let hosts = std::mem::take(&mut self.host_fns);
-        let machine = self.machine.insert(Machine::new(compiled.bytecode, hosts));
+        let machine = self
+            .machine
+            .insert(Machine::new(compiled.bytecode, hosts, self.config));
         machine.run_init()?;
         Ok(())
     }

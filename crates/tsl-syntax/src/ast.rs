@@ -256,4 +256,14 @@ pub enum ExprKind {
         then: Box<Expr>,
         else_: Box<Expr>,
     },
+    /// `object.property`
+    Member {
+        object: Box<Expr>,
+        property: Ident,
+    },
+    /// `object[index]`
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
+    },
 }

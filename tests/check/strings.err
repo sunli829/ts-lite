@@ -1,0 +1,17 @@
+error[TSL2010]: type `string` has no property `size`
+ --> strings.ts:3:14
+  |
+3 | print("" + s.size);
+  |              ^^^^
+
+error[TSL2011]: a value of type `i32` cannot be indexed
+ --> strings.ts:4:12
+  |
+4 | print("" + n[0]);
+  |            ^
+
+error[TSL2001]: expected `string`, found `u8`
+ --> strings.ts:5:19
+  |
+5 | const b: string = s[0];
+  |                   ^^^^

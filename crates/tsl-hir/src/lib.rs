@@ -304,4 +304,12 @@ pub enum ExprKind {
         then: Box<Expr>,
         else_: Box<Expr>,
     },
+    /// Byte length of a `string` (an `i32`).
+    StrLen(Box<Expr>),
+    /// The byte at `index` of a `string` (a `u8`). `index` is an `i32` or
+    /// a `number`; a non-integer or out-of-range index is a `RangeError`.
+    StrByte {
+        string: Box<Expr>,
+        index: Box<Expr>,
+    },
 }

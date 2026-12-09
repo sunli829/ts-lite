@@ -744,12 +744,24 @@ impl Lowerer {
                         return None;
                     }
                 }
-                self.not_implemented("property access", m.span);
-                return None;
+                if m.optional {
+                    self.not_implemented("optional chaining", m.span);
+                    return None;
+                }
+                ExprKind::Member {
+                    object: self.boxed(&m.object)?,
+                    property: self.ident(m.property.name.as_str(), m.property.span),
+                }
             }
             o::Expression::ComputedMemberExpression(m) => {
-                self.not_implemented("indexing", m.span);
-                return None;
+                if m.optional {
+                    self.not_implemented("optional chaining", m.span);
+                    return None;
+                }
+                ExprKind::Index {
+                    object: self.boxed(&m.object)?,
+                    index: self.boxed(&m.expression)?,
+                }
             }
             o::Expression::ArrowFunctionExpression(a) => {
                 self.not_implemented("arrow functions", a.span);

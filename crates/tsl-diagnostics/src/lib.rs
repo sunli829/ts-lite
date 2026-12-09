@@ -336,6 +336,8 @@ pub mod codes {
     pub const NEEDS_RETURN_TYPE: &str = "TSL2007";
     pub const MISSING_RETURN: &str = "TSL2008";
     pub const LITERAL_RANGE: &str = "TSL2009";
+    pub const NO_PROPERTY: &str = "TSL2010";
+    pub const NOT_INDEXABLE: &str = "TSL2011";
 
     pub const ASSIGN_CONST: &str = "TSL3001";
     pub const INVALID_TARGET: &str = "TSL3002";

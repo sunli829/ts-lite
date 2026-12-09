@@ -3,8 +3,8 @@
 //! Frames live on one contiguous register stack; calls between TypeScript
 //! functions do not recurse on the Rust stack.
 
-use tsl_bytecode::{ConvOp, Op, Program, Reg, NO_REG};
-use tsl_runtime::{num, str_ref, ErrorKind, Heap, Raw, RuntimeError};
+use tsl_bytecode::{ConvOp, MTy, Op, Program, Reg, NO_REG};
+use tsl_runtime::{num, str_ref, ErrorKind, GcConfig, Heap, Raw, RuntimeError};
 
 /// Maximum number of nested TypeScript calls.
 pub const MAX_CALL_DEPTH: usize = 100_000;
@@ -23,7 +23,7 @@ impl HostCx<'_> {
     }
 
     /// Creates a `string` to return to TypeScript.
-    pub fn alloc_str(&mut self, text: impl Into<Box<str>>) -> Raw {
+    pub fn alloc_str(&mut self, text: impl AsRef<str>) -> Raw {
         self.heap.alloc_str(text)
     }
 }
@@ -39,35 +39,62 @@ struct Frame {
     ret_dst: Reg,
 }
 
+/// Machine options.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    pub gc: GcConfig,
+    /// Collect at every safepoint that follows an allocation. Slow; used by
+    /// tests to expose missing GC roots.
+    pub gc_stress: bool,
+}
+
 /// One program loaded into an interpreter.
 pub struct Machine {
     prog: Program,
     heap: Heap,
     globals: Vec<Raw>,
+    /// Indices of globals that hold references.
+    ptr_globals: Vec<u32>,
+    /// The program's string constants (permanent GC roots).
     strings: Vec<Raw>,
     hosts: Vec<HostFn>,
     regs: Vec<Raw>,
+    gc_stress: bool,
 }
 
 impl Machine {
     /// Prepares `prog` for execution. `hosts` must match `prog.hosts`.
-    pub fn new(prog: Program, hosts: Vec<HostFn>) -> Self {
+    pub fn new(prog: Program, hosts: Vec<HostFn>, options: Options) -> Self {
         assert_eq!(prog.hosts.len(), hosts.len(), "host functions do not match");
-        let mut heap = Heap::new();
+        let mut heap = Heap::new(options.gc);
         let strings = prog
             .strings
             .iter()
             .map(|s| heap.alloc_str(s.as_str()))
             .collect();
         let globals = vec![0; prog.globals.len()];
+        let ptr_globals = prog
+            .globals
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| **t == MTy::Str)
+            .map(|(i, _)| i as u32)
+            .collect();
         Self {
             prog,
             heap,
             globals,
+            ptr_globals,
             strings,
             hosts,
             regs: Vec::new(),
+            gc_stress: options.gc_stress,
         }
+    }
+
+    /// Statistics of the garbage collector.
+    pub fn gc_stats(&self) -> tsl_runtime::GcStats {
+        self.heap.stats()
     }
 
     pub fn program(&self) -> &Program {
@@ -97,11 +124,14 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
         prog,
         heap,
         globals,
+        ptr_globals,
         strings,
         hosts,
         regs,
+        gc_stress,
     } = m;
     let prog: &Program = prog;
+    let gc_stress = *gc_stress;
     let mut frames: Vec<Frame> = Vec::new();
     let mut cur = entry;
     let mut func = &prog.funcs[cur as usize];
@@ -110,6 +140,7 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
         regs.resize(func.n_regs as usize, 0);
     }
     regs[..args.len()].copy_from_slice(args);
+    clear_ptr_regs(func, regs, base);
     let mut pc = 0usize;
 
     macro_rules! r {
@@ -166,6 +197,24 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
         ($x:expr) => {
             // SAFETY: string registers hold references from `heap`.
             unsafe { str_ref(r!($x)) }
+        };
+    }
+    // A safepoint after an allocating instruction: every live reference is
+    // in a register of a frame, a global or the constant table.
+    macro_rules! safepoint {
+        () => {
+            if gc_stress || heap.should_collect() {
+                collect(
+                    prog,
+                    heap,
+                    globals,
+                    ptr_globals,
+                    strings,
+                    regs,
+                    &frames,
+                    (cur, base),
+                );
+            }
         };
     }
     macro_rules! fail {
@@ -288,6 +337,30 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
             Op::Conv { op, d, s } => {
                 let v = r!(s);
                 r!(d) = convert(op, v, heap);
+                safepoint!();
+            }
+            Op::StrLen { d, s } => {
+                // SAFETY: string registers hold live strings of `heap`.
+                set_i32!(d, unsafe { str_header(r!(s)) }.aux as i32);
+            }
+            Op::StrByte { d, s, i } => {
+                let index = i32_!(i) as i64;
+                match byte_at(r!(s), index) {
+                    Some(b) => set_i32!(d, b as i32),
+                    None => fail!(index_error(r!(s), index as f64)),
+                }
+            }
+            Op::StrByteF64 { d, s, i } => {
+                let x = f64_!(i);
+                let index = if x.fract() == 0.0 && x.abs() < 9e15 {
+                    x as i64
+                } else {
+                    -1
+                };
+                match byte_at(r!(s), index) {
+                    Some(b) => set_i32!(d, b as i32),
+                    None => fail!(index_error(r!(s), x)),
+                }
             }
             Op::Concat { d, args, n } => {
                 let mut text = String::new();
@@ -296,6 +369,7 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                     text.push_str(s!(reg));
                 }
                 r!(d) = heap.alloc_str(text);
+                safepoint!();
             }
 
             Op::GlobalGet { d, g } => r!(d) = globals[g as usize],
@@ -329,6 +403,7 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                 func = callee;
                 base = new_base;
                 pc = 0;
+                clear_ptr_regs(func, regs, base);
             }
             Op::CallHost { d, host, args } => {
                 let sig = &prog.hosts[host as usize];
@@ -353,6 +428,7 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                     }
                     Err(e) => fail!(e),
                 }
+                safepoint!();
             }
 
             Op::Jmp { t } => pc = t as usize,
@@ -396,6 +472,71 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
             )),
         }
     }
+}
+
+/// Zeroes the reference registers of a new frame (except parameters) so
+/// that the collector never sees stale values left by earlier frames.
+fn clear_ptr_regs(func: &tsl_bytecode::Function, regs: &mut [Raw], base: usize) {
+    for &r in &func.ptr_regs {
+        if r as u32 >= func.n_params {
+            regs[base + r as usize] = 0;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect(
+    prog: &Program,
+    heap: &mut Heap,
+    globals: &[Raw],
+    ptr_globals: &[u32],
+    strings: &[Raw],
+    regs: &[Raw],
+    frames: &[Frame],
+    (cur, base): (u32, usize),
+) {
+    heap.collect(|m| {
+        for &s in strings {
+            m.mark(s);
+        }
+        for &g in ptr_globals {
+            m.mark(globals[g as usize]);
+        }
+        let mut frame = |func: u32, base: usize| {
+            for &r in &prog.funcs[func as usize].ptr_regs {
+                m.mark(regs[base + r as usize]);
+            }
+        };
+        for f in frames {
+            frame(f.func, f.base);
+        }
+        frame(cur, base);
+    });
+}
+
+/// # Safety
+///
+/// `raw` must be a live string of the machine's heap.
+unsafe fn str_header(raw: Raw) -> tsl_runtime::ObjHeader {
+    // SAFETY: guaranteed by the caller.
+    unsafe { *(raw as *const tsl_runtime::ObjHeader) }
+}
+
+fn byte_at(s: Raw, index: i64) -> Option<u8> {
+    // SAFETY: string registers hold live strings of the machine's heap.
+    let text = unsafe { str_ref(s) };
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| text.as_bytes().get(i).copied())
+}
+
+fn index_error(s: Raw, index: f64) -> RuntimeError {
+    // SAFETY: as above.
+    let len = unsafe { str_ref(s) }.len();
+    RuntimeError::range(format!(
+        "string index {} is out of range for a string of {len} bytes",
+        num::f64_to_string(index)
+    ))
 }
 
 fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {

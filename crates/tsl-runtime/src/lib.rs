@@ -73,36 +73,58 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-/// A string object.
-#[derive(Debug)]
-pub struct RtStr {
-    pub text: Box<str>,
+pub use tsl_gc::{Config as GcConfig, Marker, ObjHeader, Stats as GcStats};
+
+/// The runtime heap: a garbage-collected heap plus the object types the
+/// runtime defines.
+///
+/// A string is an object whose header `aux` is its byte length, followed
+/// by its UTF-8 bytes.
+pub struct Heap {
+    gc: tsl_gc::Heap,
+    str_ty: tsl_gc::TypeId,
 }
 
-/// Owns the runtime's heap objects.
-#[derive(Debug, Default)]
-pub struct Heap {
-    // Boxed so that a string keeps its address when the vector grows.
-    #[allow(clippy::vec_box)]
-    strings: Vec<Box<RtStr>>,
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new(GcConfig::default())
+    }
 }
 
 impl Heap {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(config: GcConfig) -> Self {
+        let mut gc = tsl_gc::Heap::new(config);
+        let str_ty = gc.register_type(tsl_gc::Trace::Leaf);
+        Self { gc, str_ty }
     }
 
     /// Allocates a string and returns its raw reference.
-    pub fn alloc_str(&mut self, text: impl Into<Box<str>>) -> Raw {
-        let obj = Box::new(RtStr { text: text.into() });
-        let raw = &*obj as *const RtStr as Raw;
-        self.strings.push(obj);
-        raw
+    pub fn alloc_str(&mut self, text: impl AsRef<str>) -> Raw {
+        let text = text.as_ref();
+        let len = u32::try_from(text.len()).expect("strings are limited to 4 GiB");
+        let obj = self
+            .gc
+            .alloc(self.str_ty, tsl_gc::HEADER_SIZE + text.len(), len);
+        // SAFETY: the object has room for `len` bytes after its header.
+        unsafe {
+            let data = obj.as_ptr().cast::<u8>().add(tsl_gc::HEADER_SIZE);
+            std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
+        }
+        obj.as_ptr() as Raw
     }
 
-    /// Number of live string objects (for tests).
-    pub fn string_count(&self) -> usize {
-        self.strings.len()
+    /// Whether the caller should collect at its next safepoint.
+    pub fn should_collect(&self) -> bool {
+        self.gc.should_collect()
+    }
+
+    /// Collects garbage; `roots` must mark every live reference.
+    pub fn collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+        self.gc.collect(roots)
+    }
+
+    pub fn stats(&self) -> GcStats {
+        self.gc.stats()
     }
 }
 
@@ -110,11 +132,16 @@ impl Heap {
 ///
 /// # Safety
 ///
-/// `raw` must come from [`Heap::alloc_str`] of a heap that is still alive,
-/// and the returned reference must not outlive that heap.
+/// `raw` must be a string allocated by a [`Heap`] that is still alive, and
+/// the object must stay reachable while the returned reference is used.
 pub unsafe fn str_ref<'a>(raw: Raw) -> &'a str {
-    // SAFETY: guaranteed by the caller.
-    unsafe { &(*(raw as *const RtStr)).text }
+    // SAFETY: guaranteed by the caller; strings are valid UTF-8.
+    unsafe {
+        let header = raw as *const tsl_gc::ObjHeader;
+        let len = (*header).aux as usize;
+        let data = (raw as *const u8).add(tsl_gc::HEADER_SIZE);
+        std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len))
+    }
 }
 
 #[cfg(test)]
@@ -122,15 +149,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strings_round_trip() {
-        let mut heap = Heap::new();
+    fn strings_round_trip_and_are_collected() {
+        let mut heap = Heap::new(GcConfig {
+            gc_percent: 100,
+            min_heap: 0,
+        });
         let a = heap.alloc_str("héllo");
         let b = heap.alloc_str(String::from("x"));
-        // SAFETY: both come from `heap`, which is alive.
+        let empty = heap.alloc_str("");
+        // SAFETY: all come from `heap`, which is alive.
         unsafe {
             assert_eq!(str_ref(a), "héllo");
             assert_eq!(str_ref(b), "x");
+            assert_eq!(str_ref(empty), "");
         }
-        assert_eq!(heap.string_count(), 2);
+        heap.collect(|m| m.mark(a));
+        assert_eq!(heap.stats().bytes_in_use, 16);
+        // SAFETY: `a` was kept alive.
+        assert_eq!(unsafe { str_ref(a) }, "héllo");
     }
 }

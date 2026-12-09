@@ -1,0 +1,639 @@
+//! The ts-lite garbage-collected heap (design doc section 4).
+//!
+//! Layout, following Go's runtime:
+//!
+//! * Memory comes in **arenas** of [`ARENA_SIZE`] bytes, aligned to their size.
+//!   The first page of an arena holds an [`ArenaHeader`] that maps each page to
+//!   the span that owns it, so the span of any object is found with a mask and
+//!   two loads.
+//! * A **span** is a run of [`PAGE_SIZE`] pages holding objects of a single
+//!   size class, or one large object. Spans are either *scan* (their objects
+//!   contain pointers) or *noscan* (the collector never looks inside them).
+//! * Allocation and mark bits live in per-span side bitmaps, not in object
+//!   headers.
+//!
+//! This version collects with a stop-the-world mark and sweep. The caller
+//! decides when collecting is safe (at a safepoint, when every live
+//! pointer is visible to the root callback).
+
+mod size_class;
+
+use std::{alloc::Layout, ptr::NonNull};
+
+pub use size_class::{class_of, CLASS_SIZES, MAX_SMALL};
+
+pub const PAGE_SIZE: usize = 8 << 10;
+pub const ARENA_SIZE: usize = 1 << 20;
+const PAGES_PER_ARENA: usize = ARENA_SIZE / PAGE_SIZE;
+const NO_SPAN: u32 = u32::MAX;
+
+/// Header at the start of every object.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjHeader {
+    /// Index into the heap's type table.
+    pub type_id: u32,
+    /// Per-type data: the length of strings and arrays, ...
+    pub aux: u32,
+}
+
+pub const HEADER_SIZE: usize = std::mem::size_of::<ObjHeader>();
+
+/// Identifies an object type registered with [`Heap::register_type`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeId(pub u32);
+
+/// How the collector finds the pointers inside objects of a type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Trace {
+    /// No pointers (strings, numeric arrays): allocated in noscan spans.
+    Leaf,
+    /// Pointers at fixed byte offsets from the object start.
+    Fields(Box<[u32]>),
+    /// `aux` pointer slots starting at byte offset `start`.
+    Slots { start: u32 },
+}
+
+/// Metadata in the first page of every arena.
+#[repr(C)]
+struct ArenaHeader {
+    /// Span index owning each page, or [`NO_SPAN`].
+    page_span: [u32; PAGES_PER_ARENA],
+}
+
+struct Arena {
+    base: NonNull<u8>,
+    layout: Layout,
+    /// Bit `i` set: page `i` is free. Page 0 holds the header. Unused for
+    /// huge arenas.
+    free_pages: u128,
+    huge: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanKind {
+    Free,
+    Small,
+    Large,
+}
+
+struct Span {
+    kind: SpanKind,
+    arena: u32,
+    first_page: u32,
+    n_pages: u32,
+    /// Slot size; for large objects the object size.
+    obj_size: u32,
+    n_objs: u32,
+    class: u8,
+    scan: bool,
+    alloc: Vec<u64>,
+    mark: Vec<u64>,
+    /// Next slot to look at when allocating.
+    cursor: u32,
+    live: u32,
+}
+
+impl Span {
+    fn base(&self, arenas: &[Arena]) -> *mut u8 {
+        let arena = &arenas[self.arena as usize];
+        // SAFETY: the span lies inside its arena.
+        unsafe {
+            arena
+                .base
+                .as_ptr()
+                .add(self.first_page as usize * PAGE_SIZE)
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.live == self.n_objs
+    }
+}
+
+/// Collector statistics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Bytes in allocated slots right now.
+    pub bytes_in_use: usize,
+    /// Bytes that survived the last collection.
+    pub live_after_last_gc: usize,
+    pub collections: u64,
+    pub arenas: usize,
+    /// Bytes of memory obtained from the system for arenas.
+    pub arena_bytes: usize,
+}
+
+/// Tuning knobs (design doc 4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    /// Collect when the heap grows by this percentage over the live data
+    /// of the last collection.
+    pub gc_percent: u32,
+    /// Never collect below this heap size.
+    pub min_heap: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            gc_percent: 100,
+            min_heap: 4 << 20,
+        }
+    }
+}
+
+/// A garbage-collected heap.
+pub struct Heap {
+    arenas: Vec<Arena>,
+    spans: Vec<Span>,
+    free_span_slots: Vec<u32>,
+    /// Current allocation span per `[scan as usize][class]`.
+    current: [Vec<u32>; 2],
+    /// Spans with free slots per `[scan as usize][class]`.
+    partial: [Vec<Vec<u32>>; 2],
+    types: Vec<Trace>,
+    stats: Stats,
+    config: Config,
+    threshold: usize,
+    mark_stack: Vec<NonNull<ObjHeader>>,
+}
+
+// SAFETY: the heap owns all memory it points to; it is moved between
+// threads as a whole, never shared.
+unsafe impl Send for Heap {}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new(Config::default())
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        for arena in self.arenas.drain(..) {
+            // SAFETY: allocated in `new_arena` with this layout.
+            unsafe { std::alloc::dealloc(arena.base.as_ptr(), arena.layout) };
+        }
+    }
+}
+
+impl Heap {
+    pub fn new(config: Config) -> Self {
+        let n = CLASS_SIZES.len();
+        Self {
+            arenas: Vec::new(),
+            spans: Vec::new(),
+            free_span_slots: Vec::new(),
+            current: [vec![NO_SPAN; n], vec![NO_SPAN; n]],
+            partial: [vec![Vec::new(); n], vec![Vec::new(); n]],
+            types: Vec::new(),
+            stats: Stats::default(),
+            config,
+            threshold: config.min_heap,
+            mark_stack: Vec::new(),
+        }
+    }
+
+    pub fn register_type(&mut self, trace: Trace) -> TypeId {
+        self.types.push(trace);
+        TypeId(self.types.len() as u32 - 1)
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// Whether the heap has grown enough that the caller should collect at
+    /// its next safepoint.
+    pub fn should_collect(&self) -> bool {
+        self.stats.bytes_in_use >= self.threshold
+    }
+
+    /// Allocates a zeroed object of `size` bytes (header included).
+    pub fn alloc(&mut self, ty: TypeId, size: usize, aux: u32) -> NonNull<ObjHeader> {
+        assert!(size >= HEADER_SIZE);
+        let scan = !matches!(self.types[ty.0 as usize], Trace::Leaf);
+        let (ptr, slot) = match class_of(size) {
+            Some(class) => self.alloc_small(class, scan),
+            None => self.alloc_large(size, scan),
+        };
+        self.stats.bytes_in_use += slot;
+        // SAFETY: `ptr` points to `slot >= size` writable bytes.
+        unsafe {
+            std::ptr::write_bytes(ptr.as_ptr(), 0, size);
+            let header = ptr.as_ptr() as *mut ObjHeader;
+            header.write(ObjHeader { type_id: ty.0, aux });
+            NonNull::new_unchecked(header)
+        }
+    }
+
+    fn alloc_small(&mut self, class: usize, scan: bool) -> (NonNull<u8>, usize) {
+        let s = scan as usize;
+        loop {
+            let span_id = self.current[s][class];
+            if span_id != NO_SPAN {
+                if let Some(p) = self.take_slot(span_id) {
+                    return (p, CLASS_SIZES[class] as usize);
+                }
+            }
+            let next = match self.partial[s][class].pop() {
+                Some(id) => id,
+                None => self.new_small_span(class, scan),
+            };
+            self.current[s][class] = next;
+        }
+    }
+
+    fn take_slot(&mut self, span_id: u32) -> Option<NonNull<u8>> {
+        let span = &mut self.spans[span_id as usize];
+        if span.is_full() {
+            return None;
+        }
+        let words = span.alloc.len();
+        let mut w = (span.cursor / 64) as usize;
+        for _ in 0..=words {
+            if w >= words {
+                w = 0;
+            }
+            let free = !span.alloc[w];
+            if free != 0 {
+                let bit = free.trailing_zeros();
+                let index = w as u32 * 64 + bit;
+                if index < span.n_objs {
+                    span.alloc[w] |= 1 << bit;
+                    span.live += 1;
+                    span.cursor = index + 1;
+                    let base = span.base(&self.arenas);
+                    // SAFETY: the slot lies inside the span.
+                    let p = unsafe { base.add(index as usize * span.obj_size as usize) };
+                    return NonNull::new(p);
+                }
+            }
+            w += 1;
+        }
+        None
+    }
+
+    fn new_span_slot(&mut self) -> u32 {
+        if let Some(id) = self.free_span_slots.pop() {
+            return id;
+        }
+        self.spans.push(Span {
+            kind: SpanKind::Free,
+            arena: 0,
+            first_page: 0,
+            n_pages: 0,
+            obj_size: 0,
+            n_objs: 0,
+            class: 0,
+            scan: false,
+            alloc: Vec::new(),
+            mark: Vec::new(),
+            cursor: 0,
+            live: 0,
+        });
+        self.spans.len() as u32 - 1
+    }
+
+    fn new_small_span(&mut self, class: usize, scan: bool) -> u32 {
+        let obj_size = CLASS_SIZES[class] as usize;
+        let n_pages = (obj_size * 8).div_ceil(PAGE_SIZE).max(1);
+        let n_objs = (n_pages * PAGE_SIZE / obj_size) as u32;
+        let (arena, first_page) = self.alloc_pages(n_pages);
+        let id = self.new_span_slot();
+        let words = (n_objs as usize).div_ceil(64);
+        self.spans[id as usize] = Span {
+            kind: SpanKind::Small,
+            arena,
+            first_page,
+            n_pages: n_pages as u32,
+            obj_size: obj_size as u32,
+            n_objs,
+            class: class as u8,
+            scan,
+            alloc: vec![0; words],
+            mark: vec![0; words],
+            cursor: 0,
+            live: 0,
+        };
+        self.set_page_owner(arena, first_page, n_pages, id);
+        id
+    }
+
+    fn alloc_large(&mut self, size: usize, scan: bool) -> (NonNull<u8>, usize) {
+        let n_pages = size.div_ceil(PAGE_SIZE);
+        let (arena, first_page) = if n_pages < PAGES_PER_ARENA {
+            self.alloc_pages(n_pages)
+        } else {
+            (self.new_arena(PAGE_SIZE + n_pages * PAGE_SIZE, true), 1)
+        };
+        let id = self.new_span_slot();
+        self.spans[id as usize] = Span {
+            kind: SpanKind::Large,
+            arena,
+            first_page,
+            n_pages: n_pages as u32,
+            obj_size: size as u32,
+            n_objs: 1,
+            class: 0,
+            scan,
+            alloc: vec![1],
+            mark: vec![0],
+            cursor: 0,
+            live: 1,
+        };
+        self.set_page_owner(arena, first_page, n_pages.min(PAGES_PER_ARENA - 1), id);
+        let p = self.spans[id as usize].base(&self.arenas);
+        (NonNull::new(p).expect("arena memory"), n_pages * PAGE_SIZE)
+    }
+
+    fn header_of(&self, arena: u32) -> *mut ArenaHeader {
+        self.arenas[arena as usize].base.as_ptr() as *mut ArenaHeader
+    }
+
+    fn set_page_owner(&mut self, arena: u32, first: u32, n: usize, span: u32) {
+        let header = self.header_of(arena);
+        for p in first as usize..first as usize + n {
+            // SAFETY: the header occupies the first page of the arena.
+            unsafe { (*header).page_span[p] = span };
+        }
+    }
+
+    /// Finds `n` contiguous free pages (`n < PAGES_PER_ARENA`).
+    fn alloc_pages(&mut self, n: usize) -> (u32, u32) {
+        let mask: u128 = if n == 128 { !0 } else { (1u128 << n) - 1 };
+        for (i, arena) in self.arenas.iter_mut().enumerate() {
+            if arena.huge {
+                continue;
+            }
+            let mut start = 1;
+            while start + n <= PAGES_PER_ARENA {
+                let want = mask << start;
+                if arena.free_pages & want == want {
+                    arena.free_pages &= !want;
+                    return (i as u32, start as u32);
+                }
+                start += 1;
+            }
+        }
+        let i = self.new_arena(ARENA_SIZE, false);
+        let want = mask << 1;
+        self.arenas[i as usize].free_pages &= !want;
+        (i, 1)
+    }
+
+    fn new_arena(&mut self, size: usize, huge: bool) -> u32 {
+        let size = size.div_ceil(ARENA_SIZE) * ARENA_SIZE;
+        let layout = Layout::from_size_align(size, ARENA_SIZE).expect("arena layout");
+        // SAFETY: the layout has a non-zero size.
+        let base = unsafe { std::alloc::alloc(layout) };
+        let Some(base) = NonNull::new(base) else {
+            std::alloc::handle_alloc_error(layout)
+        };
+        // SAFETY: the first page is ours; initialize the header.
+        unsafe {
+            (base.as_ptr() as *mut ArenaHeader).write(ArenaHeader {
+                page_span: [NO_SPAN; PAGES_PER_ARENA],
+            })
+        };
+        self.arenas.push(Arena {
+            base,
+            layout,
+            free_pages: if huge { 0 } else { !1u128 },
+            huge,
+        });
+        self.stats.arenas = self.arenas.len();
+        self.stats.arena_bytes += size;
+        self.arenas.len() as u32 - 1
+    }
+
+    /// Finds the span and slot index of an object.
+    fn locate(&self, obj: NonNull<ObjHeader>) -> (u32, u32) {
+        let addr = obj.as_ptr() as usize;
+        let base = addr & !(ARENA_SIZE - 1);
+        let page = (addr - base) / PAGE_SIZE;
+        // SAFETY: every object lies in an arena whose first page holds a
+        // header. Objects of huge arenas start at page 1.
+        let span_id = unsafe { (*(base as *const ArenaHeader)).page_span[page] };
+        let span = &self.spans[span_id as usize];
+        let start = span.base(&self.arenas) as usize;
+        let index = if span.kind == SpanKind::Small {
+            ((addr - start) / span.obj_size as usize) as u32
+        } else {
+            0
+        };
+        (span_id, index)
+    }
+
+    /// Runs a full stop-the-world collection. `roots` must report every
+    /// live reference by calling [`Marker::mark`].
+    pub fn collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+        {
+            let mut marker = Marker { heap: self };
+            roots(&mut marker);
+            marker.drain();
+        }
+        self.sweep();
+        self.stats.collections += 1;
+        self.stats.live_after_last_gc = self.stats.bytes_in_use;
+        let grown = self.stats.bytes_in_use / 100 * self.config.gc_percent as usize;
+        self.threshold = (self.stats.bytes_in_use + grown).max(self.config.min_heap);
+    }
+
+    fn sweep(&mut self) {
+        for list in self.partial.iter_mut().flatten() {
+            list.clear();
+        }
+        let mut in_use = 0usize;
+        for id in 0..self.spans.len() {
+            let span = &mut self.spans[id];
+            match span.kind {
+                SpanKind::Free => continue,
+                SpanKind::Small => {
+                    let base = span.base(&self.arenas);
+                    let size = span.obj_size as usize;
+                    let mut live = 0;
+                    for (w, (a, m)) in span.alloc.iter_mut().zip(span.mark.iter_mut()).enumerate() {
+                        if cfg!(debug_assertions) {
+                            // Poison freed slots so that use-after-free bugs
+                            // fail fast in tests.
+                            let mut freed = *a & !*m;
+                            while freed != 0 {
+                                let bit = freed.trailing_zeros() as usize;
+                                freed &= freed - 1;
+                                // SAFETY: the slot lies inside the span and is
+                                // unreachable.
+                                unsafe {
+                                    std::ptr::write_bytes(
+                                        base.add((w * 64 + bit) * size),
+                                        0xdd,
+                                        size,
+                                    )
+                                };
+                            }
+                        }
+                        *a &= *m;
+                        live += a.count_ones();
+                        *m = 0;
+                    }
+                    span.live = live;
+                    span.cursor = 0;
+                    if live == 0 {
+                        self.release_span(id as u32);
+                    } else {
+                        in_use += live as usize * span.obj_size as usize;
+                        if !span.is_full() {
+                            let s = span.scan as usize;
+                            let class = span.class as usize;
+                            if self.current[s][class] != id as u32 {
+                                self.partial[s][class].push(id as u32);
+                            }
+                        }
+                    }
+                }
+                SpanKind::Large => {
+                    if span.mark[0] & 1 == 0 {
+                        self.release_span(id as u32);
+                    } else {
+                        span.mark[0] = 0;
+                        in_use += span.n_pages as usize * PAGE_SIZE;
+                    }
+                }
+            }
+        }
+        self.stats.bytes_in_use = in_use;
+        self.release_empty_arenas();
+    }
+
+    fn release_span(&mut self, id: u32) {
+        let span = &mut self.spans[id as usize];
+        let (arena, first, n) = (span.arena, span.first_page, span.n_pages as usize);
+        if span.kind == SpanKind::Small {
+            let s = span.scan as usize;
+            let class = span.class as usize;
+            if self.current[s][class] == id {
+                self.current[s][class] = NO_SPAN;
+            }
+        }
+        if cfg!(debug_assertions) {
+            let base = span.base(&self.arenas);
+            let len = (n * PAGE_SIZE).min(if span.kind == SpanKind::Large {
+                span.obj_size as usize
+            } else {
+                n * PAGE_SIZE
+            });
+            // SAFETY: the span's memory is no longer used.
+            unsafe { std::ptr::write_bytes(base, 0xdd, len) };
+        }
+        span.kind = SpanKind::Free;
+        span.alloc = Vec::new();
+        span.mark = Vec::new();
+        let a = &mut self.arenas[arena as usize];
+        if a.huge {
+            a.free_pages = !1u128;
+        } else {
+            let mask: u128 = if n == 128 { !0 } else { (1u128 << n) - 1 };
+            a.free_pages |= mask << first;
+        }
+        let header = self.header_of(arena);
+        for p in first as usize..(first as usize + n).min(PAGES_PER_ARENA) {
+            // SAFETY: the header occupies the first page of the arena.
+            unsafe { (*header).page_span[p] = NO_SPAN };
+        }
+        self.free_span_slots.push(id);
+    }
+
+    /// Returns arenas without any span to the system, keeping one normal
+    /// arena to avoid churn.
+    fn release_empty_arenas(&mut self) {
+        let all_free = !1u128;
+        let mut kept_one = false;
+        let mut i = 0;
+        while i < self.arenas.len() {
+            let empty = self.arenas[i].free_pages == all_free;
+            if empty && !self.arenas[i].huge && !kept_one {
+                kept_one = true;
+                i += 1;
+                continue;
+            }
+            if empty {
+                let arena = self.arenas.swap_remove(i);
+                self.stats.arena_bytes -= arena.layout.size();
+                // SAFETY: allocated in `new_arena` with this layout; no span
+                // refers to it any more.
+                unsafe { std::alloc::dealloc(arena.base.as_ptr(), arena.layout) };
+                // The arena that moved into slot `i` changes index.
+                let moved = self.arenas.len() as u32;
+                if (i as u32) < moved {
+                    for span in &mut self.spans {
+                        if span.kind != SpanKind::Free && span.arena == moved {
+                            span.arena = i as u32;
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        self.stats.arenas = self.arenas.len();
+    }
+}
+
+/// Marks objects reachable from the roots.
+pub struct Marker<'a> {
+    heap: &'a mut Heap,
+}
+
+impl Marker<'_> {
+    /// Marks a raw reference; 0 (null) is ignored.
+    pub fn mark(&mut self, raw: u64) {
+        if let Some(p) = NonNull::new(raw as *mut ObjHeader) {
+            self.mark_ptr(p);
+        }
+    }
+
+    fn mark_ptr(&mut self, obj: NonNull<ObjHeader>) {
+        let (span_id, index) = self.heap.locate(obj);
+        let span = &mut self.heap.spans[span_id as usize];
+        let (w, b) = ((index / 64) as usize, index % 64);
+        if span.mark[w] & (1 << b) != 0 {
+            return;
+        }
+        span.mark[w] |= 1 << b;
+        if span.scan {
+            self.heap.mark_stack.push(obj);
+        }
+    }
+
+    fn drain(&mut self) {
+        while let Some(obj) = self.heap.mark_stack.pop() {
+            // SAFETY: `obj` is a live object of this heap.
+            let header = unsafe { *obj.as_ptr() };
+            let base = obj.as_ptr() as *const u8;
+            match &self.heap.types[header.type_id as usize] {
+                Trace::Leaf => {}
+                Trace::Fields(offsets) => {
+                    let offsets: *const [u32] = &**offsets;
+                    // SAFETY: the type table is not modified while marking.
+                    for &off in unsafe { &*offsets } {
+                        // SAFETY: the type says a pointer lives here.
+                        let v = unsafe { (base.add(off as usize) as *const u64).read() };
+                        self.mark(v);
+                    }
+                }
+                Trace::Slots { start } => {
+                    let start = *start as usize;
+                    for i in 0..header.aux as usize {
+                        // SAFETY: the object holds `aux` pointer slots.
+                        let v = unsafe { (base.add(start + i * 8) as *const u64).read() };
+                        self.mark(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -109,3 +109,40 @@ fn deep_recursion_reports_range_error() {
         other => panic!("expected stack overflow error, got {other:?}"),
     }
 }
+
+#[test]
+fn garbage_is_collected_and_memory_stays_bounded() {
+    let mut vm = Vm::with_config(ts_lite::VmConfig {
+        gc: ts_lite::GcConfig {
+            gc_percent: 100,
+            min_heap: 256 << 10,
+        },
+        gc_stress: false,
+    });
+    vm.load(
+        "churn.ts",
+        r#"
+export function churn(n: i32): i32 {
+  let keep = "";
+  let total: i32 = 0;
+  for (let i: i32 = 0; i < n; i++) {
+    const s = "value " + i + " " + i * 2;
+    total += s.length;
+    if (i % 10000 == 0) {
+      keep += s[0];
+    }
+  }
+  return total + keep.length;
+}
+"#,
+    )
+    .unwrap();
+    let churn = vm.get_func::<(i32,), i32>("churn").unwrap();
+    let total = churn.call(&mut vm, (200_000,)).unwrap();
+    assert!(total > 200_000 * 10, "{total}");
+    let stats = vm.gc_stats();
+    assert!(stats.collections > 10, "{stats:?}");
+    // About 1.2 million short strings were allocated; the heap holds only
+    // a few hundred kilobytes.
+    assert!(stats.arena_bytes <= 2 << 20, "{stats:?}");
+}

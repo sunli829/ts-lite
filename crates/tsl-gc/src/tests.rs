@@ -1,0 +1,153 @@
+use super::*;
+
+fn test_heap() -> (Heap, TypeId, TypeId) {
+    let mut heap = Heap::new(Config {
+        gc_percent: 100,
+        min_heap: 0,
+    });
+    let leaf = heap.register_type(Trace::Leaf);
+    // An object with one pointer field after the header.
+    let node = heap.register_type(Trace::Fields(vec![8].into_boxed_slice()));
+    (heap, leaf, node)
+}
+
+fn raw(p: NonNull<ObjHeader>) -> u64 {
+    p.as_ptr() as u64
+}
+
+fn set_field(obj: NonNull<ObjHeader>, offset: usize, v: u64) {
+    // SAFETY: tests only write inside objects they allocated.
+    unsafe { (obj.as_ptr().cast::<u8>().add(offset) as *mut u64).write(v) }
+}
+
+#[test]
+fn unreachable_objects_are_freed_and_slots_reused() {
+    let (mut heap, leaf, _) = test_heap();
+    let keep = heap.alloc(leaf, 24, 7);
+    for _ in 0..1000 {
+        heap.alloc(leaf, 24, 0);
+    }
+    assert_eq!(heap.stats().bytes_in_use, 1001 * 32);
+    heap.collect(|m| m.mark(raw(keep)));
+    assert_eq!(heap.stats().bytes_in_use, 32);
+    // SAFETY: `keep` survived the collection.
+    assert_eq!(unsafe { keep.as_ptr().read() }.aux, 7);
+    let arena_bytes = heap.stats().arena_bytes;
+    for _ in 0..1000 {
+        heap.alloc(leaf, 24, 0);
+    }
+    assert_eq!(
+        heap.stats().arena_bytes,
+        arena_bytes,
+        "freed slots are reused"
+    );
+}
+
+#[test]
+fn pointers_inside_objects_are_traced() {
+    let (mut heap, leaf, node) = test_heap();
+    let a = heap.alloc(node, 16, 0);
+    let b = heap.alloc(node, 16, 0);
+    let s = heap.alloc(leaf, 40, 0);
+    set_field(a, 8, raw(b));
+    set_field(b, 8, raw(s));
+    let garbage = heap.alloc(node, 16, 0);
+    set_field(garbage, 8, raw(a));
+    heap.collect(|m| m.mark(raw(a)));
+    assert_eq!(heap.stats().bytes_in_use, 16 + 16 + 48);
+}
+
+#[test]
+fn cycles_are_collected() {
+    let (mut heap, _, node) = test_heap();
+    let a = heap.alloc(node, 16, 0);
+    let b = heap.alloc(node, 16, 0);
+    set_field(a, 8, raw(b));
+    set_field(b, 8, raw(a));
+    heap.collect(|_| {});
+    assert_eq!(heap.stats().bytes_in_use, 0);
+}
+
+#[test]
+fn slot_arrays_are_traced() {
+    let (mut heap, leaf, _) = test_heap();
+    let arr_ty = heap.register_type(Trace::Slots { start: 8 });
+    let arr = heap.alloc(arr_ty, 8 + 3 * 8, 3);
+    let items: Vec<_> = (0..3).map(|_| heap.alloc(leaf, 16, 0)).collect();
+    for (i, item) in items.iter().enumerate() {
+        set_field(arr, 8 + i * 8, raw(*item));
+    }
+    heap.collect(|m| m.mark(raw(arr)));
+    assert_eq!(heap.stats().bytes_in_use, 32 + 3 * 16);
+}
+
+#[test]
+fn large_and_huge_objects() {
+    let (mut heap, leaf, _) = test_heap();
+    let large = heap.alloc(leaf, 100_000, 1);
+    let huge = heap.alloc(leaf, 3 << 20, 2);
+    assert!(heap.stats().arena_bytes >= 4 << 20);
+    heap.collect(|m| {
+        m.mark(raw(large));
+        m.mark(raw(huge));
+    });
+    // SAFETY: both survived.
+    unsafe {
+        assert_eq!(large.as_ptr().read().aux, 1);
+        assert_eq!(huge.as_ptr().read().aux, 2);
+    }
+    heap.collect(|_| {});
+    assert_eq!(heap.stats().bytes_in_use, 0);
+    // One empty arena is kept; the huge arena is returned.
+    assert_eq!(heap.stats().arenas, 1);
+    assert_eq!(heap.stats().arena_bytes, ARENA_SIZE);
+}
+
+#[test]
+fn threshold_follows_gc_percent() {
+    let mut heap = Heap::new(Config {
+        gc_percent: 100,
+        min_heap: 1024,
+    });
+    let leaf = heap.register_type(Trace::Leaf);
+    let keep: Vec<_> = (0..100).map(|_| heap.alloc(leaf, 64, 0)).collect();
+    assert!(heap.should_collect());
+    heap.collect(|m| {
+        for k in &keep {
+            m.mark(raw(*k));
+        }
+    });
+    assert!(!heap.should_collect());
+    for _ in 0..99 {
+        heap.alloc(leaf, 64, 0);
+    }
+    assert!(!heap.should_collect());
+    heap.alloc(leaf, 64, 0);
+    assert!(heap.should_collect(), "heap doubled");
+}
+
+#[test]
+fn many_collections_keep_reachable_data_intact() {
+    let (mut heap, leaf, node) = test_heap();
+    let mut root = 0u64;
+    for round in 0..50u32 {
+        for i in 0..500u32 {
+            let n = heap.alloc(node, 16, round * 1000 + i);
+            set_field(n, 8, root);
+            if i % 7 == 0 {
+                root = raw(n);
+            }
+            heap.alloc(leaf, 16 + (i as usize % 200), 0);
+        }
+        heap.collect(|m| m.mark(root));
+    }
+    // Walk the chain: every node kept is intact.
+    let mut count = 0;
+    let mut p = root;
+    while p != 0 {
+        // SAFETY: the chain is reachable from `root`.
+        p = unsafe { ((p as *const u8).add(8) as *const u64).read() };
+        count += 1;
+    }
+    assert_eq!(count, 50 * 72);
+}

@@ -178,6 +178,17 @@ pub enum Inst {
         host: u32,
         args: Vec<Var>,
     },
+    /// Byte length of a string.
+    StrLen {
+        dst: Var,
+        string: Var,
+    },
+    /// The byte at `index` (an `I32` or `F64` variable) of a string.
+    StrByte {
+        dst: Var,
+        string: Var,
+        index: Var,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

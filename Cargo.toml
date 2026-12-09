@@ -20,6 +20,7 @@ tsl-types = { path = "crates/tsl-types" }
 tsl-mir = { path = "crates/tsl-mir" }
 tsl-bytecode = { path = "crates/tsl-bytecode" }
 tsl-runtime = { path = "crates/tsl-runtime" }
+tsl-gc = { path = "crates/tsl-gc" }
 tsl-interp = { path = "crates/tsl-interp" }
 tsl-driver = { path = "crates/tsl-driver" }
 ts-lite = { path = "crates/ts-lite" }

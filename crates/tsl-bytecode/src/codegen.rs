@@ -158,6 +158,17 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         args,
                     });
                 }
+                Inst::StrLen { dst, string } => code.push(Op::StrLen {
+                    d: reg(*dst),
+                    s: reg(*string),
+                }),
+                Inst::StrByte { dst, string, index } => {
+                    let (d, s, i) = (reg(*dst), reg(*string), reg(*index));
+                    code.push(match f.vars[index.0 as usize] {
+                        MTy::F64 => Op::StrByteF64 { d, s, i },
+                        _ => Op::StrByte { d, s, i },
+                    });
+                }
                 Inst::CallHost { dst, host, args } => {
                     let args = pool(args, &mut arg_pool);
                     code.push(Op::CallHost {
@@ -209,6 +220,13 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
         ret: f.ret,
         code,
         arg_pool,
+        ptr_regs: f
+            .vars
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| **t == MTy::Str)
+            .map(|(i, _)| i as Reg)
+            .collect(),
     })
 }
 
