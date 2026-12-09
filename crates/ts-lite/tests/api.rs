@@ -220,6 +220,14 @@ export function hypot(x: number, y: number): number { return (x * x + y * y) ** 
 export function label(n: i32): string { return "n=" + n; }
 export function div(a: i32, b: i32): i32 { return a / b; }
 export function apply(n: i32): i32 { const f = (x: i32): i32 => x + n; return f(1); }
+function safeDiv(a: i32, b: i32): i32 {
+  try { return div(a, b); } catch (e) { return -1; }
+}
+export function viaInterp(a: i32, b: i32): i32 { return safeDiv(a, b) * 10; }
+export function trace(): string {
+  try { div(1, 0); } catch (e) { return e.stack; }
+  return "";
+}
 "#;
     let run = |jit: bool| {
         let mut vm = Vm::with_config(ts_lite::VmConfig {
@@ -232,6 +240,8 @@ export function apply(n: i32): i32 { const f = (x: i32): i32 => x + n; return f(
         let label = vm.get_func::<(i32,), String>("label").unwrap();
         let div = vm.get_func::<(i32, i32), i32>("div").unwrap();
         let apply = vm.get_func::<(i32,), i32>("apply").unwrap();
+        let via = vm.get_func::<(i32, i32), i32>("viaInterp").unwrap();
+        let trace = vm.get_func::<(), String>("trace").unwrap();
         let out = (
             fib.call(&mut vm, (20,)).unwrap(),
             hypot.call(&mut vm, (3.0, 4.0)).unwrap(),
@@ -239,20 +249,43 @@ export function apply(n: i32): i32 { const f = (x: i32): i32 => x + n; return f(
             div.call(&mut vm, (i32::MIN, -1)).unwrap(),
             div.call(&mut vm, (1, 0)).unwrap_err().to_string(),
             apply.call(&mut vm, (41,)).unwrap(),
+            (
+                via.call(&mut vm, (7, 2)).unwrap(),
+                via.call(&mut vm, (7, 0)).unwrap(),
+            ),
+            trace.call(&mut vm, ()).unwrap(),
         );
-        (out, vm.native_functions())
+        let (native, interpreted) = vm.function_tiers();
+        let native: Vec<String> = native.into_iter().map(String::from).collect();
+        let interpreted: Vec<String> = interpreted.into_iter().map(String::from).collect();
+        (out, native, interpreted)
     };
-    let (interp, n0) = run(false);
-    let (jit, n1) = run(true);
-    assert_eq!(n0, 0);
-    // fib, hypot, label, div, the (empty) module body and the constructors
-    // of the prelude's error classes; `apply` and its closure stay
-    // interpreted.
-    assert_eq!(n1, 8);
+    let (interp, n0, _) = run(false);
+    let (jit, n1, i1) = run(true);
+    assert!(n0.is_empty());
+    for f in [
+        "fib",
+        "hypot",
+        "label",
+        "div",
+        "apply",
+        "<lambda>",
+        "viaInterp",
+    ] {
+        assert!(n1.iter().any(|n| n == f), "{f} is not compiled: {n1:?}");
+    }
+    // Functions with exception handlers stay interpreted (and are called
+    // from native code).
+    assert_eq!(i1, ["safeDiv", "trace"]);
     assert_eq!(interp, jit);
     assert_eq!(jit.0, 6765);
     assert_eq!(jit.1, 5.0);
     assert_eq!(jit.2, "n=7");
     assert_eq!(jit.3, i32::MIN);
     assert_eq!(jit.5, 42);
+    assert_eq!(jit.6, (30, -10));
+    assert_eq!(
+        jit.7,
+        "RangeError: integer division by zero\n    at div\n    at trace"
+    );
 }

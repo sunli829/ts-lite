@@ -1,0 +1,36 @@
+risky finally 1
+ok 3
+risky finally 5
+AppError 5
+Error: too big
+    at risky
+    at middle
+    at outer
+    at <module>
+3,6,9
+13
+Bad.area finally
+Error: no area
+    at Bad.area
+    at total
+    at safeTotal
+    at <module>
+I am animal
+Parrot.name finally
+I am parrot
+1092
+unwinding 0
+unwinding 1
+unwinding 2
+unwinding 3
+RangeError: integer division by zero
+    at nativeDive
+    at interpDive
+    at nativeDive
+    at interpDive
+    at nativeDive
+    at interpDive
+    at nativeDive
+    at interpDive
+    at dive
+    at <module>

@@ -29,6 +29,14 @@ pub struct VmCtx {
     /// The runtime state behind the helper functions (owned by the
     /// interpreter).
     pub env: *mut std::ffi::c_void,
+    /// Function indices of the active native frames that may call back
+    /// into the interpreter (for stack traces of errors raised there).
+    pub fstack: *mut u32,
+    pub fstack_top: u32,
+    pub fstack_cap: u32,
+    /// How many runs of the interpreter native code has started and that
+    /// are still active (not used by generated code).
+    pub reentries: u32,
 }
 
 impl Default for VmCtx {
@@ -46,6 +54,10 @@ impl Default for VmCtx {
             roots_top: 0,
             roots_cap: 0,
             env: std::ptr::null_mut(),
+            fstack: std::ptr::null_mut(),
+            fstack_top: 0,
+            fstack_cap: 0,
+            reentries: 0,
         }
     }
 }
@@ -63,6 +75,9 @@ pub mod ctx_offset {
     pub const ROOTS_TOP: i32 = 56;
     pub const ROOTS_CAP: i32 = 60;
     pub const ENV: i32 = 64;
+    pub const FSTACK: i32 = 72;
+    pub const FSTACK_TOP: i32 = 80;
+    pub const FSTACK_CAP: i32 = 84;
 
     use std::mem::offset_of;
 
@@ -79,6 +94,9 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, roots_top) == ROOTS_TOP as usize);
         assert!(offset_of!(VmCtx, roots_cap) == ROOTS_CAP as usize);
         assert!(offset_of!(VmCtx, env) == ENV as usize);
+        assert!(offset_of!(VmCtx, fstack) == FSTACK as usize);
+        assert!(offset_of!(VmCtx, fstack_top) == FSTACK_TOP as usize);
+        assert!(offset_of!(VmCtx, fstack_cap) == FSTACK_CAP as usize);
     };
 }
 
@@ -91,6 +109,9 @@ pub mod pending {
     pub const UNREACHABLE: u32 = 4;
     /// A runtime helper stored the error in its environment.
     pub const ERROR: u32 = 5;
+    /// A TypeScript error object was thrown and not caught by interpreted
+    /// code called from native code; the object is in the environment.
+    pub const THROWN: u32 = 6;
 }
 
 /// A parameter or result type of a runtime helper.
@@ -184,6 +205,16 @@ helpers! {
     ValueEq = "tsl_value_eq"(Ptr, Ptr, Ptr) -> I32;
     /// `(ctx, host, args: *const u64, n) -> raw`
     CallHost = "tsl_call_host"(Ptr, I32, Ptr, I32) -> Ptr;
+    /// Calls a function that may be interpreted: `(ctx, func, args, n)`.
+    Call = "tsl_call"(Ptr, I32, Ptr, I32) -> Ptr;
+    /// `(ctx, vtable slot, args, n)`; `args[0]` is the receiver.
+    CallVirtual = "tsl_call_virtual"(Ptr, I32, Ptr, I32) -> Ptr;
+    /// `(ctx, iface, method, args, n)`; `args[0]` is the receiver.
+    CallIface = "tsl_call_iface"(Ptr, I32, I32, Ptr, I32) -> Ptr;
+    /// `(ctx, args, n)`; `args[0]` is the closure.
+    CallClosure = "tsl_call_closure"(Ptr, Ptr, I32) -> Ptr;
+    /// `(ctx, func, captures, n) -> closure`
+    NewClosure = "tsl_new_closure"(Ptr, I32, Ptr, I32) -> Ptr;
 }
 
 /// Errors recorded by [`Helper::Fail`].

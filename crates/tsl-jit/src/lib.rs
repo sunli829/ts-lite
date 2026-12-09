@@ -1,8 +1,9 @@
 //! Native code generation with Cranelift (design doc 5.3).
 //!
-//! This version compiles functions without exception handlers, closures and
-//! dynamically dispatched calls whose direct callees are compiled too;
-//! everything else stays interpreted. Strings, arrays, objects and unions
+//! This version compiles every function without exception handlers and
+//! `throw`; the others stay interpreted. Calls to interpreted functions and
+//! dynamically dispatched calls go through runtime helpers, which may run
+//! the interpreter. Strings, arrays, objects and unions
 //! are handled inline or by runtime helpers provided by the interpreter
 //! ([`HelperTable`]). Native functions use the platform calling convention
 //! with the [`VmCtx`](tsl_runtime::native::VmCtx) pointer as their first
@@ -85,47 +86,46 @@ fn arg_ty(a: Arg) -> types::Type {
 
 /// Whether a function only uses what this version compiles.
 fn supported(f: &mir::Function) -> bool {
-    if f.captures.is_some() {
-        return false;
-    }
-    f.blocks.iter().all(|b| {
-        b.handler.is_none()
-            && !matches!(b.term, Terminator::Throw(_))
-            && b.insts.iter().all(|i| {
-                !matches!(
-                    i,
-                    Inst::CallVirtual { .. }
-                        | Inst::CallIface { .. }
-                        | Inst::CallClosure { .. }
-                        | Inst::NewClosure { .. }
-                        | Inst::CaptureGet { .. }
-                )
-            })
-    })
+    f.blocks
+        .iter()
+        .all(|b| b.handler.is_none() && !matches!(b.term, Terminator::Throw(_)))
 }
 
-/// Functions that can be compiled: supported themselves, and calling only
-/// compiled functions.
-fn compilable(prog: &mir::Program) -> Vec<bool> {
-    let mut ok: Vec<bool> = prog.funcs.iter().map(supported).collect();
+/// Compiled functions that may call the interpreter (directly, through a
+/// dynamically dispatched call, or through a compiled callee that may).
+/// Their frames are recorded on the frame stack for stack traces.
+fn reentrant(prog: &mir::Program, ok: &[bool]) -> Vec<bool> {
+    fn insts(f: &mir::Function) -> impl Iterator<Item = &Inst> {
+        f.blocks.iter().flat_map(|b| &b.insts)
+    }
+    let mut r: Vec<bool> = prog
+        .funcs
+        .iter()
+        .map(|f| {
+            insts(f).any(|i| match i {
+                Inst::CallVirtual { .. } | Inst::CallIface { .. } | Inst::CallClosure { .. } => {
+                    true
+                }
+                Inst::Call { func, .. } => !ok[func.0 as usize],
+                _ => false,
+            })
+        })
+        .collect();
     loop {
         let mut changed = false;
         for (i, f) in prog.funcs.iter().enumerate() {
-            if !ok[i] {
+            if r[i] {
                 continue;
             }
-            let calls_interpreted = f
-                .blocks
-                .iter()
-                .flat_map(|b| &b.insts)
-                .any(|inst| matches!(inst, Inst::Call { func, .. } if !ok[func.0 as usize]));
-            if calls_interpreted {
-                ok[i] = false;
+            let calls =
+                insts(f).any(|inst| matches!(inst, Inst::Call { func, .. } if r[func.0 as usize]));
+            if calls {
+                r[i] = true;
                 changed = true;
             }
         }
         if !changed {
-            return ok;
+            return r;
         }
     }
 }
@@ -146,7 +146,8 @@ fn signature(call_conv: CallConv, f: &mir::Function) -> Signature {
 /// Compiles every compilable function of `prog` to native code that calls
 /// the runtime through `rt`.
 pub fn compile(prog: &mir::Program, rt: &HelperTable) -> Result<NativeCode, JitError> {
-    let ok = compilable(prog);
+    let ok: Vec<bool> = prog.funcs.iter().map(supported).collect();
+    let reenter = reentrant(prog, &ok);
     let mut flags = settings::builder();
     let set = |b: &mut settings::Builder, k: &str, v: &str| {
         b.set(k, v)
@@ -225,7 +226,7 @@ pub fn compile(prog: &mir::Program, rt: &HelperTable) -> Result<NativeCode, JitE
             &mut module,
             &mut ctx.func,
             &mut fctx,
-            i as u32,
+            (i as u32, reenter[i]),
             f,
             &ids,
             &helpers,

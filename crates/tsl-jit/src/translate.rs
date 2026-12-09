@@ -98,6 +98,9 @@ struct Ctx<'a, 'b> {
     /// The frame's root area and the shadow stack top to restore when
     /// returning (if the function has reference variables).
     roots: Option<(Value, Value)>,
+    /// The frame stack top to restore when returning (if the function
+    /// records itself there).
+    ftop: Option<Value>,
     blocks: Vec<ir::Block>,
     /// Returns a dummy value; used after an error was recorded.
     bail: ir::Block,
@@ -138,12 +141,40 @@ impl Ctx<'_, '_> {
         self.b.ins().iconst(types::I32, x)
     }
 
-    /// Restores the shadow stack top before leaving the function.
+    /// Restores the shadow stack and frame stack tops before leaving the
+    /// function.
     fn pop_roots(&mut self) {
         if let Some((_, top)) = self.roots {
             self.b
                 .ins()
                 .store(mem(), top, self.ctx, ctx_offset::ROOTS_TOP);
+        }
+        if let Some(top) = self.ftop {
+            self.b
+                .ins()
+                .store(mem(), top, self.ctx, ctx_offset::FSTACK_TOP);
+        }
+    }
+
+    /// Calls a helper that takes `(ctx, leading..., args, n)` and may fail;
+    /// assigns its raw result to `dst`.
+    fn call_through(
+        &mut self,
+        h: Helper,
+        leading: &[Value],
+        args: &[mir::Var],
+        dst: Option<mir::Var>,
+    ) {
+        let addr = self.raw_array(args);
+        let n = self.i32c(args.len() as i64);
+        let mut vals = vec![self.ctx];
+        vals.extend_from_slice(leading);
+        vals.push(addr);
+        vals.push(n);
+        let r = self.rt1(h, &vals);
+        self.check_pending();
+        if let Some(d) = dst {
+            self.set_raw(d, r);
         }
     }
 
@@ -275,7 +306,9 @@ pub(crate) fn function(
     module: &mut JITModule,
     func: &mut ir::Function,
     fctx: &mut FunctionBuilderContext,
-    index: u32,
+    // The function's index, and whether it records itself on the frame
+    // stack.
+    (index, reenter): (u32, bool),
     f: &mir::Function,
     ids: &HashMap<u32, FuncId>,
     helpers: &Helpers,
@@ -317,6 +350,7 @@ pub(crate) fn function(
         vars,
         slots,
         roots: None,
+        ftop: None,
         blocks,
         bail,
         ctx,
@@ -331,6 +365,12 @@ pub(crate) fn function(
     if let Some(top) = top {
         // The area is set below; only the top is used until then.
         c.roots = Some((top, top));
+    }
+    if reenter {
+        let ftop =
+            c.b.ins()
+                .load(types::I32, mem(), ctx, ctx_offset::FSTACK_TOP);
+        c.ftop = Some(ftop);
     }
 
     // Stack overflow checks.
@@ -365,6 +405,21 @@ pub(crate) fn function(
                 c.b.ins().store(mem(), x, area, *off);
             }
         }
+    }
+    if let Some(ftop) = c.ftop {
+        let cap =
+            c.b.ins()
+                .load(types::I32, mem(), ctx, ctx_offset::FSTACK_CAP);
+        let full = c.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, ftop, cap);
+        c.fail_if(full, pending::STACK_OVERFLOW);
+        let buf = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::FSTACK);
+        let wide = c.b.ins().uextend(types::I64, ftop);
+        let off = c.b.ins().imul_imm_u(wide, 4);
+        let addr = c.b.ins().iadd(buf, off);
+        let id = c.i32c(index as i64);
+        c.b.ins().store(mem(), id, addr, 0);
+        let next = c.b.ins().iadd_imm_u(ftop, 1);
+        c.b.ins().store(mem(), next, ctx, ctx_offset::FSTACK_TOP);
     }
     c.b.ins().jump(c.blocks[0], NO_ARGS);
 
@@ -518,6 +573,10 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let raw = c.get_raw(*src);
             let base = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::GLOBALS);
             c.b.ins().store(mem(), raw, base, (*global * 8) as i32);
+        }
+        Inst::Call { dst, func, args } if !c.ids.contains_key(&func.0) => {
+            let k = c.i32c(func.0 as i64);
+            c.call_through(Helper::Call, &[k], args, *dst);
         }
         Inst::Call { dst, func, args } => {
             let id = c.ids[&func.0];
@@ -793,11 +852,39 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let what = c.i32c(fail::NULL as i64);
             c.fail_call(is_null, Helper::Fail, &[ctx, what]);
         }
-        Inst::CallVirtual { .. }
-        | Inst::CallIface { .. }
-        | Inst::CaptureGet { .. }
-        | Inst::NewClosure { .. }
-        | Inst::CallClosure { .. } => unreachable!("not compiled: {inst:?}"),
+        Inst::CallVirtual { dst, slot, args } => {
+            let k = c.i32c(*slot as i64);
+            c.call_through(Helper::CallVirtual, &[k], args, *dst);
+        }
+        Inst::CallIface {
+            dst,
+            iface,
+            method,
+            args,
+        } => {
+            let i = c.i32c(*iface as i64);
+            let m = c.i32c(*method as i64);
+            c.call_through(Helper::CallIface, &[i, m], args, *dst);
+        }
+        Inst::CallClosure { dst, args } => {
+            c.call_through(Helper::CallClosure, &[], args, *dst);
+        }
+        Inst::NewClosure {
+            dst,
+            func,
+            captures,
+        } => {
+            let addr = c.raw_array(captures);
+            let k = c.i32c(func.0 as i64);
+            let n = c.i32c(captures.len() as i64);
+            let o = c.rt1(Helper::NewClosure, &[ctx, k, addr, n]);
+            c.set(*dst, o);
+        }
+        Inst::CaptureGet { dst, env, index } => {
+            let e = c.get(*env);
+            let raw = c.b.ins().load(types::I64, mem(), e, (8 + 8 * index) as i32);
+            c.set_raw(*dst, raw);
+        }
     }
 }
 

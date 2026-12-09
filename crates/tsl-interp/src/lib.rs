@@ -96,6 +96,52 @@ pub struct Machine {
     trace: Box<[u32; TRACE_CAP]>,
     /// The shadow stack of native frames' references.
     roots: Box<[u64]>,
+    /// Function indices of native frames that may call the interpreter.
+    fstack: Box<[u32]>,
+}
+
+/// How a run ends abnormally.
+pub(crate) enum Unwind {
+    /// A runtime error (when the program has no error classes).
+    Error(RuntimeError),
+    /// An uncaught TypeScript error object.
+    Thrown(Raw),
+}
+
+/// The interpreter frames of one run (a segment of the call stack) and the
+/// segments below it, which are suspended in native code.
+pub(crate) struct Outer<'a> {
+    pub regs: &'a [Raw],
+    pub frames: &'a [Frame],
+    /// The current function and register base, if any.
+    pub cur: Option<(u32, usize)>,
+    /// `VmCtx::fstack_top` when this segment called native code.
+    pub fbase: u32,
+    /// `VmCtx::fstack_top` when native code entered this segment (none for
+    /// the bottom segment).
+    pub entered_at: Option<u32>,
+    pub parent: Option<&'a Outer<'a>>,
+}
+
+/// Everything one run of the interpreter works with.
+pub(crate) struct State<'a> {
+    pub prog: &'a Program,
+    pub heap: &'a mut Heap,
+    pub globals: &'a mut [Raw],
+    pub ptr_globals: &'a [u32],
+    pub strings: &'a [Raw],
+    pub hosts: &'a mut [HostFn],
+    pub regs: &'a mut Vec<Raw>,
+    pub gc_stress: bool,
+    pub class_types: &'a [tsl_runtime::GcTypeId],
+    pub first_class: u32,
+    pub closure_types: &'a [Option<tsl_runtime::GcTypeId>],
+    pub closure_range: (u32, u32),
+    pub native: &'a Option<NativeCode>,
+    pub ctx: *mut VmCtx,
+    /// The segments below this run, when native code called it.
+    pub outer: Option<&'a Outer<'a>>,
+    pub entered_at: Option<u32>,
 }
 
 const TRACE_CAP: usize = 64;
@@ -103,59 +149,131 @@ const TRACE_CAP: usize = 64;
 /// Slots of the native shadow stack.
 const ROOTS_CAP: usize = 1 << 16;
 
+/// Entries of the native frame stack.
+const FSTACK_CAP: usize = 1 << 16;
+
 /// How much native stack compiled code may use below the point where it
-/// is entered.
+/// is entered, when the size of the stack is unknown.
 const NATIVE_STACK_BUDGET: usize = 512 << 10;
+
+/// Stack space left for runtime helpers (and the host functions they call)
+/// below the lowest point native code may reach.
+pub(crate) const RED_ZONE: usize = 128 << 10;
+
+/// Size of the stack segments allocated when native code calls the
+/// interpreter with little stack left.
+pub(crate) const STACK_SEGMENT: usize = 4 << 20;
+
+/// Maximum number of nested interpreter runs started by native code.
+pub(crate) const MAX_REENTRIES: u32 = 10_000;
+
+/// The lowest stack address native code may use on the current stack (or
+/// stack segment).
+pub(crate) fn native_stack_limit() -> usize {
+    let marker = 0u8;
+    let sp = std::ptr::addr_of!(marker) as usize;
+    match stacker::remaining_stack() {
+        Some(left) => (sp - left.min(sp)).saturating_add(RED_ZONE),
+        None => sp.saturating_sub(NATIVE_STACK_BUDGET),
+    }
+}
 
 /// Calls native code for `func` if it has any. The stack of a returned
 /// error lists the native frames (innermost first).
-#[allow(clippy::too_many_arguments)]
 fn call_native(
     native: &Option<NativeCode>,
-    ctx: &mut VmCtx,
+    ctx: *mut VmCtx,
     env: &mut Env<'_>,
-    roots: &mut [u64],
-    trace: &mut [u32; TRACE_CAP],
     globals: &mut [Raw],
     func: u32,
     args: &[Raw],
-) -> Option<Result<Raw, RuntimeError>> {
+) -> Option<Result<Raw, Unwind>> {
     let entry = native
         .as_ref()?
         .entries
         .get(func as usize)
         .copied()
         .flatten()?;
-    ctx.globals = globals.as_mut_ptr();
-    ctx.strings = env.strings.as_ptr();
-    ctx.roots = roots.as_mut_ptr();
-    ctx.roots_cap = roots.len() as u32;
-    ctx.env = env.as_ptr();
-    ctx.trace = trace.as_mut_ptr();
-    ctx.trace_len = 0;
-    ctx.trace_cap = TRACE_CAP as u32;
-    let marker = 0u8;
-    let sp = std::ptr::addr_of!(marker) as usize;
-    ctx.stack_limit = sp.saturating_sub(NATIVE_STACK_BUDGET);
-    ctx.pending = 0;
-    // SAFETY: the entry was compiled for this program; `args` holds the
-    // function's parameters as raw values; `globals` matches its globals.
-    let r = unsafe { entry(ctx, args.as_ptr()) };
-    ctx.env = std::ptr::null_mut();
-    let code = std::mem::take(&mut ctx.pending);
-    if code == 0 {
-        return Some(Ok(r));
+    // SAFETY: `ctx` is the machine's context; no native code runs above
+    // this point while it is borrowed.
+    let c = unsafe { &mut *ctx };
+    let saved = (c.env, c.globals, c.stack_limit, c.trace_len);
+    c.globals = globals.as_mut_ptr();
+    c.env = env.as_ptr();
+    if saved.0.is_null() {
+        // The outermost entry sets the native stack limit; nested runs of
+        // the interpreter set it for their stack segment.
+        c.stack_limit = native_stack_limit();
     }
-    let mut err = if code == tsl_runtime::native::pending::ERROR {
-        env.error.take().expect("a recorded error")
-    } else {
-        tsl_runtime::native::pending_error(code)
+    c.trace_len = 0;
+    c.pending = 0;
+    // SAFETY: the entry was compiled for this program; `args` holds the
+    // function's parameters as raw values; the context is set up.
+    let r = unsafe { entry(ctx, args.as_ptr()) };
+    // SAFETY: as above.
+    let c = unsafe { &mut *ctx };
+    let code = std::mem::take(&mut c.pending);
+    let result = match code {
+        0 => Ok(r),
+        tsl_runtime::native::pending::THROWN => Err(Unwind::Thrown(env.thrown)),
+        _ => {
+            let mut err = if code == tsl_runtime::native::pending::ERROR {
+                env.error.take().expect("a recorded error")
+            } else {
+                tsl_runtime::native::pending_error(code)
+            };
+            // SAFETY: native frames recorded `trace_len` entries.
+            let trace = unsafe { std::slice::from_raw_parts(c.trace, c.trace_len as usize) };
+            err.stack = trace
+                .iter()
+                .map(|f| env.prog.funcs[*f as usize].name.clone())
+                .collect();
+            Err(Unwind::Error(err))
+        }
     };
-    err.stack = trace[..ctx.trace_len as usize]
-        .iter()
-        .map(|f| env.prog.funcs[*f as usize].name.clone())
-        .collect();
-    Some(Err(err))
+    (c.env, c.globals, c.stack_limit, c.trace_len) = saved;
+    Some(result)
+}
+
+/// Appends the names of the frames below a run (innermost first): native
+/// frames recorded on the frame stack and the interpreter segments.
+fn outer_names<'p>(
+    prog: &'p Program,
+    ctx: *const VmCtx,
+    entered_at: Option<u32>,
+    outer: Option<&Outer<'_>>,
+    out: &mut Vec<&'p str>,
+) {
+    let (mut at, mut seg) = (entered_at, outer);
+    while let (Some(end), Some(s)) = (at, seg) {
+        // SAFETY: the frame stack holds `end` valid entries.
+        let fstack = unsafe { std::slice::from_raw_parts((*ctx).fstack, end as usize) };
+        for &f in fstack[s.fbase as usize..].iter().rev() {
+            out.push(&prog.funcs[f as usize].name);
+        }
+        if let Some((c, _)) = s.cur {
+            out.push(&prog.funcs[c as usize].name);
+        }
+        for f in s.frames.iter().rev() {
+            out.push(&prog.funcs[f.func as usize].name);
+        }
+        at = s.entered_at;
+        seg = s.parent;
+    }
+}
+
+/// The references on the native shadow stack.
+fn native_roots<'a>(ctx: *const VmCtx) -> &'a [u64] {
+    // SAFETY: `ctx` is the machine's context; the shadow stack holds
+    // `roots_top` valid slots.
+    unsafe {
+        let c = &*ctx;
+        if c.roots_top == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(c.roots, c.roots_top as usize)
+        }
+    }
 }
 
 impl Machine {
@@ -234,6 +352,7 @@ impl Machine {
             ctx: VmCtx::default(),
             trace: Box::new([0; TRACE_CAP]),
             roots: vec![0; ROOTS_CAP].into_boxed_slice(),
+            fstack: vec![0; FSTACK_CAP].into_boxed_slice(),
         }
     }
 
@@ -285,41 +404,88 @@ impl Machine {
         let f = &self.prog.funcs[func as usize];
         assert_eq!(f.n_params as usize, args.len(), "argument count");
         let has_ret = f.ret.is_some();
-        if self.native.is_some() {
+        // The host cannot be called back from TypeScript, so no native or
+        // interpreted frames are live here.
+        let c = &mut self.ctx;
+        c.strings = self.strings.as_ptr();
+        c.roots = self.roots.as_mut_ptr();
+        c.roots_top = 0;
+        c.roots_cap = self.roots.len() as u32;
+        c.trace = self.trace.as_mut_ptr();
+        c.trace_cap = TRACE_CAP as u32;
+        c.fstack = self.fstack.as_mut_ptr();
+        c.fstack_top = 0;
+        c.fstack_cap = self.fstack.len() as u32;
+        c.reentries = 0;
+        c.env = std::ptr::null_mut();
+        let ctx: *mut VmCtx = &mut self.ctx;
+        let is_native = self
+            .native
+            .as_ref()
+            .is_some_and(|n| n.entries.get(func as usize).is_some_and(|e| e.is_some()));
+        let result = if is_native {
             let mut env = Env {
                 prog: &self.prog,
                 heap: &mut self.heap,
                 ptr_globals: &self.ptr_globals,
                 strings: &self.strings,
                 hosts: &mut self.hosts,
-                regs: &[],
-                frames: &[],
-                cur: None,
+                seg: Outer {
+                    regs: &[],
+                    frames: &[],
+                    cur: None,
+                    fbase: 0,
+                    entered_at: None,
+                    parent: None,
+                },
                 class_types: &self.class_types,
                 first_class: self.first_class,
+                closure_types: &self.closure_types,
                 closure_range: self.closure_range,
+                native: &self.native,
                 gc_stress: self.gc_stress,
                 error: None,
+                thrown: 0,
             };
-            if let Some(r) = call_native(
-                &self.native,
-                &mut self.ctx,
-                &mut env,
-                &mut self.roots,
-                &mut self.trace,
-                &mut self.globals,
+            call_native(&self.native, ctx, &mut env, &mut self.globals, func, args)
+                .expect("native entry")
+                .map(|v| has_ret.then_some(v))
+        } else {
+            run(
+                State {
+                    prog: &self.prog,
+                    heap: &mut self.heap,
+                    globals: &mut self.globals,
+                    ptr_globals: &self.ptr_globals,
+                    strings: &self.strings,
+                    hosts: &mut self.hosts,
+                    regs: &mut self.regs,
+                    gc_stress: self.gc_stress,
+                    class_types: &self.class_types,
+                    first_class: self.first_class,
+                    closure_types: &self.closure_types,
+                    closure_range: self.closure_range,
+                    native: &self.native,
+                    ctx,
+                    outer: None,
+                    entered_at: None,
+                },
                 func,
                 args,
-            ) {
-                return r.map(|v| has_ret.then_some(v));
+            )
+        };
+        result.map_err(|u| match u {
+            Unwind::Error(e) => e,
+            Unwind::Thrown(exc) => {
+                error_of_object(self.prog.errors.as_ref().expect("error classes"), exc)
             }
-        }
-        run(self, func, args)
+        })
     }
 }
 
-fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, RuntimeError> {
-    let Machine {
+/// Runs function `entry` in the interpreter.
+pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Unwind> {
+    let State {
         prog,
         heap,
         globals,
@@ -334,14 +500,10 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
         closure_range,
         native,
         ctx,
-        trace,
-        roots,
-    } = m;
-    let closure_range = *closure_range;
+        outer,
+        entered_at,
+    } = st;
     let n_classes = prog.classes.len() as u32;
-    let first_class = *first_class;
-    let prog: &Program = prog;
-    let gc_stress = *gc_stress;
     let mut frames: Vec<Frame> = Vec::new();
     let mut cur = entry;
     let mut func = &prog.funcs[cur as usize];
@@ -414,16 +576,22 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
     macro_rules! safepoint {
         () => {
             if gc_stress || heap.should_collect() {
+                let seg = Outer {
+                    regs: &regs[..],
+                    frames: &frames,
+                    cur: Some((cur, base)),
+                    fbase: 0,
+                    entered_at,
+                    parent: outer,
+                };
                 collect(
                     prog,
                     heap,
                     globals,
                     ptr_globals,
                     strings,
-                    regs,
-                    &frames,
-                    Some((cur, base)),
-                    &[],
+                    &seg,
+                    &[native_roots(ctx)],
                 );
             }
         };
@@ -463,7 +631,7 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
     macro_rules! throw_value {
         ($exc:expr) => {{
             let exc: Raw = $exc;
-            if let Some(info) = &prog.errors {
+            if let Some(info) = prog.errors.as_ref().filter(|i| !has_stack(i, exc)) {
                 let mut names = vec![prog.funcs[cur as usize].name.as_str()];
                 names.extend(
                     frames
@@ -471,6 +639,7 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                         .rev()
                         .map(|f| prog.funcs[f.func as usize].name.as_str()),
                 );
+                outer_names(prog, ctx, entered_at, outer, &mut names);
                 fill_stack(heap, info, exc, &names);
             }
             loop {
@@ -487,10 +656,7 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                         pc = f.pc;
                         base = f.base;
                     }
-                    None => {
-                        let info = prog.errors.as_ref().expect("error classes");
-                        return Err(error_of_object(info, exc));
-                    }
+                    None => return Err(Unwind::Thrown(exc)),
                 }
             }
             continue;
@@ -511,8 +677,96 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                     for f in frames.iter().rev() {
                         err.stack.push(prog.funcs[f.func as usize].name.clone());
                     }
-                    return Err(err);
+                    let mut names = Vec::new();
+                    outer_names(prog, ctx, entered_at, outer, &mut names);
+                    err.stack.extend(names.into_iter().map(String::from));
+                    return Err(Unwind::Error(err));
                 }
+            }
+        }};
+    }
+    // Calls `callee`: natively compiled functions run directly (their
+    // errors are raised here), others get a new interpreter frame.
+    macro_rules! invoke {
+        ($d:expr, $callee:expr, $args:expr) => {{
+            let d: Reg = $d;
+            let callee_id: u32 = $callee;
+            let args = $args;
+            let n = prog.funcs[callee_id as usize].n_params as usize;
+            let compiled = native.as_ref().is_some_and(|c| {
+                c.entries
+                    .get(callee_id as usize)
+                    .is_some_and(|e| e.is_some())
+            });
+            if compiled && n <= 16 {
+                let mut argv = [0 as Raw; 16];
+                for (i, slot) in argv.iter_mut().enumerate().take(n) {
+                    *slot = r!(func.arg_pool[args as usize + i]);
+                }
+                // SAFETY: `ctx` is the machine's context.
+                let fbase = unsafe { (*ctx).fstack_top };
+                let mut env = Env {
+                    prog,
+                    heap: &mut *heap,
+                    ptr_globals,
+                    strings,
+                    hosts: &mut *hosts,
+                    seg: Outer {
+                        regs: &regs[..],
+                        frames: &frames,
+                        cur: Some((cur, base)),
+                        fbase,
+                        entered_at,
+                        parent: outer,
+                    },
+                    class_types,
+                    first_class,
+                    closure_types,
+                    closure_range,
+                    native,
+                    gc_stress,
+                    error: None,
+                    thrown: 0,
+                };
+                let res = call_native(native, ctx, &mut env, globals, callee_id, &argv[..n]);
+                match res.expect("native entry") {
+                    Ok(v) => {
+                        if d != NO_REG {
+                            r!(d) = v;
+                        }
+                    }
+                    Err(Unwind::Thrown(exc)) => throw_value!(exc),
+                    Err(Unwind::Error(err)) => {
+                        let Some(info) = &prog.errors else {
+                            let mut err = err;
+                            let mut names = vec![prog.funcs[cur as usize].name.as_str()];
+                            names.extend(
+                                frames
+                                    .iter()
+                                    .rev()
+                                    .map(|f| prog.funcs[f.func as usize].name.as_str()),
+                            );
+                            outer_names(prog, ctx, entered_at, outer, &mut names);
+                            err.stack.extend(names.into_iter().map(String::from));
+                            return Err(Unwind::Error(err));
+                        };
+                        // The stack trace starts with the native frames.
+                        let exc = make_error(heap, prog, class_types, info, &err);
+                        let mut names: Vec<&str> = err.stack.iter().map(String::as_str).collect();
+                        names.push(prog.funcs[cur as usize].name.as_str());
+                        names.extend(
+                            frames
+                                .iter()
+                                .rev()
+                                .map(|f| prog.funcs[f.func as usize].name.as_str()),
+                        );
+                        outer_names(prog, ctx, entered_at, outer, &mut names);
+                        fill_stack(heap, info, exc, &names);
+                        throw_value!(exc)
+                    }
+                }
+            } else {
+                enter!(d, callee_id, args)
             }
         }};
     }
@@ -740,86 +994,13 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                 d,
                 func: callee_id,
                 args,
-            } => {
-                if native.is_some() {
-                    let callee = &prog.funcs[callee_id as usize];
-                    let mut argv = [0 as Raw; 16];
-                    let n = callee.n_params as usize;
-                    if n <= argv.len() {
-                        for (i, slot) in argv.iter_mut().enumerate().take(n) {
-                            *slot = r!(func.arg_pool[args as usize + i]);
-                        }
-                        // Make this frame visible to stack traces of errors
-                        // raised in native code.
-                        let mut env = Env {
-                            prog,
-                            heap: &mut *heap,
-                            ptr_globals,
-                            strings,
-                            hosts: &mut hosts[..],
-                            regs: &regs[..],
-                            frames: &frames,
-                            cur: Some((cur, base)),
-                            class_types,
-                            first_class,
-                            closure_range,
-                            gc_stress,
-                            error: None,
-                        };
-                        let res = call_native(
-                            native,
-                            ctx,
-                            &mut env,
-                            roots,
-                            trace,
-                            globals,
-                            callee_id,
-                            &argv[..n],
-                        );
-                        if let Some(res) = res {
-                            match res {
-                                Ok(v) => {
-                                    if d != NO_REG {
-                                        r!(d) = v;
-                                    }
-                                }
-                                Err(mut err) => {
-                                    let Some(info) = &prog.errors else {
-                                        err.stack.push(prog.funcs[cur as usize].name.clone());
-                                        for f in frames.iter().rev() {
-                                            err.stack
-                                                .push(prog.funcs[f.func as usize].name.clone());
-                                        }
-                                        return Err(err);
-                                    };
-                                    // The stack trace starts with the native
-                                    // frames.
-                                    let exc = make_error(heap, prog, class_types, info, &err);
-                                    let mut names: Vec<&str> =
-                                        err.stack.iter().map(String::as_str).collect();
-                                    names.push(prog.funcs[cur as usize].name.as_str());
-                                    names.extend(
-                                        frames
-                                            .iter()
-                                            .rev()
-                                            .map(|f| prog.funcs[f.func as usize].name.as_str()),
-                                    );
-                                    fill_stack(heap, info, exc, &names);
-                                    throw_value!(exc)
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                }
-                enter!(d, callee_id, args)
-            }
+            } => invoke!(d, callee_id, args),
             Op::CallVirt { d, slot, args } => {
                 let receiver = r!(func.arg_pool[args as usize]);
                 // SAFETY: the receiver is a live object of `heap`.
                 let class = unsafe { type_id_of(receiver) } - first_class;
                 let callee = prog.classes[class as usize].vtable[slot as usize];
-                enter!(d, callee, args)
+                invoke!(d, callee, args)
             }
             Op::New { d, class } => {
                 let c = &prog.classes[class as usize];
@@ -904,7 +1085,7 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                     fail!(no_itable());
                 };
                 let callee = t.methods[method as usize];
-                enter!(d, callee, args)
+                invoke!(d, callee, args)
             }
             Op::BoxNew { d, is_ref } => {
                 r!(d) = heap.alloc_box(is_ref);
@@ -935,7 +1116,7 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
             Op::CallClo { d, args } => {
                 let closure = r!(func.arg_pool[args as usize]);
                 let callee = unsafe { aux_of(closure) };
-                enter!(d, callee, args)
+                invoke!(d, callee, args)
             }
             Op::BoxPrim { d, s, kind } => {
                 r!(d) = heap.alloc_prim(prim_index(kind), r!(s));
@@ -1083,6 +1264,16 @@ fn make_error(
         set_field::<u64>(obj, info.stack_offset as u16, empty);
     }
     obj
+}
+
+/// Whether the `stack` of an error object is set (it is set when the
+/// object is first thrown).
+fn has_stack(info: &tsl_bytecode::ErrorInfo, exc: Raw) -> bool {
+    // SAFETY: thrown values are live error objects.
+    unsafe {
+        let stack = field::<u64>(exc, info.stack_offset as u16);
+        stack != 0 && !str_ref(stack).is_empty()
+    }
 }
 
 /// Sets `stack` of an error object to "Name: message" and the call stack,
@@ -1293,16 +1484,15 @@ fn clear_ptr_regs(func: &tsl_bytecode::Function, regs: &mut [Raw], base: usize) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Collects garbage. The roots are the constants, the globals, the
+/// interpreter segments (`seg` and the ones below it) and `extra`.
 fn collect(
     prog: &Program,
     heap: &mut Heap,
     globals: &[Raw],
     ptr_globals: &[u32],
     strings: &[Raw],
-    regs: &[Raw],
-    frames: &[Frame],
-    cur: Option<(u32, usize)>,
+    seg: &Outer<'_>,
     extra: &[&[Raw]],
 ) {
     heap.collect(|m| {
@@ -1312,16 +1502,20 @@ fn collect(
         for &g in ptr_globals {
             m.mark(globals[g as usize]);
         }
-        let mut frame = |func: u32, base: usize| {
-            for &r in &prog.funcs[func as usize].ptr_regs {
-                m.mark(regs[base + r as usize]);
+        let mut next = Some(seg);
+        while let Some(s) = next {
+            let mut frame = |func: u32, base: usize| {
+                for &r in &prog.funcs[func as usize].ptr_regs {
+                    m.mark(s.regs[base + r as usize]);
+                }
+            };
+            for f in s.frames {
+                frame(f.func, f.base);
             }
-        };
-        for f in frames {
-            frame(f.func, f.base);
-        }
-        if let Some((cur, base)) = cur {
-            frame(cur, base);
+            if let Some((cur, base)) = s.cur {
+                frame(cur, base);
+            }
+            next = s.parent;
         }
         for roots in extra {
             for &r in *roots {

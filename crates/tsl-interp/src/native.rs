@@ -9,14 +9,15 @@ use std::ffi::c_void;
 
 use tsl_bytecode::Program;
 use tsl_runtime::{
-    array_len, array_pop, array_set,
-    native::{fail as fail_code, pending, type_test as tt, Helper, HelperTable, VmCtx},
-    num, str_ref, ElemLayout, ErrorKind, GcTypeId, Heap, Raw, RuntimeError, ValueKind,
+    array_len, array_pop, array_set, aux_of,
+    native::{fail as fail_code, pending, type_test as tt, Helper, HelperTable, NativeCode, VmCtx},
+    num, str_ref, type_id_of, ElemLayout, ErrorKind, GcTypeId, Heap, Raw, RuntimeError, ValueKind,
 };
 
 use crate::{
-    array_index_error, char_at, collect, field, index_error, instance_of, itable, no_itable,
-    set_field, union_to_string, union_truthy, value_eq, Frame, HostCx, HostFn,
+    array_index_error, char_at, collect, field, index_error, instance_of, itable,
+    native_stack_limit, no_itable, run, set_field, union_to_string, union_truthy, value_eq, HostCx,
+    HostFn, Outer, State, Unwind, MAX_REENTRIES, RED_ZONE, STACK_SEGMENT,
 };
 
 /// The interpreter state reachable from native code.
@@ -26,17 +27,18 @@ pub(crate) struct Env<'a> {
     pub ptr_globals: &'a [u32],
     pub strings: &'a [Raw],
     pub hosts: &'a mut [HostFn],
-    /// Registers and frames of the interpreter below the native code.
-    pub regs: &'a [Raw],
-    pub frames: &'a [Frame],
-    /// The interpreter's current frame (function, register base).
-    pub cur: Option<(u32, usize)>,
+    /// The interpreter frames below the native code.
+    pub seg: Outer<'a>,
     pub class_types: &'a [GcTypeId],
     pub first_class: u32,
+    pub closure_types: &'a [Option<GcTypeId>],
     pub closure_range: (u32, u32),
+    pub native: &'a Option<NativeCode>,
     pub gc_stress: bool,
     /// The error recorded with [`pending::ERROR`].
     pub error: Option<RuntimeError>,
+    /// The error object recorded with [`pending::THROWN`].
+    pub thrown: Raw,
 }
 
 impl Env<'_> {
@@ -87,9 +89,7 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
                 globals,
                 e.ptr_globals,
                 e.strings,
-                e.regs,
-                e.frames,
-                e.cur,
+                &e.seg,
                 &[roots, &[fresh]],
             );
         }
@@ -402,6 +402,132 @@ unsafe extern "C" fn call_host(ctx: *mut VmCtx, host: u32, args: *const u64, n: 
     }
 }
 
+/// Calls function `callee`: natively compiled functions directly, others
+/// in a new run of the interpreter.
+///
+/// # Safety
+///
+/// As for [`env`]; `args` holds the function's parameters.
+unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let entry = e
+            .native
+            .as_ref()
+            .and_then(|n| n.entries.get(callee as usize).copied().flatten());
+        if let Some(entry) = entry {
+            return entry(ctx, args.as_ptr());
+        }
+        let c = &mut *ctx;
+        if c.reentries >= MAX_REENTRIES {
+            raise(ctx, RuntimeError::range("maximum call stack size exceeded"));
+            return 0;
+        }
+        let globals = std::slice::from_raw_parts_mut(c.globals, e.prog.globals.len());
+        let entered_at = c.fstack_top;
+        let mut regs = Vec::new();
+        let state = State {
+            prog: e.prog,
+            heap: &mut *e.heap,
+            globals,
+            ptr_globals: e.ptr_globals,
+            strings: e.strings,
+            hosts: &mut *e.hosts,
+            regs: &mut regs,
+            gc_stress: e.gc_stress,
+            class_types: e.class_types,
+            first_class: e.first_class,
+            closure_types: e.closure_types,
+            closure_range: e.closure_range,
+            native: e.native,
+            ctx,
+            outer: Some(&e.seg),
+            entered_at: Some(entered_at),
+        };
+        // Each nested run uses the machine stack; continue on a new stack
+        // segment when little is left, and let native code called from the
+        // run use the segment it runs on.
+        let result = stacker::maybe_grow(RED_ZONE * 2, STACK_SEGMENT, || {
+            let c = &mut *ctx;
+            let saved_limit = c.stack_limit;
+            c.stack_limit = native_stack_limit();
+            c.reentries += 1;
+            let r = run(state, callee, args);
+            let c = &mut *ctx;
+            c.reentries -= 1;
+            c.stack_limit = saved_limit;
+            r
+        });
+        match result {
+            Ok(v) => v.unwrap_or(0),
+            Err(Unwind::Thrown(exc)) => {
+                e.thrown = exc;
+                (*ctx).pending = pending::THROWN;
+                0
+            }
+            Err(Unwind::Error(err)) => {
+                raise(ctx, err);
+                0
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn call(ctx: *mut VmCtx, func: u32, args: *const u64, n: u32) -> u64 {
+    unsafe { call_func(ctx, func, std::slice::from_raw_parts(args, n as usize)) }
+}
+
+unsafe extern "C" fn call_virtual(ctx: *mut VmCtx, slot: u32, args: *const u64, n: u32) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let args = std::slice::from_raw_parts(args, n as usize);
+        let class = type_id_of(args[0]) - e.first_class;
+        let callee = e.prog.classes[class as usize].vtable[slot as usize];
+        call_func(ctx, callee, args)
+    }
+}
+
+unsafe extern "C" fn call_iface(
+    ctx: *mut VmCtx,
+    iface: u32,
+    method: u32,
+    args: *const u64,
+    n: u32,
+) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let args = std::slice::from_raw_parts(args, n as usize);
+        let Some(t) = itable(e.prog, args[0], e.first_class, iface as u16) else {
+            raise(ctx, no_itable());
+            return 0;
+        };
+        let callee = t.methods[method as usize];
+        call_func(ctx, callee, args)
+    }
+}
+
+unsafe extern "C" fn call_closure(ctx: *mut VmCtx, args: *const u64, n: u32) -> u64 {
+    unsafe {
+        let args = std::slice::from_raw_parts(args, n as usize);
+        call_func(ctx, aux_of(args[0]), args)
+    }
+}
+
+unsafe extern "C" fn new_closure(ctx: *mut VmCtx, func: u32, caps: *const u64, n: u32) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let ty = e.closure_types[func as usize].expect("closure function");
+        let obj = e.heap.alloc_object_aux(ty, 8 + 8 * n, func);
+        for (k, &v) in std::slice::from_raw_parts(caps, n as usize)
+            .iter()
+            .enumerate()
+        {
+            set_field::<u64>(obj, 8 + 8 * k as u16, v);
+        }
+        safepoint(ctx, obj)
+    }
+}
+
 /// Addresses of all runtime helpers, for the JIT.
 pub fn helper_table() -> HelperTable {
     HelperTable(
@@ -434,6 +560,11 @@ pub fn helper_table() -> HelperTable {
                 Helper::TypeOf => type_of as *const u8,
                 Helper::ValueEq => value_eq_h as *const u8,
                 Helper::CallHost => call_host as *const u8,
+                Helper::Call => call as *const u8,
+                Helper::CallVirtual => call_virtual as *const u8,
+                Helper::CallIface => call_iface as *const u8,
+                Helper::CallClosure => call_closure as *const u8,
+                Helper::NewClosure => new_closure as *const u8,
             })
             .collect(),
     )
