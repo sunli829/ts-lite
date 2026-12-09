@@ -3,10 +3,10 @@
 //! Frames live on one contiguous register stack; calls between TypeScript
 //! functions do not recurse on the Rust stack.
 
-use tsl_bytecode::{ConvOp, Op, Program, Reg, NO_REG};
+use tsl_bytecode::{ConvOp, Op, PrimKind, Program, Reg, TypeTest, NO_REG};
 use tsl_runtime::{
     array_get, array_len, array_pop, array_set, aux_of, num, str_ref, type_id_of, ElemLayout,
-    ErrorKind, GcConfig, Heap, Raw, RuntimeError,
+    ErrorKind, GcConfig, Heap, Raw, RuntimeError, ValueKind,
 };
 
 /// Maximum number of nested TypeScript calls.
@@ -69,6 +69,8 @@ pub struct Machine {
     first_class: u32,
     /// GC type of each closure function's closure objects.
     closure_types: Vec<Option<tsl_runtime::GcTypeId>>,
+    /// GC type ids of closures: `first_closure..end_closure`.
+    closure_range: (u32, u32),
 }
 
 impl Machine {
@@ -95,7 +97,7 @@ impl Machine {
             .map(|c| heap.register_class(&c.ptr_offsets))
             .collect();
         let first_class = class_types.first().map(|t| t.0).unwrap_or(0);
-        let closure_types = prog
+        let closure_types: Vec<Option<tsl_runtime::GcTypeId>> = prog
             .funcs
             .iter()
             .map(|f| {
@@ -123,6 +125,13 @@ impl Machine {
             hosts,
             regs: Vec::new(),
             gc_stress: options.gc_stress,
+            closure_range: {
+                let ids: Vec<u32> = closure_types.iter().flatten().map(|t| t.0).collect();
+                match (ids.iter().min(), ids.iter().max()) {
+                    (Some(&a), Some(&b)) => (a, b + 1),
+                    _ => (0, 0),
+                }
+            },
             class_types,
             first_class,
             closure_types,
@@ -169,7 +178,10 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
         class_types,
         first_class,
         closure_types,
+        closure_range,
     } = m;
+    let closure_range = *closure_range;
+    let n_classes = prog.classes.len() as u32;
     let first_class = *first_class;
     let prog: &Program = prog;
     let gc_stress = *gc_stress;
@@ -646,18 +658,55 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                 let callee = unsafe { aux_of(closure) };
                 enter!(d, callee, args)
             }
-            Op::InstOf { d, o, class } => {
-                // SAFETY: as above.
-                let mut c = Some(unsafe { type_id_of(r!(o)) } - first_class);
-                let mut found = false;
-                while let Some(k) = c {
-                    if k == class {
-                        found = true;
-                        break;
+            Op::BoxPrim { d, s, kind } => {
+                r!(d) = heap.alloc_prim(prim_index(kind), r!(s));
+                safepoint!();
+            }
+            // SAFETY (union ops): union registers hold 0 or live objects.
+            Op::UnboxPrim { d, s } => r!(d) = unsafe { field::<u64>(r!(s), 8) },
+            Op::TypeTest { d, s, test } => {
+                let v = r!(s);
+                let kind = unsafe { heap.kind_of(v) };
+                let is_closure = |t: u32| t >= closure_range.0 && t < closure_range.1;
+                let ok = match test {
+                    TypeTest::Null => kind == ValueKind::Null,
+                    TypeTest::Prim(p) => kind == ValueKind::Prim(prim_index(p)),
+                    TypeTest::Str => kind == ValueKind::Str,
+                    TypeTest::Array => kind == ValueKind::Array,
+                    TypeTest::Function => matches!(kind, ValueKind::Object(t) if is_closure(t)),
+                    TypeTest::Class(c) => instance_of(prog, v, first_class, n_classes, c),
+                    TypeTest::Object => matches!(kind, ValueKind::Object(t) if !is_closure(t)),
+                };
+                set_bool!(d, ok);
+            }
+            Op::TypeOf { d, s } => {
+                let kind = unsafe { heap.kind_of(r!(s)) };
+                let tag = match kind {
+                    ValueKind::Str => "string",
+                    ValueKind::Prim(5) => "boolean",
+                    ValueKind::Prim(_) => "number",
+                    ValueKind::Object(t) if t >= closure_range.0 && t < closure_range.1 => {
+                        "function"
                     }
-                    c = prog.classes[k as usize].parent;
+                    _ => "object",
+                };
+                r!(d) = heap.alloc_str(tag);
+                safepoint!();
+            }
+            Op::ValueEq { d, a, b, equal } => {
+                let eq = unsafe { value_eq(heap, r!(a), r!(b)) };
+                set_bool!(d, eq == equal);
+            }
+            Op::CheckNonNull { s } => {
+                if r!(s) == 0 {
+                    fail!(RuntimeError::new(
+                        ErrorKind::TypeError,
+                        "a null value was used where a non-null value is required"
+                    ));
                 }
-                set_bool!(d, found);
+            }
+            Op::InstOf { d, o, class } => {
+                set_bool!(d, instance_of(prog, r!(o), first_class, n_classes, class));
             }
             Op::CallHost { d, host, args } => {
                 let sig = &prog.hosts[host as usize];
@@ -724,6 +773,121 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                 ErrorKind::InternalError,
                 "reached unreachable code"
             )),
+        }
+    }
+}
+
+fn prim_index(k: PrimKind) -> u8 {
+    match k {
+        PrimKind::F64 => 0,
+        PrimKind::F32 => 1,
+        PrimKind::I32 => 2,
+        PrimKind::I64 => 3,
+        PrimKind::U8 => 4,
+        PrimKind::Bool => 5,
+    }
+}
+
+/// Whether `obj` (possibly null, possibly not a class instance) is an
+/// instance of `class` or a subclass.
+fn instance_of(prog: &Program, obj: Raw, first_class: u32, n_classes: u32, class: u32) -> bool {
+    if obj == 0 {
+        return false;
+    }
+    // SAFETY: reference registers hold live objects.
+    let t = unsafe { type_id_of(obj) };
+    if t < first_class || t >= first_class + n_classes {
+        return false;
+    }
+    let mut c = Some(t - first_class);
+    while let Some(k) = c {
+        if k == class {
+            return true;
+        }
+        c = prog.classes[k as usize].parent;
+    }
+    false
+}
+
+/// `===` on union values.
+///
+/// # Safety
+///
+/// Both values must be 0 or live objects of `heap`.
+unsafe fn value_eq(heap: &Heap, a: Raw, b: Raw) -> bool {
+    if a == b {
+        return true;
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match (heap.kind_of(a), heap.kind_of(b)) {
+            (ValueKind::Str, ValueKind::Str) => str_ref(a) == str_ref(b),
+            (ValueKind::Prim(x), ValueKind::Prim(y)) if x == y => {
+                let (va, vb) = (field::<u64>(a, 8), field::<u64>(b, 8));
+                match x {
+                    0 => f64::from_bits(va) == f64::from_bits(vb),
+                    1 => f32::from_bits(va as u32) == f32::from_bits(vb as u32),
+                    _ => va == vb,
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Formats a union value like JavaScript's `String(x)`.
+///
+/// # Safety
+///
+/// `v` must be 0 or a live object of `heap`.
+unsafe fn union_to_string(heap: &Heap, v: Raw) -> String {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match heap.kind_of(v) {
+            ValueKind::Null => "null".to_string(),
+            ValueKind::Str => str_ref(v).to_string(),
+            ValueKind::Prim(k) => {
+                let x = field::<u64>(v, 8);
+                match k {
+                    0 => num::f64_to_string(f64::from_bits(x)),
+                    1 => num::f32_to_string(f32::from_bits(x as u32)),
+                    2 | 4 => (x as u32 as i32).to_string(),
+                    3 => (x as i64).to_string(),
+                    _ => (x != 0).to_string(),
+                }
+            }
+            ValueKind::Array => "[array]".to_string(),
+            ValueKind::Object(_) => "[object]".to_string(),
+        }
+    }
+}
+
+/// Truthiness of a union value.
+///
+/// # Safety
+///
+/// `v` must be 0 or a live object of `heap`.
+unsafe fn union_truthy(heap: &Heap, v: Raw) -> bool {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match heap.kind_of(v) {
+            ValueKind::Null => false,
+            ValueKind::Str => !str_ref(v).is_empty(),
+            ValueKind::Prim(k) => {
+                let x = field::<u64>(v, 8);
+                match k {
+                    0 => {
+                        let f = f64::from_bits(x);
+                        f != 0.0 && !f.is_nan()
+                    }
+                    1 => {
+                        let f = f32::from_bits(x as u32);
+                        f != 0.0 && !f.is_nan()
+                    }
+                    _ => x != 0,
+                }
+            }
+            _ => true,
         }
     }
 }
@@ -865,6 +1029,14 @@ fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
         ConvOp::U32ToF64 => (v as u32 as f64).to_bits(),
         ConvOp::WrapU8 => v & 0xff,
         ConvOp::BoolToI32 => v,
+        ConvOp::RefToBool => (v != 0) as u64,
+        // SAFETY: union registers hold 0 or live objects of `heap`.
+        ConvOp::UnionToStr => {
+            let text = unsafe { union_to_string(heap, v) };
+            heap.alloc_str(text)
+        }
+        // SAFETY: union registers hold 0 or live objects of `heap`.
+        ConvOp::UnionToBool => (unsafe { union_truthy(heap, v) }) as u64,
         ConvOp::I32ToBool => (i32_(v) != 0) as u64,
         ConvOp::I64ToBool => (v != 0) as u64,
         ConvOp::F32ToBool => {

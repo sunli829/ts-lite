@@ -1,0 +1,33 @@
+error[TSL2001]: the value may be `null` (its type is `string | null`)
+ --> unions.ts:2:10
+  |
+2 |   return s.length;
+  |          ^
+  |
+  = help: check it first, or use `?.` or `!`
+
+error[TSL2001]: expected `string`, found `null`
+ --> unions.ts:4:19
+  |
+4 | const n: string = null;
+  |                   ^^^^
+  |
+  = help: `string` does not include `null`; use `string | null`
+
+error[TSL2001]: a value of type `i32` is never `null`
+ --> unions.ts:8:11
+  |
+8 | const w = z === null;
+  |           ^^^^^^^^^^
+
+error[TSL2004]: operator `<` cannot be applied to `number | string` and `number | string`
+  --> unions.ts:10:10
+   |
+10 |   return a < 3;
+   |          ^^^^^
+
+error[TSL3002]: cannot assign to a property of `null`
+  --> unions.ts:16:1
+   |
+16 | p.v = 1;
+   | ^^^

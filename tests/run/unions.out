@@ -1,0 +1,18 @@
+list sum 15
+find 3 true
+len 3 -1
+default none
+chain 5 null 0
+hi ann, hi dr bob
+num 42 str 3 bool true
+meow woof
+eq true false true false
+FTFTF
+opts 10 3
+empty
+item 4
+mixed string big
+arr 4 tags number string object 
+non-null 1
+uncaught TypeError: a null value was used where a non-null value is required
+    at <module>

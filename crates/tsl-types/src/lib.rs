@@ -10,6 +10,7 @@ mod closure;
 mod expr;
 mod generics;
 mod iface;
+mod narrow;
 
 use std::collections::{HashMap, HashSet};
 
@@ -187,6 +188,8 @@ struct FnCtx {
     boxed_names: HashSet<String>,
     /// The function's own name and type, for recursion.
     self_name: Option<(String, Option<Ty>)>,
+    /// Narrowed types of paths at the current point (see `narrow`).
+    narrow: HashMap<narrow::NKey, Ty>,
 }
 
 impl FnCtx {
@@ -209,6 +212,7 @@ impl FnCtx {
             captures: Vec::new(),
             boxed_names: HashSet::new(),
             self_name: None,
+            narrow: HashMap::new(),
         }
     }
 
@@ -270,6 +274,18 @@ impl<'a> Checker<'a> {
             }
             ast::TypeExpr::Array(elem, _) => return self.array_type(elem),
             ast::TypeExpr::Object(members, span) => return self.object_type(members, *span),
+            ast::TypeExpr::Union(members, span) => {
+                let tys: Vec<Ty> = members.iter().map(|m| self.resolve_type(m)).collect();
+                if tys.iter().any(|t| !t.is_value()) {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        "a union cannot contain `void` or `never`",
+                        *span,
+                    );
+                    return Ty::Error;
+                }
+                return Ty::union(tys);
+            }
             ast::TypeExpr::Func { params, ret, .. } => {
                 let ps = params.iter().map(|p| self.resolve_type(p)).collect();
                 let r = self.resolve_type(ret);
@@ -292,6 +308,7 @@ impl<'a> Checker<'a> {
             "string" => Ty::Str,
             "void" => Ty::Void,
             "never" => Ty::Never,
+            "null" => Ty::Null,
             other
                 if matches!(
                     self.module_scope.get(other),
@@ -386,7 +403,7 @@ impl<'a> Checker<'a> {
                     let mut params = Vec::new();
                     for p in &f.params {
                         let ty = match &p.ty {
-                            Some(t) => self.resolve_type(t),
+                            Some(t) => self.param_type_of(p, t),
                             None => {
                                 self.implicit_any(p);
                                 Ty::Error
@@ -459,6 +476,17 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The type of a parameter with a type annotation (`T | null` for an
+    /// optional parameter `x?: T`).
+    fn param_type_of(&mut self, p: &ast::Param, t: &ast::TypeExpr) -> Ty {
+        let ty = self.resolve_type(t);
+        if p.optional && ty != Ty::Error {
+            Ty::union([ty, Ty::Null])
+        } else {
+            ty
+        }
+    }
+
     fn implicit_any(&mut self, p: &ast::Param) {
         self.diags.push(
             Diagnostic::error(
@@ -515,7 +543,15 @@ impl<'a> Checker<'a> {
                     continue;
                 };
                 let value = match declared {
-                    Some(t) => self.check_expr_coerce(&mut ctx, init, t),
+                    Some(t) => {
+                        let e = self.check_expr(&mut ctx, init, Some(t));
+                        let it = e.ty;
+                        let e = self.coerce(e, t);
+                        if t.is_union() && it != t && it.is_value() && it != Ty::Error {
+                            ctx.narrow.insert(narrow::NKey::Global(id), it);
+                        }
+                        e
+                    }
                     None => {
                         let e = self.check_expr(&mut ctx, init, None);
                         self.check_storable(&e, ty.as_ref().map(|t| t.span()).unwrap_or(name.span));
@@ -787,8 +823,13 @@ impl<'a> Checker<'a> {
                     self.uninitialized(name);
                     return;
                 };
+                let mut init_ty = None;
                 let value = match declared {
-                    Some(t) => self.check_expr_coerce(ctx, init, t),
+                    Some(t) => {
+                        let e = self.check_expr(ctx, init, Some(t));
+                        init_ty = Some(e.ty);
+                        self.coerce(e, t)
+                    }
                     None => {
                         let e = self.check_expr(ctx, init, None);
                         self.check_storable(&e, name.span);
@@ -796,6 +837,12 @@ impl<'a> Checker<'a> {
                     }
                 };
                 let local = ctx.add_local(&name.name, value.ty);
+                if let Some(it) = init_ty {
+                    // `let x: T | null = new T()` narrows `x` to `T`.
+                    if value.ty.is_union() && it != value.ty && it.is_value() && it != Ty::Error {
+                        ctx.narrow.insert(narrow::NKey::Local(local), it);
+                    }
+                }
                 self.declare_local(
                     ctx,
                     name,
@@ -817,20 +864,41 @@ impl<'a> Checker<'a> {
                 out.push(hir::Stmt::Expr(e));
             }
             ast::StmtKind::Return(value) => self.check_return(ctx, value.as_ref(), stmt.span, out),
-            ast::StmtKind::If { cond, then, else_ } => {
-                let cond = self.check_cond(ctx, cond);
+            ast::StmtKind::If {
+                cond: c,
+                then,
+                else_,
+            } => {
+                let (t, f) = self.cond_facts(ctx, c);
+                let cond = self.check_cond(ctx, c);
+                let saved = ctx.narrow.clone();
+                self.apply_facts(ctx, &t);
                 let then = self.check_body(ctx, then);
+                let then_state = (!terminates(&then)).then(|| ctx.narrow.clone());
+                ctx.narrow = saved;
+                self.apply_facts(ctx, &f);
                 let else_ = match else_ {
                     Some(e) => self.check_body(ctx, e),
                     None => Vec::new(),
                 };
+                let else_state = (!terminates(&else_)).then(|| ctx.narrow.clone());
+                ctx.narrow = Self::merge_states(then_state, else_state);
                 out.push(hir::Stmt::If { cond, then, else_ });
             }
-            ast::StmtKind::While { cond, body } => {
-                let cond = self.check_cond(ctx, cond);
+            ast::StmtKind::While { cond: c, body } => {
+                self.forget_assigned(ctx, std::slice::from_ref(stmt));
+                let (t, f) = self.cond_facts(ctx, c);
+                let cond = self.check_cond(ctx, c);
+                let entry = ctx.narrow.clone();
+                self.apply_facts(ctx, &t);
                 let label = self.push_loop(ctx, labels);
+                let body_ast = body;
                 let body = self.check_body(ctx, body);
                 ctx.labels.retain(|l| l.id != label);
+                ctx.narrow = entry;
+                if !contains_break(body_ast) {
+                    self.apply_facts(ctx, &f);
+                }
                 out.push(hir::Stmt::Loop {
                     label,
                     pre_cond: Some(cond),
@@ -840,6 +908,7 @@ impl<'a> Checker<'a> {
                 });
             }
             ast::StmtKind::DoWhile { body, cond } => {
+                self.forget_assigned(ctx, std::slice::from_ref(stmt));
                 let label = self.push_loop(ctx, labels);
                 let body = self.check_body(ctx, body);
                 ctx.labels.retain(|l| l.id != label);
@@ -863,12 +932,25 @@ impl<'a> Checker<'a> {
                 if let Some(init) = init {
                     self.check_stmt(ctx, init, &mut stmts);
                 }
+                self.forget_assigned(ctx, std::slice::from_ref(stmt));
+                let facts = cond.as_ref().map(|c| self.cond_facts(ctx, c));
                 let cond = cond.as_ref().map(|c| self.check_cond(ctx, c));
+                let entry = ctx.narrow.clone();
+                if let Some((t, _)) = &facts {
+                    self.apply_facts(ctx, t);
+                }
                 let update = update.as_ref().map(|u| self.check_expr(ctx, u, None));
                 let label = self.push_loop(ctx, labels);
+                let body_ast = body;
                 let body = self.check_body(ctx, body);
                 ctx.labels.retain(|l| l.id != label);
                 ctx.scopes.pop();
+                ctx.narrow = entry;
+                if let Some((_, f)) = &facts {
+                    if !contains_break(body_ast) {
+                        self.apply_facts(ctx, f);
+                    }
+                }
                 stmts.push(hir::Stmt::Loop {
                     label,
                     pre_cond: cond,
@@ -922,6 +1004,7 @@ impl<'a> Checker<'a> {
                 iterable,
                 body,
             } => {
+                self.forget_assigned(ctx, std::slice::from_ref(stmt));
                 let it = self.check_expr(ctx, iterable, None);
                 let elem_ty = match it.ty {
                     Ty::Error => Ty::Error,
@@ -1057,6 +1140,30 @@ impl<'a> Checker<'a> {
                 post_cond: None,
             },
         ])
+    }
+
+    /// Drops narrowing facts about paths assigned in `stmts` (before a
+    /// loop, whose body may run again after the assignments).
+    fn forget_assigned(&mut self, ctx: &mut FnCtx, stmts: &[ast::Stmt]) {
+        let (locals, fields) = narrow::assigned_paths(stmts);
+        let mut ids = Vec::new();
+        let mut globals = Vec::new();
+        for name in &locals {
+            match self.lookup(ctx, name) {
+                Some(Binding::Local { id, .. }) => ids.push(id),
+                Some(Binding::Global { id, .. }) => globals.push(id),
+                _ => {}
+            }
+        }
+        for id in ids {
+            self.forget_local(ctx, id);
+        }
+        for g in globals {
+            self.forget_global(ctx, g);
+        }
+        for f in &fields {
+            self.forget_field(ctx, f);
+        }
     }
 
     /// `super(args)` as a statement of a derived class constructor.
@@ -1306,3 +1413,21 @@ fn breaks_to(stmts: &[hir::Stmt], label: LabelId) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether a loop body contains a `break` (conservatively, at any depth).
+fn contains_break(s: &ast::Stmt) -> bool {
+    use ast::StmtKind as S;
+    match &s.kind {
+        S::Break(_) => true,
+        S::Block(b) => b.stmts.iter().any(contains_break),
+        S::If { then, else_, .. } => {
+            contains_break(then) || else_.as_deref().is_some_and(contains_break)
+        }
+        S::While { body, .. }
+        | S::DoWhile { body, .. }
+        | S::For { body, .. }
+        | S::ForOf { body, .. } => contains_break(body),
+        S::Labeled { body, .. } => contains_break(body),
+        _ => false,
+    }
+}

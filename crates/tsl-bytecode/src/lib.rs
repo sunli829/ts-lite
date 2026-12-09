@@ -7,7 +7,7 @@
 mod codegen;
 
 pub use codegen::{generate, CodegenError};
-pub use tsl_mir::{ConvOp, MTy};
+pub use tsl_mir::{ConvOp, MTy, PrimKind, TypeTest};
 
 /// A register index inside the current frame.
 pub type Reg = u16;
@@ -514,6 +514,33 @@ pub enum Op {
         d: Reg,
         args: u32,
     },
+    BoxPrim {
+        d: Reg,
+        s: Reg,
+        kind: PrimKind,
+    },
+    UnboxPrim {
+        d: Reg,
+        s: Reg,
+    },
+    TypeTest {
+        d: Reg,
+        s: Reg,
+        test: TypeTest,
+    },
+    TypeOf {
+        d: Reg,
+        s: Reg,
+    },
+    ValueEq {
+        d: Reg,
+        a: Reg,
+        b: Reg,
+        equal: bool,
+    },
+    CheckNonNull {
+        s: Reg,
+    },
     /// Concatenates `n` string registers listed in the argument pool.
     Concat {
         d: Reg,
@@ -579,7 +606,7 @@ pub struct Function {
 /// How a class implements an interface.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ITable {
-    /// Offset, size in bytes and "is a reference" of each field.
+    /// Offset, size in bytes and "must not be null" of each field.
     pub fields: Vec<(u16, u8, bool)>,
     pub methods: Vec<u32>,
 }

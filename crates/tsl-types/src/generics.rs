@@ -131,7 +131,7 @@ impl Checker<'_> {
                 .params
                 .iter()
                 .map(|p| match &p.ty {
-                    Some(t) => this.resolve_type(t),
+                    Some(t) => this.param_type_of(p, t),
                     None => {
                         this.implicit_any(p);
                         Ty::Error
@@ -649,7 +649,7 @@ fn mentions_unbound(
     match te {
         ast::TypeExpr::Named(id) => vars.contains(&id.name) && !bindings.contains_key(&id.name),
         ast::TypeExpr::Array(e, _) => mentions_unbound(e, vars, bindings),
-        ast::TypeExpr::Generic { args, .. } => {
+        ast::TypeExpr::Generic { args, .. } | ast::TypeExpr::Union(args, _) => {
             args.iter().any(|a| mentions_unbound(a, vars, bindings))
         }
         ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {

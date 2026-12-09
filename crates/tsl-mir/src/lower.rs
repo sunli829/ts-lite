@@ -16,6 +16,7 @@ fn mty(ty: Ty) -> Option<MTy> {
         Ty::Bool => Some(MTy::Bool),
         Ty::Str => Some(MTy::Str),
         Ty::Void | Ty::Never | Ty::Error => None,
+        Ty::Null => Some(MTy::Ref),
         t if t.is_reference() => Some(MTy::Ref),
         t => panic!("no machine type for {t}"),
     }
@@ -29,6 +30,7 @@ fn elem_kind(ty: Ty) -> ElemKind {
         Ty::F32 => ElemKind::F32,
         Ty::I64 => ElemKind::I64,
         Ty::F64 => ElemKind::F64,
+        t if t.is_nullable() || t.is_union() => ElemKind::NullableRef,
         t if t.is_reference() => ElemKind::Ref,
         t => panic!("arrays cannot hold {t}"),
     }
@@ -88,6 +90,18 @@ fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
     (0..prog.classes.len())
         .map(|i| layout(prog, i, &mut memo))
         .collect()
+}
+
+fn prim_kind(ty: Ty) -> PrimKind {
+    match ty {
+        Ty::F64 => PrimKind::F64,
+        Ty::F32 => PrimKind::F32,
+        Ty::I32 => PrimKind::I32,
+        Ty::I64 => PrimKind::I64,
+        Ty::U8 => PrimKind::U8,
+        Ty::Bool => PrimKind::Bool,
+        t => panic!("{t} is not boxed in unions"),
+    }
 }
 
 /// A place whose sub-expressions have been evaluated.
@@ -486,6 +500,7 @@ impl<'a> FnBuilder<'a> {
                     let id = self.strings.intern(s);
                     self.konst(Const::Str(id), MTy::Str)
                 }
+                hir::Const::Null => self.konst(Const::Null, MTy::Ref),
             }),
             ExprKind::Load(Place::Local(l)) if !self.boxed[l.0 as usize] => {
                 Some(self.locals[l.0 as usize])
@@ -767,6 +782,63 @@ impl<'a> FnBuilder<'a> {
                 Some(dst)
             }
             ExprKind::BoxOf(l) => Some(self.locals[l.0 as usize]),
+            ExprKind::BoxValue(inner) => {
+                let src = self.expr(inner).expect("boxed value");
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::BoxPrim {
+                    dst,
+                    kind: prim_kind(inner.ty),
+                    src,
+                });
+                Some(dst)
+            }
+            ExprKind::UnboxValue(inner) => {
+                let src = self.expr(inner).expect("union value");
+                let dst = self.new_var(ty.expect("unboxed value"));
+                self.emit(Inst::UnboxPrim { dst, src });
+                Some(dst)
+            }
+            ExprKind::TypeTest { expr, test } => {
+                let src = self.expr(expr).expect("tested value");
+                let dst = self.new_var(MTy::Bool);
+                let test = match *test {
+                    hir::TypeTest::Null => TypeTest::Null,
+                    hir::TypeTest::Prim(t) => TypeTest::Prim(prim_kind(t)),
+                    hir::TypeTest::Str => TypeTest::Str,
+                    hir::TypeTest::Array => TypeTest::Array,
+                    hir::TypeTest::Function => TypeTest::Function,
+                    hir::TypeTest::Class(c) => TypeTest::Class(c.0),
+                    hir::TypeTest::Object => TypeTest::Object,
+                };
+                self.emit(Inst::TypeTest { dst, src, test });
+                Some(dst)
+            }
+            ExprKind::TypeOf(inner) => {
+                let src = self.expr(inner).expect("value");
+                let dst = self.new_var(MTy::Str);
+                self.emit(Inst::TypeOf { dst, src });
+                Some(dst)
+            }
+            ExprKind::ValueEq { lhs, rhs, equal } => {
+                let vs = self.operands(&[lhs, rhs]);
+                let dst = self.new_var(MTy::Bool);
+                self.emit(Inst::ValueEq {
+                    dst,
+                    lhs: vs[0],
+                    rhs: vs[1],
+                    equal: *equal,
+                });
+                Some(dst)
+            }
+            ExprKind::NonNull(inner) => {
+                let src = self.expr(inner).expect("value");
+                self.emit(Inst::CheckNonNull { src });
+                Some(src)
+            }
+            ExprKind::Seq { stmts, value } => {
+                self.stmts(stmts);
+                self.expr(value)
+            }
             ExprKind::CaptureBoxOf(i) => {
                 let dst = self.new_var(MTy::Ref);
                 self.emit(Inst::CaptureGet {
@@ -1142,6 +1214,9 @@ impl<'a> FnBuilder<'a> {
             (Ty::F32, Ty::Bool) => &[(F32ToBool, MTy::Bool)],
             (Ty::F64, Ty::Bool) => &[(F64ToBool, MTy::Bool)],
             (Ty::Str, Ty::Bool) => &[(StrToBool, MTy::Bool)],
+            (u, Ty::Bool) if u.is_union() => &[(UnionToBool, MTy::Bool)],
+            (u, Ty::Str) if u.is_union() || u == Ty::Null => &[(UnionToStr, MTy::Str)],
+            (r, Ty::Bool) if r.is_reference() => &[(RefToBool, MTy::Bool)],
             (Ty::Bool, Ty::Str) => &[(BoolToStr, MTy::Str)],
             (Ty::U8 | Ty::I32, Ty::Str) => &[(I32ToStr, MTy::Str)],
             (Ty::I64, Ty::Str) => &[(I64ToStr, MTy::Str)],
@@ -1166,6 +1241,12 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::BoxOf(_)
         | ExprKind::CaptureBoxOf(_) => false,
         ExprKind::Closure { captures, .. } => captures.iter().any(has_side_effects),
+        ExprKind::BoxValue(e)
+        | ExprKind::UnboxValue(e)
+        | ExprKind::TypeOf(e)
+        | ExprKind::TypeTest { expr: e, .. } => has_side_effects(e),
+        ExprKind::ValueEq { lhs, rhs, .. } => has_side_effects(lhs) || has_side_effects(rhs),
+        ExprKind::NonNull(_) | ExprKind::Seq { .. } => true,
         ExprKind::CallClosure { .. } => true,
         ExprKind::Load(Place::Elem { array, index }) => {
             has_side_effects(array) || has_side_effects(index)

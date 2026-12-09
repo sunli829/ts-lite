@@ -214,6 +214,23 @@ pub enum Const {
     U8(u8),
     Bool(bool),
     Str(String),
+    Null,
+}
+
+/// A runtime type test on a union value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeTest {
+    Null,
+    /// A (boxed) value of a primitive type: numbers and booleans.
+    Prim(Ty),
+    Str,
+    Array,
+    Function,
+    /// An instance of the class or a subclass.
+    Class(ClassId),
+    /// Any object that is not a string, array or function (`typeof` is
+    /// "object").
+    Object,
 }
 
 /// Something that can be read and assigned.
@@ -415,6 +432,33 @@ pub enum ExprKind {
     CallClosure {
         callee: Box<Expr>,
         args: Vec<Expr>,
+    },
+    /// Converts a value of a primitive type (the operand's type) to a
+    /// union containing it (by boxing).
+    BoxValue(Box<Expr>),
+    /// Converts a union value known to hold the expression's primitive
+    /// type back to that type.
+    UnboxValue(Box<Expr>),
+    /// Tests the runtime type of a union value.
+    TypeTest {
+        expr: Box<Expr>,
+        test: TypeTest,
+    },
+    /// `typeof expr` as a string.
+    TypeOf(Box<Expr>),
+    /// `===` / `!==` on unions: equal when the values have the same type
+    /// and value (strings by content, objects by identity).
+    ValueEq {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        equal: bool,
+    },
+    /// `expr!`: fails with a `TypeError` when the value is null.
+    NonNull(Box<Expr>),
+    /// Runs the statements, then evaluates `value`.
+    Seq {
+        stmts: Vec<Stmt>,
+        value: Box<Expr>,
     },
     /// An object literal: a new object of (anonymous) class `class`; the
     /// values, with their class field index, in source order.

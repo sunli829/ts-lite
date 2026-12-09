@@ -4,7 +4,7 @@ use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Place, Ty, UnOp};
 use tsl_syntax::ast;
 
-use crate::{class::StaticMember, Binding, Checker, FnCtx};
+use crate::{class::StaticMember, narrow::NKey, Binding, Checker, FnCtx};
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
@@ -47,7 +47,7 @@ impl Checker<'_> {
     fn truthy(&mut self, e: hir::Expr) -> hir::Expr {
         match e.ty {
             Ty::Bool | Ty::Error | Ty::Never => e,
-            t if t.is_numeric() || t == Ty::Str => {
+            t if t.is_numeric() || t == Ty::Str || t.is_reference() => {
                 let span = e.span;
                 mk(ExprKind::Convert(Box::new(e)), Ty::Bool, span)
             }
@@ -66,6 +66,25 @@ impl Checker<'_> {
     pub(crate) fn coerce(&mut self, e: hir::Expr, target: Ty) -> hir::Expr {
         if e.ty == target || matches!(e.ty, Ty::Error | Ty::Never) || target == Ty::Error {
             return e;
+        }
+        if target.is_union() || target == Ty::Null {
+            return match self.coerce_to_union(e, target) {
+                Ok(e) => e,
+                Err(e) => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::TYPE_MISMATCH,
+                            format!("expected `{target}`, found `{}`", e.ty),
+                        )
+                        .with_span(e.span),
+                    );
+                    error_expr(e.span)
+                }
+            };
+        }
+        if e.ty.is_union() || e.ty == Ty::Null {
+            self.union_mismatch(&e, target);
+            return error_expr(e.span);
         }
         if e.ty.widens_to(target) {
             let span = e.span;
@@ -122,7 +141,7 @@ impl Checker<'_> {
     fn stringify(&mut self, e: hir::Expr) -> hir::Expr {
         match e.ty {
             Ty::Str | Ty::Error | Ty::Never => e,
-            t if t.is_numeric() || t == Ty::Bool => {
+            t if t.is_numeric() || t == Ty::Bool || t.is_union() || t == Ty::Null => {
                 let span = e.span;
                 mk(ExprKind::Convert(Box::new(e)), Ty::Str, span)
             }
@@ -144,6 +163,7 @@ impl Checker<'_> {
         expected: Option<Ty>,
     ) -> hir::Expr {
         let span = e.span;
+        let ast_expr = e;
         if let Some((value, is_int)) = numeric_literal(e) {
             return self.literal(value, is_int, expected, span);
         }
@@ -169,9 +189,18 @@ impl Checker<'_> {
             ast::ExprKind::Binary { op, lhs, rhs } => {
                 self.binary(ctx, *op, lhs, rhs, expected, span)
             }
-            ast::ExprKind::Logical { op, lhs, rhs } => {
-                let lhs = self.check_cond(ctx, lhs);
-                let rhs = self.check_cond(ctx, rhs);
+            ast::ExprKind::Logical {
+                op: ast::LogicalOp::Coalesce,
+                lhs,
+                rhs,
+            } => self.coalesce(ctx, lhs, rhs, expected, span),
+            ast::ExprKind::Logical { op, lhs: l, rhs: r } => {
+                let (t, f) = self.cond_facts(ctx, l);
+                let lhs = self.check_cond(ctx, l);
+                let saved = ctx.narrow.clone();
+                self.apply_facts(ctx, if *op == ast::LogicalOp::And { &t } else { &f });
+                let rhs = self.check_cond(ctx, r);
+                ctx.narrow = saved;
                 mk(
                     ExprKind::Logical {
                         and: *op == ast::LogicalOp::And,
@@ -182,10 +211,42 @@ impl Checker<'_> {
                     span,
                 )
             }
-            ast::ExprKind::Cond { cond, then, else_ } => {
-                let cond = self.check_cond(ctx, cond);
-                let (then, else_) = self.check_pair(ctx, then, else_, expected);
-                match self.unify(then, else_) {
+            ast::ExprKind::Cond {
+                cond: c,
+                then,
+                else_,
+            } => {
+                let (t, f) = self.cond_facts(ctx, c);
+                let cond = self.check_cond(ctx, c);
+                let saved = ctx.narrow.clone();
+                self.apply_facts(ctx, &t);
+                let then = self.check_expr(ctx, then, expected);
+                ctx.narrow = saved.clone();
+                self.apply_facts(ctx, &f);
+                let hint = if then.ty.is_numeric() {
+                    Some(then.ty)
+                } else {
+                    expected
+                };
+                let else_ = self.check_expr(ctx, else_, hint);
+                ctx.narrow = saved;
+                let (at, bt) = (then.ty, else_.ty);
+                let unified = match self.unify(then.clone(), else_.clone()) {
+                    Ok(v) => Ok(v),
+                    Err(e) if at.is_value() && bt.is_value() => {
+                        // Different types: the result is their union.
+                        let u = Ty::union([at, bt]);
+                        match (
+                            self.coerce_to_union(then, u),
+                            self.coerce_to_union(else_, u),
+                        ) {
+                            (Ok(a), Ok(b)) => Ok((a, b, u)),
+                            _ => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                match unified {
                     Ok((then, else_, ty)) => mk(
                         ExprKind::Cond {
                             cond: Box::new(cond),
@@ -231,10 +292,20 @@ impl Checker<'_> {
                 )
             }
             ast::ExprKind::Call {
+                optional,
                 callee,
                 type_args,
                 args,
-            } => self.call(ctx, callee, type_args, args, span),
+            } => {
+                if *optional {
+                    // `f?.(args)`: the callee may be null.
+                    let f = self.check_expr(ctx, callee, None);
+                    return self.optional_access(ctx, f, span, |this, ctx, f| {
+                        this.call_value(ctx, f, args, span)
+                    });
+                }
+                self.call(ctx, callee, type_args, args, span)
+            }
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Object(props) => self.object_literal(ctx, props, expected, span),
             ast::ExprKind::Lambda(lam) => self.check_lambda(ctx, lam, expected),
@@ -286,7 +357,7 @@ impl Checker<'_> {
                 if x.ty == Ty::Error {
                     return error_expr(span);
                 }
-                if self.class_index(x.ty).is_none() && !x.ty.is_structural() {
+                if !x.ty.is_reference() || x.ty == Ty::Str {
                     self.error(
                         codes::TYPE_MISMATCH,
                         format!("`instanceof` needs an object, found `{}`", x.ty),
@@ -303,11 +374,80 @@ impl Checker<'_> {
                     span,
                 )
             }
-            ast::ExprKind::Member { object, property } => {
+            ast::ExprKind::Member {
+                object,
+                property,
+                optional,
+            } => {
                 if let Some(e) = self.static_member(ctx, object, property, span) {
                     return e;
                 }
                 let obj = self.check_expr(ctx, object, None);
+                if *optional {
+                    return self.optional_access(ctx, obj, span, |this, ctx, o| {
+                        this.member_access(ctx, o, property, span)
+                    });
+                }
+                let e = self.member_access(ctx, obj, property, span);
+                // A narrowed field path (`x.f` after `x.f !== null`).
+                if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, ast_expr) {
+                    if let Some(t) = self.narrowed(ctx, &key) {
+                        return self.narrow_expr(e, t);
+                    }
+                }
+                e
+            }
+            ast::ExprKind::Index {
+                object,
+                index,
+                optional,
+            } => {
+                let obj = self.check_expr(ctx, object, None);
+                if *optional {
+                    return self.optional_access(ctx, obj, span, |this, ctx, o| {
+                        this.index_access(ctx, o, index, object.span, span)
+                    });
+                }
+                self.index_access(ctx, obj, index, object.span, span)
+            }
+            ast::ExprKind::Null => mk(ExprKind::Const(hir::Const::Null), Ty::Null, span),
+            ast::ExprKind::NonNull(inner) => {
+                let x = self.check_expr(ctx, inner, None);
+                if !x.ty.is_nullable() {
+                    return x;
+                }
+                let t = x.ty.non_null();
+                let checked = mk(
+                    ExprKind::NonNull(Box::new(x)),
+                    Ty::union([t, Ty::Null]),
+                    span,
+                );
+                self.narrow_expr(checked, t)
+            }
+        }
+    }
+
+    /// `obj.property` for a checked, non-null object.
+    pub(crate) fn member_access(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        property: &ast::Ident,
+        span: Span,
+    ) -> hir::Expr {
+        {
+            {
+                if obj.ty.is_nullable() && obj.ty != Ty::Null {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::TYPE_MISMATCH,
+                            format!("the value may be `null` (its type is `{}`)", obj.ty),
+                        )
+                        .with_span(obj.span)
+                        .with_help("check it first, or use `?.` or `!`"),
+                    );
+                    return error_expr(span);
+                }
                 if let Some(class) = self.class_index(obj.ty) {
                     return self.field_read(ctx, obj, class, property, span);
                 }
@@ -333,8 +473,20 @@ impl Checker<'_> {
                     }
                 }
             }
-            ast::ExprKind::Index { object, index } => {
-                let obj = self.check_expr(ctx, object, None);
+        }
+    }
+
+    /// `obj[index]` for a checked, non-null object.
+    pub(crate) fn index_access(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        index: &ast::Expr,
+        object_span: Span,
+        span: Span,
+    ) -> hir::Expr {
+        {
+            {
                 let idx = self.check_index(ctx, index);
                 match obj.ty {
                     Ty::Error => error_expr(span),
@@ -358,7 +510,7 @@ impl Checker<'_> {
                         self.error(
                             codes::NOT_INDEXABLE,
                             format!("a value of type `{t}` cannot be indexed"),
-                            object.span,
+                            object_span,
                         );
                         error_expr(span)
                     }
@@ -406,7 +558,11 @@ impl Checker<'_> {
         match self.resolve_name(ctx, &id.name) {
             Some(Binding::Local { id: local, .. }) => {
                 let ty = ctx.locals[local.0 as usize].ty;
-                mk(ExprKind::Load(Place::Local(local)), ty, span)
+                let e = mk(ExprKind::Load(Place::Local(local)), ty, span);
+                match self.narrowed(ctx, &NKey::Local(local)) {
+                    Some(t) if !ctx.locals[local.0 as usize].boxed => self.narrow_expr(e, t),
+                    _ => e,
+                }
             }
             Some(Binding::Captured(i)) => self.read_capture(ctx, i, span),
             Some(Binding::SelfFn) => match ctx.self_name.as_ref().and_then(|(_, t)| *t) {
@@ -442,7 +598,13 @@ impl Checker<'_> {
                     return error_expr(span);
                 }
                 match self.globals[global.0 as usize].ty {
-                    Some(ty) => mk(ExprKind::Load(Place::Global(global)), ty, span),
+                    Some(ty) => {
+                        let e = mk(ExprKind::Load(Place::Global(global)), ty, span);
+                        match self.narrowed(ctx, &NKey::Global(global)) {
+                            Some(t) => self.narrow_expr(e, t),
+                            None => e,
+                        }
+                    }
                     None => {
                         let decl = self.globals[global.0 as usize].span;
                         self.diags.push(
@@ -485,14 +647,7 @@ impl Checker<'_> {
             None => match id.name.as_str() {
                 "NaN" => mk(ExprKind::Const(Const::F64(f64::NAN)), Ty::F64, span),
                 "Infinity" => mk(ExprKind::Const(Const::F64(f64::INFINITY)), Ty::F64, span),
-                "undefined" => {
-                    self.error(
-                        codes::NOT_IMPLEMENTED,
-                        "`undefined` is not implemented yet",
-                        span,
-                    );
-                    error_expr(span)
-                }
+                "undefined" => mk(ExprKind::Const(hir::Const::Null), Ty::Null, span),
                 _ => {
                     self.error(
                         codes::UNRESOLVED_NAME,
@@ -514,6 +669,10 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         match op {
+            ast::UnaryOp::TypeOf => {
+                let x = self.check_expr(ctx, expr, None);
+                self.type_of(x, span)
+            }
             ast::UnaryOp::Not => {
                 let x = self.check_cond(ctx, expr);
                 mk(
@@ -598,7 +757,7 @@ impl Checker<'_> {
 
     /// Brings two operands to a common type using implicit widening.
     #[allow(clippy::result_large_err)]
-    fn unify(
+    pub(crate) fn unify(
         &mut self,
         a: hir::Expr,
         b: hir::Expr,
@@ -609,6 +768,18 @@ impl Checker<'_> {
         }
         if a.ty == Ty::Error || b.ty == Ty::Error {
             return Ok((a, b, Ty::Error));
+        }
+        if b.ty.is_union() || b.ty == Ty::Null {
+            if let Ok(a2) = self.coerce_to_union(a.clone(), b.ty) {
+                let t = b.ty;
+                return Ok((a2, b, t));
+            }
+        }
+        if a.ty.is_union() || a.ty == Ty::Null {
+            if let Ok(b2) = self.coerce_to_union(b.clone(), a.ty) {
+                let t = a.ty;
+                return Ok((a, b2, t));
+            }
         }
         if self.upcasts_to(a.ty, b.ty) {
             let t = b.ty;
@@ -665,6 +836,30 @@ impl Checker<'_> {
         } else {
             expected.filter(|t| t.is_numeric())
         };
+        if matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne) {
+            let null_side = if is_null(rhs) {
+                Some(lhs)
+            } else if is_null(lhs) {
+                Some(rhs)
+            } else {
+                None
+            };
+            if let Some(other) = null_side {
+                let x = self.check_expr(ctx, other, None);
+                if x.ty == Ty::Error {
+                    return error_expr(span);
+                }
+                if !x.ty.is_nullable() {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!("a value of type `{}` is never `null`", x.ty),
+                        span,
+                    );
+                    return error_expr(span);
+                }
+                return self.null_compare(x, op == ast::BinaryOp::Eq, span);
+            }
+        }
         let (l, r) = self.check_pair(ctx, lhs, rhs, expected);
         if op == ast::BinaryOp::Add && (l.ty == Ty::Str || r.ty == Ty::Str) {
             let mut parts = Vec::new();
@@ -686,6 +881,17 @@ impl Checker<'_> {
         };
         if ty == Ty::Error {
             return error_expr(span);
+        }
+        if ty.is_union() && matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne) {
+            return mk(
+                ExprKind::ValueEq {
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                    equal: op == ast::BinaryOp::Eq,
+                },
+                Ty::Bool,
+                span,
+            );
         }
         if op.is_comparison() {
             let ordered = !matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne);
@@ -768,7 +974,17 @@ impl Checker<'_> {
 
     /// Resolves an assignable name.
     fn place(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> Option<(Place, Ty)> {
-        if let ast::ExprKind::Index { object, index } = &target.kind {
+        if let ast::ExprKind::Index { optional: true, .. }
+        | ast::ExprKind::Member { optional: true, .. } = &target.kind
+        {
+            self.error(
+                codes::INVALID_TARGET,
+                "an optional chain cannot be assigned to",
+                target.span,
+            );
+            return None;
+        }
+        if let ast::ExprKind::Index { object, index, .. } = &target.kind {
             let obj = self.check_expr(ctx, object, None);
             let idx = self.check_index(ctx, index);
             return match obj.ty {
@@ -798,8 +1014,13 @@ impl Checker<'_> {
                 }
             };
         }
-        if let ast::ExprKind::Member { object, property } = &target.kind {
-            return self.member_place(ctx, object, property, target.span);
+        if let ast::ExprKind::Member {
+            object, property, ..
+        } = &target.kind
+        {
+            let place = self.member_place(ctx, object, property, target.span);
+            self.forget_field(ctx, &property.name);
+            return place;
         }
         let ast::ExprKind::Ident(id) = &target.kind else {
             self.error(
@@ -835,7 +1056,8 @@ impl Checker<'_> {
                 if read.ty == Ty::Error {
                     return None;
                 }
-                Some((Place::Global(global), read.ty))
+                let declared = self.globals[global.0 as usize].ty.unwrap_or(Ty::Error);
+                Some((Place::Global(global), declared))
             }
             Some(
                 Binding::Func(_)
@@ -885,7 +1107,20 @@ impl Checker<'_> {
             return error_expr(span);
         };
         let Some(op) = op else {
-            let value = self.check_expr_coerce(ctx, value, ty);
+            let v = self.check_expr(ctx, value, Some(ty));
+            let vt = v.ty;
+            let value = self.coerce(v, ty);
+            let key = match &place {
+                Place::Local(l) => Some(NKey::Local(*l)),
+                Place::Global(g) => Some(NKey::Global(*g)),
+                _ => None,
+            };
+            if let Some(key) = key {
+                ctx.narrow.remove(&key);
+                if ty.is_union() && vt != ty && vt.is_value() && vt != Ty::Error {
+                    ctx.narrow.insert(key, vt);
+                }
+            }
             return mk(
                 ExprKind::Assign {
                     place,
@@ -1047,7 +1282,33 @@ impl Checker<'_> {
             }
         }
         let obj = self.check_expr(ctx, object, None);
+        self.method_call_on(ctx, obj, method, args, span)
+    }
+
+    /// `obj.method(args)` for a checked receiver.
+    pub(crate) fn method_call_on(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
         if obj.ty == Ty::Error {
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        }
+        if obj.ty.is_nullable() {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    format!("the value may be `null` (its type is `{}`)", obj.ty),
+                )
+                .with_span(obj.span)
+                .with_help("check it first, or use `?.` or `!`"),
+            );
             for a in args {
                 self.check_expr(ctx, a, None);
             }
@@ -1124,7 +1385,19 @@ impl Checker<'_> {
                 t.span(),
             );
         }
-        if let ast::ExprKind::Member { object, property } = &callee.kind {
+        if let ast::ExprKind::Member {
+            object,
+            property,
+            optional,
+        } = &callee.kind
+        {
+            if *optional {
+                // `obj?.m(args)`
+                let obj = self.check_expr(ctx, object, None);
+                return self.optional_access(ctx, obj, span, |this, ctx, o| {
+                    this.method_call_on(ctx, o, property, args, span)
+                });
+            }
             return self.method_call(ctx, object, property, args, span);
         }
         if matches!(callee.kind, ast::ExprKind::Super) {
@@ -1191,7 +1464,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Vec<hir::Expr> {
-        if params.len() != args.len() {
+        let optional_tail =
+            args.len() < params.len() && params[args.len()..].iter().all(|t| t.is_nullable());
+        if params.len() != args.len() && !optional_tail {
             self.error(
                 codes::ARG_COUNT,
                 format!(
@@ -1204,13 +1479,20 @@ impl Checker<'_> {
                 span,
             );
         }
-        args.iter()
+        let mut out: Vec<hir::Expr> = args
+            .iter()
             .enumerate()
             .map(|(i, a)| match params.get(i) {
                 Some(&t) => self.check_expr_coerce(ctx, a, t),
                 None => self.check_expr(ctx, a, None),
             })
-            .collect()
+            .collect();
+        if optional_tail {
+            for &t in &params[args.len()..] {
+                out.push(mk(ExprKind::Const(hir::Const::Null), t, span));
+            }
+        }
+        out
     }
 
     /// Built-in conversion functions: `i32(x)`, `f64(x)`, `String(x)`, ...
@@ -1708,5 +1990,14 @@ impl Checker<'_> {
         let args = self.check_args(ctx, &method.name, &params, args, span);
         let ret = self.method_ret(func, span);
         mk(ExprKind::Call { func, args }, ret, span)
+    }
+}
+
+/// `null` or `undefined` in source.
+fn is_null(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ast::ExprKind::Null => true,
+        ast::ExprKind::Ident(id) => id.name == "undefined",
+        _ => false,
     }
 }

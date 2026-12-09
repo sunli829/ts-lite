@@ -91,6 +91,22 @@ pub struct Heap {
     ref_buffer_ty: tsl_gc::TypeId,
     leaf_box_ty: tsl_gc::TypeId,
     ref_box_ty: tsl_gc::TypeId,
+    /// Boxed primitives in unions, indexed by `PrimKind` order (f64, f32,
+    /// i32, i64, u8, boolean).
+    prim_tys: [tsl_gc::TypeId; 6],
+}
+
+/// What a union value holds, from its runtime type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueKind {
+    Null,
+    Str,
+    Array,
+    /// A boxed primitive: index of its kind (f64, f32, i32, i64, u8,
+    /// boolean).
+    Prim(u8),
+    /// Another object; its GC type id.
+    Object(u32),
 }
 
 impl Default for Heap {
@@ -110,6 +126,7 @@ impl Heap {
         });
         let leaf_box_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let ref_box_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
+        let prim_tys = std::array::from_fn(|_| gc.register_type(tsl_gc::Trace::Leaf));
         Self {
             gc,
             str_ty,
@@ -118,6 +135,7 @@ impl Heap {
             ref_buffer_ty,
             leaf_box_ty,
             ref_box_ty,
+            prim_tys,
         }
     }
 
@@ -166,6 +184,36 @@ impl Heap {
             self.leaf_box_ty
         };
         self.gc.alloc(ty, 16, 0).as_ptr() as Raw
+    }
+
+    /// Boxes a primitive value (`kind` in `PrimKind` order) for a union.
+    pub fn alloc_prim(&mut self, kind: u8, raw: Raw) -> Raw {
+        let obj = self.gc.alloc(self.prim_tys[kind as usize], 16, 0).as_ptr() as Raw;
+        // SAFETY: the box has an 8-byte slot after its header.
+        unsafe { *((obj as *mut u8).add(8) as *mut Raw) = raw };
+        obj
+    }
+
+    /// Classifies a union value by its runtime type.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be 0 or a live object of this heap.
+    pub unsafe fn kind_of(&self, raw: Raw) -> ValueKind {
+        if raw == 0 {
+            return ValueKind::Null;
+        }
+        // SAFETY: guaranteed by the caller.
+        let t = unsafe { type_id_of(raw) };
+        if t == self.str_ty.0 {
+            ValueKind::Str
+        } else if t == self.array_ty.0 {
+            ValueKind::Array
+        } else if let Some(i) = self.prim_tys.iter().position(|p| p.0 == t) {
+            ValueKind::Prim(i as u8)
+        } else {
+            ValueKind::Object(t)
+        }
     }
 
     /// Whether the caller should collect at its next safepoint.

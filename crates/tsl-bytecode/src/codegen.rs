@@ -32,7 +32,11 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         itable_index[(t.class * n_ifaces + t.iface) as usize] = itables.len() as u32;
         let mut fields = Vec::new();
         for &(off, elem) in &t.fields {
-            fields.push((field_offset("<itable>", off)?, elem.size(), elem.is_ref()));
+            fields.push((
+                field_offset("<itable>", off)?,
+                elem.size(),
+                elem == ElemKind::Ref,
+            ));
         }
         itables.push(crate::ITable {
             fields,
@@ -112,6 +116,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         Const::F64(v) => const_k(consts, d, v.to_bits()),
                         Const::F32(v) => const_k(consts, d, v.to_bits() as u64),
                         Const::Str(s) => Op::ConstStr { d, s: s.0 },
+                        Const::Null => Op::ConstI32 { d, v: 0 },
                     });
                 }
                 Inst::Copy { dst, src } => {
@@ -335,6 +340,36 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                             .map_err(|_| CodegenError("too many captured variables".into()))?,
                     });
                 }
+                Inst::BoxPrim { dst, kind, src } => code.push(Op::BoxPrim {
+                    d: reg(*dst),
+                    s: reg(*src),
+                    kind: *kind,
+                }),
+                Inst::UnboxPrim { dst, src } => code.push(Op::UnboxPrim {
+                    d: reg(*dst),
+                    s: reg(*src),
+                }),
+                Inst::TypeTest { dst, src, test } => code.push(Op::TypeTest {
+                    d: reg(*dst),
+                    s: reg(*src),
+                    test: *test,
+                }),
+                Inst::TypeOf { dst, src } => code.push(Op::TypeOf {
+                    d: reg(*dst),
+                    s: reg(*src),
+                }),
+                Inst::ValueEq {
+                    dst,
+                    lhs,
+                    rhs,
+                    equal,
+                } => code.push(Op::ValueEq {
+                    d: reg(*dst),
+                    a: reg(*lhs),
+                    b: reg(*rhs),
+                    equal: *equal,
+                }),
+                Inst::CheckNonNull { src } => code.push(Op::CheckNonNull { s: reg(*src) }),
                 Inst::CallClosure { dst, args } => {
                     let args = pool(args, &mut arg_pool);
                     code.push(Op::CallClo {

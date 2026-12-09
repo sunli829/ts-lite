@@ -176,7 +176,7 @@ impl Walker {
                 self.expr(else_);
             }
             E::Member { object, .. } => self.expr(object),
-            E::Index { object, index } => {
+            E::Index { object, index, .. } => {
                 self.expr(object);
                 self.expr(index);
             }
@@ -184,7 +184,8 @@ impl Walker {
             E::Object(props) => props.iter().for_each(|(_, x)| self.expr(x)),
             E::New { args, .. } => args.iter().for_each(|x| self.expr(x)),
             E::InstanceOf { expr, .. } => self.expr(expr),
-            E::Number { .. } | E::Bool(_) | E::Str(_) | E::This | E::Super => {}
+            E::NonNull(x) => self.expr(x),
+            E::Number { .. } | E::Bool(_) | E::Str(_) | E::This | E::Super | E::Null => {}
         }
     }
 }
@@ -358,7 +359,7 @@ impl Checker<'_> {
         let mut params = Vec::new();
         for (i, p) in lam.params.iter().enumerate() {
             let ty = match &p.ty {
-                Some(t) => self.resolve_type(t),
+                Some(t) => self.param_type_of(p, t),
                 None => match expected_params.as_ref().and_then(|ps| ps.get(i)) {
                     Some(&t) => t,
                     None => {
@@ -420,7 +421,7 @@ impl Checker<'_> {
         let mut params = Vec::new();
         for p in &f.params {
             params.push(match &p.ty {
-                Some(t) => self.resolve_type(t),
+                Some(t) => self.param_type_of(p, t),
                 None => {
                     self.implicit_any(p);
                     Ty::Error

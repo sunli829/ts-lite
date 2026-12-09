@@ -186,8 +186,8 @@ impl Lowerer {
                 );
                 return None;
             }
-            if p.initializer.is_some() || p.optional {
-                self.not_implemented("optional and default parameters", p.span);
+            if p.initializer.is_some() {
+                self.not_implemented("default parameter values", p.span);
                 return None;
             }
             let property = if p.accessibility.is_some() || p.readonly {
@@ -214,6 +214,7 @@ impl Lowerer {
                 param: Param {
                     name: self.ident(id.name.as_str(), id.span),
                     ty,
+                    optional: p.optional,
                     span: self.span(p.span),
                 },
                 property,
@@ -302,10 +303,6 @@ impl Lowerer {
         for sig in sigs {
             match sig {
                 o::TSSignature::TSPropertySignature(p) => {
-                    if p.optional {
-                        self.not_implemented("optional properties", p.span);
-                        return None;
-                    }
                     let name = self.property_key(&p.key)?;
                     let Some(t) = &p.type_annotation else {
                         self.unsupported(
@@ -321,6 +318,7 @@ impl Lowerer {
                         name,
                         ty,
                         readonly: p.readonly,
+                        optional: p.optional,
                     });
                 }
                 o::TSSignature::TSMethodSignature(m) => {
@@ -434,8 +432,8 @@ impl Lowerer {
                         ok = false;
                         continue;
                     }
-                    if p.optional || p.definite || p.declare {
-                        self.not_implemented("optional, definite or declared fields", p.span);
+                    if p.definite || p.declare {
+                        self.not_implemented("definite or declared fields", p.span);
                         ok = false;
                         continue;
                     }
@@ -463,6 +461,7 @@ impl Lowerer {
                         init,
                         is_static: p.r#static,
                         readonly: p.readonly,
+                        optional: p.optional,
                         access: access(p.accessibility),
                         span: self.span(p.span),
                     });
@@ -595,6 +594,8 @@ impl Lowerer {
             o::TSType::TSBooleanKeyword(k) => keyword("boolean", k.span),
             o::TSType::TSStringKeyword(k) => keyword("string", k.span),
             o::TSType::TSVoidKeyword(k) => keyword("void", k.span),
+            o::TSType::TSNullKeyword(k) => keyword("null", k.span),
+            o::TSType::TSUndefinedKeyword(k) => keyword("null", k.span),
             o::TSType::TSArrayType(a) => {
                 let elem = self.type_expr(&a.element_type)?;
                 Some(TypeExpr::Array(Box::new(elem), self.span(a.span)))
@@ -623,6 +624,13 @@ impl Lowerer {
                 }
             }
             o::TSType::TSParenthesizedType(p) => self.type_expr(&p.type_annotation),
+            o::TSType::TSUnionType(u) => {
+                let mut members = Vec::new();
+                for t in &u.types {
+                    members.push(self.type_expr(t)?);
+                }
+                Some(TypeExpr::Union(members, self.span(u.span)))
+            }
             o::TSType::TSFunctionType(f) => {
                 if f.type_parameters.is_some() || f.this_param.is_some() {
                     self.not_implemented("generic function types", f.span);
@@ -1014,10 +1022,7 @@ impl Lowerer {
                     o::UnaryOperator::UnaryPlus => UnaryOp::Plus,
                     o::UnaryOperator::LogicalNot => UnaryOp::Not,
                     o::UnaryOperator::BitwiseNot => UnaryOp::BitNot,
-                    o::UnaryOperator::Typeof => {
-                        self.not_implemented("`typeof`", u.span);
-                        return None;
-                    }
+                    o::UnaryOperator::Typeof => UnaryOp::TypeOf,
                     o::UnaryOperator::Void => {
                         self.not_implemented("`void` expressions", u.span);
                         return None;
@@ -1082,10 +1087,7 @@ impl Lowerer {
                 let op = match l.operator {
                     o::LogicalOperator::And => LogicalOp::And,
                     o::LogicalOperator::Or => LogicalOp::Or,
-                    o::LogicalOperator::Coalesce => {
-                        self.not_implemented("the `??` operator", l.span);
-                        return None;
-                    }
+                    o::LogicalOperator::Coalesce => LogicalOp::Coalesce,
                 };
                 ExprKind::Logical {
                     op,
@@ -1166,46 +1168,7 @@ impl Lowerer {
                     target: Box::new(target),
                 }
             }
-            o::Expression::CallExpression(c) => {
-                if let o::Expression::Identifier(id) = &c.callee {
-                    if id.name.as_str() == "eval" {
-                        self.unsupported(
-                            codes::EVAL,
-                            "`eval` is not supported",
-                            "write the code as a normal function; to load scripts at run time, \
-                             let the Rust host call `vm.load_file`",
-                            c.span,
-                        );
-                        return None;
-                    }
-                }
-                if let o::Expression::StaticMemberExpression(m) = &c.callee {
-                    if self.check_reflection_call(m) {
-                        return None;
-                    }
-                }
-                if c.optional {
-                    self.not_implemented("optional calls", c.span);
-                    return None;
-                }
-                let type_args = self.type_args(c.type_arguments.as_deref())?;
-                let callee = self.boxed(&c.callee)?;
-                let mut args = Vec::new();
-                for a in &c.arguments {
-                    match a {
-                        o::Argument::SpreadElement(s) => {
-                            self.not_implemented("spread arguments", s.span);
-                            return None;
-                        }
-                        other => args.push(self.expr(other.to_expression())?),
-                    }
-                }
-                ExprKind::Call {
-                    callee,
-                    type_args,
-                    args,
-                }
-            }
+            o::Expression::CallExpression(c) => self.call_expr(c)?,
             o::Expression::NewExpression(n) => {
                 if let o::Expression::Identifier(id) = &n.callee {
                     match id.name.as_str() {
@@ -1255,26 +1218,7 @@ impl Lowerer {
             o::Expression::ThisExpression(_) => ExprKind::This,
             o::Expression::Super(_) => ExprKind::Super,
             o::Expression::PrivateFieldExpression(m) => return self.private_member(m),
-            o::Expression::StaticMemberExpression(m) => {
-                if m.property.name.as_str() == "__proto__" {
-                    self.prototype(m.span);
-                    return None;
-                }
-                if let o::Expression::Identifier(id) = &m.object {
-                    if id.name.as_str() == "Reflect" {
-                        self.reflect(m.span);
-                        return None;
-                    }
-                }
-                if m.optional {
-                    self.not_implemented("optional chaining", m.span);
-                    return None;
-                }
-                ExprKind::Member {
-                    object: self.boxed(&m.object)?,
-                    property: self.ident(m.property.name.as_str(), m.property.span),
-                }
-            }
+            o::Expression::StaticMemberExpression(m) => self.static_member(m)?,
             o::Expression::ComputedMemberExpression(m) => return self.computed_member(m),
             o::Expression::ArrowFunctionExpression(a) => {
                 if a.r#async || a.type_parameters.is_some() {
@@ -1335,10 +1279,17 @@ impl Lowerer {
                 self.not_implemented("classes", c.span);
                 return None;
             }
-            o::Expression::NullLiteral(n) => {
-                self.not_implemented("`null`", n.span);
-                return None;
-            }
+            o::Expression::NullLiteral(_) => ExprKind::Null,
+            o::Expression::TSNonNullExpression(n) => ExprKind::NonNull(self.boxed(&n.expression)?),
+            o::Expression::ChainExpression(c) => match &c.expression {
+                o::ChainElement::CallExpression(call) => self.call_expr(call)?,
+                o::ChainElement::TSNonNullExpression(n) => {
+                    ExprKind::NonNull(self.boxed(&n.expression)?)
+                }
+                o::ChainElement::StaticMemberExpression(m) => self.static_member(m)?,
+                o::ChainElement::ComputedMemberExpression(m) => return self.computed_member(m),
+                o::ChainElement::PrivateFieldExpression(m) => return self.private_member(m),
+            },
             o::Expression::ArrayExpression(a) => {
                 let mut items = Vec::new();
                 for el in &a.elements {
@@ -1393,15 +1344,68 @@ impl Lowerer {
         Some(Expr { kind, span })
     }
 
-    fn computed_member(&mut self, m: &o::ComputedMemberExpression<'_>) -> Option<Expr> {
-        if m.optional {
-            self.not_implemented("optional chaining", m.span);
+    fn call_expr(&mut self, c: &o::CallExpression<'_>) -> Option<ExprKind> {
+        if let o::Expression::Identifier(id) = &c.callee {
+            if id.name.as_str() == "eval" {
+                self.unsupported(
+                    codes::EVAL,
+                    "`eval` is not supported",
+                    "write the code as a normal function; to load scripts at run time, \
+                         let the Rust host call `vm.load_file`",
+                    c.span,
+                );
+                return None;
+            }
+        }
+        if let o::Expression::StaticMemberExpression(m) = &c.callee {
+            if self.check_reflection_call(m) {
+                return None;
+            }
+        }
+        let type_args = self.type_args(c.type_arguments.as_deref())?;
+        let callee = self.boxed(&c.callee)?;
+        let mut args = Vec::new();
+        for a in &c.arguments {
+            match a {
+                o::Argument::SpreadElement(s) => {
+                    self.not_implemented("spread arguments", s.span);
+                    return None;
+                }
+                other => args.push(self.expr(other.to_expression())?),
+            }
+        }
+        Some(ExprKind::Call {
+            optional: c.optional,
+            callee,
+            type_args,
+            args,
+        })
+    }
+
+    fn static_member(&mut self, m: &o::StaticMemberExpression<'_>) -> Option<ExprKind> {
+        if m.property.name.as_str() == "__proto__" {
+            self.prototype(m.span);
             return None;
         }
+        if let o::Expression::Identifier(id) = &m.object {
+            if id.name.as_str() == "Reflect" {
+                self.reflect(m.span);
+                return None;
+            }
+        }
+        Some(ExprKind::Member {
+            object: self.boxed(&m.object)?,
+            property: self.ident(m.property.name.as_str(), m.property.span),
+            optional: m.optional,
+        })
+    }
+
+    fn computed_member(&mut self, m: &o::ComputedMemberExpression<'_>) -> Option<Expr> {
         Some(Expr {
             kind: ExprKind::Index {
                 object: self.boxed(&m.object)?,
                 index: self.boxed(&m.expression)?,
+                optional: m.optional,
             },
             span: self.span(m.span),
         })
@@ -1424,6 +1428,7 @@ impl Lowerer {
             kind: ExprKind::Member {
                 object: self.boxed(&m.object)?,
                 property: self.ident(m.property.name.as_str(), m.property.span),
+                optional: false,
             },
             span: self.span(m.span),
         })
@@ -1439,6 +1444,7 @@ impl Lowerer {
             kind: ExprKind::Member {
                 object: self.boxed(&m.object)?,
                 property: self.ident(&format!("#{}", m.field.name.as_str()), m.field.span),
+                optional: m.optional,
             },
             span: self.span(m.span),
         })

@@ -191,8 +191,18 @@ impl Checker<'_> {
         }
         for sig in self.ifaces[idx].sigs.clone() {
             match sig {
-                ast::MemberSig::Property { name, ty, readonly } => {
+                ast::MemberSig::Property {
+                    name,
+                    ty,
+                    readonly,
+                    optional,
+                } => {
                     let t = self.resolve_type(&ty);
+                    let t = if optional {
+                        Ty::union([t, Ty::Null])
+                    } else {
+                        t
+                    };
                     self.add_member_field(&mut members, &name, t, readonly);
                 }
                 ast::MemberSig::Method { name, params, ret } => {
@@ -559,8 +569,20 @@ impl Checker<'_> {
                         }
                     }
                 }
-                for (name, _, _) in &members.fields {
+                for (name, fty, _) in &members.fields {
                     if !props.iter().any(|(n, _)| &n.name == name) {
+                        if fty.is_nullable() {
+                            // An omitted optional property is null.
+                            values.push((
+                                name.clone(),
+                                hir::Expr {
+                                    kind: ExprKind::Const(hir::Const::Null),
+                                    ty: *fty,
+                                    span,
+                                },
+                            ));
+                            continue;
+                        }
                         self.error(
                             codes::NO_PROPERTY,
                             format!("property `{name}` is missing in an object of type `{t}`"),

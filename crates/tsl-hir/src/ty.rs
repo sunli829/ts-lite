@@ -45,13 +45,19 @@ pub enum TyKind {
     Object(Vec<(String, Ty)>),
     /// A function type: parameters and return type.
     Func(Vec<Ty>, Ty),
+    /// The type of `null` / `undefined` (one runtime value).
+    Null,
+    /// A union of two or more distinct non-union types, sorted by handle.
+    /// Its values are references: `null` is 0, reference members are
+    /// stored as they are and value members (numbers, booleans) are boxed.
+    Union(Vec<Ty>),
 }
 
 /// Process-wide unique identity of a class declaration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassUid(pub u32);
 
-const PRIMITIVES: [TyKind; 10] = [
+const PRIMITIVES: [TyKind; 11] = [
     TyKind::F64,
     TyKind::F32,
     TyKind::I32,
@@ -62,6 +68,7 @@ const PRIMITIVES: [TyKind; 10] = [
     TyKind::Void,
     TyKind::Never,
     TyKind::Error,
+    TyKind::Null,
 ];
 
 struct Interner {
@@ -99,6 +106,7 @@ impl Ty {
     pub const Void: Ty = Ty(7);
     pub const Never: Ty = Ty(8);
     pub const Error: Ty = Ty(9);
+    pub const Null: Ty = Ty(10);
 
     /// Interns a type.
     pub fn intern(kind: TyKind) -> Ty {
@@ -150,6 +158,57 @@ impl Ty {
         Ty::intern(TyKind::Func(params, ret))
     }
 
+    /// The union of `members` (flattened and deduplicated); a single
+    /// member is returned as it is.
+    pub fn union(members: impl IntoIterator<Item = Ty>) -> Ty {
+        let mut flat: Vec<Ty> = Vec::new();
+        for m in members {
+            match m.kind() {
+                TyKind::Union(inner) => flat.extend(inner),
+                _ => flat.push(m),
+            }
+        }
+        if flat.contains(&Ty::Error) {
+            return Ty::Error;
+        }
+        flat.retain(|t| *t != Ty::Never);
+        flat.sort_by_key(|t| t.0);
+        flat.dedup();
+        match flat.len() {
+            0 => Ty::Never,
+            1 => flat[0],
+            _ => Ty::intern(TyKind::Union(flat)),
+        }
+    }
+
+    /// The members of a union, or the type itself.
+    pub fn members(self) -> Vec<Ty> {
+        match self.kind() {
+            TyKind::Union(m) => m,
+            _ => vec![self],
+        }
+    }
+
+    pub fn is_union(self) -> bool {
+        matches!(self.kind(), TyKind::Union(_))
+    }
+
+    /// Whether `null` is a value of this type.
+    pub fn is_nullable(self) -> bool {
+        self == Ty::Null || self.members().contains(&Ty::Null)
+    }
+
+    /// The type without `null`.
+    pub fn non_null(self) -> Ty {
+        Ty::union(self.members().into_iter().filter(|t| *t != Ty::Null))
+    }
+
+    /// The type without `remove`'s members.
+    pub fn without(self, remove: Ty) -> Ty {
+        let r = remove.members();
+        Ty::union(self.members().into_iter().filter(|t| !r.contains(t)))
+    }
+
     /// Parameters and return type of a function type.
     pub fn signature(self) -> Option<(Vec<Ty>, Ty)> {
         match self.kind() {
@@ -199,6 +258,7 @@ impl Ty {
     /// Whether values of this type are references to heap objects.
     pub fn is_reference(self) -> bool {
         self == Ty::Str
+            || self == Ty::Null
             || matches!(
                 self.kind(),
                 TyKind::Array(_)
@@ -206,6 +266,7 @@ impl Ty {
                     | TyKind::Interface(_)
                     | TyKind::Object(_)
                     | TyKind::Func(..)
+                    | TyKind::Union(_)
             )
     }
 
@@ -265,6 +326,22 @@ impl fmt::Display for Ty {
                 }
                 write!(f, ") => {ret}")
             }
+            TyKind::Null => f.write_str("null"),
+            TyKind::Union(mut members) => {
+                // `null` is written last, as in TypeScript.
+                members.sort_by_key(|m| *m == Ty::Null);
+                for (i, m) in members.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" | ")?;
+                    }
+                    if matches!(m.kind(), TyKind::Func(..)) {
+                        write!(f, "({m})")?;
+                    } else {
+                        write!(f, "{m}")?;
+                    }
+                }
+                Ok(())
+            }
             TyKind::Object(fields) => {
                 f.write_str("{ ")?;
                 for (i, (name, ty)) in fields.iter().enumerate() {
@@ -309,5 +386,17 @@ mod tests {
         assert_eq!(o1, o2, "object types are structural");
         assert_eq!(o1.to_string(), "{ x: number; y: string }");
         assert!(o1.is_structural() && Ty::new_interface("I").is_structural());
+        let u = Ty::union([Ty::Str, Ty::Null, Ty::union([Ty::F64, Ty::Str])]);
+        assert_eq!(u, Ty::union([Ty::Null, Ty::F64, Ty::Str]));
+        assert_eq!(u.to_string(), "number | string | null");
+        assert_eq!(
+            Ty::union([Ty::Null, Ty::new_class("N")]).to_string(),
+            "N | null"
+        );
+        assert!(u.is_nullable() && u.is_reference());
+        assert_eq!(u.non_null(), Ty::union([Ty::F64, Ty::Str]));
+        assert_eq!(Ty::union([Ty::Str, Ty::Null]).non_null(), Ty::Str);
+        assert_eq!(u.without(Ty::union([Ty::Null, Ty::Str])), Ty::F64);
+        assert_eq!(Ty::union([Ty::Str]), Ty::Str);
     }
 }

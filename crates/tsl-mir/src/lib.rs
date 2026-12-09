@@ -41,8 +41,10 @@ pub enum ElemKind {
     F32,
     I64,
     F64,
-    /// A heap reference (strings, arrays, ...).
+    /// A heap reference (strings, arrays, ...) that must not be null.
     Ref,
+    /// A heap reference that may be null (nullable and union types).
+    NullableRef,
 }
 
 impl ElemKind {
@@ -51,12 +53,12 @@ impl ElemKind {
         match self {
             ElemKind::U8 | ElemKind::Bool => 1,
             ElemKind::I32 | ElemKind::F32 => 4,
-            ElemKind::I64 | ElemKind::F64 | ElemKind::Ref => 8,
+            ElemKind::I64 | ElemKind::F64 | ElemKind::Ref | ElemKind::NullableRef => 8,
         }
     }
 
     pub fn is_ref(self) -> bool {
-        self == ElemKind::Ref
+        matches!(self, ElemKind::Ref | ElemKind::NullableRef)
     }
 }
 
@@ -80,6 +82,30 @@ pub enum Const {
     F32(f32),
     F64(f64),
     Str(StrId),
+    Null,
+}
+
+/// The kind of a boxed primitive value in a union.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PrimKind {
+    F64,
+    F32,
+    I32,
+    I64,
+    U8,
+    Bool,
+}
+
+/// A runtime type test on a union value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeTest {
+    Null,
+    Prim(PrimKind),
+    Str,
+    Array,
+    Function,
+    Class(u32),
+    Object,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +162,12 @@ pub enum ConvOp {
     F64ToI64,
     F32ToI32,
     F32ToI64,
+    /// A reference is truthy when it is not null.
+    RefToBool,
+    /// Truthiness of a union value (by its runtime type).
+    UnionToBool,
+    /// Formats a union value (`null` for null).
+    UnionToStr,
     /// Interprets the bits of an `i32` as unsigned (for `>>>` on numbers).
     U32ToF64,
     /// Keeps the low 8 bits (for `u8`).
@@ -361,6 +393,38 @@ pub enum Inst {
     CallClosure {
         dst: Option<Var>,
         args: Vec<Var>,
+    },
+    /// Boxes a primitive value for a union.
+    BoxPrim {
+        dst: Var,
+        kind: PrimKind,
+        src: Var,
+    },
+    /// Reads the value of a boxed primitive.
+    UnboxPrim {
+        dst: Var,
+        src: Var,
+    },
+    TypeTest {
+        dst: Var,
+        src: Var,
+        test: TypeTest,
+    },
+    /// `typeof` of a union value.
+    TypeOf {
+        dst: Var,
+        src: Var,
+    },
+    /// Value equality of two union values.
+    ValueEq {
+        dst: Var,
+        lhs: Var,
+        rhs: Var,
+        equal: bool,
+    },
+    /// Fails with a `TypeError` when `src` is null.
+    CheckNonNull {
+        src: Var,
     },
 }
 

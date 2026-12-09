@@ -1,0 +1,697 @@
+//! Nullable and union types: conversions and flow-sensitive narrowing.
+//!
+//! Narrowing state is a map from *paths* (a local variable, or a field of
+//! a local or of `this`) to their narrowed type. Branches start from a
+//! copy of the state with the condition's facts applied and are merged at
+//! join points; a branch that cannot complete (return, break, ...) does
+//! not contribute. Loops drop the facts about paths assigned in the loop.
+
+use std::collections::{HashMap, HashSet};
+
+use tsl_diagnostics::{codes, Diagnostic, Span};
+use tsl_hir::{self as hir, ExprKind, LocalId, Place, Ty, TyKind, TypeTest};
+use tsl_syntax::ast;
+
+use crate::{Binding, Checker, FnCtx};
+
+/// What can be narrowed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum NKey {
+    Local(LocalId),
+    Global(hir::GlobalId),
+    /// `local.field` or `this.field` (`None` is `this`).
+    Field(Option<LocalId>, String),
+}
+
+pub(crate) type Facts = Vec<(NKey, Ty)>;
+
+fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
+    hir::Expr { kind, ty, span }
+}
+
+/// Whether values of the type are stored as they are in a union (all
+/// references); numbers and booleans are boxed.
+pub(crate) fn is_boxed_in_union(t: Ty) -> bool {
+    !t.is_reference()
+}
+
+impl Checker<'_> {
+    // ----- conversions -----
+
+    /// Converts `e` to the union type `target` if one of its members
+    /// accepts `e`.
+    pub(crate) fn coerce_to_union(
+        &mut self,
+        e: hir::Expr,
+        target: Ty,
+    ) -> Result<hir::Expr, hir::Expr> {
+        let members = target.members();
+        if e.ty == Ty::Null {
+            if target.is_nullable() {
+                let mut e = e;
+                e.ty = target;
+                return Ok(e);
+            }
+            return Err(e);
+        }
+        if e.ty.is_union() {
+            // A union is accepted when each of its members is a member of
+            // the target (the representation is the same).
+            if e.ty.members().iter().all(|m| members.contains(m)) {
+                let mut e = e;
+                e.ty = target;
+                return Ok(e);
+            }
+            return Err(e);
+        }
+        let exact = members.iter().copied().find(|m| *m == e.ty);
+        let member = match exact {
+            Some(m) => Some(m),
+            None => members.iter().copied().find(|m| {
+                *m != Ty::Null
+                    && (e.ty.widens_to(*m)
+                        || self.upcasts_to(e.ty, *m)
+                        || (m.is_structural() && self.structural_mismatch(e.ty, *m) == Some(None)))
+            }),
+        };
+        let Some(m) = member else {
+            return Err(e);
+        };
+        let e = if e.ty == m { e } else { self.coerce(e, m) };
+        let span = e.span;
+        if is_boxed_in_union(m) {
+            Ok(mk(ExprKind::BoxValue(Box::new(e)), target, span))
+        } else {
+            let mut e = e;
+            e.ty = target;
+            Ok(e)
+        }
+    }
+
+    /// Gives `e` (whose static type is a union, or nullable) the narrowed
+    /// type `to`.
+    pub(crate) fn narrow_expr(&mut self, e: hir::Expr, to: Ty) -> hir::Expr {
+        if e.ty == to || to == Ty::Error {
+            return e;
+        }
+        let span = e.span;
+        if !to.is_union() && to != Ty::Null && is_boxed_in_union(to) && e.ty.is_union() {
+            return mk(ExprKind::UnboxValue(Box::new(e)), to, span);
+        }
+        let mut e = e;
+        e.ty = to;
+        e
+    }
+
+    /// A clear error for using a nullable or union value where one of its
+    /// members is expected.
+    pub(crate) fn union_mismatch(&mut self, e: &hir::Expr, target: Ty) {
+        let mut d = Diagnostic::error(
+            codes::TYPE_MISMATCH,
+            format!("expected `{target}`, found `{}`", e.ty),
+        )
+        .with_span(e.span);
+        if e.ty == Ty::Null {
+            d = d.with_help(format!(
+                "`{target}` does not include `null`; use `{target} | null`"
+            ));
+        } else if e.ty.is_nullable() && e.ty.non_null() == target {
+            d = d.with_help(
+                "the value may be `null`; check it first (`if (x !== null)`) or use `x!`",
+            );
+        } else {
+            d = d.with_help("narrow the value first, e.g. with `typeof` or `instanceof`");
+        }
+        self.diags.push(d);
+    }
+
+    // ----- narrowing state -----
+
+    pub(crate) fn narrowed(&self, ctx: &FnCtx, key: &NKey) -> Option<Ty> {
+        ctx.narrow.get(key).copied()
+    }
+
+    pub(crate) fn apply_facts(&self, ctx: &mut FnCtx, facts: &Facts) {
+        for (k, t) in facts {
+            ctx.narrow.insert(k.clone(), *t);
+        }
+    }
+
+    /// Forgets facts about a local (after it is assigned).
+    pub(crate) fn forget_local(&self, ctx: &mut FnCtx, l: LocalId) {
+        ctx.narrow.retain(|k, _| match k {
+            NKey::Local(x) => *x != l,
+            NKey::Field(Some(x), _) => *x != l,
+            NKey::Field(None, _) | NKey::Global(_) => true,
+        });
+    }
+
+    /// Forgets facts about a module variable (after it is assigned).
+    pub(crate) fn forget_global(&self, ctx: &mut FnCtx, g: hir::GlobalId) {
+        ctx.narrow.remove(&NKey::Global(g));
+    }
+
+    /// Forgets facts about fields named `name` (after one is assigned).
+    pub(crate) fn forget_field(&self, ctx: &mut FnCtx, name: &str) {
+        ctx.narrow
+            .retain(|k, _| !matches!(k, NKey::Field(_, f) if f == name));
+    }
+
+    /// Merges the states at the end of two branches (`None` for a branch
+    /// that cannot complete).
+    pub(crate) fn merge_states(
+        a: Option<HashMap<NKey, Ty>>,
+        b: Option<HashMap<NKey, Ty>>,
+    ) -> HashMap<NKey, Ty> {
+        match (a, b) {
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => HashMap::new(),
+            (Some(a), Some(b)) => a
+                .into_iter()
+                .filter_map(|(k, t)| {
+                    let u = *b.get(&k)?;
+                    Some((k, Ty::union([t, u])))
+                })
+                .collect(),
+        }
+    }
+
+    // ----- conditions -----
+
+    /// The path an expression denotes, with its current (narrowed) type.
+    pub(crate) fn path_of(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<(NKey, Ty)> {
+        match &e.kind {
+            ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
+                Binding::Local { id: l, .. } if !ctx.locals[l.0 as usize].boxed => {
+                    let key = NKey::Local(l);
+                    let ty = self
+                        .narrowed(ctx, &key)
+                        .unwrap_or(ctx.locals[l.0 as usize].ty);
+                    Some((key, ty))
+                }
+                Binding::Global { id: g, .. } => {
+                    let declared = self.globals[g.0 as usize].ty?;
+                    let key = NKey::Global(g);
+                    let ty = self.narrowed(ctx, &key).unwrap_or(declared);
+                    Some((key, ty))
+                }
+                _ => None,
+            },
+            ast::ExprKind::Member {
+                object,
+                property,
+                optional: false,
+            } => {
+                let (base, class_ty) = match &object.kind {
+                    ast::ExprKind::This if !ctx.is_lambda => {
+                        (None, self.classes[ctx.this_class?].ty)
+                    }
+                    ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
+                        Binding::Local { id: l, .. } if !ctx.locals[l.0 as usize].boxed => {
+                            let key = NKey::Local(l);
+                            let ty = self
+                                .narrowed(ctx, &key)
+                                .unwrap_or(ctx.locals[l.0 as usize].ty);
+                            (Some(l), ty)
+                        }
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let field_ty = if let Some(c) = self.class_index(class_ty) {
+                    self.classes[c].field(&property.name)?.1.ty
+                } else if class_ty.is_structural() {
+                    let m = self.members_of(class_ty)?;
+                    m.fields.iter().find(|f| f.0 == property.name)?.1
+                } else {
+                    return None;
+                };
+                let key = NKey::Field(base, property.name.clone());
+                let ty = self.narrowed(ctx, &key).unwrap_or(field_ty);
+                Some((key, ty))
+            }
+            _ => None,
+        }
+    }
+
+    /// Facts that hold when `cond` is true and when it is false.
+    pub(crate) fn cond_facts(&mut self, ctx: &mut FnCtx, cond: &ast::Expr) -> (Facts, Facts) {
+        use ast::ExprKind as E;
+        match &cond.kind {
+            E::Unary {
+                op: ast::UnaryOp::Not,
+                expr,
+            } => {
+                let (t, f) = self.cond_facts(ctx, expr);
+                (f, t)
+            }
+            E::Logical {
+                op: ast::LogicalOp::And,
+                lhs,
+                rhs,
+            } => {
+                let (t1, _) = self.cond_facts(ctx, lhs);
+                let saved = ctx.narrow.clone();
+                self.apply_facts(ctx, &t1);
+                let (t2, _) = self.cond_facts(ctx, rhs);
+                ctx.narrow = saved;
+                (t1.into_iter().chain(t2).collect(), Vec::new())
+            }
+            E::Logical {
+                op: ast::LogicalOp::Or,
+                lhs,
+                rhs,
+            } => {
+                let (_, f1) = self.cond_facts(ctx, lhs);
+                let saved = ctx.narrow.clone();
+                self.apply_facts(ctx, &f1);
+                let (_, f2) = self.cond_facts(ctx, rhs);
+                ctx.narrow = saved;
+                (Vec::new(), f1.into_iter().chain(f2).collect())
+            }
+            E::Binary { op, lhs, rhs } if matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne) => {
+                let eq = *op == ast::BinaryOp::Eq;
+                let facts = if is_null_literal(rhs) {
+                    self.null_facts(ctx, lhs)
+                } else if is_null_literal(lhs) {
+                    self.null_facts(ctx, rhs)
+                } else if let (
+                    E::Unary {
+                        op: ast::UnaryOp::TypeOf,
+                        expr,
+                    },
+                    E::Str(s),
+                ) = (&lhs.kind, &rhs.kind)
+                {
+                    self.typeof_facts(ctx, expr, s)
+                } else if let (
+                    E::Str(s),
+                    E::Unary {
+                        op: ast::UnaryOp::TypeOf,
+                        expr,
+                    },
+                ) = (&lhs.kind, &rhs.kind)
+                {
+                    self.typeof_facts(ctx, expr, s)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                if eq {
+                    facts
+                } else {
+                    (facts.1, facts.0)
+                }
+            }
+            E::InstanceOf { expr, class } => {
+                let Some((key, ty)) = self.path_of(ctx, expr) else {
+                    return (Vec::new(), Vec::new());
+                };
+                let Some(Binding::Class(c)) = self.module_scope.get(&class.name).copied() else {
+                    return (Vec::new(), Vec::new());
+                };
+                let class_ty = self.classes[c].ty;
+                let matched: Vec<Ty> = ty
+                    .members()
+                    .into_iter()
+                    .filter(|m| self.class_index(*m).is_some_and(|k| self.is_subclass(k, c)))
+                    .collect();
+                let t = if matched.is_empty() {
+                    class_ty
+                } else {
+                    Ty::union(matched.clone())
+                };
+                let f = ty.without(Ty::union(matched));
+                (vec![(key.clone(), t)], vec![(key, f)])
+            }
+            E::Ident(_) | E::Member { .. } => {
+                let Some((key, ty)) = self.path_of(ctx, cond) else {
+                    return (Vec::new(), Vec::new());
+                };
+                if ty.is_nullable() && !ty.non_null().members().iter().any(|m| is_falsy_able(*m)) {
+                    (vec![(key.clone(), ty.non_null())], vec![(key, Ty::Null)])
+                } else if ty.is_nullable() {
+                    (vec![(key, ty.non_null())], Vec::new())
+                } else {
+                    (Vec::new(), Vec::new())
+                }
+            }
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    fn null_facts(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> (Facts, Facts) {
+        match self.path_of(ctx, e) {
+            Some((key, ty)) if ty.is_nullable() => {
+                (vec![(key.clone(), Ty::Null)], vec![(key, ty.non_null())])
+            }
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    fn typeof_facts(&mut self, ctx: &mut FnCtx, e: &ast::Expr, tag: &str) -> (Facts, Facts) {
+        let Some((key, ty)) = self.path_of(ctx, e) else {
+            return (Vec::new(), Vec::new());
+        };
+        let matched: Vec<Ty> = ty
+            .members()
+            .into_iter()
+            .filter(|m| typeof_tag(*m) == tag)
+            .collect();
+        if matched.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let t = Ty::union(matched.clone());
+        let f = ty.without(t);
+        (vec![(key.clone(), t)], vec![(key, f)])
+    }
+
+    // ----- expressions -----
+
+    /// `x === null` / `x !== null` on a nullable value.
+    pub(crate) fn null_compare(&mut self, e: hir::Expr, equal: bool, span: Span) -> hir::Expr {
+        let test = mk(
+            ExprKind::TypeTest {
+                expr: Box::new(e),
+                test: TypeTest::Null,
+            },
+            Ty::Bool,
+            span,
+        );
+        if equal {
+            test
+        } else {
+            mk(
+                ExprKind::Unary {
+                    op: hir::UnOp::Not,
+                    expr: Box::new(test),
+                },
+                Ty::Bool,
+                span,
+            )
+        }
+    }
+
+    /// `typeof e` as a string.
+    pub(crate) fn type_of(&mut self, e: hir::Expr, span: Span) -> hir::Expr {
+        if e.ty.is_union() || e.ty == Ty::Null {
+            return mk(ExprKind::TypeOf(Box::new(e)), Ty::Str, span);
+        }
+        let tag = typeof_tag(e.ty).to_string();
+        // Evaluate the operand for its side effects, then the constant.
+        mk(
+            ExprKind::Seq {
+                stmts: vec![hir::Stmt::Expr(e)],
+                value: Box::new(mk(ExprKind::Const(hir::Const::Str(tag)), Ty::Str, span)),
+            },
+            Ty::Str,
+            span,
+        )
+    }
+
+    /// Stores `e` in a fresh hidden local and returns a reader for it.
+    pub(crate) fn temp(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: hir::Expr,
+        stmts: &mut Vec<hir::Stmt>,
+    ) -> hir::Expr {
+        let ty = e.ty;
+        let span = e.span;
+        let local = ctx.add_local("<tmp>", ty);
+        stmts.push(hir::Stmt::Let { local, init: e });
+        mk(ExprKind::Load(Place::Local(local)), ty, span)
+    }
+
+    /// `lhs ?? rhs`
+    pub(crate) fn coalesce(
+        &mut self,
+        ctx: &mut FnCtx,
+        lhs: &ast::Expr,
+        rhs: &ast::Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let l = self.check_expr(ctx, lhs, None);
+        if l.ty == Ty::Error {
+            return crate::expr::error_expr(span);
+        }
+        if !l.ty.is_nullable() {
+            // Never null: the right-hand side is not evaluated.
+            self.check_expr(ctx, rhs, None);
+            return l;
+        }
+        let inner = l.ty.non_null();
+        let mut stmts = Vec::new();
+        let tmp = self.temp(ctx, l, &mut stmts);
+        let r = self.check_expr(ctx, rhs, expected.or(Some(inner)));
+        let present = self.narrow_expr(tmp.clone(), inner);
+        let (a, b, ty) = match self.unify_branches(present, r, span) {
+            Some(v) => v,
+            None => return crate::expr::error_expr(span),
+        };
+        let test = self.null_compare(tmp, true, span);
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(mk(
+                    ExprKind::Cond {
+                        cond: Box::new(test),
+                        then: Box::new(b),
+                        else_: Box::new(a),
+                    },
+                    ty,
+                    span,
+                )),
+            },
+            ty,
+            span,
+        )
+    }
+
+    /// Brings the two branches of a conditional to a common type, forming
+    /// a union when they differ.
+    pub(crate) fn unify_branches(
+        &mut self,
+        a: hir::Expr,
+        b: hir::Expr,
+        span: Span,
+    ) -> Option<(hir::Expr, hir::Expr, Ty)> {
+        let (at, bt) = (a.ty, b.ty);
+        match self.unify(a.clone(), b.clone()) {
+            Ok(v) => Some(v),
+            Err(_) if at.is_value() && bt.is_value() => {
+                let u = Ty::union([at, bt]);
+                match (self.coerce_to_union(a, u), self.coerce_to_union(b, u)) {
+                    (Ok(a), Ok(b)) => Some((a, b, u)),
+                    _ => {
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            format!("the branches have different types: `{at}` and `{bt}`"),
+                            span,
+                        );
+                        None
+                    }
+                }
+            }
+            Err(_) => {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!("the branches have different types: `{at}` and `{bt}`"),
+                    span,
+                );
+                None
+            }
+        }
+    }
+
+    /// Optional chaining: evaluates `object`, and if it is null the result
+    /// is null; otherwise `access` builds the result from the non-null
+    /// object.
+    pub(crate) fn optional_access(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: hir::Expr,
+        span: Span,
+        access: impl FnOnce(&mut Self, &mut FnCtx, hir::Expr) -> hir::Expr,
+    ) -> hir::Expr {
+        if !object.ty.is_nullable() {
+            return access(self, ctx, object);
+        }
+        let inner = object.ty.non_null();
+        let mut stmts = Vec::new();
+        let tmp = self.temp(ctx, object, &mut stmts);
+        let present = self.narrow_expr(tmp.clone(), inner);
+        let value = access(self, ctx, present);
+        if value.ty == Ty::Error {
+            return value;
+        }
+        let result_ty = if value.ty == Ty::Void {
+            Ty::Void
+        } else {
+            Ty::union([value.ty, Ty::Null])
+        };
+        let value = if result_ty == Ty::Void {
+            value
+        } else {
+            match self.coerce_to_union(value, result_ty) {
+                Ok(v) => v,
+                Err(v) => v,
+            }
+        };
+        let null = if result_ty == Ty::Void {
+            mk(
+                ExprKind::Seq {
+                    stmts: Vec::new(),
+                    value: Box::new(mk(ExprKind::Const(hir::Const::Bool(false)), Ty::Bool, span)),
+                },
+                Ty::Void,
+                span,
+            )
+        } else {
+            mk(ExprKind::Const(hir::Const::Null), result_ty, span)
+        };
+        let test = self.null_compare(tmp, true, span);
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(mk(
+                    ExprKind::Cond {
+                        cond: Box::new(test),
+                        then: Box::new(null),
+                        else_: Box::new(value),
+                    },
+                    result_ty,
+                    span,
+                )),
+            },
+            result_ty,
+            span,
+        )
+    }
+}
+
+/// Names (locals) and field names assigned anywhere in `stmts`.
+pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<String>) {
+    let mut locals = HashSet::new();
+    let mut fields = HashSet::new();
+    fn target(t: &ast::Expr, locals: &mut HashSet<String>, fields: &mut HashSet<String>) {
+        match &t.kind {
+            ast::ExprKind::Ident(id) => {
+                locals.insert(id.name.clone());
+            }
+            ast::ExprKind::Member { property, .. } => {
+                fields.insert(property.name.clone());
+            }
+            _ => {}
+        }
+    }
+    fn expr(e: &ast::Expr, l: &mut HashSet<String>, f: &mut HashSet<String>) {
+        use ast::ExprKind as E;
+        match &e.kind {
+            E::Assign {
+                target: t, value, ..
+            } => {
+                target(t, l, f);
+                expr(value, l, f);
+            }
+            E::Update { target: t, .. } => target(t, l, f),
+            E::Template { exprs, .. } => exprs.iter().for_each(|x| expr(x, l, f)),
+            E::Unary { expr: x, .. } | E::NonNull(x) => expr(x, l, f),
+            E::Binary { lhs, rhs, .. } | E::Logical { lhs, rhs, .. } => {
+                expr(lhs, l, f);
+                expr(rhs, l, f);
+            }
+            E::Call { callee, args, .. } => {
+                expr(callee, l, f);
+                args.iter().for_each(|x| expr(x, l, f));
+            }
+            E::Cond { cond, then, else_ } => {
+                expr(cond, l, f);
+                expr(then, l, f);
+                expr(else_, l, f);
+            }
+            E::Member { object, .. } => expr(object, l, f),
+            E::Index { object, index, .. } => {
+                expr(object, l, f);
+                expr(index, l, f);
+            }
+            E::Array(items) => items.iter().for_each(|x| expr(x, l, f)),
+            E::Object(props) => props.iter().for_each(|(_, x)| expr(x, l, f)),
+            E::New { args, .. } => args.iter().for_each(|x| expr(x, l, f)),
+            E::InstanceOf { expr: x, .. } => expr(x, l, f),
+            _ => {}
+        }
+    }
+    fn stmt(s: &ast::Stmt, l: &mut HashSet<String>, f: &mut HashSet<String>) {
+        use ast::StmtKind as S;
+        match &s.kind {
+            S::Let { init: Some(e), .. } | S::Expr(e) | S::Return(Some(e)) => expr(e, l, f),
+            S::If { cond, then, else_ } => {
+                expr(cond, l, f);
+                stmt(then, l, f);
+                if let Some(e) = else_ {
+                    stmt(e, l, f);
+                }
+            }
+            S::While { cond, body } | S::DoWhile { body, cond } => {
+                expr(cond, l, f);
+                stmt(body, l, f);
+            }
+            S::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                if let Some(i) = init {
+                    stmt(i, l, f);
+                }
+                if let Some(c) = cond {
+                    expr(c, l, f);
+                }
+                if let Some(u) = update {
+                    expr(u, l, f);
+                }
+                stmt(body, l, f);
+            }
+            S::ForOf { iterable, body, .. } => {
+                expr(iterable, l, f);
+                stmt(body, l, f);
+            }
+            S::Block(b) => b.stmts.iter().for_each(|x| stmt(x, l, f)),
+            S::Labeled { body, .. } => stmt(body, l, f),
+            _ => {}
+        }
+    }
+    for s in stmts {
+        stmt(s, &mut locals, &mut fields);
+    }
+    (locals, fields)
+}
+
+fn is_null_literal(e: &ast::Expr) -> bool {
+    match &e.kind {
+        ast::ExprKind::Null => true,
+        ast::ExprKind::Ident(id) => id.name == "undefined",
+        _ => false,
+    }
+}
+
+/// Whether a value of this type can be falsy besides being null.
+fn is_falsy_able(t: Ty) -> bool {
+    t.is_numeric() || t == Ty::Bool || t == Ty::Str
+}
+
+/// The result of `typeof` for a value of a (non-union) type.
+pub(crate) fn typeof_tag(t: Ty) -> &'static str {
+    if t.is_numeric() {
+        return "number";
+    }
+    match t.kind() {
+        TyKind::Bool => "boolean",
+        TyKind::Str => "string",
+        TyKind::Func(..) => "function",
+        _ => "object",
+    }
+}

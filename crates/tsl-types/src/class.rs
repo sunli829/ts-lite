@@ -159,7 +159,7 @@ impl Checker<'_> {
             .iter()
             .map(|p| match &p.ty {
                 Some(t) => {
-                    let ty = self.resolve_type(t);
+                    let ty = self.param_type_of(p, t);
                     if ty == Ty::Void {
                         self.error(
                             codes::TYPE_MISMATCH,
@@ -317,7 +317,14 @@ impl Checker<'_> {
         // `check_field_initializers`).
         for f in decl.fields.iter().filter(|f| !f.is_static) {
             let ty = match &f.ty {
-                Some(t) => self.resolve_type(t),
+                Some(t) => {
+                    let t = self.resolve_type(t);
+                    if f.optional {
+                        Ty::union([t, Ty::Null])
+                    } else {
+                        t
+                    }
+                }
                 None if f.init.is_some() => Ty::Error, // inferred below
                 None => {
                     self.error(
@@ -731,6 +738,7 @@ impl Checker<'_> {
             if f.owner == class
                 && f.param.is_none()
                 && f.init.is_none()
+                && !f.ty.is_nullable()
                 && !assigned.contains(&f.name)
             {
                 self.diags.push(
@@ -849,11 +857,9 @@ fn top_level_this_assignments(ctor: Option<&ast::CtorDecl>) -> Vec<String> {
                     },
                 ..
             }) => match &target.kind {
-                ast::ExprKind::Member { object, property }
-                    if matches!(object.kind, ast::ExprKind::This) =>
-                {
-                    Some(property.name.clone())
-                }
+                ast::ExprKind::Member {
+                    object, property, ..
+                } if matches!(object.kind, ast::ExprKind::This) => Some(property.name.clone()),
                 _ => None,
             },
             _ => None,

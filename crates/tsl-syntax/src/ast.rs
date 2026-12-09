@@ -61,6 +61,8 @@ pub enum MemberSig {
         name: Ident,
         ty: TypeExpr,
         readonly: bool,
+        /// `x?: T`
+        optional: bool,
     },
     Method {
         name: Ident,
@@ -105,6 +107,8 @@ pub struct FieldDecl {
     pub init: Option<Expr>,
     pub is_static: bool,
     pub readonly: bool,
+    /// `x?: T`: the field may be left `null`.
+    pub optional: bool,
     pub access: Access,
     pub span: Span,
 }
@@ -141,6 +145,8 @@ pub struct CtorDecl {
 pub struct Param {
     pub name: Ident,
     pub ty: Option<TypeExpr>,
+    /// `x?: T`: the argument may be omitted (it is then `null`).
+    pub optional: bool,
     pub span: Span,
 }
 
@@ -159,6 +165,8 @@ pub enum TypeExpr {
     },
     /// `{ x: number; f(a: i32): void }`
     Object(Vec<MemberSig>, Span),
+    /// `A | B`
+    Union(Vec<TypeExpr>, Span),
     /// `(a: A, b: B) => R`
     Func {
         params: Vec<TypeExpr>,
@@ -174,7 +182,8 @@ impl TypeExpr {
             TypeExpr::Array(_, span)
             | TypeExpr::Generic { span, .. }
             | TypeExpr::Object(_, span)
-            | TypeExpr::Func { span, .. } => *span,
+            | TypeExpr::Func { span, .. }
+            | TypeExpr::Union(_, span) => *span,
         }
     }
 }
@@ -257,6 +266,7 @@ pub enum UnaryOp {
     Plus,
     Not,
     BitNot,
+    TypeOf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +339,8 @@ impl BinaryOp {
 pub enum LogicalOp {
     And,
     Or,
+    /// `??`
+    Coalesce,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,6 +391,8 @@ pub enum ExprKind {
         target: Box<Expr>,
     },
     Call {
+        /// `f?.(...)` / `obj?.m(...)` (on the callee's object for methods).
+        optional: bool,
         callee: Box<Expr>,
         /// Explicit type arguments: `f<number>(x)`.
         type_args: Vec<TypeExpr>,
@@ -389,16 +403,22 @@ pub enum ExprKind {
         then: Box<Expr>,
         else_: Box<Expr>,
     },
-    /// `object.property`
+    /// `object.property`, or `object?.property` when `optional`.
     Member {
         object: Box<Expr>,
         property: Ident,
+        optional: bool,
     },
-    /// `object[index]`
+    /// `object[index]`, or `object?.[index]` when `optional`.
     Index {
         object: Box<Expr>,
         index: Box<Expr>,
+        optional: bool,
     },
+    /// `null` or `undefined`.
+    Null,
+    /// `expr!`
+    NonNull(Box<Expr>),
     /// `[a, b, c]`
     Array(Vec<Expr>),
     /// `{ a: 1, b }`
