@@ -8,6 +8,7 @@ fn check_src(src: &str) -> (hir::Program, Diagnostics) {
     assert!(!diags.has_errors(), "parse errors: {diags:?}");
     let hosts = [HostSig {
         module: None,
+        kind: tsl_hir::HostKind::Function,
         name: "print".into(),
         params: vec![Ty::Str],
         ret: Ty::Void,

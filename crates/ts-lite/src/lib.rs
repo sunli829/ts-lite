@@ -18,19 +18,21 @@
 //! assert_eq!(add.call(&mut vm, (1, 2)).unwrap(), 3);
 //! ```
 
+mod class;
 mod host;
 mod value;
 
 use std::{collections::HashMap, fmt, marker::PhantomData};
 
+pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
 pub use tsl_diagnostics::{Diagnostic, Diagnostics, SourceMap};
 use tsl_driver::ExportInfo;
-use tsl_hir::HostSig;
 pub use tsl_hir::Ty as Type;
+use tsl_hir::{HostKind, HostSig};
 use tsl_interp::Machine;
 pub use tsl_interp::{HostCx, HostData, HostFn, Options as VmConfig};
-pub use tsl_macros::{ts_fn, ts_module};
+pub use tsl_macros::{ts_class, ts_constructor, ts_fn, ts_module};
 pub use tsl_runtime::{ErrorKind, GcConfig, GcStats, Raw, RuntimeError};
 pub use value::{Args, Ret, TsValue};
 
@@ -155,6 +157,7 @@ impl Vm {
         self.host_docs.push((Vec::new(), None));
         self.host_sigs.push(HostSig {
             module: None,
+            kind: HostKind::Function,
             name: name.to_string(),
             params: params.to_vec(),
             ret,
@@ -177,10 +180,42 @@ impl Vm {
             )));
         }
         self.modules.push(module.name.clone());
+        for c in module.classes {
+            // The class entry is never called.
+            let class = self.host_sigs.len() as u32;
+            self.host_docs.push((Vec::new(), None));
+            self.host_sigs.push(HostSig {
+                module: Some(module.name.clone()),
+                kind: HostKind::Class,
+                name: c.name.clone(),
+                params: Vec::new(),
+                ret: c.ty,
+            });
+            self.host_fns.push(Box::new(|_, _| {
+                Err(RuntimeError::host("a host class is not a function"))
+            }));
+            let members = c
+                .ctor
+                .map(|f| (HostKind::Constructor(class), f))
+                .into_iter()
+                .chain(c.methods.into_iter().map(|f| (HostKind::Method(class), f)));
+            for (kind, f) in members {
+                self.host_docs.push((f.param_names, f.doc));
+                self.host_sigs.push(HostSig {
+                    module: Some(module.name.clone()),
+                    kind,
+                    name: f.name,
+                    params: f.params,
+                    ret: f.ret,
+                });
+                self.host_fns.push(f.f);
+            }
+        }
         for f in module.funcs {
             self.host_docs.push((f.param_names, f.doc));
             self.host_sigs.push(HostSig {
                 module: Some(module.name.clone()),
+                kind: HostKind::Function,
                 name: f.name,
                 params: f.params,
                 ret: f.ret,
@@ -391,7 +426,7 @@ struct HostDecl<'a> {
 fn declarations(decls: &[HostDecl<'_>]) -> String {
     use std::fmt::Write;
     let mut out = String::from("// Host functions of a ts-lite VM.\n");
-    let signature = |out: &mut String, d: &HostDecl<'_>, indent: &str, export: &str| {
+    let signature = |out: &mut String, d: &HostDecl<'_>, indent: &str, prefix: &str| {
         if let Some(doc) = d.doc {
             out.push_str(indent);
             out.push_str("/**\n");
@@ -406,9 +441,9 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
             );
             let _ = writeln!(out, "{indent} */");
         }
-        let params: Vec<String> = d
-            .sig
-            .params
+        // Methods do not declare the object parameter.
+        let skip = matches!(d.sig.kind, HostKind::Method(_)) as usize;
+        let params: Vec<String> = d.sig.params[skip..]
             .iter()
             .enumerate()
             .map(|(i, t)| {
@@ -420,16 +455,28 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
                 format!("{name}: {t}")
             })
             .collect();
-        let _ = writeln!(
-            out,
-            "{indent}{export}function {}({}): {};",
-            d.sig.name,
-            params.join(", "),
-            d.sig.ret
-        );
+        match d.sig.kind {
+            HostKind::Constructor(_) => {
+                let _ = writeln!(out, "{indent}constructor({});", params.join(", "));
+            }
+            _ => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{prefix}{}({}): {};",
+                    d.sig.name,
+                    params.join(", "),
+                    d.sig.ret
+                );
+            }
+        }
     };
-    for d in decls.iter().filter(|d| d.sig.module.is_none()) {
-        signature(&mut out, d, "", "declare ");
+    let is_fn = |d: &&HostDecl<'_>| d.sig.kind == HostKind::Function;
+    for d in decls
+        .iter()
+        .filter(is_fn)
+        .filter(|d| d.sig.module.is_none())
+    {
+        signature(&mut out, d, "", "declare function ");
     }
     let mut modules: Vec<&str> = Vec::new();
     for d in decls {
@@ -441,8 +488,24 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
     }
     for m in modules {
         let _ = writeln!(out, "\ndeclare module {m:?} {{");
-        for d in decls.iter().filter(|d| d.sig.module.as_deref() == Some(m)) {
-            signature(&mut out, d, "  ", "export ");
+        for (i, d) in decls.iter().enumerate() {
+            if d.sig.module.as_deref() != Some(m) {
+                continue;
+            }
+            match d.sig.kind {
+                HostKind::Function => signature(&mut out, d, "  ", "export function "),
+                HostKind::Class => {
+                    let _ = writeln!(out, "  export class {} {{", d.sig.name);
+                    for member in decls.iter().filter(|e| {
+                        matches!(e.sig.kind,
+                            HostKind::Constructor(c) | HostKind::Method(c) if c as usize == i)
+                    }) {
+                        signature(&mut out, member, "    ", "");
+                    }
+                    out.push_str("  }\n");
+                }
+                _ => {}
+            }
         }
         out.push_str("}\n");
     }

@@ -153,11 +153,20 @@ pub struct Heap {
     /// Spans with free slots per `[scan as usize][class]`.
     partial: [Vec<Vec<u32>>; 2],
     types: Vec<Trace>,
+    /// Finalizer of each type, if any.
+    finalizers: Vec<Option<Finalizer>>,
+    /// Live objects of types with finalizers.
+    finalizable: Vec<NonNull<ObjHeader>>,
     stats: Stats,
     config: Config,
     threshold: usize,
     mark_stack: Vec<NonNull<ObjHeader>>,
 }
+
+/// Runs when an object of a type registered with
+/// [`Heap::register_finalized_type`] is collected (or the heap is dropped).
+/// It must not touch other objects of the heap, which may be gone already.
+pub type Finalizer = unsafe fn(NonNull<ObjHeader>);
 
 // SAFETY: the heap owns all memory it points to; it is moved between
 // threads as a whole, never shared.
@@ -171,6 +180,14 @@ impl Default for Heap {
 
 impl Drop for Heap {
     fn drop(&mut self) {
+        for obj in std::mem::take(&mut self.finalizable) {
+            // SAFETY: the object is still allocated.
+            let ty = unsafe { (*obj.as_ptr()).type_id };
+            if let Some(f) = self.finalizers[ty as usize] {
+                // SAFETY: the finalizer belongs to the object's type.
+                unsafe { f(obj) };
+            }
+        }
         for arena in self.arenas.drain(..) {
             // SAFETY: allocated in `new_arena` with this layout.
             unsafe { std::alloc::dealloc(arena.base.as_ptr(), arena.layout) };
@@ -188,6 +205,8 @@ impl Heap {
             current: [vec![NO_SPAN; n], vec![NO_SPAN; n]],
             partial: [vec![Vec::new(); n], vec![Vec::new(); n]],
             types: Vec::new(),
+            finalizers: Vec::new(),
+            finalizable: Vec::new(),
             stats: Stats::default(),
             config,
             threshold: config.min_heap,
@@ -197,7 +216,16 @@ impl Heap {
 
     pub fn register_type(&mut self, trace: Trace) -> TypeId {
         self.types.push(trace);
+        self.finalizers.push(None);
         TypeId(self.types.len() as u32 - 1)
+    }
+
+    /// Registers a type whose objects run `finalizer` when they are
+    /// collected or when the heap is dropped.
+    pub fn register_finalized_type(&mut self, trace: Trace, finalizer: Finalizer) -> TypeId {
+        let ty = self.register_type(trace);
+        self.finalizers[ty.0 as usize] = Some(finalizer);
+        ty
     }
 
     pub fn stats(&self) -> Stats {
@@ -224,7 +252,11 @@ impl Heap {
             std::ptr::write_bytes(ptr.as_ptr(), 0, size);
             let header = ptr.as_ptr() as *mut ObjHeader;
             header.write(ObjHeader { type_id: ty.0, aux });
-            NonNull::new_unchecked(header)
+            let obj = NonNull::new_unchecked(header);
+            if self.finalizers[ty.0 as usize].is_some() {
+                self.finalizable.push(obj);
+            }
+            obj
         }
     }
 
@@ -434,11 +466,34 @@ impl Heap {
             roots(&mut marker);
             marker.drain();
         }
+        self.finalize_unmarked();
         self.sweep();
         self.stats.collections += 1;
         self.stats.live_after_last_gc = self.stats.bytes_in_use;
         let grown = self.stats.bytes_in_use / 100 * self.config.gc_percent as usize;
         self.threshold = (self.stats.bytes_in_use + grown).max(self.config.min_heap);
+    }
+
+    /// Runs the finalizers of unreachable finalizable objects.
+    fn finalize_unmarked(&mut self) {
+        let mut i = 0;
+        while i < self.finalizable.len() {
+            let obj = self.finalizable[i];
+            let (span_id, index) = self.locate(obj);
+            let span = &self.spans[span_id as usize];
+            let marked = span.mark[(index / 64) as usize] & (1 << (index % 64)) != 0;
+            if marked {
+                i += 1;
+                continue;
+            }
+            self.finalizable.swap_remove(i);
+            // SAFETY: the object is unreachable but not yet swept.
+            let ty = unsafe { (*obj.as_ptr()).type_id };
+            if let Some(f) = self.finalizers[ty as usize] {
+                // SAFETY: the finalizer belongs to the object's type.
+                unsafe { f(obj) };
+            }
+        }
     }
 
     fn sweep(&mut self) {

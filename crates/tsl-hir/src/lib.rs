@@ -77,8 +77,26 @@ pub struct HostSig {
     /// `None` for a global function.
     pub module: Option<String>,
     pub name: String,
+    pub kind: HostKind,
     pub params: Vec<Ty>,
     pub ret: Ty,
+}
+
+/// What a host entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostKind {
+    /// A function.
+    #[default]
+    Function,
+    /// A host class (design doc 6.4): an entry that is never called; its
+    /// `ret` is the class type.
+    Class,
+    /// Creates an object of the host class at this host index (`new C()`);
+    /// returns the class type.
+    Constructor(u32),
+    /// A method of the host class at this host index; the first parameter
+    /// is the object.
+    Method(u32),
 }
 
 /// A whole checked module.

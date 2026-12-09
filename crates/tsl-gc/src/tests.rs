@@ -151,3 +151,35 @@ fn many_collections_keep_reachable_data_intact() {
     }
     assert_eq!(count, 50 * 72);
 }
+
+thread_local! {
+    static FINALIZED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records the object's `aux`.
+unsafe fn record(obj: NonNull<ObjHeader>) {
+    // SAFETY: called on a live (unswept) object.
+    let aux = unsafe { (*obj.as_ptr()).aux };
+    FINALIZED.with(|f| f.borrow_mut().push(aux));
+}
+
+#[test]
+fn finalizers_run_for_unreachable_objects_and_on_drop() {
+    let mut heap = Heap::new(Config {
+        gc_percent: 100,
+        min_heap: 0,
+    });
+    let ty = heap.register_finalized_type(Trace::Leaf, record);
+    let kept = heap.alloc(ty, 24, 1);
+    heap.alloc(ty, 24, 2);
+    heap.alloc(ty, 5000, 3);
+    heap.collect(|m| m.mark(raw(kept)));
+    let mut done = FINALIZED.with(|f| f.borrow().clone());
+    done.sort();
+    assert_eq!(done, [2, 3]);
+    // Collecting again does not finalize twice.
+    heap.collect(|m| m.mark(raw(kept)));
+    assert_eq!(FINALIZED.with(|f| f.borrow().len()), 2);
+    drop(heap);
+    assert_eq!(FINALIZED.with(|f| f.borrow().clone()).last(), Some(&1));
+}

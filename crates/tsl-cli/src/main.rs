@@ -127,6 +127,7 @@ fn check(path: &str, source: &str, decls: &[String]) -> ExitCode {
     let mut sources = ts_lite::SourceMap::new();
     let mut hosts = vec![tsl_hir::HostSig {
         module: None,
+        kind: tsl_hir::HostKind::Function,
         name: "print".into(),
         params: vec![Type::Str],
         ret: Type::Void,

@@ -93,6 +93,7 @@ pub fn host_sigs(decls: &[ast::DeclaredFn]) -> (Vec<HostSig>, Diagnostics) {
         sigs.push(HostSig {
             module: d.module.clone(),
             name: d.name.name.clone(),
+            kind: hir::HostKind::Function,
             params,
             ret,
         });
@@ -131,6 +132,8 @@ enum Binding {
     },
     Func(FuncId),
     Host(HostFnId),
+    /// A host class: the index of its `HostKind::Class` entry.
+    HostClass(HostFnId),
     /// Index into `Checker::classes`.
     Class(usize),
     /// Index into `Checker::ifaces`.
@@ -390,10 +393,16 @@ impl<'a> Checker<'a> {
             other
                 if matches!(
                     self.module_scope.get(other),
-                    Some(Binding::Class(_) | Binding::Interface(_) | Binding::Alias(_))
+                    Some(
+                        Binding::Class(_)
+                            | Binding::Interface(_)
+                            | Binding::Alias(_)
+                            | Binding::HostClass(_)
+                    )
                 ) =>
             {
                 match self.module_scope.get(other).copied() {
+                    Some(Binding::HostClass(h)) => self.hosts[h.0 as usize].ret,
                     Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
                         self.needs_type_args(id)
                     }
@@ -437,8 +446,17 @@ impl<'a> Checker<'a> {
     fn collect(&mut self) {
         for (i, h) in self.hosts.iter().enumerate() {
             if h.module.is_none() {
-                self.module_scope
-                    .insert(h.name.clone(), Binding::Host(HostFnId(i as u32)));
+                let id = HostFnId(i as u32);
+                match h.kind {
+                    hir::HostKind::Function => {
+                        self.module_scope.insert(h.name.clone(), Binding::Host(id));
+                    }
+                    hir::HostKind::Class => {
+                        self.module_scope
+                            .insert(h.name.clone(), Binding::HostClass(id));
+                    }
+                    _ => {}
+                }
             }
         }
         let module = self.module;
@@ -582,9 +600,35 @@ impl<'a> Checker<'a> {
         );
     }
 
+    /// The `HostKind::Class` entry of a host class type.
+    pub(crate) fn host_class_of(&self, ty: Ty) -> Option<u32> {
+        if !matches!(ty.kind(), hir::TyKind::Class(_)) {
+            return None;
+        }
+        self.hosts
+            .iter()
+            .position(|h| h.kind == hir::HostKind::Class && h.ret == ty)
+            .map(|i| i as u32)
+    }
+
+    /// The host entry of a constructor or method of host class `class`.
+    pub(crate) fn host_member(&self, class: u32, name: Option<&str>) -> Option<HostFnId> {
+        self.hosts
+            .iter()
+            .position(|h| match (h.kind, name) {
+                (hir::HostKind::Constructor(c), None) => c == class,
+                (hir::HostKind::Method(c), Some(n)) => c == class && h.name == n,
+                _ => false,
+            })
+            .map(|i| HostFnId(i as u32))
+    }
+
     /// Binds the names imported from a host module.
     fn declare_import(&mut self, d: &ast::ImportDecl) {
-        let in_module = |h: &HostSig| h.module.as_deref() == Some(d.source.as_str());
+        let in_module = |h: &HostSig| {
+            h.module.as_deref() == Some(d.source.as_str())
+                && matches!(h.kind, hir::HostKind::Function | hir::HostKind::Class)
+        };
         if !self.hosts.iter().any(in_module) {
             self.error(
                 codes::UNKNOWN_MODULE,
@@ -599,7 +643,15 @@ impl<'a> Checker<'a> {
                 .iter()
                 .position(|h| in_module(h) && h.name == n.imported.name);
             match found {
-                Some(i) => self.declare_module_name(&n.local, Binding::Host(HostFnId(i as u32))),
+                Some(i) => {
+                    let id = HostFnId(i as u32);
+                    let binding = if self.hosts[i].kind == hir::HostKind::Class {
+                        Binding::HostClass(id)
+                    } else {
+                        Binding::Host(id)
+                    };
+                    self.declare_module_name(&n.local, binding)
+                }
                 None => self.error(
                     codes::NO_EXPORT,
                     format!(

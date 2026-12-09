@@ -25,13 +25,19 @@
 //! `ts_lite::TsValue`, or a first `&mut HostCx` for the call context; the
 //! result is any `ts_lite::HostResult`. Doc comments and parameter names
 //! go into the module's TypeScript declarations.
+//!
+//! An `impl` block marked `#[ts_class(name = "Name")]` inside the module
+//! becomes a host class: the function marked `#[ts_constructor]` (returning
+//! the type or a `Result` of it) creates objects with `new Name(...)`, and
+//! every `pub fn` taking `&self` or `&mut self` becomes a method. `&str`
+//! parameters of class members are copied into a `String`.
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as Tokens};
 use quote::{quote, quote_spanned};
 use syn::{
     parse::Parser, parse_macro_input, punctuated::Punctuated, spanned::Spanned, Attribute, Expr,
-    FnArg, Item, ItemFn, ItemMod, Lit, Meta, Pat, ReturnType, Token, Type,
+    FnArg, ImplItem, Item, ItemFn, ItemImpl, ItemMod, Lit, Meta, Pat, ReturnType, Token, Type,
 };
 
 /// Turns an inline module into a ts-lite host module; see the crate docs.
@@ -70,6 +76,32 @@ pub fn ts_fn(_args: TokenStream, input: TokenStream) -> TokenStream {
     .into()
 }
 
+/// Marks an `impl` block of a `#[ts_module]` module as a host class.
+#[proc_macro_attribute]
+pub fn ts_class(_args: TokenStream, input: TokenStream) -> TokenStream {
+    let item: Tokens = input.into();
+    let mut out = syn::Error::new(
+        Span::call_site(),
+        "`#[ts_class]` must be used inside a `#[ts_module]` module",
+    )
+    .to_compile_error();
+    out.extend(item);
+    out.into()
+}
+
+/// Marks the constructor of a `#[ts_class]` host class.
+#[proc_macro_attribute]
+pub fn ts_constructor(_args: TokenStream, input: TokenStream) -> TokenStream {
+    let item: Tokens = input.into();
+    let mut out = syn::Error::new(
+        Span::call_site(),
+        "`#[ts_constructor]` must be used inside a `#[ts_class]` impl block",
+    )
+    .to_compile_error();
+    out.extend(item);
+    out.into()
+}
+
 /// Parses `name = "..."` (or nothing).
 fn parse_name(args: Tokens) -> syn::Result<Option<String>> {
     let metas = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(args)?;
@@ -98,6 +130,23 @@ fn expand_module(name: String, mut module: ItemMod) -> syn::Result<Tokens> {
     };
     let mut funcs = Vec::new();
     for item in items.iter_mut() {
+        if let Item::Impl(imp) = item {
+            if let Some(pos) = imp.attrs.iter().position(|a| a.path().is_ident("ts_class")) {
+                let attr = imp.attrs.remove(pos);
+                let name = match &attr.meta {
+                    Meta::List(l) => parse_name(l.tokens.clone())?,
+                    _ => None,
+                };
+                let Some(name) = name else {
+                    return Err(syn::Error::new(
+                        attr.span(),
+                        "expected `#[ts_class(name = \"Name\")]`",
+                    ));
+                };
+                funcs.push(expand_class(imp, &name)?);
+            }
+            continue;
+        }
         let Item::Fn(f) = item else { continue };
         let Some(pos) = f.attrs.iter().position(|a| a.path().is_ident("ts_fn")) else {
             continue;
@@ -195,6 +244,86 @@ fn expand_fn(f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tokens> {
         )
         .with_param_names(&[#(#names),*])
         #doc
+    })
+}
+
+/// `.class(...)` for an `impl` block.
+fn expand_class(imp: &mut ItemImpl, name: &str) -> syn::Result<Tokens> {
+    if !imp.generics.params.is_empty() || imp.trait_.is_some() {
+        return Err(syn::Error::new(
+            imp.span(),
+            "`#[ts_class]` needs an inherent impl of a non-generic type",
+        ));
+    }
+    let self_ty = &imp.self_ty;
+    let mut members = Vec::new();
+    let mut has_ctor = false;
+    for item in imp.items.iter_mut() {
+        let ImplItem::Fn(f) = item else { continue };
+        let ctor = match f
+            .attrs
+            .iter()
+            .position(|a| a.path().is_ident("ts_constructor"))
+        {
+            Some(pos) => {
+                f.attrs.remove(pos);
+                true
+            }
+            None => false,
+        };
+        let receiver = f.sig.receiver().is_some();
+        let public = matches!(f.vis, syn::Visibility::Public(_));
+        if !ctor && !(receiver && public) {
+            continue;
+        }
+        if ctor && (receiver || has_ctor) {
+            return Err(syn::Error::new(
+                f.sig.span(),
+                "a class has one constructor, without `self`",
+            ));
+        }
+        has_ctor |= ctor;
+        // Closure parameters: `&str` arrives as a `String`.
+        let mut params = Vec::new();
+        let mut call_args = Vec::new();
+        let mut names = Vec::new();
+        for (i, input) in f.sig.inputs.iter().enumerate() {
+            let FnArg::Typed(arg) = input else { continue };
+            let v = syn::Ident::new(&format!("__a{i}"), arg.span());
+            let ty = &*arg.ty;
+            if is_str_ref(ty) {
+                params.push(quote! { #v: ::std::string::String });
+                call_args.push(quote! { &#v });
+            } else {
+                params.push(quote! { #v: #ty });
+                call_args.push(quote! { #v });
+            }
+            names.push(match &*arg.pat {
+                Pat::Ident(p) => camel_case(p.ident.to_string().trim_start_matches('_')),
+                _ => format!("arg{i}"),
+            });
+        }
+        let rust_name = &f.sig.ident;
+        let doc = doc_text(&f.attrs).map(|d| quote! { .with_doc(#d) });
+        if ctor {
+            members.push(quote! {
+                .constructor(move |#(#params),*| <#self_ty>::#rust_name(#(#call_args),*))
+                .with_param_names(&[#(#names),*])
+                #doc
+            });
+        } else {
+            let ts_name = camel_case(&rust_name.to_string());
+            members.push(quote! {
+                .method(#ts_name, move |__this: &mut #self_ty, #(#params),*| {
+                    __this.#rust_name(#(#call_args),*)
+                })
+                .with_param_names(&[#(#names),*])
+                #doc
+            });
+        }
+    }
+    Ok(quote! {
+        .class(::ts_lite::HostClass::<#self_ty>::new(#name) #(#members)*)
     })
 }
 

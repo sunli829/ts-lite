@@ -150,3 +150,107 @@ const f: number | null = firstOrNull([1.5]);"#,
     );
     assert!(bad.contains("TSL2001"), "{bad}");
 }
+
+#[ts_module(name = "host:shapes")]
+mod shapes {
+    use ts_lite::{HostError, HostRef};
+
+    pub struct Rect {
+        w: f64,
+        h: f64,
+    }
+
+    #[ts_class(name = "Rect")]
+    impl Rect {
+        /// A `w` by `h` rectangle.
+        #[ts_constructor]
+        pub fn new(w: f64, h: f64) -> Result<Self, HostError> {
+            if w < 0.0 || h < 0.0 {
+                return Err(HostError::range_error("negative size"));
+            }
+            Ok(Rect { w, h })
+        }
+
+        pub fn area(&self) -> f64 {
+            self.w * self.h
+        }
+
+        /// Scales both sides.
+        pub fn scale_by(&mut self, k: f64) {
+            self.w *= k;
+            self.h *= k;
+        }
+
+        pub fn describe(&self, label: &str) -> String {
+            format!("{label}: {}x{}", self.w, self.h)
+        }
+
+        pub fn same_size(&self, other: HostRef<Rect>) -> bool {
+            self.w == other.w && self.h == other.h
+        }
+
+        /// Not exported (not `pub`).
+        #[allow(dead_code)]
+        fn secret(&self) -> f64 {
+            0.0
+        }
+    }
+
+    #[ts_fn]
+    pub fn unit() -> f64 {
+        1.0
+    }
+}
+
+#[test]
+fn macro_classes_are_usable_from_typescript() {
+    let src = r#"
+import { Rect, unit } from "host:shapes";
+export function run(): string {
+  const r = new Rect(2, 3);
+  const s = new Rect(unit() * 4, 6);
+  r.scaleBy(2);
+  let bad = "";
+  try { new Rect(-1, 1); } catch (e) { bad = e.message; }
+  return r.area() + " " + r.describe("r") + " " + r.sameSize(s) + " " + bad;
+}
+"#;
+    for jit in [false, true] {
+        let mut vm = Vm::with_config(VmConfig {
+            jit,
+            gc_stress: true,
+            ..VmConfig::default()
+        });
+        vm.register_module(shapes::module()).unwrap();
+        vm.load("shapes.ts", src).unwrap();
+        let run = vm.get_func::<(), String>("run").unwrap();
+        assert_eq!(
+            run.call(&mut vm, ()).unwrap(),
+            "24 r: 4x6 true negative size"
+        );
+    }
+    let mut vm = Vm::new();
+    vm.register_module(shapes::module()).unwrap();
+    let dts = vm.host_declarations();
+    assert!(
+        dts.contains(
+            r#"declare module "host:shapes" {
+  export class Rect {
+    /**
+     * A `w` by `h` rectangle.
+     */
+    constructor(w: number, h: number);
+    area(): number;
+    /**
+     * Scales both sides.
+     */
+    scaleBy(k: number): void;
+    describe(label: string): string;
+    sameSize(other: Rect): boolean;
+  }
+  export function unit(): number;
+}"#
+        ),
+        "{dts}"
+    );
+}

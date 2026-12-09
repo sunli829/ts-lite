@@ -625,7 +625,7 @@ impl Checker<'_> {
                     }
                 }
             }
-            Some(Binding::Interface(_) | Binding::Alias(_)) => {
+            Some(Binding::Interface(_) | Binding::Alias(_) | Binding::HostClass(_)) => {
                 self.error(
                     codes::UNRESOLVED_NAME,
                     format!("`{}` is a type, not a value", id.name),
@@ -1064,7 +1064,8 @@ impl Checker<'_> {
                 | Binding::Host(_)
                 | Binding::Class(_)
                 | Binding::Interface(_)
-                | Binding::Alias(_),
+                | Binding::Alias(_)
+                | Binding::HostClass(_),
             ) => {
                 self.error(
                     codes::INVALID_TARGET,
@@ -1317,6 +1318,24 @@ impl Checker<'_> {
         if let Some(class) = self.class_index(obj.ty) {
             return self.instance_call(ctx, obj, class, method, args, span);
         }
+        if let Some(class) = self.host_class_of(obj.ty) {
+            let Some(m) = self.host_member(class, Some(&method.name)) else {
+                self.error(
+                    codes::NO_PROPERTY,
+                    format!("`{}` has no method `{}`", obj.ty, method.name),
+                    method.span,
+                );
+                for a in args {
+                    self.check_expr(ctx, a, None);
+                }
+                return error_expr(span);
+            };
+            let sig = self.hosts[m.0 as usize].clone();
+            let rest = self.check_args(ctx, &method.name, &sig.params[1..], args, span);
+            let mut all = vec![obj];
+            all.extend(rest);
+            return mk(ExprKind::CallHost { host: m, args: all }, sig.ret, span);
+        }
         if obj.ty.is_structural() {
             if let Some(e) = self.iface_call(ctx, obj, method, args, span) {
                 return e;
@@ -1436,7 +1455,7 @@ impl Checker<'_> {
                 let args = self.check_args(ctx, &name.name, &sig.params, args, span);
                 mk(ExprKind::CallHost { host: id, args }, sig.ret, span)
             }
-            Some(Binding::Interface(_) | Binding::Alias(_)) => {
+            Some(Binding::Interface(_) | Binding::Alias(_) | Binding::HostClass(_)) => {
                 self.error(
                     codes::NOT_CALLABLE,
                     format!("`{}` is a type, not a function", name.name),
@@ -1617,6 +1636,22 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if let Some(Binding::HostClass(h)) = self.lookup(ctx, &class.name) {
+            let Some(ctor) = self.host_member(h.0, None) else {
+                self.error(
+                    codes::NOT_CALLABLE,
+                    format!("host class `{}` cannot be created with `new`", class.name),
+                    class.span,
+                );
+                for a in args {
+                    self.check_expr(ctx, a, None);
+                }
+                return error_expr(span);
+            };
+            let sig = self.hosts[ctor.0 as usize].clone();
+            let args = self.check_args(ctx, &class.name, &sig.params, args, span);
+            return mk(ExprKind::CallHost { host: ctor, args }, sig.ret, span);
+        }
         let Some(mut c) = self.class_by_name(class) else {
             for a in args {
                 self.check_expr(ctx, a, None);

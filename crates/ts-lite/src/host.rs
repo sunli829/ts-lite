@@ -38,6 +38,7 @@ use crate::{HostCx, HostFn, TsValue, Type};
 pub struct HostModule {
     pub(crate) name: String,
     pub(crate) funcs: Vec<HostFnDef>,
+    pub(crate) classes: Vec<crate::class::HostClassDef>,
 }
 
 pub(crate) struct HostFnDef {
@@ -57,6 +58,7 @@ impl HostModule {
         Self {
             name: name.into(),
             funcs: Vec::new(),
+            classes: Vec::new(),
         }
     }
 

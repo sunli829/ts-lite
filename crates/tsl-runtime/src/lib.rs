@@ -102,6 +102,39 @@ pub struct Heap {
     /// Boxed primitives in unions, indexed by `PrimKind` order (f64, f32,
     /// i32, i64, u8, boolean).
     prim_tys: [tsl_gc::TypeId; 6],
+    /// Host objects: a header followed by a `*mut dyn Any` owning a Rust
+    /// value, dropped when the object is collected.
+    host_ty: tsl_gc::TypeId,
+}
+
+/// Drops the Rust value of a collected host object.
+///
+/// # Safety
+///
+/// `obj` must be a host object that is being collected.
+unsafe fn finalize_host(obj: std::ptr::NonNull<tsl_gc::ObjHeader>) {
+    // SAFETY: host objects hold a pointer made by `Box::into_raw`, which is
+    // dropped exactly once.
+    unsafe {
+        let slot =
+            (obj.as_ptr() as *mut u8).add(tsl_gc::HEADER_SIZE) as *mut *mut dyn std::any::Any;
+        drop(Box::from_raw(slot.read()));
+    }
+}
+
+/// The Rust value of a host object.
+///
+/// # Safety
+///
+/// `raw` must be a live host object; the result must not be used after the
+/// object may have been collected, nor while another reference to the same
+/// value is in use.
+pub unsafe fn host_value<'a>(raw: Raw) -> &'a mut dyn std::any::Any {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let slot = (raw as *mut u8).add(tsl_gc::HEADER_SIZE) as *mut *mut dyn std::any::Any;
+        &mut *slot.read()
+    }
 }
 
 /// What a union value holds, from its runtime type.
@@ -135,6 +168,7 @@ impl Heap {
         let leaf_box_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let ref_box_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
         let prim_tys = std::array::from_fn(|_| gc.register_type(tsl_gc::Trace::Leaf));
+        let host_ty = gc.register_finalized_type(tsl_gc::Trace::Leaf, finalize_host);
         Self {
             gc,
             str_ty,
@@ -144,7 +178,31 @@ impl Heap {
             leaf_box_ty,
             ref_box_ty,
             prim_tys,
+            host_ty,
         }
+    }
+
+    /// Allocates a host object owning `value`; `class` is stored in the
+    /// header for diagnostics.
+    pub fn alloc_host(&mut self, class: u32, value: Box<dyn std::any::Any>) -> Raw {
+        let obj = self.gc.alloc(self.host_ty, tsl_gc::HEADER_SIZE + 16, class);
+        let p: *mut dyn std::any::Any = Box::into_raw(value);
+        // SAFETY: the object has room for the fat pointer after its header.
+        unsafe {
+            ((obj.as_ptr() as *mut u8).add(tsl_gc::HEADER_SIZE) as *mut *mut dyn std::any::Any)
+                .write(p)
+        };
+        obj.as_ptr() as Raw
+    }
+
+    /// Whether `raw` is a host object.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live object of this heap.
+    pub unsafe fn is_host(&self, raw: Raw) -> bool {
+        // SAFETY: guaranteed by the caller.
+        unsafe { type_id_of(raw) == self.host_ty.0 }
     }
 
     /// Allocates a string and returns its raw reference.
