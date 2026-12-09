@@ -1133,6 +1133,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "cranelift-native",
+ "tsl-gc",
  "tsl-mir",
  "tsl-runtime",
 ]

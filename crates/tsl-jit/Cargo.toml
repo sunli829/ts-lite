@@ -12,4 +12,5 @@ cranelift-jit.workspace = true
 cranelift-module.workspace = true
 cranelift-native.workspace = true
 tsl-mir.workspace = true
+tsl-gc.workspace = true
 tsl-runtime.workspace = true

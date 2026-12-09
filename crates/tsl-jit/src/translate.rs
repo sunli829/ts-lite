@@ -185,6 +185,73 @@ impl Ctx<'_, '_> {
         }
     }
 
+    /// Clears the root slots of `vars` (those that are references).
+    fn clear_roots(&mut self, vars: Vec<mir::Var>) {
+        let Some((area, _)) = self.roots else { return };
+        let mut zero = None;
+        for v in vars {
+            if let Some(off) = self.slots[v.0 as usize] {
+                let z = *zero.get_or_insert_with(|| self.b.ins().iconst(types::I64, 0));
+                self.b.ins().store(mem(), z, area, off);
+            }
+        }
+    }
+
+    /// A new zeroed object of class `class`: bumps the allocation run of
+    /// its size class, or calls the runtime when the run is used up (which
+    /// also collects when needed).
+    fn new_object(&mut self, class: u32) -> Value {
+        let ctx = self.ctx;
+        let (size, scan) = self.h.classes[class as usize];
+        let size_class = tsl_gc::class_of(size as usize);
+        let Some(sc) = size_class.filter(|_| self.h.inline_alloc && size <= 256) else {
+            let k = self.i32c(class as i64);
+            return self.rt1(Helper::NewObject, &[ctx, k]);
+        };
+        let slot = tsl_gc::CLASS_SIZES[sc] as i64;
+        let off = (tsl_gc::run_index(sc, scan) * size_of::<tsl_gc::Run>()) as i32;
+        let runs = self
+            .b
+            .ins()
+            .load(types::I64, mem(), ctx, ctx_offset::ALLOC_RUNS);
+        let next = self.b.ins().load(types::I64, mem(), runs, off);
+        let end = self.b.ins().load(types::I64, mem(), runs, off + 8);
+        let bumped = self.b.ins().iadd_imm_s(next, slot);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, bumped, end);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I64);
+        self.b.ins().brif(fits, fast, NO_ARGS, slow, NO_ARGS);
+
+        self.b.switch_to_block(fast);
+        self.b.ins().store(mem(), bumped, runs, off);
+        let first = self
+            .b
+            .ins()
+            .load(types::I32, mem(), ctx, ctx_offset::FIRST_CLASS);
+        let tid = self.b.ins().iadd_imm_s(first, class as i64);
+        let tid = self.b.ins().uextend(types::I64, tid);
+        // Header: type id, then `aux` = 0; then zeroed fields.
+        self.b.ins().store(mem(), tid, next, 0);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        for at in (8..size.div_ceil(8) * 8).step_by(8) {
+            self.b.ins().store(mem(), zero, next, at as i32);
+        }
+        self.b.ins().jump(join, &[BlockArg::Value(next)]);
+
+        self.b.switch_to_block(slow);
+        let k = self.i32c(class as i64);
+        let o = self.rt1(Helper::NewObject, &[ctx, k]);
+        self.b.ins().jump(join, &[BlockArg::Value(o)]);
+
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
+    }
+
     /// The class index of object `obj` (clamped to 0) and whether it is a
     /// class instance.
     fn class_of(&mut self, obj: Value) -> (Value, Value) {
@@ -601,6 +668,19 @@ pub(crate) fn function(
     c.tick();
     c.b.ins().jump(c.blocks[0], NO_ARGS);
 
+    // Root slots of dead references are cleared so that the collector
+    // does not keep their objects alive.
+    let live = c.roots.is_some().then(|| tsl_mir::live::liveness(f));
+    let mut entering: Vec<Option<tsl_mir::live::VarSet>> = vec![None; f.blocks.len()];
+    if let Some(l) = &live {
+        for (bi, block) in f.blocks.iter().enumerate() {
+            for s in block.term.successors() {
+                entering[s]
+                    .get_or_insert_with(|| tsl_mir::live::VarSet::new(f.vars.len()))
+                    .union(&l.live_out[bi]);
+            }
+        }
+    }
     for (bi, block) in f.blocks.iter().enumerate() {
         c.b.switch_to_block(c.blocks[bi]);
         c.err = match block.handler {
@@ -610,8 +690,32 @@ pub(crate) fn function(
                 .or_insert_with(|| c.b.create_block()),
             None => bail,
         };
-        for inst in &block.insts {
+        let after = live.as_ref().map(|l| {
+            if let Some(from) = &entering[bi] {
+                let dead: Vec<mir::Var> = from
+                    .iter()
+                    .filter(|v| !l.live_in[bi].contains(*v))
+                    .collect();
+                c.clear_roots(dead);
+            }
+            tsl_mir::live::live_after(block, &l.live_out[bi], l.handler_live[bi].as_ref())
+        });
+        for (i, inst) in block.insts.iter().enumerate() {
             translate_inst(&mut c, inst);
+            if let Some(after) = &after {
+                let mut dead = Vec::new();
+                inst.uses(|v| {
+                    if !after[i].contains(v) && !dead.contains(&v) {
+                        dead.push(v);
+                    }
+                });
+                if let Some(d) = inst.def() {
+                    if !after[i].contains(d) && !dead.contains(&d) {
+                        dead.push(d);
+                    }
+                }
+                c.clear_roots(dead);
+            }
         }
         match &block.term {
             Terminator::Jump(t) => {
@@ -962,8 +1066,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             c.set_raw(*dst, raw);
         }
         Inst::NewObject { dst, class } => {
-            let k = c.i32c(*class as i64);
-            let o = c.rt1(Helper::NewObject, &[ctx, k]);
+            let o = c.new_object(*class);
             c.set(*dst, o);
         }
         Inst::FieldGet {
@@ -1044,6 +1147,15 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let raw = c.get_raw(*src);
             let b = c.rt1(Helper::BoxPrim, &[ctx, k, raw]);
             c.set(*dst, b);
+        }
+        Inst::TypeTest {
+            dst,
+            src,
+            test: TypeTest::Null,
+        } => {
+            let v = c.get(*src);
+            let r = c.b.ins().icmp_imm_s(IntCC::Equal, v, 0);
+            c.set(*dst, r);
         }
         Inst::TypeTest { dst, src, test } => {
             let v = c.get(*src);
@@ -1522,7 +1634,11 @@ fn is_leaf(f: &mir::Function) -> bool {
                 | Inst::BoxGet { .. }
                 | Inst::BoxSet { .. }
                 | Inst::CaptureGet { .. }
-                | Inst::CheckNonNull { .. } => true,
+                | Inst::CheckNonNull { .. }
+                | Inst::TypeTest {
+                    test: TypeTest::Null,
+                    ..
+                } => true,
                 Inst::Convert { dst, .. } => !f.vars[dst.0 as usize].is_ref(),
                 _ => false,
             })

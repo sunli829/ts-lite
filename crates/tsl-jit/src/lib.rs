@@ -50,6 +50,11 @@ pub(crate) struct Helpers {
     pub rt: Vec<FuncId>,
     /// Emit fuel checks (design doc 6.7).
     pub limits: bool,
+    /// Allocate objects inline (off under `gc_stress`, which collects at
+    /// every allocation).
+    pub inline_alloc: bool,
+    /// Size and "has reference fields" of each class's objects.
+    pub classes: Vec<(u32, bool)>,
 }
 
 extern "C" fn rt_pow(a: f64, b: f64) -> f64 {
@@ -154,8 +159,9 @@ pub fn compile(
     select: &dyn Fn(u32, &str) -> bool,
     lazy: bool,
     limits: bool,
+    inline_alloc: bool,
 ) -> Result<NativeCode, JitError> {
-    let mut jit = Jit::new(prog.clone(), rt, select, limits)?;
+    let mut jit = Jit::new(prog.clone(), rt, select, limits, inline_alloc)?;
     let n = prog.funcs.len();
     let ready = if lazy {
         Vec::new()
@@ -192,6 +198,7 @@ impl Jit {
         rt: &HelperTable,
         select: &dyn Fn(u32, &str) -> bool,
         limits: bool,
+        inline_alloc: bool,
     ) -> Result<Self, JitError> {
         let mut flags = settings::builder();
         let set = |b: &mut settings::Builder, k: &str, v: &str| {
@@ -233,6 +240,12 @@ impl Jit {
             f64_to_i64: helper("tsl_f64_to_i64", &[types::F64], types::I64)?,
             rt: Vec::new(),
             limits,
+            inline_alloc,
+            classes: prog
+                .classes
+                .iter()
+                .map(|c| (c.size, !c.ptr_offsets.is_empty()))
+                .collect(),
         };
         for &h in Helper::ALL {
             let mut sig = Signature::new(call_conv);

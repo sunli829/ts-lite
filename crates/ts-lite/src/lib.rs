@@ -484,6 +484,7 @@ fn compile_native(
         select,
         config.jit_lazy,
         config.limits(),
+        !config.gc_stress,
     )
     .ok()
 }

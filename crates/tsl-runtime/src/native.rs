@@ -67,6 +67,9 @@ pub struct VmCtx {
     /// directly); a call site calls `direct[f]` when the code equals its
     /// own.
     pub sigs: *const u32,
+    /// The heap's allocation runs ([`tsl_gc::Heap::runs_ptr`]), for inline
+    /// allocation.
+    pub alloc_runs: *mut tsl_gc::Run,
 }
 
 impl Default for VmCtx {
@@ -101,6 +104,7 @@ impl Default for VmCtx {
             _pad3: 0,
             direct: std::ptr::null(),
             sigs: std::ptr::null(),
+            alloc_runs: std::ptr::null_mut(),
         }
     }
 }
@@ -132,6 +136,7 @@ pub mod ctx_offset {
     pub const IT_STRIDE: i32 = 144;
     pub const DIRECT: i32 = 152;
     pub const SIGS: i32 = 160;
+    pub const ALLOC_RUNS: i32 = 168;
 
     use std::mem::offset_of;
 
@@ -162,6 +167,7 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, it_stride) == IT_STRIDE as usize);
         assert!(offset_of!(VmCtx, direct) == DIRECT as usize);
         assert!(offset_of!(VmCtx, sigs) == SIGS as usize);
+        assert!(offset_of!(VmCtx, alloc_runs) == ALLOC_RUNS as usize);
     };
 }
 

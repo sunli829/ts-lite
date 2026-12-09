@@ -5,6 +5,7 @@
 //! once (it is not SSA); the JIT builds SSA with `cranelift-frontend`, and
 //! optimization passes will introduce SSA when they need it.
 
+pub mod live;
 mod lower;
 
 pub use lower::lower_program;

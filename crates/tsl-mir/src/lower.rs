@@ -1248,6 +1248,19 @@ impl<'a> FnBuilder<'a> {
             ExprKind::ValueEq { lhs, rhs, equal } => {
                 let vs = self.operands(&[lhs, rhs]);
                 let dst = self.new_var(MTy::Bool);
+                let is_null = |e: &hir::Expr| matches!(e.kind, ExprKind::Const(hir::Const::Null));
+                if is_null(lhs) || is_null(rhs) {
+                    // `null` is the only value represented by 0: compare
+                    // references.
+                    self.emit(Inst::Compare {
+                        dst,
+                        op: if *equal { CmpOp::Eq } else { CmpOp::Ne },
+                        ty: MTy::Ref,
+                        lhs: vs[0],
+                        rhs: vs[1],
+                    });
+                    return Some(dst);
+                }
                 self.emit(Inst::ValueEq {
                     dst,
                     lhs: vs[0],

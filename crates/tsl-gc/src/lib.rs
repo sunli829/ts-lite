@@ -12,6 +12,12 @@
 //! * Allocation and mark bits live in per-span side bitmaps, not in object
 //!   headers.
 //!
+//! * Small objects are allocated by bumping a pointer through a **run**:
+//!   consecutive free slots of the current span, claimed at once (their
+//!   allocation bits set). Generated code allocates inline from the same runs
+//!   ([`Heap::runs_ptr`]). Slots of a run that are still unused when a
+//!   collection starts are unmarked, so the sweep frees them.
+//!
 //! This version collects with a stop-the-world mark and sweep. The caller
 //! decides when collecting is safe (at a safepoint, when every live
 //! pointer is visible to the root callback).
@@ -52,6 +58,20 @@ pub enum Trace {
     Fields(Box<[u32]>),
     /// `aux` pointer slots starting at byte offset `start`.
     Slots { start: u32 },
+}
+
+/// Free slots of one size class being allocated by bumping `next` up to
+/// `end` (both 0 when there is no run).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Run {
+    pub next: usize,
+    pub end: usize,
+}
+
+/// Index of the run for objects of size class `class` in [`Heap::runs_ptr`].
+pub fn run_index(class: usize, scan: bool) -> usize {
+    scan as usize * CLASS_SIZES.len() + class
 }
 
 /// Metadata in the first page of every arena.
@@ -152,6 +172,8 @@ pub struct Heap {
     current: [Vec<u32>; 2],
     /// Spans with free slots per `[scan as usize][class]`.
     partial: [Vec<Vec<u32>>; 2],
+    /// The current run per [`run_index`].
+    runs: Box<[Run]>,
     types: Vec<Trace>,
     /// Finalizer of each type, if any.
     finalizers: Vec<Option<Finalizer>>,
@@ -204,6 +226,7 @@ impl Heap {
             free_span_slots: Vec::new(),
             current: [vec![NO_SPAN; n], vec![NO_SPAN; n]],
             partial: [vec![Vec::new(); n], vec![Vec::new(); n]],
+            runs: vec![Run::default(); 2 * n].into_boxed_slice(),
             types: Vec::new(),
             finalizers: Vec::new(),
             finalizable: Vec::new(),
@@ -229,24 +252,45 @@ impl Heap {
     }
 
     pub fn stats(&self) -> Stats {
-        self.stats
+        Stats {
+            bytes_in_use: self.stats.bytes_in_use - self.unused_run_bytes(),
+            ..self.stats
+        }
+    }
+
+    /// Bytes of the runs not allocated yet (counted as in use when the
+    /// runs were claimed).
+    fn unused_run_bytes(&self) -> usize {
+        self.runs.iter().map(|r| r.end - r.next).sum()
+    }
+
+    /// The runs, indexed by [`run_index`]. Code that allocates from them
+    /// must zero the slot and write the header; it must not allocate
+    /// objects of types with finalizers. The array does not move.
+    pub fn runs_ptr(&mut self) -> *mut Run {
+        self.runs.as_mut_ptr()
     }
 
     /// Whether the heap has grown enough that the caller should collect at
     /// its next safepoint.
     pub fn should_collect(&self) -> bool {
+        // Claimed bytes bound the bytes in use from above.
         self.stats.bytes_in_use >= self.threshold
+            && self.stats.bytes_in_use - self.unused_run_bytes() >= self.threshold
     }
 
     /// Allocates a zeroed object of `size` bytes (header included).
     pub fn alloc(&mut self, ty: TypeId, size: usize, aux: u32) -> NonNull<ObjHeader> {
         assert!(size >= HEADER_SIZE);
         let scan = !matches!(self.types[ty.0 as usize], Trace::Leaf);
-        let (ptr, slot) = match class_of(size) {
+        let ptr = match class_of(size) {
             Some(class) => self.alloc_small(class, scan),
-            None => self.alloc_large(size, scan),
+            None => {
+                let (ptr, slot) = self.alloc_large(size, scan);
+                self.stats.bytes_in_use += slot;
+                ptr
+            }
         };
-        self.stats.bytes_in_use += slot;
         // SAFETY: `ptr` points to `slot >= size` writable bytes.
         unsafe {
             std::ptr::write_bytes(ptr.as_ptr(), 0, size);
@@ -260,13 +304,28 @@ impl Heap {
         }
     }
 
-    fn alloc_small(&mut self, class: usize, scan: bool) -> (NonNull<u8>, usize) {
+    fn alloc_small(&mut self, class: usize, scan: bool) -> NonNull<u8> {
+        let size = CLASS_SIZES[class] as usize;
+        let run = &mut self.runs[run_index(class, scan)];
+        if run.end - run.next < size {
+            self.refill(class, scan);
+        }
+        let run = &mut self.runs[run_index(class, scan)];
+        let p = run.next;
+        run.next += size;
+        // SAFETY: runs lie inside spans.
+        unsafe { NonNull::new_unchecked(p as *mut u8) }
+    }
+
+    /// Claims a new run for a size class (the old one is used up).
+    fn refill(&mut self, class: usize, scan: bool) {
         let s = scan as usize;
         loop {
             let span_id = self.current[s][class];
             if span_id != NO_SPAN {
-                if let Some(p) = self.take_slot(span_id) {
-                    return (p, CLASS_SIZES[class] as usize);
+                if let Some(run) = self.take_run(span_id) {
+                    self.runs[run_index(class, scan)] = run;
+                    return;
                 }
             }
             let next = match self.partial[s][class].pop() {
@@ -277,7 +336,8 @@ impl Heap {
         }
     }
 
-    fn take_slot(&mut self, span_id: u32) -> Option<NonNull<u8>> {
+    /// Claims the next consecutive free slots of a span (at most 64).
+    fn take_run(&mut self, span_id: u32) -> Option<Run> {
         let span = &mut self.spans[span_id as usize];
         if span.is_full() {
             return None;
@@ -293,13 +353,23 @@ impl Heap {
                 let bit = free.trailing_zeros();
                 let index = w as u32 * 64 + bit;
                 if index < span.n_objs {
-                    span.alloc[w] |= 1 << bit;
-                    span.live += 1;
-                    span.cursor = index + 1;
-                    let base = span.base(&self.arenas);
-                    // SAFETY: the slot lies inside the span.
-                    let p = unsafe { base.add(index as usize * span.obj_size as usize) };
-                    return NonNull::new(p);
+                    let count = ((free >> bit).trailing_ones()).min(span.n_objs - index);
+                    let mask = if count == 64 {
+                        u64::MAX
+                    } else {
+                        ((1u64 << count) - 1) << bit
+                    };
+                    span.alloc[w] |= mask;
+                    span.live += count;
+                    span.cursor = index + count;
+                    let size = span.obj_size as usize;
+                    let base = span.base(&self.arenas) as usize;
+                    self.stats.bytes_in_use += count as usize * size;
+                    let next = base + index as usize * size;
+                    return Some(Run {
+                        next,
+                        end: next + count as usize * size,
+                    });
                 }
             }
             w += 1;
@@ -461,6 +531,8 @@ impl Heap {
     /// Runs a full stop-the-world collection. `roots` must report every
     /// live reference by calling [`Marker::mark`].
     pub fn collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+        // The unused slots of the runs are freed by the sweep.
+        self.runs.fill(Run::default());
         {
             let mut marker = Marker { heap: self };
             roots(&mut marker);
@@ -472,6 +544,7 @@ impl Heap {
         self.stats.live_after_last_gc = self.stats.bytes_in_use;
         let grown = self.stats.bytes_in_use / 100 * self.config.gc_percent as usize;
         self.threshold = (self.stats.bytes_in_use + grown).max(self.config.min_heap);
+        self.release_empty_arenas();
     }
 
     /// Runs the finalizers of unreachable finalizable objects.
@@ -558,7 +631,6 @@ impl Heap {
             }
         }
         self.stats.bytes_in_use = in_use;
-        self.release_empty_arenas();
     }
 
     fn release_span(&mut self, id: u32) {
@@ -599,16 +671,23 @@ impl Heap {
         self.free_span_slots.push(id);
     }
 
-    /// Returns arenas without any span to the system, keeping one normal
-    /// arena to avoid churn.
+    /// Returns arenas without any span to the system, except those the heap
+    /// is expected to need before the next collection (up to the collection
+    /// threshold), which avoids unmapping and faulting in the same memory
+    /// again every cycle.
     fn release_empty_arenas(&mut self) {
         let all_free = !1u128;
-        let mut kept_one = false;
+        let busy = self
+            .arenas
+            .iter()
+            .filter(|a| a.huge || a.free_pages != all_free)
+            .count();
+        let mut keep = (self.threshold / ARENA_SIZE).saturating_sub(busy).max(1);
         let mut i = 0;
         while i < self.arenas.len() {
             let empty = self.arenas[i].free_pages == all_free;
-            if empty && !self.arenas[i].huge && !kept_one {
-                kept_one = true;
+            if empty && !self.arenas[i].huge && keep > 0 {
+                keep -= 1;
                 i += 1;
                 continue;
             }

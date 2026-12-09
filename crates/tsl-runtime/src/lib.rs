@@ -263,6 +263,12 @@ impl Heap {
         self.gc.register_type(trace)
     }
 
+    /// The allocation runs, for inline allocation by generated code
+    /// ([`tsl_gc::Heap::runs_ptr`]).
+    pub fn runs_ptr(&mut self) -> *mut tsl_gc::Run {
+        self.gc.runs_ptr()
+    }
+
     /// Allocates a zeroed object of a registered class type.
     pub fn alloc_object(&mut self, ty: tsl_gc::TypeId, size: u32) -> Raw {
         self.gc.alloc(ty, size as usize, 0).as_ptr() as Raw
