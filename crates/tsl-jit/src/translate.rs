@@ -214,6 +214,27 @@ impl Ctx<'_, '_> {
         self.b.switch_to_block(ok);
     }
 
+    /// Uses one unit of fuel (when limits are enabled); when the slice runs
+    /// out, the runtime checks interrupts and limits.
+    fn tick(&mut self) {
+        if !self.h.limits {
+            return;
+        }
+        let ctx = self.ctx;
+        let fuel = self.b.ins().load(types::I64, mem(), ctx, ctx_offset::FUEL);
+        let left = self.b.ins().iadd_imm_s(fuel, -1);
+        self.b.ins().store(mem(), left, ctx, ctx_offset::FUEL);
+        let empty = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, left, 0);
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(empty, slow, NO_ARGS, done, NO_ARGS);
+        self.b.switch_to_block(slow);
+        self.rt(Helper::Tick, &[ctx]);
+        self.check_pending();
+        self.b.ins().jump(done, NO_ARGS);
+        self.b.switch_to_block(done);
+    }
+
     /// Continues at the error target if a callee recorded an error.
     fn check_pending(&mut self) {
         let p = self
@@ -428,6 +449,7 @@ pub(crate) fn function(
         let next = c.b.ins().iadd_imm_u(ftop, 1);
         c.b.ins().store(mem(), next, ctx, ctx_offset::FSTACK_TOP);
     }
+    c.tick();
     c.b.ins().jump(c.blocks[0], NO_ARGS);
 
     for (bi, block) in f.blocks.iter().enumerate() {
@@ -444,9 +466,15 @@ pub(crate) fn function(
         }
         match &block.term {
             Terminator::Jump(t) => {
+                if (t.0 as usize) <= bi {
+                    c.tick();
+                }
                 c.b.ins().jump(c.blocks[t.0 as usize], NO_ARGS);
             }
             Terminator::Branch { cond, then, else_ } => {
+                if (then.0 as usize) <= bi || (else_.0 as usize) <= bi {
+                    c.tick();
+                }
                 let v = c.get(*cond);
                 c.b.ins().brif(
                     v,
@@ -480,6 +508,14 @@ pub(crate) fn function(
     c.err = bail;
     for ((handler, var), block) in landings {
         c.b.switch_to_block(block);
+        // Interrupts are not caught.
+        let p = c.b.ins().load(types::I32, mem(), ctx, ctx_offset::PENDING);
+        let stop =
+            c.b.ins()
+                .icmp_imm_s(IntCC::Equal, p, pending::INTERRUPTED as i64);
+        let catch = c.b.create_block();
+        c.b.ins().brif(stop, bail, NO_ARGS, catch, NO_ARGS);
+        c.b.switch_to_block(catch);
         let obj = c.rt1(Helper::Catch, &[ctx]);
         c.set(mir::Var(var), obj);
         c.b.ins().jump(c.blocks[handler as usize], NO_ARGS);

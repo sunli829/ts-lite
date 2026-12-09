@@ -57,6 +57,67 @@ impl Pins {
     }
 }
 
+/// Fuel moved into `VmCtx::fuel` at a time.
+const FUEL_SLICE: u64 = 10_000;
+
+/// Resource limits of a machine (design doc 6.7). When enabled, loop back
+/// edges and function entries decrement `VmCtx::fuel`; when it runs out,
+/// [`Limits::tick`] checks for interrupts and limits and refills it.
+#[derive(Debug, Default)]
+pub struct Limits {
+    pub enabled: bool,
+    /// Set from any thread to stop execution.
+    pub interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Fuel not yet moved into `VmCtx::fuel` (`None`: unlimited).
+    pub reserve: Option<u64>,
+    /// Maximum bytes of live heap objects after a collection.
+    pub max_heap: Option<usize>,
+    heap_exceeded: bool,
+}
+
+impl Limits {
+    /// Called when `VmCtx::fuel` ran out.
+    pub(crate) fn tick(&mut self, ctx: &mut VmCtx) -> Result<(), RuntimeError> {
+        use std::sync::atomic::Ordering;
+        if self.interrupt.swap(false, Ordering::Relaxed) {
+            ctx.fuel = 0;
+            return Err(RuntimeError::interrupted("execution was interrupted"));
+        }
+        if std::mem::take(&mut self.heap_exceeded) {
+            ctx.fuel = 0;
+            return Err(RuntimeError::interrupted(format!(
+                "the heap limit of {} bytes was exceeded",
+                self.max_heap.unwrap_or(0)
+            )));
+        }
+        match &mut self.reserve {
+            None => ctx.fuel = FUEL_SLICE as i64,
+            Some(0) => {
+                ctx.fuel = 0;
+                return Err(RuntimeError::interrupted("out of fuel"));
+            }
+            Some(r) => {
+                let take = (*r).min(FUEL_SLICE);
+                *r -= take;
+                ctx.fuel = take as i64;
+            }
+        }
+        Ok(())
+    }
+
+    /// After a collection: notes whether live objects exceed the limit
+    /// (execution stops at the next check).
+    pub(crate) fn after_gc(&mut self, heap: &Heap, ctx: &mut VmCtx) {
+        if self
+            .max_heap
+            .is_some_and(|max| heap.stats().bytes_in_use > max)
+        {
+            self.heap_exceeded = true;
+            ctx.fuel = -1;
+        }
+    }
+}
+
 /// The pins of a VM, shared with the `Root` handles.
 pub type SharedPins = std::sync::Arc<std::sync::Mutex<Pins>>;
 
@@ -120,7 +181,7 @@ impl HostCx<'_> {
                     let info = e.prog.errors.as_ref().expect("error classes");
                     Err(error_of_object(info, e.thrown))
                 }
-                tsl_runtime::native::pending::ERROR => {
+                tsl_runtime::native::pending::ERROR | tsl_runtime::native::pending::INTERRUPTED => {
                     Err(e.error.take().expect("a recorded error"))
                 }
                 code => Err(tsl_runtime::native::pending_error(code)),
@@ -171,6 +232,22 @@ pub struct Options {
     /// set); the others are interpreted. For testing calls between native
     /// and interpreted code.
     pub jit_select: Option<fn(u32, &str) -> bool>,
+    /// Total fuel: each loop iteration and call uses one unit; execution
+    /// stops when it runs out (`None`: unlimited).
+    pub fuel: Option<u64>,
+    /// Maximum bytes of live heap objects; execution stops when a
+    /// collection leaves more.
+    pub max_heap: Option<usize>,
+    /// Allow stopping execution from another thread
+    /// (`Vm::interrupt_handle`).
+    pub interruptible: bool,
+}
+
+impl Options {
+    /// Whether execution checks for interrupts and limits.
+    pub fn limits(&self) -> bool {
+        self.fuel.is_some() || self.max_heap.is_some() || self.interruptible
+    }
 }
 
 impl Default for Options {
@@ -181,6 +258,9 @@ impl Default for Options {
             jit: true,
             jit_lazy: true,
             jit_select: None,
+            fuel: None,
+            max_heap: None,
+            interruptible: false,
         }
     }
 }
@@ -216,6 +296,7 @@ pub struct Machine {
     fstack: Box<[u32]>,
     data: HostData,
     pins: SharedPins,
+    limits: Limits,
 }
 
 /// How a run ends abnormally.
@@ -251,6 +332,7 @@ pub(crate) struct State<'a> {
     pub hosts: &'a [HostFn],
     pub data: &'a mut HostData,
     pub pins: &'a SharedPins,
+    pub limits: &'a mut Limits,
     pub regs: &'a mut Vec<Raw>,
     pub gc_stress: bool,
     pub class_types: &'a [tsl_runtime::GcTypeId],
@@ -332,7 +414,9 @@ fn call_native(
         0 => Ok(r),
         tsl_runtime::native::pending::THROWN => Err(Unwind::Thrown(env.thrown)),
         _ => {
-            let mut err = if code == tsl_runtime::native::pending::ERROR {
+            let mut err = if code == tsl_runtime::native::pending::ERROR
+                || code == tsl_runtime::native::pending::INTERRUPTED
+            {
                 env.error.take().expect("a recorded error")
             } else {
                 tsl_runtime::native::pending_error(code)
@@ -470,6 +554,12 @@ impl Machine {
             fstack: vec![0; FSTACK_CAP].into_boxed_slice(),
             data: HostData::new(),
             pins: SharedPins::default(),
+            limits: Limits {
+                enabled: options.limits(),
+                reserve: options.fuel,
+                max_heap: options.max_heap,
+                ..Limits::default()
+            },
         }
     }
 
@@ -495,6 +585,27 @@ impl Machine {
         let n = n.into_iter().map(|(_, f)| f.name.as_str()).collect();
         let i = i.into_iter().map(|(_, f)| f.name.as_str()).collect();
         (n, i)
+    }
+
+    /// Uses `flag` to stop execution (shared with interrupt handles).
+    pub fn set_interrupt_flag(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.limits.interrupt = flag;
+    }
+
+    /// The flag that stops execution when set (if interruptible).
+    pub fn interrupt_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.limits.interrupt.clone()
+    }
+
+    /// Sets the remaining fuel (when fuel is limited).
+    pub fn set_fuel(&mut self, fuel: u64) {
+        self.limits.reserve = Some(fuel);
+        self.ctx.fuel = 0;
+    }
+
+    /// The remaining fuel, if limited.
+    pub fn fuel(&self) -> Option<u64> {
+        self.limits.reserve.map(|r| r + self.ctx.fuel.max(0) as u64)
     }
 
     /// The objects pinned by the host.
@@ -573,6 +684,7 @@ impl Machine {
                 hosts: &self.hosts,
                 data: &mut self.data,
                 pins: &self.pins,
+                limits: &mut self.limits,
                 seg: Outer {
                     regs: &[],
                     frames: &[],
@@ -604,6 +716,7 @@ impl Machine {
                     hosts: &self.hosts,
                     data: &mut self.data,
                     pins: &self.pins,
+                    limits: &mut self.limits,
                     regs: &mut self.regs,
                     gc_stress: self.gc_stress,
                     class_types: &self.class_types,
@@ -639,6 +752,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         hosts,
         data,
         pins,
+        limits,
         regs,
         gc_stress,
         class_types,
@@ -741,12 +855,15 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     &seg,
                     &[native_roots(ctx), &pins.slots],
                 );
+                // SAFETY: `ctx` is the machine's context.
+                limits.after_gc(heap, unsafe { &mut *ctx });
             }
         };
     }
     // Pushes a frame for `callee_id`, copying arguments from the pool.
     macro_rules! enter {
         ($d:expr, $callee_id:expr, $args:expr) => {{
+            tick!();
             let callee_id: u32 = $callee_id;
             let callee = &prog.funcs[callee_id as usize];
             let new_base = base + func.n_regs as usize;
@@ -816,11 +933,13 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         ($e:expr) => {{
             let mut err: RuntimeError = $e;
             match &prog.errors {
-                Some(info) => {
+                Some(info) if !err.is_interrupt() => {
                     let exc = make_error(heap, prog, class_types, info, &err);
                     throw_value!(exc)
                 }
-                None => {
+                _ => {
+                    // Without error classes, and for interrupts (which
+                    // handlers do not catch): back to the host.
                     err.stack.push(prog.funcs[cur as usize].name.clone());
                     for f in frames.iter().rev() {
                         err.stack.push(prog.funcs[f.func as usize].name.clone());
@@ -832,6 +951,22 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 }
             }
         }};
+    }
+    // Uses one unit of fuel when limits are enabled; checks interrupts and
+    // limits when the slice runs out.
+    macro_rules! tick {
+        () => {
+            if limits.enabled {
+                // SAFETY: `ctx` is the machine's context.
+                let c = unsafe { &mut *ctx };
+                c.fuel -= 1;
+                if c.fuel < 0 {
+                    if let Err(e) = limits.tick(c) {
+                        fail!(e);
+                    }
+                }
+            }
+        };
     }
     // Calls `callee`: natively compiled functions run directly (their
     // errors are raised here), others get a new interpreter frame.
@@ -860,6 +995,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     hosts,
                     data: &mut *data,
                     pins,
+                    limits: &mut *limits,
                     seg: Outer {
                         regs: &regs[..],
                         frames: &frames,
@@ -886,7 +1022,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     }
                     Err(Unwind::Thrown(exc)) => throw_value!(exc),
                     Err(Unwind::Error(err)) => {
-                        let Some(info) = &prog.errors else {
+                        let Some(info) = prog.errors.as_ref().filter(|_| !err.is_interrupt())
+                        else {
                             let mut err = err;
                             let mut names = vec![prog.funcs[cur as usize].name.as_str()];
                             names.extend(
@@ -1341,6 +1478,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     hosts,
                     data: &mut *data,
                     pins,
+                    limits: &mut *limits,
                     seg: Outer {
                         regs: &regs[..],
                         frames: &frames,
@@ -1370,14 +1508,25 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 safepoint!();
             }
 
-            Op::Jmp { t } => pc = t as usize,
+            Op::Jmp { t } => {
+                if (t as usize) < pc {
+                    tick!();
+                }
+                pc = t as usize
+            }
             Op::JmpIf { c, t } => {
                 if r!(c) != 0 {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
                     pc = t as usize;
                 }
             }
             Op::JmpIfNot { c, t } => {
                 if r!(c) == 0 {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
                     pc = t as usize;
                 }
             }

@@ -48,6 +48,8 @@ pub(crate) struct Helpers {
     pub f64_to_i64: FuncId,
     /// Indexed by [`Helper`].
     pub rt: Vec<FuncId>,
+    /// Emit fuel checks (design doc 6.7).
+    pub limits: bool,
 }
 
 extern "C" fn rt_pow(a: f64, b: f64) -> f64 {
@@ -126,8 +128,9 @@ pub fn compile(
     rt: &HelperTable,
     select: &dyn Fn(u32, &str) -> bool,
     lazy: bool,
+    limits: bool,
 ) -> Result<NativeCode, JitError> {
-    let mut jit = Jit::new(prog.clone(), rt, select)?;
+    let mut jit = Jit::new(prog.clone(), rt, select, limits)?;
     let n = prog.funcs.len();
     let ready = if lazy {
         Vec::new()
@@ -163,6 +166,7 @@ impl Jit {
         prog: mir::Program,
         rt: &HelperTable,
         select: &dyn Fn(u32, &str) -> bool,
+        limits: bool,
     ) -> Result<Self, JitError> {
         let mut flags = settings::builder();
         let set = |b: &mut settings::Builder, k: &str, v: &str| {
@@ -203,6 +207,7 @@ impl Jit {
             f64_to_i32: helper("tsl_f64_to_i32", &[types::F64], types::I32)?,
             f64_to_i64: helper("tsl_f64_to_i64", &[types::F64], types::I64)?,
             rt: Vec::new(),
+            limits,
         };
         for &h in Helper::ALL {
             let mut sig = Signature::new(call_conv);

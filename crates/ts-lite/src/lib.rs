@@ -88,11 +88,23 @@ pub struct Vm {
     modules: Vec<String>,
     /// Parameter names and documentation of each host function.
     host_docs: Vec<(Vec<String>, Option<String>)>,
+    interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     machine: Option<Machine>,
     exports: HashMap<String, ExportInfo>,
     warnings: Diagnostics,
     config: VmConfig,
     timings: LoadTimings,
+}
+
+/// Stops a VM's execution from any thread ([`Vm::interrupt_handle`]).
+#[derive(Debug, Clone)]
+pub struct InterruptHandle(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl InterruptHandle {
+    /// Requests the running TypeScript code to stop.
+    pub fn interrupt(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Durations of the phases of [`Vm::load`].
@@ -125,6 +137,7 @@ impl Vm {
             data: HostData::new(),
             modules: Vec::new(),
             host_docs: Vec::new(),
+            interrupt: Default::default(),
             machine: None,
             exports: HashMap::new(),
             warnings: Diagnostics::new(),
@@ -244,6 +257,29 @@ impl Vm {
         declarations(&decls)
     }
 
+    /// A handle that stops this VM's execution from any thread (requires
+    /// `VmConfig::interruptible`). The running call returns an
+    /// `Interrupted` error; later calls run normally.
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        InterruptHandle(self.interrupt.clone())
+    }
+
+    /// Sets the remaining fuel (requires `VmConfig::fuel`).
+    pub fn set_fuel(&mut self, fuel: u64) {
+        match &mut self.machine {
+            Some(m) => m.set_fuel(fuel),
+            None => self.config.fuel = Some(fuel),
+        }
+    }
+
+    /// The remaining fuel, if limited.
+    pub fn fuel(&self) -> Option<u64> {
+        match &self.machine {
+            Some(m) => m.fuel(),
+            None => self.config.fuel,
+        }
+    }
+
     /// Makes `value` available to host functions as `cx.data::<T>()`
     /// (replacing an earlier value of the same type).
     pub fn set_data<T: 'static>(&mut self, value: T) {
@@ -288,7 +324,7 @@ impl Vm {
         let hosts = std::mem::take(&mut self.host_fns);
         let compiled_at = std::time::Instant::now();
         let native = if self.config.jit {
-            compile_native(&compiled.mir, self.config.jit_select, self.config.jit_lazy)
+            compile_native(&compiled.mir, &self.config)
         } else {
             None
         };
@@ -300,6 +336,7 @@ impl Vm {
             native,
         ));
         *machine.data_mut() = std::mem::take(&mut self.data);
+        machine.set_interrupt_flag(self.interrupt.clone());
         let result = machine.run_init();
         self.timings = LoadTimings {
             compile: compiled_at - start,
@@ -406,23 +443,25 @@ impl<A: Args, R: Ret> TypedFunc<A, R> {
 #[cfg(feature = "jit")]
 fn compile_native(
     mir: &tsl_mir::Program,
-    select: Option<fn(u32, &str) -> bool>,
-    lazy: bool,
+    config: &VmConfig,
 ) -> Option<tsl_runtime::native::NativeCode> {
     let all = |_: u32, _: &str| true;
-    let select: &dyn Fn(u32, &str) -> bool = match &select {
+    let select: &dyn Fn(u32, &str) -> bool = match &config.jit_select {
         Some(f) => f,
         None => &all,
     };
-    tsl_jit::compile(mir, &tsl_interp::helper_table(), select, lazy).ok()
+    tsl_jit::compile(
+        mir,
+        &tsl_interp::helper_table(),
+        select,
+        config.jit_lazy,
+        config.limits(),
+    )
+    .ok()
 }
 
 #[cfg(not(feature = "jit"))]
-fn compile_native(
-    _: &tsl_mir::Program,
-    _: Option<fn(u32, &str) -> bool>,
-    _: bool,
-) -> Option<tsl_runtime::native::NativeCode> {
+fn compile_native(_: &tsl_mir::Program, _: &VmConfig) -> Option<tsl_runtime::native::NativeCode> {
     None
 }
 

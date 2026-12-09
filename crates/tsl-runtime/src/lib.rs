@@ -27,6 +27,9 @@ pub enum ErrorKind {
     InternalError,
     /// Any other error thrown by TypeScript code.
     Error,
+    /// Execution was stopped (interrupt, fuel or heap limit, design doc
+    /// 6.7). TypeScript code cannot catch it.
+    Interrupted,
 }
 
 impl fmt::Display for ErrorKind {
@@ -37,6 +40,7 @@ impl fmt::Display for ErrorKind {
             ErrorKind::HostError => "HostError",
             ErrorKind::InternalError => "InternalError",
             ErrorKind::Error => "Error",
+            ErrorKind::Interrupted => "Interrupted",
         })
     }
 }
@@ -69,6 +73,15 @@ impl RuntimeError {
 
     pub fn host(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::HostError, message)
+    }
+
+    /// Stops execution (cannot be caught by TypeScript code).
+    pub fn interrupted(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Interrupted, message)
+    }
+
+    pub fn is_interrupt(&self) -> bool {
+        self.kind == ErrorKind::Interrupted
     }
 }
 

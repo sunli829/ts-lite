@@ -30,6 +30,7 @@ pub(crate) struct Env<'a> {
     pub hosts: &'a [HostFn],
     pub data: &'a mut HostData,
     pub pins: &'a crate::SharedPins,
+    pub limits: &'a mut crate::Limits,
     /// The interpreter frames below the native code.
     pub seg: Outer<'a>,
     pub class_types: &'a [GcTypeId],
@@ -66,8 +67,12 @@ pub(crate) unsafe fn env<'a>(ctx: *mut VmCtx) -> &'a mut Env<'a> {
 unsafe fn raise(ctx: *mut VmCtx, err: RuntimeError) {
     // SAFETY: guaranteed by the caller.
     unsafe {
+        (*ctx).pending = if err.is_interrupt() {
+            pending::INTERRUPTED
+        } else {
+            pending::ERROR
+        };
         env(ctx).error = Some(err);
-        (*ctx).pending = pending::ERROR;
     }
 }
 
@@ -96,6 +101,8 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
                 &e.seg,
                 &[roots, &[fresh], pins.slots()],
             );
+            drop(pins);
+            e.limits.after_gc(e.heap, &mut *ctx);
         }
     }
     fresh
@@ -459,6 +466,7 @@ pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u6
             hosts: e.hosts,
             data: &mut *e.data,
             pins: e.pins,
+            limits: &mut *e.limits,
             regs: &mut regs,
             gc_stress: e.gc_stress,
             class_types: e.class_types,
@@ -568,6 +576,14 @@ unsafe fn chain_names<'p>(ctx: *mut VmCtx, out: &mut Vec<&'p str>) {
     }
 }
 
+unsafe extern "C" fn tick(ctx: *mut VmCtx) {
+    unsafe {
+        if let Err(err) = env(ctx).limits.tick(&mut *ctx) {
+            raise(ctx, err);
+        }
+    }
+}
+
 unsafe extern "C" fn catch(ctx: *mut VmCtx) -> u64 {
     unsafe {
         let c = &mut *ctx;
@@ -655,6 +671,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::NewClosure => new_closure as *const u8,
                 Helper::Catch => catch as *const u8,
                 Helper::Throw => throw as *const u8,
+                Helper::Tick => tick as *const u8,
             })
             .collect(),
     )

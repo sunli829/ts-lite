@@ -39,6 +39,11 @@ pub struct VmCtx {
     /// How many runs of the interpreter native code has started and that
     /// are still active (not used by generated code).
     pub reentries: u32,
+    pub _pad2: u32,
+    /// Checks left in the current slice of fuel (decremented at loop back
+    /// edges and function entries when limits are enabled); below zero,
+    /// the runtime checks interrupts and limits ([`Helper::Tick`]).
+    pub fuel: i64,
 }
 
 impl Default for VmCtx {
@@ -60,6 +65,8 @@ impl Default for VmCtx {
             fstack_top: 0,
             fstack_cap: 0,
             reentries: 0,
+            _pad2: 0,
+            fuel: 0,
         }
     }
 }
@@ -80,6 +87,7 @@ pub mod ctx_offset {
     pub const FSTACK: i32 = 72;
     pub const FSTACK_TOP: i32 = 80;
     pub const FSTACK_CAP: i32 = 84;
+    pub const FUEL: i32 = 96;
 
     use std::mem::offset_of;
 
@@ -99,6 +107,7 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, fstack) == FSTACK as usize);
         assert!(offset_of!(VmCtx, fstack_top) == FSTACK_TOP as usize);
         assert!(offset_of!(VmCtx, fstack_cap) == FSTACK_CAP as usize);
+        assert!(offset_of!(VmCtx, fuel) == FUEL as usize);
     };
 }
 
@@ -114,6 +123,9 @@ pub mod pending {
     /// A TypeScript error object was thrown and not caught by interpreted
     /// code called from native code; the object is in the environment.
     pub const THROWN: u32 = 6;
+    /// Execution was stopped; the error is in the environment. Exception
+    /// handlers do not catch it.
+    pub const INTERRUPTED: u32 = 7;
 }
 
 /// A parameter or result type of a runtime helper.
@@ -222,6 +234,9 @@ helpers! {
     Catch = "tsl_catch"(Ptr) -> Ptr;
     /// Throws an error object: `(ctx, object)`; sets the pending error.
     Throw = "tsl_throw"(Ptr, Ptr) -> Void;
+    /// The fuel slice ran out: checks interrupts and limits and refills it;
+    /// may set the pending error.
+    Tick = "tsl_tick"(Ptr) -> Void;
 }
 
 /// Errors recorded by [`Helper::Fail`].
