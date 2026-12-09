@@ -41,6 +41,24 @@ pub struct DeclaredFn {
     pub span: Span,
 }
 
+/// A class declared in a declaration file: a host class with an optional
+/// constructor and methods.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeclaredClass {
+    pub module: Option<String>,
+    pub name: Ident,
+    pub ctor: Option<Vec<Param>>,
+    pub methods: Vec<DeclaredFn>,
+    pub span: Span,
+}
+
+/// An item of a declaration file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Declared {
+    Fn(DeclaredFn),
+    Class(DeclaredClass),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
     /// The module specifier, e.g. `host:math`.

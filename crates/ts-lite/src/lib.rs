@@ -18,12 +18,14 @@
 //! assert_eq!(add.call(&mut vm, (1, 2)).unwrap(), 3);
 //! ```
 
+mod callback;
 mod class;
 mod host;
 mod value;
 
 use std::{collections::HashMap, fmt, marker::PhantomData};
 
+pub use callback::{GcRef, Root, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
 pub use tsl_diagnostics::{Diagnostic, Diagnostics, SourceMap};
@@ -147,7 +149,7 @@ impl Vm {
         name: &str,
         params: &[Type],
         ret: Type,
-        f: impl FnMut(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError> + 'static,
+        f: impl Fn(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError> + 'static,
     ) -> Result<()> {
         if self.machine.is_some() {
             return Err(Error::State(
@@ -378,6 +380,14 @@ impl<A, R> Clone for TypedFunc<A, R> {
 }
 
 impl<A, R> Copy for TypedFunc<A, R> {}
+
+impl Vm {
+    pub(crate) fn machine_mut(&mut self) -> Result<&mut Machine> {
+        self.machine
+            .as_mut()
+            .ok_or_else(|| Error::State("no module is loaded".into()))
+    }
+}
 
 impl<A: Args, R: Ret> TypedFunc<A, R> {
     pub fn call(&self, vm: &mut Vm, args: A) -> Result<R> {

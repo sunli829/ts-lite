@@ -27,8 +27,9 @@ pub(crate) struct Env<'a> {
     pub heap: &'a mut Heap,
     pub ptr_globals: &'a [u32],
     pub strings: &'a [Raw],
-    pub hosts: &'a mut [HostFn],
+    pub hosts: &'a [HostFn],
     pub data: &'a mut HostData,
+    pub pins: &'a crate::SharedPins,
     /// The interpreter frames below the native code.
     pub seg: Outer<'a>,
     pub class_types: &'a [GcTypeId],
@@ -52,7 +53,7 @@ impl Env<'_> {
 /// # Safety
 ///
 /// `ctx` must be the context of running native code, with `env` set.
-unsafe fn env<'a>(ctx: *mut VmCtx) -> &'a mut Env<'a> {
+pub(crate) unsafe fn env<'a>(ctx: *mut VmCtx) -> &'a mut Env<'a> {
     // SAFETY: guaranteed by the caller.
     unsafe { &mut *((*ctx).env as *mut Env<'a>) }
 }
@@ -85,6 +86,7 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
             let c = &*ctx;
             let globals = std::slice::from_raw_parts(c.globals, e.prog.globals.len());
             let roots = std::slice::from_raw_parts(c.roots, c.roots_top as usize);
+            let pins = e.pins.lock().expect("pins");
             collect(
                 e.prog,
                 e.heap,
@@ -92,7 +94,7 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
                 e.ptr_globals,
                 e.strings,
                 &e.seg,
-                &[roots, &[fresh]],
+                &[roots, &[fresh], pins.slots()],
             );
         }
     }
@@ -390,12 +392,7 @@ unsafe extern "C" fn call_host(ctx: *mut VmCtx, host: u32, args: *const u64, n: 
         let e = env(ctx);
         let argv = std::slice::from_raw_parts(args, n as usize);
         let returns_ref = e.prog.hosts[host as usize].ret.is_some_and(|t| t.is_ref());
-        let mut cx = HostCx {
-            heap: &mut *e.heap,
-            data: &mut *e.data,
-        };
-        let name = &e.prog.hosts[host as usize].name;
-        match call_host_fn(&mut e.hosts[host as usize], &mut cx, argv, name) {
+        match call_host_raw(ctx, host, argv) {
             Ok(v) => {
                 safepoint(ctx, if returns_ref { v } else { 0 });
                 v
@@ -408,13 +405,37 @@ unsafe extern "C" fn call_host(ctx: *mut VmCtx, host: u32, args: *const u64, n: 
     }
 }
 
+/// Calls host function `host`.
+///
+/// # Safety
+///
+/// As for [`env`].
+pub(crate) unsafe fn call_host_raw(
+    ctx: *mut VmCtx,
+    host: u32,
+    args: &[u64],
+) -> Result<Raw, RuntimeError> {
+    unsafe {
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        let hosts: &[HostFn] = e.hosts;
+        let mut cx = HostCx::new(ctx);
+        call_host_fn(
+            &hosts[host as usize],
+            &mut cx,
+            args,
+            &prog.hosts[host as usize].name,
+        )
+    }
+}
+
 /// Calls function `callee`: natively compiled functions directly, others
 /// in a new run of the interpreter.
 ///
 /// # Safety
 ///
 /// As for [`env`]; `args` holds the function's parameters.
-unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u64 {
+pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u64 {
     unsafe {
         let e = env(ctx);
         let entry = e.native.as_ref().and_then(|n| n.entry(callee));
@@ -435,8 +456,9 @@ unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u64 {
             globals,
             ptr_globals: e.ptr_globals,
             strings: e.strings,
-            hosts: &mut *e.hosts,
+            hosts: e.hosts,
             data: &mut *e.data,
+            pins: e.pins,
             regs: &mut regs,
             gc_stress: e.gc_stress,
             class_types: e.class_types,

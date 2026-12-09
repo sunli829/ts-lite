@@ -25,8 +25,14 @@ use tsl_syntax::ast;
 /// Host function signatures from a declaration file. Only types that host
 /// functions can use are accepted: primitives, `string`, `void`, arrays and
 /// unions with `null`.
-pub fn host_sigs(decls: &[ast::DeclaredFn]) -> (Vec<HostSig>, Diagnostics) {
-    fn resolve(t: &ast::TypeExpr, diags: &mut Diagnostics) -> Option<Ty> {
+pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
+    type Classes = HashMap<(Option<String>, String), Ty>;
+    fn resolve(
+        t: &ast::TypeExpr,
+        module: &Option<String>,
+        classes: &Classes,
+        diags: &mut Diagnostics,
+    ) -> Option<Ty> {
         Some(match t {
             ast::TypeExpr::Named(n) => match n.name.as_str() {
                 "number" | "f64" => Ty::F64,
@@ -38,6 +44,9 @@ pub fn host_sigs(decls: &[ast::DeclaredFn]) -> (Vec<HostSig>, Diagnostics) {
                 "string" => Ty::Str,
                 "void" => Ty::Void,
                 "null" | "undefined" => Ty::Null,
+                other if classes.contains_key(&(module.clone(), other.to_string())) => {
+                    classes[&(module.clone(), other.to_string())]
+                }
                 other => {
                     diags.push(
                         Diagnostic::error(
@@ -49,11 +58,11 @@ pub fn host_sigs(decls: &[ast::DeclaredFn]) -> (Vec<HostSig>, Diagnostics) {
                     return None;
                 }
             },
-            ast::TypeExpr::Array(e, _) => Ty::array(resolve(e, diags)?),
+            ast::TypeExpr::Array(e, _) => Ty::array(resolve(e, module, classes, diags)?),
             ast::TypeExpr::Union(members, _) => {
                 let mut tys = Vec::new();
                 for m in members {
-                    tys.push(resolve(m, diags)?);
+                    tys.push(resolve(m, module, classes, diags)?);
                 }
                 Ty::union(tys)
             }
@@ -69,34 +78,99 @@ pub fn host_sigs(decls: &[ast::DeclaredFn]) -> (Vec<HostSig>, Diagnostics) {
             }
         })
     }
-    let mut diags = Diagnostics::new();
-    let mut sigs = Vec::new();
-    'decls: for d in decls {
-        let mut params = Vec::new();
-        for p in &d.params {
+    fn params(
+        ps: &[ast::Param],
+        module: &Option<String>,
+        classes: &Classes,
+        diags: &mut Diagnostics,
+    ) -> Option<Vec<Ty>> {
+        let mut out = Vec::new();
+        for p in ps {
             let Some(t) = &p.ty else {
                 diags.push(
                     Diagnostic::error(codes::IMPLICIT_ANY, "parameters need a type")
                         .with_span(p.span),
                 );
-                continue 'decls;
+                return None;
             };
-            match resolve(t, &mut diags) {
-                Some(t) if p.optional => params.push(Ty::union([t, Ty::Null])),
-                Some(t) => params.push(t),
-                None => continue 'decls,
+            let t = resolve(t, module, classes, diags)?;
+            out.push(if p.optional {
+                Ty::union([t, Ty::Null])
+            } else {
+                t
+            });
+        }
+        Some(out)
+    }
+    let mut diags = Diagnostics::new();
+    let mut sigs = Vec::new();
+    // Class types first, so that signatures can mention any class.
+    let mut classes = Classes::new();
+    for d in decls {
+        if let ast::Declared::Class(c) = d {
+            classes.insert(
+                (c.module.clone(), c.name.name.clone()),
+                Ty::new_class(&c.name.name),
+            );
+        }
+    }
+    for d in decls {
+        match d {
+            ast::Declared::Class(c) => {
+                let ty = classes[&(c.module.clone(), c.name.name.clone())];
+                let index = sigs.len() as u32;
+                sigs.push(HostSig {
+                    module: c.module.clone(),
+                    name: c.name.name.clone(),
+                    kind: hir::HostKind::Class,
+                    params: Vec::new(),
+                    ret: ty,
+                });
+                if let Some(ps) = &c.ctor {
+                    if let Some(ps) = params(ps, &c.module, &classes, &mut diags) {
+                        sigs.push(HostSig {
+                            module: c.module.clone(),
+                            name: "constructor".into(),
+                            kind: hir::HostKind::Constructor(index),
+                            params: ps,
+                            ret: ty,
+                        });
+                    }
+                }
+                for m in &c.methods {
+                    let Some(ps) = params(&m.params, &c.module, &classes, &mut diags) else {
+                        continue;
+                    };
+                    let Some(ret) = resolve(&m.ret, &c.module, &classes, &mut diags) else {
+                        continue;
+                    };
+                    let mut all = vec![ty];
+                    all.extend(ps);
+                    sigs.push(HostSig {
+                        module: c.module.clone(),
+                        name: m.name.name.clone(),
+                        kind: hir::HostKind::Method(index),
+                        params: all,
+                        ret,
+                    });
+                }
+            }
+            ast::Declared::Fn(f) => {
+                let Some(ps) = params(&f.params, &f.module, &classes, &mut diags) else {
+                    continue;
+                };
+                let Some(ret) = resolve(&f.ret, &f.module, &classes, &mut diags) else {
+                    continue;
+                };
+                sigs.push(HostSig {
+                    module: f.module.clone(),
+                    name: f.name.name.clone(),
+                    kind: hir::HostKind::Function,
+                    params: ps,
+                    ret,
+                });
             }
         }
-        let Some(ret) = resolve(&d.ret, &mut diags) else {
-            continue;
-        };
-        sigs.push(HostSig {
-            module: d.module.clone(),
-            name: d.name.name.clone(),
-            kind: hir::HostKind::Function,
-            params,
-            ret,
-        });
     }
     (sigs, diags)
 }

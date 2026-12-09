@@ -125,11 +125,12 @@ impl Lowerer {
     }
 
     /// The functions declared in a declaration file.
-    pub fn declarations(&mut self, program: &o::Program<'_>) -> Vec<DeclaredFn> {
+    pub fn declarations(&mut self, program: &o::Program<'_>) -> Vec<Declared> {
         let mut out = Vec::new();
         for stmt in &program.body {
             match stmt {
                 o::Statement::FunctionDeclaration(f) => self.declared_fn(f, None, &mut out),
+                o::Statement::ClassDeclaration(c) => self.declared_class(c, None, &mut out),
                 o::Statement::TSExternalModuleDeclaration(m) => {
                     let Some(name) = m.id.value.as_str() else {
                         self.not_implemented("module names with lone surrogates", m.id.span);
@@ -141,9 +142,15 @@ impl Lowerer {
                             o::Statement::FunctionDeclaration(f) => {
                                 self.declared_fn(f, Some(name), &mut out)
                             }
+                            o::Statement::ClassDeclaration(c) => {
+                                self.declared_class(c, Some(name), &mut out)
+                            }
                             o::Statement::ExportDeclaration(e) => match &e.declaration {
                                 o::Declaration::FunctionDeclaration(f) => {
                                     self.declared_fn(f, Some(name), &mut out)
+                                }
+                                o::Declaration::ClassDeclaration(c) => {
+                                    self.declared_class(c, Some(name), &mut out)
                                 }
                                 other => self.not_implemented(
                                     "a declaration other than a function",
@@ -163,20 +170,70 @@ impl Lowerer {
         out
     }
 
-    fn declared_fn(
-        &mut self,
-        f: &o::Function<'_>,
-        module: Option<&str>,
-        out: &mut Vec<DeclaredFn>,
-    ) {
+    fn declared_fn(&mut self, f: &o::Function<'_>, module: Option<&str>, out: &mut Vec<Declared>) {
         let Some(id) = &f.id else { return };
-        if f.type_parameters.is_some() {
-            self.not_implemented("generic host functions", f.span);
+        let name = self.ident(&id.name, id.span);
+        if let Some(d) = self.declared_sig(f, name, module) {
+            out.push(Declared::Fn(d));
+        }
+    }
+
+    fn declared_class(&mut self, c: &o::Class<'_>, module: Option<&str>, out: &mut Vec<Declared>) {
+        let Some(id) = &c.id else { return };
+        if c.type_parameters.is_some() || c.heritage.is_some() {
+            self.not_implemented("generic or derived host classes", c.span);
             return;
         }
-        let Some(params) = self.params(&f.params) else {
-            return;
-        };
+        let mut ctor = None;
+        let mut methods = Vec::new();
+        for element in &c.body.body {
+            let o::ClassElement::MethodDefinition(m) = element else {
+                self.not_implemented("class members other than methods", element.span());
+                continue;
+            };
+            if m.r#static {
+                self.not_implemented("static members of host classes", m.span);
+                continue;
+            }
+            match m.kind {
+                o::MethodDefinitionKind::Constructor => ctor = self.params(&m.value.params),
+                o::MethodDefinitionKind::Method => {
+                    let Some(key) = m
+                        .key
+                        .static_name()
+                        .and_then(|k| k.as_str().map(str::to_string))
+                    else {
+                        self.not_implemented("computed method names", m.span);
+                        continue;
+                    };
+                    let name = self.ident(&key, m.key.span());
+                    if let Some(d) = self.declared_sig(&m.value, name, None) {
+                        methods.push(d);
+                    }
+                }
+                _ => self.not_implemented("getters and setters", m.span),
+            }
+        }
+        out.push(Declared::Class(DeclaredClass {
+            module: module.map(str::to_string),
+            name: self.ident(&id.name, id.span),
+            ctor,
+            methods,
+            span: self.span(c.span),
+        }));
+    }
+
+    fn declared_sig(
+        &mut self,
+        f: &o::Function<'_>,
+        name: Ident,
+        module: Option<&str>,
+    ) -> Option<DeclaredFn> {
+        if f.type_parameters.is_some() {
+            self.not_implemented("generic host functions", f.span);
+            return None;
+        }
+        let params = self.params(&f.params)?;
         let Some(ret) = f.return_type.as_ref() else {
             self.diags.push(
                 Diagnostic::error(
@@ -185,18 +242,16 @@ impl Lowerer {
                 )
                 .with_span(self.span(f.span)),
             );
-            return;
+            return None;
         };
-        let Some(ret) = self.type_expr(&ret.type_annotation) else {
-            return;
-        };
-        out.push(DeclaredFn {
+        let ret = self.type_expr(&ret.type_annotation)?;
+        Some(DeclaredFn {
             module: module.map(str::to_string),
-            name: self.ident(&id.name, id.span),
+            name,
             params,
             ret,
             span: self.span(f.span),
-        });
+        })
     }
 
     fn import(&mut self, i: &o::ImportDeclaration<'_>) -> Option<ImportDecl> {

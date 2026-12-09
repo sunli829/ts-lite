@@ -21,23 +21,111 @@ pub const MAX_CALL_DEPTH: usize = 100_000;
 /// type ([`HostCx::data`]).
 pub type HostData = std::collections::HashMap<std::any::TypeId, Box<dyn std::any::Any>>;
 
+/// Objects pinned by the host (`Root` handles): GC roots until unpinned.
+#[derive(Debug, Default)]
+pub struct Pins {
+    slots: Vec<Raw>,
+    free: Vec<u32>,
+}
+
+impl Pins {
+    /// Pins `raw` (a reference); returns its slot.
+    pub fn pin(&mut self, raw: Raw) -> u32 {
+        match self.free.pop() {
+            Some(i) => {
+                self.slots[i as usize] = raw;
+                i
+            }
+            None => {
+                self.slots.push(raw);
+                self.slots.len() as u32 - 1
+            }
+        }
+    }
+
+    pub fn get(&self, slot: u32) -> Raw {
+        self.slots[slot as usize]
+    }
+
+    pub(crate) fn slots(&self) -> &[Raw] {
+        &self.slots
+    }
+
+    pub fn unpin(&mut self, slot: u32) {
+        self.slots[slot as usize] = 0;
+        self.free.push(slot);
+    }
+}
+
+/// The pins of a VM, shared with the `Root` handles.
+pub type SharedPins = std::sync::Arc<std::sync::Mutex<Pins>>;
+
 /// What host functions can access while they run.
 pub struct HostCx<'a> {
-    heap: &'a mut Heap,
-    data: &'a mut HostData,
+    /// The running VM's context; its `env` is set during the call.
+    ctx: *mut VmCtx,
+    _env: std::marker::PhantomData<&'a mut ()>,
 }
 
 impl HostCx<'_> {
+    pub(crate) fn new(ctx: *mut VmCtx) -> Self {
+        Self {
+            ctx,
+            _env: std::marker::PhantomData,
+        }
+    }
+
+    fn env(&mut self) -> &mut Env<'_> {
+        // SAFETY: `ctx.env` points to the environment of this call.
+        unsafe { native::env(self.ctx) }
+    }
+
     /// The host's value of type `T` (set with `Vm::set_data`).
     pub fn data<T: 'static>(&mut self) -> Option<&mut T> {
-        self.data
+        self.env()
+            .data
             .get_mut(&std::any::TypeId::of::<T>())
             .and_then(|b| b.downcast_mut())
     }
 
     /// The VM's heap, for converting values.
     pub fn heap(&mut self) -> &mut Heap {
-        self.heap
+        self.env().heap
+    }
+
+    /// The VM's pins, for keeping objects alive after the call.
+    pub fn pins(&mut self) -> SharedPins {
+        self.env().pins.clone()
+    }
+
+    /// Calls a TypeScript function value (`closure`) with raw arguments
+    /// from inside a host function. An error thrown by the function is
+    /// returned.
+    pub fn call(&mut self, closure: Raw, args: &[Raw]) -> Result<Raw, RuntimeError> {
+        let mut all = Vec::with_capacity(args.len() + 1);
+        all.push(closure);
+        all.extend_from_slice(args);
+        // SAFETY: `closure` is a live closure object; the context belongs
+        // to the running VM.
+        unsafe {
+            let callee = aux_of(closure);
+            let r = native::call_func(self.ctx, callee, &all);
+            let c = &mut *self.ctx;
+            let code = std::mem::take(&mut c.pending);
+            c.trace_len = 0;
+            let e = native::env(self.ctx);
+            match code {
+                0 => Ok(r),
+                tsl_runtime::native::pending::THROWN => {
+                    let info = e.prog.errors.as_ref().expect("error classes");
+                    Err(error_of_object(info, e.thrown))
+                }
+                tsl_runtime::native::pending::ERROR => {
+                    Err(e.error.take().expect("a recorded error"))
+                }
+                code => Err(tsl_runtime::native::pending_error(code)),
+            }
+        }
     }
 
     /// Reads a `string` argument.
@@ -49,13 +137,15 @@ impl HostCx<'_> {
 
     /// Creates a `string` to return to TypeScript.
     pub fn alloc_str(&mut self, text: impl AsRef<str>) -> Raw {
-        self.heap.alloc_str(text)
+        self.heap().alloc_str(text)
     }
 }
 
 /// A function provided by the Rust host. Arguments and the result are raw
 /// values whose meaning follows the declared signature.
-pub type HostFn = Box<dyn FnMut(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError>>;
+/// Host functions may run again while they run (when TypeScript code they
+/// call calls them), so they are `Fn`; keep state in host data or cells.
+pub type HostFn = Box<dyn Fn(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError>>;
 
 struct Frame {
     func: u32,
@@ -125,6 +215,7 @@ pub struct Machine {
     /// Function indices of native frames that may call the interpreter.
     fstack: Box<[u32]>,
     data: HostData,
+    pins: SharedPins,
 }
 
 /// How a run ends abnormally.
@@ -157,8 +248,9 @@ pub(crate) struct State<'a> {
     pub globals: &'a mut [Raw],
     pub ptr_globals: &'a [u32],
     pub strings: &'a [Raw],
-    pub hosts: &'a mut [HostFn],
+    pub hosts: &'a [HostFn],
     pub data: &'a mut HostData,
+    pub pins: &'a SharedPins,
     pub regs: &'a mut Vec<Raw>,
     pub gc_stress: bool,
     pub class_types: &'a [tsl_runtime::GcTypeId],
@@ -377,6 +469,7 @@ impl Machine {
             roots: vec![0; ROOTS_CAP].into_boxed_slice(),
             fstack: vec![0; FSTACK_CAP].into_boxed_slice(),
             data: HostData::new(),
+            pins: SharedPins::default(),
         }
     }
 
@@ -402,6 +495,25 @@ impl Machine {
         let n = n.into_iter().map(|(_, f)| f.name.as_str()).collect();
         let i = i.into_iter().map(|(_, f)| f.name.as_str()).collect();
         (n, i)
+    }
+
+    /// The objects pinned by the host.
+    pub fn pins(&self) -> SharedPins {
+        self.pins.clone()
+    }
+
+    /// Calls a TypeScript function value with raw arguments.
+    pub fn call_closure(
+        &mut self,
+        closure: Raw,
+        args: &[Raw],
+    ) -> Result<Option<Raw>, RuntimeError> {
+        let mut all = Vec::with_capacity(args.len() + 1);
+        all.push(closure);
+        all.extend_from_slice(args);
+        // SAFETY: `closure` is a live closure object of this machine.
+        let callee = unsafe { aux_of(closure) };
+        self.call(callee, &all)
     }
 
     /// The values the host makes available to its functions.
@@ -458,8 +570,9 @@ impl Machine {
                 heap: &mut self.heap,
                 ptr_globals: &self.ptr_globals,
                 strings: &self.strings,
-                hosts: &mut self.hosts,
+                hosts: &self.hosts,
                 data: &mut self.data,
+                pins: &self.pins,
                 seg: Outer {
                     regs: &[],
                     frames: &[],
@@ -488,8 +601,9 @@ impl Machine {
                     globals: &mut self.globals,
                     ptr_globals: &self.ptr_globals,
                     strings: &self.strings,
-                    hosts: &mut self.hosts,
+                    hosts: &self.hosts,
                     data: &mut self.data,
+                    pins: &self.pins,
                     regs: &mut self.regs,
                     gc_stress: self.gc_stress,
                     class_types: &self.class_types,
@@ -524,6 +638,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         strings,
         hosts,
         data,
+        pins,
         regs,
         gc_stress,
         class_types,
@@ -616,6 +731,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     entered_at,
                     parent: outer,
                 };
+                let pins = pins.lock().expect("pins");
                 collect(
                     prog,
                     heap,
@@ -623,7 +739,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     ptr_globals,
                     strings,
                     &seg,
-                    &[native_roots(ctx)],
+                    &[native_roots(ctx), &pins.slots],
                 );
             }
         };
@@ -741,8 +857,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     heap: &mut *heap,
                     ptr_globals,
                     strings,
-                    hosts: &mut *hosts,
+                    hosts,
                     data: &mut *data,
+                    pins,
                     seg: Outer {
                         regs: &regs[..],
                         frames: &frames,
@@ -1214,11 +1331,35 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     big.extend((0..n).map(|i| r!(func.arg_pool[args as usize + i])));
                     &big
                 };
-                let mut cx = HostCx {
+                // SAFETY: `ctx` is the machine's context.
+                let fbase = unsafe { (*ctx).fstack_top };
+                let mut env = Env {
+                    prog,
                     heap: &mut *heap,
+                    ptr_globals,
+                    strings,
+                    hosts,
                     data: &mut *data,
+                    pins,
+                    seg: Outer {
+                        regs: &regs[..],
+                        frames: &frames,
+                        cur: Some((cur, base)),
+                        fbase,
+                        entered_at,
+                        parent: outer,
+                    },
+                    class_types,
+                    first_class,
+                    closure_types,
+                    closure_range,
+                    native,
+                    gc_stress,
+                    error: None,
+                    thrown: 0,
                 };
-                match call_host_fn(&mut hosts[host as usize], &mut cx, argv, &sig.name) {
+                let result = host_call(ctx, &mut env, globals, host, argv);
+                match result {
                     Ok(v) => {
                         if d != NO_REG {
                             r!(d) = v;
@@ -1273,9 +1414,34 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
     }
 }
 
+/// Calls host function `host` from the interpreter: the host function may
+/// call back into TypeScript through the environment.
+fn host_call(
+    ctx: *mut VmCtx,
+    env: &mut Env<'_>,
+    globals: &mut [Raw],
+    host: u32,
+    args: &[Raw],
+) -> Result<Raw, RuntimeError> {
+    // SAFETY: `ctx` is the machine's context.
+    let c = unsafe { &mut *ctx };
+    let saved = (c.env, c.globals, c.stack_limit);
+    c.env = env.as_ptr();
+    c.globals = globals.as_mut_ptr();
+    if saved.0.is_null() {
+        c.stack_limit = native_stack_limit();
+    }
+    // SAFETY: the context is set up for this call.
+    let r = unsafe { native::call_host_raw(ctx, host, args) };
+    // SAFETY: as above.
+    let c = unsafe { &mut *ctx };
+    (c.env, c.globals, c.stack_limit) = saved;
+    r
+}
+
 /// Calls a host function; a panic becomes a host error.
 pub(crate) fn call_host_fn(
-    f: &mut HostFn,
+    f: &HostFn,
     cx: &mut HostCx<'_>,
     args: &[Raw],
     name: &str,

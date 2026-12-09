@@ -83,7 +83,7 @@ impl HostModule {
         name: &str,
         params: &[Type],
         ret: Type,
-        f: impl FnMut(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError> + 'static,
+        f: impl Fn(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError> + 'static,
     ) -> Self {
         self.funcs.push(HostFnDef {
             name: name.to_string(),
@@ -206,7 +206,7 @@ macro_rules! into_host_fn {
     ($($a:ident),*) => {
         impl<F, R, $($a,)*> IntoHostFn<fn($($a,)*) -> R> for F
         where
-            F: FnMut($($a),*) -> R + 'static,
+            F: Fn($($a),*) -> R + 'static,
             R: HostResult,
             $($a: TsValue,)*
         {
@@ -231,7 +231,7 @@ macro_rules! into_host_fn {
 
         impl<F, R, $($a,)*> IntoHostFn<fn(&mut HostCx, $($a,)*) -> R> for F
         where
-            F: for<'a, 'b> FnMut(&'a mut HostCx<'b>, $($a),*) -> R + 'static,
+            F: for<'a, 'b> Fn(&'a mut HostCx<'b>, $($a),*) -> R + 'static,
             R: HostResult,
             $($a: TsValue,)*
         {

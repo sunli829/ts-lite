@@ -177,6 +177,10 @@ pub struct HostRef<T: 'static> {
 }
 
 impl<T: 'static> HostRef<T> {
+    pub(crate) fn raw_value(&self) -> Raw {
+        self.raw
+    }
+
     #[allow(clippy::mut_from_ref)]
     fn value(&self) -> &mut T {
         // SAFETY: the value is a live host object of class `T` (checked by
@@ -252,7 +256,7 @@ macro_rules! into_host_members {
     ($($a:ident),*) => {
         impl<T: 'static, F, R, $($a,)*> IntoHostCtor<T, fn($($a,)*) -> R> for F
         where
-            F: FnMut($($a),*) -> R + 'static,
+            F: Fn($($a),*) -> R + 'static,
             R: CtorResult<T>,
             $($a: TsValue,)*
         {
@@ -273,7 +277,7 @@ macro_rules! into_host_members {
 
         impl<T: 'static, F, R, $($a,)*> IntoHostMethod<T, fn(&mut T, $($a,)*) -> R> for F
         where
-            F: for<'t> FnMut(&'t mut T, $($a),*) -> R + 'static,
+            F: for<'t> Fn(&'t mut T, $($a),*) -> R + 'static,
             R: HostResult,
             $($a: TsValue,)*
         {

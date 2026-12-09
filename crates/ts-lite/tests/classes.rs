@@ -180,3 +180,34 @@ fn host_classes_appear_in_declarations() {
         "{dts}"
     );
 }
+
+#[test]
+fn class_declarations_round_trip_through_the_checker() {
+    let mut vm = Vm::new();
+    vm.register_module(bank_module(Rc::new(Cell::new(0))))
+        .unwrap();
+    let mut sources = ts_lite::SourceMap::new();
+    let decl = sources.add("bank.d.ts", vm.host_declarations());
+    let (hosts, diags) = tsl_driver::host_declarations(&sources, decl);
+    assert!(diags.is_empty(), "{}", sources.render_all(&diags));
+    let check = |sources: &mut ts_lite::SourceMap, src: &str| {
+        let file = sources.add("use.ts", src);
+        let diags = tsl_driver::check(sources, file, &hosts);
+        sources.render_all(&diags)
+    };
+    let ok = check(
+        &mut sources,
+        r#"import { Account, Bank, richest } from "host:bank";
+const a = new Account("x", i64(1));
+const b: Bank = new Bank();
+const n: i64 = b.add(a) + a.deposit(i64(2));
+const r: Account | null = richest([a]);
+const s: string = a.owner();"#,
+    );
+    assert_eq!(ok, "");
+    let bad = check(
+        &mut sources,
+        r#"import { Account } from "host:bank"; const a = new Account("x", i64(1)); a.fly();"#,
+    );
+    assert!(bad.contains("TSL2010"), "{bad}");
+}

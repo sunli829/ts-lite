@@ -48,7 +48,7 @@ pub fn parse(file: FileId, text: &str) -> (ast::Module, Diagnostics) {
 
 /// Parses a declaration file: global `declare function`s and
 /// `declare module "name" { export function ... }` blocks.
-pub fn parse_declarations(file: FileId, text: &str) -> (Vec<ast::DeclaredFn>, Diagnostics) {
+pub fn parse_declarations(file: FileId, text: &str) -> (Vec<ast::Declared>, Diagnostics) {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, text, SourceType::d_ts()).parse();
     let mut diags = Diagnostics::new();
