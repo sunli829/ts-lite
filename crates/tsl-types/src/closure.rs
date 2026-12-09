@@ -166,7 +166,7 @@ impl Walker {
                 self.expr(lhs);
                 self.expr(rhs);
             }
-            E::Call { callee, args } => {
+            E::Call { callee, args, .. } => {
                 self.expr(callee);
                 args.iter().for_each(|x| self.expr(x));
             }
@@ -339,13 +339,27 @@ impl Checker<'_> {
         lam: &ast::Lambda,
         expected: Option<Ty>,
     ) -> hir::Expr {
+        match expected.and_then(|t| t.signature()) {
+            Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), Some(r)),
+            None => self.check_lambda_with(ctx, lam, None, None),
+        }
+    }
+
+    /// Checks a lambda with expected parameter types and, optionally, an
+    /// expected return type.
+    pub(crate) fn check_lambda_with(
+        &mut self,
+        ctx: &mut FnCtx,
+        lam: &ast::Lambda,
+        expected_params: Option<Vec<Ty>>,
+        expected_ret: Option<Ty>,
+    ) -> hir::Expr {
         let span = lam.span;
-        let expected_sig = expected.and_then(|t| t.signature());
         let mut params = Vec::new();
         for (i, p) in lam.params.iter().enumerate() {
             let ty = match &p.ty {
                 Some(t) => self.resolve_type(t),
-                None => match expected_sig.as_ref().and_then(|(ps, _)| ps.get(i)) {
+                None => match expected_params.as_ref().and_then(|ps| ps.get(i)) {
                     Some(&t) => t,
                     None => {
                         self.implicit_any(p);
@@ -357,10 +371,11 @@ impl Checker<'_> {
         }
         let ret = match &lam.ret {
             Some(t) => Some(self.resolve_type(t)),
-            None => expected_sig
-                .as_ref()
-                .map(|(_, r)| *r)
-                .filter(|_| expected_sig.as_ref().unwrap().0.len() == params.len()),
+            None => expected_ret.filter(|_| {
+                expected_params
+                    .as_ref()
+                    .is_some_and(|ps| ps.len() == params.len())
+            }),
         };
         let (body_stmts, body_expr): (Vec<ast::Stmt>, Option<&ast::Expr>) = match &lam.body {
             ast::LambdaBody::Block(b) => (b.stmts.clone(), None),
@@ -557,6 +572,8 @@ impl Checker<'_> {
             exported: false,
             this_class: None,
             class_scope: ctx.class_scope,
+            type_params: Vec::new(),
+            type_args: Vec::new(),
         });
         // Values to store in the closure, evaluated in the enclosing code.
         let mut values = Vec::new();
@@ -676,6 +693,8 @@ impl Checker<'_> {
             exported: false,
             this_class: None,
             class_scope: None,
+            type_params: Vec::new(),
+            type_args: Vec::new(),
         });
         self.adapters.insert(key, w);
         mk(

@@ -8,6 +8,7 @@
 mod class;
 mod closure;
 mod expr;
+mod generics;
 mod iface;
 
 use std::collections::{HashMap, HashSet};
@@ -26,11 +27,16 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     c.check_field_initializers();
     c.check_implements();
     c.check_init();
-    for i in 0..c.funcs.len() {
+    // Checking can create new instances of generic functions and classes.
+    let mut i = 0;
+    while i < c.funcs.len() {
         c.ensure_checked(FuncId(i as u32), None);
+        i += 1;
     }
     let mut diags = std::mem::take(&mut c.diags);
     diags.sort();
+    // Instances of generics may report the same problem more than once.
+    diags.dedup();
     (c.finish(), diags)
 }
 
@@ -94,6 +100,12 @@ struct FuncInfo {
     this_class: Option<usize>,
     /// The class whose body contains the function (for access checks).
     class_scope: Option<usize>,
+    /// Non-empty for generic function templates (which are not checked
+    /// themselves; see `generics`).
+    type_params: Vec<ast::TypeParam>,
+    /// Type parameter bindings of an instance of a generic function or of
+    /// a method of a generic class instance.
+    type_args: Vec<(String, Ty)>,
 }
 
 struct GlobalInfo {
@@ -120,6 +132,12 @@ struct Checker<'a> {
     outer: Vec<FnCtx>,
     /// Adapters that make top-level and host functions usable as values.
     adapters: HashMap<(u8, u32), FuncId>,
+    /// Bound type parameters, innermost last.
+    type_env: Vec<HashMap<String, Ty>>,
+    fn_instances: HashMap<(FuncId, Vec<Ty>), FuncId>,
+    class_instances: HashMap<(usize, Vec<Ty>), usize>,
+    iface_instances: HashMap<(usize, Vec<Ty>), Ty>,
+    alias_instances: HashMap<(usize, Vec<Ty>), Ty>,
     globals: Vec<GlobalInfo>,
     module_scope: HashMap<String, Binding>,
     init: Option<hir::Function>,
@@ -219,6 +237,11 @@ impl<'a> Checker<'a> {
             shape_classes: HashMap::new(),
             outer: Vec::new(),
             adapters: HashMap::new(),
+            type_env: Vec::new(),
+            fn_instances: HashMap::new(),
+            class_instances: HashMap::new(),
+            iface_instances: HashMap::new(),
+            alias_instances: HashMap::new(),
             globals: Vec::new(),
             module_scope: HashMap::new(),
             init: None,
@@ -239,7 +262,12 @@ impl<'a> Checker<'a> {
     /// Resolves a type annotation.
     fn resolve_type(&mut self, t: &ast::TypeExpr) -> Ty {
         let id = match t {
-            ast::TypeExpr::Named(id) => id,
+            ast::TypeExpr::Named(id) => {
+                if let Some(t) = self.type_param(&id.name) {
+                    return t;
+                }
+                id
+            }
             ast::TypeExpr::Array(elem, _) => return self.array_type(elem),
             ast::TypeExpr::Object(members, span) => return self.object_type(members, *span),
             ast::TypeExpr::Func { params, ret, .. } => {
@@ -251,12 +279,7 @@ impl<'a> Checker<'a> {
                 if name.name == "Array" && args.len() == 1 {
                     return self.array_type(&args[0]);
                 }
-                self.error(
-                    codes::UNKNOWN_TYPE,
-                    format!("cannot find generic type `{}`", name.name),
-                    *span,
-                );
-                return Ty::Error;
+                return self.resolve_generic(name, args, *span);
             }
         };
         match id.name.as_str() {
@@ -276,6 +299,12 @@ impl<'a> Checker<'a> {
                 ) =>
             {
                 match self.module_scope.get(other).copied() {
+                    Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
+                        self.needs_type_args(id)
+                    }
+                    Some(Binding::Interface(i)) if !self.ifaces[i].type_params.is_empty() => {
+                        self.needs_type_args(id)
+                    }
                     Some(Binding::Class(c)) => self.classes[c].ty,
                     Some(Binding::Interface(i)) => self.ifaces[i].ty,
                     Some(Binding::Alias(item)) => self.resolve_alias(id, item),
@@ -328,6 +357,31 @@ impl<'a> Checker<'a> {
         }
         for (index, item) in module.items.iter().enumerate() {
             match item {
+                ast::Item::Function(f) if !f.type_params.is_empty() => {
+                    let id = FuncId(self.funcs.len() as u32);
+                    self.funcs.push(FuncInfo {
+                        name: f.name.name.clone(),
+                        source: FuncSource::Function(index),
+                        params: Vec::new(),
+                        ret: None,
+                        // Templates are never checked themselves.
+                        state: CheckState::Done,
+                        hir: None,
+                        exported: false,
+                        this_class: None,
+                        class_scope: None,
+                        type_params: f.type_params.clone(),
+                        type_args: Vec::new(),
+                    });
+                    if f.exported {
+                        self.error(
+                            codes::NOT_IMPLEMENTED,
+                            "exporting a generic function is not implemented yet",
+                            f.name.span,
+                        );
+                    }
+                    self.declare_module_name(&f.name, Binding::Func(id));
+                }
                 ast::Item::Function(f) => {
                     let mut params = Vec::new();
                     for p in &f.params {
@@ -359,6 +413,8 @@ impl<'a> Checker<'a> {
                         exported: f.exported,
                         this_class: None,
                         class_scope: None,
+                        type_params: Vec::new(),
+                        type_args: Vec::new(),
                     });
                     self.declare_module_name(&f.name, Binding::Func(id));
                 }
@@ -392,8 +448,13 @@ impl<'a> Checker<'a> {
             self.resolve_interface(i);
         }
         for (index, item) in module.items.iter().enumerate() {
-            if let ast::Item::TypeAlias { name, .. } = item {
-                self.resolve_alias(name, index);
+            if let ast::Item::TypeAlias {
+                name, type_params, ..
+            } = item
+            {
+                if type_params.is_empty() {
+                    self.resolve_alias(name, index);
+                }
             }
         }
     }
@@ -574,6 +635,11 @@ impl<'a> Checker<'a> {
             CheckState::Pending => {}
         }
         self.funcs[id.0 as usize].state = CheckState::InProgress;
+        let env = self.funcs[id.0 as usize].type_args.clone();
+        self.with_type_env(&env, |this| this.check_function_body(id));
+    }
+
+    fn check_function_body(&mut self, id: FuncId) {
         let module = self.module;
         let info = &self.funcs[id.0 as usize];
         let (this_class, class_scope) = (info.this_class, info.class_scope);
@@ -741,7 +807,7 @@ impl<'a> Checker<'a> {
                 out.push(hir::Stmt::Let { local, init: value });
             }
             ast::StmtKind::Expr(ast::Expr {
-                kind: ast::ExprKind::Call { callee, args },
+                kind: ast::ExprKind::Call { callee, args, .. },
                 span,
             }) if matches!(callee.kind, ast::ExprKind::Super) => {
                 self.super_call(ctx, args, *span, out);

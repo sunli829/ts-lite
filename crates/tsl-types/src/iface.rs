@@ -33,6 +33,11 @@ pub(crate) struct IfaceInfo {
     pub extends: Vec<ast::Ident>,
     pub members: Members,
     pub state: ResolveState,
+    /// Non-empty for generic interface templates (never resolved).
+    pub type_params: Vec<ast::TypeParam>,
+    /// Type parameter bindings of a generic interface instance.
+    pub type_args: Vec<(String, Ty)>,
+    pub template: Option<usize>,
 }
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
@@ -53,6 +58,9 @@ impl Checker<'_> {
             extends: d.extends.clone(),
             members: Members::default(),
             state: ResolveState::Pending,
+            type_params: d.type_params.clone(),
+            type_args: Vec::new(),
+            template: None,
         });
         self.declare_module_name(&d.name, Binding::Interface(idx));
     }
@@ -90,6 +98,9 @@ impl Checker<'_> {
             extends: Vec::new(),
             members: Members::default(),
             state: ResolveState::Pending,
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+            template: None,
         });
         let _ = span;
         self.resolve_interface(idx);
@@ -110,9 +121,16 @@ impl Checker<'_> {
         }
         self.resolving_aliases.push(item);
         let module = self.module;
-        let ast::Item::TypeAlias { ty, .. } = &module.items[item] else {
+        let ast::Item::TypeAlias {
+            ty, type_params, ..
+        } = &module.items[item]
+        else {
             unreachable!("alias item")
         };
+        if !type_params.is_empty() {
+            self.resolving_aliases.pop();
+            return self.needs_type_args(name);
+        }
         let t = self.resolve_type(ty);
         self.resolving_aliases.pop();
         self.aliases.insert(item, t);
@@ -120,6 +138,14 @@ impl Checker<'_> {
     }
 
     pub(crate) fn resolve_interface(&mut self, idx: usize) {
+        if !self.ifaces[idx].type_params.is_empty() {
+            return;
+        }
+        let env = self.ifaces[idx].type_args.clone();
+        self.with_type_env(&env, |this| this.resolve_interface_inner(idx));
+    }
+
+    fn resolve_interface_inner(&mut self, idx: usize) {
         match self.ifaces[idx].state {
             ResolveState::Done => return,
             ResolveState::InProgress => {
@@ -454,6 +480,9 @@ impl Checker<'_> {
             is_abstract: false,
             state: ResolveState::Done,
             anonymous: true,
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+            template: None,
         });
         self.shape_classes.insert(shape, idx);
         idx
@@ -583,9 +612,17 @@ impl Checker<'_> {
     /// Checks the `implements` clauses of all classes.
     pub(crate) fn check_implements(&mut self) {
         for idx in 0..self.classes.len() {
-            if self.classes[idx].anonymous {
+            let c = &self.classes[idx];
+            if c.anonymous || !c.type_params.is_empty() || c.template.is_some() {
                 continue;
             }
+            self.check_class_implements(idx);
+        }
+    }
+
+    /// Checks the `implements` clauses of one class.
+    pub(crate) fn check_class_implements(&mut self, idx: usize) {
+        {
             let decl = self.class_decl(idx).clone();
             for i in &decl.implements {
                 let ty = match self.module_scope.get(&i.name).copied() {

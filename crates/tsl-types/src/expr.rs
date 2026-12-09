@@ -10,7 +10,7 @@ fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
 }
 
-fn error_expr(span: Span) -> hir::Expr {
+pub(crate) fn error_expr(span: Span) -> hir::Expr {
     mk(ExprKind::Const(Const::Bool(false)), Ty::Error, span)
 }
 
@@ -230,7 +230,11 @@ impl Checker<'_> {
                     span,
                 )
             }
-            ast::ExprKind::Call { callee, args } => self.call(ctx, callee, args, span),
+            ast::ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => self.call(ctx, callee, type_args, args, span),
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Object(props) => self.object_literal(ctx, props, expected, span),
             ast::ExprKind::Lambda(lam) => self.check_lambda(ctx, lam, expected),
@@ -269,7 +273,11 @@ impl Checker<'_> {
                 );
                 error_expr(span)
             }
-            ast::ExprKind::New { class, args } => self.new_object(ctx, class, args, span),
+            ast::ExprKind::New {
+                class,
+                type_args,
+                args,
+            } => self.new_object(ctx, class, type_args, args, span),
             ast::ExprKind::InstanceOf { expr, class } => {
                 let x = self.check_expr(ctx, expr, None);
                 let Some(target) = self.class_by_name(class) else {
@@ -415,6 +423,14 @@ impl Checker<'_> {
                     error_expr(span)
                 }
             },
+            Some(Binding::Func(f)) if !self.funcs[f.0 as usize].type_params.is_empty() => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    "using a generic function as a value is not implemented yet",
+                    span,
+                );
+                error_expr(span)
+            }
             Some(b @ (Binding::Func(_) | Binding::Host(_))) => self.function_value(b, span),
             Some(Binding::Global { id: global, .. }) => {
                 if ctx.is_init && !ctx.declared_globals[global.0 as usize] {
@@ -1090,9 +1106,24 @@ impl Checker<'_> {
         &mut self,
         ctx: &mut FnCtx,
         callee: &ast::Expr,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if let ast::ExprKind::Ident(name) = &callee.kind {
+            if let Some(Binding::Func(id)) = self.resolve_name(ctx, &name.name) {
+                if !self.funcs[id.0 as usize].type_params.is_empty() {
+                    return self.generic_call(ctx, id, type_args, args, span);
+                }
+            }
+        }
+        if let Some(t) = type_args.first() {
+            self.error(
+                codes::TYPE_MISMATCH,
+                "this function is not generic",
+                t.span(),
+            );
+        }
         if let ast::ExprKind::Member { object, property } = &callee.kind {
             return self.method_call(ctx, object, property, args, span);
         }
@@ -1300,15 +1331,38 @@ impl Checker<'_> {
         &mut self,
         ctx: &mut FnCtx,
         class: &ast::Ident,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let Some(c) = self.class_by_name(class) else {
+        let Some(mut c) = self.class_by_name(class) else {
             for a in args {
                 self.check_expr(ctx, a, None);
             }
             return error_expr(span);
         };
+        if !self.classes[c].type_params.is_empty() {
+            let tys = if type_args.is_empty() {
+                self.infer_class_args(ctx, c, args, span)
+            } else {
+                Some(type_args.iter().map(|t| self.resolve_type(t)).collect())
+            };
+            match tys.and_then(|tys| self.instantiate_class(c, tys, span)) {
+                Some(i) => c = i,
+                None => {
+                    for a in args {
+                        self.check_expr(ctx, a, None);
+                    }
+                    return error_expr(span);
+                }
+            }
+        } else if let Some(t) = type_args.first() {
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!("class `{}` is not generic", class.name),
+                t.span(),
+            );
+        }
         if self.classes[c].is_abstract {
             self.error(
                 codes::ABSTRACT,

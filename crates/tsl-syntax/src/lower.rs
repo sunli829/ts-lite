@@ -129,10 +129,7 @@ impl Lowerer {
             self.not_implemented("`async` functions", f.span);
             return None;
         }
-        if f.type_parameters.is_some() {
-            self.not_implemented("generic functions", f.span);
-            return None;
-        }
+        let type_params = self.type_params(f.type_parameters.as_deref())?;
         if f.this_param.is_some() {
             self.not_implemented("`this` parameters", f.span);
             return None;
@@ -153,6 +150,7 @@ impl Lowerer {
         let body = self.function_body(body);
         Some(FnDecl {
             name: self.ident(id.name.as_str(), id.span),
+            type_params,
             params,
             ret,
             body,
@@ -224,11 +222,48 @@ impl Lowerer {
         Some(out)
     }
 
-    fn interface(&mut self, d: &o::TSInterfaceDeclaration<'_>) -> Option<InterfaceDecl> {
-        if d.type_parameters.is_some() {
-            self.not_implemented("generic interfaces", d.span);
-            return None;
+    /// Type parameters of a declaration (an empty list for none).
+    fn type_params(
+        &mut self,
+        decl: Option<&o::TSTypeParameterDeclaration<'_>>,
+    ) -> Option<Vec<TypeParam>> {
+        let Some(decl) = decl else {
+            return Some(Vec::new());
+        };
+        let mut out = Vec::new();
+        for p in &decl.params {
+            if p.default.is_some() || p.r#in || p.out || p.r#const {
+                self.not_implemented("defaults and modifiers of type parameters", p.span);
+                return None;
+            }
+            let constraint = match &p.constraint {
+                Some(c) => Some(self.type_expr(c)?),
+                None => None,
+            };
+            out.push(TypeParam {
+                name: self.ident(p.name.name.as_str(), p.name.span),
+                constraint,
+            });
         }
+        Some(out)
+    }
+
+    fn type_args(
+        &mut self,
+        args: Option<&o::TSTypeParameterInstantiation<'_>>,
+    ) -> Option<Vec<TypeExpr>> {
+        let Some(args) = args else {
+            return Some(Vec::new());
+        };
+        let mut out = Vec::new();
+        for a in &args.params {
+            out.push(self.type_expr(a)?);
+        }
+        Some(out)
+    }
+
+    fn interface(&mut self, d: &o::TSInterfaceDeclaration<'_>) -> Option<InterfaceDecl> {
+        let type_params = self.type_params(d.type_parameters.as_deref())?;
         let mut extends = Vec::new();
         for h in &d.extends {
             match &h.type_name {
@@ -244,6 +279,7 @@ impl Lowerer {
         let members = self.member_sigs(&d.body.body)?;
         Some(InterfaceDecl {
             name: self.ident(d.id.name.as_str(), d.id.span),
+            type_params,
             extends,
             members,
             span: self.span(d.span),
@@ -251,13 +287,11 @@ impl Lowerer {
     }
 
     fn type_alias(&mut self, d: &o::TSTypeAliasDeclaration<'_>) -> Option<Item> {
-        if d.type_parameters.is_some() {
-            self.not_implemented("generic type aliases", d.span);
-            return None;
-        }
+        let type_params = self.type_params(d.type_parameters.as_deref())?;
         let ty = self.type_expr(&d.type_annotation)?;
         Some(Item::TypeAlias {
             name: self.ident(d.id.name.as_str(), d.id.span),
+            type_params,
             ty,
             span: self.span(d.span),
         })
@@ -346,10 +380,7 @@ impl Lowerer {
             );
             return None;
         }
-        if c.type_parameters.is_some() {
-            self.not_implemented("generic classes", c.span);
-            return None;
-        }
+        let type_params = self.type_params(c.type_parameters.as_deref())?;
         let Some(id) = &c.id else {
             self.not_implemented("anonymous classes", c.span);
             return None;
@@ -357,12 +388,11 @@ impl Lowerer {
         let extends = match &c.heritage {
             None => None,
             Some(h) => {
-                if h.type_arguments.is_some() {
-                    self.not_implemented("generic base classes", c.span);
-                    return None;
-                }
+                let args = self.type_args(h.type_arguments.as_deref())?;
                 match &h.expression {
-                    o::Expression::Identifier(b) => Some(self.ident(b.name.as_str(), b.span)),
+                    o::Expression::Identifier(b) => {
+                        Some((self.ident(b.name.as_str(), b.span), args))
+                    }
                     other => {
                         self.not_implemented("this base class expression", other.span());
                         return None;
@@ -535,6 +565,7 @@ impl Lowerer {
         }
         Some(ClassDecl {
             name: self.ident(id.name.as_str(), id.span),
+            type_params,
             extends,
             implements,
             is_abstract: c.r#abstract,
@@ -1157,10 +1188,7 @@ impl Lowerer {
                     self.not_implemented("optional calls", c.span);
                     return None;
                 }
-                if c.type_arguments.is_some() {
-                    self.not_implemented("explicit type arguments", c.span);
-                    return None;
-                }
+                let type_args = self.type_args(c.type_arguments.as_deref())?;
                 let callee = self.boxed(&c.callee)?;
                 let mut args = Vec::new();
                 for a in &c.arguments {
@@ -1172,7 +1200,11 @@ impl Lowerer {
                         other => args.push(self.expr(other.to_expression())?),
                     }
                 }
-                ExprKind::Call { callee, args }
+                ExprKind::Call {
+                    callee,
+                    type_args,
+                    args,
+                }
             }
             o::Expression::NewExpression(n) => {
                 if let o::Expression::Identifier(id) = &n.callee {
@@ -1203,10 +1235,7 @@ impl Lowerer {
                     self.not_implemented("`new` with a non-class callee", n.span);
                     return None;
                 };
-                if n.type_arguments.is_some() {
-                    self.not_implemented("explicit type arguments", n.span);
-                    return None;
-                }
+                let type_args = self.type_args(n.type_arguments.as_deref())?;
                 let mut args = Vec::new();
                 for a in &n.arguments {
                     match a {
@@ -1219,6 +1248,7 @@ impl Lowerer {
                 }
                 ExprKind::New {
                     class: self.ident(class.name.as_str(), class.span),
+                    type_args,
                     args,
                 }
             }

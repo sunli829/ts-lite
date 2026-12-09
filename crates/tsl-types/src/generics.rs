@@ -1,0 +1,670 @@
+//! Generics, by monomorphization: every distinct list of type arguments of
+//! a generic function, class, interface or type alias creates a separate
+//! instance whose declaration is checked with the type parameters bound
+//! to the arguments. HIR never contains type parameters.
+
+use std::collections::{HashMap, HashSet};
+
+use tsl_diagnostics::{codes, Diagnostic, Span};
+use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
+use tsl_syntax::ast;
+
+use crate::{
+    class::{ClassInfo, ResolveState},
+    iface::IfaceInfo,
+    Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource,
+};
+
+fn type_list(tys: &[Ty]) -> String {
+    tys.iter()
+        .map(|t| t.to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl Checker<'_> {
+    /// Looks up a type parameter binding.
+    pub(crate) fn type_param(&self, name: &str) -> Option<Ty> {
+        self.type_env
+            .iter()
+            .rev()
+            .find_map(|env| env.get(name).copied())
+    }
+
+    /// Runs `f` with type parameters bound.
+    pub(crate) fn with_type_env<R>(
+        &mut self,
+        env: &[(String, Ty)],
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if env.is_empty() {
+            return f(self);
+        }
+        self.type_env.push(env.iter().cloned().collect());
+        let r = f(self);
+        self.type_env.pop();
+        r
+    }
+
+    /// Resolves explicit type arguments and checks their number and
+    /// constraints.
+    fn type_arguments(
+        &mut self,
+        params: &[ast::TypeParam],
+        args: &[Ty],
+        what: &str,
+        span: Span,
+    ) -> Option<Vec<(String, Ty)>> {
+        if params.len() != args.len() {
+            self.error(
+                codes::ARG_COUNT,
+                format!(
+                    "`{what}` takes {} type argument{} but {} {} given",
+                    params.len(),
+                    if params.len() == 1 { "" } else { "s" },
+                    args.len(),
+                    if args.len() == 1 { "was" } else { "were" }
+                ),
+                span,
+            );
+            return None;
+        }
+        if args.contains(&Ty::Error) {
+            return None;
+        }
+        let env: Vec<(String, Ty)> = params
+            .iter()
+            .zip(args)
+            .map(|(p, &t)| (p.name.name.clone(), t))
+            .collect();
+        for (p, &t) in params.iter().zip(args) {
+            let Some(c) = &p.constraint else {
+                continue;
+            };
+            let bound = self.with_type_env(&env, |this| this.resolve_type(c));
+            if !self.satisfies(t, bound) {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!(
+                        "type `{t}` does not satisfy the constraint `{bound}` of `{}`",
+                        p.name.name
+                    ),
+                    span,
+                );
+                return None;
+            }
+        }
+        Some(env)
+    }
+
+    /// Whether a type argument satisfies a constraint.
+    fn satisfies(&mut self, t: Ty, bound: Ty) -> bool {
+        t == bound
+            || bound == Ty::Error
+            || t.widens_to(bound)
+            || self.upcasts_to(t, bound)
+            || self.structural_mismatch(t, bound) == Some(None)
+    }
+
+    // ----- functions -----
+
+    /// Instantiates a generic function.
+    pub(crate) fn instantiate_fn(
+        &mut self,
+        template: FuncId,
+        args: Vec<Ty>,
+        span: Span,
+    ) -> Option<FuncId> {
+        if let Some(&f) = self.fn_instances.get(&(template, args.clone())) {
+            return Some(f);
+        }
+        let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
+            unreachable!("generic functions are top-level functions")
+        };
+        let module = self.module;
+        let ast::Item::Function(decl) = &module.items[item] else {
+            unreachable!()
+        };
+        let env = self.type_arguments(&decl.type_params, &args, &decl.name.name, span)?;
+        let (params, ret) = self.with_type_env(&env, |this| {
+            let params: Vec<Ty> = decl
+                .params
+                .iter()
+                .map(|p| match &p.ty {
+                    Some(t) => this.resolve_type(t),
+                    None => {
+                        this.implicit_any(p);
+                        Ty::Error
+                    }
+                })
+                .collect();
+            let ret = decl.ret.as_ref().map(|t| this.resolve_type(t));
+            (params, ret)
+        });
+        let id = FuncId(self.funcs.len() as u32);
+        self.funcs.push(FuncInfo {
+            name: format!("{}<{}>", decl.name.name, type_list(&args)),
+            source: FuncSource::Function(item),
+            params,
+            ret,
+            state: CheckState::Pending,
+            hir: None,
+            exported: false,
+            this_class: None,
+            class_scope: None,
+            type_params: Vec::new(),
+            type_args: env,
+        });
+        self.fn_instances.insert((template, args), id);
+        Some(id)
+    }
+
+    /// Calls a generic function: type arguments are explicit or inferred
+    /// from the arguments (lambdas are checked after the other arguments,
+    /// with the types inferred so far).
+    pub(crate) fn generic_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        template: FuncId,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
+            unreachable!()
+        };
+        let module = self.module;
+        let ast::Item::Function(decl) = &module.items[item] else {
+            unreachable!()
+        };
+        let param_names: Vec<String> = decl
+            .type_params
+            .iter()
+            .map(|p| p.name.name.clone())
+            .collect();
+        let (tys, checked) = if !type_args.is_empty() {
+            (
+                type_args.iter().map(|t| self.resolve_type(t)).collect(),
+                Vec::new(),
+            )
+        } else {
+            let mut bindings = HashMap::new();
+            let vars: HashSet<String> = param_names.iter().cloned().collect();
+            let mut checked: Vec<Option<hir::Expr>> = vec![None; args.len()];
+            for (i, a) in args.iter().enumerate() {
+                if matches!(a.kind, ast::ExprKind::Lambda(_)) {
+                    continue;
+                }
+                let param_te = decl.params.get(i).and_then(|p| p.ty.as_ref());
+                let e = match param_te {
+                    // A parameter that does not use the type parameters is
+                    // checked against its declared type, as usual.
+                    Some(te) if !mentions_unbound(te, &vars, &HashMap::new()) => {
+                        let t = self.resolve_type(te);
+                        self.check_expr_coerce(ctx, a, t)
+                    }
+                    _ => self.check_expr(ctx, a, None),
+                };
+                if let Some(p) = param_te {
+                    self.unify_te(p, e.ty, &vars, &mut bindings);
+                }
+                checked[i] = Some(e);
+            }
+            for (i, a) in args.iter().enumerate() {
+                let ast::ExprKind::Lambda(lam) = &a.kind else {
+                    continue;
+                };
+                let expected = decl
+                    .params
+                    .get(i)
+                    .and_then(|p| p.ty.as_ref())
+                    .and_then(|t| self.partial_signature(t, &vars, &bindings));
+                let e = match expected {
+                    Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), r),
+                    None => self.check_lambda_with(ctx, lam, None, None),
+                };
+                if let Some(p) = decl.params.get(i).and_then(|p| p.ty.as_ref()) {
+                    self.unify_te(p, e.ty, &vars, &mut bindings);
+                }
+                checked[i] = Some(e);
+            }
+            let mut tys = Vec::new();
+            for name in &param_names {
+                match bindings.get(name) {
+                    Some(&t) => tys.push(t),
+                    None => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                codes::CANNOT_INFER,
+                                format!(
+                                    "cannot infer the type argument `{name}` of `{}`",
+                                    decl.name.name
+                                ),
+                            )
+                            .with_span(span)
+                            .with_help(format!(
+                                "write the type arguments explicitly: `{}<...>(...)`",
+                                decl.name.name
+                            )),
+                        );
+                        return crate::expr::error_expr(span);
+                    }
+                }
+            }
+            (tys, checked)
+        };
+        let Some(func) = self.instantiate_fn(template, tys, span) else {
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return crate::expr::error_expr(span);
+        };
+        let params = self.funcs[func.0 as usize].params.clone();
+        let hargs = if checked.is_empty() {
+            self.check_args(ctx, &decl.name.name, &params, args, span)
+        } else {
+            if params.len() != args.len() {
+                self.error(
+                    codes::ARG_COUNT,
+                    format!(
+                        "`{}` takes {} arguments but {} were given",
+                        decl.name.name,
+                        params.len(),
+                        args.len()
+                    ),
+                    span,
+                );
+            }
+            checked
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| {
+                    let e = e.expect("checked argument");
+                    match params.get(i) {
+                        Some(&t) => self.coerce(e, t),
+                        None => e,
+                    }
+                })
+                .collect()
+        };
+        if self.funcs[func.0 as usize].ret.is_none() {
+            self.ensure_checked(func, Some(span));
+        }
+        let ret = self.funcs[func.0 as usize].ret.unwrap_or(Ty::Error);
+        hir::Expr {
+            kind: ExprKind::Call { func, args: hargs },
+            ty: ret,
+            span,
+        }
+    }
+
+    /// The parameter types (and return type, if known) of a function type
+    /// annotation whose parameters are all bound.
+    fn partial_signature(
+        &mut self,
+        te: &ast::TypeExpr,
+        vars: &HashSet<String>,
+        bindings: &HashMap<String, Ty>,
+    ) -> Option<(Vec<Ty>, Option<Ty>)> {
+        let ast::TypeExpr::Func { params, ret, .. } = te else {
+            return None;
+        };
+        let env: Vec<(String, Ty)> = bindings.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut ps = Vec::new();
+        for p in params {
+            if mentions_unbound(p, vars, bindings) {
+                return None;
+            }
+            ps.push(self.with_type_env(&env, |this| this.resolve_type(p)));
+        }
+        let r = if mentions_unbound(ret, vars, bindings) {
+            None
+        } else {
+            Some(self.with_type_env(&env, |this| this.resolve_type(ret)))
+        };
+        Some((ps, r))
+    }
+
+    /// Binds type variables of `te` by matching it against `ty`.
+    pub(crate) fn unify_te(
+        &mut self,
+        te: &ast::TypeExpr,
+        ty: Ty,
+        vars: &HashSet<String>,
+        bindings: &mut HashMap<String, Ty>,
+    ) {
+        if ty == Ty::Error {
+            return;
+        }
+        match te {
+            ast::TypeExpr::Named(id) if vars.contains(&id.name) => {
+                bindings.entry(id.name.clone()).or_insert(ty);
+            }
+            ast::TypeExpr::Array(e, _) => {
+                if let Some(el) = ty.elem() {
+                    self.unify_te(e, el, vars, bindings);
+                }
+            }
+            ast::TypeExpr::Generic { name, args, .. }
+                if name.name == "Array" && args.len() == 1 =>
+            {
+                if let Some(el) = ty.elem() {
+                    self.unify_te(&args[0], el, vars, bindings);
+                }
+            }
+            ast::TypeExpr::Func { params, ret, .. } => {
+                if let Some((ps, r)) = ty.signature() {
+                    for (p, t) in params.iter().zip(ps) {
+                        self.unify_te(p, t, vars, bindings);
+                    }
+                    self.unify_te(ret, r, vars, bindings);
+                }
+            }
+            ast::TypeExpr::Generic { name, args, .. } => {
+                if let Some(inst_args) = self.instance_args_of(&name.name, ty) {
+                    for (a, t) in args.iter().zip(inst_args) {
+                        self.unify_te(a, t, vars, bindings);
+                    }
+                }
+            }
+            ast::TypeExpr::Object(members, _) => {
+                if let Some(m) = self.members_of(ty) {
+                    for sig in members {
+                        if let ast::MemberSig::Property { name, ty: pt, .. } = sig {
+                            if let Some(f) = m.fields.iter().find(|f| f.0 == name.name) {
+                                self.unify_te(pt, f.1, vars, bindings);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// If `ty` is an instance of the generic class or interface `name`,
+    /// its type arguments.
+    fn instance_args_of(&self, name: &str, ty: Ty) -> Option<Vec<Ty>> {
+        let template = match self.module_scope.get(name).copied()? {
+            Binding::Class(c) => c,
+            Binding::Interface(i) => {
+                let info = self.ifaces.iter().find(|x| x.ty == ty)?;
+                if info.template != Some(i) {
+                    return None;
+                }
+                return Some(info.type_args.iter().map(|(_, t)| *t).collect());
+            }
+            _ => return None,
+        };
+        let idx = self.class_index(ty)?;
+        let info = &self.classes[idx];
+        if info.template != Some(template) {
+            return None;
+        }
+        Some(info.type_args.iter().map(|(_, t)| *t).collect())
+    }
+
+    // ----- classes -----
+
+    /// Instantiates a generic class.
+    pub(crate) fn instantiate_class(
+        &mut self,
+        template: usize,
+        args: Vec<Ty>,
+        span: Span,
+    ) -> Option<usize> {
+        if let Some(&c) = self.class_instances.get(&(template, args.clone())) {
+            return Some(c);
+        }
+        let decl = self.class_decl(template).clone();
+        let env = self.type_arguments(&decl.type_params, &args, &decl.name.name, span)?;
+        let name = format!("{}<{}>", decl.name.name, type_list(&args));
+        let idx = self.classes.len();
+        self.classes.push(ClassInfo {
+            name: name.clone(),
+            ty: Ty::new_class(&name),
+            item: self.classes[template].item,
+            parent: None,
+            fields: Vec::new(),
+            methods: Vec::new(),
+            vtable: Vec::new(),
+            statics: HashMap::new(),
+            ctor: FuncId(u32::MAX),
+            ctor_access: ast::Access::Public,
+            is_abstract: decl.is_abstract,
+            state: ResolveState::Pending,
+            anonymous: false,
+            type_params: Vec::new(),
+            type_args: env,
+            template: Some(template),
+        });
+        self.class_instances.insert((template, args), idx);
+        self.resolve_class(idx);
+        self.check_class_initializers(idx);
+        self.check_class_implements(idx);
+        Some(idx)
+    }
+
+    /// `new C(args)` for a generic class without explicit type arguments:
+    /// infers them from the constructor parameters.
+    pub(crate) fn infer_class_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        template: usize,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<Vec<Ty>> {
+        let decl = self.class_decl(template).clone();
+        let Some(ctor) = &decl.ctor else {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::CANNOT_INFER,
+                    format!("cannot infer the type arguments of `{}`", decl.name.name),
+                )
+                .with_span(span)
+                .with_help(format!(
+                    "write them explicitly: `new {}<...>(...)`",
+                    decl.name.name
+                )),
+            );
+            return None;
+        };
+        let vars: HashSet<String> = decl
+            .type_params
+            .iter()
+            .map(|p| p.name.name.clone())
+            .collect();
+        let mut bindings = HashMap::new();
+        for (a, p) in args.iter().zip(&ctor.params) {
+            if matches!(a.kind, ast::ExprKind::Lambda(_)) {
+                continue;
+            }
+            // Checked again later with the instance's parameter types.
+            let mut probe = self.probe_diagnostics();
+            let e = self.check_expr(ctx, a, None);
+            self.restore_diagnostics(&mut probe);
+            if let Some(t) = &p.param.ty {
+                self.unify_te(t, e.ty, &vars, &mut bindings);
+            }
+        }
+        let mut tys = Vec::new();
+        for p in &decl.type_params {
+            match bindings.get(&p.name.name) {
+                Some(&t) => tys.push(t),
+                None => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::CANNOT_INFER,
+                            format!(
+                                "cannot infer the type argument `{}` of `{}`",
+                                p.name.name, decl.name.name
+                            ),
+                        )
+                        .with_span(span)
+                        .with_help(format!(
+                            "write the type arguments explicitly: `new {}<...>(...)`",
+                            decl.name.name
+                        )),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some(tys)
+    }
+
+    fn probe_diagnostics(&mut self) -> tsl_diagnostics::Diagnostics {
+        std::mem::take(&mut self.diags)
+    }
+
+    fn restore_diagnostics(&mut self, saved: &mut tsl_diagnostics::Diagnostics) {
+        self.diags = std::mem::take(saved);
+    }
+
+    // ----- interfaces and aliases -----
+
+    pub(crate) fn instantiate_iface(
+        &mut self,
+        template: usize,
+        args: Vec<Ty>,
+        span: Span,
+    ) -> Option<Ty> {
+        if let Some(&t) = self.iface_instances.get(&(template, args.clone())) {
+            return Some(t);
+        }
+        let params = self.ifaces[template].type_params.clone();
+        let base = self.ifaces[template].name.clone();
+        let env = self.type_arguments(&params, &args, &base, span)?;
+        let name = format!("{base}<{}>", type_list(&args));
+        let ty = Ty::new_interface(&name);
+        let idx = self.ifaces.len();
+        self.ifaces.push(IfaceInfo {
+            name,
+            ty,
+            sigs: self.ifaces[template].sigs.clone(),
+            extends: self.ifaces[template].extends.clone(),
+            members: Default::default(),
+            state: ResolveState::Pending,
+            type_params: Vec::new(),
+            type_args: env,
+            template: Some(template),
+        });
+        self.iface_instances.insert((template, args), ty);
+        self.resolve_interface(idx);
+        Some(ty)
+    }
+
+    pub(crate) fn instantiate_alias(
+        &mut self,
+        item: usize,
+        args: Vec<Ty>,
+        span: Span,
+    ) -> Option<Ty> {
+        if let Some(&t) = self.alias_instances.get(&(item, args.clone())) {
+            return Some(t);
+        }
+        let module = self.module;
+        let ast::Item::TypeAlias {
+            name,
+            type_params,
+            ty,
+            ..
+        } = &module.items[item]
+        else {
+            unreachable!()
+        };
+        let env = self.type_arguments(type_params, &args, &name.name, span)?;
+        let t = self.with_type_env(&env, |this| this.resolve_type(ty));
+        self.alias_instances.insert((item, args), t);
+        Some(t)
+    }
+
+    /// Resolves `Name<Args>`.
+    pub(crate) fn resolve_generic(
+        &mut self,
+        name: &ast::Ident,
+        args: &[ast::TypeExpr],
+        span: Span,
+    ) -> Ty {
+        let tys: Vec<Ty> = args.iter().map(|a| self.resolve_type(a)).collect();
+        let result = match self.module_scope.get(&name.name).copied() {
+            Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => self
+                .instantiate_class(c, tys, span)
+                .map(|i| self.classes[i].ty),
+            Some(Binding::Interface(i)) if !self.ifaces[i].type_params.is_empty() => {
+                self.instantiate_iface(i, tys, span)
+            }
+            Some(Binding::Alias(item)) => {
+                let module = self.module;
+                match &module.items[item] {
+                    ast::Item::TypeAlias { type_params, .. } if !type_params.is_empty() => {
+                        self.instantiate_alias(item, tys, span)
+                    }
+                    _ => {
+                        self.not_generic(name, span);
+                        None
+                    }
+                }
+            }
+            Some(Binding::Class(_) | Binding::Interface(_)) => {
+                self.not_generic(name, span);
+                None
+            }
+            _ => {
+                self.error(
+                    codes::UNKNOWN_TYPE,
+                    format!("cannot find generic type `{}`", name.name),
+                    span,
+                );
+                None
+            }
+        };
+        result.unwrap_or(Ty::Error)
+    }
+
+    fn not_generic(&mut self, name: &ast::Ident, span: Span) {
+        self.error(
+            codes::TYPE_MISMATCH,
+            format!("`{}` is not generic", name.name),
+            span,
+        );
+    }
+
+    pub(crate) fn needs_type_args(&mut self, name: &ast::Ident) -> Ty {
+        self.error(
+            codes::CANNOT_INFER,
+            format!("generic type `{}` needs type arguments", name.name),
+            name.span,
+        );
+        Ty::Error
+    }
+}
+
+/// Whether a type expression mentions a type variable that is not bound.
+fn mentions_unbound(
+    te: &ast::TypeExpr,
+    vars: &HashSet<String>,
+    bindings: &HashMap<String, Ty>,
+) -> bool {
+    match te {
+        ast::TypeExpr::Named(id) => vars.contains(&id.name) && !bindings.contains_key(&id.name),
+        ast::TypeExpr::Array(e, _) => mentions_unbound(e, vars, bindings),
+        ast::TypeExpr::Generic { args, .. } => {
+            args.iter().any(|a| mentions_unbound(a, vars, bindings))
+        }
+        ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {
+            ast::MemberSig::Property { ty, .. } => mentions_unbound(ty, vars, bindings),
+            ast::MemberSig::Method { params, ret, .. } => {
+                mentions_unbound(ret, vars, bindings)
+                    || params.iter().any(|p| {
+                        p.ty.as_ref()
+                            .is_some_and(|t| mentions_unbound(t, vars, bindings))
+                    })
+            }
+        }),
+        ast::TypeExpr::Func { params, ret, .. } => {
+            mentions_unbound(ret, vars, bindings)
+                || params.iter().any(|p| mentions_unbound(p, vars, bindings))
+        }
+    }
+}

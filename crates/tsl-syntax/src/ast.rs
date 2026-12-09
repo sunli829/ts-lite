@@ -17,9 +17,10 @@ pub enum Item {
     Function(FnDecl),
     Class(ClassDecl),
     Interface(InterfaceDecl),
-    /// `type Name = Type;`
+    /// `type Name<T> = Type;`
     TypeAlias {
         name: Ident,
+        type_params: Vec<TypeParam>,
         ty: TypeExpr,
         span: Span,
     },
@@ -36,6 +37,7 @@ pub struct Ident {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub name: Ident,
+    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
@@ -46,6 +48,7 @@ pub struct FnDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InterfaceDecl {
     pub name: Ident,
+    pub type_params: Vec<TypeParam>,
     pub extends: Vec<Ident>,
     pub members: Vec<MemberSig>,
     pub span: Span,
@@ -66,6 +69,13 @@ pub enum MemberSig {
     },
 }
 
+/// A type parameter `T` or `T extends Constraint`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeParam {
+    pub name: Ident,
+    pub constraint: Option<TypeExpr>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
     Public,
@@ -76,7 +86,9 @@ pub enum Access {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassDecl {
     pub name: Ident,
-    pub extends: Option<Ident>,
+    pub type_params: Vec<TypeParam>,
+    /// The base class and its type arguments.
+    pub extends: Option<(Ident, Vec<TypeExpr>)>,
     pub implements: Vec<Ident>,
     pub is_abstract: bool,
     pub fields: Vec<FieldDecl>,
@@ -368,6 +380,8 @@ pub enum ExprKind {
     },
     Call {
         callee: Box<Expr>,
+        /// Explicit type arguments: `f<number>(x)`.
+        type_args: Vec<TypeExpr>,
         args: Vec<Expr>,
     },
     Cond {
@@ -396,6 +410,7 @@ pub enum ExprKind {
     /// `new Class(args)`
     New {
         class: Ident,
+        type_args: Vec<TypeExpr>,
         args: Vec<Expr>,
     },
     /// `expr instanceof Class`

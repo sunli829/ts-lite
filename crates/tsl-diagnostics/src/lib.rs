@@ -140,6 +140,11 @@ impl Diagnostics {
         self.items.iter()
     }
 
+    /// Removes consecutive duplicates (after [`Diagnostics::sort`]).
+    pub fn dedup(&mut self) {
+        self.items.dedup();
+    }
+
     /// Sorts by file and position so output is deterministic.
     pub fn sort(&mut self) {
         self.items

@@ -68,6 +68,13 @@ pub(crate) struct ClassInfo {
     pub state: ResolveState,
     /// The class of an object literal shape (no declaration).
     pub anonymous: bool,
+    /// Non-empty for generic class templates, which are never resolved
+    /// themselves; see `generics`.
+    pub type_params: Vec<ast::TypeParam>,
+    /// Type parameter bindings of a generic class instance.
+    pub type_args: Vec<(String, Ty)>,
+    /// The template of a generic class instance.
+    pub template: Option<usize>,
 }
 
 impl ClassInfo {
@@ -106,8 +113,27 @@ impl Checker<'_> {
             is_abstract: c.is_abstract,
             state: ResolveState::Pending,
             anonymous: false,
+            type_params: c.type_params.clone(),
+            type_args: Vec::new(),
+            template: None,
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
+        if !c.type_params.is_empty() {
+            if let Some(f) = c.fields.iter().find(|f| f.is_static) {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    "static members of generic classes are not implemented yet",
+                    f.name.span,
+                );
+            }
+            if let Some(m) = c.methods.iter().find(|m| m.is_static) {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    "static members of generic classes are not implemented yet",
+                    m.name.span,
+                );
+            }
+        }
     }
 
     pub(crate) fn is_subclass(&self, mut class: usize, of: usize) -> bool {
@@ -151,8 +177,17 @@ impl Checker<'_> {
             .collect()
     }
 
-    /// Resolves members of a class (and its ancestors first).
+    /// Resolves members of a class (and its ancestors first). Generic
+    /// templates are skipped; their instances are resolved instead.
     pub(crate) fn resolve_class(&mut self, idx: usize) {
+        if !self.classes[idx].type_params.is_empty() {
+            return;
+        }
+        let env = self.classes[idx].type_args.clone();
+        self.with_type_env(&env, |this| this.resolve_class_inner(idx));
+    }
+
+    fn resolve_class_inner(&mut self, idx: usize) {
         match self.classes[idx].state {
             ResolveState::Done => return,
             ResolveState::InProgress => {
@@ -170,12 +205,30 @@ impl Checker<'_> {
         let decl = self.class_decl(idx).clone();
 
         // Parent.
-        if let Some(base) = &decl.extends {
+        if let Some((base, args)) = &decl.extends {
             match self.module_scope.get(&base.name).copied() {
                 Some(Binding::Class(p)) => {
-                    self.resolve_class(p);
-                    if self.classes[p].state == ResolveState::Done {
-                        self.classes[idx].parent = Some(p);
+                    let p = if self.classes[p].type_params.is_empty() {
+                        if let Some(a) = args.first() {
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                format!("class `{}` is not generic", base.name),
+                                a.span(),
+                            );
+                        }
+                        Some(p)
+                    } else if args.is_empty() {
+                        self.needs_type_args(base);
+                        None
+                    } else {
+                        let ty = self.resolve_generic(base, args, base.span);
+                        self.class_index(ty)
+                    };
+                    if let Some(p) = p {
+                        self.resolve_class(p);
+                        if self.classes[p].state == ResolveState::Done {
+                            self.classes[idx].parent = Some(p);
+                        }
                     }
                 }
                 _ => self.error(
@@ -331,7 +384,7 @@ impl Checker<'_> {
             }
             let func = FuncId(self.funcs.len() as u32);
             self.funcs.push(FuncInfo {
-                name: format!("{}.{}", decl.name.name, m.name.name),
+                name: format!("{}.{}", self.classes[idx].name, m.name.name),
                 source: if is_abstract {
                     FuncSource::Abstract
                 } else {
@@ -351,6 +404,8 @@ impl Checker<'_> {
                 exported: false,
                 this_class: if m.is_static { None } else { Some(idx) },
                 class_scope: Some(idx),
+                type_params: Vec::new(),
+                type_args: self.classes[idx].type_args.clone(),
             });
             if is_abstract {
                 self.build_abstract_stub(func, idx, &params);
@@ -421,7 +476,7 @@ impl Checker<'_> {
         // Constructor function.
         let ctor = FuncId(self.funcs.len() as u32);
         self.funcs.push(FuncInfo {
-            name: format!("{}.constructor", decl.name.name),
+            name: format!("{}.constructor", self.classes[idx].name),
             source: FuncSource::Ctor { class: idx },
             params: ctor_params,
             ret: Some(Ty::Void),
@@ -430,6 +485,8 @@ impl Checker<'_> {
             exported: false,
             this_class: Some(idx),
             class_scope: Some(idx),
+            type_params: Vec::new(),
+            type_args: self.classes[idx].type_args.clone(),
         });
 
         if !decl.is_abstract {
@@ -482,9 +539,32 @@ impl Checker<'_> {
     /// classes are resolved) and infers unannotated field types.
     pub(crate) fn check_field_initializers(&mut self) {
         for idx in 0..self.classes.len() {
-            if self.classes[idx].anonymous {
+            let c = &self.classes[idx];
+            if c.anonymous || !c.type_params.is_empty() || c.template.is_some() {
+                // Instances are checked when they are created.
                 continue;
             }
+            self.check_class_initializers(idx);
+        }
+        // Subclasses copied field types before inference; refresh them.
+        for idx in 0..self.classes.len() {
+            if let Some(p) = self.classes[idx].parent {
+                let parent_tys: Vec<Ty> = self.classes[p].fields.iter().map(|f| f.ty).collect();
+                for (i, t) in parent_tys.into_iter().enumerate() {
+                    self.classes[idx].fields[i].ty = t;
+                }
+            }
+        }
+    }
+
+    /// Checks the instance field initializers of one class.
+    pub(crate) fn check_class_initializers(&mut self, idx: usize) {
+        let env = self.classes[idx].type_args.clone();
+        self.with_type_env(&env, |this| this.check_class_initializers_inner(idx));
+    }
+
+    fn check_class_initializers_inner(&mut self, idx: usize) {
+        {
             let decl = self.class_decl(idx).clone();
             for f in decl.fields.iter().filter(|f| !f.is_static) {
                 let Some(init) = &f.init else {
@@ -507,15 +587,6 @@ impl Checker<'_> {
                     e
                 };
                 self.classes[idx].fields[fi].init = Some(e);
-            }
-        }
-        // Subclasses copied field types before inference; refresh them.
-        for idx in 0..self.classes.len() {
-            if let Some(p) = self.classes[idx].parent {
-                let parent_tys: Vec<Ty> = self.classes[p].fields.iter().map(|f| f.ty).collect();
-                for (i, t) in parent_tys.into_iter().enumerate() {
-                    self.classes[idx].fields[i].ty = t;
-                }
             }
         }
     }
