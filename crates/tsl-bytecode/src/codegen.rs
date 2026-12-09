@@ -25,8 +25,28 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         .iter()
         .map(|f| gen_function(f, &mut consts))
         .collect::<Result<_, _>>()?;
+    let n_ifaces = prog.n_ifaces;
+    let mut itable_index = vec![u32::MAX; prog.classes.len() * n_ifaces as usize];
+    let mut itables = Vec::new();
+    for t in &prog.itables {
+        itable_index[(t.class * n_ifaces + t.iface) as usize] = itables.len() as u32;
+        let mut fields = Vec::new();
+        for &(off, elem) in &t.fields {
+            fields.push((field_offset("<itable>", off)?, elem.size(), elem.is_ref()));
+        }
+        itables.push(crate::ITable {
+            fields,
+            methods: t.methods.iter().map(|f| f.0).collect(),
+        });
+    }
+    if n_ifaces > u16::MAX as u32 {
+        return Err(CodegenError("too many interfaces".into()));
+    }
     Ok(Program {
         funcs,
+        n_ifaces,
+        itables,
+        itable_index,
         classes: prog
             .classes
             .iter()
@@ -288,6 +308,42 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     o: reg(*object),
                     class: *class,
                 }),
+                Inst::IfaceGet {
+                    dst,
+                    object,
+                    iface,
+                    member,
+                } => code.push(Op::IGet {
+                    d: reg(*dst),
+                    o: reg(*object),
+                    iface: *iface as u16,
+                    member: *member as u16,
+                }),
+                Inst::IfaceSet {
+                    object,
+                    iface,
+                    member,
+                    value,
+                } => code.push(Op::ISet {
+                    o: reg(*object),
+                    iface: *iface as u16,
+                    member: *member as u16,
+                    v: reg(*value),
+                }),
+                Inst::CallIface {
+                    dst,
+                    iface,
+                    method,
+                    args,
+                } => {
+                    let args = pool(args, &mut arg_pool);
+                    code.push(Op::ICall {
+                        d: dst.map(reg).unwrap_or(NO_REG),
+                        iface: *iface as u16,
+                        method: *method as u16,
+                        args,
+                    });
+                }
                 Inst::CallHost { dst, host, args } => {
                     let args = pool(args, &mut arg_pool);
                     code.push(Op::CallHost {

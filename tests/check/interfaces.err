@@ -1,0 +1,65 @@
+error[TSL2001]: class `Bad` does not implement interface `Shape`
+ --> interfaces.ts:4:22
+  |
+4 | class Bad implements Shape {
+  |                      ^^^^^
+  |
+  = note: method `area` is missing
+
+error[TSL2010]: property `y` is missing in an object of type `P`
+  --> interfaces.ts:11:14
+   |
+11 | const a: P = { x: 1 };
+   |              ^^^^^^^^
+
+error[TSL2010]: type `P` has no property `z`
+  --> interfaces.ts:12:28
+   |
+12 | const b: P = { x: 1, y: 2, z: 3 };
+   |                            ^
+
+error[TSL2001]: expected `number`, found `string`
+  --> interfaces.ts:13:19
+   |
+13 | const c: P = { x: "1", y: 2 };
+   |                   ^^^
+
+error[TSL2001]: an object literal is not an instance of class `K`
+  --> interfaces.ts:17:14
+   |
+17 | const d: K = { x: 1 };
+   |              ^^^^^^^^
+   |
+   = help: create it with `new K(...)`
+
+error[TSL3001]: cannot assign to `id` because it is read-only
+  --> interfaces.ts:22:3
+   |
+22 | r.id = 2;
+   |   ^^
+
+error[TSL2001]: expected `P`, found `K`
+  --> interfaces.ts:23:14
+   |
+23 | const e: P = new K(1);
+   |              ^^^^^^^^
+   |
+   = note: field `y` is missing
+
+error[TSL2002]: type alias `Loop` refers to itself
+  --> interfaces.ts:24:13
+   |
+24 | type Loop = Loop;
+   |             ^^^^
+
+error[TSL2003]: `P` is a type, not a value
+  --> interfaces.ts:25:12
+   |
+25 | print("" + P);
+   |            ^
+
+error[TSL0900]: an object literal cannot implement method `area` yet (function values are not implemented)
+  --> interfaces.ts:26:18
+   |
+26 | const m: Shape = { area: 1 };
+   |                  ^^^^^^^^^^^

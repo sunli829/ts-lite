@@ -1,0 +1,666 @@
+//! Interfaces, object types, type aliases and object literals.
+//!
+//! Interface-like types (declared interfaces and object type literals) are
+//! structural: a value of a class type or another interface-like type is
+//! assignable when it has every member with exactly the same type.
+//! Values stay plain object references; member access goes through the
+//! itable of the object's class for that interface.
+
+use std::collections::HashMap;
+
+use tsl_diagnostics::{codes, Diagnostic, Span};
+use tsl_hir::{self as hir, ExprKind, Place, Ty, TyKind};
+use tsl_syntax::ast;
+
+use crate::{
+    class::{ClassInfo, ResolveState},
+    Binding, Checker, FnCtx,
+};
+
+/// The members of an interface-like type.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Members {
+    /// Name, type, readonly.
+    pub fields: Vec<(String, Ty, bool)>,
+    /// Name, parameter types, return type.
+    pub methods: Vec<(String, Vec<Ty>, Ty)>,
+}
+
+pub(crate) struct IfaceInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub sigs: Vec<ast::MemberSig>,
+    pub extends: Vec<ast::Ident>,
+    pub members: Members,
+    pub state: ResolveState,
+}
+
+fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
+    hir::Expr { kind, ty, span }
+}
+
+fn error_expr(span: Span) -> hir::Expr {
+    mk(ExprKind::Const(hir::Const::Bool(false)), Ty::Error, span)
+}
+
+impl Checker<'_> {
+    pub(crate) fn declare_interface(&mut self, d: &ast::InterfaceDecl) {
+        let idx = self.ifaces.len();
+        self.ifaces.push(IfaceInfo {
+            name: d.name.name.clone(),
+            ty: Ty::new_interface(&d.name.name),
+            sigs: d.members.clone(),
+            extends: d.extends.clone(),
+            members: Members::default(),
+            state: ResolveState::Pending,
+        });
+        self.declare_module_name(&d.name, Binding::Interface(idx));
+    }
+
+    /// Resolves an object type literal.
+    pub(crate) fn object_type(&mut self, sigs: &[ast::MemberSig], span: Span) -> Ty {
+        if sigs
+            .iter()
+            .all(|s| matches!(s, ast::MemberSig::Property { .. }))
+        {
+            let mut fields = Vec::new();
+            for s in sigs {
+                if let ast::MemberSig::Property { name, ty, .. } = s {
+                    let t = self.resolve_type(ty);
+                    if fields.iter().any(|(n, _)| n == &name.name) {
+                        self.error(
+                            codes::DUPLICATE,
+                            format!("property `{}` is declared more than once", name.name),
+                            name.span,
+                        );
+                        continue;
+                    }
+                    fields.push((name.name.clone(), t));
+                }
+            }
+            return Ty::object(fields);
+        }
+        // With methods: an anonymous interface.
+        let idx = self.ifaces.len();
+        let ty = Ty::new_interface("{ ... }");
+        self.ifaces.push(IfaceInfo {
+            name: "{ ... }".into(),
+            ty,
+            sigs: sigs.to_vec(),
+            extends: Vec::new(),
+            members: Members::default(),
+            state: ResolveState::Pending,
+        });
+        let _ = span;
+        self.resolve_interface(idx);
+        ty
+    }
+
+    pub(crate) fn resolve_alias(&mut self, name: &ast::Ident, item: usize) -> Ty {
+        if let Some(&t) = self.aliases.get(&item) {
+            return t;
+        }
+        if self.resolving_aliases.contains(&item) {
+            self.error(
+                codes::UNKNOWN_TYPE,
+                format!("type alias `{}` refers to itself", name.name),
+                name.span,
+            );
+            return Ty::Error;
+        }
+        self.resolving_aliases.push(item);
+        let module = self.module;
+        let ast::Item::TypeAlias { ty, .. } = &module.items[item] else {
+            unreachable!("alias item")
+        };
+        let t = self.resolve_type(ty);
+        self.resolving_aliases.pop();
+        self.aliases.insert(item, t);
+        t
+    }
+
+    pub(crate) fn resolve_interface(&mut self, idx: usize) {
+        match self.ifaces[idx].state {
+            ResolveState::Done => return,
+            ResolveState::InProgress => {
+                let name = self.ifaces[idx].name.clone();
+                let span = self.ifaces[idx]
+                    .extends
+                    .first()
+                    .map(|e| e.span)
+                    .unwrap_or_default();
+                self.error(
+                    codes::NOT_A_CLASS,
+                    format!("interface `{name}` extends itself"),
+                    span,
+                );
+                return;
+            }
+            ResolveState::Pending => {}
+        }
+        self.ifaces[idx].state = ResolveState::InProgress;
+        let mut members = Members::default();
+        for base in self.ifaces[idx].extends.clone() {
+            match self.module_scope.get(&base.name).copied() {
+                Some(Binding::Interface(b)) => {
+                    self.resolve_interface(b);
+                    let bm = self.ifaces[b].members.clone();
+                    for f in bm.fields {
+                        if !members.fields.iter().any(|g| g.0 == f.0) {
+                            members.fields.push(f);
+                        }
+                    }
+                    for m in bm.methods {
+                        if !members.methods.iter().any(|g| g.0 == m.0) {
+                            members.methods.push(m);
+                        }
+                    }
+                }
+                _ => self.error(
+                    codes::NOT_A_CLASS,
+                    format!("`{}` is not an interface", base.name),
+                    base.span,
+                ),
+            }
+        }
+        for sig in self.ifaces[idx].sigs.clone() {
+            match sig {
+                ast::MemberSig::Property { name, ty, readonly } => {
+                    let t = self.resolve_type(&ty);
+                    self.add_member_field(&mut members, &name, t, readonly);
+                }
+                ast::MemberSig::Method { name, params, ret } => {
+                    let mut ps = Vec::new();
+                    for p in &params {
+                        match &p.ty {
+                            Some(t) => ps.push(self.resolve_type(t)),
+                            None => {
+                                self.implicit_any(p);
+                                ps.push(Ty::Error);
+                            }
+                        }
+                    }
+                    let r = self.resolve_type(&ret);
+                    if members.fields.iter().any(|f| f.0 == name.name) {
+                        self.duplicate_member(&name);
+                        continue;
+                    }
+                    match members.methods.iter_mut().find(|m| m.0 == name.name) {
+                        Some(m) if m.1 == ps && m.2 == r => {}
+                        Some(_) => self.duplicate_member(&name),
+                        None => members.methods.push((name.name.clone(), ps, r)),
+                    }
+                }
+            }
+        }
+        let info = &mut self.ifaces[idx];
+        info.members = members;
+        info.state = ResolveState::Done;
+    }
+
+    fn add_member_field(&mut self, members: &mut Members, name: &ast::Ident, t: Ty, ro: bool) {
+        if members.methods.iter().any(|m| m.0 == name.name) {
+            self.duplicate_member(name);
+            return;
+        }
+        match members.fields.iter().find(|f| f.0 == name.name) {
+            Some(f) if f.1 == t => {}
+            Some(_) => self.duplicate_member(name),
+            None => members.fields.push((name.name.clone(), t, ro)),
+        }
+    }
+
+    fn duplicate_member(&mut self, name: &ast::Ident) {
+        self.error(
+            codes::DUPLICATE,
+            format!(
+                "member `{}` conflicts with another member of the same name",
+                name.name
+            ),
+            name.span,
+        );
+    }
+
+    /// The members of an interface-like type.
+    pub(crate) fn members_of(&mut self, ty: Ty) -> Option<Members> {
+        match ty.kind() {
+            TyKind::Object(fields) => Some(Members {
+                fields: fields.into_iter().map(|(n, t)| (n, t, false)).collect(),
+                methods: Vec::new(),
+            }),
+            TyKind::Interface(uid) => {
+                let _ = uid;
+                let idx = self.ifaces.iter().position(|i| i.ty == ty)?;
+                self.resolve_interface(idx);
+                Some(self.ifaces[idx].members.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Why class `class` does not structurally match `members`, if it
+    /// does not.
+    pub(crate) fn class_mismatch(&mut self, class: usize, members: &Members) -> Option<String> {
+        for (name, ty, _) in &members.fields {
+            match self.classes[class].field(name) {
+                Some((_, f)) if f.ty == *ty => {}
+                Some((_, f)) => {
+                    return Some(format!(
+                        "field `{name}` has type `{}`, but `{ty}` is required",
+                        f.ty
+                    ))
+                }
+                None => return Some(format!("field `{name}` is missing")),
+            }
+        }
+        for (name, params, ret) in &members.methods {
+            let Some(m) = self.classes[class].method(name).cloned() else {
+                return Some(format!("method `{name}` is missing"));
+            };
+            let have_params = self.funcs[m.func.0 as usize].params.clone();
+            let have_ret = if self.funcs[m.func.0 as usize].ret.is_none() {
+                self.ensure_checked(m.func, None);
+                self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
+            } else {
+                self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
+            };
+            if &have_params != params || have_ret != *ret {
+                return Some(format!("method `{name}` has a different signature"));
+            }
+        }
+        None
+    }
+
+    fn members_mismatch(have: &Members, want: &Members) -> Option<String> {
+        for (name, ty, _) in &want.fields {
+            match have.fields.iter().find(|f| &f.0 == name) {
+                Some(f) if f.1 == *ty => {}
+                Some(f) => {
+                    return Some(format!(
+                        "property `{name}` has type `{}`, but `{ty}` is required",
+                        f.1
+                    ))
+                }
+                None => return Some(format!("property `{name}` is missing")),
+            }
+        }
+        for (name, params, ret) in &want.methods {
+            match have.methods.iter().find(|m| &m.0 == name) {
+                Some(m) if &m.1 == params && m.2 == *ret => {}
+                Some(_) => return Some(format!("method `{name}` has a different signature")),
+                None => return Some(format!("method `{name}` is missing")),
+            }
+        }
+        None
+    }
+
+    /// Whether a value of type `from` may be used where `to` (an
+    /// interface-like type) is expected; the reason when it may not.
+    pub(crate) fn structural_mismatch(&mut self, from: Ty, to: Ty) -> Option<Option<String>> {
+        let want = self.members_of(to)?;
+        if let Some(class) = self.class_index(from) {
+            return Some(self.class_mismatch(class, &want));
+        }
+        if let Some(have) = self.members_of(from) {
+            return Some(Self::members_mismatch(&have, &want));
+        }
+        Some(Some(format!("`{from}` is not an object type")))
+    }
+
+    /// Registers an interface-like type that is accessed dynamically.
+    pub(crate) fn iface_id(&mut self, ty: Ty) -> hir::IfaceId {
+        if let Some(i) = self.used_ifaces.iter().position(|t| *t == ty) {
+            return hir::IfaceId(i as u32);
+        }
+        self.used_ifaces.push(ty);
+        hir::IfaceId(self.used_ifaces.len() as u32 - 1)
+    }
+
+    /// `object.name` on an interface-like type.
+    pub(crate) fn iface_field_read(
+        &mut self,
+        obj: hir::Expr,
+        property: &ast::Ident,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let members = self.members_of(obj.ty)?;
+        if let Some(i) = members.fields.iter().position(|f| f.0 == property.name) {
+            let ty = members.fields[i].1;
+            let iface = self.iface_id(obj.ty);
+            return Some(mk(
+                ExprKind::Load(Place::IfaceField {
+                    object: Box::new(obj),
+                    iface,
+                    member: i as u32,
+                }),
+                ty,
+                span,
+            ));
+        }
+        let msg = if members.methods.iter().any(|m| m.0 == property.name) {
+            "using a method as a value is not implemented yet".to_string()
+        } else {
+            format!("type `{}` has no property `{}`", obj.ty, property.name)
+        };
+        self.error(codes::NO_PROPERTY, msg, property.span);
+        Some(error_expr(span))
+    }
+
+    pub(crate) fn iface_field_place(
+        &mut self,
+        obj: hir::Expr,
+        property: &ast::Ident,
+    ) -> Option<Option<(Place, Ty)>> {
+        let members = self.members_of(obj.ty)?;
+        let Some(i) = members.fields.iter().position(|f| f.0 == property.name) else {
+            self.error(
+                codes::NO_PROPERTY,
+                format!("type `{}` has no field `{}`", obj.ty, property.name),
+                property.span,
+            );
+            return Some(None);
+        };
+        let (_, ty, readonly) = members.fields[i].clone();
+        if readonly {
+            self.error(
+                codes::ASSIGN_CONST,
+                format!(
+                    "cannot assign to `{}` because it is read-only",
+                    property.name
+                ),
+                property.span,
+            );
+            return Some(None);
+        }
+        let iface = self.iface_id(obj.ty);
+        Some(Some((
+            Place::IfaceField {
+                object: Box::new(obj),
+                iface,
+                member: i as u32,
+            },
+            ty,
+        )))
+    }
+
+    pub(crate) fn iface_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let members = self.members_of(obj.ty)?;
+        let Some(i) = members.methods.iter().position(|m| m.0 == method.name) else {
+            let msg = if members.fields.iter().any(|f| f.0 == method.name) {
+                "calling a field is not implemented yet".to_string()
+            } else {
+                format!("type `{}` has no method `{}`", obj.ty, method.name)
+            };
+            self.error(codes::NO_PROPERTY, msg, method.span);
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return Some(error_expr(span));
+        };
+        let (_, params, ret) = members.methods[i].clone();
+        let iface = self.iface_id(obj.ty);
+        let mut all = vec![obj];
+        all.extend(self.check_args(ctx, &method.name, &params, args, span));
+        Some(mk(
+            ExprKind::CallIface {
+                iface,
+                method: i as u32,
+                args: all,
+            },
+            ret,
+            span,
+        ))
+    }
+
+    /// The anonymous class used for object literals of object type `shape`.
+    fn shape_class(&mut self, shape: Ty) -> usize {
+        if let Some(&c) = self.shape_classes.get(&shape) {
+            return c;
+        }
+        let TyKind::Object(fields) = shape.kind() else {
+            unreachable!("object type")
+        };
+        let idx = self.classes.len();
+        self.classes.push(ClassInfo {
+            name: shape.to_string(),
+            ty: Ty::new_class(&shape.to_string()),
+            item: usize::MAX,
+            parent: None,
+            fields: fields
+                .into_iter()
+                .map(|(name, ty)| crate::class::FieldInfo {
+                    name,
+                    ty,
+                    readonly: false,
+                    access: ast::Access::Public,
+                    owner: idx,
+                    span: Span::default(),
+                    init: None,
+                    param: None,
+                })
+                .collect(),
+            methods: Vec::new(),
+            vtable: Vec::new(),
+            statics: HashMap::new(),
+            ctor: hir::FuncId(u32::MAX),
+            ctor_access: ast::Access::Public,
+            is_abstract: false,
+            state: ResolveState::Done,
+            anonymous: true,
+        });
+        self.shape_classes.insert(shape, idx);
+        idx
+    }
+
+    pub(crate) fn object_literal(
+        &mut self,
+        ctx: &mut FnCtx,
+        props: &[(ast::Ident, ast::Expr)],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let target = match expected {
+            Some(Ty::Error) => {
+                for (_, v) in props {
+                    self.check_expr(ctx, v, None);
+                }
+                return error_expr(span);
+            }
+            Some(t) if t.is_structural() => Some(t),
+            Some(t) if self.class_index(t).is_some() => {
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::TYPE_MISMATCH,
+                        format!("an object literal is not an instance of class `{t}`"),
+                    )
+                    .with_span(span)
+                    .with_help(format!("create it with `new {t}(...)`")),
+                );
+                return error_expr(span);
+            }
+            _ => None,
+        };
+        let mut seen: Vec<&str> = Vec::new();
+        for (name, _) in props {
+            if seen.contains(&name.name.as_str()) {
+                self.error(
+                    codes::DUPLICATE,
+                    format!("property `{}` is specified more than once", name.name),
+                    name.span,
+                );
+                return error_expr(span);
+            }
+            seen.push(&name.name);
+        }
+        let (shape, values): (Ty, Vec<(String, hir::Expr)>) = match target {
+            Some(t) => {
+                let members = self.members_of(t).unwrap_or_default();
+                if let Some((name, _, _)) = members.methods.first() {
+                    self.error(
+                        codes::NOT_IMPLEMENTED,
+                        format!(
+                            "an object literal cannot implement method `{name}` yet (function \
+                             values are not implemented)"
+                        ),
+                        span,
+                    );
+                    return error_expr(span);
+                }
+                let mut values = Vec::new();
+                for (name, v) in props {
+                    match members.fields.iter().find(|f| f.0 == name.name) {
+                        Some((_, ty, _)) => {
+                            let ty = *ty;
+                            values.push((name.name.clone(), self.check_expr_coerce(ctx, v, ty)));
+                        }
+                        None => {
+                            self.error(
+                                codes::NO_PROPERTY,
+                                format!("type `{t}` has no property `{}`", name.name),
+                                name.span,
+                            );
+                            self.check_expr(ctx, v, None);
+                        }
+                    }
+                }
+                for (name, _, _) in &members.fields {
+                    if !props.iter().any(|(n, _)| &n.name == name) {
+                        self.error(
+                            codes::NO_PROPERTY,
+                            format!("property `{name}` is missing in an object of type `{t}`"),
+                            span,
+                        );
+                    }
+                }
+                let shape = Ty::object(
+                    members
+                        .fields
+                        .iter()
+                        .map(|(n, t, _)| (n.clone(), *t))
+                        .collect(),
+                );
+                (shape, values)
+            }
+            None => {
+                let mut values = Vec::new();
+                for (name, v) in props {
+                    let e = self.check_expr(ctx, v, None);
+                    self.check_storable(&e, v.span);
+                    values.push((name.name.clone(), e));
+                }
+                let shape = Ty::object(values.iter().map(|(n, e)| (n.clone(), e.ty)).collect());
+                (shape, values)
+            }
+        };
+        if values.iter().any(|(_, e)| e.ty == Ty::Error) {
+            return error_expr(span);
+        }
+        let class = self.shape_class(shape);
+        let fields = values
+            .into_iter()
+            .map(|(name, e)| {
+                let (fi, _) = self.classes[class].field(&name).expect("shape field");
+                (fi as u32, e)
+            })
+            .collect();
+        mk(
+            ExprKind::ObjectLit {
+                class: hir::ClassId(class as u32),
+                fields,
+            },
+            target.unwrap_or(shape),
+            span,
+        )
+    }
+
+    /// Checks the `implements` clauses of all classes.
+    pub(crate) fn check_implements(&mut self) {
+        for idx in 0..self.classes.len() {
+            if self.classes[idx].anonymous {
+                continue;
+            }
+            let decl = self.class_decl(idx).clone();
+            for i in &decl.implements {
+                let ty = match self.module_scope.get(&i.name).copied() {
+                    Some(Binding::Interface(k)) => self.ifaces[k].ty,
+                    _ => {
+                        self.error(
+                            codes::NOT_A_CLASS,
+                            format!("`{}` is not an interface", i.name),
+                            i.span,
+                        );
+                        continue;
+                    }
+                };
+                let members = self.members_of(ty).unwrap_or_default();
+                if let Some(reason) = self.class_mismatch(idx, &members) {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::TYPE_MISMATCH,
+                            format!(
+                                "class `{}` does not implement interface `{}`",
+                                decl.name.name, i.name
+                            ),
+                        )
+                        .with_span(i.span)
+                        .with_note(reason),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Interfaces and itables of the program: every class that matches an
+    /// interface accessed dynamically gets an itable for it.
+    pub(crate) fn finish_ifaces(&mut self) -> (Vec<hir::Iface>, Vec<hir::ITable>) {
+        let mut ifaces = Vec::new();
+        let mut itables = Vec::new();
+        let used = self.used_ifaces.clone();
+        for (k, ty) in used.iter().enumerate() {
+            let members = self.members_of(*ty).unwrap_or_default();
+            ifaces.push(hir::Iface {
+                ty: *ty,
+                fields: members
+                    .fields
+                    .iter()
+                    .map(|(n, t, _)| hir::Field {
+                        name: n.clone(),
+                        ty: *t,
+                    })
+                    .collect(),
+                methods: members.methods.iter().map(|m| m.0.clone()).collect(),
+            });
+            for class in 0..self.classes.len() {
+                if self.classes[class].is_abstract
+                    || self.classes[class].state != ResolveState::Done
+                    || self.class_mismatch(class, &members).is_some()
+                {
+                    continue;
+                }
+                let c = &self.classes[class];
+                itables.push(hir::ITable {
+                    class: hir::ClassId(class as u32),
+                    iface: hir::IfaceId(k as u32),
+                    fields: members
+                        .fields
+                        .iter()
+                        .map(|(n, _, _)| c.field(n).expect("matched").0 as u32)
+                        .collect(),
+                    methods: members
+                        .methods
+                        .iter()
+                        .map(|(n, _, _)| c.method(n).expect("matched").func)
+                        .collect(),
+                });
+            }
+        }
+        (ifaces, itables)
+    }
+}

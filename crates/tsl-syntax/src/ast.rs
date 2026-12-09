@@ -16,6 +16,13 @@ pub struct Module {
 pub enum Item {
     Function(FnDecl),
     Class(ClassDecl),
+    Interface(InterfaceDecl),
+    /// `type Name = Type;`
+    TypeAlias {
+        name: Ident,
+        ty: TypeExpr,
+        span: Span,
+    },
     /// A top-level statement; these run in order when the module is loaded.
     Stmt(Stmt),
 }
@@ -34,6 +41,29 @@ pub struct FnDecl {
     pub body: Block,
     pub exported: bool,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterfaceDecl {
+    pub name: Ident,
+    pub extends: Vec<Ident>,
+    pub members: Vec<MemberSig>,
+    pub span: Span,
+}
+
+/// A member of an interface or object type literal.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MemberSig {
+    Property {
+        name: Ident,
+        ty: TypeExpr,
+        readonly: bool,
+    },
+    Method {
+        name: Ident,
+        params: Vec<Param>,
+        ret: TypeExpr,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,13 +145,17 @@ pub enum TypeExpr {
         args: Vec<TypeExpr>,
         span: Span,
     },
+    /// `{ x: number; f(a: i32): void }`
+    Object(Vec<MemberSig>, Span),
 }
 
 impl TypeExpr {
     pub fn span(&self) -> Span {
         match self {
             TypeExpr::Named(id) => id.span,
-            TypeExpr::Array(_, span) | TypeExpr::Generic { span, .. } => *span,
+            TypeExpr::Array(_, span)
+            | TypeExpr::Generic { span, .. }
+            | TypeExpr::Object(_, span) => *span,
         }
     }
 }
@@ -344,6 +378,8 @@ pub enum ExprKind {
     },
     /// `[a, b, c]`
     Array(Vec<Expr>),
+    /// `{ a: 1, b }`
+    Object(Vec<(Ident, Expr)>),
     This,
     /// `super`, as the callee of `super(...)` or the object of
     /// `super.method(...)`.

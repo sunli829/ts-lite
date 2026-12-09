@@ -66,6 +66,8 @@ pub(crate) struct ClassInfo {
     pub ctor_access: Access,
     pub is_abstract: bool,
     pub state: ResolveState,
+    /// The class of an object literal shape (no declaration).
+    pub anonymous: bool,
 }
 
 impl ClassInfo {
@@ -103,6 +105,7 @@ impl Checker<'_> {
             ctor_access: Access::Public,
             is_abstract: c.is_abstract,
             state: ResolveState::Pending,
+            anonymous: false,
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
     }
@@ -182,13 +185,7 @@ impl Checker<'_> {
                 ),
             }
         }
-        if let Some(i) = decl.implements.first() {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                "`implements` is not implemented yet",
-                i.span,
-            );
-        }
+
         let parent = self.classes[idx].parent;
         let (mut fields, mut methods, mut vtable) = match parent {
             Some(p) => {
@@ -482,6 +479,9 @@ impl Checker<'_> {
     /// classes are resolved) and infers unannotated field types.
     pub(crate) fn check_field_initializers(&mut self) {
         for idx in 0..self.classes.len() {
+            if self.classes[idx].anonymous {
+                continue;
+            }
             let decl = self.class_decl(idx).clone();
             for f in decl.fields.iter().filter(|f| !f.is_static) {
                 let Some(init) = &f.init else {

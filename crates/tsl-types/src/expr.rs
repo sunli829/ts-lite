@@ -77,6 +77,28 @@ impl Checker<'_> {
             e.ty = target;
             return e;
         }
+        if let Some(mismatch) = self.structural_mismatch(e.ty, target) {
+            match mismatch {
+                None => {
+                    // Object references are used as they are; member access
+                    // goes through itables.
+                    let mut e = e;
+                    e.ty = target;
+                    return e;
+                }
+                Some(reason) => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::TYPE_MISMATCH,
+                            format!("expected `{target}`, found `{}`", e.ty),
+                        )
+                        .with_span(e.span)
+                        .with_note(reason),
+                    );
+                    return error_expr(e.span);
+                }
+            }
+        }
         let mut d = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("expected `{target}`, found `{}`", e.ty),
@@ -210,6 +232,7 @@ impl Checker<'_> {
             }
             ast::ExprKind::Call { callee, args } => self.call(ctx, callee, args, span),
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
+            ast::ExprKind::Object(props) => self.object_literal(ctx, props, expected, span),
             ast::ExprKind::This => match ctx.this_class {
                 Some(c) => mk(
                     ExprKind::Load(Place::Local(hir::LocalId(0))),
@@ -242,7 +265,7 @@ impl Checker<'_> {
                 if x.ty == Ty::Error {
                     return error_expr(span);
                 }
-                if self.class_index(x.ty).is_none() {
+                if self.class_index(x.ty).is_none() && !x.ty.is_structural() {
                     self.error(
                         codes::TYPE_MISMATCH,
                         format!("`instanceof` needs an object, found `{}`", x.ty),
@@ -266,6 +289,12 @@ impl Checker<'_> {
                 let obj = self.check_expr(ctx, object, None);
                 if let Some(class) = self.class_index(obj.ty) {
                     return self.field_read(ctx, obj, class, property, span);
+                }
+                if obj.ty.is_structural() {
+                    if let Some(e) = self.iface_field_read(obj, property, span) {
+                        return e;
+                    }
+                    return error_expr(span);
                 }
                 match (obj.ty, property.name.as_str()) {
                     (Ty::Error, _) => error_expr(span),
@@ -393,6 +422,14 @@ impl Checker<'_> {
                 self.error(
                     codes::NOT_IMPLEMENTED,
                     "using a function as a value is not implemented yet",
+                    span,
+                );
+                error_expr(span)
+            }
+            Some(Binding::Interface(_) | Binding::Alias(_)) => {
+                self.error(
+                    codes::UNRESOLVED_NAME,
+                    format!("`{}` is a type, not a value", id.name),
                     span,
                 );
                 error_expr(span)
@@ -542,6 +579,16 @@ impl Checker<'_> {
             return Ok((a, b, t));
         }
         if self.upcasts_to(b.ty, a.ty) {
+            let t = a.ty;
+            let b = self.coerce(b, t);
+            return Ok((a, b, t));
+        }
+        if b.ty.is_structural() && self.structural_mismatch(a.ty, b.ty) == Some(None) {
+            let t = b.ty;
+            let a = self.coerce(a, t);
+            return Ok((a, b, t));
+        }
+        if a.ty.is_structural() && self.structural_mismatch(b.ty, a.ty) == Some(None) {
             let t = a.ty;
             let b = self.coerce(b, t);
             return Ok((a, b, t));
@@ -748,7 +795,13 @@ impl Checker<'_> {
                 }
                 Some((Place::Global(global), read.ty))
             }
-            Some(Binding::Func(_)) | Some(Binding::Host(_)) | Some(Binding::Class(_)) => {
+            Some(
+                Binding::Func(_)
+                | Binding::Host(_)
+                | Binding::Class(_)
+                | Binding::Interface(_)
+                | Binding::Alias(_),
+            ) => {
                 self.error(
                     codes::INVALID_TARGET,
                     format!("cannot assign to `{}`", id.name),
@@ -961,6 +1014,12 @@ impl Checker<'_> {
         if let Some(class) = self.class_index(obj.ty) {
             return self.instance_call(ctx, obj, class, method, args, span);
         }
+        if obj.ty.is_structural() {
+            if let Some(e) = self.iface_call(ctx, obj, method, args, span) {
+                return e;
+            }
+            return error_expr(span);
+        }
         if let Some(elem) = obj.ty.elem() {
             match method.name.as_str() {
                 "push" => {
@@ -1041,6 +1100,14 @@ impl Checker<'_> {
                 let sig = self.hosts[id.0 as usize].clone();
                 let args = self.check_args(ctx, &name.name, &sig.params, args, span);
                 mk(ExprKind::CallHost { host: id, args }, sig.ret, span)
+            }
+            Some(Binding::Interface(_) | Binding::Alias(_)) => {
+                self.error(
+                    codes::NOT_CALLABLE,
+                    format!("`{}` is a type, not a function", name.name),
+                    callee.span,
+                );
+                error_expr(span)
             }
             Some(Binding::Class(_)) => {
                 self.error(
@@ -1380,6 +1447,9 @@ impl Checker<'_> {
         let obj = self.check_expr(ctx, object, None);
         if obj.ty == Ty::Error {
             return None;
+        }
+        if obj.ty.is_structural() {
+            return self.iface_field_place(obj, property).flatten();
         }
         let Some(class) = self.class_index(obj.ty) else {
             self.error(

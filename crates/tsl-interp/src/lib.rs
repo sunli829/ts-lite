@@ -535,6 +535,67 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
             Op::FSet8 { o, off, v } => unsafe { set_field::<u8>(r!(o), off, r!(v) as u8) },
             Op::FSet32 { o, off, v } => unsafe { set_field::<u32>(r!(o), off, r!(v) as u32) },
             Op::FSet64 { o, off, v } => unsafe { set_field::<u64>(r!(o), off, r!(v)) },
+            Op::IGet {
+                d,
+                o,
+                iface,
+                member,
+            } => {
+                let obj = r!(o);
+                let Some(t) = itable(prog, obj, first_class, iface) else {
+                    fail!(no_itable());
+                };
+                let (off, size, is_ref) = t.fields[member as usize];
+                // SAFETY: the itable gives a field of the object's class.
+                let v = unsafe {
+                    match size {
+                        1 => field::<u8>(obj, off) as Raw,
+                        4 => field::<u32>(obj, off) as Raw,
+                        _ => field::<u64>(obj, off),
+                    }
+                };
+                if is_ref && v == 0 {
+                    fail!(RuntimeError::new(
+                        ErrorKind::TypeError,
+                        "a field was read before it was initialized"
+                    ));
+                }
+                r!(d) = v;
+            }
+            Op::ISet {
+                o,
+                iface,
+                member,
+                v,
+            } => {
+                let obj = r!(o);
+                let Some(t) = itable(prog, obj, first_class, iface) else {
+                    fail!(no_itable());
+                };
+                let (off, size, _) = t.fields[member as usize];
+                let value = r!(v);
+                // SAFETY: as above.
+                unsafe {
+                    match size {
+                        1 => set_field::<u8>(obj, off, value as u8),
+                        4 => set_field::<u32>(obj, off, value as u32),
+                        _ => set_field::<u64>(obj, off, value),
+                    }
+                }
+            }
+            Op::ICall {
+                d,
+                iface,
+                method,
+                args,
+            } => {
+                let receiver = r!(func.arg_pool[args as usize]);
+                let Some(t) = itable(prog, receiver, first_class, iface) else {
+                    fail!(no_itable());
+                };
+                let callee = t.methods[method as usize];
+                enter!(d, callee, args)
+            }
             Op::InstOf { d, o, class } => {
                 // SAFETY: as above.
                 let mut c = Some(unsafe { type_id_of(r!(o)) } - first_class);
@@ -615,6 +676,23 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
             )),
         }
     }
+}
+
+/// The itable of the object's class for interface `iface`.
+fn itable(prog: &Program, obj: Raw, first_class: u32, iface: u16) -> Option<&tsl_bytecode::ITable> {
+    // SAFETY: interface registers hold live objects.
+    let class = unsafe { type_id_of(obj) }.checked_sub(first_class)?;
+    let i = *prog
+        .itable_index
+        .get((class * prog.n_ifaces + iface as u32) as usize)?;
+    prog.itables.get(i as usize)
+}
+
+fn no_itable() -> RuntimeError {
+    RuntimeError::new(
+        ErrorKind::InternalError,
+        "object does not implement the interface",
+    )
 }
 
 /// # Safety

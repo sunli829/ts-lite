@@ -38,6 +38,11 @@ pub enum TyKind {
     /// An instance of a class, identified by a process-wide unique id
     /// (see [`Ty::new_class`]).
     Class(ClassUid),
+    /// A declared interface (see [`Ty::new_interface`]); compatibility
+    /// with it is structural.
+    Interface(ClassUid),
+    /// An object type literal: properties sorted by name. Structural.
+    Object(Vec<(String, Ty)>),
 }
 
 /// Process-wide unique identity of a class declaration.
@@ -123,6 +128,28 @@ impl Ty {
         Ty::intern(TyKind::Class(uid))
     }
 
+    /// Creates the type of a newly declared interface.
+    pub fn new_interface(name: &str) -> Ty {
+        let uid = {
+            let mut w = interner().write().expect("type interner");
+            w.class_names.push(name.to_string());
+            ClassUid(w.class_names.len() as u32 - 1)
+        };
+        Ty::intern(TyKind::Interface(uid))
+    }
+
+    /// An object type with the given properties (any order).
+    pub fn object(mut fields: Vec<(String, Ty)>) -> Ty {
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        Ty::intern(TyKind::Object(fields))
+    }
+
+    /// Whether compatibility with this type is structural (interfaces and
+    /// object types).
+    pub fn is_structural(self) -> bool {
+        matches!(self.kind(), TyKind::Interface(_) | TyKind::Object(_))
+    }
+
     /// The class of a class type.
     pub fn class(self) -> Option<ClassUid> {
         match self.kind() {
@@ -157,7 +184,11 @@ impl Ty {
 
     /// Whether values of this type are references to heap objects.
     pub fn is_reference(self) -> bool {
-        self == Ty::Str || matches!(self.kind(), TyKind::Array(_) | TyKind::Class(_))
+        self == Ty::Str
+            || matches!(
+                self.kind(),
+                TyKind::Array(_) | TyKind::Class(_) | TyKind::Interface(_) | TyKind::Object(_)
+            )
     }
 
     /// Whether values of this type can be stored in variables, passed and
@@ -201,10 +232,20 @@ impl fmt::Display for Ty {
             TyKind::Never => f.write_str("never"),
             TyKind::Error => f.write_str("{error}"),
             TyKind::Array(e) => write!(f, "{e}[]"),
-            TyKind::Class(c) => {
+            TyKind::Class(c) | TyKind::Interface(c) => {
                 let name =
                     interner().read().expect("type interner").class_names[c.0 as usize].clone();
                 f.write_str(&name)
+            }
+            TyKind::Object(fields) => {
+                f.write_str("{ ")?;
+                for (i, (name, ty)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("; ")?;
+                    }
+                    write!(f, "{name}: {ty}")?;
+                }
+                f.write_str(" }")
             }
         }
     }
@@ -235,5 +276,10 @@ mod tests {
         assert_ne!(c1, c2, "each declaration is a distinct class");
         assert_eq!(c1.to_string(), "Point");
         assert!(c1.is_reference());
+        let o1 = Ty::object(vec![("y".into(), Ty::Str), ("x".into(), Ty::F64)]);
+        let o2 = Ty::object(vec![("x".into(), Ty::F64), ("y".into(), Ty::Str)]);
+        assert_eq!(o1, o2, "object types are structural");
+        assert_eq!(o1.to_string(), "{ x: number; y: string }");
+        assert!(o1.is_structural() && Ty::new_interface("I").is_structural());
     }
 }

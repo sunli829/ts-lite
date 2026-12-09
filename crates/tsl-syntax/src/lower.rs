@@ -89,9 +89,29 @@ impl Lowerer {
                         items.push(Item::Class(c));
                     }
                 }
+                o::Declaration::TSInterfaceDeclaration(d) => {
+                    if let Some(i) = self.interface(d) {
+                        items.push(Item::Interface(i));
+                    }
+                }
+                o::Declaration::TSTypeAliasDeclaration(d) => {
+                    if let Some(a) = self.type_alias(d) {
+                        items.push(a);
+                    }
+                }
                 other => self.not_implemented("exporting this declaration", other.span()),
             },
             o::Statement::ImportDeclaration(i) => self.not_implemented("`import`", i.span),
+            o::Statement::TSInterfaceDeclaration(d) => {
+                if let Some(i) = self.interface(d) {
+                    items.push(Item::Interface(i));
+                }
+            }
+            o::Statement::TSTypeAliasDeclaration(d) => {
+                if let Some(a) = self.type_alias(d) {
+                    items.push(a);
+                }
+            }
             _ => {
                 let mut out = Vec::new();
                 self.stmt_into(stmt, &mut out);
@@ -200,6 +220,105 @@ impl Lowerer {
                 },
                 property,
             });
+        }
+        Some(out)
+    }
+
+    fn interface(&mut self, d: &o::TSInterfaceDeclaration<'_>) -> Option<InterfaceDecl> {
+        if d.type_parameters.is_some() {
+            self.not_implemented("generic interfaces", d.span);
+            return None;
+        }
+        let mut extends = Vec::new();
+        for h in &d.extends {
+            match &h.type_name {
+                o::TSTypeName::IdentifierReference(r) if h.type_arguments.is_none() => {
+                    extends.push(self.ident(r.name.as_str(), r.span))
+                }
+                _ => {
+                    self.not_implemented("this `extends` clause", h.span);
+                    return None;
+                }
+            }
+        }
+        let members = self.member_sigs(&d.body.body)?;
+        Some(InterfaceDecl {
+            name: self.ident(d.id.name.as_str(), d.id.span),
+            extends,
+            members,
+            span: self.span(d.span),
+        })
+    }
+
+    fn type_alias(&mut self, d: &o::TSTypeAliasDeclaration<'_>) -> Option<Item> {
+        if d.type_parameters.is_some() {
+            self.not_implemented("generic type aliases", d.span);
+            return None;
+        }
+        let ty = self.type_expr(&d.type_annotation)?;
+        Some(Item::TypeAlias {
+            name: self.ident(d.id.name.as_str(), d.id.span),
+            ty,
+            span: self.span(d.span),
+        })
+    }
+
+    fn member_sigs(&mut self, sigs: &[o::TSSignature<'_>]) -> Option<Vec<MemberSig>> {
+        let mut out = Vec::new();
+        for sig in sigs {
+            match sig {
+                o::TSSignature::TSPropertySignature(p) => {
+                    if p.optional {
+                        self.not_implemented("optional properties", p.span);
+                        return None;
+                    }
+                    let name = self.property_key(&p.key)?;
+                    let Some(t) = &p.type_annotation else {
+                        self.unsupported(
+                            codes::IMPLICIT_ANY,
+                            "a property needs a type annotation",
+                            "implicit `any` is not supported; write the type",
+                            p.span,
+                        );
+                        return None;
+                    };
+                    let ty = self.type_expr(&t.type_annotation)?;
+                    out.push(MemberSig::Property {
+                        name,
+                        ty,
+                        readonly: p.readonly,
+                    });
+                }
+                o::TSSignature::TSMethodSignature(m) => {
+                    if m.optional
+                        || m.type_parameters.is_some()
+                        || m.kind != o::TSMethodSignatureKind::Method
+                    {
+                        self.not_implemented(
+                            "optional, generic, getter or setter method signatures",
+                            m.span,
+                        );
+                        return None;
+                    }
+                    let name = self.property_key(&m.key)?;
+                    let params = self.params(&m.params)?;
+                    let Some(ret) = &m.return_type else {
+                        self.unsupported(
+                            codes::IMPLICIT_ANY,
+                            "a method signature needs a return type",
+                            "write the return type, e.g. `: void`",
+                            m.span,
+                        );
+                        return None;
+                    };
+                    let ret = self.type_expr(&ret.type_annotation)?;
+                    out.push(MemberSig::Method { name, params, ret });
+                }
+                other => {
+                    self.not_implemented("this kind of member signature", other.span());
+                    return None;
+                }
+            }
         }
         Some(out)
     }
@@ -473,6 +592,10 @@ impl Lowerer {
                 }
             }
             o::TSType::TSParenthesizedType(p) => self.type_expr(&p.type_annotation),
+            o::TSType::TSTypeLiteral(l) => {
+                let members = self.member_sigs(&l.members)?;
+                Some(TypeExpr::Object(members, self.span(l.span)))
+            }
             other => {
                 self.not_implemented("this kind of type", other.span());
                 None
@@ -1129,8 +1252,25 @@ impl Lowerer {
                 ExprKind::Array(items)
             }
             o::Expression::ObjectExpression(a) => {
-                self.not_implemented("object literals", a.span);
-                return None;
+                let mut props = Vec::new();
+                for p in &a.properties {
+                    match p {
+                        o::ObjectPropertyKind::ObjectProperty(p) => {
+                            let name = self.property_key(&p.key)?;
+                            let value = self.expr(&p.value)?;
+                            props.push((name, value));
+                        }
+                        o::ObjectPropertyKind::MethodProperty(m) => {
+                            self.not_implemented("methods in object literals", m.span);
+                            return None;
+                        }
+                        o::ObjectPropertyKind::SpreadProperty(s) => {
+                            self.not_implemented("spread in object literals", s.span);
+                            return None;
+                        }
+                    }
+                }
+                ExprKind::Object(props)
             }
             o::Expression::BigIntLiteral(b) => {
                 self.not_implemented("`bigint`", b.span);

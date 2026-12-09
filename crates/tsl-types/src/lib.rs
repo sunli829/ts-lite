@@ -7,10 +7,12 @@
 
 mod class;
 mod expr;
+mod iface;
 
 use std::collections::HashMap;
 
 use class::ClassInfo;
+use iface::IfaceInfo;
 use tsl_diagnostics::{codes, Diagnostic, Diagnostics, Span};
 use tsl_hir::{self as hir, FuncId, GlobalId, HostFnId, HostSig, LabelId, LocalId, Ty};
 use tsl_syntax::ast;
@@ -21,6 +23,7 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     let mut c = Checker::new(module, hosts);
     c.collect();
     c.check_field_initializers();
+    c.check_implements();
     c.check_init();
     for i in 0..c.funcs.len() {
         c.ensure_checked(FuncId(i as u32), None);
@@ -44,6 +47,10 @@ enum Binding {
     Host(HostFnId),
     /// Index into `Checker::classes`.
     Class(usize),
+    /// Index into `Checker::ifaces`.
+    Interface(usize),
+    /// A type alias (module item index).
+    Alias(usize),
 }
 
 /// Where a function's body comes from.
@@ -95,6 +102,14 @@ struct Checker<'a> {
     diags: Diagnostics,
     funcs: Vec<FuncInfo>,
     classes: Vec<ClassInfo>,
+    ifaces: Vec<IfaceInfo>,
+    /// Resolved type aliases by module item index.
+    aliases: HashMap<usize, Ty>,
+    resolving_aliases: Vec<usize>,
+    /// Interface-like types accessed dynamically (`hir::IfaceId` order).
+    used_ifaces: Vec<Ty>,
+    /// Anonymous classes of object literal shapes.
+    shape_classes: HashMap<Ty, usize>,
     globals: Vec<GlobalInfo>,
     module_scope: HashMap<String, Binding>,
     init: Option<hir::Function>,
@@ -172,6 +187,11 @@ impl<'a> Checker<'a> {
             diags: Diagnostics::new(),
             funcs: Vec::new(),
             classes: Vec::new(),
+            ifaces: Vec::new(),
+            aliases: HashMap::new(),
+            resolving_aliases: Vec::new(),
+            used_ifaces: Vec::new(),
+            shape_classes: HashMap::new(),
             globals: Vec::new(),
             module_scope: HashMap::new(),
             init: None,
@@ -194,6 +214,7 @@ impl<'a> Checker<'a> {
         let id = match t {
             ast::TypeExpr::Named(id) => id,
             ast::TypeExpr::Array(elem, _) => return self.array_type(elem),
+            ast::TypeExpr::Object(members, span) => return self.object_type(members, *span),
             ast::TypeExpr::Generic { name, args, span } => {
                 if name.name == "Array" && args.len() == 1 {
                     return self.array_type(&args[0]);
@@ -216,11 +237,18 @@ impl<'a> Checker<'a> {
             "string" => Ty::Str,
             "void" => Ty::Void,
             "never" => Ty::Never,
-            other if matches!(self.module_scope.get(other), Some(Binding::Class(_))) => {
-                let Some(Binding::Class(c)) = self.module_scope.get(other).copied() else {
-                    unreachable!()
-                };
-                self.classes[c].ty
+            other
+                if matches!(
+                    self.module_scope.get(other),
+                    Some(Binding::Class(_) | Binding::Interface(_) | Binding::Alias(_))
+                ) =>
+            {
+                match self.module_scope.get(other).copied() {
+                    Some(Binding::Class(c)) => self.classes[c].ty,
+                    Some(Binding::Interface(i)) => self.ifaces[i].ty,
+                    Some(Binding::Alias(item)) => self.resolve_alias(id, item),
+                    _ => unreachable!(),
+                }
             }
             other => {
                 self.error(
@@ -257,8 +285,13 @@ impl<'a> Checker<'a> {
         }
         let module = self.module;
         for (index, item) in module.items.iter().enumerate() {
-            if let ast::Item::Class(c) = item {
-                self.declare_class(index, c);
+            match item {
+                ast::Item::Class(c) => self.declare_class(index, c),
+                ast::Item::Interface(d) => self.declare_interface(d),
+                ast::Item::TypeAlias { name, .. } => {
+                    self.declare_module_name(name, Binding::Alias(index))
+                }
+                _ => {}
             }
         }
         for (index, item) in module.items.iter().enumerate() {
@@ -297,7 +330,7 @@ impl<'a> Checker<'a> {
                     });
                     self.declare_module_name(&f.name, Binding::Func(id));
                 }
-                ast::Item::Class(_) => {}
+                ast::Item::Class(_) | ast::Item::Interface(_) | ast::Item::TypeAlias { .. } => {}
                 ast::Item::Stmt(ast::Stmt {
                     kind: ast::StmtKind::Let { kind, name, ty, .. },
                     span,
@@ -322,6 +355,14 @@ impl<'a> Checker<'a> {
         }
         for c in 0..self.classes.len() {
             self.resolve_class(c);
+        }
+        for i in 0..self.ifaces.len() {
+            self.resolve_interface(i);
+        }
+        for (index, item) in module.items.iter().enumerate() {
+            if let ast::Item::TypeAlias { name, .. } = item {
+                self.resolve_alias(name, index);
+            }
         }
     }
 
@@ -1073,6 +1114,7 @@ impl<'a> Checker<'a> {
     }
 
     fn finish(mut self) -> hir::Program {
+        let (ifaces, itables) = self.finish_ifaces();
         let mut funcs: Vec<hir::Function> = Vec::new();
         let mut exports = Vec::new();
         for (i, info) in self.funcs.iter_mut().enumerate() {
@@ -1096,6 +1138,8 @@ impl<'a> Checker<'a> {
         hir::Program {
             funcs,
             classes: self.finish_classes(),
+            ifaces,
+            itables,
             globals: self
                 .globals
                 .iter()

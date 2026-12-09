@@ -24,6 +24,29 @@ pub struct HostFnId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LabelId(pub u32);
 
+/// Index of an interface-like type in [`Program::ifaces`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IfaceId(pub u32);
+
+/// An interface-like type (declared interface or object type) that is
+/// accessed dynamically somewhere in the program.
+#[derive(Debug, Clone)]
+pub struct Iface {
+    pub ty: Ty,
+    pub fields: Vec<Field>,
+    pub methods: Vec<String>,
+}
+
+/// How objects of `class` implement `iface`: the class field index of
+/// each interface field and the implementation of each method.
+#[derive(Debug, Clone)]
+pub struct ITable {
+    pub class: ClassId,
+    pub iface: IfaceId,
+    pub fields: Vec<u32>,
+    pub methods: Vec<FuncId>,
+}
+
 /// Index of a class in [`Program::classes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassId(pub u32);
@@ -60,6 +83,8 @@ pub struct HostSig {
 pub struct Program {
     pub funcs: Vec<Function>,
     pub classes: Vec<Class>,
+    pub ifaces: Vec<Iface>,
+    pub itables: Vec<ITable>,
     pub globals: Vec<Global>,
     /// Runs the module's top-level statements.
     pub init: FuncId,
@@ -194,6 +219,13 @@ pub enum Place {
         object: Box<Expr>,
         class: ClassId,
         field: u32,
+    },
+    /// Field `member` of interface `iface`, found through the itable of
+    /// the object's class.
+    IfaceField {
+        object: Box<Expr>,
+        iface: IfaceId,
+        member: u32,
     },
 }
 
@@ -343,6 +375,18 @@ pub enum ExprKind {
     InstanceOf {
         expr: Box<Expr>,
         class: ClassId,
+    },
+    /// Calls method `method` of interface `iface` on `args[0]`.
+    CallIface {
+        iface: IfaceId,
+        method: u32,
+        args: Vec<Expr>,
+    },
+    /// An object literal: a new object of (anonymous) class `class`; the
+    /// values, with their class field index, in source order.
+    ObjectLit {
+        class: ClassId,
+        fields: Vec<(u32, Expr)>,
     },
     /// The byte at `index` of a `string` (a `u8`). `index` is an `i32` or
     /// a `number`; a non-integer or out-of-range index is a `RangeError`.

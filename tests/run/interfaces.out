@@ -1,0 +1,13 @@
+sq: 4
+circle: 3
+named sq
+len2 5 34
+p.x 10
+p3 as a point 5, z 3
+order ba a=2 b=1
+vec2 25
+pairs 3 b
+line 9
+eq true false
+instanceof true false
+acc 2000

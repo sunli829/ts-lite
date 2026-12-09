@@ -310,6 +310,27 @@ pub enum Inst {
         object: Var,
         class: u32,
     },
+    /// Reads field `member` of interface `iface` through the itable of the
+    /// object's class.
+    IfaceGet {
+        dst: Var,
+        object: Var,
+        iface: u32,
+        member: u32,
+    },
+    IfaceSet {
+        object: Var,
+        iface: u32,
+        member: u32,
+        value: Var,
+    },
+    /// Calls method `method` of interface `iface` on `args[0]`.
+    CallIface {
+        dst: Option<Var>,
+        iface: u32,
+        method: u32,
+        args: Vec<Var>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -342,6 +363,16 @@ pub struct Function {
     pub blocks: Vec<Block>,
 }
 
+/// How objects of `class` implement interface `iface`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ITable {
+    pub class: u32,
+    pub iface: u32,
+    /// Offset and representation of each interface field in the class.
+    pub fields: Vec<(u32, ElemKind)>,
+    pub methods: Vec<FuncId>,
+}
+
 /// The memory layout and dispatch table of a class.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassLayout {
@@ -368,6 +399,8 @@ pub struct HostSig {
 pub struct Program {
     pub funcs: Vec<Function>,
     pub classes: Vec<ClassLayout>,
+    pub n_ifaces: u32,
+    pub itables: Vec<ITable>,
     pub globals: Vec<MTy>,
     pub strings: Vec<String>,
     pub init: FuncId,

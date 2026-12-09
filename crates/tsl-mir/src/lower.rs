@@ -100,6 +100,12 @@ enum PlaceRef {
         elem: ElemKind,
         ty: MTy,
     },
+    IfaceField {
+        object: Var,
+        iface: u32,
+        member: u32,
+        ty: MTy,
+    },
     Elem {
         array: Var,
         index: Var,
@@ -117,9 +123,25 @@ pub fn lower_program(prog: &hir::Program) -> Program {
         .iter()
         .map(|f| FnBuilder::new(prog, &classes, &mut strings, f).build(f))
         .collect();
+    let itables = prog
+        .itables
+        .iter()
+        .map(|t| ITable {
+            class: t.class.0,
+            iface: t.iface.0,
+            fields: t
+                .fields
+                .iter()
+                .map(|&f| classes[t.class.0 as usize].fields[f as usize])
+                .collect(),
+            methods: t.methods.iter().map(|f| FuncId(f.0)).collect(),
+        })
+        .collect();
     Program {
         funcs,
         classes,
+        n_ifaces: prog.ifaces.len() as u32,
+        itables,
         globals: prog
             .globals
             .iter()
@@ -692,6 +714,41 @@ impl<'a> FnBuilder<'a> {
                 });
                 Some(dst)
             }
+            ExprKind::CallIface {
+                iface,
+                method,
+                args,
+            } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let args = self.operands(&refs);
+                let dst = ty.map(|t| self.new_var(t));
+                self.emit(Inst::CallIface {
+                    dst,
+                    iface: iface.0,
+                    method: *method,
+                    args,
+                });
+                dst
+            }
+            ExprKind::ObjectLit { class, fields } => {
+                let refs: Vec<&hir::Expr> = fields.iter().map(|(_, e)| e).collect();
+                let vs = self.operands(&refs);
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::NewObject {
+                    dst,
+                    class: class.0,
+                });
+                for ((field, _), v) in fields.iter().zip(vs) {
+                    let (offset, elem) = self.classes[class.0 as usize].fields[*field as usize];
+                    self.emit(Inst::FieldSet {
+                        object: dst,
+                        offset,
+                        value: v,
+                        elem,
+                    });
+                }
+                Some(dst)
+            }
             ExprKind::ArrayPop(a) => {
                 let elem = elem_kind(a.ty.elem().expect("array type"));
                 let array = self.expr(a).expect("array value");
@@ -749,6 +806,19 @@ impl<'a> FnBuilder<'a> {
                     ty: m,
                 }
             }
+            Place::IfaceField {
+                object,
+                iface,
+                member,
+            } => {
+                let object = self.expr(object).expect("object value");
+                PlaceRef::IfaceField {
+                    object,
+                    iface: iface.0,
+                    member: *member,
+                    ty: m,
+                }
+            }
         }
     }
 
@@ -801,6 +871,21 @@ impl<'a> FnBuilder<'a> {
                 });
                 dst
             }
+            PlaceRef::IfaceField {
+                object,
+                iface,
+                member,
+                ty,
+            } => {
+                let dst = self.new_var(ty);
+                self.emit(Inst::IfaceGet {
+                    dst,
+                    object,
+                    iface,
+                    member,
+                });
+                dst
+            }
         }
     }
 
@@ -826,6 +911,17 @@ impl<'a> FnBuilder<'a> {
                 offset,
                 value: v,
                 elem,
+            }),
+            PlaceRef::IfaceField {
+                object,
+                iface,
+                member,
+                ..
+            } => self.emit(Inst::IfaceSet {
+                object,
+                iface,
+                member,
+                value: v,
             }),
         }
     }
@@ -969,7 +1065,11 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         ExprKind::Load(Place::Elem { array, index }) => {
             has_side_effects(array) || has_side_effects(index)
         }
-        ExprKind::Load(Place::Field { object, .. }) => has_side_effects(object),
+        ExprKind::Load(Place::Field { object, .. } | Place::IfaceField { object, .. }) => {
+            has_side_effects(object)
+        }
+        ExprKind::CallIface { .. } => true,
+        ExprKind::ObjectLit { fields, .. } => fields.iter().any(|(_, e)| has_side_effects(e)),
         ExprKind::New { .. } | ExprKind::CallVirtual { .. } => true,
         ExprKind::InstanceOf { expr, .. } => has_side_effects(expr),
         ExprKind::Assign { .. }

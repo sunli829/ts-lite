@@ -464,6 +464,25 @@ pub enum Op {
         o: Reg,
         class: u32,
     },
+    /// Interface field access through the itable of the object's class.
+    IGet {
+        d: Reg,
+        o: Reg,
+        iface: u16,
+        member: u16,
+    },
+    ISet {
+        o: Reg,
+        iface: u16,
+        member: u16,
+        v: Reg,
+    },
+    ICall {
+        d: Reg,
+        iface: u16,
+        method: u16,
+        args: u32,
+    },
     /// Concatenates `n` string registers listed in the argument pool.
     Concat {
         d: Reg,
@@ -524,6 +543,14 @@ pub struct Function {
     pub ptr_regs: Vec<Reg>,
 }
 
+/// How a class implements an interface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ITable {
+    /// Offset, size in bytes and "is a reference" of each field.
+    pub fields: Vec<(u16, u8, bool)>,
+    pub methods: Vec<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Class {
     pub name: String,
@@ -544,6 +571,11 @@ pub struct HostSig {
 pub struct Program {
     pub funcs: Vec<Function>,
     pub classes: Vec<Class>,
+    pub n_ifaces: u32,
+    pub itables: Vec<ITable>,
+    /// `itable_index[class * n_ifaces + iface]`: index into `itables`, or
+    /// `u32::MAX` when the class does not implement the interface.
+    pub itable_index: Vec<u32>,
     /// 64-bit constants as raw bits.
     pub consts: Vec<u64>,
     pub strings: Vec<String>,
