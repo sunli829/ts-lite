@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use cranelift_codegen::ir::{
     self,
     condcodes::{FloatCC, IntCC},
-    types, BlockArg, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind, Value,
+    types, AbiParam, BlockArg, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind,
+    Value,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::JITModule;
@@ -24,7 +25,7 @@ use tsl_mir::{
 };
 use tsl_runtime::native::{ctx_offset, fail, pending, type_test as tt, Helper};
 
-use crate::{clif_ty, Helpers};
+use crate::{clif_ty, sig_code, Helpers};
 
 const NO_ARGS: &[BlockArg] = &[];
 
@@ -182,6 +183,150 @@ impl Ctx<'_, '_> {
         if let Some(d) = dst {
             self.set_raw(d, r);
         }
+    }
+
+    /// The class index of object `obj` (clamped to 0) and whether it is a
+    /// class instance.
+    fn class_of(&mut self, obj: Value) -> (Value, Value) {
+        let ctx = self.ctx;
+        let tid = self.b.ins().load(types::I32, mem(), obj, 0);
+        let first = self
+            .b
+            .ins()
+            .load(types::I32, mem(), ctx, ctx_offset::FIRST_CLASS);
+        let n = self
+            .b
+            .ins()
+            .load(types::I32, mem(), ctx, ctx_offset::N_CLASSES);
+        let class = self.b.ins().isub(tid, first);
+        let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, class, n);
+        let zero = self.i32c(0);
+        let class = self.b.ins().select(ok, class, zero);
+        (class, ok)
+    }
+
+    /// `table[i]` from the `u32` table at context offset `off` when `ok`,
+    /// otherwise `u32::MAX`. `i` must be in bounds either way (it is
+    /// computed from a clamped class index).
+    fn table_func(&mut self, off: i32, i: Value, ok: Value) -> Value {
+        let table = self.b.ins().load(types::I64, mem(), self.ctx, off);
+        let wide = self.b.ins().uextend(types::I64, i);
+        let byte = self.b.ins().ishl_imm_u(wide, 2);
+        let addr = self.b.ins().iadd(table, byte);
+        let func = self.b.ins().load(types::I32, mem(), addr, 0);
+        let none = self.i32c(-1);
+        self.b.ins().select(ok, func, none)
+    }
+
+    /// Calls function `func` (`u32::MAX`: unknown) through its entry point
+    /// when it is compiled; otherwise calls helper `h`, which compiles it
+    /// lazily or interprets it, and reports errors.
+    fn call_dispatch(
+        &mut self,
+        func: Value,
+        h: Helper,
+        leading: &[Value],
+        args: &[mir::Var],
+        dst: Option<mir::Var>,
+    ) {
+        let ctx = self.ctx;
+        let addr = self.raw_array(args);
+        let check = self.b.create_block();
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(fast, types::I64);
+        let unknown = self.b.ins().icmp_imm_s(IntCC::Equal, func, -1);
+        self.b.ins().brif(unknown, slow, NO_ARGS, check, NO_ARGS);
+
+        self.b.switch_to_block(check);
+        let entries = self
+            .b
+            .ins()
+            .load(types::I64, mem(), ctx, ctx_offset::ENTRIES);
+        let wide = self.b.ins().uextend(types::I64, func);
+        let byte = self.b.ins().ishl_imm_u(wide, 3);
+        let at = self.b.ins().iadd(entries, byte);
+        let entry = self.b.ins().load(types::I64, mem(), at, 0);
+        let missing = self.b.ins().icmp_imm_s(IntCC::Equal, entry, 0);
+        // The callee's own calling convention when the signatures agree.
+        let params: Vec<types::Type> = args.iter().map(|a| clif_ty(self.ty(*a))).collect();
+        let ret = dst.map(|d| clif_ty(self.ty(d)));
+        let code = sig_code(&params, ret);
+        if code != 0 {
+            let same = self.b.create_block();
+            let direct = self.b.create_block();
+            self.b.ins().brif(missing, slow, NO_ARGS, same, NO_ARGS);
+            self.b.switch_to_block(same);
+            let sigs = self.b.ins().load(types::I64, mem(), ctx, ctx_offset::SIGS);
+            let wide4 = self.b.ins().ishl_imm_u(wide, 2);
+            let at4 = self.b.ins().iadd(sigs, wide4);
+            let callee = self.b.ins().load(types::I32, mem(), at4, 0);
+            let matches = self.b.ins().icmp_imm_u(IntCC::Equal, callee, code as i64);
+            self.b
+                .ins()
+                .brif(matches, direct, NO_ARGS, fast, &[BlockArg::Value(entry)]);
+
+            self.b.switch_to_block(direct);
+            let table = self
+                .b
+                .ins()
+                .load(types::I64, mem(), ctx, ctx_offset::DIRECT);
+            let at = self.b.ins().iadd(table, byte);
+            let code_ptr = self.b.ins().load(types::I64, mem(), at, 0);
+            let mut sig = Signature::new(self.m.isa().default_call_conv());
+            sig.params.push(AbiParam::new(types::I64));
+            for p in &params {
+                sig.params.push(AbiParam::new(*p));
+            }
+            if let Some(r) = ret {
+                sig.returns.push(AbiParam::new(r));
+            }
+            let sig = self.b.import_signature(sig);
+            let mut vals = vec![ctx];
+            for a in args {
+                vals.push(self.get(*a));
+            }
+            let call = self.b.ins().call_indirect(sig, code_ptr, &vals);
+            let r = self.b.inst_results(call).first().copied();
+            if let (Some(d), Some(r)) = (dst, r) {
+                self.set(d, r);
+            }
+            self.b.ins().jump(join, NO_ARGS);
+        } else {
+            self.b
+                .ins()
+                .brif(missing, slow, NO_ARGS, fast, &[BlockArg::Value(entry)]);
+        }
+
+        self.b.switch_to_block(fast);
+        let entry = self.b.block_params(fast)[0];
+        let mut sig = Signature::new(self.m.isa().default_call_conv());
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let sig = self.b.import_signature(sig);
+        let call = self.b.ins().call_indirect(sig, entry, &[ctx, addr]);
+        let r = self.b.inst_results(call)[0];
+        if let Some(d) = dst {
+            self.set_raw(d, r);
+        }
+        self.b.ins().jump(join, NO_ARGS);
+
+        self.b.switch_to_block(slow);
+        let n = self.i32c(args.len() as i64);
+        let mut vals = vec![ctx];
+        vals.extend_from_slice(leading);
+        vals.push(addr);
+        vals.push(n);
+        let r = self.rt1(h, &vals);
+        if let Some(d) = dst {
+            self.set_raw(d, r);
+        }
+        self.b.ins().jump(join, NO_ARGS);
+
+        self.b.switch_to_block(join);
+        self.check_pending();
     }
 
     /// Records a pending error and continues at the error target.
@@ -355,12 +500,13 @@ pub(crate) fn function(
         };
         b.def_var(*v, x);
     }
+    let leaf = !helpers.limits && is_leaf(f);
     let mut n_roots: i32 = 0;
     let slots: Vec<Option<i32>> = f
         .vars
         .iter()
         .map(|t| {
-            t.is_ref().then(|| {
+            (t.is_ref() && !leaf).then(|| {
                 n_roots += 1;
                 (n_roots - 1) * 8
             })
@@ -401,13 +547,16 @@ pub(crate) fn function(
         c.ftop = Some(ftop);
     }
 
-    // Stack overflow checks.
-    let sp = c.b.ins().get_stack_pointer(types::I64);
-    let limit =
-        c.b.ins()
-            .load(types::I64, mem(), ctx, ctx_offset::STACK_LIMIT);
-    let low = c.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
-    c.fail_if(low, pending::STACK_OVERFLOW);
+    // Stack overflow checks (a leaf's frame and the helpers it may call to
+    // report errors fit in the red zone below the limit).
+    if !leaf {
+        let sp = c.b.ins().get_stack_pointer(types::I64);
+        let limit =
+            c.b.ins()
+                .load(types::I64, mem(), ctx, ctx_offset::STACK_LIMIT);
+        let low = c.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
+        c.fail_if(low, pending::STACK_OVERFLOW);
+    }
     if let Some(top) = top {
         let cap =
             c.b.ins()
@@ -1078,8 +1227,17 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             c.fail_call(is_null, Helper::Fail, &[ctx, what]);
         }
         Inst::CallVirtual { dst, slot, args } => {
+            // vtables[class * vt_stride + slot]
+            let obj = c.get_raw(args[0]);
+            let (class, ok) = c.class_of(obj);
+            let stride =
+                c.b.ins()
+                    .load(types::I32, mem(), ctx, ctx_offset::VT_STRIDE);
+            let row = c.b.ins().imul(class, stride);
+            let i = c.b.ins().iadd_imm_s(row, *slot as i64);
+            let func = c.table_func(ctx_offset::VTABLES, i, ok);
             let k = c.i32c(*slot as i64);
-            c.call_through(Helper::CallVirtual, &[k], args, *dst);
+            c.call_dispatch(func, Helper::CallVirtual, &[k], args, *dst);
         }
         Inst::CallIface {
             dst,
@@ -1087,12 +1245,26 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             method,
             args,
         } => {
-            let i = c.i32c(*iface as i64);
+            // itables[(class * n_ifaces + iface) * it_stride + method]
+            let obj = c.get_raw(args[0]);
+            let (class, ok) = c.class_of(obj);
+            let n = c.b.ins().load(types::I32, mem(), ctx, ctx_offset::N_IFACES);
+            let row = c.b.ins().imul(class, n);
+            let row = c.b.ins().iadd_imm_s(row, *iface as i64);
+            let stride =
+                c.b.ins()
+                    .load(types::I32, mem(), ctx, ctx_offset::IT_STRIDE);
+            let row = c.b.ins().imul(row, stride);
+            let i = c.b.ins().iadd_imm_s(row, *method as i64);
+            let func = c.table_func(ctx_offset::ITABLES, i, ok);
+            let iv = c.i32c(*iface as i64);
             let m = c.i32c(*method as i64);
-            c.call_through(Helper::CallIface, &[i, m], args, *dst);
+            c.call_dispatch(func, Helper::CallIface, &[iv, m], args, *dst);
         }
         Inst::CallClosure { dst, args } => {
-            c.call_through(Helper::CallClosure, &[], args, *dst);
+            let closure = c.get_raw(args[0]);
+            let func = c.b.ins().load(types::I32, mem(), closure, AUX);
+            c.call_dispatch(func, Helper::CallClosure, &[], args, *dst);
         }
         Inst::NewClosure {
             dst,
@@ -1324,4 +1496,35 @@ pub(crate) fn trampoline(
     b.ins().return_(&[raw]);
     b.seal_all_blocks();
     b.finalize(module.target_config());
+}
+
+/// Whether `f` neither calls nor allocates, so the collector cannot run
+/// while it is active: its references need no GC roots and it needs no
+/// stack check. Errors it raises (bounds, `null`) may allocate, so it must
+/// not catch them.
+fn is_leaf(f: &mir::Function) -> bool {
+    f.blocks.iter().all(|b| {
+        b.handler.is_none()
+            && b.insts.iter().all(|i| match i {
+                Inst::Const { .. }
+                | Inst::Copy { .. }
+                | Inst::Unary { .. }
+                | Inst::Binary { .. }
+                | Inst::Compare { .. }
+                | Inst::GlobalGet { .. }
+                | Inst::GlobalSet { .. }
+                | Inst::StrLen { .. }
+                | Inst::ArrayLen { .. }
+                | Inst::ArrayGet { .. }
+                | Inst::ArraySet { .. }
+                | Inst::FieldGet { .. }
+                | Inst::FieldSet { .. }
+                | Inst::BoxGet { .. }
+                | Inst::BoxSet { .. }
+                | Inst::CaptureGet { .. }
+                | Inst::CheckNonNull { .. } => true,
+                Inst::Convert { dst, .. } => !f.vars[dst.0 as usize].is_ref(),
+                _ => false,
+            })
+    })
 }

@@ -25,7 +25,7 @@ use cranelift_codegen::{
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use tsl_mir::{self as mir, Inst, MTy, Terminator};
-use tsl_runtime::native::{Arg, Compiler, Helper, HelperTable, NativeCode, NativeFn};
+use tsl_runtime::native::{Arg, Compiled, Compiler, Helper, HelperTable, NativeCode, NativeFn};
 
 /// Errors while generating native code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +105,31 @@ fn needs_frame(f: &mir::Function, compiled: impl Fn(u32) -> bool) -> bool {
             Inst::Call { func, .. } => !compiled(func.0),
             _ => false,
         })
+}
+
+/// A code for the native signature `(ctx, params) -> ret` (the types as
+/// produced by [`clif_ty`]); 0 when there are more than 8 parameters.
+/// Indirect calls compare it with the callee's code before calling the
+/// callee's code directly.
+pub(crate) fn sig_code(params: &[types::Type], ret: Option<types::Type>) -> u32 {
+    fn code(t: types::Type) -> u32 {
+        match t {
+            types::I8 => 1,
+            types::I32 => 2,
+            types::I64 => 3,
+            types::F32 => 4,
+            types::F64 => 5,
+            _ => unreachable!("not a value type: {t}"),
+        }
+    }
+    if params.len() > 8 {
+        return 0;
+    }
+    let mut c = 1 << 31 | (params.len() as u32) << 27 | ret.map_or(0, code);
+    for (i, &p) in params.iter().enumerate() {
+        c |= code(p) << (3 + 3 * i);
+    }
+    c
 }
 
 fn signature(call_conv: CallConv, f: &mir::Function) -> Signature {
@@ -256,7 +281,7 @@ impl Jit {
 
     /// Compiles `roots` and the not yet compiled functions they call
     /// directly (transitively); returns the trampolines of the new ones.
-    pub fn compile_batch(&mut self, roots: &[u32]) -> Result<Vec<(u32, NativeFn)>, JitError> {
+    pub fn compile_batch(&mut self, roots: &[u32]) -> Result<Vec<Compiled>, JitError> {
         let n = self.prog.funcs.len();
         let mut in_batch = vec![false; n];
         let mut batch = Vec::new();
@@ -318,11 +343,20 @@ impl Jit {
         let mut ready = Vec::with_capacity(trampolines.len());
         for (f, tid) in trampolines {
             let ptr = module.get_finalized_function(tid);
-            // SAFETY: the trampoline was generated with the `NativeFn`
-            // signature in the platform calling convention.
-            ready.push((f, unsafe {
-                std::mem::transmute::<*const u8, NativeFn>(ptr)
-            }));
+            let func = &self.prog.funcs[f as usize];
+            let params: Vec<types::Type> = func
+                .params
+                .iter()
+                .map(|p| clif_ty(func.vars[p.0 as usize]))
+                .collect();
+            ready.push(Compiled {
+                func: f,
+                // SAFETY: the trampoline was generated with the `NativeFn`
+                // signature in the platform calling convention.
+                entry: unsafe { std::mem::transmute::<*const u8, NativeFn>(ptr) },
+                direct: module.get_finalized_function(self.ids[f as usize]),
+                sig: sig_code(&params, func.ret.map(clif_ty)),
+            });
             self.compiled[f as usize] = true;
         }
         Ok(ready)
@@ -385,7 +419,7 @@ impl Jit {
 }
 
 impl Compiler for Jit {
-    fn compile(&mut self, func: u32) -> Vec<(u32, NativeFn)> {
+    fn compile(&mut self, func: u32) -> Vec<Compiled> {
         if self.broken {
             return Vec::new();
         }

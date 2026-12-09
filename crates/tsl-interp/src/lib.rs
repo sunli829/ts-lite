@@ -292,6 +292,9 @@ pub struct Machine {
     closure_range: (u32, u32),
     /// Natively compiled functions, if any.
     native: Option<NativeCode>,
+    /// Method tables for native code ([`VmCtx::vtables`],
+    /// [`VmCtx::itables`]).
+    _dispatch: (Box<[u32]>, Box<[u32]>),
     ctx: VmCtx,
     /// Function indices of native frames of the last native error.
     trace: Box<[u32; TRACE_CAP]>,
@@ -534,6 +537,22 @@ impl Machine {
             .iter()
             .enumerate()
             .all(|(i, t)| t.0 == first_class + i as u32));
+        let dispatch = dispatch_tables(&prog);
+        let ctx = VmCtx {
+            entries: native
+                .as_ref()
+                .map_or(std::ptr::null(), |n| n.entries_ptr()),
+            vtables: dispatch.0.as_ptr(),
+            itables: dispatch.1.as_ptr(),
+            first_class,
+            n_classes: prog.classes.len() as u32,
+            vt_stride: dispatch.2,
+            n_ifaces: prog.n_ifaces,
+            it_stride: dispatch.3,
+            direct: native.as_ref().map_or(std::ptr::null(), |n| n.direct_ptr()),
+            sigs: native.as_ref().map_or(std::ptr::null(), |n| n.sigs_ptr()),
+            ..VmCtx::default()
+        };
         Self {
             prog,
             heap,
@@ -554,7 +573,8 @@ impl Machine {
             first_class,
             closure_types,
             native,
-            ctx: VmCtx::default(),
+            _dispatch: (dispatch.0, dispatch.1),
+            ctx,
             trace: Box::new([0; TRACE_CAP]),
             roots: vec![0; ROOTS_CAP].into_boxed_slice(),
             fstack: vec![0; FSTACK_CAP].into_boxed_slice(),
@@ -2035,6 +2055,42 @@ fn itable(prog: &Program, obj: Raw, first_class: u32, iface: u16) -> Option<&tsl
         .itable_index
         .get((class * prog.n_ifaces + iface as u32) as usize)?;
     prog.itables.get(i as usize)
+}
+
+/// Flat method tables for native code: `(vtables, itables, vt_stride,
+/// it_stride)` (see [`VmCtx::vtables`] and [`VmCtx::itables`]). Never
+/// empty, so that clamped lookups stay in bounds.
+fn dispatch_tables(prog: &Program) -> (Box<[u32]>, Box<[u32]>, u32, u32) {
+    let vt_stride = prog
+        .classes
+        .iter()
+        .map(|c| c.vtable.len())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let mut vt = vec![u32::MAX; prog.classes.len().max(1) * vt_stride];
+    for (c, class) in prog.classes.iter().enumerate() {
+        vt[c * vt_stride..c * vt_stride + class.vtable.len()].copy_from_slice(&class.vtable);
+    }
+    let it_stride = prog
+        .itables
+        .iter()
+        .map(|t| t.methods.len())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let mut it = vec![u32::MAX; prog.itable_index.len().max(1) * it_stride];
+    for (k, &i) in prog.itable_index.iter().enumerate() {
+        if let Some(t) = prog.itables.get(i as usize) {
+            it[k * it_stride..k * it_stride + t.methods.len()].copy_from_slice(&t.methods);
+        }
+    }
+    (
+        vt.into_boxed_slice(),
+        it.into_boxed_slice(),
+        vt_stride as u32,
+        it_stride as u32,
+    )
 }
 
 fn no_itable() -> RuntimeError {

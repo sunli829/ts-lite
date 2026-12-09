@@ -44,6 +44,29 @@ pub struct VmCtx {
     /// edges and function entries when limits are enabled); below zero,
     /// the runtime checks interrupts and limits ([`Helper::Tick`]).
     pub fuel: i64,
+    /// Entry points of the compiled functions (`NativeFn` or 0), indexed by
+    /// function: generated code calls methods and closures through it.
+    pub entries: *const usize,
+    /// `vtables[class * vt_stride + slot]`: the function of a method slot
+    /// (`u32::MAX` past the end of a class's vtable).
+    pub vtables: *const u32,
+    /// `itables[(class * n_ifaces + iface) * it_stride + method]`: the
+    /// function implementing an interface method (`u32::MAX` if none).
+    pub itables: *const u32,
+    /// GC type id of class 0 (class `i` has id `first_class + i`).
+    pub first_class: u32,
+    pub n_classes: u32,
+    pub vt_stride: u32,
+    pub n_ifaces: u32,
+    pub it_stride: u32,
+    pub _pad3: u32,
+    /// Code addresses of the compiled functions with their own calling
+    /// convention (valid when `entries[f]` is set).
+    pub direct: *const usize,
+    /// Signature codes of the compiled functions (0: not callable
+    /// directly); a call site calls `direct[f]` when the code equals its
+    /// own.
+    pub sigs: *const u32,
 }
 
 impl Default for VmCtx {
@@ -67,6 +90,17 @@ impl Default for VmCtx {
             reentries: 0,
             _pad2: 0,
             fuel: 0,
+            entries: std::ptr::null(),
+            vtables: std::ptr::null(),
+            itables: std::ptr::null(),
+            first_class: 0,
+            n_classes: 0,
+            vt_stride: 0,
+            n_ifaces: 0,
+            it_stride: 0,
+            _pad3: 0,
+            direct: std::ptr::null(),
+            sigs: std::ptr::null(),
         }
     }
 }
@@ -88,6 +122,16 @@ pub mod ctx_offset {
     pub const FSTACK_TOP: i32 = 80;
     pub const FSTACK_CAP: i32 = 84;
     pub const FUEL: i32 = 96;
+    pub const ENTRIES: i32 = 104;
+    pub const VTABLES: i32 = 112;
+    pub const ITABLES: i32 = 120;
+    pub const FIRST_CLASS: i32 = 128;
+    pub const N_CLASSES: i32 = 132;
+    pub const VT_STRIDE: i32 = 136;
+    pub const N_IFACES: i32 = 140;
+    pub const IT_STRIDE: i32 = 144;
+    pub const DIRECT: i32 = 152;
+    pub const SIGS: i32 = 160;
 
     use std::mem::offset_of;
 
@@ -108,6 +152,16 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, fstack_top) == FSTACK_TOP as usize);
         assert!(offset_of!(VmCtx, fstack_cap) == FSTACK_CAP as usize);
         assert!(offset_of!(VmCtx, fuel) == FUEL as usize);
+        assert!(offset_of!(VmCtx, entries) == ENTRIES as usize);
+        assert!(offset_of!(VmCtx, vtables) == VTABLES as usize);
+        assert!(offset_of!(VmCtx, itables) == ITABLES as usize);
+        assert!(offset_of!(VmCtx, first_class) == FIRST_CLASS as usize);
+        assert!(offset_of!(VmCtx, n_classes) == N_CLASSES as usize);
+        assert!(offset_of!(VmCtx, vt_stride) == VT_STRIDE as usize);
+        assert!(offset_of!(VmCtx, n_ifaces) == N_IFACES as usize);
+        assert!(offset_of!(VmCtx, it_stride) == IT_STRIDE as usize);
+        assert!(offset_of!(VmCtx, direct) == DIRECT as usize);
+        assert!(offset_of!(VmCtx, sigs) == SIGS as usize);
     };
 }
 
@@ -307,18 +361,31 @@ impl HelperTable {
 /// the raw arguments, returns the raw result (0 for `void`).
 pub type NativeFn = unsafe extern "C" fn(*mut VmCtx, *const u64) -> u64;
 
+/// A newly compiled function.
+#[derive(Debug, Clone, Copy)]
+pub struct Compiled {
+    pub func: u32,
+    pub entry: NativeFn,
+    /// The code with the function's own calling convention.
+    pub direct: *const u8,
+    /// The signature code of `direct` (0: not callable directly).
+    pub sig: u32,
+}
+
 /// Generates native code on demand.
 pub trait Compiler {
     /// Compiles `func` (and the functions it calls directly that are not
-    /// compiled yet); returns the entry points of the newly compiled
-    /// functions. Returns nothing when `func` is not compiled.
-    fn compile(&mut self, func: u32) -> Vec<(u32, NativeFn)>;
+    /// compiled yet); returns the newly compiled functions. Returns nothing
+    /// when `func` is not compiled.
+    fn compile(&mut self, func: u32) -> Vec<Compiled>;
 }
 
 /// Natively compiled functions of a program, compiled ahead of time or on
 /// first use.
 pub struct NativeCode {
     entries: Box<[Cell<Option<NativeFn>>]>,
+    direct: Box<[Cell<usize>]>,
+    sigs: Box<[Cell<u32>]>,
     /// Whether compiling the function was attempted.
     tried: Box<[Cell<bool>]>,
     /// Also owns the executable memory.
@@ -328,14 +395,11 @@ pub struct NativeCode {
 impl NativeCode {
     /// Native code for `n` functions with the `ready` ones already
     /// compiled. When `lazy`, the others are compiled on first use.
-    pub fn new(
-        n: usize,
-        compiler: Box<dyn Compiler>,
-        ready: Vec<(u32, NativeFn)>,
-        lazy: bool,
-    ) -> Self {
+    pub fn new(n: usize, compiler: Box<dyn Compiler>, ready: Vec<Compiled>, lazy: bool) -> Self {
         let code = Self {
             entries: (0..n).map(|_| Cell::new(None)).collect(),
+            direct: (0..n).map(|_| Cell::new(0)).collect(),
+            sigs: (0..n).map(|_| Cell::new(0)).collect(),
             tried: (0..n).map(|_| Cell::new(!lazy)).collect(),
             compiler: RefCell::new(compiler),
         };
@@ -343,11 +407,24 @@ impl NativeCode {
         code
     }
 
-    fn install(&self, ready: Vec<(u32, NativeFn)>) {
-        for (f, e) in ready {
-            self.entries[f as usize].set(Some(e));
-            self.tried[f as usize].set(true);
+    fn install(&self, ready: Vec<Compiled>) {
+        for c in ready {
+            let i = c.func as usize;
+            self.direct[i].set(c.direct as usize);
+            self.sigs[i].set(c.sig);
+            self.entries[i].set(Some(c.entry));
+            self.tried[i].set(true);
         }
+    }
+
+    /// The direct code addresses (for [`VmCtx::direct`]).
+    pub fn direct_ptr(&self) -> *const usize {
+        self.direct.as_ptr() as *const usize
+    }
+
+    /// The signature codes (for [`VmCtx::sigs`]).
+    pub fn sigs_ptr(&self) -> *const u32 {
+        self.sigs.as_ptr() as *const u32
     }
 
     /// The entry point of `func`, compiling it first if needed. `None` when
@@ -363,6 +440,14 @@ impl NativeCode {
         let ready = self.compiler.try_borrow_mut().ok()?.compile(func);
         self.install(ready);
         self.entries[i].get()
+    }
+
+    /// The entry points as an array of `NativeFn` or 0, indexed by function
+    /// (for [`VmCtx::entries`]; filled in as functions are compiled).
+    pub fn entries_ptr(&self) -> *const usize {
+        // `Cell<Option<NativeFn>>` has the layout of a nullable pointer.
+        const _: () = assert!(size_of::<std::cell::Cell<Option<NativeFn>>>() == 8);
+        self.entries.as_ptr() as *const usize
     }
 
     /// Whether `func` is compiled (without compiling it).
