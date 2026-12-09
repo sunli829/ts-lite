@@ -254,3 +254,53 @@ export function run(): string {
         "{dts}"
     );
 }
+
+#[ts_module(name = "host:pixels")]
+mod pixels {
+    /// Brightens every pixel by `by`, in place.
+    #[ts_fn]
+    pub fn brighten(pixels: &mut [u8], by: i32) {
+        for p in pixels.iter_mut() {
+            *p = (*p as i32 + by).clamp(0, 255) as u8;
+        }
+    }
+
+    #[ts_fn]
+    pub fn mean(xs: &[f64]) -> f64 {
+        if xs.is_empty() {
+            0.0
+        } else {
+            xs.iter().sum::<f64>() / xs.len() as f64
+        }
+    }
+
+    #[ts_fn]
+    pub fn count_true(flags: &[bool]) -> i32 {
+        flags.iter().filter(|f| **f).count() as i32
+    }
+}
+
+#[test]
+fn array_arguments_are_borrowed() {
+    let src = r#"
+import { brighten, mean, countTrue } from "host:pixels";
+export function run(): string {
+  const px: u8[] = [u8(10), u8(250), u8(0)];
+  brighten(px, 10);
+  const empty: number[] = [];
+  return px[0] + "," + px[1] + "," + px[2] + " " + mean([1, 2, 6]) + " " + mean(empty) +
+    " " + countTrue([true, false, true, true]);
+}
+"#;
+    for jit in [false, true] {
+        let mut vm = Vm::with_config(VmConfig {
+            jit,
+            gc_stress: true,
+            ..VmConfig::default()
+        });
+        vm.register_module(pixels::module()).unwrap();
+        vm.load("pixels.ts", src).unwrap();
+        let run = vm.get_func::<(), String>("run").unwrap();
+        assert_eq!(run.call(&mut vm, ()).unwrap(), "20,255,10 3 0 3");
+    }
+}

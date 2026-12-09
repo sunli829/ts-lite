@@ -211,7 +211,17 @@ fn expand_fn(f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tokens> {
             _ => format!("arg{index}"),
         };
         names.push(camel_case(name.trim_start_matches('_')));
-        if is_str_ref(ty) {
+        if let Some(elem) = slice_elem(ty) {
+            types.push(quote_spanned! {ty.span()=>
+                ::ts_lite::Type::array(<#elem as ::ts_lite::TsValue>::ts_type())
+            });
+            args.push(quote_spanned! {ty.span()=>
+                // SAFETY: the argument is an array of the VM's heap, which
+                // is not collected while the host function runs; each
+                // argument is a distinct borrow.
+                unsafe { ::ts_lite::__private::slice_arg::<#elem>(__args[#index]) }
+            });
+        } else if is_str_ref(ty) {
             types.push(quote! { ::ts_lite::Type::Str });
             args.push(quote_spanned! {ty.span()=>
                 // SAFETY: the argument is a string of the VM's heap, which
@@ -335,6 +345,17 @@ fn is_host_cx(ty: &Type) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+/// `T` of `&[T]` or `&mut [T]`.
+fn slice_elem(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Reference(r) => match &*r.elem {
+            Type::Slice(s) => Some(&s.elem),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
