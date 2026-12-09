@@ -340,6 +340,12 @@ pub mod codes {
     pub const NOT_INDEXABLE: &str = "TSL2011";
     pub const CANNOT_INFER: &str = "TSL2012";
     pub const NOT_ITERABLE: &str = "TSL2013";
+    pub const NO_THIS: &str = "TSL2014";
+    pub const ACCESS: &str = "TSL2015";
+    pub const ABSTRACT: &str = "TSL2016";
+    pub const OVERRIDE: &str = "TSL2017";
+    pub const NOT_A_CLASS: &str = "TSL2018";
+    pub const SUPER: &str = "TSL2019";
 
     pub const ASSIGN_CONST: &str = "TSL3001";
     pub const INVALID_TARGET: &str = "TSL3002";

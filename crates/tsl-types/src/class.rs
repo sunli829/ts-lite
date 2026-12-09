@@ -1,0 +1,783 @@
+//! Classes: declaration resolution, constructors and member lookup.
+
+use std::collections::HashMap;
+
+use tsl_diagnostics::{codes, Diagnostic, Span};
+use tsl_hir::{self as hir, ExprKind, FuncId, GlobalId, Place, Ty};
+use tsl_syntax::ast::{self, Access};
+
+use crate::{Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, GlobalInfo, RetMode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolveState {
+    Pending,
+    InProgress,
+    Done,
+}
+
+pub(crate) struct FieldInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub readonly: bool,
+    pub access: Access,
+    pub owner: usize,
+    pub span: Span,
+    /// Checked initializer (its only free variable is `this`, local 0).
+    pub init: Option<hir::Expr>,
+    /// Index of the constructor parameter for parameter properties.
+    pub param: Option<usize>,
+}
+
+#[derive(Clone)]
+pub(crate) struct MethodInfo {
+    pub name: String,
+    pub func: FuncId,
+    pub slot: u32,
+    pub owner: usize,
+    pub access: Access,
+    pub is_abstract: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StaticMember {
+    Field {
+        global: GlobalId,
+        readonly: bool,
+        access: Access,
+        owner: usize,
+    },
+    Method {
+        func: FuncId,
+        access: Access,
+        owner: usize,
+    },
+}
+
+pub(crate) struct ClassInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub item: usize,
+    pub parent: Option<usize>,
+    pub fields: Vec<FieldInfo>,
+    pub methods: Vec<MethodInfo>,
+    pub vtable: Vec<FuncId>,
+    pub statics: HashMap<String, StaticMember>,
+    pub ctor: FuncId,
+    pub ctor_access: Access,
+    pub is_abstract: bool,
+    pub state: ResolveState,
+}
+
+impl ClassInfo {
+    pub fn field(&self, name: &str) -> Option<(usize, &FieldInfo)> {
+        self.fields.iter().enumerate().find(|(_, f)| f.name == name)
+    }
+
+    pub fn method(&self, name: &str) -> Option<&MethodInfo> {
+        self.methods.iter().find(|m| m.name == name)
+    }
+}
+
+impl Checker<'_> {
+    pub(crate) fn class_decl(&self, class: usize) -> &ast::ClassDecl {
+        let module = self.module;
+        match &module.items[self.classes[class].item] {
+            ast::Item::Class(c) => c,
+            _ => unreachable!("class item"),
+        }
+    }
+
+    /// First pass: one skeleton per class so that type names resolve.
+    pub(crate) fn declare_class(&mut self, item: usize, c: &ast::ClassDecl) {
+        let idx = self.classes.len();
+        self.classes.push(ClassInfo {
+            name: c.name.name.clone(),
+            ty: Ty::new_class(&c.name.name),
+            item,
+            parent: None,
+            fields: Vec::new(),
+            methods: Vec::new(),
+            vtable: Vec::new(),
+            statics: HashMap::new(),
+            ctor: FuncId(u32::MAX),
+            ctor_access: Access::Public,
+            is_abstract: c.is_abstract,
+            state: ResolveState::Pending,
+        });
+        self.declare_module_name(&c.name, Binding::Class(idx));
+    }
+
+    pub(crate) fn is_subclass(&self, mut class: usize, of: usize) -> bool {
+        loop {
+            if class == of {
+                return true;
+            }
+            match self.classes[class].parent {
+                Some(p) => class = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// The class of a class type.
+    pub(crate) fn class_index(&self, ty: Ty) -> Option<usize> {
+        let uid = ty.class()?;
+        self.classes.iter().position(|c| c.ty.class() == Some(uid))
+    }
+
+    fn param_types(&mut self, params: &[ast::Param]) -> Vec<Ty> {
+        params
+            .iter()
+            .map(|p| match &p.ty {
+                Some(t) => {
+                    let ty = self.resolve_type(t);
+                    if ty == Ty::Void {
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            "a parameter cannot have type `void`",
+                            p.span,
+                        );
+                    }
+                    ty
+                }
+                None => {
+                    self.implicit_any(p);
+                    Ty::Error
+                }
+            })
+            .collect()
+    }
+
+    /// Resolves members of a class (and its ancestors first).
+    pub(crate) fn resolve_class(&mut self, idx: usize) {
+        match self.classes[idx].state {
+            ResolveState::Done => return,
+            ResolveState::InProgress => {
+                let span = self.class_decl(idx).name.span;
+                self.error(
+                    codes::NOT_A_CLASS,
+                    format!("class `{}` inherits from itself", self.classes[idx].name),
+                    span,
+                );
+                return;
+            }
+            ResolveState::Pending => {}
+        }
+        self.classes[idx].state = ResolveState::InProgress;
+        let decl = self.class_decl(idx).clone();
+
+        // Parent.
+        if let Some(base) = &decl.extends {
+            match self.module_scope.get(&base.name).copied() {
+                Some(Binding::Class(p)) => {
+                    self.resolve_class(p);
+                    if self.classes[p].state == ResolveState::Done {
+                        self.classes[idx].parent = Some(p);
+                    }
+                }
+                _ => self.error(
+                    codes::NOT_A_CLASS,
+                    format!("`{}` is not a class", base.name),
+                    base.span,
+                ),
+            }
+        }
+        if let Some(i) = decl.implements.first() {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                "`implements` is not implemented yet",
+                i.span,
+            );
+        }
+        let parent = self.classes[idx].parent;
+        let (mut fields, mut methods, mut vtable) = match parent {
+            Some(p) => {
+                let pc = &self.classes[p];
+                (
+                    pc.fields
+                        .iter()
+                        .map(|f| FieldInfo {
+                            name: f.name.clone(),
+                            ty: f.ty,
+                            readonly: f.readonly,
+                            access: f.access,
+                            owner: f.owner,
+                            span: f.span,
+                            init: None,
+                            param: None,
+                        })
+                        .collect::<Vec<_>>(),
+                    pc.methods.clone(),
+                    pc.vtable.clone(),
+                )
+            }
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        let mut seen: HashMap<String, Span> = HashMap::new();
+        let mut add_field = |this: &mut Self, f: FieldInfo, fields: &mut Vec<FieldInfo>| {
+            if fields.iter().any(|g| g.name == f.name) || seen.contains_key(&f.name) {
+                this.error(
+                    codes::DUPLICATE,
+                    format!("field `{}` is already declared", f.name),
+                    f.span,
+                );
+                return;
+            }
+            seen.insert(f.name.clone(), f.span);
+            fields.push(f);
+        };
+
+        // Constructor signature and parameter properties.
+        let ctor_params: Vec<Ty> = match &decl.ctor {
+            Some(c) => {
+                let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
+                let tys = self.param_types(&params);
+                for (i, p) in c.params.iter().enumerate() {
+                    if let Some((access, readonly)) = p.property {
+                        add_field(
+                            self,
+                            FieldInfo {
+                                name: p.param.name.name.clone(),
+                                ty: tys[i],
+                                readonly,
+                                access,
+                                owner: idx,
+                                span: p.param.span,
+                                init: None,
+                                param: Some(i),
+                            },
+                            &mut fields,
+                        );
+                    }
+                }
+                tys
+            }
+            None => match parent {
+                Some(p) => self.funcs[self.classes[p].ctor.0 as usize].params.clone(),
+                None => Vec::new(),
+            },
+        };
+        self.classes[idx].ctor_access = decl
+            .ctor
+            .as_ref()
+            .map(|c| c.access)
+            .unwrap_or_default_access();
+
+        // Instance fields (initializers are checked later, see
+        // `check_field_initializers`).
+        for f in decl.fields.iter().filter(|f| !f.is_static) {
+            let ty = match &f.ty {
+                Some(t) => self.resolve_type(t),
+                None if f.init.is_some() => Ty::Error, // inferred below
+                None => {
+                    self.error(
+                        codes::CANNOT_INFER,
+                        format!(
+                            "field `{}` needs a type annotation or an initializer",
+                            f.name.name
+                        ),
+                        f.name.span,
+                    );
+                    Ty::Error
+                }
+            };
+            add_field(
+                self,
+                FieldInfo {
+                    name: f.name.name.clone(),
+                    ty,
+                    readonly: f.readonly,
+                    access: f.access,
+                    owner: idx,
+                    span: f.name.span,
+                    init: None,
+                    param: None,
+                },
+                &mut fields,
+            );
+        }
+
+        // Methods.
+        let mut method_names: HashMap<String, Span> = HashMap::new();
+        for (mi, m) in decl.methods.iter().enumerate() {
+            if method_names
+                .insert(m.name.name.clone(), m.name.span)
+                .is_some()
+                || seen.contains_key(&m.name.name)
+            {
+                self.error(
+                    codes::DUPLICATE,
+                    format!("member `{}` is declared more than once", m.name.name),
+                    m.name.span,
+                );
+                continue;
+            }
+            let params = self.param_types(&m.params);
+            let ret = m.ret.as_ref().map(|t| self.resolve_type(t));
+            let is_abstract = m.body.is_none();
+            if is_abstract && ret.is_none() {
+                self.error(
+                    codes::NEEDS_RETURN_TYPE,
+                    format!("abstract method `{}` needs a return type", m.name.name),
+                    m.name.span,
+                );
+            }
+            if is_abstract && !decl.is_abstract {
+                self.error(
+                    codes::ABSTRACT,
+                    format!(
+                        "abstract method `{}` is declared in class `{}`, which is not abstract",
+                        m.name.name, decl.name.name
+                    ),
+                    m.name.span,
+                );
+            }
+            let func = FuncId(self.funcs.len() as u32);
+            self.funcs.push(FuncInfo {
+                name: format!("{}.{}", decl.name.name, m.name.name),
+                source: if is_abstract {
+                    FuncSource::Abstract
+                } else {
+                    FuncSource::Method {
+                        class: idx,
+                        method: mi,
+                    }
+                },
+                params: params.clone(),
+                ret: if is_abstract {
+                    Some(ret.unwrap_or(Ty::Error))
+                } else {
+                    ret
+                },
+                state: CheckState::Pending,
+                hir: None,
+                exported: false,
+                this_class: if m.is_static { None } else { Some(idx) },
+                class_scope: Some(idx),
+            });
+            if is_abstract {
+                self.build_abstract_stub(func, idx, &params);
+            }
+            if m.is_static {
+                self.classes[idx].statics.insert(
+                    m.name.name.clone(),
+                    StaticMember::Method {
+                        func,
+                        access: m.access,
+                        owner: idx,
+                    },
+                );
+                continue;
+            }
+            match methods.iter_mut().find(|x| x.name == m.name.name) {
+                Some(existing) => {
+                    // Override: same slot, new implementation.
+                    vtable[existing.slot as usize] = func;
+                    existing.func = func;
+                    existing.owner = idx;
+                    existing.access = m.access;
+                    existing.is_abstract = is_abstract;
+                }
+                None => {
+                    let slot = vtable.len() as u32;
+                    vtable.push(func);
+                    methods.push(MethodInfo {
+                        name: m.name.name.clone(),
+                        func,
+                        slot,
+                        owner: idx,
+                        access: m.access,
+                        is_abstract,
+                    });
+                }
+            }
+        }
+
+        // Static fields become module globals.
+        for f in decl.fields.iter().filter(|f| f.is_static) {
+            let ty = f.ty.as_ref().map(|t| self.resolve_type(t));
+            let global = GlobalId(self.globals.len() as u32);
+            self.globals.push(GlobalInfo {
+                name: format!("{}.{}", decl.name.name, f.name.name),
+                ty,
+                span: f.span,
+            });
+            if self.classes[idx].statics.contains_key(&f.name.name) {
+                self.error(
+                    codes::DUPLICATE,
+                    format!("static member `{}` is declared more than once", f.name.name),
+                    f.name.span,
+                );
+                continue;
+            }
+            self.classes[idx].statics.insert(
+                f.name.name.clone(),
+                StaticMember::Field {
+                    global,
+                    readonly: f.readonly,
+                    access: f.access,
+                    owner: idx,
+                },
+            );
+        }
+
+        // Constructor function.
+        let ctor = FuncId(self.funcs.len() as u32);
+        self.funcs.push(FuncInfo {
+            name: format!("{}.constructor", decl.name.name),
+            source: FuncSource::Ctor { class: idx },
+            params: ctor_params,
+            ret: Some(Ty::Void),
+            state: CheckState::Pending,
+            hir: None,
+            exported: false,
+            this_class: Some(idx),
+            class_scope: Some(idx),
+        });
+
+        if !decl.is_abstract {
+            if let Some(m) = methods.iter().find(|m| m.is_abstract) {
+                self.error(
+                    codes::ABSTRACT,
+                    format!(
+                        "class `{}` must implement the abstract method `{}`",
+                        decl.name.name, m.name
+                    ),
+                    decl.name.span,
+                );
+            }
+        }
+        let c = &mut self.classes[idx];
+        c.fields = fields;
+        c.methods = methods;
+        c.vtable = vtable;
+        c.ctor = ctor;
+        c.state = ResolveState::Done;
+    }
+
+    fn build_abstract_stub(&mut self, func: FuncId, class: usize, params: &[Ty]) {
+        let info = &self.funcs[func.0 as usize];
+        let mut locals = vec![hir::Local {
+            name: "this".into(),
+            ty: self.classes[class].ty,
+        }];
+        locals.extend(params.iter().map(|&ty| hir::Local {
+            name: "_".into(),
+            ty,
+        }));
+        let f = hir::Function {
+            name: info.name.clone(),
+            params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+            ret: info.ret.unwrap_or(Ty::Error),
+            locals,
+            body: Vec::new(),
+            span: Span::default(),
+        };
+        let info = &mut self.funcs[func.0 as usize];
+        info.hir = Some(f);
+        info.state = CheckState::Done;
+    }
+
+    /// Checks instance field initializers of every class (after all
+    /// classes are resolved) and infers unannotated field types.
+    pub(crate) fn check_field_initializers(&mut self) {
+        for idx in 0..self.classes.len() {
+            let decl = self.class_decl(idx).clone();
+            for f in decl.fields.iter().filter(|f| !f.is_static) {
+                let Some(init) = &f.init else {
+                    continue;
+                };
+                let Some((fi, info)) = self.classes[idx].field(&f.name.name) else {
+                    continue;
+                };
+                if info.owner != idx {
+                    continue;
+                }
+                let declared = info.ty;
+                let mut ctx = self.method_ctx(Some(idx), Some(idx), RetMode::Known(Ty::Void));
+                let e = if f.ty.is_some() {
+                    self.check_expr_coerce(&mut ctx, init, declared)
+                } else {
+                    let e = self.check_expr(&mut ctx, init, None);
+                    self.check_storable(&e, f.name.span);
+                    self.classes[idx].fields[fi].ty = e.ty;
+                    e
+                };
+                self.classes[idx].fields[fi].init = Some(e);
+            }
+        }
+        // Subclasses copied field types before inference; refresh them.
+        for idx in 0..self.classes.len() {
+            if let Some(p) = self.classes[idx].parent {
+                let parent_tys: Vec<Ty> = self.classes[p].fields.iter().map(|f| f.ty).collect();
+                for (i, t) in parent_tys.into_iter().enumerate() {
+                    self.classes[idx].fields[i].ty = t;
+                }
+            }
+        }
+    }
+
+    /// A context for checking code inside a class: `this` is local 0 when
+    /// `this_class` is set.
+    pub(crate) fn method_ctx(
+        &self,
+        this_class: Option<usize>,
+        class_scope: Option<usize>,
+        ret: RetMode,
+    ) -> FnCtx {
+        let mut ctx = FnCtx::new(ret, false, self.globals.len());
+        ctx.class_scope = class_scope;
+        if let Some(c) = this_class {
+            ctx.this_class = Some(c);
+            ctx.add_local("this", self.classes[c].ty);
+        }
+        ctx
+    }
+
+    /// Builds a constructor: parameter properties and field initializers
+    /// run first (after `super(...)` in derived classes), then the body.
+    pub(crate) fn check_ctor(&mut self, func: FuncId, class: usize) -> hir::Function {
+        let decl = self.class_decl(class).clone();
+        let mut ctx = self.method_ctx(Some(class), Some(class), RetMode::Known(Ty::Void));
+        ctx.in_ctor = true;
+        let param_tys = self.funcs[func.0 as usize].params.clone();
+        let mut params = vec![hir::LocalId(0)];
+        let param_names: Vec<ast::Ident> = match &decl.ctor {
+            Some(c) => c.params.iter().map(|p| p.param.name.clone()).collect(),
+            None => (0..param_tys.len())
+                .map(|i| ast::Ident {
+                    name: format!("<arg{i}>"),
+                    span: decl.name.span,
+                })
+                .collect(),
+        };
+        for (name, &ty) in param_names.iter().zip(&param_tys) {
+            let local = ctx.add_local(&name.name, ty);
+            params.push(local);
+            self.declare_local(
+                &mut ctx,
+                name,
+                Binding::Local {
+                    id: local,
+                    mutable: true,
+                },
+            );
+        }
+        ctx.scopes.push(HashMap::new());
+        ctx.ctor_body_depth = ctx.scopes.len();
+
+        // Field setup: parameter properties, then initializers.
+        let this = |ty: Ty| hir::Expr {
+            kind: ExprKind::Load(Place::Local(hir::LocalId(0))),
+            ty,
+            span: decl.name.span,
+        };
+        let class_ty = self.classes[class].ty;
+        let mut setup = Vec::new();
+        for (fi, f) in self.classes[class].fields.iter().enumerate() {
+            if f.owner != class {
+                continue;
+            }
+            let value = match (f.param, &f.init) {
+                (Some(pi), _) => hir::Expr {
+                    kind: ExprKind::Load(Place::Local(params[pi + 1])),
+                    ty: f.ty,
+                    span: f.span,
+                },
+                (None, Some(init)) => init.clone(),
+                (None, None) => continue,
+            };
+            setup.push(hir::Stmt::Expr(hir::Expr {
+                kind: ExprKind::Assign {
+                    place: Place::Field {
+                        object: Box::new(this(class_ty)),
+                        class: hir::ClassId(class as u32),
+                        field: fi as u32,
+                    },
+                    value: Box::new(value),
+                },
+                ty: f.ty,
+                span: f.span,
+            }));
+        }
+
+        let mut body = Vec::new();
+        let parent = self.classes[class].parent;
+        match (&decl.ctor, parent) {
+            (None, None) => body.extend(setup),
+            (None, Some(p)) => {
+                // Implicit `constructor(...args) { super(...args); }`.
+                let parent_ctor = self.classes[p].ctor;
+                let mut args = vec![this(self.classes[p].ty)];
+                for (i, &ty) in param_tys.iter().enumerate() {
+                    args.push(hir::Expr {
+                        kind: ExprKind::Load(Place::Local(params[i + 1])),
+                        ty,
+                        span: decl.name.span,
+                    });
+                }
+                body.push(hir::Stmt::Expr(hir::Expr {
+                    kind: ExprKind::Call {
+                        func: parent_ctor,
+                        args,
+                    },
+                    ty: Ty::Void,
+                    span: decl.name.span,
+                }));
+                body.extend(setup);
+            }
+            (Some(c), None) => {
+                body.extend(setup);
+                for s in &c.body.stmts {
+                    self.check_stmt(&mut ctx, s, &mut body);
+                }
+            }
+            (Some(c), Some(_)) => {
+                ctx.pending_setup = Some(setup);
+                for s in &c.body.stmts {
+                    self.check_stmt(&mut ctx, s, &mut body);
+                }
+                if ctx.pending_setup.is_some() {
+                    self.error(
+                        codes::SUPER,
+                        "the constructor of a derived class must call `super(...)`",
+                        c.span,
+                    );
+                }
+            }
+        }
+
+        // Every own field must be initialized.
+        let assigned = top_level_this_assignments(decl.ctor.as_ref());
+        for f in &self.classes[class].fields {
+            if f.owner == class
+                && f.param.is_none()
+                && f.init.is_none()
+                && !assigned.contains(&f.name)
+            {
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::UNINITIALIZED,
+                        format!("field `{}` is not initialized", f.name),
+                    )
+                    .with_span(f.span)
+                    .with_help(
+                        "give it an initializer, or assign it with `this.name = ...` at the top \
+                         level of the constructor",
+                    ),
+                );
+            }
+        }
+
+        hir::Function {
+            name: format!("{}.constructor", decl.name.name),
+            params,
+            ret: Ty::Void,
+            locals: ctx.locals,
+            body,
+            span: decl.span,
+        }
+    }
+
+    /// Checks member access rules.
+    pub(crate) fn check_access(
+        &mut self,
+        ctx: &FnCtx,
+        access: Access,
+        owner: usize,
+        name: &str,
+        span: Span,
+    ) {
+        let ok = match access {
+            Access::Public => true,
+            Access::Private => ctx.class_scope == Some(owner),
+            Access::Protected => ctx.class_scope.is_some_and(|c| self.is_subclass(c, owner)),
+        };
+        if !ok {
+            let what = if access == Access::Private {
+                "private"
+            } else {
+                "protected"
+            };
+            self.error(
+                codes::ACCESS,
+                format!("`{name}` is {what} to class `{}`", self.classes[owner].name),
+                span,
+            );
+        }
+    }
+
+    /// Whether calls of `slot` on objects of class `class` must dispatch
+    /// dynamically (some subclass overrides it).
+    pub(crate) fn is_virtual(&self, class: usize, slot: u32) -> bool {
+        let f = self.classes[class].vtable[slot as usize];
+        self.classes.iter().enumerate().any(|(k, c)| {
+            c.state == ResolveState::Done
+                && self.is_subclass(k, class)
+                && c.vtable.get(slot as usize).is_some_and(|&g| g != f)
+        }) || self.classes[class]
+            .methods
+            .iter()
+            .any(|m| m.slot == slot && m.is_abstract)
+    }
+
+    pub(crate) fn finish_classes(&self) -> Vec<hir::Class> {
+        self.classes
+            .iter()
+            .map(|c| hir::Class {
+                name: c.name.clone(),
+                ty: c.ty,
+                parent: c.parent.map(|p| hir::ClassId(p as u32)),
+                fields: c
+                    .fields
+                    .iter()
+                    .map(|f| hir::Field {
+                        name: f.name.clone(),
+                        ty: f.ty,
+                    })
+                    .collect(),
+                vtable: c.vtable.clone(),
+                is_abstract: c.is_abstract,
+            })
+            .collect()
+    }
+}
+
+trait DefaultAccess {
+    fn unwrap_or_default_access(self) -> Access;
+}
+
+impl DefaultAccess for Option<Access> {
+    fn unwrap_or_default_access(self) -> Access {
+        self.unwrap_or(Access::Public)
+    }
+}
+
+/// Field names assigned as `this.name = ...` at the top level of a
+/// constructor body.
+fn top_level_this_assignments(ctor: Option<&ast::CtorDecl>) -> Vec<String> {
+    let Some(c) = ctor else {
+        return Vec::new();
+    };
+    c.body
+        .stmts
+        .iter()
+        .filter_map(|s| match &s.kind {
+            ast::StmtKind::Expr(ast::Expr {
+                kind:
+                    ast::ExprKind::Assign {
+                        op: None, target, ..
+                    },
+                ..
+            }) => match &target.kind {
+                ast::ExprKind::Member { object, property }
+                    if matches!(object.kind, ast::ExprKind::This) =>
+                {
+                    Some(property.name.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}

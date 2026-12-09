@@ -134,7 +134,10 @@ mod tests {
 
     #[test]
     fn reports_not_implemented_features() {
-        assert_eq!(codes_of("class A {}"), vec![codes::NOT_IMPLEMENTED]);
+        assert_eq!(
+            codes_of("class A { get x(): number { return 1; } }"),
+            vec![codes::NOT_IMPLEMENTED]
+        );
         assert_eq!(codes_of("var a = 1;"), vec![codes::NOT_IMPLEMENTED]);
     }
 }

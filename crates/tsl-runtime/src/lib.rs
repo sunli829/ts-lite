@@ -76,7 +76,7 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-pub use tsl_gc::{Config as GcConfig, Marker, ObjHeader, Stats as GcStats};
+pub use tsl_gc::{Config as GcConfig, Marker, ObjHeader, Stats as GcStats, TypeId as GcTypeId};
 
 /// The runtime heap: a garbage-collected heap plus the object types the
 /// runtime defines.
@@ -130,6 +130,22 @@ impl Heap {
         obj.as_ptr() as Raw
     }
 
+    /// Registers the object type of a class whose reference fields are at
+    /// `ptr_offsets`.
+    pub fn register_class(&mut self, ptr_offsets: &[u32]) -> tsl_gc::TypeId {
+        let trace = if ptr_offsets.is_empty() {
+            tsl_gc::Trace::Leaf
+        } else {
+            tsl_gc::Trace::Fields(ptr_offsets.into())
+        };
+        self.gc.register_type(trace)
+    }
+
+    /// Allocates a zeroed object of a registered class type.
+    pub fn alloc_object(&mut self, ty: tsl_gc::TypeId, size: u32) -> Raw {
+        self.gc.alloc(ty, size as usize, 0).as_ptr() as Raw
+    }
+
     /// Whether the caller should collect at its next safepoint.
     pub fn should_collect(&self) -> bool {
         self.gc.should_collect()
@@ -143,6 +159,16 @@ impl Heap {
     pub fn stats(&self) -> GcStats {
         self.gc.stats()
     }
+}
+
+/// The type id stored in an object's header.
+///
+/// # Safety
+///
+/// `raw` must be a live object of a [`Heap`].
+pub unsafe fn type_id_of(raw: Raw) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { (*(raw as *const tsl_gc::ObjHeader)).type_id }
 }
 
 /// Reads a string reference.

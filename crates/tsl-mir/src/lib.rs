@@ -279,6 +279,37 @@ pub enum Inst {
         array: Var,
         elem: ElemKind,
     },
+    /// Allocates a zeroed object of class `class`.
+    NewObject {
+        dst: Var,
+        class: u32,
+    },
+    /// Reads the field at byte `offset`. Reading a reference field that is
+    /// still zero (before initialization) is a `TypeError`.
+    FieldGet {
+        dst: Var,
+        object: Var,
+        offset: u32,
+        elem: ElemKind,
+    },
+    FieldSet {
+        object: Var,
+        offset: u32,
+        value: Var,
+        elem: ElemKind,
+    },
+    /// Calls virtual-method `slot` of the class of `args[0]`.
+    CallVirtual {
+        dst: Option<Var>,
+        slot: u32,
+        args: Vec<Var>,
+    },
+    /// Whether `object` is an instance of `class` or a subclass.
+    InstanceOf {
+        dst: Var,
+        object: Var,
+        class: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -311,6 +342,21 @@ pub struct Function {
     pub blocks: Vec<Block>,
 }
 
+/// The memory layout and dispatch table of a class.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassLayout {
+    pub name: String,
+    pub parent: Option<u32>,
+    /// Object size in bytes, header included.
+    pub size: u32,
+    /// Byte offset and representation of each field (in `hir::Class`
+    /// order).
+    pub fields: Vec<(u32, ElemKind)>,
+    /// Offsets of reference fields (for the collector).
+    pub ptr_offsets: Vec<u32>,
+    pub vtable: Vec<FuncId>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostSig {
     pub name: String,
@@ -321,6 +367,7 @@ pub struct HostSig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub funcs: Vec<Function>,
+    pub classes: Vec<ClassLayout>,
     pub globals: Vec<MTy>,
     pub strings: Vec<String>,
     pub init: FuncId,

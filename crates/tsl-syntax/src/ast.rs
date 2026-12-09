@@ -15,6 +15,7 @@ pub struct Module {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Function(FnDecl),
+    Class(ClassDecl),
     /// A top-level statement; these run in order when the module is loaded.
     Stmt(Stmt),
 }
@@ -32,6 +33,65 @@ pub struct FnDecl {
     pub ret: Option<TypeExpr>,
     pub body: Block,
     pub exported: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Public,
+    Protected,
+    Private,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassDecl {
+    pub name: Ident,
+    pub extends: Option<Ident>,
+    pub implements: Vec<Ident>,
+    pub is_abstract: bool,
+    pub fields: Vec<FieldDecl>,
+    pub methods: Vec<MethodDecl>,
+    pub ctor: Option<CtorDecl>,
+    pub exported: bool,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDecl {
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+    pub init: Option<Expr>,
+    pub is_static: bool,
+    pub readonly: bool,
+    pub access: Access,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    /// `None` for abstract methods.
+    pub body: Option<Block>,
+    pub is_static: bool,
+    pub access: Access,
+    pub span: Span,
+}
+
+/// A constructor parameter; `property` is set for parameter properties
+/// such as `constructor(public x: number)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtorParam {
+    pub param: Param,
+    pub property: Option<(Access, bool)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CtorDecl {
+    pub params: Vec<CtorParam>,
+    pub body: Block,
+    pub access: Access,
     pub span: Span,
 }
 
@@ -284,4 +344,18 @@ pub enum ExprKind {
     },
     /// `[a, b, c]`
     Array(Vec<Expr>),
+    This,
+    /// `super`, as the callee of `super(...)` or the object of
+    /// `super.method(...)`.
+    Super,
+    /// `new Class(args)`
+    New {
+        class: Ident,
+        args: Vec<Expr>,
+    },
+    /// `expr instanceof Class`
+    InstanceOf {
+        expr: Box<Expr>,
+        class: Ident,
+    },
 }

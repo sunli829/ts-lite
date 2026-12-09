@@ -5,10 +5,12 @@
 //! integer types are built in, only lossless numeric conversions are
 //! implicit, numeric literals take their type from context.
 
+mod class;
 mod expr;
 
 use std::collections::HashMap;
 
+use class::ClassInfo;
 use tsl_diagnostics::{codes, Diagnostic, Diagnostics, Span};
 use tsl_hir::{self as hir, FuncId, GlobalId, HostFnId, HostSig, LabelId, LocalId, Ty};
 use tsl_syntax::ast;
@@ -18,6 +20,7 @@ use tsl_syntax::ast;
 pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnostics) {
     let mut c = Checker::new(module, hosts);
     c.collect();
+    c.check_field_initializers();
     c.check_init();
     for i in 0..c.funcs.len() {
         c.ensure_checked(FuncId(i as u32), None);
@@ -29,10 +32,31 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
 
 #[derive(Debug, Clone, Copy)]
 enum Binding {
-    Local { id: LocalId, mutable: bool },
-    Global { id: GlobalId, mutable: bool },
+    Local {
+        id: LocalId,
+        mutable: bool,
+    },
+    Global {
+        id: GlobalId,
+        mutable: bool,
+    },
     Func(FuncId),
     Host(HostFnId),
+    /// Index into `Checker::classes`.
+    Class(usize),
+}
+
+/// Where a function's body comes from.
+#[derive(Debug, Clone, Copy)]
+enum FuncSource {
+    /// A top-level function (module item index).
+    Function(usize),
+    /// A method of a class (class index, index in its declaration).
+    Method { class: usize, method: usize },
+    /// The constructor of a class (explicit or implicit).
+    Ctor { class: usize },
+    /// An abstract method; its HIR stub is built when declared.
+    Abstract,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,13 +68,19 @@ enum CheckState {
 
 struct FuncInfo {
     name: String,
-    decl: Option<usize>,
+    source: FuncSource,
+    /// Parameter types, without `this`.
     params: Vec<Ty>,
     /// Declared or inferred return type; `None` until inferred.
     ret: Option<Ty>,
     state: CheckState,
     hir: Option<hir::Function>,
     exported: bool,
+    /// For methods and constructors: the class of `this` (its first
+    /// parameter).
+    this_class: Option<usize>,
+    /// The class whose body contains the function (for access checks).
+    class_scope: Option<usize>,
 }
 
 struct GlobalInfo {
@@ -64,6 +94,7 @@ struct Checker<'a> {
     hosts: Vec<HostSig>,
     diags: Diagnostics,
     funcs: Vec<FuncInfo>,
+    classes: Vec<ClassInfo>,
     globals: Vec<GlobalInfo>,
     module_scope: HashMap<String, Binding>,
     init: Option<hir::Function>,
@@ -93,6 +124,17 @@ struct FnCtx {
     is_init: bool,
     /// Globals whose declaration has been checked (for use-before-declare).
     declared_globals: Vec<bool>,
+    /// The class of `this` (local 0), if any.
+    this_class: Option<usize>,
+    /// The class whose body is being checked (for access checks).
+    class_scope: Option<usize>,
+    /// Checking a constructor body.
+    in_ctor: bool,
+    /// Scope depth of the constructor's top-level statements.
+    ctor_body_depth: usize,
+    /// In a derived constructor: the field setup to emit right after
+    /// `super(...)`; `None` once `super` has been called.
+    pending_setup: Option<Vec<hir::Stmt>>,
 }
 
 impl FnCtx {
@@ -105,6 +147,11 @@ impl FnCtx {
             pending_labels: Vec::new(),
             is_init,
             declared_globals: vec![false; n_globals],
+            this_class: None,
+            class_scope: None,
+            in_ctor: false,
+            ctor_body_depth: 0,
+            pending_setup: None,
         }
     }
 
@@ -124,6 +171,7 @@ impl<'a> Checker<'a> {
             hosts: hosts.to_vec(),
             diags: Diagnostics::new(),
             funcs: Vec::new(),
+            classes: Vec::new(),
             globals: Vec::new(),
             module_scope: HashMap::new(),
             init: None,
@@ -168,6 +216,12 @@ impl<'a> Checker<'a> {
             "string" => Ty::Str,
             "void" => Ty::Void,
             "never" => Ty::Never,
+            other if matches!(self.module_scope.get(other), Some(Binding::Class(_))) => {
+                let Some(Binding::Class(c)) = self.module_scope.get(other).copied() else {
+                    unreachable!()
+                };
+                self.classes[c].ty
+            }
             other => {
                 self.error(
                     codes::UNKNOWN_TYPE,
@@ -203,6 +257,11 @@ impl<'a> Checker<'a> {
         }
         let module = self.module;
         for (index, item) in module.items.iter().enumerate() {
+            if let ast::Item::Class(c) = item {
+                self.declare_class(index, c);
+            }
+        }
+        for (index, item) in module.items.iter().enumerate() {
             match item {
                 ast::Item::Function(f) => {
                     let mut params = Vec::new();
@@ -210,20 +269,7 @@ impl<'a> Checker<'a> {
                         let ty = match &p.ty {
                             Some(t) => self.resolve_type(t),
                             None => {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        codes::IMPLICIT_ANY,
-                                        format!(
-                                            "parameter `{}` needs a type annotation",
-                                            p.name.name
-                                        ),
-                                    )
-                                    .with_span(p.span)
-                                    .with_help(
-                                        "implicit `any` is not supported; write the type, or \
-                                         `any` explicitly",
-                                    ),
-                                );
+                                self.implicit_any(p);
                                 Ty::Error
                             }
                         };
@@ -240,15 +286,18 @@ impl<'a> Checker<'a> {
                     let id = FuncId(self.funcs.len() as u32);
                     self.funcs.push(FuncInfo {
                         name: f.name.name.clone(),
-                        decl: Some(index),
+                        source: FuncSource::Function(index),
                         params,
                         ret,
                         state: CheckState::Pending,
                         hir: None,
                         exported: f.exported,
+                        this_class: None,
+                        class_scope: None,
                     });
                     self.declare_module_name(&f.name, Binding::Func(id));
                 }
+                ast::Item::Class(_) => {}
                 ast::Item::Stmt(ast::Stmt {
                     kind: ast::StmtKind::Let { kind, name, ty, .. },
                     span,
@@ -271,6 +320,20 @@ impl<'a> Checker<'a> {
                 ast::Item::Stmt(_) => {}
             }
         }
+        for c in 0..self.classes.len() {
+            self.resolve_class(c);
+        }
+    }
+
+    fn implicit_any(&mut self, p: &ast::Param) {
+        self.diags.push(
+            Diagnostic::error(
+                codes::IMPLICIT_ANY,
+                format!("parameter `{}` needs a type annotation", p.name.name),
+            )
+            .with_span(p.span)
+            .with_help("implicit `any` is not supported; write the type, or `any` explicitly"),
+        );
     }
 
     fn declare_module_name(&mut self, name: &ast::Ident, binding: Binding) {
@@ -293,6 +356,10 @@ impl<'a> Checker<'a> {
         let mut body = Vec::new();
         let mut next_global = 0u32;
         for item in &module.items {
+            if let ast::Item::Class(c) = item {
+                self.init_statics(&mut ctx, c, &mut body);
+                continue;
+            }
             let ast::Item::Stmt(stmt) = item else {
                 continue;
             };
@@ -332,6 +399,45 @@ impl<'a> Checker<'a> {
             body,
             span: Span::default(),
         });
+    }
+
+    /// Initializes the static fields of a class in the module init code.
+    fn init_statics(&mut self, ctx: &mut FnCtx, c: &ast::ClassDecl, body: &mut Vec<hir::Stmt>) {
+        let Some(Binding::Class(idx)) = self.module_scope.get(&c.name.name).copied() else {
+            return;
+        };
+        for f in c.fields.iter().filter(|f| f.is_static) {
+            let Some(class::StaticMember::Field { global, .. }) =
+                self.classes[idx].statics.get(&f.name.name).copied()
+            else {
+                continue;
+            };
+            let Some(init) = &f.init else {
+                self.uninitialized(&f.name);
+                continue;
+            };
+            let declared = self.globals[global.0 as usize].ty;
+            let saved = ctx.class_scope.replace(idx);
+            let value = match declared {
+                Some(t) => self.check_expr_coerce(ctx, init, t),
+                None => {
+                    let e = self.check_expr(ctx, init, None);
+                    self.check_storable(&e, f.name.span);
+                    e
+                }
+            };
+            ctx.class_scope = saved;
+            if declared.is_none() {
+                self.globals[global.0 as usize].ty = Some(value.ty);
+            }
+            if let Some(slot) = ctx.declared_globals.get_mut(global.0 as usize) {
+                *slot = true;
+            }
+            body.push(hir::Stmt::InitGlobal {
+                global,
+                init: value,
+            });
+        }
     }
 
     fn uninitialized(&mut self, name: &ast::Ident) {
@@ -386,18 +492,50 @@ impl<'a> Checker<'a> {
         }
         self.funcs[id.0 as usize].state = CheckState::InProgress;
         let module = self.module;
-        let decl_index = self.funcs[id.0 as usize].decl.expect("user function");
-        let ast::Item::Function(f) = &module.items[decl_index] else {
-            unreachable!()
+        let info = &self.funcs[id.0 as usize];
+        let (this_class, class_scope) = (info.this_class, info.class_scope);
+        let (fparams, fret, fbody, fname, fspan) = match info.source {
+            FuncSource::Function(i) => {
+                let ast::Item::Function(f) = &module.items[i] else {
+                    unreachable!()
+                };
+                (&f.params, f.ret.as_ref(), &f.body, f.name.clone(), f.span)
+            }
+            FuncSource::Method { class, method } => {
+                let ast::Item::Class(c) = &module.items[self.classes[class].item] else {
+                    unreachable!()
+                };
+                let m = &c.methods[method];
+                (
+                    &m.params,
+                    m.ret.as_ref(),
+                    m.body.as_ref().expect("concrete method"),
+                    m.name.clone(),
+                    m.span,
+                )
+            }
+            FuncSource::Ctor { class } => {
+                let f = self.check_ctor(id, class);
+                let info = &mut self.funcs[id.0 as usize];
+                info.state = CheckState::Done;
+                info.hir = Some(f);
+                return;
+            }
+            FuncSource::Abstract => unreachable!("abstract stubs are built when declared"),
         };
+        let _ = fret;
         let ret_mode = match self.funcs[id.0 as usize].ret {
             Some(t) => RetMode::Known(t),
             None => RetMode::Infer(None),
         };
-        let mut ctx = FnCtx::new(ret_mode, false, self.globals.len());
-        let mut params = Vec::new();
-        for (p, &ty) in f
-            .params
+        let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
+        let mut params: Vec<LocalId> = if this_class.is_some() {
+            vec![LocalId(0)]
+        } else {
+            Vec::new()
+        };
+        let display_name = self.funcs[id.0 as usize].name.clone();
+        for (p, &ty) in fparams
             .iter()
             .zip(&self.funcs[id.0 as usize].params.clone())
         {
@@ -414,7 +552,7 @@ impl<'a> Checker<'a> {
         }
         let mut body = Vec::new();
         ctx.scopes.push(HashMap::new());
-        for s in &f.body.stmts {
+        for s in &fbody.stmts {
             self.check_stmt(&mut ctx, s, &mut body);
         }
         let ret = match ctx.ret {
@@ -426,21 +564,21 @@ impl<'a> Checker<'a> {
                 codes::MISSING_RETURN,
                 format!(
                     "function `{}` must return a value of type `{ret}` on every path",
-                    f.name.name
+                    fname.name
                 ),
-                f.name.span,
+                fname.span,
             );
         }
         let info = &mut self.funcs[id.0 as usize];
         info.ret = Some(ret);
         info.state = CheckState::Done;
         info.hir = Some(hir::Function {
-            name: f.name.name.clone(),
+            name: display_name,
             params,
             ret,
             locals: ctx.locals,
             body,
-            span: f.span,
+            span: fspan,
         });
     }
 
@@ -516,6 +654,12 @@ impl<'a> Checker<'a> {
                     },
                 );
                 out.push(hir::Stmt::Let { local, init: value });
+            }
+            ast::StmtKind::Expr(ast::Expr {
+                kind: ast::ExprKind::Call { callee, args },
+                span,
+            }) if matches!(callee.kind, ast::ExprKind::Super) => {
+                self.super_call(ctx, args, *span, out);
             }
             ast::StmtKind::Expr(e) => {
                 let e = self.check_expr(ctx, e, None);
@@ -763,6 +907,45 @@ impl<'a> Checker<'a> {
         ])
     }
 
+    /// `super(args)` as a statement of a derived class constructor.
+    fn super_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[ast::Expr],
+        span: Span,
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        let top_level = ctx.in_ctor && ctx.scopes.len() == ctx.ctor_body_depth;
+        let parent = ctx.this_class.and_then(|c| self.classes[c].parent);
+        let (Some(parent), true, Some(setup)) = (parent, top_level, ctx.pending_setup.take())
+        else {
+            let msg = if ctx.in_ctor && parent.is_some() && top_level {
+                "`super(...)` is called more than once"
+            } else {
+                "`super(...)` can only be called at the top level of a derived class constructor"
+            };
+            self.error(codes::SUPER, msg, span);
+            return;
+        };
+        let parent_ctor = self.classes[parent].ctor;
+        let params = self.funcs[parent_ctor.0 as usize].params.clone();
+        let mut hargs = vec![hir::Expr {
+            kind: hir::ExprKind::Load(hir::Place::Local(LocalId(0))),
+            ty: self.classes[parent].ty,
+            span,
+        }];
+        hargs.extend(self.check_args(ctx, "super", &params, args, span));
+        out.push(hir::Stmt::Expr(hir::Expr {
+            kind: hir::ExprKind::Call {
+                func: parent_ctor,
+                args: hargs,
+            },
+            ty: Ty::Void,
+            span,
+        }));
+        out.extend(setup);
+    }
+
     /// Pushes the labels of a loop: one unnamed entry plus one per label
     /// written before it. All share the same [`LabelId`].
     fn push_loop(&mut self, ctx: &mut FnCtx, names: Vec<String>) -> LabelId {
@@ -912,6 +1095,7 @@ impl<'a> Checker<'a> {
         funcs.push(self.init.take().expect("init checked"));
         hir::Program {
             funcs,
+            classes: self.finish_classes(),
             globals: self
                 .globals
                 .iter()

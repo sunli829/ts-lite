@@ -7,7 +7,7 @@
 mod ty;
 
 use tsl_diagnostics::Span;
-pub use ty::{Ty, TyKind};
+pub use ty::{ClassUid, Ty, TyKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FuncId(pub u32);
@@ -24,6 +24,29 @@ pub struct HostFnId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LabelId(pub u32);
 
+/// Index of a class in [`Program::classes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClassId(pub u32);
+
+/// A class. Fields and virtual-method slots of the parent come first, so
+/// a field index or slot is valid for every subclass.
+#[derive(Debug, Clone)]
+pub struct Class {
+    pub name: String,
+    pub ty: Ty,
+    pub parent: Option<ClassId>,
+    pub fields: Vec<Field>,
+    /// Implementation of each virtual-method slot.
+    pub vtable: Vec<FuncId>,
+    pub is_abstract: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Field {
+    pub name: String,
+    pub ty: Ty,
+}
+
 /// The signature of a function provided by the Rust host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSig {
@@ -36,6 +59,7 @@ pub struct HostSig {
 #[derive(Debug, Clone)]
 pub struct Program {
     pub funcs: Vec<Function>,
+    pub classes: Vec<Class>,
     pub globals: Vec<Global>,
     /// Runs the module's top-level statements.
     pub init: FuncId,
@@ -46,6 +70,19 @@ pub struct Program {
 impl Program {
     pub fn func(&self, id: FuncId) -> &Function {
         &self.funcs[id.0 as usize]
+    }
+
+    pub fn class(&self, id: ClassId) -> &Class {
+        &self.classes[id.0 as usize]
+    }
+
+    /// The class of a class type.
+    pub fn class_of(&self, ty: Ty) -> Option<ClassId> {
+        let uid = ty.class()?;
+        self.classes
+            .iter()
+            .position(|c| c.ty.class() == Some(uid))
+            .map(|i| ClassId(i as u32))
     }
 }
 
@@ -150,6 +187,13 @@ pub enum Place {
     Elem {
         array: Box<Expr>,
         index: Box<Expr>,
+    },
+    /// Field `field` (an index into [`Class::fields`]) of an object of
+    /// class `class` or a subclass.
+    Field {
+        object: Box<Expr>,
+        class: ClassId,
+        field: u32,
     },
 }
 
@@ -282,6 +326,24 @@ pub enum ExprKind {
     },
     /// `array.pop()`; popping an empty array is a `RangeError`.
     ArrayPop(Box<Expr>),
+    /// Allocates an object of `class` and runs constructor `ctor` on it
+    /// (`ctor` takes the object as its first argument).
+    New {
+        class: ClassId,
+        ctor: FuncId,
+        args: Vec<Expr>,
+    },
+    /// Calls the implementation of virtual-method `slot` for the class of
+    /// `args[0]` (the receiver).
+    CallVirtual {
+        slot: u32,
+        args: Vec<Expr>,
+    },
+    /// Whether the object is an instance of `class` or a subclass.
+    InstanceOf {
+        expr: Box<Expr>,
+        class: ClassId,
+    },
     /// The byte at `index` of a `string` (a `u8`). `index` is an `i32` or
     /// a `number`; a non-integer or out-of-range index is a `RangeError`.
     StrByte {

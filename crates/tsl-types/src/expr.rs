@@ -4,7 +4,7 @@ use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Place, Ty, UnOp};
 use tsl_syntax::ast;
 
-use crate::{Binding, Checker, FnCtx};
+use crate::{class::StaticMember, Binding, Checker, FnCtx};
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
@@ -70,6 +70,12 @@ impl Checker<'_> {
         if e.ty.widens_to(target) {
             let span = e.span;
             return mk(ExprKind::Convert(Box::new(e)), target, span);
+        }
+        if self.upcasts_to(e.ty, target) {
+            // A subclass reference is a valid base class reference.
+            let mut e = e;
+            e.ty = target;
+            return e;
         }
         let mut d = Diagnostic::error(
             codes::TYPE_MISMATCH,
@@ -204,8 +210,63 @@ impl Checker<'_> {
             }
             ast::ExprKind::Call { callee, args } => self.call(ctx, callee, args, span),
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
+            ast::ExprKind::This => match ctx.this_class {
+                Some(c) => mk(
+                    ExprKind::Load(Place::Local(hir::LocalId(0))),
+                    self.classes[c].ty,
+                    span,
+                ),
+                None => {
+                    self.error(
+                        codes::NO_THIS,
+                        "`this` can only be used inside methods and constructors",
+                        span,
+                    );
+                    error_expr(span)
+                }
+            },
+            ast::ExprKind::Super => {
+                self.error(
+                    codes::SUPER,
+                    "`super` can only be used as `super(...)` or `super.method(...)`",
+                    span,
+                );
+                error_expr(span)
+            }
+            ast::ExprKind::New { class, args } => self.new_object(ctx, class, args, span),
+            ast::ExprKind::InstanceOf { expr, class } => {
+                let x = self.check_expr(ctx, expr, None);
+                let Some(target) = self.class_by_name(class) else {
+                    return error_expr(span);
+                };
+                if x.ty == Ty::Error {
+                    return error_expr(span);
+                }
+                if self.class_index(x.ty).is_none() {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!("`instanceof` needs an object, found `{}`", x.ty),
+                        expr.span,
+                    );
+                    return error_expr(span);
+                }
+                mk(
+                    ExprKind::InstanceOf {
+                        expr: Box::new(x),
+                        class: hir::ClassId(target as u32),
+                    },
+                    Ty::Bool,
+                    span,
+                )
+            }
             ast::ExprKind::Member { object, property } => {
+                if let Some(e) = self.static_member(ctx, object, property, span) {
+                    return e;
+                }
                 let obj = self.check_expr(ctx, object, None);
+                if let Some(class) = self.class_index(obj.ty) {
+                    return self.field_read(ctx, obj, class, property, span);
+                }
                 match (obj.ty, property.name.as_str()) {
                     (Ty::Error, _) => error_expr(span),
                     (Ty::Str, "length") => mk(ExprKind::StrLen(Box::new(obj)), Ty::I32, span),
@@ -332,6 +393,17 @@ impl Checker<'_> {
                 self.error(
                     codes::NOT_IMPLEMENTED,
                     "using a function as a value is not implemented yet",
+                    span,
+                );
+                error_expr(span)
+            }
+            Some(Binding::Class(_)) => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    format!(
+                        "using class `{}` as a value is not implemented yet",
+                        id.name
+                    ),
                     span,
                 );
                 error_expr(span)
@@ -463,6 +535,16 @@ impl Checker<'_> {
         }
         if a.ty == Ty::Error || b.ty == Ty::Error {
             return Ok((a, b, Ty::Error));
+        }
+        if self.upcasts_to(a.ty, b.ty) {
+            let t = b.ty;
+            let a = self.coerce(a, t);
+            return Ok((a, b, t));
+        }
+        if self.upcasts_to(b.ty, a.ty) {
+            let t = a.ty;
+            let b = self.coerce(b, t);
+            return Ok((a, b, t));
         }
         if a.ty == Ty::Never {
             let t = b.ty;
@@ -632,6 +714,9 @@ impl Checker<'_> {
                 }
             };
         }
+        if let ast::ExprKind::Member { object, property } = &target.kind {
+            return self.member_place(ctx, object, property, target.span);
+        }
         let ast::ExprKind::Ident(id) = &target.kind else {
             self.error(
                 codes::INVALID_TARGET,
@@ -663,10 +748,10 @@ impl Checker<'_> {
                 }
                 Some((Place::Global(global), read.ty))
             }
-            Some(Binding::Func(_)) | Some(Binding::Host(_)) => {
+            Some(Binding::Func(_)) | Some(Binding::Host(_)) | Some(Binding::Class(_)) => {
                 self.error(
                     codes::INVALID_TARGET,
-                    format!("cannot assign to function `{}`", id.name),
+                    format!("cannot assign to `{}`", id.name),
                     id.span,
                 );
                 None
@@ -858,12 +943,23 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if matches!(object.kind, ast::ExprKind::Super) {
+            return self.super_method_call(ctx, method, args, span);
+        }
+        if let ast::ExprKind::Ident(id) = &object.kind {
+            if let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) {
+                return self.static_call(ctx, c, method, args, span);
+            }
+        }
         let obj = self.check_expr(ctx, object, None);
         if obj.ty == Ty::Error {
             for a in args {
                 self.check_expr(ctx, a, None);
             }
             return error_expr(span);
+        }
+        if let Some(class) = self.class_index(obj.ty) {
+            return self.instance_call(ctx, obj, class, method, args, span);
         }
         if let Some(elem) = obj.ty.elem() {
             match method.name.as_str() {
@@ -915,6 +1011,14 @@ impl Checker<'_> {
         if let ast::ExprKind::Member { object, property } = &callee.kind {
             return self.method_call(ctx, object, property, args, span);
         }
+        if matches!(callee.kind, ast::ExprKind::Super) {
+            self.error(
+                codes::SUPER,
+                "`super(...)` can only be called at the top level of a derived class constructor",
+                span,
+            );
+            return error_expr(span);
+        }
         let ast::ExprKind::Ident(name) = &callee.kind else {
             self.error(
                 codes::NOT_CALLABLE,
@@ -938,6 +1042,14 @@ impl Checker<'_> {
                 let args = self.check_args(ctx, &name.name, &sig.params, args, span);
                 mk(ExprKind::CallHost { host: id, args }, sig.ret, span)
             }
+            Some(Binding::Class(_)) => {
+                self.error(
+                    codes::NOT_CALLABLE,
+                    format!("class `{}` must be called with `new`", name.name),
+                    callee.span,
+                );
+                error_expr(span)
+            }
             Some(Binding::Local { .. }) | Some(Binding::Global { .. }) => {
                 self.error(
                     codes::NOT_IMPLEMENTED,
@@ -950,7 +1062,7 @@ impl Checker<'_> {
         }
     }
 
-    fn check_args(
+    pub(crate) fn check_args(
         &mut self,
         ctx: &mut FnCtx,
         name: &str,
@@ -1068,5 +1180,386 @@ fn bin_op(op: ast::BinaryOp) -> BinOp {
         ast::BinaryOp::BitOr => BinOp::BitOr,
         ast::BinaryOp::BitXor => BinOp::BitXor,
         _ => unreachable!("not an arithmetic operator: {op:?}"),
+    }
+}
+
+impl Checker<'_> {
+    /// Whether `from` is a subclass type of class type `to`.
+    pub(crate) fn upcasts_to(&self, from: Ty, to: Ty) -> bool {
+        match (self.class_index(from), self.class_index(to)) {
+            (Some(a), Some(b)) => a != b && self.is_subclass(a, b),
+            _ => false,
+        }
+    }
+
+    fn class_by_name(&mut self, name: &ast::Ident) -> Option<usize> {
+        match self.module_scope.get(&name.name).copied() {
+            Some(Binding::Class(c)) => Some(c),
+            _ => {
+                self.error(
+                    codes::NOT_A_CLASS,
+                    format!("`{}` is not a class", name.name),
+                    name.span,
+                );
+                None
+            }
+        }
+    }
+
+    fn new_object(
+        &mut self,
+        ctx: &mut FnCtx,
+        class: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let Some(c) = self.class_by_name(class) else {
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        };
+        if self.classes[c].is_abstract {
+            self.error(
+                codes::ABSTRACT,
+                format!(
+                    "cannot create an instance of abstract class `{}`",
+                    class.name
+                ),
+                span,
+            );
+        }
+        let access = self.classes[c].ctor_access;
+        self.check_access(ctx, access, c, "constructor", span);
+        let ctor = self.classes[c].ctor;
+        let params = self.funcs[ctor.0 as usize].params.clone();
+        let args = self.check_args(ctx, &class.name, &params, args, span);
+        mk(
+            ExprKind::New {
+                class: hir::ClassId(c as u32),
+                ctor,
+                args,
+            },
+            self.classes[c].ty,
+            span,
+        )
+    }
+
+    fn field_read(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        class: usize,
+        property: &ast::Ident,
+        span: Span,
+    ) -> hir::Expr {
+        if let Some((fi, f)) = self.classes[class].field(&property.name) {
+            let (ty, access, owner) = (f.ty, f.access, f.owner);
+            self.check_access(ctx, access, owner, &property.name, property.span);
+            return mk(
+                ExprKind::Load(Place::Field {
+                    object: Box::new(obj),
+                    class: hir::ClassId(class as u32),
+                    field: fi as u32,
+                }),
+                ty,
+                span,
+            );
+        }
+        if self.classes[class].method(&property.name).is_some() {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                "using a method as a value is not implemented yet",
+                property.span,
+            );
+        } else {
+            self.error(
+                codes::NO_PROPERTY,
+                format!("type `{}` has no property `{}`", obj.ty, property.name),
+                property.span,
+            );
+        }
+        error_expr(span)
+    }
+
+    /// `Class.member` for static fields; `None` if `object` is not a class.
+    fn static_member(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+        property: &ast::Ident,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let ast::ExprKind::Ident(id) = &object.kind else {
+            return None;
+        };
+        let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) else {
+            return None;
+        };
+        Some(match self.classes[c].statics.get(&property.name).copied() {
+            Some(StaticMember::Field {
+                global,
+                access,
+                owner,
+                ..
+            }) => {
+                self.check_access(ctx, access, owner, &property.name, property.span);
+                match self.globals[global.0 as usize].ty {
+                    Some(ty) => mk(ExprKind::Load(Place::Global(global)), ty, span),
+                    None => {
+                        self.error(
+                            codes::NEEDS_RETURN_TYPE,
+                            format!(
+                                "the type of `{}.{}` is not known yet; add a type annotation",
+                                id.name, property.name
+                            ),
+                            span,
+                        );
+                        error_expr(span)
+                    }
+                }
+            }
+            Some(StaticMember::Method { .. }) => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    "using a method as a value is not implemented yet",
+                    property.span,
+                );
+                error_expr(span)
+            }
+            None => {
+                self.error(
+                    codes::NO_PROPERTY,
+                    format!(
+                        "class `{}` has no static member `{}`",
+                        id.name, property.name
+                    ),
+                    property.span,
+                );
+                error_expr(span)
+            }
+        })
+    }
+
+    /// Assignable member: an instance field or a static field.
+    pub(crate) fn member_place(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+        property: &ast::Ident,
+        span: Span,
+    ) -> Option<(Place, Ty)> {
+        if let ast::ExprKind::Ident(id) = &object.kind {
+            if let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) {
+                return match self.classes[c].statics.get(&property.name).copied() {
+                    Some(StaticMember::Field {
+                        global,
+                        readonly,
+                        access,
+                        owner,
+                    }) => {
+                        self.check_access(ctx, access, owner, &property.name, property.span);
+                        if readonly {
+                            self.readonly(property);
+                            return None;
+                        }
+                        let ty = self.globals[global.0 as usize].ty.unwrap_or(Ty::Error);
+                        Some((Place::Global(global), ty))
+                    }
+                    _ => {
+                        self.error(
+                            codes::INVALID_TARGET,
+                            format!("`{}.{}` is not an assignable field", id.name, property.name),
+                            span,
+                        );
+                        None
+                    }
+                };
+            }
+        }
+        let obj = self.check_expr(ctx, object, None);
+        if obj.ty == Ty::Error {
+            return None;
+        }
+        let Some(class) = self.class_index(obj.ty) else {
+            self.error(
+                codes::INVALID_TARGET,
+                format!("cannot assign to a property of `{}`", obj.ty),
+                span,
+            );
+            return None;
+        };
+        let Some((fi, f)) = self.classes[class].field(&property.name) else {
+            self.error(
+                codes::NO_PROPERTY,
+                format!("type `{}` has no field `{}`", obj.ty, property.name),
+                property.span,
+            );
+            return None;
+        };
+        let (ty, readonly, access, owner) = (f.ty, f.readonly, f.access, f.owner);
+        self.check_access(ctx, access, owner, &property.name, property.span);
+        if readonly {
+            // Readonly fields may only be assigned through `this` in a
+            // constructor of the declaring class.
+            let in_own_ctor = ctx.in_ctor && ctx.this_class == Some(owner);
+            if !(in_own_ctor && matches!(object.kind, ast::ExprKind::This)) {
+                self.readonly(property);
+                return None;
+            }
+        }
+        Some((
+            Place::Field {
+                object: Box::new(obj),
+                class: hir::ClassId(class as u32),
+                field: fi as u32,
+            },
+            ty,
+        ))
+    }
+
+    fn readonly(&mut self, property: &ast::Ident) {
+        self.error(
+            codes::ASSIGN_CONST,
+            format!(
+                "cannot assign to `{}` because it is read-only",
+                property.name
+            ),
+            property.span,
+        );
+    }
+
+    fn method_ret(&mut self, func: hir::FuncId, span: Span) -> Ty {
+        if self.funcs[func.0 as usize].ret.is_none() {
+            self.ensure_checked(func, Some(span));
+        }
+        self.funcs[func.0 as usize].ret.unwrap_or(Ty::Error)
+    }
+
+    fn instance_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        class: usize,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let Some(m) = self.classes[class].method(&method.name).cloned() else {
+            let what = if self.classes[class].field(&method.name).is_some() {
+                "calling a field is not implemented yet".to_string()
+            } else {
+                format!("type `{}` has no method `{}`", obj.ty, method.name)
+            };
+            self.error(codes::NO_PROPERTY, what, method.span);
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        };
+        self.check_access(ctx, m.access, m.owner, &method.name, method.span);
+        let params = self.funcs[m.func.0 as usize].params.clone();
+        let mut all = vec![obj];
+        all.extend(self.check_args(ctx, &method.name, &params, args, span));
+        let ret = self.method_ret(m.func, span);
+        let kind = if self.is_virtual(class, m.slot) {
+            ExprKind::CallVirtual {
+                slot: m.slot,
+                args: all,
+            }
+        } else {
+            ExprKind::Call {
+                func: m.func,
+                args: all,
+            }
+        };
+        mk(kind, ret, span)
+    }
+
+    fn super_method_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let parent = ctx.this_class.and_then(|c| self.classes[c].parent);
+        let Some(parent) = parent else {
+            self.error(
+                codes::SUPER,
+                "`super.method(...)` can only be used in methods of a derived class",
+                span,
+            );
+            return error_expr(span);
+        };
+        let Some(m) = self.classes[parent].method(&method.name).cloned() else {
+            self.error(
+                codes::NO_PROPERTY,
+                format!("the base class has no method `{}`", method.name),
+                method.span,
+            );
+            return error_expr(span);
+        };
+        if m.is_abstract {
+            self.error(
+                codes::ABSTRACT,
+                format!("`{}` is abstract in the base class", method.name),
+                method.span,
+            );
+            return error_expr(span);
+        }
+        self.check_access(ctx, m.access, m.owner, &method.name, method.span);
+        let params = self.funcs[m.func.0 as usize].params.clone();
+        let this = mk(
+            ExprKind::Load(Place::Local(hir::LocalId(0))),
+            self.classes[parent].ty,
+            span,
+        );
+        let mut all = vec![this];
+        all.extend(self.check_args(ctx, &method.name, &params, args, span));
+        let ret = self.method_ret(m.func, span);
+        // `super.m()` always calls the base implementation directly.
+        mk(
+            ExprKind::Call {
+                func: m.func,
+                args: all,
+            },
+            ret,
+            span,
+        )
+    }
+
+    fn static_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        class: usize,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let Some(StaticMember::Method {
+            func,
+            access,
+            owner,
+        }) = self.classes[class].statics.get(&method.name).copied()
+        else {
+            self.error(
+                codes::NO_PROPERTY,
+                format!(
+                    "class `{}` has no static method `{}`",
+                    self.classes[class].name, method.name
+                ),
+                method.span,
+            );
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        };
+        self.check_access(ctx, access, owner, &method.name, method.span);
+        let params = self.funcs[func.0 as usize].params.clone();
+        let args = self.check_args(ctx, &method.name, &params, args, span);
+        let ret = self.method_ret(func, span);
+        mk(ExprKind::Call { func, args }, ret, span)
     }
 }

@@ -412,6 +412,58 @@ pub enum Op {
         d: Reg,
         a: Reg,
     },
+    /// A zeroed object of class `class`.
+    New {
+        d: Reg,
+        class: u32,
+    },
+    /// Field loads by size; `FGetRef` fails if the field is still zero.
+    FGet8 {
+        d: Reg,
+        o: Reg,
+        off: u16,
+    },
+    FGet32 {
+        d: Reg,
+        o: Reg,
+        off: u16,
+    },
+    FGet64 {
+        d: Reg,
+        o: Reg,
+        off: u16,
+    },
+    FGetRef {
+        d: Reg,
+        o: Reg,
+        off: u16,
+    },
+    FSet8 {
+        o: Reg,
+        off: u16,
+        v: Reg,
+    },
+    FSet32 {
+        o: Reg,
+        off: u16,
+        v: Reg,
+    },
+    FSet64 {
+        o: Reg,
+        off: u16,
+        v: Reg,
+    },
+    /// Calls virtual-method `slot` of the receiver (first argument).
+    CallVirt {
+        d: Reg,
+        slot: u32,
+        args: u32,
+    },
+    InstOf {
+        d: Reg,
+        o: Reg,
+        class: u32,
+    },
     /// Concatenates `n` string registers listed in the argument pool.
     Concat {
         d: Reg,
@@ -473,6 +525,15 @@ pub struct Function {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct Class {
+    pub name: String,
+    pub parent: Option<u32>,
+    pub size: u32,
+    pub ptr_offsets: Vec<u32>,
+    pub vtable: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct HostSig {
     pub name: String,
     pub params: Vec<MTy>,
@@ -482,6 +543,7 @@ pub struct HostSig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub funcs: Vec<Function>,
+    pub classes: Vec<Class>,
     /// 64-bit constants as raw bits.
     pub consts: Vec<u64>,
     pub strings: Vec<String>,

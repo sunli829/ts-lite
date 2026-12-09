@@ -1,0 +1,9 @@
+rect with area 6
+square: rect with area 16
+circle with area 3
+total area 25, 3 shapes
+instanceof: true true false false
+counter 12 log 4: n=5 n=12
+list sum 500500
+identity true false
+true 44 -7 1099511627776 0.5 mixed

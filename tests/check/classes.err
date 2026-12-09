@@ -1,0 +1,73 @@
+error[TSL2016]: class `Cat` must implement the abstract method `speak`
+  --> classes.ts:13:7
+   |
+13 | class Cat extends Animal {}
+   |       ^^^
+
+error[TSL2016]: cannot create an instance of abstract class `Animal`
+  --> classes.ts:15:11
+   |
+15 | const a = new Animal();
+   |           ^^^^^^^^^^^^
+
+error[TSL2015]: `secret` is private to class `Animal`
+  --> classes.ts:17:14
+   |
+17 | print("" + d.secret);
+   |              ^^^^^^
+
+error[TSL2015]: `age` is protected to class `Animal`
+  --> classes.ts:18:14
+   |
+18 | print("" + d.age);
+   |              ^^^
+
+error[TSL2010]: type `Dog` has no method `bark`
+  --> classes.ts:19:3
+   |
+19 | d.bark();
+   |   ^^^^
+
+error[TSL3005]: field `z` is not initialized
+  --> classes.ts:24:3
+   |
+24 |   z: number;
+   |   ^
+   |
+   = help: give it an initializer, or assign it with `this.name = ...` at the top level of the constructor
+
+error[TSL3001]: cannot assign to `x` because it is read-only
+  --> classes.ts:30:3
+   |
+30 | p.x = 2;
+   |   ^
+
+error[TSL2001]: expected `number`, found `string`
+  --> classes.ts:31:21
+   |
+31 | const q = new Point("1");
+   |                     ^^^
+
+error[TSL2019]: the constructor of a derived class must call `super(...)`
+  --> classes.ts:37:3
+   |
+37 |   constructor() {
+   |   ^^^^^^^^^^^^^^^
+
+error[TSL2014]: `this` can only be used inside methods and constructors
+  --> classes.ts:43:14
+   |
+43 |   print("" + this);
+   |              ^^^^
+
+error[TSL2018]: `Missing` is not a class
+  --> classes.ts:46:19
+   |
+46 | class Bad extends Missing {}
+   |                   ^^^^^^^
+
+error[TSL2001]: expected `Point`, found `Dog`
+  --> classes.ts:47:18
+   |
+47 | const n: Point = new Dog();
+   |                  ^^^^^^^^^

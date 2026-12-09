@@ -35,7 +35,14 @@ pub enum TyKind {
     Error,
     /// `T[]`
     Array(Ty),
+    /// An instance of a class, identified by a process-wide unique id
+    /// (see [`Ty::new_class`]).
+    Class(ClassUid),
 }
+
+/// Process-wide unique identity of a class declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClassUid(pub u32);
 
 const PRIMITIVES: [TyKind; 10] = [
     TyKind::F64,
@@ -53,6 +60,7 @@ const PRIMITIVES: [TyKind; 10] = [
 struct Interner {
     kinds: Vec<TyKind>,
     index: HashMap<TyKind, u32>,
+    class_names: Vec<String>,
 }
 
 fn interner() -> &'static RwLock<Interner> {
@@ -64,7 +72,11 @@ fn interner() -> &'static RwLock<Interner> {
             .enumerate()
             .map(|(i, k)| (k.clone(), i as u32))
             .collect();
-        RwLock::new(Interner { kinds, index })
+        RwLock::new(Interner {
+            kinds,
+            index,
+            class_names: Vec::new(),
+        })
     })
 }
 
@@ -100,6 +112,25 @@ impl Ty {
         Ty::intern(TyKind::Array(elem))
     }
 
+    /// Creates the type of a newly declared class. Every call creates a
+    /// distinct type, even for equal names.
+    pub fn new_class(name: &str) -> Ty {
+        let uid = {
+            let mut w = interner().write().expect("type interner");
+            w.class_names.push(name.to_string());
+            ClassUid(w.class_names.len() as u32 - 1)
+        };
+        Ty::intern(TyKind::Class(uid))
+    }
+
+    /// The class of a class type.
+    pub fn class(self) -> Option<ClassUid> {
+        match self.kind() {
+            TyKind::Class(c) => Some(c),
+            _ => None,
+        }
+    }
+
     pub fn kind(self) -> TyKind {
         interner().read().expect("type interner").kinds[self.0 as usize].clone()
     }
@@ -126,7 +157,7 @@ impl Ty {
 
     /// Whether values of this type are references to heap objects.
     pub fn is_reference(self) -> bool {
-        self == Ty::Str || matches!(self.kind(), TyKind::Array(_))
+        self == Ty::Str || matches!(self.kind(), TyKind::Array(_) | TyKind::Class(_))
     }
 
     /// Whether values of this type can be stored in variables, passed and
@@ -170,6 +201,11 @@ impl fmt::Display for Ty {
             TyKind::Never => f.write_str("never"),
             TyKind::Error => f.write_str("{error}"),
             TyKind::Array(e) => write!(f, "{e}[]"),
+            TyKind::Class(c) => {
+                let name =
+                    interner().read().expect("type interner").class_names[c.0 as usize].clone();
+                f.write_str(&name)
+            }
         }
     }
 }
@@ -194,5 +230,10 @@ mod tests {
         assert_eq!(Ty::array(a).to_string(), "i32[][]");
         assert_eq!(Ty::Str.kind(), TyKind::Str);
         assert!(a.is_reference() && Ty::Str.is_reference() && !Ty::F64.is_reference());
+        let c1 = Ty::new_class("Point");
+        let c2 = Ty::new_class("Point");
+        assert_ne!(c1, c2, "each declaration is a distinct class");
+        assert_eq!(c1.to_string(), "Point");
+        assert!(c1.is_reference());
     }
 }

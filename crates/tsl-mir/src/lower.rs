@@ -34,10 +34,72 @@ fn elem_kind(ty: Ty) -> ElemKind {
     }
 }
 
+/// Computes the layout of every class: parent fields first (unchanged),
+/// then the class's own fields from the largest to the smallest so that
+/// alignment padding is minimal.
+fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
+    fn layout(prog: &hir::Program, id: usize, memo: &mut Vec<Option<ClassLayout>>) -> ClassLayout {
+        if let Some(l) = &memo[id] {
+            return l.clone();
+        }
+        let class = &prog.classes[id];
+        let (mut fields, mut size) = match class.parent {
+            Some(p) => {
+                let pl = layout(prog, p.0 as usize, memo);
+                (pl.fields, pl.size)
+            }
+            None => (Vec::new(), 8),
+        };
+        let own: Vec<(usize, ElemKind)> = class.fields[fields.len()..]
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (fields.len() + i, elem_kind(f.ty)))
+            .collect();
+        let mut sorted = own.clone();
+        sorted.sort_by_key(|(i, k)| (std::cmp::Reverse(k.size()), *i));
+        let mut offsets = vec![0u32; own.len()];
+        for (i, k) in &sorted {
+            let align = k.size() as u32;
+            size = size.div_ceil(align) * align;
+            offsets[i - fields.len()] = size;
+            size += k.size() as u32;
+        }
+        for (j, (_, k)) in own.iter().enumerate() {
+            fields.push((offsets[j], *k));
+        }
+        let size = size.div_ceil(8) * 8;
+        let ptr_offsets = fields
+            .iter()
+            .filter(|(_, k)| k.is_ref())
+            .map(|(o, _)| *o)
+            .collect();
+        let l = ClassLayout {
+            name: class.name.clone(),
+            parent: class.parent.map(|p| p.0),
+            size,
+            fields,
+            ptr_offsets,
+            vtable: class.vtable.iter().map(|f| FuncId(f.0)).collect(),
+        };
+        memo[id] = Some(l.clone());
+        l
+    }
+    let mut memo = vec![None; prog.classes.len()];
+    (0..prog.classes.len())
+        .map(|i| layout(prog, i, &mut memo))
+        .collect()
+}
+
 /// A place whose sub-expressions have been evaluated.
 enum PlaceRef {
     Local(Var),
     Global(u32, MTy),
+    Field {
+        object: Var,
+        offset: u32,
+        elem: ElemKind,
+        ty: MTy,
+    },
     Elem {
         array: Var,
         index: Var,
@@ -49,13 +111,15 @@ enum PlaceRef {
 /// Lowers a type-checked program. The program must not contain errors.
 pub fn lower_program(prog: &hir::Program) -> Program {
     let mut strings = Strings::default();
+    let classes = layouts(prog);
     let funcs = prog
         .funcs
         .iter()
-        .map(|f| FnBuilder::new(prog, &mut strings, f).build(f))
+        .map(|f| FnBuilder::new(prog, &classes, &mut strings, f).build(f))
         .collect();
     Program {
         funcs,
+        classes,
         globals: prog
             .globals
             .iter()
@@ -99,6 +163,7 @@ struct PartialBlock {
 }
 
 struct FnBuilder<'a> {
+    classes: &'a [ClassLayout],
     strings: &'a mut Strings,
     vars: Vec<MTy>,
     blocks: Vec<PartialBlock>,
@@ -110,8 +175,14 @@ struct FnBuilder<'a> {
 }
 
 impl<'a> FnBuilder<'a> {
-    fn new(prog: &'a hir::Program, strings: &'a mut Strings, f: &hir::Function) -> Self {
+    fn new(
+        prog: &'a hir::Program,
+        classes: &'a [ClassLayout],
+        strings: &'a mut Strings,
+        f: &hir::Function,
+    ) -> Self {
         let mut b = Self {
+            classes,
             strings,
             vars: Vec::new(),
             blocks: Vec::new(),
@@ -584,6 +655,43 @@ impl<'a> FnBuilder<'a> {
                 }
                 Some(len)
             }
+            ExprKind::New { class, ctor, args } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let mut vs = self.operands(&refs);
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::NewObject {
+                    dst,
+                    class: class.0,
+                });
+                vs.insert(0, dst);
+                self.emit(Inst::Call {
+                    dst: None,
+                    func: FuncId(ctor.0),
+                    args: vs,
+                });
+                Some(dst)
+            }
+            ExprKind::CallVirtual { slot, args } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let args = self.operands(&refs);
+                let dst = ty.map(|t| self.new_var(t));
+                self.emit(Inst::CallVirtual {
+                    dst,
+                    slot: *slot,
+                    args,
+                });
+                dst
+            }
+            ExprKind::InstanceOf { expr, class } => {
+                let object = self.expr(expr).expect("object value");
+                let dst = self.new_var(MTy::Bool);
+                self.emit(Inst::InstanceOf {
+                    dst,
+                    object,
+                    class: class.0,
+                });
+                Some(dst)
+            }
             ExprKind::ArrayPop(a) => {
                 let elem = elem_kind(a.ty.elem().expect("array type"));
                 let array = self.expr(a).expect("array value");
@@ -627,6 +735,20 @@ impl<'a> FnBuilder<'a> {
                     ty: m,
                 }
             }
+            Place::Field {
+                object,
+                class,
+                field,
+            } => {
+                let object = self.expr(object).expect("object value");
+                let (offset, elem) = self.classes[class.0 as usize].fields[*field as usize];
+                PlaceRef::Field {
+                    object,
+                    offset,
+                    elem,
+                    ty: m,
+                }
+            }
         }
     }
 
@@ -664,6 +786,21 @@ impl<'a> FnBuilder<'a> {
                 });
                 dst
             }
+            PlaceRef::Field {
+                object,
+                offset,
+                elem,
+                ty,
+            } => {
+                let dst = self.new_var(ty);
+                self.emit(Inst::FieldGet {
+                    dst,
+                    object,
+                    offset,
+                    elem,
+                });
+                dst
+            }
         }
     }
 
@@ -676,6 +813,17 @@ impl<'a> FnBuilder<'a> {
             } => self.emit(Inst::ArraySet {
                 array,
                 index,
+                value: v,
+                elem,
+            }),
+            PlaceRef::Field {
+                object,
+                offset,
+                elem,
+                ..
+            } => self.emit(Inst::FieldSet {
+                object,
+                offset,
                 value: v,
                 elem,
             }),
@@ -821,6 +969,9 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         ExprKind::Load(Place::Elem { array, index }) => {
             has_side_effects(array) || has_side_effects(index)
         }
+        ExprKind::Load(Place::Field { object, .. }) => has_side_effects(object),
+        ExprKind::New { .. } | ExprKind::CallVirtual { .. } => true,
+        ExprKind::InstanceOf { expr, .. } => has_side_effects(expr),
         ExprKind::Assign { .. }
         | ExprKind::CompoundAssign { .. }
         | ExprKind::Update { .. }

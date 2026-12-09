@@ -5,8 +5,8 @@
 
 use tsl_bytecode::{ConvOp, Op, Program, Reg, NO_REG};
 use tsl_runtime::{
-    array_get, array_len, array_pop, array_set, num, str_ref, ElemLayout, ErrorKind, GcConfig,
-    Heap, Raw, RuntimeError,
+    array_get, array_len, array_pop, array_set, num, str_ref, type_id_of, ElemLayout, ErrorKind,
+    GcConfig, Heap, Raw, RuntimeError,
 };
 
 /// Maximum number of nested TypeScript calls.
@@ -63,6 +63,10 @@ pub struct Machine {
     hosts: Vec<HostFn>,
     regs: Vec<Raw>,
     gc_stress: bool,
+    /// GC type of each class.
+    class_types: Vec<tsl_runtime::GcTypeId>,
+    /// GC type id of the first class; class `i` has id `first_class + i`.
+    first_class: u32,
 }
 
 impl Machine {
@@ -83,6 +87,16 @@ impl Machine {
             .filter(|(_, t)| t.is_ref())
             .map(|(i, _)| i as u32)
             .collect();
+        let class_types: Vec<_> = prog
+            .classes
+            .iter()
+            .map(|c| heap.register_class(&c.ptr_offsets))
+            .collect();
+        let first_class = class_types.first().map(|t| t.0).unwrap_or(0);
+        debug_assert!(class_types
+            .iter()
+            .enumerate()
+            .all(|(i, t)| t.0 == first_class + i as u32));
         Self {
             prog,
             heap,
@@ -92,6 +106,8 @@ impl Machine {
             hosts,
             regs: Vec::new(),
             gc_stress: options.gc_stress,
+            class_types,
+            first_class,
         }
     }
 
@@ -132,7 +148,10 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
         hosts,
         regs,
         gc_stress,
+        class_types,
+        first_class,
     } = m;
+    let first_class = *first_class;
     let prog: &Program = prog;
     let gc_stress = *gc_stress;
     let mut frames: Vec<Frame> = Vec::new();
@@ -219,6 +238,36 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                 );
             }
         };
+    }
+    // Pushes a frame for `callee_id`, copying arguments from the pool.
+    macro_rules! enter {
+        ($d:expr, $callee_id:expr, $args:expr) => {{
+            let callee_id: u32 = $callee_id;
+            let callee = &prog.funcs[callee_id as usize];
+            let new_base = base + func.n_regs as usize;
+            let needed = new_base + callee.n_regs as usize;
+            if regs.len() < needed {
+                regs.resize(needed.max(regs.len() * 2), 0);
+            }
+            for i in 0..callee.n_params as usize {
+                let src = func.arg_pool[$args as usize + i];
+                regs[new_base + i] = regs[base + src as usize];
+            }
+            if frames.len() >= MAX_CALL_DEPTH {
+                fail!(RuntimeError::range("maximum call stack size exceeded"));
+            }
+            frames.push(Frame {
+                func: cur,
+                pc,
+                base,
+                ret_dst: $d,
+            });
+            cur = callee_id;
+            func = callee;
+            base = new_base;
+            pc = 0;
+            clear_ptr_regs(func, regs, base);
+        }};
     }
     macro_rules! fail {
         ($e:expr) => {{
@@ -454,31 +503,50 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
                 d,
                 func: callee_id,
                 args,
-            } => {
-                let callee = &prog.funcs[callee_id as usize];
-                let new_base = base + func.n_regs as usize;
-                let needed = new_base + callee.n_regs as usize;
-                if regs.len() < needed {
-                    regs.resize(needed.max(regs.len() * 2), 0);
+            } => enter!(d, callee_id, args),
+            Op::CallVirt { d, slot, args } => {
+                let receiver = r!(func.arg_pool[args as usize]);
+                // SAFETY: the receiver is a live object of `heap`.
+                let class = unsafe { type_id_of(receiver) } - first_class;
+                let callee = prog.classes[class as usize].vtable[slot as usize];
+                enter!(d, callee, args)
+            }
+            Op::New { d, class } => {
+                let c = &prog.classes[class as usize];
+                r!(d) = heap.alloc_object(class_types[class as usize], c.size);
+                safepoint!();
+            }
+            // SAFETY (field ops): reference registers hold live objects of
+            // `heap`, and the compiler only emits offsets inside the
+            // object's class layout.
+            Op::FGet8 { d, o, off } => r!(d) = unsafe { field::<u8>(r!(o), off) } as Raw,
+            Op::FGet32 { d, o, off } => r!(d) = unsafe { field::<u32>(r!(o), off) } as Raw,
+            Op::FGet64 { d, o, off } => r!(d) = unsafe { field::<u64>(r!(o), off) },
+            Op::FGetRef { d, o, off } => {
+                let v = unsafe { field::<u64>(r!(o), off) };
+                if v == 0 {
+                    fail!(RuntimeError::new(
+                        ErrorKind::TypeError,
+                        "a field was read before it was initialized"
+                    ));
                 }
-                for i in 0..callee.n_params as usize {
-                    let src = func.arg_pool[args as usize + i];
-                    regs[new_base + i] = regs[base + src as usize];
+                r!(d) = v;
+            }
+            Op::FSet8 { o, off, v } => unsafe { set_field::<u8>(r!(o), off, r!(v) as u8) },
+            Op::FSet32 { o, off, v } => unsafe { set_field::<u32>(r!(o), off, r!(v) as u32) },
+            Op::FSet64 { o, off, v } => unsafe { set_field::<u64>(r!(o), off, r!(v)) },
+            Op::InstOf { d, o, class } => {
+                // SAFETY: as above.
+                let mut c = Some(unsafe { type_id_of(r!(o)) } - first_class);
+                let mut found = false;
+                while let Some(k) = c {
+                    if k == class {
+                        found = true;
+                        break;
+                    }
+                    c = prog.classes[k as usize].parent;
                 }
-                if frames.len() >= MAX_CALL_DEPTH {
-                    fail!(RuntimeError::range("maximum call stack size exceeded"));
-                }
-                frames.push(Frame {
-                    func: cur,
-                    pc,
-                    base,
-                    ret_dst: d,
-                });
-                cur = callee_id;
-                func = callee;
-                base = new_base;
-                pc = 0;
-                clear_ptr_regs(func, regs, base);
+                set_bool!(d, found);
             }
             Op::CallHost { d, host, args } => {
                 let sig = &prog.hosts[host as usize];
@@ -547,6 +615,22 @@ fn run(m: &mut Machine, entry: u32, args: &[Raw]) -> Result<Option<Raw>, Runtime
             )),
         }
     }
+}
+
+/// # Safety
+///
+/// `obj` must be a live object with a `T` at byte offset `off`.
+unsafe fn field<T: Copy>(obj: Raw, off: u16) -> T {
+    // SAFETY: guaranteed by the caller; fields are naturally aligned.
+    unsafe { *((obj as *const u8).add(off as usize) as *const T) }
+}
+
+/// # Safety
+///
+/// As for [`field`].
+unsafe fn set_field<T: Copy>(obj: Raw, off: u16, v: T) {
+    // SAFETY: guaranteed by the caller.
+    unsafe { *((obj as *mut u8).add(off as usize) as *mut T) = v }
 }
 
 /// Zeroes the reference registers of a new frame (except parameters) so

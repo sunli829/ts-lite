@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use tsl_mir::{self as mir, BinOp, CmpOp, Const, Inst, MTy, Terminator, UnOp};
+use tsl_mir::{self as mir, BinOp, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp};
 
-use crate::{Function, HostSig, Op, Program, Reg, NO_REG};
+use crate::{Class, Function, HostSig, Op, Program, Reg, NO_REG};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodegenError(pub String);
@@ -27,6 +27,17 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         .collect::<Result<_, _>>()?;
     Ok(Program {
         funcs,
+        classes: prog
+            .classes
+            .iter()
+            .map(|c| Class {
+                name: c.name.clone(),
+                parent: c.parent,
+                size: c.size,
+                ptr_offsets: c.ptr_offsets.clone(),
+                vtable: c.vtable.iter().map(|f| f.0).collect(),
+            })
+            .collect(),
         consts,
         strings: prog.strings.clone(),
         globals: prog.globals.clone(),
@@ -231,6 +242,52 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     d: reg(*dst),
                     a: reg(*array),
                 }),
+                Inst::NewObject { dst, class } => code.push(Op::New {
+                    d: reg(*dst),
+                    class: *class,
+                }),
+                Inst::FieldGet {
+                    dst,
+                    object,
+                    offset,
+                    elem,
+                } => {
+                    let (d, o, off) = (reg(*dst), reg(*object), field_offset(&f.name, *offset)?);
+                    code.push(match elem {
+                        ElemKind::Ref => Op::FGetRef { d, o, off },
+                        e => match e.size() {
+                            1 => Op::FGet8 { d, o, off },
+                            4 => Op::FGet32 { d, o, off },
+                            _ => Op::FGet64 { d, o, off },
+                        },
+                    });
+                }
+                Inst::FieldSet {
+                    object,
+                    offset,
+                    value,
+                    elem,
+                } => {
+                    let (o, v, off) = (reg(*object), reg(*value), field_offset(&f.name, *offset)?);
+                    code.push(match elem.size() {
+                        1 => Op::FSet8 { o, off, v },
+                        4 => Op::FSet32 { o, off, v },
+                        _ => Op::FSet64 { o, off, v },
+                    });
+                }
+                Inst::CallVirtual { dst, slot, args } => {
+                    let args = pool(args, &mut arg_pool);
+                    code.push(Op::CallVirt {
+                        d: dst.map(reg).unwrap_or(NO_REG),
+                        slot: *slot,
+                        args,
+                    });
+                }
+                Inst::InstanceOf { dst, object, class } => code.push(Op::InstOf {
+                    d: reg(*dst),
+                    o: reg(*object),
+                    class: *class,
+                }),
                 Inst::CallHost { dst, host, args } => {
                     let args = pool(args, &mut arg_pool);
                     code.push(Op::CallHost {
@@ -289,6 +346,14 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
             .filter(|(_, t)| t.is_ref())
             .map(|(i, _)| i as Reg)
             .collect(),
+    })
+}
+
+fn field_offset(func: &str, offset: u32) -> Result<u16, CodegenError> {
+    u16::try_from(offset).map_err(|_| {
+        CodegenError(format!(
+            "in `{func}`: field offset {offset} exceeds 65535 bytes"
+        ))
     })
 }
 

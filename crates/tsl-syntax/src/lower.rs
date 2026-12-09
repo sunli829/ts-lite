@@ -73,10 +73,20 @@ impl Lowerer {
             o::Statement::ExportNamedDeclaration(e) => {
                 self.not_implemented("`export { ... }` lists", e.span);
             }
+            o::Statement::ClassDeclaration(c) => {
+                if let Some(c) = self.class(c, false) {
+                    items.push(Item::Class(c));
+                }
+            }
             o::Statement::ExportDeclaration(e) => match &e.declaration {
                 o::Declaration::FunctionDeclaration(f) => {
                     if let Some(f) = self.function(f, true) {
                         items.push(Item::Function(f));
+                    }
+                }
+                o::Declaration::ClassDeclaration(c) => {
+                    if let Some(c) = self.class(c, true) {
+                        items.push(Item::Class(c));
                     }
                 }
                 other => self.not_implemented("exporting this declaration", other.span()),
@@ -132,6 +142,17 @@ impl Lowerer {
     }
 
     fn params(&mut self, params: &o::FormalParameters<'_>) -> Option<Vec<Param>> {
+        let with_props = self.params_with_properties(params, false)?;
+        Some(with_props.into_iter().map(|p| p.param).collect())
+    }
+
+    /// Parameters, optionally allowing parameter properties
+    /// (`public x: number` in constructors).
+    fn params_with_properties(
+        &mut self,
+        params: &o::FormalParameters<'_>,
+        allow_properties: bool,
+    ) -> Option<Vec<CtorParam>> {
         if let Some(rest) = &params.rest {
             self.not_implemented("rest parameters", rest.span);
             return None;
@@ -151,10 +172,15 @@ impl Lowerer {
                 self.not_implemented("optional and default parameters", p.span);
                 return None;
             }
-            if p.accessibility.is_some() || p.readonly {
-                self.not_implemented("parameter properties", p.span);
-                return None;
-            }
+            let property = if p.accessibility.is_some() || p.readonly {
+                if !allow_properties {
+                    self.not_implemented("parameter properties outside constructors", p.span);
+                    return None;
+                }
+                Some((access(p.accessibility), p.readonly))
+            } else {
+                None
+            };
             let o::BindingPattern::BindingIdentifier(id) = &p.pattern else {
                 self.not_implemented("destructuring parameters", p.span);
                 return None;
@@ -166,13 +192,239 @@ impl Lowerer {
                 .type_annotation
                 .as_ref()
                 .and_then(|t| self.type_expr(&t.type_annotation));
-            out.push(Param {
-                name: self.ident(id.name.as_str(), id.span),
-                ty,
-                span: self.span(p.span),
+            out.push(CtorParam {
+                param: Param {
+                    name: self.ident(id.name.as_str(), id.span),
+                    ty,
+                    span: self.span(p.span),
+                },
+                property,
             });
         }
         Some(out)
+    }
+
+    fn property_key(&mut self, key: &o::PropertyKey<'_>) -> Option<Ident> {
+        match key {
+            o::PropertyKey::StaticIdentifier(id) => Some(self.ident(id.name.as_str(), id.span)),
+            o::PropertyKey::PrivateIdentifier(id) => {
+                Some(self.ident(&format!("#{}", id.name.as_str()), id.span))
+            }
+            other => {
+                self.not_implemented("computed or literal member names", other.span());
+                None
+            }
+        }
+    }
+
+    fn class(&mut self, c: &o::Class<'_>, exported: bool) -> Option<ClassDecl> {
+        if let Some(d) = c.decorators.first() {
+            self.unsupported(
+                codes::DECORATOR,
+                "decorators are not supported",
+                "call a wrapper function explicitly instead",
+                d.span,
+            );
+            return None;
+        }
+        if c.type_parameters.is_some() {
+            self.not_implemented("generic classes", c.span);
+            return None;
+        }
+        let Some(id) = &c.id else {
+            self.not_implemented("anonymous classes", c.span);
+            return None;
+        };
+        let extends = match &c.heritage {
+            None => None,
+            Some(h) => {
+                if h.type_arguments.is_some() {
+                    self.not_implemented("generic base classes", c.span);
+                    return None;
+                }
+                match &h.expression {
+                    o::Expression::Identifier(b) => Some(self.ident(b.name.as_str(), b.span)),
+                    other => {
+                        self.not_implemented("this base class expression", other.span());
+                        return None;
+                    }
+                }
+            }
+        };
+        let mut implements = Vec::new();
+        for i in &c.implements {
+            match &i.expression {
+                o::TSTypeName::IdentifierReference(r) if i.type_arguments.is_none() => {
+                    implements.push(self.ident(r.name.as_str(), r.span))
+                }
+                _ => {
+                    self.not_implemented("this `implements` clause", i.span);
+                    return None;
+                }
+            }
+        }
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        let mut ctor = None;
+        let mut ok = true;
+        for el in &c.body.body {
+            match el {
+                o::ClassElement::PropertyDefinition(p) => {
+                    if let Some(d) = p.decorators.first() {
+                        self.unsupported(
+                            codes::DECORATOR,
+                            "decorators are not supported",
+                            "call a wrapper function explicitly instead",
+                            d.span,
+                        );
+                        ok = false;
+                        continue;
+                    }
+                    if p.r#type == o::PropertyDefinitionType::TSAbstractPropertyDefinition {
+                        self.not_implemented("abstract properties", p.span);
+                        ok = false;
+                        continue;
+                    }
+                    if p.optional || p.definite || p.declare {
+                        self.not_implemented("optional, definite or declared fields", p.span);
+                        ok = false;
+                        continue;
+                    }
+                    let Some(name) = self.property_key(&p.key) else {
+                        ok = false;
+                        continue;
+                    };
+                    let ty = p
+                        .type_annotation
+                        .as_ref()
+                        .and_then(|t| self.type_expr(&t.type_annotation));
+                    let init = match &p.value {
+                        Some(v) => match self.expr(v) {
+                            Some(e) => Some(e),
+                            None => {
+                                ok = false;
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
+                    fields.push(FieldDecl {
+                        name,
+                        ty,
+                        init,
+                        is_static: p.r#static,
+                        readonly: p.readonly,
+                        access: access(p.accessibility),
+                        span: self.span(p.span),
+                    });
+                }
+                o::ClassElement::MethodDefinition(m) => {
+                    if let Some(d) = m.decorators.first() {
+                        self.unsupported(
+                            codes::DECORATOR,
+                            "decorators are not supported",
+                            "call a wrapper function explicitly instead",
+                            d.span,
+                        );
+                        ok = false;
+                        continue;
+                    }
+                    let f = &m.value;
+                    if f.generator || f.r#async || f.type_parameters.is_some() || m.optional {
+                        self.not_implemented(
+                            "generic, async, generator or optional methods",
+                            m.span,
+                        );
+                        ok = false;
+                        continue;
+                    }
+                    match m.kind {
+                        o::MethodDefinitionKind::Get | o::MethodDefinitionKind::Set => {
+                            self.not_implemented("getters and setters", m.span);
+                            ok = false;
+                        }
+                        o::MethodDefinitionKind::Constructor => {
+                            let Some(params) = self.params_with_properties(&f.params, true) else {
+                                ok = false;
+                                continue;
+                            };
+                            let Some(body) = &f.body else {
+                                self.not_implemented("constructor overloads", m.span);
+                                ok = false;
+                                continue;
+                            };
+                            let body = self.function_body(body);
+                            ctor = Some(CtorDecl {
+                                params,
+                                body,
+                                access: access(m.accessibility),
+                                span: self.span(m.span),
+                            });
+                        }
+                        o::MethodDefinitionKind::Method => {
+                            let Some(name) = self.property_key(&m.key) else {
+                                ok = false;
+                                continue;
+                            };
+                            let Some(params) = self.params(&f.params) else {
+                                ok = false;
+                                continue;
+                            };
+                            let ret = f
+                                .return_type
+                                .as_ref()
+                                .and_then(|t| self.type_expr(&t.type_annotation));
+                            let is_abstract =
+                                m.r#type == o::MethodDefinitionType::TSAbstractMethodDefinition;
+                            let body = match (&f.body, is_abstract) {
+                                (Some(b), false) => Some(self.function_body(b)),
+                                (None, true) => None,
+                                _ => {
+                                    self.not_implemented("method overloads", m.span);
+                                    ok = false;
+                                    continue;
+                                }
+                            };
+                            methods.push(MethodDecl {
+                                name,
+                                params,
+                                ret,
+                                body,
+                                is_static: m.r#static,
+                                access: access(m.accessibility),
+                                span: self.span(m.span),
+                            });
+                        }
+                    }
+                }
+                o::ClassElement::StaticBlock(b) => {
+                    self.not_implemented("static blocks", b.span);
+                    ok = false;
+                }
+                o::ClassElement::AccessorProperty(a) => {
+                    self.not_implemented("`accessor` properties", a.span);
+                    ok = false;
+                }
+                o::ClassElement::TSIndexSignature(s) => {
+                    self.not_implemented("index signatures", s.span);
+                    ok = false;
+                }
+            }
+        }
+        if !ok {
+            return None;
+        }
+        Some(ClassDecl {
+            name: self.ident(id.name.as_str(), id.span),
+            extends,
+            implements,
+            is_abstract: c.r#abstract,
+            fields,
+            methods,
+            ctor,
+            exported,
+            span: self.span(c.span),
+        })
     }
 
     fn function_body(&mut self, body: &o::FunctionBody<'_>) -> Block {
@@ -381,7 +633,7 @@ impl Lowerer {
                         c.decorators[0].span,
                     );
                 } else {
-                    self.not_implemented("classes", c.span);
+                    self.not_implemented("classes declared inside blocks or functions", c.span);
                 }
                 return;
             }
@@ -625,8 +877,17 @@ impl Lowerer {
                         return None;
                     }
                     o::BinaryOperator::Instanceof => {
-                        self.not_implemented("`instanceof`", b.span);
-                        return None;
+                        let o::Expression::Identifier(class) = &b.right else {
+                            self.not_implemented("`instanceof` with a non-class operand", b.span);
+                            return None;
+                        };
+                        return Some(Expr {
+                            kind: ExprKind::InstanceOf {
+                                expr: self.boxed(&b.left)?,
+                                class: self.ident(class.name.as_str(), class.span),
+                            },
+                            span,
+                        });
                     }
                 };
                 ExprKind::Binary {
@@ -680,10 +941,8 @@ impl Lowerer {
                         kind: ExprKind::Ident(self.ident(id.name.as_str(), id.span)),
                         span: self.span(id.span),
                     },
-                    o::AssignmentTarget::StaticMemberExpression(m) => {
-                        self.member_assignment(m);
-                        return None;
-                    }
+                    o::AssignmentTarget::StaticMemberExpression(m) => self.member_target(m)?,
+                    o::AssignmentTarget::PrivateFieldExpression(m) => self.private_member(m)?,
                     o::AssignmentTarget::ComputedMemberExpression(m) => self.computed_member(m)?,
                     other => {
                         self.not_implemented("this assignment target", other.span());
@@ -704,6 +963,12 @@ impl Lowerer {
                     },
                     o::SimpleAssignmentTarget::ComputedMemberExpression(m) => {
                         self.computed_member(m)?
+                    }
+                    o::SimpleAssignmentTarget::StaticMemberExpression(m) => {
+                        self.member_target(m)?
+                    }
+                    o::SimpleAssignmentTarget::PrivateFieldExpression(m) => {
+                        self.private_member(m)?
                     }
                     other => {
                         self.not_implemented("this update target", other.span());
@@ -783,9 +1048,32 @@ impl Lowerer {
                         _ => {}
                     }
                 }
-                self.not_implemented("`new` expressions", n.span);
-                return None;
+                let o::Expression::Identifier(class) = &n.callee else {
+                    self.not_implemented("`new` with a non-class callee", n.span);
+                    return None;
+                };
+                if n.type_arguments.is_some() {
+                    self.not_implemented("explicit type arguments", n.span);
+                    return None;
+                }
+                let mut args = Vec::new();
+                for a in &n.arguments {
+                    match a {
+                        o::Argument::SpreadElement(s) => {
+                            self.not_implemented("spread arguments", s.span);
+                            return None;
+                        }
+                        other => args.push(self.expr(other.to_expression())?),
+                    }
+                }
+                ExprKind::New {
+                    class: self.ident(class.name.as_str(), class.span),
+                    args,
+                }
             }
+            o::Expression::ThisExpression(_) => ExprKind::This,
+            o::Expression::Super(_) => ExprKind::Super,
+            o::Expression::PrivateFieldExpression(m) => return self.private_member(m),
             o::Expression::StaticMemberExpression(m) => {
                 if m.property.name.as_str() == "__proto__" {
                     self.prototype(m.span);
@@ -874,15 +1162,41 @@ impl Lowerer {
         })
     }
 
-    fn member_assignment(&mut self, m: &o::StaticMemberExpression<'_>) {
+    /// `obj.name` used as an assignment target.
+    fn member_target(&mut self, m: &o::StaticMemberExpression<'_>) -> Option<Expr> {
         let modifies_prototype = m.property.name.as_str() == "__proto__"
             || matches!(&m.object, o::Expression::StaticMemberExpression(inner)
                 if inner.property.name.as_str() == "prototype");
         if modifies_prototype {
             self.prototype(m.span);
-        } else {
-            self.not_implemented("property assignment", m.span);
+            return None;
         }
+        if m.optional {
+            self.not_implemented("optional chaining", m.span);
+            return None;
+        }
+        Some(Expr {
+            kind: ExprKind::Member {
+                object: self.boxed(&m.object)?,
+                property: self.ident(m.property.name.as_str(), m.property.span),
+            },
+            span: self.span(m.span),
+        })
+    }
+
+    /// `obj.#name`
+    fn private_member(&mut self, m: &o::PrivateFieldExpression<'_>) -> Option<Expr> {
+        if m.optional {
+            self.not_implemented("optional chaining", m.span);
+            return None;
+        }
+        Some(Expr {
+            kind: ExprKind::Member {
+                object: self.boxed(&m.object)?,
+                property: self.ident(&format!("#{}", m.field.name.as_str()), m.field.span),
+            },
+            span: self.span(m.span),
+        })
     }
 
     /// Reports calls such as `Object.setPrototypeOf`. Returns true when a
@@ -920,5 +1234,13 @@ impl Lowerer {
             "access the members directly",
             s,
         );
+    }
+}
+
+fn access(a: Option<o::TSAccessibility>) -> Access {
+    match a {
+        Some(o::TSAccessibility::Private) => Access::Private,
+        Some(o::TSAccessibility::Protected) => Access::Protected,
+        _ => Access::Public,
     }
 }
