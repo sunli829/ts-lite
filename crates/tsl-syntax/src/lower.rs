@@ -24,6 +24,7 @@ pub(crate) struct Lowerer {
     hoisted: Vec<Item>,
     local_ns: Option<String>,
     local_count: usize,
+    default_exports: Vec<(String, String)>,
 }
 
 /// `a.b.c` (identifiers only) as the dotted name `"a.b.c"`.
@@ -67,6 +68,7 @@ impl Lowerer {
             hoisted: Vec::new(),
             local_ns: None,
             local_count: 0,
+            default_exports: Vec::new(),
         }
     }
 
@@ -159,6 +161,7 @@ impl Lowerer {
             items,
             namespaces: std::mem::take(&mut self.namespaces),
             stmt_ns: std::mem::take(&mut self.stmt_ns),
+            default_exports: std::mem::take(&mut self.default_exports),
         }
     }
 
@@ -191,10 +194,23 @@ impl Lowerer {
                     }
                     self.stmt_ns.push((k, ns.clone()));
                 }
+                // Imports at the top level of an imported file.
+                Item::Import(i) if ns.starts_with("#m") && !ns.contains('.') => {
+                    i.ns = ns.clone();
+                }
                 Item::Import(i) => {
                     self.not_implemented_at("imports inside a namespace", i.span);
                 }
             }
+        }
+    }
+
+    /// Places the module's declarations in namespace `ns` (for imported
+    /// files).
+    pub(crate) fn enter_module_ns(&mut self, ns: &str) {
+        if !ns.is_empty() {
+            self.ns = ns.to_string();
+            self.namespaces.push(ns.to_string());
         }
     }
 
@@ -251,11 +267,15 @@ impl Lowerer {
             }
             o::Statement::ExportDefaultDeclaration(e) => match &e.declaration {
                 o::ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_some() => {
+                    let name = f.id.as_ref().expect("named").name.to_string();
+                    self.default_exports.push((self.ns.clone(), name));
                     if let Some(f) = self.function(f, true) {
                         items.push(Item::Function(f));
                     }
                 }
                 o::ExportDefaultDeclarationKind::ClassDeclaration(c) if c.id.is_some() => {
+                    let name = c.id.as_ref().expect("named").name.to_string();
+                    self.default_exports.push((self.ns.clone(), name));
                     if let Some(c) = self.class(c, true) {
                         items.push(Item::Class(c));
                     }
@@ -268,6 +288,8 @@ impl Lowerer {
                 // `export default name;`
                 o::ExportDefaultDeclarationKind::Identifier(i) => {
                     self.export_names.push(i.name.to_string());
+                    self.default_exports
+                        .push((self.ns.clone(), i.name.to_string()));
                 }
                 _ => self.not_implemented("`export default` of an anonymous value", e.span),
             },
@@ -471,36 +493,28 @@ impl Lowerer {
     }
 
     fn import(&mut self, i: &o::ImportDeclaration<'_>) -> Option<ImportDecl> {
-        if i.import_kind.is_type() {
-            self.not_implemented("`import type`", i.span);
-            return None;
-        }
         if i.phase.is_some() || i.with_clause.is_some() {
             self.not_implemented("import phases and attributes", i.span);
             return None;
         }
-        let Some(specifiers) = &i.specifiers else {
-            self.not_implemented("imports without names", i.span);
-            return None;
-        };
+        // `import "./x"` only runs the module.
+        let specifiers = i.specifiers.iter().flatten();
         let mut names = Vec::new();
+        let mut default = None;
+        let mut namespace = None;
         for s in specifiers {
             match s {
                 o::ImportDeclarationSpecifier::ImportSpecifier(s) => {
-                    if s.import_kind.is_type() {
-                        self.not_implemented("type-only import names", s.span);
-                        continue;
-                    }
                     names.push(ImportName {
                         imported: self.ident(&s.imported.name(), s.imported.span()),
                         local: self.ident(&s.local.name, s.local.span),
                     });
                 }
                 o::ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                    self.not_implemented("default imports", s.span)
+                    default = Some(self.ident(&s.local.name, s.local.span));
                 }
                 o::ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                    self.not_implemented("namespace imports", s.span)
+                    namespace = Some(self.ident(&s.local.name, s.local.span));
                 }
             }
         }
@@ -512,6 +526,10 @@ impl Lowerer {
             source: source.to_string(),
             source_span: self.span(i.source.span),
             names,
+            default,
+            namespace,
+            ns: String::new(),
+            module_ns: None,
             span: self.span(i.span),
         })
     }

@@ -36,6 +36,20 @@ fn cases(kind: &str) -> Vec<PathBuf> {
     files
 }
 
+/// Registers the files of `tests/<kind>/modules/` (imported by the cases)
+/// as `modules/<file>`.
+fn add_modules(vm: &mut Vm, case: &Path) {
+    let dir = case.parent().expect("case directory").join("modules");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for e in entries {
+        let p = e.expect("dir entry").path();
+        let text = fs::read_to_string(&p).expect("read module");
+        vm.add_source(&format!("modules/{}", file_name(&p)), &text);
+    }
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name().unwrap().to_string_lossy().to_string()
 }
@@ -97,6 +111,7 @@ fn run_with(path: &Path, config: VmConfig) -> String {
     })
     .unwrap();
     let name = file_name(path);
+    add_modules(&mut vm, path);
     match vm.load(&name, &source) {
         Ok(()) => {}
         Err(Error::Compile { rendered, .. }) => {
@@ -114,6 +129,7 @@ fn check_case(path: &Path) -> String {
     let mut vm = Vm::new();
     vm.register_fn("print", &[Type::Str], Type::Void, |_, _| Ok(0))
         .unwrap();
+    add_modules(&mut vm, path);
     match vm.load(&name, &source) {
         Err(Error::Compile { rendered, .. }) => rendered,
         Ok(()) => panic!("{name} compiled, but a check test must fail to compile"),

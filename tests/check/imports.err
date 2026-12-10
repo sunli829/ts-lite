@@ -1,0 +1,23 @@
+error[TSL2021]: module `./modules/lib` has no export named `g`
+ --> imports.ts:1:13
+  |
+1 | import { f, g } from "./modules/lib";
+  |             ^
+
+error[TSL2021]: module `./modules/lib` has no export named `default`
+ --> imports.ts:2:8
+  |
+2 | import d from "./modules/lib";
+  |        ^
+
+error[TSL2020]: cannot find module `./modules/missing`
+ --> imports.ts:3:19
+  |
+3 | import { h } from "./modules/missing";
+  |                   ^^^^^^^^^^^^^^^^^^^
+
+error[TSL2001]: expected `string`, found `number`
+ --> imports.ts:4:19
+  |
+4 | const x: string = f();
+  |                   ^^^

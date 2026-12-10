@@ -308,6 +308,14 @@ impl Vm {
             .and_then(|b| b.downcast_mut())
     }
 
+    /// Makes a TS file available to `import` without reading it from disk:
+    /// `import { f } from "./util"` in a module named `main.ts` finds the
+    /// source added as `util.ts` (paths are resolved relative to the
+    /// importing module's name; files not added are read from disk).
+    pub fn add_source(&mut self, name: &str, source: &str) {
+        self.sources.add(name, source);
+    }
+
     /// Compiles `source` and runs its top-level code.
     pub fn load(&mut self, name: &str, source: &str) -> Result<()> {
         if self.machine.is_some() {

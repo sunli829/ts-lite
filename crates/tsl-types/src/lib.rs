@@ -346,6 +346,10 @@ struct Checker<'a> {
     discriminants: HashMap<(Ty, String), Vec<hir::Const>>,
     /// The keys being mapped over in mapped types: parameter, key.
     mapped_keys: Vec<(String, String)>,
+    /// Imports of TS files, linked once the imported names are declared;
+    /// with the names already linked.
+    ts_imports: Vec<ast::ImportDecl>,
+    linked_imports: HashSet<(String, String)>,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -474,6 +478,8 @@ impl<'a> Checker<'a> {
             local_types: Vec::new(),
             discriminants: HashMap::new(),
             mapped_keys: Vec::new(),
+            ts_imports: Vec::new(),
+            linked_imports: HashSet::new(),
             bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
@@ -657,6 +663,7 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
+        self.link_imports(false);
         for (index, item) in module.items.iter().enumerate() {
             self.ns = self.item_ns(index);
             match item {
@@ -733,6 +740,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.ns = String::new();
+        self.link_imports(true);
         for c in 0..self.classes.len() {
             self.resolve_class(c);
             let ns = namespace::ns_of(&self.classes[c].name);
@@ -800,6 +808,25 @@ impl<'a> Checker<'a> {
 
     /// Binds the names imported from a host module.
     fn declare_import(&mut self, d: &ast::ImportDecl) {
+        if d.module_ns.is_some() {
+            self.ts_imports.push(d.clone());
+            return;
+        }
+        if d.source.starts_with("./") || d.source.starts_with("../") {
+            self.error(
+                codes::UNKNOWN_MODULE,
+                format!("cannot find module `{}`", d.source),
+                d.source_span,
+            );
+            return;
+        }
+        if let Some(n) = d.default.as_ref().or(d.namespace.as_ref()) {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                "default and namespace imports of host modules are not supported",
+                n.span,
+            );
+        }
         let in_module = |h: &HostSig| {
             h.module.as_deref() == Some(d.source.as_str())
                 && matches!(h.kind, hir::HostKind::Function | hir::HostKind::Class)
@@ -835,6 +862,81 @@ impl<'a> Checker<'a> {
                     ),
                     n.imported.span,
                 ),
+            }
+        }
+    }
+
+    /// Declares the names imported from TS files (types after the first
+    /// pass, then functions and variables); `last` reports what is missing.
+    fn link_imports(&mut self, last: bool) {
+        let module = self.module;
+        for d in self.ts_imports.clone() {
+            let target = d.module_ns.clone().expect("TS import");
+            let qualify = |local: &str| {
+                if d.ns.is_empty() {
+                    local.to_string()
+                } else {
+                    format!("{}.{local}", d.ns)
+                }
+            };
+            let mut links: Vec<(ast::Ident, Option<String>, String)> = d
+                .names
+                .iter()
+                .map(|n| {
+                    (
+                        n.local.clone(),
+                        Some(n.imported.name.clone()),
+                        n.imported.name.clone(),
+                    )
+                })
+                .collect();
+            if let Some(local) = &d.default {
+                let name = module
+                    .default_exports
+                    .iter()
+                    .find(|(ns, _)| *ns == target)
+                    .map(|(_, n)| n.clone());
+                links.push((local.clone(), name, "default".to_string()));
+            }
+            if let Some(local) = &d.namespace {
+                let key = (target.clone(), local.name.clone());
+                if self.linked_imports.insert(key) {
+                    let i = module
+                        .namespaces
+                        .iter()
+                        .position(|n| *n == target)
+                        .expect("module namespace");
+                    let name = ast::Ident {
+                        name: qualify(&local.name),
+                        span: local.span,
+                    };
+                    self.declare_module_name(&name, Binding::Namespace(i));
+                }
+            }
+            for (local, imported, shown) in links {
+                let key = (target.clone(), qualify(&local.name));
+                if self.linked_imports.contains(&key) {
+                    continue;
+                }
+                let found = imported
+                    .as_ref()
+                    .and_then(|n| self.module_scope.get(&format!("{target}.{n}")).copied());
+                match found {
+                    Some(b) => {
+                        self.linked_imports.insert(key);
+                        let name = ast::Ident {
+                            name: qualify(&local.name),
+                            span: local.span,
+                        };
+                        self.declare_module_name(&name, b);
+                    }
+                    None if last => self.error(
+                        codes::NO_EXPORT,
+                        format!("module `{}` has no export named `{shown}`", d.source),
+                        local.span,
+                    ),
+                    None => {}
+                }
             }
         }
     }

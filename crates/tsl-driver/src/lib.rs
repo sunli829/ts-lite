@@ -40,15 +40,116 @@ fn parse_with_prelude(
     let (prelude_module, mut diags) = tsl_syntax::parse(prelude, &sources.file(prelude).text);
     let (mut module, user_diags) = tsl_syntax::parse(file, &sources.file(file).text);
     diags.extend(user_diags);
-    let mut items = prelude_module.items;
-    // Item indices of the user module shift by the prelude's items.
-    let offset = items.len();
-    for (k, _) in &mut module.stmt_ns {
-        *k += offset;
+    // Imported TS files, dependencies first.
+    let mut loader = Loader {
+        loaded: Vec::new(),
+        modules: Vec::new(),
+    };
+    let root = sources.file(file).name.clone();
+    loader.resolve_imports(sources, &mut module, &root, &mut diags);
+    let mut merged = prelude_module;
+    for m in loader.modules.into_iter().chain([module]) {
+        let offset = merged.items.len();
+        merged
+            .stmt_ns
+            .extend(m.stmt_ns.into_iter().map(|(k, ns)| (k + offset, ns)));
+        merged.items.extend(m.items);
+        merged.namespaces.extend(m.namespaces);
+        merged.default_exports.extend(m.default_exports);
     }
-    items.append(&mut module.items);
-    module.items = items;
-    (module, diags)
+    merged.file = file;
+    (merged, diags)
+}
+
+/// Loads the TS files imported (transitively) by a module.
+struct Loader {
+    /// Resolved paths and the namespaces their declarations are in.
+    loaded: Vec<(String, String)>,
+    /// Parsed modules in dependency order.
+    modules: Vec<tsl_syntax::ast::Module>,
+}
+
+impl Loader {
+    fn resolve_imports(
+        &mut self,
+        sources: &mut SourceMap,
+        module: &mut tsl_syntax::ast::Module,
+        path: &str,
+        diags: &mut Diagnostics,
+    ) {
+        for item in &mut module.items {
+            let tsl_syntax::ast::Item::Import(d) = item else {
+                continue;
+            };
+            if !(d.source.starts_with("./") || d.source.starts_with("../")) {
+                continue;
+            }
+            let target = resolve_path(path, &d.source);
+            if let Some((_, ns)) = self.loaded.iter().find(|(p, _)| *p == target) {
+                d.module_ns = Some(ns.clone());
+                continue;
+            }
+            let existing = (0..sources.len())
+                .map(|i| FileId(i as u32))
+                .find(|f| sources.file(*f).name == target);
+            let file = match existing {
+                Some(f) => f,
+                None => match std::fs::read_to_string(&target) {
+                    Ok(text) => sources.add(target.clone(), text),
+                    // Reported by the checker ("cannot find module").
+                    Err(_) => continue,
+                },
+            };
+            let ns = format!("#m{}", self.loaded.len() + 1);
+            self.loaded.push((target.clone(), ns.clone()));
+            d.module_ns = Some(ns.clone());
+            let text = sources.file(file).text.clone();
+            let (mut m, more) = tsl_syntax::parse_in(file, &text, &ns);
+            diags.extend(more);
+            self.resolve_imports(sources, &mut m, &target, diags);
+            self.modules.push(m);
+        }
+    }
+}
+
+/// The path of `spec` (`./x`, `../y/z`) imported from the file `from`,
+/// normalized, with `.ts` added when it has no extension.
+fn resolve_path(from: &str, spec: &str) -> String {
+    let from = from.replace('\\', "/");
+    let dir = match from.rfind('/') {
+        Some(i) => &from[..i],
+        None => "",
+    };
+    let mut parts: Vec<&str> = dir
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    let absolute = from.starts_with('/');
+    for p in spec.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|l| *l != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            p => parts.push(p),
+        }
+    }
+    let mut out = parts.join("/");
+    if absolute {
+        out.insert(0, '/');
+    }
+    let last = out.rsplit('/').next().unwrap_or("");
+    if !last.contains('.') || last.ends_with(".js") {
+        if let Some(stem) = out.strip_suffix(".js") {
+            out = stem.to_string();
+        }
+        out.push_str(".ts");
+    }
+    out
 }
 
 /// Reads host function signatures from a declaration file.

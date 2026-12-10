@@ -15,6 +15,8 @@ pub struct Module {
     /// statement item inside one, its item index and namespace.
     pub namespaces: Vec<String>,
     pub stmt_ns: Vec<(usize, String)>,
+    /// `export default name`: namespace (empty at the top level), name.
+    pub default_exports: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,10 +79,19 @@ pub enum Declared {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportDecl {
-    /// The module specifier, e.g. `host:math`.
+    /// The module specifier, e.g. `host:math` or `./util`.
     pub source: String,
     pub source_span: Span,
     pub names: Vec<ImportName>,
+    /// `import d from "..."`: the local name of the default export.
+    pub default: Option<Ident>,
+    /// `import * as m from "..."`
+    pub namespace: Option<Ident>,
+    /// The namespace of the importing code (see `Module::namespaces`).
+    pub ns: String,
+    /// For an imported TS file: the namespace its declarations were
+    /// placed in (set by the driver, which loads the file).
+    pub module_ns: Option<String>,
     pub span: Span,
 }
 

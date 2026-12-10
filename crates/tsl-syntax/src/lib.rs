@@ -16,7 +16,9 @@ use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, Span};
 ///
 /// Returns the module (possibly partial) together with all diagnostics.
 /// Callers must check [`Diagnostics::has_errors`] before using the result.
-pub fn parse(file: FileId, text: &str) -> (ast::Module, Diagnostics) {
+/// Parses a module imported by another one: its declarations are placed in
+/// the namespace `ns` (e.g. `#m1`).
+pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics) {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, text, SourceType::ts()).parse();
     let mut diags = Diagnostics::new();
@@ -38,14 +40,24 @@ pub fn parse(file: FileId, text: &str) -> (ast::Module, Diagnostics) {
                 items: Vec::new(),
                 namespaces: Vec::new(),
                 stmt_ns: Vec::new(),
+                default_exports: Vec::new(),
             },
             diags,
         );
     }
     let mut lowerer = lower::Lowerer::new(file);
+    lowerer.enter_module_ns(ns);
     let module = lowerer.module(&ret.program);
     diags.extend(lowerer.diags);
     (module, diags)
+}
+
+/// Parses one TypeScript module.
+///
+/// Returns the module (possibly partial) together with all diagnostics.
+/// Callers must check [`Diagnostics::has_errors`] before using the result.
+pub fn parse(file: FileId, text: &str) -> (ast::Module, Diagnostics) {
+    parse_in(file, text, "")
 }
 
 /// Parses a declaration file: global `declare function`s and
