@@ -35,6 +35,9 @@ impl Checker<'_> {
     /// Looks `name` up in the module scope, from the current namespace
     /// outwards.
     pub(crate) fn module_get(&self, name: &str) -> Option<Binding> {
+        if let Some((_, b)) = self.local_types.iter().rev().find(|(n, _)| n == name) {
+            return Some(*b);
+        }
         let mut ns = self.ns.as_str();
         while !ns.is_empty() {
             if let Some(b) = self.module_scope.get(&format!("{ns}.{name}")) {

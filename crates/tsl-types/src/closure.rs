@@ -155,7 +155,7 @@ impl Walker {
                     self.stmts(&b.stmts);
                 }
             }
-            S::Break(_) | S::Continue(_) | S::Empty => {}
+            S::Break(_) | S::Continue(_) | S::Empty | S::LocalClass { .. } => {}
         }
     }
 

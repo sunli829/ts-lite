@@ -338,6 +338,8 @@ struct Checker<'a> {
     enums: Vec<enums::EnumInfo>,
     /// The namespace of the code being checked (see `namespace`).
     ns: String,
+    /// Classes declared in the function being checked.
+    local_types: Vec<(String, Binding)>,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -463,6 +465,7 @@ impl<'a> Checker<'a> {
             accessor_names: HashSet::new(),
             enums: Vec::new(),
             ns: String::new(),
+            local_types: Vec::new(),
             bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
@@ -1196,9 +1199,11 @@ impl<'a> Checker<'a> {
         self.funcs[id.0 as usize].state = CheckState::InProgress;
         let env = self.funcs[id.0 as usize].type_args.clone();
         let ns = self.func_ns(id);
+        let locals = std::mem::take(&mut self.local_types);
         self.with_ns(ns, |this| {
             this.with_type_env(&env, |this| this.check_function_body(id))
         });
+        self.local_types = locals;
     }
 
     fn check_function_body(&mut self, id: FuncId) {
@@ -1534,6 +1539,11 @@ impl<'a> Checker<'a> {
                 ty,
                 init,
             } => self.check_let_pattern(ctx, *kind, pattern, ty.as_ref(), init, out),
+            ast::StmtKind::LocalClass { name, qualified } => {
+                if let Some(b) = self.module_scope.get(qualified).copied() {
+                    self.local_types.push((name.name.clone(), b));
+                }
+            }
             ast::StmtKind::Switch { disc, cases } => {
                 self.check_switch(ctx, disc, cases, labels, stmt.span, out);
             }

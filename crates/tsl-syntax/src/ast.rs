@@ -361,6 +361,12 @@ pub enum StmtKind {
     },
     /// A function declared inside a block or function.
     Function(FnDecl),
+    /// A class declared inside a block or function: it is a module item
+    /// named `qualified`, visible here as `name`.
+    LocalClass {
+        name: Ident,
+        qualified: String,
+    },
     Throw(Expr),
     Try {
         body: Block,

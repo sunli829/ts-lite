@@ -1,0 +1,11 @@
+error[TSL2003]: cannot find `base` in this scope
+ --> local_classes.ts:5:14
+  |
+5 |       return base;
+  |              ^^^^
+
+error[TSL0900]: using class `B` as a value is not implemented yet
+  --> local_classes.ts:11:11
+   |
+11 | const x = B;
+   |           ^

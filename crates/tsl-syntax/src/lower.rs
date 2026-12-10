@@ -19,6 +19,11 @@ pub(crate) struct Lowerer {
     ns: String,
     namespaces: Vec<String>,
     stmt_ns: Vec<(usize, String)>,
+    /// Classes declared inside functions and blocks, hoisted to module
+    /// items in a namespace of their own per function body.
+    hoisted: Vec<Item>,
+    local_ns: Option<String>,
+    local_count: usize,
 }
 
 /// `a.b.c` (identifiers only) as the dotted name `"a.b.c"`.
@@ -59,6 +64,9 @@ impl Lowerer {
             ns: String::new(),
             namespaces: Vec::new(),
             stmt_ns: Vec::new(),
+            hoisted: Vec::new(),
+            local_ns: None,
+            local_count: 0,
         }
     }
 
@@ -103,9 +111,40 @@ impl Lowerer {
 
     pub(crate) fn module(&mut self, program: &o::Program<'_>) -> Module {
         let mut items = Vec::new();
+        // Classes hoisted out of function declarations go first (the
+        // functions may be called from anywhere); those of other statements
+        // go just before the statement, so their statics are initialized
+        // when it runs.
+        let mut front = Vec::new();
         for stmt in &program.body {
+            let start = items.len();
             self.top_level(stmt, &mut items);
+            let hoisted = std::mem::take(&mut self.hoisted);
+            if hoisted.is_empty() {
+                continue;
+            }
+            let is_fn = match stmt {
+                o::Statement::FunctionDeclaration(_) => true,
+                o::Statement::ExportDeclaration(e) => {
+                    matches!(e.declaration, o::Declaration::FunctionDeclaration(_))
+                }
+                _ => false,
+            };
+            if is_fn {
+                front.extend(hoisted);
+            } else {
+                for (k, _) in &mut self.stmt_ns {
+                    if *k >= start {
+                        *k += hoisted.len();
+                    }
+                }
+                items.splice(start..start, hoisted);
+            }
         }
+        for (k, _) in &mut self.stmt_ns {
+            *k += front.len();
+        }
+        items.splice(0..0, front);
         let names = std::mem::take(&mut self.export_names);
         for item in &mut items {
             match item {
@@ -190,6 +229,12 @@ impl Lowerer {
     fn top_level_inner(&mut self, stmt: &o::Statement<'_>, items: &mut Vec<Item>) {
         match stmt {
             o::Statement::TSNamespaceDeclaration(d) => self.namespace(d, items),
+            o::Statement::VariableDeclaration(d) if self.class_binding(d).is_some() => {
+                let (name, c) = self.class_binding(d).expect("class binding");
+                if let Some(c) = self.class_named(c, false, Some(name)) {
+                    items.push(Item::Class(c));
+                }
+            }
             o::Statement::FunctionDeclaration(f) => {
                 if let Some(f) = self.function(f, false) {
                     items.push(Item::Function(f));
@@ -856,6 +901,56 @@ impl Lowerer {
     }
 
     fn class(&mut self, c: &o::Class<'_>, exported: bool) -> Option<ClassDecl> {
+        self.class_named(c, exported, None)
+    }
+
+    /// `const name = class { ... }` (a single declarator), as the class.
+    fn class_binding<'b>(
+        &self,
+        d: &'b o::VariableDeclaration<'b>,
+    ) -> Option<(Ident, &'b o::Class<'b>)> {
+        let [decl] = d.declarations.as_slice() else {
+            return None;
+        };
+        let (o::BindingPattern::BindingIdentifier(id), Some(o::Expression::ClassExpression(c))) =
+            (&decl.id, &decl.init)
+        else {
+            return None;
+        };
+        (d.kind == o::VariableDeclarationKind::Const && decl.type_annotation.is_none())
+            .then(|| (self.ident(id.name.as_str(), id.span), &**c))
+    }
+
+    /// A class declared inside a function or block: hoisted to a module
+    /// item in this function body's own namespace.
+    fn local_class(&mut self, c: &o::Class<'_>, name: Option<Ident>) -> Option<StmtKind> {
+        let ns = match &self.local_ns {
+            Some(ns) => ns.clone(),
+            None => {
+                self.local_count += 1;
+                let ns = if self.ns.is_empty() {
+                    format!("#local{}", self.local_count)
+                } else {
+                    format!("{}.#local{}", self.ns, self.local_count)
+                };
+                self.local_ns = Some(ns.clone());
+                ns
+            }
+        };
+        let mut decl = self.class_named(c, false, name)?;
+        let name = decl.name.clone();
+        let qualified = format!("{ns}.{}", name.name);
+        decl.name.name = qualified.clone();
+        self.hoisted.push(Item::Class(decl));
+        Some(StmtKind::LocalClass { name, qualified })
+    }
+
+    fn class_named(
+        &mut self,
+        c: &o::Class<'_>,
+        exported: bool,
+        name: Option<Ident>,
+    ) -> Option<ClassDecl> {
         if let Some(d) = c.decorators.first() {
             self.unsupported(
                 codes::DECORATOR,
@@ -866,9 +961,13 @@ impl Lowerer {
             return None;
         }
         let type_params = self.type_params(c.type_parameters.as_deref())?;
-        let Some(id) = &c.id else {
-            self.not_implemented("anonymous classes", c.span);
-            return None;
+        let name = match (name, &c.id) {
+            (Some(n), _) => n,
+            (None, Some(id)) => self.ident(id.name.as_str(), id.span),
+            (None, None) => {
+                self.not_implemented("anonymous classes", c.span);
+                return None;
+            }
         };
         let extends = match &c.heritage {
             None => None,
@@ -1113,7 +1212,7 @@ impl Lowerer {
             return None;
         }
         Some(ClassDecl {
-            name: self.ident(id.name.as_str(), id.span),
+            name,
             type_params,
             extends,
             implements,
@@ -1129,9 +1228,11 @@ impl Lowerer {
 
     fn function_body(&mut self, body: &o::FunctionBody<'_>) -> Block {
         let mut stmts = Vec::new();
+        let saved = self.local_ns.take();
         for s in &body.statements {
             self.stmt_into(s, &mut stmts);
         }
+        self.local_ns = saved;
         Block {
             stmts,
             span: self.span(body.span),
@@ -1248,8 +1349,15 @@ impl Lowerer {
         let span = self.span(stmt.span());
         let kind = match stmt {
             o::Statement::VariableDeclaration(d) => {
-                self.var_decl(d, out);
-                return;
+                if let Some((name, c)) = self.class_binding(d) {
+                    match self.local_class(c, Some(name)) {
+                        Some(k) => k,
+                        None => return,
+                    }
+                } else {
+                    self.var_decl(d, out);
+                    return;
+                }
             }
             o::Statement::ExpressionStatement(e) => match self.expr(&e.expression) {
                 Some(e) => StmtKind::Expr(e),
@@ -1394,10 +1502,12 @@ impl Lowerer {
                         "call a wrapper function explicitly instead",
                         c.decorators[0].span,
                     );
-                } else {
-                    self.not_implemented("classes declared inside blocks or functions", c.span);
+                    return;
                 }
-                return;
+                match self.local_class(c, None) {
+                    Some(k) => k,
+                    None => return,
+                }
             }
             o::Statement::SwitchStatement(s) => {
                 let Some(disc) = self.expr(&s.discriminant) else {
@@ -2195,7 +2305,10 @@ impl Lowerer {
                 }))
             }
             o::Expression::ClassExpression(c) => {
-                self.not_implemented("classes", c.span);
+                self.not_implemented(
+                    "class expressions other than `const X = class { ... }`",
+                    c.span,
+                );
                 return None;
             }
             o::Expression::NullLiteral(_) => ExprKind::Null,
