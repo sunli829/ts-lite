@@ -22,12 +22,6 @@ pub struct VmCtx {
     pub trace_cap: u32,
     /// The program's string constants.
     pub strings: *const u64,
-    /// The shadow stack of GC roots of native frames: each native frame
-    /// keeps its reference variables in `roots[top..top + n]` and restores
-    /// `roots_top` when it returns. The collector scans `roots[..top]`.
-    pub roots: *mut u64,
-    pub roots_top: u32,
-    pub roots_cap: u32,
     /// The runtime state behind the helper functions (owned by the
     /// interpreter).
     pub env: *mut std::ffi::c_void,
@@ -102,9 +96,6 @@ impl Default for VmCtx {
             trace_len: 0,
             trace_cap: 0,
             strings: std::ptr::null(),
-            roots: std::ptr::null_mut(),
-            roots_top: 0,
-            roots_cap: 0,
             env: std::ptr::null_mut(),
             fstack: std::ptr::null_mut(),
             fstack_top: 0,
@@ -143,28 +134,25 @@ pub mod ctx_offset {
     pub const TRACE_LEN: i32 = 32;
     pub const TRACE_CAP: i32 = 36;
     pub const STRINGS: i32 = 40;
-    pub const ROOTS: i32 = 48;
-    pub const ROOTS_TOP: i32 = 56;
-    pub const ROOTS_CAP: i32 = 60;
-    pub const ENV: i32 = 64;
-    pub const FSTACK: i32 = 72;
-    pub const FSTACK_TOP: i32 = 80;
-    pub const FSTACK_CAP: i32 = 84;
-    pub const FUEL: i32 = 96;
-    pub const ENTRIES: i32 = 104;
-    pub const VTABLES: i32 = 112;
-    pub const ITABLES: i32 = 120;
-    pub const FIRST_CLASS: i32 = 128;
-    pub const N_CLASSES: i32 = 132;
-    pub const VT_STRIDE: i32 = 136;
-    pub const N_IFACES: i32 = 140;
-    pub const IT_STRIDE: i32 = 144;
-    pub const DIRECT: i32 = 152;
-    pub const ALLOC_RUNS: i32 = 160;
-    pub const ICS: i32 = 168;
-    pub const DYN_TY: i32 = 176;
-    pub const PRIM_BOX: i32 = 180;
-    pub const EXIT_FP: i32 = 184;
+    pub const ENV: i32 = 48;
+    pub const FSTACK: i32 = 56;
+    pub const FSTACK_TOP: i32 = 64;
+    pub const FSTACK_CAP: i32 = 68;
+    pub const FUEL: i32 = 80;
+    pub const ENTRIES: i32 = 88;
+    pub const VTABLES: i32 = 96;
+    pub const ITABLES: i32 = 104;
+    pub const FIRST_CLASS: i32 = 112;
+    pub const N_CLASSES: i32 = 116;
+    pub const VT_STRIDE: i32 = 120;
+    pub const N_IFACES: i32 = 124;
+    pub const IT_STRIDE: i32 = 128;
+    pub const DIRECT: i32 = 136;
+    pub const ALLOC_RUNS: i32 = 144;
+    pub const ICS: i32 = 152;
+    pub const DYN_TY: i32 = 160;
+    pub const PRIM_BOX: i32 = 164;
+    pub const EXIT_FP: i32 = 168;
 
     use std::mem::offset_of;
 
@@ -177,9 +165,6 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, trace_len) == TRACE_LEN as usize);
         assert!(offset_of!(VmCtx, trace_cap) == TRACE_CAP as usize);
         assert!(offset_of!(VmCtx, strings) == STRINGS as usize);
-        assert!(offset_of!(VmCtx, roots) == ROOTS as usize);
-        assert!(offset_of!(VmCtx, roots_top) == ROOTS_TOP as usize);
-        assert!(offset_of!(VmCtx, roots_cap) == ROOTS_CAP as usize);
         assert!(offset_of!(VmCtx, env) == ENV as usize);
         assert!(offset_of!(VmCtx, fstack) == FSTACK as usize);
         assert!(offset_of!(VmCtx, fstack_top) == FSTACK_TOP as usize);
@@ -401,7 +386,7 @@ impl HelperTable {
 pub type NativeFn = unsafe extern "C" fn(*mut VmCtx, *const u64) -> u64;
 
 /// A newly compiled function.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Compiled {
     pub func: u32,
     pub entry: NativeFn,
@@ -411,6 +396,18 @@ pub struct Compiled {
     pub sig: u32,
     /// Size of the code at `direct` in bytes.
     pub code_len: usize,
+    /// Where the function's live references are at each call it makes.
+    pub stack_maps: Vec<StackMap>,
+}
+
+/// The live references of a frame at one call: when the return address is
+/// `ret` bytes into the function, they are at `sp + offset` for each of
+/// `offsets`, where `sp` is the frame pointer minus `span`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackMap {
+    pub ret: u32,
+    pub span: u32,
+    pub offsets: Vec<u32>,
 }
 
 /// Generates native code on demand.
@@ -429,6 +426,8 @@ pub struct NativeCode {
     /// Code address ranges of the compiled functions: `(start, end, func)`,
     /// sorted by address.
     ranges: RefCell<Vec<(usize, usize, u32)>>,
+    /// Stack maps of each compiled function, sorted by return offset.
+    stack_maps: RefCell<Vec<Vec<StackMap>>>,
     /// Whether compiling the function was attempted.
     tried: Box<[Cell<bool>]>,
     /// Also owns the executable memory.
@@ -443,6 +442,7 @@ impl NativeCode {
             entries: (0..n).map(|_| Cell::new(None)).collect(),
             direct: (0..n).map(|_| Cell::new([0, 0])).collect(),
             ranges: RefCell::new(Vec::new()),
+            stack_maps: RefCell::new(vec![Vec::new(); n]),
             tried: (0..n).map(|_| Cell::new(!lazy)).collect(),
             compiler: RefCell::new(compiler),
         };
@@ -451,7 +451,10 @@ impl NativeCode {
     }
 
     fn install(&self, ready: Vec<Compiled>) {
-        for c in ready {
+        for mut c in ready {
+            let mut maps = std::mem::take(&mut c.stack_maps);
+            maps.sort_by_key(|m| m.ret);
+            self.stack_maps.borrow_mut()[c.func as usize] = maps;
             let i = c.func as usize;
             self.direct[i].set([c.direct as usize, c.sig as usize]);
             let start = c.direct as usize;
@@ -509,14 +512,39 @@ impl NativeCode {
     /// `fp` must be 0 or the frame pointer of a live frame called by
     /// compiled code ([`VmCtx::exit_fp`]); compiled code keeps frame
     /// pointers.
-    pub unsafe fn walk_frames(&self, mut fp: usize, mut f: impl FnMut(u32, usize)) {
+    pub unsafe fn walk_frames(&self, mut fp: usize, mut f: impl FnMut(u32, usize, usize)) {
         while fp != 0 {
             // SAFETY: guaranteed by the caller: each frame holds the
             // caller's frame pointer and the return address.
             let (next, pc) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
             let Some(func) = self.func_at(pc) else { break };
-            f(func, next);
+            f(func, pc, next);
             fp = next;
+        }
+    }
+
+    /// Calls `mark` with each live reference of the frame of `func` with
+    /// frame pointer `fp`, suspended in the call returning to `pc`.
+    ///
+    /// # Safety
+    ///
+    /// The frame must be live and suspended at that call (as found by
+    /// [`NativeCode::walk_frames`]).
+    pub unsafe fn frame_roots(&self, func: u32, pc: usize, fp: usize, mut mark: impl FnMut(u64)) {
+        let start = self.direct[func as usize].get()[0];
+        let Ok(ret) = u32::try_from(pc - start) else {
+            return;
+        };
+        let maps = self.stack_maps.borrow();
+        let maps = &maps[func as usize];
+        let Ok(i) = maps.binary_search_by_key(&ret, |m| m.ret) else {
+            return;
+        };
+        let sp = fp - maps[i].span as usize;
+        for off in &maps[i].offsets {
+            // SAFETY: guaranteed by the caller; the stack map lists slots
+            // of the frame holding references.
+            mark(unsafe { *((sp + *off as usize) as *const u64) });
         }
     }
 

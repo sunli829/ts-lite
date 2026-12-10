@@ -1,12 +1,13 @@
 //! MIR to Cranelift IR.
 //!
 //! Reference variables (strings, arrays, objects, unions) live in Cranelift
-//! variables like all others, and every assignment is also written to the
-//! function's area of the shadow stack ([`VmCtx::roots`]), where the
-//! collector finds them. The collector does not move objects, so the copies
-//! in machine registers stay valid.
-//!
-//! [`VmCtx::roots`]: tsl_runtime::native::VmCtx::roots
+//! variables like all others. Those that are live across some call during
+//! which the collector may run (by the MIR's liveness) also have a place in
+//! the frame's root slot, written on every assignment; each such call gets
+//! a stack map listing the places of the references live across it, and
+//! the collector finds them by walking the native frames. The collector
+//! does not move objects, so the copies in machine registers stay valid
+//! and nothing is reloaded after a call.
 
 use std::collections::HashMap;
 
@@ -96,11 +97,6 @@ struct Ctx<'a, 'b> {
     ids: &'a HashMap<u32, FuncId>,
     f: &'a mir::Function,
     vars: Vec<Variable>,
-    /// Byte offset of each reference variable in the frame's root area.
-    slots: Vec<Option<i32>>,
-    /// The frame's root area and the shadow stack top to restore when
-    /// returning (if the function has reference variables).
-    roots: Option<(Value, Value)>,
     blocks: Vec<ir::Block>,
     /// Where errors go from the current block: the block that returns
     /// after an error was recorded (`bail`), or the landing
@@ -109,6 +105,11 @@ struct Ctx<'a, 'b> {
     /// Landing blocks per (handler block, variable receiving the error).
     landings: HashMap<(u32, u32), ir::Block>,
     ctx: Value,
+    /// The frame's root slot and each reference variable's offset in it
+    /// (none for leaf functions).
+    roots: Option<(ir::StackSlot, Vec<Option<u32>>)>,
+    /// The variables live across the instruction being translated.
+    live_across: Option<tsl_mir::live::VarSet>,
 }
 
 impl Ctx<'_, '_> {
@@ -122,8 +123,11 @@ impl Ctx<'_, '_> {
 
     fn set(&mut self, v: mir::Var, x: Value) {
         self.b.def_var(self.vars[v.0 as usize], x);
-        if let (Some(off), Some((area, _))) = (self.slots[v.0 as usize], self.roots) {
-            self.b.ins().store(mem(), x, area, off);
+        if let Some((slot, offsets)) = &self.roots {
+            if let Some(off) = offsets[v.0 as usize] {
+                let slot = *slot;
+                self.b.ins().stack_store(types::I64, x, slot, off as i32);
+            }
         }
     }
 
@@ -145,16 +149,6 @@ impl Ctx<'_, '_> {
         self.b.ins().iconst(types::I32, x)
     }
 
-    /// Restores the shadow stack and frame stack tops before leaving the
-    /// function.
-    fn pop_roots(&mut self) {
-        if let Some((_, top)) = self.roots {
-            self.b
-                .ins()
-                .store(mem(), top, self.ctx, ctx_offset::ROOTS_TOP);
-        }
-    }
-
     /// Calls a helper that takes `(ctx, leading..., args, n)` and may fail;
     /// assigns its raw result to `dst`.
     fn call_through(
@@ -174,18 +168,6 @@ impl Ctx<'_, '_> {
         self.check_pending();
         if let Some(d) = dst {
             self.set_raw(d, r);
-        }
-    }
-
-    /// Clears the root slots of `vars` (those that are references).
-    fn clear_roots(&mut self, vars: Vec<mir::Var>) {
-        let Some((area, _)) = self.roots else { return };
-        let mut zero = None;
-        for v in vars {
-            if let Some(off) = self.slots[v.0 as usize] {
-                let z = *zero.get_or_insert_with(|| self.b.ins().iconst(types::I64, 0));
-                self.b.ins().store(mem(), z, area, off);
-            }
         }
     }
 
@@ -376,7 +358,9 @@ impl Ctx<'_, '_> {
             for a in args {
                 vals.push(self.get(*a));
             }
+            let spilled = self.spill_roots();
             let call = self.b.ins().call_indirect(sig, code_ptr, &vals);
+            self.stack_map(call, &spilled);
             let r = self.b.inst_results(call).first().copied();
             if let (Some(d), Some(r)) = (dst, r) {
                 self.set(d, r);
@@ -403,7 +387,9 @@ impl Ctx<'_, '_> {
         sig.params.push(AbiParam::new(types::I64));
         sig.returns.push(AbiParam::new(types::I64));
         let sig = self.b.import_signature(sig);
+        let spilled = self.spill_roots();
         let call = self.b.ins().call_indirect(sig, entry, &[ctx, addr]);
+        self.stack_map(call, &spilled);
         let r = self.b.inst_results(call)[0];
         if let Some(d) = dst {
             self.set_raw(d, r);
@@ -499,8 +485,37 @@ impl Ctx<'_, '_> {
         let fref = self
             .m
             .declare_func_in_func(self.h.rt[h as usize], self.b.func);
+        let gc = helper_may_collect(h).then(|| self.spill_roots());
         let call = self.b.ins().call(fref, args);
+        if let Some(spilled) = gc {
+            self.stack_map(call, &spilled);
+        }
         self.b.inst_results(call).first().copied()
+    }
+
+    /// Before a call during which the collector may run: the places of the
+    /// references live across it (kept up to date by [`Ctx::set`]).
+    fn spill_roots(&mut self) -> Vec<u32> {
+        let (Some((_, offsets)), Some(live)) = (&self.roots, &self.live_across) else {
+            return Vec::new();
+        };
+        live.iter().filter_map(|v| offsets[v.0 as usize]).collect()
+    }
+
+    /// Records the stack map of `call`: the places listed by
+    /// [`Ctx::spill_roots`].
+    fn stack_map(&mut self, call: ir::Inst, spilled: &[u32]) {
+        let Some((slot, _)) = self.roots else { return };
+        for &offset in spilled {
+            self.b.func.dfg.append_user_stack_map_entry(
+                call,
+                ir::UserStackMapEntry {
+                    ty: types::I64,
+                    slot,
+                    offset,
+                },
+            );
+        }
     }
 
     fn rt1(&mut self, h: Helper, args: &[Value]) -> Value {
@@ -597,22 +612,42 @@ pub(crate) fn function(
         b.def_var(*v, x);
     }
     let leaf = !helpers.limits && is_leaf(f);
-    // Only references that are live across a point where the collector may
-    // run get a GC root slot.
-    let live = (!leaf).then(|| tsl_mir::live::liveness(f));
+    // References live across a call during which the collector may run get
+    // a place in the root slot (leaf functions have no such calls).
+    let live = (!leaf && f.vars.iter().any(|t| t.is_ref())).then(|| tsl_mir::live::liveness(f));
     let rooted = live.as_ref().map(|l| rooted_vars(f, l));
-    let mut n_roots: i32 = 0;
-    let slots: Vec<Option<i32>> = f
+    let mut n_refs = 0u32;
+    let offsets: Vec<Option<u32>> = f
         .vars
         .iter()
         .enumerate()
         .map(|(i, t)| {
             (t.is_ref() && rooted.as_ref().is_some_and(|r| r[i])).then(|| {
-                n_roots += 1;
-                (n_roots - 1) * 8
+                n_refs += 1;
+                (n_refs - 1) * 8
             })
         })
         .collect();
+    let roots = (n_refs > 0).then(|| {
+        let slot = b.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            n_refs * 8,
+            3,
+        ));
+        // Initial values: the parameters, 0 for the other variables.
+        for (i, off) in offsets.iter().enumerate() {
+            if let Some(off) = off {
+                let x = if i < f.params.len() {
+                    params[i + 1]
+                } else {
+                    b.ins().iconst(types::I64, 0)
+                };
+                b.ins().stack_store(types::I64, x, slot, *off as i32);
+            }
+        }
+        (slot, offsets)
+    });
+    let live = live.filter(|_| roots.is_some());
     let blocks: Vec<ir::Block> = f.blocks.iter().map(|_| b.create_block()).collect();
     let bail = b.create_block();
     let mut c = Ctx {
@@ -622,24 +657,13 @@ pub(crate) fn function(
         ids,
         f,
         vars,
-        slots,
-        roots: None,
         blocks,
         err: bail,
         landings: HashMap::new(),
         ctx,
+        roots,
+        live_across: None,
     };
-
-    // The shadow stack top on entry is restored on every exit (including
-    // `bail`), so it is loaded before anything can fail.
-    let top = (n_roots > 0).then(|| {
-        c.b.ins()
-            .load(types::I32, mem(), ctx, ctx_offset::ROOTS_TOP)
-    });
-    if let Some(top) = top {
-        // The area is set below; only the top is used until then.
-        c.roots = Some((top, top));
-    }
 
     // Stack overflow checks (a leaf's frame and the helpers it may call to
     // report errors fit in the red zone below the limit).
@@ -651,48 +675,9 @@ pub(crate) fn function(
         let low = c.b.ins().icmp(IntCC::UnsignedLessThan, sp, limit);
         c.fail_if(low, pending::STACK_OVERFLOW);
     }
-    if let Some(top) = top {
-        let cap =
-            c.b.ins()
-                .load(types::I32, mem(), ctx, ctx_offset::ROOTS_CAP);
-        let new_top = c.b.ins().iadd_imm_u(top, n_roots as i64);
-        let full = c.b.ins().icmp(IntCC::UnsignedGreaterThan, new_top, cap);
-        c.fail_if(full, pending::STACK_OVERFLOW);
-        c.b.ins().store(mem(), new_top, ctx, ctx_offset::ROOTS_TOP);
-        let base = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::ROOTS);
-        let wide = c.b.ins().uextend(types::I64, top);
-        let off = c.b.ins().imul_imm_u(wide, 8);
-        let area = c.b.ins().iadd(base, off);
-        c.roots = Some((area, top));
-        // Parameters go to their slots; other slots are cleared so the
-        // collector never sees stale values.
-        for (i, slot) in c.slots.clone().iter().enumerate() {
-            if let Some(off) = slot {
-                let x = if i < f.params.len() {
-                    params[i + 1]
-                } else {
-                    c.b.ins().iconst(types::I64, 0)
-                };
-                c.b.ins().store(mem(), x, area, *off);
-            }
-        }
-    }
     c.tick();
     c.b.ins().jump(c.blocks[0], NO_ARGS);
 
-    // Root slots of dead references are cleared so that the collector
-    // does not keep their objects alive.
-    let live = live.filter(|_| c.roots.is_some());
-    let mut entering: Vec<Option<tsl_mir::live::VarSet>> = vec![None; f.blocks.len()];
-    if let Some(l) = &live {
-        for (bi, block) in f.blocks.iter().enumerate() {
-            for s in block.term.successors() {
-                entering[s]
-                    .get_or_insert_with(|| tsl_mir::live::VarSet::new(f.vars.len()))
-                    .union(&l.live_out[bi]);
-            }
-        }
-    }
     for (bi, block) in f.blocks.iter().enumerate() {
         c.b.switch_to_block(c.blocks[bi]);
         c.err = match block.handler {
@@ -703,32 +688,19 @@ pub(crate) fn function(
             None => bail,
         };
         let after = live.as_ref().map(|l| {
-            if let Some(from) = &entering[bi] {
-                let dead: Vec<mir::Var> = from
-                    .iter()
-                    .filter(|v| !l.live_in[bi].contains(*v))
-                    .collect();
-                c.clear_roots(dead);
-            }
             tsl_mir::live::live_after(block, &l.live_out[bi], l.handler_live[bi].as_ref())
         });
         for (i, inst) in block.insts.iter().enumerate() {
-            translate_inst(&mut c, inst);
-            if let Some(after) = &after {
-                let mut dead = Vec::new();
-                inst.uses(|v| {
-                    if !after[i].contains(v) && !dead.contains(&v) {
-                        dead.push(v);
-                    }
-                });
+            c.live_across = after.as_ref().map(|after| {
+                let mut s = after[i].clone();
                 if let Some(d) = inst.def() {
-                    if !after[i].contains(d) && !dead.contains(&d) {
-                        dead.push(d);
-                    }
+                    s.remove(d);
                 }
-                c.clear_roots(dead);
-            }
+                s
+            });
+            translate_inst(&mut c, inst);
         }
+        c.live_across = live.as_ref().map(|l| l.live_out[bi].clone());
         match &block.term {
             Terminator::Jump(t) => {
                 if (t.0 as usize) <= bi {
@@ -751,11 +723,9 @@ pub(crate) fn function(
             }
             Terminator::Return(Some(v)) => {
                 let x = c.get(*v);
-                c.pop_roots();
                 c.b.ins().return_(&[x]);
             }
             Terminator::Return(None) => {
-                c.pop_roots();
                 c.b.ins().return_(&[]);
             }
             Terminator::Unreachable => c.fail(pending::UNREACHABLE),
@@ -781,6 +751,11 @@ pub(crate) fn function(
         let catch = c.b.create_block();
         c.b.ins().brif(stop, bail, NO_ARGS, catch, NO_ARGS);
         c.b.switch_to_block(catch);
+        c.live_across = live.as_ref().map(|l| {
+            let mut s = l.live_in[handler as usize].clone();
+            s.remove(mir::Var(var));
+            s
+        });
         let obj = c.rt1(Helper::Catch, &[ctx]);
         c.set(mir::Var(var), obj);
         c.b.ins().jump(c.blocks[handler as usize], NO_ARGS);
@@ -788,7 +763,6 @@ pub(crate) fn function(
 
     // Leaving because of an error: record this frame for the stack trace.
     c.b.switch_to_block(bail);
-    c.pop_roots();
     let len =
         c.b.ins()
             .load(types::I32, mem(), ctx, ctx_offset::TRACE_LEN);
@@ -917,7 +891,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             for a in args {
                 vals.push(c.get(*a));
             }
+            let spilled = c.spill_roots();
             let call = c.b.ins().call(fref, &vals);
+            c.stack_map(call, &spilled);
             let result = c.b.inst_results(call).first().copied();
             c.check_pending();
             if let (Some(d), Some(r)) = (dst, result) {
@@ -1668,6 +1644,46 @@ pub(crate) fn trampoline(
     b.finalize(module.target_config());
 }
 
+/// The variables live across an instruction during which the collector
+/// may run, or into an exception handler (whose error object is allocated).
+fn rooted_vars(f: &mir::Function, live: &tsl_mir::live::Liveness) -> Vec<bool> {
+    let mut rooted = vec![false; f.vars.len()];
+    for (bi, block) in f.blocks.iter().enumerate() {
+        let after =
+            tsl_mir::live::live_after(block, &live.live_out[bi], live.handler_live[bi].as_ref());
+        for (i, inst) in block.insts.iter().enumerate() {
+            if may_collect(f, inst) {
+                let def = inst.def();
+                for v in after[i].iter() {
+                    if Some(v) != def {
+                        rooted[v.0 as usize] = true;
+                    }
+                }
+            }
+        }
+        if let Some(h) = &live.handler_live[bi] {
+            for v in h.iter() {
+                rooted[v.0 as usize] = true;
+            }
+        }
+        if matches!(block.term, Terminator::Throw(_)) {
+            for v in live.live_out[bi].iter() {
+                rooted[v.0 as usize] = true;
+            }
+        }
+    }
+    rooted
+}
+
+/// Whether the collector may run during a call of helper `h` (it may
+/// allocate or call TypeScript code).
+fn helper_may_collect(h: Helper) -> bool {
+    !matches!(
+        h,
+        Helper::StrCmp | Helper::Fail | Helper::ArrayIndexFail | Helper::Tick
+    )
+}
+
 /// Whether `f` neither calls nor allocates, so the collector cannot run
 /// while it is active: its references need no GC roots and it needs no
 /// stack check. Errors it raises (bounds, `null`) may allocate, so it must
@@ -1705,40 +1721,6 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
         // Includes `ArraySet`, which appends (and allocates) at the end.
         _ => true,
     }
-}
-
-/// The variables that need a GC root slot: those read by, or live across,
-/// a point where the collector may run (including the creation of the
-/// error object when a handler catches an error).
-fn rooted_vars(f: &mir::Function, live: &tsl_mir::live::Liveness) -> Vec<bool> {
-    let mut rooted = vec![false; f.vars.len()];
-    for (bi, block) in f.blocks.iter().enumerate() {
-        let after =
-            tsl_mir::live::live_after(block, &live.live_out[bi], live.handler_live[bi].as_ref());
-        for (i, inst) in block.insts.iter().enumerate() {
-            if may_collect(f, inst) {
-                let def = inst.def();
-                for v in after[i].iter() {
-                    if Some(v) != def {
-                        rooted[v.0 as usize] = true;
-                    }
-                }
-                inst.uses(|v| rooted[v.0 as usize] = true);
-            }
-        }
-        if let Some(h) = &live.handler_live[bi] {
-            for v in h.iter() {
-                rooted[v.0 as usize] = true;
-            }
-        }
-        if let Terminator::Throw(v) = &block.term {
-            rooted[v.0 as usize] = true;
-            for v in live.live_out[bi].iter() {
-                rooted[v.0 as usize] = true;
-            }
-        }
-    }
-    rooted
 }
 
 /// The body of the stub through which generated code calls runtime helper

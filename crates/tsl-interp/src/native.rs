@@ -90,7 +90,7 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
         if e.gc_stress || e.heap.should_collect() {
             let c = &*ctx;
             let globals = std::slice::from_raw_parts(c.globals, e.prog.globals.len());
-            let roots = std::slice::from_raw_parts(c.roots, c.roots_top as usize);
+            let roots = native_roots(ctx, e.native.as_ref());
             let pins = e.pins.lock().expect("pins");
             collect(
                 e.prog,
@@ -99,7 +99,7 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
                 e.ptr_globals,
                 e.strings,
                 &e.seg,
-                &[roots, &[fresh], pins.slots()],
+                &[&roots, &[fresh], pins.slots()],
             );
             drop(pins);
             e.limits.after_gc(e.heap, &mut *ctx);
@@ -397,8 +397,28 @@ unsafe extern "C" fn call_host(ctx: *mut VmCtx, host: u32, args: *const u64, n: 
     unsafe {
         let e = env(ctx);
         let argv = std::slice::from_raw_parts(args, n as usize);
-        let returns_ref = e.prog.hosts[host as usize].ret.is_some_and(|t| t.is_ref());
-        match call_host_raw(ctx, host, argv) {
+        let sig = &e.prog.hosts[host as usize];
+        let returns_ref = sig.ret.is_some_and(|t| t.is_ref());
+        // The host may call back into TypeScript (and collect garbage)
+        // while it holds its reference arguments: the caller's frame need
+        // not keep them, so they are pinned for the call.
+        let pinned: Vec<u32> = {
+            let mut pins = e.pins.lock().expect("pins");
+            sig.params
+                .iter()
+                .zip(argv)
+                .filter(|(t, v)| t.is_ref() && **v != 0)
+                .map(|(_, v)| pins.pin(*v))
+                .collect()
+        };
+        let result = call_host_raw(ctx, host, argv);
+        if !pinned.is_empty() {
+            let mut pins = env(ctx).pins.lock().expect("pins");
+            for slot in pinned {
+                pins.unpin(slot);
+            }
+        }
+        match result {
             Ok(v) => {
                 safepoint(ctx, if returns_ref { v } else { 0 });
                 v
@@ -613,7 +633,7 @@ pub(crate) unsafe fn push_native_frames(ctx: *mut VmCtx) -> u32 {
             let mut exit = c.exit_fp;
             let mut k = c.segs_top as usize;
             loop {
-                native.walk_frames(exit, |f, _| funcs.push(f));
+                native.walk_frames(exit, |f, _, _| funcs.push(f));
                 if k == 0 {
                     break;
                 }
@@ -633,6 +653,30 @@ pub(crate) unsafe fn push_native_frames(ctx: *mut VmCtx) -> u32 {
         }
         top
     }
+}
+
+/// The references held by suspended native frames: those of the native
+/// segment suspended in the current helper call and of every native
+/// segment on the segment stack.
+///
+/// # Safety
+///
+/// `ctx` must be the machine's context, with the native frames suspended
+/// in calls (the runtime is running).
+pub(crate) unsafe fn native_roots(ctx: *const VmCtx, native: Option<&NativeCode>) -> Vec<u64> {
+    let mut roots = Vec::new();
+    let Some(native) = native else { return roots };
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let c = &*ctx;
+        let segs = std::slice::from_raw_parts(c.segs, c.segs_top as usize);
+        for &exit in std::iter::once(&c.exit_fp).chain(segs) {
+            native.walk_frames(exit, |func, pc, fp| {
+                native.frame_roots(func, pc, fp, |r| roots.push(r));
+            });
+        }
+    }
+    roots
 }
 
 /// Before the runtime calls native code: saves the innermost native

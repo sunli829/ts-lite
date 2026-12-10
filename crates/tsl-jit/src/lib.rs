@@ -25,7 +25,9 @@ use cranelift_codegen::{
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use tsl_mir::{self as mir, Inst, MTy};
-use tsl_runtime::native::{Arg, Compiled, Compiler, Helper, HelperTable, NativeCode, NativeFn};
+use tsl_runtime::native::{
+    Arg, Compiled, Compiler, Helper, HelperTable, NativeCode, NativeFn, StackMap,
+};
 
 /// Errors while generating native code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +159,10 @@ pub fn compile(
     };
     Ok(NativeCode::new(n, Box::new(jit), ready, lazy))
 }
+
+/// A function defined in a batch: its index, trampoline, code size and
+/// stack maps.
+type Defined = (u32, FuncId, usize, Vec<StackMap>);
 
 /// The code generator of one program.
 pub struct Jit {
@@ -338,7 +344,7 @@ impl Jit {
             .finalize_definitions()
             .map_err(|e| JitError(format!("finalizing: {e}")))?;
         let mut ready = Vec::with_capacity(trampolines.len());
-        for (f, tid, code_len) in trampolines {
+        for (f, tid, code_len, stack_maps) in trampolines {
             let ptr = module.get_finalized_function(tid);
             let func = &self.prog.funcs[f as usize];
             let params: Vec<types::Type> = func
@@ -354,6 +360,7 @@ impl Jit {
                 direct: module.get_finalized_function(self.ids[f as usize]),
                 sig: sig_code(&params, func.ret.map(clif_ty)),
                 code_len,
+                stack_maps,
             });
             self.compiled[f as usize] = true;
         }
@@ -364,7 +371,7 @@ impl Jit {
         &mut self,
         batch: &[u32],
         ids: &HashMap<u32, FuncId>,
-    ) -> Result<Vec<(u32, FuncId, usize)>, JitError> {
+    ) -> Result<Vec<Defined>, JitError> {
         let module = self.module.as_mut().expect("module");
         let ctx = &mut self.ctx;
         let fctx = &mut self.fctx;
@@ -402,6 +409,17 @@ impl Jit {
             let code_len = ctx
                 .compiled_code()
                 .map_or(0, |c| c.code_info().total_size as usize);
+            let stack_maps = ctx.compiled_code().map_or(Vec::new(), |c| {
+                c.buffer
+                    .user_stack_maps()
+                    .iter()
+                    .map(|(ret, span, map)| StackMap {
+                        ret: *ret,
+                        span: *span,
+                        offsets: map.entries().map(|(_, off)| off).collect(),
+                    })
+                    .collect()
+            });
             module.clear_context(ctx);
             defined?;
 
@@ -419,7 +437,7 @@ impl Jit {
                 .map_err(|e| JitError(format!("compiling a trampoline: {e:?}")));
             module.clear_context(ctx);
             defined?;
-            trampolines.push((i, tid, code_len));
+            trampolines.push((i, tid, code_len, stack_maps));
         }
         Ok(trampolines)
     }

@@ -299,7 +299,6 @@ pub struct Machine {
     /// Function indices of native frames of the last native error.
     trace: Box<[u32; TRACE_CAP]>,
     /// The shadow stack of native frames' references.
-    roots: Box<[u64]>,
     /// Function indices of native frames that may call the interpreter.
     fstack: Box<[u32]>,
     /// Suspended native segments (see `VmCtx::segs`).
@@ -357,9 +356,6 @@ pub(crate) struct State<'a> {
 }
 
 const TRACE_CAP: usize = 64;
-
-/// Slots of the native shadow stack.
-const ROOTS_CAP: usize = 1 << 16;
 
 /// Entries of the native frame stack.
 const FSTACK_CAP: usize = 1 << 16;
@@ -483,20 +479,6 @@ fn outer_names<'p>(
     }
 }
 
-/// The references on the native shadow stack.
-fn native_roots<'a>(ctx: *const VmCtx) -> &'a [u64] {
-    // SAFETY: `ctx` is the machine's context; the shadow stack holds
-    // `roots_top` valid slots.
-    unsafe {
-        let c = &*ctx;
-        if c.roots_top == 0 {
-            &[]
-        } else {
-            std::slice::from_raw_parts(c.roots, c.roots_top as usize)
-        }
-    }
-}
-
 impl Machine {
     /// Prepares `prog` for execution. `hosts` must match `prog.hosts`.
     pub fn new(prog: Program, hosts: Vec<HostFn>, options: Options) -> Self {
@@ -593,7 +575,6 @@ impl Machine {
             _dispatch: (dispatch.0, dispatch.1),
             ctx,
             trace: Box::new([0; TRACE_CAP]),
-            roots: vec![0; ROOTS_CAP].into_boxed_slice(),
             fstack: vec![0; FSTACK_CAP].into_boxed_slice(),
             segs: vec![0; SEGS_CAP].into_boxed_slice(),
             data: HostData::new(),
@@ -704,9 +685,6 @@ impl Machine {
         // interpreted frames are live here.
         let c = &mut self.ctx;
         c.strings = self.strings.as_ptr();
-        c.roots = self.roots.as_mut_ptr();
-        c.roots_top = 0;
-        c.roots_cap = self.roots.len() as u32;
         c.trace = self.trace.as_mut_ptr();
         c.trace_cap = TRACE_CAP as u32;
         c.fstack = self.fstack.as_mut_ptr();
@@ -893,6 +871,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     entered_at,
                     parent: outer,
                 };
+                // SAFETY: `ctx` is the machine's context; native frames
+                // below this run are suspended in calls.
+                let native_refs = unsafe { native::native_roots(ctx, native.as_ref()) };
                 let pins = pins.lock().expect("pins");
                 collect(
                     prog,
@@ -901,7 +882,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     ptr_globals,
                     strings,
                     &seg,
-                    &[native_roots(ctx), &pins.slots],
+                    &[&native_refs, &pins.slots],
                 );
                 // SAFETY: `ctx` is the machine's context.
                 limits.after_gc(heap, unsafe { &mut *ctx });
