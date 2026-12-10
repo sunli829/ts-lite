@@ -1,18 +1,30 @@
-//! Inlining of small functions (M5.5).
+//! Inlining of small functions and calls of known closures (M5.5, M5.9).
 //!
-//! Only functions whose body is straight-line code that can neither fail,
-//! call nor allocate are inlined: an error raised in an inlined body would
-//! lose its stack frame, and the collector never runs inside one, so stack
-//! traces and GC roots are the same as without inlining.
+//! An inlined body must leave behind only code that cannot fail and does
+//! not call anything (it may allocate): an error raised in an inlined body
+//! would lose its stack frame. Bodies are inlined speculatively: a body
+//! that calls other functions or closures is expanded at the call site,
+//! the closures it calls are resolved where they are known there (a
+//! closure created in the same function, or captured by one), and the
+//! calls that became direct are inlined in turn; if any call or failing
+//! instruction remains, the expansion is undone. GC roots are computed by
+//! the code generators from the final code, so allocations in inlined
+//! bodies need no special care.
+
+use std::collections::HashMap;
 
 use crate::{
-    BinOp, Const, ConvOp, ElemKind, Function, Inst, MTy, Program, Terminator, TypeTest, Var,
+    BinOp, Const, ConvOp, ElemKind, FuncId, Function, Inst, MTy, Program, Terminator, TypeTest, Var,
 };
 
 /// Most instructions of a function body that is inlined.
-const MAX_INLINE: usize = 16;
+const MAX_INLINE: usize = 32;
+/// Most instructions of one speculative expansion (with nested bodies).
+const MAX_REGION: usize = 128;
+/// Most bodies expanded into one call site.
+const MAX_EXPANSIONS: usize = 16;
 
-/// An inlinable function body.
+/// A function body that may be inlined.
 struct Body {
     /// Types of the callee's variables.
     vars: Vec<MTy>,
@@ -21,12 +33,16 @@ struct Body {
     ret: Option<Var>,
 }
 
-/// Inlines calls of small functions into their callers, bottom up: a
-/// function whose calls were all inlined may become small enough to be
-/// inlined itself (a few rounds at most).
+/// Inlines calls of small functions and known closures into their callers,
+/// bottom up: a function whose calls were all inlined may become small
+/// enough to be inlined itself (a few rounds at most).
 pub fn inline_small_functions(prog: &mut Program) {
-    for _ in 0..3 {
-        if !inline_round(prog) {
+    for _ in 0..4 {
+        let resolved = prog
+            .funcs
+            .iter_mut()
+            .fold(false, |c, f| resolve_function(f) | c);
+        if !inline_round(prog) && !resolved {
             break;
         }
     }
@@ -50,20 +66,203 @@ fn inline_round(prog: &mut Program) -> bool {
             }
             let insts = std::mem::take(&mut f.blocks[b].insts);
             let mut out = Vec::with_capacity(insts.len());
-            for inst in insts {
-                match inst {
-                    Inst::Call { dst, func, args } if bodies[func.0 as usize].is_some() => {
-                        let body = bodies[func.0 as usize].as_ref().expect("body");
-                        expand(f, &mut out, body, dst, &args);
-                        changed = true;
+            for (i, inst) in insts.iter().enumerate() {
+                if let Inst::Call { dst, func, args } = inst {
+                    if bodies[func.0 as usize].is_some() {
+                        // The rest of the function, for the closures known
+                        // in it (the block being rebuilt is split around
+                        // the call).
+                        let context: Vec<&Inst> = out
+                            .iter()
+                            .chain(insts[i + 1..].iter())
+                            .chain(
+                                f.blocks
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(k, _)| *k != b)
+                                    .flat_map(|(_, bl)| bl.insts.iter()),
+                            )
+                            .collect();
+                        let known = Known::of(f, context.into_iter());
+                        if let Some(region) = speculate(f, &bodies, &known, *func, *dst, args) {
+                            out.extend(region);
+                            changed = true;
+                            continue;
+                        }
                     }
-                    other => out.push(other),
                 }
+                out.push(inst.clone());
             }
             f.blocks[b].insts = out;
         }
     }
     changed
+}
+
+/// The closures known in a function: variables assigned exactly once, by
+/// creating a closure or copying a known one, and the number of
+/// assignments of every variable.
+struct Known {
+    defs: HashMap<Var, u32>,
+    closures: HashMap<Var, (FuncId, Vec<Var>)>,
+}
+
+impl Known {
+    fn of<'i>(f: &Function, insts: impl Iterator<Item = &'i Inst> + Clone) -> Known {
+        let mut defs: HashMap<Var, u32> = HashMap::new();
+        for p in &f.params {
+            *defs.entry(*p).or_default() += 1;
+        }
+        for inst in insts.clone() {
+            if let Some(d) = inst.def() {
+                *defs.entry(d).or_default() += 1;
+            }
+        }
+        let mut k = Known {
+            defs,
+            closures: HashMap::new(),
+        };
+        k.scan(insts);
+        k
+    }
+
+    fn single(&self, v: Var) -> bool {
+        self.defs.get(&v) == Some(&1)
+    }
+
+    /// Records the closures created or copied by `insts` (in order).
+    fn scan<'i>(&mut self, insts: impl Iterator<Item = &'i Inst>) {
+        // Copies may come before the creation in block order: iterate.
+        let insts: Vec<&Inst> = insts.collect();
+        loop {
+            let before = self.closures.len();
+            for inst in &insts {
+                match inst {
+                    Inst::NewClosure {
+                        dst,
+                        func,
+                        captures,
+                    } if self.single(*dst) => {
+                        self.closures.insert(*dst, (*func, captures.clone()));
+                    }
+                    Inst::Copy { dst, src } if self.single(*dst) => {
+                        if let Some(c) = self.closures.get(src).cloned() {
+                            self.closures.insert(*dst, c);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if self.closures.len() == before {
+                break;
+            }
+        }
+    }
+
+    /// `inst` with known closures resolved: a captured value read from a
+    /// known closure becomes a copy of the (single-assignment) captured
+    /// variable, and a call of a known closure a direct call.
+    fn resolve(&self, inst: &Inst) -> Option<Inst> {
+        match inst {
+            Inst::CaptureGet { dst, env, index } => {
+                let (_, caps) = self.closures.get(env)?;
+                let c = *caps.get(*index as usize)?;
+                self.single(c).then_some(Inst::Copy { dst: *dst, src: c })
+            }
+            Inst::CallClosure { dst, args } => {
+                let (func, _) = self.closures.get(args.first()?)?;
+                Some(Inst::Call {
+                    dst: *dst,
+                    func: *func,
+                    args: args.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Resolves the known closures of `f` in place; returns whether anything
+/// changed.
+fn resolve_function(f: &mut Function) -> bool {
+    let known = Known::of(f, f.blocks.iter().flat_map(|b| b.insts.iter()));
+    if known.closures.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for block in &mut f.blocks {
+        for inst in &mut block.insts {
+            if let Some(r) = known.resolve(inst) {
+                *inst = r;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Expands the call `dst = func(args)` in `f`: the body, with the known
+/// closures resolved and the calls that became direct expanded in turn.
+/// Returns the expansion if what remains can neither fail nor call;
+/// otherwise undoes it (`f`'s new variables) and returns `None`.
+fn speculate(
+    f: &mut Function,
+    bodies: &[Option<Body>],
+    caller: &Known,
+    func: FuncId,
+    dst: Option<Var>,
+    args: &[Var],
+) -> Option<Vec<Inst>> {
+    let mark = f.vars.len();
+    let mut region = Vec::new();
+    expand(f, &mut region, bodies[func.0 as usize].as_ref()?, dst, args);
+    let mut expansions = 1;
+    for _ in 0..2 * MAX_EXPANSIONS {
+        // Closures known from the caller and from the expansion (the
+        // caller's assignments exclude the call being replaced).
+        let mut known = Known {
+            defs: caller.defs.clone(),
+            closures: caller.closures.clone(),
+        };
+        for inst in &region {
+            if let Some(d) = inst.def() {
+                *known.defs.entry(d).or_default() += 1;
+            }
+        }
+        known.scan(region.iter());
+        let mut progress = false;
+        let mut next = Vec::with_capacity(region.len());
+        for inst in region {
+            let inst = match known.resolve(&inst) {
+                Some(r) => {
+                    progress = true;
+                    r
+                }
+                None => inst,
+            };
+            match inst {
+                Inst::Call { dst, func, args }
+                    if expansions < MAX_EXPANSIONS && bodies[func.0 as usize].is_some() =>
+                {
+                    let body = bodies[func.0 as usize].as_ref().expect("body");
+                    expand(f, &mut next, body, dst, &args);
+                    expansions += 1;
+                    progress = true;
+                }
+                other => next.push(other),
+            }
+        }
+        region = next;
+        if !progress || region.len() > MAX_REGION {
+            break;
+        }
+    }
+    if region.len() <= MAX_REGION && region.iter().all(|i| settled(f, i, &region)) {
+        Some(region)
+    } else {
+        f.vars.truncate(mark);
+        None
+    }
 }
 
 /// Appends a copy of `body` for the call `dst = callee(args)` to `out`,
@@ -89,11 +288,13 @@ fn expand(f: &mut Function, out: &mut Vec<Inst>, body: &Body, dst: Option<Var>, 
     }
 }
 
-/// `inst` (one accepted by [`safe`]) with its variables renamed.
+/// `inst` (one accepted by [`candidate`]) with its variables renamed.
 fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
     let mut i = inst.clone();
     match &mut i {
-        Inst::Const { dst, .. } | Inst::GlobalGet { dst, .. } => *dst = m(*dst),
+        Inst::Const { dst, .. } | Inst::GlobalGet { dst, .. } | Inst::NewObject { dst, .. } => {
+            *dst = m(*dst)
+        }
         Inst::Copy { dst, src }
         | Inst::Unary { dst, src, .. }
         | Inst::Convert { dst, src, .. }
@@ -123,12 +324,32 @@ fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
             *object = m(*object);
             *value = m(*value);
         }
+        Inst::CaptureGet { dst, env, .. } => {
+            *dst = m(*dst);
+            *env = m(*env);
+        }
+        Inst::NewClosure { dst, captures, .. } => {
+            *dst = m(*dst);
+            for c in captures {
+                *c = m(*c);
+            }
+        }
+        Inst::Call { dst, args, .. } | Inst::CallClosure { dst, args } => {
+            if let Some(d) = dst {
+                *d = m(*d);
+            }
+            for a in args {
+                *a = m(*a);
+            }
+        }
         other => unreachable!("not inlinable: {other:?}"),
     }
     i
 }
 
-/// The body of `f` if calls of it can be inlined.
+/// The body of `f` if calls of it may be inlined: straight-line code of
+/// [`candidate`] instructions that reads no variable before assigning it
+/// (inlined variables are not reset to zero).
 fn inlinable(f: &Function) -> Option<Body> {
     // Follow jumps from the entry block to a return.
     let mut insts = Vec::new();
@@ -153,14 +374,12 @@ fn inlinable(f: &Function) -> Option<Body> {
             _ => return None,
         }
     };
-    // Every instruction is safe, and no variable other than a parameter is
-    // read before it is written (inlined variables are not reset to zero).
     let mut defined = vec![false; f.vars.len()];
     for p in &f.params {
         defined[p.0 as usize] = true;
     }
     for inst in &insts {
-        if !safe(f, inst, &insts) {
+        if !candidate(f, inst, &insts) {
             return None;
         }
         let mut ok = true;
@@ -183,7 +402,18 @@ fn inlinable(f: &Function) -> Option<Body> {
     })
 }
 
-/// Whether `inst` can neither fail, call nor allocate.
+/// Whether `inst` may appear in an inlined body: it cannot fail, or it is
+/// a call that speculative inlining may remove.
+fn candidate(f: &Function, inst: &Inst, body: &[Inst]) -> bool {
+    safe(f, inst, body) || matches!(inst, Inst::Call { .. } | Inst::CallClosure { .. })
+}
+
+/// Whether `inst` may remain in an expansion: it neither fails nor calls.
+fn settled(f: &Function, inst: &Inst, region: &[Inst]) -> bool {
+    safe(f, inst, region)
+}
+
+/// Whether `inst` can neither fail nor call (it may allocate).
 fn safe(f: &Function, inst: &Inst, body: &[Inst]) -> bool {
     match inst {
         Inst::Const { .. }
@@ -195,6 +425,9 @@ fn safe(f: &Function, inst: &Inst, body: &[Inst]) -> bool {
         | Inst::StrLen { .. }
         | Inst::ArrayLen { .. }
         | Inst::FieldSet { .. }
+        | Inst::CaptureGet { .. }
+        | Inst::NewClosure { .. }
+        | Inst::NewObject { .. }
         | Inst::TypeTest {
             test: TypeTest::Null,
             ..
