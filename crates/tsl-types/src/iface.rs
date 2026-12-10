@@ -24,13 +24,16 @@ pub(crate) struct Members {
     pub fields: Vec<(String, Ty, bool)>,
     /// Name, parameter types, return type.
     pub methods: Vec<(String, Vec<Ty>, Ty)>,
+    /// Generic methods: name, the interface declaring it, the index of its
+    /// signature there, and its number of type parameters.
+    pub generic: Vec<(String, usize, usize, usize)>,
 }
 
 pub(crate) struct IfaceInfo {
     pub name: String,
     pub ty: Ty,
     pub sigs: Vec<ast::MemberSig>,
-    pub extends: Vec<ast::Ident>,
+    pub extends: Vec<(ast::Ident, Vec<ast::TypeExpr>)>,
     pub members: Members,
     pub state: ResolveState,
     /// Non-empty for generic interface templates (never resolved).
@@ -38,6 +41,10 @@ pub(crate) struct IfaceInfo {
     /// Type parameter bindings of a generic interface instance.
     pub type_args: Vec<(String, Ty)>,
     pub template: Option<usize>,
+    /// The instances of generic methods called on this interface type:
+    /// name, type arguments, parameter types and return type. They follow
+    /// `members.methods` in the interface's method list.
+    pub generic_instances: Vec<(String, Vec<Ty>, Vec<Ty>, Ty)>,
 }
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
@@ -61,6 +68,7 @@ impl Checker<'_> {
             type_params: d.type_params.clone(),
             type_args: Vec::new(),
             template: None,
+            generic_instances: Vec::new(),
         });
         self.declare_module_name(&d.name, Binding::Interface(idx));
     }
@@ -101,6 +109,7 @@ impl Checker<'_> {
             type_params: Vec::new(),
             type_args: Vec::new(),
             template: None,
+            generic_instances: Vec::new(),
         });
         let _ = span;
         self.resolve_interface(idx);
@@ -129,6 +138,11 @@ impl Checker<'_> {
         };
         if !type_params.is_empty() {
             self.resolving_aliases.pop();
+            if crate::all_defaulted(type_params) {
+                return self
+                    .instantiate_alias(item, Vec::new(), name.span)
+                    .unwrap_or(Ty::Error);
+            }
             return self.needs_type_args(name);
         }
         let t = self.resolve_type(ty);
@@ -153,7 +167,7 @@ impl Checker<'_> {
                 let span = self.ifaces[idx]
                     .extends
                     .first()
-                    .map(|e| e.span)
+                    .map(|e| e.0.span)
                     .unwrap_or_default();
                 self.error(
                     codes::NOT_A_CLASS,
@@ -166,9 +180,37 @@ impl Checker<'_> {
         }
         self.ifaces[idx].state = ResolveState::InProgress;
         let mut members = Members::default();
-        for base in self.ifaces[idx].extends.clone() {
+        for (base, args) in self.ifaces[idx].extends.clone() {
             match self.module_scope.get(&base.name).copied() {
                 Some(Binding::Interface(b)) => {
+                    // A generic base: its instance for the type arguments
+                    // (resolved with this interface's type parameters).
+                    let b = if self.ifaces[b].type_params.is_empty() {
+                        if let Some(a) = args.first() {
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                format!("interface `{}` is not generic", base.name),
+                                a.span(),
+                            );
+                        }
+                        b
+                    } else {
+                        let ty = if args.is_empty()
+                            && !crate::all_defaulted(&self.ifaces[b].type_params)
+                        {
+                            self.needs_type_args(&base)
+                        } else {
+                            self.resolve_generic(&base, &args, base.span)
+                        };
+                        match self
+                            .ifaces
+                            .iter()
+                            .position(|i| i.ty == ty && ty != Ty::Error)
+                        {
+                            Some(i) => i,
+                            None => continue,
+                        }
+                    };
                     self.resolve_interface(b);
                     let bm = self.ifaces[b].members.clone();
                     for f in bm.fields {
@@ -181,6 +223,11 @@ impl Checker<'_> {
                             members.methods.push(m);
                         }
                     }
+                    for g in bm.generic {
+                        if !members.generic.iter().any(|x| x.0 == g.0) {
+                            members.generic.push(g);
+                        }
+                    }
                 }
                 _ => self.error(
                     codes::NOT_A_CLASS,
@@ -189,7 +236,7 @@ impl Checker<'_> {
                 ),
             }
         }
-        for sig in self.ifaces[idx].sigs.clone() {
+        for (si, sig) in self.ifaces[idx].sigs.clone().into_iter().enumerate() {
             match sig {
                 ast::MemberSig::Property {
                     name,
@@ -212,11 +259,16 @@ impl Checker<'_> {
                     ret,
                 } => {
                     if !type_params.is_empty() {
-                        self.error(
-                            codes::NOT_IMPLEMENTED,
-                            "generic methods in interfaces are not implemented yet",
-                            name.span,
-                        );
+                        if members.methods.iter().any(|m| m.0 == name.name)
+                            || members.fields.iter().any(|f| f.0 == name.name)
+                        {
+                            self.duplicate_member(&name);
+                            continue;
+                        }
+                        members.generic.retain(|g| g.0 != name.name);
+                        members
+                            .generic
+                            .push((name.name.clone(), idx, si, type_params.len()));
                         continue;
                     }
                     let mut ps = Vec::new();
@@ -276,6 +328,7 @@ impl Checker<'_> {
             TyKind::Object(fields) => Some(Members {
                 fields: fields.into_iter().map(|(n, t)| (n, t, false)).collect(),
                 methods: Vec::new(),
+                generic: Vec::new(),
             }),
             TyKind::Interface(uid) => {
                 let _ = uid;
@@ -317,6 +370,21 @@ impl Checker<'_> {
                 return Some(format!("method `{name}` has a different signature"));
             }
         }
+        for (name, _, _, n) in &members.generic {
+            let Some(g) = self.classes[class]
+                .generic_methods
+                .iter()
+                .find(|g| &g.name == name && !g.is_static)
+                .cloned()
+            else {
+                return Some(format!("generic method `{name}` is missing"));
+            };
+            if self.class_decl(g.owner).methods[g.mi].type_params.len() != *n {
+                return Some(format!(
+                    "generic method `{name}` has a different number of type parameters"
+                ));
+            }
+        }
         None
     }
 
@@ -338,6 +406,17 @@ impl Checker<'_> {
                 Some(m) if &m.1 == params && m.2 == *ret => {}
                 Some(_) => return Some(format!("method `{name}` has a different signature")),
                 None => return Some(format!("method `{name}` is missing")),
+            }
+        }
+        for (name, _, _, n) in &want.generic {
+            match have.generic.iter().find(|g| &g.0 == name) {
+                Some(g) if g.3 == *n => {}
+                Some(_) => {
+                    return Some(format!(
+                        "generic method `{name}` has a different number of type parameters"
+                    ))
+                }
+                None => return Some(format!("generic method `{name}` is missing")),
             }
         }
         None
@@ -437,10 +516,17 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         obj: hir::Expr,
         method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> Option<hir::Expr> {
         let members = self.members_of(obj.ty)?;
+        if let Some(g) = members.generic.iter().find(|g| g.0 == method.name).cloned() {
+            return Some(self.generic_iface_call(ctx, obj, &members, g, type_args, args, span));
+        }
+        if let Some(t) = type_args.first() {
+            self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
+        }
         let Some(i) = members.methods.iter().position(|m| m.0 == method.name) else {
             if members.fields.iter().any(|f| f.0 == method.name) {
                 let value = self.iface_field_read(obj, method, span)?;
@@ -687,9 +773,26 @@ impl Checker<'_> {
     pub(crate) fn check_class_implements(&mut self, idx: usize) {
         {
             let decl = self.class_decl(idx).clone();
-            for i in &decl.implements {
+            let env = self.classes[idx].type_args.clone();
+            for (i, args) in &decl.implements {
                 let ty = match self.module_scope.get(&i.name).copied() {
-                    Some(Binding::Interface(k)) => self.ifaces[k].ty,
+                    Some(Binding::Interface(k)) if self.ifaces[k].type_params.is_empty() => {
+                        self.ifaces[k].ty
+                    }
+                    // A generic interface: its instance, with the class's
+                    // type parameters bound.
+                    Some(Binding::Interface(k)) => {
+                        if args.is_empty() && !crate::all_defaulted(&self.ifaces[k].type_params) {
+                            self.needs_type_args(i);
+                            continue;
+                        }
+                        let ty =
+                            self.with_type_env(&env, |this| this.resolve_generic(i, args, i.span));
+                        if ty == Ty::Error {
+                            continue;
+                        }
+                        ty
+                    }
                     _ => {
                         self.error(
                             codes::NOT_A_CLASS,
@@ -717,6 +820,134 @@ impl Checker<'_> {
         }
     }
 
+    /// `obj.m<T>(args)` for generic method `g` of interface type `obj.ty`:
+    /// a call of the interface method for the instance.
+    #[allow(clippy::too_many_arguments)]
+    fn generic_iface_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        members: &Members,
+        (name, decl, si, _): (String, usize, usize, usize),
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let ast::MemberSig::Method {
+            type_params,
+            params,
+            ret,
+            ..
+        } = self.ifaces[decl].sigs[si].clone()
+        else {
+            unreachable!("a method signature")
+        };
+        let outer = self.ifaces[decl].type_args.clone();
+        let sig = crate::generics::GenericSig {
+            name: &name,
+            type_params: &type_params,
+            params: &params,
+            outer: outer.clone(),
+        };
+        let Some((tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {
+            return error_expr(span);
+        };
+        let tys = self.with_defaults(&type_params, tys, &outer);
+        let Some(env) = self.with_type_env(&outer, |this| {
+            this.type_arguments(&type_params, &tys, &name, span)
+        }) else {
+            return error_expr(span);
+        };
+        let mut full = outer;
+        full.extend(env);
+        let (ptys, rty) = self.with_type_env(&full, |this| {
+            let ps: Vec<Ty> = params
+                .iter()
+                .map(|p| match &p.ty {
+                    Some(t) => this.resolve_type(t),
+                    None => Ty::Error,
+                })
+                .collect();
+            (ps, this.resolve_type(&ret))
+        });
+        let Some(owner) = self.ifaces.iter().position(|i| i.ty == obj.ty) else {
+            return error_expr(span);
+        };
+        let insts = &mut self.ifaces[owner].generic_instances;
+        let k = match insts.iter().position(|x| x.0 == name && x.1 == tys) {
+            Some(k) => k,
+            None => {
+                insts.push((name.clone(), tys, ptys.clone(), rty));
+                insts.len() - 1
+            }
+        };
+        let iface = self.iface_id(obj.ty);
+        let mut all = vec![obj];
+        all.extend(self.instance_args(ctx, &name, &ptys, args, checked, span));
+        mk(
+            ExprKind::CallIface {
+                iface,
+                method: (members.methods.len() + k) as u32,
+                args: all,
+            },
+            rty,
+            span,
+        )
+    }
+
+    /// The classes that get an itable for interface type `ty`.
+    fn itable_classes(&mut self, members: &Members) -> Vec<usize> {
+        (0..self.classes.len())
+            .filter(|&class| {
+                !(self.classes[class].is_abstract
+                    || self.classes[class].state != ResolveState::Done
+                    || !self.classes[class].type_params.is_empty())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .filter(|&class| self.class_mismatch(class, members).is_none())
+            .collect()
+    }
+
+    /// Instantiates the generic methods that implement the generic
+    /// interface methods called so far, in every class that gets an itable;
+    /// returns whether any new function was created (to be checked).
+    pub(crate) fn instantiate_iface_generics(&mut self) -> bool {
+        let before = self.funcs.len();
+        for ty in self.used_ifaces.clone() {
+            let Some(idx) = self.ifaces.iter().position(|i| i.ty == ty) else {
+                continue;
+            };
+            let insts = self.ifaces[idx].generic_instances.clone();
+            if insts.is_empty() {
+                continue;
+            }
+            let members = self.members_of(ty).unwrap_or_default();
+            for class in self.itable_classes(&members) {
+                for (name, tys, _, _) in &insts {
+                    self.class_generic_instance(class, name, tys);
+                }
+            }
+        }
+        self.funcs.len() > before
+    }
+
+    /// Class `class`'s instance of its generic method `name` for `tys`.
+    fn class_generic_instance(
+        &mut self,
+        class: usize,
+        name: &str,
+        tys: &[Ty],
+    ) -> Option<hir::FuncId> {
+        let g = self.classes[class]
+            .generic_methods
+            .iter()
+            .find(|g| g.name == name && !g.is_static)
+            .cloned()?;
+        let span = self.class_decl(g.owner).methods[g.mi].name.span;
+        self.instantiate_method(g.owner, g.mi, tys.to_vec(), span)
+    }
+
     /// Interfaces and itables of the program: every class that matches an
     /// interface accessed dynamically gets an itable for it.
     pub(crate) fn finish_ifaces(&mut self) -> (Vec<hir::Iface>, Vec<hir::ITable>) {
@@ -725,6 +956,12 @@ impl Checker<'_> {
         let used = self.used_ifaces.clone();
         for (k, ty) in used.iter().enumerate() {
             let members = self.members_of(*ty).unwrap_or_default();
+            let insts = self
+                .ifaces
+                .iter()
+                .find(|i| i.ty == *ty)
+                .map(|i| i.generic_instances.clone())
+                .unwrap_or_default();
             ifaces.push(hir::Iface {
                 ty: *ty,
                 fields: members
@@ -735,15 +972,22 @@ impl Checker<'_> {
                         ty: *t,
                     })
                     .collect(),
-                methods: members.methods.iter().map(|m| m.0.clone()).collect(),
+                methods: members
+                    .methods
+                    .iter()
+                    .map(|m| m.0.clone())
+                    .chain(
+                        insts.iter().map(|(n, tys, _, _)| {
+                            format!("{n}<{}>", crate::generics::type_list(tys))
+                        }),
+                    )
+                    .collect(),
             });
-            for class in 0..self.classes.len() {
-                if self.classes[class].is_abstract
-                    || self.classes[class].state != ResolveState::Done
-                    || self.class_mismatch(class, &members).is_some()
-                {
-                    continue;
-                }
+            for class in self.itable_classes(&members) {
+                let generic: Vec<hir::FuncId> = insts
+                    .iter()
+                    .filter_map(|(n, tys, _, _)| self.class_generic_instance(class, n, tys))
+                    .collect();
                 let c = &self.classes[class];
                 itables.push(hir::ITable {
                     class: hir::ClassId(class as u32),
@@ -757,6 +1001,7 @@ impl Checker<'_> {
                         .methods
                         .iter()
                         .map(|(n, _, _)| c.method(n).expect("matched").func)
+                        .chain(generic)
                         .collect(),
                 });
             }

@@ -96,7 +96,8 @@ pub struct FnDecl {
 pub struct InterfaceDecl {
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
-    pub extends: Vec<Ident>,
+    /// Base interfaces and their type arguments.
+    pub extends: Vec<(Ident, Vec<TypeExpr>)>,
     pub members: Vec<MemberSig>,
     pub span: Span,
 }
@@ -124,6 +125,8 @@ pub enum MemberSig {
 pub struct TypeParam {
     pub name: Ident,
     pub constraint: Option<TypeExpr>,
+    /// `T = Default`
+    pub default: Option<TypeExpr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +142,8 @@ pub struct ClassDecl {
     pub type_params: Vec<TypeParam>,
     /// The base class and its type arguments.
     pub extends: Option<(Ident, Vec<TypeExpr>)>,
-    pub implements: Vec<Ident>,
+    /// Implemented interfaces and their type arguments.
+    pub implements: Vec<(Ident, Vec<TypeExpr>)>,
     pub is_abstract: bool,
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<MethodDecl>,
@@ -412,6 +416,11 @@ pub enum UpdateOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
+    /// `f<T>`: a generic function with explicit type arguments, as a value.
+    Instantiation {
+        expr: Box<Expr>,
+        type_args: Vec<TypeExpr>,
+    },
     /// `expr as T` (and `<T>expr`).
     As {
         expr: Box<Expr>,

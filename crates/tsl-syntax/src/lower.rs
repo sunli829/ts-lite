@@ -413,17 +413,22 @@ impl Lowerer {
         };
         let mut out = Vec::new();
         for p in &decl.params {
-            if p.default.is_some() || p.r#in || p.out || p.r#const {
-                self.not_implemented("defaults and modifiers of type parameters", p.span);
+            if p.r#in || p.out || p.r#const {
+                self.not_implemented("modifiers of type parameters", p.span);
                 return None;
             }
             let constraint = match &p.constraint {
                 Some(c) => Some(self.type_expr(c)?),
                 None => None,
             };
+            let default = match &p.default {
+                Some(d) => Some(self.type_expr(d)?),
+                None => None,
+            };
             out.push(TypeParam {
                 name: self.ident(p.name.name.as_str(), p.name.span),
                 constraint,
+                default,
             });
         }
         Some(out)
@@ -448,8 +453,9 @@ impl Lowerer {
         let mut extends = Vec::new();
         for h in &d.extends {
             match &h.type_name {
-                o::TSTypeName::IdentifierReference(r) if h.type_arguments.is_none() => {
-                    extends.push(self.ident(r.name.as_str(), r.span))
+                o::TSTypeName::IdentifierReference(r) => {
+                    let args = self.type_args(h.type_arguments.as_deref())?;
+                    extends.push((self.ident(r.name.as_str(), r.span), args))
                 }
                 _ => {
                     self.not_implemented("this `extends` clause", h.span);
@@ -502,12 +508,9 @@ impl Lowerer {
                     });
                 }
                 o::TSSignature::TSMethodSignature(m) => {
-                    if m.optional
-                        || m.type_parameters.is_some()
-                        || m.kind != o::TSMethodSignatureKind::Method
-                    {
+                    if m.optional || m.kind != o::TSMethodSignatureKind::Method {
                         self.not_implemented(
-                            "optional, generic, getter or setter method signatures",
+                            "optional, getter or setter method signatures",
                             m.span,
                         );
                         return None;
@@ -587,8 +590,9 @@ impl Lowerer {
         let mut implements = Vec::new();
         for i in &c.implements {
             match &i.expression {
-                o::TSTypeName::IdentifierReference(r) if i.type_arguments.is_none() => {
-                    implements.push(self.ident(r.name.as_str(), r.span))
+                o::TSTypeName::IdentifierReference(r) => {
+                    let args = self.type_args(i.type_arguments.as_deref())?;
+                    implements.push((self.ident(r.name.as_str(), r.span), args))
                 }
                 _ => {
                     self.not_implemented("this `implements` clause", i.span);
@@ -1589,6 +1593,10 @@ impl Lowerer {
                 self.not_implemented("regular expressions", r.span);
                 return None;
             }
+            o::Expression::TSInstantiationExpression(i) => ExprKind::Instantiation {
+                expr: self.boxed(&i.expression)?,
+                type_args: self.type_args(Some(&i.type_arguments))?,
+            },
             other => {
                 self.not_implemented("this expression", other.span());
                 return None;

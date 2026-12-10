@@ -65,12 +65,17 @@ impl Checker<'_> {
         what: &str,
         span: Span,
     ) -> Option<Vec<(String, Ty)>> {
-        if params.len() != args.len() {
+        let required = params.iter().filter(|p| p.default.is_none()).count();
+        if args.len() < required || args.len() > params.len() {
+            let expected = if required == params.len() {
+                format!("{}", params.len())
+            } else {
+                format!("{required} to {}", params.len())
+            };
             self.error(
                 codes::ARG_COUNT,
                 format!(
-                    "`{what}` takes {} type argument{} but {} {} given",
-                    params.len(),
+                    "`{what}` takes {expected} type argument{} but {} {} given",
                     if params.len() == 1 { "" } else { "s" },
                     args.len(),
                     if args.len() == 1 { "was" } else { "were" }
@@ -82,11 +87,24 @@ impl Checker<'_> {
         if args.contains(&Ty::Error) {
             return None;
         }
-        let env: Vec<(String, Ty)> = params
-            .iter()
-            .zip(args)
-            .map(|(p, &t)| (p.name.name.clone(), t))
-            .collect();
+        // Missing trailing arguments take their defaults, which may refer
+        // to the parameters before them.
+        let mut env: Vec<(String, Ty)> = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let t = match args.get(i) {
+                Some(&t) => t,
+                None => {
+                    let d = p.default.as_ref().expect("a default");
+                    self.with_type_env(&env, |this| this.resolve_type(d))
+                }
+            };
+            env.push((p.name.name.clone(), t));
+        }
+        let args: Vec<Ty> = env.iter().map(|(_, t)| *t).collect();
+        let args = &args[..];
+        if args.contains(&Ty::Error) {
+            return None;
+        }
         for (p, &t) in params.iter().zip(args) {
             let Some(c) = &p.constraint else {
                 continue;
@@ -125,9 +143,6 @@ impl Checker<'_> {
         args: Vec<Ty>,
         span: Span,
     ) -> Option<FuncId> {
-        if let Some(&f) = self.fn_instances.get(&(template, args.clone())) {
-            return Some(f);
-        }
         let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
             unreachable!("generic functions are top-level functions")
         };
@@ -135,6 +150,10 @@ impl Checker<'_> {
         let ast::Item::Function(decl) = &module.items[item] else {
             unreachable!()
         };
+        let args = self.with_defaults(&decl.type_params, args, &[]);
+        if let Some(&f) = self.fn_instances.get(&(template, args.clone())) {
+            return Some(f);
+        }
         let env = self.type_arguments(&decl.type_params, &args, &decl.name.name, span)?;
         let (params, ret) = self.with_type_env(&env, |this| {
             let params: Vec<Ty> = decl
@@ -193,8 +212,18 @@ impl Checker<'_> {
         let mut bindings = HashMap::new();
         let vars: HashSet<String> = param_names.iter().cloned().collect();
         let mut checked: Vec<Option<hir::Expr>> = vec![None; args.len()];
+        // Lambdas and generic functions passed as values are checked after
+        // the other arguments, with the parameter types inferred so far.
+        let deferred = |this: &mut Self, ctx: &mut FnCtx, a: &ast::Expr| match &a.kind {
+            ast::ExprKind::Lambda(_) => true,
+            ast::ExprKind::Ident(id) => matches!(
+                this.resolve_name(ctx, &id.name),
+                Some(Binding::Func(f)) if !this.funcs[f.0 as usize].type_params.is_empty()
+            ),
+            _ => false,
+        };
         for (i, a) in args.iter().enumerate() {
-            if matches!(a.kind, ast::ExprKind::Lambda(_)) {
+            if deferred(self, ctx, a) {
                 continue;
             }
             let param_te = sig.params.get(i).and_then(|p| p.ty.as_ref());
@@ -213,17 +242,25 @@ impl Checker<'_> {
             checked[i] = Some(e);
         }
         for (i, a) in args.iter().enumerate() {
-            let ast::ExprKind::Lambda(lam) = &a.kind else {
+            if !deferred(self, ctx, a) {
                 continue;
-            };
+            }
             let expected = sig
                 .params
                 .get(i)
                 .and_then(|p| p.ty.as_ref())
                 .and_then(|t| self.partial_signature(t, &vars, &bindings, &sig.outer));
-            let e = match expected {
-                Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), r),
-                None => self.check_lambda_with(ctx, lam, None, None),
+            let e = match (&a.kind, expected) {
+                (ast::ExprKind::Lambda(lam), Some((ps, r))) => {
+                    self.check_lambda_with(ctx, lam, Some(ps), r)
+                }
+                (ast::ExprKind::Lambda(lam), None) => self.check_lambda_with(ctx, lam, None, None),
+                // A generic function: instantiated for the known parameter
+                // types (an unknown return type does not constrain it).
+                (_, expected) => {
+                    let t = expected.map(|(ps, r)| Ty::func(ps, r.unwrap_or(Ty::Error)));
+                    self.check_expr(ctx, a, t)
+                }
             };
             if let Some(p) = sig.params.get(i).and_then(|p| p.ty.as_ref()) {
                 self.unify_te(p, e.ty, &vars, &mut bindings);
@@ -231,9 +268,16 @@ impl Checker<'_> {
             checked[i] = Some(e);
         }
         let mut tys = Vec::new();
-        for name in &param_names {
+        for (name, p) in param_names.iter().zip(sig.type_params) {
             match bindings.get(name) {
                 Some(&t) => tys.push(t),
+                None if p.default.is_some() => {
+                    let mut env = sig.outer.clone();
+                    env.extend(param_names.iter().cloned().zip(tys.iter().copied()));
+                    let d = p.default.as_ref().expect("a default");
+                    let t = self.with_type_env(&env, |this| this.resolve_type(d));
+                    tys.push(t);
+                }
                 None => {
                     self.diags.push(
                         Diagnostic::error(
@@ -268,7 +312,9 @@ impl Checker<'_> {
         if checked.is_empty() {
             return self.check_args(ctx, name, params, args, span);
         }
-        if params.len() != args.len() {
+        let optional_tail =
+            args.len() < params.len() && params[args.len()..].iter().all(|t| t.is_nullable());
+        if params.len() != args.len() && !optional_tail {
             self.error(
                 codes::ARG_COUNT,
                 format!(
@@ -279,7 +325,7 @@ impl Checker<'_> {
                 span,
             );
         }
-        checked
+        let mut out: Vec<hir::Expr> = checked
             .into_iter()
             .enumerate()
             .map(|(i, e)| {
@@ -289,7 +335,47 @@ impl Checker<'_> {
                     None => e,
                 }
             })
-            .collect()
+            .collect();
+        if optional_tail {
+            for &t in &params[args.len()..] {
+                out.push(hir::Expr {
+                    kind: ExprKind::Const(hir::Const::Null),
+                    ty: t,
+                    span,
+                });
+            }
+        }
+        out
+    }
+
+    /// `args` completed with the defaults of the missing trailing type
+    /// parameters (unchanged when there are none, or on errors, which
+    /// [`Checker::type_arguments`] reports).
+    pub(crate) fn with_defaults(
+        &mut self,
+        params: &[ast::TypeParam],
+        args: Vec<Ty>,
+        outer: &[(String, Ty)],
+    ) -> Vec<Ty> {
+        if args.len() >= params.len() || args.contains(&Ty::Error) {
+            return args;
+        }
+        let mut env: Vec<(String, Ty)> = outer.to_vec();
+        let mut out = args.clone();
+        for (i, p) in params.iter().enumerate() {
+            let t = match args.get(i) {
+                Some(&t) => t,
+                None => match &p.default {
+                    Some(d) => self.with_type_env(&env, |this| this.resolve_type(d)),
+                    None => return args,
+                },
+            };
+            if i >= args.len() {
+                out.push(t);
+            }
+            env.push((p.name.name.clone(), t));
+        }
+        out
     }
 
     /// Calls a generic function: type arguments are explicit or inferred
@@ -335,6 +421,78 @@ impl Checker<'_> {
             ty: ret,
             span,
         }
+    }
+
+    /// Generic function `template` used as a value: an instance for the
+    /// explicit type arguments, or for those inferred from the expected
+    /// function type (or the defaults).
+    pub(crate) fn generic_value(
+        &mut self,
+        template: FuncId,
+        type_args: &[ast::TypeExpr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
+            unreachable!()
+        };
+        let module = self.module;
+        let ast::Item::Function(decl) = &module.items[item] else {
+            unreachable!()
+        };
+        let tys: Vec<Ty> = if !type_args.is_empty() {
+            type_args.iter().map(|t| self.resolve_type(t)).collect()
+        } else {
+            let vars: HashSet<String> = decl
+                .type_params
+                .iter()
+                .map(|p| p.name.name.clone())
+                .collect();
+            let mut bindings = HashMap::new();
+            if let Some((ps, r)) = expected.and_then(|t| t.signature()) {
+                for (p, t) in decl.params.iter().zip(ps) {
+                    if let Some(te) = &p.ty {
+                        self.unify_te(te, t, &vars, &mut bindings);
+                    }
+                }
+                if let Some(te) = &decl.ret {
+                    self.unify_te(te, r, &vars, &mut bindings);
+                }
+            }
+            let mut tys = Vec::new();
+            for p in &decl.type_params {
+                match bindings.get(&p.name.name) {
+                    Some(&t) => tys.push(t),
+                    None if p.default.is_some() => break,
+                    None => {
+                        self.diags.push(
+                            Diagnostic::error(
+                                codes::CANNOT_INFER,
+                                format!(
+                                    "cannot infer the type argument `{}` of `{}`",
+                                    p.name.name, decl.name.name
+                                ),
+                            )
+                            .with_span(span)
+                            .with_help(format!(
+                                "write the type arguments explicitly: `{}<...>`, or give the \
+                                 value a function type",
+                                decl.name.name
+                            )),
+                        );
+                        return crate::expr::error_expr(span);
+                    }
+                }
+            }
+            tys
+        };
+        let Some(func) = self.instantiate_fn(template, tys, span) else {
+            return crate::expr::error_expr(span);
+        };
+        if self.funcs[func.0 as usize].ret.is_none() {
+            self.ensure_checked(func, Some(span));
+        }
+        self.function_value(Binding::Func(func), span)
     }
 
     /// The parameter types (and return type, if known) of a function type
@@ -454,10 +612,11 @@ impl Checker<'_> {
         args: Vec<Ty>,
         span: Span,
     ) -> Option<usize> {
+        let decl = self.class_decl(template).clone();
+        let args = self.with_defaults(&decl.type_params, args, &[]);
         if let Some(&c) = self.class_instances.get(&(template, args.clone())) {
             return Some(c);
         }
-        let decl = self.class_decl(template).clone();
         let env = self.type_arguments(&decl.type_params, &args, &decl.name.name, span)?;
         let name = format!("{}<{}>", decl.name.name, type_list(&args));
         let idx = self.classes.len();
@@ -534,6 +693,17 @@ impl Checker<'_> {
         for p in &decl.type_params {
             match bindings.get(&p.name.name) {
                 Some(&t) => tys.push(t),
+                None if p.default.is_some() => {
+                    let env: Vec<(String, Ty)> = decl
+                        .type_params
+                        .iter()
+                        .map(|q| q.name.name.clone())
+                        .zip(tys.iter().copied())
+                        .collect();
+                    let d = p.default.as_ref().expect("a default");
+                    let t = self.with_type_env(&env, |this| this.resolve_type(d));
+                    tys.push(t);
+                }
                 None => {
                     self.diags.push(
                         Diagnostic::error(
@@ -572,10 +742,11 @@ impl Checker<'_> {
         args: Vec<Ty>,
         span: Span,
     ) -> Option<Ty> {
+        let params = self.ifaces[template].type_params.clone();
+        let args = self.with_defaults(&params, args, &[]);
         if let Some(&t) = self.iface_instances.get(&(template, args.clone())) {
             return Some(t);
         }
-        let params = self.ifaces[template].type_params.clone();
         let base = self.ifaces[template].name.clone();
         let env = self.type_arguments(&params, &args, &base, span)?;
         let name = format!("{base}<{}>", type_list(&args));
@@ -591,6 +762,7 @@ impl Checker<'_> {
             type_params: Vec::new(),
             type_args: env,
             template: Some(template),
+            generic_instances: Vec::new(),
         });
         self.iface_instances.insert((template, args), ty);
         self.resolve_interface(idx);
@@ -603,9 +775,6 @@ impl Checker<'_> {
         args: Vec<Ty>,
         span: Span,
     ) -> Option<Ty> {
-        if let Some(&t) = self.alias_instances.get(&(item, args.clone())) {
-            return Some(t);
-        }
         let module = self.module;
         let ast::Item::TypeAlias {
             name,
@@ -616,6 +785,10 @@ impl Checker<'_> {
         else {
             unreachable!()
         };
+        let args = self.with_defaults(type_params, args, &[]);
+        if let Some(&t) = self.alias_instances.get(&(item, args.clone())) {
+            return Some(t);
+        }
         let env = self.type_arguments(type_params, &args, &name.name, span)?;
         let t = self.with_type_env(&env, |this| this.resolve_type(ty));
         self.alias_instances.insert((item, args), t);

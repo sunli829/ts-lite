@@ -1,0 +1,27 @@
+error[TSL2006]: `Box` takes 1 to 2 type arguments but 3 were given
+ --> generics_more.ts:4:11
+  |
+4 | const x = new Box<i32, i32, i32>(1, 2, 3);
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[TSL2012]: cannot infer the type argument `T` of `id`
+ --> generics_more.ts:8:11
+  |
+8 | const f = id;
+  |           ^^
+  |
+  = help: write the type arguments explicitly: `id<...>`, or give the value a function type
+
+error[TSL2001]: class `NoMap` does not implement interface `Mapper`
+  --> generics_more.ts:12:24
+   |
+12 | class NoMap implements Mapper {}
+   |                        ^^^^^^
+   |
+   = note: generic method `map` is missing
+
+error[TSL2006]: `id` takes 1 type argument but 2 were given
+  --> generics_more.ts:18:11
+   |
+18 | const g = id<i32, string>;
+   |           ^^^^^^^^^^^^^^^

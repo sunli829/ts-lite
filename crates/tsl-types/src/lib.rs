@@ -188,11 +188,17 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     c.check_field_initializers();
     c.check_implements();
     c.check_init();
-    // Checking can create new instances of generic functions and classes.
+    // Checking can create new instances of generic functions and classes,
+    // and of generic methods implementing generic interface methods.
     let mut i = 0;
-    while i < c.funcs.len() {
-        c.ensure_checked(FuncId(i as u32), None);
-        i += 1;
+    loop {
+        while i < c.funcs.len() {
+            c.ensure_checked(FuncId(i as u32), None);
+            i += 1;
+        }
+        if !c.instantiate_iface_generics() {
+            break;
+        }
     }
     let mut diags = std::mem::take(&mut c.diags);
     diags.sort();
@@ -495,10 +501,18 @@ impl<'a> Checker<'a> {
                 match self.module_scope.get(other).copied() {
                     Some(Binding::HostClass(h)) => self.hosts[h.0 as usize].ret,
                     Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
-                        self.needs_type_args(id)
+                        if all_defaulted(&self.classes[c].type_params) {
+                            self.resolve_generic(id, &[], id.span)
+                        } else {
+                            self.needs_type_args(id)
+                        }
                     }
                     Some(Binding::Interface(i)) if !self.ifaces[i].type_params.is_empty() => {
-                        self.needs_type_args(id)
+                        if all_defaulted(&self.ifaces[i].type_params) {
+                            self.resolve_generic(id, &[], id.span)
+                        } else {
+                            self.needs_type_args(id)
+                        }
                     }
                     Some(Binding::Class(c)) => self.classes[c].ty,
                     Some(Binding::Interface(i)) => self.ifaces[i].ty,
@@ -653,6 +667,7 @@ impl<'a> Checker<'a> {
         }
         for c in 0..self.classes.len() {
             self.resolve_class(c);
+            self.resolve_template_statics(c);
         }
         for i in 0..self.ifaces.len() {
             self.resolve_interface(i);
@@ -1811,4 +1826,10 @@ fn contains_break(s: &ast::Stmt) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether every type parameter has a default (so the type arguments may
+/// be left out entirely).
+pub(crate) fn all_defaulted(params: &[ast::TypeParam]) -> bool {
+    params.iter().all(|p| p.default.is_some())
 }

@@ -138,21 +138,91 @@ impl Checker<'_> {
             generic_slots: Vec::new(),
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
-        if !c.type_params.is_empty() {
-            if let Some(f) = c.fields.iter().find(|f| f.is_static) {
+    }
+
+    /// The static members of a generic class: shared by all its instances
+    /// and kept by the template (as in TypeScript, they cannot refer to the
+    /// class's type parameters, which are not bound here).
+    pub(crate) fn resolve_template_statics(&mut self, idx: usize) {
+        if self.classes[idx].type_params.is_empty()
+            || self.classes[idx].state != ResolveState::Pending
+        {
+            return;
+        }
+        self.classes[idx].state = ResolveState::Done;
+        let decl = self.class_decl(idx).clone();
+        for (mi, m) in decl.methods.iter().enumerate().filter(|(_, m)| m.is_static) {
+            if self.classes[idx].statics.contains_key(&m.name.name) {
                 self.error(
-                    codes::NOT_IMPLEMENTED,
-                    "static members of generic classes are not implemented yet",
-                    f.name.span,
-                );
-            }
-            if let Some(m) = c.methods.iter().find(|m| m.is_static) {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    "static members of generic classes are not implemented yet",
+                    codes::DUPLICATE,
+                    format!("static member `{}` is declared more than once", m.name.name),
                     m.name.span,
                 );
+                continue;
             }
+            if !m.type_params.is_empty() {
+                self.classes[idx].generic_methods.push(GenericMethod {
+                    name: m.name.name.clone(),
+                    owner: idx,
+                    mi,
+                    access: m.access,
+                    is_static: true,
+                });
+                continue;
+            }
+            let params = self.param_types(&m.params);
+            let ret = m.ret.as_ref().map(|t| self.resolve_type(t));
+            let func = FuncId(self.funcs.len() as u32);
+            self.funcs.push(FuncInfo {
+                name: format!("{}.{}", self.classes[idx].name, m.name.name),
+                source: FuncSource::Method {
+                    class: idx,
+                    method: mi,
+                },
+                params,
+                ret,
+                state: CheckState::Pending,
+                hir: None,
+                exported: false,
+                this_class: None,
+                class_scope: Some(idx),
+                type_params: Vec::new(),
+                type_args: Vec::new(),
+            });
+            self.classes[idx].statics.insert(
+                m.name.name.clone(),
+                StaticMember::Method {
+                    func,
+                    access: m.access,
+                    owner: idx,
+                },
+            );
+        }
+        for f in decl.fields.iter().filter(|f| f.is_static) {
+            let ty = f.ty.as_ref().map(|t| self.resolve_type(t));
+            let global = GlobalId(self.globals.len() as u32);
+            self.globals.push(GlobalInfo {
+                name: format!("{}.{}", decl.name.name, f.name.name),
+                ty,
+                span: f.span,
+            });
+            if self.classes[idx].statics.contains_key(&f.name.name) {
+                self.error(
+                    codes::DUPLICATE,
+                    format!("static member `{}` is declared more than once", f.name.name),
+                    f.name.span,
+                );
+                continue;
+            }
+            self.classes[idx].statics.insert(
+                f.name.name.clone(),
+                StaticMember::Field {
+                    global,
+                    readonly: f.readonly,
+                    access: f.access,
+                    owner: idx,
+                },
+            );
         }
     }
 
@@ -237,7 +307,8 @@ impl Checker<'_> {
                             );
                         }
                         Some(p)
-                    } else if args.is_empty() {
+                    } else if args.is_empty() && !crate::all_defaulted(&self.classes[p].type_params)
+                    {
                         self.needs_type_args(base);
                         None
                     } else {
@@ -600,12 +671,13 @@ impl Checker<'_> {
         args: Vec<Ty>,
         span: Span,
     ) -> Option<FuncId> {
-        if let Some(&f) = self.method_instances.get(&(owner, mi, args.clone())) {
-            return Some(f);
-        }
         let decl = self.class_decl(owner).clone();
         let m = &decl.methods[mi];
         let class_env = self.classes[owner].type_args.clone();
+        let args = self.with_defaults(&m.type_params, args, &class_env);
+        if let Some(&f) = self.method_instances.get(&(owner, mi, args.clone())) {
+            return Some(f);
+        }
         let env = self.with_type_env(&class_env, |this| {
             this.type_arguments(&m.type_params, &args, &m.name.name, span)
         })?;
@@ -976,10 +1048,18 @@ impl Checker<'_> {
         name: &str,
         span: Span,
     ) {
+        // Members are private to the class declaration: every instance of
+        // a generic class shares it.
+        let decl_of = |c: usize| self.classes[c].template.unwrap_or(c);
+        let same_decl = ctx
+            .class_scope
+            .is_some_and(|c| decl_of(c) == decl_of(owner));
         let ok = match access {
             Access::Public => true,
-            Access::Private => ctx.class_scope == Some(owner),
-            Access::Protected => ctx.class_scope.is_some_and(|c| self.is_subclass(c, owner)),
+            Access::Private => same_decl,
+            Access::Protected => {
+                same_decl || ctx.class_scope.is_some_and(|c| self.is_subclass(c, owner))
+            }
         };
         if !ok {
             let what = if access == Access::Private {

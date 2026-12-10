@@ -215,7 +215,31 @@ impl Checker<'_> {
                 }
                 mk(ExprKind::Concat(parts), Ty::Str, span)
             }
-            ast::ExprKind::Ident(id) => self.ident(ctx, id),
+            ast::ExprKind::Ident(id) => {
+                // A generic function as a value: its type arguments come
+                // from the expected function type.
+                if let Some(Binding::Func(f)) = self.resolve_name(ctx, &id.name) {
+                    if !self.funcs[f.0 as usize].type_params.is_empty() {
+                        return self.generic_value(f, &[], expected, span);
+                    }
+                }
+                self.ident(ctx, id)
+            }
+            ast::ExprKind::Instantiation { expr, type_args } => {
+                if let ast::ExprKind::Ident(id) = &expr.kind {
+                    if let Some(Binding::Func(f)) = self.resolve_name(ctx, &id.name) {
+                        if !self.funcs[f.0 as usize].type_params.is_empty() {
+                            return self.generic_value(f, type_args, expected, span);
+                        }
+                    }
+                }
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    "type arguments can only be given to a generic function here",
+                    span,
+                );
+                error_expr(span)
+            }
             ast::ExprKind::Unary { op, expr } => self.unary(ctx, *op, expr, expected, span),
             ast::ExprKind::As { expr, ty } => {
                 let target = self.resolve_type(ty);
@@ -685,14 +709,6 @@ impl Checker<'_> {
                     error_expr(span)
                 }
             },
-            Some(Binding::Func(f)) if !self.funcs[f.0 as usize].type_params.is_empty() => {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    "using a generic function as a value is not implemented yet",
-                    span,
-                );
-                error_expr(span)
-            }
             Some(b @ (Binding::Func(_) | Binding::Host(_))) => self.function_value(b, span),
             Some(Binding::Global { id: global, .. }) => {
                 if ctx.is_init && !ctx.declared_globals[global.0 as usize] {
@@ -1912,7 +1928,7 @@ impl Checker<'_> {
                 return self.generic_method_call(ctx, obj, class, g, type_args, args, span);
             }
         }
-        if let Some(t) = type_args.first() {
+        if let Some(t) = type_args.first().filter(|_| !obj.ty.is_structural()) {
             self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
         }
         if obj.ty == Ty::Error {
@@ -1960,7 +1976,7 @@ impl Checker<'_> {
             return mk(ExprKind::CallHost { host: m, args: all }, sig.ret, span);
         }
         if obj.ty.is_structural() {
-            if let Some(e) = self.iface_call(ctx, obj, method, args, span) {
+            if let Some(e) = self.iface_call(ctx, obj, method, type_args, args, span) {
                 return e;
             }
             return error_expr(span);
