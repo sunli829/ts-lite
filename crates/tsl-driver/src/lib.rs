@@ -41,6 +41,10 @@ const PRELUDE_COLLECTIONS_NAME: &str = "<prelude:collections>";
 const PRELUDE_SYMBOL: &str = include_str!("../../../prelude/symbol.ts");
 const PRELUDE_SYMBOL_NAME: &str = "<prelude:symbol>";
 
+/// `Date` (standard library S6), compiled only into programs that use it.
+const PRELUDE_DATE: &str = include_str!("../../../prelude/date.ts");
+const PRELUDE_DATE_NAME: &str = "<prelude:date>";
+
 /// A prelude part: whether a source uses it, its name and its text.
 type OptionalPrelude = (fn(&str) -> bool, &'static str, &'static str);
 
@@ -94,11 +98,16 @@ fn parse_with_prelude(
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
     let mut merged = prelude_module;
     let mut extra = Vec::new();
-    let parts: [OptionalPrelude; 4] = [
+    let parts: [OptionalPrelude; 5] = [
         (|_| true, PRELUDE_ARRAY_NAME, PRELUDE_ARRAY),
         (|_| true, PRELUDE_COLLECTIONS_NAME, PRELUDE_COLLECTIONS),
         (uses_bigint, PRELUDE_BIGINT_NAME, PRELUDE_BIGINT),
         (uses_symbol, PRELUDE_SYMBOL_NAME, PRELUDE_SYMBOL),
+        (
+            |text| text.contains("Date"),
+            PRELUDE_DATE_NAME,
+            PRELUDE_DATE,
+        ),
     ];
     for (used, name, text) in parts {
         if !loader.files.iter().any(|f| used(&sources.file(*f).text)) {

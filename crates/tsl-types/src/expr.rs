@@ -2510,6 +2510,21 @@ impl Checker<'_> {
             };
             return mk(ExprKind::Intrinsic { op, args: vec![x] }, Ty::I32, span);
         }
+        if let ("__dateNow" | "__perfNow", []) = (name.name.as_str(), args) {
+            let op = if name.name == "__dateNow" {
+                hir::Intrinsic::DateNow
+            } else {
+                hir::Intrinsic::PerfNow
+            };
+            return mk(
+                ExprKind::Intrinsic {
+                    op,
+                    args: Vec::new(),
+                },
+                Ty::F64,
+                span,
+            );
+        }
         if matches!(name.name.as_str(), "parseInt" | "parseFloat") {
             return self.parse_number(ctx, &name.name, args, span);
         }

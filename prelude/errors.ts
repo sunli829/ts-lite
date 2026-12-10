@@ -195,6 +195,120 @@ class Promise<T> {
     p.fail(reason);
     return p;
   }
+  /** Fulfills with all values (in order) or rejects with the first reason. */
+  static all<T>(ps: Promise<T>[]): Promise<T[]> {
+    const p = new Promise<T[]>();
+    let left = ps.length;
+    const done = (): void => {
+      const values: T[] = [];
+      for (const q of ps) {
+        values.push(q.value);
+      }
+      p.fulfill(values);
+    };
+    if (left === 0) {
+      done();
+    }
+    for (const q of ps) {
+      q.onSettled((): void => {
+        if (q.state === 2) {
+          p.fail(q.reason!);
+          return;
+        }
+        left--;
+        if (left === 0) {
+          done();
+        }
+      });
+    }
+    return p;
+  }
+  /** Settles like the first of `ps` to settle. */
+  static race<T>(ps: Promise<T>[]): Promise<T> {
+    const p = new Promise<T>();
+    for (const q of ps) {
+      q.onSettled((): void => {
+        if (q.state === 2) {
+          p.fail(q.reason!);
+        } else {
+          p.fulfill(q.value);
+        }
+      });
+    }
+    return p;
+  }
+  /** Fulfills with the first value; rejects with an `AggregateError` if all reject. */
+  static any<T>(ps: Promise<T>[]): Promise<T> {
+    const p = new Promise<T>();
+    let left = ps.length;
+    const done = (): void => {
+      const errors: Error[] = [];
+      for (const q of ps) {
+        errors.push(q.reason!);
+      }
+      p.fail(new AggregateError(errors, "All promises were rejected"));
+    };
+    if (left === 0) {
+      done();
+    }
+    for (const q of ps) {
+      q.onSettled((): void => {
+        if (q.state !== 2) {
+          p.fulfill(q.value);
+          return;
+        }
+        left--;
+        if (left === 0) {
+          done();
+        }
+      });
+    }
+    return p;
+  }
+  /** Fulfills, once all of `ps` have settled, with their outcomes. */
+  static allSettled<T>(ps: Promise<T>[]): Promise<PromiseSettledResult<T>[]> {
+    const p = new Promise<PromiseSettledResult<T>[]>();
+    const results: PromiseSettledResult<T>[] = [];
+    let left = ps.length;
+    for (const q of ps) {
+      const r = new PromiseSettledResult<T>();
+      results.push(r);
+      q.onSettled((): void => {
+        if (q.state === 2) {
+          r.status = "rejected";
+          r.reason = q.reason;
+        } else {
+          r.status = "fulfilled";
+          r.value = q.value;
+        }
+        left--;
+        if (left === 0) {
+          p.fulfill(results);
+        }
+      });
+    }
+    if (left === 0) {
+      p.fulfill(results);
+    }
+    return p;
+  }
+}
+
+/** An outcome of `Promise.allSettled`: `value` is set when `status` is "fulfilled". */
+class PromiseSettledResult<T> {
+  status: string = "pending";
+  value!: T;
+  reason: Error | null = null;
+  constructor() {}
+}
+
+class AggregateError extends Error {
+  errors: Error[];
+  constructor(errors: Error[], message?: string) {
+    super(message);
+    this.name = "AggregateError";
+    this.errors = errors;
+  }
 }
 
 class RangeError extends Error {

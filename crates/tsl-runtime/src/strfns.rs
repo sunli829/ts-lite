@@ -550,6 +550,18 @@ impl Heap {
                     "a program intrinsic reached the heap",
                 ));
             }
+            I::DateNow => {
+                let ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as f64)
+                    .unwrap_or(0.0);
+                ret_f(ms)
+            }
+            I::PerfNow => {
+                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                let start = *START.get_or_init(std::time::Instant::now);
+                ret_f(start.elapsed().as_secs_f64() * 1000.0)
+            }
             I::ConsoleLog | I::ConsoleError => {
                 let text = s(0);
                 let err = op == I::ConsoleError;

@@ -29,7 +29,7 @@ impl Checker<'_> {
         let name = id.name.as_str();
         (matches!(
             name,
-            "Math" | "Number" | "String" | "console" | "JSON" | "Object"
+            "Math" | "Number" | "String" | "console" | "JSON" | "Object" | "performance"
         ) && self.lookup(ctx, name).is_none())
         .then_some(name)
     }
@@ -93,6 +93,9 @@ impl Checker<'_> {
             "console" => return Some(self.console(ctx, name, property, args, span)),
             "JSON" => return Some(self.json(ctx, name, property, args, span)),
             "Object" => return Some(self.object_static(ctx, name, property, args, span)),
+            "performance" if name == "now" && args.is_empty() => {
+                return Some(self.intrinsic(Intrinsic::PerfNow, Vec::new(), Ty::F64, span));
+            }
             _ => {}
         }
         let Some((op, arity)) = MathOp::by_name(name) else {

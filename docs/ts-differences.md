@@ -31,7 +31,7 @@
 | 类别 | 尚未实现 |
 |------|----------|
 | 声明 | 在声明之前使用 `var` 变量（提升）；没有类型标注也没有初始值的 `let x;`；`declare enum`、`declare namespace`；数字与字符串混合的枚举；把枚举或命名空间本身当作值（枚举的反向映射 `E[0]`）；命名空间内的 `import`；`const X = class { ... }` 以外的类表达式；从宿主模块的默认导入与命名空间导入；非相对路径（包名）的 TS 导入；`export ... from` 再导出；`export default` 匿名值；`export { a as b }` 改名导出；`export default` 匿名值 |
-| 函数 | 箭头函数与嵌套函数的默认参数与剩余参数（函数类型中的可选参数与剩余参数）；默认值之后的必选参数；展开实参只能作为剩余参数的唯一实参；生成器函数表达式与嵌套的生成器函数；`finally` / `switch` / `for...in` 中的 `yield`、作为表达式的 `yield`（`next(v)` 传入的值）、生成器的返回值；生成器内的函数声明、与参数同名的变量；展开生成器（`[...g]`）；`async` 箭头函数与函数表达式、嵌套的 `async` 函数、`async` 生成器、顶层 `await`；`&&` / `||` / `??` 右侧、`?:` 分支、`do...while` 与 `for` 条件中的 `await`，`finally` / `switch` / `for...in` 中的 `await`；`then` 回调返回 `Promise` 时的展开；`Promise.all` 等组合子（标准库） |
+| 函数 | 箭头函数与嵌套函数的默认参数与剩余参数（函数类型中的可选参数与剩余参数）；默认值之后的必选参数；展开实参只能作为剩余参数的唯一实参；生成器函数表达式与嵌套的生成器函数；`finally` / `switch` / `for...in` 中的 `yield`、作为表达式的 `yield`（`next(v)` 传入的值）、生成器的返回值；生成器内的函数声明、与参数同名的变量；展开生成器（`[...g]`）；`async` 箭头函数与函数表达式、嵌套的 `async` 函数、`async` 生成器、顶层 `await`；`&&` / `||` / `??` 右侧、`?:` 分支、`do...while` 与 `for` 条件中的 `await`，`finally` / `switch` / `for...in` 中的 `await`；`then` 回调返回 `Promise` 时的展开；`Promise.all` 等组合子的元组（异类型）参数与非 `Promise` 元素 |
 | 类 | 索引签名；把泛型方法当作值；用 getter / setter 实现接口或对象类型中的属性（实现类需要同名字段）；对象字面量中的 getter / setter、对象字面量方法中的 `this`；函数内的类捕获外层变量 |
 | 类型 | `any` 转为接口 / 函数类型，经 `any` 给类实例新增属性、对非 `any` 对象使用 `delete`、对字符串下标、写引用元素的数组（M4 中逐步实现）；可选元素、剩余元素与空元组，元组的 `length`、遍历与下标赋值；`typeof` 局部变量与类；条件类型中的 `infer`；映射类型的键重映射（`as`）与非字面量键；含方法的类型或类的交叉；`Uppercase` 等字符串工具类型 |
 | 表达式 | 解构字典或 `any` 的剩余属性、计算属性名的模式；展开字典或 `any` 到对象字面量；参数中的展开只支持作为剩余参数的唯一实参；对 `any` 与数组的 `for...in`；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in`；对象字面量中字符串、数字字面量以外的计算属性名；数字字面量键的读取（`o[1]`）；`new` 非类名（或 `N.C`）的表达式 |
@@ -101,6 +101,8 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 `Map` / `Set`（标准库 S4）：`get` 找不到时为 `null`；`Map`、`Set` 是前导库中的类，用户代码不能再声明同名的类；构造参数只接受数组（不接受任意可迭代对象）；迭代期间删除或添加元素的行为与 JS 相同（按条目顺序继续），但遍历中的扩容重建会使正在进行的迭代按新顺序继续。
 
 `JSON` / `Object`（标准库 S5）：`JSON.stringify` 的 `replacer` 与对象的 `toJSON` 不支持；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 返回 `any`，不支持 `reviver`，按类型反序列化（`JSON.parse<T>()`）尚未实现；`Object.values` / `entries` 只支持字典，`Object.assign` 等其余函数尚未实现。
+
+`Promise` 组合子与 `Date`（标准库 S6）：`Promise.all` / `race` / `any` / `allSettled` 的参数必须是同一类型的 `Promise<T>[]`（不支持元组得到各自类型的结果，也不支持混入普通值）；`allSettled` 的结果是类 `PromiseSettledResult<T>`（字段 `status` / `value` / `reason`），不是可辨识联合。`Date` 没有时区：本地时间即 UTC（`getHours() === getUTCHours()`，`getTimezoneOffset()` 为 0，`toString()` 总是 `GMT+0000 (Coordinated Universal Time)`）；`Date.parse` 只认 ISO 格式，且不带时区的日期时间按 UTC 解释；不能对 `Date` 做算术或比较（`d2 - d1`），要用 `getTime()`；`Date(...)` 不带 `new` 的调用、`toLocale*String`、`JSON.stringify(date)` 自动调用 `toJSON` 均不支持（需显式 `d.toJSON()` / `toISOString()`）。
 
 ### 3.4 `null` / `undefined`、比较与真值
 

@@ -1,0 +1,23 @@
+const d = new Date(Date.UTC(2026, 11, 10, 8, 30, 5, 42));
+console.log(d.toISOString(), d.getTime());
+console.log(d.toString());
+console.log(d.toUTCString());
+console.log(d.getFullYear(), d.getMonth(), d.getDate(), d.getDay(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds());
+const e = new Date(2024, 1, 29);
+e.setFullYear(2025);
+console.log(e.toISOString());
+e.setMonth(13, 0);
+console.log(e.toISOString());
+e.setHours(25, 61);
+console.log(e.toISOString());
+console.log(new Date(0).toISOString(), new Date(-1).toISOString());
+console.log(Date.parse("2026-12-10"), Date.parse("2026-12-10T08:30:05.042Z"), Date.parse("2026-12-10T08:30+08:00"));
+console.log(Date.parse("nope"), new Date("x").toString(), new Date("x").getTime());
+console.log(new Date(99, 0).getFullYear(), new Date(8.64e15 + 1).getTime());
+console.log(new Date(-62198755200000).toISOString(), new Date(253402300800000).toISOString());
+console.log(new Date("1969-07-20T20:17:40Z").toDateString(), new Date(1e12).getDay());
+console.log(JSON.stringify({ when: d.toJSON() }));
+try { new Date(NaN).toISOString(); } catch (err) { console.log(err.name, err.message); }
+const start = Date.now();
+const t0 = performance.now();
+console.log(start > 1.7e12, new Date().getTime() >= start, performance.now() >= t0);

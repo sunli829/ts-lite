@@ -1,0 +1,8 @@
+console.log: 1,2,3
+console.log: all: bad 2
+console.log: race 8
+console.log: any 5
+console.log: AggregateError All promises were rejected 2
+console.log: fulfilled 1
+console.log: rejected bad 2
+console.log: 0
