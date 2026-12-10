@@ -100,6 +100,8 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 
 `Map` / `Set`（标准库 S4）：`get` 找不到时为 `null`；`Map`、`Set` 是前导库中的类，用户代码不能再声明同名的类；构造参数只接受数组（不接受任意可迭代对象）；迭代期间删除或添加元素的行为与 JS 相同（按条目顺序继续），但遍历中的扩容重建会使正在进行的迭代按新顺序继续。
 
+`JSON` / `Object`（标准库 S5）：`JSON.stringify` 的 `replacer` 与对象的 `toJSON` 不支持；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 返回 `any`，不支持 `reviver`，按类型反序列化（`JSON.parse<T>()`）尚未实现；`Object.values` / `entries` 只支持字典，`Object.assign` 等其余函数尚未实现。
+
 ### 3.4 `null` / `undefined`、比较与真值
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
