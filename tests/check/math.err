@@ -1,0 +1,29 @@
+error[TSL2006]: `Math.sqrt` takes 1 argument but 0 were given
+ --> math.ts:1:11
+  |
+1 | const a = Math.sqrt();
+  |           ^^^^^^^^^^^
+
+error[TSL2010]: `Math` has no function `nope`
+ --> math.ts:2:16
+  |
+2 | const b = Math.nope(1);
+  |                ^^^^
+
+error[TSL2010]: `Math` has no property `TAU`
+ --> math.ts:3:16
+  |
+3 | const c = Math.TAU;
+  |                ^^^
+
+error[TSL2001]: expected `string`, found `number`
+ --> math.ts:4:19
+  |
+4 | const d: string = Math.floor(1.5);
+  |                   ^^^^^^^^^^^^^^^
+
+error[TSL2010]: `Number` has no function `parse`
+ --> math.ts:5:18
+  |
+5 | const e = Number.parse(1);
+  |                  ^^^^^

@@ -59,6 +59,7 @@ impl Inst {
             Const { dst, .. }
             | Copy { dst, .. }
             | Unary { dst, .. }
+            | Math { dst, .. }
             | Binary { dst, .. }
             | Compare { dst, .. }
             | Convert { dst, .. }
@@ -122,6 +123,10 @@ impl Inst {
         use Inst::*;
         match self {
             Const { .. } | GlobalGet { .. } | NewObject { .. } | BoxNew { .. } => {}
+            Math { a, b, .. } => {
+                f(*a);
+                f(*b);
+            }
             Copy { src, .. }
             | Unary { src, .. }
             | Convert { src, .. }

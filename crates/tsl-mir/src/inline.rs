@@ -307,6 +307,11 @@ fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
             *lhs = m(*lhs);
             *rhs = m(*rhs);
         }
+        Inst::Math { dst, a, b, .. } => {
+            *dst = m(*dst);
+            *a = m(*a);
+            *b = m(*b);
+        }
         Inst::GlobalSet { src, .. } => *src = m(*src),
         Inst::StrLen { dst, string } => {
             *dst = m(*dst);
@@ -419,6 +424,7 @@ fn safe(f: &Function, inst: &Inst, body: &[Inst]) -> bool {
         Inst::Const { .. }
         | Inst::Copy { .. }
         | Inst::Unary { .. }
+        | Inst::Math { .. }
         | Inst::Compare { .. }
         | Inst::GlobalGet { .. }
         | Inst::GlobalSet { .. }

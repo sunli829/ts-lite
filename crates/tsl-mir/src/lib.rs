@@ -15,6 +15,7 @@ pub use devirt::devirtualize_interfaces;
 pub use fold::fold_constants;
 pub use inline::inline_small_functions;
 pub use lower::lower_program;
+pub use tsl_hir::{eval_math, MathOp};
 
 /// Machine-level type of a [`Var`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -300,6 +301,14 @@ pub enum Inst {
         op: UnOp,
         ty: MTy,
         src: Var,
+    },
+    /// `dst = Math.op(a, b)` on `f64` (`b` is `a` for functions of one
+    /// operand).
+    Math {
+        dst: Var,
+        op: MathOp,
+        a: Var,
+        b: Var,
     },
     Binary {
         dst: Var,

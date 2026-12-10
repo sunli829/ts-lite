@@ -826,6 +826,18 @@ impl<'a> FnBuilder<'a> {
                 let v = self.expr(expr).expect("operand value");
                 Some(self.unary(*op, e.ty, v))
             }
+            ExprKind::Math { op, args } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let vs = self.operands(&refs);
+                let a = match vs.first() {
+                    Some(v) => *v,
+                    None => self.konst(Const::F64(0.0), MTy::F64),
+                };
+                let b = vs.get(1).copied().unwrap_or(a);
+                let dst = self.new_var(MTy::F64);
+                self.emit(Inst::Math { dst, op: *op, a, b });
+                Some(dst)
+            }
             ExprKind::Compare { op, lhs, rhs } => {
                 let vs = self.operands(&[lhs, rhs]);
                 let dst = self.new_var(MTy::Bool);
@@ -1794,6 +1806,9 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Compare { lhs, rhs, .. }
         | ExprKind::Logical { lhs, rhs, .. } => has_side_effects(lhs) || has_side_effects(rhs),
+        ExprKind::Math { op, args } => {
+            *op == hir::MathOp::Random || args.iter().any(has_side_effects)
+        }
         ExprKind::Unary { expr, .. } | ExprKind::Convert(expr) | ExprKind::StrLen(expr) => {
             has_side_effects(expr)
         }

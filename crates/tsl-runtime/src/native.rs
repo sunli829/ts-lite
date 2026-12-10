@@ -294,6 +294,9 @@ helpers! {
     IfaceSet = "tsl_iface_set"(Ptr, Ptr, I32, I32, Ptr) -> Void;
     /// `(ctx, is_ref) -> box`
     BoxNew = "tsl_box_new"(Ptr, I32) -> Ptr;
+    /// `Math` functions not compiled inline: `(op, a, b) -> result` (no
+    /// context, like `StrCmp`).
+    Math = "tsl_math"(I32, F64, F64) -> F64;
     /// The write barrier: `(ctx, reference just stored)`.
     Shade = "tsl_shade"(Ptr, Ptr) -> Void;
     /// `(ctx, prim kind, raw) -> boxed primitive`

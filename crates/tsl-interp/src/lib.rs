@@ -1164,6 +1164,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::BitNotI64 { d, s } => set_i64!(d, !i64_!(s)),
 
             Op::AddF64 { d, a, b } => set_f64!(d, f64_!(a) + f64_!(b)),
+            Op::Math { d, op, a, b } => set_f64!(d, tsl_mir::eval_math(op, f64_!(a), f64_!(b))),
             Op::SubF64 { d, a, b } => set_f64!(d, f64_!(a) - f64_!(b)),
             Op::MulF64 { d, a, b } => set_f64!(d, f64_!(a) * f64_!(b)),
             Op::DivF64 { d, a, b } => set_f64!(d, f64_!(a) / f64_!(b)),

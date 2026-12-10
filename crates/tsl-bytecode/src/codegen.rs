@@ -145,6 +145,12 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         });
                     }
                 }
+                Inst::Math { dst, op, a, b } => code.push(Op::Math {
+                    d: reg(*dst),
+                    op: *op,
+                    a: reg(*a),
+                    b: reg(*b),
+                }),
                 Inst::Unary { dst, op, ty, src } => {
                     let (d, s) = (reg(*dst), reg(*src));
                     code.push(match (op, ty) {

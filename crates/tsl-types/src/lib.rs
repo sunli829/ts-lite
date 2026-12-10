@@ -19,6 +19,7 @@ mod generics;
 mod iface;
 mod namespace;
 mod narrow;
+mod stdlib;
 mod typeops;
 
 use std::collections::{HashMap, HashSet};

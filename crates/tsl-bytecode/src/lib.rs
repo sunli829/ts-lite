@@ -7,7 +7,7 @@
 mod codegen;
 
 pub use codegen::{generate, CodegenError};
-pub use tsl_mir::{ConvOp, ErrorInfo, MTy, PrimKind, TypeTest};
+pub use tsl_mir::{ConvOp, ErrorInfo, MTy, MathOp, PrimKind, TypeTest};
 
 /// A register index inside the current frame.
 pub type Reg = u16;
@@ -166,6 +166,13 @@ pub enum Op {
 
     AddF64 {
         d: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `d = Math.op(a, b)` on `f64`.
+    Math {
+        d: Reg,
+        op: MathOp,
         a: Reg,
         b: Reg,
     },

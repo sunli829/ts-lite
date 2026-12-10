@@ -1153,7 +1153,7 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 | 其他内建类型 | 元组、`Dict<T>`（索引签名与 `Record` 的底层表示）、闭包、`Value`（`any` / `unknown`） |
 | 迭代协议 | `Symbol.iterator`、`next()`，由编译器识别 |
 | 异常 | `Error`、`TypeError`、`RangeError`（运行时自己会抛出它们），带 TS 调用栈 |
-| 数学指令 | `Math` 中直接对应机器指令的函数：`sqrt`、`abs`、`floor`、`ceil`、`trunc`、`min`、`max`，编译为单条指令 |
+| 数学指令 | `Math` 中直接对应机器指令的函数：`sqrt`、`abs`、`floor`、`ceil`、`trunc`、`min`、`max`，编译为单条指令（标准库 S1 实现，其余 `Math` 函数经运行时） |
 
 本阶段的语言测试通过测试框架注册的宿主函数 `print` 输出结果，不依赖 `console.log`。这样也顺带验证了与 Rust 的交互。
 
@@ -1403,6 +1403,19 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 **惰性清扫与暂停（M6.4b）**：收尾不再清扫整个堆，只记下所有在用 span 为“未清扫”，清空分配用的 current / partial 表；存活数据量取标记时累计的字节数（据此算下一轮阈值）。分配器补充 run 时先顺带清扫 2 个未清扫 span，当前 span 用完而 partial 表为空时继续清扫，直到找到同一 size class 的空闲槽；大对象需要页而现有 arena 不够时先清扫完全部；下一轮开始标记前把剩余的清扫完（通常已所剩无几），然后归还空闲 arena。被清扫的 span 用的仍是上一轮的标记位，标记开始前一定已清扫完毕，所以不会混用。`memory_limit`（默认 0，不限）：阈值不超过上限（但至少为存活数据的 1.125 倍，避免连续回收），标记中堆达到上限时立即收尾。新对象直接标黑没有做：实测收尾暂停已经很短，而标黑需要给所有运行时的初始化写入加屏障。实测（`tsl run --time`，原生代码）：约 67 MB 存活数据并持续分配时，增量模式 773 次暂停，最长 70 µs、p99 ≤ 64 µs，`--gc-stw` 最长 13 ms；约 270 MB 存活数据时 2780 次暂停，最长 152 µs、p99 ≤ 64 µs，`--gc-stw` 最长 50 ms，满足 M6 的“暂停 p99 < 200 µs”。基准（binary_trees、strings、methods、sieve、spectral_norm）与 M6.4 之前持平或略快。测试：`gc.rs` 新增暂停统计（分桶之和等于次数）与 `memory_limit` 使回收提前发生；语言测试的增量模式也覆盖惰性清扫（调试构建中被清扫的槽位填充 `0xdd`）。
 
 **分层编译（M6.4d）**：以前每个函数第一次被调用就编译（连同它直接调用的函数），每个约 0.1~0.3 ms，短程序里编译远比执行贵（如 `async.ts`：原生模式 15.6 ms，纯解释 0.27 ms）。现在：含循环（控制流图有环，或有异常处理块）的函数第一次调用就编译，因为没有 OSR，长循环若先解释就一直慢；不含循环的函数先解释，被调用超过 `jit_tier_calls` 次（默认 100）后才编译，计入解释器、宿主与原生代码发起的调用。一批只编译根函数本身，不再连带它调用的函数；原生代码调用尚未编译的函数时经入口表分派（与虚调用相同：已编译时按被调函数自己的调用约定间接调用，否则经运行时），已编译的函数之间仍是直接调用。`jit_tier_calls = 0` 恢复原来的行为（首次调用即编译，连带被调函数）。效果：基准（fib、binary_trees、dispatch、methods、strings、sieve、spectral_norm、mandelbrot）在噪声范围内不变；短程序：async 15.6 → 3.0 ms、generics 8.1 → 2.3 ms、closures 7.7 → 5.6 ms、bigint 13.6 → 9.8 ms、generators 14.2 → 11.7 ms。分层后异步宿主函数第一次在解释器中被调用，暴露了 M6.2 的一个问题：MIR 中异步宿主函数的签名没有计入两个回调参数，解释器只传了声明的参数；已在 MIR 层改为带上回调、返回 `void`。测试：`api.rs` 新增分层测试（顶层代码不编译、含循环的函数首次调用编译、不含循环的函数第 4 次调用编译），原有的按需编译测试改为 `jit_tier_calls: 0`。
+
+### 11.11 标准库实现记录
+
+| 子阶段 | 内容 | 状态 |
+|--------|------|------|
+| S1 | `Math`（全部函数与常量）、`Number` 的常量与 `isInteger` / `isSafeInteger` / `isNaN` / `isFinite`、全局 `isNaN` / `isFinite` | 已完成 |
+| S2 | 字符串方法、数字的 `toString` / `toFixed`、`parseInt` / `parseFloat`、`console.log` | 未开始 |
+| S3 | 数组方法（`map` / `filter` / `reduce` / `sort` / `slice` / `join` 等） | 未开始 |
+| S4 | `Map` / `Set` | 未开始 |
+| S5 | `Object.keys` / `values` / `entries` / `assign`、`JSON` | 未开始 |
+| S6 | `Promise.all` / `race` / `allSettled`、`Date` | 未开始 |
+
+**S1**：`Math.f(...)` 在检查器中直接成为 HIR 的 `Math { op, args }`（`Math` / `Number` 被同名声明遮蔽时不处理），经 MIR `Inst::Math` 到字节码 `Op::Math`；`min` / `max` / `hypot` 的多个参数折叠为两两运算，`min()` / `max()` 为 ±Infinity。原生代码中 `sqrt`、`floor`、`ceil`、`trunc`、`abs`、`min`、`max` 是单条指令（Cranelift 的 `fmin` / `fmax` 与 JS 一样传播 NaN、`-0 < +0`），其余调用不带上下文的辅助函数 `tsl_math`；解释器与辅助函数共用 `tsl_hir::eval_math`（`round` 按 JS 向 +∞ 取整并保留 `-0`，`pow(1, NaN)`、`pow(±1, ±Infinity)` 为 NaN，`random` 为线程局部的 xorshift64*）。`Math` 指令不会失败也不分配，可被 MIR 内联、不影响叶函数判定。常量（`Math.PI`、`Number.MAX_SAFE_INTEGER` 等）是编译期常量；`isNaN` / `isFinite` / `Number.isInteger` / `isSafeInteger` 写成对临时变量的比较。测试：`math.ts`（边界情况与 JS 逐项一致，解释器与原生代码相同）、诊断测试 `math.ts`。
 
 ## 12. 主要风险与对策
 

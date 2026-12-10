@@ -344,6 +344,10 @@ unsafe extern "C" fn iface_set(ctx: *mut VmCtx, obj: u64, iface: u32, member: u3
     }
 }
 
+unsafe extern "C" fn math(op: u32, a: f64, b: f64) -> f64 {
+    tsl_mir::eval_math(tsl_mir::MathOp::ALL[op as usize], a, b)
+}
+
 /// The write barrier of generated code.
 unsafe extern "C" fn shade(ctx: *mut VmCtx, v: u64) {
     // SAFETY: `ctx` is the running machine's context.
@@ -1147,6 +1151,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::IfaceGet => iface_get as *const u8,
                 Helper::IfaceSet => iface_set as *const u8,
                 Helper::Shade => shade as *const u8,
+                Helper::Math => math as *const u8,
                 Helper::BoxNew => box_new as *const u8,
                 Helper::BoxPrim => box_prim as *const u8,
                 Helper::TypeTest => type_test as *const u8,

@@ -320,6 +320,210 @@ pub enum CompoundOp {
     Concat,
 }
 
+/// `Math` functions on `number` (standard library S1). Some compile to a
+/// single instruction, the others call [`eval_math`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MathOp {
+    Sqrt,
+    Floor,
+    Ceil,
+    Trunc,
+    Abs,
+    Round,
+    Sign,
+    Min,
+    Max,
+    Sin,
+    Cos,
+    Tan,
+    Asin,
+    Acos,
+    Atan,
+    Atan2,
+    Sinh,
+    Cosh,
+    Tanh,
+    Asinh,
+    Acosh,
+    Atanh,
+    Exp,
+    Expm1,
+    Log,
+    Log2,
+    Log10,
+    Log1p,
+    Pow,
+    Cbrt,
+    Hypot,
+    Fround,
+    Random,
+}
+
+impl MathOp {
+    /// All functions, indexed by `op as usize`.
+    pub const ALL: [MathOp; 33] = {
+        use MathOp::*;
+        [
+            Sqrt, Floor, Ceil, Trunc, Abs, Round, Sign, Min, Max, Sin, Cos, Tan, Asin, Acos, Atan,
+            Atan2, Sinh, Cosh, Tanh, Asinh, Acosh, Atanh, Exp, Expm1, Log, Log2, Log10, Log1p, Pow,
+            Cbrt, Hypot, Fround, Random,
+        ]
+    };
+
+    /// The function of `Math.name` and its number of operands.
+    pub fn by_name(name: &str) -> Option<(MathOp, usize)> {
+        use MathOp::*;
+        Some(match name {
+            "sqrt" => (Sqrt, 1),
+            "floor" => (Floor, 1),
+            "ceil" => (Ceil, 1),
+            "trunc" => (Trunc, 1),
+            "abs" => (Abs, 1),
+            "round" => (Round, 1),
+            "sign" => (Sign, 1),
+            "min" => (Min, 2),
+            "max" => (Max, 2),
+            "sin" => (Sin, 1),
+            "cos" => (Cos, 1),
+            "tan" => (Tan, 1),
+            "asin" => (Asin, 1),
+            "acos" => (Acos, 1),
+            "atan" => (Atan, 1),
+            "atan2" => (Atan2, 2),
+            "sinh" => (Sinh, 1),
+            "cosh" => (Cosh, 1),
+            "tanh" => (Tanh, 1),
+            "asinh" => (Asinh, 1),
+            "acosh" => (Acosh, 1),
+            "atanh" => (Atanh, 1),
+            "exp" => (Exp, 1),
+            "expm1" => (Expm1, 1),
+            "log" => (Log, 1),
+            "log2" => (Log2, 1),
+            "log10" => (Log10, 1),
+            "log1p" => (Log1p, 1),
+            "pow" => (Pow, 2),
+            "cbrt" => (Cbrt, 1),
+            "hypot" => (Hypot, 2),
+            "fround" => (Fround, 1),
+            "random" => (Random, 0),
+            _ => return None,
+        })
+    }
+}
+
+thread_local! {
+    static RANDOM_STATE: std::cell::Cell<u64> = std::cell::Cell::new({
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15);
+        t | 1
+    });
+}
+
+/// Evaluates a `Math` function with JavaScript semantics (`b` is ignored
+/// by functions of one operand, both by `random`).
+pub fn eval_math(op: MathOp, a: f64, b: f64) -> f64 {
+    use MathOp::*;
+    match op {
+        Sqrt => a.sqrt(),
+        Floor => a.floor(),
+        Ceil => a.ceil(),
+        Trunc => a.trunc(),
+        Abs => a.abs(),
+        // Halves round up (towards +Infinity); the sign of zero is kept.
+        Round => {
+            if !a.is_finite() || a == 0.0 {
+                return a;
+            }
+            let r = a.floor();
+            let r = if a - r >= 0.5 { r + 1.0 } else { r };
+            if r == 0.0 && a < 0.0 {
+                -0.0
+            } else {
+                r
+            }
+        }
+        Sign => {
+            if a > 0.0 {
+                1.0
+            } else if a < 0.0 {
+                -1.0
+            } else {
+                a
+            }
+        }
+        Min => {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if a == b {
+                // -0 is less than +0.
+                if a.is_sign_negative() {
+                    a
+                } else {
+                    b
+                }
+            } else {
+                a.min(b)
+            }
+        }
+        Max => {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else if a == b {
+                if a.is_sign_negative() {
+                    b
+                } else {
+                    a
+                }
+            } else {
+                a.max(b)
+            }
+        }
+        Sin => a.sin(),
+        Cos => a.cos(),
+        Tan => a.tan(),
+        Asin => a.asin(),
+        Acos => a.acos(),
+        Atan => a.atan(),
+        Atan2 => a.atan2(b),
+        Sinh => a.sinh(),
+        Cosh => a.cosh(),
+        Tanh => a.tanh(),
+        Asinh => a.asinh(),
+        Acosh => a.acosh(),
+        Atanh => a.atanh(),
+        Exp => a.exp(),
+        Expm1 => a.exp_m1(),
+        Log => a.ln(),
+        Log2 => a.log2(),
+        Log10 => a.log10(),
+        Log1p => a.ln_1p(),
+        Pow => {
+            // JavaScript: 1 ** NaN and (+-1) ** +-Infinity are NaN.
+            if b.is_nan() || (a.abs() == 1.0 && b.is_infinite()) {
+                f64::NAN
+            } else {
+                a.powf(b)
+            }
+        }
+        Cbrt => a.cbrt(),
+        Hypot => a.hypot(b),
+        Fround => a as f32 as f64,
+        Random => RANDOM_STATE.with(|s| {
+            // xorshift64*
+            let mut x = s.get();
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            s.set(x);
+            let r = x.wrapping_mul(0x2545_f491_4f6c_dd1d);
+            (r >> 11) as f64 / (1u64 << 53) as f64
+        }),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
     Neg,
@@ -486,6 +690,11 @@ pub enum ExprKind {
     /// Converts a union value known to hold the expression's primitive
     /// type back to that type.
     UnboxValue(Box<Expr>),
+    /// A `Math` function of `number` operands (zero, one or two).
+    Math {
+        op: MathOp,
+        args: Vec<Expr>,
+    },
     /// Converts an `any` value to the expression's type, checking at run
     /// time (numbers convert between numeric types); fails with a
     /// `TypeError`.

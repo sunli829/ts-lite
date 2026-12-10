@@ -817,6 +817,26 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let x = c.get(*src);
             c.set(*dst, x);
         }
+        Inst::Math { dst, op, a, b } => {
+            use mir::MathOp as M;
+            let x = c.get(*a);
+            let y = c.get(*b);
+            let r = match op {
+                M::Sqrt => c.b.ins().sqrt(x),
+                M::Floor => c.b.ins().floor(x),
+                M::Ceil => c.b.ins().ceil(x),
+                M::Trunc => c.b.ins().trunc(x),
+                M::Abs => c.b.ins().fabs(x),
+                // NaN-propagating, -0 below +0: as in JavaScript.
+                M::Min => c.b.ins().fmin(x, y),
+                M::Max => c.b.ins().fmax(x, y),
+                _ => {
+                    let k = c.i32c(*op as i64);
+                    c.rt1(Helper::Math, &[k, x, y])
+                }
+            };
+            c.set(*dst, r);
+        }
         Inst::Unary { dst, op, ty, src } => {
             let x = c.get(*src);
             let r = match (op, ty) {
@@ -1692,7 +1712,12 @@ fn rooted_vars(f: &mir::Function, live: &tsl_mir::live::Liveness) -> Vec<bool> {
 fn helper_may_collect(h: Helper) -> bool {
     !matches!(
         h,
-        Helper::StrCmp | Helper::Fail | Helper::ArrayIndexFail | Helper::Tick | Helper::Shade
+        Helper::StrCmp
+            | Helper::Fail
+            | Helper::ArrayIndexFail
+            | Helper::Tick
+            | Helper::Shade
+            | Helper::Math
     )
 }
 
@@ -1712,6 +1737,7 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
         Inst::Const { .. }
         | Inst::Copy { .. }
         | Inst::Unary { .. }
+        | Inst::Math { .. }
         | Inst::Binary { .. }
         | Inst::Compare { .. }
         | Inst::GlobalGet { .. }

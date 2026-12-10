@@ -536,6 +536,9 @@ impl Checker<'_> {
                 property,
                 optional,
             } => {
+                if let Some(e) = self.std_member(ctx, object, property, span) {
+                    return e;
+                }
                 if let Some(e) = self.static_member(ctx, object, property, span) {
                     return e;
                 }
@@ -2353,6 +2356,9 @@ impl Checker<'_> {
                     this.method_call_on(ctx, o, property, type_args, args, span)
                 });
             }
+            if let Some(e) = self.std_call(ctx, object, property, args, span) {
+                return e;
+            }
             return self.method_call(ctx, object, property, type_args, args, span);
         }
         if let Some(t) = type_args.first() {
@@ -2475,6 +2481,11 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        // `isNaN(x)` / `isFinite(x)` on a `number`.
+        if let ("isNaN" | "isFinite", [arg]) = (name.name.as_str(), args) {
+            let x = self.check_expr_coerce(ctx, arg, Ty::F64);
+            return self.number_test(ctx, &name.name, x, span);
+        }
         let target = match name.name.as_str() {
             "i32" => Ty::I32,
             "i64" => Ty::I64,

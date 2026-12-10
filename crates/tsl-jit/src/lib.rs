@@ -320,9 +320,9 @@ impl Jit {
             let id = module
                 .declare_function(h.symbol(), Linkage::Import, &sig)
                 .map_err(|e| JitError(format!("declaring {}: {e}", h.symbol())))?;
-            if h == Helper::StrCmp {
-                // The only helper without the context: it neither fails
-                // nor allocates.
+            if matches!(h, Helper::StrCmp | Helper::Math) {
+                // Helpers without the context: they neither fail nor
+                // allocate.
                 helpers.rt.push(id);
                 continue;
             }
