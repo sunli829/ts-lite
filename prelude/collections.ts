@@ -219,3 +219,28 @@ function __object_entries<T>(d: Record<string, T>): [string, T][] {
   }
   return out;
 }
+
+/** `Object.assign` from an `any` value or a dictionary: copies at run time. */
+function __object_assign(target: any, src: any): void {
+  for (const k of Object.keys(src)) {
+    target[k] = src[k];
+  }
+}
+
+function __object_assign_dict<T>(target: Record<string, T>, src: Record<string, T>): void {
+  for (const k in src) {
+    target[k] = src[k]!;
+  }
+}
+
+function __object_assign_to_dict<T>(target: Record<string, T>, src: any): void {
+  for (const k of Object.keys(src)) {
+    target[k] = src[k] as T;
+  }
+}
+
+function __object_assign_from_dict<T>(target: any, src: Record<string, T>): void {
+  for (const k in src) {
+    target[k] = src[k]!;
+  }
+}

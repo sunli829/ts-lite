@@ -1,0 +1,9 @@
+console.log: true 3 7 a
+console.log: 1 y true {"a":1,"b":"y","c":true}
+console.log: {"k":1,"m":2}
+console.log: {"x":9,"label":"z","y":5}
+console.log: 4 6
+console.log: {"u":1,"v":2,"w":3}
+console.log: TypeError cannot add property `k` to an object of class `Point`
+console.log: n 2 null
+console.log: {"name":"n","n":2,"extra":[1,2]}

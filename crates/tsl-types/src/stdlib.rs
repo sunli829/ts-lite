@@ -9,7 +9,12 @@ use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, MathOp, Ty};
 use tsl_syntax::ast;
 
-use crate::{expr::error_expr, Checker, FnCtx};
+use crate::{
+    destructure::{member, name_expr},
+    expr::error_expr,
+    typeops::tuple_type,
+    Checker, FnCtx,
+};
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
@@ -82,6 +87,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Option<hir::Expr> {
+        if let Some(e) = self.promise_tuple(ctx, object, property, args, span) {
+            return Some(e);
+        }
         let obj = self.builtin_object(ctx, object)?;
         let name = property.name.as_str();
         match obj {
@@ -635,6 +643,295 @@ impl Checker<'_> {
     }
 
     /// `Object.keys` / `values` / `entries`.
+    /// `Promise.all` / `allSettled` / `race` / `any` on an array literal
+    /// whose elements have different types, or are not all promises (as
+    /// in TypeScript, `Promise.all([p, q])` is a tuple `[A, B]`):
+    ///
+    /// - non-promise elements become `Promise.resolve(x)`;
+    /// - `all`: `Promise.all([#q0.__settled(), ..]).then((_) => [#q0.value,
+    ///   ..])`;
+    /// - `allSettled`: the same over `__promise_outcome(#qi)`;
+    /// - `race` / `any`: each promise mapped to `Promise<A | B>` first.
+    fn promise_tuple(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+        property: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let ast::ExprKind::Ident(id) = &object.kind else {
+            return None;
+        };
+        let name = property.name.as_str();
+        if id.name != "Promise" || !matches!(name, "all" | "allSettled" | "race" | "any") {
+            return None;
+        }
+        let [arg] = args else {
+            return None;
+        };
+        let ast::ExprKind::Array(elems) = &arg.kind else {
+            return None;
+        };
+        if elems.is_empty()
+            || elems
+                .iter()
+                .any(|e| matches!(e.kind, ast::ExprKind::Spread(_)))
+        {
+            return None;
+        }
+        // Already rewritten: promises in temporaries, all of one type.
+        let temp =
+            |e: &ast::Expr| matches!(&e.kind, ast::ExprKind::Ident(i) if i.name.starts_with('#'));
+        if elems.iter().all(temp) {
+            return None;
+        }
+        let mut stmts = Vec::new();
+        let mut promises = Vec::new();
+        let mut tys = Vec::new();
+        for e in elems {
+            let x = self.check_expr(ctx, e, None);
+            if x.ty == Ty::Error {
+                return Some(error_expr(span));
+            }
+            let espan = e.span;
+            let p = match self.promise_elem(x.ty) {
+                Some(t) => {
+                    tys.push(t);
+                    self.bind_temp(ctx, x, &mut stmts)
+                }
+                None => {
+                    tys.push(x.ty);
+                    let v = self.bind_temp(ctx, x, &mut stmts);
+                    let call = method_call(name_expr("Promise", espan), "resolve", vec![v], espan);
+                    let p = self.check_expr(ctx, &call, None);
+                    self.bind_temp(ctx, p, &mut stmts)
+                }
+            };
+            promises.push(p);
+        }
+        let same = tys.iter().all(|t| *t == tys[0]);
+        let array = |items: Vec<ast::Expr>| ast::Expr {
+            kind: ast::ExprKind::Array(items),
+            span,
+        };
+        let combined = if same {
+            // One element type: the array form.
+            method_call(
+                name_expr("Promise", span),
+                name,
+                vec![array(promises)],
+                span,
+            )
+        } else if matches!(name, "race" | "any") {
+            let u = Ty::union(tys.iter().copied());
+            let widened = promises
+                .into_iter()
+                .map(|p| {
+                    let lam = identity_lambda(u, span);
+                    method_call(p, "then", vec![lam], span)
+                })
+                .collect();
+            method_call(name_expr("Promise", span), name, vec![array(widened)], span)
+        } else {
+            let mut sources = promises;
+            if name == "allSettled" {
+                let mut outcomes = Vec::new();
+                for p in sources {
+                    let call = ast::Expr {
+                        kind: ast::ExprKind::Call {
+                            optional: false,
+                            callee: Box::new(name_expr("__promise_outcome", span)),
+                            type_args: Vec::new(),
+                            args: vec![p],
+                        },
+                        span,
+                    };
+                    let x = self.check_expr(ctx, &call, None);
+                    outcomes.push(self.bind_temp(ctx, x, &mut stmts));
+                }
+                sources = outcomes;
+            }
+            // The element types of the result.
+            let mut result = Vec::new();
+            for p in &sources {
+                let x = self.check_expr(ctx, p, None);
+                result.push(self.promise_elem(x.ty).unwrap_or(Ty::Error));
+            }
+            let settled = sources
+                .iter()
+                .map(|p| method_call(p.clone(), "__settled", Vec::new(), span))
+                .collect();
+            let values = sources.iter().map(|p| member(p, "value", span)).collect();
+            let lam = ast::Expr {
+                kind: ast::ExprKind::Lambda(Box::new(ast::Lambda {
+                    name: None,
+                    params: vec![param("#settled", span)],
+                    ret: Some(ast::TypeExpr::Internal(tuple_type(result).to_raw(), span)),
+                    body: ast::LambdaBody::Expr(Box::new(array(values))),
+                    is_arrow: true,
+                    span,
+                })),
+                span,
+            };
+            let joined = method_call(
+                name_expr("Promise", span),
+                "all",
+                vec![array(settled)],
+                span,
+            );
+            method_call(joined, "then", vec![lam], span)
+        };
+        let value = self.check_expr(ctx, &combined, None);
+        let ty = value.ty;
+        Some(mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        ))
+    }
+
+    /// `Object.assign(target, ...sources)`: with an object literal target,
+    /// the object literal with the sources spread into it; otherwise the
+    /// sources' fields assigned to the target one by one (statically known
+    /// sources) or at run time (`any` and dictionaries).
+    fn object_assign(&mut self, ctx: &mut FnCtx, args: &[ast::Expr], span: Span) -> hir::Expr {
+        let Some((target, sources)) = args.split_first() else {
+            self.error(
+                codes::ARG_COUNT,
+                "`Object.assign` takes a target and sources",
+                span,
+            );
+            return error_expr(span);
+        };
+        if let ast::ExprKind::Object(props) = &target.kind {
+            let mut props = props.clone();
+            for s in sources {
+                let key = ast::Ident {
+                    name: "...".into(),
+                    span: s.span,
+                };
+                props.push((key, s.clone()));
+            }
+            let lit = ast::Expr {
+                kind: ast::ExprKind::Object(props),
+                span,
+            };
+            return self.check_expr(ctx, &lit, None);
+        }
+        let t = self.check_expr(ctx, target, None);
+        let ty = t.ty;
+        if ty == Ty::Error {
+            for s in sources {
+                self.check_expr(ctx, s, None);
+            }
+            return error_expr(span);
+        }
+        let mut stmts = Vec::new();
+        let tgt = self.bind_temp(ctx, t, &mut stmts);
+        let runtime_target = ty.is_dynamic() || ty.dict_value().is_some();
+        for s in sources {
+            let x = self.check_expr(ctx, s, None);
+            let sty = x.ty;
+            if sty == Ty::Error {
+                continue;
+            }
+            let src = self.bind_temp(ctx, x, &mut stmts);
+            let fields = if runtime_target || sty.is_dynamic() || sty.dict_value().is_some() {
+                None
+            } else {
+                self.fields_of(sty)
+            };
+            let assigns: Vec<ast::Expr> = match fields {
+                Some(fields) => fields
+                    .iter()
+                    .map(|(f, _)| ast::Expr {
+                        kind: ast::ExprKind::Assign {
+                            op: None,
+                            target: Box::new(member(&tgt, f, s.span)),
+                            value: Box::new(member(&src, f, s.span)),
+                        },
+                        span: s.span,
+                    })
+                    .collect(),
+                None if sty.is_reference() || sty.is_dynamic() => {
+                    // Dictionaries are read and written with their value
+                    // type; other objects through `any`.
+                    let (helper, value_ty) = match (ty.dict_value(), sty.dict_value()) {
+                        (Some(t), Some(_)) => ("__object_assign_dict", Some(t)),
+                        (Some(t), None) if sty.is_dynamic() => ("__object_assign_to_dict", Some(t)),
+                        (Some(_), None) => {
+                            // A statically known object into a dictionary.
+                            let fields = self.fields_of(sty).unwrap_or_default();
+                            for (f, _) in &fields {
+                                let key = ast::Expr {
+                                    kind: ast::ExprKind::Str(f.clone()),
+                                    span: s.span,
+                                };
+                                let a = ast::Expr {
+                                    kind: ast::ExprKind::Assign {
+                                        op: None,
+                                        target: Box::new(ast::Expr {
+                                            kind: ast::ExprKind::Index {
+                                                object: Box::new(tgt.clone()),
+                                                index: Box::new(key),
+                                                optional: false,
+                                            },
+                                            span: s.span,
+                                        }),
+                                        value: Box::new(member(&src, f, s.span)),
+                                    },
+                                    span: s.span,
+                                };
+                                let x = self.check_expr(ctx, &a, None);
+                                stmts.push(hir::Stmt::Expr(x));
+                            }
+                            continue;
+                        }
+                        (None, Some(t)) => ("__object_assign_from_dict", Some(t)),
+                        (None, None) => ("__object_assign", None),
+                    };
+                    vec![ast::Expr {
+                        kind: ast::ExprKind::Call {
+                            optional: false,
+                            callee: Box::new(name_expr(helper, s.span)),
+                            type_args: value_ty
+                                .map(|t| ast::TypeExpr::Internal(t.to_raw(), s.span))
+                                .into_iter()
+                                .collect(),
+                            args: vec![tgt.clone(), src],
+                        },
+                        span: s.span,
+                    }]
+                }
+                None => {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!("`Object.assign` cannot copy the properties of `{sty}`"),
+                        s.span,
+                    );
+                    continue;
+                }
+            };
+            for a in &assigns {
+                let x = self.check_expr(ctx, a, None);
+                stmts.push(hir::Stmt::Expr(x));
+            }
+        }
+        let value = self.check_expr(ctx, &tgt, None);
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        )
+    }
+
     fn object_static(
         &mut self,
         ctx: &mut FnCtx,
@@ -643,6 +940,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if name == "assign" {
+            return self.object_assign(ctx, args, span);
+        }
         if !matches!(name, "keys" | "values" | "entries") {
             self.error(
                 codes::NOT_IMPLEMENTED,
@@ -737,5 +1037,47 @@ impl Checker<'_> {
                 self.intrinsic(Intrinsic::AnyKeys, vec![x], Ty::array(Ty::Str), span)
             }
         }
+    }
+}
+
+fn method_call(object: ast::Expr, name: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
+    ast::Expr {
+        kind: ast::ExprKind::Call {
+            optional: false,
+            callee: Box::new(member(&object, name, span)),
+            type_args: Vec::new(),
+            args,
+        },
+        span,
+    }
+}
+
+fn param(name: &str, span: Span) -> ast::Param {
+    ast::Param {
+        name: ast::Ident {
+            name: name.into(),
+            span,
+        },
+        ty: None,
+        optional: false,
+        default: None,
+        rest: false,
+        pattern: None,
+        span,
+    }
+}
+
+/// `(v) => v` returning `ty`.
+fn identity_lambda(ty: Ty, span: Span) -> ast::Expr {
+    ast::Expr {
+        kind: ast::ExprKind::Lambda(Box::new(ast::Lambda {
+            name: None,
+            params: vec![param("#v", span)],
+            ret: Some(ast::TypeExpr::Internal(ty.to_raw(), span)),
+            body: ast::LambdaBody::Expr(Box::new(name_expr("#v", span))),
+            is_arrow: true,
+            span,
+        })),
+        span,
     }
 }

@@ -195,6 +195,18 @@ class Promise<T> {
     p.fail(reason);
     return p;
   }
+  /** Fulfills with `null` when this promise fulfills; rejects like it (tuple combinators). */
+  __settled(): Promise<null> {
+    const p = new Promise<null>();
+    this.onSettled((): void => {
+      if (this.state === 2) {
+        p.fail(this.reason!);
+      } else {
+        p.fulfill(null);
+      }
+    });
+    return p;
+  }
   /** Fulfills with all values (in order) or rejects with the first reason. */
   static all<T>(ps: Promise<T>[]): Promise<T[]> {
     const p = new Promise<T[]>();
@@ -292,6 +304,27 @@ class Promise<T> {
     }
     return p;
   }
+}
+
+/**
+ * Fulfills with the outcome of `p` once it settles (`allSettled` on tuples).
+ * A function rather than a method: a method would instantiate
+ * `Promise<PromiseSettledResult<T>>` for every `Promise<T>`, without end.
+ */
+function __promise_outcome<T>(p: Promise<T>): Promise<PromiseSettledResult<T>> {
+  const out = new Promise<PromiseSettledResult<T>>();
+  p.onSettled((): void => {
+    const r = new PromiseSettledResult<T>();
+    try {
+      r.value = p.unwrap();
+      r.status = "fulfilled";
+    } catch (e) {
+      r.status = "rejected";
+      r.reason = e;
+    }
+    out.fulfill(r);
+  });
+  return out;
 }
 
 /** An outcome of `Promise.allSettled`: `value` is set when `status` is "fulfilled". */

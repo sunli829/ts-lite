@@ -1,0 +1,7 @@
+console.log: 2 3
+console.log: true 10 x
+console.log: 2 3
+console.log: all: nope
+console.log: fulfilled 1 rejected bad
+console.log: number 3
+console.log: 7

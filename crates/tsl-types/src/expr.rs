@@ -208,6 +208,88 @@ impl Checker<'_> {
         }
     }
 
+    /// A function with fewer parameters than the expected function type
+    /// (`xs.filter(isOdd)`, as TypeScript allows): `f` (a function or a
+    /// `const`) becomes `(a0, .., am) => f(a0, .., an)`.
+    pub(crate) fn fewer_params(
+        &mut self,
+        ctx: &mut FnCtx,
+        id: &ast::Ident,
+        x: hir::Expr,
+        expected: Option<Ty>,
+    ) -> hir::Expr {
+        let Some((want, want_ret)) = expected.and_then(|t| t.non_null().signature()) else {
+            return x;
+        };
+        let Some((have, have_ret)) = x.ty.signature() else {
+            return x;
+        };
+        let immutable = matches!(
+            self.resolve_name(ctx, &id.name),
+            Some(
+                Binding::Func(_)
+                    | Binding::Local { mutable: false, .. }
+                    | Binding::Global { mutable: false, .. }
+            )
+        );
+        if !immutable || have.len() >= want.len() || have[..] != want[..have.len()] {
+            return x;
+        }
+        let span = id.span;
+        let arg = |i: usize| ast::Ident {
+            name: format!("#arg{i}"),
+            span,
+        };
+        let call = ast::Expr {
+            kind: ast::ExprKind::Call {
+                optional: false,
+                callee: Box::new(ast::Expr {
+                    kind: ast::ExprKind::Ident(id.clone()),
+                    span,
+                }),
+                type_args: Vec::new(),
+                args: (0..have.len())
+                    .map(|i| ast::Expr {
+                        kind: ast::ExprKind::Ident(arg(i)),
+                        span,
+                    })
+                    .collect(),
+            },
+            span,
+        };
+        // A `void` callback ignores the function's result.
+        let body = if want_ret == Ty::Void && have_ret != Ty::Void {
+            ast::LambdaBody::Block(ast::Block {
+                stmts: vec![ast::Stmt {
+                    kind: ast::StmtKind::Expr(call),
+                    span,
+                }],
+                span,
+            })
+        } else {
+            ast::LambdaBody::Expr(Box::new(call))
+        };
+        let lam = ast::Lambda {
+            name: None,
+            params: (0..want.len())
+                .map(|i| ast::Param {
+                    name: arg(i),
+                    ty: None,
+                    optional: false,
+                    default: None,
+                    rest: false,
+                    pattern: None,
+                    span,
+                })
+                .collect(),
+            ret: None,
+            body,
+            is_arrow: true,
+            span,
+        };
+        self.check_lambda_with(ctx, &lam, Some(want), Some(want_ret))
+    }
+
     pub(crate) fn check_expr(
         &mut self,
         ctx: &mut FnCtx,
@@ -253,7 +335,8 @@ impl Checker<'_> {
                         return self.generic_value(f, &[], expected, span);
                     }
                 }
-                self.ident(ctx, id)
+                let x = self.ident(ctx, id);
+                self.fewer_params(ctx, id, x, expected)
             }
             ast::ExprKind::Comma(items) => {
                 let (last, init) = items.split_last().expect("a comma expression");

@@ -22,7 +22,7 @@ console.log(grid.map((row) => row.join(" ")).join(" | "));
 function isOdd(x: number): boolean {
   return x % 2 === 1;
 }
-console.log(xs.filter((x) => isOdd(x)).join(","), [...xs].sort((a, b) => b - a).join(","));
+console.log(xs.filter(isOdd).join(","), [...xs].sort((a, b) => b - a).join(","));
 
 // A callback that throws.
 try {
@@ -55,3 +55,15 @@ function keep(f: (x: number) => number): (x: number) => number {
 }
 console.log(keep((x) => x - 1)(10));
 console.log(xs.reduce((acc, x) => acc + x, 0), xs.some((x) => x > 7), xs.every((x) => x > 0), xs.findIndex((x) => x === 1));
+
+// Named functions and constants with fewer parameters than the callback.
+function show(x: number): string {
+  return "<" + x + ">";
+}
+const triple = (x: number): number => x * 3;
+function logIt(x: number): number {
+  console.log("item", x);
+  return x;
+}
+console.log(xs.map(show).join(""), xs.map(triple).join(","));
+xs.slice(0, 2).forEach(logIt);

@@ -7,3 +7,6 @@ console.log: 99 21
 console.log: 417
 console.log: 9
 console.log: 17 true true 3
+console.log: <5><3><8><1> 15,9,24,3
+console.log: item 5
+console.log: item 3

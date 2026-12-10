@@ -242,8 +242,21 @@ impl Checker<'_> {
                 }
                 _ => self.check_expr(ctx, a, None),
             };
+            let mut e = e;
             if let Some(p) = param_te {
                 self.unify_te(p, e.ty, &vars, &mut bindings);
+                // A function with fewer parameters than the callback type
+                // (`xs.map(show)`): adapted once the types are known.
+                if let ast::ExprKind::Ident(id) = &a.kind {
+                    let fewer = |t: Ty, n: usize| t.signature().is_some_and(|(ps, _)| ps.len() < n);
+                    if let Some((ps, Some(r))) =
+                        self.partial_signature(p, &vars, &bindings, &sig.outer)
+                    {
+                        if fewer(e.ty, ps.len()) {
+                            e = self.fewer_params(ctx, id, e, Some(Ty::func(ps, r)));
+                        }
+                    }
+                }
             }
             checked[i] = Some(e);
         }

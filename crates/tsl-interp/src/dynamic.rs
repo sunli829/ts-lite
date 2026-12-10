@@ -255,6 +255,9 @@ pub(crate) unsafe fn dyn_delete(
     }
 }
 
+/// No inline cache (property names known only at run time).
+const NO_IC: u32 = u32::MAX;
+
 /// `obj.name` on an `any` value: properties of dynamic objects, fields of
 /// class instances, `length` of strings and arrays, otherwise `null`.
 ///
@@ -456,7 +459,8 @@ fn kind_of_tag(tag: u8) -> tsl_mir::PrimKind {
     }
 }
 
-/// `obj[i]` on `any` values: elements of arrays (boxed when primitive).
+/// `obj[i]` on `any` values: elements of arrays (boxed when primitive);
+/// with a string `i`, the property of that name.
 ///
 /// # Safety
 ///
@@ -470,6 +474,11 @@ pub(crate) unsafe fn dyn_index(
 ) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
     unsafe {
+        // `obj["name"]`: a property, as `obj.name`.
+        if heap.kind_of(i) == ValueKind::Str {
+            let name = str_ref(i).to_string();
+            return dyn_get(heap, prog, first_class, obj, &name, NO_IC);
+        }
         let kind = heap.kind_of(obj);
         if kind != ValueKind::Array {
             return Err(RuntimeError::new(
@@ -490,6 +499,7 @@ pub(crate) unsafe fn dyn_index(
 
 /// `obj[i] = v` on `any` values: elements of arrays of primitives (the
 /// value converted to the element type); writing at the length appends.
+/// With a string `i`, the property of that name.
 ///
 /// # Safety
 ///
@@ -504,6 +514,10 @@ pub(crate) unsafe fn dyn_set_index(
 ) -> Result<(), RuntimeError> {
     // SAFETY: guaranteed by the caller.
     unsafe {
+        if heap.kind_of(i) == ValueKind::Str {
+            let name = str_ref(i).to_string();
+            return dyn_set(heap, prog, first_class, obj, &name, v, NO_IC);
+        }
         let kind = heap.kind_of(obj);
         if kind != ValueKind::Array {
             return Err(RuntimeError::new(
