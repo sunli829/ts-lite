@@ -205,7 +205,20 @@ impl Checker<'_> {
                     };
                     self.add_member_field(&mut members, &name, t, readonly);
                 }
-                ast::MemberSig::Method { name, params, ret } => {
+                ast::MemberSig::Method {
+                    name,
+                    type_params,
+                    params,
+                    ret,
+                } => {
+                    if !type_params.is_empty() {
+                        self.error(
+                            codes::NOT_IMPLEMENTED,
+                            "generic methods in interfaces are not implemented yet",
+                            name.span,
+                        );
+                        continue;
+                    }
                     let mut ps = Vec::new();
                     for p in &params {
                         match &p.ty {
@@ -493,6 +506,8 @@ impl Checker<'_> {
             type_params: Vec::new(),
             type_args: Vec::new(),
             template: None,
+            generic_methods: Vec::new(),
+            generic_slots: Vec::new(),
         });
         self.shape_classes.insert(shape, idx);
         idx

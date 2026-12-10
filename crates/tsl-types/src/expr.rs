@@ -1859,15 +1859,16 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         object: &ast::Expr,
         method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
         if matches!(object.kind, ast::ExprKind::Super) {
-            return self.super_method_call(ctx, method, args, span);
+            return self.super_method_call(ctx, method, type_args, args, span);
         }
         if let ast::ExprKind::Ident(id) = &object.kind {
             if let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) {
-                return self.static_call(ctx, c, method, args, span);
+                return self.static_call(ctx, c, method, type_args, args, span);
             }
             if id.name == "Object" && self.lookup(ctx, "Object").is_none() && method.name == "keys"
             {
@@ -1888,7 +1889,7 @@ impl Checker<'_> {
             }
         }
         let obj = self.check_expr(ctx, object, None);
-        self.method_call_on(ctx, obj, method, args, span)
+        self.method_call_on(ctx, obj, method, type_args, args, span)
     }
 
     /// `obj.method(args)` for a checked receiver.
@@ -1897,9 +1898,23 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         obj: hir::Expr,
         method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if let Some(class) = self.class_index(obj.ty) {
+            if let Some(g) = self.classes[class]
+                .generic_methods
+                .iter()
+                .find(|g| g.name == method.name && !g.is_static)
+                .cloned()
+            {
+                return self.generic_method_call(ctx, obj, class, g, type_args, args, span);
+            }
+        }
+        if let Some(t) = type_args.first() {
+            self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
+        }
         if obj.ty == Ty::Error {
             for a in args {
                 self.check_expr(ctx, a, None);
@@ -2005,13 +2020,6 @@ impl Checker<'_> {
                 }
             }
         }
-        if let Some(t) = type_args.first() {
-            self.error(
-                codes::TYPE_MISMATCH,
-                "this function is not generic",
-                t.span(),
-            );
-        }
         if let ast::ExprKind::Member {
             object,
             property,
@@ -2022,10 +2030,17 @@ impl Checker<'_> {
                 // `obj?.m(args)`
                 let obj = self.check_expr(ctx, object, None);
                 return self.optional_access(ctx, obj, span, |this, ctx, o| {
-                    this.method_call_on(ctx, o, property, args, span)
+                    this.method_call_on(ctx, o, property, type_args, args, span)
                 });
             }
-            return self.method_call(ctx, object, property, args, span);
+            return self.method_call(ctx, object, property, type_args, args, span);
+        }
+        if let Some(t) = type_args.first() {
+            self.error(
+                codes::TYPE_MISMATCH,
+                "this function is not generic",
+                t.span(),
+            );
         }
         if matches!(callee.kind, ast::ExprKind::Super) {
             self.error(
@@ -2552,6 +2567,7 @@ impl Checker<'_> {
         &mut self,
         ctx: &mut FnCtx,
         method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
@@ -2564,6 +2580,20 @@ impl Checker<'_> {
             );
             return error_expr(span);
         };
+        if let Some(g) = self.classes[parent]
+            .generic_methods
+            .iter()
+            .find(|g| g.name == method.name && !g.is_static)
+            .cloned()
+        {
+            // `super.m<T>()` calls the base implementation directly.
+            let this = mk(
+                ExprKind::Load(Place::Local(hir::LocalId(0))),
+                self.classes[parent].ty,
+                span,
+            );
+            return self.generic_direct_call(ctx, Some(this), g, type_args, args, span);
+        }
         let Some(m) = self.classes[parent].method(&method.name).cloned() else {
             self.error(
                 codes::NO_PROPERTY,
@@ -2606,9 +2636,21 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         class: usize,
         method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if let Some(g) = self.classes[class]
+            .generic_methods
+            .iter()
+            .find(|g| g.name == method.name && g.is_static)
+            .cloned()
+        {
+            return self.generic_direct_call(ctx, None, g, type_args, args, span);
+        }
+        if let Some(t) = type_args.first() {
+            self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
+        }
         let Some(StaticMember::Method {
             func,
             access,
@@ -2633,6 +2675,111 @@ impl Checker<'_> {
         let args = self.check_args(ctx, &method.name, &params, args, span);
         let ret = self.method_ret(func, span);
         mk(ExprKind::Call { func, args }, ret, span)
+    }
+}
+
+impl Checker<'_> {
+    /// The type arguments and checked arguments of a call of generic
+    /// method `g`.
+    fn generic_method_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        g: &crate::class::GenericMethod,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<(Vec<Ty>, Vec<Option<hir::Expr>>)> {
+        let decl = self.class_decl(g.owner).clone();
+        let m = &decl.methods[g.mi];
+        self.check_access(ctx, g.access, g.owner, &m.name.name, span);
+        let sig = crate::generics::GenericSig {
+            name: &m.name.name,
+            type_params: &m.type_params,
+            params: &m.params,
+            outer: self.classes[g.owner].type_args.clone(),
+        };
+        self.infer_call(ctx, &sig, type_args, args, span)
+    }
+
+    /// `obj.m<T>(args)` for generic method `g` of `obj`'s class `class`: a
+    /// virtual call through the instance's vtable slot when a subclass
+    /// overrides the method.
+    #[allow(clippy::too_many_arguments)]
+    fn generic_method_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        class: usize,
+        g: crate::class::GenericMethod,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let Some((tys, checked)) = self.generic_method_args(ctx, &g, type_args, args, span) else {
+            return error_expr(span);
+        };
+        if tys.contains(&Ty::Error) {
+            return error_expr(span);
+        }
+        // Check the type arguments first (errors are reported once).
+        if self
+            .instantiate_method(g.owner, g.mi, tys.clone(), span)
+            .is_none()
+        {
+            return error_expr(span);
+        }
+        let slot = self.generic_slot(class, &g.name, &tys);
+        let Some(&func) = self.classes[class].vtable.get(slot as usize) else {
+            return error_expr(span);
+        };
+        let params = self.funcs[func.0 as usize].params.clone();
+        let mut all = vec![obj];
+        all.extend(self.instance_args(ctx, &g.name, &params, args, checked, span));
+        let ret = self.method_ret(func, span);
+        let kind = if self.is_virtual(class, slot) {
+            ExprKind::CallVirtual { slot, args: all }
+        } else {
+            ExprKind::Call { func, args: all }
+        };
+        mk(kind, ret, span)
+    }
+
+    /// A direct call of generic method `g` (static, or `super.m<T>()` with
+    /// receiver `this`).
+    fn generic_direct_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        this: Option<hir::Expr>,
+        g: crate::class::GenericMethod,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let Some((tys, checked)) = self.generic_method_args(ctx, &g, type_args, args, span) else {
+            return error_expr(span);
+        };
+        if tys.contains(&Ty::Error) {
+            return error_expr(span);
+        }
+        let Some(func) = self.instantiate_method(g.owner, g.mi, tys, span) else {
+            return error_expr(span);
+        };
+        if matches!(
+            self.funcs[func.0 as usize].source,
+            crate::FuncSource::Abstract
+        ) {
+            self.error(
+                codes::ABSTRACT,
+                format!("`{}` is abstract in the base class", g.name),
+                span,
+            );
+            return error_expr(span);
+        }
+        let params = self.funcs[func.0 as usize].params.clone();
+        let mut all: Vec<hir::Expr> = this.into_iter().collect();
+        all.extend(self.instance_args(ctx, &g.name, &params, args, checked, span));
+        let ret = self.method_ret(func, span);
+        mk(ExprKind::Call { func, args: all }, ret, span)
     }
 }
 

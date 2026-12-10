@@ -15,7 +15,17 @@ use crate::{
     Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource,
 };
 
-fn type_list(tys: &[Ty]) -> String {
+/// A generic declaration being called: its type parameters and
+/// parameters, and the bindings of the type parameters around it (those of
+/// a generic class instance, for its methods).
+pub(crate) struct GenericSig<'d> {
+    pub name: &'d str,
+    pub type_params: &'d [ast::TypeParam],
+    pub params: &'d [ast::Param],
+    pub outer: Vec<(String, Ty)>,
+}
+
+pub(crate) fn type_list(tys: &[Ty]) -> String {
     tys.iter()
         .map(|t| t.to_string())
         .collect::<Vec<_>>()
@@ -48,7 +58,7 @@ impl Checker<'_> {
 
     /// Resolves explicit type arguments and checks their number and
     /// constraints.
-    fn type_arguments(
+    pub(crate) fn type_arguments(
         &mut self,
         params: &[ast::TypeParam],
         args: &[Ty],
@@ -159,9 +169,131 @@ impl Checker<'_> {
         Some(id)
     }
 
+    /// The type arguments of a call of a generic declaration `sig`:
+    /// explicit, or inferred from the arguments (lambdas are checked after
+    /// the other arguments, with the types inferred so far). Also returns
+    /// the arguments checked while inferring (empty when explicit).
+    pub(crate) fn infer_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        sig: &GenericSig<'_>,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<(Vec<Ty>, Vec<Option<hir::Expr>>)> {
+        if !type_args.is_empty() {
+            let tys = type_args.iter().map(|t| self.resolve_type(t)).collect();
+            return Some((tys, Vec::new()));
+        }
+        let param_names: Vec<String> = sig
+            .type_params
+            .iter()
+            .map(|p| p.name.name.clone())
+            .collect();
+        let mut bindings = HashMap::new();
+        let vars: HashSet<String> = param_names.iter().cloned().collect();
+        let mut checked: Vec<Option<hir::Expr>> = vec![None; args.len()];
+        for (i, a) in args.iter().enumerate() {
+            if matches!(a.kind, ast::ExprKind::Lambda(_)) {
+                continue;
+            }
+            let param_te = sig.params.get(i).and_then(|p| p.ty.as_ref());
+            let e = match param_te {
+                // A parameter that does not use the type parameters is
+                // checked against its declared type, as usual.
+                Some(te) if !mentions_unbound(te, &vars, &HashMap::new()) => {
+                    let t = self.with_type_env(&sig.outer, |this| this.resolve_type(te));
+                    self.check_expr_coerce(ctx, a, t)
+                }
+                _ => self.check_expr(ctx, a, None),
+            };
+            if let Some(p) = param_te {
+                self.unify_te(p, e.ty, &vars, &mut bindings);
+            }
+            checked[i] = Some(e);
+        }
+        for (i, a) in args.iter().enumerate() {
+            let ast::ExprKind::Lambda(lam) = &a.kind else {
+                continue;
+            };
+            let expected = sig
+                .params
+                .get(i)
+                .and_then(|p| p.ty.as_ref())
+                .and_then(|t| self.partial_signature(t, &vars, &bindings, &sig.outer));
+            let e = match expected {
+                Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), r),
+                None => self.check_lambda_with(ctx, lam, None, None),
+            };
+            if let Some(p) = sig.params.get(i).and_then(|p| p.ty.as_ref()) {
+                self.unify_te(p, e.ty, &vars, &mut bindings);
+            }
+            checked[i] = Some(e);
+        }
+        let mut tys = Vec::new();
+        for name in &param_names {
+            match bindings.get(name) {
+                Some(&t) => tys.push(t),
+                None => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::CANNOT_INFER,
+                            format!("cannot infer the type argument `{name}` of `{}`", sig.name),
+                        )
+                        .with_span(span)
+                        .with_help(format!(
+                            "write the type arguments explicitly: `{}<...>(...)`",
+                            sig.name
+                        )),
+                    );
+                    return None;
+                }
+            }
+        }
+        Some((tys, checked))
+    }
+
+    /// The arguments of a call of an instance with parameter types
+    /// `params`: those checked while inferring, converted, or else checked
+    /// now.
+    pub(crate) fn instance_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        params: &[Ty],
+        args: &[ast::Expr],
+        checked: Vec<Option<hir::Expr>>,
+        span: Span,
+    ) -> Vec<hir::Expr> {
+        if checked.is_empty() {
+            return self.check_args(ctx, name, params, args, span);
+        }
+        if params.len() != args.len() {
+            self.error(
+                codes::ARG_COUNT,
+                format!(
+                    "`{name}` takes {} arguments but {} were given",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            );
+        }
+        checked
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let e = e.expect("checked argument");
+                match params.get(i) {
+                    Some(&t) => self.coerce(e, t),
+                    None => e,
+                }
+            })
+            .collect()
+    }
+
     /// Calls a generic function: type arguments are explicit or inferred
-    /// from the arguments (lambdas are checked after the other arguments,
-    /// with the types inferred so far).
+    /// from the arguments.
     pub(crate) fn generic_call(
         &mut self,
         ctx: &mut FnCtx,
@@ -177,81 +309,14 @@ impl Checker<'_> {
         let ast::Item::Function(decl) = &module.items[item] else {
             unreachable!()
         };
-        let param_names: Vec<String> = decl
-            .type_params
-            .iter()
-            .map(|p| p.name.name.clone())
-            .collect();
-        let (tys, checked) = if !type_args.is_empty() {
-            (
-                type_args.iter().map(|t| self.resolve_type(t)).collect(),
-                Vec::new(),
-            )
-        } else {
-            let mut bindings = HashMap::new();
-            let vars: HashSet<String> = param_names.iter().cloned().collect();
-            let mut checked: Vec<Option<hir::Expr>> = vec![None; args.len()];
-            for (i, a) in args.iter().enumerate() {
-                if matches!(a.kind, ast::ExprKind::Lambda(_)) {
-                    continue;
-                }
-                let param_te = decl.params.get(i).and_then(|p| p.ty.as_ref());
-                let e = match param_te {
-                    // A parameter that does not use the type parameters is
-                    // checked against its declared type, as usual.
-                    Some(te) if !mentions_unbound(te, &vars, &HashMap::new()) => {
-                        let t = self.resolve_type(te);
-                        self.check_expr_coerce(ctx, a, t)
-                    }
-                    _ => self.check_expr(ctx, a, None),
-                };
-                if let Some(p) = param_te {
-                    self.unify_te(p, e.ty, &vars, &mut bindings);
-                }
-                checked[i] = Some(e);
-            }
-            for (i, a) in args.iter().enumerate() {
-                let ast::ExprKind::Lambda(lam) = &a.kind else {
-                    continue;
-                };
-                let expected = decl
-                    .params
-                    .get(i)
-                    .and_then(|p| p.ty.as_ref())
-                    .and_then(|t| self.partial_signature(t, &vars, &bindings));
-                let e = match expected {
-                    Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), r),
-                    None => self.check_lambda_with(ctx, lam, None, None),
-                };
-                if let Some(p) = decl.params.get(i).and_then(|p| p.ty.as_ref()) {
-                    self.unify_te(p, e.ty, &vars, &mut bindings);
-                }
-                checked[i] = Some(e);
-            }
-            let mut tys = Vec::new();
-            for name in &param_names {
-                match bindings.get(name) {
-                    Some(&t) => tys.push(t),
-                    None => {
-                        self.diags.push(
-                            Diagnostic::error(
-                                codes::CANNOT_INFER,
-                                format!(
-                                    "cannot infer the type argument `{name}` of `{}`",
-                                    decl.name.name
-                                ),
-                            )
-                            .with_span(span)
-                            .with_help(format!(
-                                "write the type arguments explicitly: `{}<...>(...)`",
-                                decl.name.name
-                            )),
-                        );
-                        return crate::expr::error_expr(span);
-                    }
-                }
-            }
-            (tys, checked)
+        let sig = GenericSig {
+            name: &decl.name.name,
+            type_params: &decl.type_params,
+            params: &decl.params,
+            outer: Vec::new(),
+        };
+        let Some((tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {
+            return crate::expr::error_expr(span);
         };
         let Some(func) = self.instantiate_fn(template, tys, span) else {
             for a in args {
@@ -260,33 +325,7 @@ impl Checker<'_> {
             return crate::expr::error_expr(span);
         };
         let params = self.funcs[func.0 as usize].params.clone();
-        let hargs = if checked.is_empty() {
-            self.check_args(ctx, &decl.name.name, &params, args, span)
-        } else {
-            if params.len() != args.len() {
-                self.error(
-                    codes::ARG_COUNT,
-                    format!(
-                        "`{}` takes {} arguments but {} were given",
-                        decl.name.name,
-                        params.len(),
-                        args.len()
-                    ),
-                    span,
-                );
-            }
-            checked
-                .into_iter()
-                .enumerate()
-                .map(|(i, e)| {
-                    let e = e.expect("checked argument");
-                    match params.get(i) {
-                        Some(&t) => self.coerce(e, t),
-                        None => e,
-                    }
-                })
-                .collect()
-        };
+        let hargs = self.instance_args(ctx, &decl.name.name, &params, args, checked, span);
         if self.funcs[func.0 as usize].ret.is_none() {
             self.ensure_checked(func, Some(span));
         }
@@ -305,11 +344,13 @@ impl Checker<'_> {
         te: &ast::TypeExpr,
         vars: &HashSet<String>,
         bindings: &HashMap<String, Ty>,
+        outer: &[(String, Ty)],
     ) -> Option<(Vec<Ty>, Option<Ty>)> {
         let ast::TypeExpr::Func { params, ret, .. } = te else {
             return None;
         };
-        let env: Vec<(String, Ty)> = bindings.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut env: Vec<(String, Ty)> = outer.to_vec();
+        env.extend(bindings.iter().map(|(k, v)| (k.clone(), *v)));
         let mut ps = Vec::new();
         for p in params {
             if mentions_unbound(p, vars, bindings) {
@@ -437,6 +478,8 @@ impl Checker<'_> {
             type_params: Vec::new(),
             type_args: env,
             template: Some(template),
+            generic_methods: Vec::new(),
+            generic_slots: Vec::new(),
         });
         self.class_instances.insert((template, args), idx);
         self.resolve_class(idx);

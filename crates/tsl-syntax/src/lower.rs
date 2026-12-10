@@ -524,7 +524,13 @@ impl Lowerer {
                         return None;
                     };
                     let ret = self.type_expr(&ret.type_annotation)?;
-                    out.push(MemberSig::Method { name, params, ret });
+                    let type_params = self.type_params(m.type_parameters.as_deref())?;
+                    out.push(MemberSig::Method {
+                        name,
+                        type_params,
+                        params,
+                        ret,
+                    });
                 }
                 other => {
                     self.not_implemented("this kind of member signature", other.span());
@@ -658,11 +664,8 @@ impl Lowerer {
                         continue;
                     }
                     let f = &m.value;
-                    if f.generator || f.r#async || f.type_parameters.is_some() || m.optional {
-                        self.not_implemented(
-                            "generic, async, generator or optional methods",
-                            m.span,
-                        );
+                    if f.generator || f.r#async || m.optional {
+                        self.not_implemented("async, generator or optional methods", m.span);
                         ok = false;
                         continue;
                     }
@@ -713,8 +716,14 @@ impl Lowerer {
                                     continue;
                                 }
                             };
+                            let Some(type_params) = self.type_params(f.type_parameters.as_deref())
+                            else {
+                                ok = false;
+                                continue;
+                            };
                             methods.push(MethodDecl {
                                 name,
+                                type_params,
                                 params,
                                 ret,
                                 body,

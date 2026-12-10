@@ -113,6 +113,7 @@ pub enum MemberSig {
     },
     Method {
         name: Ident,
+        type_params: Vec<TypeParam>,
         params: Vec<Param>,
         ret: TypeExpr,
     },
@@ -163,6 +164,8 @@ pub struct FieldDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodDecl {
     pub name: Ident,
+    /// Non-empty for generic methods.
+    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     /// `None` for abstract methods.

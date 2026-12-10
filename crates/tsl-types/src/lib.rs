@@ -301,6 +301,9 @@ struct Checker<'a> {
     /// Bound type parameters, innermost last.
     type_env: Vec<HashMap<String, Ty>>,
     fn_instances: HashMap<(FuncId, Vec<Ty>), FuncId>,
+    /// Instances of generic methods by (class, method index, type
+    /// arguments).
+    method_instances: HashMap<(usize, usize, Vec<Ty>), FuncId>,
     class_instances: HashMap<(usize, Vec<Ty>), usize>,
     iface_instances: HashMap<(usize, Vec<Ty>), Ty>,
     alias_instances: HashMap<(usize, Vec<Ty>), Ty>,
@@ -409,6 +412,7 @@ impl<'a> Checker<'a> {
             adapters: HashMap::new(),
             type_env: Vec::new(),
             fn_instances: HashMap::new(),
+            method_instances: HashMap::new(),
             class_instances: HashMap::new(),
             iface_instances: HashMap::new(),
             alias_instances: HashMap::new(),

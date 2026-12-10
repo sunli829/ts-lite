@@ -75,6 +75,24 @@ pub(crate) struct ClassInfo {
     pub type_args: Vec<(String, Ty)>,
     /// The template of a generic class instance.
     pub template: Option<usize>,
+    /// Generic methods, own and inherited (an override replaces the
+    /// inherited entry). Their instances are created on demand.
+    pub generic_methods: Vec<GenericMethod>,
+    /// For a class that declares a generic instance method first in its
+    /// hierarchy: the vtable slot of each instance of it, by method name
+    /// and type arguments. The slot is the same in every subclass.
+    pub generic_slots: Vec<(String, Vec<Ty>, u32)>,
+}
+
+/// A generic method of a class.
+#[derive(Clone)]
+pub(crate) struct GenericMethod {
+    pub name: String,
+    /// The class declaring it, and its index among the class's methods.
+    pub owner: usize,
+    pub mi: usize,
+    pub access: Access,
+    pub is_static: bool,
 }
 
 impl ClassInfo {
@@ -116,6 +134,8 @@ impl Checker<'_> {
             type_params: c.type_params.clone(),
             type_args: Vec::new(),
             template: None,
+            generic_methods: Vec::new(),
+            generic_slots: Vec::new(),
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
         if !c.type_params.is_empty() {
@@ -240,6 +260,15 @@ impl Checker<'_> {
         }
 
         let parent = self.classes[idx].parent;
+        let mut generic_methods: Vec<GenericMethod> = match parent {
+            Some(p) => self.classes[p]
+                .generic_methods
+                .iter()
+                .filter(|g| !g.is_static)
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
         let (mut fields, mut methods, mut vtable) = match parent {
             Some(p) => {
                 let pc = &self.classes[p];
@@ -365,6 +394,41 @@ impl Checker<'_> {
                 self.error(
                     codes::DUPLICATE,
                     format!("member `{}` is declared more than once", m.name.name),
+                    m.name.span,
+                );
+                continue;
+            }
+            if !m.type_params.is_empty() {
+                // Generic: instances are created when it is called.
+                if methods.iter().any(|x| x.name == m.name.name) {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!(
+                            "generic method `{}` cannot override a method that is not generic",
+                            m.name.name
+                        ),
+                        m.name.span,
+                    );
+                    continue;
+                }
+                let g = GenericMethod {
+                    name: m.name.name.clone(),
+                    owner: idx,
+                    mi,
+                    access: m.access,
+                    is_static: m.is_static,
+                };
+                generic_methods.retain(|x| x.name != g.name);
+                generic_methods.push(g);
+                continue;
+            }
+            if generic_methods
+                .iter()
+                .any(|g| g.name == m.name.name && !g.is_static && !m.is_static)
+            {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!("method `{}` cannot override a generic method", m.name.name),
                     m.name.span,
                 );
                 continue;
@@ -513,7 +577,144 @@ impl Checker<'_> {
         c.methods = methods;
         c.vtable = vtable;
         c.ctor = ctor;
+        c.generic_methods = generic_methods;
         c.state = ResolveState::Done;
+
+        // The instances of inherited generic methods that were already
+        // given vtable slots.
+        let mut a = parent;
+        while let Some(p) = a {
+            for (name, args, slot) in self.classes[p].generic_slots.clone() {
+                self.fill_generic_slot(idx, &name, &args, slot);
+            }
+            a = self.classes[p].parent;
+        }
+    }
+
+    /// Instantiates the generic method `mi` of class `owner` with type
+    /// arguments `args`.
+    pub(crate) fn instantiate_method(
+        &mut self,
+        owner: usize,
+        mi: usize,
+        args: Vec<Ty>,
+        span: Span,
+    ) -> Option<FuncId> {
+        if let Some(&f) = self.method_instances.get(&(owner, mi, args.clone())) {
+            return Some(f);
+        }
+        let decl = self.class_decl(owner).clone();
+        let m = &decl.methods[mi];
+        let class_env = self.classes[owner].type_args.clone();
+        let env = self.with_type_env(&class_env, |this| {
+            this.type_arguments(&m.type_params, &args, &m.name.name, span)
+        })?;
+        let mut full = class_env;
+        full.extend(env);
+        let (params, ret) = self.with_type_env(&full, |this| {
+            let params = this.param_types(&m.params);
+            let ret = m.ret.as_ref().map(|t| this.resolve_type(t));
+            (params, ret)
+        });
+        let is_abstract = m.body.is_none();
+        let func = FuncId(self.funcs.len() as u32);
+        self.funcs.push(FuncInfo {
+            name: format!(
+                "{}.{}<{}>",
+                self.classes[owner].name,
+                m.name.name,
+                crate::generics::type_list(&args)
+            ),
+            source: if is_abstract {
+                FuncSource::Abstract
+            } else {
+                FuncSource::Method {
+                    class: owner,
+                    method: mi,
+                }
+            },
+            params: params.clone(),
+            ret: if is_abstract {
+                Some(ret.unwrap_or(Ty::Error))
+            } else {
+                ret
+            },
+            state: CheckState::Pending,
+            hir: None,
+            exported: false,
+            this_class: if m.is_static { None } else { Some(owner) },
+            class_scope: Some(owner),
+            type_params: Vec::new(),
+            type_args: full,
+        });
+        if is_abstract {
+            self.build_abstract_stub(func, owner, &params);
+        }
+        self.method_instances.insert((owner, mi, args), func);
+        Some(func)
+    }
+
+    /// The vtable slot of the instance of generic method `name` with type
+    /// arguments `args`, for receivers of class `class`: allocated in the
+    /// whole hierarchy below the class declaring the method first, after
+    /// every slot used there, and filled in every class of it.
+    pub(crate) fn generic_slot(&mut self, class: usize, name: &str, args: &[Ty]) -> u32 {
+        let has = |c: &ClassInfo| {
+            c.generic_methods
+                .iter()
+                .any(|g| g.name == name && !g.is_static)
+        };
+        let mut root = class;
+        while let Some(p) = self.classes[root].parent {
+            if !has(&self.classes[p]) {
+                break;
+            }
+            root = p;
+        }
+        if let Some(&(_, _, s)) = self.classes[root]
+            .generic_slots
+            .iter()
+            .find(|(n, a, _)| n == name && a == args)
+        {
+            return s;
+        }
+        let tree: Vec<usize> = (0..self.classes.len())
+            .filter(|&d| self.classes[d].state == ResolveState::Done && self.is_subclass(d, root))
+            .collect();
+        let slot = tree
+            .iter()
+            .map(|&d| self.classes[d].vtable.len())
+            .max()
+            .unwrap_or(0) as u32;
+        self.classes[root]
+            .generic_slots
+            .push((name.to_string(), args.to_vec(), slot));
+        for d in tree {
+            self.fill_generic_slot(d, name, args, slot);
+        }
+        slot
+    }
+
+    /// Puts class `class`'s instance of generic method `name` in vtable
+    /// slot `slot` (padding the vtable with it up to there).
+    fn fill_generic_slot(&mut self, class: usize, name: &str, args: &[Ty], slot: u32) {
+        let Some(g) = self.classes[class]
+            .generic_methods
+            .iter()
+            .find(|g| g.name == name && !g.is_static)
+            .cloned()
+        else {
+            return;
+        };
+        let span = self.class_decl(g.owner).methods[g.mi].name.span;
+        let Some(f) = self.instantiate_method(g.owner, g.mi, args.to_vec(), span) else {
+            return;
+        };
+        let vt = &mut self.classes[class].vtable;
+        while vt.len() <= slot as usize {
+            vt.push(f);
+        }
+        vt[slot as usize] = f;
     }
 
     fn build_abstract_stub(&mut self, func: FuncId, class: usize, params: &[Ty]) {
