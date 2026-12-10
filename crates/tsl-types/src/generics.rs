@@ -156,17 +156,7 @@ impl Checker<'_> {
         }
         let env = self.type_arguments(&decl.type_params, &args, &decl.name.name, span)?;
         let (params, ret) = self.with_type_env(&env, |this| {
-            let params: Vec<Ty> = decl
-                .params
-                .iter()
-                .map(|p| match &p.ty {
-                    Some(t) => this.param_type_of(p, t),
-                    None => {
-                        this.implicit_any(p);
-                        Ty::Error
-                    }
-                })
-                .collect();
+            let params: Vec<Ty> = this.param_list_types(&decl.params);
             let ret = decl.ret.as_ref().map(|t| this.resolve_type(t));
             (params, ret)
         });
@@ -226,7 +216,23 @@ impl Checker<'_> {
             if deferred(self, ctx, a) {
                 continue;
             }
-            let param_te = sig.params.get(i).and_then(|p| p.ty.as_ref());
+            if let ast::ExprKind::Spread(inner) = &a.kind {
+                // The array for a rest parameter: matched against its type
+                // (checked again when the call is built).
+                let saved = std::mem::take(&mut self.diags);
+                let e = self.check_expr(ctx, inner, None);
+                self.diags = saved;
+                if let Some(te) = sig
+                    .params
+                    .last()
+                    .filter(|p| p.rest)
+                    .and_then(|p| p.ty.as_ref())
+                {
+                    self.unify_te(te, e.ty, &vars, &mut bindings);
+                }
+                continue;
+            }
+            let param_te = arg_type_expr(sig.params, i);
             let e = match param_te {
                 // A parameter that does not use the type parameters is
                 // checked against its declared type, as usual.
@@ -245,10 +251,7 @@ impl Checker<'_> {
             if !deferred(self, ctx, a) {
                 continue;
             }
-            let expected = sig
-                .params
-                .get(i)
-                .and_then(|p| p.ty.as_ref())
+            let expected = arg_type_expr(sig.params, i)
                 .and_then(|t| self.partial_signature(t, &vars, &bindings, &sig.outer));
             let e = match (&a.kind, expected) {
                 (ast::ExprKind::Lambda(lam), Some((ps, r))) => {
@@ -262,7 +265,7 @@ impl Checker<'_> {
                     self.check_expr(ctx, a, t)
                 }
             };
-            if let Some(p) = sig.params.get(i).and_then(|p| p.ty.as_ref()) {
+            if let Some(p) = arg_type_expr(sig.params, i) {
                 self.unify_te(p, e.ty, &vars, &mut bindings);
             }
             checked[i] = Some(e);
@@ -410,14 +413,16 @@ impl Checker<'_> {
             }
             return crate::expr::error_expr(span);
         };
-        let params = self.funcs[func.0 as usize].params.clone();
-        let hargs = self.instance_args(ctx, &decl.name.name, &params, args, checked, span);
         if self.funcs[func.0 as usize].ret.is_none() {
             self.ensure_checked(func, Some(span));
         }
         let ret = self.funcs[func.0 as usize].ret.unwrap_or(Ty::Error);
+        let (callee, hargs) = self.finish_call(ctx, &decl.name.name, func, args, checked, span);
         hir::Expr {
-            kind: ExprKind::Call { func, args: hargs },
+            kind: ExprKind::Call {
+                func: callee,
+                args: hargs,
+            },
             ty: ret,
             span,
         }
@@ -639,6 +644,7 @@ impl Checker<'_> {
             template: Some(template),
             generic_methods: Vec::new(),
             generic_slots: Vec::new(),
+            filler_slots: Vec::new(),
         });
         self.class_instances.insert((template, args), idx);
         self.resolve_class(idx);
@@ -873,6 +879,24 @@ impl Checker<'_> {
             name.span,
         );
         Ty::Error
+    }
+}
+
+/// The declared type of argument `i` of a call: that of parameter `i`, or
+/// for the arguments of a rest parameter, its element type (a spread
+/// argument has the rest parameter's own type).
+fn arg_type_expr(params: &[ast::Param], i: usize) -> Option<&ast::TypeExpr> {
+    match params.last() {
+        Some(last) if last.rest && i + 1 >= params.len() => match last.ty.as_ref()? {
+            ast::TypeExpr::Array(e, _) => Some(e),
+            ast::TypeExpr::Generic { name, args, .. }
+                if name.name == "Array" && args.len() == 1 =>
+            {
+                Some(&args[0])
+            }
+            other => Some(other),
+        },
+        _ => params.get(i).and_then(|p| p.ty.as_ref()),
     }
 }
 

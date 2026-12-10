@@ -201,7 +201,8 @@ impl Walker {
             E::NonNull(x)
             | E::As { expr: x, .. }
             | E::Satisfies { expr: x, .. }
-            | E::Instantiation { expr: x, .. } => self.expr(x),
+            | E::Instantiation { expr: x, .. }
+            | E::Spread(x) => self.expr(x),
             E::Number { .. } | E::Bool(_) | E::Str(_) | E::This | E::Super | E::Null => {}
         }
     }
@@ -374,6 +375,13 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let span = lam.span;
         let mut params = Vec::new();
+        if let Some(p) = lam.params.iter().find(|p| p.rest || p.default.is_some()) {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                "rest and default parameters of arrow functions are not implemented yet",
+                p.span,
+            );
+        }
         for (i, p) in lam.params.iter().enumerate() {
             let ty = match &p.ty {
                 Some(t) => self.param_type_of(p, t),
@@ -436,6 +444,13 @@ impl Checker<'_> {
         out: &mut Vec<hir::Stmt>,
     ) {
         let mut params = Vec::new();
+        if let Some(p) = f.params.iter().find(|p| p.rest || p.default.is_some()) {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                "rest and default parameters of nested functions are not implemented yet",
+                p.span,
+            );
+        }
         for p in &f.params {
             params.push(match &p.ty {
                 Some(t) => self.param_type_of(p, t),

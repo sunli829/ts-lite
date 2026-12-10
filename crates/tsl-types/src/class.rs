@@ -82,6 +82,11 @@ pub(crate) struct ClassInfo {
     /// hierarchy: the vtable slot of each instance of it, by method name
     /// and type arguments. The slot is the same in every subclass.
     pub generic_slots: Vec<(String, Vec<Ty>, u32)>,
+    /// For a class that declares a method with default parameter values
+    /// first in its hierarchy: the vtable slot of the fillers for calls
+    /// giving some of the arguments, by method name and number of given
+    /// arguments (see `defaults`).
+    pub filler_slots: Vec<(String, usize, u32)>,
 }
 
 /// A generic method of a class.
@@ -136,6 +141,7 @@ impl Checker<'_> {
             template: None,
             generic_methods: Vec::new(),
             generic_slots: Vec::new(),
+            filler_slots: Vec::new(),
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
     }
@@ -245,26 +251,7 @@ impl Checker<'_> {
     }
 
     fn param_types(&mut self, params: &[ast::Param]) -> Vec<Ty> {
-        params
-            .iter()
-            .map(|p| match &p.ty {
-                Some(t) => {
-                    let ty = self.param_type_of(p, t);
-                    if ty == Ty::Void {
-                        self.error(
-                            codes::TYPE_MISMATCH,
-                            "a parameter cannot have type `void`",
-                            p.span,
-                        );
-                    }
-                    ty
-                }
-                None => {
-                    self.implicit_any(p);
-                    Ty::Error
-                }
-            })
-            .collect()
+        self.param_list_types(params)
     }
 
     /// Resolves members of a class (and its ancestors first). Generic
@@ -658,8 +645,71 @@ impl Checker<'_> {
             for (name, args, slot) in self.classes[p].generic_slots.clone() {
                 self.fill_generic_slot(idx, &name, &args, slot);
             }
+            for (name, given, slot) in self.classes[p].filler_slots.clone() {
+                self.fill_filler_slot(idx, p, &name, given, slot);
+            }
             a = self.classes[p].parent;
         }
+    }
+
+    /// The vtable slot of the fillers of method `name` for calls giving
+    /// `given` arguments, for receivers of class `class` (allocated like
+    /// the slots of generic methods).
+    pub(crate) fn filler_slot(&mut self, class: usize, name: &str, given: usize) -> u32 {
+        let has = |c: &ClassInfo| c.method(name).is_some();
+        let mut root = class;
+        while let Some(p) = self.classes[root].parent {
+            if !has(&self.classes[p]) {
+                break;
+            }
+            root = p;
+        }
+        if let Some(&(_, _, s)) = self.classes[root]
+            .filler_slots
+            .iter()
+            .find(|(n, g, _)| n == name && *g == given)
+        {
+            return s;
+        }
+        let tree: Vec<usize> = (0..self.classes.len())
+            .filter(|&d| self.classes[d].state == ResolveState::Done && self.is_subclass(d, root))
+            .collect();
+        let slot = tree
+            .iter()
+            .map(|&d| self.classes[d].vtable.len())
+            .max()
+            .unwrap_or(0) as u32;
+        self.classes[root]
+            .filler_slots
+            .push((name.to_string(), given, slot));
+        for d in tree {
+            self.fill_filler_slot(d, root, name, given, slot);
+        }
+        slot
+    }
+
+    /// Puts class `class`'s filler of method `name` in vtable slot `slot`:
+    /// it calls the class's implementation, with the default values of its
+    /// declaration if it declares them (else those of the method of class
+    /// `root`).
+    fn fill_filler_slot(&mut self, class: usize, root: usize, name: &str, given: usize, slot: u32) {
+        let Some(m) = self.classes[class].method(name).cloned() else {
+            return;
+        };
+        let from = if self.fills(m.func, given) {
+            m.func
+        } else {
+            match self.classes[root].method(name) {
+                Some(r) => r.func,
+                None => return,
+            }
+        };
+        let f = self.default_filler(m.func, given, from);
+        let vt = &mut self.classes[class].vtable;
+        while vt.len() <= slot as usize {
+            vt.push(f);
+        }
+        vt[slot as usize] = f;
     }
 
     /// Instantiates the generic method `mi` of class `owner` with type

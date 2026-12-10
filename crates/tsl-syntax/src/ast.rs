@@ -201,6 +201,10 @@ pub struct Param {
     pub ty: Option<TypeExpr>,
     /// `x?: T`: the argument may be omitted (it is then `null`).
     pub optional: bool,
+    /// `x = value`: the value used when the argument is omitted.
+    pub default: Option<Expr>,
+    /// `...xs: T[]`: receives the remaining arguments as an array.
+    pub rest: bool,
     pub span: Span,
 }
 
@@ -416,6 +420,8 @@ pub enum UpdateOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
+    /// `...expr` in arguments (and array literals).
+    Spread(Box<Expr>),
     /// `f<T>`: a generic function with explicit type arguments, as a value.
     Instantiation {
         expr: Box<Expr>,

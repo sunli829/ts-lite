@@ -7,6 +7,7 @@
 
 mod class;
 mod closure;
+mod defaults;
 mod expr;
 mod generics;
 mod iface;
@@ -237,6 +238,15 @@ enum Binding {
 /// Where a function's body comes from.
 #[derive(Debug, Clone, Copy)]
 enum FuncSource {
+    /// Calls `target` with the first `provided` arguments, computing the
+    /// omitted ones from their defaults (see `defaults`).
+    /// The default values are those declared by `from` (`target` itself,
+    /// or the method it overrides when it declares none).
+    Defaults {
+        target: FuncId,
+        provided: usize,
+        from: FuncId,
+    },
     /// A top-level function (module item index).
     Function(usize),
     /// A method of a class (class index, index in its declaration).
@@ -307,6 +317,9 @@ struct Checker<'a> {
     /// Bound type parameters, innermost last.
     type_env: Vec<HashMap<String, Ty>>,
     fn_instances: HashMap<(FuncId, Vec<Ty>), FuncId>,
+    /// Functions filling in omitted arguments, by (function, number of
+    /// arguments given).
+    default_fillers: HashMap<(FuncId, usize, FuncId), FuncId>,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
     method_instances: HashMap<(usize, usize, Vec<Ty>), FuncId>,
@@ -418,6 +431,7 @@ impl<'a> Checker<'a> {
             adapters: HashMap::new(),
             type_env: Vec::new(),
             fn_instances: HashMap::new(),
+            default_fillers: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
             iface_instances: HashMap::new(),
@@ -604,24 +618,7 @@ impl<'a> Checker<'a> {
                     self.declare_module_name(&f.name, Binding::Func(id));
                 }
                 ast::Item::Function(f) => {
-                    let mut params = Vec::new();
-                    for p in &f.params {
-                        let ty = match &p.ty {
-                            Some(t) => self.param_type_of(p, t),
-                            None => {
-                                self.implicit_any(p);
-                                Ty::Error
-                            }
-                        };
-                        if ty == Ty::Void {
-                            self.error(
-                                codes::TYPE_MISMATCH,
-                                "a parameter cannot have type `void`",
-                                p.span,
-                            );
-                        }
-                        params.push(ty);
-                    }
+                    let params = self.param_list_types(&f.params);
                     let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
                     let id = FuncId(self.funcs.len() as u32);
                     self.funcs.push(FuncInfo {
@@ -983,8 +980,20 @@ impl<'a> Checker<'a> {
                 return;
             }
             FuncSource::Abstract => unreachable!("abstract stubs are built when declared"),
+            FuncSource::Defaults {
+                target,
+                provided,
+                from,
+            } => {
+                let f = self.check_defaults(id, target, provided, from);
+                let info = &mut self.funcs[id.0 as usize];
+                info.state = CheckState::Done;
+                info.hir = Some(f);
+                return;
+            }
         };
         let _ = fret;
+        self.check_param_order(fparams);
         let ret_mode = match self.funcs[id.0 as usize].ret {
             Some(t) => RetMode::Known(t),
             None => RetMode::Infer(None),

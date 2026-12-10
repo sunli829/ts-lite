@@ -1,0 +1,49 @@
+error[TSL0900]: required parameter `c` after a parameter with a default value is not implemented
+ --> params.ts:1:32
+  |
+1 | function f(a: i32, b: i32 = 1, c: string): void {}
+  |                                ^^^^^^^^^
+
+error[TSL2006]: `g` takes 1 to 2 arguments but 0 were given
+ --> params.ts:5:1
+  |
+5 | g();
+  | ^^^
+
+error[TSL2006]: `g` takes 1 to 2 arguments but 3 were given
+ --> params.ts:6:1
+  |
+6 | g(1, 2, 3);
+  | ^^^^^^^^^^
+
+error[TSL2001]: a rest parameter must have an array type, not `i32`
+ --> params.ts:7:12
+  |
+7 | function h(...xs: i32): void {}
+  |            ^^^^^^^^^^
+
+error[TSL2001]: expected `i32`, found `string`
+ --> params.ts:9:3
+  |
+9 | k("a", 1);
+  |   ^^^
+
+error[TSL0900]: spread arguments are only implemented for rest parameters
+  --> params.ts:11:3
+   |
+11 | g(...arr);
+   |   ^^^^^^
+
+error[TSL0900]: rest and default parameters of arrow functions are not implemented yet
+  --> params.ts:12:14
+   |
+12 | const lam = (x: i32 = 1): i32 => x;
+   |              ^^^^^^^^^^
+
+error[TSL1008]: parameter `x` needs a type annotation
+  --> params.ts:13:12
+   |
+13 | function m(x = y): void {}
+   |            ^^^^^
+   |
+   = help: its type cannot be inferred from the default value alone

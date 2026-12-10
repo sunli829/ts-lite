@@ -310,10 +310,6 @@ impl Lowerer {
             return None;
         }
         let type_params = self.type_params(f.type_parameters.as_deref())?;
-        if f.this_param.is_some() {
-            self.not_implemented("`this` parameters", f.span);
-            return None;
-        }
         let Some(id) = &f.id else {
             self.not_implemented("anonymous function declarations", f.span);
             return None;
@@ -351,10 +347,6 @@ impl Lowerer {
         params: &o::FormalParameters<'_>,
         allow_properties: bool,
     ) -> Option<Vec<CtorParam>> {
-        if let Some(rest) = &params.rest {
-            self.not_implemented("rest parameters", rest.span);
-            return None;
-        }
         let mut out = Vec::new();
         for p in &params.items {
             if !p.decorators.is_empty() {
@@ -366,10 +358,10 @@ impl Lowerer {
                 );
                 return None;
             }
-            if p.initializer.is_some() {
-                self.not_implemented("default parameter values", p.span);
-                return None;
-            }
+            let default = match &p.initializer {
+                Some(e) => Some(self.expr(e)?),
+                None => None,
+            };
             let property = if p.accessibility.is_some() || p.readonly {
                 if !allow_properties {
                     self.not_implemented("parameter properties outside constructors", p.span);
@@ -395,9 +387,32 @@ impl Lowerer {
                     name: self.ident(id.name.as_str(), id.span),
                     ty,
                     optional: p.optional,
+                    default,
+                    rest: false,
                     span: self.span(p.span),
                 },
                 property,
+            });
+        }
+        if let Some(rest) = &params.rest {
+            let o::BindingPattern::BindingIdentifier(id) = &rest.rest.argument else {
+                self.not_implemented("destructuring rest parameters", rest.span);
+                return None;
+            };
+            let ty = rest
+                .type_annotation
+                .as_ref()
+                .and_then(|t| self.type_expr(&t.type_annotation));
+            out.push(CtorParam {
+                param: Param {
+                    name: self.ident(id.name.as_str(), id.span),
+                    ty,
+                    optional: false,
+                    default: None,
+                    rest: true,
+                    span: self.span(rest.span),
+                },
+                property: None,
             });
         }
         Some(out)
@@ -832,6 +847,11 @@ impl Lowerer {
                     return None;
                 }
                 let params = self.params(&f.params)?;
+                if let Some(p) = params.iter().find(|p| p.rest || p.default.is_some()) {
+                    self.not_implemented("rest and default parameters in function types", f.span);
+                    let _ = p;
+                    return None;
+                }
                 let mut tys = Vec::new();
                 for p in params {
                     match p.ty {
@@ -1447,10 +1467,10 @@ impl Lowerer {
                 let mut args = Vec::new();
                 for a in &n.arguments {
                     match a {
-                        o::Argument::SpreadElement(s) => {
-                            self.not_implemented("spread arguments", s.span);
-                            return None;
-                        }
+                        o::Argument::SpreadElement(s) => args.push(Expr {
+                            kind: ExprKind::Spread(self.boxed(&s.argument)?),
+                            span: self.span(s.span),
+                        }),
                         other => args.push(self.expr(other.to_expression())?),
                     }
                 }
@@ -1628,10 +1648,10 @@ impl Lowerer {
         let mut args = Vec::new();
         for a in &c.arguments {
             match a {
-                o::Argument::SpreadElement(s) => {
-                    self.not_implemented("spread arguments", s.span);
-                    return None;
-                }
+                o::Argument::SpreadElement(s) => args.push(Expr {
+                    kind: ExprKind::Spread(self.boxed(&s.argument)?),
+                    span: self.span(s.span),
+                }),
                 other => args.push(self.expr(other.to_expression())?),
             }
         }

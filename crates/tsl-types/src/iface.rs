@@ -272,6 +272,13 @@ impl Checker<'_> {
                         continue;
                     }
                     let mut ps = Vec::new();
+                    if let Some(p) = params.iter().find(|p| p.rest || p.default.is_some()) {
+                        self.error(
+                            codes::NOT_IMPLEMENTED,
+                            "rest and default parameters in interface methods are not implemented yet",
+                            p.span,
+                        );
+                    }
                     for p in &params {
                         match &p.ty {
                             Some(t) => ps.push(self.resolve_type(t)),
@@ -594,6 +601,7 @@ impl Checker<'_> {
             template: None,
             generic_methods: Vec::new(),
             generic_slots: Vec::new(),
+            filler_slots: Vec::new(),
         });
         self.shape_classes.insert(shape, idx);
         idx

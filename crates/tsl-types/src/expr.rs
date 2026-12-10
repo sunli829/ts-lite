@@ -225,6 +225,14 @@ impl Checker<'_> {
                 }
                 self.ident(ctx, id)
             }
+            ast::ExprKind::Spread(_) => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    "spread is only implemented for the rest parameter of a call",
+                    span,
+                );
+                error_expr(span)
+            }
             ast::ExprKind::Instantiation { expr, type_args } => {
                 if let ast::ExprKind::Ident(id) = &expr.kind {
                     if let Some(Binding::Func(f)) = self.resolve_name(ctx, &id.name) {
@@ -2081,13 +2089,12 @@ impl Checker<'_> {
                 self.call_value(ctx, value, args, span)
             }
             Some(Binding::Func(id)) => {
-                let params = self.funcs[id.0 as usize].params.clone();
-                let args = self.check_args(ctx, &name.name, &params, args, span);
                 if self.funcs[id.0 as usize].ret.is_none() {
                     self.ensure_checked(id, Some(span));
                 }
+                let (func, args) = self.finish_call(ctx, &name.name, id, args, Vec::new(), span);
                 let ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
-                mk(ExprKind::Call { func: id, args }, ret, span)
+                mk(ExprKind::Call { func, args }, ret, span)
             }
             Some(Binding::Host(id)) => {
                 let sig = self.hosts[id.0 as usize].clone();
@@ -2332,8 +2339,7 @@ impl Checker<'_> {
         let access = self.classes[c].ctor_access;
         self.check_access(ctx, access, c, "constructor", span);
         let ctor = self.classes[c].ctor;
-        let params = self.funcs[ctor.0 as usize].params.clone();
-        let args = self.check_args(ctx, &class.name, &params, args, span);
+        let (ctor, args) = self.finish_call(ctx, &class.name, ctor, args, Vec::new(), span);
         mk(
             ExprKind::New {
                 class: hir::ClassId(c as u32),
@@ -2561,11 +2567,26 @@ impl Checker<'_> {
             return error_expr(span);
         };
         self.check_access(ctx, m.access, m.owner, &method.name, method.span);
-        let params = self.funcs[m.func.0 as usize].params.clone();
-        let mut all = vec![obj];
-        all.extend(self.check_args(ctx, &method.name, &params, args, span));
         let ret = self.method_ret(m.func, span);
-        let kind = if self.is_virtual(class, m.slot) {
+        let (callee, rest) = self.finish_call(ctx, &method.name, m.func, args, Vec::new(), span);
+        let mut all = vec![obj];
+        all.extend(rest);
+        let kind = if let Some(given) = self.filler_given(callee) {
+            // Omitted arguments are filled in by the receiver's class, with
+            // its own default values: through a vtable slot of its own when
+            // a subclass overrides the method.
+            if self.is_virtual(class, m.slot) {
+                ExprKind::CallVirtual {
+                    slot: self.filler_slot(class, &method.name, given),
+                    args: all,
+                }
+            } else {
+                ExprKind::Call {
+                    func: callee,
+                    args: all,
+                }
+            }
+        } else if self.is_virtual(class, m.slot) {
             ExprKind::CallVirtual {
                 slot: m.slot,
                 args: all,
@@ -2627,24 +2648,17 @@ impl Checker<'_> {
             return error_expr(span);
         }
         self.check_access(ctx, m.access, m.owner, &method.name, method.span);
-        let params = self.funcs[m.func.0 as usize].params.clone();
         let this = mk(
             ExprKind::Load(Place::Local(hir::LocalId(0))),
             self.classes[parent].ty,
             span,
         );
-        let mut all = vec![this];
-        all.extend(self.check_args(ctx, &method.name, &params, args, span));
         let ret = self.method_ret(m.func, span);
         // `super.m()` always calls the base implementation directly.
-        mk(
-            ExprKind::Call {
-                func: m.func,
-                args: all,
-            },
-            ret,
-            span,
-        )
+        let (func, rest) = self.finish_call(ctx, &method.name, m.func, args, Vec::new(), span);
+        let mut all = vec![this];
+        all.extend(rest);
+        mk(ExprKind::Call { func, args: all }, ret, span)
     }
 
     fn static_call(
@@ -2687,9 +2701,8 @@ impl Checker<'_> {
             return error_expr(span);
         };
         self.check_access(ctx, access, owner, &method.name, method.span);
-        let params = self.funcs[func.0 as usize].params.clone();
-        let args = self.check_args(ctx, &method.name, &params, args, span);
         let ret = self.method_ret(func, span);
+        let (func, args) = self.finish_call(ctx, &method.name, func, args, Vec::new(), span);
         mk(ExprKind::Call { func, args }, ret, span)
     }
 }
@@ -2748,11 +2761,16 @@ impl Checker<'_> {
         let Some(&func) = self.classes[class].vtable.get(slot as usize) else {
             return error_expr(span);
         };
-        let params = self.funcs[func.0 as usize].params.clone();
-        let mut all = vec![obj];
-        all.extend(self.instance_args(ctx, &g.name, &params, args, checked, span));
         let ret = self.method_ret(func, span);
-        let kind = if self.is_virtual(class, slot) {
+        let (callee, rest) = self.finish_call(ctx, &g.name, func, args, checked, span);
+        let mut all = vec![obj];
+        all.extend(rest);
+        let kind = if callee != func {
+            ExprKind::Call {
+                func: callee,
+                args: all,
+            }
+        } else if self.is_virtual(class, slot) {
             ExprKind::CallVirtual { slot, args: all }
         } else {
             ExprKind::Call { func, args: all }
@@ -2791,10 +2809,10 @@ impl Checker<'_> {
             );
             return error_expr(span);
         }
-        let params = self.funcs[func.0 as usize].params.clone();
-        let mut all: Vec<hir::Expr> = this.into_iter().collect();
-        all.extend(self.instance_args(ctx, &g.name, &params, args, checked, span));
         let ret = self.method_ret(func, span);
+        let (func, rest) = self.finish_call(ctx, &g.name, func, args, checked, span);
+        let mut all: Vec<hir::Expr> = this.into_iter().collect();
+        all.extend(rest);
         mk(ExprKind::Call { func, args: all }, ret, span)
     }
 }
