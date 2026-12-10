@@ -263,14 +263,15 @@ helpers! {
     UnionToStr = "tsl_union_to_str"(Ptr, Ptr) -> Ptr;
     UnionTruthy = "tsl_union_truthy"(Ptr, Ptr) -> I32;
     StrToF64 = "tsl_str_to_f64"(Ptr) -> F64;
-    /// Byte-wise comparison: -1, 0 or 1. The only helper that does not
-    /// take the context first.
+    /// Comparison by code units: -1, 0 or 1. Does not take the context.
     StrCmp = "tsl_str_cmp"(Ptr, Ptr) -> I32;
-    /// `(ctx, s, index)`; fails out of range.
+    /// The code point at a unit index, as a string, and its length in
+    /// units: `(ctx, s, index)`; fail out of range.
     StrCharAt = "tsl_str_char_at"(Ptr, Ptr, I32) -> Ptr;
     StrCharLen = "tsl_str_char_len"(Ptr, Ptr, I32) -> I32;
-    /// `(ctx, s, index)`; fails out of range or for a non-integer index.
-    StrByte = "tsl_str_byte"(Ptr, Ptr, F64) -> I32;
+    /// `s[index]` as a string: `(ctx, s, index)`; fails out of range or
+    /// for a non-integer index.
+    StrIndex = "tsl_str_index"(Ptr, Ptr, F64) -> Ptr;
     /// Records the error for an invalid array index (`ToIndex`).
     IndexFail = "tsl_index_fail"(Ptr, F64) -> Void;
     /// `(ctx, elem size, elem is ref, elem tag, items: *const u64, n) ->

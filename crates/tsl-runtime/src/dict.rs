@@ -11,7 +11,9 @@
 //!
 //! Like Python's `dict`: iteration follows insertion order.
 
-use crate::{array_get, array_len, array_set, str_ref, ElemLayout, Heap, Raw, PRIM_REF};
+use crate::{
+    array_get, array_len, array_set, string::flat_units, ElemLayout, Heap, Raw, Units, PRIM_REF,
+};
 
 pub(crate) const DICT_SIZE: usize = 32;
 
@@ -29,14 +31,14 @@ const INDEX: ElemLayout = ElemLayout {
     prim: 2,
 };
 
-fn hash(s: &str) -> u64 {
-    // FNV-1a.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+/// The units of a stored key (keys are stored flat).
+///
+/// # Safety
+///
+/// `k` must be a live key of a dictionary.
+unsafe fn key_units<'a>(k: Raw) -> Units<'a> {
+    // SAFETY: guaranteed by the caller.
+    unsafe { flat_units(k).expect("dictionary keys are flat") }
 }
 
 /// # Safety
@@ -69,12 +71,12 @@ unsafe fn set_parts(d: Raw, keys: Raw, values: Raw, index: Raw) {
 /// # Safety
 ///
 /// `d` must be a live dictionary.
-unsafe fn find(d: Raw, key: &str) -> Result<(u32, u32), u32> {
+unsafe fn find(d: Raw, key: Units<'_>) -> Result<(u32, u32), u32> {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let (keys, _, index) = parts(d);
         let cap = array_len(index) as u64;
-        let mut i = hash(key) % cap;
+        let mut i = key.hash() % cap;
         let mut insert = None;
         loop {
             let e = array_get(index, i as i64).expect("in bounds") as u32;
@@ -85,7 +87,7 @@ unsafe fn find(d: Raw, key: &str) -> Result<(u32, u32), u32> {
                 }
                 e => {
                     let k = array_get(keys, e as i64).expect("in bounds");
-                    if k != 0 && str_ref(k) == key {
+                    if k != 0 && key_units(k).eq_units(&key) {
                         return Ok((i as u32, e));
                     }
                 }
@@ -126,16 +128,17 @@ impl Heap {
         unsafe { crate::type_id_of(raw) == self.dict_ty.0 }
     }
 
-    /// Sets `d[key] = value`; `key_raw` is the key as a string value.
+    /// Sets `d[key] = value`.
     ///
     /// # Safety
     ///
-    /// `d` must be a live dictionary, `key_raw` the live string `key`, and
-    /// `value` a raw value of the dictionary's value type.
-    pub unsafe fn dict_set(&mut self, d: Raw, key_raw: Raw, key: &str, value: Raw) {
+    /// `d` must be a live dictionary, `key` a live string, and `value` a
+    /// raw value of the dictionary's value type.
+    pub unsafe fn dict_set(&mut self, d: Raw, key: Raw, value: Raw) {
         // SAFETY: guaranteed by the caller.
         unsafe {
-            match find(d, key) {
+            let key = self.flatten(key);
+            match find(d, key_units(key)) {
                 Ok((_, e)) => {
                     let (_, values, _) = parts(d);
                     self.array_set_shaded(values, e as i64, value);
@@ -143,7 +146,7 @@ impl Heap {
                 Err(slot) => {
                     let (keys, values, index) = parts(d);
                     let e = array_len(keys);
-                    self.array_push(keys, key_raw);
+                    self.array_push(keys, key);
                     self.array_push(values, value);
                     array_set(index, slot as i64, e as Raw);
                     let count = crate::aux_of(d) + 1;
@@ -181,7 +184,7 @@ impl Heap {
             for (e, (k, v)) in live.iter().enumerate() {
                 array_set(new_keys, e as i64, *k);
                 array_set(new_values, e as i64, *v);
-                let mut i = hash(str_ref(*k)) % cap as u64;
+                let mut i = key_units(*k).hash() % cap as u64;
                 while array_get(index, i as i64).expect("in bounds") as u32 != EMPTY {
                     i = (i + 1) % cap as u64;
                 }
@@ -200,7 +203,7 @@ impl Heap {
 /// # Safety
 ///
 /// `d` must be a live dictionary.
-pub unsafe fn dict_get(d: Raw, key: &str) -> Option<Raw> {
+pub unsafe fn dict_get(d: Raw, key: Units<'_>) -> Option<Raw> {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let (_, e) = find(d, key).ok()?;
@@ -214,7 +217,7 @@ pub unsafe fn dict_get(d: Raw, key: &str) -> Option<Raw> {
 /// # Safety
 ///
 /// `d` must be a live dictionary.
-pub unsafe fn dict_delete(d: Raw, key: &str) -> bool {
+pub unsafe fn dict_delete(d: Raw, key: Units<'_>) -> bool {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let Ok((slot, e)) = find(d, key) else {

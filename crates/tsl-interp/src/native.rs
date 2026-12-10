@@ -11,14 +11,15 @@ use tsl_bytecode::Program;
 use tsl_runtime::{
     array_len, array_pop, array_set, aux_of,
     native::{fail as fail_code, pending, type_test as tt, Helper, HelperTable, NativeCode, VmCtx},
-    num, str_ref, type_id_of, ElemLayout, ErrorKind, GcTypeId, Heap, Raw, RuntimeError, ValueKind,
+    num, str_cmp, str_ref, type_id_of, ElemLayout, ErrorKind, GcTypeId, Heap, Raw, RuntimeError,
+    ValueKind,
 };
 
 use crate::{
-    array_index_error, call_host_fn, char_at, collect, field, fill_stack, has_stack, index_error,
-    instance_of, itable, make_error, native_stack_limit, no_itable, outer_names, run, set_field,
-    union_to_string, union_truthy, value_eq, HostCx, HostData, HostFn, Outer, State, Unwind,
-    MAX_REENTRIES, RED_ZONE, STACK_SEGMENT,
+    array_index_error, call_host_fn, collect, field, fill_stack, has_stack, instance_of, itable,
+    make_error, native_stack_limit, no_itable, outer_names, run, set_field, union_to_str,
+    union_truthy, value_eq, HostCx, HostData, HostFn, Outer, State, Unwind, MAX_REENTRIES,
+    RED_ZONE, STACK_SEGMENT,
 };
 
 /// The interpreter state reachable from native code.
@@ -109,6 +110,25 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
     fresh
 }
 
+/// The value of a helper that may fail: after a safepoint, or 0 with the
+/// error recorded.
+///
+/// # Safety
+///
+/// As for [`env`].
+unsafe fn checked(ctx: *mut VmCtx, r: Result<Raw, RuntimeError>) -> Raw {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match r {
+            Ok(v) => safepoint(ctx, v),
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
+        }
+    }
+}
+
 // SAFETY (all helpers): native code passes its own context, and references
 // that are live objects of the heap of the right kind (the type checker
 // guarantees the kinds); the context's `env` is set by the interpreter for
@@ -117,14 +137,14 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
 unsafe extern "C" fn concat(ctx: *mut VmCtx, parts: *const u64, n: u32, kinds: u64) -> u64 {
     unsafe {
         let parts = std::slice::from_raw_parts(parts, n as usize);
-        let s = env(ctx).heap.concat(parts, kinds);
-        safepoint(ctx, s)
+        let r = env(ctx).heap.concat(parts, kinds);
+        checked(ctx, r)
     }
 }
 
 unsafe extern "C" fn prim_to_str(ctx: *mut VmCtx, kind: u32, v: u64) -> u64 {
     unsafe {
-        // `PrimKind` order to the kinds of `tsl_mir::concat_kinds`.
+        // `PrimKind` order to the kinds of `Heap::prim_string`.
         let k = match kind {
             0 => 3,
             1 => 4,
@@ -132,16 +152,14 @@ unsafe extern "C" fn prim_to_str(ctx: *mut VmCtx, kind: u32, v: u64) -> u64 {
             3 => 2,
             _ => 5,
         };
-        let s = env(ctx).heap.concat(&[v], k);
+        let s = env(ctx).heap.prim_string(k, v);
         safepoint(ctx, s)
     }
 }
 
-unsafe extern "C" fn union_to_str(ctx: *mut VmCtx, v: u64) -> u64 {
+unsafe extern "C" fn union_to_str_h(ctx: *mut VmCtx, v: u64) -> u64 {
     unsafe {
-        let e = env(ctx);
-        let text = union_to_string(e.heap, v);
-        let s = e.heap.alloc_str(text);
+        let s = union_to_str(env(ctx).heap, v);
         safepoint(ctx, s)
     }
 }
@@ -151,51 +169,36 @@ unsafe extern "C" fn union_truthy_h(ctx: *mut VmCtx, v: u64) -> u32 {
 }
 
 unsafe extern "C" fn str_to_f64(s: u64) -> f64 {
-    num::str_to_f64(unsafe { str_ref(s) })
+    num::str_to_f64(&unsafe { str_ref(s) })
 }
 
-unsafe extern "C" fn str_cmp(a: u64, b: u64) -> i32 {
-    unsafe { str_ref(a).cmp(str_ref(b)) as i32 }
+unsafe extern "C" fn str_cmp_h(a: u64, b: u64) -> i32 {
+    unsafe { str_cmp(a, b) as i32 }
 }
 
 unsafe extern "C" fn str_char_at(ctx: *mut VmCtx, s: u64, i: i32) -> u64 {
     unsafe {
-        match char_at(s, i) {
-            Some(c) => {
-                let mut buf = [0u8; 4];
-                let r = env(ctx).heap.alloc_str(c.encode_utf8(&mut buf));
-                safepoint(ctx, r)
-            }
-            None => {
-                raise(ctx, index_error(s, i as f64));
+        let r = env(ctx).heap.code_point_string(s, i);
+        checked(ctx, r)
+    }
+}
+
+unsafe extern "C" fn str_char_len(ctx: *mut VmCtx, s: u64, i: i32) -> i32 {
+    unsafe {
+        match env(ctx).heap.code_point_len(s, i) {
+            Ok(n) => n,
+            Err(err) => {
+                raise(ctx, err);
                 0
             }
         }
     }
 }
 
-unsafe extern "C" fn str_char_len(ctx: *mut VmCtx, s: u64, i: i32) -> i32 {
-    match char_at(s, i) {
-        Some(c) => c.len_utf8() as i32,
-        None => {
-            unsafe { raise(ctx, index_error(s, i as f64)) };
-            0
-        }
-    }
-}
-
-unsafe extern "C" fn str_byte(ctx: *mut VmCtx, s: u64, x: f64) -> i32 {
-    let index = if x.fract() == 0.0 && x.abs() < 9e15 {
-        x as i64
-    } else {
-        -1
-    };
-    match crate::byte_at(s, index) {
-        Some(b) => b as i32,
-        None => {
-            unsafe { raise(ctx, index_error(s, x)) };
-            0
-        }
+unsafe extern "C" fn str_index(ctx: *mut VmCtx, s: u64, x: f64) -> u64 {
+    unsafe {
+        let r = env(ctx).heap.str_index(s, x);
+        checked(ctx, r)
     }
 }
 
@@ -1025,12 +1028,12 @@ unsafe extern "C" fn dict_set_h(ctx: *mut VmCtx, d: u64, key: u64, v: u64) {
     }
 }
 
-unsafe extern "C" fn dict_delete_h(_: *mut VmCtx, d: u64, key: u64) -> u32 {
-    unsafe { tsl_runtime::dict_delete(d, str_ref(key)) as u32 }
+unsafe extern "C" fn dict_delete_h(ctx: *mut VmCtx, d: u64, key: u64) -> u32 {
+    unsafe { tsl_runtime::dict_delete(d, env(ctx).heap.units(key)) as u32 }
 }
 
-unsafe extern "C" fn dict_has(_: *mut VmCtx, d: u64, key: u64) -> u32 {
-    unsafe { tsl_runtime::dict_get(d, str_ref(key)).is_some() as u32 }
+unsafe extern "C" fn dict_has(ctx: *mut VmCtx, d: u64, key: u64) -> u32 {
+    unsafe { tsl_runtime::dict_get(d, env(ctx).heap.units(key)).is_some() as u32 }
 }
 
 unsafe extern "C" fn dict_keys(ctx: *mut VmCtx, d: u64) -> u64 {
@@ -1093,7 +1096,7 @@ unsafe extern "C" fn dyn_set_index(ctx: *mut VmCtx, obj: u64, i: u64, v: u64) {
 unsafe extern "C" fn dyn_add(ctx: *mut VmCtx, a: u64, b: u64) -> u64 {
     unsafe {
         let r = crate::dynamic::dyn_add(env(ctx).heap, a, b);
-        safepoint(ctx, r)
+        checked(ctx, r)
     }
 }
 
@@ -1161,13 +1164,13 @@ pub fn helper_table() -> HelperTable {
             .map(|h| match h {
                 Helper::Concat => concat as *const u8,
                 Helper::PrimToStr => prim_to_str as *const u8,
-                Helper::UnionToStr => union_to_str as *const u8,
+                Helper::UnionToStr => union_to_str_h as *const u8,
                 Helper::UnionTruthy => union_truthy_h as *const u8,
                 Helper::StrToF64 => str_to_f64 as *const u8,
-                Helper::StrCmp => str_cmp as *const u8,
+                Helper::StrCmp => str_cmp_h as *const u8,
                 Helper::StrCharAt => str_char_at as *const u8,
                 Helper::StrCharLen => str_char_len as *const u8,
-                Helper::StrByte => str_byte as *const u8,
+                Helper::StrIndex => str_index as *const u8,
                 Helper::IndexFail => index_fail as *const u8,
                 Helper::ArrayNew => array_new as *const u8,
                 Helper::ArrayIndexFail => array_index_fail as *const u8,

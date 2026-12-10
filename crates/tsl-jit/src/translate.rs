@@ -893,6 +893,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let kinds = mir::concat_kinds(parts.iter().map(|p| c.ty(*p)));
             let kinds = c.b.ins().iconst(types::I64, kinds as i64);
             let s = c.rt1(Helper::Concat, &[ctx, addr, n, kinds]);
+            c.check_pending();
             c.set(*dst, s);
         }
         Inst::GlobalGet { dst, global } => {
@@ -944,22 +945,15 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let len = c.b.ins().load(types::I32, mem(), s, AUX);
             c.set(*dst, len);
         }
-        Inst::StrByte { dst, string, index } => {
+        Inst::StrIndex { dst, string, index } => {
             let s = c.get(*string);
-            let i = c.get(*index);
-            if c.ty(*index) == MTy::F64 {
-                let r = c.rt1(Helper::StrByte, &[ctx, s, i]);
-                c.check_pending();
-                c.set(*dst, r);
-            } else {
-                let oob = c.out_of_bounds(s, i);
-                let x = c.b.ins().fcvt_from_sint(types::F64, i);
-                c.fail_call(oob, Helper::StrByte, &[ctx, s, x]);
-                let wide = c.b.ins().uextend(types::I64, i);
-                let addr = c.b.ins().iadd(s, wide);
-                let r = c.b.ins().uload8(types::I32, mem(), addr, BODY);
-                c.set(*dst, r);
+            let mut i = c.get(*index);
+            if c.ty(*index) != MTy::F64 {
+                i = c.b.ins().fcvt_from_sint(types::F64, i);
             }
+            let r = c.rt1(Helper::StrIndex, &[ctx, s, i]);
+            c.check_pending();
+            c.set(*dst, r);
         }
         Inst::StrCharAt { dst, string, index } => {
             let s = c.get(*string);
@@ -1406,6 +1400,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let a = c.get(*lhs);
             let b = c.get(*rhs);
             let r = c.rt1(Helper::DynAdd, &[ctx, a, b]);
+            c.check_pending();
             c.set(*dst, r);
         }
         Inst::CheckNonNull { src } => {

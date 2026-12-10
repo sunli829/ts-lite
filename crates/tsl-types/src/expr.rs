@@ -951,11 +951,11 @@ impl Checker<'_> {
                         span,
                     ),
                     Ty::Str => mk(
-                        ExprKind::StrByte {
+                        ExprKind::StrIndex {
                             string: Box::new(obj),
                             index: Box::new(idx),
                         },
-                        Ty::U8,
+                        Ty::Str,
                         span,
                     ),
                     t => {

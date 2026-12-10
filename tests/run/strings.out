@@ -1,8 +1,17 @@
-5 14
-104 111 195 169
-index with number: 108
-code points: 9
+5 12
+h o é 世
+233 56832 NaN
+56832 NaN
+index with number: l
+code points: 11, units: 12
+68 e9 6c 6c 6f 2c 20 4e16 754c 20 d83d de00 
+12 56832 true
+true
+true
+690 part0,part1,part2,pa rt98,part99,
+340 5 101
+part5,part6,part7,part8,part9,part10,par ,part6,part7,part8,p 20
 item-0;item-500;item-1000;item-1500; last=item-1999
-comparison: true true
-uncaught RangeError: string index 5 is out of range for a string of 5 bytes
+comparison: true true false
+uncaught RangeError: string index 5 is out of range for a string of length 5
     at <module>

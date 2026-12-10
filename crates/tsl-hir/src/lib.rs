@@ -551,7 +551,9 @@ pub enum Intrinsic {
     StrReplace,
     StrReplaceAll,
     StrCompare,
-    StrFromCode,
+    /// `String.fromCharCode(unit)`, `String.fromCodePoint(code point)`.
+    StrFromCharCode,
+    StrFromCodePoint,
     NumToString,
     NumToFixed,
     ParseInt,
@@ -601,7 +603,8 @@ impl Intrinsic {
                 | StrSplit
                 | StrReplace
                 | StrReplaceAll
-                | StrFromCode
+                | StrFromCharCode
+                | StrFromCodePoint
                 | NumToString
                 | NumToFixed
                 | JsonStringify
@@ -612,7 +615,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 40] = {
+    pub const ALL: [Intrinsic; 41] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -638,7 +641,8 @@ impl Intrinsic {
             StrReplace,
             StrReplaceAll,
             StrCompare,
-            StrFromCode,
+            StrFromCharCode,
+            StrFromCodePoint,
             NumToString,
             NumToFixed,
             ParseInt,
@@ -756,15 +760,15 @@ pub enum ExprKind {
         then: Box<Expr>,
         else_: Box<Expr>,
     },
-    /// Byte length of a `string` (an `i32`).
+    /// Length of a `string` in UTF-16 code units (an `i32`).
     StrLen(Box<Expr>),
-    /// The code point starting at byte `index` of a `string`, as a
+    /// The code point starting at unit `index` of a `string`, as a
     /// `string` (used by `for...of` over strings).
     StrCharAt {
         string: Box<Expr>,
         index: Box<Expr>,
     },
-    /// The UTF-8 length in bytes of the code point starting at `index`.
+    /// The length in units (1 or 2) of the code point starting at `index`.
     StrCharLen {
         string: Box<Expr>,
         index: Box<Expr>,
@@ -936,9 +940,10 @@ pub enum ExprKind {
         class: ClassId,
         fields: Vec<(u32, Expr)>,
     },
-    /// The byte at `index` of a `string` (a `u8`). `index` is an `i32` or
-    /// a `number`; a non-integer or out-of-range index is a `RangeError`.
-    StrByte {
+    /// `s[index]`: the code unit at `index` of a `string`, as a string.
+    /// `index` is an `i32` or a `number`; a non-integer or out-of-range
+    /// index is a `RangeError`.
+    StrIndex {
         string: Box<Expr>,
         index: Box<Expr>,
     },

@@ -237,11 +237,11 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     d: reg(*dst),
                     s: reg(*string),
                 }),
-                Inst::StrByte { dst, string, index } => {
+                Inst::StrIndex { dst, string, index } => {
                     let (d, s, i) = (reg(*dst), reg(*string), reg(*index));
                     code.push(match f.vars[index.0 as usize] {
-                        MTy::F64 => Op::StrByteF64 { d, s, i },
-                        _ => Op::StrByte { d, s, i },
+                        MTy::F64 => Op::StrIndexF64 { d, s, i },
+                        _ => Op::StrIndex { d, s, i },
                     });
                 }
                 Inst::StrCharAt { dst, string, index } => code.push(Op::StrCharAt {

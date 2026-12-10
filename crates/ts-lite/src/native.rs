@@ -1,7 +1,7 @@
 //! Loading dynamically linked native modules (design doc 6.8).
 
 use tsl_abi::{error_kind, TslCx, TslError, TslHostApi, TslModuleDesc, TslRaw, TslStr};
-use tsl_runtime::{array_get, array_len, array_set, str_ref, ElemLayout, ErrorKind, RuntimeError};
+use tsl_runtime::{array_get, array_len, array_set, ElemLayout, ErrorKind, RuntimeError};
 
 use crate::{Error, HostCx, HostModule, Result, Vm};
 
@@ -34,8 +34,8 @@ unsafe fn host_cx<'a>(cx: *mut TslCx) -> &'a mut HostCx<'a> {
 // SAFETY (all functions): native modules pass the context of the running
 // call and values of the types the declarations promise.
 
-unsafe extern "C" fn str_get(_: *mut TslCx, s: TslRaw) -> TslStr {
-    TslStr::new(unsafe { str_ref(s) })
+unsafe extern "C" fn str_get(cx: *mut TslCx, s: TslRaw) -> TslStr {
+    unsafe { TslStr::new(&*host_cx(cx).str_for_call(s)) }
 }
 
 unsafe extern "C" fn str_new(cx: *mut TslCx, text: TslStr) -> TslRaw {

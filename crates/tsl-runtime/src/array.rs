@@ -341,7 +341,11 @@ mod tests {
         let _ = popped;
         // Exactly 999 strings (16-byte slots), the array object (32-byte
         // slot) and its buffer (1024 slots of 8 bytes plus the header: a
-        // large object of two 8 KiB pages) remain; the garbage is gone.
-        assert_eq!(heap.stats().bytes_in_use, 999 * 16 + 32 + 2 * 8192);
+        // large object of two 8 KiB pages) remain besides the shared
+        // strings; the garbage is gone.
+        assert_eq!(
+            heap.stats().bytes_in_use,
+            999 * 16 + 32 + 2 * 8192 + crate::string::SHARED_BYTES
+        );
     }
 }

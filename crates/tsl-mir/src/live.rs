@@ -66,7 +66,7 @@ impl Inst {
             | Concat { dst, .. }
             | GlobalGet { dst, .. }
             | StrLen { dst, .. }
-            | StrByte { dst, .. }
+            | StrIndex { dst, .. }
             | StrCharAt { dst, .. }
             | StrCharLen { dst, .. }
             | ToIndex { dst, .. }
@@ -159,7 +159,7 @@ impl Inst {
             | DynObject { values: vs, .. }
             | DictNew { values: vs, .. } => vs.iter().for_each(|v| f(*v)),
             StrLen { string, .. } => f(*string),
-            StrByte { string, index, .. }
+            StrIndex { string, index, .. }
             | StrCharAt { string, index, .. }
             | StrCharLen { string, index, .. } => {
                 f(*string);

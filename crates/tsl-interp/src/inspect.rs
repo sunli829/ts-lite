@@ -6,7 +6,8 @@
 use tsl_bytecode::Program;
 use tsl_mir::ElemKind;
 use tsl_runtime::{
-    array_get, array_len, array_prim, dict_get, num, str_ref, Heap, Raw, ValueKind, PRIM_REF,
+    array_get, array_len, array_prim, dict_get, num, str_ref, Heap, Raw, StrBuilder, Units,
+    ValueKind, PRIM_REF,
 };
 
 use crate::field;
@@ -53,20 +54,29 @@ fn prim(k: u8, raw: Raw) -> String {
     }
 }
 
-/// A string in quotes, as Node shows strings inside objects.
-fn quote(s: &str) -> String {
-    let q = if !s.contains('\'') {
+/// A string in quotes, as Node shows strings inside objects (unpaired
+/// surrogates escaped).
+fn quote(u: Units<'_>) -> String {
+    let has = |c: u8| u.iter().any(|x| x == c as u16);
+    let q = if !has(b'\'') {
         '\''
-    } else if !s.contains('"') {
+    } else if !has(b'"') {
         '"'
-    } else if !s.contains('`') && !s.contains("${") {
+    } else if !has(b'`') && u.index_of(&Units::One(b"${"), 0).is_none() {
         '`'
     } else {
         '\''
     };
-    let mut out = String::with_capacity(s.len() + 2);
+    let mut out = String::with_capacity(u.len() + 2);
     out.push(q);
-    for c in s.chars() {
+    for c in char::decode_utf16(u.iter()) {
+        let c = match c {
+            Ok(c) => c,
+            Err(e) => {
+                out.push_str(&format!("\\u{:x}", e.unpaired_surrogate()));
+                continue;
+            }
+        };
         match c {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
@@ -136,7 +146,7 @@ impl<'a> Inspector<'a> {
         // SAFETY: guaranteed by the caller.
         unsafe {
             if self.heap.kind_of(raw) == ValueKind::Str {
-                return str_ref(raw).to_string();
+                return str_ref(raw).into_owned();
             }
             self.value(Val::Ref(raw), 0)
         }
@@ -199,7 +209,7 @@ impl<'a> Inspector<'a> {
         unsafe {
             match self.heap.kind_of(raw) {
                 ValueKind::Null => "null".into(),
-                ValueKind::Str => quote(str_ref(raw)),
+                ValueKind::Str => quote(self.heap.units(raw)),
                 ValueKind::Prim(k) => prim(k, field::<u64>(raw, 8)),
                 ValueKind::Array | ValueKind::Object(_) => self.object(raw, recurse),
             }
@@ -272,8 +282,9 @@ impl<'a> Inspector<'a> {
                         let vp = tsl_runtime::dict_value_prim(raw);
                         let mut props = Vec::new();
                         for i in 0..array_len(keys) as i64 {
-                            let k = str_ref(array_get(keys, i).unwrap_or(0)).to_string();
-                            let v = dict_get(raw, &k).unwrap_or(0);
+                            let k = array_get(keys, i).unwrap_or(0);
+                            let v = dict_get(raw, self.heap.units(k)).unwrap_or(0);
+                            let k = str_ref(k).into_owned();
                             let v = if vp == PRIM_REF {
                                 Val::Ref(v)
                             } else {
@@ -362,7 +373,11 @@ impl<'a> Inspector<'a> {
                 }
                 Shape::Props(props) => {
                     for (k, v) in props {
-                        let key = if is_identifier(&k) { k } else { quote(&k) };
+                        let key = if is_identifier(&k) {
+                            k
+                        } else {
+                            quote(StrBuilder::from(k.as_str()).units())
+                        };
                         let v = self.value(v, recurse + 1);
                         output.push(format!("{key}: {v}"));
                     }
@@ -421,7 +436,7 @@ impl<'a> Inspector<'a> {
         unsafe {
             let text = |name: &str| match self.field_named(raw, class, name) {
                 Some(Val::Ref(s)) if self.heap.kind_of(s) == ValueKind::Str => {
-                    str_ref(s).to_string()
+                    str_ref(s).into_owned()
                 }
                 _ => String::new(),
             };

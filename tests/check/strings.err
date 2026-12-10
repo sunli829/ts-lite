@@ -9,9 +9,3 @@ error[TSL2011]: a value of type `i32` cannot be indexed
   |
 4 | print("" + n[0]);
   |            ^
-
-error[TSL2001]: expected `string`, found `u8`
- --> strings.ts:5:19
-  |
-5 | const b: string = s[0];
-  |                   ^^^^

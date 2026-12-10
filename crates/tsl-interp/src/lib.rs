@@ -14,7 +14,9 @@ use tsl_bytecode::{ConvOp, Op, PrimKind, Program, Reg, TypeTest, NO_REG};
 use tsl_runtime::{
     array_get, array_len, array_pop, array_set, aux_of,
     native::{NativeCode, VmCtx},
-    num, str_ref, type_id_of, ElemLayout, ErrorKind, GcConfig, Heap, Raw, RuntimeError, ValueKind,
+    num, str_cmp, str_eq, str_len, str_ref,
+    string::push_all_units,
+    type_id_of, ElemLayout, ErrorKind, GcConfig, Heap, Raw, RuntimeError, StrBuilder, ValueKind,
 };
 
 /// Maximum number of nested TypeScript calls.
@@ -132,6 +134,8 @@ pub type SharedPins = std::sync::Arc<std::sync::Mutex<Pins>>;
 pub struct HostCx<'a> {
     /// The running VM's context; its `env` is set during the call.
     ctx: *mut VmCtx,
+    /// Text of string arguments converted by [`HostCx::str_for_call`].
+    texts: Vec<Box<str>>,
     _env: std::marker::PhantomData<&'a mut ()>,
 }
 
@@ -139,6 +143,7 @@ impl HostCx<'_> {
     pub(crate) fn new(ctx: *mut VmCtx) -> Self {
         Self {
             ctx,
+            texts: Vec::new(),
             _env: std::marker::PhantomData,
         }
     }
@@ -196,11 +201,28 @@ impl HostCx<'_> {
         }
     }
 
-    /// Reads a `string` argument.
-    pub fn str(&self, raw: Raw) -> &str {
+    /// Reads a `string` argument (unpaired surrogates become U+FFFD).
+    pub fn str(&self, raw: Raw) -> std::borrow::Cow<'_, str> {
         // SAFETY: string registers always hold references created by this
         // VM's heap, which outlives `self`.
         unsafe { str_ref(raw) }
+    }
+
+    /// Reads a `string` argument as text that stays valid until the host
+    /// function returns (for the native module interface, which borrows
+    /// text): converted text is kept by the call.
+    pub fn str_for_call(&mut self, raw: Raw) -> *const str {
+        // SAFETY: as for `str`.
+        match unsafe { str_ref(raw) } {
+            std::borrow::Cow::Borrowed(s) => s,
+            std::borrow::Cow::Owned(s) => {
+                let text = s.into_boxed_str();
+                // The text of a box does not move when the box does.
+                let p: *const str = &*text;
+                self.texts.push(text);
+                p
+            }
+        }
     }
 
     /// Creates a `string` to return to TypeScript.
@@ -865,12 +887,6 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             r!($d) = ($v) as u64
         };
     }
-    macro_rules! s {
-        ($x:expr) => {
-            // SAFETY: string registers hold references from `heap`.
-            unsafe { str_ref(r!($x)) }
-        };
-    }
     // A safepoint after an allocating instruction: every live reference is
     // in a register of a frame, a global or the constant table.
     macro_rules! safepoint {
@@ -1227,38 +1243,36 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::NeF32 { d, a, b } => set_bool!(d, f32_!(a) != f32_!(b)),
             Op::LtF32 { d, a, b } => set_bool!(d, f32_!(a) < f32_!(b)),
             Op::LeF32 { d, a, b } => set_bool!(d, f32_!(a) <= f32_!(b)),
-            Op::EqStr { d, a, b } => set_bool!(d, s!(a) == s!(b)),
-            Op::NeStr { d, a, b } => set_bool!(d, s!(a) != s!(b)),
-            Op::LtStr { d, a, b } => set_bool!(d, s!(a) < s!(b)),
-            Op::LeStr { d, a, b } => set_bool!(d, s!(a) <= s!(b)),
+            // SAFETY (string operations): string registers hold live
+            // strings of `heap`.
+            Op::EqStr { d, a, b } => set_bool!(d, unsafe { str_eq(r!(a), r!(b)) }),
+            Op::NeStr { d, a, b } => set_bool!(d, !unsafe { str_eq(r!(a), r!(b)) }),
+            Op::LtStr { d, a, b } => set_bool!(d, unsafe { str_cmp(r!(a), r!(b)) }.is_lt()),
+            Op::LeStr { d, a, b } => set_bool!(d, unsafe { str_cmp(r!(a), r!(b)) }.is_le()),
 
             Op::Conv { op, d, s } => {
                 let v = r!(s);
                 r!(d) = convert(op, v, heap);
                 safepoint!();
             }
-            Op::StrLen { d, s } => {
-                // SAFETY: string registers hold live strings of `heap`.
-                set_i32!(d, unsafe { str_header(r!(s)) }.aux as i32);
-            }
-            Op::StrByte { d, s, i } => {
-                let index = i32_!(i) as i64;
-                match byte_at(r!(s), index) {
-                    Some(b) => set_i32!(d, b as i32),
-                    None => fail!(index_error(r!(s), index as f64)),
-                }
-            }
-            Op::StrCharAt { d, s, i } => match char_at(r!(s), i32_!(i)) {
-                Some(c) => {
-                    let mut buf = [0u8; 4];
-                    r!(d) = heap.alloc_str(c.encode_utf8(&mut buf));
+            Op::StrLen { d, s } => set_i32!(d, unsafe { str_len(r!(s)) } as i32),
+            Op::StrIndex { d, s, i } => match unsafe { heap.str_index(r!(s), i32_!(i) as f64) } {
+                Ok(c) => {
+                    r!(d) = c;
                     safepoint!();
                 }
-                None => fail!(index_error(r!(s), i32_!(i) as f64)),
+                Err(e) => fail!(e),
             },
-            Op::StrCharLen { d, s, i } => match char_at(r!(s), i32_!(i)) {
-                Some(c) => set_i32!(d, c.len_utf8() as i32),
-                None => fail!(index_error(r!(s), i32_!(i) as f64)),
+            Op::StrCharAt { d, s, i } => match unsafe { heap.code_point_string(r!(s), i32_!(i)) } {
+                Ok(c) => {
+                    r!(d) = c;
+                    safepoint!();
+                }
+                Err(e) => fail!(e),
+            },
+            Op::StrCharLen { d, s, i } => match unsafe { heap.code_point_len(r!(s), i32_!(i)) } {
+                Ok(n) => set_i32!(d, n),
+                Err(e) => fail!(e),
             },
             Op::ToIndex { d, s } => {
                 let x = f64_!(s);
@@ -1321,23 +1335,18 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 Some(v) => r!(d) = v,
                 None => fail!(RuntimeError::range("pop() on an empty array")),
             },
-            Op::StrByteF64 { d, s, i } => {
-                let x = f64_!(i);
-                let index = if x.fract() == 0.0 && x.abs() < 9e15 {
-                    x as i64
-                } else {
-                    -1
-                };
-                match byte_at(r!(s), index) {
-                    Some(b) => set_i32!(d, b as i32),
-                    None => fail!(index_error(r!(s), x)),
+            Op::StrIndexF64 { d, s, i } => match unsafe { heap.str_index(r!(s), f64_!(i)) } {
+                Ok(c) => {
+                    r!(d) = c;
+                    safepoint!();
                 }
-            }
+                Err(e) => fail!(e),
+            },
             Op::Concat { d, args, n } => {
                 let pool = &func.arg_pool[args as usize..];
                 let mut parts = [0; 16];
                 let kinds = (0..4).fold(0u64, |k, i| k | (pool[n as usize + i] as u64) << (16 * i));
-                let s = if n as usize <= parts.len() {
+                let r = if n as usize <= parts.len() {
                     for (i, p) in parts.iter_mut().enumerate().take(n as usize) {
                         *p = r!(pool[i]);
                     }
@@ -1348,8 +1357,13 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     // SAFETY: as above.
                     unsafe { heap.concat(&all, kinds) }
                 };
-                r!(d) = s;
-                safepoint!();
+                match r {
+                    Ok(s) => {
+                        r!(d) = s;
+                        safepoint!();
+                    }
+                    Err(e) => fail!(e),
+                }
             }
 
             Op::GlobalGet { d, g } => r!(d) = globals[g as usize],
@@ -1647,11 +1661,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 safepoint!();
             }
             Op::DictDelete { d, o, k } => {
-                let key = s!(k);
+                let key = unsafe { heap.units(r!(k)) };
                 set_bool!(d, unsafe { tsl_runtime::dict_delete(r!(o), key) });
             }
             Op::DictHas { d, o, k } => {
-                let key = s!(k);
+                let key = unsafe { heap.units(r!(k)) };
                 set_bool!(d, unsafe { tsl_runtime::dict_get(r!(o), key) }.is_some());
             }
             Op::ToError { d, s } => {
@@ -1725,11 +1739,14 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     code => fail!(tsl_runtime::native::pending_error(code)),
                 }
             }
-            Op::DynAdd { d, a, b } => {
-                // SAFETY: as above.
-                r!(d) = unsafe { dynamic::dyn_add(heap, r!(a), r!(b)) };
-                safepoint!();
-            }
+            // SAFETY: as above.
+            Op::DynAdd { d, a, b } => match unsafe { dynamic::dyn_add(heap, r!(a), r!(b)) } {
+                Ok(v) => {
+                    r!(d) = v;
+                    safepoint!();
+                }
+                Err(e) => fail!(e),
+            },
             Op::CheckNonNull { s } => {
                 if r!(s) == 0 {
                     fail!(RuntimeError::new(
@@ -1939,7 +1956,7 @@ fn has_stack(info: &tsl_bytecode::ErrorInfo, exc: Raw) -> bool {
     // SAFETY: thrown values are live error objects.
     unsafe {
         let stack = field::<u64>(exc, info.stack_offset as u16);
-        stack != 0 && !str_ref(stack).is_empty()
+        stack != 0 && str_len(stack) != 0
     }
 }
 
@@ -1949,17 +1966,18 @@ fn fill_stack(heap: &mut Heap, info: &tsl_bytecode::ErrorInfo, exc: Raw, names: 
     // SAFETY: thrown values are live error objects.
     unsafe {
         let stack = field::<u64>(exc, info.stack_offset as u16);
-        if stack != 0 && !str_ref(stack).is_empty() {
+        if stack != 0 && str_len(stack) != 0 {
             return;
         }
-        let name = str_ref(field::<u64>(exc, info.name_offset as u16));
-        let message = str_ref(field::<u64>(exc, info.message_offset as u16));
-        let mut text = format!("{name}: {message}");
+        let mut text = StrBuilder::new();
+        push_all_units(field::<u64>(exc, info.name_offset as u16), &mut text);
+        text.push_str(": ");
+        push_all_units(field::<u64>(exc, info.message_offset as u16), &mut text);
         for n in names {
             text.push_str("\n    at ");
             text.push_str(n);
         }
-        let s = heap.alloc_str(text);
+        let s = heap.alloc_built(&text);
         heap.shade(s);
         set_field::<u64>(exc, info.stack_offset as u16, s);
     }
@@ -2038,7 +2056,7 @@ unsafe fn value_eq(heap: &Heap, a: Raw, b: Raw) -> bool {
     // SAFETY: guaranteed by the caller.
     unsafe {
         match (heap.kind_of(a), heap.kind_of(b)) {
-            (ValueKind::Str, ValueKind::Str) => str_ref(a) == str_ref(b),
+            (ValueKind::Str, ValueKind::Str) => str_eq(a, b),
             (ValueKind::Prim(x), ValueKind::Prim(y)) if x == y => {
                 let (va, vb) = (field::<u64>(a, 8), field::<u64>(b, 8));
                 match x {
@@ -2056,7 +2074,24 @@ unsafe fn value_eq(heap: &Heap, a: Raw, b: Raw) -> bool {
     }
 }
 
-/// Formats a union value like JavaScript's `String(x)`.
+/// `String(x)` of a union value: a string as it is, other values
+/// formatted by [`union_to_string`].
+///
+/// # Safety
+///
+/// `v` must be 0 or a live object of `heap`.
+unsafe fn union_to_str(heap: &mut Heap, v: Raw) -> Raw {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if heap.kind_of(v) == ValueKind::Str {
+            return v;
+        }
+        let text = union_to_string(heap, v);
+        heap.alloc_str(text)
+    }
+}
+
+/// Formats a union value like JavaScript's `String(x)` (as Rust text).
 ///
 /// # Safety
 ///
@@ -2093,7 +2128,7 @@ unsafe fn union_truthy(heap: &Heap, v: Raw) -> bool {
     unsafe {
         match heap.kind_of(v) {
             ValueKind::Null => false,
-            ValueKind::Str => !str_ref(v).is_empty(),
+            ValueKind::Str => str_len(v) != 0,
             ValueKind::Prim(k) => {
                 let x = field::<u64>(v, 8);
                 match k {
@@ -2242,45 +2277,11 @@ fn collect(
     }
 }
 
-/// # Safety
-///
-/// `raw` must be a live string of the machine's heap.
-unsafe fn str_header(raw: Raw) -> tsl_runtime::ObjHeader {
-    // SAFETY: guaranteed by the caller.
-    unsafe { *(raw as *const tsl_runtime::ObjHeader) }
-}
-
-fn byte_at(s: Raw, index: i64) -> Option<u8> {
-    // SAFETY: string registers hold live strings of the machine's heap.
-    let text = unsafe { str_ref(s) };
-    usize::try_from(index)
-        .ok()
-        .and_then(|i| text.as_bytes().get(i).copied())
-}
-
-/// The code point starting at byte `index`, if `index` is a code point
-/// boundary inside the string.
-fn char_at(s: Raw, index: i32) -> Option<char> {
-    // SAFETY: string registers hold live strings of the machine's heap.
-    let text = unsafe { str_ref(s) };
-    let i = usize::try_from(index).ok()?;
-    text.get(i..)?.chars().next()
-}
-
 fn array_index_error(arr: Raw, index: i64) -> RuntimeError {
     // SAFETY: reference registers hold live arrays.
     let len = unsafe { array_len(arr) };
     RuntimeError::range(format!(
         "index {index} is out of range for an array of length {len}"
-    ))
-}
-
-fn index_error(s: Raw, index: f64) -> RuntimeError {
-    // SAFETY: as above.
-    let len = unsafe { str_ref(s) }.len();
-    RuntimeError::range(format!(
-        "string index {} is out of range for a string of {len} bytes",
-        num::f64_to_string(index)
     ))
 }
 
@@ -2308,10 +2309,7 @@ fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
         ConvOp::BoolToI32 => v,
         ConvOp::RefToBool => (v != 0) as u64,
         // SAFETY: union registers hold 0 or live objects of `heap`.
-        ConvOp::UnionToStr => {
-            let text = unsafe { union_to_string(heap, v) };
-            heap.alloc_str(text)
-        }
+        ConvOp::UnionToStr => unsafe { union_to_str(heap, v) },
         // SAFETY: union registers hold 0 or live objects of `heap`.
         ConvOp::UnionToBool => (unsafe { union_truthy(heap, v) }) as u64,
         ConvOp::I32ToBool => (i32_(v) != 0) as u64,
@@ -2325,14 +2323,13 @@ fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
             (x != 0.0 && !x.is_nan()) as u64
         }
         // SAFETY: string registers hold references from `heap`.
-        ConvOp::StrToBool => (!unsafe { str_ref(v) }.is_empty()) as u64,
-        ConvOp::BoolToStr => heap.alloc_str(if v != 0 { "true" } else { "false" }),
-        // SAFETY: numeric operands only (kinds as in `tsl_mir::concat_kinds`).
-        ConvOp::I32ToStr => unsafe { heap.concat(&[v], 1) },
-        ConvOp::I64ToStr => unsafe { heap.concat(&[v], 2) },
-        ConvOp::F32ToStr => unsafe { heap.concat(&[v], 4) },
-        ConvOp::F64ToStr => unsafe { heap.concat(&[v], 3) },
-        // SAFETY: as above.
-        ConvOp::StrToF64 => num::str_to_f64(unsafe { str_ref(v) }).to_bits(),
+        ConvOp::StrToBool => (unsafe { str_len(v) } != 0) as u64,
+        ConvOp::BoolToStr => heap.prim_string(5, v),
+        ConvOp::I32ToStr => heap.prim_string(1, v),
+        ConvOp::I64ToStr => heap.prim_string(2, v),
+        ConvOp::F32ToStr => heap.prim_string(4, v),
+        ConvOp::F64ToStr => heap.prim_string(3, v),
+        // SAFETY: string registers hold references from `heap`.
+        ConvOp::StrToF64 => num::str_to_f64(&unsafe { str_ref(v) }).to_bits(),
     }
 }

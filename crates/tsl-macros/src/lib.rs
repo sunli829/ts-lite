@@ -264,6 +264,7 @@ fn expand_fn(k: &Tokens, f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tok
                 // SAFETY: the argument is a string of the VM's heap, which
                 // is not collected while the host function runs.
                 let #v = unsafe { #k::__private::str_arg(&mut *__cx, __args[#index]) };
+                let #v: &str = &#v;
             });
         } else {
             types.push(quote_spanned! {ty.span()=> #k::__private::ty::<#ty>() });

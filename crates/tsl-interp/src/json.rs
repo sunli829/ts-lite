@@ -6,7 +6,7 @@ use tsl_bytecode::Program;
 use tsl_mir::ElemKind;
 use tsl_runtime::{
     array_get, array_len, array_prim, dict_get, num, str_ref, ErrorKind, Heap, Intrinsic, Raw,
-    RuntimeError, ValueKind, PRIM_REF,
+    RuntimeError, StrBuilder, Units, ValueKind, PRIM_REF,
 };
 
 use crate::field;
@@ -17,19 +17,21 @@ fn syntax_error(message: String) -> RuntimeError {
     e
 }
 
-fn quote(s: &str, out: &mut String) {
+/// A string as a JSON string literal; unpaired surrogates are escaped.
+fn quote(s: Units<'_>, out: &mut String) {
     out.push('"');
-    for c in s.chars() {
+    for c in char::decode_utf16(s.iter()) {
         match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+            Ok('"') => out.push_str("\\\""),
+            Ok('\\') => out.push_str("\\\\"),
+            Ok('\n') => out.push_str("\\n"),
+            Ok('\r') => out.push_str("\\r"),
+            Ok('\t') => out.push_str("\\t"),
+            Ok('\u{8}') => out.push_str("\\b"),
+            Ok('\u{c}') => out.push_str("\\f"),
+            Ok(c) if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            Ok(c) => out.push(c),
+            Err(e) => out.push_str(&format!("\\u{:04x}", e.unpaired_surrogate())),
         }
     }
     out.push('"');
@@ -117,7 +119,7 @@ impl Writer<'_> {
             let kind = self.heap.kind_of(raw);
             match kind {
                 ValueKind::Null => out.push_str("null"),
-                ValueKind::Str => quote(str_ref(raw), out),
+                ValueKind::Str => quote(self.heap.units(raw), out),
                 ValueKind::Prim(k) => prim(k, field::<u64>(raw, 8), out),
                 ValueKind::Array => {
                     self.enter(raw)?;
@@ -163,8 +165,9 @@ impl Writer<'_> {
                         let keys = self.heap.dict_keys(raw);
                         let vp = tsl_runtime::dict_value_prim(raw);
                         for i in 0..array_len(keys) as i64 {
-                            let k = str_ref(array_get(keys, i).unwrap_or(0)).to_string();
-                            let v = dict_get(raw, &k).unwrap_or(0);
+                            let k = array_get(keys, i).unwrap_or(0);
+                            let v = dict_get(raw, self.heap.units(k)).unwrap_or(0);
+                            let k = str_ref(k).into_owned();
                             let elem = match vp {
                                 0 => ElemKind::F64,
                                 1 => ElemKind::F32,
@@ -205,7 +208,7 @@ impl Writer<'_> {
                             out.push(',');
                         }
                         self.newline(depth + 1, out);
-                        quote(&k, out);
+                        quote(StrBuilder::from(k.as_str()).units(), out);
                         out.push(':');
                         if !self.indent.is_empty() {
                             out.push(' ');
@@ -240,31 +243,39 @@ impl Writer<'_> {
 }
 
 struct Parser<'a, 'h> {
-    s: &'a [u8],
+    s: Units<'a>,
     i: usize,
     heap: &'h mut Heap,
 }
 
 impl Parser<'_, '_> {
+    /// The unit at the position, as a character (surrogates, which only
+    /// occur inside strings, as U+FFFD).
+    fn peek(&self) -> Option<char> {
+        (self.i < self.s.len())
+            .then(|| char::from_u32(self.s.at(self.i) as u32).unwrap_or('\u{fffd}'))
+    }
+
+    fn rest_starts_with(&self, word: &str) -> bool {
+        self.s.starts_with_at(&Units::One(word.as_bytes()), self.i)
+    }
+
     fn ws(&mut self) {
-        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
+        while matches!(self.peek(), Some(' ' | '\t' | '\n' | '\r')) {
             self.i += 1;
         }
     }
 
     fn fail<T>(&self) -> Result<T, RuntimeError> {
-        Err(syntax_error(match self.s.get(self.i) {
-            Some(&c) => format!(
-                "Unexpected token '{}' in JSON at position {}",
-                c as char, self.i
-            ),
+        Err(syntax_error(match self.peek() {
+            Some(c) => format!("Unexpected token '{c}' in JSON at position {}", self.i),
             None => "Unexpected end of JSON input".into(),
         }))
     }
 
-    fn eat(&mut self, c: u8) -> Result<(), RuntimeError> {
+    fn eat(&mut self, c: char) -> Result<(), RuntimeError> {
         self.ws();
-        if self.s.get(self.i) == Some(&c) {
+        if self.peek() == Some(c) {
             self.i += 1;
             Ok(())
         } else {
@@ -272,88 +283,76 @@ impl Parser<'_, '_> {
         }
     }
 
-    fn string(&mut self) -> Result<String, RuntimeError> {
-        self.eat(b'"')?;
-        let mut out: Vec<u8> = Vec::new();
-        loop {
-            let Some(&c) = self.s.get(self.i) else {
+    fn hex4(&mut self) -> Result<u16, RuntimeError> {
+        let mut v = 0u16;
+        for _ in 0..4 {
+            let Some(d) = self.peek().and_then(|c| c.to_digit(16)) else {
                 return self.fail();
             };
+            v = v * 16 + d as u16;
+            self.i += 1;
+        }
+        Ok(v)
+    }
+
+    fn string(&mut self) -> Result<StrBuilder, RuntimeError> {
+        self.eat('"')?;
+        let mut out = StrBuilder::new();
+        loop {
+            let Some(c) = self.peek() else {
+                return self.fail();
+            };
+            let unit = self.s.at(self.i);
             self.i += 1;
             match c {
-                b'"' => break,
-                b'\\' => {
-                    let Some(&e) = self.s.get(self.i) else {
+                '"' => break,
+                '\\' => {
+                    let Some(e) = self.peek() else {
                         return self.fail();
                     };
                     self.i += 1;
-                    match e {
-                        b'"' | b'\\' | b'/' => out.push(e),
-                        b'n' => out.push(b'\n'),
-                        b'r' => out.push(b'\r'),
-                        b't' => out.push(b'\t'),
-                        b'b' => out.push(8),
-                        b'f' => out.push(12),
-                        b'u' => {
-                            let hex = |p: &mut Self| -> Result<u32, RuntimeError> {
-                                let h =
-                                    p.s.get(p.i..p.i + 4)
-                                        .and_then(|h| std::str::from_utf8(h).ok());
-                                let Some(v) = h.and_then(|h| u32::from_str_radix(h, 16).ok())
-                                else {
-                                    return p.fail();
-                                };
-                                p.i += 4;
-                                Ok(v)
-                            };
-                            let mut code = hex(self)?;
-                            // A surrogate pair.
-                            if (0xd800..0xdc00).contains(&code)
-                                && self.s.get(self.i..self.i + 2) == Some(b"\\u")
-                            {
-                                self.i += 2;
-                                let low = hex(self)?;
-                                code = 0x10000
-                                    + ((code - 0xd800) << 10)
-                                    + (low.wrapping_sub(0xdc00) & 0x3ff);
-                            }
-                            let ch = char::from_u32(code).unwrap_or('\u{fffd}');
-                            let mut buf = [0; 4];
-                            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                        }
+                    let u = match e {
+                        '"' | '\\' | '/' => e as u16,
+                        'n' => 0x0A,
+                        'r' => 0x0D,
+                        't' => 0x09,
+                        'b' => 0x08,
+                        'f' => 0x0C,
+                        'u' => self.hex4()?,
                         _ => {
                             self.i -= 1;
                             return self.fail();
                         }
-                    }
+                    };
+                    out.push_unit(u);
                 }
-                c if c < 0x20 => {
+                c if (c as u32) < 0x20 => {
                     self.i -= 1;
                     return self.fail();
                 }
-                c => out.push(c),
+                _ => out.push_unit(unit),
             }
         }
-        String::from_utf8(out).map_err(|_| syntax_error("Invalid UTF-8 in JSON string".into()))
+        Ok(out)
     }
 
     fn value(&mut self) -> Result<Raw, RuntimeError> {
         self.ws();
-        let Some(&c) = self.s.get(self.i) else {
+        let Some(c) = self.peek() else {
             return self.fail();
         };
         match c {
-            b'{' => {
+            '{' => {
                 self.i += 1;
                 let mut keys: Vec<String> = Vec::new();
                 let mut values: Vec<Raw> = Vec::new();
                 self.ws();
-                if self.s.get(self.i) == Some(&b'}') {
+                if self.peek() == Some('}') {
                     self.i += 1;
                 } else {
                     loop {
-                        let k = self.string()?;
-                        self.eat(b':')?;
+                        let k = self.string()?.units().to_string_lossy();
+                        self.eat(':')?;
                         let v = self.value()?;
                         // A repeated key keeps the last value.
                         match keys.iter().position(|x| *x == k) {
@@ -364,9 +363,9 @@ impl Parser<'_, '_> {
                             }
                         }
                         self.ws();
-                        match self.s.get(self.i) {
-                            Some(b',') => self.i += 1,
-                            Some(b'}') => {
+                        match self.peek() {
+                            Some(',') => self.i += 1,
+                            Some('}') => {
                                 self.i += 1;
                                 break;
                             }
@@ -377,19 +376,19 @@ impl Parser<'_, '_> {
                 let names: Vec<&str> = keys.iter().map(String::as_str).collect();
                 Ok(self.heap.alloc_dyn(&names, &values))
             }
-            b'[' => {
+            '[' => {
                 self.i += 1;
                 let mut items: Vec<Raw> = Vec::new();
                 self.ws();
-                if self.s.get(self.i) == Some(&b']') {
+                if self.peek() == Some(']') {
                     self.i += 1;
                 } else {
                     loop {
                         items.push(self.value()?);
                         self.ws();
-                        match self.s.get(self.i) {
-                            Some(b',') => self.i += 1,
-                            Some(b']') => {
+                        match self.peek() {
+                            Some(',') => self.i += 1,
+                            Some(']') => {
                                 self.i += 1;
                                 break;
                             }
@@ -409,30 +408,30 @@ impl Parser<'_, '_> {
                 }
                 Ok(arr)
             }
-            b'"' => {
+            '"' => {
                 let s = self.string()?;
-                Ok(self.heap.alloc_str(s))
+                Ok(self.heap.alloc_built(&s))
             }
-            b't' if self.s[self.i..].starts_with(b"true") => {
+            't' if self.rest_starts_with("true") => {
                 self.i += 4;
                 Ok(self.heap.alloc_prim(5, 1))
             }
-            b'f' if self.s[self.i..].starts_with(b"false") => {
+            'f' if self.rest_starts_with("false") => {
                 self.i += 5;
                 Ok(self.heap.alloc_prim(5, 0))
             }
-            b'n' if self.s[self.i..].starts_with(b"null") => {
+            'n' if self.rest_starts_with("null") => {
                 self.i += 4;
                 Ok(0)
             }
-            b'-' | b'0'..=b'9' => {
+            '-' | '0'..='9' => {
                 let start = self.i;
-                if self.s[self.i] == b'-' {
+                if c == '-' {
                     self.i += 1;
                 }
                 let digits = |p: &mut Self| {
                     let st = p.i;
-                    while p.i < p.s.len() && p.s[p.i].is_ascii_digit() {
+                    while p.peek().is_some_and(|c| c.is_ascii_digit()) {
                         p.i += 1;
                     }
                     p.i > st
@@ -440,22 +439,22 @@ impl Parser<'_, '_> {
                 if !digits(self) {
                     return self.fail();
                 }
-                if self.s.get(self.i) == Some(&b'.') {
+                if self.peek() == Some('.') {
                     self.i += 1;
                     if !digits(self) {
                         return self.fail();
                     }
                 }
-                if matches!(self.s.get(self.i), Some(b'e' | b'E')) {
+                if matches!(self.peek(), Some('e' | 'E')) {
                     self.i += 1;
-                    if matches!(self.s.get(self.i), Some(b'+' | b'-')) {
+                    if matches!(self.peek(), Some('+' | '-')) {
                         self.i += 1;
                     }
                     if !digits(self) {
                         return self.fail();
                     }
                 }
-                let text = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("0");
+                let text = self.s.slice(start, self.i).to_string_lossy();
                 let x: f64 = text.parse().unwrap_or(f64::NAN);
                 Ok(self.heap.alloc_prim(0, x.to_bits()))
             }
@@ -481,9 +480,12 @@ pub(crate) unsafe fn program_intrinsic(
         Some(match op {
             Intrinsic::JsonStringify => {
                 // The indent: a number of spaces (at most 10) or a string
-                // (its first 10 characters).
+                // (its first 10 units).
                 let indent = match heap.kind_of(a[1]) {
-                    ValueKind::Str => str_ref(a[1]).chars().take(10).collect(),
+                    ValueKind::Str => {
+                        let u = heap.units(a[1]);
+                        u.slice(0, u.len().min(10)).to_string_lossy()
+                    }
                     ValueKind::Prim(k) if k <= 4 => {
                         let mut s = String::new();
                         prim(k, field::<u64>(a[1], 8), &mut s);
@@ -508,9 +510,8 @@ pub(crate) unsafe fn program_intrinsic(
                 }
             }
             Intrinsic::JsonParse => {
-                let text = str_ref(a[0]).as_bytes().to_vec();
                 let mut p = Parser {
-                    s: &text,
+                    s: heap.units(a[0]),
                     i: 0,
                     heap: &mut *heap,
                 };

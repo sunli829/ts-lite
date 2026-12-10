@@ -1,14 +1,16 @@
 //! String and number functions of the standard library (S2), called
 //! through [`Heap::intrinsic`] by the interpreter and native code.
 //!
-//! Strings are UTF-8 and indices count bytes (as `length` and `s[i]` do);
-//! an index inside a character is moved back to its start.
+//! Strings are sequences of UTF-16 code units (see [`crate::string`]);
+//! lengths and indices count units, as in JavaScript.
 
 use tsl_hir::Intrinsic;
 
 use crate::{
     array::{ElemLayout, PRIM_REF},
-    num, str_ref, Heap, Raw, RuntimeError,
+    num, str_ref,
+    string::MAX_LENGTH,
+    Heap, Raw, RuntimeError, StrBuilder, Units,
 };
 
 /// Where `console.log` / `console.error` write (host data of the VM; when
@@ -26,10 +28,19 @@ fn ret_f(x: f64) -> Raw {
     x.to_bits()
 }
 
-/// ECMAScript `ToIntegerOrInfinity` of an index, clamped to `0..=len`
-/// (negative values count from the end when `from_end`).
+/// ECMAScript `ToIntegerOrInfinity` (absent arguments are passed as NaN).
+fn integer(x: f64) -> f64 {
+    if x.is_nan() {
+        0.0
+    } else {
+        x.trunc()
+    }
+}
+
+/// An index clamped to `0..=len` (negative values count from the end when
+/// `from_end`).
 fn clamp_index(x: f64, len: usize, from_end: bool) -> usize {
-    let x = if x.is_nan() { 0.0 } else { x.trunc() };
+    let x = integer(x);
     let x = if from_end && x < 0.0 {
         len as f64 + x
     } else {
@@ -38,21 +49,25 @@ fn clamp_index(x: f64, len: usize, from_end: bool) -> usize {
     x.clamp(0.0, len as f64) as usize
 }
 
-/// The start of the character containing byte `i`.
-fn boundary(s: &str, mut i: usize) -> usize {
-    while i < s.len() && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
-/// `undefined` arguments are passed as NaN; for optional end indices.
+/// [`clamp_index`] of an optional argument (`default` when absent).
 fn opt(x: f64, default: usize, len: usize, from_end: bool) -> usize {
     if x.is_nan() {
         default
     } else {
         clamp_index(x, len, from_end)
     }
+}
+
+/// The unit index `x` names, if in bounds (negative values count from the
+/// end when `from_end`).
+fn unit_index(x: f64, len: usize, from_end: bool) -> Option<usize> {
+    let x = integer(x);
+    let i = if from_end && x < 0.0 {
+        len as f64 + x
+    } else {
+        x
+    };
+    (i >= 0.0 && i < len as f64).then_some(i as usize)
 }
 
 /// A 64-bit mix (splitmix64's finalizer), folded to `i32`.
@@ -77,18 +92,130 @@ fn hash_num(x: f64) -> Raw {
     mix(x.to_bits())
 }
 
-fn hash_str(s: &str) -> Raw {
-    // FNV-1a.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    mix(h)
+/// ECMAScript `WhiteSpace` and `LineTerminator` (all in the BMP).
+fn is_space(u: u16) -> bool {
+    matches!(
+        u,
+        0x09..=0x0D
+            | 0x20
+            | 0xA0
+            | 0x1680
+            | 0x2000..=0x200A
+            | 0x2028
+            | 0x2029
+            | 0x202F
+            | 0x205F
+            | 0x3000
+            | 0xFEFF
+    )
 }
 
-fn js_whitespace(c: char) -> bool {
-    c.is_whitespace() || c == '\u{feff}'
+/// The range of `u` without leading (`start`) and trailing (`end`) white
+/// space.
+fn trim_range(u: Units<'_>, start: bool, end: bool) -> (usize, usize) {
+    let (mut a, mut b) = (0, u.len());
+    while start && a < b && is_space(u.at(a)) {
+        a += 1;
+    }
+    while end && b > a && is_space(u.at(b - 1)) {
+        b -= 1;
+    }
+    (a, b)
+}
+
+/// The ASCII text after leading white space, up to the first other unit
+/// (what `parseInt` / `parseFloat` read).
+fn numeric_prefix(u: Units<'_>) -> String {
+    let (a, b) = trim_range(u, true, false);
+    u.slice(a, b)
+        .iter()
+        .take_while(|&c| c < 0x80)
+        .map(|c| c as u8 as char)
+        .collect()
+}
+
+/// `toUpperCase` / `toLowerCase`: full Unicode case mapping; unpaired
+/// surrogates have no case and are kept.
+fn change_case(u: Units<'_>, upper: bool) -> StrBuilder {
+    let map = |s: &str| {
+        if upper {
+            s.to_uppercase()
+        } else {
+            s.to_lowercase()
+        }
+    };
+    let mut out = StrBuilder::new();
+    if let Units::One(b) = u {
+        if b.is_ascii() {
+            for &c in b {
+                let c = if upper {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                };
+                out.push_unit(c as u16);
+            }
+            return out;
+        }
+    }
+    let mut run = String::new();
+    for c in char::decode_utf16(u.iter()) {
+        match c {
+            Ok(c) => run.push(c),
+            Err(e) => {
+                out.push_str(&map(&run));
+                run.clear();
+                out.push_unit(e.unpaired_surrogate());
+            }
+        }
+    }
+    out.push_str(&map(&run));
+    out
+}
+
+/// `padStart` / `padEnd` of `u` to `target` units (more than its length)
+/// with a non-empty `fill`.
+fn pad(u: Units<'_>, target: usize, fill: Units<'_>, start: bool) -> StrBuilder {
+    let mut out = StrBuilder::new();
+    if !start {
+        out.push_units(u);
+    }
+    let mut need = target - u.len();
+    while need > 0 {
+        let k = need.min(fill.len());
+        out.push_units(fill.slice(0, k));
+        need -= k;
+    }
+    if start {
+        out.push_units(u);
+    }
+    out
+}
+
+/// Appends the replacement for a match of `len` units at `pos` of `t`
+/// (ECMAScript `GetSubstitution` without captures: `$$`, `$&`, `` $` ``
+/// and `$'`).
+fn substitute(out: &mut StrBuilder, t: Units<'_>, pos: usize, len: usize, rep: Units<'_>) {
+    let mut i = 0;
+    while i < rep.len() {
+        let c = rep.at(i);
+        if c == b'$' as u16 && i + 1 < rep.len() {
+            let part = match rep.at(i + 1) {
+                0x24 => Some(Units::One(b"$")),
+                0x26 => Some(t.slice(pos, pos + len)),
+                0x60 => Some(t.slice(0, pos)),
+                0x27 => Some(t.slice(pos + len, t.len())),
+                _ => None,
+            };
+            if let Some(part) = part {
+                out.push_units(part);
+                i += 2;
+                continue;
+            }
+        }
+        out.push_unit(c);
+        i += 1;
+    }
 }
 
 /// `n` in `radix`, as JavaScript's `Number.prototype.toString(radix)`.
@@ -175,7 +302,6 @@ fn to_fixed(x: f64, digits: usize) -> String {
 }
 
 fn parse_int(s: &str, radix: f64) -> f64 {
-    let s = s.trim_start_matches(js_whitespace);
     let (neg, mut s) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),
         Some(b'+') => (false, &s[1..]),
@@ -216,7 +342,6 @@ fn parse_int(s: &str, radix: f64) -> f64 {
 }
 
 fn parse_float(s: &str) -> f64 {
-    let s = s.trim_start_matches(js_whitespace);
     let b = s.as_bytes();
     let mut i = 0;
     if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
@@ -265,43 +390,52 @@ fn parse_float(s: &str) -> f64 {
     s[..i].parse::<f64>().unwrap_or(f64::NAN)
 }
 
-fn pad(s: &str, len: f64, fill: &str, start: bool) -> String {
-    let target = if len.is_nan() {
-        0
-    } else {
-        len.clamp(0.0, 1e9) as usize
-    };
-    if target <= s.len() || fill.is_empty() {
-        return s.to_string();
-    }
-    let need = target - s.len();
-    let mut padding = String::with_capacity(need);
-    while padding.len() < need {
-        padding.push_str(fill);
-    }
-    let cut = boundary(&padding, need);
-    padding.truncate(cut);
-    if start {
-        padding + s
-    } else {
-        s.to_string() + &padding
-    }
+fn length_error() -> RuntimeError {
+    RuntimeError::range("Invalid string length")
 }
 
 impl Heap {
-    fn str_array(&mut self, parts: Vec<String>) -> Raw {
+    fn str_array(&mut self, parts: &[Raw]) -> Raw {
         let layout = ElemLayout {
             size: 8,
             is_ref: true,
             prim: PRIM_REF,
         };
         let arr = self.alloc_array(layout, parts.len() as u32);
-        for (i, p) in parts.into_iter().enumerate() {
-            let s = self.alloc_str(p);
+        for (i, &p) in parts.iter().enumerate() {
             // SAFETY: `arr` was just allocated with this many elements.
-            unsafe { crate::array::array_set(arr, i as i64, s) };
+            unsafe { crate::array::array_set(arr, i as i64, p) };
         }
         arr
+    }
+
+    /// `s.split(sep, limit)` with a string separator and `limit > 0`: the
+    /// pieces (an empty separator splits every code unit).
+    ///
+    /// # Safety
+    ///
+    /// `s` and `sep` must be live strings.
+    unsafe fn split(&mut self, s: Raw, sep: Raw, limit: usize) -> Vec<Raw> {
+        // SAFETY: guaranteed by the caller (no collection happens here).
+        unsafe {
+            let (t, sep) = (self.units(s), self.units(sep));
+            if sep.is_empty() {
+                return (0..t.len().min(limit))
+                    .map(|i| self.unit_string(t.at(i)))
+                    .collect();
+            }
+            let mut parts = Vec::new();
+            let mut at = 0;
+            while parts.len() < limit {
+                let end = t.index_of(&sep, at);
+                parts.push(self.substring(s, at, end.unwrap_or(t.len())));
+                match end {
+                    Some(p) => at = p + sep.len(),
+                    None => break,
+                }
+            }
+            parts
+        }
     }
 
     /// Runs a standard library function. Numbers are passed and returned
@@ -319,259 +453,242 @@ impl Heap {
         console: Option<&mut Console>,
     ) -> Result<Raw, RuntimeError> {
         use Intrinsic as I;
-        // SAFETY: guaranteed by the caller.
-        let s = |i: usize| unsafe { str_ref(a[i]) };
-        Ok(match op {
-            I::StrCharAt => {
-                let t = s(0);
-                let i = f(a[1]);
-                let i = if i.is_nan() { 0.0 } else { i.trunc() };
-                let piece = if i >= 0.0 && (i as usize) < t.len() && t.is_char_boundary(i as usize)
-                {
-                    t[i as usize..]
-                        .chars()
-                        .next()
-                        .map(String::from)
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                self.alloc_str(piece)
-            }
-            I::StrCharCodeAt | I::StrCodePointAt => {
-                let t = s(0);
-                let i = f(a[1]);
-                let i = if i.is_nan() { 0.0 } else { i.trunc() };
-                let r = if i < 0.0 || i as usize >= t.len() {
-                    f64::NAN
-                } else if op == I::StrCharCodeAt {
-                    t.as_bytes()[i as usize] as f64
-                } else if t.is_char_boundary(i as usize) {
-                    t[i as usize..]
-                        .chars()
-                        .next()
-                        .map_or(f64::NAN, |c| c as u32 as f64)
-                } else {
-                    f64::NAN
-                };
-                ret_f(r)
-            }
-            I::StrAt => {
-                let t = s(0);
-                let x = f(a[1]);
-                let x = if x.is_nan() { 0.0 } else { x.trunc() };
-                let i = if x < 0.0 { t.len() as f64 + x } else { x };
-                if i < 0.0 || i as usize >= t.len() {
-                    0
-                } else {
-                    let i = boundary(t, i as usize);
-                    let c = t[i..].chars().next().map(String::from).unwrap_or_default();
-                    self.alloc_str(c)
-                }
-            }
-            I::StrIndexOf | I::StrIncludes => {
-                let (t, sub) = (s(0), s(1));
-                let from = boundary(t, opt(f(a[2]), 0, t.len(), false));
-                let found = t[from..].find(sub).map(|p| (p + from) as i64);
-                if op == I::StrIncludes {
-                    found.is_some() as Raw
-                } else {
-                    ret_f(found.unwrap_or(-1) as f64)
-                }
-            }
-            I::StrLastIndexOf => {
-                let (t, sub) = (s(0), s(1));
-                let from = opt(f(a[2]), t.len(), t.len(), false);
-                let end = boundary(t, (from + sub.len()).min(t.len()));
-                ret_f(t[..end].rfind(sub).map(|p| p as i64).unwrap_or(-1) as f64)
-            }
-            I::StrStartsWith => {
-                let (t, sub) = (s(0), s(1));
-                let at = boundary(t, opt(f(a[2]), 0, t.len(), false));
-                t[at..].starts_with(sub) as Raw
-            }
-            I::StrEndsWith => {
-                let (t, sub) = (s(0), s(1));
-                let end = boundary(t, opt(f(a[2]), t.len(), t.len(), false));
-                t[..end].ends_with(sub) as Raw
-            }
-            I::StrSlice => {
-                let t = s(0);
-                let start = boundary(t, clamp_index(f(a[1]), t.len(), true));
-                let end = boundary(t, opt(f(a[2]), t.len(), t.len(), true));
-                let piece = if start < end { &t[start..end] } else { "" };
-                let piece = piece.to_string();
-                self.alloc_str(piece)
-            }
-            I::StrSubstring => {
-                let t = s(0);
-                let x = boundary(t, clamp_index(f(a[1]), t.len(), false));
-                let y = boundary(t, opt(f(a[2]), t.len(), t.len(), false));
-                let piece = t[x.min(y)..x.max(y)].to_string();
-                self.alloc_str(piece)
-            }
-            I::StrUpper => {
-                let r = s(0).to_uppercase();
-                self.alloc_str(r)
-            }
-            I::StrLower => {
-                let r = s(0).to_lowercase();
-                self.alloc_str(r)
-            }
-            I::StrTrim => {
-                let r = s(0).trim_matches(js_whitespace).to_string();
-                self.alloc_str(r)
-            }
-            I::StrTrimStart => {
-                let r = s(0).trim_start_matches(js_whitespace).to_string();
-                self.alloc_str(r)
-            }
-            I::StrTrimEnd => {
-                let r = s(0).trim_end_matches(js_whitespace).to_string();
-                self.alloc_str(r)
-            }
-            I::StrPadStart | I::StrPadEnd => {
-                let fill = if a[2] == 0 { " " } else { s(2) };
-                let r = pad(s(0), f(a[1]), fill, op == I::StrPadStart);
-                self.alloc_str(r)
-            }
-            I::StrRepeat => {
-                let n = f(a[1]);
-                let n = if n.is_nan() { 0.0 } else { n.trunc() };
-                if n < 0.0 || n.is_infinite() {
-                    return Err(RuntimeError::range(format!("Invalid count value: {n}")));
-                }
-                let t = s(0);
-                if (t.len() as f64) * n > (1u64 << 30) as f64 {
-                    return Err(RuntimeError::range("Invalid string length"));
-                }
-                let r = t.repeat(n as usize);
-                self.alloc_str(r)
-            }
-            I::StrSplit => {
-                let t = s(0);
-                let limit = f(a[2]);
-                let limit = if limit.is_nan() {
-                    u32::MAX as usize
-                } else {
-                    num::f64_to_i64(limit) as u32 as usize
-                };
-                let parts: Vec<String> = if a[1] == 0 {
-                    vec![t.to_string()]
-                } else {
-                    let sep = s(1);
-                    if sep.is_empty() {
-                        t.chars().map(String::from).collect()
-                    } else {
-                        t.split(sep).map(String::from).collect()
+        // SAFETY: guaranteed by the caller (no collection happens here, so
+        // the units stay valid).
+        unsafe {
+            Ok(match op {
+                I::StrCharAt => {
+                    let t = self.units(a[0]);
+                    match unit_index(f(a[1]), t.len(), false) {
+                        Some(i) => self.unit_string(t.at(i)),
+                        None => self.empty_string(),
                     }
-                };
-                let parts = parts.into_iter().take(limit).collect();
-                self.str_array(parts)
-            }
-            I::StrReplace | I::StrReplaceAll => {
-                let (t, from, to) = (s(0), s(1), s(2));
-                let r = if op == I::StrReplace {
-                    t.replacen(from, to, 1)
-                } else if from.is_empty() {
-                    // Between every character, and at both ends.
-                    let mut out = String::from(to);
-                    for c in t.chars() {
-                        out.push(c);
-                        out.push_str(to);
+                }
+                I::StrAt => {
+                    let t = self.units(a[0]);
+                    match unit_index(f(a[1]), t.len(), true) {
+                        Some(i) => self.unit_string(t.at(i)),
+                        None => 0,
                     }
-                    out
-                } else {
-                    t.replace(from, to)
-                };
-                self.alloc_str(r)
-            }
-            I::StrCompare => {
-                let c = s(0).cmp(s(1)) as i8;
-                ret_f(c as f64)
-            }
-            I::StrFromCode => {
-                let x = f(a[0]);
-                let code = if x.is_nan() {
-                    0
-                } else {
-                    num::f64_to_i64(x) as u32
-                };
-                let c = char::from_u32(code).unwrap_or('\u{fffd}');
-                self.alloc_str(c.to_string())
-            }
-            I::NumToString => {
-                let r = f(a[1]);
-                let radix = if r.is_nan() { 10 } else { num::f64_to_i32(r) };
-                if !(2..=36).contains(&radix) {
-                    return Err(RuntimeError::range(
-                        "toString() radix must be between 2 and 36",
-                    ));
                 }
-                let text = to_radix(f(a[0]), radix as u32);
-                self.alloc_str(text)
-            }
-            I::NumToFixed => {
-                let d = f(a[1]);
-                let d = if d.is_nan() { 0.0 } else { d.trunc() };
-                if !(0.0..=100.0).contains(&d) {
-                    return Err(RuntimeError::range(
-                        "toFixed() digits argument must be between 0 and 100",
-                    ));
-                }
-                let text = to_fixed(f(a[0]), d as usize);
-                self.alloc_str(text)
-            }
-            I::ParseInt => ret_f(parse_int(s(0), f(a[1]))),
-            I::ParseFloat => ret_f(parse_float(s(0))),
-            I::HashNum => hash_num(f(a[0])),
-            I::HashStr => hash_str(s(0)),
-            I::HashRef => mix(a[0]),
-            I::HashValue => match self.kind_of(a[0]) {
-                crate::ValueKind::Null => 0,
-                crate::ValueKind::Str => hash_str(s(0)),
-                crate::ValueKind::Prim(k) => {
-                    let raw = *((a[0] as *const u8).add(8) as *const Raw);
-                    let x = match k {
-                        0 => f64::from_bits(raw),
-                        1 => f32::from_bits(raw as u32) as f64,
-                        2 => raw as u32 as i32 as f64,
-                        3 => raw as i64 as f64,
-                        4 => (raw as u8) as f64,
-                        _ => return Ok(mix(raw & 1)),
+                I::StrCharCodeAt | I::StrCodePointAt => {
+                    let t = self.units(a[0]);
+                    let r = match unit_index(f(a[1]), t.len(), false) {
+                        None => f64::NAN,
+                        Some(i) if op == I::StrCharCodeAt => t.at(i) as f64,
+                        Some(i) => t.code_point_at(i).0 as f64,
                     };
-                    hash_num(x)
+                    ret_f(r)
                 }
-                _ => mix(a[0]),
-            },
-            I::JsonStringify | I::JsonParse | I::AnyKeys | I::Inspect => {
-                return Err(RuntimeError::new(
-                    crate::ErrorKind::InternalError,
-                    "a program intrinsic reached the heap",
-                ));
-            }
-            I::DateNow => {
-                let ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as f64)
-                    .unwrap_or(0.0);
-                ret_f(ms)
-            }
-            I::PerfNow => {
-                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                let start = *START.get_or_init(std::time::Instant::now);
-                ret_f(start.elapsed().as_secs_f64() * 1000.0)
-            }
-            I::ConsoleLog | I::ConsoleError => {
-                let text = s(0);
-                let err = op == I::ConsoleError;
-                match console {
-                    Some(c) => (c.0)(err, text),
-                    None if err => eprintln!("{text}"),
-                    None => println!("{text}"),
+                I::StrIndexOf | I::StrIncludes => {
+                    let (t, pat) = (self.units(a[0]), self.units(a[1]));
+                    let from = opt(f(a[2]), 0, t.len(), false);
+                    let found = t.index_of(&pat, from);
+                    if op == I::StrIncludes {
+                        found.is_some() as Raw
+                    } else {
+                        ret_f(found.map_or(-1.0, |p| p as f64))
+                    }
                 }
-                0
-            }
-        })
+                I::StrLastIndexOf => {
+                    let (t, pat) = (self.units(a[0]), self.units(a[1]));
+                    let from = opt(f(a[2]), t.len(), t.len(), false);
+                    ret_f(t.last_index_of(&pat, from).map_or(-1.0, |p| p as f64))
+                }
+                I::StrStartsWith => {
+                    let (t, pat) = (self.units(a[0]), self.units(a[1]));
+                    let at = opt(f(a[2]), 0, t.len(), false);
+                    t.starts_with_at(&pat, at) as Raw
+                }
+                I::StrEndsWith => {
+                    let (t, pat) = (self.units(a[0]), self.units(a[1]));
+                    let end = opt(f(a[2]), t.len(), t.len(), false);
+                    (pat.len() <= end && t.starts_with_at(&pat, end - pat.len())) as Raw
+                }
+                I::StrSlice => {
+                    let len = crate::str_len(a[0]);
+                    let start = clamp_index(f(a[1]), len, true);
+                    let end = opt(f(a[2]), len, len, true);
+                    self.substring(a[0], start, end.max(start))
+                }
+                I::StrSubstring => {
+                    let len = crate::str_len(a[0]);
+                    let x = clamp_index(f(a[1]), len, false);
+                    let y = opt(f(a[2]), len, len, false);
+                    self.substring(a[0], x.min(y), x.max(y))
+                }
+                I::StrUpper | I::StrLower => {
+                    let r = change_case(self.units(a[0]), op == I::StrUpper);
+                    self.alloc_built(&r)
+                }
+                I::StrTrim | I::StrTrimStart | I::StrTrimEnd => {
+                    let t = self.units(a[0]);
+                    let (x, y) = trim_range(t, op != I::StrTrimEnd, op != I::StrTrimStart);
+                    self.substring(a[0], x, y)
+                }
+                I::StrPadStart | I::StrPadEnd => {
+                    let t = self.units(a[0]);
+                    let target = integer(f(a[1]));
+                    let fill = if a[2] == 0 {
+                        Units::One(b" ")
+                    } else {
+                        self.units(a[2])
+                    };
+                    if target <= t.len() as f64 || fill.is_empty() {
+                        a[0]
+                    } else if target > MAX_LENGTH as f64 {
+                        return Err(length_error());
+                    } else {
+                        let r = pad(t, target as usize, fill, op == I::StrPadStart);
+                        self.alloc_built(&r)
+                    }
+                }
+                I::StrRepeat => {
+                    let n = integer(f(a[1]));
+                    if n < 0.0 || n.is_infinite() {
+                        let n = num::f64_to_string(n);
+                        return Err(RuntimeError::range(format!("Invalid count value: {n}")));
+                    }
+                    let t = self.units(a[0]);
+                    if t.len() as f64 * n > MAX_LENGTH as f64 {
+                        return Err(length_error());
+                    }
+                    let mut out = StrBuilder::new();
+                    for _ in 0..n as usize {
+                        out.push_units(t);
+                    }
+                    self.alloc_built(&out)
+                }
+                I::StrSplit => {
+                    let limit = f(a[2]);
+                    let limit = if limit.is_nan() {
+                        u32::MAX as usize
+                    } else {
+                        num::f64_to_i64(limit) as u32 as usize
+                    };
+                    let parts = if limit == 0 {
+                        Vec::new()
+                    } else if a[1] == 0 {
+                        vec![a[0]]
+                    } else {
+                        self.split(a[0], a[1], limit)
+                    };
+                    self.str_array(&parts)
+                }
+                I::StrReplace | I::StrReplaceAll => {
+                    let (t, pat, rep) = (self.units(a[0]), self.units(a[1]), self.units(a[2]));
+                    let mut found = t.index_of(&pat, 0);
+                    if found.is_none() {
+                        return Ok(a[0]);
+                    }
+                    let mut out = StrBuilder::new();
+                    let mut last = 0;
+                    while let Some(p) = found {
+                        out.push_units(t.slice(last, p));
+                        substitute(&mut out, t, p, pat.len(), rep);
+                        last = p + pat.len();
+                        // An empty pattern matches between every unit.
+                        found = if op == I::StrReplaceAll {
+                            t.index_of(&pat, p + pat.len().max(1))
+                        } else {
+                            None
+                        };
+                    }
+                    out.push_units(t.slice(last, t.len()));
+                    if out.len() > MAX_LENGTH {
+                        return Err(length_error());
+                    }
+                    self.alloc_built(&out)
+                }
+                I::StrCompare => {
+                    let c = self.units(a[0]).cmp_units(&self.units(a[1])) as i8;
+                    ret_f(c as f64)
+                }
+                I::StrFromCharCode => self.unit_string(num::f64_to_i32(f(a[0])) as u16),
+                I::StrFromCodePoint => {
+                    let x = f(a[0]);
+                    if !(0.0..=0x10FFFF as f64).contains(&x) || x.trunc() != x {
+                        let x = num::f64_to_string(x);
+                        return Err(RuntimeError::range(format!("Invalid code point {x}")));
+                    }
+                    let mut out = StrBuilder::new();
+                    out.push_code_point(x as u32);
+                    self.alloc_built(&out)
+                }
+                I::NumToString => {
+                    let r = f(a[1]);
+                    let radix = if r.is_nan() { 10 } else { num::f64_to_i32(r) };
+                    if !(2..=36).contains(&radix) {
+                        return Err(RuntimeError::range(
+                            "toString() radix argument must be between 2 and 36",
+                        ));
+                    }
+                    let text = to_radix(f(a[0]), radix as u32);
+                    self.alloc_str(text)
+                }
+                I::NumToFixed => {
+                    let d = f(a[1]);
+                    let d = if d.is_nan() { 0.0 } else { d.trunc() };
+                    if !(0.0..=100.0).contains(&d) {
+                        return Err(RuntimeError::range(
+                            "toFixed() digits argument must be between 0 and 100",
+                        ));
+                    }
+                    let text = to_fixed(f(a[0]), d as usize);
+                    self.alloc_str(text)
+                }
+                I::ParseInt => ret_f(parse_int(&numeric_prefix(self.units(a[0])), f(a[1]))),
+                I::ParseFloat => ret_f(parse_float(&numeric_prefix(self.units(a[0])))),
+                I::HashNum => hash_num(f(a[0])),
+                I::HashStr => mix(self.units(a[0]).hash()),
+                I::HashRef => mix(a[0]),
+                I::HashValue => match self.kind_of(a[0]) {
+                    crate::ValueKind::Null => 0,
+                    crate::ValueKind::Str => mix(self.units(a[0]).hash()),
+                    crate::ValueKind::Prim(k) => {
+                        let raw = *((a[0] as *const u8).add(8) as *const Raw);
+                        let x = match k {
+                            0 => f64::from_bits(raw),
+                            1 => f32::from_bits(raw as u32) as f64,
+                            2 => raw as u32 as i32 as f64,
+                            3 => raw as i64 as f64,
+                            4 => (raw as u8) as f64,
+                            _ => return Ok(mix(raw & 1)),
+                        };
+                        hash_num(x)
+                    }
+                    _ => mix(a[0]),
+                },
+                I::JsonStringify | I::JsonParse | I::AnyKeys | I::Inspect => {
+                    return Err(RuntimeError::new(
+                        crate::ErrorKind::InternalError,
+                        "a program intrinsic reached the heap",
+                    ));
+                }
+                I::DateNow => {
+                    let ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as f64)
+                        .unwrap_or(0.0);
+                    ret_f(ms)
+                }
+                I::PerfNow => {
+                    static START: std::sync::OnceLock<std::time::Instant> =
+                        std::sync::OnceLock::new();
+                    let start = *START.get_or_init(std::time::Instant::now);
+                    ret_f(start.elapsed().as_secs_f64() * 1000.0)
+                }
+                I::ConsoleLog | I::ConsoleError => {
+                    let text = str_ref(a[0]);
+                    let err = op == I::ConsoleError;
+                    match console {
+                        Some(c) => (c.0)(err, &text),
+                        None if err => eprintln!("{text}"),
+                        None => println!("{text}"),
+                    }
+                    0
+                }
+            })
+        }
     }
 }

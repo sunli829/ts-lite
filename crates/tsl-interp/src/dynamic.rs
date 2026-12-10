@@ -7,11 +7,11 @@
 use tsl_bytecode::Program;
 use tsl_mir::{CastTarget, DynParam, ElemKind};
 use tsl_runtime::{
-    array_get, array_len, array_prim, array_set, num, str_ref, ErrorKind, Heap, Raw, RuntimeError,
-    ValueKind, PRIM_REF,
+    array_get, array_len, array_prim, array_set, num, str_len, str_ref, ErrorKind, Heap, Raw,
+    RuntimeError, ValueKind, PRIM_REF,
 };
 
-use crate::{field, instance_of, prim_index, union_to_string};
+use crate::{field, instance_of, prim_index, union_to_str, union_to_string};
 
 /// A primitive's value as a number.
 pub(crate) fn to_f64(kind: u8, raw: Raw) -> f64 {
@@ -292,7 +292,7 @@ pub(crate) unsafe fn dyn_get(
         )),
         // SAFETY: strings and arrays of the heap.
         ValueKind::Str if name == "length" => {
-            let n = unsafe { str_ref(obj) }.len();
+            let n = unsafe { str_len(obj) };
             Ok(number(heap, n as f64))
         }
         ValueKind::Array if name == "length" => {
@@ -329,13 +329,13 @@ pub(crate) unsafe fn dyn_get(
 /// # Safety
 ///
 /// Both must be 0 or live objects of `heap`.
-pub(crate) unsafe fn dyn_add(heap: &mut Heap, a: Raw, b: Raw) -> Raw {
+pub(crate) unsafe fn dyn_add(heap: &mut Heap, a: Raw, b: Raw) -> Result<Raw, RuntimeError> {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let (ka, kb) = (heap.kind_of(a), heap.kind_of(b));
         if ka == ValueKind::Str || kb == ValueKind::Str {
-            let text = union_to_string(heap, a) + &union_to_string(heap, b);
-            return heap.alloc_str(text);
+            let (sa, sb) = (union_to_str(heap, a), union_to_str(heap, b));
+            return heap.str_concat(sa, sb);
         }
         let number = |k: ValueKind, v: Raw| match k {
             ValueKind::Null => 0.0,
@@ -343,7 +343,7 @@ pub(crate) unsafe fn dyn_add(heap: &mut Heap, a: Raw, b: Raw) -> Raw {
             _ => f64::NAN,
         };
         let x = number(ka, a) + number(kb, b);
-        heap.alloc_prim(0, x.to_bits())
+        Ok(heap.alloc_prim(0, x.to_bits()))
     }
 }
 
@@ -476,7 +476,7 @@ pub(crate) unsafe fn dyn_index(
     unsafe {
         // `obj["name"]`: a property, as `obj.name`.
         if heap.kind_of(i) == ValueKind::Str {
-            let name = str_ref(i).to_string();
+            let name = str_ref(i);
             return dyn_get(heap, prog, first_class, obj, &name, NO_IC);
         }
         let kind = heap.kind_of(obj);
@@ -515,7 +515,7 @@ pub(crate) unsafe fn dyn_set_index(
     // SAFETY: guaranteed by the caller.
     unsafe {
         if heap.kind_of(i) == ValueKind::Str {
-            let name = str_ref(i).to_string();
+            let name = str_ref(i);
             return dyn_set(heap, prog, first_class, obj, &name, v, NO_IC);
         }
         let kind = heap.kind_of(obj);
@@ -562,7 +562,7 @@ pub(crate) fn dict_new(
     for (k, v) in keys.iter().zip(values) {
         // SAFETY: a new dictionary; `k` is a live string; `v` a value of
         // the value type.
-        unsafe { heap.dict_set(d, *k, str_ref(*k), *v) };
+        unsafe { heap.dict_set(d, *k, *v) };
     }
     d
 }
@@ -575,7 +575,7 @@ pub(crate) fn dict_new(
 pub(crate) unsafe fn dict_get(heap: &mut Heap, d: Raw, key: Raw) -> Raw {
     // SAFETY: guaranteed by the caller.
     unsafe {
-        match tsl_runtime::dict_get(d, str_ref(key)) {
+        match tsl_runtime::dict_get(d, heap.units(key)) {
             None => 0,
             Some(v) => match tsl_runtime::dict_value_prim(d) {
                 PRIM_REF => v,
@@ -593,7 +593,7 @@ pub(crate) unsafe fn dict_get(heap: &mut Heap, d: Raw, key: Raw) -> Raw {
 /// the value type.
 pub(crate) unsafe fn dict_set(heap: &mut Heap, d: Raw, key: Raw, v: Raw) {
     // SAFETY: guaranteed by the caller.
-    unsafe { heap.dict_set(d, key, str_ref(key), v) }
+    unsafe { heap.dict_set(d, key, v) }
 }
 
 /// A thrown value as an error object: `Error` instances as they are, other

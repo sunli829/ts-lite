@@ -119,7 +119,7 @@ fn run_with(path: &Path, config: VmConfig) -> String {
     let mut vm = Vm::with_config(config);
     vm.register_fn("print", &[Type::Str], Type::Void, move |cx, args| {
         let mut o = sink.borrow_mut();
-        o.push_str(cx.str(args[0]));
+        o.push_str(&cx.str(args[0]));
         o.push('\n');
         Ok(0)
     })

@@ -1,0 +1,788 @@
+//! Strings (compatibility stage C2), represented as in V8:
+//!
+//! - **one-byte** sequential strings: every code unit is at most `0xFF`
+//!   (Latin-1, which includes ASCII), stored one byte per unit;
+//! - **two-byte** sequential strings: UTF-16 code units;
+//! - **cons** strings: the concatenation of two strings (`a + b` of 13 or more
+//!   units), flattened into a sequential string the first time their units are
+//!   needed (the cons then points to the flat string);
+//! - **sliced** strings: a view of 13 or more units into a sequential string
+//!   (`slice`, `substring`, ...).
+//!
+//! Lengths and indices count UTF-16 code units, as in JavaScript; the
+//! header `aux` of every string is its length. Strings may hold unpaired
+//! surrogates; converting to Rust `str` replaces them with U+FFFD.
+
+use std::borrow::Cow;
+
+use crate::{Heap, Raw};
+
+/// Type ids of the string representations (fixed by the registration
+/// order in [`Heap::new`]).
+pub const STR_ONE_TY: u32 = 0;
+pub const STR_TWO_TY: u32 = 15;
+pub const STR_CONS_TY: u32 = 16;
+pub const STR_SLICE_TY: u32 = 17;
+
+/// Whether `t` is the type id of a string.
+pub fn is_str_type(t: u32) -> bool {
+    t == STR_ONE_TY || (STR_TWO_TY..=STR_SLICE_TY).contains(&t)
+}
+
+/// Concatenations at least this long are cons strings.
+pub const MIN_CONS_LENGTH: usize = 13;
+/// Substrings at least this long are sliced strings.
+pub const MIN_SLICE_LENGTH: usize = 13;
+/// Bytes of the shared strings every heap holds (257 16-byte objects:
+/// the one-unit strings up to `0xFF` and `""`).
+pub const SHARED_BYTES: usize = 257 * 16;
+/// The longest string (in code units), as V8's limit.
+pub const MAX_LENGTH: usize = (1 << 29) - 24;
+
+const HDR: usize = tsl_gc::HEADER_SIZE;
+/// Cons strings: the first and second part; the second is 0 once the cons
+/// is flattened (the first is then the flat string).
+const CONS_FIRST: usize = HDR;
+const CONS_SECOND: usize = HDR + 8;
+/// Sliced strings: the sequential parent and the offset in it.
+const SLICE_PARENT: usize = HDR;
+const SLICE_OFFSET: usize = HDR + 8;
+
+/// The code units of a flat string.
+#[derive(Clone, Copy, Debug)]
+pub enum Units<'a> {
+    One(&'a [u8]),
+    Two(&'a [u16]),
+}
+
+impl<'a> Units<'a> {
+    pub fn len(&self) -> usize {
+        match self {
+            Units::One(b) => b.len(),
+            Units::Two(u) => u.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The unit at `i` (which must be in bounds).
+    pub fn at(&self, i: usize) -> u16 {
+        match self {
+            Units::One(b) => b[i] as u16,
+            Units::Two(u) => u[i],
+        }
+    }
+
+    pub fn slice(&self, start: usize, end: usize) -> Units<'a> {
+        match self {
+            Units::One(b) => Units::One(&b[start..end]),
+            Units::Two(u) => Units::Two(&u[start..end]),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u16> + 'a {
+        let this = *self;
+        (0..this.len()).map(move |i| this.at(i))
+    }
+
+    /// The code point starting at `i` and its length in units (an
+    /// unpaired surrogate is itself, with length 1).
+    pub fn code_point_at(&self, i: usize) -> (u32, usize) {
+        let c = self.at(i);
+        if (0xD800..0xDC00).contains(&c) && i + 1 < self.len() {
+            let d = self.at(i + 1);
+            if (0xDC00..0xE000).contains(&d) {
+                return (
+                    0x10000 + (((c as u32) - 0xD800) << 10) + ((d as u32) - 0xDC00),
+                    2,
+                );
+            }
+        }
+        (c as u32, 1)
+    }
+
+    /// As a Rust string (unpaired surrogates become U+FFFD).
+    pub fn to_string_lossy(&self) -> String {
+        match self {
+            Units::One(b) => {
+                if b.is_ascii() {
+                    // SAFETY: ASCII is valid UTF-8.
+                    unsafe { std::str::from_utf8_unchecked(b) }.to_string()
+                } else {
+                    b.iter().map(|&c| c as char).collect()
+                }
+            }
+            Units::Two(u) => String::from_utf16_lossy(u),
+        }
+    }
+
+    #[inline]
+    pub fn eq_units(&self, other: &Units<'_>) -> bool {
+        match (self, other) {
+            (Units::One(a), Units::One(b)) => a == b,
+            (Units::Two(a), Units::Two(b)) => a == b,
+            _ => self.len() == other.len() && self.iter().eq(other.iter()),
+        }
+    }
+
+    /// Compares by code units, as JavaScript's `<` on strings.
+    #[inline]
+    pub fn cmp_units(&self, other: &Units<'_>) -> std::cmp::Ordering {
+        match (self, other) {
+            (Units::One(a), Units::One(b)) => a.cmp(b),
+            (Units::Two(a), Units::Two(b)) => a.cmp(b),
+            _ => self.iter().cmp(other.iter()),
+        }
+    }
+
+    pub fn starts_with_at(&self, pat: &Units<'_>, at: usize) -> bool {
+        at + pat.len() <= self.len() && (0..pat.len()).all(|j| self.at(at + j) == pat.at(j))
+    }
+
+    /// The first index `>= from` where `pat` occurs.
+    pub fn index_of(&self, pat: &Units<'_>, from: usize) -> Option<usize> {
+        let (n, m) = (self.len(), pat.len());
+        if from > n || m > n - from {
+            return None;
+        }
+        if m == 0 {
+            return Some(from);
+        }
+        if let (Units::One(h), Units::One(p)) = (self, pat) {
+            return h[from..].windows(m).position(|w| w == *p).map(|i| i + from);
+        }
+        (from..=n - m).find(|&i| self.starts_with_at(pat, i))
+    }
+
+    /// The last index `<= from` where `pat` occurs.
+    pub fn last_index_of(&self, pat: &Units<'_>, from: usize) -> Option<usize> {
+        let (n, m) = (self.len(), pat.len());
+        if m > n {
+            return None;
+        }
+        let start = from.min(n - m);
+        (0..=start).rev().find(|&i| self.starts_with_at(pat, i))
+    }
+
+    /// FNV-1a over the code units (the same for every representation).
+    pub fn hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for u in self.iter() {
+            h ^= u as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+}
+
+/// Builds a string from pieces (one byte per unit until a unit above
+/// `0xFF` is added).
+#[derive(Default)]
+pub struct StrBuilder {
+    one: Vec<u8>,
+    two: Option<Vec<u16>>,
+}
+
+impl StrBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        match &self.two {
+            Some(t) => t.len(),
+            None => self.one.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn widen(&mut self) -> &mut Vec<u16> {
+        if self.two.is_none() {
+            let t: Vec<u16> = self.one.iter().map(|&b| b as u16).collect();
+            self.two = Some(t);
+            self.one.clear();
+        }
+        self.two.as_mut().expect("two-byte")
+    }
+
+    pub fn push_unit(&mut self, u: u16) {
+        match &mut self.two {
+            Some(t) => t.push(u),
+            None if u <= 0xFF => self.one.push(u as u8),
+            None => self.widen().push(u),
+        }
+    }
+
+    pub fn push_units(&mut self, u: Units<'_>) {
+        match (u, &mut self.two) {
+            (Units::One(b), None) => self.one.extend_from_slice(b),
+            (Units::One(b), Some(t)) => t.extend(b.iter().map(|&c| c as u16)),
+            (Units::Two(w), _) => {
+                if self.two.is_none() && w.iter().all(|&c| c <= 0xFF) {
+                    self.one.extend(w.iter().map(|&c| c as u8));
+                } else {
+                    self.widen().extend_from_slice(w);
+                }
+            }
+        }
+    }
+
+    /// Appends one-byte units written by `f` (number text, ...).
+    pub fn push_bytes_with(&mut self, f: impl FnOnce(&mut Vec<u8>)) {
+        match &mut self.two {
+            None => f(&mut self.one),
+            Some(t) => {
+                let mut b = Vec::new();
+                f(&mut b);
+                t.extend(b.iter().map(|&c| c as u16));
+            }
+        }
+    }
+
+    /// Appends ASCII or other text.
+    pub fn push_str(&mut self, s: &str) {
+        if self.two.is_none() && s.is_ascii() {
+            self.one.extend_from_slice(s.as_bytes());
+        } else {
+            for u in s.encode_utf16() {
+                self.push_unit(u);
+            }
+        }
+    }
+
+    pub fn push_code_point(&mut self, c: u32) {
+        if c < 0x10000 {
+            self.push_unit(c as u16);
+        } else {
+            let c = c - 0x10000;
+            self.push_unit(0xD800 + (c >> 10) as u16);
+            self.push_unit(0xDC00 + (c & 0x3FF) as u16);
+        }
+    }
+
+    pub fn units(&self) -> Units<'_> {
+        match &self.two {
+            Some(t) => Units::Two(t),
+            None => Units::One(&self.one),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.one.clear();
+        self.two = None;
+    }
+}
+
+impl From<&str> for StrBuilder {
+    fn from(s: &str) -> Self {
+        let mut b = StrBuilder::new();
+        b.push_str(s);
+        b
+    }
+}
+
+/// The length (in code units) of a string.
+///
+/// # Safety
+///
+/// `raw` must be a live string.
+#[inline]
+pub unsafe fn str_len(raw: Raw) -> usize {
+    // SAFETY: guaranteed by the caller.
+    unsafe { (*(raw as *const tsl_gc::ObjHeader)).aux as usize }
+}
+
+#[inline]
+unsafe fn type_of(raw: Raw) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    unsafe { (*(raw as *const tsl_gc::ObjHeader)).type_id }
+}
+
+#[inline]
+unsafe fn ref_at(raw: Raw, off: usize) -> Raw {
+    // SAFETY: guaranteed by the caller.
+    unsafe { *((raw as *const u8).add(off) as *const Raw) }
+}
+
+/// The units of a flat string (sequential, sliced or flattened cons);
+/// `None` for a cons that is not flattened yet.
+///
+/// # Safety
+///
+/// `raw` must be a live string; the view must not be used after it may
+/// have been collected.
+#[inline]
+pub unsafe fn flat_units<'a>(raw: Raw) -> Option<Units<'a>> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let len = str_len(raw);
+        let t = type_of(raw);
+        if t == STR_ONE_TY {
+            let p = (raw as *const u8).add(HDR);
+            return Some(Units::One(std::slice::from_raw_parts(p, len)));
+        }
+        if t == STR_TWO_TY {
+            let p = (raw as *const u8).add(HDR) as *const u16;
+            return Some(Units::Two(std::slice::from_raw_parts(p, len)));
+        }
+        if t == STR_SLICE_TY {
+            let parent = ref_at(raw, SLICE_PARENT);
+            let off = *((raw as *const u8).add(SLICE_OFFSET) as *const u32) as usize;
+            let whole = flat_units(parent)?;
+            return Some(whole.slice(off, off + len));
+        }
+        // A cons: flat once its second part is gone.
+        if ref_at(raw, CONS_SECOND) == 0 {
+            return flat_units(ref_at(raw, CONS_FIRST));
+        }
+        None
+    }
+}
+
+/// Appends the units of any string (walking cons strings without
+/// flattening them; iterative, so deep ropes do not overflow the stack).
+///
+/// # Safety
+///
+/// `raw` must be a live string.
+pub unsafe fn push_all_units(raw: Raw, out: &mut StrBuilder) {
+    // SAFETY: guaranteed by the caller.
+    if let Some(u) = unsafe { flat_units(raw) } {
+        out.push_units(u);
+        return;
+    }
+    let mut stack = vec![raw];
+    while let Some(s) = stack.pop() {
+        // SAFETY: parts of a live string are live strings.
+        unsafe {
+            if let Some(u) = flat_units(s) {
+                out.push_units(u);
+            } else {
+                stack.push(ref_at(s, CONS_SECOND));
+                stack.push(ref_at(s, CONS_FIRST));
+            }
+        }
+    }
+}
+
+/// Runs `f` on the units of a string, building a temporary copy for a
+/// cons that is not flattened (no GC allocation).
+///
+/// # Safety
+///
+/// `raw` must be a live string.
+pub unsafe fn with_units<R>(raw: Raw, f: impl FnOnce(Units<'_>) -> R) -> R {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if let Some(u) = flat_units(raw) {
+            return f(u);
+        }
+        let mut b = StrBuilder::new();
+        push_all_units(raw, &mut b);
+        f(b.units())
+    }
+}
+
+impl Heap {
+    fn alloc_one(&mut self, bytes: &[u8]) -> Raw {
+        let len = bytes.len();
+        let obj = self.gc.alloc(self.str_one_ty, HDR + len, len as u32);
+        // SAFETY: the object has room for `len` bytes after its header.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), obj.as_ptr().cast::<u8>().add(HDR), len);
+        }
+        obj.as_ptr() as Raw
+    }
+
+    fn alloc_two(&mut self, units: &[u16]) -> Raw {
+        let len = units.len();
+        let obj = self.gc.alloc(self.str_two_ty, HDR + 2 * len, len as u32);
+        // SAFETY: the object has room for `len` units after its header.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                units.as_ptr(),
+                obj.as_ptr().cast::<u8>().add(HDR) as *mut u16,
+                len,
+            );
+        }
+        obj.as_ptr() as Raw
+    }
+
+    /// A new sequential string with these units (one-byte when they all
+    /// fit); single units and the empty string are shared.
+    pub fn alloc_units(&mut self, u: Units<'_>) -> Raw {
+        match u.len() {
+            0 => return self.single_chars[256],
+            1 if u.at(0) <= 0xFF => return self.single_chars[u.at(0) as usize],
+            _ => {}
+        }
+        match u {
+            Units::One(b) => self.alloc_one(b),
+            Units::Two(w) if w.iter().all(|&c| c <= 0xFF) => {
+                let b: Vec<u8> = w.iter().map(|&c| c as u8).collect();
+                self.alloc_one(&b)
+            }
+            Units::Two(w) => self.alloc_two(w),
+        }
+    }
+
+    /// Allocates a string from Rust text.
+    pub fn alloc_str(&mut self, text: impl AsRef<str>) -> Raw {
+        let text = text.as_ref();
+        if text.is_ascii() {
+            return self.alloc_units(Units::One(text.as_bytes()));
+        }
+        let mut b = StrBuilder::new();
+        b.push_str(text);
+        self.alloc_units(b.units())
+    }
+
+    /// The one-unit string of `u` (shared for units up to `0xFF`).
+    pub fn unit_string(&mut self, u: u16) -> Raw {
+        if u <= 0xFF {
+            self.single_chars[u as usize]
+        } else {
+            self.alloc_two(&[u])
+        }
+    }
+
+    /// The empty string.
+    pub fn empty_string(&self) -> Raw {
+        self.single_chars[256]
+    }
+
+    /// Makes the shared strings: the 256 one-unit strings and `""`.
+    pub(crate) fn alloc_single_chars(&mut self) {
+        for c in 0..=256usize {
+            let bytes: &[u8] = if c < 256 { &[c as u8] } else { &[] };
+            self.single_chars[c] = self.alloc_one(bytes);
+        }
+    }
+
+    /// `a + b`: a cons string when long enough, otherwise a copy.
+    ///
+    /// # Safety
+    ///
+    /// Both must be live strings.
+    pub unsafe fn str_concat(&mut self, a: Raw, b: Raw) -> Result<Raw, crate::RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let (la, lb) = (str_len(a), str_len(b));
+            if la == 0 {
+                return Ok(b);
+            }
+            if lb == 0 {
+                return Ok(a);
+            }
+            let len = la + lb;
+            if len > MAX_LENGTH {
+                return Err(crate::RuntimeError::range("Invalid string length"));
+            }
+            if len < MIN_CONS_LENGTH {
+                let mut out = StrBuilder::new();
+                push_all_units(a, &mut out);
+                push_all_units(b, &mut out);
+                return Ok(self.alloc_units(out.units()));
+            }
+            let obj = self.gc.alloc(self.str_cons_ty, HDR + 16, len as u32);
+            let p = obj.as_ptr() as *mut u8;
+            *(p.add(CONS_FIRST) as *mut Raw) = a;
+            *(p.add(CONS_SECOND) as *mut Raw) = b;
+            Ok(p as Raw)
+        }
+    }
+
+    /// The flat string with the same units: the string itself, or for a
+    /// cons the sequential string it is flattened into.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live string.
+    pub unsafe fn flatten(&mut self, raw: Raw) -> Raw {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            if type_of(raw) != STR_CONS_TY {
+                return raw;
+            }
+            if ref_at(raw, CONS_SECOND) == 0 {
+                return ref_at(raw, CONS_FIRST);
+            }
+            let mut b = StrBuilder::new();
+            push_all_units(raw, &mut b);
+            let flat = self.alloc_built(&b);
+            let p = raw as *mut u8;
+            *(p.add(CONS_FIRST) as *mut Raw) = flat;
+            *(p.add(CONS_SECOND) as *mut Raw) = 0;
+            // The cons may already be marked (insertion barrier).
+            self.gc.shade(flat);
+            flat
+        }
+    }
+
+    /// The units of a string, flattening a cons.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live string; the view must not be used after it may
+    /// have been collected.
+    pub unsafe fn units<'a>(&mut self, raw: Raw) -> Units<'a> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let flat = self.flatten(raw);
+            flat_units(flat).expect("a flat string")
+        }
+    }
+
+    /// Units `start..end` of a string: shared for 0 or 1 units, a sliced
+    /// string for long ones, otherwise a copy.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live string and `start <= end <= length`.
+    pub unsafe fn substring(&mut self, raw: Raw, start: usize, end: usize) -> Raw {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let len = end - start;
+            if start == 0 && end == str_len(raw) {
+                return raw;
+            }
+            let flat = self.flatten(raw);
+            if len < MIN_SLICE_LENGTH {
+                let piece = flat_units(flat).expect("a flat string").slice(start, end);
+                return self.alloc_units(piece);
+            }
+            // Slice the sequential string underneath.
+            let (parent, base) = if type_of(flat) == STR_SLICE_TY {
+                let off = *((flat as *const u8).add(SLICE_OFFSET) as *const u32) as usize;
+                (ref_at(flat, SLICE_PARENT), off)
+            } else {
+                (flat, 0)
+            };
+            let obj = self.gc.alloc(self.str_slice_ty, HDR + 16, len as u32);
+            let p = obj.as_ptr() as *mut u8;
+            *(p.add(SLICE_PARENT) as *mut Raw) = parent;
+            *(p.add(SLICE_OFFSET) as *mut u32) = (base + start) as u32;
+            p as Raw
+        }
+    }
+
+    /// Allocates the string a builder holds.
+    pub fn alloc_built(&mut self, b: &StrBuilder) -> Raw {
+        self.alloc_units(b.units())
+    }
+}
+
+/// Whether two strings have the same units.
+///
+/// # Safety
+///
+/// Both must be live strings.
+#[inline]
+pub unsafe fn str_eq(a: Raw, b: Raw) -> bool {
+    // SAFETY: guaranteed by the caller.
+    unsafe { a == b || (str_len(a) == str_len(b) && with_both(a, b, |x, y| x.eq_units(&y))) }
+}
+
+/// Compares two strings by code units, as JavaScript's `<`.
+///
+/// # Safety
+///
+/// Both must be live strings.
+#[inline]
+pub unsafe fn str_cmp(a: Raw, b: Raw) -> std::cmp::Ordering {
+    // SAFETY: guaranteed by the caller.
+    unsafe { with_both(a, b, |x, y| x.cmp_units(&y)) }
+}
+
+/// Runs `f` on the units of two strings (directly when both are flat).
+///
+/// # Safety
+///
+/// Both must be live strings.
+#[inline]
+unsafe fn with_both<R>(a: Raw, b: Raw, f: impl FnOnce(Units<'_>, Units<'_>) -> R) -> R {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match (flat_units(a), flat_units(b)) {
+            (Some(x), Some(y)) => f(x, y),
+            _ => with_units(a, |x| with_units(b, |y| f(x, y))),
+        }
+    }
+}
+
+fn index_error(index: f64, len: usize) -> crate::RuntimeError {
+    crate::RuntimeError::range(format!(
+        "string index {} is out of range for a string of length {len}",
+        crate::num::f64_to_string(index)
+    ))
+}
+
+impl Heap {
+    /// `s[index]`: the code unit at `index`, as a string; a non-integer or
+    /// out-of-range index is a `RangeError`.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live string.
+    pub unsafe fn str_index(&mut self, raw: Raw, index: f64) -> Result<Raw, crate::RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let len = str_len(raw);
+            if index.fract() != 0.0 || !(0.0..len as f64).contains(&index) {
+                return Err(index_error(index, len));
+            }
+            let u = self.units(raw).at(index as usize);
+            Ok(self.unit_string(u))
+        }
+    }
+
+    /// The length in units (1 or 2) of the code point at unit `index`
+    /// (`for...of` over a string).
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live string.
+    pub unsafe fn code_point_len(
+        &mut self,
+        raw: Raw,
+        index: i32,
+    ) -> Result<i32, crate::RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let u = self.units(raw);
+            match usize::try_from(index) {
+                Ok(i) if i < u.len() => Ok(u.code_point_at(i).1 as i32),
+                _ => Err(index_error(index as f64, u.len())),
+            }
+        }
+    }
+
+    /// The code point at unit `index`, as a string.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live string.
+    pub unsafe fn code_point_string(
+        &mut self,
+        raw: Raw,
+        index: i32,
+    ) -> Result<Raw, crate::RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let n = self.code_point_len(raw, index)? as usize;
+            let i = index as usize;
+            Ok(self.substring(raw, i, i + n))
+        }
+    }
+}
+
+/// A string as Rust text: borrowed for ASCII sequential strings, otherwise
+/// converted (unpaired surrogates become U+FFFD).
+///
+/// # Safety
+///
+/// `raw` must be a live string of a heap with these string types, and the
+/// object must stay reachable while a borrowed result is used.
+pub unsafe fn str_ref<'a>(raw: Raw) -> Cow<'a, str> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        match flat_units(raw) {
+            Some(Units::One(b)) if b.is_ascii() => Cow::Borrowed(std::str::from_utf8_unchecked(b)),
+            Some(u) => Cow::Owned(u.to_string_lossy()),
+            None => {
+                let mut b = StrBuilder::new();
+                push_all_units(raw, &mut b);
+                Cow::Owned(b.units().to_string_lossy())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GcConfig;
+
+    fn heap() -> Heap {
+        Heap::new(GcConfig {
+            gc_percent: 100,
+            min_heap: 0,
+            incremental: false,
+            memory_limit: 0,
+        })
+    }
+
+    fn text(raw: Raw) -> String {
+        // SAFETY: the tests pass live strings.
+        unsafe { str_ref(raw).into_owned() }
+    }
+
+    #[test]
+    fn representations() {
+        let mut h = heap();
+        // SAFETY: all strings come from `h` and are kept reachable.
+        unsafe {
+            let a = h.alloc_str("héllo");
+            assert_eq!((type_of(a), str_len(a)), (STR_ONE_TY, 5));
+            let b = h.alloc_str("世界😀");
+            assert_eq!((type_of(b), str_len(b)), (STR_TWO_TY, 4));
+            assert_eq!(h.alloc_str("x"), h.unit_string(b'x' as u16));
+            assert_eq!(h.alloc_str(""), h.empty_string());
+            // Two-byte units that fit in one byte make a one-byte string.
+            let c = h.alloc_units(Units::Two(&[0x68, 0xE9, 0x6C]));
+            assert_eq!(type_of(c), STR_ONE_TY);
+            assert!(str_eq(c, h.alloc_str("hél")));
+            assert!(str_cmp(h.alloc_str("\u{ffff}"), b).is_gt());
+        }
+    }
+
+    #[test]
+    fn cons_and_slices_survive_collection() {
+        let mut h = heap();
+        // SAFETY: as above; the roots are marked at each collection.
+        unsafe {
+            let a = h.alloc_str("abcdefghij");
+            let b = h.alloc_str("KLMNOPQRST");
+            let cons = h.str_concat(a, b).unwrap();
+            assert_eq!(type_of(cons), STR_CONS_TY);
+            h.collect(|m| m.mark(cons));
+            assert_eq!(text(cons), "abcdefghijKLMNOPQRST");
+            let slice = h.substring(cons, 3, 18);
+            assert_eq!(type_of(slice), STR_SLICE_TY);
+            // Slicing flattened the cons; the slice keeps the flat string.
+            h.collect(|m| m.mark(slice));
+            assert_eq!(text(slice), "defghijKLMNOPQR");
+            // A slice of a slice points into the same sequential string.
+            let inner = h.substring(slice, 1, 14);
+            assert_eq!(text(inner), "efghijKLMNOPQ");
+            assert_eq!(ref_at(inner, SLICE_PARENT), ref_at(slice, SLICE_PARENT));
+            let short = h.substring(slice, 2, 4);
+            assert_eq!(
+                (type_of(short), text(short)),
+                (STR_ONE_TY, "fg".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn deep_ropes_do_not_overflow() {
+        let mut h = heap();
+        let piece = h.alloc_str("0123456789abc");
+        let mut s = h.empty_string();
+        for _ in 0..100_000 {
+            // SAFETY: `s` and `piece` are live (no collection happens).
+            s = unsafe { h.str_concat(s, piece) }.unwrap();
+        }
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(str_len(s), 1_300_000);
+            assert_eq!(h.units(s).at(1_299_999), b'c' as u16);
+            assert_eq!(type_of(h.flatten(s)), STR_ONE_TY);
+        }
+    }
+}

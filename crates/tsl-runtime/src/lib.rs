@@ -102,18 +102,20 @@ impl fmt::Display for RuntimeError {
 impl std::error::Error for RuntimeError {}
 
 mod strfns;
+pub mod string;
 pub use strfns::Console;
+pub use string::{str_cmp, str_eq, str_len, str_ref, StrBuilder, Units};
 pub use tsl_gc::{Config as GcConfig, Marker, ObjHeader, Stats as GcStats, TypeId as GcTypeId};
 pub use tsl_hir::Intrinsic;
 
 /// The runtime heap: a garbage-collected heap plus the object types the
 /// runtime defines.
 ///
-/// A string is an object whose header `aux` is its byte length, followed
-/// by its UTF-8 bytes.
+/// Strings are described in [`string`].
 pub struct Heap {
     gc: tsl_gc::Heap,
-    str_ty: tsl_gc::TypeId,
+    /// One-byte sequential strings.
+    str_one_ty: tsl_gc::TypeId,
     array_ty: tsl_gc::TypeId,
     leaf_buffer_ty: tsl_gc::TypeId,
     ref_buffer_ty: tsl_gc::TypeId,
@@ -135,8 +137,15 @@ pub struct Heap {
     /// field index. Generated code reads them ([`Heap::ics_ptr`]), so the
     /// vector is sized once and never grows.
     pub ics: Vec<[u32; 2]>,
-    /// A reusable buffer for building strings.
-    scratch: Vec<u8>,
+    /// Two-byte sequential, cons and sliced strings (see [`string`]).
+    str_two_ty: tsl_gc::TypeId,
+    str_cons_ty: tsl_gc::TypeId,
+    str_slice_ty: tsl_gc::TypeId,
+    /// The shared strings of one unit up to 0xFF (indexed by the unit),
+    /// then the empty string; always live.
+    single_chars: [Raw; 257],
+    /// A reused buffer for building strings ([`Heap::concat`]).
+    scratch: StrBuilder,
 }
 
 /// Drops the Rust value of a collected host object.
@@ -191,7 +200,7 @@ impl Default for Heap {
 impl Heap {
     pub fn new(config: GcConfig) -> Self {
         let mut gc = tsl_gc::Heap::new(config);
-        let str_ty = gc.register_type(tsl_gc::Trace::Leaf);
+        let str_one_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let array_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
         let leaf_buffer_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let ref_buffer_ty = gc.register_type(tsl_gc::Trace::Slots {
@@ -205,9 +214,21 @@ impl Heap {
         let host_ty = gc.register_finalized_type(tsl_gc::Trace::Leaf, finalize_host);
         let dyn_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
         let dict_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 16, 24].into_boxed_slice()));
-        Self {
+        let str_two_ty = gc.register_type(tsl_gc::Trace::Leaf);
+        let str_cons_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 16].into_boxed_slice()));
+        let str_slice_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
+        assert_eq!(
+            [str_one_ty.0, str_two_ty.0, str_cons_ty.0, str_slice_ty.0],
+            [
+                string::STR_ONE_TY,
+                string::STR_TWO_TY,
+                string::STR_CONS_TY,
+                string::STR_SLICE_TY
+            ]
+        );
+        let mut heap = Self {
             gc,
-            str_ty,
+            str_one_ty,
             array_ty,
             leaf_buffer_ty,
             ref_buffer_ty,
@@ -219,8 +240,14 @@ impl Heap {
             dict_ty,
             shapes: Shapes::default(),
             ics: Vec::new(),
-            scratch: Vec::new(),
-        }
+            str_two_ty,
+            str_cons_ty,
+            str_slice_ty,
+            single_chars: [0; 257],
+            scratch: StrBuilder::new(),
+        };
+        heap.alloc_single_chars();
+        heap
     }
 
     /// Allocates a host object owning `value`; `class` is stored in the
@@ -246,48 +273,49 @@ impl Heap {
         unsafe { type_id_of(raw) == self.host_ty.0 }
     }
 
-    /// Allocates a string and returns its raw reference.
-    pub fn alloc_str(&mut self, text: impl AsRef<str>) -> Raw {
-        let text = text.as_ref();
-        let len = u32::try_from(text.len()).expect("strings are limited to 4 GiB");
-        let obj = self
-            .gc
-            .alloc(self.str_ty, tsl_gc::HEADER_SIZE + text.len(), len);
-        // SAFETY: the object has room for `len` bytes after its header.
-        unsafe {
-            let data = obj.as_ptr().cast::<u8>().add(tsl_gc::HEADER_SIZE);
-            std::ptr::copy_nonoverlapping(text.as_ptr(), data, text.len());
-        }
-        obj.as_ptr() as Raw
-    }
-
     /// Concatenates `parts`: strings, and numbers and booleans formatted as
     /// by `String(x)`, with operand `i`'s kind in bits `4 * i` of `kinds`
-    /// (0 string, 1 `i32`, 2 `i64`, 3 `f64`, 4 `f32`, 5 boolean; see
-    /// `tsl_mir::concat_kinds`).
+    /// (0 string, otherwise as in [`Heap::prim_string`]; see
+    /// `tsl_mir::concat_kinds`). A long string first operand (`s += x`)
+    /// becomes the first part of a cons string.
     ///
     /// # Safety
     ///
     /// The string operands must be live strings.
-    pub unsafe fn concat(&mut self, parts: &[Raw], kinds: u64) -> Raw {
-        let mut buf = std::mem::take(&mut self.scratch);
-        buf.clear();
-        for (i, &p) in parts.iter().enumerate() {
-            let kind = if i < 16 { (kinds >> (4 * i)) & 15 } else { 0 };
-            match kind {
-                // SAFETY: guaranteed by the caller.
-                0 => buf.extend_from_slice(unsafe { str_ref(p) }.as_bytes()),
-                1 => num::push_i64(&mut buf, p as u32 as i32 as i64),
-                2 => num::push_i64(&mut buf, p as i64),
-                3 => num::push_f64(&mut buf, f64::from_bits(p)),
-                4 => buf.extend_from_slice(num::f32_to_string(f32::from_bits(p as u32)).as_bytes()),
-                _ => buf.extend_from_slice(if p as u8 != 0 { b"true" } else { b"false" }),
+    pub unsafe fn concat(&mut self, parts: &[Raw], kinds: u64) -> Result<Raw, RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            if parts.len() >= 2 && kinds & 15 == 0 && str_len(parts[0]) >= string::MIN_CONS_LENGTH {
+                let rest = self.concat(&parts[1..], kinds >> 4)?;
+                return self.str_concat(parts[0], rest);
             }
+            if let ([p], 0) = (parts, kinds & 15) {
+                return Ok(*p);
+            }
+            let mut out = std::mem::take(&mut self.scratch);
+            out.clear();
+            for (i, &p) in parts.iter().enumerate() {
+                match if i < 16 { (kinds >> (4 * i)) & 15 } else { 0 } {
+                    0 => string::push_all_units(p, &mut out),
+                    kind => push_prim(&mut out, kind, p),
+                }
+            }
+            let r = if out.len() > string::MAX_LENGTH {
+                Err(RuntimeError::range("Invalid string length"))
+            } else {
+                Ok(self.alloc_built(&out))
+            };
+            self.scratch = out;
+            r
         }
-        // SAFETY: the operands are valid UTF-8 and the numbers ASCII.
-        let s = self.alloc_str(unsafe { std::str::from_utf8_unchecked(&buf) });
-        self.scratch = buf;
-        s
+    }
+
+    /// `String(x)` of a number or boolean of `kind` (1 `i32`, 2 `i64`,
+    /// 3 `f64`, 4 `f32`, 5 boolean).
+    pub fn prim_string(&mut self, kind: u64, raw: Raw) -> Raw {
+        let mut out = StrBuilder::new();
+        push_prim(&mut out, kind, raw);
+        self.alloc_built(&out)
     }
 
     /// Registers the object type of a class whose reference fields are at
@@ -363,7 +391,7 @@ impl Heap {
         }
         // SAFETY: guaranteed by the caller.
         let t = unsafe { type_id_of(raw) };
-        if t == self.str_ty.0 {
+        if string::is_str_type(t) {
             ValueKind::Str
         } else if t == self.array_ty.0 {
             ValueKind::Array
@@ -381,12 +409,20 @@ impl Heap {
 
     /// Collects garbage fully; `roots` must mark every live reference.
     pub fn collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
-        self.gc.collect(roots)
+        let single = &self.single_chars;
+        self.gc.collect(|m| {
+            single.iter().for_each(|&s| m.mark(s));
+            roots(m)
+        })
     }
 
     /// Does some collection work at a safepoint (see [`tsl_gc::Heap::step`]).
     pub fn step(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
-        self.gc.step(roots)
+        let single = &self.single_chars;
+        self.gc.step(|m| {
+            single.iter().for_each(|&s| m.mark(s));
+            roots(m)
+        })
     }
 
     /// Whether incremental marking is in progress (the write barrier is
@@ -418,6 +454,18 @@ impl Heap {
     }
 }
 
+/// Appends `String(x)` of a number or boolean (kinds as in
+/// [`Heap::prim_string`]).
+fn push_prim(out: &mut StrBuilder, kind: u64, p: Raw) {
+    out.push_bytes_with(|b| match kind {
+        1 => num::push_i64(b, p as u32 as i32 as i64),
+        2 => num::push_i64(b, p as i64),
+        3 => num::push_f64(b, f64::from_bits(p)),
+        4 => b.extend_from_slice(num::f32_to_string(f32::from_bits(p as u32)).as_bytes()),
+        _ => b.extend_from_slice(if p as u8 != 0 { b"true" } else { b"false" }),
+    });
+}
+
 /// The type id stored in an object's header.
 ///
 /// # Safety
@@ -436,22 +484,6 @@ pub unsafe fn type_id_of(raw: Raw) -> u32 {
 pub unsafe fn aux_of(raw: Raw) -> u32 {
     // SAFETY: guaranteed by the caller.
     unsafe { (*(raw as *const tsl_gc::ObjHeader)).aux }
-}
-
-/// Reads a string reference.
-///
-/// # Safety
-///
-/// `raw` must be a string allocated by a [`Heap`] that is still alive, and
-/// the object must stay reachable while the returned reference is used.
-pub unsafe fn str_ref<'a>(raw: Raw) -> &'a str {
-    // SAFETY: guaranteed by the caller; strings are valid UTF-8.
-    unsafe {
-        let header = raw as *const tsl_gc::ObjHeader;
-        let len = (*header).aux as usize;
-        let data = (raw as *const u8).add(tsl_gc::HEADER_SIZE);
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(data, len))
-    }
 }
 
 #[cfg(test)]
@@ -476,7 +508,8 @@ mod tests {
             assert_eq!(str_ref(empty), "");
         }
         heap.collect(|m| m.mark(a));
-        assert_eq!(heap.stats().bytes_in_use, 16);
+        // "héllo" (one byte per unit) and the shared strings remain.
+        assert_eq!(heap.stats().bytes_in_use, 16 + string::SHARED_BYTES);
         // SAFETY: `a` was kept alive.
         assert_eq!(unsafe { str_ref(a) }, "héllo");
     }

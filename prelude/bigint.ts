@@ -279,7 +279,7 @@ function __biSyntax(s: string): Error {
 function __bigintLit(s: string): __bigint {
   let start: i32 = 0;
   let sign: i32 = 1;
-  if (s.length > 0 && s[0] === 45) {
+  if (s.length > 0 && s.charCodeAt(0) === 45) {
     sign = -1;
     start = 1;
   }
@@ -292,7 +292,7 @@ function __bigintLit(s: string): __bigint {
     const from = end - 7 > start ? end - 7 : start;
     let d = 0;
     for (let i = from; i < end; i++) {
-      const c = s[i];
+      const c = s.charCodeAt(i);
       if (c < 48 || c > 57) {
         throw __biSyntax(s);
       }

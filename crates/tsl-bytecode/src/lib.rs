@@ -366,25 +366,25 @@ pub enum Op {
         d: Reg,
         s: Reg,
     },
-    /// `d = s[i]` with an `i32` index.
-    StrByte {
+    /// `d = s[i]` (the code unit, as a string) with an `i32` index.
+    StrIndex {
         d: Reg,
         s: Reg,
         i: Reg,
     },
     /// `d = s[i]` with a `number` index (must be an integer).
-    StrByteF64 {
+    StrIndexF64 {
         d: Reg,
         s: Reg,
         i: Reg,
     },
-    /// The code point at byte `i` of `s`, as a new string.
+    /// The code point at unit `i` of `s`, as a string.
     StrCharAt {
         d: Reg,
         s: Reg,
         i: Reg,
     },
-    /// UTF-8 length of the code point at byte `i` of `s`.
+    /// Length in units (1 or 2) of the code point at unit `i` of `s`.
     StrCharLen {
         d: Reg,
         s: Reg,

@@ -2,7 +2,7 @@
 
 本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：兼容性阶段 C1 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
+- **当前状态**：兼容性阶段 C2 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 
@@ -53,28 +53,25 @@
 
 ### 3.2 字符串
 
-ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS 按 UTF-16 码元计算。
+与 JS 相同，字符串是 UTF-16 码元序列：`length`、下标、`s[i]`（长度为 1 的字符串）、`<` / `>` 比较都按码元，可以含孤立代理项；`for (const ch of s)` 按码点迭代。不同之处：
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| `s.length` | UTF-16 码元数 | UTF-8 字节数（`"世".length` 为 3） |
-| `s[i]` | 长度为 1 的字符串 | 第 `i` 个**字节**，类型为 `u8`（`"a"[0]` 为 `97`） |
-| `s[i]` 越界 | `undefined` | 抛 `RangeError` |
-| `for (const ch of s)` | 按码点迭代 | 按码点迭代（相同） |
-| `<`、`>` 比较 | 按 UTF-16 码元比较 | 按 UTF-8 字节比较（对 BMP 以外与部分 BMP 字符的顺序不同） |
+| `s[i]` 越界或下标不是整数 | `undefined` | 抛 `RangeError` |
+| 字面量中的孤立代理项转义（`"\ud83d"`） | 允许 | 尚未实现（`TSL0900`）；可用 `String.fromCharCode(0xd83d)` 构造 |
 | 与对象、数组拼接（`"" + obj`） | `"[object Object]"`、`"1,2"` | 编译错误；联合类型中的对象在运行时格式化为 `"[object]"` / `"[array]"` |
 | 拼接 `null` / `undefined` | `"null"` / `"undefined"` | 都是 `"null"`（两者是同一个值） |
+| 宿主函数的 `&str` 参数、原生模块的 `str_get` | — | 孤立代理项变为 U+FFFD |
 
 ### 3.2a 字符串与数字的方法（标准库 S2）
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| `indexOf`、`slice`、`substring`、`charAt`、`at`、`padStart` 等的下标 | UTF-16 码元 | UTF-8 字节（与 `length` 一致）；落在字符中间的下标退到字符开头 |
-| `charCodeAt(i)` | UTF-16 码元 | 第 `i` 个字节；越界为 NaN |
-| `codePointAt(i)` 越界或不在字符开头 | `undefined` / 后半个代理对 | NaN |
-| `split("")` | 按 UTF-16 码元 | 按码点 |
-| `replace` / `replaceAll` | 支持正则与替换模式（`$&` 等）、函数替换 | 只支持字符串模式，替换文本原样插入 |
-| `toUpperCase` / `localeCompare` | 依赖区域设置 | Unicode 默认大小写映射；按字节比较 |
+| `codePointAt(i)` 越界 | `undefined` | NaN |
+| `at(i)` 越界 | `undefined` | `null` |
+| `replace` / `replaceAll` | 支持正则与函数替换 | 只支持字符串模式（替换模式 `$$`、`$&`、`` $` ``、`$'` 与 JS 相同） |
+| `toUpperCase` / `toLowerCase` | 默认区域的完整大小写映射 | 相同（Unicode 默认映射，含 `ß` → `SS`、词尾 `ς`） |
+| `localeCompare` | 依赖区域设置（ICU 排序） | 按 UTF-16 码元比较 |
 | `console.log(obj)` | Node 的 `util.inspect` 格式 | 相同格式（深度 2、单行 / 换行规则、超过 6 项的数组分列、`Map(n) {...}`、`[Circular *1]`），但函数总是 `[Function (anonymous)]`，错误对象显示 ts-lite 的 `stack`（抛出前为 `Name: message`），`bigint` 只在顶层显示为 `5n`，`symbol` 显示为对象 |
 
 ### 3.3 数组

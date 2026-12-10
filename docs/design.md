@@ -229,7 +229,7 @@ ts-lite 不使用官方 TypeScript 编译器（tsc）或 Node.js 做任何事情
 | `null` / `undefined` | 两个不同的值 | 运行时是同一个空值 |
 | `==` | 带隐式类型转换 | 等同于 `===`（包括 `any` 值之间的比较：比较 tag 与内容，不做转换） |
 | 隐式转换 | 规则复杂 | 只保留以下几种，且规则固定：`str + x` 把 `x` 格式化为字符串；一元 `+str` 解析为数字（失败为 `NaN`）；条件判断中 `false`、空值、`0`、`NaN`、`""` 为假，其余为真。都是 P0。**当前实现（M0）**：`&&` / `||` 的结果总是 `boolean`（操作数按真值规则判断），尚不返回操作数本身的值 |
-| 字符串编码 | UTF-16 | UTF-8，`length` 与下标按字节计（同 Go/Rust），见 3.7 |
+| 字符串编码 | UTF-16 | UTF-16 码元（同 JS；C2 之前是 UTF-8 字节），见 3.7 |
 | `Map`/`Set` 键比较 | SameValueZero | 值类型按值、字符串按内容、对象按引用 |
 | 对象属性枚举顺序 | 复杂规则 | 类实例按字段声明顺序（父类在前）；动态对象按插入顺序 |
 | `typeof` | 运行时字符串 | 静态类型的值在编译期求值；`any`/`unknown` 运行时查 tag |
@@ -507,17 +507,17 @@ TS 的接口是结构化的：任何形状匹配的类都满足接口。采用 *
 
 ### 3.7 字符串
 
-- 存储：**UTF-8**，不可变；可选 rope 形式用于连续拼接（`s += x` 在循环中常见）。
-- **当前实现（M1.1）**：字符串是 GC 堆上的 noscan 对象，对象头的 `aux` 存字节长度，UTF-8 字节紧随对象头；`s.length`（`i32`）与 `s[i]`（`u8`，下标可以是 `i32` 或整数值的 `number`，越界或非整数抛 `RangeError`）已实现；比较按 UTF-8 字节序进行；`number` 按 JS 的 `Number.prototype.toString` 规则格式化（`ryu-js`）。`for (const ch of s)` 按码点迭代（M1.2），每次产生一个新字符串。rope 尚未实现。
-- **拼接（M5.3）**：MIR 的 `Concat` 允许数值与布尔操作数（最多 16 个，各自的种类 4 位一组打包成一个 `u64`，`tsl_mir::concat_kinds`），降级时 `"a" + i` 不再先把 `i` 转成临时字符串；运行时在堆的复用缓冲区中依次写入各操作数（整数直接写十进制数字，整数值的 `number` 走同一条路，其他浮点数用 `ryu-js`），最后一次分配结果字符串。单独的数值转字符串也走这条路。
-- 语义（同 Go/Rust，不采用 JS 的 UTF-16）：
-  - `s.length` 是字节数，O(1)；
-  - `s[i]` / `s.byteAt(i)` 返回 `u8`，O(1)；
-  - `for (const ch of s)` 按 Unicode 码点迭代，`ch` 类型为 `string`；
-  - `slice`/`substring` 按字节偏移，切在非字符边界上抛 `RangeError`；
-  - 需要按字符处理时用 `s.chars()`、`s.charCount()`（字符串方法属于标准库，见 8.2；这里只定义语义）。
-- 与 Rust 互通时 `&str` 双向零拷贝，无需转码。
-- 字符串常量驻留（interning），字面量比较可退化为指针比较。
+- 语义与 JS 相同（兼容性阶段 C2 起；之前是 UTF-8 字节）：字符串是不可变的 UTF-16 码元序列，可以含孤立代理项；`s.length` 是码元数（`i32`），`s[i]` 是第 `i` 个码元组成的字符串（下标可以是 `i32` 或整数值的 `number`，越界或非整数抛 `RangeError`），`for (const ch of s)` 按码点迭代，`<` / `>` 按码元比较；字符串方法的下标都按码元（见 11.11 的 C2）。
+- **表示**（同 V8，实现在 `tsl-runtime` 的 `string.rs`，其他代码不直接读字符串内存）：四种 GC 类型，类型号固定（0、15、16、17，`Heap::new` 中断言），对象头的 `aux` 都是码元长度。
+  - **单字节顺序串**：所有码元 ≤ `0xFF`（Latin-1，含 ASCII），每码元 1 字节，紧随对象头；分配时能放进单字节的一律用这种。
+  - **双字节顺序串**：UTF-16 码元。
+  - **拼接串**（cons，scan 类型，字段 `first` / `second`）：`a + b` 的结果不少于 13 个码元时不复制，只记下两部分；第一次需要连续码元（下标、方法、哈希、作字典键）时**原地扁平化**：建一个顺序串，`first` 指向它、`second` 置 0（写屏障标记新串）。遍历拼接树是迭代的，深的 rope 不会栈溢出。`s += x` 循环因此是线性的（`Heap::concat` 的第一个操作数是长字符串时构造拼接串）。
+  - **切片串**（sliced，字段 `parent` / `offset`）：`slice` / `substring` / `trim` / `split` 等结果不少于 13 个码元时指向顺序串的一段（切片的切片指向同一个顺序串）；更短的复制。
+  - 长度为 0、1（码元 ≤ `0xFF`）的串是堆中共享的 257 个对象（`Heap::unit_string` / `empty_string`），`s[i]`、`charAt`、`split("")` 等不分配；它们在 `collect` / `step` 中总被标记。
+  - 最大长度 2^29 − 24 个码元（V8 的限制），超过抛 `RangeError: Invalid string length`。
+- 读取接口：`Units`（`One(&[u8])` / `Two(&[u16])`，比较、查找、哈希不依赖表示）、`Heap::units`（必要时扁平化）、`with_units` / `str_eq` / `str_cmp`（不分配，供不带上下文的辅助函数）、`StrBuilder`（先按单字节累积，遇到 > `0xFF` 的码元再加宽）、`str_ref`（转成 Rust 文本：ASCII 顺序串直接借用，其余转换，孤立代理项变为 U+FFFD，用于诊断、宿主 `&str` 参数）。
+- **拼接（M5.3）**：MIR 的 `Concat` 允许数值与布尔操作数（最多 16 个，各自的种类 4 位一组打包成一个 `u64`，`tsl_mir::concat_kinds`），降级时 `"a" + i` 不再先把 `i` 转成临时字符串；运行时在堆的复用 `StrBuilder` 中依次写入各操作数（整数直接写十进制数字，其他浮点数用 `ryu-js`），最后一次分配结果；单独的数值转字符串是 `Heap::prim_string`。
+- 解释器与 JIT 的 `StrIndex`（`s[i]`）、`StrCharAt` / `StrCharLen`（`for...of` 的码点与其码元长度）、比较都调用运行时的同一组函数；JIT 只内联 `length`（读对象头）。
 
 ### 3.8 数组
 
@@ -1064,7 +1064,7 @@ Rust 自身的 ABI 不稳定，不同编译器版本编出的 Rust 类型布局�
   ```
 
   `TslHostApi` 是 VM 提供给模块的函数表：分配字符串、读写字段、调用 TS 函数、创建 / 释放根、抛出异常等。`TslModuleDesc` 描述模块：ABI 版本、模块名、导出的函数与类型签名表，以及内嵌的 `.d.ts` 文本。
-- **数据传递**：数值按值传递；字符串为 UTF-8 的 `(ptr, len)`，调用期间借用；GC 对象一律是不透明句柄，模块永远不直接解引用 GC 内存（因此不受指针压缩、对象布局变化的影响）。
+- **数据传递**：数值按值传递；字符串为 UTF-8 的 `(ptr, len)`，调用期间借用（ASCII 字符串直接借用堆中的字节，其他字符串转换后由本次宿主调用保存，孤立代理项变为 U+FFFD）；GC 对象一律是不透明句柄，模块永远不直接解引用 GC 内存（因此不受指针压缩、对象布局变化的影响）。
 - **内存归属**：模块自己分配的内存由模块自己释放。宿主对象的描述符里带有 `drop` 函数指针，由模块提供，避免两边使用不同分配器。
 - **panic**：宏生成的胶水在边界处用 `catch_unwind` 捕获 panic，转换为错误码，再由 VM 抛出 TS 异常，绝不让 unwind 穿过 `extern "C"` 边界。
 
@@ -1416,10 +1416,11 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | S6 | `Promise.all` / `race` / `any` / `allSettled`、`AggregateError`、`Date`、`Date.now` / `performance.now` | 已完成 |
 | S7 | 补齐与 TS 的差距：具名函数作回调少写参数、`Object.assign`、`any` 的字符串下标、`Promise` 组合子的元组参数 | 已完成 |
 | C1 | 兼容性：`&&` / `\|\|` 返回操作数、`for (let ...)` 每轮独立绑定、`typeof` 空值、`console.log` 采用 Node 格式、对象字面量属性顺序 | 已完成 |
+| C2 | 兼容性：字符串采用 UTF-16 码元语义（`length`、下标、`s[i]` 为字符串、比较、全部字符串方法）与 V8 式表示（单 / 双字节顺序串、拼接串、切片串） | 已完成 |
 
 **S1**：`Math.f(...)` 在检查器中直接成为 HIR 的 `Math { op, args }`（`Math` / `Number` 被同名声明遮蔽时不处理），经 MIR `Inst::Math` 到字节码 `Op::Math`；`min` / `max` / `hypot` 的多个参数折叠为两两运算，`min()` / `max()` 为 ±Infinity。原生代码中 `sqrt`、`floor`、`ceil`、`trunc`、`abs`、`min`、`max` 是单条指令（Cranelift 的 `fmin` / `fmax` 与 JS 一样传播 NaN、`-0 < +0`），其余调用不带上下文的辅助函数 `tsl_math`；解释器与辅助函数共用 `tsl_hir::eval_math`（`round` 按 JS 向 +∞ 取整并保留 `-0`，`pow(1, NaN)`、`pow(±1, ±Infinity)` 为 NaN，`random` 为线程局部的 xorshift64*）。`Math` 指令不会失败也不分配，可被 MIR 内联、不影响叶函数判定。常量（`Math.PI`、`Number.MAX_SAFE_INTEGER` 等）是编译期常量；`isNaN` / `isFinite` / `Number.isInteger` / `isSafeInteger` 写成对临时变量的比较。测试：`math.ts`（边界情况与 JS 逐项一致，解释器与原生代码相同）、诊断测试 `math.ts`。
 
-**S2**：新增一类“运行时内建函数”：HIR `Intrinsic { op, args }` → MIR `Inst::Intrinsic` → 字节码 `Op::Intrinsic`（参数为原始值），解释器直接调用 `Heap::intrinsic`，原生代码经辅助函数 `tsl_intrinsic`；它们可能分配（之后是安全点，只有返回引用的函数把结果登记为根——返回数字的若也登记，会把数字当指针标记，`gc_stress` 下即崩溃，测试发现后已修正）、可能抛 `RangeError`。实现在 `tsl-runtime` 的 `strfns.rs`。检查器在字符串 / 数字的方法调用、`String.*`、`console.*`、`parseInt` / `parseFloat` 处生成它们：缺省的数字参数传 NaN、字符串参数传 0；返回下标的方法（`indexOf` 等）与 TS 一致返回 `number`；`at` 返回 `string | null`。语义：下标按 UTF-8 字节计算（与 `length`、`s[i]` 一致），落在字符中间的下标退到字符开头；`toFixed` 在精确十进制展开上向远离零的方向舍入（`(2.5).toFixed(0)` 为 `"3"`、`(1.005).toFixed(2)` 为 `"1.00"`，与 JS 相同）；`toString(radix)` 的小数部分最多输出能区分 52 位的位数；`parseFloat` 解析最长的十进制前缀与 `Infinity`。`console.log` 把参数格式化（对象、数组、函数按 `any` 显示为 `[object]` / `[array]`）后以空格连接，写到 `Vm::set_console` 设置的回调，缺省为标准输出 / 标准错误；语言测试把它收集进 `.out`。测试：`strings_std.ts`（与 JS 逐项核对，差异只在按字节的下标）、诊断测试 `strings_std.ts`。
+**S2**：新增一类“运行时内建函数”：HIR `Intrinsic { op, args }` → MIR `Inst::Intrinsic` → 字节码 `Op::Intrinsic`（参数为原始值），解释器直接调用 `Heap::intrinsic`，原生代码经辅助函数 `tsl_intrinsic`；它们可能分配（之后是安全点，只有返回引用的函数把结果登记为根——返回数字的若也登记，会把数字当指针标记，`gc_stress` 下即崩溃，测试发现后已修正）、可能抛 `RangeError`。实现在 `tsl-runtime` 的 `strfns.rs`。检查器在字符串 / 数字的方法调用、`String.*`、`console.*`、`parseInt` / `parseFloat` 处生成它们：缺省的数字参数传 NaN、字符串参数传 0；返回下标的方法（`indexOf` 等）与 TS 一致返回 `number`；`at` 返回 `string | null`。语义：下标按 UTF-8 字节计算（C2 起改为 UTF-16 码元，见 C2），落在字符中间的下标退到字符开头；`toFixed` 在精确十进制展开上向远离零的方向舍入（`(2.5).toFixed(0)` 为 `"3"`、`(1.005).toFixed(2)` 为 `"1.00"`，与 JS 相同）；`toString(radix)` 的小数部分最多输出能区分 52 位的位数；`parseFloat` 解析最长的十进制前缀与 `Infinity`。`console.log` 把参数格式化（对象、数组、函数按 `any` 显示为 `[object]` / `[array]`）后以空格连接，写到 `Vm::set_console` 设置的回调，缺省为标准输出 / 标准错误；语言测试把它收集进 `.out`。测试：`strings_std.ts`（与 JS 逐项核对，差异只在按字节的下标）、诊断测试 `strings_std.ts`。
 
 **S3**：数组方法写在前导库 `prelude/array.ts`（总是解析；泛型函数只在用到时实例化、检查和编译），检查器把 `xs.f(args)` 改写为 `__array_f(xs, args)`（接收者先存入临时变量）；`reduce` / `reduceRight` 无初始值时为 `__array_reduce1`，`sort()` 无比较函数时为按字符串比较的 `__array_sort0`（避免对象元素被要求转成字符串）。排序是稳定的归并排序（就地）。回调类型带下标与数组参数（`(x: T, i: number, a: T[]) => U`）；为此 lambda 允许比期望的函数类型少写参数，检查时补上不用的隐藏参数（泛型推断路径同样适用）。`find` / `at` / `shift` 在找不到时返回 `null`（ts-lite 不区分 `undefined`）。性能：回调在这些函数内部原本是参数而非已知闭包，而这些函数含循环、不会被内联，`map(...).filter(...).reduce(...)` 链曾比手写循环慢约 23%；现由 MIR 的闭包实参特化消除（见下）。
 
@@ -1437,13 +1438,15 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **C1**（已完成）：`a && b` / `a || b` 作为值时返回操作数（`(#t = a, truthy(#t) ? .. : ..)`），类型为右操作数与左操作数可能成为结果的部分（`&&` 取其假值成员：`null`、布尔、数值、字符串、`bigint`；`||` 去掉 `null`）的联合；两个操作数都是布尔时、以及作为条件（`if`、`while`、`!`、`?:` 条件等经 `check_cond`）时仍是原来的布尔形式，没有额外开销。`for (let ...)` 头部声明的变量若被闭包捕获（已装箱），在 `update` 之前重新执行一次 `let i = i`：MIR 每执行一次装箱局部变量的声明就新建一个 box，所以每轮迭代各有一个变量，`continue` 同样经过 `update`；未被捕获的循环变量不受影响。`typeof` 对空值（`null` / `undefined` 是同一个值）返回 `"undefined"`（解释器、JIT 辅助函数与收窄规则一致）。`console.log` 的非字符串参数经新的程序级内建函数 `Inspect`（`tsl-interp/src/inspect.rs`）按 Node `util.inspect` 的默认选项格式化：移植了 `reduceToSingleString`（`compact` 3、`breakLength` 80、单行条件含 `currentDepth - recurseTimes < compact`）、`groupArrayElements`（超过 6 项的数组按列对齐，数值右对齐）、深度 2（更深为 `[Object]` / `[Array]` / `[类名]`）、超过 100 项的 `... n more items`、字符串引号选择与转义、非标识符键加引号、类实例的类名前缀（去掉泛型实参）、`Map(n) { k => v }` / `Set(n) { v }`（读前导库 `Map` 的 `ks` / `vs` / `live` 字段）、错误对象显示 `stack`、循环引用 `<ref *1>` / `[Circular *1]`、`-0`。对象字面量的匿名形状类改为按第一个该类型字面量的属性源码顺序排列字段（类型本身仍按名字规范化，字段按名字查找，不影响访问），`Object.keys` / `for...in` 的编译期字段名同样取此顺序，因此 `JSON.stringify` 等的属性顺序与 JS 一致。测试：`compat_logical.ts`、`compat_for_let.ts`、`compat_inspect.ts`（三者的输出与 tsc + node 逐字节相同）。
 
+**C2**（已完成）：字符串改为 UTF-16 码元语义与 V8 式表示（见 3.7）。HIR / MIR / 字节码的 `StrByte`（`u8`）改为 `StrIndex`（`s[i]`，结果为字符串），`StrCharAt` / `StrCharLen` 改为按码元下标给出码点与其码元数；字典键按码元比较与哈希（存入时扁平化）；`Map` / `Set` 的字符串哈希是码元上的 FNV-1a（与表示无关）。`strfns.rs` 全部按码元重写：`charAt` / `at` / `s[i]` 返回共享的单码元串；`charCodeAt` 返回码元、`codePointAt` 合并代理对；`slice` / `substring` / `trim` 系列与 `split` 的片段是切片串或短副本；`split("")` 按码元；`replace` / `replaceAll` 支持 `$$` / `$&` / `` $` `` / `$'`（空模式在每个码元之间匹配）；`toUpperCase` / `toLowerCase` 用 Unicode 完整映射并保留孤立代理项；`trim` 与 `parseInt` / `parseFloat` 的空白是 ECMAScript 的 `WhiteSpace` + `LineTerminator`（含 U+FEFF，不含 U+0085）；`padStart` / `padEnd` 按码元截断填充串；`String.fromCharCode` 取 `ToUint16`，新增 `StrFromCodePoint`（非法码点抛 `RangeError: Invalid code point n`）；`toString(radix)` 的错误消息与 V8 相同。`Heap::concat`、`dyn_add`（`any` 的 `+`）可能因超长抛 `RangeError`，JIT 在 `Concat` / `DynAdd` 后检查待处理错误。`JSON.stringify` 把孤立代理项转义为 `\udxxx`，`JSON.parse` 直接在码元上解析（`\u` 转义可产生孤立代理项，错误位置按码元）；`console.log` 的对象内字符串同 Node 转义孤立代理项。宿主接口：`HostCx::str` 返回 `Cow<str>`，宏生成的 `&str` 参数与原生模块的 `str_get` 对非 ASCII 字符串转换后保存到本次调用结束（`HostCx::str_for_call`）。前导库 `bigint.ts` 改用 `charCodeAt`。性能：`strings` 基准 42 → 59 ms（拼接经 `StrBuilder`、比较多一次表示判断），其余基准不变；JIT 内联快速路径（单字节串的 `s[i]` / `charCodeAt` / 比较）留待后续。测试：`strings.ts` 重写（码元与码点、孤立代理项、长拼接与切片），`strings_std.ts` 更新，运行时单元测试（四种表示、扁平化与切片在回收后存活、10 万层 rope）；另用 25 行边界用例探针（空白、大小写、填充、替换模式、JSON、`util.inspect`、字典键）与 tsc + node 逐字节对照一致。
+
 ## 12. 主要风险与对策
 
 | 风险 | 对策 |
 |------|------|
 | 类型检查器工作量被低估（收窄、推断、条件类型规则都很复杂） | 不复刻 tsc，规则以本文档为准并尽量简化；分阶段：先做静态核心，遇到暂未实现的类型特性时，把相关值降级为 `any` 并给出 P2 警告，程序照常运行，而不是报错；以诊断测试驱动逐步补齐 |
 | 没有 tsc 后，编辑器支持要自己做 | 不做 LSP；`tsl check` / `tsl check --decl` 提供完整诊断，宿主声明可由 `tsl dts` / `Vm::host_declarations` 导出 |
-| 习惯 JS 的写法在 ts-lite 中行为不同（字符串按字节、越界抛错） | 能在编译期发现的给出警告而不是静默改变行为；运行时差异集中在 1.5 一张表里 |
+| 习惯 JS 的写法在 ts-lite 中行为不同（越界抛错） | 能在编译期发现的给出警告而不是静默改变行为；运行时差异集中在 1.5 一张表里 |
 | GC 栈映射错误导致难以复现的崩溃 | gc_stress 模式 + 解释器/JIT 差异测试 + 调试构建中对每个 GcRef 做有效性校验 |
 | 并发 GC 的写屏障遗漏（最难复现的一类 bug） | 先做单线程的增量标记（屏障相同、无数据竞争），稳定后再上后台线程；`gc_verify` 模式长期跑在 CI 中；屏障只在 MIR 一处插入 |
 | 单态化导致代码膨胀、JIT 编译时间长 | 按表示去重（3.5）；Lazy 编译；磁盘代码缓存 |

@@ -1413,10 +1413,10 @@ impl<'a> FnBuilder<'a> {
                 self.emit(Inst::ArrayPop { dst, array, elem });
                 Some(dst)
             }
-            ExprKind::StrByte { string, index } => {
+            ExprKind::StrIndex { string, index } => {
                 let vs = self.operands(&[string, index]);
-                let dst = self.new_var(MTy::I32);
-                self.emit(Inst::StrByte {
+                let dst = self.new_var(MTy::Str);
+                self.emit(Inst::StrIndex {
                     dst,
                     string: vs[0],
                     index: vs[1],
@@ -1821,7 +1821,7 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         ExprKind::Unary { expr, .. } | ExprKind::Convert(expr) | ExprKind::StrLen(expr) => {
             has_side_effects(expr)
         }
-        ExprKind::StrByte { string, index } => has_side_effects(string) || has_side_effects(index),
+        ExprKind::StrIndex { string, index } => has_side_effects(string) || has_side_effects(index),
         ExprKind::Concat(parts) => parts.iter().any(has_side_effects),
         ExprKind::Cond { cond, then, else_ } => {
             has_side_effects(cond) || has_side_effects(then) || has_side_effects(else_)

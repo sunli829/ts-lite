@@ -514,10 +514,15 @@ impl Checker<'_> {
             );
             return error_expr(span);
         }
+        let op = if name == "fromCharCode" {
+            Intrinsic::StrFromCharCode
+        } else {
+            Intrinsic::StrFromCodePoint
+        };
         let mut parts = Vec::new();
         for a in args {
             let x = self.check_expr_coerce(ctx, a, Ty::F64);
-            parts.push(self.intrinsic(Intrinsic::StrFromCode, vec![x], Ty::Str, span));
+            parts.push(self.intrinsic(op, vec![x], Ty::Str, span));
         }
         match parts.len() {
             0 => mk(ExprKind::Const(Const::Str(String::new())), Ty::Str, span),

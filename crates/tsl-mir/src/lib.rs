@@ -361,24 +361,25 @@ pub enum Inst {
         host: u32,
         args: Vec<Var>,
     },
-    /// Byte length of a string.
+    /// Length of a string in UTF-16 code units.
     StrLen {
         dst: Var,
         string: Var,
     },
-    /// The byte at `index` (an `I32` or `F64` variable) of a string.
-    StrByte {
+    /// `s[index]` (an `I32` or `F64` index): the code unit at `index`, as
+    /// a string.
+    StrIndex {
         dst: Var,
         string: Var,
         index: Var,
     },
-    /// The code point at byte `index` of a string, as a new string.
+    /// The code point at unit `index` of a string, as a string.
     StrCharAt {
         dst: Var,
         string: Var,
         index: Var,
     },
-    /// UTF-8 length of the code point at byte `index`.
+    /// Length in units (1 or 2) of the code point at unit `index`.
     StrCharLen {
         dst: Var,
         string: Var,
