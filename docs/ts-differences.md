@@ -35,7 +35,7 @@
 | 类 | 索引签名；把泛型方法当作值；用 getter / setter 实现接口或对象类型中的属性（实现类需要同名字段）；对象字面量中的 getter / setter、对象字面量方法中的 `this`；函数内的类捕获外层变量 |
 | 类型 | `any` 转为接口 / 函数类型，经 `any` 给类实例新增属性、对非 `any` 对象使用 `delete`、对字符串下标、写引用元素的数组（M4 中逐步实现）；可选元素、剩余元素与空元组，元组的 `length`、遍历与下标赋值；`typeof` 局部变量与类；条件类型中的 `infer`；映射类型的键重映射（`as`）与非字面量键；含方法的类型或类的交叉；`Uppercase` 等字符串工具类型 |
 | 表达式 | 解构字典或 `any` 的剩余属性、计算属性名的模式；展开字典或 `any` 到对象字面量；参数中的展开只支持作为剩余参数的唯一实参；对 `any` 与数组的 `for...in`；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in`；对象字面量中字符串、数字字面量以外的计算属性名；数字字面量键的读取（`o[1]`）；`new` 非类名（或 `N.C`）的表达式 |
-| 其他 | `bigint`、`symbol`、正则表达式；标准库（`Map`、`Set`、`Math` 的大部分、`JSON`、`Object.keys`、字符串与数组的方法等，见 `design.md` 8.2） |
+| 其他 | `bigint` 的按位运算（`& \| ^ ~ >>>`）与 `BigInt.asIntN` 等静态方法、字符串以外进制的 `toString`；`symbol` 作为属性键（`obj[sym]`）、`Symbol.iterator` 以外的知名符号、`Symbol.for`；正则表达式；标准库（`Map`、`Set`、`Math` 的大部分、`JSON`、`Object.keys`、字符串与数组的方法等，见 `design.md` 8.2） |
 
 ## 3. 运行时语义差异 ⚠️
 
@@ -112,6 +112,14 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 | 表达式中的 `await` | 按表达式求值顺序挂起 | 先求值并等待本语句中的所有 `await`，再求值其余部分（`f() + await g()` 中 `g` 先于 `f` 调用） |
 | `Promise` 的方法 | 只有 `then` / `catch` / `finally` 与静态方法 | 另有 `fulfill` / `fail`（直接兑现、拒绝）、`onSettled`、`isSettled`、`unwrap` |
 | `Promise<void>` | 兑现值为 `undefined` | 兑现值为 `null` |
+
+### 3.4d bigint 与 symbol
+
+| 场景 | JS 的行为 | ts-lite 的行为 |
+|------|-----------|----------------|
+| `bigint` 的性能 | 引擎内置 | 前导库中的 TS 实现（10^7 进制），大数除法较慢 |
+| 联合类型中的 `bigint` 比较 | 按值 | `bigint \| null` 等联合中的 `===` 按引用比较（两边都是 `bigint` 时按值） |
+| `"" + sym` | 抛 `TypeError` | 编译错误；用 `sym.toString()` |
 
 ### 3.5 类与对象
 

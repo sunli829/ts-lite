@@ -182,6 +182,10 @@ impl Checker<'_> {
     }
 
     fn stringify(&mut self, e: hir::Expr) -> hir::Expr {
+        if self.is_bigint(e.ty) {
+            let span = e.span;
+            return self.bigint_call("toString", vec![e], span);
+        }
         match e.ty {
             Ty::Str | Ty::Error | Ty::Never => e,
             t if t.is_numeric()
@@ -452,6 +456,7 @@ impl Checker<'_> {
                 self.check_assign_pattern(ctx, pattern, value, span)
             }
             ast::ExprKind::Await(x) => self.check_await(ctx, x, span),
+            ast::ExprKind::BigInt(digits) => self.bigint_literal(digits, span),
             ast::ExprKind::Yield { .. } => {
                 self.error(
                     codes::NOT_IMPLEMENTED,
@@ -1077,6 +1082,17 @@ impl Checker<'_> {
             }
             ast::UnaryOp::Neg | ast::UnaryOp::BitNot => {
                 let x = self.check_expr(ctx, expr, expected.filter(|t| t.is_numeric()));
+                if self.is_bigint(x.ty) {
+                    if op == ast::UnaryOp::Neg {
+                        return self.bigint_call("neg", vec![x], span);
+                    }
+                    self.error(
+                        codes::NOT_IMPLEMENTED,
+                        "`~` on `bigint` is not supported yet",
+                        span,
+                    );
+                    return error_expr(span);
+                }
                 let ok = match op {
                     ast::UnaryOp::Neg => x.ty.is_numeric() && x.ty != Ty::U8,
                     _ => x.ty.is_integer() || x.ty == Ty::F64,
@@ -1292,6 +1308,14 @@ impl Checker<'_> {
             );
         }
         let (l, r) = self.check_pair(ctx, lhs, rhs, expected);
+        let (l, r) = if l.ty == Ty::Str || r.ty == Ty::Str {
+            (l, r)
+        } else {
+            match self.bigint_binary(op, l, r, span) {
+                Ok(e) => return e,
+                Err(pair) => pair,
+            }
+        };
         if op == ast::BinaryOp::Add && (l.ty == Ty::Str || r.ty == Ty::Str) {
             let mut parts = Vec::new();
             for x in [l, r] {
@@ -1868,6 +1892,23 @@ impl Checker<'_> {
     ) -> hir::Expr {
         if let Some(t) = self.ns_rewrite(ctx, target) {
             return self.assign(ctx, op, &t, value, span);
+        }
+        // `b op= v` on a bigint is `b = b op v`.
+        if let Some(op) = op {
+            if self
+                .path_of(ctx, target)
+                .is_some_and(|(_, t)| self.is_bigint(t))
+            {
+                let combined = ast::Expr {
+                    kind: ast::ExprKind::Binary {
+                        op,
+                        lhs: Box::new(target.clone()),
+                        rhs: Box::new(value.clone()),
+                    },
+                    span,
+                };
+                return self.assign(ctx, None, target, &combined, span);
+            }
         }
         if let Some(e) = self.accessor_write(ctx, target, Write::Assign(op, value), span) {
             return e;
@@ -2469,6 +2510,12 @@ impl Checker<'_> {
         // The argument is checked on its own: `i32(4294967297)` converts the
         // `number` 4294967297 rather than requiring the literal to fit.
         let x = self.check_expr(ctx, &args[0], None);
+        // `Number(b)` on a bigint: its value as a `number`.
+        let x = if self.is_bigint(x.ty) && target.is_numeric() {
+            self.bigint_call("toNumber", vec![x], span)
+        } else {
+            x
+        };
         match (x.ty, target) {
             (Ty::Error, _) => error_expr(span),
             (from, to) if from == to => x,

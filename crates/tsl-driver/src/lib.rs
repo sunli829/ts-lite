@@ -26,6 +26,42 @@ pub struct Compiled {
 /// The built-in declarations compiled with every module (design doc 8.1).
 pub const PRELUDE: &str = include_str!("../../../prelude/errors.ts");
 const PRELUDE_NAME: &str = "<prelude>";
+/// `bigint` (M6.3), compiled only into programs that use it.
+const PRELUDE_BIGINT: &str = include_str!("../../../prelude/bigint.ts");
+const PRELUDE_BIGINT_NAME: &str = "<prelude:bigint>";
+/// `symbol` (M6.3), compiled only into programs that use it.
+const PRELUDE_SYMBOL: &str = include_str!("../../../prelude/symbol.ts");
+const PRELUDE_SYMBOL_NAME: &str = "<prelude:symbol>";
+
+/// A prelude part: whether a source uses it, its name and its text.
+type OptionalPrelude = (fn(&str) -> bool, &'static str, &'static str);
+
+fn uses_symbol(text: &str) -> bool {
+    text.contains("Symbol(") || text.contains("symbol")
+}
+
+/// Whether `text` mentions `bigint`, `BigInt` or a bigint literal (`12n`).
+fn uses_bigint(text: &str) -> bool {
+    if text.contains("bigint") || text.contains("BigInt") {
+        return true;
+    }
+    let b = text.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    for i in 1..b.len() {
+        if b[i] == b'n' && b[i - 1].is_ascii_hexdigit() && !b.get(i + 1).copied().is_some_and(ident)
+        {
+            // The digits must start a token (not be the end of a name).
+            let mut j = i - 1;
+            while j > 0 && (b[j - 1].is_ascii_hexdigit() || b[j - 1] == b'x' || b[j - 1] == b'_') {
+                j -= 1;
+            }
+            if b[j].is_ascii_digit() && (j == 0 || !ident(b[j - 1])) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Parses `file` with the prelude's declarations in front.
 fn parse_with_prelude(
@@ -44,11 +80,29 @@ fn parse_with_prelude(
     let mut loader = Loader {
         loaded: Vec::new(),
         modules: Vec::new(),
+        files: vec![file],
     };
     let root = sources.file(file).name.clone();
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
     let mut merged = prelude_module;
-    for m in loader.modules.into_iter().chain([module]) {
+    let mut extra = Vec::new();
+    let parts: [OptionalPrelude; 2] = [
+        (uses_bigint, PRELUDE_BIGINT_NAME, PRELUDE_BIGINT),
+        (uses_symbol, PRELUDE_SYMBOL_NAME, PRELUDE_SYMBOL),
+    ];
+    for (used, name, text) in parts {
+        if !loader.files.iter().any(|f| used(&sources.file(*f).text)) {
+            continue;
+        }
+        let id = (0..sources.len())
+            .map(|i| FileId(i as u32))
+            .find(|id| sources.file(*id).name == name)
+            .unwrap_or_else(|| sources.add(name, text));
+        let (m, more) = tsl_syntax::parse(id, &sources.file(id).text);
+        diags.extend(more);
+        extra.push(m);
+    }
+    for m in extra.into_iter().chain(loader.modules).chain([module]) {
         let offset = merged.items.len();
         merged
             .stmt_ns
@@ -67,6 +121,8 @@ struct Loader {
     loaded: Vec<(String, String)>,
     /// Parsed modules in dependency order.
     modules: Vec<tsl_syntax::ast::Module>,
+    /// The files of the program (the root first).
+    files: Vec<FileId>,
 }
 
 impl Loader {
@@ -100,6 +156,7 @@ impl Loader {
                     Err(_) => continue,
                 },
             };
+            self.files.push(file);
             let ns = format!("#m{}", self.loaded.len() + 1);
             self.loaded.push((target.clone(), ns.clone()));
             d.module_ns = Some(ns.clone());

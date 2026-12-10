@@ -604,6 +604,8 @@ pub enum ExprKind {
     },
     /// `await promise`
     Await(Box<Expr>),
+    /// `123n`: the value in decimal.
+    BigInt(String),
     /// `yield value` / `yield* values` (only as a statement).
     Yield {
         arg: Option<Box<Expr>>,

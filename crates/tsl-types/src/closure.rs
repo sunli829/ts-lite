@@ -256,6 +256,7 @@ impl Walker {
             | E::Spread(x) => self.expr(x),
             E::Comma(items) => items.iter().for_each(|x| self.expr(x)),
             E::Await(x) => self.expr(x),
+            E::BigInt(_) => {}
             E::Yield { arg, .. } => {
                 if let Some(a) = arg {
                     self.expr(a);

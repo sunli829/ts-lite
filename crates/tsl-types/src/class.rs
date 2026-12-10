@@ -122,9 +122,16 @@ impl Checker<'_> {
     /// First pass: one skeleton per class so that type names resolve.
     pub(crate) fn declare_class(&mut self, item: usize, c: &ast::ClassDecl) {
         let idx = self.classes.len();
+        // The prelude's `__bigint` / `__symbol` are shown as `bigint` /
+        // `symbol`.
+        let shown = match c.name.name.as_str() {
+            "__bigint" => "bigint",
+            "__symbol" => "symbol",
+            n => n,
+        };
         self.classes.push(ClassInfo {
             name: c.name.name.clone(),
-            ty: Ty::new_class(&c.name.name),
+            ty: Ty::new_class(shown),
             item,
             parent: None,
             fields: Vec::new(),

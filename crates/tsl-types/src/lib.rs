@@ -7,6 +7,7 @@
 
 mod accessor;
 mod await_lift;
+mod bigint;
 mod class;
 mod closure;
 mod defaults;
@@ -598,6 +599,22 @@ impl<'a> Checker<'a> {
             "null" => Ty::Null,
             "any" => Ty::Any,
             "unknown" => Ty::Unknown,
+            "symbol" => match self.module_scope.get("__symbol") {
+                Some(Binding::Class(c)) => self.classes[*c].ty,
+                _ => {
+                    self.error(codes::UNKNOWN_TYPE, "`symbol` is not available", id.span);
+                    Ty::Error
+                }
+            },
+            // `bigint` is the prelude's class `__bigint` (see
+            // `prelude/bigint.ts`).
+            "bigint" => match self.module_scope.get("__bigint") {
+                Some(Binding::Class(c)) => self.classes[*c].ty,
+                _ => {
+                    self.error(codes::UNKNOWN_TYPE, "`bigint` is not available", id.span);
+                    Ty::Error
+                }
+            },
             other
                 if matches!(
                     self.module_get(other),
@@ -1891,6 +1908,57 @@ impl<'a> Checker<'a> {
                 let it = self.check_expr(ctx, iterable, None);
                 if ctx.yield_ty.is_some() {
                     self.gen_iter_types.insert(iterable.span, it.ty);
+                }
+                // A class with `[Symbol.iterator]()`: iterate over what it
+                // returns.
+                if let Some(c) = self.class_index(it.ty) {
+                    if self.classes[c].method("@@iterator").is_some()
+                        && self.generator_elem(it.ty).is_none()
+                    {
+                        let span = stmt.span;
+                        let tmp = self.bind_temp(ctx, it, out);
+                        let call = ast::Expr {
+                            kind: ast::ExprKind::Call {
+                                optional: false,
+                                callee: Box::new(ast::Expr {
+                                    kind: ast::ExprKind::Member {
+                                        object: Box::new(tmp),
+                                        property: ast::Ident {
+                                            name: "@@iterator".into(),
+                                            span,
+                                        },
+                                        optional: false,
+                                    },
+                                    span,
+                                }),
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                            },
+                            span,
+                        };
+                        let iter = self.check_expr(ctx, &call, None);
+                        let gen = self.generator_elem(iter.ty).is_some();
+                        let iter = self.bind_temp(ctx, iter, out);
+                        let lowered = self.iterate(iter, gen, *kind, name, body, span);
+                        ctx.pending_labels = labels;
+                        self.check_stmt(ctx, &lowered, out);
+                        return;
+                    }
+                }
+                // An iterator with `next()` (not a generator).
+                if self.generator_elem(it.ty).is_none()
+                    && it.ty.elem().is_none()
+                    && it.ty != Ty::Str
+                    && self
+                        .class_index(it.ty)
+                        .is_some_and(|c| self.classes[c].method("next").is_some())
+                {
+                    let span = stmt.span;
+                    let iter = self.bind_temp(ctx, it, out);
+                    let lowered = self.iterate(iter, false, *kind, name, body, span);
+                    ctx.pending_labels = labels;
+                    self.check_stmt(ctx, &lowered, out);
+                    return;
                 }
                 // A generator: `while (#it.advance()) { const x = #it.value;
                 // ... }`

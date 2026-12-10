@@ -481,6 +481,23 @@ impl Checker<'_> {
 
     /// `typeof e` as a string.
     pub(crate) fn type_of(&mut self, e: hir::Expr, span: Span) -> hir::Expr {
+        let symbol = matches!(self.module_scope.get("__symbol"),
+            Some(Binding::Class(c)) if self.classes[*c].ty == e.ty);
+        if self.is_bigint(e.ty) || symbol {
+            let tag = if symbol { "symbol" } else { "bigint" };
+            return mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(e)],
+                    value: Box::new(mk(
+                        ExprKind::Const(hir::Const::Str(tag.into())),
+                        Ty::Str,
+                        span,
+                    )),
+                },
+                Ty::Str,
+                span,
+            );
+        }
         if e.ty.is_union() || e.ty == Ty::Null || e.ty.is_dynamic() {
             return mk(ExprKind::TypeOf(Box::new(e)), Ty::Str, span);
         }

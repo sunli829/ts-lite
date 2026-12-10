@@ -950,6 +950,13 @@ impl Lowerer {
             o::PropertyKey::PrivateIdentifier(id) => {
                 Some(self.ident(&format!("#{}", id.name.as_str()), id.span))
             }
+            // `[Symbol.iterator]`: the iteration method.
+            o::PropertyKey::StaticMemberExpression(m)
+                if m.property.name == "iterator"
+                    && matches!(&m.object, o::Expression::Identifier(i) if i.name == "Symbol") =>
+            {
+                Some(self.ident("@@iterator", m.span))
+            }
             // `"a-b": v`, `["a"]: v`
             o::PropertyKey::StaticStringLiteral(s) | o::PropertyKey::StringLiteral(s) => {
                 match s.value.as_str() {
@@ -1329,6 +1336,8 @@ impl Lowerer {
             o::TSType::TSNullKeyword(k) => keyword("null", k.span),
             o::TSType::TSAnyKeyword(k) => keyword("any", k.span),
             o::TSType::TSUnknownKeyword(k) => keyword("unknown", k.span),
+            o::TSType::TSBigIntKeyword(k) => keyword("bigint", k.span),
+            o::TSType::TSSymbolKeyword(k) => keyword("symbol", k.span),
             o::TSType::TSUndefinedKeyword(k) => keyword("null", k.span),
             o::TSType::TSArrayType(a) => {
                 let elem = self.type_expr(&a.element_type)?;
@@ -1380,10 +1389,8 @@ impl Lowerer {
                             return None;
                         }
                     },
-                    o::TSLiteral::BigIntLiteral(b) => {
-                        self.not_implemented("`bigint`", b.span);
-                        return None;
-                    }
+                    // Literal types are erased: `1n` is `bigint`.
+                    o::TSLiteral::BigIntLiteral(b) => return keyword("bigint", b.span),
                 };
                 Some(TypeExpr::Literal(lit, span))
             }
@@ -1434,10 +1441,8 @@ impl Lowerer {
                 )),
                 // `readonly T[]` is `T[]`.
                 o::TSTypeOperatorOperator::Readonly => self.type_expr(&op.type_annotation),
-                o::TSTypeOperatorOperator::Unique => {
-                    self.not_implemented("`unique symbol`", op.span);
-                    None
-                }
+                // `unique symbol` is `symbol`.
+                o::TSTypeOperatorOperator::Unique => self.type_expr(&op.type_annotation),
             },
             o::TSType::TSTypeQuery(q) => {
                 let name = q.expr_name.as_ts_type_name().and_then(dotted_type);
@@ -2618,10 +2623,7 @@ impl Lowerer {
                 }
                 ExprKind::Object(props)
             }
-            o::Expression::BigIntLiteral(b) => {
-                self.not_implemented("`bigint`", b.span);
-                return None;
-            }
+            o::Expression::BigIntLiteral(b) => ExprKind::BigInt(b.value.to_string()),
             o::Expression::RegExpLiteral(r) => {
                 self.not_implemented("regular expressions", r.span);
                 return None;

@@ -1491,6 +1491,70 @@ impl Checker<'_> {
         }
     }
 
+    /// `for (kind name of iter) body` over an iterator: a generator, or
+    /// an object with `next()` returning `{ value, done }`:
+    /// `for (let #r = iter.next(); !#r.done; #r = iter.next()) { const name =
+    /// #r.value; body }`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn iterate(
+        &mut self,
+        iter: ast::Expr,
+        generator: bool,
+        kind: ast::LetKind,
+        name: &ast::Ident,
+        body: &ast::Stmt,
+        span: Span,
+    ) -> ast::Stmt {
+        if generator {
+            return stmt(
+                ast::StmtKind::ForOf {
+                    kind,
+                    name: name.clone(),
+                    iterable: iter,
+                    body: Box::new(body.clone()),
+                },
+                span,
+            );
+        }
+        self.temps += 1;
+        let r = format!("#r{}", self.temps);
+        let next = call(&iter, "next", Vec::new(), span);
+        let first = stmt(
+            ast::StmtKind::Let {
+                kind: ast::LetKind::Let,
+                name: ident(&r, span),
+                ty: None,
+                init: Some(next.clone()),
+            },
+            span,
+        );
+        let value = stmt(
+            ast::StmtKind::Let {
+                kind,
+                name: name.clone(),
+                ty: None,
+                init: Some(member(&name_expr(&r, span), "value", span)),
+            },
+            span,
+        );
+        stmt(
+            ast::StmtKind::For {
+                init: Some(Box::new(first)),
+                cond: Some(not(member(&name_expr(&r, span), "done", span))),
+                update: Some(e(
+                    ast::ExprKind::Assign {
+                        op: None,
+                        target: Box::new(name_expr(&r, span)),
+                        value: Box::new(next),
+                    },
+                    span,
+                )),
+                body: Box::new(block(vec![value, body.clone()], span)),
+            },
+            span,
+        )
+    }
+
     /// The value type of a `Promise<T>` instance type.
     pub(crate) fn promise_elem(&self, ty: Ty) -> Option<Ty> {
         let c = self.class_index(ty)?;
