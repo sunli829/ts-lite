@@ -438,6 +438,14 @@ impl Checker<'_> {
             ast::ExprKind::AssignPattern { pattern, value } => {
                 self.check_assign_pattern(ctx, pattern, value, span)
             }
+            ast::ExprKind::Yield { .. } => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    "`yield` is only supported as a statement (its value is not available)",
+                    span,
+                );
+                error_expr(span)
+            }
             ast::ExprKind::Lambda(lam) => self.check_lambda(ctx, lam, expected),
             ast::ExprKind::This if ctx.is_lambda => match self.capture(ctx, "this") {
                 Some(i) => self.read_capture(ctx, i, span),

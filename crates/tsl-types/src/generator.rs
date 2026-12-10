@@ -1,0 +1,1099 @@
+//! Generators (M7.9).
+//!
+//! `function* g(...): Generator<T> { ... }` is checked twice. The first
+//! pass checks the body as written (with `yield` allowed as a statement) to
+//! report errors and learn the types of its variables. The second pass
+//! checks a rewrite of the body:
+//!
+//! ```text
+//! function g(...): Generator<T> {
+//!   let <variables live across a yield>;   // hoisted, boxed
+//!   let #s = 0;                             // the state
+//!   return new Generator<T>((#g: Generator<T>): boolean => {
+//!     #dispatch: while (true) {
+//!       if (#s === 0) { ... } else if (#s === 1) { ... } ... else return false;
+//!     }
+//!   });
+//! }
+//! ```
+//!
+//! Statements that contain a `yield` are split into states (blocks ending
+//! in a jump: `#s = k; continue #dispatch;`); `yield v` stores `v` in
+//! `#g.value`, sets the next state and returns `true`. Statements without
+//! a `yield` stay as they are (jumps out of them are rewritten). The
+//! prelude's `Generator<T>` calls the closure on each step.
+
+use std::collections::HashMap;
+
+use tsl_diagnostics::{codes, Severity, Span};
+use tsl_hir::{self as hir, FuncId, LocalId, Ty};
+use tsl_syntax::ast;
+
+use crate::{
+    closure,
+    destructure::{e, ident, member, name_expr, number},
+    expr::error_expr,
+    Binding, CheckState, Checker, FnCtx, FuncSource, RetMode,
+};
+
+const DISPATCH: &str = "#dispatch";
+const STATE: &str = "#s";
+const GEN: &str = "#g";
+
+fn stmt(kind: ast::StmtKind, span: Span) -> ast::Stmt {
+    ast::Stmt { kind, span }
+}
+
+fn expr_stmt(x: ast::Expr) -> ast::Stmt {
+    let span = x.span;
+    stmt(ast::StmtKind::Expr(x), span)
+}
+
+fn assign(target: ast::Expr, value: ast::Expr, span: Span) -> ast::Stmt {
+    expr_stmt(e(
+        ast::ExprKind::Assign {
+            op: None,
+            target: Box::new(target),
+            value: Box::new(value),
+        },
+        span,
+    ))
+}
+
+fn int(n: i64, span: Span) -> ast::Expr {
+    if n < 0 {
+        e(
+            ast::ExprKind::Unary {
+                op: ast::UnaryOp::Neg,
+                expr: Box::new(number((-n) as usize, span)),
+            },
+            span,
+        )
+    } else {
+        number(n as usize, span)
+    }
+}
+
+fn not(x: ast::Expr) -> ast::Expr {
+    let span = x.span;
+    e(
+        ast::ExprKind::Unary {
+            op: ast::UnaryOp::Not,
+            expr: Box::new(x),
+        },
+        span,
+    )
+}
+
+fn block(stmts: Vec<ast::Stmt>, span: Span) -> ast::Stmt {
+    stmt(ast::StmtKind::Block(ast::Block { stmts, span }), span)
+}
+
+/// Whether a statement contains a `yield` statement (not looking into
+/// nested functions).
+fn has_yield(s: &ast::Stmt) -> bool {
+    use ast::StmtKind as S;
+    match &s.kind {
+        S::Expr(x) => matches!(x.kind, ast::ExprKind::Yield { .. }),
+        S::If { then, else_, .. } => has_yield(then) || else_.as_deref().is_some_and(has_yield),
+        S::While { body, .. }
+        | S::DoWhile { body, .. }
+        | S::ForIn { body, .. }
+        | S::ForOf { body, .. }
+        | S::Labeled { body, .. } => has_yield(body),
+        S::For { init, body, .. } => init.as_deref().is_some_and(has_yield) || has_yield(body),
+        S::Block(b) => b.stmts.iter().any(has_yield),
+        S::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            body.stmts.iter().any(has_yield)
+                || catch
+                    .as_ref()
+                    .is_some_and(|c| c.body.stmts.iter().any(has_yield))
+                || finally
+                    .as_ref()
+                    .is_some_and(|f| f.stmts.iter().any(has_yield))
+        }
+        S::Switch { cases, .. } => cases.iter().any(|c| c.body.iter().any(has_yield)),
+        _ => false,
+    }
+}
+
+/// The names bound by a pattern.
+fn pattern_names(p: &ast::Pattern, out: &mut Vec<ast::Ident>) {
+    match p {
+        ast::Pattern::Target(t) => {
+            if let ast::ExprKind::Ident(id) = &t.kind {
+                out.push(id.clone());
+            }
+        }
+        ast::Pattern::Array { elems, rest, .. } => {
+            for el in elems.iter().flatten() {
+                pattern_names(&el.pattern, out);
+            }
+            if let Some(r) = rest {
+                pattern_names(r, out);
+            }
+        }
+        ast::Pattern::Object { props, rest, .. } => {
+            for (_, el) in props {
+                pattern_names(&el.pattern, out);
+            }
+            if let Some(r) = rest {
+                pattern_names(r, out);
+            }
+        }
+    }
+}
+
+/// A loop (or labeled statement) that was split into states.
+struct Target {
+    labels: Vec<String>,
+    brk: usize,
+    /// `None` for a labeled block.
+    cont: Option<usize>,
+}
+
+/// The rewrite of a generator body into states.
+struct Rewrite<'r> {
+    states: Vec<Vec<ast::Stmt>>,
+    cur: usize,
+    targets: Vec<Target>,
+    /// Hoisted variables: name and type.
+    hoisted: Vec<(String, Ty)>,
+    /// Types of the variables of the first pass, by name (`None` when a
+    /// name has several types).
+    var_types: &'r HashMap<String, Option<Ty>>,
+    /// Types of the iterables of `for...of` and `yield*`, by span.
+    iter_types: &'r HashMap<Span, Ty>,
+    /// The element type of a `Generator<T>` class instance.
+    gen_elem: &'r dyn Fn(Ty) -> Option<Ty>,
+    errors: Vec<(String, Span)>,
+    temps: usize,
+    params: &'r [String],
+}
+
+impl Rewrite<'_> {
+    fn new_state(&mut self) -> usize {
+        self.states.push(Vec::new());
+        self.states.len() - 1
+    }
+
+    fn emit(&mut self, s: ast::Stmt) {
+        self.states[self.cur].push(s);
+    }
+
+    /// `#s = k; continue #dispatch;`
+    fn goto(k: usize, span: Span) -> ast::Stmt {
+        block(
+            vec![
+                assign(name_expr(STATE, span), int(k as i64, span), span),
+                stmt(ast::StmtKind::Continue(Some(ident(DISPATCH, span))), span),
+            ],
+            span,
+        )
+    }
+
+    /// `#s = -1; return false;`
+    fn finish(span: Span) -> ast::Stmt {
+        block(
+            vec![
+                assign(name_expr(STATE, span), int(-1, span), span),
+                stmt(
+                    ast::StmtKind::Return(Some(e(ast::ExprKind::Bool(false), span))),
+                    span,
+                ),
+            ],
+            span,
+        )
+    }
+
+    fn hoist(&mut self, name: &ast::Ident, ty: Option<Ty>) {
+        if self.params.contains(&name.name) {
+            self.errors.push((
+                format!(
+                    "`{}` redeclares a parameter; rename it (generators hoist their variables)",
+                    name.name
+                ),
+                name.span,
+            ));
+            return;
+        }
+        let ty = match ty {
+            Some(t) => t,
+            None => match self.var_types.get(&name.name) {
+                Some(Some(t)) => *t,
+                Some(None) => {
+                    self.errors.push((
+                        format!(
+                            "`{}` is declared with different types in this generator; rename one \
+                             (generators hoist their variables)",
+                            name.name
+                        ),
+                        name.span,
+                    ));
+                    return;
+                }
+                None => Ty::Error,
+            },
+        };
+        match self.hoisted.iter().find(|h| h.0 == name.name) {
+            Some((_, t)) if *t != ty => self.errors.push((
+                format!(
+                    "`{}` is declared with different types in this generator; rename one",
+                    name.name
+                ),
+                name.span,
+            )),
+            Some(_) => {}
+            None => self.hoisted.push((name.name.clone(), ty)),
+        }
+    }
+
+    fn unsupported(&mut self, what: &str, span: Span) {
+        self.errors.push((
+            format!("{what} containing `yield` is not supported in generators yet"),
+            span,
+        ));
+    }
+
+    fn seq(&mut self, stmts: &[ast::Stmt]) {
+        for s in stmts {
+            self.stmt(s, Vec::new());
+        }
+    }
+
+    /// Rewrites `s` into the current state (and new ones); `labels` are
+    /// the labels written before it.
+    fn stmt(&mut self, s: &ast::Stmt, labels: Vec<String>) {
+        use ast::StmtKind as S;
+        let span = s.span;
+        match &s.kind {
+            // Declarations become assignments to hoisted variables.
+            S::Let { name, init, .. } => {
+                self.hoist(name, None);
+                if let Some(init) = init {
+                    self.emit(assign(name_expr(&name.name, span), init.clone(), span));
+                }
+            }
+            S::LetPattern { pattern, init, .. } => {
+                let mut names = Vec::new();
+                pattern_names(pattern, &mut names);
+                for n in &names {
+                    self.hoist(n, None);
+                }
+                self.emit(expr_stmt(e(
+                    ast::ExprKind::AssignPattern {
+                        pattern: Box::new(pattern.clone()),
+                        value: Box::new(init.clone()),
+                    },
+                    span,
+                )));
+            }
+            S::Function(f) => self.errors.push((
+                "function declarations inside generators are not supported; use a function \
+                 outside it or an arrow function"
+                    .into(),
+                f.name.span,
+            )),
+            S::Expr(x) if matches!(x.kind, ast::ExprKind::Yield { .. }) => {
+                let ast::ExprKind::Yield { arg, delegate } = &x.kind else {
+                    unreachable!()
+                };
+                if *delegate {
+                    // `yield* xs` is `for (const v of xs) yield v;`
+                    let arg = arg.as_deref().expect("yield* has an operand");
+                    self.temps += 1;
+                    let v = format!("#y{}", self.temps);
+                    let each = stmt(
+                        ast::StmtKind::ForOf {
+                            kind: ast::LetKind::Const,
+                            name: ident(&v, span),
+                            iterable: arg.clone(),
+                            body: Box::new(expr_stmt(e(
+                                ast::ExprKind::Yield {
+                                    arg: Some(Box::new(name_expr(&v, span))),
+                                    delegate: false,
+                                },
+                                span,
+                            ))),
+                        },
+                        span,
+                    );
+                    self.stmt(&each, labels);
+                    return;
+                }
+                if let Some(a) = arg {
+                    self.emit(assign(
+                        member(&name_expr(GEN, span), "value", span),
+                        (**a).clone(),
+                        span,
+                    ));
+                }
+                let next = self.new_state();
+                self.emit(assign(name_expr(STATE, span), int(next as i64, span), span));
+                self.emit(stmt(
+                    ast::StmtKind::Return(Some(e(ast::ExprKind::Bool(true), span))),
+                    span,
+                ));
+                self.cur = next;
+            }
+            _ if !has_yield(s) => {
+                let r = self.jumps(s, 0, &[]);
+                self.emit(r);
+            }
+            S::Block(b) => self.seq(&b.stmts),
+            S::Labeled { label, body } => {
+                let mut labels = labels;
+                labels.push(label.name.clone());
+                if matches!(
+                    body.kind,
+                    S::While { .. } | S::DoWhile { .. } | S::For { .. } | S::ForOf { .. }
+                ) {
+                    self.stmt(body, labels);
+                } else {
+                    let end = self.new_state();
+                    self.targets.push(Target {
+                        labels,
+                        brk: end,
+                        cont: None,
+                    });
+                    self.stmt(body, Vec::new());
+                    self.targets.pop();
+                    self.emit(Self::goto(end, span));
+                    self.cur = end;
+                }
+            }
+            S::If { cond, then, else_ } => {
+                let (t, f, end) = (self.new_state(), self.new_state(), self.new_state());
+                self.emit(stmt(
+                    S::If {
+                        cond: cond.clone(),
+                        then: Box::new(Self::goto(t, span)),
+                        else_: Some(Box::new(Self::goto(f, span))),
+                    },
+                    span,
+                ));
+                self.cur = t;
+                self.stmt(then, Vec::new());
+                self.emit(Self::goto(end, span));
+                self.cur = f;
+                if let Some(x) = else_ {
+                    self.stmt(x, Vec::new());
+                }
+                self.emit(Self::goto(end, span));
+                self.cur = end;
+            }
+            S::While { cond, body } => {
+                let (head, end) = (self.new_state(), self.new_state());
+                self.emit(Self::goto(head, span));
+                self.cur = head;
+                self.emit(stmt(
+                    S::If {
+                        cond: not(cond.clone()),
+                        then: Box::new(Self::goto(end, span)),
+                        else_: None,
+                    },
+                    span,
+                ));
+                self.loop_body(body, labels, end, head);
+                self.emit(Self::goto(head, span));
+                self.cur = end;
+            }
+            S::DoWhile { body, cond } => {
+                let (start, test, end) = (self.new_state(), self.new_state(), self.new_state());
+                self.emit(Self::goto(start, span));
+                self.cur = start;
+                self.loop_body(body, labels, end, test);
+                self.emit(Self::goto(test, span));
+                self.cur = test;
+                self.emit(stmt(
+                    S::If {
+                        cond: cond.clone(),
+                        then: Box::new(Self::goto(start, span)),
+                        else_: None,
+                    },
+                    span,
+                ));
+                self.emit(Self::goto(end, span));
+                self.cur = end;
+            }
+            S::For {
+                init,
+                cond,
+                update,
+                body,
+            } => {
+                if let Some(i) = init {
+                    self.stmt(i, Vec::new());
+                }
+                let (head, next, end) = (self.new_state(), self.new_state(), self.new_state());
+                self.emit(Self::goto(head, span));
+                self.cur = head;
+                if let Some(c) = cond {
+                    self.emit(stmt(
+                        S::If {
+                            cond: not(c.clone()),
+                            then: Box::new(Self::goto(end, span)),
+                            else_: None,
+                        },
+                        span,
+                    ));
+                }
+                self.loop_body(body, labels, end, next);
+                self.emit(Self::goto(next, span));
+                self.cur = next;
+                if let Some(u) = update {
+                    self.emit(expr_stmt(u.clone()));
+                }
+                self.emit(Self::goto(head, span));
+                self.cur = end;
+            }
+            S::ForOf {
+                name,
+                iterable,
+                body,
+                ..
+            } => {
+                let Some(&it_ty) = self.iter_types.get(&iterable.span) else {
+                    // Already reported by the first pass.
+                    return;
+                };
+                self.temps += 1;
+                let it = format!("#it{}", self.temps);
+                let it_id = ident(&it, span);
+                self.hoist(&it_id, Some(it_ty));
+                self.emit(assign(name_expr(&it, span), iterable.clone(), span));
+                let elem = if let Some(t) = (self.gen_elem)(it_ty) {
+                    self.hoist(name, Some(t));
+                    // while (#it.advance()) { x = #it.value; body }
+                    let advance = e(
+                        ast::ExprKind::Call {
+                            optional: false,
+                            callee: Box::new(member(&name_expr(&it, span), "advance", span)),
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                        },
+                        span,
+                    );
+                    (advance, member(&name_expr(&it, span), "value", span), None)
+                } else if let Some(t) = it_ty.elem() {
+                    self.hoist(name, Some(t));
+                    let i = format!("#i{}", self.temps);
+                    self.hoist(&ident(&i, span), Some(Ty::I32));
+                    self.emit(assign(name_expr(&i, span), number(0, span), span));
+                    let cond = e(
+                        ast::ExprKind::Binary {
+                            op: ast::BinaryOp::Lt,
+                            lhs: Box::new(name_expr(&i, span)),
+                            rhs: Box::new(member(&name_expr(&it, span), "length", span)),
+                        },
+                        span,
+                    );
+                    let read = e(
+                        ast::ExprKind::Index {
+                            object: Box::new(name_expr(&it, span)),
+                            index: Box::new(name_expr(&i, span)),
+                            optional: false,
+                        },
+                        span,
+                    );
+                    let incr = expr_stmt(e(
+                        ast::ExprKind::Update {
+                            op: ast::UpdateOp::Inc,
+                            prefix: false,
+                            target: Box::new(name_expr(&i, span)),
+                        },
+                        span,
+                    ));
+                    (cond, read, Some(incr))
+                } else {
+                    self.unsupported("`for...of` over this type", span);
+                    return;
+                };
+                let (cond, read, incr) = elem;
+                let mut stmts = vec![assign(name_expr(&name.name, span), read, span)];
+                stmts.extend(incr);
+                stmts.push((**body).clone());
+                let lowered = stmt(
+                    S::While {
+                        cond,
+                        body: Box::new(block(stmts, span)),
+                    },
+                    span,
+                );
+                self.stmt(&lowered, labels);
+            }
+            S::Return(x) => {
+                if let Some(x) = x {
+                    self.emit(expr_stmt(x.clone()));
+                }
+                self.emit(Self::finish(span));
+                self.cur = self.new_state();
+            }
+            S::Try { .. } => self.unsupported("`try`", span),
+            S::Switch { .. } => self.unsupported("`switch`", span),
+            S::ForIn { .. } => self.unsupported("`for...in`", span),
+            _ => self.unsupported("this statement", span),
+        }
+    }
+
+    fn loop_body(&mut self, body: &ast::Stmt, labels: Vec<String>, brk: usize, cont: usize) {
+        self.targets.push(Target {
+            labels,
+            brk,
+            cont: Some(cont),
+        });
+        self.stmt(body, Vec::new());
+        self.targets.pop();
+    }
+
+    /// The jump for `break` / `continue` (with an optional label) that
+    /// leaves a statement kept as it is; `None` when it stays inside.
+    fn jump_target(&self, label: Option<&str>, is_break: bool) -> Option<usize> {
+        let t = match label {
+            Some(l) => self
+                .targets
+                .iter()
+                .rev()
+                .find(|t| t.labels.iter().any(|x| x == l))?,
+            None => self
+                .targets
+                .iter()
+                .rev()
+                .find(|t| t.cont.is_some() || !is_break)?,
+        };
+        if is_break {
+            Some(t.brk)
+        } else {
+            t.cont
+        }
+    }
+
+    /// Rewrites, in a statement without `yield`, the jumps that leave it
+    /// (to split loops, or `return`). `depth` counts the enclosing loops
+    /// (and switches, for `break`) inside it; `labels` are its own labels.
+    fn jumps(&self, s: &ast::Stmt, depth: usize, labels: &[String]) -> ast::Stmt {
+        use ast::StmtKind as S;
+        let span = s.span;
+        let sub = |x: &ast::Stmt, d: usize| Box::new(self.jumps(x, d, labels));
+        let kind = match &s.kind {
+            S::Break(l) | S::Continue(l) => {
+                let is_break = matches!(s.kind, S::Break(_));
+                let inner = match l {
+                    Some(l) => labels.contains(&l.name),
+                    None => depth > 0,
+                };
+                if inner {
+                    return s.clone();
+                }
+                return match self.jump_target(l.as_ref().map(|x| x.name.as_str()), is_break) {
+                    Some(k) => Self::goto(k, span),
+                    None => s.clone(),
+                };
+            }
+            S::Return(x) => {
+                let mut stmts = Vec::new();
+                if let Some(x) = x {
+                    stmts.push(expr_stmt(x.clone()));
+                }
+                stmts.push(Self::finish(span));
+                return block(stmts, span);
+            }
+            S::If { cond, then, else_ } => S::If {
+                cond: cond.clone(),
+                then: sub(then, depth),
+                else_: else_.as_ref().map(|x| sub(x, depth)),
+            },
+            S::While { cond, body } => S::While {
+                cond: cond.clone(),
+                body: sub(body, depth + 1),
+            },
+            S::DoWhile { body, cond } => S::DoWhile {
+                body: sub(body, depth + 1),
+                cond: cond.clone(),
+            },
+            S::For {
+                init,
+                cond,
+                update,
+                body,
+            } => S::For {
+                init: init.clone(),
+                cond: cond.clone(),
+                update: update.clone(),
+                body: sub(body, depth + 1),
+            },
+            S::ForOf {
+                kind,
+                name,
+                iterable,
+                body,
+            } => S::ForOf {
+                kind: *kind,
+                name: name.clone(),
+                iterable: iterable.clone(),
+                body: sub(body, depth + 1),
+            },
+            S::ForIn {
+                kind,
+                name,
+                object,
+                body,
+            } => S::ForIn {
+                kind: *kind,
+                name: name.clone(),
+                object: object.clone(),
+                body: sub(body, depth + 1),
+            },
+            S::Block(b) => S::Block(ast::Block {
+                stmts: b
+                    .stmts
+                    .iter()
+                    .map(|x| self.jumps(x, depth, labels))
+                    .collect(),
+                span: b.span,
+            }),
+            S::Labeled { label, body } => {
+                let mut inner = labels.to_vec();
+                inner.push(label.name.clone());
+                S::Labeled {
+                    label: label.clone(),
+                    body: Box::new(self.jumps(body, depth, &inner)),
+                }
+            }
+            S::Try {
+                body,
+                catch,
+                finally,
+            } => S::Try {
+                body: ast::Block {
+                    stmts: body
+                        .stmts
+                        .iter()
+                        .map(|x| self.jumps(x, depth, labels))
+                        .collect(),
+                    span: body.span,
+                },
+                catch: catch.as_ref().map(|c| ast::CatchClause {
+                    param: c.param.clone(),
+                    body: ast::Block {
+                        stmts: c
+                            .body
+                            .stmts
+                            .iter()
+                            .map(|x| self.jumps(x, depth, labels))
+                            .collect(),
+                        span: c.body.span,
+                    },
+                }),
+                finally: finally.as_ref().map(|f| ast::Block {
+                    stmts: f
+                        .stmts
+                        .iter()
+                        .map(|x| self.jumps(x, depth, labels))
+                        .collect(),
+                    span: f.span,
+                }),
+            },
+            // `break` in a switch leaves the switch; `continue` does not.
+            S::Switch { disc, cases } => {
+                let cases = cases
+                    .iter()
+                    .map(|c| ast::SwitchCase {
+                        test: c.test.clone(),
+                        body: c
+                            .body
+                            .iter()
+                            .map(|x| self.jumps_in_switch(x, depth, labels))
+                            .collect(),
+                    })
+                    .collect();
+                S::Switch {
+                    disc: disc.clone(),
+                    cases,
+                }
+            }
+            _ => return s.clone(),
+        };
+        stmt(kind, span)
+    }
+
+    /// Like `jumps`, for a statement directly in a `switch` clause: an
+    /// unlabeled `break` stays inside.
+    fn jumps_in_switch(&self, s: &ast::Stmt, depth: usize, labels: &[String]) -> ast::Stmt {
+        if matches!(s.kind, ast::StmtKind::Break(None)) {
+            return s.clone();
+        }
+        // A `break` nested in blocks / ifs of the clause also leaves the
+        // switch; treat the clause as one more loop level for `break`
+        // only when it is not a `continue`.
+        self.jumps_switch_body(s, depth, labels)
+    }
+
+    fn jumps_switch_body(&self, s: &ast::Stmt, depth: usize, labels: &[String]) -> ast::Stmt {
+        use ast::StmtKind as S;
+        match &s.kind {
+            S::Break(None) => s.clone(),
+            S::Block(b) => stmt(
+                S::Block(ast::Block {
+                    stmts: b
+                        .stmts
+                        .iter()
+                        .map(|x| self.jumps_switch_body(x, depth, labels))
+                        .collect(),
+                    span: b.span,
+                }),
+                s.span,
+            ),
+            S::If { cond, then, else_ } => stmt(
+                S::If {
+                    cond: cond.clone(),
+                    then: Box::new(self.jumps_switch_body(then, depth, labels)),
+                    else_: else_
+                        .as_ref()
+                        .map(|x| Box::new(self.jumps_switch_body(x, depth, labels))),
+                },
+                s.span,
+            ),
+            _ => self.jumps(s, depth, labels),
+        }
+    }
+}
+
+impl Checker<'_> {
+    /// The element type of a `Generator<T>` instance type.
+    pub(crate) fn generator_elem(&self, ty: Ty) -> Option<Ty> {
+        let c = self.class_index(ty)?;
+        let Some(Binding::Class(template)) = self.module_scope.get("Generator").copied() else {
+            return None;
+        };
+        (self.classes[c].template == Some(template))
+            .then(|| self.classes[c].type_args.first().map(|a| a.1))
+            .flatten()
+    }
+
+    /// `yield v` / `yield* xs` as a statement (first pass).
+    pub(crate) fn check_yield(
+        &mut self,
+        ctx: &mut FnCtx,
+        arg: Option<&ast::Expr>,
+        delegate: bool,
+        span: Span,
+    ) -> hir::Expr {
+        let Some(elem) = ctx.yield_ty else {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                "`yield` is only allowed in generator functions (not in nested functions)",
+                span,
+            );
+            return error_expr(span);
+        };
+        match (arg, delegate) {
+            (Some(a), true) => {
+                let x = self.check_expr(ctx, a, None);
+                self.gen_iter_types.insert(a.span, x.ty);
+                let inner = self.generator_elem(x.ty).or(x.ty.elem());
+                match inner {
+                    Some(t) if t == elem => {}
+                    _ if x.ty == Ty::Error => {}
+                    _ => self.error(
+                        codes::TYPE_MISMATCH,
+                        format!(
+                            "`yield*` needs an array or generator of `{elem}`, found `{}`",
+                            x.ty
+                        ),
+                        a.span,
+                    ),
+                }
+            }
+            (Some(a), false) => {
+                self.check_expr_coerce(ctx, a, elem);
+            }
+            (None, _) => {
+                if elem != Ty::Void {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!("`yield` needs a value of type `{elem}`"),
+                        span,
+                    );
+                }
+            }
+        }
+        error_expr(span)
+    }
+
+    /// Checks a generator function (see the module documentation).
+    pub(crate) fn check_generator(&mut self, id: FuncId, item: usize) -> hir::Function {
+        let module = self.module;
+        let ast::Item::Function(f) = &module.items[item] else {
+            unreachable!("generator item")
+        };
+        let ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
+        let span = f.span;
+        let start = self.diags.len();
+        let Some(elem) = self.generator_elem(ret) else {
+            // The prelude's `Generator` is missing or the type is wrong:
+            // already reported.
+            return self.empty_function(id, ret, span);
+        };
+        let params = self.funcs[id.0 as usize].params.clone();
+
+        // First pass: the body as written.
+        let mut ctx = self.method_ctx(None, None, RetMode::Known(Ty::Void));
+        ctx.yield_ty = Some(elem);
+        ctx.boxed_names = closure::boxed_names(&f.params, &f.body.stmts);
+        for (p, &ty) in f.params.iter().zip(&params) {
+            let local = ctx.add_local(&p.name.name, ty);
+            self.declare_local(
+                &mut ctx,
+                &p.name,
+                Binding::Local {
+                    id: local,
+                    mutable: true,
+                },
+            );
+        }
+        ctx.scopes.push(HashMap::new());
+        ctx.var_scope = ctx.scopes.len() - 1;
+        let mut scratch = Vec::new();
+        self.param_patterns(&mut ctx, &f.params, &mut scratch);
+        for s in &f.body.stmts {
+            self.check_stmt(&mut ctx, s, &mut scratch);
+        }
+        let mut var_types: HashMap<String, Option<Ty>> = HashMap::new();
+        for l in &ctx.locals {
+            if l.name.starts_with('#') || l.name.starts_with('<') {
+                continue;
+            }
+            var_types
+                .entry(l.name.clone())
+                .and_modify(|t| {
+                    if *t != Some(l.ty) {
+                        *t = None;
+                    }
+                })
+                .or_insert(Some(l.ty));
+        }
+
+        // The rewrite.
+        let param_names: Vec<String> = f.params.iter().map(|p| p.name.name.clone()).collect();
+        let iter_types = std::mem::take(&mut self.gen_iter_types);
+        let gen_elem = |t: Ty| self.generator_elem(t);
+        let mut rw = Rewrite {
+            states: vec![Vec::new()],
+            cur: 0,
+            targets: Vec::new(),
+            hoisted: Vec::new(),
+            var_types: &var_types,
+            iter_types: &iter_types,
+            gen_elem: &gen_elem,
+            errors: Vec::new(),
+            temps: 0,
+            params: &param_names,
+        };
+        rw.seq(&f.body.stmts);
+        rw.emit(Rewrite::finish(span));
+        let (states, hoisted, errors) = (rw.states, rw.hoisted, rw.errors);
+        for (msg, at) in errors {
+            self.error(codes::NOT_IMPLEMENTED, msg, at);
+        }
+        let failed = self
+            .diags
+            .iter()
+            .skip(start)
+            .any(|d| d.severity == Severity::Error);
+        if failed || hoisted.iter().any(|h| h.1 == Ty::Error) {
+            return self.empty_function(id, ret, span);
+        }
+
+        // if (#s === 0) { ... } else if ... else return false;
+        let mut chain = stmt(
+            ast::StmtKind::Return(Some(e(ast::ExprKind::Bool(false), span))),
+            span,
+        );
+        for (k, body) in states.into_iter().enumerate().rev() {
+            chain = stmt(
+                ast::StmtKind::If {
+                    cond: e(
+                        ast::ExprKind::Binary {
+                            op: ast::BinaryOp::Eq,
+                            lhs: Box::new(name_expr(STATE, span)),
+                            rhs: Box::new(int(k as i64, span)),
+                        },
+                        span,
+                    ),
+                    then: Box::new(block(body, span)),
+                    else_: Some(Box::new(chain)),
+                },
+                span,
+            );
+        }
+        let dispatch = stmt(
+            ast::StmtKind::Labeled {
+                label: ident(DISPATCH, span),
+                body: Box::new(stmt(
+                    ast::StmtKind::While {
+                        cond: e(ast::ExprKind::Bool(true), span),
+                        body: Box::new(chain),
+                    },
+                    span,
+                )),
+            },
+            span,
+        );
+        let gen_ty = f.ret.clone().expect("generator return type");
+        let step = e(
+            ast::ExprKind::Lambda(Box::new(ast::Lambda {
+                name: None,
+                params: vec![ast::Param {
+                    name: ident(GEN, span),
+                    ty: Some(gen_ty.clone()),
+                    optional: false,
+                    default: None,
+                    rest: false,
+                    pattern: None,
+                    span,
+                }],
+                ret: Some(ast::TypeExpr::Named(ident("boolean", span))),
+                body: ast::LambdaBody::Block(ast::Block {
+                    stmts: vec![dispatch],
+                    span,
+                }),
+                is_arrow: true,
+                span,
+            })),
+            span,
+        );
+        let ast::TypeExpr::Generic { args, .. } = &gen_ty else {
+            unreachable!("Generator<T>")
+        };
+        let body = vec![stmt(
+            ast::StmtKind::Return(Some(e(
+                ast::ExprKind::New {
+                    class: ident("Generator", span),
+                    type_args: args.clone(),
+                    args: vec![step],
+                },
+                span,
+            ))),
+            span,
+        )];
+
+        // Second pass: the rewrite.
+        let mut ctx = self.method_ctx(None, None, RetMode::Known(ret));
+        ctx.boxed_names = closure::boxed_names(&f.params, &body);
+        for n in hoisted
+            .iter()
+            .map(|h| h.0.clone())
+            .chain([STATE.to_string()])
+        {
+            ctx.boxed_names.insert(n);
+        }
+        let mut locals = Vec::new();
+        for (p, &ty) in f.params.iter().zip(&params) {
+            let local = ctx.add_local(&p.name.name, ty);
+            locals.push(local);
+            self.declare_local(
+                &mut ctx,
+                &p.name,
+                Binding::Local {
+                    id: local,
+                    mutable: true,
+                },
+            );
+        }
+        ctx.scopes.push(HashMap::new());
+        let mut out = Vec::new();
+        self.param_patterns(&mut ctx, &f.params, &mut out);
+        for (name, ty) in hoisted
+            .iter()
+            .cloned()
+            .chain([(STATE.to_string(), Ty::I32)])
+        {
+            let local = ctx.add_local(&name, ty);
+            ctx.scopes.last_mut().expect("scope").insert(
+                name.clone(),
+                Binding::Local {
+                    id: local,
+                    mutable: true,
+                },
+            );
+            out.push(hir::Stmt::Let {
+                local,
+                init: crate::zero_value(ty, span),
+            });
+        }
+        let before = self.diags.len();
+        for s in &body {
+            self.check_stmt(&mut ctx, s, &mut out);
+        }
+        let first = self
+            .diags
+            .iter()
+            .skip(before)
+            .find(|d| d.severity == Severity::Error)
+            .map(|d| d.message.clone());
+        if let Some(first) = first {
+            self.diags.truncate(before);
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!("this generator could not be compiled ({first})"),
+                f.name.span,
+            );
+        }
+        let name = self.funcs[id.0 as usize].name.clone();
+        hir::Function {
+            name,
+            params: locals,
+            ret,
+            locals: ctx.locals,
+            body: out,
+            span,
+            captures: None,
+        }
+    }
+
+    fn empty_function(&mut self, id: FuncId, ret: Ty, span: Span) -> hir::Function {
+        let n = self.funcs[id.0 as usize].params.len();
+        let locals: Vec<hir::Local> = self.funcs[id.0 as usize]
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| hir::Local {
+                name: format!("<arg{i}>"),
+                ty,
+                boxed: false,
+            })
+            .collect();
+        hir::Function {
+            name: self.funcs[id.0 as usize].name.clone(),
+            params: (0..n as u32).map(LocalId).collect(),
+            ret,
+            locals,
+            body: vec![hir::Stmt::Return(Some(error_expr(span)))],
+            span,
+            captures: None,
+        }
+    }
+
+    /// Whether function `id` is a generator: its module item index.
+    pub(crate) fn generator_item(&self, id: FuncId) -> Option<usize> {
+        match self.funcs[id.0 as usize].source {
+            FuncSource::Function(i) => match &self.module.items[i] {
+                ast::Item::Function(f) if f.generator => Some(i),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Marks `id` checked with `f` as its code.
+    pub(crate) fn finish_generator(&mut self, id: FuncId, f: hir::Function) {
+        let info = &mut self.funcs[id.0 as usize];
+        info.state = CheckState::Done;
+        info.hir = Some(f);
+    }
+}

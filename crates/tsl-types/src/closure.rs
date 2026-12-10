@@ -255,6 +255,11 @@ impl Walker {
             | E::Instantiation { expr: x, .. }
             | E::Spread(x) => self.expr(x),
             E::Comma(items) => items.iter().for_each(|x| self.expr(x)),
+            E::Yield { arg, .. } => {
+                if let Some(a) = arg {
+                    self.expr(a);
+                }
+            }
             E::AssignPattern { pattern, value } => {
                 self.expr(value);
                 self.pattern(pattern, true);

@@ -175,6 +175,9 @@ mod tests {
             codes_of("async function f() {}"),
             vec![codes::NOT_IMPLEMENTED]
         );
-        assert_eq!(codes_of("function* g() {}"), vec![codes::NOT_IMPLEMENTED]);
+        assert_eq!(
+            codes_of("class A { *g(): Generator<number> {} }"),
+            vec![codes::NOT_IMPLEMENTED]
+        );
     }
 }

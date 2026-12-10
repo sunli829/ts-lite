@@ -535,10 +535,6 @@ impl Lowerer {
     }
 
     fn function(&mut self, f: &o::Function<'_>, exported: bool) -> Option<FnDecl> {
-        if f.generator {
-            self.not_implemented("generator functions", f.span);
-            return None;
-        }
         if f.r#async {
             self.not_implemented("`async` functions", f.span);
             return None;
@@ -553,10 +549,40 @@ impl Lowerer {
             return None;
         };
         let params = self.params(&f.params)?;
-        let ret = f
+        let mut ret = f
             .return_type
             .as_ref()
             .and_then(|t| self.type_expr(&t.type_annotation));
+        if f.generator {
+            // `Generator<T>`, `Iterable<T>`, `Iterator<T>` or
+            // `IterableIterator<T>`: all are `Generator<T>`.
+            ret = match ret {
+                Some(TypeExpr::Generic { name, args, span })
+                    if matches!(
+                        name.name.as_str(),
+                        "Generator" | "Iterable" | "Iterator" | "IterableIterator"
+                    ) && !args.is_empty() =>
+                {
+                    Some(TypeExpr::Generic {
+                        name: Ident {
+                            name: "Generator".into(),
+                            span: name.span,
+                        },
+                        args: vec![args[0].clone()],
+                        span,
+                    })
+                }
+                _ => {
+                    self.unsupported(
+                        codes::IMPLICIT_ANY,
+                        "a generator function needs a return type annotation",
+                        "write the type of the values it yields, e.g. `: Generator<number>`",
+                        f.span,
+                    );
+                    return None;
+                }
+            };
+        }
         let body = self.function_body(body);
         Some(FnDecl {
             name: self.ident(id.name.as_str(), id.span),
@@ -565,6 +591,7 @@ impl Lowerer {
             ret,
             body,
             exported,
+            generator: f.generator,
             span: self.span(f.span),
         })
     }
@@ -2564,6 +2591,13 @@ impl Lowerer {
                 self.not_implemented("regular expressions", r.span);
                 return None;
             }
+            o::Expression::YieldExpression(y) => ExprKind::Yield {
+                arg: match &y.argument {
+                    Some(a) => Some(self.boxed(a)?),
+                    None => None,
+                },
+                delegate: y.delegate,
+            },
             o::Expression::SequenceExpression(q) => {
                 let mut items = Vec::new();
                 for e in &q.expressions {

@@ -12,6 +12,7 @@ mod defaults;
 mod destructure;
 mod enums;
 mod expr;
+mod generator;
 mod generics;
 mod iface;
 mod namespace;
@@ -350,6 +351,8 @@ struct Checker<'a> {
     /// with the names already linked.
     ts_imports: Vec<ast::ImportDecl>,
     linked_imports: HashSet<(String, String)>,
+    /// Types of `for...of` iterables in a generator's first pass.
+    gen_iter_types: HashMap<Span, Ty>,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -414,6 +417,9 @@ struct FnCtx {
     var_scope: usize,
     /// Locals declared with `var` (a second declaration assigns).
     var_locals: HashSet<LocalId>,
+    /// In the first pass over a generator: the type of the values it
+    /// yields (see `generator`).
+    yield_ty: Option<Ty>,
 }
 
 impl FnCtx {
@@ -439,6 +445,7 @@ impl FnCtx {
             narrow: HashMap::new(),
             var_scope: 0,
             var_locals: HashSet::new(),
+            yield_ty: None,
         }
     }
 
@@ -480,6 +487,7 @@ impl<'a> Checker<'a> {
             mapped_keys: Vec::new(),
             ts_imports: Vec::new(),
             linked_imports: HashSet::new(),
+            gen_iter_types: HashMap::new(),
             bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
@@ -1378,6 +1386,11 @@ impl<'a> Checker<'a> {
     }
 
     fn check_function_body(&mut self, id: FuncId) {
+        if let Some(item) = self.generator_item(id) {
+            let f = self.check_generator(id, item);
+            self.finish_generator(id, f);
+            return;
+        }
         let module = self.module;
         let info = &self.funcs[id.0 as usize];
         let (this_class, class_scope) = (info.this_class, info.class_scope);
@@ -1602,6 +1615,13 @@ impl<'a> Checker<'a> {
                 span,
             }) if matches!(callee.kind, ast::ExprKind::Super) => {
                 self.super_call(ctx, args, *span, out);
+            }
+            ast::StmtKind::Expr(ast::Expr {
+                kind: ast::ExprKind::Yield { arg, delegate },
+                span,
+            }) => {
+                let e = self.check_yield(ctx, arg.as_deref(), *delegate, *span);
+                out.push(hir::Stmt::Expr(e));
             }
             ast::StmtKind::Expr(e) => {
                 let e = self.check_expr(ctx, e, None);
@@ -1836,6 +1856,70 @@ impl<'a> Checker<'a> {
             } => {
                 self.forget_assigned(ctx, std::slice::from_ref(stmt));
                 let it = self.check_expr(ctx, iterable, None);
+                if ctx.yield_ty.is_some() {
+                    self.gen_iter_types.insert(iterable.span, it.ty);
+                }
+                // A generator: `while (#it.advance()) { const x = #it.value;
+                // ... }`
+                if self.generator_elem(it.ty).is_some() {
+                    let span = stmt.span;
+                    let tmp = self.bind_temp(ctx, it, out);
+                    let call = |m: &str| ast::Expr {
+                        kind: ast::ExprKind::Call {
+                            optional: false,
+                            callee: Box::new(ast::Expr {
+                                kind: ast::ExprKind::Member {
+                                    object: Box::new(tmp.clone()),
+                                    property: ast::Ident {
+                                        name: m.to_string(),
+                                        span,
+                                    },
+                                    optional: false,
+                                },
+                                span,
+                            }),
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                        },
+                        span,
+                    };
+                    let value = ast::Expr {
+                        kind: ast::ExprKind::Member {
+                            object: Box::new(tmp.clone()),
+                            property: ast::Ident {
+                                name: "value".into(),
+                                span,
+                            },
+                            optional: false,
+                        },
+                        span,
+                    };
+                    let first = ast::Stmt {
+                        kind: ast::StmtKind::Let {
+                            kind: *kind,
+                            name: name.clone(),
+                            ty: None,
+                            init: Some(value),
+                        },
+                        span,
+                    };
+                    let lowered = ast::Stmt {
+                        kind: ast::StmtKind::While {
+                            cond: call("advance"),
+                            body: Box::new(ast::Stmt {
+                                kind: ast::StmtKind::Block(ast::Block {
+                                    stmts: vec![first, (**body).clone()],
+                                    span,
+                                }),
+                                span,
+                            }),
+                        },
+                        span,
+                    };
+                    ctx.pending_labels = labels;
+                    self.check_stmt(ctx, &lowered, out);
+                    return;
+                }
                 let elem_ty = match it.ty {
                     Ty::Error => Ty::Error,
                     Ty::Str => Ty::Str,

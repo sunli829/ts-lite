@@ -116,6 +116,8 @@ pub struct FnDecl {
     pub ret: Option<TypeExpr>,
     pub body: Block,
     pub exported: bool,
+    /// `function*`: `ret` is `Generator<T>`.
+    pub generator: bool,
     pub span: Span,
 }
 
@@ -589,6 +591,11 @@ pub enum ExprKind {
     Satisfies {
         expr: Box<Expr>,
         ty: TypeExpr,
+    },
+    /// `yield value` / `yield* values` (only as a statement).
+    Yield {
+        arg: Option<Box<Expr>>,
+        delegate: bool,
     },
     /// A numeric literal. `is_int` is true when it was written without a
     /// fraction or exponent, so it may take an integer type from context.

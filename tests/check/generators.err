@@ -1,0 +1,35 @@
+error[TSL0900]: `yield` is only supported as a statement (its value is not available)
+ --> generators.ts:2:13
+  |
+2 |   const x = yield 1;
+  |             ^^^^^^^
+
+error[TSL2001]: expected `number`, found `string`
+ --> generators.ts:3:9
+  |
+3 |   yield "s";
+  |         ^^^
+
+error[TSL0900]: `try` containing `yield` is not supported in generators yet
+ --> generators.ts:6:3
+  |
+6 |   try {
+  |   ^^^^^
+
+error[TSL0900]: `n` redeclares a parameter; rename it (generators hoist their variables)
+  --> generators.ts:11:7
+   |
+11 |   let n = 2;
+   |       ^
+
+error[TSL0900]: function declarations inside generators are not supported; use a function outside it or an arrow function
+  --> generators.ts:15:12
+   |
+15 |   function inner(): void {}
+   |            ^^^^^
+
+error[TSL2001]: `yield*` needs an array or generator of `number`, found `string[]`
+  --> generators.ts:19:10
+   |
+19 |   yield* ["a"];
+   |          ^^^^^
