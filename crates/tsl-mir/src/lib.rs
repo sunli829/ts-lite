@@ -5,11 +5,13 @@
 //! once (it is not SSA); the JIT builds SSA with `cranelift-frontend`, and
 //! optimization passes will introduce SSA when they need it.
 
+mod devirt;
 mod fold;
 mod inline;
 pub mod live;
 mod lower;
 
+pub use devirt::devirtualize_interfaces;
 pub use fold::fold_constants;
 pub use inline::inline_small_functions;
 pub use lower::lower_program;

@@ -21,12 +21,24 @@ struct Body {
     ret: Option<Var>,
 }
 
-/// Inlines calls of small functions into their callers.
+/// Inlines calls of small functions into their callers, bottom up: a
+/// function whose calls were all inlined may become small enough to be
+/// inlined itself (a few rounds at most).
 pub fn inline_small_functions(prog: &mut Program) {
+    for _ in 0..3 {
+        if !inline_round(prog) {
+            break;
+        }
+    }
+}
+
+/// One round of inlining; returns whether any call was inlined.
+fn inline_round(prog: &mut Program) -> bool {
     let bodies: Vec<Option<Body>> = prog.funcs.iter().map(inlinable).collect();
     if bodies.iter().all(Option::is_none) {
-        return;
+        return false;
     }
+    let mut changed = false;
     for f in &mut prog.funcs {
         for b in 0..f.blocks.len() {
             let calls_small = f.blocks[b]
@@ -43,6 +55,7 @@ pub fn inline_small_functions(prog: &mut Program) {
                     Inst::Call { dst, func, args } if bodies[func.0 as usize].is_some() => {
                         let body = bodies[func.0 as usize].as_ref().expect("body");
                         expand(f, &mut out, body, dst, &args);
+                        changed = true;
                     }
                     other => out.push(other),
                 }
@@ -50,6 +63,7 @@ pub fn inline_small_functions(prog: &mut Program) {
             f.blocks[b].insts = out;
         }
     }
+    changed
 }
 
 /// Appends a copy of `body` for the call `dst = callee(args)` to `out`,

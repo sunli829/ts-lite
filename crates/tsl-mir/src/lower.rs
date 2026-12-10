@@ -329,6 +329,28 @@ struct FnBuilder<'a> {
 }
 
 impl<'a> FnBuilder<'a> {
+    /// The method called through vtable slot `slot` on every receiver of
+    /// static type `recv`, if no subclass overrides it (the call is then
+    /// direct, and the method may be inlined).
+    fn devirtualize(&self, recv: Ty, slot: u32) -> Option<FuncId> {
+        let recv = recv.non_null();
+        let c = self._prog.classes.iter().position(|k| k.ty == recv)? as u32;
+        let f = *self.classes[c as usize].vtable.get(slot as usize)?;
+        let descends = |mut d: u32| loop {
+            if d == c {
+                return true;
+            }
+            match self.classes[d as usize].parent {
+                Some(p) => d = p,
+                None => return false,
+            }
+        };
+        (0..self.classes.len() as u32)
+            .filter(|&d| descends(d))
+            .all(|d| self.classes[d as usize].vtable.get(slot as usize) == Some(&f))
+            .then_some(f)
+    }
+
     fn cast_target(&self, t: Ty) -> CastTarget {
         cast_target_of(self._prog, t).expect("a castable type")
     }
@@ -1027,14 +1049,18 @@ impl<'a> FnBuilder<'a> {
                 Some(dst)
             }
             ExprKind::CallVirtual { slot, args } => {
+                let target = self.devirtualize(args[0].ty, *slot);
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);
                 let dst = ty.map(|t| self.new_var(t));
-                self.emit(Inst::CallVirtual {
-                    dst,
-                    slot: *slot,
-                    args,
-                });
+                match target {
+                    Some(func) => self.emit(Inst::Call { dst, func, args }),
+                    None => self.emit(Inst::CallVirtual {
+                        dst,
+                        slot: *slot,
+                        args,
+                    }),
+                }
                 dst
             }
             ExprKind::InstanceOf { expr, class } => {
