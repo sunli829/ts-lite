@@ -351,6 +351,35 @@ impl<'a> FnBuilder<'a> {
             .then_some(f)
     }
 
+    /// Branches on condition `cond`: `&&`, `||` and `!` become control flow
+    /// instead of computing a boolean.
+    fn branch_on(&mut self, cond: &hir::Expr, then: BlockId, else_: BlockId) {
+        match &cond.kind {
+            ExprKind::Logical { and, lhs, rhs } => {
+                let mid = self.new_block();
+                if *and {
+                    self.branch_on(lhs, mid, else_);
+                } else {
+                    self.branch_on(lhs, then, mid);
+                }
+                self.switch_to(mid);
+                self.branch_on(rhs, then, else_);
+            }
+            ExprKind::Unary {
+                op: hir::UnOp::Not,
+                expr,
+            } if expr.ty == Ty::Bool => self.branch_on(expr, else_, then),
+            _ => {
+                let c = self.expr(cond).expect("condition value");
+                self.terminate(Terminator::Branch {
+                    cond: c,
+                    then,
+                    else_,
+                });
+            }
+        }
+    }
+
     fn cast_target(&self, t: Ty) -> CastTarget {
         cast_target_of(self._prog, t).expect("a castable type")
     }
@@ -553,15 +582,10 @@ impl<'a> FnBuilder<'a> {
                 finally,
             } => self.try_stmt(body, catch.as_ref(), finally.as_ref()),
             hir::Stmt::If { cond, then, else_ } => {
-                let c = self.expr(cond).expect("condition value");
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
                 let join = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: c,
-                    then: then_bb,
-                    else_: else_bb,
-                });
+                self.branch_on(cond, then_bb, else_bb);
                 self.switch_to(then_bb);
                 self.stmts(then);
                 self.jump(join);
@@ -586,14 +610,7 @@ impl<'a> FnBuilder<'a> {
                 self.jump(head);
                 self.switch_to(head);
                 match pre_cond {
-                    Some(c) => {
-                        let c = self.expr(c).expect("condition value");
-                        self.terminate(Terminator::Branch {
-                            cond: c,
-                            then: body_bb,
-                            else_: exit,
-                        });
-                    }
+                    Some(c) => self.branch_on(c, body_bb, exit),
                     None => self.jump(body_bb),
                 }
                 self.switch_to(body_bb);
@@ -604,14 +621,7 @@ impl<'a> FnBuilder<'a> {
                     self.expr(u);
                 }
                 match post_cond {
-                    Some(c) => {
-                        let c = self.expr(c).expect("condition value");
-                        self.terminate(Terminator::Branch {
-                            cond: c,
-                            then: head,
-                            else_: exit,
-                        });
-                    }
+                    Some(c) => self.branch_on(c, head, exit),
                     None => self.jump(head),
                 }
                 self.switch_to(exit);
