@@ -2351,6 +2351,11 @@ impl Checker<'_> {
                 let ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
                 mk(ExprKind::Call { func, args }, ret, span)
             }
+            Some(Binding::Host(id))
+                if self.hosts[id.0 as usize].kind == hir::HostKind::AsyncFunction =>
+            {
+                self.async_host_call(ctx, id, &name.name, args, span)
+            }
             Some(Binding::Host(id)) => {
                 let sig = self.hosts[id.0 as usize].clone();
                 let args = self.check_args(ctx, &name.name, &sig.params, args, span);

@@ -935,7 +935,9 @@ fn mentions_unbound(
             mentions_unbound(ret, vars, bindings)
                 || params.iter().any(|p| mentions_unbound(p, vars, bindings))
         }
-        ast::TypeExpr::Literal(..) | ast::TypeExpr::TypeOf(_) => false,
+        ast::TypeExpr::Literal(..) | ast::TypeExpr::TypeOf(_) | ast::TypeExpr::Internal(..) => {
+            false
+        }
         ast::TypeExpr::Tuple(xs, _) | ast::TypeExpr::Intersection(xs, _) => {
             xs.iter().any(|x| mentions_unbound(x, vars, bindings))
         }

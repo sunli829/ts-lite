@@ -165,6 +165,17 @@ impl Ty {
         Ty::intern(TyKind::Object(fields))
     }
 
+    /// The handle as a number, for passing a type through code that does
+    /// not know `Ty` (see `TypeExpr::Internal`).
+    pub fn to_raw(self) -> u32 {
+        self.0
+    }
+
+    /// A handle from [`Ty::to_raw`].
+    pub fn from_raw(raw: u32) -> Ty {
+        Ty(raw)
+    }
+
     pub fn func(params: Vec<Ty>, ret: Ty) -> Ty {
         Ty::intern(TyKind::Func(params, ret))
     }

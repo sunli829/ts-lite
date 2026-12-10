@@ -107,7 +107,8 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| 事件循环 | 宿主（浏览器 / Node）自动运行微任务 | `Vm::load` 结束时运行一次；之后由宿主调用 `Vm::run_microtasks` |
+| 事件循环 | 宿主（浏览器 / Node）自动运行微任务与 I/O 回调 | `Vm::load` 结束时运行一次微任务；之后由宿主调用 `Vm::run_microtasks`，或用 `Vm::run_until_idle` / `block_on_idle` 驱动异步宿主函数 |
+| 拒绝异步宿主函数 | — | TS 收到 `Error`，`message` 为宿主错误的消息 |
 | 表达式中的 `await` | 按表达式求值顺序挂起 | 先求值并等待本语句中的所有 `await`，再求值其余部分（`f() + await g()` 中 `g` 先于 `f` 调用） |
 | `Promise` 的方法 | 只有 `then` / `catch` / `finally` 与静态方法 | 另有 `fulfill` / `fail`（直接兑现、拒绝）、`onSettled`、`isSettled`、`unwrap` |
 | `Promise<void>` | 兑现值为 `undefined` | 兑现值为 `null` |

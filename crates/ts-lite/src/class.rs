@@ -114,6 +114,7 @@ impl<T: 'static> HostClass<T> {
             f: f.into_host_fn(),
             param_names: Vec::new(),
             doc: None,
+            is_async: false,
         });
         self
     }
@@ -155,6 +156,7 @@ impl<T: 'static> HostClass<T> {
             f: f.into_host_fn(),
             param_names: Vec::new(),
             doc: None,
+            is_async: false,
         });
         self
     }

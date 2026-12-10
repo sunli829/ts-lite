@@ -49,6 +49,8 @@ pub(crate) struct HostFnDef {
     /// Parameter names and documentation, for declarations.
     pub param_names: Vec<String>,
     pub doc: Option<String>,
+    /// Returns a future; TypeScript sees a `Promise` (see `asyncs`).
+    pub is_async: bool,
 }
 
 impl HostModule {
@@ -73,6 +75,53 @@ impl HostModule {
             f: f.into_host_fn(),
             param_names: Vec::new(),
             doc: None,
+            is_async: false,
+        });
+        self
+    }
+
+    /// Adds an async function exported as `name`: the closure returns a
+    /// future, and TypeScript sees a function returning `Promise<R>`. The
+    /// promise is settled when the VM is driven with
+    /// [`crate::Vm::run_until_idle`] (or [`crate::Vm::poll_pending`] /
+    /// [`crate::Vm::block_on_idle`]); an `Err` result rejects it.
+    ///
+    /// ```
+    /// use ts_lite::{HostError, HostModule, Vm};
+    ///
+    /// let mut vm = Vm::new();
+    /// vm.register_module(
+    ///     HostModule::new("host:net").async_func("fetchLength", |url: String| async move {
+    ///         Ok::<i32, HostError>(url.len() as i32)
+    ///     }),
+    /// )
+    /// .unwrap();
+    /// vm.load(
+    ///     "net.ts",
+    ///     r#"
+    /// import { fetchLength } from "host:net";
+    /// let total: i32 = 0;
+    /// async function run(): Promise<void> {
+    ///   total = await fetchLength("https://example.com");
+    /// }
+    /// run();
+    /// export function result(): i32 { return total; }
+    /// "#,
+    /// )
+    /// .unwrap();
+    /// vm.block_on_idle().unwrap();
+    /// let result = vm.get_func::<(), i32>("result").unwrap();
+    /// assert_eq!(result.call(&mut vm, ()).unwrap(), 19);
+    /// ```
+    pub fn async_func<M>(mut self, name: &str, f: impl crate::IntoAsyncHostFn<M>) -> Self {
+        self.funcs.push(HostFnDef {
+            name: name.to_string(),
+            params: f.params(),
+            ret: f.ret(),
+            f: f.into_host_fn(),
+            param_names: Vec::new(),
+            doc: None,
+            is_async: true,
         });
         self
     }
@@ -92,6 +141,7 @@ impl HostModule {
             f: Box::new(f),
             param_names: Vec::new(),
             doc: None,
+            is_async: false,
         });
         self
     }

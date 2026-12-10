@@ -174,13 +174,22 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                 let Some(ps) = params(&f.params, &f.module, &classes, &mut diags) else {
                     continue;
                 };
-                let Some(ret) = resolve(&f.ret, &f.module, &classes, &mut diags) else {
+                // `Promise<T>`: an async host function.
+                let (ret_te, kind) = match &f.ret {
+                    ast::TypeExpr::Generic { name, args, .. }
+                        if name.name == "Promise" && args.len() == 1 =>
+                    {
+                        (&args[0], hir::HostKind::AsyncFunction)
+                    }
+                    t => (t, hir::HostKind::Function),
+                };
+                let Some(ret) = resolve(ret_te, &f.module, &classes, &mut diags) else {
                     continue;
                 };
                 sigs.push(HostSig {
                     module: f.module.clone(),
                     name: f.name.name.clone(),
-                    kind: hir::HostKind::Function,
+                    kind,
                     params: ps,
                     ret,
                 });
@@ -557,6 +566,7 @@ impl<'a> Checker<'a> {
                 let r = self.resolve_type(ret);
                 return Ty::func(ps, r);
             }
+            ast::TypeExpr::Internal(raw, _) => return Ty::from_raw(*raw),
             ast::TypeExpr::Literal(..)
             | ast::TypeExpr::Tuple(..)
             | ast::TypeExpr::Intersection(..)
@@ -656,7 +666,7 @@ impl<'a> Checker<'a> {
             if h.module.is_none() {
                 let id = HostFnId(i as u32);
                 match h.kind {
-                    hir::HostKind::Function => {
+                    hir::HostKind::Function | hir::HostKind::AsyncFunction => {
                         self.module_scope.insert(h.name.clone(), Binding::Host(id));
                     }
                     hir::HostKind::Class => {
@@ -856,7 +866,10 @@ impl<'a> Checker<'a> {
         }
         let in_module = |h: &HostSig| {
             h.module.as_deref() == Some(d.source.as_str())
-                && matches!(h.kind, hir::HostKind::Function | hir::HostKind::Class)
+                && matches!(
+                    h.kind,
+                    hir::HostKind::Function | hir::HostKind::AsyncFunction | hir::HostKind::Class
+                )
         };
         if !self.hosts.iter().any(in_module) {
             self.error(

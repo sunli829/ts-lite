@@ -88,6 +88,11 @@ pub enum HostKind {
     /// A function.
     #[default]
     Function,
+    /// A function whose result arrives later (design doc 5.6): TypeScript
+    /// sees it returning `Promise<ret>`; it is called with two more
+    /// arguments, the callbacks that fulfill (with a `ret`, `null` for
+    /// `void`) and reject (with a message) that promise.
+    AsyncFunction,
     /// A host class (design doc 6.4): an entry that is never called; its
     /// `ret` is the class type.
     Class,

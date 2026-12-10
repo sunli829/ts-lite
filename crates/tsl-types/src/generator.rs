@@ -1502,6 +1502,94 @@ impl Checker<'_> {
             .flatten()
     }
 
+    /// A call of an async host function `f(args)`:
+    /// `(#p = new Promise<T>(), f(args, (v) => #p.fulfill(v),
+    /// (m) => #p.fail(new Error(m))), #p)`.
+    pub(crate) fn async_host_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        host: hir::HostFnId,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let sig = self.hosts[host.0 as usize].clone();
+        let value = if sig.ret == Ty::Void {
+            Ty::Null
+        } else {
+            sig.ret
+        };
+        let t = ast::TypeExpr::Internal(value.to_raw(), span);
+        let mut stmts = Vec::new();
+        let promise = e(
+            ast::ExprKind::New {
+                class: ident("Promise", span),
+                type_args: vec![t.clone()],
+                args: Vec::new(),
+            },
+            span,
+        );
+        let promise = self.check_expr(ctx, &promise, None);
+        if promise.ty == Ty::Error {
+            return error_expr(span);
+        }
+        let p = self.bind_temp(ctx, promise, &mut stmts);
+        let mut all = self.check_args(ctx, name, &sig.params, args, span);
+        let callback = |ty: ast::TypeExpr, body: ast::Expr| {
+            e(
+                ast::ExprKind::Lambda(Box::new(ast::Lambda {
+                    name: None,
+                    params: vec![ast::Param {
+                        name: ident("#v", span),
+                        ty: Some(ty),
+                        optional: false,
+                        default: None,
+                        rest: false,
+                        pattern: None,
+                        span,
+                    }],
+                    ret: Some(ast::TypeExpr::Named(ident("void", span))),
+                    body: ast::LambdaBody::Expr(Box::new(body)),
+                    is_arrow: true,
+                    span,
+                })),
+                span,
+            )
+        };
+        let fulfill = callback(t, call(&p, "fulfill", vec![name_expr("#v", span)], span));
+        let error = e(
+            ast::ExprKind::New {
+                class: ident("Error", span),
+                type_args: Vec::new(),
+                args: vec![name_expr("#v", span)],
+            },
+            span,
+        );
+        let fail = callback(
+            ast::TypeExpr::Named(ident("string", span)),
+            call(&p, "fail", vec![error], span),
+        );
+        for cb in [fulfill, fail] {
+            let x = self.check_expr(ctx, &cb, None);
+            all.push(x);
+        }
+        stmts.push(hir::Stmt::Expr(hir::Expr {
+            kind: hir::ExprKind::CallHost { host, args: all },
+            ty: Ty::Void,
+            span,
+        }));
+        let result = self.check_expr(ctx, &p, None);
+        let ty = result.ty;
+        hir::Expr {
+            kind: hir::ExprKind::Seq {
+                stmts,
+                value: Box::new(result),
+            },
+            ty,
+            span,
+        }
+    }
+
     /// `await x` (first pass of an async function).
     pub(crate) fn check_await(&mut self, ctx: &mut FnCtx, x: &ast::Expr, span: Span) -> hir::Expr {
         let in_slot = std::mem::take(&mut ctx.await_slot);

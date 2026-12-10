@@ -275,6 +275,9 @@ pub enum TypeExpr {
     },
     /// `"a"`, `1`, `true` (literal types).
     Literal(LitType, Span),
+    /// A type already resolved by the checker (a `Ty` handle), in code the
+    /// checker generates.
+    Internal(u32, Span),
     /// `[A, B]`
     Tuple(Vec<TypeExpr>, Span),
     /// `A & B`
@@ -321,6 +324,7 @@ impl TypeExpr {
             TypeExpr::Named(id) => id.span,
             TypeExpr::TypeOf(id) => id.span,
             TypeExpr::Literal(_, span)
+            | TypeExpr::Internal(_, span)
             | TypeExpr::Tuple(_, span)
             | TypeExpr::Intersection(_, span)
             | TypeExpr::KeyOf(_, span)

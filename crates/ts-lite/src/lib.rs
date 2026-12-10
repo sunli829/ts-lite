@@ -18,6 +18,7 @@
 //! assert_eq!(add.call(&mut vm, (1, 2)).unwrap(), 3);
 //! ```
 
+mod asyncs;
 mod callback;
 mod class;
 mod host;
@@ -27,6 +28,7 @@ mod value;
 
 use std::{collections::HashMap, fmt, marker::PhantomData};
 
+pub use asyncs::IntoAsyncHostFn;
 pub use callback::{GcRef, Root, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
@@ -238,7 +240,11 @@ impl Vm {
             self.host_docs.push((f.param_names, f.doc));
             self.host_sigs.push(HostSig {
                 module: Some(module.name.clone()),
-                kind: HostKind::Function,
+                kind: if f.is_async {
+                    HostKind::AsyncFunction
+                } else {
+                    HostKind::Function
+                },
                 name: f.name,
                 params: f.params,
                 ret: f.ret,
@@ -372,6 +378,10 @@ impl Vm {
             native,
         ));
         *machine.data_mut() = std::mem::take(&mut self.data);
+        machine.data_mut().insert(
+            std::any::TypeId::of::<asyncs::AsyncQueue>(),
+            Box::new(asyncs::AsyncQueue::default()),
+        );
         machine.set_interrupt_flag(self.interrupt.clone());
         let result = machine.run_init();
         self.timings = LoadTimings {
@@ -591,6 +601,15 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
             HostKind::Constructor(_) => {
                 let _ = writeln!(out, "{indent}constructor({});", params.join(", "));
             }
+            HostKind::AsyncFunction => {
+                let _ = writeln!(
+                    out,
+                    "{indent}{prefix}{}({}): Promise<{}>;",
+                    d.sig.name,
+                    params.join(", "),
+                    decl_type(d.sig.ret)
+                );
+            }
             _ => {
                 let _ = writeln!(
                     out,
@@ -602,7 +621,8 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
             }
         }
     };
-    let is_fn = |d: &&HostDecl<'_>| d.sig.kind == HostKind::Function;
+    let is_fn =
+        |d: &&HostDecl<'_>| matches!(d.sig.kind, HostKind::Function | HostKind::AsyncFunction);
     for d in decls
         .iter()
         .filter(is_fn)
@@ -625,7 +645,9 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
                 continue;
             }
             match d.sig.kind {
-                HostKind::Function => signature(&mut out, d, "  ", "export function "),
+                HostKind::Function | HostKind::AsyncFunction => {
+                    signature(&mut out, d, "  ", "export function ")
+                }
                 HostKind::Class => {
                     let _ = writeln!(out, "  export class {} {{", d.sig.name);
                     for member in decls.iter().filter(|e| {

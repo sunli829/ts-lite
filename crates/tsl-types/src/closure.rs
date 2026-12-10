@@ -707,6 +707,14 @@ impl Checker<'_> {
     pub(crate) fn function_value(&mut self, target: Binding, span: Span) -> hir::Expr {
         let key = match target {
             Binding::Func(f) => (0u8, f.0),
+            Binding::Host(h) if self.hosts[h.0 as usize].kind == hir::HostKind::AsyncFunction => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    "using an async host function as a value is not supported yet",
+                    span,
+                );
+                return error_expr(span);
+            }
             Binding::Host(h) => (1u8, h.0),
             _ => return error_expr(span),
         };
