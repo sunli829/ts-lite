@@ -10,26 +10,26 @@ error[TSL2001]: expected `number`, found `string`
 3 |   yield "s";
   |         ^^^
 
-error[TSL0900]: `try` containing `yield` is not supported in generators yet
+error[TSL0900]: `try` with `finally` containing `yield` is not supported in generators yet
  --> generators.ts:6:3
   |
 6 |   try {
   |   ^^^^^
 
 error[TSL0900]: `n` redeclares a parameter; rename it (generators hoist their variables)
-  --> generators.ts:11:7
+  --> generators.ts:12:7
    |
-11 |   let n = 2;
+12 |   let n = 2;
    |       ^
 
 error[TSL0900]: function declarations inside generators are not supported; use a function outside it or an arrow function
-  --> generators.ts:15:12
+  --> generators.ts:16:12
    |
-15 |   function inner(): void {}
+16 |   function inner(): void {}
    |            ^^^^^
 
 error[TSL2001]: `yield*` needs an array or generator of `number`, found `string[]`
-  --> generators.ts:19:10
+  --> generators.ts:20:10
    |
-19 |   yield* ["a"];
+20 |   yield* ["a"];
    |          ^^^^^

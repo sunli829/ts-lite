@@ -5,7 +5,8 @@ function* a(): Generator<number> {
 function* b(): Generator<number> {
   try {
     yield 1;
-  } catch (e) {}
+  } finally {
+  }
 }
 function* c(n: number): Generator<number> {
   let n = 2;

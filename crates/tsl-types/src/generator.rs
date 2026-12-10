@@ -39,6 +39,8 @@ use crate::{
 const DISPATCH: &str = "#dispatch";
 const STATE: &str = "#s";
 const GEN: &str = "#g";
+const HANDLER: &str = "#h";
+const ERROR: &str = "#err";
 
 fn stmt(kind: ast::StmtKind, span: Span) -> ast::Stmt {
     ast::Stmt { kind, span }
@@ -154,6 +156,8 @@ struct Target {
     brk: usize,
     /// `None` for a labeled block.
     cont: Option<usize>,
+    /// The catch state in effect there (-1: none).
+    handler: i64,
 }
 
 /// The rewrite of a generator body into states.
@@ -173,6 +177,13 @@ struct Rewrite<'r> {
     errors: Vec<(String, Span)>,
     temps: usize,
     params: &'r [String],
+    /// The catch state of the enclosing split `try` (-1: none), kept in
+    /// `#h` at run time.
+    handler: i64,
+    /// Whether a `try` was split (the dispatch loop then catches).
+    uses_try: bool,
+    /// The type of caught errors.
+    error_ty: Ty,
 }
 
 impl Rewrite<'_> {
@@ -359,6 +370,7 @@ impl Rewrite<'_> {
                         labels,
                         brk: end,
                         cont: None,
+                        handler: self.handler,
                     });
                     self.stmt(body, Vec::new());
                     self.targets.pop();
@@ -533,7 +545,40 @@ impl Rewrite<'_> {
                 self.emit(Self::finish(span));
                 self.cur = self.new_state();
             }
-            S::Try { .. } => self.unsupported("`try`", span),
+            // try { A } catch (e) { B }: A runs with `#h` = the catch
+            // state, to which the dispatch loop sends caught errors.
+            S::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                let (Some(c), None) = (catch, finally) else {
+                    self.unsupported("`try` with `finally`", span);
+                    return;
+                };
+                let (cs, end) = (self.new_state(), self.new_state());
+                let outer = self.handler;
+                self.uses_try = true;
+                self.emit(assign(name_expr(HANDLER, span), int(cs as i64, span), span));
+                self.handler = cs as i64;
+                self.seq(&body.stmts);
+                self.handler = outer;
+                self.emit(assign(name_expr(HANDLER, span), int(outer, span), span));
+                self.emit(Self::goto(end, span));
+                self.cur = cs;
+                self.emit(assign(name_expr(HANDLER, span), int(outer, span), span));
+                if let Some((name, _)) = &c.param {
+                    self.hoist(name, Some(self.error_ty));
+                    self.emit(assign(
+                        name_expr(&name.name, span),
+                        name_expr(ERROR, span),
+                        span,
+                    ));
+                }
+                self.seq(&c.body.stmts);
+                self.emit(Self::goto(end, span));
+                self.cur = end;
+            }
             S::Switch { .. } => self.unsupported("`switch`", span),
             S::ForIn { .. } => self.unsupported("`for...in`", span),
             _ => self.unsupported("this statement", span),
@@ -545,6 +590,7 @@ impl Rewrite<'_> {
             labels,
             brk,
             cont: Some(cont),
+            handler: self.handler,
         });
         self.stmt(body, Vec::new());
         self.targets.pop();
@@ -552,7 +598,21 @@ impl Rewrite<'_> {
 
     /// The jump for `break` / `continue` (with an optional label) that
     /// leaves a statement kept as it is; `None` when it stays inside.
-    fn jump_target(&self, label: Option<&str>, is_break: bool) -> Option<usize> {
+    /// A jump to state `k` whose catch state is `handler`.
+    fn jump(&self, k: usize, handler: i64, span: Span) -> ast::Stmt {
+        if handler == self.handler {
+            return Self::goto(k, span);
+        }
+        block(
+            vec![
+                assign(name_expr(HANDLER, span), int(handler, span), span),
+                Self::goto(k, span),
+            ],
+            span,
+        )
+    }
+
+    fn jump_target(&self, label: Option<&str>, is_break: bool) -> Option<(usize, i64)> {
         let t = match label {
             Some(l) => self
                 .targets
@@ -566,9 +626,9 @@ impl Rewrite<'_> {
                 .find(|t| t.cont.is_some() || !is_break)?,
         };
         if is_break {
-            Some(t.brk)
+            Some((t.brk, t.handler))
         } else {
-            t.cont
+            t.cont.map(|c| (c, t.handler))
         }
     }
 
@@ -590,7 +650,7 @@ impl Rewrite<'_> {
                     return s.clone();
                 }
                 return match self.jump_target(l.as_ref().map(|x| x.name.as_str()), is_break) {
-                    Some(k) => Self::goto(k, span),
+                    Some((k, h)) => self.jump(k, h, span),
                     None => s.clone(),
                 };
             }
@@ -880,6 +940,10 @@ impl Checker<'_> {
 
         // The rewrite.
         let param_names: Vec<String> = f.params.iter().map(|p| p.name.name.clone()).collect();
+        let error_ty = self
+            .error_class()
+            .map(|c| self.classes[c].ty)
+            .unwrap_or(Ty::Error);
         let iter_types = std::mem::take(&mut self.gen_iter_types);
         let gen_elem = |t: Ty| self.generator_elem(t);
         let mut rw = Rewrite {
@@ -893,10 +957,18 @@ impl Checker<'_> {
             errors: Vec::new(),
             temps: 0,
             params: &param_names,
+            handler: -1,
+            uses_try: false,
+            error_ty,
         };
         rw.seq(&f.body.stmts);
         rw.emit(Rewrite::finish(span));
-        let (states, hoisted, errors) = (rw.states, rw.hoisted, rw.errors);
+        let uses_try = rw.uses_try;
+        let (states, mut hoisted, errors) = (rw.states, rw.hoisted, rw.errors);
+        if uses_try {
+            hoisted.push((HANDLER.to_string(), Ty::I32));
+            hoisted.push((ERROR.to_string(), error_ty));
+        }
         for (msg, at) in errors {
             self.error(codes::NOT_IMPLEMENTED, msg, at);
         }
@@ -927,6 +999,43 @@ impl Checker<'_> {
                     ),
                     then: Box::new(block(body, span)),
                     else_: Some(Box::new(chain)),
+                },
+                span,
+            );
+        }
+        // With split `try`s: errors go to the catch state in `#h`.
+        if uses_try {
+            let caught = "#e";
+            let route = vec![
+                stmt(
+                    ast::StmtKind::If {
+                        cond: e(
+                            ast::ExprKind::Binary {
+                                op: ast::BinaryOp::Lt,
+                                lhs: Box::new(name_expr(HANDLER, span)),
+                                rhs: Box::new(number(0, span)),
+                            },
+                            span,
+                        ),
+                        then: Box::new(stmt(ast::StmtKind::Throw(name_expr(caught, span)), span)),
+                        else_: None,
+                    },
+                    span,
+                ),
+                assign(name_expr(ERROR, span), name_expr(caught, span), span),
+                assign(name_expr(STATE, span), name_expr(HANDLER, span), span),
+            ];
+            chain = stmt(
+                ast::StmtKind::Try {
+                    body: ast::Block {
+                        stmts: vec![chain],
+                        span,
+                    },
+                    catch: Some(ast::CatchClause {
+                        param: Some((ident(caught, span), None)),
+                        body: ast::Block { stmts: route, span },
+                    }),
+                    finally: None,
                 },
                 span,
             );

@@ -91,3 +91,50 @@ const b = naturals();
 a.next();
 a.next();
 print("" + a.next().value + " " + b.next().value);
+
+// try / catch across yield.
+function fail(n: number): number {
+  if (n === 2) throw new RangeError("two");
+  return n;
+}
+function* safe(): Generator<string> {
+  for (let i = 0; i < 4; i++) {
+    try {
+      yield "ok " + fail(i);
+      if (i === 3) break;
+    } catch (e) {
+      yield "caught " + e.message;
+    }
+  }
+  yield "end";
+}
+let s = "";
+for (const x of safe()) s += x + "; ";
+print(s);
+function* outer(): Generator<number> {
+  try {
+    yield 1;
+    try {
+      yield 2;
+      throw new TypeError("inner");
+    } catch (e) {
+      yield 3;
+      throw new TypeError("again " + e.message);
+    }
+  } catch (e2) {
+    print("outer caught " + e2.message);
+    yield 4;
+  }
+}
+let t = "";
+for (const x of outer()) t += x + " ";
+print(t);
+function* leak(): Generator<number> {
+  yield 1;
+  fail(2);
+}
+try {
+  for (const x of leak()) print("got " + x);
+} catch (e) {
+  print("escaped " + e.message);
+}
