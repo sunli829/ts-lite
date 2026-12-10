@@ -94,7 +94,9 @@ impl Checker<'_> {
                     fields.push((name.name.clone(), t));
                 }
             }
-            return Ty::object(fields);
+            let ty = Ty::object(fields);
+            self.record_sig_discriminants(ty, sigs);
+            return ty;
         }
         // With methods: an anonymous interface.
         let idx = self.ifaces.len();
@@ -152,9 +154,24 @@ impl Checker<'_> {
         t
     }
 
+    pub(crate) fn record_sig_discriminants(&mut self, ty: Ty, sigs: &[ast::MemberSig]) {
+        let props: Vec<(String, ast::TypeExpr)> = sigs
+            .iter()
+            .filter_map(|s| match s {
+                ast::MemberSig::Property { name, ty, .. } => Some((name.name.clone(), ty.clone())),
+                _ => None,
+            })
+            .collect();
+        self.record_discriminants(ty, props.iter().map(|(n, t)| (n.as_str(), t)));
+    }
+
     pub(crate) fn resolve_interface(&mut self, idx: usize) {
         if !self.ifaces[idx].type_params.is_empty() {
             return;
+        }
+        if self.ifaces[idx].state == ResolveState::Pending {
+            let (ty, sigs) = (self.ifaces[idx].ty, self.ifaces[idx].sigs.clone());
+            self.record_sig_discriminants(ty, &sigs);
         }
         let env = self.ifaces[idx].type_args.clone();
         let ns = crate::namespace::ns_of(&self.ifaces[idx].name);

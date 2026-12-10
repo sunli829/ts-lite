@@ -311,8 +311,10 @@ impl Checker<'_> {
                 ) = (&lhs.kind, &rhs.kind)
                 {
                     self.typeof_facts(ctx, expr, s)
+                } else if let Some(f) = self.discriminant_facts(ctx, lhs, rhs) {
+                    f
                 } else {
-                    (Vec::new(), Vec::new())
+                    self.discriminant_facts(ctx, rhs, lhs).unwrap_or_default()
                 };
                 if eq {
                     facts
@@ -355,6 +357,65 @@ impl Checker<'_> {
             }
             _ => (Vec::new(), Vec::new()),
         }
+    }
+
+    /// A literal (or enum member) used as a discriminant value.
+    pub(crate) fn const_of(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<hir::Const> {
+        match &e.kind {
+            ast::ExprKind::Str(s) => Some(hir::Const::Str(s.clone())),
+            ast::ExprKind::Number { value, .. } => Some(hir::Const::F64(*value)),
+            ast::ExprKind::Bool(b) => Some(hir::Const::Bool(*b)),
+            ast::ExprKind::Member {
+                object,
+                property,
+                optional: false,
+            } => {
+                let ast::ExprKind::Ident(id) = &object.kind else {
+                    return None;
+                };
+                let Some(Binding::Enum(i)) = self.lookup(ctx, &id.name) else {
+                    return None;
+                };
+                self.enums[i]
+                    .members
+                    .iter()
+                    .find(|m| m.0 == property.name)
+                    .map(|m| m.1.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// `x.kind === "circle"` on a discriminated union `x`: the facts when
+    /// equal and when not.
+    pub(crate) fn discriminant_facts(
+        &mut self,
+        ctx: &mut FnCtx,
+        member: &ast::Expr,
+        value: &ast::Expr,
+    ) -> Option<(Facts, Facts)> {
+        let ast::ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = &member.kind
+        else {
+            return None;
+        };
+        let c = self.const_of(ctx, value)?;
+        let (key, ty) = self.path_of(ctx, object)?;
+        if !ty.is_union() {
+            return None;
+        }
+        let yes = self.discriminate(ty, &property.name, &c, true);
+        let no = self.discriminate(ty, &property.name, &c, false);
+        if yes.is_none() && no.is_none() {
+            return None;
+        }
+        Some((
+            yes.map(|t| vec![(key.clone(), t)]).unwrap_or_default(),
+            no.map(|t| vec![(key, t)]).unwrap_or_default(),
+        ))
     }
 
     fn null_facts(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> (Facts, Facts) {

@@ -144,6 +144,14 @@ impl Checker<'_> {
             filler_slots: Vec::new(),
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
+        let ty = self.classes[idx].ty;
+        let fields: Vec<(String, ast::TypeExpr)> = c
+            .fields
+            .iter()
+            .filter(|f| !f.is_static)
+            .filter_map(|f| Some((f.name.name.clone(), f.ty.clone()?)))
+            .collect();
+        self.record_discriminants(ty, fields.iter().map(|(n, t)| (n.as_str(), t)));
         for m in &c.methods {
             let Some(name) = m
                 .name

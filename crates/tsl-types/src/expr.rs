@@ -399,6 +399,24 @@ impl Checker<'_> {
             {
                 self.spread_array(ctx, items, expected, span)
             }
+            ast::ExprKind::Array(items)
+                if expected.and_then(crate::typeops::tuple_elems).is_some() =>
+            {
+                let props: Vec<(ast::Ident, ast::Expr)> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        (
+                            ast::Ident {
+                                name: i.to_string(),
+                                span: x.span,
+                            },
+                            x.clone(),
+                        )
+                    })
+                    .collect();
+                self.object_literal(ctx, &props, expected, span)
+            }
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Object(props) if props.iter().any(|(k, _)| k.name == "...") => {
                 let mut stmts = Vec::new();
@@ -632,6 +650,17 @@ impl Checker<'_> {
                     }
                     return error_expr(span);
                 }
+                // A field common to all members of a union of objects.
+                if let Some(common) = self.union_common(obj.ty) {
+                    let shared = self.fields_of(common).unwrap_or_default();
+                    if shared.iter().any(|f| f.0 == property.name) {
+                        let obj = self.narrow_expr(obj, common);
+                        if let Some(e) = self.iface_field_read(obj, property, span) {
+                            return e;
+                        }
+                        return error_expr(span);
+                    }
+                }
                 match (obj.ty, property.name.as_str()) {
                     (Ty::Error, _) => error_expr(span),
                     (Ty::Str, "length") => mk(ExprKind::StrLen(Box::new(obj)), Ty::I32, span),
@@ -660,6 +689,19 @@ impl Checker<'_> {
         object_span: Span,
         span: Span,
     ) -> hir::Expr {
+        // `t[0]` on a tuple reads field `"0"`.
+        if let (Some(_), ast::ExprKind::Number { value, .. }) =
+            (crate::typeops::tuple_elems(obj.ty), &index.kind)
+        {
+            let name = ast::Ident {
+                name: (*value as i64).to_string(),
+                span: index.span,
+            };
+            if let Some(e) = self.iface_field_read(obj, &name, span) {
+                return e;
+            }
+            return error_expr(span);
+        }
         {
             {
                 let idx = self.check_index(ctx, index);

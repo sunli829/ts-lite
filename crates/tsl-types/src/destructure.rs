@@ -184,6 +184,23 @@ impl Checker<'_> {
             ast::Pattern::Target(target) => self.bind(ctx, mode, target, src, out),
             ast::Pattern::Array { elems, rest, span } => {
                 let span = *span;
+                // A tuple: its elements are fields; defaults never apply.
+                if let Some(tys) = crate::typeops::tuple_elems(src_ty) {
+                    if rest.is_some() || elems.len() > tys.len() {
+                        self.error(
+                            codes::NOT_IMPLEMENTED,
+                            "this tuple pattern is not supported (rest elements, or more elements than the tuple has)",
+                            span,
+                        );
+                        return;
+                    }
+                    for (i, el) in elems.iter().enumerate() {
+                        let Some(el) = el else { continue };
+                        let item = index(src, number(i, span), span);
+                        self.destructure_part(ctx, mode, &el.pattern, &item, out);
+                    }
+                    return;
+                }
                 if src_ty.elem().is_none() {
                     self.error(
                         codes::TYPE_MISMATCH,

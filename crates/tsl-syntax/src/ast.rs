@@ -254,12 +254,60 @@ pub enum TypeExpr {
         ret: Box<TypeExpr>,
         span: Span,
     },
+    /// `"a"`, `1`, `true` (literal types).
+    Literal(LitType, Span),
+    /// `[A, B]`
+    Tuple(Vec<TypeExpr>, Span),
+    /// `A & B`
+    Intersection(Vec<TypeExpr>, Span),
+    /// `keyof T`
+    KeyOf(Box<TypeExpr>, Span),
+    /// `typeof name` (a dotted name).
+    TypeOf(Ident),
+    /// `T[K]`
+    Index {
+        object: Box<TypeExpr>,
+        index: Box<TypeExpr>,
+        span: Span,
+    },
+    /// `C extends E ? T : F`
+    Conditional {
+        check: Box<TypeExpr>,
+        extends: Box<TypeExpr>,
+        then: Box<TypeExpr>,
+        else_: Box<TypeExpr>,
+        span: Span,
+    },
+    /// `{ [K in Keys]: V }`, with `?` (`Some(true)`), `-?` (`Some(false)`)
+    /// and `readonly` / `-readonly` modifiers.
+    Mapped {
+        param: Ident,
+        keys: Box<TypeExpr>,
+        value: Box<TypeExpr>,
+        optional: Option<bool>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LitType {
+    Str(String),
+    Num(f64),
+    Bool(bool),
 }
 
 impl TypeExpr {
     pub fn span(&self) -> Span {
         match self {
             TypeExpr::Named(id) => id.span,
+            TypeExpr::TypeOf(id) => id.span,
+            TypeExpr::Literal(_, span)
+            | TypeExpr::Tuple(_, span)
+            | TypeExpr::Intersection(_, span)
+            | TypeExpr::KeyOf(_, span)
+            | TypeExpr::Index { span, .. }
+            | TypeExpr::Conditional { span, .. }
+            | TypeExpr::Mapped { span, .. } => *span,
             TypeExpr::Array(_, span)
             | TypeExpr::Generic { span, .. }
             | TypeExpr::Object(_, span)

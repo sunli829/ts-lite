@@ -926,5 +926,25 @@ fn mentions_unbound(
             mentions_unbound(ret, vars, bindings)
                 || params.iter().any(|p| mentions_unbound(p, vars, bindings))
         }
+        ast::TypeExpr::Literal(..) | ast::TypeExpr::TypeOf(_) => false,
+        ast::TypeExpr::Tuple(xs, _) | ast::TypeExpr::Intersection(xs, _) => {
+            xs.iter().any(|x| mentions_unbound(x, vars, bindings))
+        }
+        ast::TypeExpr::KeyOf(x, _) => mentions_unbound(x, vars, bindings),
+        ast::TypeExpr::Index { object, index, .. } => {
+            mentions_unbound(object, vars, bindings) || mentions_unbound(index, vars, bindings)
+        }
+        ast::TypeExpr::Conditional {
+            check,
+            extends,
+            then,
+            else_,
+            ..
+        } => [check, extends, then, else_]
+            .iter()
+            .any(|x| mentions_unbound(x, vars, bindings)),
+        ast::TypeExpr::Mapped { keys, value, .. } => {
+            mentions_unbound(keys, vars, bindings) || mentions_unbound(value, vars, bindings)
+        }
     }
 }

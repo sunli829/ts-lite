@@ -16,6 +16,7 @@ mod generics;
 mod iface;
 mod namespace;
 mod narrow;
+mod typeops;
 
 use std::collections::{HashMap, HashSet};
 
@@ -340,6 +341,11 @@ struct Checker<'a> {
     ns: String,
     /// Classes declared in the function being checked.
     local_types: Vec<(String, Binding)>,
+    /// Literal values of properties declared with literal types, by
+    /// object type and property (see `typeops`).
+    discriminants: HashMap<(Ty, String), Vec<hir::Const>>,
+    /// The keys being mapped over in mapped types: parameter, key.
+    mapped_keys: Vec<(String, String)>,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -466,6 +472,8 @@ impl<'a> Checker<'a> {
             enums: Vec::new(),
             ns: String::new(),
             local_types: Vec::new(),
+            discriminants: HashMap::new(),
+            mapped_keys: Vec::new(),
             bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
@@ -516,9 +524,20 @@ impl<'a> Checker<'a> {
                 let r = self.resolve_type(ret);
                 return Ty::func(ps, r);
             }
+            ast::TypeExpr::Literal(..)
+            | ast::TypeExpr::Tuple(..)
+            | ast::TypeExpr::Intersection(..)
+            | ast::TypeExpr::KeyOf(..)
+            | ast::TypeExpr::TypeOf(_)
+            | ast::TypeExpr::Index { .. }
+            | ast::TypeExpr::Conditional { .. }
+            | ast::TypeExpr::Mapped { .. } => return self.resolve_type_op(t),
             ast::TypeExpr::Generic { name, args, span } => {
                 if name.name == "Array" && args.len() == 1 {
                     return self.array_type(&args[0]);
+                }
+                if let Some(t) = self.builtin_generic(name, args) {
+                    return t;
                 }
                 return self.resolve_generic(name, args, *span);
             }
@@ -1083,8 +1102,42 @@ impl<'a> Checker<'a> {
         if let Some(chain) = chain {
             self.check_stmt(ctx, &chain, &mut body);
         }
+        // `switch (x.kind)` on a discriminated union: clause k is entered
+        // from one of the cases 0..=k, so `x` is narrowed to the members
+        // matching them (not when a `default` is among them).
+        let disc_path = match &disc.kind {
+            ast::ExprKind::Member {
+                object,
+                property,
+                optional: false,
+            } => self
+                .path_of(ctx, object)
+                .filter(|(_, t)| t.is_union())
+                .map(|(key, ty)| (key, ty, property.name.clone())),
+            _ => None,
+        };
+        let mut entered: Vec<Option<hir::Const>> = Vec::new();
         // if (#case <= k) { clause k }
         for (k, c) in cases.iter().enumerate() {
+            entered.push(match &c.test {
+                Some(t) => self.const_of(ctx, t),
+                None => None,
+            });
+            let narrowing = disc_path.as_ref().and_then(|(key, ty, prop)| {
+                let mut members = Vec::new();
+                for v in &entered {
+                    let v = v.as_ref()?;
+                    let t = self.discriminate(*ty, prop, v, true)?;
+                    members.push(t);
+                }
+                Some((key.clone(), Ty::union(members)))
+            });
+            let saved = narrowing
+                .as_ref()
+                .map(|(key, _)| (key.clone(), ctx.narrow.get(key).copied()));
+            if let Some((key, t)) = narrowing {
+                ctx.narrow.insert(key, t);
+            }
             let clause = ast::Stmt {
                 kind: ast::StmtKind::If {
                     cond: e(ast::ExprKind::Binary {
@@ -1110,6 +1163,22 @@ impl<'a> Checker<'a> {
                 _ => clause,
             };
             self.check_stmt(ctx, &clause, &mut body);
+            // A clause that cannot fall through: the next one is entered
+            // only from its own case.
+            let then = match body.last() {
+                Some(hir::Stmt::If { then, .. }) => Some(&then[..]),
+                Some(hir::Stmt::Block(b)) => Some(&b[..]),
+                _ => None,
+            };
+            if then.is_some_and(|t| ends_clause(t, label)) {
+                entered.clear();
+            }
+            if let Some((key, old)) = saved {
+                match old {
+                    Some(t) => ctx.narrow.insert(key, t),
+                    None => ctx.narrow.remove(&key),
+                };
+            }
         }
         ctx.scopes.pop();
         ctx.labels.retain(|l| l.id != label);
@@ -2134,6 +2203,15 @@ impl<'a> Checker<'a> {
 }
 
 /// Whether control never falls off the end of `stmts`.
+/// Whether a `switch` clause body cannot fall through to the next one.
+fn ends_clause(stmts: &[hir::Stmt], label: LabelId) -> bool {
+    match stmts.last() {
+        Some(hir::Stmt::Break(l)) if *l == label => true,
+        Some(hir::Stmt::Block(b)) => ends_clause(b, label) || terminates(stmts),
+        _ => terminates(stmts),
+    }
+}
+
 fn terminates(stmts: &[hir::Stmt]) -> bool {
     stmts.iter().any(stmt_terminates)
 }

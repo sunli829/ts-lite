@@ -1278,6 +1278,133 @@ impl Lowerer {
                 }
             }
             o::TSType::TSParenthesizedType(p) => self.type_expr(&p.type_annotation),
+            o::TSType::TSLiteralType(l) => {
+                let span = self.span(l.span);
+                let lit = match &l.literal {
+                    o::TSLiteral::BooleanLiteral(b) => LitType::Bool(b.value),
+                    o::TSLiteral::NumericLiteral(n) => LitType::Num(n.value),
+                    o::TSLiteral::StringLiteral(s) => {
+                        LitType::Str(s.value.as_str().unwrap_or_default().to_string())
+                    }
+                    o::TSLiteral::TemplateLiteral(t) => {
+                        return keyword("string", t.span);
+                    }
+                    o::TSLiteral::UnaryExpression(u) => match &u.argument {
+                        o::Expression::NumericLiteral(n)
+                            if u.operator == o::UnaryOperator::UnaryNegation =>
+                        {
+                            LitType::Num(-n.value)
+                        }
+                        _ => {
+                            self.not_implemented("this literal type", u.span);
+                            return None;
+                        }
+                    },
+                    o::TSLiteral::BigIntLiteral(b) => {
+                        self.not_implemented("`bigint`", b.span);
+                        return None;
+                    }
+                };
+                Some(TypeExpr::Literal(lit, span))
+            }
+            // Template literal types are strings.
+            o::TSType::TSTemplateLiteralType(t) => keyword("string", t.span),
+            o::TSType::TSTupleType(t) => {
+                let mut elems = Vec::new();
+                for el in &t.element_types {
+                    let ty = match el {
+                        o::TSTupleElement::TSOptionalType(x) => {
+                            self.not_implemented("optional tuple elements", x.span);
+                            return None;
+                        }
+                        o::TSTupleElement::TSRestType(x) => {
+                            self.not_implemented("rest elements in tuple types", x.span);
+                            return None;
+                        }
+                        o::TSTupleElement::TSNamedTupleMember(m) => {
+                            if m.optional {
+                                self.not_implemented("optional tuple elements", m.span);
+                                return None;
+                            }
+                            match m.element_type.as_ts_type() {
+                                Some(t) => self.type_expr(t)?,
+                                None => {
+                                    self.not_implemented("this tuple element", m.span);
+                                    return None;
+                                }
+                            }
+                        }
+                        other => self.type_expr(other.as_ts_type()?)?,
+                    };
+                    elems.push(ty);
+                }
+                Some(TypeExpr::Tuple(elems, self.span(t.span)))
+            }
+            o::TSType::TSIntersectionType(i) => {
+                let mut tys = Vec::new();
+                for t in &i.types {
+                    tys.push(self.type_expr(t)?);
+                }
+                Some(TypeExpr::Intersection(tys, self.span(i.span)))
+            }
+            o::TSType::TSTypeOperatorType(op) => match op.operator {
+                o::TSTypeOperatorOperator::Keyof => Some(TypeExpr::KeyOf(
+                    Box::new(self.type_expr(&op.type_annotation)?),
+                    self.span(op.span),
+                )),
+                // `readonly T[]` is `T[]`.
+                o::TSTypeOperatorOperator::Readonly => self.type_expr(&op.type_annotation),
+                o::TSTypeOperatorOperator::Unique => {
+                    self.not_implemented("`unique symbol`", op.span);
+                    None
+                }
+            },
+            o::TSType::TSTypeQuery(q) => {
+                let name = q.expr_name.as_ts_type_name().and_then(dotted_type);
+                match name {
+                    Some(n) if q.type_arguments.is_none() => {
+                        Some(TypeExpr::TypeOf(self.ident(&n, q.span)))
+                    }
+                    _ => {
+                        self.not_implemented("this `typeof` type", q.span);
+                        None
+                    }
+                }
+            }
+            o::TSType::TSIndexedAccessType(i) => Some(TypeExpr::Index {
+                object: Box::new(self.type_expr(&i.object_type)?),
+                index: Box::new(self.type_expr(&i.index_type)?),
+                span: self.span(i.span),
+            }),
+            o::TSType::TSConditionalType(c) => Some(TypeExpr::Conditional {
+                check: Box::new(self.type_expr(&c.check_type)?),
+                extends: Box::new(self.type_expr(&c.extends_type)?),
+                then: Box::new(self.type_expr(&c.true_type)?),
+                else_: Box::new(self.type_expr(&c.false_type)?),
+                span: self.span(c.span),
+            }),
+            o::TSType::TSMappedType(m) => {
+                if m.name_type.is_some() {
+                    self.not_implemented("key remapping (`as`) in mapped types", m.span);
+                    return None;
+                }
+                let Some(value) = &m.type_annotation else {
+                    self.not_implemented("mapped types without a value type", m.span);
+                    return None;
+                };
+                let optional = match m.optional {
+                    None => None,
+                    Some(o::TSMappedTypeModifierOperator::Minus) => Some(false),
+                    Some(_) => Some(true),
+                };
+                Some(TypeExpr::Mapped {
+                    param: self.ident(m.key.name.as_str(), m.key.span),
+                    keys: Box::new(self.type_expr(&m.constraint)?),
+                    value: Box::new(self.type_expr(value)?),
+                    optional,
+                    span: self.span(m.span),
+                })
+            }
             o::TSType::TSUnionType(u) => {
                 let mut members = Vec::new();
                 for t in &u.types {
@@ -2313,6 +2440,13 @@ impl Lowerer {
             }
             o::Expression::NullLiteral(_) => ExprKind::Null,
             o::Expression::TSNonNullExpression(n) => ExprKind::NonNull(self.boxed(&n.expression)?),
+            // `x as const` only narrows literal types, which are not kept.
+            o::Expression::TSAsExpression(a)
+                if matches!(&a.type_annotation, o::TSType::TSTypeReference(r)
+                    if matches!(&r.type_name, o::TSTypeName::IdentifierReference(i) if i.name == "const")) =>
+            {
+                return self.expr(&a.expression);
+            }
             o::Expression::TSAsExpression(a) => ExprKind::As {
                 expr: self.boxed(&a.expression)?,
                 ty: self.type_expr(&a.type_annotation)?,

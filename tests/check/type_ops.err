@@ -1,0 +1,53 @@
+error[TSL2010]: type `User` has no property `nope`
+ --> type_ops.ts:5:10
+  |
+5 | type A = Pick<User, "nope">;
+  |          ^^^^
+
+error[TSL2001]: property `a` has different types in this intersection
+ --> type_ops.ts:6:10
+  |
+6 | type B = { a: number } & { a: string };
+  |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[TSL2010]: type `User` has no property `missing`
+ --> type_ops.ts:7:10
+  |
+7 | type C = User["missing"];
+  |          ^^^^^^^^^^^^^^^
+
+error[TSL0900]: `typeof local` is only supported for module variables and functions
+  --> type_ops.ts:10:10
+   |
+10 |   let x: typeof local = 2;
+   |          ^^^^^^^^^^^^
+
+error[TSL2010]: type `{ 0: number; 1: string }` has no property `2`
+  --> type_ops.ts:13:15
+   |
+13 | const bad = t[2];
+   |               ^
+
+error[TSL0900]: this tuple pattern is not supported (rest elements, or more elements than the tuple has)
+  --> type_ops.ts:14:7
+   |
+14 | const [p, q, r] = t;
+   |       ^^^^^^^^^
+
+error[TSL0900]: the keys of a mapped type must be `keyof T` or string literals
+  --> type_ops.ts:15:10
+   |
+15 | type D = { [K in string]: number };
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[TSL2010]: type `Circle` has no property `side`
+  --> type_ops.ts:25:37
+   |
+25 |   if (s.kind === "circle") return s.side;
+   |                                     ^^^^
+
+error[TSL2010]: type `Square` has no property `r`
+  --> type_ops.ts:26:12
+   |
+26 |   return s.r;
+   |            ^
