@@ -124,6 +124,17 @@ fn run_with(path: &Path, config: VmConfig) -> String {
         Ok(0)
     })
     .unwrap();
+    let sink = out.clone();
+    vm.set_console(move |err, s| {
+        let mut o = sink.borrow_mut();
+        o.push_str(if err {
+            "console.error: "
+        } else {
+            "console.log: "
+        });
+        o.push_str(s);
+        o.push('\n');
+    });
     let name = file_name(path);
     add_modules(&mut vm, path);
     match vm.load(&name, &source) {

@@ -6,7 +6,7 @@
 //! declaration named `Math` / `Number` takes precedence.
 
 use tsl_diagnostics::{codes, Span};
-use tsl_hir::{self as hir, Const, ExprKind, MathOp, Ty};
+use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, MathOp, Ty};
 use tsl_syntax::ast;
 
 use crate::{expr::error_expr, Checker, FnCtx};
@@ -27,7 +27,9 @@ impl Checker<'_> {
             return None;
         };
         let name = id.name.as_str();
-        (matches!(name, "Math" | "Number") && self.lookup(ctx, name).is_none()).then_some(name)
+        (matches!(name, "Math" | "Number" | "String" | "console")
+            && self.lookup(ctx, name).is_none())
+        .then_some(name)
     }
 
     /// `Math.PI`, `Number.MAX_SAFE_INTEGER`, ...
@@ -80,8 +82,14 @@ impl Checker<'_> {
     ) -> Option<hir::Expr> {
         let obj = self.builtin_object(ctx, object)?;
         let name = property.name.as_str();
-        if obj == "Number" {
-            return Some(self.number_call(ctx, name, property, args, span));
+        match obj {
+            "Number" if matches!(name, "parseInt" | "parseFloat") => {
+                return Some(self.parse_number(ctx, name, args, span));
+            }
+            "Number" => return Some(self.number_call(ctx, name, property, args, span)),
+            "String" => return Some(self.string_static(ctx, name, property, args, span)),
+            "console" => return Some(self.console(ctx, name, property, args, span)),
+            _ => {}
         }
         let Some((op, arity)) = MathOp::by_name(name) else {
             self.error(
@@ -274,5 +282,240 @@ impl Checker<'_> {
             Ty::Bool,
             span,
         )
+    }
+
+    fn intrinsic(&mut self, op: Intrinsic, args: Vec<hir::Expr>, ty: Ty, span: Span) -> hir::Expr {
+        mk(ExprKind::Intrinsic { op, args }, ty, span)
+    }
+
+    /// An absent optional `number` argument (NaN) or string argument (0).
+    fn absent(ty: Ty, span: Span) -> hir::Expr {
+        if ty == Ty::Str {
+            mk(ExprKind::Const(Const::Null), Ty::Null, span)
+        } else {
+            num(f64::NAN, span)
+        }
+    }
+
+    /// Checks `args` against parameters of types `params` (the first
+    /// `required` must be given); absent ones are filled in.
+    fn builtin_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        what: &str,
+        params: &[Ty],
+        required: usize,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<Vec<hir::Expr>> {
+        if args.len() < required || args.len() > params.len() {
+            self.error(
+                codes::ARG_COUNT,
+                format!(
+                    "`{what}` takes {} argument{} but {} were given",
+                    if required == params.len() {
+                        format!("{required}")
+                    } else {
+                        format!("{required} to {}", params.len())
+                    },
+                    if params.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
+                span,
+            );
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return None;
+        }
+        let mut out = Vec::new();
+        for (i, &t) in params.iter().enumerate() {
+            out.push(match args.get(i) {
+                Some(a) => self.check_expr_coerce(ctx, a, t),
+                None => Self::absent(t, span),
+            });
+        }
+        Some(out)
+    }
+
+    /// Methods of strings and numbers; `Err` gives the receiver back when
+    /// there is no such method.
+    pub(crate) fn builtin_method(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<hir::Expr, hir::Expr> {
+        let name = method.name.as_str();
+        let (n, s) = (Ty::F64, Ty::Str);
+        if obj.ty.is_numeric() {
+            let (op, params): (Intrinsic, &[Ty]) = match name {
+                "toString" => (Intrinsic::NumToString, &[n]),
+                "toFixed" => (Intrinsic::NumToFixed, &[n]),
+                _ => return Err(obj),
+            };
+            let Some(mut rest) = self.builtin_args(ctx, name, params, 0, args, span) else {
+                return Ok(error_expr(span));
+            };
+            let x = self.coerce(obj, Ty::F64);
+            rest.insert(0, x);
+            return Ok(self.intrinsic(op, rest, Ty::Str, span));
+        }
+        if obj.ty == Ty::Bool && name == "toString" && args.is_empty() {
+            return Ok(self.stringify(obj));
+        }
+        if obj.ty != Ty::Str {
+            return Err(obj);
+        }
+        use Intrinsic as I;
+        let nullable_str = Ty::union([Ty::Str, Ty::Null]);
+        let (op, params, required, ret): (Intrinsic, &[Ty], usize, Ty) = match name {
+            "toString" | "valueOf" if args.is_empty() => return Ok(obj),
+            "concat" => {
+                let mut parts = vec![obj];
+                for a in args {
+                    let x = self.check_expr(ctx, a, None);
+                    parts.push(self.stringify(x));
+                }
+                return Ok(mk(ExprKind::Concat(parts), Ty::Str, span));
+            }
+            "charAt" => (I::StrCharAt, &[n], 0, s),
+            "charCodeAt" => (I::StrCharCodeAt, &[n], 0, n),
+            "codePointAt" => (I::StrCodePointAt, &[n], 1, n),
+            "at" => (I::StrAt, &[n], 1, nullable_str),
+            "indexOf" => (I::StrIndexOf, &[s, n], 1, n),
+            "lastIndexOf" => (I::StrLastIndexOf, &[s, n], 1, n),
+            "includes" => (I::StrIncludes, &[s, n], 1, Ty::Bool),
+            "startsWith" => (I::StrStartsWith, &[s, n], 1, Ty::Bool),
+            "endsWith" => (I::StrEndsWith, &[s, n], 1, Ty::Bool),
+            "slice" => (I::StrSlice, &[n, n], 0, s),
+            "substring" => (I::StrSubstring, &[n, n], 1, s),
+            "toUpperCase" | "toLocaleUpperCase" => (I::StrUpper, &[], 0, s),
+            "toLowerCase" | "toLocaleLowerCase" => (I::StrLower, &[], 0, s),
+            "trim" => (I::StrTrim, &[], 0, s),
+            "trimStart" | "trimLeft" => (I::StrTrimStart, &[], 0, s),
+            "trimEnd" | "trimRight" => (I::StrTrimEnd, &[], 0, s),
+            "padStart" => (I::StrPadStart, &[n, s], 1, s),
+            "padEnd" => (I::StrPadEnd, &[n, s], 1, s),
+            "repeat" => (I::StrRepeat, &[n], 1, s),
+            "split" => (I::StrSplit, &[s, n], 0, Ty::array(Ty::Str)),
+            "replace" => (I::StrReplace, &[s, s], 2, s),
+            "replaceAll" => (I::StrReplaceAll, &[s, s], 2, s),
+            "localeCompare" => (I::StrCompare, &[s], 1, n),
+            _ => return Err(obj),
+        };
+        let Some(mut rest) = self.builtin_args(ctx, name, params, required, args, span) else {
+            return Ok(error_expr(span));
+        };
+        rest.insert(0, obj);
+        Ok(self.intrinsic(op, rest, ret, span))
+    }
+
+    /// `parseInt(s, radix?)` / `parseFloat(s)`.
+    pub(crate) fn parse_number(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let (op, params): (Intrinsic, &[Ty]) = if name == "parseInt" {
+            (Intrinsic::ParseInt, &[Ty::Str, Ty::F64])
+        } else {
+            (Intrinsic::ParseFloat, &[Ty::Str])
+        };
+        // The argument is converted to a string, as in JavaScript.
+        let Some(first) = args.first() else {
+            self.error(codes::ARG_COUNT, format!("`{name}` takes a string"), span);
+            return error_expr(span);
+        };
+        let x = self.check_expr(ctx, first, None);
+        let x = self.stringify(x);
+        let Some(mut rest) = self.builtin_args(ctx, name, &params[1..], 0, &args[1..], span) else {
+            return error_expr(span);
+        };
+        rest.insert(0, x);
+        self.intrinsic(op, rest, Ty::F64, span)
+    }
+
+    /// `String.fromCharCode(...)`, `String.fromCodePoint(...)`.
+    fn string_static(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        property: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        if !matches!(name, "fromCharCode" | "fromCodePoint") {
+            self.error(
+                codes::NO_PROPERTY,
+                format!("`String` has no function `{name}`"),
+                property.span,
+            );
+            return error_expr(span);
+        }
+        let mut parts = Vec::new();
+        for a in args {
+            let x = self.check_expr_coerce(ctx, a, Ty::F64);
+            parts.push(self.intrinsic(Intrinsic::StrFromCode, vec![x], Ty::Str, span));
+        }
+        match parts.len() {
+            0 => mk(ExprKind::Const(Const::Str(String::new())), Ty::Str, span),
+            1 => parts.pop().expect("one part"),
+            _ => mk(ExprKind::Concat(parts), Ty::Str, span),
+        }
+    }
+
+    /// `console.log(a, b, ...)`: the values formatted and joined by spaces.
+    fn console(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        property: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let op = match name {
+            "log" | "info" | "debug" => Intrinsic::ConsoleLog,
+            "error" | "warn" => Intrinsic::ConsoleError,
+            _ => {
+                self.error(
+                    codes::NO_PROPERTY,
+                    format!("`console` has no function `{name}`"),
+                    property.span,
+                );
+                return error_expr(span);
+            }
+        };
+        let mut parts = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            if i > 0 {
+                parts.push(mk(ExprKind::Const(Const::Str(" ".into())), Ty::Str, span));
+            }
+            let x = self.check_expr(ctx, a, None);
+            let stringifiable = x.ty == Ty::Str
+                || x.ty.is_numeric()
+                || x.ty == Ty::Bool
+                || x.ty.is_union()
+                || x.ty == Ty::Null
+                || x.ty.is_dynamic()
+                || x.ty == Ty::Error;
+            let x = if stringifiable || self.is_bigint(x.ty) {
+                x
+            } else {
+                // Objects, arrays and functions are shown as `any` values.
+                self.coerce(x, Ty::Any)
+            };
+            parts.push(self.stringify(x));
+        }
+        let text = match parts.len() {
+            0 => mk(ExprKind::Const(Const::Str(String::new())), Ty::Str, span),
+            1 => parts.pop().expect("one part"),
+            _ => mk(ExprKind::Concat(parts), Ty::Str, span),
+        };
+        self.intrinsic(op, vec![text], Ty::Void, span)
     }
 }

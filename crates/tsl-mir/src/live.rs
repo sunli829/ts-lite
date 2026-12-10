@@ -102,6 +102,7 @@ impl Inst {
             | DynIndex { dst, .. } => Some(*dst),
             Call { dst, .. }
             | CallHost { dst, .. }
+            | Intrinsic { dst, .. }
             | ArrayPush { dst, .. }
             | CallVirtual { dst, .. }
             | CallIface { dst, .. }
@@ -127,6 +128,7 @@ impl Inst {
                 f(*a);
                 f(*b);
             }
+            Intrinsic { args, .. } => args.iter().for_each(|a| f(*a)),
             Copy { src, .. }
             | Unary { src, .. }
             | Convert { src, .. }

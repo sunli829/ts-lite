@@ -344,6 +344,30 @@ unsafe extern "C" fn iface_set(ctx: *mut VmCtx, obj: u64, iface: u32, member: u3
     }
 }
 
+unsafe extern "C" fn intrinsic(ctx: *mut VmCtx, op: u32, args: *const u64, n: u32) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let args = std::slice::from_raw_parts(args, n as usize);
+        let console = e
+            .data
+            .get_mut(&std::any::TypeId::of::<tsl_runtime::Console>())
+            .and_then(|b| b.downcast_mut::<tsl_runtime::Console>());
+        let op = tsl_runtime::Intrinsic::ALL[op as usize];
+        match e.heap.intrinsic(op, args, console) {
+            // Only a reference result is a root at the safepoint.
+            Ok(v) if op.returns_ref() => safepoint(ctx, v),
+            Ok(v) => {
+                safepoint(ctx, 0);
+                v
+            }
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn math(op: u32, a: f64, b: f64) -> f64 {
     tsl_mir::eval_math(tsl_mir::MathOp::ALL[op as usize], a, b)
 }
@@ -1152,6 +1176,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::IfaceSet => iface_set as *const u8,
                 Helper::Shade => shade as *const u8,
                 Helper::Math => math as *const u8,
+                Helper::Intrinsic => intrinsic as *const u8,
                 Helper::BoxNew => box_new as *const u8,
                 Helper::BoxPrim => box_prim as *const u8,
                 Helper::TypeTest => type_test as *const u8,

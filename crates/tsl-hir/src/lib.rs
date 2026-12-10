@@ -524,6 +524,108 @@ pub fn eval_math(op: MathOp, a: f64, b: f64) -> f64 {
     }
 }
 
+/// Standard library functions implemented in the runtime (S2), called
+/// with raw arguments (see `tsl_runtime::Heap::intrinsic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Intrinsic {
+    StrCharAt,
+    StrCharCodeAt,
+    StrCodePointAt,
+    StrAt,
+    StrIndexOf,
+    StrLastIndexOf,
+    StrIncludes,
+    StrStartsWith,
+    StrEndsWith,
+    StrSlice,
+    StrSubstring,
+    StrUpper,
+    StrLower,
+    StrTrim,
+    StrTrimStart,
+    StrTrimEnd,
+    StrPadStart,
+    StrPadEnd,
+    StrRepeat,
+    StrSplit,
+    StrReplace,
+    StrReplaceAll,
+    StrCompare,
+    StrFromCode,
+    NumToString,
+    NumToFixed,
+    ParseInt,
+    ParseFloat,
+    ConsoleLog,
+    ConsoleError,
+}
+
+impl Intrinsic {
+    /// Whether the result is a reference (a string or an array; `null`
+    /// for `at` out of range), which the caller must keep as a GC root.
+    pub fn returns_ref(self) -> bool {
+        use Intrinsic::*;
+        matches!(
+            self,
+            StrCharAt
+                | StrAt
+                | StrSlice
+                | StrSubstring
+                | StrUpper
+                | StrLower
+                | StrTrim
+                | StrTrimStart
+                | StrTrimEnd
+                | StrPadStart
+                | StrPadEnd
+                | StrRepeat
+                | StrSplit
+                | StrReplace
+                | StrReplaceAll
+                | StrFromCode
+                | NumToString
+                | NumToFixed
+        )
+    }
+
+    /// All functions, indexed by `op as usize`.
+    pub const ALL: [Intrinsic; 30] = {
+        use Intrinsic::*;
+        [
+            StrCharAt,
+            StrCharCodeAt,
+            StrCodePointAt,
+            StrAt,
+            StrIndexOf,
+            StrLastIndexOf,
+            StrIncludes,
+            StrStartsWith,
+            StrEndsWith,
+            StrSlice,
+            StrSubstring,
+            StrUpper,
+            StrLower,
+            StrTrim,
+            StrTrimStart,
+            StrTrimEnd,
+            StrPadStart,
+            StrPadEnd,
+            StrRepeat,
+            StrSplit,
+            StrReplace,
+            StrReplaceAll,
+            StrCompare,
+            StrFromCode,
+            NumToString,
+            NumToFixed,
+            ParseInt,
+            ParseFloat,
+            ConsoleLog,
+            ConsoleError,
+        ]
+    };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnOp {
     Neg,
@@ -693,6 +795,11 @@ pub enum ExprKind {
     /// A `Math` function of `number` operands (zero, one or two).
     Math {
         op: MathOp,
+        args: Vec<Expr>,
+    },
+    /// A standard library function of the runtime; may allocate and fail.
+    Intrinsic {
+        op: Intrinsic,
         args: Vec<Expr>,
     },
     /// Converts an `any` value to the expression's type, checking at run

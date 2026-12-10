@@ -314,6 +314,20 @@ impl Vm {
             .and_then(|b| b.downcast_mut())
     }
 
+    /// Where `console.log` / `console.info` / `console.debug` (`false`) and
+    /// `console.error` / `console.warn` (`true`) write; by default standard
+    /// output and standard error.
+    pub fn set_console(&mut self, f: impl FnMut(bool, &str) + 'static) {
+        let data = match &mut self.machine {
+            Some(m) => m.data_mut(),
+            None => &mut self.data,
+        };
+        data.insert(
+            std::any::TypeId::of::<tsl_runtime::Console>(),
+            Box::new(tsl_runtime::Console(Box::new(f))),
+        );
+    }
+
     /// Makes a TS file available to `import` without reading it from disk:
     /// `import { f } from "./util"` in a module named `main.ts` finds the
     /// source added as `util.ts` (paths are resolved relative to the

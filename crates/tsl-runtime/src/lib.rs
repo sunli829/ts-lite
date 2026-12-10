@@ -101,7 +101,10 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+mod strfns;
+pub use strfns::Console;
 pub use tsl_gc::{Config as GcConfig, Marker, ObjHeader, Stats as GcStats, TypeId as GcTypeId};
+pub use tsl_hir::Intrinsic;
 
 /// The runtime heap: a garbage-collected heap plus the object types the
 /// runtime defines.

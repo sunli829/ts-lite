@@ -15,7 +15,7 @@ pub use devirt::devirtualize_interfaces;
 pub use fold::fold_constants;
 pub use inline::inline_small_functions;
 pub use lower::lower_program;
-pub use tsl_hir::{eval_math, MathOp};
+pub use tsl_hir::{eval_math, Intrinsic, MathOp};
 
 /// Machine-level type of a [`Var`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -301,6 +301,13 @@ pub enum Inst {
         op: UnOp,
         ty: MTy,
         src: Var,
+    },
+    /// A standard library function of the runtime (raw arguments); may
+    /// allocate and fail.
+    Intrinsic {
+        dst: Option<Var>,
+        op: Intrinsic,
+        args: Vec<Var>,
     },
     /// `dst = Math.op(a, b)` on `f64` (`b` is `a` for functions of one
     /// operand).

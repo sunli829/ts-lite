@@ -826,6 +826,13 @@ impl<'a> FnBuilder<'a> {
                 let v = self.expr(expr).expect("operand value");
                 Some(self.unary(*op, e.ty, v))
             }
+            ExprKind::Intrinsic { op, args } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let args = self.operands(&refs);
+                let dst = ty.map(|t| self.new_var(t));
+                self.emit(Inst::Intrinsic { dst, op: *op, args });
+                dst
+            }
             ExprKind::Math { op, args } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let vs = self.operands(&refs);
@@ -1809,6 +1816,7 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         ExprKind::Math { op, args } => {
             *op == hir::MathOp::Random || args.iter().any(has_side_effects)
         }
+        ExprKind::Intrinsic { .. } => true,
         ExprKind::Unary { expr, .. } | ExprKind::Convert(expr) | ExprKind::StrLen(expr) => {
             has_side_effects(expr)
         }

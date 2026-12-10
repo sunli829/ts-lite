@@ -65,6 +65,18 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 | 与对象、数组拼接（`"" + obj`） | `"[object Object]"`、`"1,2"` | 编译错误；联合类型中的对象在运行时格式化为 `"[object]"` / `"[array]"` |
 | 拼接 `null` / `undefined` | `"null"` / `"undefined"` | 都是 `"null"`（两者是同一个值） |
 
+### 3.2a 字符串与数字的方法（标准库 S2）
+
+| 场景 | JS 的行为 | ts-lite 的行为 |
+|------|-----------|----------------|
+| `indexOf`、`slice`、`substring`、`charAt`、`at`、`padStart` 等的下标 | UTF-16 码元 | UTF-8 字节（与 `length` 一致）；落在字符中间的下标退到字符开头 |
+| `charCodeAt(i)` | UTF-16 码元 | 第 `i` 个字节；越界为 NaN |
+| `codePointAt(i)` 越界或不在字符开头 | `undefined` / 后半个代理对 | NaN |
+| `split("")` | 按 UTF-16 码元 | 按码点 |
+| `replace` / `replaceAll` | 支持正则与替换模式（`$&` 等）、函数替换 | 只支持字符串模式，替换文本原样插入 |
+| `toUpperCase` / `localeCompare` | 依赖区域设置 | Unicode 默认大小写映射；按字节比较 |
+| `console.log(obj)` | 展开对象内容 | 对象、数组、函数显示为 `[object]` / `[array]` / `[function]` |
+
 ### 3.3 数组
 
 | 场景 | JS 的行为 | ts-lite 的行为 |

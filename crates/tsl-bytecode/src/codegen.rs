@@ -145,6 +145,16 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         });
                     }
                 }
+                Inst::Intrinsic { dst, op, args } => {
+                    let n = args.len() as u8;
+                    let args = pool(args, &mut arg_pool);
+                    code.push(Op::Intrinsic {
+                        d: dst.map(reg).unwrap_or(NO_REG),
+                        op: *op,
+                        args,
+                        n,
+                    });
+                }
                 Inst::Math { dst, op, a, b } => code.push(Op::Math {
                     d: reg(*dst),
                     op: *op,

@@ -294,6 +294,9 @@ helpers! {
     IfaceSet = "tsl_iface_set"(Ptr, Ptr, I32, I32, Ptr) -> Void;
     /// `(ctx, is_ref) -> box`
     BoxNew = "tsl_box_new"(Ptr, I32) -> Ptr;
+    /// A standard library function: `(ctx, op, args: *const u64, n) ->
+    /// raw`; may fail.
+    Intrinsic = "tsl_intrinsic"(Ptr, I32, Ptr, I32) -> Ptr;
     /// `Math` functions not compiled inline: `(op, a, b) -> result` (no
     /// context, like `StrCmp`).
     Math = "tsl_math"(I32, F64, F64) -> F64;

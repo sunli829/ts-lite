@@ -181,7 +181,7 @@ impl Checker<'_> {
         error_expr(e.span)
     }
 
-    fn stringify(&mut self, e: hir::Expr) -> hir::Expr {
+    pub(crate) fn stringify(&mut self, e: hir::Expr) -> hir::Expr {
         if self.is_bigint(e.ty) {
             let span = e.span;
             return self.bigint_call("toString", vec![e], span);
@@ -2313,6 +2313,10 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+        let obj = match self.builtin_method(ctx, obj, method, args, span) {
+            Ok(e) => return e,
+            Err(obj) => obj,
+        };
         let mut d = Diagnostic::error(
             codes::NO_PROPERTY,
             format!("type `{}` has no method `{}`", obj.ty, method.name),
@@ -2481,6 +2485,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if matches!(name.name.as_str(), "parseInt" | "parseFloat") {
+            return self.parse_number(ctx, &name.name, args, span);
+        }
         // `isNaN(x)` / `isFinite(x)` on a `number`.
         if let ("isNaN" | "isFinite", [arg]) = (name.name.as_str(), args) {
             let x = self.check_expr_coerce(ctx, arg, Ty::F64);

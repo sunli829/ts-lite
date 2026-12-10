@@ -1165,6 +1165,25 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
 
             Op::AddF64 { d, a, b } => set_f64!(d, f64_!(a) + f64_!(b)),
             Op::Math { d, op, a, b } => set_f64!(d, tsl_mir::eval_math(op, f64_!(a), f64_!(b))),
+            Op::Intrinsic { d, op, args, n } => {
+                let mut argv = [0 as Raw; 4];
+                for (i, slot) in argv.iter_mut().enumerate().take(n as usize) {
+                    *slot = r!(func.arg_pool[args as usize + i]);
+                }
+                let console = data
+                    .get_mut(&std::any::TypeId::of::<tsl_runtime::Console>())
+                    .and_then(|b| b.downcast_mut::<tsl_runtime::Console>());
+                // SAFETY: the checker gives the arguments their types.
+                match unsafe { heap.intrinsic(op, &argv[..n as usize], console) } {
+                    Ok(v) => {
+                        if d != NO_REG {
+                            r!(d) = v;
+                        }
+                    }
+                    Err(e) => fail!(e),
+                }
+                safepoint!();
+            }
             Op::SubF64 { d, a, b } => set_f64!(d, f64_!(a) - f64_!(b)),
             Op::MulF64 { d, a, b } => set_f64!(d, f64_!(a) * f64_!(b)),
             Op::DivF64 { d, a, b } => set_f64!(d, f64_!(a) / f64_!(b)),

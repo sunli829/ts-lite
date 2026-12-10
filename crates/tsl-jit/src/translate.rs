@@ -817,6 +817,16 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let x = c.get(*src);
             c.set(*dst, x);
         }
+        Inst::Intrinsic { dst, op, args } => {
+            let addr = c.raw_array(args);
+            let k = c.i32c(*op as i64);
+            let n = c.i32c(args.len() as i64);
+            let r = c.rt1(Helper::Intrinsic, &[ctx, k, addr, n]);
+            c.check_pending();
+            if let Some(d) = dst {
+                c.set_raw(*d, r);
+            }
+        }
         Inst::Math { dst, op, a, b } => {
             use mir::MathOp as M;
             let x = c.get(*a);

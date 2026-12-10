@@ -7,7 +7,7 @@
 mod codegen;
 
 pub use codegen::{generate, CodegenError};
-pub use tsl_mir::{ConvOp, ErrorInfo, MTy, MathOp, PrimKind, TypeTest};
+pub use tsl_mir::{ConvOp, ErrorInfo, Intrinsic, MTy, MathOp, PrimKind, TypeTest};
 
 /// A register index inside the current frame.
 pub type Reg = u16;
@@ -168,6 +168,14 @@ pub enum Op {
         d: Reg,
         a: Reg,
         b: Reg,
+    },
+    /// A standard library function of the runtime: `n` raw arguments from
+    /// the pool at `args`; `d` may be `NO_REG`.
+    Intrinsic {
+        d: Reg,
+        op: Intrinsic,
+        args: u32,
+        n: u8,
     },
     /// `d = Math.op(a, b)` on `f64`.
     Math {

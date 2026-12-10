@@ -1409,13 +1409,15 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 子阶段 | 内容 | 状态 |
 |--------|------|------|
 | S1 | `Math`（全部函数与常量）、`Number` 的常量与 `isInteger` / `isSafeInteger` / `isNaN` / `isFinite`、全局 `isNaN` / `isFinite` | 已完成 |
-| S2 | 字符串方法、数字的 `toString` / `toFixed`、`parseInt` / `parseFloat`、`console.log` | 未开始 |
+| S2 | 字符串方法（`charAt` / `charCodeAt` / `codePointAt` / `at` / `indexOf` / `lastIndexOf` / `includes` / `startsWith` / `endsWith` / `slice` / `substring` / 大小写 / `trim` 系列 / `padStart` / `padEnd` / `repeat` / `split` / `replace` / `replaceAll` / `localeCompare` / `concat`）、`String.fromCharCode` / `fromCodePoint`、数字的 `toString(radix)` / `toFixed`、`parseInt` / `parseFloat`（含 `Number.` 形式）、`console.log` / `info` / `debug` / `error` / `warn`、`Vm::set_console` | 已完成 |
 | S3 | 数组方法（`map` / `filter` / `reduce` / `sort` / `slice` / `join` 等） | 未开始 |
 | S4 | `Map` / `Set` | 未开始 |
 | S5 | `Object.keys` / `values` / `entries` / `assign`、`JSON` | 未开始 |
 | S6 | `Promise.all` / `race` / `allSettled`、`Date` | 未开始 |
 
 **S1**：`Math.f(...)` 在检查器中直接成为 HIR 的 `Math { op, args }`（`Math` / `Number` 被同名声明遮蔽时不处理），经 MIR `Inst::Math` 到字节码 `Op::Math`；`min` / `max` / `hypot` 的多个参数折叠为两两运算，`min()` / `max()` 为 ±Infinity。原生代码中 `sqrt`、`floor`、`ceil`、`trunc`、`abs`、`min`、`max` 是单条指令（Cranelift 的 `fmin` / `fmax` 与 JS 一样传播 NaN、`-0 < +0`），其余调用不带上下文的辅助函数 `tsl_math`；解释器与辅助函数共用 `tsl_hir::eval_math`（`round` 按 JS 向 +∞ 取整并保留 `-0`，`pow(1, NaN)`、`pow(±1, ±Infinity)` 为 NaN，`random` 为线程局部的 xorshift64*）。`Math` 指令不会失败也不分配，可被 MIR 内联、不影响叶函数判定。常量（`Math.PI`、`Number.MAX_SAFE_INTEGER` 等）是编译期常量；`isNaN` / `isFinite` / `Number.isInteger` / `isSafeInteger` 写成对临时变量的比较。测试：`math.ts`（边界情况与 JS 逐项一致，解释器与原生代码相同）、诊断测试 `math.ts`。
+
+**S2**：新增一类“运行时内建函数”：HIR `Intrinsic { op, args }` → MIR `Inst::Intrinsic` → 字节码 `Op::Intrinsic`（参数为原始值），解释器直接调用 `Heap::intrinsic`，原生代码经辅助函数 `tsl_intrinsic`；它们可能分配（之后是安全点，只有返回引用的函数把结果登记为根——返回数字的若也登记，会把数字当指针标记，`gc_stress` 下即崩溃，测试发现后已修正）、可能抛 `RangeError`。实现在 `tsl-runtime` 的 `strfns.rs`。检查器在字符串 / 数字的方法调用、`String.*`、`console.*`、`parseInt` / `parseFloat` 处生成它们：缺省的数字参数传 NaN、字符串参数传 0；返回下标的方法（`indexOf` 等）与 TS 一致返回 `number`；`at` 返回 `string | null`。语义：下标按 UTF-8 字节计算（与 `length`、`s[i]` 一致），落在字符中间的下标退到字符开头；`toFixed` 在精确十进制展开上向远离零的方向舍入（`(2.5).toFixed(0)` 为 `"3"`、`(1.005).toFixed(2)` 为 `"1.00"`，与 JS 相同）；`toString(radix)` 的小数部分最多输出能区分 52 位的位数；`parseFloat` 解析最长的十进制前缀与 `Infinity`。`console.log` 把参数格式化（对象、数组、函数按 `any` 显示为 `[object]` / `[array]`）后以空格连接，写到 `Vm::set_console` 设置的回调，缺省为标准输出 / 标准错误；语言测试把它收集进 `.out`。测试：`strings_std.ts`（与 JS 逐项核对，差异只在按字节的下标）、诊断测试 `strings_std.ts`。
 
 ## 12. 主要风险与对策
 
