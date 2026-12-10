@@ -58,8 +58,8 @@ error[TSL2003]: `P` is a type, not a value
 25 | print("" + P);
    |            ^
 
-error[TSL0900]: an object literal cannot implement method `area` yet (function values are not implemented)
-  --> interfaces.ts:26:18
+error[TSL2001]: expected `() => number`, found `number`
+  --> interfaces.ts:26:26
    |
 26 | const m: Shape = { area: 1 };
-   |                  ^^^^^^^^^^^
+   |                          ^

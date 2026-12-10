@@ -794,6 +794,17 @@ impl Checker<'_> {
                     }
                 }
             }
+            Some(Binding::Enum(_)) => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    format!(
+                        "using enum `{}` itself as a value is not supported; use its members",
+                        id.name
+                    ),
+                    span,
+                );
+                error_expr(span)
+            }
             Some(Binding::Interface(_) | Binding::Alias(_) | Binding::HostClass(_)) => {
                 self.error(
                     codes::UNRESOLVED_NAME,
@@ -1728,6 +1739,7 @@ impl Checker<'_> {
                 | Binding::Class(_)
                 | Binding::Interface(_)
                 | Binding::Alias(_)
+                | Binding::Enum(_)
                 | Binding::HostClass(_),
             ) => {
                 self.error(
@@ -2254,7 +2266,12 @@ impl Checker<'_> {
                 let args = self.check_args(ctx, &name.name, &sig.params, args, span);
                 mk(ExprKind::CallHost { host: id, args }, sig.ret, span)
             }
-            Some(Binding::Interface(_) | Binding::Alias(_) | Binding::HostClass(_)) => {
+            Some(
+                Binding::Interface(_)
+                | Binding::Alias(_)
+                | Binding::HostClass(_)
+                | Binding::Enum(_),
+            ) => {
                 self.error(
                     codes::NOT_CALLABLE,
                     format!("`{}` is a type, not a function", name.name),
@@ -2563,6 +2580,9 @@ impl Checker<'_> {
         let ast::ExprKind::Ident(id) = &object.kind else {
             return None;
         };
+        if let Some(Binding::Enum(e)) = self.lookup(ctx, &id.name) {
+            return Some(self.enum_member(e, property, span));
+        }
         let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) else {
             return None;
         };

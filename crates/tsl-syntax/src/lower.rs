@@ -13,6 +13,16 @@ use crate::ast::*;
 pub(crate) struct Lowerer {
     file: FileId,
     pub(crate) diags: Diagnostics,
+    /// Names listed in `export { ... }`.
+    export_names: Vec<String>,
+}
+
+fn export_name(n: &o::ModuleExportName<'_>) -> Option<String> {
+    match n {
+        o::ModuleExportName::IdentifierName(i) => Some(i.name.to_string()),
+        o::ModuleExportName::IdentifierReference(i) => Some(i.name.to_string()),
+        o::ModuleExportName::StringLiteral(s) => s.value.as_str().map(str::to_string),
+    }
 }
 
 impl Lowerer {
@@ -20,6 +30,7 @@ impl Lowerer {
         Self {
             file,
             diags: Diagnostics::new(),
+            export_names: Vec::new(),
         }
     }
 
@@ -57,6 +68,15 @@ impl Lowerer {
         for stmt in &program.body {
             self.top_level(stmt, &mut items);
         }
+        let names = std::mem::take(&mut self.export_names);
+        for item in &mut items {
+            match item {
+                Item::Function(f) if names.contains(&f.name.name) => f.exported = true,
+                Item::Class(c) if names.contains(&c.name.name) => c.exported = true,
+                Item::Enum(d) if names.contains(&d.name.name) => d.exported = true,
+                _ => {}
+            }
+        }
         Module {
             file: self.file,
             items,
@@ -70,9 +90,37 @@ impl Lowerer {
                     items.push(Item::Function(f));
                 }
             }
+            // `export { a, b }`: marks the declarations as exported.
             o::Statement::ExportNamedDeclaration(e) => {
-                self.not_implemented("`export { ... }` lists", e.span);
+                for s in &e.specifiers {
+                    match (export_name(&s.local), export_name(&s.exported)) {
+                        (Some(l), Some(x)) if l == x => self.export_names.push(l),
+                        _ => self.not_implemented("renaming exports", s.span),
+                    }
+                }
             }
+            o::Statement::ExportDefaultDeclaration(e) => match &e.declaration {
+                o::ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_some() => {
+                    if let Some(f) = self.function(f, true) {
+                        items.push(Item::Function(f));
+                    }
+                }
+                o::ExportDefaultDeclarationKind::ClassDeclaration(c) if c.id.is_some() => {
+                    if let Some(c) = self.class(c, true) {
+                        items.push(Item::Class(c));
+                    }
+                }
+                o::ExportDefaultDeclarationKind::TSInterfaceDeclaration(d) => {
+                    if let Some(i) = self.interface(d) {
+                        items.push(Item::Interface(i));
+                    }
+                }
+                // `export default name;`
+                o::ExportDefaultDeclarationKind::Identifier(i) => {
+                    self.export_names.push(i.name.to_string());
+                }
+                _ => self.not_implemented("`export default` of an anonymous value", e.span),
+            },
             o::Statement::ClassDeclaration(c) => {
                 if let Some(c) = self.class(c, false) {
                     items.push(Item::Class(c));
@@ -99,6 +147,18 @@ impl Lowerer {
                         items.push(a);
                     }
                 }
+                o::Declaration::TSEnumDeclaration(d) => {
+                    if let Some(d) = self.enum_decl(d, true) {
+                        items.push(Item::Enum(d));
+                    }
+                }
+                // Exported variables are ordinary module variables (only
+                // functions and classes are visible to the host).
+                o::Declaration::VariableDeclaration(d) => {
+                    let mut out = Vec::new();
+                    self.var_decl(d, &mut out);
+                    items.extend(out.into_iter().map(Item::Stmt));
+                }
                 other => self.not_implemented("exporting this declaration", other.span()),
             },
             o::Statement::ImportDeclaration(i) => {
@@ -114,6 +174,11 @@ impl Lowerer {
             o::Statement::TSTypeAliasDeclaration(d) => {
                 if let Some(a) = self.type_alias(d) {
                     items.push(a);
+                }
+            }
+            o::Statement::TSEnumDeclaration(d) => {
+                if let Some(d) = self.enum_decl(d, false) {
+                    items.push(Item::Enum(d));
                 }
             }
             _ => {
@@ -502,6 +567,45 @@ impl Lowerer {
         })
     }
 
+    fn enum_decl(&mut self, d: &o::TSEnumDeclaration<'_>, exported: bool) -> Option<EnumDecl> {
+        if d.declare {
+            self.not_implemented("`declare enum`", d.span);
+            return None;
+        }
+        let mut members = Vec::new();
+        let mut ok = true;
+        for m in &d.body.members {
+            let name = match &m.id {
+                o::TSEnumMemberName::Identifier(i) => self.ident(i.name.as_str(), i.span),
+                o::TSEnumMemberName::String(s) | o::TSEnumMemberName::ComputedString(s) => {
+                    self.ident(s.value.as_str().unwrap_or_default(), s.span)
+                }
+                o::TSEnumMemberName::ComputedTemplateString(t) => {
+                    self.not_implemented("template literal enum member names", t.span);
+                    ok = false;
+                    continue;
+                }
+            };
+            let init = match &m.initializer {
+                Some(e) => match self.expr(e) {
+                    Some(e) => Some(e),
+                    None => {
+                        ok = false;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            members.push((name, init));
+        }
+        ok.then(|| EnumDecl {
+            name: self.ident(d.id.name.as_str(), d.id.span),
+            members,
+            exported,
+            span: self.span(d.span),
+        })
+    }
+
     fn type_alias(&mut self, d: &o::TSTypeAliasDeclaration<'_>) -> Option<Item> {
         let type_params = self.type_params(d.type_parameters.as_deref())?;
         let ty = self.type_expr(&d.type_annotation)?;
@@ -621,6 +725,22 @@ impl Lowerer {
             o::PropertyKey::StaticIdentifier(id) => Some(self.ident(id.name.as_str(), id.span)),
             o::PropertyKey::PrivateIdentifier(id) => {
                 Some(self.ident(&format!("#{}", id.name.as_str()), id.span))
+            }
+            // `"a-b": v`, `["a"]: v`
+            o::PropertyKey::StaticStringLiteral(s) | o::PropertyKey::StringLiteral(s) => {
+                match s.value.as_str() {
+                    Some(v) => Some(self.ident(v, s.span)),
+                    None => {
+                        self.not_implemented("member names with lone surrogates", s.span);
+                        None
+                    }
+                }
+            }
+            // `1: v`: the canonical string form of the number.
+            o::PropertyKey::StaticNumericLiteral(n) | o::PropertyKey::NumericLiteral(n)
+                if n.value.fract() == 0.0 && n.value.abs() < 1e21 =>
+            {
+                Some(self.ident(&format!("{}", n.value as i64), n.span))
             }
             other => {
                 self.not_implemented("computed or literal member names", other.span());
@@ -2020,9 +2140,40 @@ impl Lowerer {
                             let value = self.expr(&p.value)?;
                             props.push((name, value));
                         }
+                        // `m(x) { ... }`: a property holding a function.
                         o::ObjectPropertyKind::MethodProperty(m) => {
-                            self.not_implemented("methods in object literals", m.span);
-                            return None;
+                            let f = &m.value;
+                            if m.kind != o::ObjectMethodKind::Method
+                                || f.generator
+                                || f.r#async
+                                || f.type_parameters.is_some()
+                            {
+                                self.not_implemented(
+                                    "getters, setters, generator, async or generic methods in \
+                                     object literals",
+                                    m.span,
+                                );
+                                return None;
+                            }
+                            let name = self.property_key(&m.key)?;
+                            let params = self.params(&f.params)?;
+                            let ret = match &f.return_type {
+                                Some(t) => Some(self.type_expr(&t.type_annotation)?),
+                                None => None,
+                            };
+                            let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
+                            let lambda = Expr {
+                                kind: ExprKind::Lambda(Box::new(Lambda {
+                                    name: None,
+                                    params,
+                                    ret,
+                                    body,
+                                    is_arrow: false,
+                                    span: self.span(m.span),
+                                })),
+                                span: self.span(m.span),
+                            };
+                            props.push((name, lambda));
                         }
                         // `...value`: recorded under the name `...`.
                         o::ObjectPropertyKind::SpreadProperty(s) => {
@@ -2117,6 +2268,19 @@ impl Lowerer {
     }
 
     fn computed_member(&mut self, m: &o::ComputedMemberExpression<'_>) -> Option<Expr> {
+        // `o["name"]` is `o.name` (also for names that are not identifiers).
+        if let o::Expression::StringLiteral(s) = &m.expression {
+            if let Some(name) = s.value.as_str() {
+                return Some(Expr {
+                    kind: ExprKind::Member {
+                        object: self.boxed(&m.object)?,
+                        property: self.ident(name, s.span),
+                        optional: m.optional,
+                    },
+                    span: self.span(m.span),
+                });
+            }
+        }
         Some(Expr {
             kind: ExprKind::Index {
                 object: self.boxed(&m.object)?,

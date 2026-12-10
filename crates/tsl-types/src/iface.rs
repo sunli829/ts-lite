@@ -604,7 +604,102 @@ impl Checker<'_> {
             filler_slots: Vec::new(),
         });
         self.shape_classes.insert(shape, idx);
+        let methods: Vec<(usize, String, Ty)> = self.classes[idx]
+            .fields
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| Some((i, f.name.strip_suffix("#fn")?.to_string(), f.ty)))
+            .collect();
+        for (field, name, fty) in methods {
+            self.shape_method(idx, field, name, fty);
+        }
         idx
+    }
+
+    /// A method of a shape class that calls the function stored in field
+    /// `field`.
+    fn shape_method(&mut self, class: usize, field: usize, name: String, fty: Ty) {
+        let (params, ret) = fty.signature().expect("function type");
+        let span = Span::default();
+        let this_ty = self.classes[class].ty;
+        let mut locals = vec![hir::Local {
+            name: "this".into(),
+            ty: this_ty,
+            boxed: false,
+        }];
+        let mut args = Vec::new();
+        for (i, &ty) in params.iter().enumerate() {
+            locals.push(hir::Local {
+                name: format!("<arg{i}>"),
+                ty,
+                boxed: false,
+            });
+            args.push(mk(
+                ExprKind::Load(hir::Place::Local(hir::LocalId(i as u32 + 1))),
+                ty,
+                span,
+            ));
+        }
+        let callee = mk(
+            ExprKind::Load(hir::Place::Field {
+                object: Box::new(mk(
+                    ExprKind::Load(hir::Place::Local(hir::LocalId(0))),
+                    this_ty,
+                    span,
+                )),
+                class: hir::ClassId(class as u32),
+                field: field as u32,
+            }),
+            fty,
+            span,
+        );
+        let call = mk(
+            ExprKind::CallClosure {
+                callee: Box::new(callee),
+                args,
+            },
+            ret,
+            span,
+        );
+        let body = if ret == Ty::Void {
+            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
+        } else {
+            vec![hir::Stmt::Return(Some(call))]
+        };
+        let fname = format!("{}.{name}", self.classes[class].name);
+        let func = hir::FuncId(self.funcs.len() as u32);
+        self.funcs.push(crate::FuncInfo {
+            name: fname.clone(),
+            source: crate::FuncSource::Abstract,
+            params,
+            ret: Some(ret),
+            state: crate::CheckState::Done,
+            hir: Some(hir::Function {
+                name: fname,
+                params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+                ret,
+                locals,
+                body,
+                span,
+                captures: None,
+            }),
+            exported: false,
+            this_class: Some(class),
+            class_scope: Some(class),
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+        });
+        let c = &mut self.classes[class];
+        let slot = c.vtable.len() as u32;
+        c.vtable.push(func);
+        c.methods.push(crate::class::MethodInfo {
+            name,
+            func,
+            slot,
+            owner: class,
+            access: ast::Access::Public,
+            is_abstract: false,
+        });
     }
 
     pub(crate) fn object_literal(
@@ -676,23 +771,25 @@ impl Checker<'_> {
         let (shape, values): (Ty, Vec<(String, hir::Expr)>) = match target {
             Some(t) => {
                 let members = self.members_of(t).unwrap_or_default();
-                if let Some((name, _, _)) = members.methods.first() {
-                    self.error(
-                        codes::NOT_IMPLEMENTED,
-                        format!(
-                            "an object literal cannot implement method `{name}` yet (function \
-                             values are not implemented)"
-                        ),
-                        span,
-                    );
-                    return error_expr(span);
-                }
+                // Methods are stored as function values in hidden fields
+                // `name#fn`; the shape class gets methods calling them.
+                let method_fields: Vec<(String, Ty)> = members
+                    .methods
+                    .iter()
+                    .map(|(n, p, r)| (format!("{n}#fn"), Ty::func(p.clone(), *r)))
+                    .collect();
                 let mut values = Vec::new();
                 for (name, v) in props {
+                    let hidden = format!("{}#fn", name.name);
+                    let method = method_fields.iter().find(|m| m.0 == hidden).map(|m| m.1);
                     match members.fields.iter().find(|f| f.0 == name.name) {
                         Some((_, ty, _)) => {
                             let ty = *ty;
                             values.push((name.name.clone(), self.check_expr_coerce(ctx, v, ty)));
+                        }
+                        None if method.is_some() => {
+                            let e = self.check_expr_coerce(ctx, v, method.expect("method"));
+                            values.push((hidden, e));
                         }
                         None => {
                             self.error(
@@ -725,11 +822,21 @@ impl Checker<'_> {
                         );
                     }
                 }
+                for (name, _, _) in &members.methods {
+                    if !props.iter().any(|(n, _)| &n.name == name) {
+                        self.error(
+                            codes::NO_PROPERTY,
+                            format!("method `{name}` is missing in an object of type `{t}`"),
+                            span,
+                        );
+                    }
+                }
                 let shape = Ty::object(
                     members
                         .fields
                         .iter()
                         .map(|(n, t, _)| (n.clone(), *t))
+                        .chain(method_fields)
                         .collect(),
                 );
                 (shape, values)

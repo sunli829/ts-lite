@@ -28,6 +28,17 @@ pub enum Item {
     Stmt(Stmt),
     /// `import { a, b as c } from "source";`
     Import(ImportDecl),
+    /// `enum Name { A, B = 2 }` (also `const enum`).
+    Enum(EnumDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub name: Ident,
+    /// Members and their initializers.
+    pub members: Vec<(Ident, Option<Expr>)>,
+    pub exported: bool,
+    pub span: Span,
 }
 
 /// A function declared in a declaration file (`.d.ts`): `declare function

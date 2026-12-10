@@ -10,6 +10,7 @@ mod class;
 mod closure;
 mod defaults;
 mod destructure;
+mod enums;
 mod expr;
 mod generics;
 mod iface;
@@ -230,6 +231,8 @@ enum Binding {
     Interface(usize),
     /// A type alias (module item index).
     Alias(usize),
+    /// Index into `Checker::enums`.
+    Enum(usize),
     /// Inside a closure: captured variable `index`.
     Captured(u32),
     /// Inside a named function expression or nested function: the
@@ -329,6 +332,7 @@ struct Checker<'a> {
     temps: u32,
     /// Names of all accessor properties (`get x()` / `set x(v)`).
     accessor_names: HashSet<String>,
+    enums: Vec<enums::EnumInfo>,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -452,6 +456,7 @@ impl<'a> Checker<'a> {
             default_fillers: HashMap::new(),
             temps: 0,
             accessor_names: HashSet::new(),
+            enums: Vec::new(),
             bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
@@ -530,6 +535,7 @@ impl<'a> Checker<'a> {
                             | Binding::Interface(_)
                             | Binding::Alias(_)
                             | Binding::HostClass(_)
+                            | Binding::Enum(_)
                     )
                 ) =>
             {
@@ -552,6 +558,7 @@ impl<'a> Checker<'a> {
                     Some(Binding::Class(c)) => self.classes[c].ty,
                     Some(Binding::Interface(i)) => self.ifaces[i].ty,
                     Some(Binding::Alias(item)) => self.resolve_alias(id, item),
+                    Some(Binding::Enum(e)) => self.enums[e].ty,
                     _ => unreachable!(),
                 }
             }
@@ -608,6 +615,7 @@ impl<'a> Checker<'a> {
                 ast::Item::TypeAlias { name, .. } => {
                     self.declare_module_name(name, Binding::Alias(index))
                 }
+                ast::Item::Enum(d) => self.declare_enum(d),
                 _ => {}
             }
         }
@@ -660,6 +668,7 @@ impl<'a> Checker<'a> {
                 ast::Item::Class(_)
                 | ast::Item::Interface(_)
                 | ast::Item::TypeAlias { .. }
+                | ast::Item::Enum(_)
                 | ast::Item::Import(_) => {}
                 ast::Item::Stmt(ast::Stmt {
                     kind: ast::StmtKind::Let { kind, name, ty, .. },
@@ -1069,6 +1078,12 @@ impl<'a> Checker<'a> {
                     else_: None,
                 },
                 span,
+            };
+            // With a `default`, the entry is always at or before the last
+            // clause, which therefore always runs.
+            let clause = match clause.kind {
+                ast::StmtKind::If { then, .. } if entry < n && k == n - 1 => *then,
+                _ => clause,
             };
             self.check_stmt(ctx, &clause, &mut body);
         }
@@ -2093,6 +2108,7 @@ fn stmt_terminates(s: &hir::Stmt) -> bool {
     match s {
         hir::Stmt::Return(_) => true,
         hir::Stmt::Block(b) => terminates(b),
+        hir::Stmt::Labeled { label, body } => terminates(body) && !breaks_to(body, *label),
         hir::Stmt::If { then, else_, .. } => terminates(then) && terminates(else_),
         hir::Stmt::Loop {
             label,

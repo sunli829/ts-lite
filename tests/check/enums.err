@@ -1,0 +1,47 @@
+error[TSL0900]: enums mixing numbers and strings are not supported
+ --> enums.ts:1:6
+  |
+1 | enum E {
+  |      ^
+
+error[TSL3003]: enum member `A` is declared more than once
+ --> enums.ts:3:3
+  |
+3 |   A,
+  |   ^
+
+error[TSL2001]: enum member `Y` needs an initializer
+ --> enums.ts:8:3
+  |
+8 |   Y,
+  |   ^
+
+error[TSL0900]: an enum member must be initialized with a constant expression
+  --> enums.ts:12:7
+   |
+12 |   P = n,
+   |       ^
+
+error[TSL0900]: using enum `Ok` itself as a value is not supported; use its members
+  --> enums.ts:17:11
+   |
+17 | const e = Ok;
+   |           ^^
+
+error[TSL2010]: enum `Ok` has no member `Two`
+  --> enums.ts:18:14
+   |
+18 | const m = Ok.Two;
+   |              ^^^
+
+error[TSL2010]: method `g` is missing in an object of type `I`
+  --> enums.ts:23:14
+   |
+23 | const i: I = {
+   |              ^
+
+error[TSL2001]: expected `() => number`, found `() => string`
+  --> enums.ts:29:3
+   |
+29 |   f(): string {
+   |   ^^^^^^^^^^^^^
