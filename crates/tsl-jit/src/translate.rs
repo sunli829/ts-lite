@@ -481,6 +481,25 @@ impl Ctx<'_, '_> {
     }
 
     /// Calls a runtime helper; returns its result, if any.
+    /// The write barrier for a reference `v` about to be stored into a
+    /// heap object: shaded while the collector marks incrementally (one
+    /// load and a predicted branch otherwise).
+    fn barrier(&mut self, v: Value) {
+        let marking = self
+            .b
+            .ins()
+            .load(types::I32, mem(), self.ctx, ctx_offset::GC_MARKING);
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.ins().brif(marking, slow, NO_ARGS, join, NO_ARGS);
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        let ctx = self.ctx;
+        self.rt(Helper::Shade, &[ctx, v]);
+        self.b.ins().jump(join, NO_ARGS);
+        self.b.switch_to_block(join);
+    }
+
     fn rt(&mut self, h: Helper, args: &[Value]) -> Option<Value> {
         let fref = self
             .m
@@ -1006,6 +1025,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let join = c.b.create_block();
             c.b.ins().brif(oob, slow, NO_ARGS, fast, NO_ARGS);
             c.b.switch_to_block(fast);
+            if elem.is_ref() {
+                c.barrier(v);
+            }
             let addr = c.elem_addr(a, i, *elem);
             c.store_elem(*elem, v, addr, BODY);
             c.b.ins().jump(join, NO_ARGS);
@@ -1036,6 +1058,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let new_len = c.b.append_block_param(join, types::I32);
             c.b.ins().brif(room, fast, NO_ARGS, slow, NO_ARGS);
             c.b.switch_to_block(fast);
+            if elem.is_ref() {
+                c.barrier(v);
+            }
             let addr = c.elem_addr(a, len, *elem);
             c.store_elem(*elem, v, addr, BODY);
             let next = c.b.ins().iadd_imm_u(len, 1);
@@ -1082,6 +1107,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         } => {
             let o = c.get(*object);
             let v = c.get(*value);
+            if elem.is_ref() {
+                c.barrier(v);
+            }
             c.store_elem(*elem, v, o, *offset as i32);
         }
         Inst::InstanceOf { dst, object, class } => {
@@ -1130,6 +1158,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         Inst::BoxSet { boxed, value } => {
             let b = c.get(*boxed);
             let raw = c.get_raw(*value);
+            if matches!(c.ty(*value), mir::MTy::Ref | mir::MTy::Str) {
+                c.barrier(raw);
+            }
             c.b.ins().store(mem(), raw, b, BODY);
         }
         Inst::BoxPrim { dst, kind, src } => {
@@ -1268,6 +1299,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let slow = c.b.create_block();
             // An existing property of a dynamic object of the cached shape.
             let at = c.dyn_slot_addr(o, *ic, slow);
+            c.barrier(v);
             c.b.ins().store(mem(), v, at, 0);
             c.b.ins().jump(join, NO_ARGS);
             c.b.switch_to_block(slow);
@@ -1680,7 +1712,7 @@ fn rooted_vars(f: &mir::Function, live: &tsl_mir::live::Liveness) -> Vec<bool> {
 fn helper_may_collect(h: Helper) -> bool {
     !matches!(
         h,
-        Helper::StrCmp | Helper::Fail | Helper::ArrayIndexFail | Helper::Tick
+        Helper::StrCmp | Helper::Fail | Helper::ArrayIndexFail | Helper::Tick | Helper::Shade
     )
 }
 

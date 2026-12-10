@@ -109,9 +109,13 @@ impl Limits {
     /// After a collection: notes whether live objects exceed the limit
     /// (execution stops at the next check).
     pub(crate) fn after_gc(&mut self, heap: &Heap, ctx: &mut VmCtx) {
-        if self
-            .max_heap
-            .is_some_and(|max| heap.stats().bytes_in_use > max)
+        // Publish the write barrier's state to generated code.
+        ctx.gc_marking = heap.is_marking() as u32;
+        // While marking, garbage is not freed yet.
+        if !heap.is_marking()
+            && self
+                .max_heap
+                .is_some_and(|max| heap.stats().bytes_in_use > max)
         {
             self.heap_exceeded = true;
             ctx.fuel = -1;
@@ -883,6 +887,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     strings,
                     &seg,
                     &[&native_refs, &pins.slots],
+                    gc_stress,
                 );
                 // SAFETY: `ctx` is the machine's context.
                 limits.after_gc(heap, unsafe { &mut *ctx });
@@ -1261,7 +1266,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let index = i32_!(i) as i64;
                 let arr = r!(a);
                 let value = r!(v);
-                if !unsafe { array_set(arr, index, value) } {
+                if !unsafe { heap.array_set_shaded(arr, index, value) } {
                     if index == unsafe { array_len(arr) } as i64 {
                         unsafe { heap.array_push(arr, value) };
                         safepoint!();
@@ -1351,6 +1356,10 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::FSet8 { o, off, v } => unsafe { set_field::<u8>(r!(o), off, r!(v) as u8) },
             Op::FSet32 { o, off, v } => unsafe { set_field::<u32>(r!(o), off, r!(v) as u32) },
             Op::FSet64 { o, off, v } => unsafe { set_field::<u64>(r!(o), off, r!(v)) },
+            Op::FSetRef { o, off, v } => {
+                heap.shade(r!(v));
+                unsafe { set_field::<u64>(r!(o), off, r!(v)) }
+            }
             Op::IGet {
                 d,
                 o,
@@ -1361,7 +1370,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let Some(t) = itable(prog, obj, first_class, iface) else {
                     fail!(no_itable());
                 };
-                let (off, size, is_ref) = t.fields[member as usize];
+                let (off, size, is_ref, _) = t.fields[member as usize];
                 // SAFETY: the itable gives a field of the object's class.
                 let v = unsafe {
                     match size {
@@ -1388,8 +1397,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let Some(t) = itable(prog, obj, first_class, iface) else {
                     fail!(no_itable());
                 };
-                let (off, size, _) = t.fields[member as usize];
+                let (off, size, _, is_ref) = t.fields[member as usize];
                 let value = r!(v);
+                if is_ref {
+                    heap.shade(value);
+                }
                 // SAFETY: as above.
                 unsafe {
                     match size {
@@ -1420,6 +1432,10 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             // objects of `heap` of the kind the compiler expects.
             Op::BoxGet { d, b } => r!(d) = unsafe { field::<u64>(r!(b), 8) },
             Op::BoxSet { b, v } => unsafe { set_field::<u64>(r!(b), 8, r!(v)) },
+            Op::BoxSetRef { b, v } => {
+                heap.shade(r!(v));
+                unsafe { set_field::<u64>(r!(b), 8, r!(v)) }
+            }
             Op::CapGet { d, env, idx } => {
                 r!(d) = unsafe { field::<u64>(r!(env), 8 + 8 * idx) };
             }
@@ -1907,6 +1923,7 @@ fn fill_stack(heap: &mut Heap, info: &tsl_bytecode::ErrorInfo, exc: Raw, names: 
             text.push_str(n);
         }
         let s = heap.alloc_str(text);
+        heap.shade(s);
         set_field::<u64>(exc, info.stack_offset as u16, s);
     }
 }
@@ -2140,6 +2157,9 @@ fn clear_ptr_regs(func: &tsl_bytecode::Function, regs: &mut [Raw], base: usize) 
 
 /// Collects garbage. The roots are the constants, the globals, the
 /// interpreter segments (`seg` and the ones below it) and `extra`.
+/// With `full`, collects completely (`gc_stress`); otherwise does a step
+/// of incremental collection.
+#[allow(clippy::too_many_arguments)]
 fn collect(
     prog: &Program,
     heap: &mut Heap,
@@ -2148,8 +2168,9 @@ fn collect(
     strings: &[Raw],
     seg: &Outer<'_>,
     extra: &[&[Raw]],
+    full: bool,
 ) {
-    heap.collect(|m| {
+    let roots = |m: &mut tsl_runtime::Marker<'_>| {
         for &s in strings {
             m.mark(s);
         }
@@ -2176,7 +2197,12 @@ fn collect(
                 m.mark(r);
             }
         }
-    });
+    };
+    if full {
+        heap.collect(roots)
+    } else {
+        heap.step(roots)
+    }
 }
 
 /// # Safety

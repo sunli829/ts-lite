@@ -49,3 +49,91 @@ fn dead_references_in_native_frames_are_not_roots() {
     assert_eq!(run.call(&mut vm, ()).unwrap(), 5_000_000);
     assert!(vm.gc_stats().collections > 0);
 }
+
+/// Stores new objects into old ones in every way the write barrier must
+/// see (fields, arrays, boxes of captured variables, dictionaries,
+/// interface fields, `any` objects) while garbage keeps the collector
+/// busy.
+const MUTATE: &str = r#"
+class Node {
+  constructor(public value: i32, public next: Node | null) {}
+}
+interface Slot {
+  node: Node | null;
+}
+class Holder implements Slot {
+  node: Node | null = null;
+  items: Node[] = [];
+  byName: Record<string, Node> = {};
+}
+export function run(): i32 {
+  const holders: Holder[] = [];
+  for (let i: i32 = 0; i < 64; i++) holders.push(new Holder());
+  let kept: Node | null = null;
+  const keep = (n: Node): void => {
+    kept = n;
+  };
+  const dyn: any = { last: null };
+  for (let round: i32 = 0; round < 3000; round++) {
+    const h = holders[round % 64];
+    const prev = h.node;
+    h.node = new Node(round, prev === null ? null : prev.next);
+    h.items.push(new Node(round, null));
+    if (h.items.length > 12) h.items = [new Node(-round, null)];
+    h.byName["k" + (round % 5)] = new Node(round * 2, null);
+    const s: Slot = holders[(round * 7) % 64];
+    s.node = new Node(round + 1, s.node);
+    keep(new Node(round, kept));
+    dyn.last = new Node(round, null);
+    let garbage = "";
+    for (let k: i32 = 0; k < 8; k++) garbage += k;
+  }
+  let sum: i32 = 0;
+  for (const h of holders) {
+    let n = h.node;
+    let steps: i32 = 0;
+    while (n !== null) {
+      if (steps >= 50) break;
+      sum = (sum + n!.value) | 0;
+      n = n!.next;
+      steps++;
+    }
+    for (const it of h.items) sum = (sum + it.value) | 0;
+    for (const k in h.byName) sum = (sum + h.byName[k]!.value) | 0;
+  }
+  let p = kept;
+  while (p !== null) {
+    sum = (sum + p.value) | 0;
+    p = p.next;
+  }
+  return sum + (dyn.last as Node).value;
+}
+"#;
+
+#[test]
+fn incremental_marking_keeps_mutated_objects() {
+    let run = |jit: bool, incremental: bool| -> (i32, u64) {
+        let mut vm = Vm::with_config(VmConfig {
+            jit,
+            gc: ts_lite::GcConfig {
+                gc_percent: 25,
+                min_heap: 32 << 10,
+                incremental,
+            },
+            ..VmConfig::default()
+        });
+        vm.load("mutate.ts", MUTATE).unwrap();
+        let f = vm.get_func::<(), i32>("run").unwrap();
+        let r = f.call(&mut vm, ()).unwrap();
+        (r, vm.gc_stats().incremental_collections)
+    };
+    let (expected, _) = run(false, false);
+    for jit in [false, true] {
+        if jit && !cfg!(feature = "jit") {
+            continue;
+        }
+        let (r, cycles) = run(jit, true);
+        assert_eq!(r, expected, "jit: {jit}");
+        assert!(cycles > 5, "incremental cycles ran: {cycles}");
+    }
+}

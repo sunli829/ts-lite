@@ -100,6 +100,7 @@ unsafe fn safepoint(ctx: *mut VmCtx, fresh: Raw) -> Raw {
                 e.strings,
                 &e.seg,
                 &[&roots, &[fresh], pins.slots()],
+                e.gc_stress,
             );
             drop(pins);
             e.limits.after_gc(e.heap, &mut *ctx);
@@ -241,7 +242,7 @@ unsafe extern "C" fn array_index_fail(ctx: *mut VmCtx, arr: u64, index: i64) {
 
 unsafe extern "C" fn array_set_slow(ctx: *mut VmCtx, arr: u64, index: i64, v: u64) {
     unsafe {
-        if array_set(arr, index, v) {
+        if env(ctx).heap.array_set_shaded(arr, index, v) {
             return;
         }
         if index == array_len(arr) as i64 {
@@ -311,7 +312,7 @@ unsafe extern "C" fn iface_get(ctx: *mut VmCtx, obj: u64, iface: u32, member: u3
             raise(ctx, no_itable());
             return 0;
         };
-        let (off, size, is_ref) = t.fields[member as usize];
+        let (off, size, is_ref, _) = t.fields[member as usize];
         let v = match size {
             1 => field::<u8>(obj, off) as Raw,
             4 => field::<u32>(obj, off) as Raw,
@@ -331,13 +332,22 @@ unsafe extern "C" fn iface_set(ctx: *mut VmCtx, obj: u64, iface: u32, member: u3
             raise(ctx, no_itable());
             return;
         };
-        let (off, size, _) = t.fields[member as usize];
+        let (off, size, _, is_ref) = t.fields[member as usize];
+        if is_ref {
+            e.heap.shade(v);
+        }
         match size {
             1 => set_field::<u8>(obj, off, v as u8),
             4 => set_field::<u32>(obj, off, v as u32),
             _ => set_field::<u64>(obj, off, v),
         }
     }
+}
+
+/// The write barrier of generated code.
+unsafe extern "C" fn shade(ctx: *mut VmCtx, v: u64) {
+    // SAFETY: `ctx` is the running machine's context.
+    unsafe { env(ctx).heap.shade(v) }
 }
 
 unsafe extern "C" fn box_new(ctx: *mut VmCtx, is_ref: u32) -> u64 {
@@ -1134,6 +1144,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::InstanceOf => instance_of_h as *const u8,
                 Helper::IfaceGet => iface_get as *const u8,
                 Helper::IfaceSet => iface_set as *const u8,
+                Helper::Shade => shade as *const u8,
                 Helper::BoxNew => box_new as *const u8,
                 Helper::BoxPrim => box_prim as *const u8,
                 Helper::TypeTest => type_test as *const u8,

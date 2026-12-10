@@ -250,7 +250,7 @@ pub(crate) unsafe fn dyn_delete(
         for (i, v) in values.iter().enumerate() {
             array_set(slots, i as i64, *v);
         }
-        tsl_runtime::set_dyn(obj, new_shape, slots);
+        heap.set_dyn_shaded(obj, new_shape, slots);
         Ok(true)
     }
 }
@@ -369,12 +369,12 @@ pub(crate) unsafe fn dyn_set(
             let slots = tsl_runtime::dyn_slots(obj);
             match dyn_slot(heap, obj, name, ic) {
                 Some(slot) => {
-                    array_set(slots, slot as i64, v);
+                    heap.array_set_shaded(slots, slot as i64, v);
                 }
                 None => {
                     let shape = heap.shapes().add(tsl_runtime::dyn_shape(obj), name);
                     heap.array_push(slots, v);
-                    tsl_runtime::set_dyn(obj, shape, slots);
+                    heap.set_dyn_shaded(obj, shape, slots);
                 }
             }
         }
@@ -526,7 +526,7 @@ pub(crate) unsafe fn dyn_set_index(
             v,
             &CastTarget::Prim(kind_of_tag(tag)),
         )?;
-        if !array_set(obj, index, raw) {
+        if !heap.array_set_shaded(obj, index, raw) {
             if index == array_len(obj) as i64 {
                 heap.array_push(obj, raw);
             } else {

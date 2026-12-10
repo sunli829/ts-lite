@@ -36,6 +36,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
                 field_offset("<itable>", off)?,
                 elem.size(),
                 elem == ElemKind::Ref,
+                elem.is_ref(),
             ));
         }
         itables.push(crate::ITable {
@@ -317,6 +318,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                 } => {
                     let (o, v, off) = (reg(*object), reg(*value), field_offset(&f.name, *offset)?);
                     code.push(match elem.size() {
+                        _ if elem.is_ref() => Op::FSetRef { o, off, v },
                         1 => Op::FSet8 { o, off, v },
                         4 => Op::FSet32 { o, off, v },
                         _ => Op::FSet64 { o, off, v },
@@ -338,10 +340,19 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     d: reg(*dst),
                     b: reg(*boxed),
                 }),
-                Inst::BoxSet { boxed, value } => code.push(Op::BoxSet {
-                    b: reg(*boxed),
-                    v: reg(*value),
-                }),
+                Inst::BoxSet { boxed, value } => code.push(
+                    if matches!(f.vars[value.0 as usize], mir::MTy::Ref | mir::MTy::Str) {
+                        Op::BoxSetRef {
+                            b: reg(*boxed),
+                            v: reg(*value),
+                        }
+                    } else {
+                        Op::BoxSet {
+                            b: reg(*boxed),
+                            v: reg(*value),
+                        }
+                    },
+                ),
                 Inst::CaptureGet { dst, env, index } => code.push(Op::CapGet {
                     d: reg(*dst),
                     env: reg(*env),

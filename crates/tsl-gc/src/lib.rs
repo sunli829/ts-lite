@@ -139,6 +139,8 @@ pub struct Stats {
     /// Bytes that survived the last collection.
     pub live_after_last_gc: usize,
     pub collections: u64,
+    /// Collections done incrementally (see [`Heap::step`]).
+    pub incremental_collections: u64,
     pub arenas: usize,
     /// Bytes of memory obtained from the system for arenas.
     pub arena_bytes: usize,
@@ -152,6 +154,10 @@ pub struct Config {
     pub gc_percent: u32,
     /// Never collect below this heap size.
     pub min_heap: usize,
+    /// Mark incrementally (design doc 4.5, v2): marking is spread over
+    /// the allocation slow paths, with a write barrier; only the start
+    /// and the end of a cycle stop the program.
+    pub incremental: bool,
 }
 
 impl Default for Config {
@@ -159,9 +165,16 @@ impl Default for Config {
         Self {
             gc_percent: 100,
             min_heap: 4 << 20,
+            incremental: true,
         }
     }
 }
+
+/// Objects marked per incremental step (one step per allocation slow
+/// path, which hands out up to 64 objects). Smaller steps cost
+/// throughput (binary_trees: 256 is 7% slower than stop-the-world, 4096
+/// the same); a step of 4096 objects stays far below the pause target.
+const MARK_BUDGET: usize = 4096;
 
 /// A garbage-collected heap.
 pub struct Heap {
@@ -183,6 +196,9 @@ pub struct Heap {
     config: Config,
     threshold: usize,
     mark_stack: Vec<NonNull<ObjHeader>>,
+    /// An incremental marking cycle is in progress: stores of references
+    /// into heap objects must call [`Heap::shade`].
+    marking: bool,
 }
 
 /// Runs when an object of a type registered with
@@ -234,6 +250,7 @@ impl Heap {
             config,
             threshold: config.min_heap,
             mark_stack: Vec::new(),
+            marking: false,
         }
     }
 
@@ -274,6 +291,10 @@ impl Heap {
     /// Whether the heap has grown enough that the caller should collect at
     /// its next safepoint.
     pub fn should_collect(&self) -> bool {
+        // While marking, every safepoint does a step of marking.
+        if self.marking {
+            return true;
+        }
         // Claimed bytes bound the bytes in use from above.
         self.stats.bytes_in_use >= self.threshold
             && self.stats.bytes_in_use - self.unused_run_bytes() >= self.threshold
@@ -528,9 +549,59 @@ impl Heap {
         (span_id, index)
     }
 
-    /// Runs a full stop-the-world collection. `roots` must report every
-    /// live reference by calling [`Marker::mark`].
+    /// Whether an incremental marking cycle is in progress (stores of
+    /// references into heap objects must then call [`Heap::shade`]).
+    pub fn is_marking(&self) -> bool {
+        self.marking
+    }
+
+    /// The write barrier (an insertion barrier, Dijkstra): `raw`, a
+    /// reference just stored into a heap object, is marked so that it is
+    /// scanned in this cycle. Does nothing when not marking.
+    pub fn shade(&mut self, raw: u64) {
+        if self.marking {
+            Marker { heap: self }.mark(raw);
+        }
+    }
+
+    /// Does some collection work at a safepoint (when
+    /// [`Heap::should_collect`]): starts a cycle, marks a little, or
+    /// finishes the cycle. Without incremental marking, collects fully.
+    /// `roots` must report every live reference (it is called when a
+    /// cycle starts or ends).
+    pub fn step(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+        if !self.config.incremental {
+            self.collect(roots);
+            return;
+        }
+        if !self.marking {
+            // Start: the roots are marked; the program continues.
+            self.runs.fill(Run::default());
+            self.marking = true;
+            let mut marker = Marker { heap: self };
+            roots(&mut marker);
+            return;
+        }
+        let done = Marker { heap: self }.drain_some(MARK_BUDGET);
+        // Finish when the work is done, or when the program allocates much
+        // faster than marking proceeds.
+        if done || self.stats.bytes_in_use >= self.threshold.saturating_mul(2) {
+            self.finish(roots);
+            self.stats.incremental_collections += 1;
+        }
+    }
+
+    /// Runs a full stop-the-world collection (finishing the current
+    /// incremental cycle, if any). `roots` must report every live
+    /// reference by calling [`Marker::mark`].
     pub fn collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+        self.finish(roots);
+    }
+
+    /// Marks from the roots (again, when a cycle is in progress: objects
+    /// allocated since its start are white and reachable only from them,
+    /// or through shaded stores), then sweeps.
+    fn finish(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
         // The unused slots of the runs are freed by the sweep.
         self.runs.fill(Run::default());
         {
@@ -538,6 +609,7 @@ impl Heap {
             roots(&mut marker);
             marker.drain();
         }
+        self.marking = false;
         self.finalize_unmarked();
         self.sweep();
         self.stats.collections += 1;
@@ -740,8 +812,25 @@ impl Marker<'_> {
         }
     }
 
+    /// Scans at most `budget` grey objects; returns whether none is left.
+    fn drain_some(&mut self, budget: usize) -> bool {
+        for _ in 0..budget {
+            let Some(obj) = self.heap.mark_stack.pop() else {
+                return true;
+            };
+            self.scan(obj);
+        }
+        self.heap.mark_stack.is_empty()
+    }
+
     fn drain(&mut self) {
         while let Some(obj) = self.heap.mark_stack.pop() {
+            self.scan(obj);
+        }
+    }
+
+    fn scan(&mut self, obj: NonNull<ObjHeader>) {
+        {
             // SAFETY: `obj` is a live object of this heap.
             let header = unsafe { *obj.as_ptr() };
             let base = obj.as_ptr() as *const u8;

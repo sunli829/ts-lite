@@ -217,6 +217,22 @@ impl Heap {
         self.gc.alloc(ty, bytes, cap).as_ptr() as Raw
     }
 
+    /// `arr[i] = v` with the write barrier; `false` out of range.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap and `v` a value of its
+    /// element type.
+    pub unsafe fn array_set_shaded(&mut self, arr: Raw, i: i64, v: Raw) -> bool {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            if (*obj(arr)).is_ref != 0 {
+                self.gc.shade(v);
+            }
+            array_set(arr, i, v)
+        }
+    }
+
     /// Appends `v` and returns the new length.
     ///
     /// # Safety
@@ -250,6 +266,10 @@ impl Heap {
                 }
                 a.buffer = buffer;
                 a.cap = new_cap;
+                self.gc.shade(buffer);
+            }
+            if layout.is_ref {
+                self.gc.shade(v);
             }
             write(slot(arr, len), layout.size, v);
             (*obj(arr)).header.aux = len + 1;
@@ -295,6 +315,7 @@ mod tests {
         let mut heap = Heap::new(GcConfig {
             gc_percent: 100,
             min_heap: 0,
+            incremental: true,
         });
         let layout = ElemLayout {
             size: 8,

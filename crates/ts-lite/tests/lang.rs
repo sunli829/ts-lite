@@ -63,13 +63,21 @@ fn run_case(path: &Path) -> String {
     type Select = Option<fn(u32, &str) -> bool>;
     let even: Select = Some(|i, _| i % 2 == 0);
     let odd: Select = Some(|i, _| i % 2 == 1);
+    // The modes without `gc_stress` use a tiny heap, so that incremental
+    // collections (with the write barrier) run all the time.
     let modes = [
-        ("interpreter", false, false, true, None),
+        ("interpreter + incremental gc", false, false, true, None),
         ("interpreter + gc_stress", false, true, true, None),
-        ("jit (lazy)", true, false, true, None),
+        ("jit (lazy) + incremental gc", true, false, true, None),
         ("jit (eager) + gc_stress", true, true, false, None),
         ("mixed (even, lazy) + gc_stress", true, true, true, even),
-        ("mixed (odd, eager)", true, false, false, odd),
+        (
+            "mixed (odd, eager) + incremental gc",
+            true,
+            false,
+            false,
+            odd,
+        ),
     ];
     let mut first: Option<String> = None;
     for (name, jit, gc_stress, jit_lazy, jit_select) in modes {
@@ -80,6 +88,11 @@ fn run_case(path: &Path) -> String {
                 gc_stress,
                 jit_lazy,
                 jit_select,
+                gc: ts_lite::GcConfig {
+                    gc_percent: 25,
+                    min_heap: 16 << 10,
+                    incremental: true,
+                },
                 ..VmConfig::default()
             },
         );

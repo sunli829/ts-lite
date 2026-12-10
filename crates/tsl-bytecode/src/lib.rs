@@ -454,6 +454,12 @@ pub enum Op {
         off: u16,
         v: Reg,
     },
+    /// Stores a reference (with the write barrier).
+    FSetRef {
+        o: Reg,
+        off: u16,
+        v: Reg,
+    },
     /// Calls virtual-method `slot` of the receiver (first argument).
     CallVirt {
         d: Reg,
@@ -493,6 +499,11 @@ pub enum Op {
         b: Reg,
     },
     BoxSet {
+        b: Reg,
+        v: Reg,
+    },
+    /// Stores a reference in a box (with the write barrier).
+    BoxSetRef {
         b: Reg,
         v: Reg,
     },
@@ -727,7 +738,9 @@ pub struct Handler {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ITable {
     /// Offset, size in bytes and "must not be null" of each field.
-    pub fields: Vec<(u16, u8, bool)>,
+    /// Offset, size, whether it is a non-null reference (checked when
+    /// read), whether it is a reference (for the write barrier).
+    pub fields: Vec<(u16, u8, bool, bool)>,
     pub methods: Vec<u32>,
 }
 

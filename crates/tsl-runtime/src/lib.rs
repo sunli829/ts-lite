@@ -376,9 +376,38 @@ impl Heap {
         self.gc.should_collect()
     }
 
-    /// Collects garbage; `roots` must mark every live reference.
+    /// Collects garbage fully; `roots` must mark every live reference.
     pub fn collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
         self.gc.collect(roots)
+    }
+
+    /// Does some collection work at a safepoint (see [`tsl_gc::Heap::step`]).
+    pub fn step(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+        self.gc.step(roots)
+    }
+
+    /// Whether incremental marking is in progress (the write barrier is
+    /// on).
+    pub fn is_marking(&self) -> bool {
+        self.gc.is_marking()
+    }
+
+    /// The write barrier: call with each reference stored into a heap
+    /// object (0 is ignored).
+    pub fn shade(&mut self, raw: Raw) {
+        self.gc.shade(raw)
+    }
+
+    /// Sets the shape and slots of a dynamic object, with the write
+    /// barrier.
+    ///
+    /// # Safety
+    ///
+    /// As for [`set_dyn`].
+    pub unsafe fn set_dyn_shaded(&mut self, obj: Raw, shape: u32, slots: Raw) {
+        self.gc.shade(slots);
+        // SAFETY: guaranteed by the caller.
+        unsafe { set_dyn(obj, shape, slots) }
     }
 
     pub fn stats(&self) -> GcStats {
@@ -431,6 +460,7 @@ mod tests {
         let mut heap = Heap::new(GcConfig {
             gc_percent: 100,
             min_heap: 0,
+            incremental: true,
         });
         let a = heap.alloc_str("héllo");
         let b = heap.alloc_str(String::from("x"));

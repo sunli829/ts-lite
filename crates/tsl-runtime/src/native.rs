@@ -9,7 +9,10 @@ pub struct VmCtx {
     /// A pending error ([`pending`] codes) set by native code; the caller
     /// returns immediately when it is not zero.
     pub pending: u32,
-    pub _pad: u32,
+    /// Non-zero while the collector marks incrementally: generated code
+    /// then calls [`Helper::Shade`] for each reference it stores into a
+    /// heap object (the write barrier).
+    pub gc_marking: u32,
     /// The module's global variables (raw values).
     pub globals: *mut u64,
     /// Native code reports a stack overflow when the stack pointer goes
@@ -89,7 +92,7 @@ impl Default for VmCtx {
     fn default() -> Self {
         Self {
             pending: 0,
-            _pad: 0,
+            gc_marking: 0,
             globals: std::ptr::null_mut(),
             stack_limit: 0,
             trace: std::ptr::null_mut(),
@@ -128,6 +131,7 @@ impl Default for VmCtx {
 /// Byte offsets of [`VmCtx`] fields, used by generated code.
 pub mod ctx_offset {
     pub const PENDING: i32 = 0;
+    pub const GC_MARKING: i32 = 4;
     pub const GLOBALS: i32 = 8;
     pub const STACK_LIMIT: i32 = 16;
     pub const TRACE: i32 = 24;
@@ -159,6 +163,7 @@ pub mod ctx_offset {
     use super::VmCtx;
     const _: () = {
         assert!(offset_of!(VmCtx, pending) == PENDING as usize);
+        assert!(offset_of!(VmCtx, gc_marking) == GC_MARKING as usize);
         assert!(offset_of!(VmCtx, globals) == GLOBALS as usize);
         assert!(offset_of!(VmCtx, stack_limit) == STACK_LIMIT as usize);
         assert!(offset_of!(VmCtx, trace) == TRACE as usize);
@@ -289,6 +294,8 @@ helpers! {
     IfaceSet = "tsl_iface_set"(Ptr, Ptr, I32, I32, Ptr) -> Void;
     /// `(ctx, is_ref) -> box`
     BoxNew = "tsl_box_new"(Ptr, I32) -> Ptr;
+    /// The write barrier: `(ctx, reference just stored)`.
+    Shade = "tsl_shade"(Ptr, Ptr) -> Void;
     /// `(ctx, prim kind, raw) -> boxed primitive`
     BoxPrim = "tsl_box_prim"(Ptr, I32, Ptr) -> Ptr;
     /// `(ctx, value, test, class) -> bool`; see [`type_test`].

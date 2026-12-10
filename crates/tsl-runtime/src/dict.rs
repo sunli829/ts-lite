@@ -138,7 +138,7 @@ impl Heap {
             match find(d, key) {
                 Ok((_, e)) => {
                     let (_, values, _) = parts(d);
-                    array_set(values, e as i64, value);
+                    self.array_set_shaded(values, e as i64, value);
                 }
                 Err(slot) => {
                     let (keys, values, index) = parts(d);
@@ -188,6 +188,9 @@ impl Heap {
                 array_set(index, i as i64, e as Raw);
             }
             set_parts(d, new_keys, new_values, index);
+            for part in [new_keys, new_values, index] {
+                self.gc.shade(part);
+            }
         }
     }
 }
