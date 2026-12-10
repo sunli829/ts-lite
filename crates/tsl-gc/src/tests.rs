@@ -5,6 +5,7 @@ fn test_heap() -> (Heap, TypeId, TypeId) {
         gc_percent: 100,
         min_heap: 0,
         incremental: true,
+        memory_limit: 0,
     });
     let leaf = heap.register_type(Trace::Leaf);
     // An object with one pointer field after the header.
@@ -110,6 +111,7 @@ fn threshold_follows_gc_percent() {
         gc_percent: 100,
         min_heap: 1024,
         incremental: true,
+        memory_limit: 0,
     });
     let leaf = heap.register_type(Trace::Leaf);
     let keep: Vec<_> = (0..100).map(|_| heap.alloc(leaf, 64, 0)).collect();
@@ -171,6 +173,7 @@ fn finalizers_run_for_unreachable_objects_and_on_drop() {
         gc_percent: 100,
         min_heap: 0,
         incremental: true,
+        memory_limit: 0,
     });
     let ty = heap.register_finalized_type(Trace::Leaf, record);
     let kept = heap.alloc(ty, 24, 1);

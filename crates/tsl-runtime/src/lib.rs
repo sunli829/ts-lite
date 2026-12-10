@@ -461,6 +461,7 @@ mod tests {
             gc_percent: 100,
             min_heap: 0,
             incremental: true,
+            memory_limit: 0,
         });
         let a = heap.alloc_str("héllo");
         let b = heap.alloc_str(String::from("x"));

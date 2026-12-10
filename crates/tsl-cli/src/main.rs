@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use ts_lite::{Error, Type, Vm};
 
 const USAGE: &str = "\
-usage: tsl run [--no-jit] [--jit-report] [--time] <file.ts>
+usage: tsl run [--no-jit] [--jit-report] [--time] [--gc-stw] <file.ts>
        tsl check [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] <file.ts>
        tsl dts";
 
@@ -35,6 +35,12 @@ fn real_main() -> ExitCode {
     let before = args.len();
     args.retain(|a| a != "--time");
     let time = args.len() != before;
+    let before = args.len();
+    args.retain(|a| a != "--gc-stw");
+    // Stop-the-world collections instead of incremental marking (for
+    // comparisons).
+    let stw = args.len() != before;
+    STW.store(stw, std::sync::atomic::Ordering::Relaxed);
     let mut perf = Perf::default();
     for (flag, on) in [
         ("--deny-dynamic", &mut perf.deny),
@@ -82,9 +88,16 @@ fn real_main() -> ExitCode {
     }
 }
 
+static STW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn new_vm(jit: bool) -> Vm {
+    let gc = ts_lite::GcConfig {
+        incremental: !STW.load(std::sync::atomic::Ordering::Relaxed),
+        ..Default::default()
+    };
     let mut vm = Vm::with_config(ts_lite::VmConfig {
         jit,
+        gc,
         ..ts_lite::VmConfig::default()
     });
     vm.register_fn("print", &[Type::Str], Type::Void, |cx, args| {
@@ -107,6 +120,16 @@ fn run(path: &str, source: &str, jit: bool, report: bool, time: bool) -> ExitCod
             ms(t.jit),
             vm.native_functions(),
             ms(t.init)
+        );
+        let g = vm.gc_stats();
+        eprintln!(
+            "gc {} collections ({} incremental), {} pauses: max {:.0} µs, p99 <= {} µs, total {:.2} ms",
+            g.collections,
+            g.incremental_collections,
+            g.pauses,
+            g.pause_max_ns as f64 / 1000.0,
+            g.pause_quantile_us(0.99),
+            g.pause_total_ns as f64 / 1e6
         );
     }
     if report {

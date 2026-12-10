@@ -92,6 +92,7 @@ fn run_case(path: &Path) -> String {
                     gc_percent: 25,
                     min_heap: 16 << 10,
                     incremental: true,
+                    memory_limit: 0,
                 },
                 ..VmConfig::default()
             },

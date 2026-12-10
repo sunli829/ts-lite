@@ -144,6 +144,37 @@ pub struct Stats {
     pub arenas: usize,
     /// Bytes of memory obtained from the system for arenas.
     pub arena_bytes: usize,
+    /// Pauses: each time the collector worked while the program waited
+    /// (starting, stepping or finishing a cycle, or a full collection).
+    pub pauses: u64,
+    pub pause_total_ns: u64,
+    pub pause_max_ns: u64,
+    /// Pauses by duration: bucket `i` counts those shorter than `2^i` µs;
+    /// the last bucket the longer ones.
+    pub pause_buckets: [u64; PAUSE_BUCKETS],
+}
+
+/// Number of [`Stats::pause_buckets`].
+pub const PAUSE_BUCKETS: usize = 16;
+
+impl Stats {
+    /// An upper bound of the `q`-quantile (0..=1) of the pause durations,
+    /// in microseconds (from the buckets); 0 without pauses.
+    pub fn pause_quantile_us(&self, q: f64) -> u64 {
+        let total: u64 = self.pause_buckets.iter().sum();
+        if total == 0 {
+            return 0;
+        }
+        let want = (total as f64 * q).ceil().max(1.0) as u64;
+        let mut seen = 0;
+        for (i, n) in self.pause_buckets.iter().enumerate() {
+            seen += n;
+            if seen >= want {
+                return 1 << i;
+            }
+        }
+        1 << (PAUSE_BUCKETS - 1)
+    }
 }
 
 /// Tuning knobs (design doc 4.6).
@@ -158,6 +189,9 @@ pub struct Config {
     /// the allocation slow paths, with a write barrier; only the start
     /// and the end of a cycle stop the program.
     pub incremental: bool,
+    /// Soft limit of the heap size in bytes (0: none): collections start
+    /// earlier as the heap approaches it (design doc 4.6).
+    pub memory_limit: usize,
 }
 
 impl Default for Config {
@@ -166,6 +200,7 @@ impl Default for Config {
             gc_percent: 100,
             min_heap: 4 << 20,
             incremental: true,
+            memory_limit: 0,
         }
     }
 }
@@ -175,6 +210,10 @@ impl Default for Config {
 /// throughput (binary_trees: 256 is 7% slower than stop-the-world, 4096
 /// the same); a step of 4096 objects stays far below the pause target.
 const MARK_BUDGET: usize = 4096;
+
+/// Unswept spans swept at each run refill (besides those swept to find
+/// space), so that sweeping finishes long before the next cycle.
+const SWEEP_PER_REFILL: usize = 2;
 
 /// A garbage-collected heap.
 pub struct Heap {
@@ -199,6 +238,12 @@ pub struct Heap {
     /// An incremental marking cycle is in progress: stores of references
     /// into heap objects must call [`Heap::shade`].
     marking: bool,
+    /// Bytes of the objects marked in the current cycle.
+    marked_bytes: usize,
+    /// Spans not swept since the last cycle (lazy sweeping): they are
+    /// swept when the allocator needs space, a few at each refill, and all
+    /// before the next cycle starts.
+    unswept: Vec<u32>,
 }
 
 /// Runs when an object of a type registered with
@@ -251,6 +296,8 @@ impl Heap {
             threshold: config.min_heap,
             mark_stack: Vec::new(),
             marking: false,
+            marked_bytes: 0,
+            unswept: Vec::new(),
         }
     }
 
@@ -341,6 +388,11 @@ impl Heap {
     /// Claims a new run for a size class (the old one is used up).
     fn refill(&mut self, class: usize, scan: bool) {
         let s = scan as usize;
+        // Lazy sweeping makes progress with allocation.
+        for _ in 0..SWEEP_PER_REFILL {
+            let Some(id) = self.unswept.pop() else { break };
+            self.sweep_span(id);
+        }
         loop {
             let span_id = self.current[s][class];
             if span_id != NO_SPAN {
@@ -351,7 +403,10 @@ impl Heap {
             }
             let next = match self.partial[s][class].pop() {
                 Some(id) => id,
-                None => self.new_small_span(class, scan),
+                None => match self.sweep_for(class, scan) {
+                    Some(id) => id,
+                    None => self.new_small_span(class, scan),
+                },
             };
             self.current[s][class] = next;
         }
@@ -486,19 +541,26 @@ impl Heap {
     /// Finds `n` contiguous free pages (`n < PAGES_PER_ARENA`).
     fn alloc_pages(&mut self, n: usize) -> (u32, u32) {
         let mask: u128 = if n == 128 { !0 } else { (1u128 << n) - 1 };
-        for (i, arena) in self.arenas.iter_mut().enumerate() {
-            if arena.huge {
-                continue;
-            }
-            let mut start = 1;
-            while start + n <= PAGES_PER_ARENA {
-                let want = mask << start;
-                if arena.free_pages & want == want {
-                    arena.free_pages &= !want;
-                    return (i as u32, start as u32);
+        loop {
+            for (i, arena) in self.arenas.iter_mut().enumerate() {
+                if arena.huge {
+                    continue;
                 }
-                start += 1;
+                let mut start = 1;
+                while start + n <= PAGES_PER_ARENA {
+                    let want = mask << start;
+                    if arena.free_pages & want == want {
+                        arena.free_pages &= !want;
+                        return (i as u32, start as u32);
+                    }
+                    start += 1;
+                }
             }
+            // Unswept spans may free pages.
+            if self.unswept.is_empty() {
+                break;
+            }
+            self.finish_sweep();
         }
         let i = self.new_arena(ARENA_SIZE, false);
         let want = mask << 1;
@@ -574,28 +636,51 @@ impl Heap {
             self.collect(roots);
             return;
         }
+        let start = std::time::Instant::now();
         if !self.marking {
-            // Start: the roots are marked; the program continues.
+            // Start: the last cycle's sweeping is completed, the roots are
+            // marked; the program continues.
+            self.finish_sweep();
             self.runs.fill(Run::default());
             self.marking = true;
             let mut marker = Marker { heap: self };
             roots(&mut marker);
-            return;
+        } else {
+            let done = Marker { heap: self }.drain_some(MARK_BUDGET);
+            // Finish when the work is done, or when the program allocates
+            // much faster than marking proceeds.
+            let limit = self.config.memory_limit;
+            if done
+                || self.stats.bytes_in_use >= self.threshold.saturating_mul(2)
+                || (limit > 0 && self.stats.bytes_in_use >= limit)
+            {
+                self.finish(roots);
+                self.stats.incremental_collections += 1;
+            }
         }
-        let done = Marker { heap: self }.drain_some(MARK_BUDGET);
-        // Finish when the work is done, or when the program allocates much
-        // faster than marking proceeds.
-        if done || self.stats.bytes_in_use >= self.threshold.saturating_mul(2) {
-            self.finish(roots);
-            self.stats.incremental_collections += 1;
-        }
+        self.record_pause(start.elapsed());
     }
 
     /// Runs a full stop-the-world collection (finishing the current
-    /// incremental cycle, if any). `roots` must report every live
-    /// reference by calling [`Marker::mark`].
+    /// incremental cycle, if any, and sweeping everything). `roots` must
+    /// report every live reference by calling [`Marker::mark`].
     pub fn collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+        let start = std::time::Instant::now();
+        self.finish_sweep();
         self.finish(roots);
+        self.finish_sweep();
+        self.record_pause(start.elapsed());
+    }
+
+    fn record_pause(&mut self, d: std::time::Duration) {
+        let ns = d.as_nanos().min(u64::MAX as u128) as u64;
+        let st = &mut self.stats;
+        st.pauses += 1;
+        st.pause_total_ns += ns;
+        st.pause_max_ns = st.pause_max_ns.max(ns);
+        let us = ns / 1000;
+        let bucket = (64 - us.leading_zeros() as usize).min(PAUSE_BUCKETS - 1);
+        st.pause_buckets[bucket] += 1;
     }
 
     /// Marks from the roots (again, when a cycle is in progress: objects
@@ -611,11 +696,51 @@ impl Heap {
         }
         self.marking = false;
         self.finalize_unmarked();
-        self.sweep();
+        // Sweeping is lazy: the spans are swept as the allocator needs
+        // them. The live data is what was marked.
+        for list in self.partial.iter_mut().flatten() {
+            list.clear();
+        }
+        for current in self.current.iter_mut().flatten() {
+            *current = NO_SPAN;
+        }
+        self.unswept = (0..self.spans.len() as u32)
+            .filter(|&id| self.spans[id as usize].kind != SpanKind::Free)
+            .collect();
+        let live = std::mem::take(&mut self.marked_bytes);
+        self.stats.bytes_in_use = live;
         self.stats.collections += 1;
-        self.stats.live_after_last_gc = self.stats.bytes_in_use;
-        let grown = self.stats.bytes_in_use / 100 * self.config.gc_percent as usize;
-        self.threshold = (self.stats.bytes_in_use + grown).max(self.config.min_heap);
+        self.stats.live_after_last_gc = live;
+        let grown = live / 100 * self.config.gc_percent as usize;
+        self.threshold = (live + grown).max(self.config.min_heap);
+        let limit = self.config.memory_limit;
+        if limit > 0 {
+            // Collect earlier near the limit, but not continuously.
+            self.threshold = self.threshold.min(limit.max(live + live / 8));
+        }
+    }
+
+    /// Sweeps unswept spans until one of size class `class` has free
+    /// slots; returns it.
+    fn sweep_for(&mut self, class: usize, scan: bool) -> Option<u32> {
+        let s = scan as usize;
+        while let Some(id) = self.unswept.pop() {
+            self.sweep_span(id);
+            if let Some(found) = self.partial[s][class].pop() {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Sweeps all remaining spans, then returns unused arenas.
+    fn finish_sweep(&mut self) {
+        if self.unswept.is_empty() {
+            return;
+        }
+        while let Some(id) = self.unswept.pop() {
+            self.sweep_span(id);
+        }
         self.release_empty_arenas();
     }
 
@@ -641,68 +766,54 @@ impl Heap {
         }
     }
 
-    fn sweep(&mut self) {
-        for list in self.partial.iter_mut().flatten() {
-            list.clear();
-        }
-        let mut in_use = 0usize;
-        for id in 0..self.spans.len() {
-            let span = &mut self.spans[id];
-            match span.kind {
-                SpanKind::Free => continue,
-                SpanKind::Small => {
-                    let base = span.base(&self.arenas);
-                    let size = span.obj_size as usize;
-                    let mut live = 0;
-                    for (w, (a, m)) in span.alloc.iter_mut().zip(span.mark.iter_mut()).enumerate() {
-                        if cfg!(debug_assertions) {
-                            // Poison freed slots so that use-after-free bugs
-                            // fail fast in tests.
-                            let mut freed = *a & !*m;
-                            while freed != 0 {
-                                let bit = freed.trailing_zeros() as usize;
-                                freed &= freed - 1;
-                                // SAFETY: the slot lies inside the span and is
-                                // unreachable.
-                                unsafe {
-                                    std::ptr::write_bytes(
-                                        base.add((w * 64 + bit) * size),
-                                        0xdd,
-                                        size,
-                                    )
-                                };
-                            }
-                        }
-                        *a &= *m;
-                        live += a.count_ones();
-                        *m = 0;
-                    }
-                    span.live = live;
-                    span.cursor = 0;
-                    if live == 0 {
-                        self.release_span(id as u32);
-                    } else {
-                        in_use += live as usize * span.obj_size as usize;
-                        if !span.is_full() {
-                            let s = span.scan as usize;
-                            let class = span.class as usize;
-                            if self.current[s][class] != id as u32 {
-                                self.partial[s][class].push(id as u32);
-                            }
+    /// Frees the unmarked objects of a span (marked in the last cycle).
+    fn sweep_span(&mut self, id: u32) {
+        let span = &mut self.spans[id as usize];
+        match span.kind {
+            SpanKind::Free => {}
+            SpanKind::Small => {
+                let base = span.base(&self.arenas);
+                let size = span.obj_size as usize;
+                let mut live = 0;
+                for (w, (a, m)) in span.alloc.iter_mut().zip(span.mark.iter_mut()).enumerate() {
+                    if cfg!(debug_assertions) {
+                        // Poison freed slots so that use-after-free bugs
+                        // fail fast in tests.
+                        let mut freed = *a & !*m;
+                        while freed != 0 {
+                            let bit = freed.trailing_zeros() as usize;
+                            freed &= freed - 1;
+                            // SAFETY: the slot lies inside the span and is
+                            // unreachable.
+                            unsafe {
+                                std::ptr::write_bytes(base.add((w * 64 + bit) * size), 0xdd, size)
+                            };
                         }
                     }
+                    *a &= *m;
+                    live += a.count_ones();
+                    *m = 0;
                 }
-                SpanKind::Large => {
-                    if span.mark[0] & 1 == 0 {
-                        self.release_span(id as u32);
-                    } else {
-                        span.mark[0] = 0;
-                        in_use += span.n_pages as usize * PAGE_SIZE;
+                span.live = live;
+                span.cursor = 0;
+                if live == 0 {
+                    self.release_span(id);
+                } else if !span.is_full() {
+                    let s = span.scan as usize;
+                    let class = span.class as usize;
+                    if self.current[s][class] != id {
+                        self.partial[s][class].push(id);
                     }
                 }
             }
+            SpanKind::Large => {
+                if span.mark[0] & 1 == 0 {
+                    self.release_span(id);
+                } else {
+                    span.mark[0] = 0;
+                }
+            }
         }
-        self.stats.bytes_in_use = in_use;
     }
 
     fn release_span(&mut self, id: u32) {
@@ -807,6 +918,10 @@ impl Marker<'_> {
             return;
         }
         span.mark[w] |= 1 << b;
+        self.heap.marked_bytes += match span.kind {
+            SpanKind::Large => span.n_pages as usize * PAGE_SIZE,
+            _ => span.obj_size as usize,
+        };
         if span.scan {
             self.heap.mark_stack.push(obj);
         }

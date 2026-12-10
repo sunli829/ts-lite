@@ -119,6 +119,7 @@ fn incremental_marking_keeps_mutated_objects() {
                 gc_percent: 25,
                 min_heap: 32 << 10,
                 incremental,
+                memory_limit: 0,
             },
             ..VmConfig::default()
         });
@@ -136,4 +137,52 @@ fn incremental_marking_keeps_mutated_objects() {
         assert_eq!(r, expected, "jit: {jit}");
         assert!(cycles > 5, "incremental cycles ran: {cycles}");
     }
+}
+
+#[test]
+fn pauses_are_recorded_and_memory_limit_collects_earlier() {
+    let src = r#"
+class Node {
+  constructor(public next: Node | null, public v: i32) {}
+}
+export function run(): i32 {
+  let keep: Node | null = null;
+  for (let i: i32 = 0; i < 200000; i++) {
+    const n = new Node(null, i);
+    if (i % 4 === 0) keep = new Node(keep, i);
+  }
+  let k: i32 = 0;
+  while (keep !== null) {
+    k++;
+    keep = keep.next;
+  }
+  return k;
+}
+"#;
+    let run = |memory_limit: usize| {
+        let mut vm = Vm::with_config(VmConfig {
+            gc: ts_lite::GcConfig {
+                gc_percent: 100,
+                min_heap: 4 << 20,
+                incremental: true,
+                memory_limit,
+            },
+            ..VmConfig::default()
+        });
+        vm.load("limit.ts", src).unwrap();
+        let f = vm.get_func::<(), i32>("run").unwrap();
+        assert_eq!(f.call(&mut vm, ()).unwrap(), 50000);
+        vm.gc_stats()
+    };
+    let free = run(0);
+    let limited = run(1 << 20);
+    assert!(free.pauses > 0);
+    assert_eq!(free.pause_buckets.iter().sum::<u64>(), free.pauses);
+    assert!(free.pause_max_ns >= free.pause_total_ns / free.pauses);
+    assert!(
+        limited.collections > free.collections,
+        "{} vs {}",
+        limited.collections,
+        free.collections
+    );
 }
