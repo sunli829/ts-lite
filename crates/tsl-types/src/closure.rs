@@ -437,6 +437,28 @@ impl Checker<'_> {
         expected_params: Option<Vec<Ty>>,
         expected_ret: Option<Ty>,
     ) -> hir::Expr {
+        // A lambda may declare fewer parameters than its type has (as in
+        // `xs.map((x) => ...)`): the others are unused.
+        if let Some(ps) = &expected_params {
+            if ps.len() > lam.params.len() && !lam.params.iter().any(|p| p.rest) {
+                let mut padded = lam.clone();
+                for i in lam.params.len()..ps.len() {
+                    padded.params.push(ast::Param {
+                        name: ast::Ident {
+                            name: format!("#unused{i}"),
+                            span: lam.span,
+                        },
+                        ty: None,
+                        optional: false,
+                        default: None,
+                        rest: false,
+                        pattern: None,
+                        span: lam.span,
+                    });
+                }
+                return self.check_lambda_with(ctx, &padded, expected_params, expected_ret);
+            }
+        }
         let span = lam.span;
         let mut params = Vec::new();
         if let Some(p) = lam.params.iter().find(|p| p.rest || p.default.is_some()) {

@@ -29,6 +29,10 @@ const PRELUDE_NAME: &str = "<prelude>";
 /// `bigint` (M6.3), compiled only into programs that use it.
 const PRELUDE_BIGINT: &str = include_str!("../../../prelude/bigint.ts");
 const PRELUDE_BIGINT_NAME: &str = "<prelude:bigint>";
+/// Array methods (standard library S3): generic templates, compiled only
+/// when used.
+const PRELUDE_ARRAY: &str = include_str!("../../../prelude/array.ts");
+const PRELUDE_ARRAY_NAME: &str = "<prelude:array>";
 /// `symbol` (M6.3), compiled only into programs that use it.
 const PRELUDE_SYMBOL: &str = include_str!("../../../prelude/symbol.ts");
 const PRELUDE_SYMBOL_NAME: &str = "<prelude:symbol>";
@@ -86,7 +90,8 @@ fn parse_with_prelude(
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
     let mut merged = prelude_module;
     let mut extra = Vec::new();
-    let parts: [OptionalPrelude; 2] = [
+    let parts: [OptionalPrelude; 3] = [
+        (|_| true, PRELUDE_ARRAY_NAME, PRELUDE_ARRAY),
         (uses_bigint, PRELUDE_BIGINT_NAME, PRELUDE_BIGINT),
         (uses_symbol, PRELUDE_SYMBOL_NAME, PRELUDE_SYMBOL),
     ];

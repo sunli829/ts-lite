@@ -30,14 +30,6 @@ error[TSL2001]: expected `number`, found `string`
 7 | xs.push("four");
   |         ^^^^^^
 
-error[TSL2010]: type `number[]` has no method `sort`
- --> arrays.ts:8:4
-  |
-8 | xs.sort();
-  |    ^^^^
-  |
-  = note: only the language built-ins are available; the standard library is planned for the next stage
-
 error[TSL2001]: an index must be an `i32` or a `number`, found `i64`
   --> arrays.ts:10:15
    |

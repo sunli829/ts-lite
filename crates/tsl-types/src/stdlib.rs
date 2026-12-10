@@ -366,6 +366,48 @@ impl Checker<'_> {
         if obj.ty == Ty::Bool && name == "toString" && args.is_empty() {
             return Ok(self.stringify(obj));
         }
+        if let Some(elem) = obj.ty.elem() {
+            // `xs.f(args)` is `__array_f(xs, args)` (prelude/array.ts);
+            // `reduce` without an initial value is `__array_reduce1`.
+            let f = match name {
+                "reduce" | "reduceRight" if args.len() == 1 => format!("__array_{name}1"),
+                "sort" if args.is_empty() => "__array_sort0".to_string(),
+                "flat" if elem.elem().is_none() => return Err(obj),
+                _ => format!("__array_{name}"),
+            };
+            if !matches!(self.module_scope.get(&f), Some(crate::Binding::Func(_))) {
+                return Err(obj);
+            }
+            let mut stmts = Vec::new();
+            let recv = self.bind_temp(ctx, obj, &mut stmts);
+            let mut all = vec![recv];
+            all.extend(args.iter().cloned());
+            let call = ast::Expr {
+                kind: ast::ExprKind::Call {
+                    optional: false,
+                    callee: Box::new(ast::Expr {
+                        kind: ast::ExprKind::Ident(ast::Ident {
+                            name: f,
+                            span: method.span,
+                        }),
+                        span: method.span,
+                    }),
+                    type_args: Vec::new(),
+                    args: all,
+                },
+                span,
+            };
+            let value = self.check_expr(ctx, &call, None);
+            let ty = value.ty;
+            return Ok(mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(value),
+                },
+                ty,
+                span,
+            ));
+        }
         if obj.ty != Ty::Str {
             return Err(obj);
         }

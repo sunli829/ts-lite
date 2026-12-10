@@ -1,0 +1,31 @@
+error[TSL2001]: expected `string[]`, found `number[]`
+ --> arrays_std.ts:2:21
+  |
+2 | const a: string[] = xs.map((x) => x * 2);
+  |                     ^^^^^^^^^^^^^^^^^^^^
+
+error[TSL2010]: type `number[]` has no method `nope`
+ --> arrays_std.ts:3:14
+  |
+3 | const b = xs.nope();
+  |              ^^^^
+  |
+  = note: only the language built-ins are available; the standard library is planned for the next stage
+
+error[TSL2001]: expected `(number, number, number[]) => boolean`, found `(number, number, number[]) => {error}`
+ --> arrays_std.ts:4:21
+  |
+4 | const c = xs.filter((x) => x);
+  |                     ^^^^^^^^
+
+error[TSL2001]: expected `boolean`, found `number`
+ --> arrays_std.ts:4:28
+  |
+4 | const c = xs.filter((x) => x);
+  |                            ^
+
+error[TSL2001]: a value of type `P` cannot be converted to a string
+   --> <prelude:array>:177:12
+    |
+177 |     out += a[i];
+    |            ^^^^
