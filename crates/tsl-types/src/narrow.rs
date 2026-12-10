@@ -852,6 +852,8 @@ pub(crate) fn typeof_tag(t: Ty) -> &'static str {
         return "number";
     }
     match t.kind() {
+        // `null` and `undefined` are one value in ts-lite: `"undefined"`.
+        TyKind::Null => "undefined",
         TyKind::Bool => "boolean",
         TyKind::Str => "string",
         TyKind::Func(..) => "function",

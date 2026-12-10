@@ -1,0 +1,573 @@
+//! `console.log` of non-string values, formatted like Node's
+//! `util.inspect` with its defaults (depth 2, `breakLength` 80, `compact`
+//! 3, at most 100 array items): `{ a: 1, b: 'x' }`, `[ 1, 2 ]`,
+//! `Point { x: 1 }`, `Map(1) { 'a' => 1 }`, long arrays grouped in columns.
+
+use tsl_bytecode::Program;
+use tsl_mir::ElemKind;
+use tsl_runtime::{
+    array_get, array_len, array_prim, dict_get, num, str_ref, Heap, Raw, ValueKind, PRIM_REF,
+};
+
+use crate::field;
+
+const DEPTH: usize = 2;
+const BREAK_LENGTH: usize = 80;
+const COMPACT: usize = 3;
+const MAX_ARRAY_LENGTH: usize = 100;
+
+/// A value read from a field or element.
+#[derive(Clone, Copy)]
+enum Val {
+    Prim(u8, Raw),
+    Ref(Raw),
+}
+
+pub(crate) struct Inspector<'a> {
+    heap: &'a mut Heap,
+    prog: &'a Program,
+    first_class: u32,
+    indentation: usize,
+    current_depth: usize,
+    seen: Vec<Raw>,
+    /// Objects referenced circularly, numbered in order of discovery.
+    circular: Vec<Raw>,
+}
+
+fn number(x: f64) -> String {
+    if x == 0.0 && x.is_sign_negative() {
+        "-0".into()
+    } else {
+        num::f64_to_string(x)
+    }
+}
+
+fn prim(k: u8, raw: Raw) -> String {
+    match k {
+        0 => number(f64::from_bits(raw)),
+        1 => number(f32::from_bits(raw as u32) as f64),
+        2 => number(raw as u32 as i32 as f64),
+        3 => number(raw as i64 as f64),
+        4 => number((raw as u8) as f64),
+        _ => (if raw & 1 != 0 { "true" } else { "false" }).into(),
+    }
+}
+
+/// A string in quotes, as Node shows strings inside objects.
+fn quote(s: &str) -> String {
+    let q = if !s.contains('\'') {
+        '\''
+    } else if !s.contains('"') {
+        '"'
+    } else if !s.contains('`') && !s.contains("${") {
+        '`'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(q);
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\u{b}' => out.push_str("\\v"),
+            '\\' => out.push_str("\\\\"),
+            c if c == q => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02X}", c as u32))
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(q);
+    out
+}
+
+fn is_identifier(k: &str) -> bool {
+    let mut cs = k.chars();
+    matches!(cs.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn elem_val(elem: ElemKind, raw: Raw) -> Val {
+    match elem {
+        ElemKind::F64 => Val::Prim(0, raw),
+        ElemKind::F32 => Val::Prim(1, raw),
+        ElemKind::I32 => Val::Prim(2, raw),
+        ElemKind::I64 => Val::Prim(3, raw),
+        ElemKind::U8 => Val::Prim(4, raw),
+        ElemKind::Bool => Val::Prim(5, raw),
+        ElemKind::Ref | ElemKind::NullableRef => Val::Ref(raw),
+    }
+}
+
+/// The class name shown before an instance (`Stack<number>` is `Stack`).
+fn display_name(name: &str) -> &str {
+    let base = name.split('<').next().unwrap_or(name);
+    base.rsplit('.').next().unwrap_or(base)
+}
+
+impl<'a> Inspector<'a> {
+    pub(crate) fn new(heap: &'a mut Heap, prog: &'a Program, first_class: u32) -> Self {
+        Inspector {
+            heap,
+            prog,
+            first_class,
+            indentation: 0,
+            current_depth: 0,
+            seen: Vec::new(),
+            circular: Vec::new(),
+        }
+    }
+
+    /// A `console.log` argument: strings as they are, other values
+    /// inspected.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be 0 or a live object of the heap.
+    pub(crate) unsafe fn top(&mut self, raw: Raw) -> String {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            if self.heap.kind_of(raw) == ValueKind::Str {
+                return str_ref(raw).to_string();
+            }
+            self.value(Val::Ref(raw), 0)
+        }
+    }
+
+    fn class_of(&self, t: u32) -> Option<&'a tsl_bytecode::Class> {
+        let i = t.checked_sub(self.first_class)? as usize;
+        self.prog.classes.get(i)
+    }
+
+    /// The fields of a class instance: name and value (private and hidden
+    /// fields skipped).
+    unsafe fn class_fields(&self, raw: Raw, class: &tsl_bytecode::Class) -> Vec<(String, Val)> {
+        let mut out = Vec::new();
+        for (name, off, elem, _) in &class.fields {
+            if name.starts_with('#') || name.ends_with("#fn") {
+                continue;
+            }
+            let off = *off as u16;
+            // SAFETY: the class layout has this field.
+            let v = unsafe {
+                match elem.size() {
+                    1 => field::<u8>(raw, off) as Raw,
+                    4 => field::<u32>(raw, off) as Raw,
+                    _ => field::<u64>(raw, off),
+                }
+            };
+            out.push((name.clone(), elem_val(*elem, v)));
+        }
+        out
+    }
+
+    unsafe fn field_named(&self, raw: Raw, class: &tsl_bytecode::Class, name: &str) -> Option<Val> {
+        // SAFETY: as for `class_fields`.
+        unsafe { self.class_fields(raw, class) }
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
+    }
+
+    /// Whether class `t` is `Error` or derives from it.
+    fn is_error(&self, mut class: &'a tsl_bytecode::Class) -> bool {
+        loop {
+            if class.name == "Error" {
+                return true;
+            }
+            match class.parent.and_then(|p| self.prog.classes.get(p as usize)) {
+                Some(p) => class = p,
+                None => return false,
+            }
+        }
+    }
+
+    unsafe fn value(&mut self, v: Val, recurse: usize) -> String {
+        let raw = match v {
+            Val::Prim(k, r) => return prim(k, r),
+            Val::Ref(r) => r,
+        };
+        // SAFETY: values read from live objects are 0 or live.
+        unsafe {
+            match self.heap.kind_of(raw) {
+                ValueKind::Null => "null".into(),
+                ValueKind::Str => quote(str_ref(raw)),
+                ValueKind::Prim(k) => prim(k, field::<u64>(raw, 8)),
+                ValueKind::Array | ValueKind::Object(_) => self.object(raw, recurse),
+            }
+        }
+    }
+
+    /// The array elements of `raw` (all of them).
+    unsafe fn array_items(&self, raw: Raw) -> Vec<Val> {
+        // SAFETY: `raw` is a live array.
+        unsafe {
+            let p = array_prim(raw);
+            (0..array_len(raw) as i64)
+                .map(|i| {
+                    let x = array_get(raw, i).unwrap_or(0);
+                    if p == PRIM_REF {
+                        Val::Ref(x)
+                    } else {
+                        Val::Prim(p, x)
+                    }
+                })
+                .collect()
+        }
+    }
+
+    unsafe fn object(&mut self, raw: Raw, recurse: usize) -> String {
+        if self.seen.contains(&raw) {
+            let index = match self.circular.iter().position(|c| *c == raw) {
+                Some(i) => i + 1,
+                None => {
+                    self.circular.push(raw);
+                    self.circular.len()
+                }
+            };
+            return format!("[Circular *{index}]");
+        }
+        // SAFETY: `raw` is a live array or object.
+        let out = unsafe { self.object_inner(raw, recurse) };
+        match self.circular.iter().position(|c| *c == raw) {
+            Some(i) => format!("<ref *{}> {out}", i + 1),
+            None => out,
+        }
+    }
+
+    unsafe fn object_inner(&mut self, raw: Raw, recurse: usize) -> String {
+        // SAFETY: `raw` is a live array or object.
+        unsafe {
+            let kind = self.heap.kind_of(raw);
+            // What kind of object, its braces and its entries.
+            enum Shape {
+                Array(Vec<Val>),
+                Props(Vec<(String, Val)>),
+                Map(Vec<(Val, Val)>),
+                Set(Vec<Val>),
+            }
+            let (prefix, shape, constructor) = match kind {
+                ValueKind::Array => (String::new(), Shape::Array(self.array_items(raw)), "Array"),
+                ValueKind::Object(t) => {
+                    if self.heap.is_dyn(raw) {
+                        let shape = tsl_runtime::dyn_shape(raw);
+                        let slots = tsl_runtime::dyn_slots(raw);
+                        let keys: Vec<String> = self.heap.shapes().keys(shape).to_vec();
+                        let props = keys
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, k)| (k, Val::Ref(array_get(slots, i as i64).unwrap_or(0))))
+                            .collect();
+                        (String::new(), Shape::Props(props), "Object")
+                    } else if self.heap.is_dict(raw) {
+                        let keys = self.heap.dict_keys(raw);
+                        let vp = tsl_runtime::dict_value_prim(raw);
+                        let mut props = Vec::new();
+                        for i in 0..array_len(keys) as i64 {
+                            let k = str_ref(array_get(keys, i).unwrap_or(0)).to_string();
+                            let v = dict_get(raw, &k).unwrap_or(0);
+                            let v = if vp == PRIM_REF {
+                                Val::Ref(v)
+                            } else {
+                                Val::Prim(vp, v)
+                            };
+                            props.push((k, v));
+                        }
+                        (String::new(), Shape::Props(props), "Object")
+                    } else if let Some(class) = self.class_of(t) {
+                        let name = display_name(&class.name);
+                        if self.is_error(class) {
+                            return self.error_text(raw, class);
+                        }
+                        if class.name.starts_with("Map<") || class.name.starts_with("Set<") {
+                            let map_raw = if class.name.starts_with("Set<") {
+                                match self.field_named(raw, class, "map") {
+                                    Some(Val::Ref(m)) => m,
+                                    _ => 0,
+                                }
+                            } else {
+                                raw
+                            };
+                            let entries = self.map_entries(map_raw);
+                            let shape = if class.name.starts_with("Set<") {
+                                Shape::Set(entries.into_iter().map(|(k, _)| k).collect())
+                            } else {
+                                Shape::Map(entries)
+                            };
+                            (String::new(), shape, name)
+                        } else if class.name.starts_with('{') || class.name.starts_with('<') {
+                            // An object literal's layout.
+                            (
+                                String::new(),
+                                Shape::Props(self.class_fields(raw, class)),
+                                "Object",
+                            )
+                        } else {
+                            let props = self.class_fields(raw, class);
+                            (format!("{name} "), Shape::Props(props), name)
+                        }
+                    } else {
+                        return "[Function (anonymous)]".into();
+                    }
+                }
+                _ => unreachable!("an array or object"),
+            };
+            let len = match &shape {
+                Shape::Array(v) | Shape::Set(v) => v.len(),
+                Shape::Props(p) => p.len(),
+                Shape::Map(m) => m.len(),
+            };
+            let (open, close) = match &shape {
+                Shape::Array(_) => (format!("{prefix}["), "]"),
+                Shape::Props(_) => (format!("{prefix}{{"), "}"),
+                Shape::Map(_) => (format!("Map({len}) {{"), "}"),
+                Shape::Set(_) => (format!("Set({len}) {{"), "}"),
+            };
+            if len == 0 {
+                return format!("{open}{close}");
+            }
+            if recurse > DEPTH {
+                return match shape {
+                    Shape::Array(_) => "[Array]".into(),
+                    _ => format!("[{constructor}]"),
+                };
+            }
+            self.seen.push(raw);
+            self.current_depth = recurse;
+            self.indentation += 2;
+            let mut output: Vec<String> = Vec::new();
+            let mut values_for_grouping: Option<Vec<Val>> = None;
+            match shape {
+                Shape::Array(items) => {
+                    let shown = items.len().min(MAX_ARRAY_LENGTH);
+                    for v in &items[..shown] {
+                        output.push(self.value(*v, recurse + 1));
+                    }
+                    if items.len() > shown {
+                        let more = items.len() - shown;
+                        output.push(format!(
+                            "... {more} more item{}",
+                            if more > 1 { "s" } else { "" }
+                        ));
+                    }
+                    values_for_grouping = Some(items);
+                }
+                Shape::Props(props) => {
+                    for (k, v) in props {
+                        let key = if is_identifier(&k) { k } else { quote(&k) };
+                        let v = self.value(v, recurse + 1);
+                        output.push(format!("{key}: {v}"));
+                    }
+                }
+                Shape::Map(entries) => {
+                    for (k, v) in entries {
+                        let k = self.value(k, recurse + 1);
+                        let v = self.value(v, recurse + 1);
+                        output.push(format!("{k} => {v}"));
+                    }
+                }
+                Shape::Set(items) => {
+                    for v in items {
+                        output.push(self.value(v, recurse + 1));
+                    }
+                }
+            }
+            self.indentation -= 2;
+            self.seen.pop();
+            let entries = output.len();
+            if let Some(values) = &values_for_grouping {
+                if entries > 6 {
+                    output = self.group_array_elements(output, values);
+                }
+            }
+            self.reduce_to_single_string(output, &open, close, entries, recurse)
+        }
+    }
+
+    unsafe fn map_entries(&self, map: Raw) -> Vec<(Val, Val)> {
+        // SAFETY: `map` is 0 or a live `Map` instance.
+        unsafe {
+            let ValueKind::Object(t) = self.heap.kind_of(map) else {
+                return Vec::new();
+            };
+            let Some(class) = self.class_of(t) else {
+                return Vec::new();
+            };
+            let get = |name: &str| match self.field_named(map, class, name) {
+                Some(Val::Ref(a)) if a != 0 => self.array_items(a),
+                _ => Vec::new(),
+            };
+            let (ks, vs, live) = (get("ks"), get("vs"), get("live"));
+            ks.into_iter()
+                .zip(vs)
+                .zip(live)
+                .filter(|(_, l)| matches!(l, Val::Prim(_, r) if r & 1 != 0))
+                .map(|((k, v), _)| (k, v))
+                .collect()
+        }
+    }
+
+    /// An error: its stack (or `Name: message` before it is thrown).
+    unsafe fn error_text(&self, raw: Raw, class: &tsl_bytecode::Class) -> String {
+        // SAFETY: `raw` is a live instance of `class`.
+        unsafe {
+            let text = |name: &str| match self.field_named(raw, class, name) {
+                Some(Val::Ref(s)) if self.heap.kind_of(s) == ValueKind::Str => {
+                    str_ref(s).to_string()
+                }
+                _ => String::new(),
+            };
+            let stack = text("stack");
+            if !stack.is_empty() {
+                return stack;
+            }
+            let (name, message) = (text("name"), text("message"));
+            if message.is_empty() {
+                name
+            } else {
+                format!("{name}: {message}")
+            }
+        }
+    }
+
+    fn reduce_to_single_string(
+        &mut self,
+        output: Vec<String>,
+        open: &str,
+        close: &str,
+        entries: usize,
+        recurse: usize,
+    ) -> String {
+        if self.current_depth - recurse < COMPACT && entries == output.len() {
+            let start = output.len() + self.indentation + open.len() + 10;
+            if self.is_below_break_length(&output, start) {
+                let joined = output.join(", ");
+                if !joined.contains('\n') {
+                    return format!("{open} {joined} {close}");
+                }
+            }
+        }
+        let indent = format!("\n{}", " ".repeat(self.indentation));
+        format!(
+            "{open}{indent}  {}{indent}{close}",
+            output.join(&format!(",{indent}  "))
+        )
+    }
+
+    fn is_below_break_length(&self, output: &[String], start: usize) -> bool {
+        let mut total = output.len() + start;
+        if total + output.len() > BREAK_LENGTH {
+            return false;
+        }
+        for o in output {
+            total += o.chars().count();
+            if total > BREAK_LENGTH {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Node's `groupArrayElements`: arrays of more than 6 short items in
+    /// aligned columns.
+    fn group_array_elements(&self, output: Vec<String>, values: &[Val]) -> Vec<String> {
+        let mut output_length = output.len();
+        if values.len() > MAX_ARRAY_LENGTH {
+            output_length -= 1;
+        }
+        let separator_space = 2;
+        let data_len: Vec<usize> = output[..output_length]
+            .iter()
+            .map(|o| o.chars().count())
+            .collect();
+        let total_length: usize = data_len.iter().map(|l| l + separator_space).sum();
+        let max_length = data_len.iter().copied().max().unwrap_or(0);
+        let actual_max = max_length + separator_space;
+        if actual_max * 3 + self.indentation < BREAK_LENGTH
+            && (total_length as f64 / actual_max as f64 > 5.0 || max_length <= 6)
+        {
+            let approx_char_heights = 2.5;
+            let average_bias =
+                (actual_max as f64 - total_length as f64 / output.len() as f64).sqrt();
+            let biased_max = (actual_max as f64 - 3.0 - average_bias).max(1.0);
+            let columns = ((approx_char_heights * biased_max * output_length as f64).sqrt()
+                / biased_max)
+                .round()
+                .min(((BREAK_LENGTH - self.indentation) / actual_max) as f64)
+                .min((COMPACT * 4) as f64)
+                .min(15.0) as usize;
+            if columns <= 1 {
+                return output;
+            }
+            let mut max_line_length = Vec::new();
+            for i in 0..columns {
+                let mut line = 0;
+                let mut j = i;
+                while j < output_length {
+                    line = line.max(data_len[j]);
+                    j += columns;
+                }
+                max_line_length.push(line + separator_space);
+            }
+            let numeric = values[..output_length]
+                .iter()
+                .all(|v| matches!(v, Val::Prim(k, _) if *k != 5) || self.is_boxed_number(*v));
+            let mut tmp = Vec::new();
+            let mut i = 0;
+            while i < output_length {
+                let max = (i + columns).min(output_length);
+                let mut line = String::new();
+                let mut j = i;
+                while j < max - 1 {
+                    let cell = format!("{}, ", output[j]);
+                    let width = max_line_length[j - i];
+                    line.push_str(&pad(&cell, width, numeric));
+                    j += 1;
+                }
+                if numeric {
+                    let width = max_line_length[j - i] - separator_space;
+                    line.push_str(&pad(&output[j], width, true));
+                } else {
+                    line.push_str(&output[j]);
+                }
+                tmp.push(line);
+                i += columns;
+            }
+            if values.len() > MAX_ARRAY_LENGTH {
+                tmp.push(output[output_length].clone());
+            }
+            return tmp;
+        }
+        output
+    }
+
+    fn is_boxed_number(&self, v: Val) -> bool {
+        match v {
+            // SAFETY: a value read from a live array.
+            Val::Ref(r) => matches!(unsafe { self.heap.kind_of(r) }, ValueKind::Prim(k) if k != 5),
+            Val::Prim(..) => false,
+        }
+    }
+}
+
+/// `padStart` (numbers) or `padEnd` to `width` characters.
+fn pad(s: &str, width: usize, start: bool) -> String {
+    let n = s.chars().count();
+    if n >= width {
+        return s.to_string();
+    }
+    let fill = " ".repeat(width - n);
+    if start {
+        format!("{fill}{s}")
+    } else {
+        format!("{s}{fill}")
+    }
+}

@@ -108,7 +108,18 @@ impl Checker<'_> {
             );
         }
         let m = self.members_of(ty)?;
-        Some(m.fields.into_iter().map(|(n, t, _)| (n, t)).collect())
+        let mut fields: Vec<(String, Ty)> = m.fields.into_iter().map(|(n, t, _)| (n, t)).collect();
+        // Object literals of this type: their properties' source order.
+        if let Some(&c) = self.shape_classes.get(&ty) {
+            let order = &self.classes[c].fields;
+            fields.sort_by_key(|(n, _)| {
+                order
+                    .iter()
+                    .position(|f| &f.name == n)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        Some(fields)
     }
 
     /// The literal keys named by a key type expression: `"a" | "b"`, or

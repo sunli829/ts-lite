@@ -45,11 +45,147 @@ impl Checker<'_> {
 
     /// Checks a condition and applies truthiness (design doc 1.5).
     pub(crate) fn check_cond(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> hir::Expr {
+        // `a && b` / `a || b` as a condition: only its truthiness matters,
+        // so the operands are tested as conditions (no operand value).
+        if let ast::ExprKind::Logical { op, lhs, rhs } = &e.kind {
+            if *op != ast::LogicalOp::Coalesce {
+                return self.logical_cond(ctx, *op == ast::LogicalOp::And, lhs, rhs, e.span);
+            }
+        }
         let x = self.check_expr(ctx, e, None);
         self.truthy(x)
     }
 
-    fn truthy(&mut self, e: hir::Expr) -> hir::Expr {
+    /// `a && b` / `a || b` as a boolean.
+    fn logical_cond(
+        &mut self,
+        ctx: &mut FnCtx,
+        and: bool,
+        l: &ast::Expr,
+        r: &ast::Expr,
+        span: Span,
+    ) -> hir::Expr {
+        let (t, f) = self.cond_facts(ctx, l);
+        let lhs = self.check_cond(ctx, l);
+        let saved = ctx.narrow.clone();
+        self.apply_facts(ctx, if and { &t } else { &f });
+        let rhs = self.check_cond(ctx, r);
+        ctx.narrow = saved;
+        mk(
+            ExprKind::Logical {
+                and,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            Ty::Bool,
+            span,
+        )
+    }
+
+    /// `a && b` / `a || b` as a value: one of the operands, as in
+    /// JavaScript (`name || "anon"`). Boolean operands keep the boolean
+    /// form; otherwise `(#t = a, truthy(#t) ? .. : ..)`, typed as the union
+    /// of the right operand and the part of the left one that can be the
+    /// result (its falsy members for `&&`, its non-null members for `||`).
+    fn logical_value(
+        &mut self,
+        ctx: &mut FnCtx,
+        and: bool,
+        l: &ast::Expr,
+        r: &ast::Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let (t, f) = self.cond_facts(ctx, l);
+        let lhs = self.check_expr(ctx, l, None);
+        if lhs.ty == Ty::Error {
+            return error_expr(span);
+        }
+        let saved = ctx.narrow.clone();
+        self.apply_facts(ctx, if and { &t } else { &f });
+        let hint = expected.or_else(|| lhs.ty.non_null().is_value().then(|| lhs.ty.non_null()));
+        let rhs = self.check_expr(ctx, r, hint);
+        ctx.narrow = saved;
+        if rhs.ty == Ty::Error {
+            return error_expr(span);
+        }
+        if lhs.ty == Ty::Bool && rhs.ty == Ty::Bool {
+            return mk(
+                ExprKind::Logical {
+                    and,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                Ty::Bool,
+                span,
+            );
+        }
+        // The left operand's type when it is the result.
+        let kept = if and {
+            self.falsy_part(lhs.ty)
+        } else {
+            lhs.ty.non_null()
+        };
+        if !and && self.falsy_part(lhs.ty) == Ty::Never {
+            // `obj || x` with a non-null object: always `obj`.
+            return lhs;
+        }
+        let mut stmts = Vec::new();
+        let tmp = self.temp(ctx, lhs, &mut stmts);
+        if kept == Ty::Never {
+            // `obj && x` with a non-null object (or `null || x`): always `x`.
+            let ty = rhs.ty;
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(rhs),
+                },
+                ty,
+                span,
+            );
+        }
+        let test = self.truthy(tmp.clone());
+        let left = self.narrow_expr(tmp, kept);
+        let (a, b, ty) = match self.unify_branches(left, rhs, span) {
+            Some(v) => v,
+            None => return error_expr(span),
+        };
+        let (then, else_) = if and { (b, a) } else { (a, b) };
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(mk(
+                    ExprKind::Cond {
+                        cond: Box::new(test),
+                        then: Box::new(then),
+                        else_: Box::new(else_),
+                    },
+                    ty,
+                    span,
+                )),
+            },
+            ty,
+            span,
+        )
+    }
+
+    /// The members of `ty` that have falsy values (`null`, `false`, `0`,
+    /// `""`, `0n`); objects are always truthy.
+    fn falsy_part(&self, ty: Ty) -> Ty {
+        if ty.is_dynamic() {
+            return ty;
+        }
+        Ty::union(ty.members().into_iter().filter(|m| {
+            *m == Ty::Null
+                || *m == Ty::Bool
+                || *m == Ty::Str
+                || m.is_numeric()
+                || m.is_dynamic()
+                || self.is_bigint(*m)
+        }))
+    }
+
+    pub(crate) fn truthy(&mut self, e: hir::Expr) -> hir::Expr {
         match e.ty {
             Ty::Bool | Ty::Error | Ty::Never => e,
             t if t.is_numeric() || t == Ty::Str || t.is_reference() => {
@@ -400,21 +536,7 @@ impl Checker<'_> {
                 rhs,
             } => self.coalesce(ctx, lhs, rhs, expected, span),
             ast::ExprKind::Logical { op, lhs: l, rhs: r } => {
-                let (t, f) = self.cond_facts(ctx, l);
-                let lhs = self.check_cond(ctx, l);
-                let saved = ctx.narrow.clone();
-                self.apply_facts(ctx, if *op == ast::LogicalOp::And { &t } else { &f });
-                let rhs = self.check_cond(ctx, r);
-                ctx.narrow = saved;
-                mk(
-                    ExprKind::Logical {
-                        and: *op == ast::LogicalOp::And,
-                        lhs: Box::new(lhs),
-                        rhs: Box::new(rhs),
-                    },
-                    Ty::Bool,
-                    span,
-                )
+                self.logical_value(ctx, *op == ast::LogicalOp::And, l, r, expected, span)
             }
             ast::ExprKind::Cond {
                 cond: c,

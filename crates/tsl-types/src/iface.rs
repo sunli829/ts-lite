@@ -583,13 +583,18 @@ impl Checker<'_> {
     }
 
     /// The anonymous class used for object literals of object type `shape`.
-    fn shape_class(&mut self, shape: Ty) -> usize {
+    /// Its fields are in `order` (the properties of the first literal of
+    /// that type, as written), so that `JSON.stringify`, `Object.keys`,
+    /// `for...in` and `console.log` list them in source order as in
+    /// JavaScript; the type itself keeps its properties sorted.
+    fn shape_class(&mut self, shape: Ty, order: &[String]) -> usize {
         if let Some(&c) = self.shape_classes.get(&shape) {
             return c;
         }
-        let TyKind::Object(fields) = shape.kind() else {
+        let TyKind::Object(mut fields) = shape.kind() else {
             unreachable!("object type")
         };
+        fields.sort_by_key(|(n, _)| order.iter().position(|o| o == n).unwrap_or(usize::MAX));
         let idx = self.classes.len();
         self.classes.push(ClassInfo {
             name: shape.to_string(),
@@ -876,7 +881,8 @@ impl Checker<'_> {
         if values.iter().any(|(_, e)| e.ty == Ty::Error) {
             return error_expr(span);
         }
-        let class = self.shape_class(shape);
+        let order: Vec<String> = values.iter().map(|(n, _)| n.clone()).collect();
+        let class = self.shape_class(shape, &order);
         let fields = values
             .into_iter()
             .map(|(name, e)| {

@@ -1,0 +1,7 @@
+console.log: anon 5  fallback
+console.log: 7
+console.log: -1
+console.log: 1 true
+console.log: 1 s
+console.log: both falsy
+console.log: def string

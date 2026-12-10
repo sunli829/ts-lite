@@ -420,6 +420,7 @@ unsafe extern "C" fn type_of(ctx: *mut VmCtx, v: u64) -> u64 {
         let e = env(ctx);
         let (lo, hi) = e.closure_range;
         let tag = match e.heap.kind_of(v) {
+            ValueKind::Null => "undefined",
             ValueKind::Str => "string",
             ValueKind::Prim(5) => "boolean",
             ValueKind::Prim(_) => "number",

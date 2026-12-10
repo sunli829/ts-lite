@@ -15,6 +15,6 @@ HÉLLO WÖRLD é 3
 42 -31 5 NaN 12
 3.14 -50 Infinity NaN 1
 2.5 255 true
-console.log: console 1 2.5 true null [array]
+console.log: console 1 2.5 true null [ 1, 2 ]
 RangeError: Invalid count value: -1
 RangeError: toString() radix must be between 2 and 36

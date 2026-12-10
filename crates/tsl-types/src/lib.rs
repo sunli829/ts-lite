@@ -1755,6 +1755,44 @@ impl<'a> Checker<'a> {
                     self.apply_facts(ctx, t);
                 }
                 let update = update.as_ref().map(|u| self.check_expr(ctx, u, None));
+                // `let` variables of the loop captured by closures (boxed):
+                // each iteration has its own, as in JavaScript. Declaring
+                // a boxed local again makes a new box, so `let i = i;` runs
+                // before the update (after the body and on `continue`).
+                let rebox: Vec<hir::Stmt> = stmts
+                    .iter()
+                    .filter_map(|s| match s {
+                        hir::Stmt::Let { local, .. } if ctx.locals[local.0 as usize].boxed => {
+                            let ty = ctx.locals[local.0 as usize].ty;
+                            Some(hir::Stmt::Let {
+                                local: *local,
+                                init: hir::Expr {
+                                    kind: ExprKind::Load(hir::Place::Local(*local)),
+                                    ty,
+                                    span: stmt.span,
+                                },
+                            })
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let update = if rebox.is_empty() {
+                    update
+                } else {
+                    let value = update.unwrap_or(hir::Expr {
+                        kind: ExprKind::Const(hir::Const::Bool(false)),
+                        ty: Ty::Bool,
+                        span: stmt.span,
+                    });
+                    Some(hir::Expr {
+                        ty: value.ty,
+                        span: value.span,
+                        kind: ExprKind::Seq {
+                            stmts: rebox,
+                            value: Box::new(value),
+                        },
+                    })
+                };
                 let label = self.push_loop(ctx, labels);
                 let body_ast = body;
                 let body = self.check_body(ctx, body);
@@ -1817,8 +1855,9 @@ impl<'a> Checker<'a> {
                             .collect(),
                     )
                 } else {
-                    self.members_of(t)
-                        .map(|m| m.fields.iter().map(|f| f.0.clone()).collect())
+                    // In source order for object literals (`fields_of`).
+                    self.fields_of(t)
+                        .map(|fs| fs.into_iter().map(|f| f.0).collect())
                 };
                 let iterable = match keys {
                     Some(keys) => e(ast::ExprKind::Comma(vec![

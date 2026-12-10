@@ -4,6 +4,7 @@
 //! functions do not recurse on the Rust stack.
 
 mod dynamic;
+mod inspect;
 mod json;
 mod native;
 
@@ -1517,6 +1518,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::TypeOf { d, s } => {
                 let kind = unsafe { heap.kind_of(r!(s)) };
                 let tag = match kind {
+                    // `null` and `undefined` are one value: `"undefined"`.
+                    ValueKind::Null => "undefined",
                     ValueKind::Str => "string",
                     ValueKind::Prim(5) => "boolean",
                     ValueKind::Prim(_) => "number",

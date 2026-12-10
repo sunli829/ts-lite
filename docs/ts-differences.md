@@ -2,7 +2,7 @@
 
 本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：M1（核心语言）完成后。
+- **当前状态**：兼容性阶段 C1 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 
@@ -16,7 +16,7 @@
 |------|--------|----------|
 | `eval` | TSL1002 | 写成普通函数；运行时加载脚本由宿主加载新模块 |
 | `new Function(...)` | TSL1003 | 同上 |
-| `arguments` | TSL1004 | 剩余参数（`...args: T[]`，🚧 尚未实现） |
+| `arguments` | TSL1004 | 剩余参数（`...args: T[]`） |
 | 装饰器 | TSL1006 | 显式调用包装函数 |
 | `Proxy`、`Reflect`、`Object.defineProperty` | TSL1007 | getter/setter 或显式包装类 |
 | 隐式 `any`（参数、属性未标注类型） | TSL1008 | 写出类型 |
@@ -31,7 +31,7 @@
 | 类别 | 尚未实现 |
 |------|----------|
 | 声明 | 在声明之前使用 `var` 变量（提升）；没有类型标注也没有初始值的 `let x;`；`declare enum`、`declare namespace`；数字与字符串混合的枚举；把枚举或命名空间本身当作值（枚举的反向映射 `E[0]`）；命名空间内的 `import`；`const X = class { ... }` 以外的类表达式；从宿主模块的默认导入与命名空间导入；非相对路径（包名）的 TS 导入；`export ... from` 再导出；`export default` 匿名值；`export { a as b }` 改名导出；`export default` 匿名值 |
-| 函数 | 箭头函数与嵌套函数的默认参数与剩余参数（函数类型中的可选参数与剩余参数）；默认值之后的必选参数；展开实参只能作为剩余参数的唯一实参；生成器函数表达式与嵌套的生成器函数；`finally` / `switch` / `for...in` 中的 `yield`、作为表达式的 `yield`（`next(v)` 传入的值）、生成器的返回值；生成器内的函数声明、与参数同名的变量；展开生成器（`[...g]`）；`async` 箭头函数与函数表达式、嵌套的 `async` 函数、`async` 生成器、顶层 `await`；`&&` / `||` / `??` 右侧、`?:` 分支、`do...while` 与 `for` 条件中的 `await`，`finally` / `switch` / `for...in` 中的 `await`；`then` 回调返回 `Promise` 时的展开 |
+| 函数 | 箭头函数与嵌套函数的默认参数与剩余参数（函数类型中的可选参数与剩余参数）；默认值之后的必选参数；展开实参只能作为剩余参数的唯一实参；`for` 头部声明多个变量（`for (let i = 0, j = 10; ...)`）；生成器函数表达式与嵌套的生成器函数；`finally` / `switch` / `for...in` 中的 `yield`、作为表达式的 `yield`（`next(v)` 传入的值）、生成器的返回值；生成器内的函数声明、与参数同名的变量；展开生成器（`[...g]`）；`async` 箭头函数与函数表达式、嵌套的 `async` 函数、`async` 生成器、顶层 `await`；`&&` / `||` / `??` 右侧、`?:` 分支、`do...while` 与 `for` 条件中的 `await`，`finally` / `switch` / `for...in` 中的 `await`；`then` 回调返回 `Promise` 时的展开 |
 | 类 | 索引签名；把泛型方法当作值；用 getter / setter 实现接口或对象类型中的属性（实现类需要同名字段）；对象字面量中的 getter / setter、对象字面量方法中的 `this`；函数内的类捕获外层变量 |
 | 类型 | `any` 转为接口 / 函数类型，经 `any` 给类实例新增属性、对非 `any` 对象使用 `delete`、对字符串下标、写引用元素的数组（M4 中逐步实现）；可选元素、剩余元素与空元组，元组的 `length`、遍历与下标赋值；`typeof` 局部变量与类；条件类型中的 `infer`；映射类型的键重映射（`as`）与非字面量键；含方法的类型或类的交叉；`Uppercase` 等字符串工具类型 |
 | 表达式 | 解构字典或 `any` 的剩余属性、计算属性名的模式；展开字典或 `any` 到对象字面量；参数中的展开只支持作为剩余参数的唯一实参；对 `any` 与数组的 `for...in`；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in`；对象字面量中字符串、数字字面量以外的计算属性名；数字字面量键的读取（`o[1]`）；`new` 非类名（或 `N.C`）的表达式 |
@@ -75,7 +75,7 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 | `split("")` | 按 UTF-16 码元 | 按码点 |
 | `replace` / `replaceAll` | 支持正则与替换模式（`$&` 等）、函数替换 | 只支持字符串模式，替换文本原样插入 |
 | `toUpperCase` / `localeCompare` | 依赖区域设置 | Unicode 默认大小写映射；按字节比较 |
-| `console.log(obj)` | 展开对象内容 | 对象、数组、函数显示为 `[object]` / `[array]` / `[function]` |
+| `console.log(obj)` | Node 的 `util.inspect` 格式 | 相同格式（深度 2、单行 / 换行规则、超过 6 项的数组分列、`Map(n) {...}`、`[Circular *1]`），但函数总是 `[Function (anonymous)]`，错误对象显示 ts-lite 的 `stack`（抛出前为 `Name: message`），`bigint` 只在顶层显示为 `5n`，`symbol` 显示为对象 |
 
 ### 3.3 数组
 
@@ -109,10 +109,9 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
 | `null` 与 `undefined` | 两个不同的值 | 同一个值（`undefined === null` 为 true） |
-| `typeof null` / `typeof undefined` | `"object"` / `"undefined"` | 都是 `"object"` |
+| `typeof null` / `typeof undefined` | `"object"` / `"undefined"` | 都是 `"undefined"`（两者是同一个值；按更常见的 `typeof x === "undefined"` 取值，`typeof x === "object"` 不包括 `null`，收窄规则相同） |
 | `==` | 带隐式类型转换 | 与 `===` 相同，不做转换 |
 | 联合类型的 `===` | 按值或引用 | 类型相同且值相同才相等（字符串比较内容，对象比较引用） |
-| `a && b`、`a \|\| b` | 返回操作数本身 | 结果总是 `boolean`（操作数按真值规则判断） |
 | `x!` | 只是类型断言，不检查 | 运行时检查，为 null 时抛 `TypeError` |
 
 ### 3.4a 字面量类型
@@ -159,13 +158,13 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 | 枚举 | 运行时存在枚举对象（数字枚举有反向映射） | 成员是编译期常量，没有枚举对象；枚举类型即 `number` / `string`，字符串枚举也接受普通字符串 |
 | 命名空间 | 运行时是对象；未导出的成员在外部不可见 | 编译期展开为带限定名的声明；未导出的成员在外部也可以通过 `N.x` 访问 |
 | 模块（TS 文件之间的导入） | 只能导入 `export` 的声明 | 被导入文件的所有顶层声明都可以导入（不检查 `export`） |
+| 对象字面量的属性顺序（`JSON.stringify`、`Object.keys`、`for...in`、`console.log`） | 每个对象按自己创建时的属性顺序 | 按源码顺序，但同一对象类型的所有字面量共用**第一个**字面量的顺序（`{ a, b }` 之后的 `{ b, a }` 也按 `a, b`） |
 | 函数或块内声明的类 | 每次执行到声明时创建新的类（静态成员各自独立） | 只有一个类：静态成员在模块加载时（在模块开头或所在的顶层语句之前）初始化一次 |
 
 ### 3.6 函数与闭包
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| `for (let i = ...; ...; i++)` 的 `i` 被闭包捕获 | 每次迭代一份新的 `i` | 所有迭代共享同一个 `i`（在循环体内写 `const v = i;` 再捕获 `v`）；`for...of` 的变量与 JS 相同，每次迭代独立 |
 | 函数体内的函数声明 | 提升到作用域开头，可以先调用后声明 | 不提升，必须先声明后使用 |
 
 ### 3.6a `any`
@@ -238,6 +237,6 @@ ts-lite 的字符串是 UTF-8，`length` 与下标都按**字节**计算；JS �
 ## 5. 工具与环境
 
 - 不使用 tsc 与 Node.js；类型检查、诊断由 ts-lite 自己完成，错误码为 `TSLxxxx`（不是 tsc 的 `TSxxxx`）。
-- 没有全局对象与内置 API（`console`、`setTimeout`、`globalThis` 等）；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行提供 `print(s: string)`）。
+- 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），没有 `setTimeout`、`globalThis` 等其他全局 API；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行另提供 `print(s: string)`）。
 - 动态用法（`any` 的属性访问、调用、运算与转换，动态对象，运行时检查的 `as`）会报性能警告 `TSL-P2xxx`，字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。`--deny-dynamic` / `VmConfig::deny_dynamic` 下 P2 是错误，合法的 TS 代码会因此被拒绝（`design.md` 1.2.4）。
 - 在 VS Code 中编辑时需关闭内置的 TypeScript 检查，否则 `i32` 等扩展类型会被报为错误（`design.md` 1.4）。

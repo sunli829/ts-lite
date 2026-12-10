@@ -12,7 +12,7 @@ opts 10 3
 empty
 item 4
 mixed string big
-arr 4 tags number string object 
+arr 4 tags number string undefined 
 non-null 1
 uncaught TypeError: a null value was used where a non-null value is required
     at <module>

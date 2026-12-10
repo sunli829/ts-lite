@@ -574,6 +574,9 @@ pub enum Intrinsic {
     /// milliseconds (with a fraction) since the process started (S6).
     DateNow,
     PerfNow,
+    /// A `console.log` argument as text (Node's `util.inspect` format;
+    /// strings as they are).
+    Inspect,
 }
 
 impl Intrinsic {
@@ -604,11 +607,12 @@ impl Intrinsic {
                 | JsonStringify
                 | JsonParse
                 | AnyKeys
+                | Inspect
         )
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 39] = {
+    pub const ALL: [Intrinsic; 40] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -650,6 +654,7 @@ impl Intrinsic {
             AnyKeys,
             DateNow,
             PerfNow,
+            Inspect,
         ]
     };
 }

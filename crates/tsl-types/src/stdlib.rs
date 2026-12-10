@@ -553,20 +553,17 @@ impl Checker<'_> {
                 parts.push(mk(ExprKind::Const(Const::Str(" ".into())), Ty::Str, span));
             }
             let x = self.check_expr(ctx, a, None);
-            let stringifiable = x.ty == Ty::Str
-                || x.ty.is_numeric()
-                || x.ty == Ty::Bool
-                || x.ty.is_union()
-                || x.ty == Ty::Null
-                || x.ty.is_dynamic()
-                || x.ty == Ty::Error;
-            let x = if stringifiable || self.is_bigint(x.ty) {
-                x
+            if x.ty == Ty::Str || x.ty == Ty::Error {
+                parts.push(x);
+            } else if self.is_bigint(x.ty) {
+                // `5n`
+                parts.push(self.stringify(x));
+                parts.push(mk(ExprKind::Const(Const::Str("n".into())), Ty::Str, span));
             } else {
-                // Objects, arrays and functions are shown as `any` values.
-                self.coerce(x, Ty::Any)
-            };
-            parts.push(self.stringify(x));
+                // Other values as Node shows them (`util.inspect`).
+                let x = self.coerce(x, Ty::Any);
+                parts.push(self.intrinsic(Intrinsic::Inspect, vec![x], Ty::Str, span));
+            }
         }
         let text = match parts.len() {
             0 => mk(ExprKind::Const(Const::Str(String::new())), Ty::Str, span),

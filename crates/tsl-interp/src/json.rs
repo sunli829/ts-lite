@@ -524,6 +524,10 @@ pub(crate) unsafe fn program_intrinsic(
                     }
                 })
             }
+            Intrinsic::Inspect => {
+                let text = crate::inspect::Inspector::new(&mut *heap, prog, first_class).top(a[0]);
+                Ok(heap.alloc_str(text))
+            }
             Intrinsic::AnyKeys => {
                 let raw = a[0];
                 let mut keys: Vec<String> = Vec::new();
