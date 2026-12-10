@@ -145,7 +145,8 @@ impl Checker<'_> {
             }
             return self.needs_type_args(name);
         }
-        let t = self.resolve_type(ty);
+        let ns = crate::namespace::item_ns_of(&module.items[item]);
+        let t = self.with_ns(ns, |this| this.resolve_type(ty));
         self.resolving_aliases.pop();
         self.aliases.insert(item, t);
         t
@@ -156,7 +157,10 @@ impl Checker<'_> {
             return;
         }
         let env = self.ifaces[idx].type_args.clone();
-        self.with_type_env(&env, |this| this.resolve_interface_inner(idx));
+        let ns = crate::namespace::ns_of(&self.ifaces[idx].name);
+        self.with_ns(ns, |this| {
+            this.with_type_env(&env, |this| this.resolve_interface_inner(idx))
+        });
     }
 
     fn resolve_interface_inner(&mut self, idx: usize) {
@@ -181,7 +185,7 @@ impl Checker<'_> {
         self.ifaces[idx].state = ResolveState::InProgress;
         let mut members = Members::default();
         for (base, args) in self.ifaces[idx].extends.clone() {
-            match self.module_scope.get(&base.name).copied() {
+            match self.module_get(&base.name) {
                 Some(Binding::Interface(b)) => {
                     // A generic base: its instance for the type arguments
                     // (resolved with this interface's type parameters).
@@ -886,11 +890,16 @@ impl Checker<'_> {
 
     /// Checks the `implements` clauses of one class.
     pub(crate) fn check_class_implements(&mut self, idx: usize) {
+        let ns = crate::namespace::ns_of(&self.classes[idx].name);
+        self.with_ns(ns, |this| this.check_class_implements_inner(idx));
+    }
+
+    fn check_class_implements_inner(&mut self, idx: usize) {
         {
             let decl = self.class_decl(idx).clone();
             let env = self.classes[idx].type_args.clone();
             for (i, args) in &decl.implements {
-                let ty = match self.module_scope.get(&i.name).copied() {
+                let ty = match self.module_get(&i.name) {
                     Some(Binding::Interface(k)) if self.ifaces[k].type_params.is_empty() => {
                         self.ifaces[k].ty
                     }

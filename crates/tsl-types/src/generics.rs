@@ -589,7 +589,7 @@ impl Checker<'_> {
     /// If `ty` is an instance of the generic class or interface `name`,
     /// its type arguments.
     fn instance_args_of(&self, name: &str, ty: Ty) -> Option<Vec<Ty>> {
-        let template = match self.module_scope.get(name).copied()? {
+        let template = match self.module_get(name)? {
             Binding::Class(c) => c,
             Binding::Interface(i) => {
                 let info = self.ifaces.iter().find(|x| x.ty == ty)?;
@@ -809,7 +809,7 @@ impl Checker<'_> {
         span: Span,
     ) -> Ty {
         let tys: Vec<Ty> = args.iter().map(|a| self.resolve_type(a)).collect();
-        let result = match self.module_scope.get(&name.name).copied() {
+        let result = match self.module_get(&name.name) {
             Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => self
                 .instantiate_class(c, tys, span)
                 .map(|i| self.classes[i].ty),

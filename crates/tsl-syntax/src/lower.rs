@@ -15,6 +15,31 @@ pub(crate) struct Lowerer {
     pub(crate) diags: Diagnostics,
     /// Names listed in `export { ... }`.
     export_names: Vec<String>,
+    /// The qualified name of the namespace being lowered (empty outside).
+    ns: String,
+    namespaces: Vec<String>,
+    stmt_ns: Vec<(usize, String)>,
+}
+
+/// `a.b.c` (identifiers only) as the dotted name `"a.b.c"`.
+fn dotted(e: &o::Expression<'_>) -> Option<String> {
+    match e {
+        o::Expression::Identifier(i) => Some(i.name.to_string()),
+        o::Expression::StaticMemberExpression(m) if !m.optional => {
+            Some(format!("{}.{}", dotted(&m.object)?, m.property.name))
+        }
+        _ => None,
+    }
+}
+
+fn dotted_type(n: &o::TSTypeName<'_>) -> Option<String> {
+    match n {
+        o::TSTypeName::IdentifierReference(i) => Some(i.name.to_string()),
+        o::TSTypeName::QualifiedName(q) => {
+            Some(format!("{}.{}", dotted_type(&q.left)?, q.right.name))
+        }
+        o::TSTypeName::ThisExpression(_) => None,
+    }
 }
 
 fn export_name(n: &o::ModuleExportName<'_>) -> Option<String> {
@@ -31,11 +56,24 @@ impl Lowerer {
             file,
             diags: Diagnostics::new(),
             export_names: Vec::new(),
+            ns: String::new(),
+            namespaces: Vec::new(),
+            stmt_ns: Vec::new(),
         }
     }
 
     fn span(&self, s: oxc_span::Span) -> Span {
         Span::new(self.file, s.start, s.end)
+    }
+
+    fn not_implemented_at(&mut self, what: &str, span: Span) {
+        self.diags.push(
+            Diagnostic::error(
+                codes::NOT_IMPLEMENTED,
+                format!("{what} is not implemented yet"),
+            )
+            .with_span(span),
+        );
     }
 
     fn not_implemented(&mut self, what: &str, s: oxc_span::Span) {
@@ -80,11 +118,78 @@ impl Lowerer {
         Module {
             file: self.file,
             items,
+            namespaces: std::mem::take(&mut self.namespaces),
+            stmt_ns: std::mem::take(&mut self.stmt_ns),
         }
     }
 
     fn top_level(&mut self, stmt: &o::Statement<'_>, items: &mut Vec<Item>) {
+        let start = items.len();
+        self.top_level_inner(stmt, items);
+        let nested = match stmt {
+            o::Statement::TSNamespaceDeclaration(_) => true,
+            o::Statement::ExportDeclaration(e) => {
+                matches!(e.declaration, o::Declaration::TSNamespaceDeclaration(_))
+            }
+            _ => false,
+        };
+        if self.ns.is_empty() || nested {
+            return;
+        }
+        // Inside a namespace: qualify the declared names.
+        let ns = self.ns.clone();
+        let q = |n: &mut Ident| n.name = format!("{ns}.{}", n.name);
+        for (k, item) in items.iter_mut().enumerate().skip(start) {
+            match item {
+                Item::Function(f) => q(&mut f.name),
+                Item::Class(c) => q(&mut c.name),
+                Item::Interface(i) => q(&mut i.name),
+                Item::TypeAlias { name, .. } => q(name),
+                Item::Enum(d) => q(&mut d.name),
+                Item::Stmt(s) => {
+                    if let StmtKind::Let { name, .. } = &mut s.kind {
+                        q(name);
+                    }
+                    self.stmt_ns.push((k, ns.clone()));
+                }
+                Item::Import(i) => {
+                    self.not_implemented_at("imports inside a namespace", i.span);
+                }
+            }
+        }
+    }
+
+    /// `namespace A.B { ... }`
+    fn namespace(&mut self, d: &o::TSNamespaceDeclaration<'_>, items: &mut Vec<Item>) {
+        if d.declare {
+            self.not_implemented("`declare namespace`", d.span);
+            return;
+        }
+        let saved = self.ns.clone();
+        self.ns = if saved.is_empty() {
+            d.id.name.to_string()
+        } else {
+            format!("{saved}.{}", d.id.name)
+        };
+        if !self.namespaces.contains(&self.ns) {
+            self.namespaces.push(self.ns.clone());
+        }
+        match &d.body {
+            o::TSNamespaceDeclarationBody::TSModuleBlock(b) => {
+                for s in &b.body {
+                    self.top_level(s, items);
+                }
+            }
+            o::TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+                self.namespace(inner, items)
+            }
+        }
+        self.ns = saved;
+    }
+
+    fn top_level_inner(&mut self, stmt: &o::Statement<'_>, items: &mut Vec<Item>) {
         match stmt {
+            o::Statement::TSNamespaceDeclaration(d) => self.namespace(d, items),
             o::Statement::FunctionDeclaration(f) => {
                 if let Some(f) = self.function(f, false) {
                     items.push(Item::Function(f));
@@ -152,6 +257,7 @@ impl Lowerer {
                         items.push(Item::Enum(d));
                     }
                 }
+                o::Declaration::TSNamespaceDeclaration(d) => self.namespace(d, items),
                 // Exported variables are ordinary module variables (only
                 // functions and classes are visible to the host).
                 o::Declaration::VariableDeclaration(d) => {
@@ -1048,10 +1154,10 @@ impl Lowerer {
                 Some(TypeExpr::Array(Box::new(elem), self.span(a.span)))
             }
             o::TSType::TSTypeReference(r) => {
-                let name = match &r.type_name {
-                    o::TSTypeName::IdentifierReference(id) => self.ident(id.name.as_str(), id.span),
-                    other => {
-                        self.not_implemented("qualified type names", other.span());
+                let name = match dotted_type(&r.type_name) {
+                    Some(n) => self.ident(&n, r.type_name.span()),
+                    None => {
+                        self.not_implemented("this type name", r.type_name.span());
                         return None;
                     }
                 };
@@ -1848,14 +1954,14 @@ impl Lowerer {
                     o::BinaryOperator::GreaterEqualThan => BinaryOp::Ge,
                     o::BinaryOperator::In => BinaryOp::In,
                     o::BinaryOperator::Instanceof => {
-                        let o::Expression::Identifier(class) = &b.right else {
+                        let Some(class) = dotted(&b.right) else {
                             self.not_implemented("`instanceof` with a non-class operand", b.span);
                             return None;
                         };
                         return Some(Expr {
                             kind: ExprKind::InstanceOf {
                                 expr: self.boxed(&b.left)?,
-                                class: self.ident(class.name.as_str(), class.span),
+                                class: self.ident(&class, b.right.span()),
                             },
                             span,
                         });
@@ -2006,10 +2112,11 @@ impl Lowerer {
                         _ => {}
                     }
                 }
-                let o::Expression::Identifier(class) = &n.callee else {
+                let Some(class) = dotted(&n.callee) else {
                     self.not_implemented("`new` with a non-class callee", n.span);
                     return None;
                 };
+                let class = self.ident(&class, n.callee.span());
                 let type_args = self.type_args(n.type_arguments.as_deref())?;
                 let mut args = Vec::new();
                 for a in &n.arguments {
@@ -2022,7 +2129,7 @@ impl Lowerer {
                     }
                 }
                 ExprKind::New {
-                    class: self.ident(class.name.as_str(), class.span),
+                    class,
                     type_args,
                     args,
                 }

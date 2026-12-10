@@ -14,6 +14,7 @@ mod enums;
 mod expr;
 mod generics;
 mod iface;
+mod namespace;
 mod narrow;
 
 use std::collections::{HashMap, HashSet};
@@ -233,6 +234,8 @@ enum Binding {
     Alias(usize),
     /// Index into `Checker::enums`.
     Enum(usize),
+    /// Index into `Module::namespaces`.
+    Namespace(usize),
     /// Inside a closure: captured variable `index`.
     Captured(u32),
     /// Inside a named function expression or nested function: the
@@ -333,6 +336,8 @@ struct Checker<'a> {
     /// Names of all accessor properties (`get x()` / `set x(v)`).
     accessor_names: HashSet<String>,
     enums: Vec<enums::EnumInfo>,
+    /// The namespace of the code being checked (see `namespace`).
+    ns: String,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -457,6 +462,7 @@ impl<'a> Checker<'a> {
             temps: 0,
             accessor_names: HashSet::new(),
             enums: Vec::new(),
+            ns: String::new(),
             bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
@@ -529,7 +535,7 @@ impl<'a> Checker<'a> {
             "unknown" => Ty::Unknown,
             other
                 if matches!(
-                    self.module_scope.get(other),
+                    self.module_get(other),
                     Some(
                         Binding::Class(_)
                             | Binding::Interface(_)
@@ -539,7 +545,7 @@ impl<'a> Checker<'a> {
                     )
                 ) =>
             {
-                match self.module_scope.get(other).copied() {
+                match self.module_get(other) {
                     Some(Binding::HostClass(h)) => self.hosts[h.0 as usize].ret,
                     Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
                         if all_defaulted(&self.classes[c].type_params) {
@@ -607,6 +613,13 @@ impl<'a> Checker<'a> {
             }
         }
         let module = self.module;
+        for (i, ns) in module.namespaces.iter().enumerate() {
+            let name = ast::Ident {
+                name: ns.clone(),
+                span: Span::default(),
+            };
+            self.declare_module_name(&name, Binding::Namespace(i));
+        }
         for (index, item) in module.items.iter().enumerate() {
             match item {
                 ast::Item::Import(d) => self.declare_import(d),
@@ -615,11 +628,15 @@ impl<'a> Checker<'a> {
                 ast::Item::TypeAlias { name, .. } => {
                     self.declare_module_name(name, Binding::Alias(index))
                 }
-                ast::Item::Enum(d) => self.declare_enum(d),
+                ast::Item::Enum(d) => {
+                    let ns = namespace::ns_of(&d.name.name);
+                    self.with_ns(ns, |this| this.declare_enum(d))
+                }
                 _ => {}
             }
         }
         for (index, item) in module.items.iter().enumerate() {
+            self.ns = self.item_ns(index);
             match item {
                 ast::Item::Function(f) if !f.type_params.is_empty() => {
                     let id = FuncId(self.funcs.len() as u32);
@@ -693,9 +710,11 @@ impl<'a> Checker<'a> {
                 ast::Item::Stmt(_) => {}
             }
         }
+        self.ns = String::new();
         for c in 0..self.classes.len() {
             self.resolve_class(c);
-            self.resolve_template_statics(c);
+            let ns = namespace::ns_of(&self.classes[c].name);
+            self.with_ns(ns, |this| this.resolve_template_statics(c));
         }
         for i in 0..self.ifaces.len() {
             self.resolve_interface(i);
@@ -830,7 +849,8 @@ impl<'a> Checker<'a> {
         ctx.boxed_names = closure::boxed_names(&[], &top);
         let mut body = Vec::new();
         let mut next_global = 0u32;
-        for item in &module.items {
+        for (index, item) in module.items.iter().enumerate() {
+            self.ns = self.item_ns(index);
             if let ast::Item::Class(c) = item {
                 self.init_statics(&mut ctx, c, &mut body);
                 continue;
@@ -887,6 +907,7 @@ impl<'a> Checker<'a> {
                 self.check_stmt(&mut ctx, stmt, &mut body);
             }
         }
+        self.ns = String::new();
         self.init = Some(hir::Function {
             name: "<module>".to_string(),
             params: Vec::new(),
@@ -1174,7 +1195,10 @@ impl<'a> Checker<'a> {
         }
         self.funcs[id.0 as usize].state = CheckState::InProgress;
         let env = self.funcs[id.0 as usize].type_args.clone();
-        self.with_type_env(&env, |this| this.check_function_body(id));
+        let ns = self.func_ns(id);
+        self.with_ns(ns, |this| {
+            this.with_type_env(&env, |this| this.check_function_body(id))
+        });
     }
 
     fn check_function_body(&mut self, id: FuncId) {
@@ -1304,7 +1328,7 @@ impl<'a> Checker<'a> {
                 return Some(*b);
             }
         }
-        self.module_scope.get(name).copied()
+        self.module_get(name)
     }
 
     fn check_block(&mut self, ctx: &mut FnCtx, stmts: &[ast::Stmt]) -> Vec<hir::Stmt> {

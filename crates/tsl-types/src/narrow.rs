@@ -324,7 +324,7 @@ impl Checker<'_> {
                 let Some((key, ty)) = self.path_of(ctx, expr) else {
                     return (Vec::new(), Vec::new());
                 };
-                let Some(Binding::Class(c)) = self.module_scope.get(&class.name).copied() else {
+                let Some(Binding::Class(c)) = self.module_get(&class.name) else {
                     return (Vec::new(), Vec::new());
                 };
                 let class_ty = self.classes[c].ty;

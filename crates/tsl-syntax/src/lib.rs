@@ -36,6 +36,8 @@ pub fn parse(file: FileId, text: &str) -> (ast::Module, Diagnostics) {
             ast::Module {
                 file,
                 items: Vec::new(),
+                namespaces: Vec::new(),
+                stmt_ns: Vec::new(),
             },
             diags,
         );

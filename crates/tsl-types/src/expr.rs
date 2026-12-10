@@ -203,6 +203,14 @@ impl Checker<'_> {
         if let Some((value, is_int)) = numeric_literal(e) {
             return self.literal(value, is_int, expected, span);
         }
+        if matches!(
+            e.kind,
+            ast::ExprKind::Member { .. } | ast::ExprKind::Call { .. }
+        ) {
+            if let Some(r) = self.ns_rewrite(ctx, e) {
+                return self.check_expr(ctx, &r, expected);
+            }
+        }
         match &e.kind {
             ast::ExprKind::Number { .. } => unreachable!("handled above"),
             ast::ExprKind::Bool(b) => mk(ExprKind::Const(Const::Bool(*b)), Ty::Bool, span),
@@ -799,6 +807,17 @@ impl Checker<'_> {
                     codes::NOT_IMPLEMENTED,
                     format!(
                         "using enum `{}` itself as a value is not supported; use its members",
+                        id.name
+                    ),
+                    span,
+                );
+                error_expr(span)
+            }
+            Some(Binding::Namespace(_)) => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    format!(
+                        "using namespace `{}` itself as a value is not supported; use its members",
                         id.name
                     ),
                     span,
@@ -1620,6 +1639,9 @@ impl Checker<'_> {
         prefix: bool,
         span: Span,
     ) -> hir::Expr {
+        if let Some(t) = self.ns_rewrite(ctx, target) {
+            return self.update(ctx, &t, increment, prefix, span);
+        }
         let write = Write::Update { increment, prefix };
         if let Some(e) = self.accessor_write(ctx, target, write, span) {
             return e;
@@ -1740,6 +1762,7 @@ impl Checker<'_> {
                 | Binding::Interface(_)
                 | Binding::Alias(_)
                 | Binding::Enum(_)
+                | Binding::Namespace(_)
                 | Binding::HostClass(_),
             ) => {
                 self.error(
@@ -1779,6 +1802,9 @@ impl Checker<'_> {
         value: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
+        if let Some(t) = self.ns_rewrite(ctx, target) {
+            return self.assign(ctx, op, &t, value, span);
+        }
         if let Some(e) = self.accessor_write(ctx, target, Write::Assign(op, value), span) {
             return e;
         }
@@ -2270,7 +2296,8 @@ impl Checker<'_> {
                 Binding::Interface(_)
                 | Binding::Alias(_)
                 | Binding::HostClass(_)
-                | Binding::Enum(_),
+                | Binding::Enum(_)
+                | Binding::Namespace(_),
             ) => {
                 self.error(
                     codes::NOT_CALLABLE,
@@ -2431,7 +2458,7 @@ impl Checker<'_> {
     }
 
     fn class_by_name(&mut self, name: &ast::Ident) -> Option<usize> {
-        match self.module_scope.get(&name.name).copied() {
+        match self.module_get(&name.name) {
             Some(Binding::Class(c)) => Some(c),
             _ => {
                 self.error(

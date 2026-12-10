@@ -282,7 +282,10 @@ impl Checker<'_> {
             return;
         }
         let env = self.classes[idx].type_args.clone();
-        self.with_type_env(&env, |this| this.resolve_class_inner(idx));
+        let ns = crate::namespace::ns_of(&self.classes[idx].name);
+        self.with_ns(ns, |this| {
+            this.with_type_env(&env, |this| this.resolve_class_inner(idx))
+        });
     }
 
     fn resolve_class_inner(&mut self, idx: usize) {
@@ -304,7 +307,7 @@ impl Checker<'_> {
 
         // Parent.
         if let Some((base, args)) = &decl.extends {
-            match self.module_scope.get(&base.name).copied() {
+            match self.module_get(&base.name) {
                 Some(Binding::Class(p)) => {
                     let p = if self.classes[p].type_params.is_empty() {
                         if let Some(a) = args.first() {
@@ -912,7 +915,10 @@ impl Checker<'_> {
     /// Checks the instance field initializers of one class.
     pub(crate) fn check_class_initializers(&mut self, idx: usize) {
         let env = self.classes[idx].type_args.clone();
-        self.with_type_env(&env, |this| this.check_class_initializers_inner(idx));
+        let ns = crate::namespace::ns_of(&self.classes[idx].name);
+        self.with_ns(ns, |this| {
+            this.with_type_env(&env, |this| this.check_class_initializers_inner(idx))
+        });
     }
 
     fn check_class_initializers_inner(&mut self, idx: usize) {

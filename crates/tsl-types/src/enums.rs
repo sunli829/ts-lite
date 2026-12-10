@@ -114,8 +114,8 @@ impl Checker<'_> {
                 let list = if en.name == this {
                     members
                 } else {
-                    match self.module_scope.get(&en.name) {
-                        Some(Binding::Enum(i)) => &self.enums[*i].members[..],
+                    match self.module_get(&en.name) {
+                        Some(Binding::Enum(i)) => &self.enums[i].members[..],
                         _ => return None,
                     }
                 };

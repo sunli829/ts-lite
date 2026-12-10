@@ -41,6 +41,11 @@ fn parse_with_prelude(
     let (mut module, user_diags) = tsl_syntax::parse(file, &sources.file(file).text);
     diags.extend(user_diags);
     let mut items = prelude_module.items;
+    // Item indices of the user module shift by the prelude's items.
+    let offset = items.len();
+    for (k, _) in &mut module.stmt_ns {
+        *k += offset;
+    }
     items.append(&mut module.items);
     module.items = items;
     (module, diags)

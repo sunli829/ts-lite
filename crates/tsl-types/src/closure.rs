@@ -283,7 +283,7 @@ impl Checker<'_> {
                 return Some(Binding::Captured(i));
             }
         }
-        self.module_scope.get(name).copied()
+        self.module_get(name)
     }
 
     /// Captures `name` from the enclosing functions, if it is a local there.

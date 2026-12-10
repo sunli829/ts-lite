@@ -10,6 +10,11 @@ use tsl_diagnostics::{FileId, Span};
 pub struct Module {
     pub file: FileId,
     pub items: Vec<Item>,
+    /// Declarations inside `namespace N { ... }` are module items named
+    /// `N.x`; this lists the namespaces (qualified names) and, for each
+    /// statement item inside one, its item index and namespace.
+    pub namespaces: Vec<String>,
+    pub stmt_ns: Vec<(usize, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
