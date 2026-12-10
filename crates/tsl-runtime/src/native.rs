@@ -437,6 +437,11 @@ pub struct NativeCode {
     stack_maps: RefCell<Vec<Vec<StackMap>>>,
     /// Whether compiling the function was attempted.
     tried: Box<[Cell<bool>]>,
+    /// Calls from interpreted code or the host so far, and how many such
+    /// calls a function waits before it is compiled (tiered compilation;
+    /// 0: on the first call).
+    calls: Box<[Cell<u32>]>,
+    tier: Box<[u32]>,
     /// Also owns the executable memory.
     compiler: RefCell<Box<dyn Compiler>>,
 }
@@ -444,13 +449,23 @@ pub struct NativeCode {
 impl NativeCode {
     /// Native code for `n` functions with the `ready` ones already
     /// compiled. When `lazy`, the others are compiled on first use.
-    pub fn new(n: usize, compiler: Box<dyn Compiler>, ready: Vec<Compiled>, lazy: bool) -> Self {
+    /// `tier[f]`: calls of function `f` from interpreted code or the host
+    /// before it is compiled (see [`NativeCode::entry_tiered`]).
+    pub fn new(
+        n: usize,
+        compiler: Box<dyn Compiler>,
+        ready: Vec<Compiled>,
+        lazy: bool,
+        tier: Vec<u32>,
+    ) -> Self {
         let code = Self {
             entries: (0..n).map(|_| Cell::new(None)).collect(),
             direct: (0..n).map(|_| Cell::new([0, 0])).collect(),
             ranges: RefCell::new(Vec::new()),
             stack_maps: RefCell::new(vec![Vec::new(); n]),
             tried: (0..n).map(|_| Cell::new(!lazy)).collect(),
+            calls: (0..n).map(|_| Cell::new(0)).collect(),
+            tier: tier.into_boxed_slice(),
             compiler: RefCell::new(compiler),
         };
         code.install(ready);
@@ -492,6 +507,23 @@ impl NativeCode {
         let ready = self.compiler.try_borrow_mut().ok()?.compile(func);
         self.install(ready);
         self.entries[i].get()
+    }
+
+    /// The entry of `func` for a call from interpreted code or the host
+    /// (tiered compilation): a function is compiled only once it has been
+    /// called this way `tier[func]` times; until then it is interpreted.
+    /// Calls from native code use [`NativeCode::entry`] (compiled at once).
+    pub fn entry_tiered(&self, func: u32) -> Option<NativeFn> {
+        let i = func as usize;
+        if let Some(e) = self.entries.get(i)?.get() {
+            return Some(e);
+        }
+        let calls = self.calls[i].get().saturating_add(1);
+        self.calls[i].set(calls);
+        if calls <= self.tier.get(i).copied().unwrap_or(0) {
+            return None;
+        }
+        self.entry(func)
     }
 
     /// The entry points as an array of `NativeFn` or 0, indexed by function

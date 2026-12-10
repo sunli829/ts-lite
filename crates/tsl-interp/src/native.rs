@@ -474,7 +474,9 @@ pub(crate) unsafe fn call_host_raw(
 pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u64 {
     unsafe {
         let e = env(ctx);
-        let entry = e.native.as_ref().and_then(|n| n.entry(callee));
+        // Tiered: a function without loops runs interpreted for its first
+        // calls.
+        let entry = e.native.as_ref().and_then(|n| n.entry_tiered(callee));
         if let Some(entry) = entry {
             if !enter_segment(ctx) {
                 raise(ctx, RuntimeError::range("maximum call stack size exceeded"));

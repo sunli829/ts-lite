@@ -155,8 +155,10 @@ pub fn compile(
     lazy: bool,
     limits: bool,
     inline_alloc: bool,
+    tier_calls: u32,
 ) -> Result<NativeCode, JitError> {
     let mut jit = Jit::new(prog.clone(), rt, select, limits, inline_alloc)?;
+    jit.with_callees = tier_calls == 0;
     let n = prog.funcs.len();
     let ready = if lazy {
         Vec::new()
@@ -164,7 +166,60 @@ pub fn compile(
         let all: Vec<u32> = (0..n as u32).collect();
         jit.compile_batch(&all)?
     };
-    Ok(NativeCode::new(n, Box::new(jit), ready, lazy))
+    // Functions with loops are compiled on their first call (a long loop
+    // would otherwise stay interpreted); the others after `tier_calls`
+    // calls from interpreted code or the host.
+    let tier = prog
+        .funcs
+        .iter()
+        .map(|f| if has_loop(f) { 0 } else { tier_calls })
+        .collect();
+    Ok(NativeCode::new(n, Box::new(jit), ready, lazy, tier))
+}
+
+/// Whether the control-flow graph of `f` has a cycle (or an exception
+/// handler, which may loop back).
+fn has_loop(f: &mir::Function) -> bool {
+    let n = f.blocks.len();
+    // 0: not visited, 1: on the DFS stack, 2: done.
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    if n == 0 {
+        return false;
+    }
+    let succ = |b: usize| -> Vec<usize> {
+        let block = &f.blocks[b];
+        let mut out = match &block.term {
+            mir::Terminator::Jump(t) => vec![t.0 as usize],
+            mir::Terminator::Branch { then, else_, .. } => vec![then.0 as usize, else_.0 as usize],
+            _ => Vec::new(),
+        };
+        if let Some((h, _)) = block.handler {
+            out.push(h.0 as usize);
+        }
+        out
+    };
+    state[0] = 1;
+    stack.push((0, 0));
+    while let Some(&mut (b, ref mut i)) = stack.last_mut() {
+        let next = succ(b);
+        if *i < next.len() {
+            let s = next[*i];
+            *i += 1;
+            match state[s] {
+                1 => return true,
+                0 => {
+                    state[s] = 1;
+                    stack.push((s, 0));
+                }
+                _ => {}
+            }
+        } else {
+            state[b] = 2;
+            stack.pop();
+        }
+    }
+    false
 }
 
 /// A function defined in a batch: its index, trampoline, code size and
@@ -181,6 +236,10 @@ pub struct Jit {
     ids: Vec<FuncId>,
     selected: Vec<bool>,
     compiled: Vec<bool>,
+    /// A batch also compiles the functions its roots call directly
+    /// (transitively). Off with tiered compilation: callees are compiled
+    /// when they become hot themselves.
+    with_callees: bool,
     /// A batch failed; nothing more is compiled.
     broken: bool,
     ctx: cranelift_codegen::Context,
@@ -305,6 +364,7 @@ impl Jit {
             ids,
             selected,
             compiled: vec![false; n],
+            with_callees: true,
             broken: false,
             ctx,
             fctx: cranelift_frontend::FunctionBuilderContext::new(),
@@ -325,6 +385,9 @@ impl Jit {
             }
             in_batch[i] = true;
             batch.push(f);
+            if !self.with_callees {
+                continue;
+            }
             for inst in insts(&self.prog.funcs[i]) {
                 if let Inst::Call { func, .. } = inst {
                     stack.push(func.0);

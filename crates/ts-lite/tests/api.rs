@@ -305,7 +305,11 @@ export function never(): i32 { return 0; }
 export function small(n: i32): i32 { return triple(n) + 1; }
 function triple(n: i32): i32 { return n * 3; }
 "#;
-    let mut vm = Vm::new();
+    // Without tiering: every function is compiled on its first call.
+    let mut vm = Vm::with_config(ts_lite::VmConfig {
+        jit_tier_calls: 0,
+        ..ts_lite::VmConfig::default()
+    });
     vm.load("lazy.ts", src).unwrap();
     let native = |vm: &Vm| -> Vec<String> {
         let mut v: Vec<String> = vm
@@ -330,6 +334,50 @@ function triple(n: i32): i32 { return n * 3; }
     let small = vm.get_func::<(i32,), i32>("small").unwrap();
     assert_eq!(small.call(&mut vm, (5,)).unwrap(), 16);
     assert_eq!(native(&vm), ["<module>", "double", "fib", "small", "twice"]);
+}
+
+#[cfg(feature = "jit")]
+#[test]
+fn tiered_jit_interprets_until_functions_are_called_often() {
+    let src = r#"
+export function add(a: i32, b: i32): i32 { return a + b + 1; }
+export function sum(n: i32): i32 {
+  let s: i32 = 0;
+  for (let i: i32 = 0; i < n; i++) s += i;
+  return s;
+}
+const once: i32 = add(1, 2);
+"#;
+    let mut vm = Vm::with_config(ts_lite::VmConfig {
+        jit_tier_calls: 3,
+        ..ts_lite::VmConfig::default()
+    });
+    vm.load("tier.ts", src).unwrap();
+    let native = |vm: &Vm| -> Vec<String> {
+        let mut v: Vec<String> = vm
+            .function_tiers()
+            .0
+            .into_iter()
+            .map(String::from)
+            .collect();
+        v.sort();
+        v
+    };
+    // The top-level code has no loop and ran once: interpreted.
+    assert!(native(&vm).is_empty(), "{:?}", native(&vm));
+    // A function with a loop is compiled on its first call.
+    let sum = vm.get_func::<(i32,), i32>("sum").unwrap();
+    assert_eq!(sum.call(&mut vm, (10,)).unwrap(), 45);
+    assert_eq!(native(&vm), ["sum"]);
+    // `add` is compiled on its fourth call (the top-level call was
+    // inlined).
+    let add = vm.get_func::<(i32, i32), i32>("add").unwrap();
+    for _ in 0..3 {
+        assert_eq!(add.call(&mut vm, (1, 2)).unwrap(), 4);
+        assert_eq!(native(&vm), ["sum"]);
+    }
+    assert_eq!(add.call(&mut vm, (1, 2)).unwrap(), 4);
+    assert_eq!(native(&vm), ["add", "sum"]);
 }
 
 #[test]

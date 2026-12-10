@@ -209,10 +209,20 @@ pub fn lower_program(prog: &hir::Program) -> Program {
         hosts: prog
             .hosts
             .iter()
-            .map(|h| HostSig {
-                name: h.name.clone(),
-                params: h.params.iter().filter_map(|&t| mty(t)).collect(),
-                ret: mty(h.ret),
+            .map(|h| {
+                let mut params: Vec<MTy> = h.params.iter().filter_map(|&t| mty(t)).collect();
+                let mut ret = mty(h.ret);
+                // An async host function is called with the callbacks that
+                // settle its promise, and returns nothing.
+                if h.kind == hir::HostKind::AsyncFunction {
+                    params.extend([MTy::Ref, MTy::Ref]);
+                    ret = None;
+                }
+                HostSig {
+                    name: h.name.clone(),
+                    params,
+                    ret,
+                }
             })
             .collect(),
     }

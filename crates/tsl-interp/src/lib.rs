@@ -233,6 +233,12 @@ pub struct Options {
     /// Compile each function on its first call (with the functions it
     /// calls directly) instead of all when the module is loaded.
     pub jit_lazy: bool,
+    /// Tiered compilation (with `jit_lazy`): a function without loops is
+    /// interpreted for its first `jit_tier_calls` calls from interpreted
+    /// code or the host before it is compiled (0: compile on the first
+    /// call). Functions with loops, and calls from native code, compile
+    /// at once.
+    pub jit_tier_calls: u32,
     /// Chooses the functions to compile by index and name (all when not
     /// set); the others are interpreted. For testing calls between native
     /// and interpreted code.
@@ -265,6 +271,7 @@ impl Default for Options {
             gc_stress: false,
             jit: true,
             jit_lazy: true,
+            jit_tier_calls: 100,
             jit_select: None,
             deny_dynamic: false,
             fuel: None,
@@ -704,7 +711,7 @@ impl Machine {
         let is_native = self
             .native
             .as_ref()
-            .is_some_and(|n| n.entry(func).is_some());
+            .is_some_and(|n| n.entry_tiered(func).is_some());
         let result = if is_native {
             let mut env = Env {
                 prog: &self.prog,
@@ -1013,7 +1020,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             // Compiles the callee on its first call (when lazy).
             let compiled = native
                 .as_ref()
-                .is_some_and(|c| c.entry(callee_id).is_some());
+                .is_some_and(|c| c.entry_tiered(callee_id).is_some());
             if compiled && n <= 16 {
                 let mut argv = [0 as Raw; 16];
                 for (i, slot) in argv.iter_mut().enumerate().take(n) {

@@ -149,28 +149,6 @@ impl Ctx<'_, '_> {
         self.b.ins().iconst(types::I32, x)
     }
 
-    /// Calls a helper that takes `(ctx, leading..., args, n)` and may fail;
-    /// assigns its raw result to `dst`.
-    fn call_through(
-        &mut self,
-        h: Helper,
-        leading: &[Value],
-        args: &[mir::Var],
-        dst: Option<mir::Var>,
-    ) {
-        let addr = self.raw_array(args);
-        let n = self.i32c(args.len() as i64);
-        let mut vals = vec![self.ctx];
-        vals.extend_from_slice(leading);
-        vals.push(addr);
-        vals.push(n);
-        let r = self.rt1(h, &vals);
-        self.check_pending();
-        if let Some(d) = dst {
-            self.set_raw(d, r);
-        }
-    }
-
     /// A new zeroed object of class `class`: bumps the allocation run of
     /// its size class, or calls the runtime when the run is used up (which
     /// also collects when needed).
@@ -899,9 +877,11 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let base = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::GLOBALS);
             c.b.ins().store(mem(), raw, base, (*global * 8) as i32);
         }
+        // A function not compiled yet: through the entry table once it is
+        // (directly in its own calling convention), the runtime until then.
         Inst::Call { dst, func, args } if !c.ids.contains_key(&func.0) => {
             let k = c.i32c(func.0 as i64);
-            c.call_through(Helper::Call, &[k], args, *dst);
+            c.call_dispatch(k, Helper::Call, &[k], args, *dst);
         }
         Inst::Call { dst, func, args } => {
             let id = c.ids[&func.0];

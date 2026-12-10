@@ -516,6 +516,7 @@ fn compile_native(
         config.jit_lazy,
         config.limits(),
         !config.gc_stress,
+        config.jit_tier_calls,
     )
     .ok()
 }
