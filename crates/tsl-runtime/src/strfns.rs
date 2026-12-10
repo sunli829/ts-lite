@@ -544,6 +544,12 @@ impl Heap {
                 }
                 _ => mix(a[0]),
             },
+            I::JsonStringify | I::JsonParse | I::AnyKeys => {
+                return Err(RuntimeError::new(
+                    crate::ErrorKind::InternalError,
+                    "a program intrinsic reached the heap",
+                ));
+            }
             I::ConsoleLog | I::ConsoleError => {
                 let text = s(0);
                 let err = op == I::ConsoleError;

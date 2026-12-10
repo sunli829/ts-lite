@@ -353,7 +353,11 @@ unsafe extern "C" fn intrinsic(ctx: *mut VmCtx, op: u32, args: *const u64, n: u3
             .get_mut(&std::any::TypeId::of::<tsl_runtime::Console>())
             .and_then(|b| b.downcast_mut::<tsl_runtime::Console>());
         let op = tsl_runtime::Intrinsic::ALL[op as usize];
-        match e.heap.intrinsic(op, args, console) {
+        let result = match crate::json::program_intrinsic(op, e.heap, e.prog, e.first_class, args) {
+            Some(r) => r,
+            None => e.heap.intrinsic(op, args, console),
+        };
+        match result {
             // Only a reference result is a root at the safepoint.
             Ok(v) if op.returns_ref() => safepoint(ctx, v),
             Ok(v) => {

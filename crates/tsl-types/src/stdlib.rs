@@ -27,8 +27,10 @@ impl Checker<'_> {
             return None;
         };
         let name = id.name.as_str();
-        (matches!(name, "Math" | "Number" | "String" | "console")
-            && self.lookup(ctx, name).is_none())
+        (matches!(
+            name,
+            "Math" | "Number" | "String" | "console" | "JSON" | "Object"
+        ) && self.lookup(ctx, name).is_none())
         .then_some(name)
     }
 
@@ -89,6 +91,8 @@ impl Checker<'_> {
             "Number" => return Some(self.number_call(ctx, name, property, args, span)),
             "String" => return Some(self.string_static(ctx, name, property, args, span)),
             "console" => return Some(self.console(ctx, name, property, args, span)),
+            "JSON" => return Some(self.json(ctx, name, property, args, span)),
+            "Object" => return Some(self.object_static(ctx, name, property, args, span)),
             _ => {}
         }
         let Some((op, arity)) = MathOp::by_name(name) else {
@@ -559,5 +563,176 @@ impl Checker<'_> {
             _ => mk(ExprKind::Concat(parts), Ty::Str, span),
         };
         self.intrinsic(op, vec![text], Ty::Void, span)
+    }
+
+    /// `JSON.stringify(value, null, indent)` / `JSON.parse(text)`.
+    fn json(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        property: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        match name {
+            "stringify" => {
+                if args.is_empty() || args.len() > 3 {
+                    self.error(
+                        codes::ARG_COUNT,
+                        "`JSON.stringify` takes 1 to 3 arguments",
+                        span,
+                    );
+                    return error_expr(span);
+                }
+                if let Some(r) = args.get(1) {
+                    if !matches!(r.kind, ast::ExprKind::Null) {
+                        self.error(
+                            codes::NOT_IMPLEMENTED,
+                            "a replacer for `JSON.stringify` is not supported yet; pass `null`",
+                            r.span,
+                        );
+                    }
+                }
+                let v = self.check_expr(ctx, &args[0], None);
+                let v = self.coerce(v, Ty::Any);
+                let indent = match args.get(2) {
+                    Some(a) => {
+                        let x = self.check_expr(ctx, a, None);
+                        self.coerce(x, Ty::Any)
+                    }
+                    None => mk(ExprKind::Const(Const::Null), Ty::Null, span),
+                };
+                self.intrinsic(Intrinsic::JsonStringify, vec![v, indent], Ty::Str, span)
+            }
+            "parse" => {
+                let Some(Some(args)) = self
+                    .builtin_args(
+                        ctx,
+                        "JSON.parse",
+                        &[Ty::Str],
+                        1,
+                        &args[..args.len().min(1)],
+                        span,
+                    )
+                    .map(Some)
+                else {
+                    return error_expr(span);
+                };
+                self.intrinsic(Intrinsic::JsonParse, args, Ty::Any, span)
+            }
+            _ => {
+                self.error(
+                    codes::NO_PROPERTY,
+                    format!("`JSON` has no function `{name}`"),
+                    property.span,
+                );
+                error_expr(span)
+            }
+        }
+    }
+
+    /// `Object.keys` / `values` / `entries`.
+    fn object_static(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        property: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        if !matches!(name, "keys" | "values" | "entries") {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!("`Object.{name}` is not supported yet"),
+                property.span,
+            );
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        }
+        let [arg] = args else {
+            self.error(
+                codes::ARG_COUNT,
+                format!("`Object.{name}` takes 1 argument"),
+                span,
+            );
+            return error_expr(span);
+        };
+        let x = self.check_expr(ctx, arg, None);
+        if x.ty == Ty::Error {
+            return error_expr(span);
+        }
+        // Dictionaries: prelude functions.
+        if name == "keys" && x.ty.dict_value().is_some() {
+            return mk(ExprKind::DictKeys(Box::new(x)), Ty::array(Ty::Str), span);
+        }
+        if let Some(value_ty) = x.ty.dict_value() {
+            let mut stmts = Vec::new();
+            let recv = self.bind_temp(ctx, x, &mut stmts);
+            let call = ast::Expr {
+                kind: ast::ExprKind::Call {
+                    optional: false,
+                    callee: Box::new(ast::Expr {
+                        kind: ast::ExprKind::Ident(ast::Ident {
+                            name: format!("__object_{name}"),
+                            span,
+                        }),
+                        span,
+                    }),
+                    type_args: vec![ast::TypeExpr::Internal(value_ty.to_raw(), span)],
+                    args: vec![recv],
+                },
+                span,
+            };
+            let value = self.check_expr(ctx, &call, None);
+            let ty = value.ty;
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(value),
+                },
+                ty,
+                span,
+            );
+        }
+        if name != "keys" {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!(
+                    "`Object.{name}` is only supported on dictionaries (`Record<string, T>`), not `{}`",
+                    x.ty
+                ),
+                span,
+            );
+            return error_expr(span);
+        }
+        // Statically known objects: their field names.
+        let fields = if x.ty.is_dynamic() {
+            None
+        } else {
+            self.fields_of(x.ty)
+        };
+        match fields {
+            Some(fields) => {
+                let names: Vec<hir::Expr> = fields
+                    .into_iter()
+                    .filter(|(n, _)| !n.starts_with('#') && !n.ends_with("#fn"))
+                    .map(|(n, _)| mk(ExprKind::Const(Const::Str(n)), Ty::Str, span))
+                    .collect();
+                mk(
+                    ExprKind::Seq {
+                        stmts: vec![hir::Stmt::Expr(x)],
+                        value: Box::new(mk(ExprKind::ArrayLit(names), Ty::array(Ty::Str), span)),
+                    },
+                    Ty::array(Ty::Str),
+                    span,
+                )
+            }
+            None => {
+                let x = self.coerce(x, Ty::Any);
+                self.intrinsic(Intrinsic::AnyKeys, vec![x], Ty::array(Ty::Str), span)
+            }
+        }
     }
 }

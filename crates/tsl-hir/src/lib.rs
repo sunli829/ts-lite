@@ -565,6 +565,11 @@ pub enum Intrinsic {
     HashStr,
     HashRef,
     HashValue,
+    /// `JSON.stringify(value: any, indent: any)`, `JSON.parse(text)` (an
+    /// `any`) and `Object.keys` of an `any` value (S5).
+    JsonStringify,
+    JsonParse,
+    AnyKeys,
 }
 
 impl Intrinsic {
@@ -592,11 +597,14 @@ impl Intrinsic {
                 | StrFromCode
                 | NumToString
                 | NumToFixed
+                | JsonStringify
+                | JsonParse
+                | AnyKeys
         )
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 34] = {
+    pub const ALL: [Intrinsic; 37] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -633,6 +641,9 @@ impl Intrinsic {
             HashStr,
             HashRef,
             HashValue,
+            JsonStringify,
+            JsonParse,
+            AnyKeys,
         ]
     };
 }

@@ -200,3 +200,22 @@ class Set<T> {
     yield* this.map.keys();
   }
 }
+
+// Object.values / entries of dictionaries (S5); `Object.keys` is built in.
+
+function __object_values<T>(d: Record<string, T>): T[] {
+  const out: T[] = [];
+  for (const k in d) {
+    out.push(d[k]!);
+  }
+  return out;
+}
+
+function __object_entries<T>(d: Record<string, T>): [string, T][] {
+  const out: [string, T][] = [];
+  for (const k in d) {
+    const e: [string, T] = [k, d[k]!];
+    out.push(e);
+  }
+  return out;
+}

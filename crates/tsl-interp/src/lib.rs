@@ -4,6 +4,7 @@
 //! functions do not recurse on the Rust stack.
 
 mod dynamic;
+mod json;
 mod native;
 
 pub use native::helper_table;
@@ -1173,8 +1174,14 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let console = data
                     .get_mut(&std::any::TypeId::of::<tsl_runtime::Console>())
                     .and_then(|b| b.downcast_mut::<tsl_runtime::Console>());
+                let argv = &argv[..n as usize];
                 // SAFETY: the checker gives the arguments their types.
-                match unsafe { heap.intrinsic(op, &argv[..n as usize], console) } {
+                let result =
+                    match unsafe { json::program_intrinsic(op, heap, prog, first_class, argv) } {
+                        Some(r) => r,
+                        None => unsafe { heap.intrinsic(op, argv, console) },
+                    };
+                match result {
                     Ok(v) => {
                         if d != NO_REG {
                             r!(d) = v;
