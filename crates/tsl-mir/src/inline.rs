@@ -37,6 +37,7 @@ struct Body {
 /// bottom up: a function whose calls were all inlined may become small
 /// enough to be inlined itself (a few rounds at most).
 pub fn inline_small_functions(prog: &mut Program) {
+    specialize_closure_args(prog);
     for _ in 0..4 {
         let resolved = prog
             .funcs
@@ -475,4 +476,161 @@ fn nonzero_constant(f: &Function, v: Var, body: &[Inst]) -> bool {
         }
     }
     any
+}
+
+/// Most specialized copies made for one program.
+const MAX_SPECIALIZED: usize = 256;
+/// Most instructions of a function that is specialized.
+const MAX_SPECIALIZE_SIZE: usize = 512;
+
+/// Specializes functions for the known closures passed to them (array
+/// methods with an arrow function, M-S7): a call `g(.., c, ..)` where `c`
+/// is a closure of function `l` created in the caller and `g` only calls
+/// its parameter becomes a call of a copy of `g` in which the closure
+/// calls are direct calls of `l`. The inliner can then inline `l` into
+/// the loops of the copy. Copies are shared by all calls passing closures
+/// of the same function.
+fn specialize_closure_args(prog: &mut Program) {
+    let mut memo: HashMap<(FuncId, usize, FuncId), FuncId> = HashMap::new();
+    let mut made = 0;
+    // New copies are visited too: they may pass other known closures on.
+    let mut fi = 0;
+    while fi < prog.funcs.len() {
+        let f = &prog.funcs[fi];
+        let known = Known::of(f, f.blocks.iter().flat_map(|b| b.insts.iter()));
+        if known.closures.is_empty() {
+            fi += 1;
+            continue;
+        }
+        let mut calls: Vec<ClosureCall> = Vec::new();
+        for (b, block) in f.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if let Inst::Call { func, args, .. } = inst {
+                    let ks: Vec<(usize, FuncId)> = args
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(k, a)| known.closures.get(a).map(|(l, _)| (k, *l)))
+                        .collect();
+                    if !ks.is_empty() {
+                        calls.push((b, i, ks, *func));
+                    }
+                }
+            }
+        }
+        for (b, i, ks, mut g) in calls {
+            let orig = g;
+            for (k, l) in ks {
+                if let Some(&s) = memo.get(&(g, k, l)) {
+                    g = s;
+                    continue;
+                }
+                if made >= MAX_SPECIALIZED {
+                    break;
+                }
+                let Some(copy) = specialized(&prog.funcs[g.0 as usize], k, l) else {
+                    continue;
+                };
+                let id = FuncId(prog.funcs.len() as u32);
+                prog.funcs.push(copy);
+                memo.insert((g, k, l), id);
+                made += 1;
+                g = id;
+            }
+            if g != orig {
+                if let Inst::Call { func, .. } = &mut prog.funcs[fi].blocks[b].insts[i] {
+                    *func = g;
+                }
+            }
+        }
+        fi += 1;
+    }
+}
+
+/// A call passing known closures: block, instruction, the closure
+/// arguments (index and function) and the callee.
+type ClosureCall = (usize, usize, Vec<(usize, FuncId)>, FuncId);
+
+/// A copy of `g` calling `l` directly where it calls its parameter `k`, if
+/// `g` does nothing else with the parameter (it may copy it).
+fn specialized(g: &Function, k: usize, l: FuncId) -> Option<Function> {
+    if g.captures.is_some() || k >= g.params.len() {
+        return None;
+    }
+    let size: usize = g.blocks.iter().map(|b| b.insts.len()).sum();
+    if size > MAX_SPECIALIZE_SIZE {
+        return None;
+    }
+    let insts = || g.blocks.iter().flat_map(|b| b.insts.iter());
+    let mut defs: HashMap<Var, u32> = HashMap::new();
+    for p in &g.params {
+        *defs.entry(*p).or_default() += 1;
+    }
+    for inst in insts() {
+        if let Some(d) = inst.def() {
+            *defs.entry(d).or_default() += 1;
+        }
+    }
+    let single = |v: &Var| defs.get(v) == Some(&1);
+    // The parameter and its (single-assignment) copies.
+    let mut alias = vec![g.params[k]];
+    if !single(&alias[0]) {
+        return None;
+    }
+    loop {
+        let before = alias.len();
+        for inst in insts() {
+            if let Inst::Copy { dst, src } = inst {
+                if alias.contains(src) && !alias.contains(dst) && single(dst) {
+                    alias.push(*dst);
+                }
+            }
+        }
+        if alias.len() == before {
+            break;
+        }
+    }
+    let mut calls = 0;
+    for block in &g.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::Copy { dst, src } if alias.contains(src) && alias.contains(dst) => {}
+                Inst::CallClosure { args, .. } if alias.contains(&args[0]) => {
+                    if args[1..].iter().any(|a| alias.contains(a)) {
+                        return None;
+                    }
+                    calls += 1;
+                }
+                _ => {
+                    let mut escapes = false;
+                    inst.uses(|v| escapes |= alias.contains(&v));
+                    if escapes {
+                        return None;
+                    }
+                }
+            }
+        }
+        let mut escapes = false;
+        block.term.uses(|v| escapes |= alias.contains(&v));
+        if escapes {
+            return None;
+        }
+    }
+    if calls == 0 {
+        return None;
+    }
+    let mut copy = g.clone();
+    for block in &mut copy.blocks {
+        for inst in &mut block.insts {
+            if let Inst::CallClosure { dst, args } = inst {
+                if alias.contains(&args[0]) {
+                    *inst = Inst::Call {
+                        dst: *dst,
+                        func: l,
+                        args: std::mem::take(args),
+                    };
+                }
+            }
+        }
+    }
+    Some(copy)
 }
