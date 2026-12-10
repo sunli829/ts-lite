@@ -408,9 +408,23 @@ impl Jit {
                     ctx.func.display()
                 );
             }
+            let asm = std::env::var_os("TSL_JIT_ASM").is_some();
+            if asm {
+                ctx.set_disasm(true);
+            }
             let defined = module
                 .define_function(id, ctx)
                 .map_err(|e| JitError(format!("compiling `{}`: {e:?}", f.name)));
+            if asm {
+                if let Some(cc) = ctx.compiled_code() {
+                    eprintln!(
+                        "; asm {}
+{}",
+                        f.name,
+                        cc.vcode.as_deref().unwrap_or("")
+                    );
+                }
+            }
             module.clear_context(ctx);
             defined?;
 

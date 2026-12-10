@@ -187,7 +187,11 @@ pub fn compile(
     }
     let mut mir = tsl_mir::lower_program(&hir);
     tsl_mir::inline_small_functions(&mut mir);
-    let bytecode = match tsl_bytecode::generate(&mir) {
+    // The interpreter runs folded code; native code is generated from the
+    // unfolded MIR, since Cranelift folds the same constants itself.
+    let mut folded = mir.clone();
+    tsl_mir::fold_constants(&mut folded);
+    let bytecode = match tsl_bytecode::generate(&folded) {
         Ok(b) => b,
         Err(e) => {
             diags.push(Diagnostic::error("TSL9001", e.0));

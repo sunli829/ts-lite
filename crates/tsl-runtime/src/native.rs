@@ -60,13 +60,11 @@ pub struct VmCtx {
     pub n_ifaces: u32,
     pub it_stride: u32,
     pub _pad3: u32,
-    /// Code addresses of the compiled functions with their own calling
-    /// convention (valid when `entries[f]` is set).
-    pub direct: *const usize,
-    /// Signature codes of the compiled functions (0: not callable
-    /// directly); a call site calls `direct[f]` when the code equals its
-    /// own.
-    pub sigs: *const u32,
+    /// Per function `[code, signature code]`: the code with the function's
+    /// own calling convention and its signature code (0 when not compiled);
+    /// a call site calls the code directly when the signature code equals
+    /// its own.
+    pub direct: *const [usize; 2],
     /// The heap's allocation runs ([`tsl_gc::Heap::runs_ptr`]), for inline
     /// allocation.
     pub alloc_runs: *mut tsl_gc::Run,
@@ -110,7 +108,6 @@ impl Default for VmCtx {
             it_stride: 0,
             _pad3: 0,
             direct: std::ptr::null(),
-            sigs: std::ptr::null(),
             alloc_runs: std::ptr::null_mut(),
             ics: std::ptr::null_mut(),
             dyn_ty: 0,
@@ -145,11 +142,10 @@ pub mod ctx_offset {
     pub const N_IFACES: i32 = 140;
     pub const IT_STRIDE: i32 = 144;
     pub const DIRECT: i32 = 152;
-    pub const SIGS: i32 = 160;
-    pub const ALLOC_RUNS: i32 = 168;
-    pub const ICS: i32 = 176;
-    pub const DYN_TY: i32 = 184;
-    pub const PRIM_BOX: i32 = 188;
+    pub const ALLOC_RUNS: i32 = 160;
+    pub const ICS: i32 = 168;
+    pub const DYN_TY: i32 = 176;
+    pub const PRIM_BOX: i32 = 180;
 
     use std::mem::offset_of;
 
@@ -179,7 +175,6 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, n_ifaces) == N_IFACES as usize);
         assert!(offset_of!(VmCtx, it_stride) == IT_STRIDE as usize);
         assert!(offset_of!(VmCtx, direct) == DIRECT as usize);
-        assert!(offset_of!(VmCtx, sigs) == SIGS as usize);
         assert!(offset_of!(VmCtx, alloc_runs) == ALLOC_RUNS as usize);
         assert!(offset_of!(VmCtx, ics) == ICS as usize);
         assert!(offset_of!(VmCtx, dyn_ty) == DYN_TY as usize);
@@ -407,8 +402,7 @@ pub trait Compiler {
 /// first use.
 pub struct NativeCode {
     entries: Box<[Cell<Option<NativeFn>>]>,
-    direct: Box<[Cell<usize>]>,
-    sigs: Box<[Cell<u32>]>,
+    direct: Box<[Cell<[usize; 2]>]>,
     /// Whether compiling the function was attempted.
     tried: Box<[Cell<bool>]>,
     /// Also owns the executable memory.
@@ -421,8 +415,7 @@ impl NativeCode {
     pub fn new(n: usize, compiler: Box<dyn Compiler>, ready: Vec<Compiled>, lazy: bool) -> Self {
         let code = Self {
             entries: (0..n).map(|_| Cell::new(None)).collect(),
-            direct: (0..n).map(|_| Cell::new(0)).collect(),
-            sigs: (0..n).map(|_| Cell::new(0)).collect(),
+            direct: (0..n).map(|_| Cell::new([0, 0])).collect(),
             tried: (0..n).map(|_| Cell::new(!lazy)).collect(),
             compiler: RefCell::new(compiler),
         };
@@ -433,21 +426,16 @@ impl NativeCode {
     fn install(&self, ready: Vec<Compiled>) {
         for c in ready {
             let i = c.func as usize;
-            self.direct[i].set(c.direct as usize);
-            self.sigs[i].set(c.sig);
+            self.direct[i].set([c.direct as usize, c.sig as usize]);
             self.entries[i].set(Some(c.entry));
             self.tried[i].set(true);
         }
     }
 
-    /// The direct code addresses (for [`VmCtx::direct`]).
-    pub fn direct_ptr(&self) -> *const usize {
-        self.direct.as_ptr() as *const usize
-    }
-
-    /// The signature codes (for [`VmCtx::sigs`]).
-    pub fn sigs_ptr(&self) -> *const u32 {
-        self.sigs.as_ptr() as *const u32
+    /// The direct code addresses and signature codes (for
+    /// [`VmCtx::direct`]).
+    pub fn direct_ptr(&self) -> *const [usize; 2] {
+        self.direct.as_ptr() as *const [usize; 2]
     }
 
     /// The entry point of `func`, compiling it first if needed. `None` when

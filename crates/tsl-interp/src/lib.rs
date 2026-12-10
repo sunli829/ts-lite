@@ -550,7 +550,6 @@ impl Machine {
             n_ifaces: prog.n_ifaces,
             it_stride: dispatch.3,
             direct: native.as_ref().map_or(std::ptr::null(), |n| n.direct_ptr()),
-            sigs: native.as_ref().map_or(std::ptr::null(), |n| n.sigs_ptr()),
             alloc_runs: heap.runs_ptr(),
             ics: heap.ics_ptr(),
             dyn_ty: heap.dyn_type_id(),

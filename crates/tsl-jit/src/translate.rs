@@ -348,40 +348,29 @@ impl Ctx<'_, '_> {
         self.b.ins().brif(unknown, slow, NO_ARGS, check, NO_ARGS);
 
         self.b.switch_to_block(check);
-        let entries = self
-            .b
-            .ins()
-            .load(types::I64, mem(), ctx, ctx_offset::ENTRIES);
         let wide = self.b.ins().uextend(types::I64, func);
-        let byte = self.b.ins().ishl_imm_u(wide, 3);
-        let at = self.b.ins().iadd(entries, byte);
-        let entry = self.b.ins().load(types::I64, mem(), at, 0);
-        let missing = self.b.ins().icmp_imm_s(IntCC::Equal, entry, 0);
-        // The callee's own calling convention when the signatures agree.
+        // The callee's own calling convention when the signatures agree
+        // (the signature code is 0 while the callee is not compiled).
         let params: Vec<types::Type> = args.iter().map(|a| clif_ty(self.ty(*a))).collect();
         let ret = dst.map(|d| clif_ty(self.ty(d)));
         let code = sig_code(&params, ret);
         if code != 0 {
-            let same = self.b.create_block();
             let direct = self.b.create_block();
-            self.b.ins().brif(missing, slow, NO_ARGS, same, NO_ARGS);
-            self.b.switch_to_block(same);
-            let sigs = self.b.ins().load(types::I64, mem(), ctx, ctx_offset::SIGS);
-            let wide4 = self.b.ins().ishl_imm_u(wide, 2);
-            let at4 = self.b.ins().iadd(sigs, wide4);
-            let callee = self.b.ins().load(types::I32, mem(), at4, 0);
-            let matches = self.b.ins().icmp_imm_u(IntCC::Equal, callee, code as i64);
-            self.b
-                .ins()
-                .brif(matches, direct, NO_ARGS, fast, &[BlockArg::Value(entry)]);
-
-            self.b.switch_to_block(direct);
+            let entry_path = self.b.create_block();
             let table = self
                 .b
                 .ins()
                 .load(types::I64, mem(), ctx, ctx_offset::DIRECT);
-            let at = self.b.ins().iadd(table, byte);
-            let code_ptr = self.b.ins().load(types::I64, mem(), at, 0);
+            let off = self.b.ins().ishl_imm_u(wide, 4);
+            let rec = self.b.ins().iadd(table, off);
+            let callee = self.b.ins().load(types::I32, mem(), rec, 8);
+            let matches = self.b.ins().icmp_imm_u(IntCC::Equal, callee, code as i64);
+            self.b
+                .ins()
+                .brif(matches, direct, NO_ARGS, entry_path, NO_ARGS);
+
+            self.b.switch_to_block(direct);
+            let code_ptr = self.b.ins().load(types::I64, mem(), rec, 0);
             let mut sig = Signature::new(self.m.isa().default_call_conv());
             sig.params.push(AbiParam::new(types::I64));
             for p in &params {
@@ -401,11 +390,19 @@ impl Ctx<'_, '_> {
                 self.set(d, r);
             }
             self.b.ins().jump(join, NO_ARGS);
-        } else {
-            self.b
-                .ins()
-                .brif(missing, slow, NO_ARGS, fast, &[BlockArg::Value(entry)]);
+            self.b.switch_to_block(entry_path);
         }
+        let entries = self
+            .b
+            .ins()
+            .load(types::I64, mem(), ctx, ctx_offset::ENTRIES);
+        let byte = self.b.ins().ishl_imm_u(wide, 3);
+        let at = self.b.ins().iadd(entries, byte);
+        let entry = self.b.ins().load(types::I64, mem(), at, 0);
+        let missing = self.b.ins().icmp_imm_s(IntCC::Equal, entry, 0);
+        self.b
+            .ins()
+            .brif(missing, slow, NO_ARGS, fast, &[BlockArg::Value(entry)]);
 
         self.b.switch_to_block(fast);
         let entry = self.b.block_params(fast)[0];
