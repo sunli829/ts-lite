@@ -2102,6 +2102,15 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
+        // `T[] | null` (an optional parameter): the array type.
+        let expected = expected.map(|t| {
+            let n = t.non_null();
+            if n.elem().is_some() {
+                n
+            } else {
+                t
+            }
+        });
         if expected == Some(Ty::Error) {
             // The annotation was already reported.
             for item in items {
@@ -2485,6 +2494,22 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        // `__hash(k)` (prelude/collections.ts): a hash consistent with `===`,
+        // chosen by the key's static type.
+        if let ("__hash", [arg]) = (name.name.as_str(), args) {
+            let x = self.check_expr(ctx, arg, None);
+            let (op, x) = match x.ty {
+                Ty::Str => (hir::Intrinsic::HashStr, x),
+                t if t.is_numeric() => (hir::Intrinsic::HashNum, self.coerce(x, Ty::F64)),
+                Ty::Bool => {
+                    let x = self.coerce(x, Ty::F64);
+                    (hir::Intrinsic::HashNum, x)
+                }
+                t if t.is_union() || t.is_dynamic() => (hir::Intrinsic::HashValue, x),
+                _ => (hir::Intrinsic::HashRef, x),
+            };
+            return mk(ExprKind::Intrinsic { op, args: vec![x] }, Ty::I32, span);
+        }
         if matches!(name.name.as_str(), "parseInt" | "parseFloat") {
             return self.parse_number(ctx, &name.name, args, span);
         }

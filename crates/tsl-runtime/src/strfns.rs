@@ -55,6 +55,38 @@ fn opt(x: f64, default: usize, len: usize, from_end: bool) -> usize {
     }
 }
 
+/// A 64-bit mix (splitmix64's finalizer), folded to `i32`.
+fn mix(mut x: u64) -> Raw {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as u32 & 0x7fff_ffff) as Raw
+}
+
+fn hash_num(x: f64) -> Raw {
+    // -0 and +0 are equal; all NaNs are the same key.
+    let x = if x == 0.0 {
+        0.0
+    } else if x.is_nan() {
+        f64::NAN
+    } else {
+        x
+    };
+    mix(x.to_bits())
+}
+
+fn hash_str(s: &str) -> Raw {
+    // FNV-1a.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    mix(h)
+}
+
 fn js_whitespace(c: char) -> bool {
     c.is_whitespace() || c == '\u{feff}'
 }
@@ -492,6 +524,26 @@ impl Heap {
             }
             I::ParseInt => ret_f(parse_int(s(0), f(a[1]))),
             I::ParseFloat => ret_f(parse_float(s(0))),
+            I::HashNum => hash_num(f(a[0])),
+            I::HashStr => hash_str(s(0)),
+            I::HashRef => mix(a[0]),
+            I::HashValue => match self.kind_of(a[0]) {
+                crate::ValueKind::Null => 0,
+                crate::ValueKind::Str => hash_str(s(0)),
+                crate::ValueKind::Prim(k) => {
+                    let raw = *((a[0] as *const u8).add(8) as *const Raw);
+                    let x = match k {
+                        0 => f64::from_bits(raw),
+                        1 => f32::from_bits(raw as u32) as f64,
+                        2 => raw as u32 as i32 as f64,
+                        3 => raw as i64 as f64,
+                        4 => (raw as u8) as f64,
+                        _ => return Ok(mix(raw & 1)),
+                    };
+                    hash_num(x)
+                }
+                _ => mix(a[0]),
+            },
             I::ConsoleLog | I::ConsoleError => {
                 let text = s(0);
                 let err = op == I::ConsoleError;

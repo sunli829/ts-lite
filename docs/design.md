@@ -1411,7 +1411,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | S1 | `Math`（全部函数与常量）、`Number` 的常量与 `isInteger` / `isSafeInteger` / `isNaN` / `isFinite`、全局 `isNaN` / `isFinite` | 已完成 |
 | S2 | 字符串方法（`charAt` / `charCodeAt` / `codePointAt` / `at` / `indexOf` / `lastIndexOf` / `includes` / `startsWith` / `endsWith` / `slice` / `substring` / 大小写 / `trim` 系列 / `padStart` / `padEnd` / `repeat` / `split` / `replace` / `replaceAll` / `localeCompare` / `concat`）、`String.fromCharCode` / `fromCodePoint`、数字的 `toString(radix)` / `toFixed`、`parseInt` / `parseFloat`（含 `Number.` 形式）、`console.log` / `info` / `debug` / `error` / `warn`、`Vm::set_console` | 已完成 |
 | S3 | 数组方法：`forEach` / `map` / `filter` / `reduce` / `reduceRight` / `find` / `findIndex` / `findLast` / `findLastIndex` / `some` / `every` / `indexOf` / `lastIndexOf` / `includes` / `join` / `toString` / `slice` / `concat` / `reverse` / `sort` / `shift` / `unshift` / `splice` / `fill` / `at` / `flat` / `flatMap`；lambda 可以少写参数 | 已完成 |
-| S4 | `Map` / `Set` | 未开始 |
+| S4 | `Map` / `Set`（`set` / `get` / `has` / `delete` / `clear` / `size` / `forEach` / `keys` / `values` / `entries` / `for...of`，构造参数） | 已完成 |
 | S5 | `Object.keys` / `values` / `entries` / `assign`、`JSON` | 未开始 |
 | S6 | `Promise.all` / `race` / `allSettled`、`Date` | 未开始 |
 
@@ -1420,6 +1420,8 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 **S2**：新增一类“运行时内建函数”：HIR `Intrinsic { op, args }` → MIR `Inst::Intrinsic` → 字节码 `Op::Intrinsic`（参数为原始值），解释器直接调用 `Heap::intrinsic`，原生代码经辅助函数 `tsl_intrinsic`；它们可能分配（之后是安全点，只有返回引用的函数把结果登记为根——返回数字的若也登记，会把数字当指针标记，`gc_stress` 下即崩溃，测试发现后已修正）、可能抛 `RangeError`。实现在 `tsl-runtime` 的 `strfns.rs`。检查器在字符串 / 数字的方法调用、`String.*`、`console.*`、`parseInt` / `parseFloat` 处生成它们：缺省的数字参数传 NaN、字符串参数传 0；返回下标的方法（`indexOf` 等）与 TS 一致返回 `number`；`at` 返回 `string | null`。语义：下标按 UTF-8 字节计算（与 `length`、`s[i]` 一致），落在字符中间的下标退到字符开头；`toFixed` 在精确十进制展开上向远离零的方向舍入（`(2.5).toFixed(0)` 为 `"3"`、`(1.005).toFixed(2)` 为 `"1.00"`，与 JS 相同）；`toString(radix)` 的小数部分最多输出能区分 52 位的位数；`parseFloat` 解析最长的十进制前缀与 `Infinity`。`console.log` 把参数格式化（对象、数组、函数按 `any` 显示为 `[object]` / `[array]`）后以空格连接，写到 `Vm::set_console` 设置的回调，缺省为标准输出 / 标准错误；语言测试把它收集进 `.out`。测试：`strings_std.ts`（与 JS 逐项核对，差异只在按字节的下标）、诊断测试 `strings_std.ts`。
 
 **S3**：数组方法写在前导库 `prelude/array.ts`（总是解析；泛型函数只在用到时实例化、检查和编译），检查器把 `xs.f(args)` 改写为 `__array_f(xs, args)`（接收者先存入临时变量）；`reduce` / `reduceRight` 无初始值时为 `__array_reduce1`，`sort()` 无比较函数时为按字符串比较的 `__array_sort0`（避免对象元素被要求转成字符串）。排序是稳定的归并排序（就地）。回调类型带下标与数组参数（`(x: T, i: number, a: T[]) => U`）；为此 lambda 允许比期望的函数类型少写参数，检查时补上不用的隐藏参数（泛型推断路径同样适用）。`find` / `at` / `shift` 在找不到时返回 `null`（ts-lite 不区分 `undefined`）。性能：`map(...).filter(...).reduce(...)` 链比手写循环慢约 27%（2×10^7 元素：262 ms 对 206 ms），因为回调在这些函数内部是参数而非已知闭包，而这些函数含循环、不会被内联；按调用处对“以已知闭包为参数的函数”做专门化留作后续优化。测试：`arrays_std.ts`（与 JS 逐项核对，含稳定排序、`splice` 各种形式、`[NaN].includes(NaN)`）、诊断测试 `arrays_std.ts`。
+
+**S4**：`Map<K, V>` / `Set<T>` 是前导库 `prelude/collections.ts` 中的泛型类（不用就不编译）。条目按插入顺序存在三个数组中（键、值、是否有效），另有开放寻址的槽表存条目下标；删除只把条目标为无效（槽位保留作墓碑），条目数（含已删除）超过槽数一半时压缩条目并重建槽表；迭代器是生成器方法，`[Symbol.iterator]()` 给出 `[K, V]` 元组。键的哈希由内建函数 `__hash(k)` 计算：检查器按键的静态类型选择运行时函数——数字（`-0` 与 `+0`、各种 NaN 视为同一键）、字符串（FNV-1a）、引用（按地址，GC 不移动对象）、联合与 `any`（运行时按种类：字符串按内容，装箱的数值按数值）；比较用 SameValueZero。`Set<T>` 内部是 `Map<T, boolean>`。顺带修正两处：可选参数 `items?: T[]` 收到数组字面量时，期望类型 `T[] | null` 先去掉 `null` 再推断元素；转换为 `T[] | null` 的数组字面量在 MIR 中取元素类型时同样先去掉 `null`。测试：`collections.ts`（删除后再插入的顺序、1000 个键的增删与扩容、对象键按身份、`string | number` 键按值、`NaN` / `-0`、`forEach` / `keys` / `values`、`Set` 的各操作）。
 
 ## 12. 主要风险与对策
 

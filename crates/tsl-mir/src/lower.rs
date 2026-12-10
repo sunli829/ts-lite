@@ -1039,7 +1039,8 @@ impl<'a> FnBuilder<'a> {
                 let refs: Vec<&hir::Expr> = items.iter().collect();
                 let items = self.operands(&refs);
                 let dst = self.new_var(MTy::Ref);
-                let elem = elem_kind(e.ty.elem().expect("array type"));
+                // A literal converted to `T[] | null` keeps its element type.
+                let elem = elem_kind(e.ty.non_null().elem().expect("array type"));
                 self.emit(Inst::ArrayNew { dst, elem, items });
                 Some(dst)
             }

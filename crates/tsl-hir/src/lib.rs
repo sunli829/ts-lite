@@ -558,6 +558,13 @@ pub enum Intrinsic {
     ParseFloat,
     ConsoleLog,
     ConsoleError,
+    /// Hashes of `Map` / `Set` keys (`i32`), consistent with `===`
+    /// (SameValueZero): numbers, strings, references by identity, and
+    /// union / `any` values by their runtime kind.
+    HashNum,
+    HashStr,
+    HashRef,
+    HashValue,
 }
 
 impl Intrinsic {
@@ -589,7 +596,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 30] = {
+    pub const ALL: [Intrinsic; 34] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -622,6 +629,10 @@ impl Intrinsic {
             ParseFloat,
             ConsoleLog,
             ConsoleError,
+            HashNum,
+            HashStr,
+            HashRef,
+            HashValue,
         ]
     };
 }
