@@ -207,6 +207,8 @@ pub struct Param {
     pub default: Option<Expr>,
     /// `...xs: T[]`: receives the remaining arguments as an array.
     pub rest: bool,
+    /// A destructured parameter (its name is then internal).
+    pub pattern: Option<Pattern>,
     pub span: Span,
 }
 
@@ -260,6 +262,33 @@ pub enum LetKind {
     Const,
     /// `var`: scoped to the function (or module), like `let` otherwise.
     Var,
+}
+
+/// A destructuring pattern.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    /// A name being declared, or (in an assignment) any assignable
+    /// expression.
+    Target(Expr),
+    /// `[a, , b = 1, ...rest]` (`None` for a hole).
+    Array {
+        elems: Vec<Option<PatElem>>,
+        rest: Option<Box<Pattern>>,
+        span: Span,
+    },
+    /// `{ a, b: renamed, c = 1, ...rest }`
+    Object {
+        props: Vec<(Ident, PatElem)>,
+        rest: Option<Box<Pattern>>,
+        span: Span,
+    },
+}
+
+/// An element of a pattern and its default value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatElem {
+    pub pattern: Pattern,
+    pub default: Option<Expr>,
 }
 
 /// A clause of a `switch` statement (`test` is `None` for `default`).
@@ -318,6 +347,13 @@ pub enum StmtKind {
         body: Block,
         catch: Option<CatchClause>,
         finally: Option<Block>,
+    },
+    /// `const [a, b] = value` / `const { a, b } = value`
+    LetPattern {
+        kind: LetKind,
+        pattern: Pattern,
+        ty: Option<TypeExpr>,
+        init: Expr,
     },
     /// `switch (disc) { case ...: ... }`
     Switch {
@@ -445,6 +481,12 @@ pub enum UpdateOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
+    /// `[a, b] = value` / `({ a, b } = value)`: the value is that of
+    /// `value`.
+    AssignPattern {
+        pattern: Box<Pattern>,
+        value: Box<Expr>,
+    },
     /// `a, b, c`: evaluates all, the value of the last.
     Comma(Vec<Expr>),
     /// `...expr` in arguments (and array literals).

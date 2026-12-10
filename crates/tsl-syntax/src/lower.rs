@@ -371,24 +371,37 @@ impl Lowerer {
             } else {
                 None
             };
-            let o::BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                self.not_implemented("destructuring parameters", p.span);
-                return None;
+            let (name, pattern) = match &p.pattern {
+                o::BindingPattern::BindingIdentifier(id) => {
+                    if id.name.as_str() == "arguments" {
+                        self.arguments(id.span);
+                    }
+                    (self.ident(id.name.as_str(), id.span), None)
+                }
+                other => {
+                    if property.is_some() {
+                        self.not_implemented("destructuring parameter properties", p.span);
+                        return None;
+                    }
+                    let pattern = self.binding_pattern(other)?;
+                    (
+                        self.ident(&format!("#param{}", out.len()), p.span),
+                        Some(pattern),
+                    )
+                }
             };
-            if id.name.as_str() == "arguments" {
-                self.arguments(id.span);
-            }
             let ty = p
                 .type_annotation
                 .as_ref()
                 .and_then(|t| self.type_expr(&t.type_annotation));
             out.push(CtorParam {
                 param: Param {
-                    name: self.ident(id.name.as_str(), id.span),
+                    name,
                     ty,
                     optional: p.optional,
                     default,
                     rest: false,
+                    pattern,
                     span: self.span(p.span),
                 },
                 property,
@@ -410,6 +423,7 @@ impl Lowerer {
                     optional: false,
                     default: None,
                     rest: true,
+                    pattern: None,
                     span: self.span(rest.span),
                 },
                 property: None,
@@ -1092,7 +1106,28 @@ impl Lowerer {
                             None => None,
                             Some(p) => {
                                 let o::BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                                    self.not_implemented("destructuring in `catch`", p.span);
+                                    // `catch ({ message })`: the error is
+                                    // bound to an internal name, then
+                                    // destructured.
+                                    let Some(pattern) = self.binding_pattern(&p.pattern) else {
+                                        return;
+                                    };
+                                    let name = self.ident("#catch", p.span);
+                                    let mut body = self.block(&h.body);
+                                    body.stmts.insert(
+                                        0,
+                                        self.destructure_stmt(LetKind::Const, pattern, &name),
+                                    );
+                                    let finally = s.finalizer.as_ref().map(|f| self.block(f));
+                                    let kind = StmtKind::Try {
+                                        body: self.block(&s.block),
+                                        catch: Some(CatchClause {
+                                            param: Some((name, None)),
+                                            body,
+                                        }),
+                                        finally,
+                                    };
+                                    out.push(Stmt { kind, span });
                                     return;
                                 };
                                 let ty = match &p.type_annotation {
@@ -1139,10 +1174,6 @@ impl Lowerer {
                     self.not_implemented("several declarations in `for...of`", d.span);
                     return;
                 };
-                let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
-                    self.not_implemented("destructuring in `for...of`", decl.span);
-                    return;
-                };
                 if decl.type_annotation.is_some() {
                     self.not_implemented("a type annotation in `for...of`", decl.span);
                     return;
@@ -1151,11 +1182,35 @@ impl Lowerer {
                 else {
                     return;
                 };
-                StmtKind::ForOf {
-                    kind,
-                    name: self.ident(id.name.as_str(), id.span),
-                    iterable,
-                    body,
+                match &decl.id {
+                    o::BindingPattern::BindingIdentifier(id) => StmtKind::ForOf {
+                        kind,
+                        name: self.ident(id.name.as_str(), id.span),
+                        iterable,
+                        body,
+                    },
+                    other => {
+                        // `for (const [k, v] of xs)`: each element is bound
+                        // to an internal name, then destructured.
+                        let Some(pattern) = self.binding_pattern(other) else {
+                            return;
+                        };
+                        let name = self.ident("#elem", decl.span);
+                        let first = self.destructure_stmt(kind, pattern, &name);
+                        let body_span = body.span;
+                        StmtKind::ForOf {
+                            kind: LetKind::Const,
+                            name,
+                            iterable,
+                            body: Box::new(Stmt {
+                                kind: StmtKind::Block(Block {
+                                    stmts: vec![first, *body],
+                                    span: body_span,
+                                }),
+                                span: body_span,
+                            }),
+                        }
+                    }
                 }
             }
             o::Statement::ForInStatement(s) => {
@@ -1239,7 +1294,28 @@ impl Lowerer {
         };
         for decl in &d.declarations {
             let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
-                self.not_implemented("destructuring declarations", decl.span);
+                let Some(pattern) = self.binding_pattern(&decl.id) else {
+                    continue;
+                };
+                let ty = decl
+                    .type_annotation
+                    .as_ref()
+                    .and_then(|t| self.type_expr(&t.type_annotation));
+                let Some(init) = decl.init.as_ref().and_then(|e| self.expr(e)) else {
+                    if decl.init.is_none() {
+                        self.not_implemented("destructuring without a value", decl.span);
+                    }
+                    continue;
+                };
+                out.push(Stmt {
+                    kind: StmtKind::LetPattern {
+                        kind,
+                        pattern,
+                        ty,
+                        init,
+                    },
+                    span: self.span(decl.span),
+                });
                 continue;
             };
             if id.name.as_str() == "arguments" {
@@ -1265,6 +1341,186 @@ impl Lowerer {
                 },
                 span: self.span(decl.span),
             });
+        }
+    }
+
+    /// A binding pattern (declarations, parameters, `for...of`, `catch`).
+    fn binding_pattern(&mut self, p: &o::BindingPattern<'_>) -> Option<Pattern> {
+        Some(match p {
+            o::BindingPattern::BindingIdentifier(id) => {
+                if id.name.as_str() == "arguments" {
+                    self.arguments(id.span);
+                }
+                Pattern::Target(Expr {
+                    kind: ExprKind::Ident(self.ident(id.name.as_str(), id.span)),
+                    span: self.span(id.span),
+                })
+            }
+            o::BindingPattern::ArrayPattern(a) => {
+                let mut elems = Vec::new();
+                for e in &a.elements {
+                    elems.push(match e.as_binding_pattern() {
+                        Some(e) => Some(self.binding_elem(e)?),
+                        None => None,
+                    });
+                }
+                let rest = match &a.rest {
+                    Some(r) => Some(Box::new(self.binding_pattern(&r.argument)?)),
+                    None => None,
+                };
+                Pattern::Array {
+                    elems,
+                    rest,
+                    span: self.span(a.span),
+                }
+            }
+            o::BindingPattern::ObjectPattern(o) => {
+                let mut props = Vec::new();
+                for p in &o.properties {
+                    let key = self.property_key(&p.key)?;
+                    props.push((key, self.binding_elem(&p.value)?));
+                }
+                let rest = match &o.rest {
+                    Some(r) => Some(Box::new(self.binding_pattern(&r.argument)?)),
+                    None => None,
+                };
+                Pattern::Object {
+                    props,
+                    rest,
+                    span: self.span(o.span),
+                }
+            }
+            o::BindingPattern::AssignmentPattern(a) => {
+                self.not_implemented("a default value here", a.span);
+                return None;
+            }
+        })
+    }
+
+    fn binding_elem(&mut self, p: &o::BindingPattern<'_>) -> Option<PatElem> {
+        match p {
+            o::BindingPattern::AssignmentPattern(a) => Some(PatElem {
+                pattern: self.binding_pattern(&a.left)?,
+                default: Some(self.expr(&a.right)?),
+            }),
+            other => Some(PatElem {
+                pattern: self.binding_pattern(other)?,
+                default: None,
+            }),
+        }
+    }
+
+    /// An assignment target: an assignable expression or a pattern.
+    fn assign_target(&mut self, t: &o::AssignmentTarget<'_>) -> Option<Pattern> {
+        Some(match t {
+            o::AssignmentTarget::AssignmentTargetIdentifier(id) => Pattern::Target(Expr {
+                kind: ExprKind::Ident(self.ident(id.name.as_str(), id.span)),
+                span: self.span(id.span),
+            }),
+            o::AssignmentTarget::StaticMemberExpression(m) => {
+                Pattern::Target(self.member_target(m)?)
+            }
+            o::AssignmentTarget::PrivateFieldExpression(m) => {
+                Pattern::Target(self.private_member(m)?)
+            }
+            o::AssignmentTarget::ComputedMemberExpression(m) => {
+                Pattern::Target(self.computed_member(m)?)
+            }
+            o::AssignmentTarget::ArrayAssignmentTarget(a) => {
+                let mut elems = Vec::new();
+                for e in &a.elements {
+                    elems.push(match e.as_assignment_target_maybe_default() {
+                        Some(e) => Some(self.assign_elem(e)?),
+                        None => None,
+                    });
+                }
+                let rest = match &a.rest {
+                    Some(r) => Some(Box::new(self.assign_target(&r.target)?)),
+                    None => None,
+                };
+                Pattern::Array {
+                    elems,
+                    rest,
+                    span: self.span(a.span),
+                }
+            }
+            o::AssignmentTarget::ObjectAssignmentTarget(o) => {
+                let mut props = Vec::new();
+                for p in &o.properties {
+                    match p {
+                        o::AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(i) => {
+                            let key = self.ident(i.binding.name.as_str(), i.binding.span);
+                            let default = match &i.init {
+                                Some(e) => Some(self.expr(e)?),
+                                None => None,
+                            };
+                            let target = Expr {
+                                kind: ExprKind::Ident(key.clone()),
+                                span: key.span,
+                            };
+                            props.push((
+                                key,
+                                PatElem {
+                                    pattern: Pattern::Target(target),
+                                    default,
+                                },
+                            ));
+                        }
+                        o::AssignmentTargetProperty::AssignmentTargetPropertyProperty(p) => {
+                            let key = self.property_key(&p.name)?;
+                            props.push((key, self.assign_elem(&p.binding)?));
+                        }
+                    }
+                }
+                let rest = match &o.rest {
+                    Some(r) => Some(Box::new(self.assign_target(&r.target)?)),
+                    None => None,
+                };
+                Pattern::Object {
+                    props,
+                    rest,
+                    span: self.span(o.span),
+                }
+            }
+            other => {
+                self.not_implemented("this assignment target", other.span());
+                return None;
+            }
+        })
+    }
+
+    fn assign_elem(&mut self, e: &o::AssignmentTargetMaybeDefault<'_>) -> Option<PatElem> {
+        match e {
+            o::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(d) => Some(PatElem {
+                pattern: self.assign_target(&d.binding)?,
+                default: Some(self.expr(&d.init)?),
+            }),
+            other => match other.as_assignment_target() {
+                Some(t) => Some(PatElem {
+                    pattern: self.assign_target(t)?,
+                    default: None,
+                }),
+                None => {
+                    self.not_implemented("this assignment target", other.span());
+                    None
+                }
+            },
+        }
+    }
+
+    /// `const <pattern> = name;`
+    fn destructure_stmt(&mut self, kind: LetKind, pattern: Pattern, name: &Ident) -> Stmt {
+        Stmt {
+            kind: StmtKind::LetPattern {
+                kind,
+                pattern,
+                ty: None,
+                init: Expr {
+                    kind: ExprKind::Ident(name.clone()),
+                    span: name.span,
+                },
+            },
+            span: name.span,
         }
     }
 
@@ -1422,24 +1678,52 @@ impl Lowerer {
                     o::AssignmentOperator::BitwiseOR => Some(BinaryOp::BitOr),
                     o::AssignmentOperator::BitwiseXOR => Some(BinaryOp::BitXor),
                     o::AssignmentOperator::BitwiseAnd => Some(BinaryOp::BitAnd),
-                    _ => {
-                        self.not_implemented("logical assignment operators", a.span);
-                        return None;
+                    o::AssignmentOperator::LogicalAnd
+                    | o::AssignmentOperator::LogicalOr
+                    | o::AssignmentOperator::LogicalNullish => None,
+                };
+                let logical = match a.operator {
+                    o::AssignmentOperator::LogicalAnd => Some(LogicalOp::And),
+                    o::AssignmentOperator::LogicalOr => Some(LogicalOp::Or),
+                    o::AssignmentOperator::LogicalNullish => Some(LogicalOp::Coalesce),
+                    _ => None,
+                };
+                let target = match self.assign_target(&a.left)? {
+                    Pattern::Target(t) => t,
+                    pattern => {
+                        if op.is_some() {
+                            self.not_implemented("compound assignment to a pattern", a.span);
+                            return None;
+                        }
+                        return Some(Expr {
+                            kind: ExprKind::AssignPattern {
+                                pattern: Box::new(pattern),
+                                value: self.boxed(&a.right)?,
+                            },
+                            span,
+                        });
                     }
                 };
-                let target = match &a.left {
-                    o::AssignmentTarget::AssignmentTargetIdentifier(id) => Expr {
-                        kind: ExprKind::Ident(self.ident(id.name.as_str(), id.span)),
-                        span: self.span(id.span),
-                    },
-                    o::AssignmentTarget::StaticMemberExpression(m) => self.member_target(m)?,
-                    o::AssignmentTarget::PrivateFieldExpression(m) => self.private_member(m)?,
-                    o::AssignmentTarget::ComputedMemberExpression(m) => self.computed_member(m)?,
-                    other => {
-                        self.not_implemented("this assignment target", other.span());
-                        return None;
-                    }
-                };
+                if let Some(logical) = logical {
+                    // `a ||= b` is `a = a || b` (the target is evaluated
+                    // again).
+                    let value = Expr {
+                        kind: ExprKind::Logical {
+                            op: logical,
+                            lhs: Box::new(target.clone()),
+                            rhs: self.boxed(&a.right)?,
+                        },
+                        span,
+                    };
+                    return Some(Expr {
+                        kind: ExprKind::Assign {
+                            op: None,
+                            target: Box::new(target),
+                            value: Box::new(value),
+                        },
+                        span,
+                    });
+                }
                 ExprKind::Assign {
                     op,
                     target: Box::new(target),
@@ -1613,10 +1897,10 @@ impl Lowerer {
                 let mut items = Vec::new();
                 for el in &a.elements {
                     match el {
-                        o::ArrayExpressionElement::SpreadElement(s) => {
-                            self.not_implemented("spread in array literals", s.span);
-                            return None;
-                        }
+                        o::ArrayExpressionElement::SpreadElement(s) => items.push(Expr {
+                            kind: ExprKind::Spread(self.boxed(&s.argument)?),
+                            span: self.span(s.span),
+                        }),
                         o::ArrayExpressionElement::Elision(e) => {
                             self.not_implemented("holes in array literals", e.span);
                             return None;
@@ -1639,9 +1923,10 @@ impl Lowerer {
                             self.not_implemented("methods in object literals", m.span);
                             return None;
                         }
+                        // `...value`: recorded under the name `...`.
                         o::ObjectPropertyKind::SpreadProperty(s) => {
-                            self.not_implemented("spread in object literals", s.span);
-                            return None;
+                            let value = self.expr(&s.argument)?;
+                            props.push((self.ident("...", s.span), value));
                         }
                     }
                 }

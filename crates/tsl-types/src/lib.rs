@@ -8,6 +8,7 @@
 mod class;
 mod closure;
 mod defaults;
+mod destructure;
 mod expr;
 mod generics;
 mod iface;
@@ -323,6 +324,8 @@ struct Checker<'a> {
     /// Functions filling in omitted arguments, by (function, number of
     /// arguments given).
     default_fillers: HashMap<(FuncId, usize, FuncId), FuncId>,
+    /// Counter for the names of temporaries (see `destructure`).
+    temps: u32,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
     method_instances: HashMap<(usize, usize, Vec<Ty>), FuncId>,
@@ -443,6 +446,7 @@ impl<'a> Checker<'a> {
             type_env: Vec::new(),
             fn_instances: HashMap::new(),
             default_fillers: HashMap::new(),
+            temps: 0,
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
             iface_instances: HashMap::new(),
@@ -1200,6 +1204,7 @@ impl<'a> Checker<'a> {
         let mut body = Vec::new();
         ctx.scopes.push(HashMap::new());
         ctx.var_scope = ctx.scopes.len() - 1;
+        self.param_patterns(&mut ctx, fparams, &mut body);
         for s in &fbody.stmts {
             self.check_stmt(&mut ctx, s, &mut body);
         }
@@ -1450,6 +1455,12 @@ impl<'a> Checker<'a> {
                 });
                 out.push(hir::Stmt::Block(stmts));
             }
+            ast::StmtKind::LetPattern {
+                kind,
+                pattern,
+                ty,
+                init,
+            } => self.check_let_pattern(ctx, *kind, pattern, ty.as_ref(), init, out),
             ast::StmtKind::Switch { disc, cases } => {
                 self.check_switch(ctx, disc, cases, labels, stmt.span, out);
             }

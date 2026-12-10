@@ -1,0 +1,17 @@
+10 20 30
+pr 2st
+1 2 none
+1 2
+123
+5 8
+2 1
+12
+25
+a|2
+k1=v1;k2=v2;
+RangeError:boom
+5 135
+92
+filled false
+5 20
+42

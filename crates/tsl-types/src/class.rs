@@ -1038,12 +1038,16 @@ impl Checker<'_> {
             }
             (Some(c), None) => {
                 body.extend(setup);
+                let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
+                self.param_patterns(&mut ctx, &params, &mut body);
                 for s in &c.body.stmts {
                     self.check_stmt(&mut ctx, s, &mut body);
                 }
             }
             (Some(c), Some(_)) => {
                 ctx.pending_setup = Some(setup);
+                let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
+                self.param_patterns(&mut ctx, &params, &mut body);
                 for s in &c.body.stmts {
                     self.check_stmt(&mut ctx, s, &mut body);
                 }

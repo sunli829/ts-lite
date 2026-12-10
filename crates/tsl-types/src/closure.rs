@@ -123,6 +123,10 @@ impl Walker {
                 self.expr(object);
                 self.stmt(body);
             }
+            S::LetPattern { init, pattern, .. } => {
+                self.expr(init);
+                self.pattern(pattern, false);
+            }
             S::Switch { disc, cases } => {
                 self.expr(disc);
                 for c in cases {
@@ -152,6 +156,40 @@ impl Walker {
                 }
             }
             S::Break(_) | S::Continue(_) | S::Empty => {}
+        }
+    }
+
+    /// The defaults of a pattern, and (in assignments) its targets.
+    fn pattern(&mut self, p: &ast::Pattern, assigns: bool) {
+        match p {
+            ast::Pattern::Target(t) => {
+                if assigns {
+                    self.target(t);
+                    self.expr(t);
+                }
+            }
+            ast::Pattern::Array { elems, rest, .. } => {
+                for el in elems.iter().flatten() {
+                    if let Some(d) = &el.default {
+                        self.expr(d);
+                    }
+                    self.pattern(&el.pattern, assigns);
+                }
+                if let Some(r) = rest {
+                    self.pattern(r, assigns);
+                }
+            }
+            ast::Pattern::Object { props, rest, .. } => {
+                for (_, el) in props {
+                    if let Some(d) = &el.default {
+                        self.expr(d);
+                    }
+                    self.pattern(&el.pattern, assigns);
+                }
+                if let Some(r) = rest {
+                    self.pattern(r, assigns);
+                }
+            }
         }
     }
 
@@ -217,6 +255,10 @@ impl Walker {
             | E::Instantiation { expr: x, .. }
             | E::Spread(x) => self.expr(x),
             E::Comma(items) => items.iter().for_each(|x| self.expr(x)),
+            E::AssignPattern { pattern, value } => {
+                self.expr(value);
+                self.pattern(pattern, true);
+            }
             E::Number { .. } | E::Bool(_) | E::Str(_) | E::This | E::Super | E::Null => {}
         }
     }
@@ -542,6 +584,7 @@ impl Checker<'_> {
         let parent = std::mem::replace(ctx, child);
         self.outer.push(parent);
         let mut body = Vec::new();
+        self.param_patterns(ctx, spec.params, &mut body);
         if let Some(e) = spec.expr {
             // `x => expr` returns the expression.
             let v = match spec.ret {

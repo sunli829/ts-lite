@@ -398,8 +398,34 @@ impl Checker<'_> {
                 }
                 self.call(ctx, callee, type_args, args, span)
             }
+            ast::ExprKind::Array(items)
+                if items
+                    .iter()
+                    .any(|x| matches!(x.kind, ast::ExprKind::Spread(_))) =>
+            {
+                self.spread_array(ctx, items, expected, span)
+            }
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
+            ast::ExprKind::Object(props) if props.iter().any(|(k, _)| k.name == "...") => {
+                let mut stmts = Vec::new();
+                let Some(plain) = self.expand_object_spread(ctx, props, &mut stmts) else {
+                    return error_expr(span);
+                };
+                let value = self.object_literal(ctx, &plain, expected, span);
+                let ty = value.ty;
+                mk(
+                    ExprKind::Seq {
+                        stmts,
+                        value: Box::new(value),
+                    },
+                    ty,
+                    span,
+                )
+            }
             ast::ExprKind::Object(props) => self.object_literal(ctx, props, expected, span),
+            ast::ExprKind::AssignPattern { pattern, value } => {
+                self.check_assign_pattern(ctx, pattern, value, span)
+            }
             ast::ExprKind::Lambda(lam) => self.check_lambda(ctx, lam, expected),
             ast::ExprKind::This if ctx.is_lambda => match self.capture(ctx, "this") {
                 Some(i) => self.read_capture(ctx, i, span),

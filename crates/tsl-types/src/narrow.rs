@@ -652,7 +652,32 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
                 expr(x, l, f)
             }
             E::Comma(items) => items.iter().for_each(|x| expr(x, l, f)),
+            E::AssignPattern { pattern, value } => {
+                expr(value, l, f);
+                pattern_targets(pattern, &mut |t| target(t, l, f));
+            }
             _ => {}
+        }
+    }
+    fn pattern_targets(p: &ast::Pattern, on: &mut dyn FnMut(&ast::Expr)) {
+        match p {
+            ast::Pattern::Target(t) => on(t),
+            ast::Pattern::Array { elems, rest, .. } => {
+                for el in elems.iter().flatten() {
+                    pattern_targets(&el.pattern, on);
+                }
+                if let Some(r) = rest {
+                    pattern_targets(r, on);
+                }
+            }
+            ast::Pattern::Object { props, rest, .. } => {
+                for (_, el) in props {
+                    pattern_targets(&el.pattern, on);
+                }
+                if let Some(r) = rest {
+                    pattern_targets(r, on);
+                }
+            }
         }
     }
     fn stmt(s: &ast::Stmt, l: &mut HashSet<String>, f: &mut HashSet<String>) {
@@ -695,6 +720,7 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
                 expr(object, l, f);
                 stmt(body, l, f);
             }
+            S::LetPattern { init, .. } => expr(init, l, f),
             S::Switch { disc, cases } => {
                 expr(disc, l, f);
                 for c in cases {
