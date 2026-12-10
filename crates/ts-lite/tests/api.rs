@@ -329,3 +329,25 @@ function triple(n: i32): i32 { return n * 3; }
     assert_eq!(small.call(&mut vm, (5,)).unwrap(), 16);
     assert_eq!(native(&vm), ["<module>", "double", "fib", "small", "twice"]);
 }
+
+#[test]
+fn async_work_runs_when_microtasks_run() {
+    let src = r#"
+let result: i32 = 0;
+async function work(n: i32): Promise<void> {
+  const v = await Promise.resolve(n);
+  result = v * 2;
+}
+export function start(n: i32): void { work(n); }
+export function get(): i32 { return result; }
+"#;
+    let mut vm = Vm::new();
+    vm.load("async.ts", src).unwrap();
+    let start = vm.get_func::<(i32,), ()>("start").unwrap();
+    let get = vm.get_func::<(), i32>("get").unwrap();
+    start.call(&mut vm, (21,)).unwrap();
+    // The function is suspended at `await` until the host runs the queue.
+    assert_eq!(get.call(&mut vm, ()).unwrap(), 0);
+    vm.run_microtasks().unwrap();
+    assert_eq!(get.call(&mut vm, ()).unwrap(), 42);
+}

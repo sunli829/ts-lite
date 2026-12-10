@@ -380,6 +380,19 @@ impl Vm {
             init: jitted_at.elapsed(),
         };
         result?;
+        self.run_microtasks()
+    }
+
+    /// Runs the callbacks of settled promises (and those they queue) until
+    /// none are left. [`Vm::load`] does this after the module's top-level
+    /// code; call it after calling into TypeScript (e.g. an `async`
+    /// function) or settling promises from the host.
+    pub fn run_microtasks(&mut self) -> Result<()> {
+        let Some(func) = self.exports.get("__runMicrotasks").map(|e| e.func) else {
+            return Ok(());
+        };
+        let machine = self.machine_mut()?;
+        machine.call(func, &[])?;
         Ok(())
     }
 

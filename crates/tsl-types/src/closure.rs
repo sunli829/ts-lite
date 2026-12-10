@@ -255,6 +255,7 @@ impl Walker {
             | E::Instantiation { expr: x, .. }
             | E::Spread(x) => self.expr(x),
             E::Comma(items) => items.iter().for_each(|x| self.expr(x)),
+            E::Await(x) => self.expr(x),
             E::Yield { arg, .. } => {
                 if let Some(a) = arg {
                     self.expr(a);
@@ -419,7 +420,8 @@ impl Checker<'_> {
         lam: &ast::Lambda,
         expected: Option<Ty>,
     ) -> hir::Expr {
-        match expected.and_then(|t| t.signature()) {
+        // `F | null` (an optional parameter) types the lambda as `F`.
+        match expected.and_then(|t| t.non_null().signature()) {
             Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), Some(r)),
             None => self.check_lambda_with(ctx, lam, None, None),
         }

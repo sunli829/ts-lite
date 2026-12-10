@@ -72,6 +72,19 @@ impl Checker<'_> {
         if e.ty == target || matches!(e.ty, Ty::Error | Ty::Never) || target == Ty::Error {
             return e;
         }
+        // A `void` result where `null` is expected (e.g. `Promise<void>`
+        // holds `null`): evaluated, then `null`.
+        if e.ty == Ty::Void && target == Ty::Null {
+            let span = e.span;
+            return mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(e)],
+                    value: Box::new(mk(ExprKind::Const(Const::Null), Ty::Null, span)),
+                },
+                Ty::Null,
+                span,
+            );
+        }
         if target.is_dynamic() {
             // Any value becomes `any` / `unknown`; primitives are boxed.
             if e.ty.is_dynamic() || e.ty.is_reference() {
@@ -438,6 +451,7 @@ impl Checker<'_> {
             ast::ExprKind::AssignPattern { pattern, value } => {
                 self.check_assign_pattern(ctx, pattern, value, span)
             }
+            ast::ExprKind::Await(x) => self.check_await(ctx, x, span),
             ast::ExprKind::Yield { .. } => {
                 self.error(
                     codes::NOT_IMPLEMENTED,

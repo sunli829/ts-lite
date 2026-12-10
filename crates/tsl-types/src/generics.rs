@@ -618,7 +618,16 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<usize> {
         let decl = self.class_decl(template).clone();
-        let args = self.with_defaults(&decl.type_params, args, &[]);
+        let mut args = self.with_defaults(&decl.type_params, args, &[]);
+        // `Promise<void>` holds `null` (fields and parameters cannot be
+        // `void`).
+        if decl.name.name == "Promise" {
+            for a in &mut args {
+                if *a == Ty::Void {
+                    *a = Ty::Null;
+                }
+            }
+        }
         if let Some(&c) = self.class_instances.get(&(template, args.clone())) {
             return Some(c);
         }

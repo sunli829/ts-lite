@@ -118,6 +118,8 @@ pub struct FnDecl {
     pub exported: bool,
     /// `function*`: `ret` is `Generator<T>`.
     pub generator: bool,
+    /// `async function`: `ret` is `Promise<T>`.
+    pub is_async: bool,
     pub span: Span,
 }
 
@@ -210,6 +212,10 @@ pub struct MethodDecl {
     pub body: Option<Block>,
     pub is_static: bool,
     pub access: Access,
+    /// `*m()`: `ret` is `Generator<T>`.
+    pub generator: bool,
+    /// `async m()`: `ret` is `Promise<T>`.
+    pub is_async: bool,
     pub span: Span,
 }
 
@@ -592,6 +598,8 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: TypeExpr,
     },
+    /// `await promise`
+    Await(Box<Expr>),
     /// `yield value` / `yield* values` (only as a statement).
     Yield {
         arg: Option<Box<Expr>>,

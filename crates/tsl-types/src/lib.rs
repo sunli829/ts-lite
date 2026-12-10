@@ -6,6 +6,7 @@
 //! implicit, numeric literals take their type from context.
 
 mod accessor;
+mod await_lift;
 mod class;
 mod closure;
 mod defaults;
@@ -207,6 +208,12 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
             break;
         }
     }
+    // Without promises there is nothing for the host to run.
+    if !c.classes.iter().any(|k| k.name.starts_with("Promise<")) {
+        for f in c.funcs.iter_mut().filter(|f| f.name == "__runMicrotasks") {
+            f.exported = false;
+        }
+    }
     let mut diags = std::mem::take(&mut c.diags);
     diags.sort();
     // Instances of generics may report the same problem more than once.
@@ -353,6 +360,10 @@ struct Checker<'a> {
     linked_imports: HashSet<(String, String)>,
     /// Types of `for...of` iterables in a generator's first pass.
     gen_iter_types: HashMap<Span, Ty>,
+    /// Types of `await` operands in an async function's first pass.
+    await_types: HashMap<Span, Ty>,
+    /// `await`s whose position was already reported as unsupported.
+    await_reported: Vec<Span>,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -420,6 +431,10 @@ struct FnCtx {
     /// In the first pass over a generator: the type of the values it
     /// yields (see `generator`).
     yield_ty: Option<Ty>,
+    /// In the first pass over an async function.
+    in_async: bool,
+    /// The statement being checked is one where `await` may suspend.
+    await_slot: bool,
 }
 
 impl FnCtx {
@@ -446,6 +461,8 @@ impl FnCtx {
             var_scope: 0,
             var_locals: HashSet::new(),
             yield_ty: None,
+            in_async: false,
+            await_slot: false,
         }
     }
 
@@ -488,6 +505,8 @@ impl<'a> Checker<'a> {
             ts_imports: Vec::new(),
             linked_imports: HashSet::new(),
             gen_iter_types: HashMap::new(),
+            await_types: HashMap::new(),
+            await_reported: Vec::new(),
             bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
@@ -1386,8 +1405,8 @@ impl<'a> Checker<'a> {
     }
 
     fn check_function_body(&mut self, id: FuncId) {
-        if let Some(item) = self.generator_item(id) {
-            let f = self.check_generator(id, item);
+        if let Some((source, mode)) = self.resumable_item(id) {
+            let f = self.check_resumable(id, source, mode);
             self.finish_generator(id, f);
             return;
         }
@@ -1540,6 +1559,7 @@ impl<'a> Checker<'a> {
 
     fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: &ast::Stmt, out: &mut Vec<hir::Stmt>) {
         let labels = std::mem::take(&mut ctx.pending_labels);
+        ctx.await_slot = ctx.in_async && generator::await_slot(stmt);
         match &stmt.kind {
             ast::StmtKind::Let {
                 kind,

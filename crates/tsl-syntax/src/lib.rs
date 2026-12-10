@@ -172,11 +172,11 @@ mod tests {
     #[test]
     fn reports_not_implemented_features() {
         assert_eq!(
-            codes_of("async function f() {}"),
+            codes_of("async function* g(): AsyncGenerator<number> {}"),
             vec![codes::NOT_IMPLEMENTED]
         );
         assert_eq!(
-            codes_of("class A { *g(): Generator<number> {} }"),
+            codes_of("const f = async (): Promise<void> => {};"),
             vec![codes::NOT_IMPLEMENTED]
         );
     }

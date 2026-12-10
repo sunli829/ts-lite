@@ -535,8 +535,8 @@ impl Lowerer {
     }
 
     fn function(&mut self, f: &o::Function<'_>, exported: bool) -> Option<FnDecl> {
-        if f.r#async {
-            self.not_implemented("`async` functions", f.span);
+        if f.r#async && f.generator {
+            self.not_implemented("`async` generators", f.span);
             return None;
         }
         let type_params = self.type_params(f.type_parameters.as_deref())?;
@@ -549,11 +549,37 @@ impl Lowerer {
             return None;
         };
         let params = self.params(&f.params)?;
-        let mut ret = f
+        let ret = f
             .return_type
             .as_ref()
             .and_then(|t| self.type_expr(&t.type_annotation));
-        if f.generator {
+        let ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
+        let body = self.function_body(body);
+        Some(FnDecl {
+            name: self.ident(id.name.as_str(), id.span),
+            type_params,
+            params,
+            ret,
+            body,
+            exported,
+            generator: f.generator,
+            is_async: f.r#async,
+            span: self.span(f.span),
+        })
+    }
+
+    /// The return type of a generator (`Generator<T>`, also written
+    /// `Iterable<T>`, `Iterator<T>` or `IterableIterator<T>`) or async
+    /// function (`Promise<T>`), which must be written.
+    fn resumable_ret(
+        &mut self,
+        ret: Option<TypeExpr>,
+        generator: bool,
+        is_async: bool,
+        span: oxc_span::Span,
+    ) -> Option<Option<TypeExpr>> {
+        let mut ret = ret;
+        if generator {
             // `Generator<T>`, `Iterable<T>`, `Iterator<T>` or
             // `IterableIterator<T>`: all are `Generator<T>`.
             ret = match ret {
@@ -577,23 +603,25 @@ impl Lowerer {
                         codes::IMPLICIT_ANY,
                         "a generator function needs a return type annotation",
                         "write the type of the values it yields, e.g. `: Generator<number>`",
-                        f.span,
+                        span,
                     );
                     return None;
                 }
             };
         }
-        let body = self.function_body(body);
-        Some(FnDecl {
-            name: self.ident(id.name.as_str(), id.span),
-            type_params,
-            params,
-            ret,
-            body,
-            exported,
-            generator: f.generator,
-            span: self.span(f.span),
-        })
+        if is_async
+            && !matches!(&ret, Some(TypeExpr::Generic { name, args, .. })
+                if name.name == "Promise" && args.len() == 1)
+        {
+            self.unsupported(
+                codes::IMPLICIT_ANY,
+                "an `async` function needs a return type annotation",
+                "write the type of its result, e.g. `: Promise<number>` or `: Promise<void>`",
+                span,
+            );
+            return None;
+        }
+        Some(ret)
     }
 
     fn params(&mut self, params: &o::FormalParameters<'_>) -> Option<Vec<Param>> {
@@ -1113,8 +1141,8 @@ impl Lowerer {
                         continue;
                     }
                     let f = &m.value;
-                    if f.generator || f.r#async || m.optional {
-                        self.not_implemented("async, generator or optional methods", m.span);
+                    if (f.generator && f.r#async) || m.optional {
+                        self.not_implemented("async generator or optional methods", m.span);
                         ok = false;
                         continue;
                     }
@@ -1160,6 +1188,11 @@ impl Lowerer {
                                 .return_type
                                 .as_ref()
                                 .and_then(|t| self.type_expr(&t.type_annotation));
+                            let Some(ret) = self.resumable_ret(ret, f.generator, f.r#async, m.span)
+                            else {
+                                ok = false;
+                                continue;
+                            };
                             let is_abstract =
                                 m.r#type == o::MethodDefinitionType::TSAbstractMethodDefinition;
                             let body = match (&f.body, is_abstract) {
@@ -1184,6 +1217,8 @@ impl Lowerer {
                                 body,
                                 is_static: m.r#static,
                                 access: access(m.accessibility),
+                                generator: f.generator,
+                                is_async: f.r#async,
                                 span: self.span(m.span),
                             });
                         }
@@ -2591,6 +2626,7 @@ impl Lowerer {
                 self.not_implemented("regular expressions", r.span);
                 return None;
             }
+            o::Expression::AwaitExpression(a) => ExprKind::Await(self.boxed(&a.argument)?),
             o::Expression::YieldExpression(y) => ExprKind::Yield {
                 arg: match &y.argument {
                     Some(a) => Some(self.boxed(a)?),
