@@ -345,7 +345,7 @@ impl Ctx<'_, '_> {
 
             self.b.switch_to_block(direct);
             let code_ptr = self.b.ins().load(types::I64, mem(), rec, 0);
-            let mut sig = Signature::new(self.m.isa().default_call_conv());
+            let mut sig = Signature::new(crate::INTERNAL_CC);
             sig.params.push(AbiParam::new(types::I64));
             for p in &params {
                 sig.params.push(AbiParam::new(*p));

@@ -125,8 +125,15 @@ pub(crate) fn sig_code(params: &[types::Type], ret: Option<types::Type>) -> u32 
     c
 }
 
-fn signature(call_conv: CallConv, f: &mir::Function) -> Signature {
-    let mut sig = Signature::new(call_conv);
+/// The calling convention between compiled TypeScript functions: System V
+/// on every platform (on Windows it has fewer callee-saved registers than
+/// the platform convention, no XMM ones, and no shadow space). Code called
+/// from Rust (trampolines) and Rust helpers use the platform convention.
+pub(crate) const INTERNAL_CC: CallConv = CallConv::SystemV;
+
+/// The signature of a compiled function ([`INTERNAL_CC`]).
+fn signature(_platform: CallConv, f: &mir::Function) -> Signature {
+    let mut sig = Signature::new(INTERNAL_CC);
     sig.params.push(AbiParam::new(types::I64));
     for &p in &f.params {
         sig.params
