@@ -536,12 +536,55 @@ impl Lowerer {
                         optional: p.optional,
                     });
                 }
-                o::TSSignature::TSMethodSignature(m) => {
-                    if m.optional || m.kind != o::TSMethodSignatureKind::Method {
-                        self.not_implemented(
-                            "optional, getter or setter method signatures",
+                // `get x(): T` / `set x(v: T)` describe a property; it is
+                // read-only unless there is a setter.
+                o::TSSignature::TSMethodSignature(m)
+                    if m.kind != o::TSMethodSignatureKind::Method =>
+                {
+                    let name = self.property_key(&m.key)?;
+                    let getter = m.kind == o::TSMethodSignatureKind::Get;
+                    let ty = if getter {
+                        m.return_type.as_ref().map(|t| &t.type_annotation)
+                    } else {
+                        m.params
+                            .items
+                            .first()
+                            .and_then(|p| p.type_annotation.as_ref())
+                            .map(|t| &t.type_annotation)
+                    };
+                    let Some(ty) = ty else {
+                        self.unsupported(
+                            codes::IMPLICIT_ANY,
+                            "an accessor signature needs a type annotation",
+                            "implicit `any` is not supported; write the type",
                             m.span,
                         );
+                        return None;
+                    };
+                    let ty = self.type_expr(ty)?;
+                    let existing = out.iter_mut().find_map(|s| match s {
+                        MemberSig::Property {
+                            name: n, readonly, ..
+                        } if n.name == name.name => Some(readonly),
+                        _ => None,
+                    });
+                    match existing {
+                        Some(readonly) => {
+                            if !getter {
+                                *readonly = false;
+                            }
+                        }
+                        None => out.push(MemberSig::Property {
+                            name,
+                            ty,
+                            readonly: getter,
+                            optional: false,
+                        }),
+                    }
+                }
+                o::TSSignature::TSMethodSignature(m) => {
+                    if m.optional {
+                        self.not_implemented("optional method signatures", m.span);
                         return None;
                     }
                     let name = self.property_key(&m.key)?;
@@ -632,6 +675,7 @@ impl Lowerer {
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         let mut ctor = None;
+        let mut static_blocks = Vec::new();
         let mut ok = true;
         for el in &c.body.body {
             match el {
@@ -705,10 +749,6 @@ impl Lowerer {
                         continue;
                     }
                     match m.kind {
-                        o::MethodDefinitionKind::Get | o::MethodDefinitionKind::Set => {
-                            self.not_implemented("getters and setters", m.span);
-                            ok = false;
-                        }
                         o::MethodDefinitionKind::Constructor => {
                             let Some(params) = self.params_with_properties(&f.params, true) else {
                                 ok = false;
@@ -727,11 +767,21 @@ impl Lowerer {
                                 span: self.span(m.span),
                             });
                         }
-                        o::MethodDefinitionKind::Method => {
-                            let Some(name) = self.property_key(&m.key) else {
+                        kind => {
+                            let Some(mut name) = self.property_key(&m.key) else {
                                 ok = false;
                                 continue;
                             };
+                            // Accessors are methods named `get#x` / `set#x`.
+                            match kind {
+                                o::MethodDefinitionKind::Get => {
+                                    name.name = format!("get#{}", name.name)
+                                }
+                                o::MethodDefinitionKind::Set => {
+                                    name.name = format!("set#{}", name.name)
+                                }
+                                _ => {}
+                            }
                             let Some(params) = self.params(&f.params) else {
                                 ok = false;
                                 continue;
@@ -770,12 +820,62 @@ impl Lowerer {
                     }
                 }
                 o::ClassElement::StaticBlock(b) => {
-                    self.not_implemented("static blocks", b.span);
-                    ok = false;
+                    let mut stmts = Vec::new();
+                    for s in &b.body {
+                        self.stmt_into(s, &mut stmts);
+                    }
+                    let block = Block {
+                        stmts,
+                        span: self.span(b.span),
+                    };
+                    static_blocks.push((fields.len(), block));
                 }
+                // `accessor x = v` behaves like a plain field.
                 o::ClassElement::AccessorProperty(a) => {
-                    self.not_implemented("`accessor` properties", a.span);
-                    ok = false;
+                    if let Some(d) = a.decorators.first() {
+                        self.unsupported(
+                            codes::DECORATOR,
+                            "decorators are not supported",
+                            "call a wrapper function explicitly instead",
+                            d.span,
+                        );
+                        ok = false;
+                        continue;
+                    }
+                    if a.r#type == o::AccessorPropertyType::TSAbstractAccessorProperty {
+                        self.not_implemented("abstract properties", a.span);
+                        ok = false;
+                        continue;
+                    }
+                    let Some(name) = self.property_key(&a.key) else {
+                        ok = false;
+                        continue;
+                    };
+                    let ty = a
+                        .type_annotation
+                        .as_ref()
+                        .and_then(|t| self.type_expr(&t.type_annotation));
+                    let init = match &a.value {
+                        Some(v) => match self.expr(v) {
+                            Some(e) => Some(e),
+                            None => {
+                                ok = false;
+                                continue;
+                            }
+                        },
+                        None => None,
+                    };
+                    fields.push(FieldDecl {
+                        name,
+                        ty,
+                        init,
+                        is_static: a.r#static,
+                        readonly: false,
+                        optional: false,
+                        definite: a.definite,
+                        access: access(a.accessibility),
+                        span: self.span(a.span),
+                    });
                 }
                 o::ClassElement::TSIndexSignature(s) => {
                     self.not_implemented("index signatures", s.span);
@@ -795,6 +895,7 @@ impl Lowerer {
             fields,
             methods,
             ctor,
+            static_blocks,
             exported,
             span: self.span(c.span),
         })

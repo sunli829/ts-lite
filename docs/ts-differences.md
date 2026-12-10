@@ -18,7 +18,7 @@
 | `new Function(...)` | TSL1003 | 同上 |
 | `arguments` | TSL1004 | 剩余参数（`...args: T[]`，🚧 尚未实现） |
 | 装饰器 | TSL1006 | 显式调用包装函数 |
-| `Proxy`、`Reflect`、`Object.defineProperty` | TSL1007 | getter/setter（🚧）或显式包装类 |
+| `Proxy`、`Reflect`、`Object.defineProperty` | TSL1007 | getter/setter 或显式包装类 |
 | 隐式 `any`（参数、属性未标注类型） | TSL1008 | 写出类型 |
 | 运行时修改原型（`X.prototype.y = ...`、`Object.setPrototypeOf`、`__proto__`） | TSL1010 | 继承、组合，或函数类型的字段 |
 | `with` | （语法错误） | — |
@@ -32,7 +32,7 @@
 |------|----------|
 | 声明 | 在声明之前使用 `var` 变量（提升）；没有类型标注也没有初始值的 `let x;`；`enum`；`namespace`；类表达式、块内或函数内的类声明；`import` 只支持从宿主模块具名导入（`import { a, b as c } from "host:x"`），不支持 TS 文件之间的导入、默认导入、命名空间导入、`import type` 与只有副作用的导入（每个 VM 只加载一个模块）；`export { ... }` 列表；`export default` |
 | 函数 | 箭头函数与嵌套函数的默认参数与剩余参数（函数类型中的可选参数与剩余参数）；默认值之后的必选参数；展开实参只能作为剩余参数的唯一实参；生成器；`async` / `await` |
-| 类 | getter / setter；把方法当作值（`obj.method` 不调用）；`accessor`、静态块、索引签名 |
+| 类 | 索引签名；把泛型方法当作值；用 getter / setter 实现接口或对象类型中的属性（实现类需要同名字段）；对象字面量中的 getter / setter；类表达式与嵌套类 |
 | 类型 | `any` 转为接口 / 函数类型，经 `any` 给类实例新增属性、对非 `any` 对象使用 `delete`、对字符串下标、写引用元素的数组（M4 中逐步实现）；字面量类型与可辨识联合；元组；`keyof`、`typeof` 类型查询、映射类型、条件类型、模板字面量类型；交叉类型 |
 | 表达式 | 解构字典或 `any` 的剩余属性、计算属性名的模式；展开字典或 `any` 到对象字面量；参数中的展开只支持作为剩余参数的唯一实参；对 `any` 与数组的 `for...in`；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in`；对象字面量中的方法与计算属性名；`new` 非类名的表达式 |
 | 其他 | `bigint`、`symbol`、正则表达式；标准库（`Map`、`Set`、`Math` 的大部分、`JSON`、`Object.keys`、字符串与数组的方法等，见 `design.md` 8.2） |

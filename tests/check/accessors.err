@@ -1,0 +1,35 @@
+error[TSL3003]: `x` is declared both as an accessor and as a field or method
+  --> accessors.ts:10:7
+   |
+10 |   get x(): number {
+   |       ^
+
+error[TSL3001]: cannot assign to `onlyGet` because it is read-only
+  --> accessors.ts:18:3
+   |
+18 | a.onlyGet = 3;
+   |   ^^^^^^^
+
+error[TSL3001]: cannot assign to `onlyGet` because it is read-only
+  --> accessors.ts:19:3
+   |
+19 | a.onlyGet++;
+   |   ^^^^^^^
+
+error[TSL2010]: property `onlySet` has a setter but no getter
+  --> accessors.ts:20:13
+   |
+20 | const v = a.onlySet;
+   |             ^^^^^^^
+
+error[TSL0900]: using a generic method as a value is not implemented yet
+  --> accessors.ts:21:13
+   |
+21 | const p = a.pick;
+   |             ^^^^
+
+error[TSL2001]: expected `string`, found `number`
+  --> accessors.ts:22:19
+   |
+22 | const s: string = a.onlyGet;
+   |                   ^^^^^^^^^

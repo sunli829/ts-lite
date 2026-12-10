@@ -148,6 +148,9 @@ pub struct ClassDecl {
     pub fields: Vec<FieldDecl>,
     pub methods: Vec<MethodDecl>,
     pub ctor: Option<CtorDecl>,
+    /// `static { ... }` blocks, each with the number of fields declared
+    /// before it (static initialization runs in declaration order).
+    pub static_blocks: Vec<(usize, Block)>,
     pub exported: bool,
     pub span: Span,
 }

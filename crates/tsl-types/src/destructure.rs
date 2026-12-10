@@ -23,22 +23,22 @@ pub(crate) enum Mode {
     Assign,
 }
 
-fn e(kind: ast::ExprKind, span: Span) -> ast::Expr {
+pub(crate) fn e(kind: ast::ExprKind, span: Span) -> ast::Expr {
     ast::Expr { kind, span }
 }
 
-fn ident(name: &str, span: Span) -> ast::Ident {
+pub(crate) fn ident(name: &str, span: Span) -> ast::Ident {
     ast::Ident {
         name: name.to_string(),
         span,
     }
 }
 
-fn name_expr(name: &str, span: Span) -> ast::Expr {
+pub(crate) fn name_expr(name: &str, span: Span) -> ast::Expr {
     e(ast::ExprKind::Ident(ident(name, span)), span)
 }
 
-fn number(n: usize, span: Span) -> ast::Expr {
+pub(crate) fn number(n: usize, span: Span) -> ast::Expr {
     e(
         ast::ExprKind::Number {
             value: n as f64,
@@ -48,7 +48,7 @@ fn number(n: usize, span: Span) -> ast::Expr {
     )
 }
 
-fn member(object: &ast::Expr, name: &str, span: Span) -> ast::Expr {
+pub(crate) fn member(object: &ast::Expr, name: &str, span: Span) -> ast::Expr {
     e(
         ast::ExprKind::Member {
             object: Box::new(object.clone()),

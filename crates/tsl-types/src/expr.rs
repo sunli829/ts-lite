@@ -4,7 +4,12 @@ use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Place, Ty, UnOp};
 use tsl_syntax::ast;
 
-use crate::{class::StaticMember, narrow::NKey, Binding, Checker, FnCtx};
+use crate::{
+    accessor::{getter, Write},
+    class::StaticMember,
+    narrow::NKey,
+    Binding, Checker, FnCtx,
+};
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
@@ -362,26 +367,7 @@ impl Checker<'_> {
                 self.assign(ctx, *op, target, value, span)
             }
             ast::ExprKind::Update { op, prefix, target } => {
-                let Some((place, ty)) = self.place(ctx, target) else {
-                    return error_expr(span);
-                };
-                if !ty.is_numeric() && ty != Ty::Error {
-                    self.error(
-                        codes::BAD_OPERANDS,
-                        format!("`++`/`--` needs a numeric variable, found `{ty}`"),
-                        target.span,
-                    );
-                    return error_expr(span);
-                }
-                mk(
-                    ExprKind::Update {
-                        place,
-                        increment: *op == ast::UpdateOp::Inc,
-                        prefix: *prefix,
-                    },
-                    ty,
-                    span,
-                )
+                self.update(ctx, target, *op == ast::UpdateOp::Inc, *prefix, span)
             }
             ast::ExprKind::Call {
                 optional,
@@ -1614,6 +1600,41 @@ impl Checker<'_> {
         self.diags.push(d);
     }
 
+    /// `x++`, `--x`, ...
+    pub(crate) fn update(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: &ast::Expr,
+        increment: bool,
+        prefix: bool,
+        span: Span,
+    ) -> hir::Expr {
+        let write = Write::Update { increment, prefix };
+        if let Some(e) = self.accessor_write(ctx, target, write, span) {
+            return e;
+        }
+        let Some((place, ty)) = self.place(ctx, target) else {
+            return error_expr(span);
+        };
+        if !ty.is_numeric() && ty != Ty::Error {
+            self.error(
+                codes::BAD_OPERANDS,
+                format!("`++`/`--` needs a numeric variable, found `{ty}`"),
+                target.span,
+            );
+            return error_expr(span);
+        }
+        mk(
+            ExprKind::Update {
+                place,
+                increment,
+                prefix,
+            },
+            ty,
+            span,
+        )
+    }
+
     /// Resolves an assignable name.
     fn place(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> Option<(Place, Ty)> {
         if let ast::ExprKind::Index { optional: true, .. }
@@ -1738,7 +1759,7 @@ impl Checker<'_> {
         );
     }
 
-    fn assign(
+    pub(crate) fn assign(
         &mut self,
         ctx: &mut FnCtx,
         op: Option<ast::BinaryOp>,
@@ -1746,6 +1767,9 @@ impl Checker<'_> {
         value: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
+        if let Some(e) = self.accessor_write(ctx, target, Write::Assign(op, value), span) {
+            return e;
+        }
         // `d[k] = value` / `d.k = value` on a dictionary.
         if op.is_none() {
             let parts = match &target.kind {
@@ -2501,10 +2525,21 @@ impl Checker<'_> {
                 span,
             );
         }
-        if self.classes[class].method(&property.name).is_some() {
+        if self.has_accessor(class, &property.name) {
+            return self.getter_read(ctx, obj, class, property, span);
+        }
+        if let Some(m) = self.classes[class].method(&property.name).cloned() {
+            self.check_access(ctx, m.access, m.owner, &property.name, property.span);
+            return self.bound_method(obj, class, &m, span);
+        }
+        if self.classes[class]
+            .generic_methods
+            .iter()
+            .any(|g| g.name == property.name)
+        {
             self.error(
                 codes::NOT_IMPLEMENTED,
-                "using a method as a value is not implemented yet",
+                "using a generic method as a value is not implemented yet",
                 property.span,
             );
         } else {
@@ -2554,13 +2589,39 @@ impl Checker<'_> {
                     }
                 }
             }
-            Some(StaticMember::Method { .. }) => {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    "using a method as a value is not implemented yet",
-                    property.span,
-                );
-                error_expr(span)
+            Some(StaticMember::Method {
+                func,
+                access,
+                owner,
+            }) => {
+                self.check_access(ctx, access, owner, &property.name, property.span);
+                self.function_value(Binding::Func(func), span)
+            }
+            None if self.classes[c]
+                .statics
+                .contains_key(&getter(&property.name)) =>
+            {
+                let Some(StaticMember::Method {
+                    func,
+                    access,
+                    owner,
+                }) = self.classes[c]
+                    .statics
+                    .get(&getter(&property.name))
+                    .copied()
+                else {
+                    return Some(error_expr(span));
+                };
+                self.check_access(ctx, access, owner, &property.name, property.span);
+                let ret = self.method_ret(func, span);
+                mk(
+                    ExprKind::Call {
+                        func,
+                        args: Vec::new(),
+                    },
+                    ret,
+                    span,
+                )
             }
             None => {
                 self.error(
@@ -2656,7 +2717,7 @@ impl Checker<'_> {
         ))
     }
 
-    fn readonly(&mut self, property: &ast::Ident) {
+    pub(crate) fn readonly(&mut self, property: &ast::Ident) {
         self.error(
             codes::ASSIGN_CONST,
             format!(
@@ -2667,14 +2728,14 @@ impl Checker<'_> {
         );
     }
 
-    fn method_ret(&mut self, func: hir::FuncId, span: Span) -> Ty {
+    pub(crate) fn method_ret(&mut self, func: hir::FuncId, span: Span) -> Ty {
         if self.funcs[func.0 as usize].ret.is_none() {
             self.ensure_checked(func, Some(span));
         }
         self.funcs[func.0 as usize].ret.unwrap_or(Ty::Error)
     }
 
-    fn instance_call(
+    pub(crate) fn instance_call(
         &mut self,
         ctx: &mut FnCtx,
         obj: hir::Expr,
@@ -2684,7 +2745,9 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let Some(m) = self.classes[class].method(&method.name).cloned() else {
-            if self.classes[class].field(&method.name).is_some() {
+            if self.classes[class].field(&method.name).is_some()
+                || self.has_accessor(class, &method.name)
+            {
                 let value = self.field_read(ctx, obj, class, method, span);
                 return self.call_value(ctx, value, args, span);
             }

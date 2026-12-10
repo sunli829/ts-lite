@@ -5,6 +5,7 @@
 //! integer types are built in, only lossless numeric conversions are
 //! implicit, numeric literals take their type from context.
 
+mod accessor;
 mod class;
 mod closure;
 mod defaults;
@@ -326,6 +327,9 @@ struct Checker<'a> {
     default_fillers: HashMap<(FuncId, usize, FuncId), FuncId>,
     /// Counter for the names of temporaries (see `destructure`).
     temps: u32,
+    /// Names of all accessor properties (`get x()` / `set x(v)`).
+    accessor_names: HashSet<String>,
+    bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
     method_instances: HashMap<(usize, usize, Vec<Ty>), FuncId>,
@@ -447,6 +451,8 @@ impl<'a> Checker<'a> {
             fn_instances: HashMap::new(),
             default_fillers: HashMap::new(),
             temps: 0,
+            accessor_names: HashSet::new(),
+            bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
             iface_instances: HashMap::new(),
@@ -888,7 +894,11 @@ impl<'a> Checker<'a> {
         let Some(Binding::Class(idx)) = self.module_scope.get(&c.name.name).copied() else {
             return;
         };
-        for f in c.fields.iter().filter(|f| f.is_static) {
+        for (i, f) in c.fields.iter().enumerate() {
+            self.static_blocks(ctx, idx, c, i..i + 1, body);
+            if !f.is_static {
+                continue;
+            }
             let Some(class::StaticMember::Field { global, .. }) =
                 self.classes[idx].statics.get(&f.name.name).copied()
             else {
@@ -919,6 +929,30 @@ impl<'a> Checker<'a> {
                 global,
                 init: value,
             });
+        }
+        self.static_blocks(ctx, idx, c, c.fields.len()..usize::MAX, body);
+    }
+
+    /// The `static { ... }` blocks of `c` placed before a field in `at`.
+    fn static_blocks(
+        &mut self,
+        ctx: &mut FnCtx,
+        idx: usize,
+        c: &ast::ClassDecl,
+        at: std::ops::Range<usize>,
+        body: &mut Vec<hir::Stmt>,
+    ) {
+        for (pos, block) in &c.static_blocks {
+            if !at.contains(pos) {
+                continue;
+            }
+            let saved = ctx.class_scope.replace(idx);
+            let s = ast::Stmt {
+                kind: ast::StmtKind::Block(block.clone()),
+                span: block.span,
+            };
+            self.check_stmt(ctx, &s, body);
+            ctx.class_scope = saved;
         }
     }
 

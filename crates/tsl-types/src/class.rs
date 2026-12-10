@@ -144,6 +144,26 @@ impl Checker<'_> {
             filler_slots: Vec::new(),
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
+        for m in &c.methods {
+            let Some(name) = m
+                .name
+                .name
+                .strip_prefix("get#")
+                .or_else(|| m.name.name.strip_prefix("set#"))
+            else {
+                continue;
+            };
+            self.accessor_names.insert(name.to_string());
+            let clash = c.fields.iter().any(|f| f.name.name == name)
+                || c.methods.iter().any(|o| o.name.name == name);
+            if clash {
+                self.error(
+                    codes::DUPLICATE,
+                    format!("`{name}` is declared both as an accessor and as a field or method"),
+                    m.name.span,
+                );
+            }
+        }
     }
 
     /// The static members of a generic class: shared by all its instances
