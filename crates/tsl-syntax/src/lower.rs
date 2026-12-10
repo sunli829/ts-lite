@@ -637,11 +637,12 @@ impl Lowerer {
                         ok = false;
                         continue;
                     }
-                    if p.definite || p.declare {
-                        self.not_implemented("definite or declared fields", p.span);
+                    if p.declare && p.value.is_some() {
+                        self.not_implemented("declared fields with an initializer", p.span);
                         ok = false;
                         continue;
                     }
+                    let definite = p.definite || p.declare;
                     let Some(name) = self.property_key(&p.key) else {
                         ok = false;
                         continue;
@@ -667,6 +668,7 @@ impl Lowerer {
                         is_static: p.r#static,
                         readonly: p.readonly,
                         optional: p.optional,
+                        definite,
                         access: access(p.accessibility),
                         span: self.span(p.span),
                     });
@@ -1057,8 +1059,25 @@ impl Lowerer {
                 return;
             }
             o::Statement::SwitchStatement(s) => {
-                self.not_implemented("`switch` statements", s.span);
-                return;
+                let Some(disc) = self.expr(&s.discriminant) else {
+                    return;
+                };
+                let mut cases = Vec::new();
+                for c in &s.cases {
+                    let test = match &c.test {
+                        Some(t) => match self.expr(t) {
+                            Some(e) => Some(e),
+                            None => return,
+                        },
+                        None => None,
+                    };
+                    let mut body = Vec::new();
+                    for st in &c.consequent {
+                        self.stmt_into(st, &mut body);
+                    }
+                    cases.push(SwitchCase { test, body });
+                }
+                StmtKind::Switch { disc, cases }
             }
             o::Statement::ThrowStatement(s) => match self.expr(&s.argument) {
                 Some(e) => StmtKind::Throw(e),
@@ -1140,8 +1159,37 @@ impl Lowerer {
                 }
             }
             o::Statement::ForInStatement(s) => {
-                self.not_implemented("`for...in` loops", s.span);
-                return;
+                let o::ForStatementLeft::VariableDeclaration(d) = &s.left else {
+                    self.not_implemented("`for...in` without a declaration", s.span);
+                    return;
+                };
+                let kind = match d.kind {
+                    o::VariableDeclarationKind::Let => LetKind::Let,
+                    o::VariableDeclarationKind::Const => LetKind::Const,
+                    o::VariableDeclarationKind::Var => LetKind::Var,
+                    _ => {
+                        self.not_implemented("this `for...in` declaration", d.span);
+                        return;
+                    }
+                };
+                let [decl] = d.declarations.as_slice() else {
+                    self.not_implemented("several declarations in `for...in`", d.span);
+                    return;
+                };
+                let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
+                    self.not_implemented("destructuring in `for...in`", decl.span);
+                    return;
+                };
+                let (Some(object), Some(body)) = (self.expr(&s.right), self.stmt_boxed(&s.body))
+                else {
+                    return;
+                };
+                StmtKind::ForIn {
+                    kind,
+                    name: self.ident(id.name.as_str(), id.span),
+                    object,
+                    body,
+                }
             }
             other => {
                 self.not_implemented("this statement", other.span());
@@ -1183,10 +1231,7 @@ impl Lowerer {
         let kind = match d.kind {
             o::VariableDeclarationKind::Let => LetKind::Let,
             o::VariableDeclarationKind::Const => LetKind::Const,
-            o::VariableDeclarationKind::Var => {
-                self.not_implemented("`var` declarations", d.span);
-                return;
-            }
+            o::VariableDeclarationKind::Var => LetKind::Var,
             _ => {
                 self.not_implemented("`using` declarations", d.span);
                 return;
@@ -1294,10 +1339,7 @@ impl Lowerer {
                     o::UnaryOperator::LogicalNot => UnaryOp::Not,
                     o::UnaryOperator::BitwiseNot => UnaryOp::BitNot,
                     o::UnaryOperator::Typeof => UnaryOp::TypeOf,
-                    o::UnaryOperator::Void => {
-                        self.not_implemented("`void` expressions", u.span);
-                        return None;
-                    }
+                    o::UnaryOperator::Void => UnaryOp::Void,
                     o::UnaryOperator::Delete => UnaryOp::Delete,
                 };
                 ExprKind::Unary {
@@ -1612,6 +1654,13 @@ impl Lowerer {
             o::Expression::RegExpLiteral(r) => {
                 self.not_implemented("regular expressions", r.span);
                 return None;
+            }
+            o::Expression::SequenceExpression(q) => {
+                let mut items = Vec::new();
+                for e in &q.expressions {
+                    items.push(self.expr(e)?);
+                }
+                ExprKind::Comma(items)
             }
             o::Expression::TSInstantiationExpression(i) => ExprKind::Instantiation {
                 expr: self.boxed(&i.expression)?,

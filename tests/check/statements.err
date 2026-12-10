@@ -1,0 +1,29 @@
+error[TSL3005]: `x` is used before being assigned
+ --> statements.ts:6:10
+  |
+6 |   return x;
+  |          ^
+
+error[TSL3005]: `y` is used before being assigned
+  --> statements.ts:13:10
+   |
+13 |   return y;
+   |          ^
+
+error[TSL2012]: `z` needs a type annotation or a value
+  --> statements.ts:15:5
+   |
+15 | let z;
+   |     ^
+
+error[TSL0900]: `for...in` over `number` is not implemented yet
+  --> statements.ts:16:17
+   |
+16 | for (const k in 5) {
+   |                 ^
+
+error[TSL3004]: `break` outside of a loop
+  --> statements.ts:18:1
+   |
+18 | break;
+   | ^^^^^^

@@ -21,6 +21,10 @@ pub(crate) enum NKey {
     Global(hir::GlobalId),
     /// `local.field` or `this.field` (`None` is `this`).
     Field(Option<LocalId>, String),
+    /// A local declared without a value that may not be assigned yet (the
+    /// type is unused). Unlike facts, these survive a merge if either
+    /// branch has them.
+    Unassigned(LocalId),
 }
 
 pub(crate) type Facts = Vec<(NKey, Ty)>;
@@ -145,7 +149,7 @@ impl Checker<'_> {
         ctx.narrow.retain(|k, _| match k {
             NKey::Local(x) => *x != l,
             NKey::Field(Some(x), _) => *x != l,
-            NKey::Field(None, _) | NKey::Global(_) => true,
+            NKey::Field(None, _) | NKey::Global(_) | NKey::Unassigned(_) => true,
         });
     }
 
@@ -170,13 +174,23 @@ impl Checker<'_> {
             (Some(a), None) => a,
             (None, Some(b)) => b,
             (None, None) => HashMap::new(),
-            (Some(a), Some(b)) => a
-                .into_iter()
-                .filter_map(|(k, t)| {
-                    let u = *b.get(&k)?;
-                    Some((k, Ty::union([t, u])))
-                })
-                .collect(),
+            (Some(a), Some(b)) => {
+                let unassigned: Vec<(NKey, Ty)> = a
+                    .iter()
+                    .chain(b.iter())
+                    .filter(|(k, _)| matches!(k, NKey::Unassigned(_)))
+                    .map(|(k, t)| (k.clone(), *t))
+                    .collect();
+                let mut m: HashMap<NKey, Ty> = a
+                    .into_iter()
+                    .filter_map(|(k, t)| {
+                        let u = *b.get(&k)?;
+                        Some((k, Ty::union([t, u])))
+                    })
+                    .collect();
+                m.extend(unassigned);
+                m
+            }
         }
     }
 
@@ -634,7 +648,10 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
             E::Array(items) => items.iter().for_each(|x| expr(x, l, f)),
             E::Object(props) => props.iter().for_each(|(_, x)| expr(x, l, f)),
             E::New { args, .. } => args.iter().for_each(|x| expr(x, l, f)),
-            E::InstanceOf { expr: x, .. } => expr(x, l, f),
+            E::InstanceOf { expr: x, .. } | E::Spread(x) | E::Instantiation { expr: x, .. } => {
+                expr(x, l, f)
+            }
+            E::Comma(items) => items.iter().for_each(|x| expr(x, l, f)),
             _ => {}
         }
     }
@@ -673,6 +690,19 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
             S::ForOf { iterable, body, .. } => {
                 expr(iterable, l, f);
                 stmt(body, l, f);
+            }
+            S::ForIn { object, body, .. } => {
+                expr(object, l, f);
+                stmt(body, l, f);
+            }
+            S::Switch { disc, cases } => {
+                expr(disc, l, f);
+                for c in cases {
+                    if let Some(t) = &c.test {
+                        expr(t, l, f);
+                    }
+                    c.body.iter().for_each(|x| stmt(x, l, f));
+                }
             }
             S::Block(b) => b.stmts.iter().for_each(|x| stmt(x, l, f)),
             S::Labeled { body, .. } => stmt(body, l, f),

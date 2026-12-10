@@ -211,6 +211,7 @@ impl Checker<'_> {
                 name: format!("{}.{}", decl.name.name, f.name.name),
                 ty,
                 span: f.span,
+                maybe_unset: false,
             });
             if self.classes[idx].statics.contains_key(&f.name.name) {
                 self.error(
@@ -582,6 +583,7 @@ impl Checker<'_> {
                 name: format!("{}.{}", decl.name.name, f.name.name),
                 ty,
                 span: f.span,
+                maybe_unset: false,
             });
             if self.classes[idx].statics.contains_key(&f.name.name) {
                 self.error(
@@ -1063,6 +1065,10 @@ impl Checker<'_> {
                 && f.init.is_none()
                 && !f.ty.is_nullable()
                 && !assigned.contains(&f.name)
+                && !decl
+                    .fields
+                    .iter()
+                    .any(|d| d.name.name == f.name && d.definite)
             {
                 self.diags.push(
                     Diagnostic::error(

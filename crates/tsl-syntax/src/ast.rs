@@ -161,6 +161,8 @@ pub struct FieldDecl {
     pub readonly: bool,
     /// `x?: T`: the field may be left `null`.
     pub optional: bool,
+    /// `x!: T` (or `declare x: T`): not checked for initialization.
+    pub definite: bool,
     pub access: Access,
     pub span: Span,
 }
@@ -256,6 +258,15 @@ pub struct Block {
 pub enum LetKind {
     Let,
     Const,
+    /// `var`: scoped to the function (or module), like `let` otherwise.
+    Var,
+}
+
+/// A clause of a `switch` statement (`test` is `None` for `default`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchCase {
+    pub test: Option<Expr>,
+    pub body: Vec<Stmt>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -308,6 +319,18 @@ pub enum StmtKind {
         catch: Option<CatchClause>,
         finally: Option<Block>,
     },
+    /// `switch (disc) { case ...: ... }`
+    Switch {
+        disc: Expr,
+        cases: Vec<SwitchCase>,
+    },
+    /// `for (const name in object) body`
+    ForIn {
+        kind: LetKind,
+        name: Ident,
+        object: Expr,
+        body: Box<Stmt>,
+    },
     /// `for (const name of iterable) body`
     ForOf {
         kind: LetKind,
@@ -333,6 +356,8 @@ pub enum UnaryOp {
     TypeOf,
     /// `delete obj.p`
     Delete,
+    /// `void expr`: evaluates it, the value is `undefined` (`null`).
+    Void,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,6 +445,8 @@ pub enum UpdateOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
+    /// `a, b, c`: evaluates all, the value of the last.
+    Comma(Vec<Expr>),
     /// `...expr` in arguments (and array literals).
     Spread(Box<Expr>),
     /// `f<T>`: a generic function with explicit type arguments, as a value.

@@ -225,6 +225,23 @@ impl Checker<'_> {
                 }
                 self.ident(ctx, id)
             }
+            ast::ExprKind::Comma(items) => {
+                let (last, init) = items.split_last().expect("a comma expression");
+                let stmts = init
+                    .iter()
+                    .map(|x| hir::Stmt::Expr(self.check_expr(ctx, x, None)))
+                    .collect();
+                let value = self.check_expr(ctx, last, expected);
+                let ty = value.ty;
+                mk(
+                    ExprKind::Seq {
+                        stmts,
+                        value: Box::new(value),
+                    },
+                    ty,
+                    span,
+                )
+            }
             ast::ExprKind::Spread(_) => {
                 self.error(
                     codes::NOT_IMPLEMENTED,
@@ -697,6 +714,13 @@ impl Checker<'_> {
             Some(Binding::Local { id: local, .. }) => {
                 let ty = ctx.locals[local.0 as usize].ty;
                 let e = mk(ExprKind::Load(Place::Local(local)), ty, span);
+                if ctx.narrow.contains_key(&NKey::Unassigned(local)) {
+                    self.error(
+                        codes::UNINITIALIZED,
+                        format!("`{}` is used before being assigned", id.name),
+                        span,
+                    );
+                }
                 match self.narrowed(ctx, &NKey::Local(local)) {
                     Some(t) if !ctx.locals[local.0 as usize].boxed => self.narrow_expr(e, t),
                     _ => e,
@@ -729,7 +753,10 @@ impl Checker<'_> {
                 }
                 match self.globals[global.0 as usize].ty {
                     Some(ty) => {
-                        let e = mk(ExprKind::Load(Place::Global(global)), ty, span);
+                        let mut e = mk(ExprKind::Load(Place::Global(global)), ty, span);
+                        if self.globals[global.0 as usize].maybe_unset {
+                            e = mk(ExprKind::NonNull(Box::new(e)), ty, span);
+                        }
                         match self.narrowed(ctx, &NKey::Global(global)) {
                             Some(t) => self.narrow_expr(e, t),
                             None => e,
@@ -799,6 +826,17 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         match op {
+            ast::UnaryOp::Void => {
+                let x = self.check_expr(ctx, expr, None);
+                mk(
+                    ExprKind::Seq {
+                        stmts: vec![hir::Stmt::Expr(x)],
+                        value: Box::new(mk(ExprKind::Const(hir::Const::Null), Ty::Null, span)),
+                    },
+                    Ty::Null,
+                    span,
+                )
+            }
             ast::UnaryOp::TypeOf => {
                 let x = self.check_expr(ctx, expr, None);
                 self.type_of(x, span)
@@ -861,6 +899,38 @@ impl Checker<'_> {
                     }
                     if obj.ty == Ty::Error {
                         return error_expr(span);
+                    }
+                    // An optional (nullable) field is set to `null`.
+                    let nullable_field = self.class_index(obj.ty).is_some_and(|c| {
+                        self.classes[c]
+                            .field(&property.name)
+                            .is_some_and(|(_, f)| f.ty.is_nullable())
+                    });
+                    if nullable_field {
+                        let assign = ast::Expr {
+                            kind: ast::ExprKind::Assign {
+                                op: None,
+                                target: Box::new(expr.clone()),
+                                value: Box::new(ast::Expr {
+                                    kind: ast::ExprKind::Null,
+                                    span,
+                                }),
+                            },
+                            span,
+                        };
+                        let a = self.check_expr(ctx, &assign, None);
+                        return mk(
+                            ExprKind::Seq {
+                                stmts: vec![hir::Stmt::Expr(a)],
+                                value: Box::new(mk(
+                                    ExprKind::Const(hir::Const::Bool(true)),
+                                    Ty::Bool,
+                                    span,
+                                )),
+                            },
+                            Ty::Bool,
+                            span,
+                        );
                     }
                 }
                 self.diags.push(
@@ -1063,6 +1133,36 @@ impl Checker<'_> {
         if op == ast::BinaryOp::In {
             let key = self.check_expr_coerce(ctx, lhs, Ty::Str);
             let dict = self.check_expr(ctx, rhs, None);
+            // A literal key on a statically known object: decided now.
+            if let (ast::ExprKind::Str(k), false) = (&lhs.kind, dict.ty.dict_value().is_some()) {
+                let found = if let Some(c) = self.class_index(dict.ty) {
+                    Some(
+                        self.classes[c].field(k).is_some()
+                            || self.classes[c].method(k).is_some()
+                            || self.classes[c].generic_methods.iter().any(|g| &g.name == k),
+                    )
+                } else {
+                    self.members_of(dict.ty).map(|m| {
+                        m.fields.iter().any(|f| &f.0 == k)
+                            || m.methods.iter().any(|f| &f.0 == k)
+                            || m.generic.iter().any(|f| &f.0 == k)
+                    })
+                };
+                if let Some(found) = found {
+                    return mk(
+                        ExprKind::Seq {
+                            stmts: vec![hir::Stmt::Expr(dict)],
+                            value: Box::new(mk(
+                                ExprKind::Const(hir::Const::Bool(found)),
+                                Ty::Bool,
+                                span,
+                            )),
+                        },
+                        Ty::Bool,
+                        span,
+                    );
+                }
+            }
             if dict.ty.dict_value().is_none() {
                 if dict.ty != Ty::Error {
                     self.error(
@@ -1728,6 +1828,9 @@ impl Checker<'_> {
                 Place::Global(g) => Some(NKey::Global(*g)),
                 _ => None,
             };
+            if let Place::Local(l) = &place {
+                ctx.narrow.remove(&NKey::Unassigned(*l));
+            }
             if let Some(key) = key {
                 ctx.narrow.remove(&key);
                 if ty.is_union() && vt != ty && vt.is_value() && vt != Ty::Error {

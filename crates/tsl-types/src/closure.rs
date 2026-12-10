@@ -119,6 +119,19 @@ impl Walker {
                 self.expr(iterable);
                 self.stmt(body);
             }
+            S::ForIn { object, body, .. } => {
+                self.expr(object);
+                self.stmt(body);
+            }
+            S::Switch { disc, cases } => {
+                self.expr(disc);
+                for c in cases {
+                    if let Some(t) = &c.test {
+                        self.expr(t);
+                    }
+                    self.stmts(&c.body);
+                }
+            }
             S::Function(f) => {
                 self.depth += 1;
                 self.stmts(&f.body.stmts);
@@ -203,6 +216,7 @@ impl Walker {
             | E::Satisfies { expr: x, .. }
             | E::Instantiation { expr: x, .. }
             | E::Spread(x) => self.expr(x),
+            E::Comma(items) => items.iter().for_each(|x| self.expr(x)),
             E::Number { .. } | E::Bool(_) | E::Str(_) | E::This | E::Super | E::Null => {}
         }
     }

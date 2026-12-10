@@ -1,0 +1,17 @@
+0: zero small 
+1: small 
+2: few 
+3: few 
+4: many (ten or default)
+10: (ten or default)
+120
+a1,b2,a4,
+x=1 y=2 x y 
+4
+yesno 3
+20 3
+truetruefalse
+deleted
+ready
+TypeError: a null value was used where a non-null value is required
+7

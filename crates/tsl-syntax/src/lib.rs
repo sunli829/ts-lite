@@ -161,6 +161,6 @@ mod tests {
             codes_of("class A { get x(): number { return 1; } }"),
             vec![codes::NOT_IMPLEMENTED]
         );
-        assert_eq!(codes_of("var a = 1;"), vec![codes::NOT_IMPLEMENTED]);
+        assert_eq!(codes_of("function* g() {}"), vec![codes::NOT_IMPLEMENTED]);
     }
 }
