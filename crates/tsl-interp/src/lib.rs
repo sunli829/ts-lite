@@ -302,6 +302,8 @@ pub struct Machine {
     roots: Box<[u64]>,
     /// Function indices of native frames that may call the interpreter.
     fstack: Box<[u32]>,
+    /// Suspended native segments (see `VmCtx::segs`).
+    segs: Box<[usize]>,
     data: HostData,
     pins: SharedPins,
     limits: Limits,
@@ -362,6 +364,9 @@ const ROOTS_CAP: usize = 1 << 16;
 /// Entries of the native frame stack.
 const FSTACK_CAP: usize = 1 << 16;
 
+/// Capacity of the native segment stack (`VmCtx::segs`).
+const SEGS_CAP: usize = 1 << 16;
+
 /// How much native stack compiled code may use below the point where it
 /// is entered, when the size of the stack is unknown.
 const NATIVE_STACK_BUDGET: usize = 512 << 10;
@@ -414,7 +419,16 @@ fn call_native(
     c.pending = 0;
     // SAFETY: the entry was compiled for this program; `args` holds the
     // function's parameters as raw values; the context is set up.
-    let r = unsafe { entry(ctx, args.as_ptr()) };
+    let r = unsafe {
+        if native::enter_segment(ctx) {
+            let r = entry(ctx, args.as_ptr());
+            native::leave_segment(ctx);
+            r
+        } else {
+            (*ctx).pending = tsl_runtime::native::pending::STACK_OVERFLOW;
+            0
+        }
+    };
     // SAFETY: as above.
     let c = unsafe { &mut *ctx };
     let code = std::mem::take(&mut c.pending);
@@ -581,6 +595,7 @@ impl Machine {
             trace: Box::new([0; TRACE_CAP]),
             roots: vec![0; ROOTS_CAP].into_boxed_slice(),
             fstack: vec![0; FSTACK_CAP].into_boxed_slice(),
+            segs: vec![0; SEGS_CAP].into_boxed_slice(),
             data: HostData::new(),
             pins: SharedPins::default(),
             limits: Limits {
@@ -697,6 +712,10 @@ impl Machine {
         c.fstack = self.fstack.as_mut_ptr();
         c.fstack_top = 0;
         c.fstack_cap = self.fstack.len() as u32;
+        c.segs = self.segs.as_mut_ptr();
+        c.segs_top = 0;
+        c.segs_cap = self.segs.len() as u32;
+        c.exit_fp = 0;
         c.reentries = 0;
         c.env = std::ptr::null_mut();
         let ctx: *mut VmCtx = &mut self.ctx;

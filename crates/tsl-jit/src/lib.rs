@@ -24,7 +24,7 @@ use cranelift_codegen::{
 };
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
-use tsl_mir::{self as mir, Inst, MTy, Terminator};
+use tsl_mir::{self as mir, Inst, MTy};
 use tsl_runtime::native::{Arg, Compiled, Compiler, Helper, HelperTable, NativeCode, NativeFn};
 
 /// Errors while generating native code.
@@ -98,22 +98,6 @@ fn insts(f: &mir::Function) -> impl Iterator<Item = &Inst> {
     f.blocks.iter().flat_map(|b| &b.insts)
 }
 
-/// Whether the frames of a function must be recorded on the frame stack,
-/// so that errors created while it is active get complete stack traces,
-/// judging by its own code: it handles or throws errors, or may call the
-/// interpreter (a call to an interpreted function or a dynamically
-/// dispatched call). Callers of such functions are recorded too.
-fn needs_frame(f: &mir::Function, compiled: impl Fn(u32) -> bool) -> bool {
-    f.blocks
-        .iter()
-        .any(|b| b.handler.is_some() || matches!(b.term, Terminator::Throw(_)))
-        || insts(f).any(|i| match i {
-            Inst::CallVirtual { .. } | Inst::CallIface { .. } | Inst::CallClosure { .. } => true,
-            Inst::Call { func, .. } => !compiled(func.0),
-            _ => false,
-        })
-}
-
 /// A code for the native signature `(ctx, params) -> ret` (the types as
 /// produced by [`clif_ty`]); 0 when there are more than 8 parameters.
 /// Indirect calls compare it with the callee's code before calling the
@@ -184,9 +168,6 @@ pub struct Jit {
     ids: Vec<FuncId>,
     selected: Vec<bool>,
     compiled: Vec<bool>,
-    /// Whether each compiled function records its frames on the frame
-    /// stack.
-    frames: Vec<bool>,
     /// A batch failed; nothing more is compiled.
     broken: bool,
     ctx: cranelift_codegen::Context,
@@ -208,6 +189,8 @@ impl Jit {
                 .map_err(|e| JitError(format!("cranelift setting {k}: {e}")))
         };
         set(&mut flags, "opt_level", "speed")?;
+        // Stack traces follow the frame pointer chain.
+        set(&mut flags, "preserve_frame_pointers", "true")?;
         set(&mut flags, "use_colocated_libcalls", "false")?;
         set(&mut flags, "is_pic", "false")?;
         let isa = cranelift_native::builder()
@@ -250,6 +233,11 @@ impl Jit {
                 .collect(),
             casts: prog.casts.clone(),
         };
+        // Generated code calls each helper through a stub that records its
+        // frame pointer in `VmCtx::exit_fp`, so that the runtime can find
+        // the native frames (stack traces).
+        let mut sctx = module.make_context();
+        let mut sfctx = cranelift_frontend::FunctionBuilderContext::new();
         for &h in Helper::ALL {
             let mut sig = Signature::new(call_conv);
             sig.params
@@ -260,7 +248,23 @@ impl Jit {
             let id = module
                 .declare_function(h.symbol(), Linkage::Import, &sig)
                 .map_err(|e| JitError(format!("declaring {}: {e}", h.symbol())))?;
-            helpers.rt.push(id);
+            if h == Helper::StrCmp {
+                // The only helper without the context: it neither fails
+                // nor allocates.
+                helpers.rt.push(id);
+                continue;
+            }
+            let stub = module
+                .declare_function(&format!("x_{}", h.symbol()), Linkage::Local, &sig)
+                .map_err(|e| JitError(format!("declaring a stub: {e}")))?;
+            sctx.func.signature = sig;
+            translate::exit_stub(&mut module, &mut sctx.func, &mut sfctx, id);
+            let defined = module
+                .define_function(stub, &mut sctx)
+                .map_err(|e| JitError(format!("compiling a stub: {e:?}")));
+            module.clear_context(&mut sctx);
+            defined?;
+            helpers.rt.push(stub);
         }
 
         // Declare every function up front; only compiled ones are defined.
@@ -288,7 +292,6 @@ impl Jit {
             ids,
             selected,
             compiled: vec![false; n],
-            frames: vec![false; n],
             broken: false,
             ctx,
             fctx: cranelift_frontend::FunctionBuilderContext::new(),
@@ -321,28 +324,6 @@ impl Jit {
         batch.sort_unstable();
         let ok: Vec<bool> = (0..n).map(|i| self.compiled[i] || in_batch[i]).collect();
 
-        // Frame stack flags of the batch (a fixpoint over its calls).
-        for &f in &batch {
-            self.frames[f as usize] = needs_frame(&self.prog.funcs[f as usize], |g| ok[g as usize]);
-        }
-        loop {
-            let mut changed = false;
-            for &f in &batch {
-                let i = f as usize;
-                if !self.frames[i]
-                    && insts(&self.prog.funcs[i]).any(
-                        |inst| matches!(inst, Inst::Call { func, .. } if self.frames[func.0 as usize]),
-                    )
-                {
-                    self.frames[i] = true;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
         let ids: HashMap<u32, FuncId> = (0..n)
             .filter(|i| ok[*i])
             .map(|i| (i as u32, self.ids[i]))
@@ -357,7 +338,7 @@ impl Jit {
             .finalize_definitions()
             .map_err(|e| JitError(format!("finalizing: {e}")))?;
         let mut ready = Vec::with_capacity(trampolines.len());
-        for (f, tid) in trampolines {
+        for (f, tid, code_len) in trampolines {
             let ptr = module.get_finalized_function(tid);
             let func = &self.prog.funcs[f as usize];
             let params: Vec<types::Type> = func
@@ -372,6 +353,7 @@ impl Jit {
                 entry: unsafe { std::mem::transmute::<*const u8, NativeFn>(ptr) },
                 direct: module.get_finalized_function(self.ids[f as usize]),
                 sig: sig_code(&params, func.ret.map(clif_ty)),
+                code_len,
             });
             self.compiled[f as usize] = true;
         }
@@ -382,7 +364,7 @@ impl Jit {
         &mut self,
         batch: &[u32],
         ids: &HashMap<u32, FuncId>,
-    ) -> Result<Vec<(u32, FuncId)>, JitError> {
+    ) -> Result<Vec<(u32, FuncId, usize)>, JitError> {
         let module = self.module.as_mut().expect("module");
         let ctx = &mut self.ctx;
         let fctx = &mut self.fctx;
@@ -391,15 +373,7 @@ impl Jit {
             let f = &self.prog.funcs[i as usize];
             let id = self.ids[i as usize];
             ctx.func.signature = signature(self.call_conv, f);
-            translate::function(
-                module,
-                &mut ctx.func,
-                fctx,
-                (i, self.frames[i as usize]),
-                f,
-                ids,
-                &self.helpers,
-            );
+            translate::function(module, &mut ctx.func, fctx, i, f, ids, &self.helpers);
             if std::env::var_os("TSL_JIT_DUMP").is_some() {
                 eprintln!(
                     "; {}
@@ -425,6 +399,9 @@ impl Jit {
                     );
                 }
             }
+            let code_len = ctx
+                .compiled_code()
+                .map_or(0, |c| c.code_info().total_size as usize);
             module.clear_context(ctx);
             defined?;
 
@@ -442,7 +419,7 @@ impl Jit {
                 .map_err(|e| JitError(format!("compiling a trampoline: {e:?}")));
             module.clear_context(ctx);
             defined?;
-            trampolines.push((i, tid));
+            trampolines.push((i, tid, code_len));
         }
         Ok(trampolines)
     }

@@ -101,9 +101,6 @@ struct Ctx<'a, 'b> {
     /// The frame's root area and the shadow stack top to restore when
     /// returning (if the function has reference variables).
     roots: Option<(Value, Value)>,
-    /// The frame stack top to restore when returning (if the function
-    /// records itself there).
-    ftop: Option<Value>,
     blocks: Vec<ir::Block>,
     /// Where errors go from the current block: the block that returns
     /// after an error was recorded (`bail`), or the landing
@@ -155,11 +152,6 @@ impl Ctx<'_, '_> {
             self.b
                 .ins()
                 .store(mem(), top, self.ctx, ctx_offset::ROOTS_TOP);
-        }
-        if let Some(top) = self.ftop {
-            self.b
-                .ins()
-                .store(mem(), top, self.ctx, ctx_offset::FSTACK_TOP);
         }
     }
 
@@ -583,9 +575,8 @@ pub(crate) fn function(
     module: &mut JITModule,
     func: &mut ir::Function,
     fctx: &mut FunctionBuilderContext,
-    // The function's index, and whether it records itself on the frame
-    // stack.
-    (index, reenter): (u32, bool),
+    // The function's index (recorded in stack traces).
+    index: u32,
     f: &mir::Function,
     ids: &HashMap<u32, FuncId>,
     helpers: &Helpers,
@@ -633,7 +624,6 @@ pub(crate) fn function(
         vars,
         slots,
         roots: None,
-        ftop: None,
         blocks,
         err: bail,
         landings: HashMap::new(),
@@ -649,12 +639,6 @@ pub(crate) fn function(
     if let Some(top) = top {
         // The area is set below; only the top is used until then.
         c.roots = Some((top, top));
-    }
-    if reenter {
-        let ftop =
-            c.b.ins()
-                .load(types::I32, mem(), ctx, ctx_offset::FSTACK_TOP);
-        c.ftop = Some(ftop);
     }
 
     // Stack overflow checks (a leaf's frame and the helpers it may call to
@@ -692,21 +676,6 @@ pub(crate) fn function(
                 c.b.ins().store(mem(), x, area, *off);
             }
         }
-    }
-    if let Some(ftop) = c.ftop {
-        let cap =
-            c.b.ins()
-                .load(types::I32, mem(), ctx, ctx_offset::FSTACK_CAP);
-        let full = c.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, ftop, cap);
-        c.fail_if(full, pending::STACK_OVERFLOW);
-        let buf = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::FSTACK);
-        let wide = c.b.ins().uextend(types::I64, ftop);
-        let off = c.b.ins().imul_imm_u(wide, 4);
-        let addr = c.b.ins().iadd(buf, off);
-        let id = c.i32c(index as i64);
-        c.b.ins().store(mem(), id, addr, 0);
-        let next = c.b.ins().iadd_imm_u(ftop, 1);
-        c.b.ins().store(mem(), next, ctx, ctx_offset::FSTACK_TOP);
     }
     c.tick();
     c.b.ins().jump(c.blocks[0], NO_ARGS);
@@ -1770,4 +1739,29 @@ fn rooted_vars(f: &mir::Function, live: &tsl_mir::live::Liveness) -> Vec<bool> {
         }
     }
     rooted
+}
+
+/// The body of the stub through which generated code calls runtime helper
+/// `helper`: records the stub's frame pointer in `VmCtx::exit_fp` (the
+/// caller's frame pointer and return address follow from it), then calls
+/// the helper with the same arguments.
+pub(crate) fn exit_stub(
+    module: &mut JITModule,
+    func: &mut ir::Function,
+    fctx: &mut FunctionBuilderContext,
+    helper: FuncId,
+) {
+    let mut b = FunctionBuilder::new(func, fctx);
+    let block = b.create_block();
+    b.append_block_params_for_function_params(block);
+    b.switch_to_block(block);
+    let params = b.block_params(block).to_vec();
+    let fp = b.ins().get_frame_pointer(types::I64);
+    b.ins().store(mem(), fp, params[0], ctx_offset::EXIT_FP);
+    let callee = module.declare_func_in_func(helper, b.func);
+    let call = b.ins().call(callee, &params);
+    let results = b.inst_results(call).to_vec();
+    b.ins().return_(&results);
+    b.seal_all_blocks();
+    b.finalize(module.target_config());
 }

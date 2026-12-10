@@ -446,7 +446,13 @@ pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u6
         let e = env(ctx);
         let entry = e.native.as_ref().and_then(|n| n.entry(callee));
         if let Some(entry) = entry {
-            return entry(ctx, args.as_ptr());
+            if !enter_segment(ctx) {
+                raise(ctx, RuntimeError::range("maximum call stack size exceeded"));
+                return 0;
+            }
+            let r = entry(ctx, args.as_ptr());
+            leave_segment(ctx);
+            return r;
         }
         let c = &mut *ctx;
         if c.reentries >= MAX_REENTRIES {
@@ -454,6 +460,15 @@ pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u6
             return 0;
         }
         let globals = std::slice::from_raw_parts_mut(c.globals, e.prog.globals.len());
+        // The native frames below the run go on the frame stack for its
+        // stack traces; inside the run, no native code is innermost.
+        let fbase = push_native_frames(ctx);
+        if !enter_interpreter(ctx) {
+            (*ctx).fstack_top = fbase;
+            raise(ctx, RuntimeError::range("maximum call stack size exceeded"));
+            return 0;
+        }
+        let c = &mut *ctx;
         let entered_at = c.fstack_top;
         let mut regs = Vec::new();
         let state = State {
@@ -491,6 +506,8 @@ pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u6
             c.stack_limit = saved_limit;
             r
         });
+        leave_interpreter(ctx);
+        (*ctx).fstack_top = fbase;
         match result {
             Ok(v) => v.unwrap_or(0),
             Err(Unwind::Thrown(exc)) => {
@@ -569,9 +586,116 @@ unsafe extern "C" fn new_closure(ctx: *mut VmCtx, func: u32, caps: *const u64, n
 /// As for [`env`].
 unsafe fn chain_names<'p>(ctx: *mut VmCtx, out: &mut Vec<&'p str>) {
     unsafe {
+        let fbase = push_native_frames(ctx);
         let e = env(ctx);
         let prog: &'p Program = &*(e.prog as *const Program);
         outer_names(prog, ctx, Some((*ctx).fstack_top), Some(&e.seg), out);
+        (*ctx).fstack_top = fbase;
+    }
+}
+
+/// Pushes the functions of the innermost native frames onto the frame
+/// stack, outermost first: the frames of the native segment suspended in
+/// the current helper call and of the native segments directly below it
+/// (down to the interpreter or the host). Returns the old frame stack top,
+/// to be restored afterwards.
+///
+/// # Safety
+///
+/// As for [`env`].
+pub(crate) unsafe fn push_native_frames(ctx: *mut VmCtx) -> u32 {
+    unsafe {
+        let c = &mut *ctx;
+        let top = c.fstack_top;
+        if let Some(native) = env(ctx).native.as_ref() {
+            let c = &*ctx;
+            let mut funcs = Vec::new();
+            let mut exit = c.exit_fp;
+            let mut k = c.segs_top as usize;
+            loop {
+                native.walk_frames(exit, |f, _| funcs.push(f));
+                if k == 0 {
+                    break;
+                }
+                k -= 1;
+                exit = *c.segs.add(k);
+                if exit == 0 {
+                    break;
+                }
+            }
+            let c = &mut *ctx;
+            for f in funcs.into_iter().rev() {
+                if c.fstack_top < c.fstack_cap {
+                    *c.fstack.add(c.fstack_top as usize) = f;
+                    c.fstack_top += 1;
+                }
+            }
+        }
+        top
+    }
+}
+
+/// Before the runtime calls native code: saves the innermost native
+/// segment (if any) on the segment stack. False when it is full.
+///
+/// # Safety
+///
+/// `ctx` must be the machine's context.
+pub(crate) unsafe fn enter_segment(ctx: *mut VmCtx) -> bool {
+    unsafe {
+        let c = &mut *ctx;
+        if c.segs_top >= c.segs_cap {
+            return false;
+        }
+        *c.segs.add(c.segs_top as usize) = std::mem::take(&mut c.exit_fp);
+        c.segs_top += 1;
+        true
+    }
+}
+
+/// After the native code called by [`enter_segment`] returned.
+///
+/// # Safety
+///
+/// As for [`enter_segment`].
+pub(crate) unsafe fn leave_segment(ctx: *mut VmCtx) {
+    unsafe {
+        let c = &mut *ctx;
+        c.segs_top -= 1;
+        c.exit_fp = *c.segs.add(c.segs_top as usize);
+    }
+}
+
+/// Before native code runs the interpreter: saves the innermost native
+/// segment followed by a boundary (its frames are on the frame stack for
+/// the run). False when the segment stack is full.
+///
+/// # Safety
+///
+/// As for [`enter_segment`].
+unsafe fn enter_interpreter(ctx: *mut VmCtx) -> bool {
+    unsafe {
+        let c = &mut *ctx;
+        if c.segs_top + 2 > c.segs_cap {
+            return false;
+        }
+        *c.segs.add(c.segs_top as usize) = std::mem::take(&mut c.exit_fp);
+        *c.segs.add(c.segs_top as usize + 1) = 0;
+        c.segs_top += 2;
+        true
+    }
+}
+
+/// Undoes [`enter_interpreter`].
+///
+/// # Safety
+///
+/// As for [`enter_segment`].
+unsafe fn leave_interpreter(ctx: *mut VmCtx) {
+    unsafe {
+        let c = &mut *ctx;
+        c.segs_top -= 2;
+        c.exit_fp = *c.segs.add(c.segs_top as usize);
     }
 }
 

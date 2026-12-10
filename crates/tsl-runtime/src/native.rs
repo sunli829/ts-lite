@@ -75,6 +75,20 @@ pub struct VmCtx {
     /// GC type id of boxed `f64`s, followed by the other boxed primitives
     /// ([`crate::Heap::prim_box_base`]).
     pub prim_box: u32,
+    /// The frame pointer of the runtime helper's frame while native code is
+    /// suspended in a helper (set by the helper's entry stub; 0 when the
+    /// innermost activation is not native code). The native frames are
+    /// found by following the frame pointer chain from it.
+    pub exit_fp: usize,
+    /// The suspended native segments below the innermost one (used by the
+    /// runtime only): when the runtime enters native code it pushes the
+    /// current `exit_fp` (0 when no native code was innermost), and when
+    /// native code enters the interpreter it pushes `exit_fp` and then 0.
+    /// The frames of consecutive native segments are found by walking from
+    /// `exit_fp` and then from each entry down to the first 0.
+    pub segs: *mut usize,
+    pub segs_top: u32,
+    pub segs_cap: u32,
 }
 
 impl Default for VmCtx {
@@ -112,6 +126,10 @@ impl Default for VmCtx {
             ics: std::ptr::null_mut(),
             dyn_ty: 0,
             prim_box: 0,
+            exit_fp: 0,
+            segs: std::ptr::null_mut(),
+            segs_top: 0,
+            segs_cap: 0,
         }
     }
 }
@@ -146,6 +164,7 @@ pub mod ctx_offset {
     pub const ICS: i32 = 168;
     pub const DYN_TY: i32 = 176;
     pub const PRIM_BOX: i32 = 180;
+    pub const EXIT_FP: i32 = 184;
 
     use std::mem::offset_of;
 
@@ -179,6 +198,7 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, ics) == ICS as usize);
         assert!(offset_of!(VmCtx, dyn_ty) == DYN_TY as usize);
         assert!(offset_of!(VmCtx, prim_box) == PRIM_BOX as usize);
+        assert!(offset_of!(VmCtx, exit_fp) == EXIT_FP as usize);
     };
 }
 
@@ -253,7 +273,8 @@ helpers! {
     UnionToStr = "tsl_union_to_str"(Ptr, Ptr) -> Ptr;
     UnionTruthy = "tsl_union_truthy"(Ptr, Ptr) -> I32;
     StrToF64 = "tsl_str_to_f64"(Ptr) -> F64;
-    /// Byte-wise comparison: -1, 0 or 1.
+    /// Byte-wise comparison: -1, 0 or 1. The only helper that does not
+    /// take the context first.
     StrCmp = "tsl_str_cmp"(Ptr, Ptr) -> I32;
     /// `(ctx, s, index)`; fails out of range.
     StrCharAt = "tsl_str_char_at"(Ptr, Ptr, I32) -> Ptr;
@@ -388,6 +409,8 @@ pub struct Compiled {
     pub direct: *const u8,
     /// The signature code of `direct` (0: not callable directly).
     pub sig: u32,
+    /// Size of the code at `direct` in bytes.
+    pub code_len: usize,
 }
 
 /// Generates native code on demand.
@@ -403,6 +426,9 @@ pub trait Compiler {
 pub struct NativeCode {
     entries: Box<[Cell<Option<NativeFn>>]>,
     direct: Box<[Cell<[usize; 2]>]>,
+    /// Code address ranges of the compiled functions: `(start, end, func)`,
+    /// sorted by address.
+    ranges: RefCell<Vec<(usize, usize, u32)>>,
     /// Whether compiling the function was attempted.
     tried: Box<[Cell<bool>]>,
     /// Also owns the executable memory.
@@ -416,6 +442,7 @@ impl NativeCode {
         let code = Self {
             entries: (0..n).map(|_| Cell::new(None)).collect(),
             direct: (0..n).map(|_| Cell::new([0, 0])).collect(),
+            ranges: RefCell::new(Vec::new()),
             tried: (0..n).map(|_| Cell::new(!lazy)).collect(),
             compiler: RefCell::new(compiler),
         };
@@ -427,6 +454,10 @@ impl NativeCode {
         for c in ready {
             let i = c.func as usize;
             self.direct[i].set([c.direct as usize, c.sig as usize]);
+            let start = c.direct as usize;
+            let mut ranges = self.ranges.borrow_mut();
+            let at = ranges.partition_point(|r| r.0 < start);
+            ranges.insert(at, (start, start + c.code_len, c.func));
             self.entries[i].set(Some(c.entry));
             self.tried[i].set(true);
         }
@@ -459,6 +490,34 @@ impl NativeCode {
         // `Cell<Option<NativeFn>>` has the layout of a nullable pointer.
         const _: () = assert!(size_of::<std::cell::Cell<Option<NativeFn>>>() == 8);
         self.entries.as_ptr() as *const usize
+    }
+
+    /// The compiled function whose code contains address `pc`.
+    pub fn func_at(&self, pc: usize) -> Option<u32> {
+        let ranges = self.ranges.borrow();
+        let i = ranges.partition_point(|r| r.0 <= pc).checked_sub(1)?;
+        let (start, end, f) = ranges[i];
+        (start..end).contains(&pc).then_some(f)
+    }
+
+    /// The functions of the native frames from frame pointer `fp` outward
+    /// (innermost first), up to the first frame that is not a compiled
+    /// function (the entry stub through which native code was entered).
+    ///
+    /// # Safety
+    ///
+    /// `fp` must be 0 or the frame pointer of a live frame called by
+    /// compiled code ([`VmCtx::exit_fp`]); compiled code keeps frame
+    /// pointers.
+    pub unsafe fn walk_frames(&self, mut fp: usize, mut f: impl FnMut(u32, usize)) {
+        while fp != 0 {
+            // SAFETY: guaranteed by the caller: each frame holds the
+            // caller's frame pointer and the return address.
+            let (next, pc) = unsafe { (*(fp as *const usize), *((fp + 8) as *const usize)) };
+            let Some(func) = self.func_at(pc) else { break };
+            f(func, next);
+            fp = next;
+        }
     }
 
     /// Whether `func` is compiled (without compiling it).
