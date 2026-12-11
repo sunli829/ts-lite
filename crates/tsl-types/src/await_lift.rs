@@ -163,8 +163,38 @@ impl Lifter {
 
     pub(crate) fn block(&mut self, stmts: &[ast::Stmt]) -> Vec<ast::Stmt> {
         let mut out = Vec::new();
-        for s in stmts {
-            self.stmt(s, &mut out);
+        // Function declarations (hoisted first) become named function
+        // expressions: the state machine has no function declarations.
+        let order =
+            crate::closure::hoist_order(stmts).unwrap_or_else(|| (0..stmts.len()).collect());
+        for i in order {
+            let s = &stmts[i];
+            match &s.kind {
+                ast::StmtKind::Function(f) if f.type_params.is_empty() => {
+                    let lam = ast::Lambda {
+                        name: Some(f.name.clone()),
+                        params: f.params.clone(),
+                        ret: f.ret.clone(),
+                        body: ast::LambdaBody::Block(f.body.clone()),
+                        is_arrow: false,
+                        is_async: f.is_async,
+                        span: f.span,
+                    };
+                    out.push(ast::Stmt {
+                        kind: ast::StmtKind::Let {
+                            kind: ast::LetKind::Const,
+                            name: f.name.clone(),
+                            ty: None,
+                            init: Some(ast::Expr {
+                                kind: ast::ExprKind::Lambda(Box::new(lam)),
+                                span: f.span,
+                            }),
+                        },
+                        span: s.span,
+                    });
+                }
+                _ => self.stmt(s, &mut out),
+            }
         }
         out
     }

@@ -27,7 +27,7 @@ fn num(x: f64, span: Span) -> hir::Expr {
 impl Checker<'_> {
     /// The built-in object `object` names (`Math`, `Number`), unless a
     /// declaration shadows it.
-    fn builtin_object<'e>(&self, ctx: &FnCtx, object: &'e ast::Expr) -> Option<&'e str> {
+    pub(crate) fn builtin_object<'e>(&self, ctx: &FnCtx, object: &'e ast::Expr) -> Option<&'e str> {
         let ast::ExprKind::Ident(id) = &object.kind else {
             return None;
         };
@@ -923,6 +923,7 @@ impl Checker<'_> {
                     ret: Some(ast::TypeExpr::Internal(tuple_type(result).to_raw(), span)),
                     body: ast::LambdaBody::Expr(Box::new(array(values))),
                     is_arrow: true,
+                    is_async: false,
                     span,
                 })),
                 span,
@@ -1229,6 +1230,7 @@ fn identity_lambda(ty: Ty, span: Span) -> ast::Expr {
             ret: Some(ast::TypeExpr::Internal(ty.to_raw(), span)),
             body: ast::LambdaBody::Expr(Box::new(name_expr("#v", span))),
             is_arrow: true,
+            is_async: false,
             span,
         })),
         span,

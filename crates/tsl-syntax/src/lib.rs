@@ -176,7 +176,7 @@ mod tests {
             vec![codes::NOT_IMPLEMENTED]
         );
         assert_eq!(
-            codes_of("const f = async (): Promise<void> => {};"),
+            codes_of("const f = <T>(x: T): T => x;"),
             vec![codes::NOT_IMPLEMENTED]
         );
     }

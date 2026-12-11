@@ -684,6 +684,20 @@ impl Checker<'_> {
             return l;
         }
         let inner = l.ty.non_null();
+        if inner == Ty::Never {
+            // Always `null` / `undefined` (e.g. narrowed by an assignment):
+            // the right-hand side.
+            let r = self.check_expr(ctx, rhs, expected);
+            let ty = r.ty;
+            return mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(l)],
+                    value: Box::new(r),
+                },
+                ty,
+                span,
+            );
+        }
         let mut stmts = Vec::new();
         let tmp = self.temp(ctx, l, &mut stmts);
         let r = self.check_expr(ctx, rhs, expected.or(Some(inner)));
@@ -776,6 +790,22 @@ impl Checker<'_> {
             return crate::expr::error_expr(e.span);
         }
         let span = e.span;
+        if obj.ty.is_nullish() {
+            // Always `null` / `undefined` (e.g. narrowed by an assignment):
+            // the rest of the chain is never evaluated.
+            return mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(obj)],
+                    value: Box::new(mk(
+                        ExprKind::Const(hir::Const::Undefined),
+                        Ty::Undefined,
+                        span,
+                    )),
+                },
+                Ty::Undefined,
+                span,
+            );
+        }
         self.optional_access(ctx, obj, span, |this, ctx, present| {
             let mut stmts = Vec::new();
             let name = this.bind_temp(ctx, present, &mut stmts);

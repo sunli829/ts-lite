@@ -43,8 +43,10 @@ pub enum TyKind {
     Interface(ClassUid),
     /// An object type literal: properties sorted by name. Structural.
     Object(Vec<(String, Ty)>),
-    /// A function type: parameters and return type.
-    Func(Vec<Ty>, Ty),
+    /// A function type: parameters, return type, and whether the last
+    /// parameter is a rest parameter (an array of the remaining
+    /// arguments).
+    Func(Vec<Ty>, Ty, bool),
     /// The type of `null`.
     Null,
     /// The type of `undefined`.
@@ -182,7 +184,17 @@ impl Ty {
     }
 
     pub fn func(params: Vec<Ty>, ret: Ty) -> Ty {
-        Ty::intern(TyKind::Func(params, ret))
+        Ty::intern(TyKind::Func(params, ret, false))
+    }
+
+    /// A function type whose last parameter is a rest parameter.
+    pub fn func_rest(params: Vec<Ty>, ret: Ty, rest: bool) -> Ty {
+        Ty::intern(TyKind::Func(params, ret, rest))
+    }
+
+    /// Whether this is a function type with a rest parameter.
+    pub fn has_rest(self) -> bool {
+        matches!(self.kind(), TyKind::Func(_, _, true))
     }
 
     /// The union of `members` (flattened and deduplicated); a single
@@ -273,7 +285,7 @@ impl Ty {
     /// Parameters and return type of a function type.
     pub fn signature(self) -> Option<(Vec<Ty>, Ty)> {
         match self.kind() {
-            TyKind::Func(p, r) => Some((p, r)),
+            TyKind::Func(p, r, _) => Some((p, r)),
             _ => None,
         }
     }
@@ -385,11 +397,14 @@ impl fmt::Display for Ty {
                     interner().read().expect("type interner").class_names[c.0 as usize].clone();
                 f.write_str(&name)
             }
-            TyKind::Func(params, ret) => {
+            TyKind::Func(params, ret, rest) => {
                 f.write_str("(")?;
                 for (i, p) in params.iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
+                    }
+                    if rest && i + 1 == params.len() {
+                        f.write_str("...")?;
                     }
                     write!(f, "{p}")?;
                 }

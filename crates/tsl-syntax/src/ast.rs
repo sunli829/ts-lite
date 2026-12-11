@@ -279,9 +279,11 @@ pub enum TypeExpr {
     Object(Vec<MemberSig>, Span),
     /// `A | B`
     Union(Vec<TypeExpr>, Span),
-    /// `(a: A, b: B) => R`
+    /// `(a: A, b: B) => R` (optional parameters have type `T | undefined`;
+    /// with `rest`, the last parameter is a rest parameter).
     Func {
         params: Vec<TypeExpr>,
+        rest: bool,
         ret: Box<TypeExpr>,
         span: Span,
     },
@@ -762,6 +764,7 @@ pub struct Lambda {
     pub body: LambdaBody,
     /// Arrow functions use the `this` of the enclosing code.
     pub is_arrow: bool,
+    pub is_async: bool,
     pub span: Span,
 }
 

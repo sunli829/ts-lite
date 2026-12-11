@@ -36,8 +36,11 @@ use crate::{
     Binding, CheckState, Checker, FnCtx, FuncSource, RetMode,
 };
 
+/// Variables declared before a rewritten body, with their types.
+pub(crate) type Hoisted = Vec<(String, Ty)>;
+
 const DISPATCH: &str = "#dispatch";
-const STATE: &str = "#s";
+pub(crate) const STATE: &str = "#s";
 const GEN: &str = "#g";
 const PROMISE: &str = "#p";
 const SELF: &str = "#self";
@@ -166,7 +169,7 @@ fn has_suspend(mode: Mode, s: &ast::Stmt) -> bool {
 }
 
 /// The names bound by a pattern.
-fn pattern_names(p: &ast::Pattern, out: &mut Vec<ast::Ident>) {
+pub(crate) fn pattern_names(p: &ast::Pattern, out: &mut Vec<ast::Ident>) {
     match p {
         ast::Pattern::Target(t) => {
             if let ast::ExprKind::Ident(id) = &t.kind {
@@ -601,7 +604,9 @@ impl Rewrite<'_> {
                 ..
             } => {
                 let Some(&it_ty) = self.iter_types.get(&iterable.span) else {
-                    // Already reported by the first pass.
+                    // Not recorded by the first pass (which reported its
+                    // errors): never drop the loop silently.
+                    self.unsupported("`for...of` over this value", span);
                     return;
                 };
                 self.temps += 1;
@@ -1043,11 +1048,15 @@ impl Checker<'_> {
             let info = &self.funcs[id.0 as usize];
             (info.this_class, info.class_scope)
         };
-        let ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
+        // An async function without a return type: its `Promise<T>` is
+        // inferred by the first pass.
+        let infer = mode == Mode::Async && self.funcs[id.0 as usize].ret.is_none();
+        let mut ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
         let span = fspan;
         let start = self.diags.len();
         let elem = match mode {
             Mode::Gen => self.generator_elem(ret),
+            Mode::Async if infer => Some(Ty::Error),
             Mode::Async => self.promise_elem(ret),
         };
         let Some(elem) = elem else {
@@ -1072,13 +1081,19 @@ impl Checker<'_> {
         };
 
         // First pass: the body as written.
-        let void_result = mode == Mode::Async && elem == Ty::Undefined;
+        let mut elem = elem;
+        let mut void_result = mode == Mode::Async && elem == Ty::Undefined;
         let pass1_ret = if mode == Mode::Gen || void_result {
             Ty::Void
         } else {
             elem
         };
-        let mut ctx = self.method_ctx(this_class, class_scope, RetMode::Known(pass1_ret));
+        let pass1_mode = if infer {
+            RetMode::Infer(None)
+        } else {
+            RetMode::Known(pass1_ret)
+        };
+        let mut ctx = self.method_ctx(this_class, class_scope, pass1_mode);
         match mode {
             Mode::Gen => ctx.yield_ty = Some(elem),
             Mode::Async => ctx.in_async = true,
@@ -1100,7 +1115,18 @@ impl Checker<'_> {
         let mut scratch = Vec::new();
         self.param_patterns(&mut ctx, fparams, &mut scratch);
         self.check_stmts(&mut ctx, &stmts, &mut scratch);
-        if pass1_ret != Ty::Void && !crate::terminates(&scratch) {
+        if infer {
+            let t = match self.finish_ret(&ctx, &mut scratch, &fname.name, fname.span) {
+                Ok(t) | Err(t) => t,
+            };
+            elem = if t == Ty::Void { Ty::Undefined } else { t };
+            void_result = elem == Ty::Undefined;
+            ret = self.promise_of(elem, span);
+            self.funcs[id.0 as usize].ret = Some(ret);
+            if ret == Ty::Error {
+                return self.empty_function(id, ret, span);
+            }
+        } else if pass1_ret != Ty::Void && !crate::terminates(&scratch) {
             self.error(
                 codes::MISSING_RETURN,
                 format!(
@@ -1127,237 +1153,17 @@ impl Checker<'_> {
 
         // The rewrite.
         let param_names: Vec<String> = fparams.iter().map(|p| p.name.name.clone()).collect();
-        let error_ty = self
-            .error_class()
-            .map(|c| self.classes[c].ty)
-            .unwrap_or(Ty::Error);
-        let iter_types = std::mem::take(&mut self.gen_iter_types);
-        let await_types = std::mem::take(&mut self.await_types);
-        let gen_elem = |t: Ty| self.generator_elem(t);
-        let promise_elem = |t: Ty| self.promise_elem(t);
-        let mut rw = Rewrite {
-            states: vec![Vec::new()],
-            cur: 0,
-            targets: Vec::new(),
-            hoisted: Vec::new(),
-            var_types: &var_types,
-            iter_types: &iter_types,
-            gen_elem: &gen_elem,
-            errors: Vec::new(),
-            temps: 0,
-            params: &param_names,
-            handler: -1,
-            uses_try: false,
-            error_ty,
+        let Some((body, hoisted)) = self.resumable_body(
             mode,
-            await_types: &await_types,
-            promise_elem: &promise_elem,
-            void_result,
-        };
-        rw.seq(&stmts);
-        let end = rw.finish(None, span);
-        rw.emit(end);
-        let uses_try = rw.uses_try;
-        let (states, mut hoisted, errors) = (rw.states, rw.hoisted, rw.errors);
-        if uses_try {
-            hoisted.push((HANDLER.to_string(), Ty::I32));
-            hoisted.push((ERROR.to_string(), error_ty));
-        }
-        for (msg, at) in errors {
-            self.error(codes::NOT_IMPLEMENTED, msg, at);
-        }
-        let failed = self
-            .diags
-            .iter()
-            .skip(start)
-            .any(|d| d.severity == Severity::Error);
-        if failed || hoisted.iter().any(|h| h.1 == Ty::Error) {
+            &stmts,
+            &var_types,
+            &param_names,
+            (elem, ret, void_result),
+            fret.clone(),
+            start,
+            span,
+        ) else {
             return self.empty_function(id, ret, span);
-        }
-
-        // if (#s === 0) { ... } else if ... else return false;
-        let mut chain = stmt(
-            ast::StmtKind::Return((mode == Mode::Gen).then(|| e(ast::ExprKind::Bool(false), span))),
-            span,
-        );
-        for (k, body) in states.into_iter().enumerate().rev() {
-            chain = stmt(
-                ast::StmtKind::If {
-                    cond: e(
-                        ast::ExprKind::Binary {
-                            op: ast::BinaryOp::Eq,
-                            lhs: Box::new(name_expr(STATE, span)),
-                            rhs: Box::new(int(k as i64, span)),
-                        },
-                        span,
-                    ),
-                    then: Box::new(block(body, span)),
-                    else_: Some(Box::new(chain)),
-                },
-                span,
-            );
-        }
-        // With split `try`s: errors go to the catch state in `#h`.
-        if uses_try {
-            let caught = "#e";
-            let route = vec![
-                stmt(
-                    ast::StmtKind::If {
-                        cond: e(
-                            ast::ExprKind::Binary {
-                                op: ast::BinaryOp::Lt,
-                                lhs: Box::new(name_expr(HANDLER, span)),
-                                rhs: Box::new(number(0, span)),
-                            },
-                            span,
-                        ),
-                        then: Box::new(stmt(ast::StmtKind::Throw(name_expr(caught, span)), span)),
-                        else_: None,
-                    },
-                    span,
-                ),
-                assign(name_expr(ERROR, span), name_expr(caught, span), span),
-                assign(name_expr(STATE, span), name_expr(HANDLER, span), span),
-            ];
-            chain = stmt(
-                ast::StmtKind::Try {
-                    body: ast::Block {
-                        stmts: vec![chain],
-                        span,
-                    },
-                    catch: Some(ast::CatchClause {
-                        param: Some((ident(caught, span), None)),
-                        body: ast::Block { stmts: route, span },
-                    }),
-                    finally: None,
-                },
-                span,
-            );
-        }
-        let dispatch = stmt(
-            ast::StmtKind::Labeled {
-                label: ident(DISPATCH, span),
-                body: Box::new(stmt(
-                    ast::StmtKind::While {
-                        cond: e(ast::ExprKind::Bool(true), span),
-                        body: Box::new(chain),
-                    },
-                    span,
-                )),
-            },
-            span,
-        );
-        let ret_ty = fret.clone().expect("declared return type");
-        let ast::TypeExpr::Generic { args, .. } = &ret_ty else {
-            unreachable!("Generator<T> / Promise<T>")
-        };
-        let body = match mode {
-            Mode::Gen => {
-                let step = e(
-                    ast::ExprKind::Lambda(Box::new(ast::Lambda {
-                        name: None,
-                        params: vec![ast::Param {
-                            name: ident(GEN, span),
-                            ty: Some(ret_ty.clone()),
-                            optional: false,
-                            default: None,
-                            rest: false,
-                            pattern: None,
-                            span,
-                        }],
-                        ret: Some(ast::TypeExpr::Named(ident("boolean", span))),
-                        body: ast::LambdaBody::Block(ast::Block {
-                            stmts: vec![dispatch],
-                            span,
-                        }),
-                        is_arrow: true,
-                        span,
-                    })),
-                    span,
-                );
-                vec![stmt(
-                    ast::StmtKind::Return(Some(e(
-                        ast::ExprKind::New {
-                            class: ident("Generator", span),
-                            type_args: args.clone(),
-                            args: vec![step],
-                        },
-                        span,
-                    ))),
-                    span,
-                )]
-            }
-            Mode::Async => {
-                // #self = () => { try { dispatch } catch (#x) { #s = -1;
-                // #p.fail(#x); } };
-                let failed = "#x";
-                let guarded = stmt(
-                    ast::StmtKind::Try {
-                        body: ast::Block {
-                            stmts: vec![dispatch],
-                            span,
-                        },
-                        catch: Some(ast::CatchClause {
-                            param: Some((ident(failed, span), None)),
-                            body: ast::Block {
-                                stmts: vec![
-                                    assign(name_expr(STATE, span), int(-1, span), span),
-                                    expr_stmt(call(
-                                        &name_expr(PROMISE, span),
-                                        "fail",
-                                        vec![name_expr(failed, span)],
-                                        span,
-                                    )),
-                                ],
-                                span,
-                            },
-                        }),
-                        finally: None,
-                    },
-                    span,
-                );
-                let step = e(
-                    ast::ExprKind::Lambda(Box::new(ast::Lambda {
-                        name: None,
-                        params: Vec::new(),
-                        ret: Some(ast::TypeExpr::Named(ident("void", span))),
-                        body: ast::LambdaBody::Block(ast::Block {
-                            stmts: vec![guarded],
-                            span,
-                        }),
-                        is_arrow: true,
-                        span,
-                    })),
-                    span,
-                );
-                hoisted.push((PROMISE.to_string(), ret));
-                hoisted.push((SELF.to_string(), Ty::func(Vec::new(), Ty::Void)));
-                vec![
-                    assign(
-                        name_expr(PROMISE, span),
-                        e(
-                            ast::ExprKind::New {
-                                class: ident("Promise", span),
-                                type_args: args.clone(),
-                                args: Vec::new(),
-                            },
-                            span,
-                        ),
-                        span,
-                    ),
-                    assign(name_expr(SELF, span), step, span),
-                    expr_stmt(e(
-                        ast::ExprKind::Call {
-                            optional: false,
-                            callee: Box::new(name_expr(SELF, span)),
-                            type_args: Vec::new(),
-                            args: Vec::new(),
-                        },
-                        span,
-                    )),
-                    stmt(ast::StmtKind::Return(Some(name_expr(PROMISE, span))), span),
-                ]
-            }
         };
 
         // Second pass: the rewrite.
@@ -1440,6 +1246,265 @@ impl Checker<'_> {
             span,
             captures: None,
         }
+    }
+
+    /// The rewrite of a generator or async function body `stmts` into a
+    /// state machine (see the module documentation): the new body and the
+    /// variables to declare before it (`None` after errors since `start`).
+    /// `types` is the element / result type, the function's return type
+    /// and whether the async function returns nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resumable_body(
+        &mut self,
+        mode: Mode,
+        stmts: &[ast::Stmt],
+        var_types: &HashMap<String, Option<Ty>>,
+        param_names: &[String],
+        types: (Ty, Ty, bool),
+        fret: Option<ast::TypeExpr>,
+        start: usize,
+        span: Span,
+    ) -> Option<(Vec<ast::Stmt>, Hoisted)> {
+        let (elem, ret, void_result) = types;
+        let error_ty = self
+            .error_class()
+            .map(|c| self.classes[c].ty)
+            .unwrap_or(Ty::Error);
+        let iter_types = std::mem::take(&mut self.gen_iter_types);
+        let await_types = std::mem::take(&mut self.await_types);
+        let gen_elem = |t: Ty| self.generator_elem(t);
+        let promise_elem = |t: Ty| self.promise_elem(t);
+        let mut rw = Rewrite {
+            states: vec![Vec::new()],
+            cur: 0,
+            targets: Vec::new(),
+            hoisted: Vec::new(),
+            var_types,
+            iter_types: &iter_types,
+            gen_elem: &gen_elem,
+            errors: Vec::new(),
+            temps: 0,
+            params: param_names,
+            handler: -1,
+            uses_try: false,
+            error_ty,
+            mode,
+            await_types: &await_types,
+            promise_elem: &promise_elem,
+            void_result,
+        };
+        rw.seq(stmts);
+        let end = rw.finish(None, span);
+        rw.emit(end);
+        let uses_try = rw.uses_try;
+        let (states, mut hoisted, errors) = (rw.states, rw.hoisted, rw.errors);
+        if uses_try {
+            hoisted.push((HANDLER.to_string(), Ty::I32));
+            hoisted.push((ERROR.to_string(), error_ty));
+        }
+        for (msg, at) in errors {
+            self.error(codes::NOT_IMPLEMENTED, msg, at);
+        }
+        let failed = self
+            .diags
+            .iter()
+            .skip(start)
+            .any(|d| d.severity == Severity::Error);
+        if failed || hoisted.iter().any(|h| h.1 == Ty::Error) {
+            return None;
+        }
+
+        // if (#s === 0) { ... } else if ... else return false;
+        let mut chain = stmt(
+            ast::StmtKind::Return((mode == Mode::Gen).then(|| e(ast::ExprKind::Bool(false), span))),
+            span,
+        );
+        for (k, body) in states.into_iter().enumerate().rev() {
+            chain = stmt(
+                ast::StmtKind::If {
+                    cond: e(
+                        ast::ExprKind::Binary {
+                            op: ast::BinaryOp::Eq,
+                            lhs: Box::new(name_expr(STATE, span)),
+                            rhs: Box::new(int(k as i64, span)),
+                        },
+                        span,
+                    ),
+                    then: Box::new(block(body, span)),
+                    else_: Some(Box::new(chain)),
+                },
+                span,
+            );
+        }
+        // With split `try`s: errors go to the catch state in `#h`.
+        if uses_try {
+            let caught = "#e";
+            let route = vec![
+                stmt(
+                    ast::StmtKind::If {
+                        cond: e(
+                            ast::ExprKind::Binary {
+                                op: ast::BinaryOp::Lt,
+                                lhs: Box::new(name_expr(HANDLER, span)),
+                                rhs: Box::new(number(0, span)),
+                            },
+                            span,
+                        ),
+                        then: Box::new(stmt(ast::StmtKind::Throw(name_expr(caught, span)), span)),
+                        else_: None,
+                    },
+                    span,
+                ),
+                assign(name_expr(ERROR, span), name_expr(caught, span), span),
+                assign(name_expr(STATE, span), name_expr(HANDLER, span), span),
+            ];
+            chain = stmt(
+                ast::StmtKind::Try {
+                    body: ast::Block {
+                        stmts: vec![chain],
+                        span,
+                    },
+                    catch: Some(ast::CatchClause {
+                        param: Some((ident(caught, span), None)),
+                        body: ast::Block { stmts: route, span },
+                    }),
+                    finally: None,
+                },
+                span,
+            );
+        }
+        let dispatch = stmt(
+            ast::StmtKind::Labeled {
+                label: ident(DISPATCH, span),
+                body: Box::new(stmt(
+                    ast::StmtKind::While {
+                        cond: e(ast::ExprKind::Bool(true), span),
+                        body: Box::new(chain),
+                    },
+                    span,
+                )),
+            },
+            span,
+        );
+        let ret_ty = fret.clone().unwrap_or_else(|| ast::TypeExpr::Generic {
+            name: ident("Promise", span),
+            args: vec![ast::TypeExpr::Internal(elem.to_raw(), span)],
+            span,
+        });
+        let ast::TypeExpr::Generic { args, .. } = &ret_ty else {
+            unreachable!("Generator<T> / Promise<T>")
+        };
+        let body = match mode {
+            Mode::Gen => {
+                let step = e(
+                    ast::ExprKind::Lambda(Box::new(ast::Lambda {
+                        name: None,
+                        params: vec![ast::Param {
+                            name: ident(GEN, span),
+                            ty: Some(ret_ty.clone()),
+                            optional: false,
+                            default: None,
+                            rest: false,
+                            pattern: None,
+                            span,
+                        }],
+                        ret: Some(ast::TypeExpr::Named(ident("boolean", span))),
+                        body: ast::LambdaBody::Block(ast::Block {
+                            stmts: vec![dispatch],
+                            span,
+                        }),
+                        is_arrow: true,
+                        is_async: false,
+                        span,
+                    })),
+                    span,
+                );
+                vec![stmt(
+                    ast::StmtKind::Return(Some(e(
+                        ast::ExprKind::New {
+                            class: ident("Generator", span),
+                            type_args: args.clone(),
+                            args: vec![step],
+                        },
+                        span,
+                    ))),
+                    span,
+                )]
+            }
+            Mode::Async => {
+                // #self = () => { try { dispatch } catch (#x) { #s = -1;
+                // #p.fail(#x); } };
+                let failed = "#x";
+                let guarded = stmt(
+                    ast::StmtKind::Try {
+                        body: ast::Block {
+                            stmts: vec![dispatch],
+                            span,
+                        },
+                        catch: Some(ast::CatchClause {
+                            param: Some((ident(failed, span), None)),
+                            body: ast::Block {
+                                stmts: vec![
+                                    assign(name_expr(STATE, span), int(-1, span), span),
+                                    expr_stmt(call(
+                                        &name_expr(PROMISE, span),
+                                        "fail",
+                                        vec![name_expr(failed, span)],
+                                        span,
+                                    )),
+                                ],
+                                span,
+                            },
+                        }),
+                        finally: None,
+                    },
+                    span,
+                );
+                let step = e(
+                    ast::ExprKind::Lambda(Box::new(ast::Lambda {
+                        name: None,
+                        params: Vec::new(),
+                        ret: Some(ast::TypeExpr::Named(ident("void", span))),
+                        body: ast::LambdaBody::Block(ast::Block {
+                            stmts: vec![guarded],
+                            span,
+                        }),
+                        is_arrow: true,
+                        is_async: false,
+                        span,
+                    })),
+                    span,
+                );
+                hoisted.push((PROMISE.to_string(), ret));
+                hoisted.push((SELF.to_string(), Ty::func(Vec::new(), Ty::Void)));
+                vec![
+                    assign(
+                        name_expr(PROMISE, span),
+                        e(
+                            ast::ExprKind::New {
+                                class: ident("Promise", span),
+                                type_args: args.clone(),
+                                args: Vec::new(),
+                            },
+                            span,
+                        ),
+                        span,
+                    ),
+                    assign(name_expr(SELF, span), step, span),
+                    expr_stmt(e(
+                        ast::ExprKind::Call {
+                            optional: false,
+                            callee: Box::new(name_expr(SELF, span)),
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                        },
+                        span,
+                    )),
+                    stmt(ast::StmtKind::Return(Some(name_expr(PROMISE, span))), span),
+                ]
+            }
+        };
+        Some((body, hoisted))
     }
 
     fn empty_function(&mut self, id: FuncId, ret: Ty, span: Span) -> hir::Function {
@@ -1552,6 +1617,15 @@ impl Checker<'_> {
     }
 
     /// The value type of a `Promise<T>` instance type.
+    /// The type `Promise<elem>`.
+    pub(crate) fn promise_of(&mut self, elem: Ty, span: Span) -> Ty {
+        self.resolve_type(&ast::TypeExpr::Generic {
+            name: ident("Promise", span),
+            args: vec![ast::TypeExpr::Internal(elem.to_raw(), span)],
+            span,
+        })
+    }
+
     pub(crate) fn promise_elem(&self, ty: Ty) -> Option<Ty> {
         let c = self.class_index(ty)?;
         let Some(Binding::Class(template)) = self.module_scope.get("Promise").copied() else {
@@ -1611,6 +1685,7 @@ impl Checker<'_> {
                     ret: Some(ast::TypeExpr::Named(ident("void", span))),
                     body: ast::LambdaBody::Expr(Box::new(body)),
                     is_arrow: true,
+                    is_async: false,
                     span,
                 })),
                 span,

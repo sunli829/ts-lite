@@ -549,11 +549,15 @@ fn decl_type(t: Type) -> String {
         _ => decl_type(t),
     };
     match t.kind() {
-        TyKind::Func(params, ret) => {
+        TyKind::Func(params, ret, rest) => {
+            let n = params.len();
             let ps: Vec<String> = params
                 .iter()
                 .enumerate()
-                .map(|(i, p)| format!("a{i}: {}", decl_type(*p)))
+                .map(|(i, p)| {
+                    let dots = if rest && i + 1 == n { "..." } else { "" };
+                    format!("{dots}a{i}: {}", decl_type(*p))
+                })
                 .collect();
             format!("({}) => {}", ps.join(", "), decl_type(ret))
         }

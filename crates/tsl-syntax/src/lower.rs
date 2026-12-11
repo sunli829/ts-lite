@@ -672,7 +672,10 @@ impl Lowerer {
                 }
             };
         }
+        // Without a return type, an async function's result type is
+        // inferred (`Promise<T>`, see the checker).
         if is_async
+            && ret.is_some()
             && !matches!(&ret, Some(TypeExpr::Generic { name, args, .. })
                 if name.name == "Promise" && args.len() == 1)
         {
@@ -1020,7 +1023,7 @@ impl Lowerer {
                             .flatten();
                         let (Some(types), true) = (types, type_params.is_empty()) else {
                             self.not_implemented(
-                                "optional methods with type parameters, or optional, rest or                                  default parameters",
+                                "optional methods with type parameters, or optional, rest or default parameters",
                                 m.span,
                             );
                             return None;
@@ -1029,6 +1032,7 @@ impl Lowerer {
                             name,
                             ty: TypeExpr::Func {
                                 params: types,
+                                rest: false,
                                 ret: Box::new(ret),
                                 span: self.span(m.span),
                             },
@@ -1616,14 +1620,23 @@ impl Lowerer {
                     return None;
                 }
                 let params = self.params(&f.params)?;
-                if let Some(p) = params.iter().find(|p| p.rest || p.default.is_some()) {
-                    self.not_implemented("rest and default parameters in function types", f.span);
-                    let _ = p;
-                    return None;
-                }
+                let rest = params.last().is_some_and(|p| p.rest);
                 let mut tys = Vec::new();
                 for p in params {
                     match p.ty {
+                        Some(t) if p.optional => {
+                            let span = t.span();
+                            tys.push(TypeExpr::Union(
+                                vec![
+                                    t,
+                                    TypeExpr::Named(Ident {
+                                        name: "undefined".into(),
+                                        span,
+                                    }),
+                                ],
+                                span,
+                            ))
+                        }
                         Some(t) => tys.push(t),
                         None => {
                             self.unsupported(
@@ -1639,6 +1652,7 @@ impl Lowerer {
                 let ret = self.type_expr(&f.return_type.type_annotation)?;
                 Some(TypeExpr::Func {
                     params: tys,
+                    rest,
                     ret: Box::new(ret),
                     span: self.span(f.span),
                 })
@@ -1733,12 +1747,21 @@ impl Lowerer {
                         let mut init_stmts = Vec::new();
                         self.var_decl(d, &mut init_stmts);
                         if init_stmts.len() > 1 {
-                            self.not_implemented("several declarations in a `for` header", d.span);
-                            return;
-                        }
-                        match init_stmts.pop() {
-                            Some(s) => Some(Box::new(s)),
-                            None => return,
+                            // Several declarations: a block of them (its
+                            // variables belong to the loop, see `For`).
+                            let span = self.span(d.span);
+                            Some(Box::new(Stmt {
+                                kind: StmtKind::Block(Block {
+                                    stmts: init_stmts,
+                                    span,
+                                }),
+                                span,
+                            }))
+                        } else {
+                            match init_stmts.pop() {
+                                Some(s) => Some(Box::new(s)),
+                                None => return,
+                            }
                         }
                     }
                     Some(init) => {
@@ -2575,15 +2598,18 @@ impl Lowerer {
             o::Expression::StaticMemberExpression(m) => self.static_member(m)?,
             o::Expression::ComputedMemberExpression(m) => return self.computed_member(m),
             o::Expression::ArrowFunctionExpression(a) => {
-                if a.r#async || a.type_parameters.is_some() {
-                    self.not_implemented("async or generic arrow functions", a.span);
+                if a.type_parameters.is_some() {
+                    self.not_implemented("generic arrow functions", a.span);
                     return None;
                 }
-                let params = self.params(&a.params)?;
                 let ret = match &a.return_type {
                     Some(t) => Some(self.type_expr(&t.type_annotation)?),
                     None => None,
                 };
+                if a.r#async {
+                    self.resumable_ret(ret.clone(), false, true, a.span)?;
+                }
+                let params = self.params(&a.params)?;
                 let body = match &a.body {
                     o::ArrowFunctionBody::FunctionBody(b) => {
                         LambdaBody::Block(self.function_body(b))
@@ -2596,14 +2622,14 @@ impl Lowerer {
                     ret,
                     body,
                     is_arrow: true,
+                    is_async: a.r#async,
                     span,
                 }))
             }
             o::Expression::FunctionExpression(f) => {
-                if f.generator || f.r#async || f.type_parameters.is_some() || f.this_param.is_some()
-                {
+                if f.generator || f.type_parameters.is_some() || f.this_param.is_some() {
                     self.not_implemented(
-                        "generator, async, generic or `this`-typed function expressions",
+                        "generator, generic or `this`-typed function expressions",
                         f.span,
                     );
                     return None;
@@ -2617,6 +2643,9 @@ impl Lowerer {
                     self.not_implemented("function expressions without a body", f.span);
                     return None;
                 };
+                if f.r#async {
+                    self.resumable_ret(ret.clone(), false, true, f.span)?;
+                }
                 ExprKind::Lambda(Box::new(Lambda {
                     name: f
                         .id
@@ -2626,6 +2655,7 @@ impl Lowerer {
                     ret,
                     body: LambdaBody::Block(self.function_body(body)),
                     is_arrow: false,
+                    is_async: f.r#async,
                     span,
                 }))
             }
@@ -2731,6 +2761,7 @@ impl Lowerer {
                                     ret,
                                     body,
                                     is_arrow: false,
+                                    is_async: false,
                                     span: self.span(m.span),
                                 })),
                                 span: self.span(m.span),

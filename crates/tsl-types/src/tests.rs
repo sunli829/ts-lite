@@ -80,13 +80,15 @@ fn reports_const_assignment_and_unknown_names() {
 }
 
 #[test]
-fn reports_missing_return_and_recursion_without_type() {
+fn reports_missing_return_and_infers_recursion() {
     assert_eq!(
         codes_of("function f(a: number): number { if (a > 0) { return 1; } }"),
         vec![codes::MISSING_RETURN]
     );
+    // Recursion infers the type from the other `return`s (C5a).
+    ok("function f(a: number) { return a > 0 ? f(a - 1) : 0; }");
     assert_eq!(
-        codes_of("function f(a: number) { return a > 0 ? f(a - 1) : 0; }"),
+        codes_of("function f(a: number) { return f(a - 1); }"),
         vec![codes::NEEDS_RETURN_TYPE]
     );
     ok("function f(a: number): number { while (true) { return a; } }");

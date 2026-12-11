@@ -24,11 +24,11 @@ error[TSL2005]: a value of type `number` is not callable
 6 | n(1);
   | ^
 
-error[TSL2007]: function `self` needs an explicit return type to refer to itself
- --> closures.ts:9:12
+error[TSL2007]: function `self` needs an explicit return type: every `return` calls it recursively
+ --> closures.ts:8:13
   |
-9 |     return self();
-  |            ^^^^
+8 |   const r = function self() {
+  |             ^^^^^^^^^^^^^^^^^
 
 error[TSL3001]: cannot assign to `c` because it is a constant
   --> closures.ts:15:5

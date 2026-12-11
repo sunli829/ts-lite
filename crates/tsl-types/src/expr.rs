@@ -436,6 +436,7 @@ impl Checker<'_> {
             ret: None,
             body,
             is_arrow: true,
+            is_async: false,
             span,
         };
         self.check_lambda_with(ctx, &lam, Some(want), Some(want_ret))
@@ -537,6 +538,9 @@ impl Checker<'_> {
             ast::ExprKind::As { expr, ty } => {
                 let target = self.resolve_type(ty);
                 let x = self.check_expr(ctx, expr, Some(target));
+                if let (Some(_), Some(elems)) = (x.ty.elem(), crate::typeops::tuple_elems(target)) {
+                    return self.array_to_tuple(ctx, x, elems.len(), target, span);
+                }
                 self.as_cast(x, target, span)
             }
             ast::ExprKind::Satisfies { expr, ty } => {
@@ -625,7 +629,7 @@ impl Checker<'_> {
                 type_args,
                 args,
                 ..
-            } => self.call(ctx, callee, type_args, args, span),
+            } => self.call_spread(ctx, callee, type_args, args, span),
             ast::ExprKind::Array(items)
                 if items
                     .iter()
@@ -1181,7 +1185,7 @@ impl Checker<'_> {
                 }
             }
             Some(Binding::Captured(i)) => self.read_capture(ctx, i, span),
-            Some(Binding::SelfFn) => match ctx.self_name.as_ref().and_then(|(_, t)| *t) {
+            Some(Binding::SelfFn) => match self.self_type(ctx) {
                 Some(ty) => mk(ExprKind::Load(Place::Local(hir::LocalId(0))), ty, span),
                 None => {
                     self.error(
@@ -1886,6 +1890,63 @@ impl Checker<'_> {
         )
     }
 
+    /// `array as [A, B]`: a new tuple of the array's first elements (an
+    /// array that is too short is a `RangeError`, as for any read out of
+    /// bounds).
+    fn array_to_tuple(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: hir::Expr,
+        n: usize,
+        target: Ty,
+        span: Span,
+    ) -> hir::Expr {
+        self.temps += 1;
+        let name = format!("#array{}", self.temps);
+        let local = ctx.add_local(&name, x.ty);
+        let stmts = vec![hir::Stmt::Let { local, init: x }];
+        ctx.scopes.last_mut().expect("scope").insert(
+            name.clone(),
+            Binding::Local {
+                id: local,
+                mutable: false,
+            },
+        );
+        let reader = crate::destructure::name_expr(&name, span);
+        let items = (0..n)
+            .map(|i| ast::Expr {
+                kind: ast::ExprKind::Index {
+                    object: Box::new(reader.clone()),
+                    index: Box::new(crate::destructure::number(i, span)),
+                    optional: false,
+                },
+                span,
+            })
+            .collect();
+        let lit = ast::Expr {
+            kind: ast::ExprKind::Array(items),
+            span,
+        };
+        let value = self.check_expr_coerce(ctx, &lit, target);
+        if value.ty == Ty::Error {
+            return value;
+        }
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            target,
+            span,
+        )
+    }
+
+    /// The type of the closure being checked, referred to by its own name.
+    fn self_type(&self, ctx: &mut FnCtx) -> Option<Ty> {
+        ctx.self_used = true;
+        ctx.self_name.as_ref().and_then(|(_, t)| *t)
+    }
+
     /// `x as target` (design doc 1.2.2): a static conversion when one
     /// exists, otherwise a run-time checked cast of a reference.
     fn as_cast(&mut self, x: hir::Expr, target: Ty, span: Span) -> hir::Expr {
@@ -2575,7 +2636,7 @@ impl Checker<'_> {
                         )
                         .with_span(span)
                         .with_help(
-                            "add a type annotation (`let a: number[] = [];`), or put values                              into the array later in the same block (`a.push(x)`)",
+                            "add a type annotation (`let a: number[] = [];`), or put values into the array later in the same block (`a.push(x)`)",
                         ),
                     );
                     error_expr(span)
@@ -2868,6 +2929,149 @@ impl Checker<'_> {
             self.check_expr(ctx, a, None);
         }
         error_expr(span)
+    }
+
+    /// A call with spread arguments: `Math.max(...xs)` / `Math.min(...xs)`
+    /// fold the array; a tuple spread is passed as its elements (as in
+    /// TypeScript, `f(...t)` with `t: [A, B]` is `f(t[0], t[1])`). Spread
+    /// operands are evaluated first, into hidden variables.
+    fn call_spread(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: &ast::Expr,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        if !args
+            .iter()
+            .any(|a| matches!(a.kind, ast::ExprKind::Spread(_)))
+        {
+            return self.call(ctx, callee, type_args, args, span);
+        }
+        // `Math.max(a, ...xs)`: `Math.max(a, xs.reduce((x, y) => Math.max(x,
+        // y), -Infinity))`.
+        if let ast::ExprKind::Member {
+            object, property, ..
+        } = &callee.kind
+        {
+            let fold = match property.name.as_str() {
+                "max" => Some(f64::NEG_INFINITY),
+                "min" => Some(f64::INFINITY),
+                _ => None,
+            };
+            if let Some(init) = fold.filter(|_| self.builtin_object(ctx, object) == Some("Math")) {
+                let sp = span;
+                let ex = |kind| ast::Expr { kind, span: sp };
+                let id = |n: &str| ast::Ident {
+                    name: n.into(),
+                    span: sp,
+                };
+                let param = |n: &str| ast::Param {
+                    name: id(n),
+                    ty: None,
+                    optional: false,
+                    default: None,
+                    rest: false,
+                    pattern: None,
+                    span: sp,
+                };
+                let new_args: Vec<ast::Expr> = args
+                    .iter()
+                    .map(|a| match &a.kind {
+                        ast::ExprKind::Spread(inner) => {
+                            let pair = ex(ast::ExprKind::Call {
+                                optional: false,
+                                callee: Box::new(callee.clone()),
+                                type_args: Vec::new(),
+                                args: vec![
+                                    crate::destructure::name_expr("#x", sp),
+                                    crate::destructure::name_expr("#y", sp),
+                                ],
+                            });
+                            let lam = ex(ast::ExprKind::Lambda(Box::new(ast::Lambda {
+                                name: None,
+                                params: vec![param("#x"), param("#y")],
+                                ret: None,
+                                body: ast::LambdaBody::Expr(Box::new(pair)),
+                                is_arrow: true,
+                                is_async: false,
+                                span: sp,
+                            })));
+                            let start = ex(ast::ExprKind::Number {
+                                value: init,
+                                is_int: false,
+                            });
+                            ex(ast::ExprKind::Call {
+                                optional: false,
+                                callee: Box::new(ex(ast::ExprKind::Member {
+                                    object: inner.clone(),
+                                    property: id("reduce"),
+                                    optional: false,
+                                })),
+                                type_args: Vec::new(),
+                                args: vec![lam, start],
+                            })
+                        }
+                        _ => a.clone(),
+                    })
+                    .collect();
+                return self.call(ctx, callee, type_args, &new_args, span);
+            }
+        }
+        let mut stmts = Vec::new();
+        let mut new_args = Vec::new();
+        for a in args {
+            let ast::ExprKind::Spread(inner) = &a.kind else {
+                new_args.push(a.clone());
+                continue;
+            };
+            let v = self.check_expr(ctx, inner, None);
+            let ty = v.ty;
+            self.temps += 1;
+            let name = format!("#spread{}", self.temps);
+            let local = ctx.add_local(&name, ty);
+            stmts.push(hir::Stmt::Let { local, init: v });
+            ctx.scopes.last_mut().expect("scope").insert(
+                name.clone(),
+                Binding::Local {
+                    id: local,
+                    mutable: false,
+                },
+            );
+            let reader = crate::destructure::name_expr(&name, a.span);
+            match crate::typeops::tuple_elems(ty) {
+                Some(elems) => {
+                    for i in 0..elems.len() {
+                        new_args.push(ast::Expr {
+                            kind: ast::ExprKind::Index {
+                                object: Box::new(reader.clone()),
+                                index: Box::new(crate::destructure::number(i, a.span)),
+                                optional: false,
+                            },
+                            span: a.span,
+                        });
+                    }
+                }
+                None => new_args.push(ast::Expr {
+                    kind: ast::ExprKind::Spread(Box::new(reader)),
+                    span: a.span,
+                }),
+            }
+        }
+        let value = self.call(ctx, callee, type_args, &new_args, span);
+        if value.ty == Ty::Error {
+            return value;
+        }
+        let ty = value.ty;
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        )
     }
 
     fn call(

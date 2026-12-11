@@ -13,7 +13,9 @@ use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty};
 use tsl_syntax::ast;
 
-use crate::{Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, RetMode};
+use crate::{
+    destructure::name_expr, Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, RetMode,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum CaptureSource {
@@ -55,6 +57,69 @@ pub(crate) fn boxed_names_expr(e: &ast::Expr) -> HashSet<String> {
     let mut w = Walker::default();
     w.expr(e);
     w.nested.intersection(&w.assigned).cloned().collect()
+}
+
+/// The order in which to check a statement list so that function
+/// declarations are hoisted as in JavaScript (`None`: as written). A
+/// function declaration moves to the front of its block unless it refers
+/// to a variable or class declared in the block (it then stays in place:
+/// its captures must exist when the closure is created); hoisted functions
+/// are ordered so that one referring to another comes after it.
+pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
+    let funcs: Vec<usize> = (0..stmts.len())
+        .filter(|&i| matches!(stmts[i].kind, ast::StmtKind::Function(_)))
+        .collect();
+    // Nothing to do when the functions are already first.
+    if funcs.iter().enumerate().all(|(k, &i)| k == i) {
+        return None;
+    }
+    let mut declared: HashSet<String> = HashSet::new();
+    for s in stmts {
+        match &s.kind {
+            ast::StmtKind::Let { name, .. } | ast::StmtKind::LocalClass { name, .. } => {
+                declared.insert(name.name.clone());
+            }
+            ast::StmtKind::LetPattern { pattern, .. } => {
+                let mut names = Vec::new();
+                crate::generator::pattern_names(pattern, &mut names);
+                declared.extend(names.into_iter().map(|n| n.name));
+            }
+            _ => {}
+        }
+    }
+    let mut left: Vec<(usize, String, HashSet<String>)> = Vec::new();
+    for &i in &funcs {
+        let ast::StmtKind::Function(f) = &stmts[i].kind else {
+            unreachable!("a function declaration")
+        };
+        let mut w = Walker {
+            depth: 1,
+            ..Walker::default()
+        };
+        w.stmts(&f.body.stmts);
+        if w.nested.is_disjoint(&declared) {
+            left.push((i, f.name.name.clone(), w.nested));
+        }
+    }
+    if left.is_empty() {
+        return None;
+    }
+    // Functions another one refers to first (as written in a cycle).
+    let mut order: Vec<usize> = Vec::new();
+    while !left.is_empty() {
+        let ready = (0..left.len())
+            .find(|&k| {
+                let refs = &left[k].2;
+                left.iter()
+                    .enumerate()
+                    .all(|(m, (_, name, _))| m == k || !refs.contains(name))
+            })
+            .unwrap_or(0);
+        order.push(left.remove(ready).0);
+    }
+    let rest: Vec<usize> = (0..stmts.len()).filter(|i| !order.contains(i)).collect();
+    order.extend(rest);
+    Some(order)
 }
 
 #[derive(Default)]
@@ -460,28 +525,11 @@ impl Checker<'_> {
                 return self.check_lambda_with(ctx, &padded, expected_params, expected_ret);
             }
         }
+        if lam.is_async {
+            return self.check_async_lambda(ctx, lam, expected_params, expected_ret);
+        }
         let span = lam.span;
-        let mut params = Vec::new();
-        if let Some(p) = lam.params.iter().find(|p| p.rest || p.default.is_some()) {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                "rest and default parameters of arrow functions are not implemented yet",
-                p.span,
-            );
-        }
-        for (i, p) in lam.params.iter().enumerate() {
-            let ty = match &p.ty {
-                Some(t) => self.param_type_of(p, t),
-                None => match expected_params.as_ref().and_then(|ps| ps.get(i)) {
-                    Some(&t) => t,
-                    None => {
-                        self.implicit_any(p);
-                        Ty::Error
-                    }
-                },
-            };
-            params.push(ty);
-        }
+        let (params, defaults) = self.closure_param_types(&lam.params, expected_params.as_deref());
         let ret = match &lam.ret {
             Some(t) => Some(self.resolve_type(t)),
             None => expected_ret.filter(|_| {
@@ -498,10 +546,13 @@ impl Checker<'_> {
             Some(e) => boxed_names_expr(e),
             None => boxed_names(&lam.params, &body_stmts),
         };
-        let self_name = lam
-            .name
-            .as_ref()
-            .map(|n| (n.name.clone(), ret.map(|r| Ty::func(params.clone(), r))));
+        let rest = lam.params.last().is_some_and(|p| p.rest);
+        let self_name = lam.name.as_ref().map(|n| {
+            (
+                n.name.clone(),
+                ret.map(|r| Ty::func_rest(params.clone(), r, rest)),
+            )
+        });
         self.check_closure_body(
             ctx,
             ClosureSpec {
@@ -512,12 +563,15 @@ impl Checker<'_> {
                     .unwrap_or("<lambda>".into()),
                 params: &lam.params,
                 param_tys: params,
+                defaults,
                 ret,
                 stmts: &body_stmts,
                 expr: body_expr,
                 boxed,
                 self_name,
                 lexical_this: lam.is_arrow,
+                probe: false,
+                hoisted: Vec::new(),
                 span,
             },
         )
@@ -530,6 +584,33 @@ impl Checker<'_> {
         f: &ast::FnDecl,
         out: &mut Vec<hir::Stmt>,
     ) {
+        if f.is_async {
+            // As a named async function expression.
+            let lam = ast::Lambda {
+                name: Some(f.name.clone()),
+                params: f.params.clone(),
+                ret: f.ret.clone(),
+                body: ast::LambdaBody::Block(f.body.clone()),
+                is_arrow: false,
+                is_async: true,
+                span: f.span,
+            };
+            let closure = self.check_lambda(ctx, &lam, None);
+            let local = ctx.add_local(&f.name.name, closure.ty);
+            self.declare_local(
+                ctx,
+                &f.name,
+                Binding::Local {
+                    id: local,
+                    mutable: false,
+                },
+            );
+            out.push(hir::Stmt::Let {
+                local,
+                init: closure,
+            });
+            return;
+        }
         let mut params = Vec::new();
         if let Some(o) = f.overloads.first() {
             self.error(
@@ -538,22 +619,9 @@ impl Checker<'_> {
                 o.span,
             );
         }
-        if let Some(p) = f.params.iter().find(|p| p.rest || p.default.is_some()) {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                "rest and default parameters of nested functions are not implemented yet",
-                p.span,
-            );
-        }
-        for p in &f.params {
-            params.push(match &p.ty {
-                Some(t) => self.param_type_of(p, t),
-                None => {
-                    self.implicit_any(p);
-                    Ty::Error
-                }
-            });
-        }
+        let (tys, defaults) = self.closure_param_types(&f.params, None);
+        params.extend(tys);
+        let rest = f.params.last().is_some_and(|p| p.rest);
         let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
         let boxed = boxed_names(&f.params, &f.body.stmts);
         let closure = self.check_closure_body(
@@ -562,12 +630,18 @@ impl Checker<'_> {
                 name: f.name.name.clone(),
                 params: &f.params,
                 param_tys: params.clone(),
+                defaults,
                 ret,
                 stmts: &f.body.stmts,
                 expr: None,
                 boxed,
-                self_name: Some((f.name.name.clone(), ret.map(|r| Ty::func(params, r)))),
+                self_name: Some((
+                    f.name.name.clone(),
+                    ret.map(|r| Ty::func_rest(params, r, rest)),
+                )),
                 lexical_this: false,
+                probe: false,
+                hoisted: Vec::new(),
                 span: f.span,
             },
         );
@@ -592,27 +666,49 @@ impl Checker<'_> {
             None => RetMode::Infer(None),
         };
         let before = self.diags.len();
+        // A closure without a return type that refers to itself: its calls
+        // have type `never` on a first pass, which infers the return type.
+        let rest = spec.params.last().is_some_and(|p| p.rest);
+        let mut self_name = spec.self_name.clone();
+        let mut guessing = false;
+        if let (Some((n, None)), None) = (&spec.self_name, spec.ret) {
+            self_name = Some((
+                n.clone(),
+                Some(Ty::func_rest(spec.param_tys.clone(), Ty::Never, rest)),
+            ));
+            guessing = true;
+        }
         let (child, params, body, ret) = loop {
             let mut child = FnCtx::new(ret_mode, false, self.globals.len());
             child.boxed_names = spec.boxed.clone();
             child.is_lambda = true;
             child.lexical_this = spec.lexical_this;
+            child.in_async = spec.probe;
             child.class_scope = ctx.class_scope;
             child.this_class = if spec.lexical_this {
                 ctx.this_class
             } else {
                 None
             };
-            child.self_name = spec.self_name.clone();
+            child.self_name = self_name.clone();
             // Local 0 is the closure object itself; its type is fixed below.
             child.add_local("<closure>", Ty::Error);
             let mut params = vec![LocalId(0)];
-            for (p, &ty) in spec.params.iter().zip(&spec.param_tys) {
-                let local = child.add_local(&p.name.name, ty);
+            for (i, (p, &ty)) in spec.params.iter().zip(&spec.param_tys).enumerate() {
+                // A parameter with a default value is received under a
+                // hidden name and declared in the body (below).
+                let name = match spec.defaults.get(i) {
+                    Some(Some(_)) => ast::Ident {
+                        name: format!("#default{i}"),
+                        span: p.name.span,
+                    },
+                    _ => p.name.clone(),
+                };
+                let local = child.add_local(&name.name, ty);
                 params.push(local);
                 self.declare_local(
                     &mut child,
-                    &p.name,
+                    &name,
                     Binding::Local {
                         id: local,
                         mutable: true,
@@ -624,6 +720,21 @@ impl Checker<'_> {
             let parent = std::mem::replace(ctx, child);
             self.outer.push(parent);
             let mut body = Vec::new();
+            for (name, ty) in &spec.hoisted {
+                let local = ctx.add_local(name, *ty);
+                ctx.scopes.last_mut().expect("scope").insert(
+                    name.clone(),
+                    Binding::Local {
+                        id: local,
+                        mutable: true,
+                    },
+                );
+                body.push(hir::Stmt::Let {
+                    local,
+                    init: crate::zero_value(*ty, spec.span),
+                });
+            }
+            self.param_defaults(ctx, spec.params, &spec.defaults, &mut body);
             self.param_patterns(ctx, spec.params, &mut body);
             if let Some(e) = spec.expr {
                 // `x => expr` returns the expression.
@@ -653,6 +764,26 @@ impl Checker<'_> {
             }
             let child = std::mem::replace(ctx, self.outer.pop().expect("parent context"));
             match self.finish_ret(&child, &mut body, &spec.name, spec.span) {
+                Ok(ret) if guessing && child.self_used => {
+                    guessing = false;
+                    self.drop_diags(before, Some(spec.span));
+                    let ret = if ret == Ty::Never {
+                        self.error(
+                            codes::NEEDS_RETURN_TYPE,
+                            format!(
+                                "function `{}` needs an explicit return type: every `return` calls it recursively",
+                                spec.name
+                            ),
+                            spec.span,
+                        );
+                        Ty::Error
+                    } else {
+                        ret
+                    };
+                    ret_mode = RetMode::Known(ret);
+                    let n = self_name.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+                    self_name = Some((n, Some(Ty::func_rest(spec.param_tys.clone(), ret, rest))));
+                }
                 Ok(ret) => break (child, params, body, ret),
                 Err(ret) => {
                     // Check again with the widened type.
@@ -661,7 +792,11 @@ impl Checker<'_> {
                 }
             }
         };
-        let fty = Ty::func(spec.param_tys.clone(), ret);
+        if spec.probe {
+            self.closure_probe = Some((child.locals, ret));
+            return error_expr(spec.span);
+        }
+        let fty = Ty::func_rest(spec.param_tys.clone(), ret, rest);
         let mut locals = child.locals;
         locals[0].ty = fty;
         let captures: Vec<hir::Capture> = child
@@ -834,6 +969,284 @@ impl Checker<'_> {
         )
     }
 
+    /// An async arrow function or function expression: checked like an
+    /// async function (see `generator`): a first pass over the body as
+    /// written (a probe that learns the variables' types and, without a
+    /// return type, the result type), then the state-machine rewrite as a
+    /// closure returning `Promise<T>`.
+    fn check_async_lambda(
+        &mut self,
+        ctx: &mut FnCtx,
+        lam: &ast::Lambda,
+        expected_params: Option<Vec<Ty>>,
+        expected_ret: Option<Ty>,
+    ) -> hir::Expr {
+        let span = lam.span;
+        let (param_tys, defaults) =
+            self.closure_param_types(&lam.params, expected_params.as_deref());
+        let declared = match &lam.ret {
+            Some(t) => Some(self.resolve_type(t)),
+            None => expected_ret.filter(|t| self.promise_elem(*t).is_some()),
+        };
+        let declared_elem = match declared {
+            Some(Ty::Error) => return error_expr(span),
+            Some(t) => match self.promise_elem(t) {
+                Some(e) => Some(e),
+                None => {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!(
+                            "the return type of an async function must be `Promise<T>`, not `{t}`"
+                        ),
+                        span,
+                    );
+                    return error_expr(span);
+                }
+            },
+            None => None,
+        };
+        let body: Vec<ast::Stmt> = match &lam.body {
+            ast::LambdaBody::Block(b) => b.stmts.clone(),
+            ast::LambdaBody::Expr(e) => vec![ast::Stmt {
+                kind: ast::StmtKind::Return(Some((**e).clone())),
+                span: e.span,
+            }],
+        };
+        // The state of an enclosing async function or generator.
+        let outer_iter = std::mem::take(&mut self.gen_iter_types);
+        let outer_await = std::mem::take(&mut self.await_types);
+        let outer_reported = std::mem::take(&mut self.await_reported);
+        let mut lifter = crate::await_lift::Lifter::new();
+        let stmts = lifter.block(&body);
+        for (msg, at) in lifter.errors {
+            self.error(codes::NOT_IMPLEMENTED, msg, at);
+        }
+        self.await_reported = lifter.reported;
+        let result = self.async_lambda_passes(
+            ctx,
+            lam,
+            &stmts,
+            (param_tys, defaults),
+            (declared, declared_elem),
+        );
+        self.gen_iter_types = outer_iter;
+        self.await_types = outer_await;
+        self.await_reported = outer_reported;
+        result.unwrap_or_else(|| error_expr(span))
+    }
+
+    fn async_lambda_passes(
+        &mut self,
+        ctx: &mut FnCtx,
+        lam: &ast::Lambda,
+        stmts: &[ast::Stmt],
+        (param_tys, defaults): (Vec<Ty>, Vec<Option<Ty>>),
+        (declared, declared_elem): (Option<Ty>, Option<Ty>),
+    ) -> Option<hir::Expr> {
+        let span = lam.span;
+        let name = lam
+            .name
+            .as_ref()
+            .map(|n| n.name.clone())
+            .unwrap_or("<async lambda>".into());
+        let rest = lam.params.last().is_some_and(|p| p.rest);
+        let start = self.diags.len();
+        // First pass.
+        let pass1_ret = declared_elem.map(|e| if e == Ty::Undefined { Ty::Void } else { e });
+        self.check_closure_body(
+            ctx,
+            ClosureSpec {
+                name: name.clone(),
+                params: &lam.params,
+                param_tys: param_tys.clone(),
+                defaults: defaults.clone(),
+                ret: pass1_ret,
+                stmts,
+                expr: None,
+                boxed: boxed_names(&lam.params, stmts),
+                self_name: lam.name.as_ref().map(|n| {
+                    (
+                        n.name.clone(),
+                        declared.map(|r| Ty::func_rest(param_tys.clone(), r, rest)),
+                    )
+                }),
+                lexical_this: lam.is_arrow,
+                probe: true,
+                hoisted: Vec::new(),
+                span,
+            },
+        );
+        let (locals, t) = self.closure_probe.take()?;
+        let elem = match declared_elem {
+            Some(e) => e,
+            None if t == Ty::Void => Ty::Undefined,
+            None => t,
+        };
+        let ret = self.promise_of(elem, span);
+        let failed = self
+            .diags
+            .iter()
+            .skip(start)
+            .any(|d| d.severity == tsl_diagnostics::Severity::Error);
+        if ret == Ty::Error || failed {
+            return None;
+        }
+        let mut var_types: HashMap<String, Option<Ty>> = HashMap::new();
+        for l in &locals {
+            if (l.name.starts_with('#') && !l.name.starts_with("#av")) || l.name.starts_with('<') {
+                continue;
+            }
+            var_types
+                .entry(l.name.clone())
+                .and_modify(|t| {
+                    if *t != Some(l.ty) {
+                        *t = None;
+                    }
+                })
+                .or_insert(Some(l.ty));
+        }
+        // The rewrite, checked as a closure returning `Promise<T>`.
+        let param_names: Vec<String> = lam.params.iter().map(|p| p.name.name.clone()).collect();
+        let (new_body, mut hoisted) = self.resumable_body(
+            crate::generator::Mode::Async,
+            stmts,
+            &var_types,
+            &param_names,
+            (elem, ret, elem == Ty::Undefined),
+            None,
+            start,
+            span,
+        )?;
+        hoisted.push((crate::generator::STATE.to_string(), Ty::I32));
+        let mut boxed = boxed_names(&lam.params, &new_body);
+        boxed.extend(hoisted.iter().map(|h| h.0.clone()));
+        let before = self.diags.len();
+        let closure = self.check_closure_body(
+            ctx,
+            ClosureSpec {
+                name,
+                params: &lam.params,
+                param_tys: param_tys.clone(),
+                defaults,
+                ret: Some(ret),
+                stmts: &new_body,
+                expr: None,
+                boxed,
+                self_name: lam.name.as_ref().map(|n| {
+                    (
+                        n.name.clone(),
+                        Some(Ty::func_rest(param_tys.clone(), ret, rest)),
+                    )
+                }),
+                lexical_this: lam.is_arrow,
+                probe: false,
+                hoisted,
+                span,
+            },
+        );
+        let first = self
+            .diags
+            .iter()
+            .skip(before)
+            .find(|d| d.severity == tsl_diagnostics::Severity::Error)
+            .map(|d| d.message.clone());
+        if let Some(first) = first {
+            self.diags.truncate(before);
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!("this async function could not be compiled ({first})"),
+                span,
+            );
+            return None;
+        }
+        Some(closure)
+    }
+
+    /// The parameter types of a closure as seen by callers, and for
+    /// parameters with a default value, the type inside the closure: the
+    /// declared type, the expected one (from the context) or that of the
+    /// default value. A parameter with a default value accepts `undefined`
+    /// (an omitted argument).
+    fn closure_param_types(
+        &mut self,
+        params: &[ast::Param],
+        expected: Option<&[Ty]>,
+    ) -> (Vec<Ty>, Vec<Option<Ty>>) {
+        let mut tys = Vec::new();
+        let mut defaults = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let exp = expected.and_then(|ps| ps.get(i)).copied();
+            let ty = match &p.ty {
+                Some(t) => {
+                    let ty = self.param_type_of(p, t);
+                    if p.rest && ty != Ty::Error && ty.elem().is_none() {
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            format!("a rest parameter must have an array type, not `{ty}`"),
+                            p.span,
+                        );
+                    }
+                    ty
+                }
+                None => match exp {
+                    Some(t) if p.default.is_some() => t.without(Ty::Undefined),
+                    Some(t) => t,
+                    None if p.default.is_some() => self.declared_param_type(p, &params[..i], &tys),
+                    None => {
+                        self.implicit_any(p);
+                        Ty::Error
+                    }
+                },
+            };
+            if p.default.is_some() && ty != Ty::Error {
+                defaults.push(Some(ty));
+                tys.push(Ty::union([ty, Ty::Undefined]));
+            } else {
+                defaults.push(None);
+                tys.push(ty);
+            }
+        }
+        (tys, defaults)
+    }
+
+    /// Declares the parameters with default values at the start of a
+    /// closure body: `let p: T = #default === undefined ? value : #default`.
+    fn param_defaults(
+        &mut self,
+        ctx: &mut FnCtx,
+        params: &[ast::Param],
+        defaults: &[Option<Ty>],
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        for (i, (p, d)) in params.iter().zip(defaults).enumerate() {
+            let (Some(ty), Some(value)) = (d, &p.default) else {
+                continue;
+            };
+            let span = p.span;
+            let hidden = name_expr(&format!("#default{i}"), span);
+            let ex = |kind| ast::Expr { kind, span };
+            let init = ex(ast::ExprKind::Cond {
+                cond: Box::new(ex(ast::ExprKind::Binary {
+                    op: ast::BinaryOp::Eq,
+                    lhs: Box::new(hidden.clone()),
+                    rhs: Box::new(name_expr("undefined", span)),
+                })),
+                then: Box::new(value.clone()),
+                else_: Box::new(hidden),
+            });
+            let stmt = ast::Stmt {
+                kind: ast::StmtKind::Let {
+                    kind: ast::LetKind::Let,
+                    name: p.name.clone(),
+                    ty: Some(ast::TypeExpr::Internal(ty.to_raw(), span)),
+                    init: Some(init),
+                },
+                span,
+            };
+            self.check_stmt(ctx, &stmt, out);
+        }
+    }
+
     /// Calls a value of function type.
     pub(crate) fn call_value(
         &mut self,
@@ -860,7 +1273,18 @@ impl Checker<'_> {
             }
             return error_expr(span);
         };
-        let args = self.check_args(ctx, "the function", &params, args, span);
+        let args = if callee.ty.has_rest() && !params.is_empty() {
+            // The arguments after the fixed ones are packed into an array
+            // (a single spread argument is passed as it is).
+            let fixed = params.len() - 1;
+            let split = args.len().min(fixed);
+            let mut out =
+                self.check_args(ctx, "the function", &params[..fixed], &args[..split], span);
+            out.push(self.rest_array(ctx, &args[split..], params[fixed], span));
+            out
+        } else {
+            self.check_args(ctx, "the function", &params, args, span)
+        };
         mk(
             ExprKind::CallClosure {
                 callee: Box::new(callee),
@@ -875,12 +1299,23 @@ impl Checker<'_> {
 struct ClosureSpec<'a> {
     name: String,
     params: &'a [ast::Param],
+    /// The parameter types seen by callers.
     param_tys: Vec<Ty>,
+    /// For parameters with a default value: the type inside the function
+    /// (the caller's type without the `undefined` of an omitted argument).
+    defaults: Vec<Option<Ty>>,
     ret: Option<Ty>,
     stmts: &'a [ast::Stmt],
     expr: Option<&'a ast::Expr>,
     boxed: HashSet<String>,
     self_name: Option<(String, Option<Ty>)>,
     lexical_this: bool,
+    /// The first pass over an async closure: `await` is allowed, and the
+    /// closure is not created (its locals and return type go to
+    /// `Checker::closure_probe`).
+    probe: bool,
+    /// Variables declared (boxed, zero) before the body: those of an
+    /// async closure's state machine.
+    hoisted: Vec<(String, Ty)>,
     span: Span,
 }

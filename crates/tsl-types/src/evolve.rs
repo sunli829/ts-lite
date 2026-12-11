@@ -30,9 +30,16 @@ pub(crate) enum Slot {
 }
 
 /// Whether `stmt` declares an evolving array: `let a = [];` without a
-/// type annotation.
+/// type annotation, or an evolving variable: `let x;` (its type is the
+/// common type of the values assigned to it). The span identifies it.
 pub(crate) fn evolving_decl(stmt: &ast::Stmt) -> Option<Span> {
     match &stmt.kind {
+        ast::StmtKind::Let {
+            ty: None,
+            init: None,
+            name,
+            ..
+        } => Some(name.span),
         ast::StmtKind::Let {
             ty: None,
             init: Some(init),
@@ -58,6 +65,15 @@ impl Checker<'_> {
         stmts: &[ast::Stmt],
         out: &mut Vec<crate::hir::Stmt>,
     ) {
+        // Function declarations are hoisted.
+        let reordered: Vec<ast::Stmt>;
+        let stmts = match crate::closure::hoist_order(stmts) {
+            Some(order) => {
+                reordered = order.into_iter().map(|i| stmts[i].clone()).collect();
+                &reordered[..]
+            }
+            None => stmts,
+        };
         for (i, s) in stmts.iter().enumerate() {
             if let Some(at) = evolving_decl(s) {
                 if !ctx.probing && !ctx.evolved.contains_key(&at) {
@@ -88,13 +104,28 @@ impl Checker<'_> {
         let globals: Vec<(Option<Ty>, bool)> =
             self.globals.iter().map(|g| (g.ty, g.maybe_unset)).collect();
         let (temps, before) = (self.temps, self.diags.len());
+        let funcs_before: Vec<(crate::CheckState, Option<Ty>)> =
+            self.funcs.iter().map(|f| (f.state, f.ret)).collect();
         check(self, &mut copy);
+        // Functions checked during the probe saw its provisional types:
+        // they are checked again later (their diagnostics then).
+        for (i, (state, ret)) in funcs_before.into_iter().enumerate() {
+            if state == crate::CheckState::Pending && self.funcs[i].state != state {
+                if let Some(span) = self.funcs[i].hir.as_ref().map(|h| h.span) {
+                    self.drop_diags(before, Some(span));
+                }
+                let f = &mut self.funcs[i];
+                f.state = crate::CheckState::Pending;
+                f.ret = ret;
+                f.hir = None;
+            }
+        }
         for &(slot, at) in &copy.evolving {
             let ty = match slot {
                 Slot::Local(id) => Some(copy.locals[id.0 as usize].ty),
                 Slot::Global(id) => self.globals[id.0 as usize].ty,
             };
-            if let Some(ty) = ty.filter(|t| t.elem().is_some_and(|e| e != Ty::Never)) {
+            if let Some(ty) = ty.filter(|t| *t != Ty::Never && t.elem() != Some(Ty::Never)) {
                 ctx.evolved.insert(at, ty);
             }
         }
@@ -122,11 +153,13 @@ impl Checker<'_> {
         });
     }
 
-    /// The type of an evolving array declared with initializer `init`: the
-    /// learned type, `never[]` while probing, or `None` (not evolving).
-    pub(crate) fn evolving_type(&mut self, ctx: &mut FnCtx, init: Span) -> Option<Ty> {
-        match ctx.evolved.remove(&init) {
+    /// The type of an evolving array or variable (`scalar`) identified by
+    /// `at`: the learned type, `never[]` / `never` while probing, or `None`
+    /// (not evolving).
+    pub(crate) fn evolving_type(&mut self, ctx: &mut FnCtx, at: Span, scalar: bool) -> Option<Ty> {
+        match ctx.evolved.remove(&at) {
             Some(t) => Some(t),
+            None if ctx.probing && scalar => Some(Ty::Never),
             None if ctx.probing => Some(Ty::array(Ty::Never)),
             None => None,
         }
@@ -178,6 +211,27 @@ impl Checker<'_> {
             Slot::Global(id) => self.globals[id.0 as usize].ty.unwrap_or(Ty::Error),
         };
         let Some(mut elem) = current.elem() else {
+            // `let x;`: widened by assignments.
+            let mut ty = current;
+            for (v, whole) in values {
+                if !whole {
+                    continue;
+                }
+                let t = self.check_expr(ctx, v, None).ty;
+                if t.is_value() {
+                    ty = if ty == Ty::Never {
+                        t
+                    } else {
+                        crate::typeops::common_type(ty, t)
+                    };
+                }
+            }
+            if ty != Ty::Error {
+                match slot {
+                    Slot::Local(id) => ctx.locals[id.0 as usize].ty = ty,
+                    Slot::Global(id) => self.globals[id.0 as usize].ty = Some(ty),
+                }
+            }
             return;
         };
         for (v, whole) in values {

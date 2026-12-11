@@ -45,11 +45,3 @@ error[TSL2008]: function `noReturn` must return a value of type `number` on ever
    |
 13 | function noReturn(x: number): number {
    |          ^^^^^^^^
-
-error[TSL2007]: function `recurse` needs an explicit return type
-  --> type_errors.ts:20:18
-   |
-20 |   return n > 0 ? recurse(n - 1) : 0;
-   |                  ^^^^^^^^^^^^^^
-   |
-   = note: `recurse` is called recursively before its return type is known

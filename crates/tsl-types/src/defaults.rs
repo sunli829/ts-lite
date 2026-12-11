@@ -54,7 +54,12 @@ impl Checker<'_> {
 
     /// The type of a parameter without a type annotation: that of its
     /// default value, checked with the parameters before it in scope.
-    fn declared_param_type(&mut self, p: &ast::Param, before: &[ast::Param], tys: &[Ty]) -> Ty {
+    pub(crate) fn declared_param_type(
+        &mut self,
+        p: &ast::Param,
+        before: &[ast::Param],
+        tys: &[Ty],
+    ) -> Ty {
         let Some(d) = &p.default else {
             self.implicit_any(p);
             return Ty::Error;
@@ -242,10 +247,37 @@ impl Checker<'_> {
             return (callee, out);
         }
         // The rest parameter.
-        let array_ty = params[fixed];
-        let elem = array_ty.elem().unwrap_or(Ty::Error);
         let tail = args.get(fixed..).unwrap_or(&[]);
-        let array = match tail {
+        let checked = checked.split_off(fixed.min(checked.len()));
+        let array = self.rest_array_checked(ctx, tail, checked, params[fixed], span);
+        out.push(array);
+        (callee, out)
+    }
+
+    /// The array passed to a rest parameter of type `array_ty` for
+    /// arguments `tail`.
+    pub(crate) fn rest_array(
+        &mut self,
+        ctx: &mut FnCtx,
+        tail: &[ast::Expr],
+        array_ty: Ty,
+        span: Span,
+    ) -> hir::Expr {
+        self.rest_array_checked(ctx, tail, vec![None; tail.len()], array_ty, span)
+    }
+
+    /// [`Self::rest_array`] with some arguments already checked.
+    fn rest_array_checked(
+        &mut self,
+        ctx: &mut FnCtx,
+        tail: &[ast::Expr],
+        mut checked: Vec<Option<hir::Expr>>,
+        array_ty: Ty,
+        span: Span,
+    ) -> hir::Expr {
+        checked.resize_with(tail.len(), || None);
+        let elem = array_ty.elem().unwrap_or(Ty::Error);
+        match tail {
             [ast::Expr {
                 kind: ast::ExprKind::Spread(inner),
                 ..
@@ -262,7 +294,7 @@ impl Checker<'_> {
                         );
                         continue;
                     }
-                    let e = match checked[fixed + k].take() {
+                    let e = match checked[k].take() {
                         Some(e) => self.coerce(e, elem),
                         None => self.check_expr_coerce(ctx, a, elem),
                     };
@@ -270,9 +302,7 @@ impl Checker<'_> {
                 }
                 mk(ExprKind::ArrayLit(items), array_ty, span)
             }
-        };
-        out.push(array);
-        (callee, out)
+        }
     }
 
     /// The number of arguments given to filler `f`, if it is one.

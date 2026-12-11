@@ -71,12 +71,14 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                 }
             },
             ast::TypeExpr::Array(e, _) => Ty::array(resolve(e, module, classes, diags)?),
-            ast::TypeExpr::Func { params, ret, .. } => {
+            ast::TypeExpr::Func {
+                params, ret, rest, ..
+            } => {
                 let mut ps = Vec::new();
                 for p in params {
                     ps.push(resolve(p, module, classes, diags)?);
                 }
-                Ty::func(ps, resolve(ret, module, classes, diags)?)
+                Ty::func_rest(ps, resolve(ret, module, classes, diags)?, *rest)
             }
             ast::TypeExpr::Union(members, _) => {
                 let mut tys = Vec::new();
@@ -355,6 +357,17 @@ struct Checker<'a> {
     shape_classes: HashMap<Ty, usize>,
     /// The overload signatures of functions that have them.
     overloads: HashMap<FuncId, Vec<Overload>>,
+    /// Functions without a return type called recursively while being
+    /// checked: their calls have type `never` on the first pass, which
+    /// infers the return type from the other `return`s; the body is then
+    /// checked again with it.
+    rec_guess: HashSet<FuncId>,
+    /// The locals and return type of a closure checked as a probe (the
+    /// first pass over an async closure).
+    closure_probe: Option<(Vec<hir::Local>, Ty)>,
+    /// Functions checked while a guess was in use (with their return type
+    /// before), to be checked again once it is replaced.
+    guess_dependents: Vec<(FuncId, Option<Ty>)>,
     /// Contexts of the functions enclosing the closure being checked.
     outer: Vec<FnCtx>,
     /// Adapters that make top-level and host functions usable as values.
@@ -450,6 +463,8 @@ struct FnCtx {
     boxed_names: HashSet<String>,
     /// The function's own name and type, for recursion.
     self_name: Option<(String, Option<Ty>)>,
+    /// Whether the closure referred to itself by `self_name`.
+    self_used: bool,
     /// Narrowed types of paths at the current point (see `narrow`).
     narrow: HashMap<narrow::NKey, Ty>,
     /// The scope `var` declarations go to (the function body's).
@@ -496,6 +511,7 @@ impl FnCtx {
             captures: Vec::new(),
             boxed_names: HashSet::new(),
             self_name: None,
+            self_used: false,
             narrow: HashMap::new(),
             var_scope: 0,
             var_locals: HashSet::new(),
@@ -534,6 +550,9 @@ impl<'a> Checker<'a> {
             used_ifaces: Vec::new(),
             shape_classes: HashMap::new(),
             overloads: HashMap::new(),
+            rec_guess: HashSet::new(),
+            closure_probe: None,
+            guess_dependents: Vec::new(),
             outer: Vec::new(),
             adapters: HashMap::new(),
             type_env: Vec::new(),
@@ -596,10 +615,12 @@ impl<'a> Checker<'a> {
                 }
                 return Ty::union(tys);
             }
-            ast::TypeExpr::Func { params, ret, .. } => {
+            ast::TypeExpr::Func {
+                params, ret, rest, ..
+            } => {
                 let ps = params.iter().map(|p| self.resolve_type(p)).collect();
                 let r = self.resolve_type(ret);
-                return Ty::func(ps, r);
+                return Ty::func_rest(ps, r, *rest);
             }
             ast::TypeExpr::Internal(raw, _) => return Ty::from_raw(*raw),
             ast::TypeExpr::Literal(..)
@@ -1136,7 +1157,7 @@ impl<'a> Checker<'a> {
             let mut declared = self.globals[id.0 as usize].ty;
             let evolving = evolve::evolving_decl(stmt).filter(|_| declared.is_none());
             if let Some(at) = evolving {
-                declared = self.evolving_type(ctx, at);
+                declared = self.evolving_type(ctx, at, init.is_none());
                 self.globals[id.0 as usize].ty = declared;
                 if ctx.probing {
                     ctx.evolving.push((evolve::Slot::Global(id), at));
@@ -1451,7 +1472,7 @@ impl<'a> Checker<'a> {
                             },
                             type_args: Vec::new(),
                             args: vec![e(ast::ExprKind::Str(format!(
-                                "no case of the switch matches `{prop}` (the value does not have                                  its declared type)"
+                                "no case of the switch matches `{prop}` (the value does not have its declared type)"
                             )))],
                         })),
                         span,
@@ -1527,6 +1548,11 @@ impl<'a> Checker<'a> {
         match info.state {
             CheckState::Done => return,
             CheckState::InProgress => {
+                if info.ret.is_none() && info.type_params.is_empty() {
+                    self.funcs[id.0 as usize].ret = Some(Ty::Never);
+                    self.rec_guess.insert(id);
+                    return;
+                }
                 if info.ret.is_none() {
                     let name = info.name.clone();
                     self.diags.push(
@@ -1546,13 +1572,25 @@ impl<'a> Checker<'a> {
             CheckState::Pending => {}
         }
         self.funcs[id.0 as usize].state = CheckState::InProgress;
+        let ret_before = self.funcs[id.0 as usize].ret;
         let env = self.funcs[id.0 as usize].type_args.clone();
         let ns = self.func_ns(id);
         let locals = std::mem::take(&mut self.local_types);
+        // The state of an enclosing generator / async function being
+        // checked (this one may be checked while it records it).
+        let iter_types = std::mem::take(&mut self.gen_iter_types);
+        let await_types = std::mem::take(&mut self.await_types);
+        let await_reported = std::mem::take(&mut self.await_reported);
         self.with_ns(ns, |this| {
             this.with_type_env(&env, |this| this.check_function_body(id))
         });
         self.local_types = locals;
+        self.gen_iter_types = iter_types;
+        self.await_types = await_types;
+        self.await_reported = await_reported;
+        if !self.rec_guess.is_empty() {
+            self.guess_dependents.push((id, ret_before));
+        }
     }
 
     fn check_function_body(&mut self, id: FuncId) {
@@ -1641,6 +1679,38 @@ impl<'a> Checker<'a> {
             self.param_patterns(&mut ctx, fparams, &mut body);
             self.check_stmts(&mut ctx, &fbody.stmts, &mut body);
             match self.finish_ret(&ctx, &mut body, &fname.name, fname.span) {
+                Ok(ret) if self.rec_guess.remove(&id) => {
+                    // Recursive: check again with the inferred type, as
+                    // well as the functions checked with the guess.
+                    self.drop_diags(before, Some(fspan));
+                    for (d, ret_before) in std::mem::take(&mut self.guess_dependents) {
+                        if d != id {
+                            let span = self.funcs[d.0 as usize].hir.as_ref().map(|h| h.span);
+                            if span.is_some() {
+                                self.drop_diags(before, span);
+                            }
+                            let info = &mut self.funcs[d.0 as usize];
+                            info.state = CheckState::Pending;
+                            info.ret = ret_before;
+                            info.hir = None;
+                        }
+                    }
+                    if ret == Ty::Never {
+                        self.diags.push(
+                            Diagnostic::error(
+                                codes::NEEDS_RETURN_TYPE,
+                                format!("function `{}` needs an explicit return type", fname.name),
+                            )
+                            .with_span(fname.span)
+                            .with_note("its return type cannot be inferred: every `return` calls it recursively"),
+                        );
+                        self.funcs[id.0 as usize].ret = Some(Ty::Error);
+                        ret_mode = RetMode::Known(Ty::Error);
+                    } else {
+                        self.funcs[id.0 as usize].ret = Some(ret);
+                        ret_mode = RetMode::Known(ret);
+                    }
+                }
                 Ok(ret) => break (ctx, params, body, ret),
                 Err(ret) => {
                     // Check again with the widened type.
@@ -1701,7 +1771,12 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_stmt(&mut self, ctx: &mut FnCtx, stmt: &ast::Stmt, out: &mut Vec<hir::Stmt>) {
+    pub(crate) fn check_stmt(
+        &mut self,
+        ctx: &mut FnCtx,
+        stmt: &ast::Stmt,
+        out: &mut Vec<hir::Stmt>,
+    ) {
         let labels = std::mem::take(&mut ctx.pending_labels);
         ctx.await_slot = ctx.in_async && generator::await_slot(stmt);
         match &stmt.kind {
@@ -1714,7 +1789,7 @@ impl<'a> Checker<'a> {
                 let mut declared = ty.as_ref().map(|t| self.resolve_type(t));
                 let evolving = evolve::evolving_decl(stmt);
                 if let Some(at) = evolving {
-                    declared = self.evolving_type(ctx, at);
+                    declared = self.evolving_type(ctx, at, init.is_none());
                 }
                 // A second `var` of the same name assigns.
                 if *kind == ast::LetKind::Var {
@@ -1746,6 +1821,9 @@ impl<'a> Checker<'a> {
                         return;
                     };
                     let local = ctx.add_local(&name.name, t);
+                    if let (Some(at), true) = (evolving, ctx.probing) {
+                        ctx.evolving.push((evolve::Slot::Local(local), at));
+                    }
                     ctx.narrow
                         .insert(narrow::NKey::Unassigned(local), Ty::Never);
                     self.declare_let(ctx, *kind, name, local);
@@ -1864,8 +1942,18 @@ impl<'a> Checker<'a> {
             } => {
                 ctx.scopes.push(HashMap::new());
                 let mut stmts = Vec::new();
-                if let Some(init) = init {
-                    self.check_stmt(ctx, init, &mut stmts);
+                match init.as_deref() {
+                    // Several declarations (`let i = 0, j = 1`).
+                    Some(ast::Stmt {
+                        kind: ast::StmtKind::Block(b),
+                        ..
+                    }) => {
+                        for s in &b.stmts {
+                            self.check_stmt(ctx, s, &mut stmts);
+                        }
+                    }
+                    Some(init) => self.check_stmt(ctx, init, &mut stmts),
+                    None => {}
                 }
                 self.forget_assigned(ctx, std::slice::from_ref(stmt));
                 let facts = cond.as_ref().map(|c| self.cond_facts(ctx, c));
@@ -2067,7 +2155,7 @@ impl<'a> Checker<'a> {
                 self.forget_assigned(ctx, std::slice::from_ref(stmt));
                 let it = self.check_expr(ctx, iterable, None);
                 let it = self.tuple_as_array(ctx, it);
-                if ctx.yield_ty.is_some() {
+                if ctx.yield_ty.is_some() || ctx.in_async {
                     self.gen_iter_types.insert(iterable.span, it.ty);
                 }
                 // A class with `[Symbol.iterator]()`: iterate over what it

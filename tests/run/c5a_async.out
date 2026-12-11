@@ -1,0 +1,10 @@
+console.log: f 4
+console.log: hello
+console.log: 42
+console.log: 024 15
+console.log: inner
+console.log: 2
+console.log: 3
+console.log: item 1
+console.log: item 2
+console.log: end
