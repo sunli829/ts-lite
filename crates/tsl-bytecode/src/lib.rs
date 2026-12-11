@@ -5,6 +5,7 @@
 //! register of the frame; registers hold raw 64-bit values.
 
 mod codegen;
+mod regalloc;
 
 pub use codegen::{generate, CodegenError};
 pub use tsl_mir::{ConvOp, ErrorInfo, Intrinsic, MTy, MathOp, PrimKind, TypeTest};
@@ -420,7 +421,19 @@ pub enum Op {
         a: Reg,
         i: Reg,
     },
+    /// Unchecked `a[i]` (proven in bounds by MIR BCE).
+    ArrGetFast {
+        d: Reg,
+        a: Reg,
+        i: Reg,
+    },
     ArrSet {
+        a: Reg,
+        i: Reg,
+        v: Reg,
+    },
+    /// Unchecked `a[i] = v` (proven `0 <= i < a.length` by MIR BCE).
+    ArrSetFast {
         a: Reg,
         i: Reg,
         v: Reg,
@@ -721,6 +734,57 @@ pub enum Op {
     },
     JmpIfNot {
         c: Reg,
+        t: u32,
+    },
+    /// Fused compare-and-branch instructions (M5.10).
+    JmpLtI32 {
+        a: Reg,
+        b: Reg,
+        t: u32,
+    },
+    JmpLeI32 {
+        a: Reg,
+        b: Reg,
+        t: u32,
+    },
+    JmpGeI32 {
+        a: Reg,
+        b: Reg,
+        t: u32,
+    },
+    JmpGtI32 {
+        a: Reg,
+        b: Reg,
+        t: u32,
+    },
+    JmpEqI32 {
+        a: Reg,
+        b: Reg,
+        t: u32,
+    },
+    JmpNeI32 {
+        a: Reg,
+        b: Reg,
+        t: u32,
+    },
+    JmpLtF64 {
+        a: Reg,
+        b: Reg,
+        t: u32,
+    },
+    JmpNotLtF64 {
+        a: Reg,
+        b: Reg,
+        t: u32,
+    },
+    JmpLeF64 {
+        a: Reg,
+        b: Reg,
+        t: u32,
+    },
+    JmpNotLeF64 {
+        a: Reg,
+        b: Reg,
         t: u32,
     },
     Ret {

@@ -5,12 +5,14 @@
 //! once (it is not SSA); the JIT builds SSA with `cranelift-frontend`, and
 //! optimization passes will introduce SSA when they need it.
 
+mod bce;
 mod devirt;
 mod fold;
 mod inline;
 pub mod live;
 mod lower;
 
+pub use bce::eliminate_bounds_checks;
 pub use devirt::devirtualize_interfaces;
 pub use fold::fold_constants;
 pub use inline::inline_small_functions;
@@ -448,19 +450,22 @@ pub enum Inst {
         dst: Var,
         array: Var,
     },
-    /// Out of bounds is a `RangeError`.
+    /// Out of bounds is a `RangeError` (when `checked` is true).
     ArrayGet {
         dst: Var,
         array: Var,
         index: Var,
         elem: ElemKind,
+        checked: bool,
     },
-    /// Writing at `index == length` appends; beyond is a `RangeError`.
+    /// Writing at `index == length` appends; beyond is a `RangeError` (when
+    /// `checked` is true; when false, `0 <= index < length` is proven).
     ArraySet {
         array: Var,
         index: Var,
         value: Var,
         elem: ElemKind,
+        checked: bool,
     },
     /// Appends; `dst` receives the new length.
     ArrayPush {

@@ -106,6 +106,17 @@ unsafe fn slot(arr: Raw, i: u32) -> *mut u8 {
     }
 }
 
+/// Reads element `i`, without bounds checking.
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`] and `i < array_len(arr)`.
+#[inline(always)]
+pub unsafe fn array_get_unchecked(arr: Raw, i: u32) -> Raw {
+    // SAFETY: guaranteed by the caller.
+    unsafe { read(slot(arr, i), (*obj(arr)).elem_size) }
+}
+
 /// Reads element `i`, or `None` when out of bounds.
 ///
 /// # Safety
@@ -242,6 +253,25 @@ impl Heap {
         self.gc.shade(v);
         // SAFETY: guaranteed by the caller.
         unsafe { (*obj(arr)).extra = v }
+    }
+
+    /// Writes element `i < length` without bounds checking, applying the write
+    /// barrier when the array holds references.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap, `i < array_len(arr)`, and `v`
+    /// a value of its element type.
+    #[inline(always)]
+    pub unsafe fn array_set_unchecked_shaded(&mut self, arr: Raw, i: u32, v: Raw) {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let a = &*obj(arr);
+            if a.is_ref != 0 {
+                self.gc.shade(v);
+            }
+            write(slot(arr, i), a.elem_size, v);
+        }
     }
 
     /// `arr[i] = v` with the write barrier; `false` out of range.

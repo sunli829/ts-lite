@@ -1,0 +1,711 @@
+//! Bounds-check elimination (M5.10).
+//!
+//! Proves `0 <= index < array.length` by forward dataflow over the MIR CFG
+//! (with an inductive fixpoint for `ArraySet` so in-bounds writes inside loops
+//! do not spuriously invalidate array lengths). Proven `ArrayGet` and
+//! `ArraySet` instructions get `checked = false`, which lets the JIT emit
+//! direct loads/stores without bounds checks or `ArraySetSlow` branches (also
+//! allowing functions whose only potential allocations were `ArraySet` to
+//! qualify as leaf functions) and lets the interpreter use unchecked array ops.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{BinOp, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, Terminator, Var};
+
+/// Eliminates provably redundant array bounds checks across `prog`.
+pub fn eliminate_bounds_checks(prog: &mut Program) {
+    for f in &mut prog.funcs {
+        eliminate_in_func(f);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+struct Facts {
+    /// Variables proven `>= 0` (`I32`) or `>= 0.0` (non-NaN `F64`).
+    non_neg: HashSet<Var>,
+    /// Variables whose exact value is `array.length` (either `I32` from
+    /// `ArrayLen`, or `F64` from `Convert(I32 -> F64)` of one).
+    len_of: HashMap<Var, Vec<Var>>,
+    /// Pairs `(v, arr)` proven `v < arr.length` (signed `I32` or `F64`).
+    lt_len: HashSet<(Var, Var)>,
+    /// Pairs `(v, arr)` proven `v <= arr.length` (signed `I32` or `F64`).
+    le_len: HashSet<(Var, Var)>,
+    /// Known non-negative `I32` constants (used to bound small positive steps).
+    const_i32: HashMap<Var, i32>,
+    /// Known non-negative finite `F64` constants.
+    const_f64: HashMap<Var, u64>,
+    /// `(cond_var) -> (op, ty, lhs, rhs)` for a comparison defined in this
+    /// block (used at `Terminator::Branch` to refine successor facts).
+    cmps: HashMap<Var, (CmpOp, MTy, Var, Var)>,
+}
+
+impl Facts {
+    fn kill_var(&mut self, v: Var) {
+        self.non_neg.remove(&v);
+        self.const_i32.remove(&v);
+        self.const_f64.remove(&v);
+        self.len_of.remove(&v);
+        for arrs in self.len_of.values_mut() {
+            arrs.retain(|&a| a != v);
+        }
+        self.len_of.retain(|_, arrs| !arrs.is_empty());
+        self.lt_len.retain(|&(x, a)| x != v && a != v);
+        self.le_len.retain(|&(x, a)| x != v && a != v);
+        self.cmps
+            .retain(|&c, &mut (_, _, l, r)| c != v && l != v && r != v);
+    }
+
+    fn invalidate_lengths(&mut self) {
+        self.len_of.clear();
+        self.lt_len.clear();
+        self.le_len.clear();
+    }
+
+    fn copy_var(&mut self, dst: Var, src: Var) {
+        if dst == src {
+            return;
+        }
+        let nn = self.non_neg.contains(&src);
+        let ci = self.const_i32.get(&src).copied();
+        let cf = self.const_f64.get(&src).copied();
+        let lo = self.len_of.get(&src).cloned();
+        let lt: Vec<Var> = self
+            .lt_len
+            .iter()
+            .filter(|&&(x, _)| x == src)
+            .map(|&(_, a)| a)
+            .collect();
+        let le: Vec<Var> = self
+            .le_len
+            .iter()
+            .filter(|&&(x, _)| x == src)
+            .map(|&(_, a)| a)
+            .collect();
+        let lt_arr: Vec<Var> = self
+            .lt_len
+            .iter()
+            .filter(|&&(_, a)| a == src)
+            .map(|&(x, _)| x)
+            .collect();
+        let le_arr: Vec<Var> = self
+            .le_len
+            .iter()
+            .filter(|&&(_, a)| a == src)
+            .map(|&(x, _)| x)
+            .collect();
+        let len_for_src: Vec<Var> = self
+            .len_of
+            .iter()
+            .filter(|(_, arrs)| arrs.contains(&src))
+            .map(|(&lv, _)| lv)
+            .collect();
+        self.kill_var(dst);
+        if nn {
+            self.non_neg.insert(dst);
+        }
+        if let Some(k) = ci {
+            self.const_i32.insert(dst, k);
+        }
+        if let Some(bits) = cf {
+            self.const_f64.insert(dst, bits);
+        }
+        if let Some(arrs) = lo {
+            self.len_of.insert(dst, arrs);
+        }
+        for a in lt {
+            self.lt_len.insert((dst, a));
+        }
+        for a in le {
+            self.le_len.insert((dst, a));
+        }
+        for x in lt_arr {
+            self.lt_len.insert((x, dst));
+        }
+        for x in le_arr {
+            self.le_len.insert((x, dst));
+        }
+        for lv in len_for_src {
+            self.len_of.entry(lv).or_default().push(dst);
+        }
+    }
+
+    fn is_in_bounds(&self, array: Var, index: Var) -> bool {
+        self.non_neg.contains(&index) && self.lt_len.contains(&(index, array))
+    }
+
+    fn bounded_non_neg_i32(&self, v: Var) -> bool {
+        if let Some(&k) = self.const_i32.get(&v) {
+            return (0..=1024).contains(&k);
+        }
+        self.non_neg.contains(&v) && self.lt_len.iter().any(|&(x, _)| x == v)
+    }
+
+    fn intersect(&mut self, other: &Facts) -> bool {
+        let mut changed = false;
+        let before = self.non_neg.len();
+        self.non_neg.retain(|v| other.non_neg.contains(v));
+        changed |= self.non_neg.len() != before;
+
+        let before = self.const_i32.len();
+        self.const_i32
+            .retain(|k, v| other.const_i32.get(k) == Some(v));
+        changed |= self.const_i32.len() != before;
+
+        let before = self.const_f64.len();
+        self.const_f64
+            .retain(|k, v| other.const_f64.get(k) == Some(v));
+        changed |= self.const_f64.len() != before;
+
+        let before = self.lt_len.len();
+        self.lt_len.retain(|p| other.lt_len.contains(p));
+        changed |= self.lt_len.len() != before;
+
+        let before = self.le_len.len();
+        self.le_len.retain(|p| other.le_len.contains(p));
+        changed |= self.le_len.len() != before;
+
+        let mut new_len_of: HashMap<Var, Vec<Var>> = HashMap::new();
+        for (k, arrs) in &self.len_of {
+            if let Some(o_arrs) = other.len_of.get(k) {
+                let kept: Vec<Var> = arrs
+                    .iter()
+                    .copied()
+                    .filter(|a| o_arrs.contains(a))
+                    .collect();
+                if !kept.is_empty() {
+                    new_len_of.insert(*k, kept);
+                }
+            }
+        }
+        if new_len_of != self.len_of {
+            self.len_of = new_len_of;
+            changed = true;
+        }
+        self.cmps.clear();
+        changed
+    }
+
+    fn apply_inst(
+        &mut self,
+        f: &Function,
+        bi: usize,
+        ii: usize,
+        inst: &Inst,
+        assumed_in_bounds_sets: &HashSet<(usize, usize)>,
+    ) {
+        match *inst {
+            Inst::Const { dst, value } => {
+                self.kill_var(dst);
+                match value {
+                    Const::I32(k) if k >= 0 => {
+                        self.non_neg.insert(dst);
+                        self.const_i32.insert(dst, k);
+                    }
+                    Const::F64(x) if x >= 0.0 && x.is_finite() => {
+                        self.non_neg.insert(dst);
+                        self.const_f64.insert(dst, x.to_bits());
+                    }
+                    _ => {}
+                }
+            }
+            Inst::Copy { dst, src } => {
+                self.copy_var(dst, src);
+            }
+            Inst::ArrayLen { dst, array } => {
+                self.kill_var(dst);
+                self.non_neg.insert(dst);
+                self.len_of.entry(dst).or_default().push(array);
+                self.le_len.insert((dst, array));
+            }
+            Inst::StrLen { dst, .. } => {
+                self.kill_var(dst);
+                self.non_neg.insert(dst);
+            }
+            Inst::Convert { dst, op, src } => {
+                // `I32 -> F64` preserves exact value for array lengths and
+                // non-negative `i32` indices.
+                let preserve = op == ConvOp::I32ToF64;
+                if preserve {
+                    self.copy_var(dst, src);
+                } else {
+                    self.kill_var(dst);
+                }
+            }
+            Inst::ToIndex { dst, src } => {
+                // If `ToIndex` succeeds, `(dst as f64) == src`, so all
+                // non-negativity and `< arr.len` facts transfer to `dst`.
+                let nn = self.non_neg.contains(&src);
+                let lt: Vec<Var> = self
+                    .lt_len
+                    .iter()
+                    .filter(|&&(x, _)| x == src)
+                    .map(|&(_, a)| a)
+                    .collect();
+                let le: Vec<Var> = self
+                    .le_len
+                    .iter()
+                    .filter(|&&(x, _)| x == src)
+                    .map(|&(_, a)| a)
+                    .collect();
+                self.kill_var(dst);
+                if nn {
+                    self.non_neg.insert(dst);
+                }
+                for a in lt {
+                    self.lt_len.insert((dst, a));
+                }
+                for a in le {
+                    self.le_len.insert((dst, a));
+                }
+            }
+            Inst::Binary {
+                dst,
+                op: BinOp::Add,
+                ty: MTy::I32,
+                lhs,
+                rhs,
+            } => {
+                // Arrays have length well below `2^29`, so adding two
+                // non-negative values each `< arr.len` (or `<= 1024`) cannot
+                // overflow `i32::MAX`.
+                let safe_nn = self.bounded_non_neg_i32(lhs) && self.bounded_non_neg_i32(rhs);
+                let const_sum = match (self.const_i32.get(&lhs), self.const_i32.get(&rhs)) {
+                    (Some(&a), Some(&b)) => a.checked_add(b).filter(|&s| s >= 0),
+                    _ => None,
+                };
+                self.kill_var(dst);
+                if safe_nn || const_sum.is_some() {
+                    self.non_neg.insert(dst);
+                }
+                if let Some(k) = const_sum {
+                    self.const_i32.insert(dst, k);
+                }
+            }
+            Inst::Binary {
+                dst,
+                op: BinOp::Add,
+                ty: MTy::F64,
+                lhs,
+                rhs,
+            } => {
+                let nn = self.non_neg.contains(&lhs) && self.non_neg.contains(&rhs);
+                self.kill_var(dst);
+                if nn {
+                    self.non_neg.insert(dst);
+                }
+            }
+            Inst::Compare {
+                dst,
+                op,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                self.kill_var(dst);
+                self.non_neg.insert(dst);
+                if matches!(ty, MTy::I32 | MTy::F64) {
+                    self.cmps.insert(dst, (op, ty, lhs, rhs));
+                }
+            }
+            Inst::ArraySet { .. } => {
+                if !assumed_in_bounds_sets.contains(&(bi, ii)) {
+                    self.invalidate_lengths();
+                }
+            }
+            Inst::ArrayPush { dst, .. } => {
+                if let Some(d) = dst {
+                    self.kill_var(d);
+                    self.non_neg.insert(d);
+                }
+                self.invalidate_lengths();
+            }
+            Inst::ArrayPop { dst, .. } => {
+                self.kill_var(dst);
+                self.invalidate_lengths();
+            }
+            Inst::Call { dst, .. }
+            | Inst::CallHost { dst, .. }
+            | Inst::CallVirtual { dst, .. }
+            | Inst::CallIface { dst, .. }
+            | Inst::CallClosure { dst, .. }
+            | Inst::Intrinsic { dst, .. } => {
+                if let Some(d) = dst {
+                    self.kill_var(d);
+                }
+                self.invalidate_lengths();
+            }
+            Inst::DynCall { dst, .. } => {
+                self.kill_var(dst);
+                self.invalidate_lengths();
+            }
+            Inst::DynSetIndex { .. } => {
+                self.invalidate_lengths();
+            }
+            _ => {
+                let _ = f;
+                if let Some(d) = inst.def() {
+                    self.kill_var(d);
+                }
+            }
+        }
+    }
+
+    fn refine_branch(&self, cond: Var, taken: bool) -> Facts {
+        let mut out = self.clone();
+        let Some(&(op, _ty, lhs, rhs)) = self.cmps.get(&cond) else {
+            return out;
+        };
+        let eff = if taken {
+            op
+        } else {
+            match op {
+                CmpOp::Lt => CmpOp::Ge,
+                CmpOp::Le => CmpOp::Gt,
+                CmpOp::Gt => CmpOp::Le,
+                CmpOp::Ge => CmpOp::Lt,
+                CmpOp::Eq => CmpOp::Ne,
+                CmpOp::Ne => CmpOp::Eq,
+            }
+        };
+        // Normalize `Gt`/`Ge` by swapping operands.
+        let (norm_op, a, b) = match eff {
+            CmpOp::Gt => (CmpOp::Lt, rhs, lhs),
+            CmpOp::Ge => (CmpOp::Le, rhs, lhs),
+            other => (other, lhs, rhs),
+        };
+        match norm_op {
+            // `a < b`
+            CmpOp::Lt => {
+                // If `b <= arr.len`, then `a < arr.len`.
+                let arrs: Vec<Var> = self
+                    .le_len
+                    .iter()
+                    .filter(|&&(x, _)| x == b)
+                    .map(|&(_, arr)| arr)
+                    .collect();
+                for arr in arrs {
+                    out.lt_len.insert((a, arr));
+                    out.le_len.insert((a, arr));
+                }
+                // If `a >= 0`, then `b >= 0` (in fact `> 0`).
+                if self.non_neg.contains(&a) {
+                    out.non_neg.insert(b);
+                }
+            }
+            // `a <= b`
+            CmpOp::Le => {
+                // If `b <= arr.len`, then `a <= arr.len`; if `b < arr.len`, `a
+                // < arr.len`.
+                let le_arrs: Vec<Var> = self
+                    .le_len
+                    .iter()
+                    .filter(|&&(x, _)| x == b)
+                    .map(|&(_, arr)| arr)
+                    .collect();
+                for arr in le_arrs {
+                    out.le_len.insert((a, arr));
+                }
+                let lt_arrs: Vec<Var> = self
+                    .lt_len
+                    .iter()
+                    .filter(|&&(x, _)| x == b)
+                    .map(|&(_, arr)| arr)
+                    .collect();
+                for arr in lt_arrs {
+                    out.lt_len.insert((a, arr));
+                }
+                if self.non_neg.contains(&a) {
+                    out.non_neg.insert(b);
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+fn run_dataflow(
+    f: &Function,
+    assumed_in_bounds_sets: &HashSet<(usize, usize)>,
+) -> Vec<Option<Facts>> {
+    let nb = f.blocks.len();
+    let mut in_facts: Vec<Option<Facts>> = vec![None; nb];
+    if nb == 0 {
+        return in_facts;
+    }
+    in_facts[0] = Some(Facts::default());
+
+    loop {
+        let mut changed = false;
+        for bi in 0..nb {
+            let Some(mut cur) = in_facts[bi].clone() else {
+                continue;
+            };
+            let block = &f.blocks[bi];
+            for (ii, inst) in block.insts.iter().enumerate() {
+                cur.apply_inst(f, bi, ii, inst, assumed_in_bounds_sets);
+            }
+            let mut propagate = |target: usize, facts: Facts| match &mut in_facts[target] {
+                None => {
+                    in_facts[target] = Some(facts);
+                    changed = true;
+                }
+                Some(existing) => {
+                    if existing.intersect(&facts) {
+                        changed = true;
+                    }
+                }
+            };
+            match block.term {
+                Terminator::Jump(t) => {
+                    cur.cmps.clear();
+                    propagate(t.0 as usize, cur);
+                }
+                Terminator::Branch { cond, then, else_ } => {
+                    let t_facts = cur.refine_branch(cond, true);
+                    let e_facts = cur.refine_branch(cond, false);
+                    propagate(then.0 as usize, t_facts);
+                    propagate(else_.0 as usize, e_facts);
+                }
+                _ => {}
+            }
+            // Conservatively, exception handler entry has no inherited
+            // array-length facts unless already reachable through normal
+            // control flow.
+            if let Some((h, _)) = block.handler {
+                propagate(h.0 as usize, Facts::default());
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    in_facts
+}
+
+fn eliminate_in_func(f: &mut Function) {
+    let has_array_op = f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, Inst::ArrayGet { .. } | Inst::ArraySet { .. }))
+    });
+    if !has_array_op {
+        return;
+    }
+
+    // Inductive fixpoint: start assuming every `ArraySet` stays in bounds
+    // (does not resize), run dataflow, and drop any `ArraySet` not proven
+    // in-bounds until every assumed `ArraySet` is verified.
+    let mut assumed_sets: HashSet<(usize, usize)> = HashSet::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for (ii, inst) in b.insts.iter().enumerate() {
+            if matches!(inst, Inst::ArraySet { .. }) {
+                assumed_sets.insert((bi, ii));
+            }
+        }
+    }
+
+    let in_facts = loop {
+        let in_facts = run_dataflow(f, &assumed_sets);
+        let mut to_remove = Vec::new();
+        for &(bi, ii) in &assumed_sets {
+            let Some(mut cur) = in_facts[bi].clone() else {
+                continue;
+            };
+            for (k, inst) in f.blocks[bi].insts.iter().enumerate() {
+                if k == ii {
+                    if let Inst::ArraySet { array, index, .. } = *inst {
+                        if !cur.is_in_bounds(array, index) {
+                            to_remove.push((bi, ii));
+                        }
+                    }
+                    break;
+                }
+                cur.apply_inst(f, bi, k, inst, &assumed_sets);
+            }
+        }
+        if to_remove.is_empty() {
+            break in_facts;
+        }
+        for key in to_remove {
+            assumed_sets.remove(&key);
+        }
+    };
+
+    // Apply proven bounds-check eliminations.
+    for bi in 0..f.blocks.len() {
+        let Some(mut cur) = in_facts[bi].clone() else {
+            continue;
+        };
+        let n_insts = f.blocks[bi].insts.len();
+        for ii in 0..n_insts {
+            let inst = f.blocks[bi].insts[ii].clone();
+            match &mut f.blocks[bi].insts[ii] {
+                Inst::ArrayGet {
+                    array,
+                    index,
+                    checked,
+                    ..
+                } if cur.is_in_bounds(*array, *index) => {
+                    *checked = false;
+                }
+                Inst::ArraySet {
+                    array,
+                    index,
+                    checked,
+                    ..
+                } if assumed_sets.contains(&(bi, ii)) && cur.is_in_bounds(*array, *index) => {
+                    *checked = false;
+                }
+                _ => {}
+            }
+            cur.apply_inst(f, bi, ii, &inst, &assumed_sets);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Block, BlockId, ElemKind};
+
+    fn make_loop_func(with_push: bool) -> Function {
+        // v0: arr (Ref), v1: i (I32), v2: n (I32), v3: cond (Bool),
+        // v4: one (I32), v5: val (F64), v6: sum (F64), v7: next (I32)
+        let vars = vec![
+            MTy::Ref,
+            MTy::I32,
+            MTy::I32,
+            MTy::Bool,
+            MTy::I32,
+            MTy::F64,
+            MTy::F64,
+            MTy::I32,
+        ];
+        let mut body_insts = vec![
+            Inst::ArrayGet {
+                dst: Var(5),
+                array: Var(0),
+                index: Var(1),
+                elem: ElemKind::F64,
+                checked: true,
+            },
+            Inst::ArraySet {
+                array: Var(0),
+                index: Var(1),
+                value: Var(5),
+                elem: ElemKind::F64,
+                checked: true,
+            },
+        ];
+        if with_push {
+            body_insts.push(Inst::ArrayPush {
+                dst: None,
+                array: Var(0),
+                value: Var(5),
+                elem: ElemKind::F64,
+            });
+        }
+        body_insts.extend([
+            Inst::Const {
+                dst: Var(4),
+                value: Const::I32(1),
+            },
+            Inst::Binary {
+                dst: Var(7),
+                op: BinOp::Add,
+                ty: MTy::I32,
+                lhs: Var(1),
+                rhs: Var(4),
+            },
+            Inst::Copy {
+                dst: Var(1),
+                src: Var(7),
+            },
+        ]);
+        Function {
+            name: "test".into(),
+            params: vec![Var(0)],
+            ret: Some(MTy::F64),
+            vars,
+            blocks: vec![
+                Block {
+                    insts: vec![
+                        Inst::Const {
+                            dst: Var(1),
+                            value: Const::I32(0),
+                        },
+                        Inst::ArrayLen {
+                            dst: Var(2),
+                            array: Var(0),
+                        },
+                        Inst::Const {
+                            dst: Var(6),
+                            value: Const::F64(0.0),
+                        },
+                    ],
+                    term: Terminator::Jump(BlockId(1)),
+                    handler: None,
+                },
+                Block {
+                    insts: vec![Inst::Compare {
+                        dst: Var(3),
+                        op: CmpOp::Lt,
+                        ty: MTy::I32,
+                        lhs: Var(1),
+                        rhs: Var(2),
+                    }],
+                    term: Terminator::Branch {
+                        cond: Var(3),
+                        then: BlockId(2),
+                        else_: BlockId(3),
+                    },
+                    handler: None,
+                },
+                Block {
+                    insts: body_insts,
+                    term: Terminator::Jump(BlockId(1)),
+                    handler: None,
+                },
+                Block {
+                    insts: vec![],
+                    term: Terminator::Return(Some(Var(6))),
+                    handler: None,
+                },
+            ],
+            captures: None,
+            dyn_sig: crate::DynSig {
+                params: Vec::new(),
+                ret: crate::DynRet::Void,
+            },
+        }
+    }
+
+    #[test]
+    fn eliminates_checked_loop_get_and_set() {
+        let mut f = make_loop_func(false);
+        eliminate_in_func(&mut f);
+        assert!(matches!(
+            f.blocks[2].insts[0],
+            Inst::ArrayGet { checked: false, .. }
+        ));
+        assert!(matches!(
+            f.blocks[2].insts[1],
+            Inst::ArraySet { checked: false, .. }
+        ));
+    }
+
+    #[test]
+    fn keeps_checks_when_loop_mutates_length() {
+        let mut f = make_loop_func(true);
+        eliminate_in_func(&mut f);
+        assert!(matches!(
+            f.blocks[2].insts[0],
+            Inst::ArrayGet { checked: true, .. }
+        ));
+        assert!(matches!(
+            f.blocks[2].insts[1],
+            Inst::ArraySet { checked: true, .. }
+        ));
+    }
+}

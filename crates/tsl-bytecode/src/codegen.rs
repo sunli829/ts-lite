@@ -96,19 +96,15 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     })
 }
 
-fn reg(v: mir::Var) -> Reg {
-    v.0 as Reg
-}
-
 fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, CodegenError> {
-    if f.vars.len() >= NO_REG as usize {
+    let alloc = crate::regalloc::allocate(f);
+    if alloc.n_regs >= NO_REG as u32 {
         return Err(CodegenError(format!(
             "function `{}` needs {} registers; the limit is {}",
-            f.name,
-            f.vars.len(),
-            NO_REG
+            f.name, alloc.n_regs, NO_REG
         )));
     }
+    let reg = |v: mir::Var| -> Reg { alloc.map[v.0 as usize] };
     let mut code: Vec<Op> = Vec::new();
     let mut arg_pool: Vec<Reg> = Vec::new();
     let mut block_start = vec![0u32; f.blocks.len()];
@@ -124,7 +120,32 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
 
     for (bi, block) in f.blocks.iter().enumerate() {
         block_start[bi] = code.len() as u32;
-        for inst in &block.insts {
+        // Fuse a trailing `Compare` into `Terminator::Branch` when the
+        // boolean destination is not live out of the block.
+        let fused_cmp = match (block.insts.last(), &block.term) {
+            (
+                Some(Inst::Compare {
+                    dst,
+                    op,
+                    ty: ty @ (MTy::I32 | MTy::F64),
+                    lhs,
+                    rhs,
+                }),
+                Terminator::Branch { cond, .. },
+            ) if cond == dst && !alloc.live.live_out[bi].contains(*dst) => {
+                let is_i32 = *ty == MTy::I32;
+                let supported =
+                    is_i32 || matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge);
+                supported.then_some((*op, *ty, *lhs, *rhs))
+            }
+            _ => None,
+        };
+        let end_inst = if fused_cmp.is_some() {
+            block.insts.len() - 1
+        } else {
+            block.insts.len()
+        };
+        for inst in &block.insts[..end_inst] {
             match inst {
                 Inst::Const { dst, value } => {
                     let d = reg(*dst);
@@ -146,11 +167,9 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     });
                 }
                 Inst::Copy { dst, src } => {
-                    if dst != src {
-                        code.push(Op::Mov {
-                            d: reg(*dst),
-                            s: reg(*src),
-                        });
+                    let (d, s) = (reg(*dst), reg(*src));
+                    if d != s {
+                        code.push(Op::Mov { d, s });
                     }
                 }
                 Inst::Intrinsic { dst, op, args } => {
@@ -292,21 +311,42 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     a: reg(*array),
                 }),
                 Inst::ArrayGet {
-                    dst, array, index, ..
-                } => code.push(Op::ArrGet {
-                    d: reg(*dst),
-                    a: reg(*array),
-                    i: reg(*index),
+                    dst,
+                    array,
+                    index,
+                    checked,
+                    ..
+                } => code.push(if *checked {
+                    Op::ArrGet {
+                        d: reg(*dst),
+                        a: reg(*array),
+                        i: reg(*index),
+                    }
+                } else {
+                    Op::ArrGetFast {
+                        d: reg(*dst),
+                        a: reg(*array),
+                        i: reg(*index),
+                    }
                 }),
                 Inst::ArraySet {
                     array,
                     index,
                     value,
+                    checked,
                     ..
-                } => code.push(Op::ArrSet {
-                    a: reg(*array),
-                    i: reg(*index),
-                    v: reg(*value),
+                } => code.push(if *checked {
+                    Op::ArrSet {
+                        a: reg(*array),
+                        i: reg(*index),
+                        v: reg(*value),
+                    }
+                } else {
+                    Op::ArrSetFast {
+                        a: reg(*array),
+                        i: reg(*index),
+                        v: reg(*value),
+                    }
                 }),
                 Inst::ArrayPush {
                     dst, array, value, ..
@@ -625,16 +665,31 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                 }
             }
             Terminator::Branch { cond, then, else_ } => {
-                let c = reg(*cond);
-                if then.0 as usize == next {
-                    fixups.push((code.len(), else_.0 as usize));
-                    code.push(Op::JmpIfNot { c, t: 0 });
-                } else {
-                    fixups.push((code.len(), then.0 as usize));
-                    code.push(Op::JmpIf { c, t: 0 });
-                    if else_.0 as usize != next {
+                if let Some((op, ty, lhs, rhs)) = fused_cmp {
+                    let (a, b) = (reg(lhs), reg(rhs));
+                    if then.0 as usize == next {
                         fixups.push((code.len(), else_.0 as usize));
-                        code.push(Op::Jmp { t: 0 });
+                        code.push(jmp_cmp(op, ty, a, b, false));
+                    } else {
+                        fixups.push((code.len(), then.0 as usize));
+                        code.push(jmp_cmp(op, ty, a, b, true));
+                        if else_.0 as usize != next {
+                            fixups.push((code.len(), else_.0 as usize));
+                            code.push(Op::Jmp { t: 0 });
+                        }
+                    }
+                } else {
+                    let c = reg(*cond);
+                    if then.0 as usize == next {
+                        fixups.push((code.len(), else_.0 as usize));
+                        code.push(Op::JmpIfNot { c, t: 0 });
+                    } else {
+                        fixups.push((code.len(), then.0 as usize));
+                        code.push(Op::JmpIf { c, t: 0 });
+                        if else_.0 as usize != next {
+                            fixups.push((code.len(), else_.0 as usize));
+                            code.push(Op::Jmp { t: 0 });
+                        }
                     }
                 }
             }
@@ -669,28 +724,63 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
     for (at, block) in fixups {
         let target = block_start[block];
         match &mut code[at] {
-            Op::Jmp { t } | Op::JmpIf { t, .. } | Op::JmpIfNot { t, .. } => *t = target,
+            Op::Jmp { t }
+            | Op::JmpIf { t, .. }
+            | Op::JmpIfNot { t, .. }
+            | Op::JmpLtI32 { t, .. }
+            | Op::JmpLeI32 { t, .. }
+            | Op::JmpGeI32 { t, .. }
+            | Op::JmpGtI32 { t, .. }
+            | Op::JmpEqI32 { t, .. }
+            | Op::JmpNeI32 { t, .. }
+            | Op::JmpLtF64 { t, .. }
+            | Op::JmpNotLtF64 { t, .. }
+            | Op::JmpLeF64 { t, .. }
+            | Op::JmpNotLeF64 { t, .. } => *t = target,
             _ => unreachable!("fixup on a non-jump"),
         }
     }
     Ok(Function {
         dyn_sig: f.dyn_sig.clone(),
         name: f.name.clone(),
-        n_regs: f.vars.len() as u32,
+        n_regs: alloc.n_regs,
         n_params: f.params.len() as u32,
         ret: f.ret,
         code,
         arg_pool,
-        ptr_regs: f
-            .vars
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.is_ref())
-            .map(|(i, _)| i as Reg)
-            .collect(),
+        ptr_regs: alloc.ptr_regs,
         captures: f.captures.clone(),
         handlers,
     })
+}
+
+fn jmp_cmp(op: CmpOp, ty: MTy, a: Reg, b: Reg, jump_if_true: bool) -> Op {
+    use CmpOp::*;
+    match (ty, op, jump_if_true) {
+        (MTy::I32, Lt, true) => Op::JmpLtI32 { a, b, t: 0 },
+        (MTy::I32, Lt, false) => Op::JmpGeI32 { a, b, t: 0 },
+        (MTy::I32, Le, true) => Op::JmpLeI32 { a, b, t: 0 },
+        (MTy::I32, Le, false) => Op::JmpGtI32 { a, b, t: 0 },
+        (MTy::I32, Gt, true) => Op::JmpGtI32 { a, b, t: 0 },
+        (MTy::I32, Gt, false) => Op::JmpLeI32 { a, b, t: 0 },
+        (MTy::I32, Ge, true) => Op::JmpGeI32 { a, b, t: 0 },
+        (MTy::I32, Ge, false) => Op::JmpLtI32 { a, b, t: 0 },
+        (MTy::I32, Eq, true) => Op::JmpEqI32 { a, b, t: 0 },
+        (MTy::I32, Eq, false) => Op::JmpNeI32 { a, b, t: 0 },
+        (MTy::I32, Ne, true) => Op::JmpNeI32 { a, b, t: 0 },
+        (MTy::I32, Ne, false) => Op::JmpEqI32 { a, b, t: 0 },
+        // IEEE-754 float: preserve NaN semantics by inverting via
+        // `NotLt`/`NotLe`.
+        (MTy::F64, Lt, true) => Op::JmpLtF64 { a, b, t: 0 },
+        (MTy::F64, Lt, false) => Op::JmpNotLtF64 { a, b, t: 0 },
+        (MTy::F64, Le, true) => Op::JmpLeF64 { a, b, t: 0 },
+        (MTy::F64, Le, false) => Op::JmpNotLeF64 { a, b, t: 0 },
+        (MTy::F64, Gt, true) => Op::JmpLtF64 { a: b, b: a, t: 0 },
+        (MTy::F64, Gt, false) => Op::JmpNotLtF64 { a: b, b: a, t: 0 },
+        (MTy::F64, Ge, true) => Op::JmpLeF64 { a: b, b: a, t: 0 },
+        (MTy::F64, Ge, false) => Op::JmpNotLeF64 { a: b, b: a, t: 0 },
+        _ => unreachable!("unsupported fused compare"),
+    }
 }
 
 fn field_offset(func: &str, offset: u32) -> Result<u16, CodegenError> {

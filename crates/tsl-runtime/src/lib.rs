@@ -13,7 +13,10 @@ use std::fmt;
 
 mod dict;
 mod dynobj;
-pub use array::{array_get, array_len, array_pop, array_prim, array_set, ElemLayout, PRIM_REF};
+pub use array::{
+    array_get, array_get_unchecked, array_len, array_pop, array_prim, array_set, ElemLayout,
+    PRIM_REF,
+};
 pub use dict::{dict_delete, dict_get, dict_value_prim};
 pub use dynobj::{dyn_shape, dyn_slots, set_dyn, Shapes};
 

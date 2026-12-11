@@ -1656,6 +1656,7 @@ impl<'a> FnBuilder<'a> {
                     array,
                     index,
                     elem,
+                    checked: true,
                 });
                 dst
             }
@@ -1708,6 +1709,7 @@ impl<'a> FnBuilder<'a> {
                 index,
                 value: v,
                 elem,
+                checked: true,
             }),
             PlaceRef::Field {
                 object,

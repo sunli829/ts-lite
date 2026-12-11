@@ -1141,12 +1141,15 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             array,
             index,
             elem,
+            checked,
         } => {
             let a = c.get(*array);
             let i = c.get(*index);
-            let oob = c.out_of_bounds(a, i);
-            let wide = c.b.ins().sextend(types::I64, i);
-            c.fail_call(oob, Helper::ArrayIndexFail, &[ctx, a, wide]);
+            if *checked {
+                let oob = c.out_of_bounds(a, i);
+                let wide = c.b.ins().sextend(types::I64, i);
+                c.fail_call(oob, Helper::ArrayIndexFail, &[ctx, a, wide]);
+            }
             let addr = c.elem_addr(a, i, *elem);
             let v = c.load_elem(*elem, addr, BODY);
             c.set(*dst, v);
@@ -1156,29 +1159,38 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             index,
             value,
             elem,
+            checked,
         } => {
             let a = c.get(*array);
             let i = c.get(*index);
             let v = c.get(*value);
-            let raw = c.get_raw(*value);
-            let oob = c.out_of_bounds(a, i);
-            let fast = c.b.create_block();
-            let slow = c.b.create_block();
-            let join = c.b.create_block();
-            c.b.ins().brif(oob, slow, NO_ARGS, fast, NO_ARGS);
-            c.b.switch_to_block(fast);
-            if elem.is_ref() {
-                c.barrier(v);
+            if !*checked {
+                if elem.is_ref() {
+                    c.barrier(v);
+                }
+                let addr = c.elem_addr(a, i, *elem);
+                c.store_elem(*elem, v, addr, BODY);
+            } else {
+                let raw = c.get_raw(*value);
+                let oob = c.out_of_bounds(a, i);
+                let fast = c.b.create_block();
+                let slow = c.b.create_block();
+                let join = c.b.create_block();
+                c.b.ins().brif(oob, slow, NO_ARGS, fast, NO_ARGS);
+                c.b.switch_to_block(fast);
+                if elem.is_ref() {
+                    c.barrier(v);
+                }
+                let addr = c.elem_addr(a, i, *elem);
+                c.store_elem(*elem, v, addr, BODY);
+                c.b.ins().jump(join, NO_ARGS);
+                c.b.switch_to_block(slow);
+                let wide = c.b.ins().sextend(types::I64, i);
+                c.rt(Helper::ArraySetSlow, &[ctx, a, wide, raw]);
+                c.check_pending();
+                c.b.ins().jump(join, NO_ARGS);
+                c.b.switch_to_block(join);
             }
-            let addr = c.elem_addr(a, i, *elem);
-            c.store_elem(*elem, v, addr, BODY);
-            c.b.ins().jump(join, NO_ARGS);
-            c.b.switch_to_block(slow);
-            let wide = c.b.ins().sextend(types::I64, i);
-            c.rt(Helper::ArraySetSlow, &[ctx, a, wide, raw]);
-            c.check_pending();
-            c.b.ins().jump(join, NO_ARGS);
-            c.b.switch_to_block(join);
         }
         Inst::ArrayPush {
             dst,
@@ -1911,6 +1923,7 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
         | Inst::StrCodeUnit { .. }
         | Inst::ArrayLen { .. }
         | Inst::ArrayGet { .. }
+        | Inst::ArraySet { checked: false, .. }
         | Inst::FieldGet { .. }
         | Inst::FieldSet { .. }
         | Inst::BoxGet { .. }

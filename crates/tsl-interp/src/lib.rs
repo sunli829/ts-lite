@@ -12,7 +12,7 @@ pub use native::helper_table;
 use native::Env;
 use tsl_bytecode::{ConvOp, Op, PrimKind, Program, Reg, TypeTest, NO_REG};
 use tsl_runtime::{
-    array_get, array_len, array_pop, array_set, aux_of, is_nullish,
+    array_get, array_get_unchecked, array_len, array_pop, array_set, aux_of, is_nullish,
     native::{NativeCode, VmCtx},
     num, str_cmp, str_eq, str_len, str_ref,
     string::push_all_units,
@@ -1315,6 +1315,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     None => fail!(array_index_error(r!(a), index)),
                 }
             }
+            Op::ArrGetFast { d, a, i } => {
+                r!(d) = unsafe { array_get_unchecked(r!(a), i32_!(i) as u32) };
+            }
             Op::ArrSet { a, i, v } => {
                 let index = i32_!(i) as i64;
                 let arr = r!(a);
@@ -1327,6 +1330,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         fail!(array_index_error(arr, index));
                     }
                 }
+            }
+            Op::ArrSetFast { a, i, v } => {
+                unsafe { heap.array_set_unchecked_shaded(r!(a), i32_!(i) as u32, r!(v)) };
             }
             Op::ArrPush { d, a, v } => {
                 let len = unsafe { heap.array_push(r!(a), r!(v)) };
@@ -1838,6 +1844,88 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             }
             Op::JmpIfNot { c, t } => {
                 if r!(c) == 0 {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
+                    pc = t as usize;
+                }
+            }
+            Op::JmpLtI32 { a, b, t } => {
+                if i32_!(a) < i32_!(b) {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
+                    pc = t as usize;
+                }
+            }
+            Op::JmpLeI32 { a, b, t } => {
+                if i32_!(a) <= i32_!(b) {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
+                    pc = t as usize;
+                }
+            }
+            Op::JmpGeI32 { a, b, t } => {
+                if i32_!(a) >= i32_!(b) {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
+                    pc = t as usize;
+                }
+            }
+            Op::JmpGtI32 { a, b, t } => {
+                if i32_!(a) > i32_!(b) {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
+                    pc = t as usize;
+                }
+            }
+            Op::JmpEqI32 { a, b, t } => {
+                if i32_!(a) == i32_!(b) {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
+                    pc = t as usize;
+                }
+            }
+            Op::JmpNeI32 { a, b, t } => {
+                if i32_!(a) != i32_!(b) {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
+                    pc = t as usize;
+                }
+            }
+            Op::JmpLtF64 { a, b, t } => {
+                if f64_!(a) < f64_!(b) {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
+                    pc = t as usize;
+                }
+            }
+            Op::JmpNotLtF64 { a, b, t } => {
+                let cond = f64_!(a) < f64_!(b);
+                if !cond {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
+                    pc = t as usize;
+                }
+            }
+            Op::JmpLeF64 { a, b, t } => {
+                if f64_!(a) <= f64_!(b) {
+                    if (t as usize) < pc {
+                        tick!();
+                    }
+                    pc = t as usize;
+                }
+            }
+            Op::JmpNotLeF64 { a, b, t } => {
+                let cond = f64_!(a) <= f64_!(b);
+                if !cond {
                     if (t as usize) < pc {
                         tick!();
                     }
