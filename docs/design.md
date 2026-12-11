@@ -1446,7 +1446,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | C7d | 模块收尾：`export { a as b }`（含 `as default`）、`export { ... } from`、`export * from`、`export * as ns from`、匿名 `export default`（函数、类、表达式） | 已完成 |
 | C7e | 类作为值：`typeof 类名`、构造函数类型（`[abstract] new (...) => T`）与构造签名、动态 `new expr(...)` 与 `instanceof expr`、经类值读写静态字段 / 访问器 / 方法、子类静态成员继承、`InstanceType` / `ConstructorParameters` | 已完成 |
 | C7f | 零散兼容：函数体顶层与参数同名的 `let` / `const` 报 `TSL3003`（TS2300）、宿主模块命名空间 / 默认导入与命名空间再导出、`Promise.then` 嵌套 Promise 展平、`bigint` 按位运算与进制 `toString(radix)`、`Symbol.for` / `keyFor`、数字字面量属性读 `o[1]`、数组 `for...in`、`Object.is` / `hasOwn` / `fromEntries`、`Uppercase` 等字符串工具类型 | 已完成 |
-| H1 | 宿主 API crate：`fs`、`net`、`crypto` 等各自独立的 crate，走宿主扩展（核心只放 ECMAScript 内建） | 未开始 |
+| H1 | 宿主 API 标准库 crate：`tsl-std-core`、`tsl-std-path`、`tsl-std-os`、`tsl-std-fs`、`tsl-std-process`、`tsl-std-crypto`、`tsl-std-zlib`、`tsl-std-stream`、`tsl-std-net` 与汇总 crate `tsl-std`（核心仍只放 ECMAScript 内建） | 已完成 |
 
 **S1**：`Math.f(...)` 在检查器中直接成为 HIR 的 `Math { op, args }`（`Math` / `Number` 被同名声明遮蔽时不处理），经 MIR `Inst::Math` 到字节码 `Op::Math`；`min` / `max` / `hypot` 的多个参数折叠为两两运算，`min()` / `max()` 为 ±Infinity。原生代码中 `sqrt`、`floor`、`ceil`、`trunc`、`abs`、`min`、`max` 是单条指令（Cranelift 的 `fmin` / `fmax` 与 JS 一样传播 NaN、`-0 < +0`），其余调用不带上下文的辅助函数 `tsl_math`；解释器与辅助函数共用 `tsl_hir::eval_math`（`round` 按 JS 向 +∞ 取整并保留 `-0`，`pow(1, NaN)`、`pow(±1, ±Infinity)` 为 NaN，`random` 为线程局部的 xorshift64*）。`Math` 指令不会失败也不分配，可被 MIR 内联、不影响叶函数判定。常量（`Math.PI`、`Number.MAX_SAFE_INTEGER` 等）是编译期常量；`isNaN` / `isFinite` / `Number.isInteger` / `isSafeInteger` 写成对临时变量的比较。测试：`math.ts`（边界情况与 JS 逐项一致，解释器与原生代码相同）、诊断测试 `math.ts`。
 
@@ -1502,9 +1502,20 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **指针压缩（M6.4e）**：可选 feature `compressed-ptrs`（贯穿 `tsl-gc` / `tsl-runtime` / `tsl-mir` / `tsl-bytecode` / `tsl-driver` / `tsl-interp` / `tsl-jit` / `ts-lite` / `tsl-cli`）。每个 `Heap` 通过 `tsl-gc::cage::Cage` 预留一段 4 GiB 对齐的虚拟地址空间（Windows 使用 `VirtualAlloc(MEM_RESERVE/COMMIT)` + `VirtualFree(MEM_DECOMMIT/RELEASE)`，Unix 使用 `mmap` + `mprotect` + `madvise` + `munmap`，零外部依赖）；槽 0（`[base, base + 1 MiB)`）永久保留，确保哨兵值 `undefined = 0`、`null = 8` 恒小于 `MIN_ADDRESS (4096)`。由于 `cage_base` 4 GiB 对齐，堆内任意对象指针的高 32 位即为 `cage_base`：压缩为 `raw as u32`（零分支），解压由任意同堆对象地址 `anchor` 计算 `if c < 4096 { c } else { (anchor & !0xFFFF_FFFF) | c }`（JIT 内联为 `uload32` + `ushr_imm_u 32` + `ishl_imm_u 32` + `bor` + `select`，无需在 `VmCtx` 中增加字段）。所有用户类实例的引用字段（`Trace::CompressedFields`）与引用数组元素缓冲（`Trace::CompressedSlots`）占用 4 字节而非 8 字节，字节码新增 `Op::FGetRefNull` 区分可空引用字段解压；寄存器、栈槽、全局变量、闭包捕获环境、嵌入 API 与 `tsl-abi` 原生插件接口保持 64 位不变。效果：二叉树 `Node { left, right }` 单节点由 32 B 降至 16 B（省 50%），1000 元素引用数组缓冲由 16384 B 降至 5120 B（省 68.75%）。测试：`tsl-gc::tests::compressed_fields_and_slots_trace_in_cage`、`ts-lite::tests::gc::binary_tree_footprint_reflects_pointer_size`，以及默认与 `--features compressed-ptrs` 两套全量工作区测试均通过。
 
-**后续计划（H1）**：
+**H1 宿主 API 标准库**（已完成）：按 8.2 的分层设计，用"底层 Rust `HostModule` 系统调用 + 上层虚拟 TS 封装模块"模式构建了 9 个独立标准库 crate 与 1 个汇总 crate `tsl-std`，并接入 `tsl` CLI（`tsl run` / `tsl check` 默认注册，支持 `--no-std` 关闭与脚本参数透传）。驱动层 `tsl-driver::Loader` 与 `Vm::register_ts_module` 支持按需加载虚拟 TS 模块（未导入零开销），并将裸模块名（如 `"fs"`、`"fs/promises"`）自动映射到规范 `"node:*"` 标识以共享同一类身份与状态。
 
-- **H1 宿主 API 标准库**：独立 crate 实现尽可能贴近 Node.js 的 `node:*` 标准库模块（`fs`、`path`、`os`、`process`、`crypto`、`net`、`http`、`url`、`querystring`、`buffer`、`events`、`assert`、`util`、`stream`、`zlib`、`child_process`、`dns`、`dgram`、`timers`、`perf_hooks`、`readline`、`string_decoder` 等）及汇总 crate `tsl-std`。
+- **`tsl-std-core`**：`node:buffer`（`Buffer`、`atob`/`btoa`、UTF-8/UTF-16LE/ASCII/Latin1/Hex/Base64/Base64url 编解码与全套大/小端数值读写）、`node:events`（`EventEmitter`、`once`）、`node:assert` / `node:assert/strict`（`AssertionError`、`strictEqual`、`deepStrictEqual`、`throws`、`rejects`、`match` 等）、`node:url`（WHATWG `URL`、`URLSearchParams`、`fileURLToPath`、`pathToFileURL`）、`node:querystring`、`node:util`（`format`、`inspect`、`isDeepStrictEqual`、`TextEncoder`/`TextDecoder`、`types`、`stripVTControlCharacters`），并提供零依赖异步阻塞桥接 `spawn_blocking`。
+- **`tsl-std-path`**：`node:path`、`node:path/posix`、`node:path/win32`（`join`、`resolve`、`normalize`、`isAbsolute`、`dirname`、`basename`、`extname`、`relative`、`parse`、`format`、`toNamespacedPath`）。
+- **`tsl-std-os`**：`node:os`（`platform`、`arch`、`type`、`release`、`hostname`、`homedir`、`tmpdir`、`cpus`、`availableParallelism`、`totalmem`、`freemem`、`uptime`、`endianness`、`EOL`、`devNull`、`userInfo`、`constants`）。
+- **`tsl-std-fs`**：`node:fs` 与 `node:fs/promises`（完整同步 + 异步 Promise 文件/目录/元信息/文件描述符 API、`Stats`、`Dirent`、`constants`）。
+- **`tsl-std-process`**：`node:process`（`argv`、`env`、`cwd`/`chdir`、`pid`、`hrtime`/`hrtimeBigInt`、`uptime`、`nextTick`、`stdout`/`stderr`、`exit`）、`node:child_process`（同步 `spawnSync`/`execFileSync`/`execSync` 与异步 `exec`/`execFile`）、`node:timers` / `node:timers/promises`、`node:perf_hooks`（`performance.now`/`mark`/`measure`/`getEntries`）。
+- **`tsl-std-crypto`**：`node:crypto`（纯 Rust 零外部依赖实现：OS CSPRNG `randomBytes`/`randomUUID`/`randomInt`、`createHash` 支持 `md5`/`sha1`/`sha256`/`sha384`/`sha512`、`createHmac`、`pbkdf2Sync`/`pbkdf2`、`hkdfSync`、`timingSafeEqual`、`createCipheriv`/`createDecipheriv` 支持 AES-128/192/256 的 CBC/CTR/GCM 及 AAD 与认证标签校验，与 Node.js v22.12.0 逐位一致）。
+- **`tsl-std-zlib`**：`node:zlib`（纯 Rust RFC 1950/1951/1952 DEFLATE/zlib/gzip 编解码与 CRC-32/Adler-32，支持 stored/fixed/dynamic Huffman 解压，与 Node.js v22.12.0 互操作通过）。
+- **`tsl-std-stream`**：`node:stream` / `node:stream/promises`（`Readable`、`Writable`、`Duplex`、`Transform`、`PassThrough`、`pipeline`、`finished`）、`node:string_decoder`（`StringDecoder` 多字节边界缓冲）、`node:readline`（`createInterface`）。
+- **`tsl-std-net`**：`node:net`（`isIP`/`isIPv4`/`isIPv6`、异步 TCP `Server`/`Socket` 含半关闭支持）、`node:dgram`（异步 UDP `Socket`）、`node:dns` / `node:dns/promises`（`lookup`/`resolve4`/`resolve6`）、`node:http`（完整 HTTP/1.1 `Server`/`IncomingMessage`/`ServerResponse`/`ClientRequest`/`request`/`get`，支持 `Content-Length` 与 chunked 传输编码）。
+- **`tsl-std`**：汇总 crate，提供 `tsl_std::register_all` / `register_all_with_args`，并已集成到 `tsl-cli`。
+
+**暂不实现的扩展项**：后台并发标记线程（M6.4c）与磁盘代码缓存（M6.4e 子项）按需求暂不做。
 
 每个阶段的流程不变：实现 → `cargo +nightly fmt --all`、`cargo clippy -q --all-targets -- -D warnings`、`cargo test -q`（诊断与运行测试的期望输出用 `TSL_BLESS=1 cargo test -q -p ts-lite --test lang` 更新，运行测试的输出须先与 tsc 6.0.3 `--strict` + node 对照一致）→ 审计探针与基准（`python benchmarks/run.py`）→ 更新本节阶段表与说明、`ts-differences.md` → 在 `implementation` 工作树提交后快进合并到 `main`。
 

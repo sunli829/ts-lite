@@ -2,7 +2,7 @@
 
 本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：兼容性阶段 C7f 完成后（C 系列全部完成；对照基准：官方 tsc `--strict` 编译后由 node 运行）。
+- **当前状态**：C7f、M5.10、M6.4e（指针压缩）与 H1（Node.js 兼容标准库）全部完成后（对照基准：官方 tsc `--strict` 编译后由 node v22.12.0 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 
@@ -35,7 +35,7 @@
 | 类 | 与其他成员混合的索引签名（只含 `[k: string]: T` 的接口即字典 `Record<string, T>`）；把泛型方法当作值；用 getter / setter 实现接口或对象类型中的属性（实现类需要同名字段）；用方法实现接口中的可选方法 `f?(): R`（实现类需要函数类型的字段）；类型为接口或对象类型的对象字面量中的 getter / setter（类型由推断得出时支持）；函数内的类使用被重新赋值的外层变量（只用不被重新赋值的变量时支持）；标签模板的 `strings.raw` |
 | 类型 | `any` 转为函数类型，经 `any` 给类实例新增属性、对非 `any` 对象使用 `delete`、对字符串下标、写引用元素的数组（M4 中逐步实现）；可选元素、剩余元素与空元组，元组的下标赋值；把泛型类模板或捕获外层变量的局部类当作值（非泛型类作为值、`typeof C`、`[abstract] new (...) => T`、构造签名、`InstanceType` / `ConstructorParameters` 自 C7e 起支持）；条件类型中的 `infer`；映射类型的键重映射（`as`）与非字面量键；含方法的类型或类的交叉 |
 | 表达式 | 解构字典或 `any` 的剩余属性、计算属性名的模式；展开字典或 `any` 到对象字面量；参数中的展开只支持作为剩余参数的唯一实参；对 `any` 的 `for...in`（数组自 C7f 起支持）；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in`；对象字面量中字符串、数字字面量以外的计算属性名 |
-| 其他 | `bigint` 的 `BigInt.asIntN` / `asUintN` 等静态方法（按位运算 `& \| ^ ~` 与 `toString(radix)` 自 C7f 起支持）；`symbol` 作为属性键（`obj[sym]`）、`Symbol.iterator` / `Symbol.asyncIterator` 以外的知名符号（`Symbol.for` / `keyFor` 自 C7f 起支持）；宿主标准库 crate（见 `design.md` H1） |
+| 其他 | `bigint` 的 `BigInt.asIntN` / `asUintN` 等静态方法（按位运算 `& \| ^ ~` 与 `toString(radix)` 自 C7f 起支持）；`symbol` 作为属性键（`obj[sym]`）、`Symbol.iterator` / `Symbol.asyncIterator` 以外的知名符号（`Symbol.for` / `keyFor` 自 C7f 起支持）；Node.js 兼容标准库已通过独立宿主 crate `tsl-std` / `tsl-std-*` 提供（见 `design.md` H1） |
 
 ## 3. 运行时语义差异 ⚠️
 

@@ -13,6 +13,7 @@ path = "src/main.rs"
 ts-lite.workspace = true
 tsl-driver.workspace = true
 tsl-hir.workspace = true
+tsl-std = { path = "../tsl-std" }
 
 [features]
 compressed-ptrs = ["ts-lite/compressed-ptrs"]

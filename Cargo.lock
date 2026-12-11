@@ -1111,6 +1111,7 @@ dependencies = [
  "ts-lite",
  "tsl-driver",
  "tsl-hir",
+ "tsl-std",
 ]
 
 [[package]]
@@ -1206,6 +1207,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsl-std"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+ "tsl-std-core",
+ "tsl-std-crypto",
+ "tsl-std-fs",
+ "tsl-std-net",
+ "tsl-std-os",
+ "tsl-std-path",
+ "tsl-std-process",
+ "tsl-std-stream",
+ "tsl-std-zlib",
+]
+
+[[package]]
 name = "tsl-std-core"
 version = "0.1.0"
 dependencies = [
@@ -1228,6 +1245,15 @@ dependencies = [
  "tsl-std-core",
  "tsl-std-os",
  "tsl-std-path",
+]
+
+[[package]]
+name = "tsl-std-net"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+ "tsl-std-core",
+ "tsl-std-stream",
 ]
 
 [[package]]

@@ -8,10 +8,10 @@ export function stripVTControlCharacters(str: string): string {
 export function inspect(value: any): string {
   if (value === null) return "null";
   if (value === undefined) return "undefined";
-  const t = typeof value;
-  if (t === "string") {
+  if (typeof value === "string") {
     return `'${value.replace(/\\/g, "\\\\").replace(/'/g, "\\'")}'`;
   }
+  const t = typeof value;
   if (t === "number" || t === "boolean") {
     return String(value);
   }

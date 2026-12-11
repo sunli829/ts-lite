@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use ts_lite::{Error, Type, Vm};
 
 const USAGE: &str = "\
-usage: tsl run [--no-jit] [--jit-report] [--time] [--gc-stw] <file.ts>
-       tsl check [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] <file.ts>
+usage: tsl run [--no-jit] [--no-std] [--jit-report] [--time] [--gc-stw] <file.ts> [args...]
+       tsl check [--no-std] [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] <file.ts>
        tsl dts";
 
 /// Stack size of the thread that runs programs: natively compiled code
@@ -29,6 +29,9 @@ fn real_main() -> ExitCode {
     let before = args.len();
     args.retain(|a| a != "--no-jit");
     let jit = args.len() == before;
+    let before = args.len();
+    args.retain(|a| a != "--no-std");
+    let enable_std = args.len() == before;
     let before = args.len();
     args.retain(|a| a != "--jit-report");
     let report = args.len() != before;
@@ -61,16 +64,23 @@ fn real_main() -> ExitCode {
         args.remove(i);
     }
     if args == ["dts"] {
-        print!("{}", new_vm(false).host_declarations());
+        print!(
+            "{}",
+            new_vm(false, enable_std, Vec::new()).host_declarations()
+        );
         return ExitCode::SUCCESS;
     }
-    let (cmd, path) = match args.as_slice() {
-        [cmd, path] => (cmd.as_str(), path.as_str()),
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
+    if args.len() < 2 {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
+    let cmd = args[0].as_str();
+    let path = args[1].as_str();
+    let script_args: Vec<String> = args[2..].to_vec();
+    if cmd == "check" && !script_args.is_empty() {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    }
     let source = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) => {
@@ -79,8 +89,8 @@ fn real_main() -> ExitCode {
         }
     };
     match cmd {
-        "run" => run(path, &source, jit, report, time),
-        "check" => check(path, &source, &decls, perf),
+        "run" => run(path, &source, jit, enable_std, script_args, report, time),
+        "check" => check(path, &source, enable_std, &decls, perf),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -90,7 +100,7 @@ fn real_main() -> ExitCode {
 
 static STW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn new_vm(jit: bool) -> Vm {
+fn new_vm(jit: bool, enable_std: bool, argv: Vec<String>) -> Vm {
     let gc = ts_lite::GcConfig {
         incremental: !STW.load(std::sync::atomic::Ordering::Relaxed),
         ..Default::default()
@@ -105,11 +115,27 @@ fn new_vm(jit: bool) -> Vm {
         Ok(0)
     })
     .expect("register print");
+    if enable_std {
+        tsl_std::register_all_with_args(&mut vm, argv).expect("register stdlib");
+    }
     vm
 }
 
-fn run(path: &str, source: &str, jit: bool, report: bool, time: bool) -> ExitCode {
-    let mut vm = new_vm(jit);
+fn run(
+    path: &str,
+    source: &str,
+    jit: bool,
+    enable_std: bool,
+    script_args: Vec<String>,
+    report: bool,
+    time: bool,
+) -> ExitCode {
+    let exec = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "tsl".to_string());
+    let mut argv = vec![exec, path.to_string()];
+    argv.extend(script_args);
+    let mut vm = new_vm(jit, enable_std, argv);
     // The module, then the event loop (timers, host futures).
     let result = vm.load(path, source).and_then(|()| vm.block_on_idle());
     if time {
@@ -148,6 +174,15 @@ fn run(path: &str, source: &str, jit: bool, report: bool, time: bool) -> ExitCod
             eprint!("{rendered}");
             ExitCode::FAILURE
         }
+        Err(Error::Runtime(ref e)) if e.name == "ProcessExitError" => {
+            let code = e
+                .message
+                .strip_prefix("process.exit(")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(1);
+            ExitCode::from(code as u8)
+        }
         Err(e) => {
             eprintln!("uncaught {e}");
             ExitCode::FAILURE
@@ -168,15 +203,10 @@ struct Perf {
     verbose: bool,
 }
 
-fn check(path: &str, source: &str, decls: &[String], perf: Perf) -> ExitCode {
-    let mut sources = ts_lite::SourceMap::new();
-    let mut hosts = vec![tsl_hir::HostSig {
-        module: None,
-        kind: tsl_hir::HostKind::Function,
-        name: "print".into(),
-        params: vec![Type::Str],
-        ret: Type::Void,
-    }];
+fn check(path: &str, source: &str, enable_std: bool, decls: &[String], perf: Perf) -> ExitCode {
+    let mut vm = new_vm(false, enable_std, vec!["tsl".to_string(), path.to_string()]);
+    let mut hosts = vm.host_sigs().to_vec();
+    let sources = vm.sources_mut();
     for d in decls {
         let text = match std::fs::read_to_string(d) {
             Ok(t) => t,
@@ -186,7 +216,7 @@ fn check(path: &str, source: &str, decls: &[String], perf: Perf) -> ExitCode {
             }
         };
         let decl_file = sources.add(d, text);
-        let (sigs, diags) = tsl_driver::host_declarations(&sources, decl_file);
+        let (sigs, diags) = tsl_driver::host_declarations(sources, decl_file);
         if !diags.is_empty() {
             eprint!("{}", sources.render_all(&diags));
         }
@@ -196,9 +226,9 @@ fn check(path: &str, source: &str, decls: &[String], perf: Perf) -> ExitCode {
         hosts.extend(sigs);
     }
     let file = sources.add(path, source);
-    let mut diags = tsl_driver::check(&mut sources, file, &hosts);
+    let mut diags = tsl_driver::check(sources, file, &hosts);
     if perf.report {
-        eprint!("{}", tsl_driver::perf_report(&sources, file, &diags));
+        eprint!("{}", tsl_driver::perf_report(sources, file, &diags));
     }
     if !perf.verbose {
         diags.retain(|d| !(d.is_perf() && d.severity == ts_lite::Severity::Info));
