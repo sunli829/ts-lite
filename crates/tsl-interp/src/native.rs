@@ -9,7 +9,7 @@ use std::ffi::c_void;
 
 use tsl_bytecode::Program;
 use tsl_runtime::{
-    array_len, array_pop, array_set, aux_of,
+    array_len, array_pop, array_set, aux_of, is_nullish,
     native::{fail as fail_code, pending, type_test as tt, Helper, HelperTable, NativeCode, VmCtx},
     num, str_cmp, str_ref, type_id_of, ElemLayout, ErrorKind, GcTypeId, Heap, Raw, RuntimeError,
     ValueKind,
@@ -274,7 +274,7 @@ unsafe extern "C" fn array_pop_h(ctx: *mut VmCtx, arr: u64) -> u64 {
         match array_pop(arr) {
             Some(v) => v,
             None => {
-                raise(ctx, RuntimeError::range("pop() on an empty array"));
+                raise(ctx, RuntimeError::nullish());
                 0
             }
         }
@@ -291,12 +291,15 @@ unsafe extern "C" fn new_object(ctx: *mut VmCtx, class: u32) -> u64 {
 }
 
 unsafe extern "C" fn fail(ctx: *mut VmCtx, what: u32) {
-    let message = match what {
-        fail_code::UNINIT_FIELD => "a field was read before it was initialized",
-        fail_code::NULL => "a null value was used where a non-null value is required",
-        _ => "internal error",
+    let error = match what {
+        fail_code::UNINIT_FIELD => RuntimeError::new(
+            ErrorKind::TypeError,
+            "a field was read before it was initialized",
+        ),
+        fail_code::NULL => RuntimeError::nullish(),
+        _ => RuntimeError::new(ErrorKind::InternalError, "internal error"),
     };
-    unsafe { raise(ctx, RuntimeError::new(ErrorKind::TypeError, message)) }
+    unsafe { raise(ctx, error) }
 }
 
 unsafe extern "C" fn instance_of_h(ctx: *mut VmCtx, obj: u64, class: u32) -> u32 {
@@ -410,7 +413,6 @@ unsafe extern "C" fn type_test(ctx: *mut VmCtx, v: u64, test: u32, arg: u32) -> 
         let (lo, hi) = e.closure_range;
         let is_closure = |t: u32| t >= lo && t < hi;
         let ok = match test {
-            tt::NULL => kind == ValueKind::Null,
             tt::PRIM => kind == ValueKind::Prim(arg as u8),
             tt::STR => kind == ValueKind::Str,
             tt::ARRAY => kind == ValueKind::Array,
@@ -425,15 +427,7 @@ unsafe extern "C" fn type_test(ctx: *mut VmCtx, v: u64, test: u32, arg: u32) -> 
 unsafe extern "C" fn type_of(ctx: *mut VmCtx, v: u64) -> u64 {
     unsafe {
         let e = env(ctx);
-        let (lo, hi) = e.closure_range;
-        let tag = match e.heap.kind_of(v) {
-            ValueKind::Null => "undefined",
-            ValueKind::Str => "string",
-            ValueKind::Prim(5) => "boolean",
-            ValueKind::Prim(_) => "number",
-            ValueKind::Object(t) if t >= lo && t < hi => "function",
-            _ => "object",
-        };
+        let tag = crate::typeof_tag(e.heap.kind_of(v), e.closure_range);
         let s = e.heap.alloc_str(tag);
         safepoint(ctx, s)
     }
@@ -457,7 +451,7 @@ unsafe extern "C" fn call_host(ctx: *mut VmCtx, host: u32, args: *const u64, n: 
             sig.params
                 .iter()
                 .zip(argv)
-                .filter(|(t, v)| t.is_ref() && **v != 0)
+                .filter(|(t, v)| t.is_ref() && !is_nullish(**v))
                 .map(|(_, v)| pins.pin(*v))
                 .collect()
         };

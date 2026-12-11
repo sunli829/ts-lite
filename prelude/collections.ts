@@ -34,7 +34,7 @@ class Map<K, V> {
   private index: __HashIndex = new __HashIndex();
   constructor(entries?: [K, V][]) {
     this.index.reset(8);
-    if (entries !== null) {
+    if (entries !== undefined) {
       for (const e of entries) {
         this.set(e[0], e[1]);
       }
@@ -103,9 +103,9 @@ class Map<K, V> {
     this.count++;
     return this;
   }
-  get(k: K): V | null {
+  get(k: K): V | undefined {
     const e = this.find(k);
-    return e < 0 ? null : this.vs[e];
+    return e < 0 ? undefined : this.vs[e];
   }
   has(k: K): boolean {
     return this.find(k) >= 0;
@@ -163,7 +163,7 @@ class Map<K, V> {
 class Set<T> {
   private map: Map<T, boolean> = new Map<T, boolean>();
   constructor(items?: T[]) {
-    if (items !== null) {
+    if (items !== undefined) {
       for (const x of items) {
         this.map.set(x, true);
       }

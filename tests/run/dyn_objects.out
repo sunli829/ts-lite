@@ -1,6 +1,6 @@
-box 3 null object
+box 3 undefined object
 4 red 2 b
-true null box true
+true undefined box true
 blue 4
 90 25
 1 3 3

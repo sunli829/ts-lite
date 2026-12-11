@@ -2,7 +2,7 @@ list sum 15
 find 3 true
 len 3 -1
 default none
-chain 5 null 0
+chain 5 undefined 0
 hi ann, hi dr bob
 num 42 str 3 bool true
 meow woof
@@ -12,7 +12,7 @@ opts 10 3
 empty
 item 4
 mixed string big
-arr 4 tags number string undefined 
+arr 4 tags number string object 
 non-null 1
-uncaught TypeError: a null value was used where a non-null value is required
+uncaught TypeError: a null or undefined value was used where a non-null value is required
     at <module>

@@ -14,12 +14,6 @@ error[TSL2001]: expected `string`, found `null`
   |
   = help: `string` does not include `null`; use `string | null`
 
-error[TSL2001]: a value of type `i32` is never `null`
- --> unions.ts:8:11
-  |
-8 | const w = z === null;
-  |           ^^^^^^^^^^
-
 error[TSL2004]: operator `<` cannot be applied to `number | string` and `number | string`
   --> unions.ts:10:10
    |

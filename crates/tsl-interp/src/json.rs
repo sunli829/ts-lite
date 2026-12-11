@@ -6,7 +6,7 @@ use tsl_bytecode::Program;
 use tsl_mir::ElemKind;
 use tsl_runtime::{
     array_get, array_len, array_prim, dict_get, num, str_ref, ErrorKind, Heap, Intrinsic, Raw,
-    RuntimeError, StrBuilder, Units, ValueKind, PRIM_REF,
+    RuntimeError, StrBuilder, Units, ValueKind, NULL, PRIM_REF,
 };
 
 use crate::field;
@@ -118,6 +118,7 @@ impl Writer<'_> {
         unsafe {
             let kind = self.heap.kind_of(raw);
             match kind {
+                ValueKind::Undefined => return Ok(false),
                 ValueKind::Null => out.push_str("null"),
                 ValueKind::Str => quote(self.heap.units(raw), out),
                 ValueKind::Prim(k) => prim(k, field::<u64>(raw, 8), out),
@@ -422,7 +423,7 @@ impl Parser<'_, '_> {
             }
             'n' if self.rest_starts_with("null") => {
                 self.i += 4;
-                Ok(0)
+                Ok(NULL)
             }
             '-' | '0'..='9' => {
                 let start = self.i;

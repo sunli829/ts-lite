@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 tsl-mir.workspace = true
+tsl-runtime.workspace = true

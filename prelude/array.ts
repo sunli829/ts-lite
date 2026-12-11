@@ -80,13 +80,13 @@ function __array_reduceRight1<T>(a: T[], f: (acc: T, x: T, i: number, a: T[]) =>
   return acc;
 }
 
-function __array_find<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): T | null {
+function __array_find<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): T | undefined {
   for (let i: i32 = 0; i < a.length; i++) {
     if (f(a[i], i, a)) {
       return a[i];
     }
   }
-  return null;
+  return undefined;
 }
 
 function __array_findIndex<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): number {
@@ -98,13 +98,13 @@ function __array_findIndex<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): 
   return -1;
 }
 
-function __array_findLast<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): T | null {
+function __array_findLast<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): T | undefined {
   for (let i: i32 = a.length - 1; i >= 0; i--) {
     if (f(a[i], i, a)) {
       return a[i];
     }
   }
-  return null;
+  return undefined;
 }
 
 function __array_findLastIndex<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): number {
@@ -145,7 +145,7 @@ function __array_indexOf<T>(a: T[], x: T, from?: number): number {
 
 function __array_lastIndexOf<T>(a: T[], x: T, from?: number): number {
   let start: i32 = a.length - 1;
-  if (from !== null) {
+  if (from !== undefined) {
     start = from < 0 ? i32(from) + a.length : from >= a.length ? a.length - 1 : i32(from);
   }
   for (let i: i32 = start; i >= 0; i--) {
@@ -185,7 +185,7 @@ function __array_toString<T>(a: T[]): string {
 
 function __array_slice<T>(a: T[], start?: number, end?: number): T[] {
   const from = __arrayIndex(start ?? 0, a.length);
-  const to = end === null ? a.length : __arrayIndex(end, a.length);
+  const to = end === undefined ? a.length : __arrayIndex(end, a.length);
   const out: T[] = [];
   for (let i: i32 = from; i < to; i++) {
     out.push(a[i]);
@@ -276,10 +276,10 @@ function __array_sort<T>(a: T[], c: (x: T, y: T) => number): T[] {
   return a;
 }
 
-/** Removes the first element (`null` when empty). */
-function __array_shift<T>(a: T[]): T | null {
+/** Removes the first element (`undefined` when empty). */
+function __array_shift<T>(a: T[]): T | undefined {
   if (a.length === 0) {
-    return null;
+    return undefined;
   }
   const first = a[0];
   for (let i: i32 = 1; i < a.length; i++) {
@@ -311,7 +311,7 @@ function __array_splice<T>(a: T[], start: number, deleteCount?: number, ...items
   const len = a.length;
   const from = __arrayIndex(start, len);
   let count: i32 = len - from;
-  if (deleteCount !== null) {
+  if (deleteCount !== undefined) {
     const d = deleteCount !== deleteCount || deleteCount < 0 ? 0 : deleteCount;
     count = d < count ? i32(d) : count;
   }
@@ -338,17 +338,17 @@ function __array_splice<T>(a: T[], start: number, deleteCount?: number, ...items
 
 function __array_fill<T>(a: T[], value: T, start?: number, end?: number): T[] {
   const from = __arrayIndex(start ?? 0, a.length);
-  const to = end === null ? a.length : __arrayIndex(end, a.length);
+  const to = end === undefined ? a.length : __arrayIndex(end, a.length);
   for (let i: i32 = from; i < to; i++) {
     a[i] = value;
   }
   return a;
 }
 
-function __array_at<T>(a: T[], index: number): T | null {
+function __array_at<T>(a: T[], index: number): T | undefined {
   const i = index < 0 ? index + a.length : index;
   if (i !== i || i < 0 || i >= a.length) {
-    return null;
+    return undefined;
   }
   return a[i32(i)];
 }

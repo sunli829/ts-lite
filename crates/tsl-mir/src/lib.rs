@@ -104,6 +104,7 @@ pub enum Const {
     F64(f64),
     Str(StrId),
     Null,
+    Undefined,
 }
 
 /// The kind of a boxed primitive value in a union.
@@ -155,10 +156,16 @@ pub enum CastTarget {
     Prim(PrimKind),
     Str,
     Null,
+    Undefined,
     /// An instance of the class or a subclass.
     Class(u32),
-    /// `null` or the inner target (the result is a union value).
-    OrNull(Box<CastTarget>),
+    /// The inner target, or `null` / `undefined` where allowed (the
+    /// result is a union value).
+    OrNullish {
+        inner: Box<CastTarget>,
+        null: bool,
+        undefined: bool,
+    },
     /// An array whose elements have the target (`None`: `any`); the array
     /// is not converted, so primitive elements must match exactly.
     Array(Option<Box<CastTarget>>),
@@ -171,6 +178,9 @@ pub enum CastTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeTest {
     Null,
+    Undefined,
+    /// `null` or `undefined`.
+    Nullish,
     Prim(PrimKind),
     Str,
     Array,
@@ -427,7 +437,7 @@ pub enum Inst {
         value: Var,
         elem: ElemKind,
     },
-    /// Removes the last element; an empty array is a `RangeError`.
+    /// Removes the last element; an empty array is a `TypeError`.
     ArrayPop {
         dst: Var,
         array: Var,

@@ -19,7 +19,7 @@ print("" + ages.ann + " " + ages["bob"] + " " + ages.cy + " " + ages.zed);
 print("" + ("ann" in ages) + " " + ("zed" in ages) + " " + delete ages.ann + " " + ("ann" in ages));
 print("" + delete ages["nobody"] + " " + Object.keys(ages).length);
 const a = ages.ann;
-print(a === null ? "ann is gone" : "ann is " + a);
+print(a === undefined ? "ann is gone" : "ann is " + a);
 
 // Values keep their types: strings, objects, booleans.
 class Item {
@@ -28,7 +28,7 @@ class Item {
 const items: Record<string, Item> = { x: new Item("first") };
 items.y = new Item("second");
 const y = items.y;
-print(y === null ? "none" : y.name);
+print(y === undefined ? "none" : y.name);
 const flags: Record<string, boolean> = { on: true, off: false };
 print("" + flags.on + " " + flags.off + " " + flags.other);
 

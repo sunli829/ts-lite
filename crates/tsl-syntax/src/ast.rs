@@ -488,7 +488,7 @@ pub enum UnaryOp {
     TypeOf,
     /// `delete obj.p`
     Delete,
-    /// `void expr`: evaluates it, the value is `undefined` (`null`).
+    /// `void expr`: evaluates it, the value is `undefined`.
     Void,
 }
 
@@ -506,8 +506,15 @@ pub enum BinaryOp {
     BitAnd,
     BitOr,
     BitXor,
+    /// `===`
     Eq,
+    /// `!==`
     Ne,
+    /// `==`: the same as `===` except that `null` and `undefined` are
+    /// equal to each other (no other conversions, design doc 3.4).
+    LooseEq,
+    /// `!=`
+    LooseNe,
     Lt,
     Le,
     Gt,
@@ -518,10 +525,28 @@ pub enum BinaryOp {
 
 impl BinaryOp {
     pub fn is_comparison(self) -> bool {
+        self.is_equality()
+            || matches!(
+                self,
+                BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+            )
+    }
+
+    /// `===`, `!==`, `==` or `!=`.
+    pub fn is_equality(self) -> bool {
         matches!(
             self,
-            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+            BinaryOp::Eq | BinaryOp::Ne | BinaryOp::LooseEq | BinaryOp::LooseNe
         )
+    }
+
+    /// `===` for `==`, `!==` for `!=`, otherwise the operator itself.
+    pub fn strict(self) -> BinaryOp {
+        match self {
+            BinaryOp::LooseEq => BinaryOp::Eq,
+            BinaryOp::LooseNe => BinaryOp::Ne,
+            op => op,
+        }
     }
 
     pub fn is_bitwise(self) -> bool {
@@ -552,6 +577,8 @@ impl BinaryOp {
             BinaryOp::BitXor => "^",
             BinaryOp::Eq => "===",
             BinaryOp::Ne => "!==",
+            BinaryOp::LooseEq => "==",
+            BinaryOp::LooseNe => "!=",
             BinaryOp::Lt => "<",
             BinaryOp::Le => "<=",
             BinaryOp::Gt => ">",
@@ -675,10 +702,14 @@ pub enum ExprKind {
         index: Box<Expr>,
         optional: bool,
     },
-    /// `null` or `undefined`.
+    /// `null` (`undefined` is an identifier).
     Null,
     /// `expr!`
     NonNull(Box<Expr>),
+    /// An optional chain: member accesses, calls and `!` containing `?.`.
+    /// A `?.` whose object is `null` or `undefined` makes the whole chain
+    /// `undefined`, not just its own link (`a?.b.c`).
+    Chain(Box<Expr>),
     /// `[a, b, c]`
     Array(Vec<Expr>),
     /// `{ a: 1, b }`

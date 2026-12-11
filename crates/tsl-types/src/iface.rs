@@ -267,7 +267,7 @@ impl Checker<'_> {
                 } => {
                     let t = self.resolve_type(&ty);
                     let t = if optional {
-                        Ty::union([t, Ty::Null])
+                        Ty::union([t, Ty::Undefined])
                     } else {
                         t
                     };
@@ -830,11 +830,11 @@ impl Checker<'_> {
                 for (name, fty, _) in &members.fields {
                     if !props.iter().any(|(n, _)| &n.name == name) {
                         if fty.is_nullable() {
-                            // An omitted optional property is null.
+                            // An omitted optional property is `undefined`.
                             values.push((
                                 name.clone(),
                                 hir::Expr {
-                                    kind: ExprKind::Const(hir::Const::Null),
+                                    kind: ExprKind::Const(hir::Const::Undefined),
                                     ty: *fty,
                                     span,
                                 },

@@ -45,8 +45,10 @@ pub enum TyKind {
     Object(Vec<(String, Ty)>),
     /// A function type: parameters and return type.
     Func(Vec<Ty>, Ty),
-    /// The type of `null` / `undefined` (one runtime value).
+    /// The type of `null`.
     Null,
+    /// The type of `undefined`.
+    Undefined,
     /// `Record<string, T>` / `{ [k: string]: T }`: a hash table with
     /// string keys (design doc 1.2.2).
     Dict(Ty),
@@ -55,8 +57,9 @@ pub enum TyKind {
     /// `unknown`: any value; must be narrowed or cast before use.
     Unknown,
     /// A union of two or more distinct non-union types, sorted by handle.
-    /// Its values are references: `null` is 0, reference members are
-    /// stored as they are and value members (numbers, booleans) are boxed.
+    /// Its values are references: `undefined` is 0 and `null` a small
+    /// constant, reference members are stored as they are and value
+    /// members (numbers, booleans) are boxed.
     Union(Vec<Ty>),
 }
 
@@ -64,7 +67,7 @@ pub enum TyKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassUid(pub u32);
 
-const PRIMITIVES: [TyKind; 13] = [
+const PRIMITIVES: [TyKind; 14] = [
     TyKind::F64,
     TyKind::F32,
     TyKind::I32,
@@ -78,6 +81,7 @@ const PRIMITIVES: [TyKind; 13] = [
     TyKind::Null,
     TyKind::Any,
     TyKind::Unknown,
+    TyKind::Undefined,
 ];
 
 struct Interner {
@@ -118,6 +122,7 @@ impl Ty {
     pub const Null: Ty = Ty(10);
     pub const Any: Ty = Ty(11);
     pub const Unknown: Ty = Ty(12);
+    pub const Undefined: Ty = Ty(13);
 
     /// Interns a type.
     pub fn intern(kind: TyKind) -> Ty {
@@ -215,17 +220,27 @@ impl Ty {
         matches!(self.kind(), TyKind::Union(_))
     }
 
-    /// Whether `null` is a value of this type.
+    /// Whether `null` or `undefined` is a value of this type.
     pub fn is_nullable(self) -> bool {
-        self == Ty::Null || self.is_dynamic() || self.members().contains(&Ty::Null)
+        self.is_dynamic() || self.members().iter().any(|t| t.is_nullish())
     }
 
-    /// The type without `null`.
+    /// Whether this is `null` or `undefined`.
+    pub fn is_nullish(self) -> bool {
+        self == Ty::Null || self == Ty::Undefined
+    }
+
+    /// The type without `null` and `undefined` (`NonNullable<T>`).
     pub fn non_null(self) -> Ty {
         if self.is_dynamic() {
             return self;
         }
-        Ty::union(self.members().into_iter().filter(|t| *t != Ty::Null))
+        Ty::union(self.members().into_iter().filter(|t| !t.is_nullish()))
+    }
+
+    /// The nullish members of this type (`never` when there are none).
+    pub fn nullish_part(self) -> Ty {
+        Ty::union(self.members().into_iter().filter(|t| t.is_nullish()))
     }
 
     /// `Record<string, T>`.
@@ -304,7 +319,7 @@ impl Ty {
     /// Whether values of this type are references to heap objects.
     pub fn is_reference(self) -> bool {
         self == Ty::Str
-            || self == Ty::Null
+            || self.is_nullish()
             || self.is_dynamic()
             || matches!(
                 self.kind(),
@@ -381,9 +396,14 @@ impl fmt::Display for Ty {
                 write!(f, ") => {ret}")
             }
             TyKind::Null => f.write_str("null"),
+            TyKind::Undefined => f.write_str("undefined"),
             TyKind::Union(mut members) => {
-                // `null` is written last, as in TypeScript.
-                members.sort_by_key(|m| *m == Ty::Null);
+                // `null` and `undefined` are written last, as in TypeScript.
+                members.sort_by_key(|m| match *m {
+                    Ty::Null => 1,
+                    Ty::Undefined => 2,
+                    _ => 0,
+                });
                 for (i, m) in members.iter().enumerate() {
                     if i > 0 {
                         f.write_str(" | ")?;

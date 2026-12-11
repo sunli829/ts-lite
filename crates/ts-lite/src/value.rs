@@ -29,7 +29,7 @@ impl<T: TsValue> TsValue for Option<T> {
 
     fn to_raw(self, heap: &mut Heap) -> Raw {
         match self {
-            None => 0,
+            None => tsl_runtime::NULL,
             Some(v) => {
                 let raw = v.to_raw(heap);
                 match T::PRIM {
@@ -41,7 +41,7 @@ impl<T: TsValue> TsValue for Option<T> {
     }
 
     fn from_raw(raw: Raw) -> Self {
-        if raw == 0 {
+        if tsl_runtime::is_nullish(raw) {
             return None;
         }
         Some(T::from_raw(match T::PRIM {

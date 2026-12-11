@@ -41,7 +41,7 @@ class Stack<T> {
     this.items.push(x);
   }
   pop(): T {
-    return this.items.pop();
+    return this.items.pop()!;
   }
   peek(): T {
     return this.items[this.items.length - 1];

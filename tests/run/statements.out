@@ -13,5 +13,5 @@ yesno 3
 truetruefalse
 deleted
 ready
-TypeError: a null value was used where a non-null value is required
+TypeError: a null or undefined value was used where a non-null value is required
 7

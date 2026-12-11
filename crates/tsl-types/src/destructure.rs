@@ -3,8 +3,9 @@
 //! Everything is rewritten into ordinary code before checking: the value
 //! goes to a temporary, and each part of the pattern becomes a declaration
 //! (or assignment) of an element read (`tmp[i]`) or property read
-//! (`tmp.key`). Defaults use `tmp.length > i ? tmp[i] : default` for array
-//! elements and `tmp.key ?? default` for properties; the rest of an array
+//! (`tmp.key`). A default applies when the part is `undefined` (an array
+//! element out of range included): `part === undefined ? default : part`.
+//! The rest of an array
 //! is copied into a new array, the rest of an object becomes an object
 //! literal with the remaining (statically known) fields. Spreading arrays
 //! in array literals pushes their elements; spreading objects in object
@@ -32,6 +33,27 @@ pub(crate) fn ident(name: &str, span: Span) -> ast::Ident {
         name: name.to_string(),
         span,
     }
+}
+
+/// `part === undefined ? default : part`.
+fn or_default(part: ast::Expr, default: &ast::Expr) -> ast::Expr {
+    let span = part.span;
+    let missing = e(
+        ast::ExprKind::Binary {
+            op: ast::BinaryOp::Eq,
+            lhs: Box::new(part.clone()),
+            rhs: Box::new(name_expr("undefined", span)),
+        },
+        span,
+    );
+    e(
+        ast::ExprKind::Cond {
+            cond: Box::new(missing),
+            then: Box::new(default.clone()),
+            else_: Box::new(part),
+        },
+        span,
+    )
 }
 
 pub(crate) fn name_expr(name: &str, span: Span) -> ast::Expr {
@@ -213,21 +235,7 @@ impl Checker<'_> {
                     let Some(el) = el else { continue };
                     let item = index(src, number(i, span), span);
                     let value = match &el.default {
-                        Some(d) => e(
-                            ast::ExprKind::Cond {
-                                cond: Box::new(e(
-                                    ast::ExprKind::Binary {
-                                        op: ast::BinaryOp::Gt,
-                                        lhs: Box::new(member(src, "length", span)),
-                                        rhs: Box::new(number(i, span)),
-                                    },
-                                    span,
-                                )),
-                                then: Box::new(item),
-                                else_: Box::new(d.clone()),
-                            },
-                            span,
-                        ),
+                        Some(d) => or_default(item, d),
                         None => item,
                     };
                     self.destructure_part(ctx, mode, &el.pattern, &value, out);
@@ -308,14 +316,7 @@ impl Checker<'_> {
                 for (key, el) in props {
                     let item = member(src, &key.name, key.span);
                     let value = match &el.default {
-                        Some(d) => e(
-                            ast::ExprKind::Logical {
-                                op: ast::LogicalOp::Coalesce,
-                                lhs: Box::new(item),
-                                rhs: Box::new(d.clone()),
-                            },
-                            span,
-                        ),
+                        Some(d) => or_default(item, d),
                         None => item,
                     };
                     self.destructure_part(ctx, mode, &el.pattern, &value, out);

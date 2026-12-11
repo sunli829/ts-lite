@@ -16,7 +16,7 @@ fn mty(ty: Ty) -> Option<MTy> {
         Ty::Bool => Some(MTy::Bool),
         Ty::Str => Some(MTy::Str),
         Ty::Void | Ty::Never | Ty::Error => None,
-        Ty::Null => Some(MTy::Ref),
+        Ty::Null | Ty::Undefined => Some(MTy::Ref),
         t if t.is_reference() => Some(MTy::Ref),
         t => panic!("no machine type for {t}"),
     }
@@ -233,6 +233,7 @@ fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
     Some(match t {
         Ty::Str => CastTarget::Str,
         Ty::Null => CastTarget::Null,
+        Ty::Undefined => CastTarget::Undefined,
         t if t.is_dynamic() => return None,
         t if t.is_numeric() || t == Ty::Bool => CastTarget::Prim(prim_kind(t)),
         t if !t.is_reference() => return None,
@@ -241,7 +242,11 @@ fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
             if inner.is_union() {
                 return None;
             }
-            CastTarget::OrNull(Box::new(cast_target_of(prog, inner)?))
+            CastTarget::OrNullish {
+                inner: Box::new(cast_target_of(prog, inner)?),
+                null: t.members().contains(&Ty::Null),
+                undefined: t.members().contains(&Ty::Undefined),
+            }
         }
         t if t.is_structural() => CastTarget::Iface(
             prog.ifaces.iter().position(|i| i.ty == t)? as u32,
@@ -810,6 +815,7 @@ impl<'a> FnBuilder<'a> {
                     self.konst(Const::Str(id), MTy::Str)
                 }
                 hir::Const::Null => self.konst(Const::Null, MTy::Ref),
+                hir::Const::Undefined => self.konst(Const::Undefined, MTy::Ref),
             }),
             ExprKind::Load(Place::Local(l)) if !self.boxed[l.0 as usize] => {
                 Some(self.locals[l.0 as usize])
@@ -1318,6 +1324,8 @@ impl<'a> FnBuilder<'a> {
                 let dst = self.new_var(MTy::Bool);
                 let test = match *test {
                     hir::TypeTest::Null => TypeTest::Null,
+                    hir::TypeTest::Undefined => TypeTest::Undefined,
+                    hir::TypeTest::Nullish => TypeTest::Nullish,
                     hir::TypeTest::Prim(t) => TypeTest::Prim(prim_kind(t)),
                     hir::TypeTest::Str => TypeTest::Str,
                     hir::TypeTest::Array => TypeTest::Array,
@@ -1337,9 +1345,14 @@ impl<'a> FnBuilder<'a> {
             ExprKind::ValueEq { lhs, rhs, equal } => {
                 let vs = self.operands(&[lhs, rhs]);
                 let dst = self.new_var(MTy::Bool);
-                let is_null = |e: &hir::Expr| matches!(e.kind, ExprKind::Const(hir::Const::Null));
-                if is_null(lhs) || is_null(rhs) {
-                    // `null` is the only value represented by 0: compare
+                let is_nullish = |e: &hir::Expr| {
+                    matches!(
+                        e.kind,
+                        ExprKind::Const(hir::Const::Null | hir::Const::Undefined)
+                    )
+                };
+                if is_nullish(lhs) || is_nullish(rhs) {
+                    // `null` and `undefined` are each one constant: compare
                     // references.
                     self.emit(Inst::Compare {
                         dst,
@@ -1743,7 +1756,7 @@ impl<'a> FnBuilder<'a> {
             (Ty::F64, Ty::Bool) => &[(F64ToBool, MTy::Bool)],
             (Ty::Str, Ty::Bool) => &[(StrToBool, MTy::Bool)],
             (u, Ty::Bool) if u.is_union() || u.is_dynamic() => &[(UnionToBool, MTy::Bool)],
-            (u, Ty::Str) if u.is_union() || u == Ty::Null || u.is_dynamic() => {
+            (u, Ty::Str) if u.is_union() || u.is_nullish() || u.is_dynamic() => {
                 &[(UnionToStr, MTy::Str)]
             }
             (r, Ty::Bool) if r.is_reference() => &[(RefToBool, MTy::Bool)],

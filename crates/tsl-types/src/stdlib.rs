@@ -303,10 +303,47 @@ impl Checker<'_> {
         mk(ExprKind::Intrinsic { op, args }, ty, span)
     }
 
-    /// An absent optional `number` argument (NaN) or string argument (0).
+    /// A `number` that is NaN only when there is no value, as
+    /// `number | undefined`: `(#x = e, #x === #x ? #x : undefined)`.
+    fn nan_to_undefined(&mut self, ctx: &mut FnCtx, e: hir::Expr) -> hir::Expr {
+        let span = e.span;
+        let ty = Ty::union([Ty::F64, Ty::Undefined]);
+        let mut stmts = Vec::new();
+        let x = self.temp(ctx, e, &mut stmts);
+        let present = mk(
+            ExprKind::Compare {
+                op: hir::CmpOp::Eq,
+                lhs: Box::new(x.clone()),
+                rhs: Box::new(x.clone()),
+            },
+            Ty::Bool,
+            span,
+        );
+        let value = self.coerce(x, ty);
+        let cond = mk(
+            ExprKind::Cond {
+                cond: Box::new(present),
+                then: Box::new(value),
+                else_: Box::new(mk(ExprKind::Const(Const::Undefined), ty, span)),
+            },
+            ty,
+            span,
+        );
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(cond),
+            },
+            ty,
+            span,
+        )
+    }
+
+    /// An absent optional `number` argument (NaN) or string argument
+    /// (`undefined`).
     fn absent(ty: Ty, span: Span) -> hir::Expr {
         if ty == Ty::Str {
-            mk(ExprKind::Const(Const::Null), Ty::Null, span)
+            mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span)
         } else {
             num(f64::NAN, span)
         }
@@ -427,7 +464,7 @@ impl Checker<'_> {
             return Err(obj);
         }
         use Intrinsic as I;
-        let nullable_str = Ty::union([Ty::Str, Ty::Null]);
+        let optional_str = Ty::union([Ty::Str, Ty::Undefined]);
         let (op, params, required, ret): (Intrinsic, &[Ty], usize, Ty) = match name {
             "toString" | "valueOf" if args.is_empty() => return Ok(obj),
             "concat" => {
@@ -441,7 +478,7 @@ impl Checker<'_> {
             "charAt" => (I::StrCharAt, &[n], 0, s),
             "charCodeAt" => (I::StrCharCodeAt, &[n], 0, n),
             "codePointAt" => (I::StrCodePointAt, &[n], 1, n),
-            "at" => (I::StrAt, &[n], 1, nullable_str),
+            "at" => (I::StrAt, &[n], 1, optional_str),
             "indexOf" => (I::StrIndexOf, &[s, n], 1, n),
             "lastIndexOf" => (I::StrLastIndexOf, &[s, n], 1, n),
             "includes" => (I::StrIncludes, &[s, n], 1, Ty::Bool),
@@ -467,7 +504,11 @@ impl Checker<'_> {
             return Ok(error_expr(span));
         };
         rest.insert(0, obj);
-        Ok(self.intrinsic(op, rest, ret, span))
+        let e = self.intrinsic(op, rest, ret, span);
+        if op == I::StrCodePointAt {
+            return Ok(self.nan_to_undefined(ctx, e));
+        }
+        Ok(e)
     }
 
     /// `parseInt(s, radix?)` / `parseFloat(s)`.
@@ -613,7 +654,7 @@ impl Checker<'_> {
                         let x = self.check_expr(ctx, a, None);
                         self.coerce(x, Ty::Any)
                     }
-                    None => mk(ExprKind::Const(Const::Null), Ty::Null, span),
+                    None => mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span),
                 };
                 self.intrinsic(Intrinsic::JsonStringify, vec![v, indent], Ty::Str, span)
             }

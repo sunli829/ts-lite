@@ -22,6 +22,7 @@ fn children(e: &ast::Expr) -> Vec<&ast::Expr> {
         E::Spread(x)
         | E::Await(x)
         | E::NonNull(x)
+        | E::Chain(x)
         | E::Instantiation { expr: x, .. }
         | E::As { expr: x, .. }
         | E::Satisfies { expr: x, .. }
@@ -49,6 +50,7 @@ fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
         E::Spread(x)
         | E::Await(x)
         | E::NonNull(x)
+        | E::Chain(x)
         | E::Instantiation { expr: x, .. }
         | E::As { expr: x, .. }
         | E::Satisfies { expr: x, .. }

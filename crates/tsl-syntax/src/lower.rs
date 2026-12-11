@@ -1338,7 +1338,7 @@ impl Lowerer {
             o::TSType::TSUnknownKeyword(k) => keyword("unknown", k.span),
             o::TSType::TSBigIntKeyword(k) => keyword("bigint", k.span),
             o::TSType::TSSymbolKeyword(k) => keyword("symbol", k.span),
-            o::TSType::TSUndefinedKeyword(k) => keyword("null", k.span),
+            o::TSType::TSUndefinedKeyword(k) => keyword("undefined", k.span),
             o::TSType::TSArrayType(a) => {
                 let elem = self.type_expr(&a.element_type)?;
                 Some(TypeExpr::Array(Box::new(elem), self.span(a.span)))
@@ -2266,10 +2266,10 @@ impl Lowerer {
                     o::BinaryOperator::BitwiseAnd => BinaryOp::BitAnd,
                     o::BinaryOperator::BitwiseOR => BinaryOp::BitOr,
                     o::BinaryOperator::BitwiseXOR => BinaryOp::BitXor,
-                    o::BinaryOperator::Equality | o::BinaryOperator::StrictEquality => BinaryOp::Eq,
-                    o::BinaryOperator::Inequality | o::BinaryOperator::StrictInequality => {
-                        BinaryOp::Ne
-                    }
+                    o::BinaryOperator::StrictEquality => BinaryOp::Eq,
+                    o::BinaryOperator::StrictInequality => BinaryOp::Ne,
+                    o::BinaryOperator::Equality => BinaryOp::LooseEq,
+                    o::BinaryOperator::Inequality => BinaryOp::LooseNe,
                     o::BinaryOperator::LessThan => BinaryOp::Lt,
                     o::BinaryOperator::LessEqualThan => BinaryOp::Le,
                     o::BinaryOperator::GreaterThan => BinaryOp::Gt,
@@ -2544,15 +2544,25 @@ impl Lowerer {
                 expr: self.boxed(&a.expression)?,
                 ty: self.type_expr(&a.type_annotation)?,
             },
-            o::Expression::ChainExpression(c) => match &c.expression {
-                o::ChainElement::CallExpression(call) => self.call_expr(call)?,
-                o::ChainElement::TSNonNullExpression(n) => {
-                    ExprKind::NonNull(self.boxed(&n.expression)?)
-                }
-                o::ChainElement::StaticMemberExpression(m) => self.static_member(m)?,
-                o::ChainElement::ComputedMemberExpression(m) => return self.computed_member(m),
-                o::ChainElement::PrivateFieldExpression(m) => return self.private_member(m),
-            },
+            o::Expression::ChainExpression(c) => {
+                let inner = match &c.expression {
+                    o::ChainElement::CallExpression(call) => Expr {
+                        kind: self.call_expr(call)?,
+                        span,
+                    },
+                    o::ChainElement::TSNonNullExpression(n) => Expr {
+                        kind: ExprKind::NonNull(self.boxed(&n.expression)?),
+                        span,
+                    },
+                    o::ChainElement::StaticMemberExpression(m) => Expr {
+                        kind: self.static_member(m)?,
+                        span,
+                    },
+                    o::ChainElement::ComputedMemberExpression(m) => self.computed_member(m)?,
+                    o::ChainElement::PrivateFieldExpression(m) => self.private_member(m)?,
+                };
+                ExprKind::Chain(Box::new(inner))
+            }
             o::Expression::ArrayExpression(a) => {
                 let mut items = Vec::new();
                 for el in &a.elements {

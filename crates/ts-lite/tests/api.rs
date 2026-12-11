@@ -182,7 +182,7 @@ fn array_runtime_errors() {
     vm.load(
         "arr.ts",
         r#"
-export function popEmpty(): string { const e: string[] = []; return e.pop(); }
+export function popEmpty(): string { const e: string[] = []; return e.pop()!; }
 export function fractional(): number { const a = [1, 2]; return a[0.5]; }
 export function negative(i: i32): number { const a = [1, 2]; return a[i]; }
 "#,
@@ -190,7 +190,7 @@ export function negative(i: i32): number { const a = [1, 2]; return a[i]; }
     .unwrap();
     let pop = vm.get_func::<(), String>("popEmpty").unwrap();
     match pop.call(&mut vm, ()) {
-        Err(Error::Runtime(e)) => assert_eq!(e.message, "pop() on an empty array"),
+        Err(Error::Runtime(e)) => assert_eq!(e.message, RuntimeError::nullish().message),
         other => panic!("{other:?}"),
     }
     let frac = vm.get_func::<(), f64>("fractional").unwrap();

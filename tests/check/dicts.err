@@ -1,4 +1,4 @@
-error[TSL2004]: operator `+` cannot be applied to `i32 | null` and `i32 | null`
+error[TSL2004]: operator `+` cannot be applied to `i32 | undefined` and `i32 | undefined`
  --> dicts.ts:3:16
   |
 3 | const n: i32 = d.a + 1;

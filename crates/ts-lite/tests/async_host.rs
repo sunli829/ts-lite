@@ -82,7 +82,7 @@ async function main(): Promise<void> {
   await sleep(2);
   log("slept");
 }
-main().then((x: null): void => log("done"));
+main().then((x: undefined): void => log("done"));
 log("loaded");
 "#,
     )

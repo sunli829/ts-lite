@@ -291,7 +291,7 @@ helpers! {
     ArraySetSlow = "tsl_array_set_slow"(Ptr, Ptr, Ptr, Ptr) -> Void;
     /// Returns the new length.
     ArrayPush = "tsl_array_push"(Ptr, Ptr, Ptr) -> I32;
-    /// Fails on an empty array.
+    /// Fails with a `TypeError` on an empty array (see `RuntimeError::nullish`).
     ArrayPop = "tsl_array_pop"(Ptr, Ptr) -> Ptr;
     NewObject = "tsl_new_object"(Ptr, I32) -> Ptr;
     /// Records a [`fail`] error.
@@ -384,7 +384,6 @@ pub mod fail {
 /// Codes of [`Helper::TypeTest`] (the class or primitive kind is passed
 /// separately).
 pub mod type_test {
-    pub const NULL: u32 = 0;
     pub const PRIM: u32 = 1;
     pub const STR: u32 = 2;
     pub const ARRAY: u32 = 3;

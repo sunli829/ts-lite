@@ -2,7 +2,7 @@
 
 本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：兼容性阶段 C2 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
+- **当前状态**：兼容性阶段 C3 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 
@@ -57,18 +57,15 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| `s[i]` 越界或下标不是整数 | `undefined` | 抛 `RangeError` |
+| `s[i]` 越界或下标不是整数 | `undefined` | 在可能缺失的上下文中为 `undefined`（同数组，见 3.3），作为 `string` 使用时抛 `RangeError` |
 | 字面量中的孤立代理项转义（`"\ud83d"`） | 允许 | 尚未实现（`TSL0900`）；可用 `String.fromCharCode(0xd83d)` 构造 |
 | 与对象、数组拼接（`"" + obj`） | `"[object Object]"`、`"1,2"` | 编译错误；联合类型中的对象在运行时格式化为 `"[object]"` / `"[array]"` |
-| 拼接 `null` / `undefined` | `"null"` / `"undefined"` | 都是 `"null"`（两者是同一个值） |
 | 宿主函数的 `&str` 参数、原生模块的 `str_get` | — | 孤立代理项变为 U+FFFD |
 
 ### 3.2a 字符串与数字的方法（标准库 S2）
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| `codePointAt(i)` 越界 | `undefined` | NaN |
-| `at(i)` 越界 | `undefined` | `null` |
 | `replace` / `replaceAll` | 支持正则与函数替换 | 只支持字符串模式（替换模式 `$$`、`$&`、`` $` ``、`$'` 与 JS 相同） |
 | `toUpperCase` / `toLowerCase` | 默认区域的完整大小写映射 | 相同（Unicode 默认映射，含 `ß` → `SS`、词尾 `ς`） |
 | `localeCompare` | 依赖区域设置（ICU 排序） | 按 UTF-16 码元比较 |
@@ -78,24 +75,22 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| 读越界 | `undefined` | 抛 `RangeError` |
+| 读越界 | `undefined` | 在可能缺失的上下文中为 `undefined`（`??` 左侧、与 `null` / `undefined` 比较、`typeof`、`?.` 的对象、条件、`&&` / `\|\|` 的左侧、目标类型含 `undefined` 的声明 / 赋值 / 参数 / 返回值）；作为元素类型 `T` 使用时抛 `RangeError`（TS 的类型为 `T`，不开 `noUncheckedIndexedAccess`） |
 | 写在 `length` 处 | 追加 | 追加（相同） |
 | 写在 `length` 之后 | 产生空洞 | 抛 `RangeError`（没有稀疏数组） |
 | 下标是非整数的 `number` | 读到 `undefined` | 抛 `RangeError` |
-| 空数组 `pop()` | 返回 `undefined` | 抛 `RangeError` |
 | `==` 比较 | 按引用 | 按引用（相同） |
 
 数组方法（标准库 S3）：
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| `find` / `at` / `shift` 找不到 | `undefined` | `null` |
 | 回调参数比回调类型少 | 任何函数值都允许 | 箭头函数、函数表达式、具名函数与 `const` 函数可以（后两者由编译器包一层适配闭包）；其他表达式（如 `cond ? f : g`、`Math.max`）不行 |
-| `join` 中的 `null` 元素 | 空字符串 | `"null"` |
+| `join` 中的 `null` / `undefined` 元素 | 空字符串 | `"null"` / `"undefined"` |
 | `concat` 的参数 | 数组或单个值 | 只接受数组 |
 | `sort()` 不带比较函数时的对象元素 | 按 `toString()` 结果 | 编译错误（对象不能转成字符串），需传比较函数 |
 
-`Map` / `Set`（标准库 S4）：`get` 找不到时为 `null`；`Map`、`Set` 是前导库中的类，用户代码不能再声明同名的类；构造参数只接受数组（不接受任意可迭代对象）；迭代期间删除或添加元素的行为与 JS 相同（按条目顺序继续），但遍历中的扩容重建会使正在进行的迭代按新顺序继续。
+`Map` / `Set`（标准库 S4）：`Map`、`Set` 是前导库中的类，用户代码不能再声明同名的类；构造参数只接受数组（不接受任意可迭代对象）；迭代期间删除或添加元素的行为与 JS 相同（按条目顺序继续），但遍历中的扩容重建会使正在进行的迭代按新顺序继续。
 
 `JSON` / `Object`（标准库 S5）：`JSON.stringify` 的 `replacer` 与对象的 `toJSON` 不支持；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 返回 `any`，不支持 `reviver`；`Object.values` / `entries` 只支持字典。`Object.assign`：目标是对象字面量时结果类型为合并后的对象类型（等价于展开）；目标是其他值时结果类型是目标自己的类型（TypeScript 为交叉类型 `T & U`），源的属性必须是目标已声明的属性（静态已知的源在编译期检查，`any` / 字典源在运行时检查，给类实例新增属性抛 `TypeError`）。`Object.freeze`、`Object.create` 等其余函数尚未实现。经 `any` 用字符串下标读写属性（`obj["name"]`、`obj[key] = v`）与 `obj.name` 相同；字典经 `any` 下标仍不支持。
 
@@ -105,11 +100,9 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| `null` 与 `undefined` | 两个不同的值 | 同一个值（`undefined === null` 为 true） |
-| `typeof null` / `typeof undefined` | `"object"` / `"undefined"` | 都是 `"undefined"`（两者是同一个值；按更常见的 `typeof x === "undefined"` 取值，`typeof x === "object"` 不包括 `null`，收窄规则相同） |
-| `==` | 带隐式类型转换 | 与 `===` 相同，不做转换 |
+| `==` | 带隐式类型转换 | 除 `null == undefined` 为 true 外与 `===` 相同，不做其他转换 |
 | 联合类型的 `===` | 按值或引用 | 类型相同且值相同才相等（字符串比较内容，对象比较引用） |
-| `x!` | 只是类型断言，不检查 | 运行时检查，为 null 时抛 `TypeError` |
+| `x!`（含 `a.pop()!`、`m.get(k)!`） | 只是类型断言，不检查 | 运行时检查，为 `null` / `undefined` 时抛 `TypeError`（空数组的 `pop()!` 同样抛出） |
 
 ### 3.4a 字面量类型
 
@@ -135,7 +128,6 @@
 | 拒绝异步宿主函数 | — | TS 收到 `Error`，`message` 为宿主错误的消息 |
 | 表达式中的 `await` | 按表达式求值顺序挂起 | 先求值并等待本语句中的所有 `await`，再求值其余部分（`f() + await g()` 中 `g` 先于 `f` 调用） |
 | `Promise` 的方法 | 只有 `then` / `catch` / `finally` 与静态方法 | 另有 `fulfill` / `fail`（直接兑现、拒绝）、`onSettled`、`isSettled`、`unwrap` |
-| `Promise<void>` | 兑现值为 `undefined` | 兑现值为 `null` |
 
 ### 3.4d bigint 与 symbol
 
@@ -169,11 +161,10 @@
 | 场景 | TS / JS 的行为 | ts-lite 的行为 |
 |------|----------------|----------------|
 | `any` 赋给静态类型的变量 | 不检查，错误留到之后 | 运行时检查，类型不符立即抛 `TypeError`（数值之间按显式转换函数的语义转换） |
-| 读 `any` 上不存在的属性 | `undefined` | `null`（ts-lite 不区分二者） |
 | 对象转字符串 | `[object Object]` | `[object]` |
 | 对象字面量的表示 | 都是普通对象 | 写在 `any` 位置上的是动态对象（可增删属性），赋给静态类型的是固定布局的结构体（不能增加属性） |
 | `any` 上调用函数值属性 `o.f()` | `this` 为 `o` | 不绑定 `this` |
-| 读字典 `d[k]`（`Record<string, T>`） | 类型为 `T`（缺失时运行时为 `undefined`） | 类型为 `T \| null`（相当于开启 `noUncheckedIndexedAccess`），缺失时为 `null`；需要 `?? 默认值` 或先检查 |
+| 读字典 `d[k]`（`Record<string, T>`） | 类型为 `T`（缺失时运行时为 `undefined`） | 类型为 `T \| undefined`（相当于开启 `noUncheckedIndexedAccess`）；需要 `?? 默认值` 或先检查 |
 | 字典的键类型 | `string`、`number`、`symbol` | 只有 `string` |
 | `in` 运算符 | 任何对象 | 只用于字典 |
 | `x as T` | 只在编译期起作用，运行时不检查 | 静态转换不成立时在运行时检查，类型不符抛 `TypeError`；数值类型之间不能用 `as`（用 `i32(x)` 等） |
@@ -205,14 +196,14 @@
 | `catch (e)` 的类型 | `unknown`（或 `any`） | `Error` |
 | 与 `null` 比较一个不可空的值 | 部分情况报错 | 总是报错 |
 | `**` 用于整数类型 | — | 报错（先转成 `number`） |
-| 可选链 | `a?.b.c` 中 `a` 为空时整条链短路 | 只作用于这一环，后面的访问需要再写 `?.` |
+| 给带默认值的参数显式传 `undefined` | 使用默认值 | 编译错误（参数类型不含 `undefined`），省略该实参即可 |
 
 ### 4.2 比 TS 更宽松 🔓
 
 | 场景 | TS | ts-lite |
 |------|----|---------|
-| 省略参数 | 只能省略 `x?: T` 参数 | 末尾任何可空类型（`T \| null`）的参数都可以省略，省略时为 `null` |
-| 字段初始化 | 开启 `strictPropertyInitialization` 时，类型为 `T \| null` 的字段也要初始化 | 可空类型的字段不要求初始化（默认 `null`） |
+| 省略参数 | 只能省略 `x?: T` 参数 | 末尾任何可空类型（`T \| null`、`T \| undefined`）的参数都可以省略，省略时为 `undefined` |
+| 字段初始化 | 开启 `strictPropertyInitialization` 时，类型为 `T \| null` 的字段也要初始化 | 可空类型的字段不要求初始化（默认 `undefined`） |
 | 泛型函数体 | 按约束检查一次：对 `T` 的操作必须被约束允许 | **按每个实例的具体类型检查**：只要对实际类型合法即可；从未被调用的泛型函数中的错误不会报告 |
 
 ### 4.3 类型收窄的差异
@@ -223,7 +214,7 @@
 - 字段只支持一层路径（`this.f`、`x.f`，`x` 为局部或模块变量）；`a.b.c` 不收窄。
 - 进入循环时，循环中被赋值的路径一律视为未收窄（TS 用更精确的控制流分析）。
 - 循环体内有 `break` 时，不应用“循环条件为假”的收窄。
-- 只识别 `=== null` / `!== null`（含 `undefined`）、`typeof x === "..."`、`instanceof`、真值判断及其 `!`、`&&`、`||` 组合；不支持可辨识联合、`in`、自定义类型谓词（`x is T`）、断言函数。
+- 只识别与 `null` / `undefined` 的比较（`===` / `!==` / `==` / `!=`）、`typeof x === "..."`、`instanceof`、真值判断及其 `!`、`&&`、`||` 组合；不支持可辨识联合、`in`、自定义类型谓词（`x is T`）、断言函数。
 
 ### 4.4 TS 中没有的扩展 ➕
 

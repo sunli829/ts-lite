@@ -390,7 +390,7 @@ impl Checker<'_> {
                     let t = self.with_type_env(&env, |this| this.resolve_type(value));
                     self.mapped_keys.pop();
                     let t = match optional {
-                        Some(true) if t != Ty::Error => Ty::union([t, Ty::Null]),
+                        Some(true) if t != Ty::Error => Ty::union([t, Ty::Undefined]),
                         Some(false) => t.non_null(),
                         _ => t,
                     };
@@ -557,7 +557,7 @@ impl Checker<'_> {
                     if t == Ty::Error {
                         t
                     } else {
-                        Ty::union([t, Ty::Null])
+                        Ty::union([t, Ty::Undefined])
                     }
                 })
             }

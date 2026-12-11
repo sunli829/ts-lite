@@ -189,7 +189,7 @@ impl<T: TsValue> TsValue for Option<T> {
 
     fn to_raw(self, cx: &mut HostCx<'_>) -> Raw {
         match self {
-            None => 0,
+            None => tsl_abi::TSL_NULL,
             Some(v) => {
                 let raw = v.to_raw(cx);
                 match T::PRIM {
@@ -202,7 +202,8 @@ impl<T: TsValue> TsValue for Option<T> {
     }
 
     fn from_raw(cx: &mut HostCx<'_>, raw: Raw) -> Self {
-        if raw == 0 {
+        // `null` or `undefined`.
+        if raw <= tsl_abi::TSL_NULL {
             return None;
         }
         let raw = match T::PRIM {

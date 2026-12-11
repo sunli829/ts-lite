@@ -50,8 +50,8 @@ impl Checker<'_> {
         target: Ty,
     ) -> Result<hir::Expr, hir::Expr> {
         let members = target.members();
-        if e.ty == Ty::Null {
-            if target.is_nullable() {
+        if e.ty.is_nullish() {
+            if members.contains(&e.ty) {
                 let mut e = e;
                 e.ty = target;
                 return Ok(e);
@@ -72,7 +72,7 @@ impl Checker<'_> {
         let member = match exact {
             Some(m) => Some(m),
             None => members.iter().copied().find(|m| {
-                *m != Ty::Null
+                !m.is_nullish()
                     && (e.ty.widens_to(*m)
                         || self.upcasts_to(e.ty, *m)
                         || (m.is_structural() && self.structural_mismatch(e.ty, *m) == Some(None)))
@@ -102,7 +102,7 @@ impl Checker<'_> {
         if e.ty.is_dynamic() && !to.is_dynamic() {
             return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
         }
-        if !to.is_union() && to != Ty::Null && is_boxed_in_union(to) && e.ty.is_union() {
+        if !to.is_union() && !to.is_nullish() && is_boxed_in_union(to) && e.ty.is_union() {
             return mk(ExprKind::UnboxValue(Box::new(e)), to, span);
         }
         let mut e = e;
@@ -118,14 +118,16 @@ impl Checker<'_> {
             format!("expected `{target}`, found `{}`", e.ty),
         )
         .with_span(e.span);
-        if e.ty == Ty::Null {
+        if e.ty.is_nullish() {
+            let t = e.ty;
             d = d.with_help(format!(
-                "`{target}` does not include `null`; use `{target} | null`"
+                "`{target}` does not include `{t}`; use `{target} | {t}`"
             ));
         } else if e.ty.is_nullable() && e.ty.non_null() == target {
-            d = d.with_help(
-                "the value may be `null`; check it first (`if (x !== null)`) or use `x!`",
-            );
+            d = d.with_help(format!(
+                "the value may be `{}`; check it first (`if (x != null)`) or use `x!`",
+                e.ty.nullish_part()
+            ));
         } else {
             d = d.with_help("narrow the value first, e.g. with `typeof` or `instanceof`");
         }
@@ -199,6 +201,22 @@ impl Checker<'_> {
     /// The path an expression denotes, with its current (narrowed) type.
     pub(crate) fn path_of(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<(NKey, Ty)> {
         match &e.kind {
+            // `(x = value) !== undefined`: the variable, with the type of
+            // any value it may be given (its declared type).
+            ast::ExprKind::Assign {
+                op: None, target, ..
+            } => match &target.kind {
+                ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
+                    Binding::Local { id: l, .. } if !ctx.locals[l.0 as usize].boxed => {
+                        Some((NKey::Local(l), ctx.locals[l.0 as usize].ty))
+                    }
+                    Binding::Global { id: g, .. } => {
+                        Some((NKey::Global(g), self.globals[g.0 as usize].ty?))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
             ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
                 Binding::Local { id: l, .. } if !ctx.locals[l.0 as usize].boxed => {
                     let key = NKey::Local(l);
@@ -287,12 +305,13 @@ impl Checker<'_> {
                 ctx.narrow = saved;
                 (Vec::new(), f1.into_iter().chain(f2).collect())
             }
-            E::Binary { op, lhs, rhs } if matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne) => {
-                let eq = *op == ast::BinaryOp::Eq;
-                let facts = if is_null_literal(rhs) {
-                    self.null_facts(ctx, lhs)
-                } else if is_null_literal(lhs) {
-                    self.null_facts(ctx, rhs)
+            E::Binary { op, lhs, rhs } if op.is_equality() => {
+                let loose = op.strict() != *op;
+                let eq = op.strict() == ast::BinaryOp::Eq;
+                let facts = if let Some(lit) = nullish_literal(rhs) {
+                    self.null_facts(ctx, lhs, lit, loose)
+                } else if let Some(lit) = nullish_literal(lhs) {
+                    self.null_facts(ctx, rhs, lit, loose)
                 } else if let (
                     E::Unary {
                         op: ast::UnaryOp::TypeOf,
@@ -348,7 +367,10 @@ impl Checker<'_> {
                     return (Vec::new(), Vec::new());
                 };
                 if ty.is_nullable() && !ty.non_null().members().iter().any(|m| is_falsy_able(*m)) {
-                    (vec![(key.clone(), ty.non_null())], vec![(key, Ty::Null)])
+                    (
+                        vec![(key.clone(), ty.non_null())],
+                        vec![(key, ty.nullish_part())],
+                    )
                 } else if ty.is_nullable() {
                     (vec![(key, ty.non_null())], Vec::new())
                 } else {
@@ -418,13 +440,35 @@ impl Checker<'_> {
         ))
     }
 
-    fn null_facts(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> (Facts, Facts) {
-        match self.path_of(ctx, e) {
-            Some((key, ty)) if ty.is_nullable() => {
-                (vec![(key.clone(), Ty::Null)], vec![(key, ty.non_null())])
-            }
-            _ => (Vec::new(), Vec::new()),
+    /// The facts of `e === lit` (`e == lit` when `loose`), where `lit` is
+    /// `null` or `undefined`.
+    fn null_facts(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        lit: Ty,
+        loose: bool,
+    ) -> (Facts, Facts) {
+        let Some((key, ty)) = self.path_of(ctx, e) else {
+            return (Vec::new(), Vec::new());
+        };
+        let matched = match (loose, ty.is_dynamic()) {
+            (true, true) => Ty::union([Ty::Null, Ty::Undefined]),
+            (true, false) => ty.nullish_part(),
+            (false, true) => lit,
+            (false, false) => ty
+                .members()
+                .into_iter()
+                .find(|m| *m == lit)
+                .unwrap_or(Ty::Never),
+        };
+        if matched == Ty::Never {
+            return (Vec::new(), Vec::new());
         }
+        (
+            vec![(key.clone(), matched)],
+            vec![(key, ty.without(matched))],
+        )
     }
 
     fn typeof_facts(&mut self, ctx: &mut FnCtx, e: &ast::Expr, tag: &str) -> (Facts, Facts) {
@@ -455,12 +499,61 @@ impl Checker<'_> {
 
     // ----- expressions -----
 
-    /// `x === null` / `x !== null` on a nullable value.
-    pub(crate) fn null_compare(&mut self, e: hir::Expr, equal: bool, span: Span) -> hir::Expr {
+    /// `other op lit` (or `lit op other`), where `op` is an equality
+    /// operator and `lit` the type of a `null` or `undefined` literal.
+    pub(crate) fn nullish_compare(
+        &mut self,
+        ctx: &mut FnCtx,
+        other: &ast::Expr,
+        lit: Ty,
+        op: ast::BinaryOp,
+        span: Span,
+    ) -> hir::Expr {
+        let x = self.check_maybe_missing(ctx, other, None);
+        if x.ty == Ty::Error {
+            return crate::expr::error_expr(span);
+        }
+        let loose = op.strict() != op;
+        let equal = op.strict() == ast::BinaryOp::Eq;
+        let matches = |t: Ty| if loose { t.is_nullish() } else { t == lit };
+        if x.ty.is_dynamic() || x.ty.members().into_iter().any(matches) {
+            let test = match (loose, lit) {
+                (true, _) => TypeTest::Nullish,
+                (false, Ty::Null) => TypeTest::Null,
+                _ => TypeTest::Undefined,
+            };
+            return self.null_compare(x, test, equal, span);
+        }
+        // Decided by the type (TypeScript allows the comparison): a `void`
+        // result is `undefined`, other values are never null or undefined.
+        let result = (x.ty == Ty::Void && matches(Ty::Undefined)) == equal;
+        mk(
+            ExprKind::Seq {
+                stmts: vec![hir::Stmt::Expr(x)],
+                value: Box::new(mk(
+                    ExprKind::Const(hir::Const::Bool(result)),
+                    Ty::Bool,
+                    span,
+                )),
+            },
+            Ty::Bool,
+            span,
+        )
+    }
+
+    /// `x === null` (`test` is `Null`), `x === undefined` (`Undefined`) or
+    /// `x == null` (`Nullish`), negated when `!equal`, on a reference.
+    pub(crate) fn null_compare(
+        &mut self,
+        e: hir::Expr,
+        test: TypeTest,
+        equal: bool,
+        span: Span,
+    ) -> hir::Expr {
         let test = mk(
             ExprKind::TypeTest {
                 expr: Box::new(e),
-                test: TypeTest::Null,
+                test,
             },
             Ty::Bool,
             span,
@@ -498,7 +591,7 @@ impl Checker<'_> {
                 span,
             );
         }
-        if e.ty.is_union() || e.ty == Ty::Null || e.ty.is_dynamic() {
+        if e.ty.is_union() || e.ty.is_dynamic() {
             return mk(ExprKind::TypeOf(Box::new(e)), Ty::Str, span);
         }
         let tag = typeof_tag(e.ty).to_string();
@@ -536,7 +629,7 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        let l = self.check_expr(ctx, lhs, None);
+        let l = self.check_maybe_missing(ctx, lhs, None);
         if l.ty == Ty::Error {
             return crate::expr::error_expr(span);
         }
@@ -554,7 +647,7 @@ impl Checker<'_> {
             Some(v) => v,
             None => return crate::expr::error_expr(span),
         };
-        let test = self.null_compare(tmp, true, span);
+        let test = self.null_compare(tmp, TypeTest::Nullish, true, span);
         mk(
             ExprKind::Seq {
                 stmts,
@@ -609,9 +702,62 @@ impl Checker<'_> {
         }
     }
 
-    /// Optional chaining: evaluates `object`, and if it is null the result
-    /// is null; otherwise `access` builds the result from the non-null
-    /// object.
+    /// An optional chain `e` (see `ast::ExprKind::Chain`). The innermost
+    /// `?.` link's object is evaluated first; when it is `null` or
+    /// `undefined` the whole chain is `undefined`, otherwise the rest of the
+    /// chain is evaluated with that link's object replaced by the value.
+    /// `maybe_missing`: the chain is checked as by `check_maybe_missing`.
+    pub(crate) fn optional_chain(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        expected: Option<Ty>,
+        maybe_missing: bool,
+    ) -> hir::Expr {
+        let Some(depth) = innermost_optional(e) else {
+            return if maybe_missing {
+                self.check_maybe_missing(ctx, e, expected)
+            } else {
+                self.check_expr(ctx, e, expected)
+            };
+        };
+        let mut link = e;
+        for _ in 0..depth {
+            link = chain_link(link).expect("chain link").0;
+        }
+        let subject = chain_link(link).expect("optional link").0;
+        let obj = self.check_maybe_missing(ctx, subject, None);
+        if obj.ty == Ty::Error {
+            return crate::expr::error_expr(e.span);
+        }
+        let span = e.span;
+        self.optional_access(ctx, obj, span, |this, ctx, present| {
+            let mut stmts = Vec::new();
+            let name = this.bind_temp(ctx, present, &mut stmts);
+            let mut rest = e.clone();
+            let mut link = &mut rest;
+            for _ in 0..depth {
+                link = chain_link_mut(link).expect("chain link").0;
+            }
+            let (subject, optional) = chain_link_mut(link).expect("optional link");
+            *subject = name;
+            *optional.expect("optional link") = false;
+            let value = this.optional_chain(ctx, &rest, None, maybe_missing);
+            let ty = value.ty;
+            mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(value),
+                },
+                ty,
+                span,
+            )
+        })
+    }
+
+    /// Optional chaining: evaluates `object`, and if it is `null` or
+    /// `undefined` the result is `undefined`; otherwise `access` builds the
+    /// result from the non-null object.
     pub(crate) fn optional_access(
         &mut self,
         ctx: &mut FnCtx,
@@ -633,7 +779,7 @@ impl Checker<'_> {
         let result_ty = if value.ty == Ty::Void {
             Ty::Void
         } else {
-            Ty::union([value.ty, Ty::Null])
+            Ty::union([value.ty, Ty::Undefined])
         };
         let value = if result_ty == Ty::Void {
             value
@@ -653,9 +799,9 @@ impl Checker<'_> {
                 span,
             )
         } else {
-            mk(ExprKind::Const(hir::Const::Null), result_ty, span)
+            mk(ExprKind::Const(hir::Const::Undefined), result_ty, span)
         };
-        let test = self.null_compare(tmp, true, span);
+        let test = self.null_compare(tmp, TypeTest::Nullish, true, span);
         mk(
             ExprKind::Seq {
                 stmts,
@@ -703,6 +849,7 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
             E::Template { exprs, .. } => exprs.iter().for_each(|x| expr(x, l, f)),
             E::Unary { expr: x, .. }
             | E::NonNull(x)
+            | E::Chain(x)
             | E::As { expr: x, .. }
             | E::Satisfies { expr: x, .. } => expr(x, l, f),
             E::Binary { lhs, rhs, .. } | E::Logical { lhs, rhs, .. } => {
@@ -833,11 +980,12 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
     (locals, fields)
 }
 
-fn is_null_literal(e: &ast::Expr) -> bool {
+/// The type of a `null` or `undefined` literal.
+pub(crate) fn nullish_literal(e: &ast::Expr) -> Option<Ty> {
     match &e.kind {
-        ast::ExprKind::Null => true,
-        ast::ExprKind::Ident(id) => id.name == "undefined",
-        _ => false,
+        ast::ExprKind::Null => Some(Ty::Null),
+        ast::ExprKind::Ident(id) if id.name == "undefined" => Some(Ty::Undefined),
+        _ => None,
     }
 }
 
@@ -852,11 +1000,54 @@ pub(crate) fn typeof_tag(t: Ty) -> &'static str {
         return "number";
     }
     match t.kind() {
-        // `null` and `undefined` are one value in ts-lite: `"undefined"`.
-        TyKind::Null => "undefined",
+        TyKind::Undefined => "undefined",
         TyKind::Bool => "boolean",
         TyKind::Str => "string",
         TyKind::Func(..) => "function",
         _ => "object",
+    }
+}
+
+/// The object (or callee) of a link of an optional chain's spine (a member
+/// access, call or `!`), and whether the link is a `?.`.
+fn chain_link(e: &ast::Expr) -> Option<(&ast::Expr, bool)> {
+    match &e.kind {
+        ast::ExprKind::Member {
+            object, optional, ..
+        }
+        | ast::ExprKind::Index {
+            object, optional, ..
+        } => Some((object, *optional)),
+        ast::ExprKind::Call {
+            callee, optional, ..
+        } => Some((callee, *optional)),
+        ast::ExprKind::NonNull(x) => Some((x, false)),
+        _ => None,
+    }
+}
+
+/// [`chain_link`], mutably (no flag for `!`).
+fn chain_link_mut(e: &mut ast::Expr) -> Option<(&mut ast::Expr, Option<&mut bool>)> {
+    match &mut e.kind {
+        ast::ExprKind::Member {
+            object, optional, ..
+        }
+        | ast::ExprKind::Index {
+            object, optional, ..
+        } => Some((object, Some(optional))),
+        ast::ExprKind::Call {
+            callee, optional, ..
+        } => Some((callee, Some(optional))),
+        ast::ExprKind::NonNull(x) => Some((x, None)),
+        _ => None,
+    }
+}
+
+/// How many links below `e` the innermost `?.` link of its spine is.
+fn innermost_optional(e: &ast::Expr) -> Option<usize> {
+    let (child, optional) = chain_link(e)?;
+    match innermost_optional(child) {
+        Some(d) => Some(d + 1),
+        None => optional.then_some(0),
     }
 }

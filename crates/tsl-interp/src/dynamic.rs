@@ -7,8 +7,8 @@
 use tsl_bytecode::Program;
 use tsl_mir::{CastTarget, DynParam, ElemKind};
 use tsl_runtime::{
-    array_get, array_len, array_prim, array_set, num, str_len, str_ref, ErrorKind, Heap, Raw,
-    RuntimeError, ValueKind, PRIM_REF,
+    array_get, array_len, array_prim, array_set, is_nullish, num, str_len, str_ref, ErrorKind,
+    Heap, Raw, RuntimeError, ValueKind, NULL, PRIM_REF, UNDEFINED,
 };
 
 use crate::{field, instance_of, prim_index, union_to_str, union_to_string};
@@ -39,6 +39,7 @@ fn from_f64(kind: u8, x: f64) -> Raw {
 
 fn describe(kind: ValueKind) -> &'static str {
     match kind {
+        ValueKind::Undefined => "undefined",
         ValueKind::Null => "null",
         ValueKind::Str => "a string",
         ValueKind::Array => "an array",
@@ -60,12 +61,26 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
         },
         CastTarget::Str => "string".into(),
         CastTarget::Null => "null".into(),
+        CastTarget::Undefined => "undefined".into(),
         CastTarget::Class(c) => prog.classes[*c as usize].name.clone(),
-        CastTarget::OrNull(inner) => format!("{} | null", target_name(prog, inner)),
+        CastTarget::OrNullish {
+            inner,
+            null,
+            undefined,
+        } => {
+            let mut s = target_name(prog, inner);
+            if *null {
+                s.push_str(" | null");
+            }
+            if *undefined {
+                s.push_str(" | undefined");
+            }
+            s
+        }
         CastTarget::Array(None) => "any[]".into(),
         CastTarget::Iface(_, name) => name.clone(),
         CastTarget::Array(Some(e)) => match **e {
-            CastTarget::OrNull(_) => format!("({})[]", target_name(prog, e)),
+            CastTarget::OrNullish { .. } => format!("({})[]", target_name(prog, e)),
             _ => format!("{}[]", target_name(prog, e)),
         },
     }
@@ -96,7 +111,8 @@ pub(crate) unsafe fn checked_cast(
         )
     };
     match target {
-        CastTarget::Null if v == 0 => Ok(0),
+        CastTarget::Null if v == NULL => Ok(v),
+        CastTarget::Undefined if v == UNDEFINED => Ok(v),
         CastTarget::Str if kind == ValueKind::Str => Ok(v),
         CastTarget::Class(c)
             if instance_of(prog, v, first_class, prog.classes.len() as u32, *c) =>
@@ -146,8 +162,11 @@ pub(crate) unsafe fn checked_cast(
         {
             Ok(v)
         }
-        CastTarget::OrNull(_) if v == 0 => Ok(0),
-        CastTarget::OrNull(inner) => {
+        CastTarget::OrNullish { null: true, .. } if v == NULL => Ok(v),
+        CastTarget::OrNullish {
+            undefined: true, ..
+        } if v == UNDEFINED => Ok(v),
+        CastTarget::OrNullish { inner, .. } => {
             // SAFETY: as above.
             let raw = unsafe { checked_cast(heap, prog, first_class, v, inner) }?;
             match **inner {
@@ -225,7 +244,7 @@ pub(crate) unsafe fn dyn_delete(
     // SAFETY: guaranteed by the caller.
     unsafe {
         let kind = heap.kind_of(obj);
-        if kind == ValueKind::Null || !heap.is_dyn(obj) {
+        if is_nullish(obj) || !heap.is_dyn(obj) {
             return Err(RuntimeError::new(
                 ErrorKind::TypeError,
                 format!("cannot delete property `{name}` of {}", describe(kind)),
@@ -275,7 +294,7 @@ pub(crate) unsafe fn dyn_get(
     // SAFETY: guaranteed by the caller.
     let kind = unsafe { heap.kind_of(obj) };
     // SAFETY: as above.
-    if kind != ValueKind::Null && unsafe { heap.is_dyn(obj) } {
+    if !is_nullish(obj) && unsafe { heap.is_dyn(obj) } {
         // SAFETY: a dynamic object.
         return Ok(match unsafe { dyn_slot(heap, obj, name, ic) } {
             Some(slot) => {
@@ -286,9 +305,9 @@ pub(crate) unsafe fn dyn_get(
     }
     let number = |heap: &mut Heap, x: f64| heap.alloc_prim(0, x.to_bits());
     match kind {
-        ValueKind::Null => Err(RuntimeError::new(
+        ValueKind::Undefined | ValueKind::Null => Err(RuntimeError::new(
             ErrorKind::TypeError,
-            format!("cannot read property `{name}` of null"),
+            format!("cannot read property `{name}` of {}", describe(kind)),
         )),
         // SAFETY: strings and arrays of the heap.
         ValueKind::Str if name == "length" => {
@@ -339,6 +358,7 @@ pub(crate) unsafe fn dyn_add(heap: &mut Heap, a: Raw, b: Raw) -> Result<Raw, Run
         }
         let number = |k: ValueKind, v: Raw| match k {
             ValueKind::Null => 0.0,
+            ValueKind::Undefined => f64::NAN,
             ValueKind::Prim(p) => to_f64(p, field::<u64>(v, 8)),
             _ => f64::NAN,
         };
@@ -366,7 +386,7 @@ pub(crate) unsafe fn dyn_set(
     let kind = unsafe { heap.kind_of(obj) };
     let type_error = |m: String| Err(RuntimeError::new(ErrorKind::TypeError, m));
     // SAFETY: as above.
-    if kind != ValueKind::Null && unsafe { heap.is_dyn(obj) } {
+    if !is_nullish(obj) && unsafe { heap.is_dyn(obj) } {
         // SAFETY: a dynamic object; its slots array holds references.
         unsafe {
             let slots = tsl_runtime::dyn_slots(obj);

@@ -355,7 +355,7 @@ impl Checker<'_> {
         if optional_tail {
             for &t in &params[args.len()..] {
                 out.push(hir::Expr {
-                    kind: ExprKind::Const(hir::Const::Null),
+                    kind: ExprKind::Const(hir::Const::Undefined),
                     ty: t,
                     span,
                 });
@@ -632,12 +632,12 @@ impl Checker<'_> {
     ) -> Option<usize> {
         let decl = self.class_decl(template).clone();
         let mut args = self.with_defaults(&decl.type_params, args, &[]);
-        // `Promise<void>` holds `null` (fields and parameters cannot be
-        // `void`).
+        // `Promise<void>` holds `undefined` (fields and parameters cannot
+        // be `void`).
         if decl.name.name == "Promise" {
             for a in &mut args {
                 if *a == Ty::Void {
-                    *a = Ty::Null;
+                    *a = Ty::Undefined;
                 }
             }
         }

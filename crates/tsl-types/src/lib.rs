@@ -53,7 +53,8 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                 "boolean" => Ty::Bool,
                 "string" => Ty::Str,
                 "void" => Ty::Void,
-                "null" | "undefined" => Ty::Null,
+                "null" => Ty::Null,
+                "undefined" => Ty::Undefined,
                 other if classes.contains_key(&(module.clone(), other.to_string())) => {
                     classes[&(module.clone(), other.to_string())]
                 }
@@ -112,7 +113,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
             };
             let t = resolve(t, module, classes, diags)?;
             out.push(if p.optional {
-                Ty::union([t, Ty::Null])
+                Ty::union([t, Ty::Undefined])
             } else {
                 t
             });
@@ -598,6 +599,7 @@ impl<'a> Checker<'a> {
             "void" => Ty::Void,
             "never" => Ty::Never,
             "null" => Ty::Null,
+            "undefined" => Ty::Undefined,
             "any" => Ty::Any,
             "unknown" => Ty::Unknown,
             "symbol" => match self.module_scope.get("__symbol") {
@@ -821,7 +823,7 @@ impl<'a> Checker<'a> {
     fn param_type_of(&mut self, p: &ast::Param, t: &ast::TypeExpr) -> Ty {
         let ty = self.resolve_type(t);
         if p.optional && ty != Ty::Error {
-            Ty::union([ty, Ty::Null])
+            Ty::union([ty, Ty::Undefined])
         } else {
             ty
         }
@@ -1063,7 +1065,7 @@ impl<'a> Checker<'a> {
                 };
                 let value = match declared {
                     Some(t) => {
-                        let e = self.check_expr(&mut ctx, init, Some(t));
+                        let e = self.check_expr_for(&mut ctx, init, t);
                         let it = e.ty;
                         let e = self.coerce(e, t);
                         if t.is_union() && it != t && it.is_value() && it != Ty::Error {
@@ -1641,7 +1643,7 @@ impl<'a> Checker<'a> {
                 let mut init_ty = None;
                 let value = match declared {
                     Some(t) => {
-                        let e = self.check_expr(ctx, init, Some(t));
+                        let e = self.check_expr_for(ctx, init, t);
                         init_ty = Some(e.ty);
                         self.coerce(e, t)
                     }
@@ -2628,7 +2630,7 @@ pub(crate) fn all_defaulted(params: &[ast::TypeParam]) -> bool {
 }
 
 /// The value of a variable declared without one: zero, `false`, or
-/// `null` (for references it is never read before an assignment).
+/// `undefined` (for references it is never read before an assignment).
 fn zero_value(t: Ty, span: Span) -> hir::Expr {
     let c = match t {
         Ty::I32 => hir::Const::I32(0),
@@ -2637,7 +2639,7 @@ fn zero_value(t: Ty, span: Span) -> hir::Expr {
         Ty::F32 => hir::Const::F32(0.0),
         Ty::F64 => hir::Const::F64(0.0),
         Ty::Bool => hir::Const::Bool(false),
-        _ => hir::Const::Null,
+        _ => hir::Const::Undefined,
     };
     hir::Expr {
         kind: ExprKind::Const(c),

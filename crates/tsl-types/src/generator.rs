@@ -263,7 +263,7 @@ impl Rewrite<'_> {
         if self.mode == Mode::Async {
             let value = match value {
                 Some(v) => Some(v),
-                None if self.void_result => Some(e(ast::ExprKind::Null, span)),
+                None if self.void_result => Some(name_expr("undefined", span)),
                 None => None,
             };
             if let Some(v) = value {
@@ -1072,7 +1072,7 @@ impl Checker<'_> {
         };
 
         // First pass: the body as written.
-        let void_result = mode == Mode::Async && elem == Ty::Null;
+        let void_result = mode == Mode::Async && elem == Ty::Undefined;
         let pass1_ret = if mode == Mode::Gen || void_result {
             Ty::Void
         } else {
@@ -1579,7 +1579,7 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let sig = self.hosts[host.0 as usize].clone();
         let value = if sig.ret == Ty::Void {
-            Ty::Null
+            Ty::Undefined
         } else {
             sig.ret
         };

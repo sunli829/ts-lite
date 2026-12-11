@@ -11,7 +11,7 @@ p3 3
 41 null
 TypeError: cannot convert a number to `string`
 TypeError: cannot convert an object to `Point3`
-3 4 true p3 null
+3 4 true p3 undefined
 3 5
 TypeError: cannot read property `x` of null
 3 1w w2 1
@@ -21,7 +21,7 @@ template p3 1
 FTFTFFT
 4 9 -1
 5 7 c greets you
-42 counter greets me null 0
+42 counter greets me undefined 0
 42 hello any
 8 hello there
 c.add("x"): TypeError: cannot convert a string to `i32`

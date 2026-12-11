@@ -6,8 +6,8 @@
 use tsl_bytecode::Program;
 use tsl_mir::ElemKind;
 use tsl_runtime::{
-    array_get, array_len, array_prim, dict_get, num, str_ref, Heap, Raw, StrBuilder, Units,
-    ValueKind, PRIM_REF,
+    array_get, array_len, array_prim, dict_get, is_nullish, num, str_ref, Heap, Raw, StrBuilder,
+    Units, ValueKind, PRIM_REF,
 };
 
 use crate::field;
@@ -208,6 +208,7 @@ impl<'a> Inspector<'a> {
         // SAFETY: values read from live objects are 0 or live.
         unsafe {
             match self.heap.kind_of(raw) {
+                ValueKind::Undefined => "undefined".into(),
                 ValueKind::Null => "null".into(),
                 ValueKind::Str => quote(self.heap.units(raw)),
                 ValueKind::Prim(k) => prim(k, field::<u64>(raw, 8)),
@@ -417,7 +418,7 @@ impl<'a> Inspector<'a> {
                 return Vec::new();
             };
             let get = |name: &str| match self.field_named(map, class, name) {
-                Some(Val::Ref(a)) if a != 0 => self.array_items(a),
+                Some(Val::Ref(a)) if !is_nullish(a) => self.array_items(a),
                 _ => Vec::new(),
             };
             let (ks, vs, live) = (get("ks"), get("vs"), get("live"));

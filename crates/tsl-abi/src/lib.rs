@@ -27,6 +27,12 @@ pub type EntryFn = unsafe extern "C" fn(api: *const TslHostApi) -> *const TslMod
 /// A raw VM value: a number, a boolean, or an opaque reference.
 pub type TslRaw = u64;
 
+/// `undefined` as a reference value.
+pub const TSL_UNDEFINED: TslRaw = 0;
+
+/// `null` as a reference value.
+pub const TSL_NULL: TslRaw = 8;
+
 /// UTF-8 text borrowed for the duration of a call (or longer, as stated).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

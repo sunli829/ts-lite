@@ -1,0 +1,26 @@
+console.log: null undefined object undefined [ null, null ] [ undefined, undefined ] { n: null, u: undefined }
+console.log: true false true false true
+console.log: null undefined nullundefined
+console.log: true false true dflt
+console.log: undefined undefined true undefined undefined
+console.log: none a
+console.log: 1 undefined true
+console.log: 1 undefined -1
+console.log: undefined
+console.log: true undefined
+console.log: undefined undefined 2 undefined undefined 98
+console.log: 2 1 undefined undefined
+console.log: 6
+console.log: 5 1
+console.log: a undefined
+console.log: 0 20 true false true
+console.log: undefined number - i true
+console.log: undefined 1 none y 9
+console.log: falsy
+console.log: missing
+console.log: undefined none x
+console.log: 2
+console.log: undefined 5 undefined 7 undefined g
+console.log: undefined 2 undefined none
+console.log: undefined 5 undefined
+console.log: undefined 0

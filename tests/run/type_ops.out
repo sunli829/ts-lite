@@ -5,5 +5,5 @@ value 1; error bad
 down true
 3 2 2 1
 x1
-7 name ann 2 null 30 1 yes 3
+7 name ann 2 undefined 30 1 yes 3
 2

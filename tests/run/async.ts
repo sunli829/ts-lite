@@ -51,7 +51,7 @@ async function main(): Promise<void> {
   const v = await 5;
   print("plain " + v);
 }
-main().then((x: null): void => print("done"));
+main().then((x: undefined): void => print("done"));
 print("sync end");
 
 class Account {

@@ -643,7 +643,6 @@ impl Heap {
                 I::HashStr => mix(self.units(a[0]).hash()),
                 I::HashRef => mix(a[0]),
                 I::HashValue => match self.kind_of(a[0]) {
-                    crate::ValueKind::Null => 0,
                     crate::ValueKind::Str => mix(self.units(a[0]).hash()),
                     crate::ValueKind::Prim(k) => {
                         let raw = *((a[0] as *const u8).add(8) as *const Raw);

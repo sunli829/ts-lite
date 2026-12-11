@@ -250,6 +250,7 @@ impl Walker {
             E::New { args, .. } => args.iter().for_each(|x| self.expr(x)),
             E::InstanceOf { expr, .. } => self.expr(expr),
             E::NonNull(x)
+            | E::Chain(x)
             | E::As { expr: x, .. }
             | E::Satisfies { expr: x, .. }
             | E::Instantiation { expr: x, .. }

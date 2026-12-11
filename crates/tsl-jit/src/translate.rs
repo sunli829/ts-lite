@@ -26,7 +26,7 @@ use tsl_mir::{
 };
 use tsl_runtime::{
     native::{ctx_offset, fail, pending, type_test as tt, Helper},
-    string,
+    string, NULL, UNDEFINED,
 };
 
 use crate::{clif_ty, sig_code, Helpers};
@@ -215,7 +215,8 @@ impl Ctx<'_, '_> {
         let obj = self.b.create_block();
         let dynamic = self.b.create_block();
         let hit = self.b.create_block();
-        self.b.ins().brif(o, obj, NO_ARGS, slow, NO_ARGS);
+        let present = self.is_object(o);
+        self.b.ins().brif(present, obj, NO_ARGS, slow, NO_ARGS);
 
         self.b.switch_to_block(obj);
         let tid = self.b.ins().load(types::I32, mem(), o, 0);
@@ -525,6 +526,20 @@ impl Ctx<'_, '_> {
     /// A helper's `I32` result as a boolean.
     fn nonzero(&mut self, x: Value) -> Value {
         self.b.ins().icmp_imm_s(IntCC::NotEqual, x, 0)
+    }
+
+    /// Whether reference `v` is `null` or `undefined`.
+    fn is_nullish(&mut self, v: Value) -> Value {
+        self.b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, v, NULL as i64)
+    }
+
+    /// Whether reference `v` is an object (not `null` or `undefined`).
+    fn is_object(&mut self, v: Value) -> Value {
+        self.b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThan, v, NULL as i64)
     }
 
     /// Stores raw values in a new stack array and returns its address.
@@ -890,7 +905,8 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
                 Const::I64(v) => c.b.ins().iconst(types::I64, v),
                 Const::F32(v) => c.b.ins().f32const(v),
                 Const::F64(v) => c.b.ins().f64const(v),
-                Const::Null => c.b.ins().iconst(types::I64, 0),
+                Const::Null => c.b.ins().iconst(types::I64, NULL as i64),
+                Const::Undefined => c.b.ins().iconst(types::I64, UNDEFINED as i64),
                 Const::Str(s) => {
                     let table = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::STRINGS);
                     c.b.ins().load(types::I64, mem(), table, (s.0 * 8) as i32)
@@ -1298,16 +1314,22 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         Inst::TypeTest {
             dst,
             src,
-            test: TypeTest::Null,
+            test: test @ (TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish),
         } => {
             let v = c.get(*src);
-            let r = c.b.ins().icmp_imm_s(IntCC::Equal, v, 0);
+            let r = match test {
+                TypeTest::Null => c.b.ins().icmp_imm_s(IntCC::Equal, v, NULL as i64),
+                TypeTest::Undefined => c.b.ins().icmp_imm_s(IntCC::Equal, v, UNDEFINED as i64),
+                _ => c.is_nullish(v),
+            };
             c.set(*dst, r);
         }
         Inst::TypeTest { dst, src, test } => {
             let v = c.get(*src);
             let (code, arg) = match *test {
-                TypeTest::Null => (tt::NULL, 0),
+                TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish => {
+                    unreachable!("tested inline")
+                }
                 TypeTest::Prim(k) => (tt::PRIM, prim_index(k)),
                 TypeTest::Str => (tt::STR, 0),
                 TypeTest::Array => (tt::ARRAY, 0),
@@ -1352,7 +1374,8 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
                 // A box of exactly this primitive: take its value.
                 let fast = c.b.create_block();
                 let boxed = c.b.create_block();
-                c.b.ins().brif(v, boxed, NO_ARGS, slow, NO_ARGS);
+                let present = c.is_object(v);
+                c.b.ins().brif(present, boxed, NO_ARGS, slow, NO_ARGS);
                 c.b.switch_to_block(boxed);
                 let tid = c.b.ins().load(types::I32, mem(), v, 0);
                 let base = c.b.ins().load(types::I32, mem(), ctx, ctx_offset::PRIM_BOX);
@@ -1527,7 +1550,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         }
         Inst::CheckNonNull { src } => {
             let v = c.get(*src);
-            let is_null = c.b.ins().icmp_imm_s(IntCC::Equal, v, 0);
+            let is_null = c.is_nullish(v);
             let what = c.i32c(fail::NULL as i64);
             c.fail_call(is_null, Helper::Fail, &[ctx, what]);
         }
@@ -1711,9 +1734,8 @@ fn convert(c: &mut Ctx<'_, '_>, op: ConvOp, src_ty: MTy, x: Value) -> Value {
         ConvOp::U32ToF64 => c.b.ins().fcvt_from_uint(types::F64, x),
         ConvOp::WrapU8 => c.b.ins().band_imm_u(x, 0xff),
         ConvOp::BoolToI32 => c.b.ins().uextend(types::I32, x),
-        ConvOp::I32ToBool | ConvOp::I64ToBool | ConvOp::RefToBool => {
-            c.b.ins().icmp_imm_s(IntCC::NotEqual, x, 0)
-        }
+        ConvOp::I32ToBool | ConvOp::I64ToBool => c.b.ins().icmp_imm_s(IntCC::NotEqual, x, 0),
+        ConvOp::RefToBool => c.is_object(x),
         ConvOp::F64ToBool | ConvOp::F32ToBool => {
             let z = if op == ConvOp::F64ToBool {
                 c.b.ins().f64const(0.0)
@@ -1889,7 +1911,7 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
         | Inst::CaptureGet { .. }
         | Inst::CheckNonNull { .. }
         | Inst::TypeTest {
-            test: TypeTest::Null,
+            test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,
             ..
         } => false,
         Inst::Convert { dst, .. } => f.vars[dst.0 as usize].is_ref(),

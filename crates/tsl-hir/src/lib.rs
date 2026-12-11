@@ -262,12 +262,16 @@ pub enum Const {
     Bool(bool),
     Str(String),
     Null,
+    Undefined,
 }
 
 /// A runtime type test on a union value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeTest {
     Null,
+    Undefined,
+    /// `null` or `undefined`.
+    Nullish,
     /// A (boxed) value of a primitive type: numbers and booleans.
     Prim(Ty),
     Str,
@@ -782,7 +786,9 @@ pub enum ExprKind {
         array: Box<Expr>,
         values: Vec<Expr>,
     },
-    /// `array.pop()`; popping an empty array is a `RangeError`.
+    /// Removes and returns the last element; an empty array is a
+    /// `TypeError` (the checker guards it for `pop()`, which is
+    /// `T | undefined`; `pop()!` uses it directly).
     ArrayPop(Box<Expr>),
     /// Allocates an object of `class` and runs constructor `ctor` on it
     /// (`ctor` takes the object as its first argument).
@@ -927,7 +933,8 @@ pub enum ExprKind {
         rhs: Box<Expr>,
         equal: bool,
     },
-    /// `expr!`: fails with a `TypeError` when the value is null.
+    /// `expr!`: fails with a `TypeError` when the value is `null` or
+    /// `undefined`.
     NonNull(Box<Expr>),
     /// Runs the statements, then evaluates `value`.
     Seq {

@@ -442,7 +442,7 @@ fn safe(f: &Function, inst: &Inst, body: &[Inst]) -> bool {
         | Inst::NewClosure { .. }
         | Inst::NewObject { .. }
         | Inst::TypeTest {
-            test: TypeTest::Null,
+            test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,
             ..
         } => true,
         // Integer division by zero fails; by a non-zero constant it cannot.

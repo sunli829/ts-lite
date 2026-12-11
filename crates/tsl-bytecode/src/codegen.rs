@@ -134,7 +134,14 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         Const::F64(v) => const_k(consts, d, v.to_bits()),
                         Const::F32(v) => const_k(consts, d, v.to_bits() as u64),
                         Const::Str(s) => Op::ConstStr { d, s: s.0 },
-                        Const::Null => Op::ConstI32 { d, v: 0 },
+                        Const::Null => Op::ConstI32 {
+                            d,
+                            v: tsl_runtime::NULL as i32,
+                        },
+                        Const::Undefined => Op::ConstI32 {
+                            d,
+                            v: tsl_runtime::UNDEFINED as i32,
+                        },
                     });
                 }
                 Inst::Copy { dst, src } => {

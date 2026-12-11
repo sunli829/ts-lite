@@ -897,16 +897,22 @@ impl Heap {
     }
 }
 
+/// Values below this are never object addresses (the first page of the
+/// address space is never mapped), so the collector ignores them; the VM
+/// uses 0 for `undefined` and a small constant for `null`.
+pub const MIN_ADDRESS: u64 = 4096;
+
 /// Marks objects reachable from the roots.
 pub struct Marker<'a> {
     heap: &'a mut Heap,
 }
 
 impl Marker<'_> {
-    /// Marks a raw reference; 0 (null) is ignored.
+    /// Marks a raw reference; values below [`MIN_ADDRESS`] are ignored.
     pub fn mark(&mut self, raw: u64) {
-        if let Some(p) = NonNull::new(raw as *mut ObjHeader) {
-            self.mark_ptr(p);
+        if raw >= MIN_ADDRESS {
+            // SAFETY: not null.
+            self.mark_ptr(unsafe { NonNull::new_unchecked(raw as *mut ObjHeader) });
         }
     }
 

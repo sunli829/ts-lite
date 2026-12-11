@@ -204,7 +204,7 @@ impl Checker<'_> {
                 callee = self.default_filler(func, given, func);
             } else if params[given..fixed].iter().all(|t| t.is_nullable()) {
                 for &t in &params[given..fixed] {
-                    out.push(mk(ExprKind::Const(hir::Const::Null), t, span));
+                    out.push(mk(ExprKind::Const(hir::Const::Undefined), t, span));
                 }
             } else {
                 count_ok = false;
@@ -402,7 +402,11 @@ impl Checker<'_> {
         for i in given..fixed {
             let init = match &decls[i].default {
                 Some(d) => self.check_expr_coerce(&mut ctx, d, tys[i]),
-                None => mk(ExprKind::Const(hir::Const::Null), tys[i], decls[i].span),
+                None => mk(
+                    ExprKind::Const(hir::Const::Undefined),
+                    tys[i],
+                    decls[i].span,
+                ),
             };
             let local = declare(self, &mut ctx, &decls[i], tys[i]);
             body.push(hir::Stmt::Let { local, init });

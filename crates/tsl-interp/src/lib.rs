@@ -12,7 +12,7 @@ pub use native::helper_table;
 use native::Env;
 use tsl_bytecode::{ConvOp, Op, PrimKind, Program, Reg, TypeTest, NO_REG};
 use tsl_runtime::{
-    array_get, array_len, array_pop, array_set, aux_of,
+    array_get, array_len, array_pop, array_set, aux_of, is_nullish,
     native::{NativeCode, VmCtx},
     num, str_cmp, str_eq, str_len, str_ref,
     string::push_all_units,
@@ -1337,7 +1337,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             }
             Op::ArrPop { d, a } => match unsafe { array_pop(r!(a)) } {
                 Some(v) => r!(d) = v,
-                None => fail!(RuntimeError::range("pop() on an empty array")),
+                None => fail!(RuntimeError::nullish()),
             },
             Op::StrIndexF64 { d, s, i } => match unsafe { heap.str_index(r!(s), f64_!(i)) } {
                 Ok(c) => {
@@ -1524,6 +1524,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let is_closure = |t: u32| t >= closure_range.0 && t < closure_range.1;
                 let ok = match test {
                     TypeTest::Null => kind == ValueKind::Null,
+                    TypeTest::Undefined => kind == ValueKind::Undefined,
+                    TypeTest::Nullish => is_nullish(v),
                     TypeTest::Prim(p) => kind == ValueKind::Prim(prim_index(p)),
                     TypeTest::Str => kind == ValueKind::Str,
                     TypeTest::Array => kind == ValueKind::Array,
@@ -1534,18 +1536,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 set_bool!(d, ok);
             }
             Op::TypeOf { d, s } => {
-                let kind = unsafe { heap.kind_of(r!(s)) };
-                let tag = match kind {
-                    // `null` and `undefined` are one value: `"undefined"`.
-                    ValueKind::Null => "undefined",
-                    ValueKind::Str => "string",
-                    ValueKind::Prim(5) => "boolean",
-                    ValueKind::Prim(_) => "number",
-                    ValueKind::Object(t) if t >= closure_range.0 && t < closure_range.1 => {
-                        "function"
-                    }
-                    _ => "object",
-                };
+                let tag = typeof_tag(unsafe { heap.kind_of(r!(s)) }, closure_range);
                 r!(d) = heap.alloc_str(tag);
                 safepoint!();
             }
@@ -1752,11 +1743,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 Err(e) => fail!(e),
             },
             Op::CheckNonNull { s } => {
-                if r!(s) == 0 {
-                    fail!(RuntimeError::new(
-                        ErrorKind::TypeError,
-                        "a null value was used where a non-null value is required"
-                    ));
+                if is_nullish(r!(s)) {
+                    fail!(RuntimeError::nullish());
                 }
             }
             Op::InstOf { d, o, class } => {
@@ -2027,10 +2015,23 @@ fn prim_index(k: PrimKind) -> u8 {
     }
 }
 
+/// JavaScript's `typeof` of a value of `kind`; closures have GC type ids in
+/// `closures`.
+fn typeof_tag(kind: ValueKind, closures: (u32, u32)) -> &'static str {
+    match kind {
+        ValueKind::Undefined => "undefined",
+        ValueKind::Str => "string",
+        ValueKind::Prim(5) => "boolean",
+        ValueKind::Prim(_) => "number",
+        ValueKind::Object(t) if t >= closures.0 && t < closures.1 => "function",
+        ValueKind::Null | ValueKind::Array | ValueKind::Object(_) => "object",
+    }
+}
+
 /// Whether `obj` (possibly null, possibly not a class instance) is an
 /// instance of `class` or a subclass.
 fn instance_of(prog: &Program, obj: Raw, first_class: u32, n_classes: u32, class: u32) -> bool {
-    if obj == 0 {
+    if is_nullish(obj) {
         return false;
     }
     // SAFETY: reference registers hold live objects.
@@ -2104,6 +2105,7 @@ unsafe fn union_to_string(heap: &Heap, v: Raw) -> String {
     // SAFETY: guaranteed by the caller.
     unsafe {
         match heap.kind_of(v) {
+            ValueKind::Undefined => "undefined".to_string(),
             ValueKind::Null => "null".to_string(),
             ValueKind::Str => str_ref(v).to_string(),
             ValueKind::Prim(k) => {
@@ -2131,7 +2133,7 @@ unsafe fn union_truthy(heap: &Heap, v: Raw) -> bool {
     // SAFETY: guaranteed by the caller.
     unsafe {
         match heap.kind_of(v) {
-            ValueKind::Null => false,
+            ValueKind::Undefined | ValueKind::Null => false,
             ValueKind::Str => str_len(v) != 0,
             ValueKind::Prim(k) => {
                 let x = field::<u64>(v, 8);
@@ -2311,7 +2313,7 @@ fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
         ConvOp::U32ToF64 => (v as u32 as f64).to_bits(),
         ConvOp::WrapU8 => v & 0xff,
         ConvOp::BoolToI32 => v,
-        ConvOp::RefToBool => (v != 0) as u64,
+        ConvOp::RefToBool => !is_nullish(v) as u64,
         // SAFETY: union registers hold 0 or live objects of `heap`.
         ConvOp::UnionToStr => unsafe { union_to_str(heap, v) },
         // SAFETY: union registers hold 0 or live objects of `heap`.

@@ -20,6 +20,20 @@ pub use dynobj::{dyn_shape, dyn_slots, set_dyn, Shapes};
 /// A raw 64-bit register value. Its meaning depends on the static type.
 pub type Raw = u64;
 
+/// `undefined` as a reference: 0, so zeroed memory (fields, array slots,
+/// missing values) reads as `undefined`, as in JavaScript.
+pub const UNDEFINED: Raw = 0;
+
+/// `null` as a reference: a small constant that is never an object
+/// address (below [`tsl_gc::MIN_ADDRESS`]).
+pub const NULL: Raw = 8;
+
+/// Whether a reference is `null` or `undefined`.
+#[inline]
+pub fn is_nullish(v: Raw) -> bool {
+    v <= NULL
+}
+
 /// Kinds of runtime errors, named after the TypeScript errors they become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -73,6 +87,15 @@ impl RuntimeError {
 
     pub fn range(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::RangeError, message)
+    }
+
+    /// `x!` (or `a.pop()!` on an empty array) where `x` is `null` or
+    /// `undefined`.
+    pub fn nullish() -> Self {
+        Self::new(
+            ErrorKind::TypeError,
+            "a null or undefined value was used where a non-null value is required",
+        )
     }
 
     pub fn host(message: impl Into<String>) -> Self {
@@ -182,6 +205,7 @@ pub unsafe fn host_value<'a>(raw: Raw) -> &'a mut dyn std::any::Any {
 /// What a union value holds, from its runtime type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueKind {
+    Undefined,
     Null,
     Str,
     Array,
@@ -342,8 +366,10 @@ impl Heap {
     ///
     /// `raw` must be 0 or a live object of this heap.
     pub unsafe fn kind_of(&self, raw: Raw) -> ValueKind {
-        if raw == 0 {
-            return ValueKind::Null;
+        match raw {
+            UNDEFINED => return ValueKind::Undefined,
+            NULL => return ValueKind::Null,
+            _ => {}
         }
         // SAFETY: guaranteed by the caller.
         let t = unsafe { type_id_of(raw) };

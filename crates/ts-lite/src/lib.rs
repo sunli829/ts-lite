@@ -561,11 +561,13 @@ fn decl_type(t: Type) -> String {
         TyKind::Union(members) => {
             let mut parts: Vec<String> = members
                 .iter()
-                .filter(|m| **m != Type::Null)
+                .filter(|m| !m.is_nullish())
                 .map(|m| wrap(*m))
                 .collect();
-            if members.contains(&Type::Null) {
-                parts.push("null".into());
+            for m in [Type::Null, Type::Undefined] {
+                if members.contains(&m) {
+                    parts.push(m.to_string());
+                }
             }
             parts.join(" | ")
         }
@@ -770,3 +772,7 @@ pub mod __private {
         }
     }
 }
+
+// `null` and `undefined` are part of the native module ABI.
+const _: () = assert!(tsl_abi::TSL_NULL == tsl_runtime::NULL);
+const _: () = assert!(tsl_abi::TSL_UNDEFINED == tsl_runtime::UNDEFINED);

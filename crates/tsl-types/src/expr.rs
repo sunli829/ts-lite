@@ -7,7 +7,7 @@ use tsl_syntax::ast;
 use crate::{
     accessor::{getter, Write},
     class::StaticMember,
-    narrow::NKey,
+    narrow::{nullish_literal, NKey},
     Binding, Checker, FnCtx,
 };
 
@@ -39,8 +39,22 @@ impl Checker<'_> {
         e: &ast::Expr,
         target: Ty,
     ) -> hir::Expr {
-        let x = self.check_expr(ctx, e, Some(target));
+        let x = self.check_expr_for(ctx, e, target);
         self.coerce(x, target)
+    }
+
+    /// Checks `e` as a value of type `target` (not yet converted to it).
+    pub(crate) fn check_expr_for(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        target: Ty,
+    ) -> hir::Expr {
+        if target.members().contains(&Ty::Undefined) {
+            self.check_maybe_missing(ctx, e, Some(target))
+        } else {
+            self.check_expr(ctx, e, Some(target))
+        }
     }
 
     /// Checks a condition and applies truthiness (design doc 1.5).
@@ -52,7 +66,7 @@ impl Checker<'_> {
                 return self.logical_cond(ctx, *op == ast::LogicalOp::And, lhs, rhs, e.span);
             }
         }
-        let x = self.check_expr(ctx, e, None);
+        let x = self.check_maybe_missing(ctx, e, None);
         self.truthy(x)
     }
 
@@ -97,7 +111,7 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let (t, f) = self.cond_facts(ctx, l);
-        let lhs = self.check_expr(ctx, l, None);
+        let lhs = self.check_maybe_missing(ctx, l, None);
         if lhs.ty == Ty::Error {
             return error_expr(span);
         }
@@ -169,14 +183,14 @@ impl Checker<'_> {
         )
     }
 
-    /// The members of `ty` that have falsy values (`null`, `false`, `0`,
-    /// `""`, `0n`); objects are always truthy.
+    /// The members of `ty` that have falsy values (`null`, `undefined`,
+    /// `false`, `0`, `""`, `0n`); objects are always truthy.
     fn falsy_part(&self, ty: Ty) -> Ty {
         if ty.is_dynamic() {
             return ty;
         }
         Ty::union(ty.members().into_iter().filter(|m| {
-            *m == Ty::Null
+            m.is_nullish()
                 || *m == Ty::Bool
                 || *m == Ty::Str
                 || m.is_numeric()
@@ -208,16 +222,16 @@ impl Checker<'_> {
         if e.ty == target || matches!(e.ty, Ty::Error | Ty::Never) || target == Ty::Error {
             return e;
         }
-        // A `void` result where `null` is expected (e.g. `Promise<void>`
-        // holds `null`): evaluated, then `null`.
-        if e.ty == Ty::Void && target == Ty::Null {
+        // A `void` result where `undefined` is expected (e.g.
+        // `Promise<void>` holds `undefined`): evaluated, then `undefined`.
+        if e.ty == Ty::Void && target == Ty::Undefined {
             let span = e.span;
             return mk(
                 ExprKind::Seq {
                     stmts: vec![hir::Stmt::Expr(e)],
-                    value: Box::new(mk(ExprKind::Const(Const::Null), Ty::Null, span)),
+                    value: Box::new(mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span)),
                 },
-                Ty::Null,
+                Ty::Undefined,
                 span,
             );
         }
@@ -246,7 +260,7 @@ impl Checker<'_> {
         if e.ty.is_dynamic() {
             return self.cast_dynamic(e, target);
         }
-        if target.is_union() || target == Ty::Null {
+        if target.is_union() || target.is_nullish() {
             return match self.coerce_to_union(e, target) {
                 Ok(e) => e,
                 Err(e) => {
@@ -261,7 +275,7 @@ impl Checker<'_> {
                 }
             };
         }
-        if e.ty.is_union() || e.ty == Ty::Null {
+        if e.ty.is_union() || e.ty.is_nullish() {
             self.union_mismatch(&e, target);
             return error_expr(e.span);
         }
@@ -327,7 +341,7 @@ impl Checker<'_> {
             t if t.is_numeric()
                 || t == Ty::Bool
                 || t.is_union()
-                || t == Ty::Null
+                || t.is_nullish()
                 || t.is_dynamic() =>
             {
                 let span = e.span;
@@ -447,6 +461,7 @@ impl Checker<'_> {
             }
         }
         match &e.kind {
+            ast::ExprKind::Chain(inner) => self.optional_chain(ctx, inner, expected, false),
             ast::ExprKind::Number { .. } => unreachable!("handled above"),
             ast::ExprKind::Bool(b) => mk(ExprKind::Const(Const::Bool(*b)), Ty::Bool, span),
             ast::ExprKind::Str(s) => mk(ExprKind::Const(Const::Str(s.clone())), Ty::Str, span),
@@ -599,21 +614,14 @@ impl Checker<'_> {
             ast::ExprKind::Update { op, prefix, target } => {
                 self.update(ctx, target, *op == ast::UpdateOp::Inc, *prefix, span)
             }
+            // `?.` links are resolved by `optional_chain` (they occur only in
+            // a `Chain`).
             ast::ExprKind::Call {
-                optional,
                 callee,
                 type_args,
                 args,
-            } => {
-                if *optional {
-                    // `f?.(args)`: the callee may be null.
-                    let f = self.check_expr(ctx, callee, None);
-                    return self.optional_access(ctx, f, span, |this, ctx, f| {
-                        this.call_value(ctx, f, args, span)
-                    });
-                }
-                self.call(ctx, callee, type_args, args, span)
-            }
+                ..
+            } => self.call(ctx, callee, type_args, args, span),
             ast::ExprKind::Array(items)
                 if items
                     .iter()
@@ -737,9 +745,7 @@ impl Checker<'_> {
                 )
             }
             ast::ExprKind::Member {
-                object,
-                property,
-                optional,
+                object, property, ..
             } => {
                 if let Some(e) = self.std_member(ctx, object, property, span) {
                     return e;
@@ -748,11 +754,6 @@ impl Checker<'_> {
                     return e;
                 }
                 let obj = self.check_expr(ctx, object, None);
-                if *optional {
-                    return self.optional_access(ctx, obj, span, |this, ctx, o| {
-                        this.member_access(ctx, o, property, span)
-                    });
-                }
                 let e = self.member_access(ctx, obj, property, span);
                 // A narrowed field path (`x.f` after `x.f !== null`).
                 if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, ast_expr) {
@@ -762,59 +763,22 @@ impl Checker<'_> {
                 }
                 e
             }
-            ast::ExprKind::Index {
-                object,
-                index,
-                optional,
-            } => {
+            ast::ExprKind::Index { object, index, .. } => {
                 let obj = self.check_expr(ctx, object, None);
-                if obj.ty == Ty::Any && !*optional {
-                    let i = self.check_expr(ctx, index, None);
-                    let i = self.coerce(i, Ty::Any);
-                    return mk(
-                        ExprKind::DynIndex {
-                            object: Box::new(obj),
-                            index: Box::new(i),
-                        },
-                        Ty::Any,
-                        span,
-                    );
-                }
-                if let Some(v) = obj.ty.dict_value() {
-                    let key = self.check_expr_coerce(ctx, index, Ty::Str);
-                    return self.dict_get(obj, key, v, span);
-                }
-                if obj.ty == Ty::Unknown {
-                    self.diags.push(
-                        Diagnostic::error(
-                            codes::NOT_INDEXABLE,
-                            "a value of type `unknown` cannot be indexed",
-                        )
-                        .with_span(obj.span)
-                        .with_help("narrow the value first"),
-                    );
-                    self.check_expr(ctx, index, None);
-                    return error_expr(span);
-                }
-                if *optional {
-                    return self.optional_access(ctx, obj, span, |this, ctx, o| {
-                        this.index_access(ctx, o, index, object.span, span)
-                    });
-                }
-                self.index_access(ctx, obj, index, object.span, span)
+                self.index_expr(ctx, obj, object.span, index, span)
             }
             ast::ExprKind::Null => mk(ExprKind::Const(hir::Const::Null), Ty::Null, span),
             ast::ExprKind::NonNull(inner) => {
-                let x = self.check_expr(ctx, inner, None);
+                let x = match self.pop_non_null(ctx, inner) {
+                    Some(Ok(last)) => return last,
+                    Some(Err(x)) => x,
+                    None => self.check_expr(ctx, inner, None),
+                };
                 if !x.ty.is_nullable() {
                     return x;
                 }
-                let t = x.ty.non_null();
-                let checked = mk(
-                    ExprKind::NonNull(Box::new(x)),
-                    Ty::union([t, Ty::Null]),
-                    span,
-                );
+                let (t, ty) = (x.ty.non_null(), x.ty);
+                let checked = mk(ExprKind::NonNull(Box::new(x)), ty, span);
                 self.narrow_expr(checked, t)
             }
         }
@@ -865,11 +829,15 @@ impl Checker<'_> {
         }
         {
             {
-                if obj.ty.is_nullable() && obj.ty != Ty::Null {
+                if obj.ty.is_nullable() && !obj.ty.is_nullish() {
                     self.diags.push(
                         Diagnostic::error(
                             codes::TYPE_MISMATCH,
-                            format!("the value may be `null` (its type is `{}`)", obj.ty),
+                            format!(
+                                "the value may be `{}` (its type is `{}`)",
+                                obj.ty.nullish_part(),
+                                obj.ty
+                            ),
                         )
                         .with_span(obj.span)
                         .with_help("check it first, or use `?.` or `!`"),
@@ -916,6 +884,174 @@ impl Checker<'_> {
     }
 
     /// `obj[index]` for a checked, non-null object.
+    /// `object[index]` on the checked `obj`.
+    fn index_expr(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        object_span: Span,
+        index: &ast::Expr,
+        span: Span,
+    ) -> hir::Expr {
+        if obj.ty == Ty::Any {
+            let i = self.check_expr(ctx, index, None);
+            let i = self.coerce(i, Ty::Any);
+            return mk(
+                ExprKind::DynIndex {
+                    object: Box::new(obj),
+                    index: Box::new(i),
+                },
+                Ty::Any,
+                span,
+            );
+        }
+        if let Some(v) = obj.ty.dict_value() {
+            let key = self.check_expr_coerce(ctx, index, Ty::Str);
+            return self.dict_get(obj, key, v, span);
+        }
+        if obj.ty == Ty::Unknown {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::NOT_INDEXABLE,
+                    "a value of type `unknown` cannot be indexed",
+                )
+                .with_span(obj.span)
+                .with_help("narrow the value first"),
+            );
+            self.check_expr(ctx, index, None);
+            return error_expr(span);
+        }
+        self.index_access(ctx, obj, index, object_span, span)
+    }
+
+    /// Checks `e` where `undefined` is an expected result (`e ?? x`,
+    /// `e === undefined`, `typeof e`, `e?.p`, a condition, a value of a
+    /// type that includes `undefined`): an element read `a[i]` / `s[i]`
+    /// then gives `undefined` out of range, as in JavaScript, and has type
+    /// `T | undefined`. Elsewhere such a read is `T` and fails out of range.
+    pub(crate) fn check_maybe_missing(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        expected: Option<Ty>,
+    ) -> hir::Expr {
+        let (object, index) = match &e.kind {
+            ast::ExprKind::Index {
+                object,
+                index,
+                optional: false,
+            } => (object, index),
+            ast::ExprKind::Chain(inner) => {
+                return self.optional_chain(ctx, inner, expected, true);
+            }
+            _ => return self.check_expr(ctx, e, expected),
+        };
+        let obj = self.check_expr(ctx, object, None);
+        let elem = match obj.ty.elem() {
+            Some(t) => t,
+            None if obj.ty == Ty::Str => Ty::Str,
+            None => return self.index_expr(ctx, obj, object.span, index, e.span),
+        };
+        let idx = self.check_index(ctx, index);
+        if idx.ty == Ty::Error {
+            return error_expr(e.span);
+        }
+        let span = e.span;
+        let ty = Ty::union([elem, Ty::Undefined]);
+        let mut stmts = Vec::new();
+        let a = self.temp(ctx, obj, &mut stmts);
+        let i = self.temp(ctx, idx, &mut stmts);
+        let (len, read) = if elem == Ty::Str && a.ty == Ty::Str {
+            (
+                mk(ExprKind::StrLen(Box::new(a.clone())), Ty::I32, span),
+                mk(
+                    ExprKind::StrIndex {
+                        string: Box::new(a),
+                        index: Box::new(i.clone()),
+                    },
+                    Ty::Str,
+                    span,
+                ),
+            )
+        } else {
+            (
+                mk(ExprKind::ArrayLen(Box::new(a.clone())), Ty::I32, span),
+                mk(
+                    ExprKind::Load(Place::Elem {
+                        array: Box::new(a),
+                        index: Box::new(i.clone()),
+                    }),
+                    elem,
+                    span,
+                ),
+            )
+        };
+        let in_bounds = self.index_in_bounds(i, len, span);
+        let value = self.coerce(read, ty);
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(mk(
+                    ExprKind::Cond {
+                        cond: Box::new(in_bounds),
+                        then: Box::new(value),
+                        else_: Box::new(mk(ExprKind::Const(Const::Undefined), ty, span)),
+                    },
+                    ty,
+                    span,
+                )),
+            },
+            ty,
+            span,
+        )
+    }
+
+    /// Whether index `i` (an `i32` or a `number`) is an integer in
+    /// `0..len`.
+    fn index_in_bounds(&mut self, i: hir::Expr, len: hir::Expr, span: Span) -> hir::Expr {
+        let cmp = |op, lhs: hir::Expr, rhs: hir::Expr| {
+            mk(
+                ExprKind::Compare {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                Ty::Bool,
+                span,
+            )
+        };
+        let and = |lhs: hir::Expr, rhs: hir::Expr| {
+            mk(
+                ExprKind::Logical {
+                    and: true,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                Ty::Bool,
+                span,
+            )
+        };
+        if i.ty == Ty::I32 {
+            let zero = mk(ExprKind::Const(Const::I32(0)), Ty::I32, span);
+            return and(cmp(CmpOp::Ge, i.clone(), zero), cmp(CmpOp::Lt, i, len));
+        }
+        let len = self.coerce(len, Ty::F64);
+        let zero = mk(ExprKind::Const(Const::F64(0.0)), Ty::F64, span);
+        let trunc = mk(
+            ExprKind::Math {
+                op: hir::MathOp::Trunc,
+                args: vec![i.clone()],
+            },
+            Ty::F64,
+            span,
+        );
+        let range = and(
+            cmp(CmpOp::Ge, i.clone(), zero),
+            cmp(CmpOp::Lt, i.clone(), len),
+        );
+        and(range, cmp(CmpOp::Eq, trunc, i))
+    }
+
     pub(crate) fn index_access(
         &mut self,
         ctx: &mut FnCtx,
@@ -1123,7 +1259,7 @@ impl Checker<'_> {
             None => match id.name.as_str() {
                 "NaN" => mk(ExprKind::Const(Const::F64(f64::NAN)), Ty::F64, span),
                 "Infinity" => mk(ExprKind::Const(Const::F64(f64::INFINITY)), Ty::F64, span),
-                "undefined" => mk(ExprKind::Const(hir::Const::Null), Ty::Null, span),
+                "undefined" => mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span),
                 _ => {
                     self.error(
                         codes::UNRESOLVED_NAME,
@@ -1150,14 +1286,18 @@ impl Checker<'_> {
                 mk(
                     ExprKind::Seq {
                         stmts: vec![hir::Stmt::Expr(x)],
-                        value: Box::new(mk(ExprKind::Const(hir::Const::Null), Ty::Null, span)),
+                        value: Box::new(mk(
+                            ExprKind::Const(hir::Const::Undefined),
+                            Ty::Undefined,
+                            span,
+                        )),
                     },
-                    Ty::Null,
+                    Ty::Undefined,
                     span,
                 )
             }
             ast::UnaryOp::TypeOf => {
-                let x = self.check_expr(ctx, expr, None);
+                let x = self.check_maybe_missing(ctx, expr, None);
                 self.type_of(x, span)
             }
             ast::UnaryOp::Delete => {
@@ -1219,7 +1359,7 @@ impl Checker<'_> {
                     if obj.ty == Ty::Error {
                         return error_expr(span);
                     }
-                    // An optional (nullable) field is set to `null`.
+                    // An optional (nullable) field is set to `undefined`.
                     let nullable_field = self.class_index(obj.ty).is_some_and(|c| {
                         self.classes[c]
                             .field(&property.name)
@@ -1230,10 +1370,7 @@ impl Checker<'_> {
                             kind: ast::ExprKind::Assign {
                                 op: None,
                                 target: Box::new(expr.clone()),
-                                value: Box::new(ast::Expr {
-                                    kind: ast::ExprKind::Null,
-                                    span,
-                                }),
+                                value: Box::new(crate::destructure::name_expr("undefined", span)),
                             },
                             span,
                         };
@@ -1258,7 +1395,7 @@ impl Checker<'_> {
                         "`delete` is only supported on properties of `any` objects for now",
                     )
                     .with_span(span)
-                    .with_help("for an optional property, assign `null` instead"),
+                    .with_help("for an optional property, assign `undefined` instead"),
                 );
                 error_expr(span)
             }
@@ -1369,13 +1506,13 @@ impl Checker<'_> {
         if a.ty == Ty::Error || b.ty == Ty::Error {
             return Ok((a, b, Ty::Error));
         }
-        if b.ty.is_union() || b.ty == Ty::Null {
+        if b.ty.is_union() || b.ty.is_nullish() {
             if let Ok(a2) = self.coerce_to_union(a.clone(), b.ty) {
                 let t = b.ty;
                 return Ok((a2, b, t));
             }
         }
-        if a.ty.is_union() || a.ty == Ty::Null {
+        if a.ty.is_union() || a.ty.is_nullish() {
             if let Ok(b2) = self.coerce_to_union(b.clone(), a.ty) {
                 let t = a.ty;
                 return Ok((a, b2, t));
@@ -1436,30 +1573,18 @@ impl Checker<'_> {
         } else {
             expected.filter(|t| t.is_numeric())
         };
-        if matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne) {
-            let null_side = if is_null(rhs) {
-                Some(lhs)
-            } else if is_null(lhs) {
-                Some(rhs)
-            } else {
-                None
+        if op.is_equality() {
+            let literal = match (nullish_literal(rhs), nullish_literal(lhs)) {
+                (Some(t), _) => Some((lhs, t)),
+                (None, Some(t)) => Some((rhs, t)),
+                _ => None,
             };
-            if let Some(other) = null_side {
-                let x = self.check_expr(ctx, other, None);
-                if x.ty == Ty::Error {
-                    return error_expr(span);
-                }
-                if !x.ty.is_nullable() {
-                    self.error(
-                        codes::TYPE_MISMATCH,
-                        format!("a value of type `{}` is never `null`", x.ty),
-                        span,
-                    );
-                    return error_expr(span);
-                }
-                return self.null_compare(x, op == ast::BinaryOp::Eq, span);
+            if let Some((other, lit)) = literal {
+                return self.nullish_compare(ctx, other, lit, op, span);
             }
         }
+        let loose = op != op.strict();
+        let op = op.strict();
         if op == ast::BinaryOp::In {
             let key = self.check_expr_coerce(ctx, lhs, Ty::Str);
             let dict = self.check_expr(ctx, rhs, None);
@@ -1516,6 +1641,10 @@ impl Checker<'_> {
             );
         }
         let (l, r) = self.check_pair(ctx, lhs, rhs, expected);
+        if loose && l.ty.is_nullable() && r.ty.is_nullable() {
+            return self.loose_eq(ctx, l, r, op == ast::BinaryOp::Eq, span);
+        }
+        // Otherwise `==` is `===` (no conversions, design doc 3.4).
         let (l, r) = if l.ty == Ty::Str || r.ty == Ty::Str {
             (l, r)
         } else {
@@ -1677,7 +1806,7 @@ impl Checker<'_> {
         self.diags.push(d);
     }
 
-    /// `dict[key]` as `T | null`.
+    /// `dict[key]` as `T | undefined`.
     fn dict_get(&mut self, dict: hir::Expr, key: hir::Expr, value: Ty, span: Span) -> hir::Expr {
         self.perf(codes::PERF_DICT, "dictionary lookup".into(), span, "");
         mk(
@@ -1685,7 +1814,7 @@ impl Checker<'_> {
                 dict: Box::new(dict),
                 key: Box::new(key),
             },
-            Ty::union([value, Ty::Null]),
+            Ty::union([value, Ty::Undefined]),
             span,
         )
     }
@@ -1808,7 +1937,7 @@ impl Checker<'_> {
                 || self.class_index(t).is_some()
                 || t.is_structural()
         };
-        if t == Ty::Null || simple(t) {
+        if t.is_nullish() || simple(t) {
             return true;
         }
         if let Some(e) = t.elem() {
@@ -1821,6 +1950,50 @@ impl Checker<'_> {
     }
 
     /// A binary operator with an `any` operand (design doc 1.2.2, P2).
+    /// `l == r` (`l != r` when `!equal`) on values that may both be `null`
+    /// or `undefined`: `(#a == null) ? (#b == null) : #a === #b`.
+    fn loose_eq(
+        &mut self,
+        ctx: &mut FnCtx,
+        l: hir::Expr,
+        r: hir::Expr,
+        equal: bool,
+        span: Span,
+    ) -> hir::Expr {
+        let mut stmts = Vec::new();
+        let a = self.temp(ctx, l, &mut stmts);
+        let b = self.temp(ctx, r, &mut stmts);
+        let a_nullish = self.null_compare(a.clone(), hir::TypeTest::Nullish, true, span);
+        let b_nullish = self.null_compare(b.clone(), hir::TypeTest::Nullish, equal, span);
+        let (a, b) = (self.coerce(a, Ty::Any), self.coerce(b, Ty::Any));
+        let strict = mk(
+            ExprKind::ValueEq {
+                lhs: Box::new(a),
+                rhs: Box::new(b),
+                equal,
+            },
+            Ty::Bool,
+            span,
+        );
+        let value = mk(
+            ExprKind::Cond {
+                cond: Box::new(a_nullish),
+                then: Box::new(b_nullish),
+                else_: Box::new(strict),
+            },
+            Ty::Bool,
+            span,
+        );
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            Ty::Bool,
+            span,
+        )
+    }
+
     fn dynamic_binary(
         &mut self,
         op: ast::BinaryOp,
@@ -1966,9 +2139,7 @@ impl Checker<'_> {
 
     /// Resolves an assignable name.
     fn place(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> Option<(Place, Ty)> {
-        if let ast::ExprKind::Index { optional: true, .. }
-        | ast::ExprKind::Member { optional: true, .. } = &target.kind
-        {
+        if let ast::ExprKind::Chain(_) = &target.kind {
             self.error(
                 codes::INVALID_TARGET,
                 "an optional chain cannot be assigned to",
@@ -2221,7 +2392,7 @@ impl Checker<'_> {
             return error_expr(span);
         };
         let Some(op) = op else {
-            let v = self.check_expr(ctx, value, Some(ty));
+            let v = self.check_expr_for(ctx, value, ty);
             let vt = v.ty;
             let value = self.coerce(v, ty);
             let key = match &place {
@@ -2430,6 +2601,92 @@ impl Checker<'_> {
     }
 
     /// `obj.method(args)` for a checked receiver.
+    /// `array.pop()`: the last element, or `undefined` when the array is
+    /// empty (`(#a = array, #a.length > 0 ? #a.pop() : undefined)`).
+    fn optional_pop(&mut self, ctx: &mut FnCtx, array: hir::Expr, span: Span) -> hir::Expr {
+        let elem = array.ty.elem().expect("array type");
+        let ty = Ty::union([elem, Ty::Undefined]);
+        let mut stmts = Vec::new();
+        let a = self.temp(ctx, array, &mut stmts);
+        let len = mk(ExprKind::ArrayLen(Box::new(a.clone())), Ty::I32, span);
+        let nonempty = mk(
+            ExprKind::Compare {
+                op: CmpOp::Gt,
+                lhs: Box::new(len),
+                rhs: Box::new(mk(ExprKind::Const(Const::I32(0)), Ty::I32, span)),
+            },
+            Ty::Bool,
+            span,
+        );
+        let last = mk(ExprKind::ArrayPop(Box::new(a)), elem, span);
+        let last = self.coerce(last, ty);
+        let value = mk(
+            ExprKind::Cond {
+                cond: Box::new(nonempty),
+                then: Box::new(last),
+                else_: Box::new(mk(ExprKind::Const(Const::Undefined), ty, span)),
+            },
+            ty,
+            span,
+        );
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        )
+    }
+
+    /// `object.pop()` under `!`: on an array, the last element without
+    /// boxing (an empty array is a `TypeError`, as `!` on `undefined`);
+    /// otherwise the ordinary method call, as `Err`. `None` when `e` is not
+    /// such a call (nothing is checked then).
+    fn pop_non_null(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+    ) -> Option<Result<hir::Expr, hir::Expr>> {
+        let ast::ExprKind::Call {
+            callee,
+            type_args,
+            args,
+            optional: false,
+        } = &e.kind
+        else {
+            return None;
+        };
+        let ast::ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = &callee.kind
+        else {
+            return None;
+        };
+        if property.name != "pop" || !args.is_empty() || !type_args.is_empty() {
+            return None;
+        }
+        // `super.pop()` and static methods are resolved by name.
+        let by_name = match &object.kind {
+            ast::ExprKind::Super => true,
+            ast::ExprKind::Ident(id) => !matches!(
+                self.lookup(ctx, &id.name),
+                Some(Binding::Local { .. } | Binding::Global { .. })
+            ),
+            _ => false,
+        };
+        if by_name {
+            return None;
+        }
+        let obj = self.check_expr(ctx, object, None);
+        Some(match obj.ty.elem() {
+            Some(elem) => Ok(mk(ExprKind::ArrayPop(Box::new(obj)), elem, e.span)),
+            None => Err(self.method_call_on(ctx, obj, property, &[], &[], e.span)),
+        })
+    }
+
     pub(crate) fn method_call_on(
         &mut self,
         ctx: &mut FnCtx,
@@ -2465,7 +2722,11 @@ impl Checker<'_> {
             self.diags.push(
                 Diagnostic::error(
                     codes::TYPE_MISMATCH,
-                    format!("the value may be `null` (its type is `{}`)", obj.ty),
+                    format!(
+                        "the value may be `{}` (its type is `{}`)",
+                        obj.ty.nullish_part(),
+                        obj.ty
+                    ),
                 )
                 .with_span(obj.span)
                 .with_help("check it first, or use `?.` or `!`"),
@@ -2522,7 +2783,7 @@ impl Checker<'_> {
                     if !args.is_empty() {
                         self.error(codes::ARG_COUNT, "`pop` takes no arguments", span);
                     }
-                    return mk(ExprKind::ArrayPop(Box::new(obj)), elem, span);
+                    return self.optional_pop(ctx, obj, span);
                 }
                 _ => {}
             }
@@ -2562,18 +2823,9 @@ impl Checker<'_> {
             }
         }
         if let ast::ExprKind::Member {
-            object,
-            property,
-            optional,
+            object, property, ..
         } = &callee.kind
         {
-            if *optional {
-                // `obj?.m(args)`
-                let obj = self.check_expr(ctx, object, None);
-                return self.optional_access(ctx, obj, span, |this, ctx, o| {
-                    this.method_call_on(ctx, o, property, type_args, args, span)
-                });
-            }
             if let Some(e) = self.std_call(ctx, object, property, args, span) {
                 return e;
             }
@@ -2685,7 +2937,7 @@ impl Checker<'_> {
             .collect();
         if optional_tail {
             for &t in &params[args.len()..] {
-                out.push(mk(ExprKind::Const(hir::Const::Null), t, span));
+                out.push(mk(ExprKind::Const(hir::Const::Undefined), t, span));
             }
         }
         out
@@ -3432,14 +3684,5 @@ impl Checker<'_> {
         let mut all: Vec<hir::Expr> = this.into_iter().collect();
         all.extend(rest);
         mk(ExprKind::Call { func, args: all }, ret, span)
-    }
-}
-
-/// `null` or `undefined` in source.
-fn is_null(e: &ast::Expr) -> bool {
-    match &e.kind {
-        ast::ExprKind::Null => true,
-        ast::ExprKind::Ident(id) => id.name == "undefined",
-        _ => false,
     }
 }

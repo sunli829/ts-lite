@@ -446,7 +446,7 @@ impl Checker<'_> {
                 Some(t) => {
                     let t = self.resolve_type(t);
                     if f.optional {
-                        Ty::union([t, Ty::Null])
+                        Ty::union([t, Ty::Undefined])
                     } else {
                         t
                     }

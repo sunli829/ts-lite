@@ -3,12 +3,12 @@
 // `Symbol()` creates a distinct value; equality is identity.
 
 class __symbol {
-  constructor(readonly description: string | null) {}
+  constructor(readonly description: string | undefined) {}
   toString(): string {
     return "Symbol(" + (this.description ?? "") + ")";
   }
 }
 
 function Symbol(description?: string): __symbol {
-  return new __symbol(description ?? null);
+  return new __symbol(description);
 }
