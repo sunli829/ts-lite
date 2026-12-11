@@ -200,6 +200,52 @@ impl Vm {
         self.machine.is_some()
     }
 
+    /// Whether a Rust host module with `name` is already registered.
+    pub fn has_module(&self, name: &str) -> bool {
+        self.modules.iter().any(|m| m == name)
+    }
+
+    /// Whether a virtual TypeScript module with `name` is already registered.
+    pub fn has_ts_module(&self, name: &str) -> bool {
+        (0..self.sources.len())
+            .any(|i| self.sources.file(tsl_diagnostics::FileId(i as u32)).name == name)
+    }
+
+    /// Registers a virtual TypeScript module (such as `"node:buffer"` or
+    /// `"node:fs"`) that scripts can import by bare specifier. For names
+    /// starting with `"node:"`, the bare name without `"node:"` resolves to
+    /// the same module automatically. Unimported modules are never parsed or
+    /// compiled.
+    pub fn register_ts_module(
+        &mut self,
+        name: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Result<()> {
+        if self.machine.is_some() {
+            return Err(Error::State(
+                "TypeScript modules must be registered before loading a module".into(),
+            ));
+        }
+        let name = name.into();
+        if self.has_ts_module(&name) {
+            return Err(Error::State(format!(
+                "TypeScript module `{name}` is already registered"
+            )));
+        }
+        self.sources.add(name, source);
+        Ok(())
+    }
+
+    /// Mutable access to the VM's source map (for tools like `tsl check`).
+    pub fn sources_mut(&mut self) -> &mut SourceMap {
+        &mut self.sources
+    }
+
+    /// The registered host signatures (for tools like `tsl check`).
+    pub fn host_sigs(&self) -> &[HostSig] {
+        &self.host_sigs
+    }
+
     /// Registers a module of host functions that TypeScript code can import.
     pub fn register_module(&mut self, module: HostModule) -> Result<()> {
         if self.machine.is_some() {

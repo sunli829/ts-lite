@@ -133,11 +133,13 @@ fn parse_with_prelude(
         loaded: Vec::new(),
         modules: Vec::new(),
         files: vec![file],
+        virtual_files: Vec::new(),
     };
     let root = sources.file(file).name.clone();
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
     let mut merged = prelude_module;
     merged.prelude_files.push(prelude);
+    merged.prelude_files.extend(loader.virtual_files);
     let mut extra = Vec::new();
     let parts: [OptionalPrelude; 6] = [
         (|_| true, PRELUDE_ARRAY_NAME, PRELUDE_ARRAY),
@@ -185,6 +187,9 @@ struct Loader {
     modules: Vec<tsl_syntax::ast::Module>,
     /// The files of the program (the root first).
     files: Vec<FileId>,
+    /// Virtual standard-library modules loaded via bare specifiers (treated as
+    /// prelude files for diagnostic mapping).
+    virtual_files: Vec<FileId>,
 }
 
 impl Loader {
@@ -204,10 +209,25 @@ impl Loader {
                 },
                 _ => continue,
             };
-            if !(source.starts_with("./") || source.starts_with("../")) {
+            let (target, is_virtual) = if source.starts_with("./") || source.starts_with("../") {
+                (resolve_path(path, source), false)
+            } else if !source.starts_with("host:") {
+                let found = (0..sources.len())
+                    .map(|i| FileId(i as u32))
+                    .find(|f| sources.file(*f).name == source)
+                    .or_else(|| {
+                        let prefixed = format!("node:{source}");
+                        (0..sources.len())
+                            .map(|i| FileId(i as u32))
+                            .find(|f| sources.file(*f).name == prefixed)
+                    });
+                match found {
+                    Some(f) => (sources.file(f).name.clone(), true),
+                    None => continue,
+                }
+            } else {
                 continue;
-            }
-            let target = resolve_path(path, source);
+            };
             if let Some((_, ns)) = self.loaded.iter().find(|(p, _)| *p == target) {
                 *module_ns = Some(ns.clone());
                 continue;
@@ -224,6 +244,9 @@ impl Loader {
                 },
             };
             self.files.push(file);
+            if is_virtual {
+                self.virtual_files.push(file);
+            }
             let ns = format!("#m{}", self.loaded.len() + 1);
             self.loaded.push((target.clone(), ns.clone()));
             *module_ns = Some(ns.clone());

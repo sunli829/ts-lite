@@ -2168,10 +2168,20 @@ fn instance_of(prog: &Program, obj: Raw, first_class: u32, n_classes: u32, class
     if t < first_class || t >= first_class + n_classes {
         return false;
     }
+    let target_name = &prog.classes[class as usize].name;
+    let target_is_generic_base = !target_name.contains('<');
     let mut c = Some(t - first_class);
     while let Some(k) = c {
         if k == class {
             return true;
+        }
+        if target_is_generic_base {
+            let kname = &prog.classes[k as usize].name;
+            if let Some((base, _)) = kname.split_once('<') {
+                if base == target_name {
+                    return true;
+                }
+            }
         }
         c = prog.classes[k as usize].parent;
     }

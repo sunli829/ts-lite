@@ -45,6 +45,16 @@ impl Checker<'_> {
             }
             ns = ns.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
         }
+        if let Some(rest) = name.strip_prefix("#host#") {
+            if let Some((idx_str, member)) = rest.split_once('.') {
+                if !member.contains('.') {
+                    if let Ok(i) = idx_str.parse::<usize>() {
+                        return self.host_member_in(&self.host_namespaces[i], member);
+                    }
+                }
+            }
+            return None;
+        }
         if let Some((head, tail)) = name.split_once('.') {
             // `#mK.prop` from outside `#mK` (produced by `ns_rewrite`)
             // resolves against module exports first (aliases, re-exports,
@@ -138,7 +148,7 @@ impl Checker<'_> {
         match &e.kind {
             ast::ExprKind::Ident(id) => match self.lookup(ctx, &id.name)? {
                 Binding::Namespace(i) => Some(self.module.namespaces[i].clone()),
-                Binding::HostNamespace(_) => Some(id.name.clone()),
+                Binding::HostNamespace(i) => Some(format!("#host#{i}")),
                 _ => None,
             },
             ast::ExprKind::Member {
@@ -149,7 +159,7 @@ impl Checker<'_> {
                 let outer = self.ns_path(ctx, object)?;
                 match self.resolve_export(&outer, &property.name) {
                     Some(Binding::Namespace(i)) => Some(self.module.namespaces[i].clone()),
-                    Some(Binding::HostNamespace(_)) => Some(format!("{outer}.{}", property.name)),
+                    Some(Binding::HostNamespace(i)) => Some(format!("#host#{i}")),
                     _ => None,
                 }
             }

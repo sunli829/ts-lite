@@ -169,8 +169,13 @@ impl Checker<'_> {
                 continue;
             };
             self.accessor_names.insert(name.to_string());
-            let clash = c.fields.iter().any(|f| f.name.name == name)
-                || c.methods.iter().any(|o| o.name.name == name);
+            let clash = c
+                .fields
+                .iter()
+                .any(|f| f.is_static == m.is_static && f.name.name == name)
+                || c.methods
+                    .iter()
+                    .any(|o| o.is_static == m.is_static && o.name.name == name);
             if clash {
                 self.error(
                     codes::DUPLICATE,
@@ -509,7 +514,16 @@ impl Checker<'_> {
         // Methods.
         let mut method_names: HashMap<String, Span> = HashMap::new();
         for (mi, m) in decl.methods.iter().enumerate() {
-            if method_names
+            if m.is_static {
+                if !own_statics.insert(m.name.name.clone()) {
+                    self.error(
+                        codes::DUPLICATE,
+                        format!("static member `{}` is declared more than once", m.name.name),
+                        m.name.span,
+                    );
+                    continue;
+                }
+            } else if method_names
                 .insert(m.name.name.clone(), m.name.span)
                 .is_some()
                 || seen.contains_key(&m.name.name)

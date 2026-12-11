@@ -1019,9 +1019,19 @@ impl<'a> Checker<'a> {
             );
             return;
         }
+        let qualify = |local: &ast::Ident| ast::Ident {
+            name: if d.ns.is_empty() {
+                local.name.clone()
+            } else {
+                format!("{}.{}", d.ns, local.name)
+            },
+            span: local.span,
+        };
         if let Some(ns_local) = &d.namespace {
             let idx = self.host_ns_id(&d.source);
-            self.declare_module_name(ns_local, Binding::HostNamespace(idx));
+            let q = qualify(ns_local);
+            self.imported_locals.insert(q.name.clone());
+            self.declare_module_name(&q, Binding::HostNamespace(idx));
         }
         if let Some(def_local) = &d.default {
             let found = self
@@ -1039,7 +1049,9 @@ impl<'a> Checker<'a> {
                 }
                 None => Binding::HostNamespace(self.host_ns_id(&d.source)),
             };
-            self.declare_module_name(def_local, binding);
+            let q = qualify(def_local);
+            self.imported_locals.insert(q.name.clone());
+            self.declare_module_name(&q, binding);
         }
         for n in &d.names {
             let found = self
@@ -1054,7 +1066,9 @@ impl<'a> Checker<'a> {
                     } else {
                         Binding::Host(id)
                     };
-                    self.declare_module_name(&n.local, binding)
+                    let q = qualify(&n.local);
+                    self.imported_locals.insert(q.name.clone());
+                    self.declare_module_name(&q, binding)
                 }
                 None => self.error(
                     codes::NO_EXPORT,

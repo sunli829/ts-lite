@@ -320,6 +320,12 @@ pub(crate) unsafe fn dyn_get(
         }
         ValueKind::Object(t) if t >= first_class && t - first_class < prog.classes.len() as u32 => {
             let class = &prog.classes[(t - first_class) as usize];
+            if let Some(rest) = class.name.strip_prefix("#class:") {
+                if name == "name" {
+                    let short = rest.rsplit('.').next().unwrap_or(rest);
+                    return Ok(heap.alloc_str(short));
+                }
+            }
             let Some(i) = class_field(heap, class, t, name, ic) else {
                 return Ok(0);
             };

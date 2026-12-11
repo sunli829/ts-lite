@@ -1206,6 +1206,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsl-std-core"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+]
+
+[[package]]
 name = "tsl-syntax"
 version = "0.1.0"
 dependencies = [
