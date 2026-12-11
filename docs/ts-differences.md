@@ -2,7 +2,7 @@
 
 本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：兼容性阶段 C7b 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
+- **当前状态**：兼容性阶段 C7c 完成后（对照基准：官方 tsc `--strict` 编译后由 node 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 
@@ -31,7 +31,7 @@
 | 类别 | 尚未实现 |
 |------|----------|
 | 声明 | 在声明之前使用 `var` 变量（提升）；`declare enum`、`declare namespace`；数字与字符串混合的枚举；把枚举或命名空间本身当作值（数字枚举的反向映射 `E[n]` 除外，C5b 起支持）；成员值不是小的非负整数的枚举的反向映射；命名空间内的 `import`；`const X = class { ... }` 以外的类表达式；从宿主模块的默认导入与命名空间导入；非相对路径（包名）的 TS 导入；`export ... from` 再导出；`export default` 匿名值；`export { a as b }` 改名导出；`export default` 匿名值 |
-| 函数 | 默认值之后的必选参数；数组（非元组）展开到非剩余参数（TS 同样报错，`Math.max(...xs)` / `Math.min(...xs)` 除外）；泛型箭头函数；生成器函数表达式与嵌套的生成器函数；`next(v)` 传入的值、生成器的返回值（`return v`）；`async` 生成器；`then` 回调返回 `Promise` 时的展开；方法重载、嵌套函数的重载、泛型或带剩余 / 默认参数的重载签名 |
+| 函数 | 默认值之后的必选参数；数组（非元组）展开到非剩余参数（TS 同样报错，`Math.max(...xs)` / `Math.min(...xs)` 除外）；泛型箭头函数；`then` 回调返回 `Promise` 时的展开；方法重载、嵌套函数的重载、泛型或带剩余 / 默认参数的重载签名 |
 | 类 | 与其他成员混合的索引签名（只含 `[k: string]: T` 的接口即字典 `Record<string, T>`）；把泛型方法当作值；用 getter / setter 实现接口或对象类型中的属性（实现类需要同名字段）；用方法实现接口中的可选方法 `f?(): R`（实现类需要函数类型的字段）；类型为接口或对象类型的对象字面量中的 getter / setter（类型由推断得出时支持）；函数内的类使用被重新赋值的外层变量（只用不被重新赋值的变量时支持）；标签模板的 `strings.raw` |
 | 类型 | `any` 转为函数类型，经 `any` 给类实例新增属性、对非 `any` 对象使用 `delete`、对字符串下标、写引用元素的数组（M4 中逐步实现）；可选元素、剩余元素与空元组，元组的下标赋值；`typeof` 类（类作为值）；条件类型中的 `infer`；映射类型的键重映射（`as`）与非字面量键；含方法的类型或类的交叉；`Uppercase` 等字符串工具类型 |
 | 表达式 | 解构字典或 `any` 的剩余属性、计算属性名的模式；展开字典或 `any` 到对象字面量；参数中的展开只支持作为剩余参数的唯一实参；对 `any` 与数组的 `for...in`；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in`；对象字面量中字符串、数字字面量以外的计算属性名；数字字面量键的读取（`o[1]`）；`new` 非类名（或 `N.C`）的表达式 |
@@ -132,11 +132,12 @@
 
 ### 3.4b 生成器
 
-| 场景 | JS 的行为 | ts-lite 的行为 |
-|------|-----------|----------------|
-| 结束后 `next()` 的 `value` | `undefined` | 最后一次产出的值（`done` 为 `true`） |
-| `yield` 表达式的值（C7b 起可作表达式） | `next(v)` 传入的值，类型为 `any`（`Generator<T>` 的 `TNext` 缺省为 `any`） | 总是 `undefined`，类型为 `undefined`（不支持 `next(v)` 传值）；`const x: number = yield 1` 是编译错误 |
-| `Generator`、`IteratorResult` | 内置类型 | 前导库中的类与接口；用户代码不能再声明同名的类型 |
+| 场景 | JS / TS 的行为 | ts-lite 的行为 |
+|------|----------------|----------------|
+| 结束后再次调用 `next()` 的 `value` | 结束那一次为返回值 `v`，之后再调 `next()` 总是 `undefined`（TS 类型仍为 `TReturn`） | `TReturn` 为 `void` 时结束与之后再调均为 `undefined`（同 JS）；`TReturn` 非 `void` 时（如 `Generator<number, string>`），结束那一次为返回值 `v`，之后再调仍返回 `v`，以保证 `value` 始终符合静态类型 `TReturn` |
+| `yield` 表达式的值与 `TNext`（C7c 起支持 `next(v)`） | `Generator<T, TReturn, TNext>` / `AsyncGenerator<...>` 的 `TNext` 缺省为 `any` / `unknown`；恢复时省略 `next()` 实参得到 `undefined` | `TNext` 缺省为 `undefined`（如实描述类型，未写出 `TNext` 时 `yield` 类型为 `undefined`，`const x: number = yield 1` 编译报错）；显式写出 `TNext` 且不含 `undefined` 时，恢复处省略 `next()` 实参抛 `TypeError` |
+| `Generator`、`AsyncGenerator`、`IteratorResult` | 内置类型；`IteratorResult<T, TReturn = any>` | 前导库中的类、接口与类型别名（`IteratorYieldResult` / `IteratorReturnResult` 的可辨识联合）；用户代码不能再声明同名的类型；`IteratorResult` 的 `TReturn` 缺省为 `undefined` |
+| `Generator.prototype.return()` / `throw()` | 支持从外部提前结束或向生成器抛入异常 | 尚未实现（生成器体内的 `return v` 已支持） |
 
 ### 3.4c 异步
 

@@ -542,6 +542,7 @@ impl Checker<'_> {
             body,
             is_arrow: true,
             is_async: false,
+            is_generator: false,
             span,
         };
         let value = self.check_lambda_with(ctx, &lam, Some(want), Some(want_ret));
@@ -1022,6 +1023,10 @@ impl Checker<'_> {
                             return e;
                         }
                         return error_expr(span);
+                    }
+                    if let Some(plan) = self.find_union_disc_field(obj.ty, &shared, &property.name)
+                    {
+                        return self.union_disc_field_read(ctx, obj, common, plan, property, span);
                     }
                 }
                 let obj = match self.match_info_read(ctx, obj, property, span) {
@@ -3125,6 +3130,7 @@ impl Checker<'_> {
                                 body: ast::LambdaBody::Expr(Box::new(pair)),
                                 is_arrow: true,
                                 is_async: false,
+                                is_generator: false,
                                 span: sp,
                             })));
                             let start = ex(ast::ExprKind::Number {
@@ -4218,6 +4224,148 @@ impl Checker<'_> {
         let mut all: Vec<hir::Expr> = this.into_iter().collect();
         all.extend(rest);
         mk(ExprKind::Call { func, args: all }, ret, span)
+    }
+
+    /// When every member of a discriminated union `ty` has property `prop`
+    /// (with differing types), finds a common discriminant field that
+    /// separates the members: `(disc_name, disc_ty, result_ty, [(member,
+    /// disc_values)])`.
+    #[allow(clippy::type_complexity)]
+    fn find_union_disc_field(
+        &mut self,
+        ty: Ty,
+        shared: &[(String, Ty)],
+        prop: &str,
+    ) -> Option<(String, Ty, Ty, Vec<(Ty, Vec<hir::Const>)>)> {
+        let members = ty.members();
+        if members.len() < 2 {
+            return None;
+        }
+        let mut field_tys = Vec::with_capacity(members.len());
+        for &m in &members {
+            let fields = self.fields_of(m)?;
+            let (_, ft) = fields.into_iter().find(|(n, _)| n == prop)?;
+            field_tys.push(ft);
+        }
+        for (disc_name, disc_ty) in shared {
+            let mut per_member = Vec::with_capacity(members.len());
+            let mut seen: Vec<hir::Const> = Vec::new();
+            let mut ok = true;
+            for &m in &members {
+                let Some(vs) = self.discriminants.get(&(m, disc_name.clone())) else {
+                    ok = false;
+                    break;
+                };
+                if vs.is_empty() || vs.iter().any(|v| seen.contains(v)) {
+                    ok = false;
+                    break;
+                }
+                seen.extend(vs.iter().cloned());
+                per_member.push((m, vs.clone()));
+            }
+            if ok {
+                let result_ty = Ty::union(field_tys);
+                return Some((disc_name.clone(), *disc_ty, result_ty, per_member));
+            }
+        }
+        None
+    }
+
+    /// Reads a property present on every member of a discriminated union
+    /// with different types by dispatching on the discriminant field.
+    #[allow(clippy::type_complexity)]
+    fn union_disc_field_read(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        common: Ty,
+        plan: (String, Ty, Ty, Vec<(Ty, Vec<hir::Const>)>),
+        property: &ast::Ident,
+        span: Span,
+    ) -> hir::Expr {
+        let (disc_name, disc_ty, result_ty, members) = plan;
+        let obj_ty = obj.ty;
+        let u = ctx.add_local("#u", obj_ty);
+        let let_u = hir::Stmt::Let {
+            local: u,
+            init: obj,
+        };
+        let load_u = || mk(ExprKind::Load(hir::Place::Local(u)), obj_ty, span);
+        let disc_ident = ast::Ident {
+            name: disc_name,
+            span,
+        };
+        let narrowed_common = self.narrow_expr(load_u(), common);
+        let Some(d_expr) = self.iface_field_read(narrowed_common, &disc_ident, span) else {
+            return error_expr(span);
+        };
+        let d = ctx.add_local("#d", disc_ty);
+        let let_d = hir::Stmt::Let {
+            local: d,
+            init: d_expr,
+        };
+        let mut acc: Option<hir::Expr> = None;
+        for (m, vs) in members.into_iter().rev() {
+            let narrowed = self.narrow_expr(load_u(), m);
+            let val = if let Some(c) = self.class_index(m) {
+                self.field_read(ctx, narrowed, c, property, span)
+            } else if let Some(e) = self.iface_field_read(narrowed, property, span) {
+                e
+            } else {
+                return error_expr(span);
+            };
+            let branch = self.coerce(val, result_ty);
+            acc = Some(match acc {
+                None => branch,
+                Some(else_) => {
+                    let mut cond: Option<hir::Expr> = None;
+                    for v in vs {
+                        let cmp = mk(
+                            ExprKind::Compare {
+                                op: hir::CmpOp::Eq,
+                                lhs: Box::new(mk(
+                                    ExprKind::Load(hir::Place::Local(d)),
+                                    disc_ty,
+                                    span,
+                                )),
+                                rhs: Box::new(mk(ExprKind::Const(v), disc_ty, span)),
+                            },
+                            Ty::Bool,
+                            span,
+                        );
+                        cond = Some(match cond {
+                            None => cmp,
+                            Some(prev) => mk(
+                                ExprKind::Logical {
+                                    and: false,
+                                    lhs: Box::new(prev),
+                                    rhs: Box::new(cmp),
+                                },
+                                Ty::Bool,
+                                span,
+                            ),
+                        });
+                    }
+                    mk(
+                        ExprKind::Cond {
+                            cond: Box::new(cond.expect("non-empty discriminants")),
+                            then: Box::new(branch),
+                            else_: Box::new(else_),
+                        },
+                        result_ty,
+                        span,
+                    )
+                }
+            });
+        }
+        mk(
+            ExprKind::Seq {
+                stmts: vec![let_u, let_d],
+                value: Box::new(acc.expect("non-empty members")),
+            },
+            result_ty,
+            span,
+        )
     }
 }
 

@@ -1,0 +1,35 @@
+console.log: [ 0, 10, 20, 30 ]
+console.log: [ 5, 6 ]
+console.log: [ 'x', 'y' ]
+console.log: [ 4, 3, 2, 1 ]
+console.log: [
+  0,  5, 10, 1,
+  6, 10, 15
+]
+console.log: [ 100, 101, 102 ]
+console.log: { value: 0, done: false }
+console.log: { value: 10, done: false }
+console.log: { value: 'total=35', done: true }
+console.log: { value: 'first', done: false }
+console.log: { value: 'second', done: false }
+console.log: { value: 37, done: true }
+console.log: opt: 42 undefined undefined
+console.log: null: null 9
+console.log: yielded: 1
+console.log: yielded: 2
+console.log: returned: finished
+console.log: direct: 1 2 finished
+console.log: { value: 7, done: false }
+console.log: { value: undefined, done: true }
+console.log: { value: undefined, done: true }
+console.log: { value: 'in-try', done: false }
+console.log: { value: 'in-finally', done: false }
+console.log: { value: 99, done: true }
+console.log: { value: 'need-x', done: false }
+console.log: { value: 'need-y', done: false }
+console.log: { value: 'got-10', done: false }
+console.log: { value: 'done:10', done: true }
+console.log: [ 1, undefined, 2 ]
+console.log: { value: 1, done: false }
+console.log: caught: kaput
+console.log: { value: undefined, done: true }

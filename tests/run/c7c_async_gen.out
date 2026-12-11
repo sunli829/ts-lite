@@ -1,0 +1,23 @@
+console.log: basic: [ 0, 2, 4, 6 ]
+console.log: next-ret: { value: 10, done: false } { value: 15, done: false } { value: 'sum=35', done: true }
+console.log: forms: [ 'e1', 'e2' ] [ 42, 0, 1, 2 ] [ 1, 2, 3 ] [ 0, 10, 20 ] [ 'm0', 'm1' ]
+console.log: sync-for-await: [ 1, 2, 3 ] [ 10, 30 ] [ 100, 200 ] [ 'a1' ]
+console.log: ys1: { value: 'ax', done: false }
+console.log: ys2: { value: 'ay', done: false }
+console.log: ys3: { value: 'res:25', done: true }
+console.log: ym1: { value: 's1', done: false }
+console.log: ym2: { value: 'arr1', done: false }
+console.log: ym3: { value: 'arr2', done: false }
+console.log: ym4: { value: 'sync-done', done: true }
+console.log: err-flow: [ 'before', 'caught:inner-err', 'finally' ]
+console.log: ua1: { value: 1, done: false }
+console.log: ua-caught: async-boom
+console.log: ua-after: { value: undefined, done: true }
+console.log: q:created
+console.log: q:start
+console.log: q:after1
+console.log: q:after2
+console.log: q:middle
+console.log: q:results [ { value: 1, done: false }, { value: 'end', done: true } ]
+console.log: capture: [ 0, 11, 22 ]
+console.log: top-for-await: [ 0, 2, 4 ]

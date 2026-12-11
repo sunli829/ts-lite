@@ -1003,6 +1003,7 @@ impl Checker<'_> {
                     body: ast::LambdaBody::Expr(Box::new(array(values))),
                     is_arrow: true,
                     is_async: false,
+                    is_generator: false,
                     span,
                 })),
                 span,
@@ -1237,6 +1238,7 @@ impl Checker<'_> {
                                     ))),
                                     is_arrow: true,
                                     is_async: false,
+                                    is_generator: false,
                                     span,
                                 }))),
                             };
@@ -1666,6 +1668,7 @@ fn identity_lambda(ty: Ty, span: Span) -> ast::Expr {
             body: ast::LambdaBody::Expr(Box::new(name_expr("#v", span))),
             is_arrow: true,
             is_async: false,
+            is_generator: false,
             span,
         })),
         span,

@@ -17,3 +17,43 @@ error[TSL2001]: `yield*` needs an array or generator of `number`, found `string[
   |
 6 |   yield* ["a"];
   |          ^^^^^
+
+error[TSL1008]: a generator function needs a return type annotation
+ --> generators.ts:8:12
+  |
+8 | const g1 = function* () {
+  |            ^^^^^^^^^^^^^^
+  |
+  = help: write the type of the values it yields, e.g. `: Generator<number>`
+
+error[TSL1008]: an `async` generator function needs a return type annotation
+  --> generators.ts:11:12
+   |
+11 | const g2 = async function* () {
+   |            ^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: write the type of the values it yields, e.g. `: AsyncGenerator<number>`
+
+error[TSL2001]: expected `undefined`, found `number`
+  --> generators.ts:16:10
+   |
+16 |   return 42;
+   |          ^^
+
+error[TSL2008]: function `missingRet` must return a value of type `string` on every path
+  --> generators.ts:18:11
+   |
+18 | function* missingRet(): Generator<number, string> {
+   |           ^^^^^^^^^^
+
+error[TSL2001]: `yield*` target expects `next()` values of type `number`, but this generator receives `undefined`
+  --> generators.ts:26:10
+   |
+26 |   yield* wantNext();
+   |          ^^^^^^^^^^
+
+error[TSL2013]: a value of type `number` cannot be iterated with `for await...of`
+  --> generators.ts:29:25
+   |
+29 |   for await (const x of 42) {
+   |                         ^^

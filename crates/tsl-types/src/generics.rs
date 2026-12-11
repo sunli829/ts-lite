@@ -658,9 +658,12 @@ impl Checker<'_> {
     ) -> Option<usize> {
         let decl = self.class_decl(template).clone();
         let mut args = self.with_defaults(&decl.type_params, args, &[]);
-        // `Promise<void>` holds `undefined` (fields and parameters cannot
-        // be `void`).
-        if decl.name.name == "Promise" {
+        // `Promise<void>`, `Generator<T, void>` and `AsyncGenerator<T, void>`
+        // hold `undefined` (fields and parameters cannot be `void`).
+        if matches!(
+            decl.name.name.as_str(),
+            "Promise" | "Generator" | "AsyncGenerator" | "__AsyncGenReq"
+        ) {
             for a in &mut args {
                 if *a == Ty::Void {
                     *a = Ty::Undefined;
@@ -797,11 +800,21 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<Ty> {
         let params = self.ifaces[template].type_params.clone();
-        let args = self.with_defaults(&params, args, &[]);
+        let mut args = self.with_defaults(&params, args, &[]);
+        let base = self.ifaces[template].name.clone();
+        if matches!(
+            base.as_str(),
+            "IteratorYieldResult" | "IteratorReturnResult"
+        ) {
+            for a in &mut args {
+                if *a == Ty::Void {
+                    *a = Ty::Undefined;
+                }
+            }
+        }
         if let Some(&t) = self.iface_instances.get(&(template, args.clone())) {
             return Some(t);
         }
-        let base = self.ifaces[template].name.clone();
         let env = self.type_arguments(&params, &args, &base, span)?;
         let name = format!("{base}<{}>", type_list(&args));
         let ty = Ty::new_interface(&name);
@@ -839,7 +852,14 @@ impl Checker<'_> {
         else {
             unreachable!()
         };
-        let args = self.with_defaults(type_params, args, &[]);
+        let mut args = self.with_defaults(type_params, args, &[]);
+        if name.name == "IteratorResult" {
+            for a in &mut args {
+                if *a == Ty::Void {
+                    *a = Ty::Undefined;
+                }
+            }
+        }
         if let Some(&t) = self.alias_instances.get(&(item, args.clone())) {
             return Some(t);
         }

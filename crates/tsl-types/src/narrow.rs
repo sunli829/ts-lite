@@ -439,6 +439,37 @@ impl Checker<'_> {
                 (vec![(key.clone(), t)], vec![(key, f)])
             }
             E::Ident(_) | E::Member { .. } => {
+                // `if (x.done)` / `if (!x.done)` on a boolean-discriminated
+                // union.
+                if let E::Member {
+                    object,
+                    property,
+                    optional: false,
+                } = &cond.kind
+                {
+                    if let Some((key, ty)) = self.path_of(ctx, object) {
+                        if ty.is_union() {
+                            let yes = self.discriminate(
+                                ty,
+                                &property.name,
+                                &hir::Const::Bool(true),
+                                true,
+                            );
+                            let no = self.discriminate(
+                                ty,
+                                &property.name,
+                                &hir::Const::Bool(true),
+                                false,
+                            );
+                            if yes.is_some() || no.is_some() {
+                                return (
+                                    yes.map(|t| vec![(key.clone(), t)]).unwrap_or_default(),
+                                    no.map(|t| vec![(key, t)]).unwrap_or_default(),
+                                );
+                            }
+                        }
+                    }
+                }
                 let Some((key, ty)) = self.path_of(ctx, cond) else {
                     return (Vec::new(), Vec::new());
                 };

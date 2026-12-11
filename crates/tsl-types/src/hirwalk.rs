@@ -110,9 +110,15 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
             result,
             ..
         } => vec![&mut **operand, &mut **subscribe, &mut **result],
-        E::Yield { value, store, .. } => value
+        E::Yield {
+            value,
+            store,
+            resume,
+            ..
+        } => value
             .iter_mut()
             .chain(store.iter_mut())
+            .chain(std::iter::once(resume))
             .map(|x| &mut **x)
             .collect(),
     }
@@ -199,7 +205,17 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
             result,
             ..
         } => vec![&**operand, &**subscribe, &**result],
-        E::Yield { value, store, .. } => value.iter().chain(store.iter()).map(|x| &**x).collect(),
+        E::Yield {
+            value,
+            store,
+            resume,
+            ..
+        } => value
+            .iter()
+            .chain(store.iter())
+            .chain(std::iter::once(resume))
+            .map(|x| &**x)
+            .collect(),
     }
 }
 

@@ -758,7 +758,19 @@ impl Checker<'_> {
                 .iter()
                 .all(|f| f.1.is_nullable() || given(&f.0))
                 && members.methods.iter().all(|m| given(&m.0));
-            if fits {
+            let disc_ok = props.iter().all(|(k, v)| {
+                let Some(allowed) = self.discriminants.get(&(m, k.name.clone())) else {
+                    return true;
+                };
+                let lit = match &v.kind {
+                    ast::ExprKind::Bool(b) => Some(hir::Const::Bool(*b)),
+                    ast::ExprKind::Str(s) => Some(hir::Const::Str(s.clone())),
+                    ast::ExprKind::Number { value, .. } => Some(hir::Const::F64(*value)),
+                    _ => None,
+                };
+                lit.is_none_or(|c| allowed.contains(&c))
+            });
+            if fits && disc_ok {
                 if found.is_some() {
                     return None;
                 }

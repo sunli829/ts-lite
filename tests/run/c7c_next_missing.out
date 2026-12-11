@@ -1,0 +1,2 @@
+1
+TypeError: generator.next() requires a value

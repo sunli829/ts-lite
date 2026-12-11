@@ -484,12 +484,13 @@ pub enum StmtKind {
         object: Expr,
         body: Box<Stmt>,
     },
-    /// `for (const name of iterable) body`
+    /// `for [await] (const name of iterable) body`
     ForOf {
         kind: LetKind,
         name: Ident,
         iterable: Expr,
         body: Box<Stmt>,
+        is_await: bool,
     },
     Empty,
 }
@@ -772,6 +773,7 @@ pub struct Lambda {
     /// Arrow functions use the `this` of the enclosing code.
     pub is_arrow: bool,
     pub is_async: bool,
+    pub is_generator: bool,
     pub span: Span,
 }
 

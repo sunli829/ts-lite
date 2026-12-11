@@ -23,7 +23,7 @@ print(out);
 class Countdown {
   constructor(private n: number) {}
   next(): IteratorResult<number> {
-    if (this.n <= 0) return { value: 0, done: true };
+    if (this.n <= 0) return { value: undefined, done: true };
     this.n--;
     return { value: this.n + 1, done: false };
   }

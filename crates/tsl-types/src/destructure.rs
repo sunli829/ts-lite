@@ -455,7 +455,10 @@ impl Checker<'_> {
                     };
                     let saved = std::mem::take(&mut self.diags);
                     let t = self.check_expr(ctx, probe, None).ty;
-                    self.diags = saved;
+                    let new_diags = std::mem::replace(&mut self.diags, saved);
+                    if t == Ty::Error {
+                        self.diags.extend(new_diags);
+                    }
                     let t = match &item.kind {
                         ast::ExprKind::Spread(_) => match self.iter_elem(t, item.span) {
                             Some(el) => el,
@@ -529,6 +532,7 @@ impl Checker<'_> {
                             name: ident(&x, span),
                             iterable: (**inner).clone(),
                             body: Box::new(push(name_expr(&x, span))),
+                            is_await: false,
                         },
                         span,
                     );

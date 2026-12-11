@@ -37,8 +37,8 @@ const SELF: &str = "#self";
 const GEN: &str = "#g";
 const STEP: &str = "#step";
 
-/// The hidden variables of a generator or async function being checked
-/// (see the module documentation).
+/// The hidden variables of a generator, async function, or async generator
+/// being checked (see the module documentation).
 #[derive(Clone, Copy)]
 pub(crate) struct Resumable {
     pub mode: Mode,
@@ -46,8 +46,13 @@ pub(crate) struct Resumable {
     pub handler: LocalId,
     pub error: LocalId,
     pub error_ty: Ty,
-    /// `#g` or `#self`.
-    pub hook: LocalId,
+    /// `#g` (`Generator` or `AsyncGenerator`), if any.
+    pub gen: Option<LocalId>,
+    /// In a generator / async generator: the type of values it yields.
+    pub yield_ty: Ty,
+    /// In a generator / async generator: the type of values passed to
+    /// `next(v)`.
+    pub next_ty: Ty,
 }
 
 /// `object.method(args)`
@@ -125,15 +130,58 @@ pub(crate) fn pattern_names(p: &ast::Pattern, out: &mut Vec<ast::Ident>) {
 }
 
 impl Checker<'_> {
-    /// The element type of a `Generator<T>` instance type.
-    pub(crate) fn generator_elem(&self, ty: Ty) -> Option<Ty> {
+    /// `(TYield, TReturn, TNext)` of a `Generator<...>` instance type.
+    pub(crate) fn generator_args(&self, ty: Ty) -> Option<(Ty, Ty, Ty)> {
         let c = self.class_index(ty)?;
         let Some(Binding::Class(template)) = self.module_scope.get("Generator").copied() else {
             return None;
         };
-        (self.classes[c].template == Some(template))
-            .then(|| self.classes[c].type_args.first().map(|a| a.1))
-            .flatten()
+        if self.classes[c].template != Some(template) {
+            return None;
+        }
+        let args = &self.classes[c].type_args;
+        Some((args.first()?.1, args.get(1)?.1, args.get(2)?.1))
+    }
+
+    /// The element type of a `Generator<T, ...>` instance type.
+    pub(crate) fn generator_elem(&self, ty: Ty) -> Option<Ty> {
+        self.generator_args(ty).map(|a| a.0)
+    }
+
+    /// `(TYield, TReturn, TNext)` of an `AsyncGenerator<...>` instance type.
+    pub(crate) fn async_generator_args(&self, ty: Ty) -> Option<(Ty, Ty, Ty)> {
+        let c = self.class_index(ty)?;
+        let Some(Binding::Class(template)) = self.module_scope.get("AsyncGenerator").copied()
+        else {
+            return None;
+        };
+        if self.classes[c].template != Some(template) {
+            return None;
+        }
+        let args = &self.classes[c].type_args;
+        Some((args.first()?.1, args.get(1)?.1, args.get(2)?.1))
+    }
+
+    /// The element type of an `AsyncGenerator<T, ...>` instance type.
+    pub(crate) fn async_generator_elem(&self, ty: Ty) -> Option<Ty> {
+        self.async_generator_args(ty).map(|a| a.0)
+    }
+
+    /// Whether `ty` is an async iterator (a class with `next()` returning
+    /// `Promise<IteratorResult<...>>`), and its yielded element type.
+    pub(crate) fn async_iterator_elem(&mut self, ty: Ty, span: Span) -> Option<Ty> {
+        if let Some(t) = self.async_generator_elem(ty) {
+            return Some(t);
+        }
+        let c = self.class_index(ty)?;
+        let next = self.classes[c].method("next")?.func;
+        let ret = self.method_ret(next, span);
+        let result = self.promise_elem(ret)?;
+        let yielded = self
+            .discriminate(result, "done", &hir::Const::Bool(false), true)
+            .unwrap_or(result);
+        let fields = self.fields_of(yielded)?;
+        fields.into_iter().find(|f| f.0 == "value").map(|f| f.1)
     }
 
     /// The type of the values `for...of` over a value of type `ty` gives:
@@ -160,7 +208,10 @@ impl Checker<'_> {
         }
         let next = self.classes[c].method("next")?.func;
         let result = self.method_ret(next, span);
-        let fields = self.fields_of(result)?;
+        let yielded = self
+            .discriminate(result, "done", &hir::Const::Bool(false), true)
+            .unwrap_or(result);
+        let fields = self.fields_of(yielded)?;
         fields.into_iter().find(|f| f.0 == "value").map(|f| f.1)
     }
 
@@ -178,9 +229,16 @@ impl Checker<'_> {
         local
     }
 
-    /// Declares the hidden variables of a generator of type `gen` yielding
-    /// `elem`, or of an async function, before its body is checked.
-    pub(crate) fn begin_resumable(&mut self, ctx: &mut FnCtx, mode: Mode, elem: Ty, gen: Ty) {
+    /// Declares the hidden variables of a generator, async function, or
+    /// async generator before its body is checked.
+    pub(crate) fn begin_resumable(
+        &mut self,
+        ctx: &mut FnCtx,
+        mode: Mode,
+        yield_ty: Ty,
+        next_ty: Ty,
+        gen_ty: Ty,
+    ) {
         let error_ty = self
             .error_class()
             .map(|c| self.classes[c].ty)
@@ -188,12 +246,20 @@ impl Checker<'_> {
         let state = self.hidden(ctx, "#s", Ty::I32);
         let handler = self.hidden(ctx, "#h", Ty::I32);
         let error = self.hidden(ctx, "#err", error_ty);
-        let hook = match mode {
+        let gen = match mode {
             Mode::Gen => {
-                ctx.yield_ty = Some(elem);
-                self.hidden(ctx, GEN, gen)
+                ctx.yield_ty = Some(yield_ty);
+                Some(self.hidden(ctx, GEN, gen_ty))
             }
-            Mode::Async => self.hidden(ctx, SELF, Ty::func(Vec::new(), Ty::Void)),
+            Mode::Async => {
+                self.hidden(ctx, SELF, Ty::func(Vec::new(), Ty::Void));
+                None
+            }
+            Mode::AsyncGen => {
+                ctx.yield_ty = Some(yield_ty);
+                self.hidden(ctx, SELF, Ty::func(Vec::new(), Ty::Void));
+                Some(self.hidden(ctx, GEN, gen_ty))
+            }
         };
         ctx.resumable = Some(Resumable {
             mode,
@@ -201,25 +267,28 @@ impl Checker<'_> {
             handler,
             error,
             error_ty,
-            hook,
+            gen,
+            yield_ty,
+            next_ty,
         });
     }
 
     /// The outer function of `f`, a function checked after
     /// [`Self::begin_resumable`] (its locals are still in `ctx`), with its
     /// step closure registered as a new function (see `resumable`). `f.ret`
-    /// is its `Generator<elem>` / `Promise<elem>` type. `None` when the
-    /// prelude's classes are missing.
+    /// is its `Generator<...>` / `Promise<...>` / `AsyncGenerator<...>` type;
+    /// `ret_ty` is the `TReturn` (or `Promise` element) type. `None` when
+    /// the prelude's classes are missing.
     pub(crate) fn end_resumable(
         &mut self,
         ctx: &mut FnCtx,
-        elem: Ty,
+        ret_ty: Ty,
         mut f: hir::Function,
     ) -> Option<hir::Function> {
         let r = ctx.resumable.expect("a generator or async function");
         let span = f.span;
         let ret = f.ret;
-        let t = ast::TypeExpr::Internal(elem.to_raw(), span);
+        let t = ast::TypeExpr::Internal(ret_ty.to_raw(), span);
         let mut prologue = Vec::new();
         let mut epilogue = Vec::new();
         let (mut fulfill, mut fail, mut gen) = (None, None, None);
@@ -261,14 +330,14 @@ impl Checker<'_> {
                     span,
                 );
                 self.check_stmts(ctx, &[assign(promise.clone(), new, span)], &mut prologue);
-                fulfill = Some(if elem == Ty::Undefined {
+                fulfill = Some(if ret_ty == Ty::Undefined {
                     let v = name_expr("undefined", span);
                     (
                         None,
                         self.check_expr(ctx, &call(&promise, "fulfill", vec![v], span), None),
                     )
                 } else {
-                    let rv = self.hidden(ctx, "#rv", elem);
+                    let rv = self.hidden(ctx, "#rv", ret_ty);
                     let v = name_expr("#rv", span);
                     let x = self.check_expr(ctx, &call(&promise, "fulfill", vec![v], span), None);
                     (Some(rv), x)
@@ -303,19 +372,97 @@ impl Checker<'_> {
                 (step_ty, step_var)
             }
             Mode::Gen => {
-                gen = Some(r.hook);
+                let (ty_yield, ty_ret, ty_next) = self.generator_args(ret)?;
+                gen = Some(r.gen.expect("generator handle"));
+                let g_expr = name_expr(GEN, span);
+                let ret_field = member(&g_expr, "ret", span);
+                fulfill = Some(if ty_ret == Ty::Undefined {
+                    let a = e(
+                        ast::ExprKind::Assign {
+                            op: None,
+                            target: Box::new(ret_field),
+                            value: Box::new(name_expr("undefined", span)),
+                        },
+                        span,
+                    );
+                    (None, self.check_expr(ctx, &a, None))
+                } else {
+                    let rv = self.hidden(ctx, "#rv", ty_ret);
+                    let a = e(
+                        ast::ExprKind::Assign {
+                            op: None,
+                            target: Box::new(ret_field),
+                            value: Box::new(name_expr("#rv", span)),
+                        },
+                        span,
+                    );
+                    (Some(rv), self.check_expr(ctx, &a, None))
+                });
                 let step_ty = Ty::func(vec![ret], Ty::Bool);
                 let step_var = self.hidden(ctx, STEP, step_ty);
                 let new = e(
                     ast::ExprKind::New {
                         class: ident("Generator", span),
-                        type_args: vec![t],
+                        type_args: vec![
+                            ast::TypeExpr::Internal(ty_yield.to_raw(), span),
+                            ast::TypeExpr::Internal(ty_ret.to_raw(), span),
+                            ast::TypeExpr::Internal(ty_next.to_raw(), span),
+                        ],
                         args: vec![name_expr(STEP, span)],
                     },
                     span,
                 );
                 let new = self.check_expr(ctx, &new, None);
                 epilogue.push(hir::Stmt::Return(Some(new)));
+                (step_ty, step_var)
+            }
+            Mode::AsyncGen => {
+                let (ty_yield, ty_ret, ty_next) = self.async_generator_args(ret)?;
+                let g_expr = name_expr(GEN, span);
+                let new = e(
+                    ast::ExprKind::New {
+                        class: ident("AsyncGenerator", span),
+                        type_args: vec![
+                            ast::TypeExpr::Internal(ty_yield.to_raw(), span),
+                            ast::TypeExpr::Internal(ty_ret.to_raw(), span),
+                            ast::TypeExpr::Internal(ty_next.to_raw(), span),
+                        ],
+                        args: Vec::new(),
+                    },
+                    span,
+                );
+                self.check_stmts(ctx, &[assign(g_expr.clone(), new, span)], &mut prologue);
+                fulfill = Some(if ty_ret == Ty::Undefined {
+                    let v = name_expr("undefined", span);
+                    (
+                        None,
+                        self.check_expr(ctx, &call(&g_expr, "__return", vec![v], span), None),
+                    )
+                } else {
+                    let rv = self.hidden(ctx, "#rv", ty_ret);
+                    let v = name_expr("#rv", span);
+                    let x = self.check_expr(ctx, &call(&g_expr, "__return", vec![v], span), None);
+                    (Some(rv), x)
+                });
+                let x = self.hidden(ctx, "#x", r.error_ty);
+                let reason = name_expr("#x", span);
+                fail = Some((
+                    x,
+                    self.check_expr(ctx, &call(&g_expr, "__fail", vec![reason], span), None),
+                ));
+                let step_ty = Ty::func(Vec::new(), Ty::Void);
+                let step_var = self.hidden(ctx, STEP, step_ty);
+                let init = call(&g_expr, "__init", vec![name_expr(SELF, span)], span);
+                self.check_stmts(
+                    ctx,
+                    &[
+                        assign(name_expr(SELF, span), name_expr(STEP, span), span),
+                        expr_stmt(init),
+                    ],
+                    &mut epilogue,
+                );
+                let g = self.check_expr(ctx, &g_expr, None);
+                epilogue.push(hir::Stmt::Return(Some(g)));
                 (step_ty, step_var)
             }
         };
@@ -404,26 +551,31 @@ impl Checker<'_> {
         let infer = mode == Mode::Async && self.funcs[id.0 as usize].ret.is_none();
         let declared = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
         let span = fspan;
-        let elem = match mode {
-            Mode::Gen => self.generator_elem(declared),
-            Mode::Async if infer => Some(Ty::Error),
-            Mode::Async => self.promise_elem(declared),
-        };
-        let Some(elem) = elem else {
-            // The prelude's class is missing or the type is wrong: already
-            // reported.
-            return self.empty_function(id, declared, span);
+        let (yield_ty, ret_ty, next_ty) = match mode {
+            Mode::Gen => match self.generator_args(declared) {
+                Some(a) => a,
+                None => return self.empty_function(id, declared, span),
+            },
+            Mode::AsyncGen => match self.async_generator_args(declared) {
+                Some(a) => a,
+                None => return self.empty_function(id, declared, span),
+            },
+            Mode::Async if infer => (Ty::Error, Ty::Error, Ty::Undefined),
+            Mode::Async => match self.promise_elem(declared) {
+                Some(t) => (Ty::Error, t, Ty::Undefined),
+                None => return self.empty_function(id, declared, span),
+            },
         };
         let mut ret_mode = if infer {
             RetMode::Infer(None)
-        } else if mode == Mode::Gen || elem == Ty::Undefined {
+        } else if mode == Mode::Async && ret_ty == Ty::Undefined {
             RetMode::Known(Ty::Void)
         } else {
-            RetMode::Known(elem)
+            RetMode::Known(ret_ty)
         };
         let param_tys = self.funcs[id.0 as usize].params.clone();
         let before = self.diags.len();
-        let (mut ctx, params, body, elem) = loop {
+        let (mut ctx, params, body, ret_ty) = loop {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
             ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
             let mut params: Vec<LocalId> = if this_class.is_some() {
@@ -445,7 +597,7 @@ impl Checker<'_> {
             }
             ctx.scopes.push(HashMap::new());
             ctx.var_scope = ctx.scopes.len() - 1;
-            self.begin_resumable(&mut ctx, mode, elem, declared);
+            self.begin_resumable(&mut ctx, mode, yield_ty, next_ty, declared);
             let mut body = Vec::new();
             self.param_patterns(&mut ctx, fparams, &mut body);
             self.check_stmts(&mut ctx, &fbody.stmts, &mut body);
@@ -458,7 +610,7 @@ impl Checker<'_> {
                         if t == Ty::Void { Ty::Undefined } else { t },
                     )
                 }
-                Ok(_) => break (ctx, params, body, elem),
+                Ok(_) => break (ctx, params, body, ret_ty),
                 Err(t) => {
                     self.drop_diags(before, Some(fspan));
                     ret_mode = RetMode::Known(t);
@@ -481,7 +633,7 @@ impl Checker<'_> {
             return self.empty_function(id, Ty::Error, span);
         }
         let ret = if infer {
-            let ret = self.promise_of(elem, span);
+            let ret = self.promise_of(ret_ty, span);
             self.funcs[id.0 as usize].ret = Some(ret);
             ret
         } else {
@@ -499,14 +651,206 @@ impl Checker<'_> {
             span,
             captures: None,
         };
-        match self.end_resumable(&mut ctx, elem, f) {
+        match self.end_resumable(&mut ctx, ret_ty, f) {
             Some(f) => f,
             None => self.empty_function(id, ret, span),
         }
     }
 
-    /// `yield v` / `yield* xs`: `undefined` (values passed to `next(v)` are
-    /// not supported).
+    /// The expression evaluated when a `yield` resumes (the value passed to
+    /// `next(v)`).
+    fn yield_resume(&mut self, ctx: &mut FnCtx, next_ty: Ty, span: Span) -> hir::Expr {
+        if next_ty == Ty::Undefined {
+            return hir::Expr {
+                kind: hir::ExprKind::Const(hir::Const::Undefined),
+                ty: Ty::Undefined,
+                span,
+            };
+        }
+        self.temps += 1;
+        let nv = format!("#nv{}", self.temps);
+        let g = name_expr(GEN, span);
+        let sent = member(&g, "sent", span);
+        let mut ast_stmts = vec![
+            stmt(
+                ast::StmtKind::Let {
+                    kind: ast::LetKind::Const,
+                    name: ident(&nv, span),
+                    ty: None,
+                    init: Some(sent.clone()),
+                },
+                span,
+            ),
+            assign(sent, name_expr("undefined", span), span),
+        ];
+        if !next_ty.members().contains(&Ty::Undefined)
+            && !next_ty.is_dynamic()
+            && next_ty != Ty::Unknown
+        {
+            let cond = e(
+                ast::ExprKind::Binary {
+                    op: ast::BinaryOp::Eq,
+                    lhs: Box::new(name_expr(&nv, span)),
+                    rhs: Box::new(name_expr("undefined", span)),
+                },
+                span,
+            );
+            let err = e(
+                ast::ExprKind::New {
+                    class: ident("TypeError", span),
+                    type_args: Vec::new(),
+                    args: vec![e(
+                        ast::ExprKind::Str("generator.next() requires a value".into()),
+                        span,
+                    )],
+                },
+                span,
+            );
+            ast_stmts.push(stmt(
+                ast::StmtKind::If {
+                    cond,
+                    then: Box::new(stmt(ast::StmtKind::Throw(err), span)),
+                    else_: None,
+                },
+                span,
+            ));
+        }
+        let mut stmts = Vec::new();
+        ctx.scopes.push(HashMap::new());
+        self.check_stmts(ctx, &ast_stmts, &mut stmts);
+        let val = self.check_expr(ctx, &name_expr(&nv, span), None);
+        ctx.scopes.pop();
+        let ty = val.ty;
+        hir::Expr {
+            kind: hir::ExprKind::Seq {
+                stmts,
+                value: Box::new(val),
+            },
+            ty,
+            span,
+        }
+    }
+
+    /// `yield* gen` where `gen` is a `Generator` (or `AsyncGenerator` when
+    /// `is_async`): yields each value, forwards `next(v)` when the inner
+    /// generator accepts values, and evaluates to the inner generator's
+    /// return value.
+    #[allow(clippy::too_many_arguments)]
+    fn yield_star_gen(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: hir::Expr,
+        is_async: bool,
+        inner_ret: Ty,
+        inner_next: Ty,
+        outer_next: Ty,
+        span: Span,
+    ) -> hir::Expr {
+        let forward = inner_next != Ty::Undefined;
+        let ok_next = outer_next == inner_next
+            || outer_next == Ty::Error
+            || inner_next == Ty::Error
+            || inner_next.is_dynamic()
+            || inner_next == Ty::Unknown
+            || outer_next.is_dynamic()
+            || outer_next.widens_to(inner_next)
+            || self.upcasts_to(outer_next, inner_next)
+            || (inner_next.is_union()
+                && outer_next
+                    .members()
+                    .into_iter()
+                    .all(|m| inner_next.members().contains(&m)))
+            || self.structural_mismatch(outer_next, inner_next) == Some(None);
+        if forward && !ok_next {
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!(
+                    "`yield*` target expects `next()` values of type `{inner_next}`, but this \
+                     generator receives `{outer_next}`"
+                ),
+                x.span,
+            );
+            return error_expr(span);
+        }
+        let mut stmts = Vec::new();
+        ctx.scopes.push(HashMap::new());
+        let xs = self.bind_temp(ctx, x, &mut stmts);
+        self.temps += 1;
+        let r = format!("#yr{}", self.temps);
+        let next_call = |args: Vec<ast::Expr>| {
+            let c = call(&xs, "next", args, span);
+            if is_async {
+                e(ast::ExprKind::Await(Box::new(c)), span)
+            } else {
+                c
+            }
+        };
+        let first = stmt(
+            ast::StmtKind::Let {
+                kind: ast::LetKind::Let,
+                name: ident(&r, span),
+                ty: None,
+                init: Some(next_call(Vec::new())),
+            },
+            span,
+        );
+        let r_expr = name_expr(&r, span);
+        let y_expr = e(
+            ast::ExprKind::Yield {
+                arg: Some(Box::new(member(&r_expr, "value", span))),
+                delegate: false,
+            },
+            span,
+        );
+        let loop_body = if forward {
+            self.temps += 1;
+            let sv = format!("#ys{}", self.temps);
+            block(
+                vec![
+                    stmt(
+                        ast::StmtKind::Let {
+                            kind: ast::LetKind::Const,
+                            name: ident(&sv, span),
+                            ty: None,
+                            init: Some(y_expr),
+                        },
+                        span,
+                    ),
+                    assign(r_expr.clone(), next_call(vec![name_expr(&sv, span)]), span),
+                ],
+                span,
+            )
+        } else {
+            block(
+                vec![
+                    expr_stmt(y_expr),
+                    assign(r_expr.clone(), next_call(Vec::new()), span),
+                ],
+                span,
+            )
+        };
+        let loop_stmt = stmt(
+            ast::StmtKind::While {
+                cond: not(member(&r_expr, "done", span)),
+                body: Box::new(loop_body),
+            },
+            span,
+        );
+        self.check_stmts(ctx, &[first, loop_stmt], &mut stmts);
+        let result = self.check_expr(ctx, &member(&r_expr, "value", span), Some(inner_ret));
+        let ty = result.ty;
+        ctx.scopes.pop();
+        hir::Expr {
+            kind: hir::ExprKind::Seq {
+                stmts,
+                value: Box::new(result),
+            },
+            ty,
+            span,
+        }
+    }
+
+    /// `yield v` / `yield* xs`.
     pub(crate) fn check_yield(
         &mut self,
         ctx: &mut FnCtx,
@@ -514,7 +858,10 @@ impl Checker<'_> {
         delegate: bool,
         span: Span,
     ) -> hir::Expr {
-        let (Some(elem), Some(_)) = (ctx.yield_ty, ctx.resumable) else {
+        let Some(r) = ctx
+            .resumable
+            .filter(|r| matches!(r.mode, Mode::Gen | Mode::AsyncGen))
+        else {
             self.error(
                 codes::NOT_IMPLEMENTED,
                 "`yield` is only allowed in generator functions (not in nested functions)",
@@ -522,19 +869,68 @@ impl Checker<'_> {
             );
             return error_expr(span);
         };
+        let (elem, next_ty) = (r.yield_ty, r.next_ty);
         let undefined = hir::Expr {
             kind: hir::ExprKind::Const(hir::Const::Undefined),
             ty: Ty::Undefined,
             span,
         };
         match (arg, delegate) {
-            // yield* xs: for (const #y of xs) yield #y;
             (Some(a), true) => {
                 let x = self.check_expr(ctx, a, None);
-                let inner = self.generator_elem(x.ty).or(x.ty.elem());
+                if x.ty == Ty::Error {
+                    return error_expr(span);
+                }
+                if r.mode == Mode::AsyncGen {
+                    if let Some((t2, r2, n2)) = self.async_generator_args(x.ty) {
+                        if t2 != elem {
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                format!(
+                                    "`yield*` needs an iterable or generator of `{elem}`, found `{}`",
+                                    x.ty
+                                ),
+                                a.span,
+                            );
+                            return error_expr(span);
+                        }
+                        return self.yield_star_gen(ctx, x, true, r2, n2, next_ty, span);
+                    }
+                }
+                if let Some((t2, r2, n2)) = self.generator_args(x.ty) {
+                    if t2 != elem {
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            format!(
+                                "`yield*` needs an array or generator of `{elem}`, found `{}`",
+                                x.ty
+                            ),
+                            a.span,
+                        );
+                        return error_expr(span);
+                    }
+                    return self.yield_star_gen(ctx, x, false, r2, n2, next_ty, span);
+                }
+                let is_async_iter = r.mode == Mode::AsyncGen
+                    && (self.async_iterator_elem(x.ty, a.span).is_some()
+                        || self
+                            .class_index(x.ty)
+                            .is_some_and(|c| self.classes[c].method("@@asyncIterator").is_some()));
+                let inner = if is_async_iter {
+                    if let Some(t) = self.async_iterator_elem(x.ty, a.span) {
+                        Some(t)
+                    } else if let Some(c) = self.class_index(x.ty) {
+                        let m = self.classes[c].method("@@asyncIterator").unwrap().func;
+                        let ret = self.method_ret(m, a.span);
+                        self.async_iterator_elem(ret, a.span)
+                    } else {
+                        None
+                    }
+                } else {
+                    self.iter_elem(x.ty, a.span)
+                };
                 match inner {
                     Some(t) if t == elem => {}
-                    _ if x.ty == Ty::Error => return error_expr(span),
                     _ => {
                         self.error(
                             codes::TYPE_MISMATCH,
@@ -564,6 +960,7 @@ impl Checker<'_> {
                             },
                             span,
                         ))),
+                        is_await: is_async_iter,
                     },
                     span,
                 );
@@ -580,54 +977,73 @@ impl Checker<'_> {
             }
             (Some(a), false) => {
                 let v = self.check_expr_coerce(ctx, a, elem);
-                self.temps += 1;
-                let name = format!("#yv{}", self.temps);
-                let temp = self.hidden(ctx, &name, elem);
-                let target = member(&name_expr(GEN, span), "value", span);
-                let store = e(
-                    ast::ExprKind::Assign {
-                        op: None,
-                        target: Box::new(target),
-                        value: Box::new(name_expr(&name, span)),
-                    },
-                    span,
-                );
-                let store = self.check_expr(ctx, &store, None);
-                hir::Expr {
-                    kind: hir::ExprKind::Yield {
-                        temp: Some(temp),
-                        value: Some(Box::new(v)),
-                        store: Some(Box::new(store)),
-                    },
-                    ty: Ty::Undefined,
-                    span,
-                }
+                self.build_yield(ctx, r.mode, elem, next_ty, v, span)
             }
             (None, _) => {
-                if elem != Ty::Void {
+                if !elem.members().contains(&Ty::Undefined)
+                    && !elem.is_dynamic()
+                    && elem != Ty::Unknown
+                    && elem != Ty::Error
+                {
                     self.error(
                         codes::TYPE_MISMATCH,
                         format!("`yield` needs a value of type `{elem}`"),
                         span,
                     );
+                    return error_expr(span);
                 }
-                hir::Expr {
-                    kind: hir::ExprKind::Yield {
-                        temp: None,
-                        value: None,
-                        store: None,
-                    },
-                    ty: Ty::Undefined,
-                    span,
-                }
+                let v = self.coerce(undefined, elem);
+                self.build_yield(ctx, r.mode, elem, next_ty, v, span)
             }
+        }
+    }
+
+    fn build_yield(
+        &mut self,
+        ctx: &mut FnCtx,
+        mode: Mode,
+        elem: Ty,
+        next_ty: Ty,
+        v: hir::Expr,
+        span: Span,
+    ) -> hir::Expr {
+        self.temps += 1;
+        let name = format!("#yv{}", self.temps);
+        let temp = self.hidden(ctx, &name, elem);
+        let g = name_expr(GEN, span);
+        let store_ast = match mode {
+            Mode::Gen => e(
+                ast::ExprKind::Assign {
+                    op: None,
+                    target: Box::new(member(&g, "value", span)),
+                    value: Box::new(name_expr(&name, span)),
+                },
+                span,
+            ),
+            Mode::AsyncGen => call(&g, "__yield", vec![name_expr(&name, span)], span),
+            Mode::Async => unreachable!("yield in async function"),
+        };
+        let store = self.check_expr(ctx, &store_ast, None);
+        let resume = self.yield_resume(ctx, next_ty, span);
+        hir::Expr {
+            kind: hir::ExprKind::Yield {
+                temp: Some(temp),
+                value: Some(Box::new(v)),
+                store: Some(Box::new(store)),
+                resume: Box::new(resume),
+            },
+            ty: next_ty,
+            span,
         }
     }
 
     /// `await x`: suspends until the promise `x` is settled (a value that
     /// is not a promise is the result as it is).
     pub(crate) fn check_await(&mut self, ctx: &mut FnCtx, x: &ast::Expr, span: Span) -> hir::Expr {
-        if !ctx.resumable.is_some_and(|r| r.mode == Mode::Async) {
+        if !ctx
+            .resumable
+            .is_some_and(|r| matches!(r.mode, Mode::Async | Mode::AsyncGen))
+        {
             self.error(
                 codes::NOT_IMPLEMENTED,
                 "`await` is only allowed in `async` functions and at the top level (not in \
@@ -698,9 +1114,10 @@ impl Checker<'_> {
             _ => return None,
         };
         match (generator, is_async) {
-            (true, _) => Some((source, Mode::Gen)),
-            (_, true) => Some((source, Mode::Async)),
-            _ => None,
+            (true, true) => Some((source, Mode::AsyncGen)),
+            (true, false) => Some((source, Mode::Gen)),
+            (false, true) => Some((source, Mode::Async)),
+            (false, false) => None,
         }
     }
 
@@ -725,13 +1142,35 @@ impl Checker<'_> {
                     name: name.clone(),
                     iterable: iter,
                     body: Box::new(body.clone()),
+                    is_await: false,
                 },
                 span,
             );
         }
+        self.iterate_next(iter, false, kind, name, body, span)
+    }
+
+    /// `for await (kind name of iter) body` over an async iterator:
+    /// `for (let #r = await iter.next(); !#r.done; #r = await iter.next()) {
+    /// const name = #r.value; body }`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn iterate_next(
+        &mut self,
+        iter: ast::Expr,
+        is_async: bool,
+        kind: ast::LetKind,
+        name: &ast::Ident,
+        body: &ast::Stmt,
+        span: Span,
+    ) -> ast::Stmt {
         self.temps += 1;
         let r = format!("#r{}", self.temps);
-        let next = call(&iter, "next", Vec::new(), span);
+        let raw_next = call(&iter, "next", Vec::new(), span);
+        let next = if is_async {
+            e(ast::ExprKind::Await(Box::new(raw_next)), span)
+        } else {
+            raw_next
+        };
         let first = stmt(
             ast::StmtKind::Let {
                 kind: ast::LetKind::Let,
@@ -838,6 +1277,7 @@ impl Checker<'_> {
                     body: ast::LambdaBody::Expr(Box::new(body)),
                     is_arrow: true,
                     is_async: false,
+                    is_generator: false,
                     span,
                 })),
                 span,

@@ -540,8 +540,8 @@ impl Checker<'_> {
                 return self.check_lambda_with(ctx, &padded, expected_params, expected_ret);
             }
         }
-        if lam.is_async {
-            return self.check_async_lambda(ctx, lam, expected_params, expected_ret);
+        if lam.is_async || lam.is_generator {
+            return self.check_resumable_lambda(ctx, lam, expected_params, expected_ret);
         }
         let span = lam.span;
         let (params, defaults) = self.closure_param_types(&lam.params, expected_params.as_deref());
@@ -585,7 +585,7 @@ impl Checker<'_> {
                 boxed,
                 self_name,
                 lexical_this: lam.is_arrow,
-                is_async: false,
+                resumable: None,
                 span,
             },
         )
@@ -598,15 +598,16 @@ impl Checker<'_> {
         f: &ast::FnDecl,
         out: &mut Vec<hir::Stmt>,
     ) {
-        if f.is_async {
-            // As a named async function expression.
+        if f.is_async || f.generator {
+            // As a named async / generator function expression.
             let lam = ast::Lambda {
                 name: Some(f.name.clone()),
                 params: f.params.clone(),
                 ret: f.ret.clone(),
                 body: ast::LambdaBody::Block(f.body.clone()),
                 is_arrow: false,
-                is_async: true,
+                is_async: f.is_async,
+                is_generator: f.generator,
                 span: f.span,
             };
             let closure = self.check_lambda(ctx, &lam, None);
@@ -654,7 +655,7 @@ impl Checker<'_> {
                     ret.map(|r| Ty::func_rest(params, r, rest)),
                 )),
                 lexical_this: false,
-                is_async: false,
+                resumable: None,
                 span: f.span,
             },
         );
@@ -732,8 +733,14 @@ impl Checker<'_> {
             let parent = std::mem::replace(ctx, child);
             self.outer.push(parent);
             let mut body = Vec::new();
-            if spec.is_async {
-                self.begin_resumable(ctx, crate::generator::Mode::Async, Ty::Error, Ty::Error);
+            if let Some(r) = spec.resumable {
+                self.begin_resumable(
+                    ctx,
+                    r.mode,
+                    r.yield_ty,
+                    r.next_ty,
+                    r.declared.unwrap_or(Ty::Error),
+                );
             }
             self.param_defaults(ctx, spec.params, &spec.defaults, &mut body);
             self.param_patterns(ctx, spec.params, &mut body);
@@ -765,7 +772,13 @@ impl Checker<'_> {
             }
             let child = std::mem::replace(ctx, self.outer.pop().expect("parent context"));
             match self.finish_ret(&child, &mut body, &spec.name, spec.span) {
-                Ok(_) if guessing && child.self_used && spec.is_async => {
+                Ok(_)
+                    if guessing
+                        && child.self_used
+                        && spec
+                            .resumable
+                            .is_some_and(|r| r.mode == crate::generator::Mode::Async) =>
+                {
                     // As in TypeScript (TS7023).
                     self.drop_diags(before, Some(spec.span));
                     self.error(
@@ -814,33 +827,41 @@ impl Checker<'_> {
                 boxed: c.boxed,
             })
             .collect();
-        let (child, ret, function) = if spec.is_async {
+        let (child, ret, function) = if let Some(r) = spec.resumable {
             // The state machine (see `generator`), built in the closure's
             // context.
-            let elem = if ret == Ty::Void { Ty::Undefined } else { ret };
-            let ret = self.promise_of(elem, spec.span);
-            if ret == Ty::Error || self.has_errors_since(before) {
+            let (ret_ty, outer_ret) = match r.mode {
+                crate::generator::Mode::Async => {
+                    let elem = if ret == Ty::Void { Ty::Undefined } else { ret };
+                    (elem, self.promise_of(elem, spec.span))
+                }
+                crate::generator::Mode::Gen | crate::generator::Mode::AsyncGen => {
+                    let ret_ty = if ret == Ty::Void { Ty::Undefined } else { ret };
+                    (ret_ty, r.declared.expect("declared generator type"))
+                }
+            };
+            if outer_ret == Ty::Error || self.has_errors_since(before) {
                 return error_expr(spec.span);
             }
             let mut child = child;
-            child.locals[0].ty = Ty::func_rest(spec.param_tys.clone(), ret, rest);
+            child.locals[0].ty = Ty::func_rest(spec.param_tys.clone(), outer_ret, rest);
             let parent = std::mem::replace(ctx, child);
             self.outer.push(parent);
             let f = hir::Function {
                 name: spec.name.clone(),
                 params,
-                ret,
+                ret: outer_ret,
                 locals: Vec::new(),
                 body,
                 span: spec.span,
                 captures: Some(captures),
             };
-            let outer = self.end_resumable(ctx, elem, f);
+            let outer = self.end_resumable(ctx, ret_ty, f);
             let child = std::mem::replace(ctx, self.outer.pop().expect("parent context"));
             let Some(outer) = outer else {
                 return error_expr(spec.span);
             };
-            (child, ret, outer)
+            (child, outer_ret, outer)
         } else {
             let mut locals = child.locals.clone();
             locals[0].ty = Ty::func_rest(spec.param_tys.clone(), ret, rest);
@@ -1010,38 +1031,125 @@ impl Checker<'_> {
         )
     }
 
-    /// An async arrow function or function expression: a closure returning
-    /// `Promise<T>`, checked like an async function (see `generator`).
-    fn check_async_lambda(
+    /// An async arrow function, async function expression, generator
+    /// expression, or async generator expression.
+    fn check_resumable_lambda(
         &mut self,
         ctx: &mut FnCtx,
         lam: &ast::Lambda,
         expected_params: Option<Vec<Ty>>,
         expected_ret: Option<Ty>,
     ) -> hir::Expr {
+        use crate::generator::Mode;
         let span = lam.span;
+        let mode = match (lam.is_generator, lam.is_async) {
+            (true, true) => Mode::AsyncGen,
+            (true, false) => Mode::Gen,
+            (false, true) => Mode::Async,
+            (false, false) => unreachable!("resumable lambda"),
+        };
         let (param_tys, defaults) =
             self.closure_param_types(&lam.params, expected_params.as_deref());
-        let declared = match &lam.ret {
-            Some(t) => Some(self.resolve_type(t)),
-            None => expected_ret.filter(|t| self.promise_elem(*t).is_some()),
-        };
-        let declared_elem = match declared {
-            Some(Ty::Error) => return error_expr(span),
-            Some(t) => match self.promise_elem(t) {
-                Some(e) => Some(e),
-                None => {
+        let (declared, body_ret, yield_ty, next_ty) = match mode {
+            Mode::Async => {
+                let declared = match &lam.ret {
+                    Some(t) => Some(self.resolve_type(t)),
+                    None => expected_ret.filter(|t| self.promise_elem(*t).is_some()),
+                };
+                let declared_elem = match declared {
+                    Some(Ty::Error) => return error_expr(span),
+                    Some(t) => match self.promise_elem(t) {
+                        Some(e) => Some(e),
+                        None => {
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                format!(
+                                    "the return type of an async function must be `Promise<T>`, \
+                                     not `{t}`"
+                                ),
+                                span,
+                            );
+                            return error_expr(span);
+                        }
+                    },
+                    None => None,
+                };
+                (
+                    declared,
+                    declared_elem.map(|e| if e == Ty::Undefined { Ty::Void } else { e }),
+                    Ty::Error,
+                    Ty::Undefined,
+                )
+            }
+            Mode::Gen => {
+                let declared = match &lam.ret {
+                    Some(t) => Some(self.resolve_type(t)),
+                    None => expected_ret.filter(|t| self.generator_args(*t).is_some()),
+                };
+                let Some(t) = declared else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::IMPLICIT_ANY,
+                            "a generator function needs a return type annotation",
+                        )
+                        .with_span(span)
+                        .with_help(
+                            "write the type of the values it yields, e.g. `: Generator<number>`",
+                        ),
+                    );
+                    return error_expr(span);
+                };
+                if t == Ty::Error {
+                    return error_expr(span);
+                }
+                let Some((y, r, n)) = self.generator_args(t) else {
                     self.error(
                         codes::TYPE_MISMATCH,
                         format!(
-                            "the return type of an async function must be `Promise<T>`, not `{t}`"
+                            "the return type of a generator function must be `Generator<T>`, not \
+                             `{t}`"
                         ),
                         span,
                     );
                     return error_expr(span);
+                };
+                (Some(t), Some(r), y, n)
+            }
+            Mode::AsyncGen => {
+                let declared = match &lam.ret {
+                    Some(t) => Some(self.resolve_type(t)),
+                    None => expected_ret.filter(|t| self.async_generator_args(*t).is_some()),
+                };
+                let Some(t) = declared else {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::IMPLICIT_ANY,
+                            "an `async` generator function needs a return type annotation",
+                        )
+                        .with_span(span)
+                        .with_help(
+                            "write the type of the values it yields, e.g. `: \
+                             AsyncGenerator<number>`",
+                        ),
+                    );
+                    return error_expr(span);
+                };
+                if t == Ty::Error {
+                    return error_expr(span);
                 }
-            },
-            None => None,
+                let Some((y, r, n)) = self.async_generator_args(t) else {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!(
+                            "the return type of an `async` generator function must be \
+                             `AsyncGenerator<T>`, not `{t}`"
+                        ),
+                        span,
+                    );
+                    return error_expr(span);
+                };
+                (Some(t), Some(r), y, n)
+            }
         };
         let body: Vec<ast::Stmt> = match &lam.body {
             ast::LambdaBody::Block(b) => b.stmts.clone(),
@@ -1050,11 +1158,16 @@ impl Checker<'_> {
                 span: e.span,
             }],
         };
+        let default_name = match mode {
+            Mode::Async => "<async lambda>",
+            Mode::Gen => "<generator>",
+            Mode::AsyncGen => "<async generator>",
+        };
         let name = lam
             .name
             .as_ref()
             .map(|n| n.name.clone())
-            .unwrap_or("<async lambda>".into());
+            .unwrap_or(default_name.into());
         let rest = lam.params.last().is_some_and(|p| p.rest);
         self.check_closure_body(
             ctx,
@@ -1063,7 +1176,7 @@ impl Checker<'_> {
                 params: &lam.params,
                 param_tys: param_tys.clone(),
                 defaults,
-                ret: declared_elem.map(|e| if e == Ty::Undefined { Ty::Void } else { e }),
+                ret: body_ret,
                 stmts: &body,
                 expr: None,
                 boxed: boxed_names(&lam.params, &body),
@@ -1074,7 +1187,12 @@ impl Checker<'_> {
                     )
                 }),
                 lexical_this: lam.is_arrow,
-                is_async: true,
+                resumable: Some(ClosureResumable {
+                    mode,
+                    yield_ty,
+                    next_ty,
+                    declared,
+                }),
                 span,
             },
         )
@@ -1214,6 +1332,14 @@ impl Checker<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ClosureResumable {
+    mode: crate::generator::Mode,
+    yield_ty: Ty,
+    next_ty: Ty,
+    declared: Option<Ty>,
+}
+
 struct ClosureSpec<'a> {
     name: String,
     params: &'a [ast::Param],
@@ -1228,8 +1354,7 @@ struct ClosureSpec<'a> {
     boxed: HashSet<String>,
     self_name: Option<(String, Option<Ty>)>,
     lexical_this: bool,
-    /// An async closure: `ret` is the type its `return`s give (the `T`
-    /// of its `Promise<T>`, `void` for `Promise<void>`).
-    is_async: bool,
+    /// An async, generator, or async generator closure.
+    resumable: Option<ClosureResumable>,
     span: Span,
 }

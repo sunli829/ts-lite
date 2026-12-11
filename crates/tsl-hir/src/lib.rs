@@ -1037,12 +1037,14 @@ pub enum ExprKind {
         subscribe: Box<Expr>,
         result: Box<Expr>,
     },
-    /// `yield value` in a generator (removed like `Await`): `temp = value`,
-    /// then `store` (`#g.value = temp`) and suspend; the expression's value
-    /// is `undefined`.
+    /// `yield value` in a generator or async generator (removed like
+    /// `Await`): `temp = value`, then `store` (`#g.value = temp` or
+    /// `#g.__yield(temp)`) and suspend; on resumption, the value of the
+    /// `yield` expression is `resume` (the value passed to `next(v)`).
     Yield {
         temp: Option<LocalId>,
         value: Option<Box<Expr>>,
         store: Option<Box<Expr>>,
+        resume: Box<Expr>,
     },
 }

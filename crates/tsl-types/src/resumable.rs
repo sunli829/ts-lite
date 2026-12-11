@@ -42,11 +42,12 @@ use tsl_hir::{self as hir, CmpOp, Const, ExprKind, FuncId, LabelId, LocalId, Pla
 
 use crate::hirwalk::{expr_suspends, stmt_suspends};
 
-/// Generator or async function.
+/// Generator, async function, or async generator.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Mode {
     Gen,
     Async,
+    AsyncGen,
 }
 
 /// The code around the state machine, built by the checker.
@@ -273,7 +274,7 @@ impl Lower<'_> {
                 Ty::Bool,
                 self.span(),
             )),
-            Mode::Async => None,
+            Mode::Async | Mode::AsyncGen => None,
         })
     }
 
@@ -674,24 +675,31 @@ impl Lower<'_> {
                 self.cur = next;
                 *result
             }
-            ExprKind::Yield { temp, value, store } => {
+            ExprKind::Yield {
+                temp,
+                value,
+                store,
+                resume,
+            } => {
                 if let (Some(t), Some(v)) = (temp, value) {
                     let v = self.expr(*v);
                     let tty = self.locals[t.0 as usize].ty;
                     self.emit(assign(t, tty, v));
                 }
+                let next = self.new_state();
+                self.emit(self.set_state(next as i64));
                 if let Some(s) = store {
                     self.emit(Stmt::Expr(*s));
                 }
-                let next = self.new_state();
-                self.emit(self.set_state(next as i64));
-                self.emit(Stmt::Return(Some(mk(
-                    ExprKind::Const(Const::Bool(true)),
-                    Ty::Bool,
-                    span,
-                ))));
+                self.emit(match self.glue.mode {
+                    Mode::Gen => {
+                        Stmt::Return(Some(mk(ExprKind::Const(Const::Bool(true)), Ty::Bool, span)))
+                    }
+                    Mode::AsyncGen => Stmt::Return(None),
+                    Mode::Async => unreachable!("yield in async function"),
+                });
                 self.cur = next;
-                mk(ExprKind::Const(Const::Undefined), ty, span)
+                *resume
             }
             ExprKind::Seq { stmts, value } => {
                 self.seq(stmts);
@@ -1209,7 +1217,7 @@ pub(crate) fn lower(
             Ty::Bool,
             span,
         ))),
-        Mode::Async => Stmt::Return(None),
+        Mode::Async | Mode::AsyncGen => Stmt::Return(None),
     };
     let mut chain = vec![ret_false.clone()];
     for (k, body) in states.into_iter().enumerate().rev() {
@@ -1313,7 +1321,7 @@ pub(crate) fn lower(
         params: step_params,
         ret: match glue.mode {
             Mode::Gen => Ty::Bool,
-            Mode::Async => Ty::Void,
+            Mode::Async | Mode::AsyncGen => Ty::Void,
         },
         locals: step_locals,
         body,

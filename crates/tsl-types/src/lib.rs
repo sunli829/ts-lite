@@ -1116,7 +1116,13 @@ impl<'a> Checker<'a> {
         ctx.boxed_names = closure::boxed_names(&[], &top);
         // Top-level `await` makes the module a state machine (see
         // `generator`).
-        self.begin_resumable(&mut ctx, generator::Mode::Async, Ty::Undefined, Ty::Error);
+        self.begin_resumable(
+            &mut ctx,
+            generator::Mode::Async,
+            Ty::Undefined,
+            Ty::Undefined,
+            Ty::Error,
+        );
         let mut body = Vec::new();
         let mut next_global = 0u32;
         for index in 0..module.items.len() {
@@ -2096,10 +2102,11 @@ impl<'a> Checker<'a> {
                 let facts = cond.as_ref().map(|c| self.cond_facts(ctx, c));
                 let cond = cond.as_ref().map(|c| self.check_cond(ctx, c));
                 let entry = ctx.narrow.clone();
+                let update = update.as_ref().map(|u| self.check_expr(ctx, u, None));
+                ctx.narrow = entry.clone();
                 if let Some((t, _)) = &facts {
                     self.apply_facts(ctx, t);
                 }
-                let update = update.as_ref().map(|u| self.check_expr(ctx, u, None));
                 // `let` variables of the loop captured by closures (boxed):
                 // each iteration has its own, as in JavaScript. Declaring
                 // a boxed local again makes a new box, so `let i = i;` runs
@@ -2245,6 +2252,7 @@ impl<'a> Checker<'a> {
                         name: name.clone(),
                         iterable,
                         body: body.clone(),
+                        is_await: false,
                     },
                     span: stmt.span,
                 };
@@ -2294,8 +2302,124 @@ impl<'a> Checker<'a> {
                 name,
                 iterable,
                 body,
+                is_await,
             } => {
                 self.forget_assigned(ctx, std::slice::from_ref(stmt));
+                if *is_await {
+                    if !ctx.resumable.is_some_and(|r| {
+                        matches!(r.mode, generator::Mode::Async | generator::Mode::AsyncGen)
+                    }) {
+                        self.error(
+                            codes::NOT_IMPLEMENTED,
+                            "`for await` is only allowed in `async` functions and at the top \
+                             level (not in nested functions)",
+                            stmt.span,
+                        );
+                        return;
+                    }
+                    let span = stmt.span;
+                    let it = self.check_expr(ctx, iterable, None);
+                    let it = self.tuple_as_array(ctx, it);
+                    if it.ty == Ty::Error {
+                        return;
+                    }
+                    // A class with `[Symbol.asyncIterator]()` (other than
+                    // `AsyncGenerator`, which is already an async iterator).
+                    if let Some(c) = self.class_index(it.ty) {
+                        if self.classes[c].method("@@asyncIterator").is_some()
+                            && self.async_generator_args(it.ty).is_none()
+                        {
+                            let tmp = self.bind_temp(ctx, it, out);
+                            let call = ast::Expr {
+                                kind: ast::ExprKind::Call {
+                                    optional: false,
+                                    callee: Box::new(ast::Expr {
+                                        kind: ast::ExprKind::Member {
+                                            object: Box::new(tmp),
+                                            property: ast::Ident {
+                                                name: "@@asyncIterator".into(),
+                                                span,
+                                            },
+                                            optional: false,
+                                        },
+                                        span,
+                                    }),
+                                    type_args: Vec::new(),
+                                    args: Vec::new(),
+                                },
+                                span,
+                            };
+                            let iter = self.check_expr(ctx, &call, None);
+                            let iter = self.bind_temp(ctx, iter, out);
+                            let lowered = self.iterate_next(iter, true, *kind, name, body, span);
+                            ctx.pending_labels = labels;
+                            self.check_stmt(ctx, &lowered, out);
+                            return;
+                        }
+                    }
+                    // `AsyncGenerator` or an async iterator with `next():
+                    // Promise<IteratorResult<...>>`.
+                    if self.async_iterator_elem(it.ty, iterable.span).is_some() {
+                        let iter = self.bind_temp(ctx, it, out);
+                        let lowered = self.iterate_next(iter, true, *kind, name, body, span);
+                        ctx.pending_labels = labels;
+                        self.check_stmt(ctx, &lowered, out);
+                        return;
+                    }
+                    // Sync iterable: `for (const #raw of xs) { const name =
+                    // await #raw; body }`.
+                    if self.iter_elem(it.ty, iterable.span).is_some() {
+                        let tmp = self.bind_temp(ctx, it, out);
+                        self.temps += 1;
+                        let raw = ast::Ident {
+                            name: format!("#aw_el{}", self.temps),
+                            span,
+                        };
+                        let bind = ast::Stmt {
+                            kind: ast::StmtKind::Let {
+                                kind: *kind,
+                                name: name.clone(),
+                                ty: None,
+                                init: Some(ast::Expr {
+                                    kind: ast::ExprKind::Await(Box::new(ast::Expr {
+                                        kind: ast::ExprKind::Ident(raw.clone()),
+                                        span,
+                                    })),
+                                    span,
+                                }),
+                            },
+                            span,
+                        };
+                        let lowered = ast::Stmt {
+                            kind: ast::StmtKind::ForOf {
+                                kind: ast::LetKind::Const,
+                                name: raw,
+                                iterable: tmp,
+                                body: Box::new(ast::Stmt {
+                                    kind: ast::StmtKind::Block(ast::Block {
+                                        stmts: vec![bind, (**body).clone()],
+                                        span,
+                                    }),
+                                    span,
+                                }),
+                                is_await: false,
+                            },
+                            span,
+                        };
+                        ctx.pending_labels = labels;
+                        self.check_stmt(ctx, &lowered, out);
+                        return;
+                    }
+                    self.error(
+                        codes::NOT_ITERABLE,
+                        format!(
+                            "a value of type `{}` cannot be iterated with `for await...of`",
+                            it.ty
+                        ),
+                        iterable.span,
+                    );
+                    return;
+                }
                 let it = self.check_expr(ctx, iterable, None);
                 let it = self.tuple_as_array(ctx, it);
                 // A class with `[Symbol.iterator]()`: iterate over what it

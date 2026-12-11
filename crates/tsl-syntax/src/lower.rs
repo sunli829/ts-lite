@@ -554,10 +554,6 @@ impl Lowerer {
     }
 
     fn function(&mut self, f: &o::Function<'_>, exported: bool) -> Option<FnDecl> {
-        if f.r#async && f.generator {
-            self.not_implemented("`async` generators", f.span);
-            return None;
-        }
         let type_params = self.type_params(f.type_parameters.as_deref())?;
         let Some(id) = &f.id else {
             self.not_implemented("anonymous function declarations", f.span);
@@ -632,9 +628,10 @@ impl Lowerer {
         })
     }
 
-    /// The return type of a generator (`Generator<T>`, also written
-    /// `Iterable<T>`, `Iterator<T>` or `IterableIterator<T>`) or async
-    /// function (`Promise<T>`), which must be written.
+    /// The return type of a generator (`Generator<T, TReturn, TNext>`, also
+    /// written `Iterable<T>`, `Iterator<T>` or `IterableIterator<T>`), async
+    /// generator (`AsyncGenerator<T, TReturn, TNext>`, etc.), or async
+    /// function (`Promise<T>`).
     fn resumable_ret(
         &mut self,
         ret: Option<TypeExpr>,
@@ -643,22 +640,56 @@ impl Lowerer {
         span: oxc_span::Span,
     ) -> Option<Option<TypeExpr>> {
         let mut ret = ret;
+        if generator && is_async {
+            ret = match ret {
+                Some(TypeExpr::Generic { name, args, span })
+                    if matches!(
+                        name.name.as_str(),
+                        "AsyncGenerator"
+                            | "AsyncIterable"
+                            | "AsyncIterator"
+                            | "AsyncIterableIterator"
+                    ) && !args.is_empty()
+                        && args.len() <= 3 =>
+                {
+                    Some(TypeExpr::Generic {
+                        name: Ident {
+                            name: "AsyncGenerator".into(),
+                            span: name.span,
+                        },
+                        args,
+                        span,
+                    })
+                }
+                _ => {
+                    self.unsupported(
+                        codes::IMPLICIT_ANY,
+                        "an `async` generator function needs a return type annotation",
+                        "write the type of the values it yields, e.g. `: AsyncGenerator<number>`",
+                        span,
+                    );
+                    return None;
+                }
+            };
+            return Some(ret);
+        }
         if generator {
             // `Generator<T>`, `Iterable<T>`, `Iterator<T>` or
-            // `IterableIterator<T>`: all are `Generator<T>`.
+            // `IterableIterator<T>`: all are `Generator<T, ...>`.
             ret = match ret {
                 Some(TypeExpr::Generic { name, args, span })
                     if matches!(
                         name.name.as_str(),
                         "Generator" | "Iterable" | "Iterator" | "IterableIterator"
-                    ) && !args.is_empty() =>
+                    ) && !args.is_empty()
+                        && args.len() <= 3 =>
                 {
                     Some(TypeExpr::Generic {
                         name: Ident {
                             name: "Generator".into(),
                             span: name.span,
                         },
-                        args: vec![args[0].clone()],
+                        args,
                         span,
                     })
                 }
@@ -672,6 +703,7 @@ impl Lowerer {
                     return None;
                 }
             };
+            return Some(ret);
         }
         // Without a return type, an async function's result type is
         // inferred (`Promise<T>`, see the checker).
@@ -1068,12 +1100,18 @@ impl Lowerer {
             o::PropertyKey::PrivateIdentifier(id) => {
                 Some(self.ident(&format!("#{}", id.name.as_str()), id.span))
             }
-            // `[Symbol.iterator]`: the iteration method.
+            // `[Symbol.iterator]` / `[Symbol.asyncIterator]`: iteration
+            // methods.
             o::PropertyKey::StaticMemberExpression(m)
-                if m.property.name == "iterator"
+                if matches!(m.property.name.as_str(), "iterator" | "asyncIterator")
                     && matches!(&m.object, o::Expression::Identifier(i) if i.name == "Symbol") =>
             {
-                Some(self.ident("@@iterator", m.span))
+                let name = if m.property.name == "iterator" {
+                    "@@iterator"
+                } else {
+                    "@@asyncIterator"
+                };
+                Some(self.ident(name, m.span))
             }
             // `"a-b": v`, `["a"]: v`
             o::PropertyKey::StaticStringLiteral(s) | o::PropertyKey::StringLiteral(s) => {
@@ -1272,8 +1310,8 @@ impl Lowerer {
                         continue;
                     }
                     let f = &m.value;
-                    if (f.generator && f.r#async) || m.optional {
-                        self.not_implemented("async generator or optional methods", m.span);
+                    if m.optional {
+                        self.not_implemented("optional methods", m.span);
                         ok = false;
                         continue;
                     }
@@ -1947,10 +1985,7 @@ impl Lowerer {
                 }
             }
             o::Statement::ForOfStatement(s) => {
-                if s.r#await {
-                    self.not_implemented("`for await` loops", s.span);
-                    return;
-                }
+                let is_await = s.r#await;
                 let o::ForStatementLeft::VariableDeclaration(d) = &s.left else {
                     self.not_implemented("`for...of` without a declaration", s.span);
                     return;
@@ -1981,6 +2016,7 @@ impl Lowerer {
                         name: self.ident(id.name.as_str(), id.span),
                         iterable,
                         body,
+                        is_await,
                     },
                     other => {
                         // `for (const [k, v] of xs)`: each element is bound
@@ -2002,6 +2038,7 @@ impl Lowerer {
                                 }),
                                 span: body_span,
                             }),
+                            is_await,
                         }
                     }
                 }
@@ -2686,19 +2723,17 @@ impl Lowerer {
                     body,
                     is_arrow: true,
                     is_async: a.r#async,
+                    is_generator: false,
                     span,
                 }))
             }
             o::Expression::FunctionExpression(f) => {
-                if f.generator || f.type_parameters.is_some() || f.this_param.is_some() {
-                    self.not_implemented(
-                        "generator, generic or `this`-typed function expressions",
-                        f.span,
-                    );
+                if f.type_parameters.is_some() || f.this_param.is_some() {
+                    self.not_implemented("generic or `this`-typed function expressions", f.span);
                     return None;
                 }
                 let params = self.params(&f.params)?;
-                let ret = match &f.return_type {
+                let mut ret = match &f.return_type {
                     Some(t) => Some(self.type_expr(&t.type_annotation)?),
                     None => None,
                 };
@@ -2706,8 +2741,8 @@ impl Lowerer {
                     self.not_implemented("function expressions without a body", f.span);
                     return None;
                 };
-                if f.r#async {
-                    self.resumable_ret(ret.clone(), false, true, f.span)?;
+                if (f.r#async || f.generator) && ret.is_some() {
+                    ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
                 }
                 ExprKind::Lambda(Box::new(Lambda {
                     name: f
@@ -2719,6 +2754,7 @@ impl Lowerer {
                     body: LambdaBody::Block(self.function_body(body)),
                     is_arrow: false,
                     is_async: f.r#async,
+                    is_generator: f.generator,
                     span,
                 }))
             }
@@ -2798,11 +2834,8 @@ impl Lowerer {
                         // `m(x) { ... }`: a property holding a function.
                         o::ObjectPropertyKind::MethodProperty(m) => {
                             let f = &m.value;
-                            if f.generator || f.r#async || f.type_parameters.is_some() {
-                                self.not_implemented(
-                                    "generator, async or generic methods in object literals",
-                                    m.span,
-                                );
+                            if f.type_parameters.is_some() {
+                                self.not_implemented("generic methods in object literals", m.span);
                                 return None;
                             }
                             // Accessors are recorded as `get#x` / `set#x`.
@@ -2817,10 +2850,13 @@ impl Lowerer {
                                 o::ObjectMethodKind::Method => {}
                             }
                             let params = self.params(&f.params)?;
-                            let ret = match &f.return_type {
+                            let mut ret = match &f.return_type {
                                 Some(t) => Some(self.type_expr(&t.type_annotation)?),
                                 None => None,
                             };
+                            if (f.r#async || f.generator) && ret.is_some() {
+                                ret = self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
+                            }
                             let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
                             let lambda = Expr {
                                 kind: ExprKind::Lambda(Box::new(Lambda {
@@ -2829,7 +2865,8 @@ impl Lowerer {
                                     ret,
                                     body,
                                     is_arrow: false,
-                                    is_async: false,
+                                    is_async: f.r#async,
+                                    is_generator: f.generator,
                                     span: self.span(m.span),
                                 })),
                                 span: self.span(m.span),

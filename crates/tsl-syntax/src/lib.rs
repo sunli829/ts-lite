@@ -180,10 +180,6 @@ mod tests {
     #[test]
     fn reports_not_implemented_features() {
         assert_eq!(
-            codes_of("async function* g(): AsyncGenerator<number> {}"),
-            vec![codes::NOT_IMPLEMENTED]
-        );
-        assert_eq!(
             codes_of("const f = <T>(x: T): T => x;"),
             vec![codes::NOT_IMPLEMENTED]
         );
