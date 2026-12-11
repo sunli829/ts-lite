@@ -407,6 +407,31 @@ impl Checker<'_> {
                 let f = ty.without(Ty::union(matched));
                 (vec![(key.clone(), t)], vec![(key, f)])
             }
+            // `Array.isArray(x)`.
+            E::Call { callee, args, .. }
+                if args.len() == 1
+                    && matches!(&callee.kind, E::Member { object, property, optional: false }
+                        if property.name == "isArray"
+                            && self.builtin_object(ctx, object) == Some("Array")) =>
+            {
+                let Some((key, ty)) = self.path_of(ctx, &args[0]) else {
+                    return (Vec::new(), Vec::new());
+                };
+                if ty.is_dynamic() || ty == Ty::Unknown {
+                    return (vec![(key, Ty::array(Ty::Any))], Vec::new());
+                }
+                let matched: Vec<Ty> = ty
+                    .members()
+                    .into_iter()
+                    .filter(|m| m.elem().is_some() || crate::typeops::tuple_elems(*m).is_some())
+                    .collect();
+                if matched.is_empty() {
+                    return (Vec::new(), Vec::new());
+                }
+                let t = Ty::union(matched);
+                let f = ty.without(t);
+                (vec![(key.clone(), t)], vec![(key, f)])
+            }
             E::Ident(_) | E::Member { .. } => {
                 let Some((key, ty)) = self.path_of(ctx, cond) else {
                     return (Vec::new(), Vec::new());

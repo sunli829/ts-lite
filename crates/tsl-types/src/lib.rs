@@ -1140,6 +1140,16 @@ impl<'a> Checker<'a> {
         });
     }
 
+    /// The type of `init` (whose closures refer to the variable it
+    /// initializes) from a first pass, or `None` if it has errors.
+    fn self_referring_type(&mut self, ctx: &mut FnCtx, init: &ast::Expr) -> Option<Ty> {
+        let mut ty = None;
+        self.probe(ctx, Some(init.span), |this, ctx| {
+            ty = Some(this.check_expr(ctx, init, None).ty);
+        });
+        ty.filter(|t| *t != Ty::Error && t.is_value())
+    }
+
     /// Checks module item `index` as part of the init function.
     fn init_item(
         &mut self,
@@ -1187,6 +1197,12 @@ impl<'a> Checker<'a> {
                 }
                 return;
             };
+            // A closure in the initializer refers to the variable: its type
+            // is that of a first pass over the initializer.
+            if declared.is_none() && closure::refers_in_closure(&name.name, init) {
+                declared = self.self_referring_type(ctx, init);
+                self.globals[id.0 as usize].ty = declared;
+            }
             let value = match declared {
                 Some(t) => {
                     let e = self.check_expr_for(ctx, init, t);
@@ -1840,6 +1856,29 @@ impl<'a> Checker<'a> {
                     });
                     return;
                 };
+                // A closure in the initializer refers to the variable
+                // (`const t = setInterval(() => clearInterval(t))`): it is
+                // declared (boxed) first, then assigned.
+                if closure::refers_in_closure(&name.name, init) {
+                    if let Some(t) = declared.or_else(|| self.self_referring_type(ctx, init)) {
+                        let local = ctx.add_local(&name.name, t);
+                        self.declare_let(ctx, *kind, name, local);
+                        out.push(hir::Stmt::Let {
+                            local,
+                            init: zero_value(t, name.span),
+                        });
+                        let value = self.check_expr_coerce(ctx, init, t);
+                        out.push(hir::Stmt::Expr(hir::Expr {
+                            kind: ExprKind::Assign {
+                                place: hir::Place::Local(local),
+                                value: Box::new(value),
+                            },
+                            ty: t,
+                            span: stmt.span,
+                        }));
+                        return;
+                    }
+                }
                 let mut init_ty = None;
                 let value = match declared {
                     Some(t) => {
@@ -2513,6 +2552,7 @@ impl<'a> Checker<'a> {
             error: class("Error")?,
             type_error: class("TypeError")?,
             range_error: class("RangeError")?,
+            syntax_error: class("SyntaxError")?,
         })
     }
 

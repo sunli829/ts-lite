@@ -1,0 +1,13 @@
+console.log: a 1
+console.log: b x
+console.log: 2 [["p",true]]
+console.log: 1+2
+console.log: 2
+console.log: [1,"a"] [ 1, 'a' ] 1,a 0,1
+console.log: x,,true ["x",null,true] {
+ "pair": [
+  1,
+  "a"
+ ]
+}
+console.log: [["a",1],["b","x"]] [ [ 'a', 1 ], [ 'b', 'x' ] ]

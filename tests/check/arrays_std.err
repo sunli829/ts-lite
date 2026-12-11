@@ -23,9 +23,3 @@ error[TSL2001]: expected `boolean`, found `number`
   |
 4 | const c = xs.filter((x) => x);
   |                            ^
-
-error[TSL2001]: a value of type `P` cannot be converted to a string
-   --> <prelude:array>:177:12
-    |
-177 |     out += a[i];
-    |            ^^^^

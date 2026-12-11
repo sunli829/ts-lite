@@ -372,3 +372,25 @@ function __array_flatMap<T, U>(a: T[], f: (x: T, i: number, a: T[]) => U[]): U[]
   }
   return out;
 }
+
+/** `new Array<T>(n)`, every element `zero` (ts-lite has no holes). */
+function __array_new<T>(n: number, zero: T): T[] {
+  if (!(n >= 0 && n <= 4294967295 && n === Math.trunc(n))) {
+    throw new RangeError("Invalid array length");
+  }
+  const out: T[] = [];
+  for (let i = 0; i < n; i++) {
+    out.push(zero);
+  }
+  return out;
+}
+
+/** `Array.from({ length: n }, f)`. */
+function __array_fromLength<T>(n: number, f: (v: undefined, i: number) => T): T[] {
+  const len = n > 0 ? Math.min(Math.floor(n), 4294967295) : 0;
+  const out: T[] = [];
+  for (let i = 0; i < len; i++) {
+    out.push(f(undefined, i));
+  }
+  return out;
+}

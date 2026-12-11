@@ -136,13 +136,22 @@ impl Vm {
     }
 
     pub fn with_config(config: VmConfig) -> Self {
+        // The built-in host functions (the timers), in the order of
+        // `tsl_driver::builtin_hosts`.
+        let host_sigs = tsl_driver::builtin_hosts();
+        let host_fns: Vec<HostFn> = vec![
+            Box::new(asyncs::timer_start),
+            Box::new(asyncs::timer_cancel),
+        ];
+        debug_assert_eq!(host_sigs.len(), host_fns.len());
+        let host_docs = vec![(Vec::new(), None); host_sigs.len()];
         Self {
             sources: SourceMap::new(),
-            host_sigs: Vec::new(),
-            host_fns: Vec::new(),
+            host_sigs,
+            host_fns,
             data: HostData::new(),
             modules: Vec::new(),
-            host_docs: Vec::new(),
+            host_docs,
             interrupt: Default::default(),
             machine: None,
             exports: HashMap::new(),
@@ -644,8 +653,11 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
     };
     let is_fn =
         |d: &&HostDecl<'_>| matches!(d.sig.kind, HostKind::Function | HostKind::AsyncFunction);
+    // The built-in host functions come first (and are not declared).
+    let builtins = tsl_driver::builtin_hosts().len();
     for d in decls
         .iter()
+        .skip(builtins)
         .filter(is_fn)
         .filter(|d| d.sig.module.is_none())
     {

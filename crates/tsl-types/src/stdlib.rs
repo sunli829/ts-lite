@@ -34,9 +34,73 @@ impl Checker<'_> {
         let name = id.name.as_str();
         (matches!(
             name,
-            "Math" | "Number" | "String" | "console" | "JSON" | "Object" | "performance"
+            "Math" | "Number" | "String" | "console" | "JSON" | "Object" | "performance" | "Array"
         ) && self.lookup(ctx, name).is_none())
         .then_some(name)
+    }
+
+    /// Whether `e` is `globalThis` (not shadowed).
+    pub(crate) fn is_global_this(&self, ctx: &FnCtx, e: &ast::Expr) -> bool {
+        matches!(&e.kind, ast::ExprKind::Ident(id) if id.name == "globalThis")
+            && self.lookup(ctx, "globalThis").is_none()
+    }
+
+    /// `globalThis.x...` (a member, call, index or optional chain whose
+    /// innermost object is `globalThis.x`): the same expression with `x`
+    /// in its place, when `x` is not shadowed by a local variable.
+    pub(crate) fn strip_global_this(&mut self, ctx: &FnCtx, e: &ast::Expr) -> Option<ast::Expr> {
+        fn at_root(e: &ast::Expr) -> bool {
+            matches!(&e.kind, ast::ExprKind::Member { object, .. }
+                if matches!(&object.kind, ast::ExprKind::Ident(id) if id.name == "globalThis"))
+        }
+        fn root(e: &mut ast::Expr) -> Option<&mut ast::Expr> {
+            if at_root(e) {
+                return Some(e);
+            }
+            match &mut e.kind {
+                ast::ExprKind::Member { object, .. } | ast::ExprKind::Index { object, .. } => {
+                    root(object)
+                }
+                ast::ExprKind::Call { callee, .. } => root(callee),
+                ast::ExprKind::Chain(inner) => root(inner),
+                _ => None,
+            }
+        }
+        // A cheap test first: only chains are rewritten.
+        if !matches!(
+            e.kind,
+            ast::ExprKind::Member { .. }
+                | ast::ExprKind::Index { .. }
+                | ast::ExprKind::Call { .. }
+                | ast::ExprKind::Chain(_)
+        ) {
+            return None;
+        }
+        let mut out = e.clone();
+        let r = root(&mut out)?;
+        let ast::ExprKind::Member {
+            object, property, ..
+        } = &r.kind
+        else {
+            return None;
+        };
+        if !self.is_global_this(ctx, object) {
+            return None;
+        }
+        let local = ctx.scopes.iter().any(|s| s.contains_key(&property.name));
+        if local {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!(
+                    "`globalThis.{0}` where `{0}` is shadowed by a local variable is not supported",
+                    property.name
+                ),
+                property.span,
+            );
+            return None;
+        }
+        r.kind = ast::ExprKind::Ident(property.clone());
+        Some(out)
     }
 
     /// `Math.PI`, `Number.MAX_SAFE_INTEGER`, ...
@@ -102,6 +166,9 @@ impl Checker<'_> {
             "console" => return Some(self.console(ctx, name, property, args, span)),
             "JSON" => return Some(self.json(ctx, name, property, type_args, args, span)),
             "Object" => return Some(self.object_static(ctx, name, property, args, span)),
+            "Array" => {
+                return Some(self.array_static(ctx, name, property, type_args, args, span));
+            }
             "performance" if name == "now" && args.is_empty() => {
                 return Some(self.intrinsic(Intrinsic::PerfNow, Vec::new(), Ty::F64, span));
             }
@@ -417,7 +484,7 @@ impl Checker<'_> {
             return Ok(self.intrinsic(op, rest, Ty::Str, span));
         }
         if obj.ty == Ty::Bool && name == "toString" && args.is_empty() {
-            return Ok(self.stringify(obj));
+            return Ok(self.stringify(ctx, obj));
         }
         if let Some(elem) = obj.ty.elem() {
             // `xs.f(args)` is `__array_f(xs, args)` (prelude/array.ts);
@@ -472,7 +539,7 @@ impl Checker<'_> {
                 let mut parts = vec![obj];
                 for a in args {
                     let x = self.check_expr(ctx, a, None);
-                    parts.push(self.stringify(x));
+                    parts.push(self.stringify(ctx, x));
                 }
                 return Ok(mk(ExprKind::Concat(parts), Ty::Str, span));
             }
@@ -531,7 +598,7 @@ impl Checker<'_> {
             return error_expr(span);
         };
         let x = self.check_expr(ctx, first, None);
-        let x = self.stringify(x);
+        let x = self.stringify(ctx, x);
         let Some(mut rest) = self.builtin_args(ctx, name, &params[1..], 0, &args[1..], span) else {
             return error_expr(span);
         };
@@ -604,7 +671,7 @@ impl Checker<'_> {
                 parts.push(x);
             } else if self.is_bigint(x.ty) {
                 // `5n`
-                parts.push(self.stringify(x));
+                parts.push(self.stringify(ctx, x));
                 parts.push(mk(ExprKind::Const(Const::Str("n".into())), Ty::Str, span));
             } else {
                 // Other values as Node shows them (`util.inspect`).
@@ -1086,6 +1153,305 @@ impl Checker<'_> {
         )
     }
 
+    /// `Array.isArray(x)`, `Array.of(...)`, `Array.from(...)`.
+    fn array_static(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        property: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let ex = |kind| ast::Expr { kind, span };
+        let elem = type_args.first().map(|t| self.resolve_type(t));
+        match (name, args) {
+            ("isArray", [arg]) => {
+                let x = self.check_expr(ctx, arg, None);
+                let t = x.ty;
+                if t == Ty::Error {
+                    return error_expr(span);
+                }
+                let known = |v: bool, x: hir::Expr| {
+                    mk(
+                        ExprKind::Seq {
+                            stmts: vec![hir::Stmt::Expr(x)],
+                            value: Box::new(mk(ExprKind::Const(Const::Bool(v)), Ty::Bool, span)),
+                        },
+                        Ty::Bool,
+                        span,
+                    )
+                };
+                if t.elem().is_some() || crate::typeops::tuple_elems(t).is_some() {
+                    return known(true, x);
+                }
+                if t.is_union() || t.is_dynamic() || t == Ty::Unknown {
+                    let x = if t.is_union() {
+                        x
+                    } else {
+                        self.coerce(x, Ty::Any)
+                    };
+                    return mk(
+                        ExprKind::TypeTest {
+                            expr: Box::new(x),
+                            test: hir::TypeTest::Array,
+                        },
+                        Ty::Bool,
+                        span,
+                    );
+                }
+                known(false, x)
+            }
+            ("of", _) => {
+                let lit = ex(ast::ExprKind::Array(args.to_vec()));
+                self.check_expr(ctx, &lit, elem.map(Ty::array))
+            }
+            ("from", [src, rest @ ..]) if rest.len() <= 1 => {
+                // `Array.from({ length: n }, f)`.
+                if let ast::ExprKind::Object(props) = &src.kind {
+                    if let [(k, n)] = props.as_slice() {
+                        if k.name == "length" {
+                            let f = match rest.first() {
+                                Some(f) => f.clone(),
+                                None => ex(ast::ExprKind::Lambda(Box::new(ast::Lambda {
+                                    name: None,
+                                    params: Vec::new(),
+                                    ret: None,
+                                    body: ast::LambdaBody::Expr(Box::new(ex(
+                                        ast::ExprKind::Ident(ast::Ident {
+                                            name: "undefined".into(),
+                                            span,
+                                        }),
+                                    ))),
+                                    is_arrow: true,
+                                    is_async: false,
+                                    span,
+                                }))),
+                            };
+                            let call = ex(ast::ExprKind::Call {
+                                optional: false,
+                                callee: Box::new(ex(ast::ExprKind::Ident(ast::Ident {
+                                    name: "__array_fromLength".into(),
+                                    span,
+                                }))),
+                                type_args: type_args.to_vec(),
+                                args: vec![n.clone(), f],
+                            });
+                            return self.check_expr(ctx, &call, None);
+                        }
+                    }
+                }
+                // Anything iterable: `[...src]`, then `.map(f)`.
+                let spread = ex(ast::ExprKind::Array(vec![ex(ast::ExprKind::Spread(
+                    Box::new(src.clone()),
+                ))]));
+                let e = match rest.first() {
+                    Some(f) => method_call(spread, "map", vec![f.clone()], span),
+                    None => spread,
+                };
+                self.check_expr(ctx, &e, elem.map(Ty::array))
+            }
+            _ => {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    format!("`Array.{name}` with these arguments is not supported"),
+                    property.span,
+                );
+                for a in args {
+                    self.check_expr(ctx, a, None);
+                }
+                error_expr(span)
+            }
+        }
+    }
+
+    /// `new Array<T>(...)`: with one numeric argument, `n` elements (zero,
+    /// `false`, or `undefined` for `any`; ts-lite has no holes); otherwise
+    /// an array of the arguments. `new Array(n).fill(v)` is rewritten
+    /// before (see `array_fill`).
+    pub(crate) fn new_array(
+        &mut self,
+        ctx: &mut FnCtx,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let ex = |kind| ast::Expr { kind, span };
+        let elem = match type_args.first() {
+            Some(t) => self.resolve_type(t),
+            None => expected
+                .and_then(|t| t.non_null().elem())
+                .unwrap_or(Ty::Any),
+        };
+        if elem == Ty::Error {
+            return error_expr(span);
+        }
+        if let [n] = args {
+            let mut stmts = Vec::new();
+            let x = self.check_expr(ctx, n, None);
+            if x.ty.is_numeric() {
+                let zero = match elem {
+                    t if t.is_numeric() => ast::ExprKind::Number {
+                        value: 0.0,
+                        is_int: true,
+                    },
+                    Ty::Bool => ast::ExprKind::Bool(false),
+                    Ty::Any => ast::ExprKind::Ident(ast::Ident {
+                        name: "undefined".into(),
+                        span,
+                    }),
+                    t => {
+                        self.diags.push(
+                            tsl_diagnostics::Diagnostic::error(
+                                codes::NOT_IMPLEMENTED,
+                                format!("`new Array<{t}>(n)` is not supported (ts-lite arrays have no holes)"),
+                            )
+                            .with_span(span)
+                            .with_help("use `new Array<T>(n).fill(value)` or `Array.from({ length: n }, f)`"),
+                        );
+                        return error_expr(span);
+                    }
+                };
+                let n = self.bind_temp(ctx, x, &mut stmts);
+                let call = ex(ast::ExprKind::Call {
+                    optional: false,
+                    callee: Box::new(ex(ast::ExprKind::Ident(ast::Ident {
+                        name: "__array_new".into(),
+                        span,
+                    }))),
+                    type_args: vec![ast::TypeExpr::Internal(elem.to_raw(), span)],
+                    args: vec![n, ex(zero)],
+                });
+                let value = self.check_expr(ctx, &call, None);
+                let ty = value.ty;
+                return mk(
+                    ExprKind::Seq {
+                        stmts,
+                        value: Box::new(value),
+                    },
+                    ty,
+                    span,
+                );
+            }
+            let v = self.bind_temp(ctx, x, &mut stmts);
+            let value = self.check_expr(
+                ctx,
+                &ex(ast::ExprKind::Array(vec![v])),
+                Some(Ty::array(elem)),
+            );
+            let ty = value.ty;
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(value),
+                },
+                ty,
+                span,
+            );
+        }
+        self.check_expr(
+            ctx,
+            &ex(ast::ExprKind::Array(args.to_vec())),
+            Some(Ty::array(elem)),
+        )
+    }
+
+    /// `new Array<T>(n).fill(v)`: `__array_new<T>(n, v)`.
+    /// `Promise.resolve()` (a `Promise<void>`) becomes
+    /// `Promise.resolve(undefined)`.
+    pub(crate) fn resolve_nothing(&self, ctx: &FnCtx, e: &ast::Expr) -> Option<ast::Expr> {
+        let ast::ExprKind::Call {
+            callee,
+            args,
+            type_args,
+            optional,
+        } = &e.kind
+        else {
+            return None;
+        };
+        let ast::ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = &callee.kind
+        else {
+            return None;
+        };
+        let ast::ExprKind::Ident(class) = &object.kind else {
+            return None;
+        };
+        if !args.is_empty()
+            || property.name != "resolve"
+            || class.name != "Promise"
+            || !matches!(self.lookup(ctx, "Promise"), Some(crate::Binding::Class(c)) if self.classes[c].name == "Promise")
+        {
+            return None;
+        }
+        let undefined = ast::Expr {
+            kind: ast::ExprKind::Ident(ast::Ident {
+                name: "undefined".into(),
+                span: e.span,
+            }),
+            span: e.span,
+        };
+        Some(ast::Expr {
+            kind: ast::ExprKind::Call {
+                callee: callee.clone(),
+                args: vec![undefined],
+                type_args: type_args.clone(),
+                optional: *optional,
+            },
+            span: e.span,
+        })
+    }
+
+    pub(crate) fn array_fill(&self, ctx: &FnCtx, e: &ast::Expr) -> Option<ast::Expr> {
+        let ast::ExprKind::Call { callee, args, .. } = &e.kind else {
+            return None;
+        };
+        let [v] = args.as_slice() else {
+            return None;
+        };
+        let ast::ExprKind::Member {
+            object,
+            property,
+            optional: false,
+        } = &callee.kind
+        else {
+            return None;
+        };
+        let ast::ExprKind::New {
+            class,
+            type_args,
+            args: new_args,
+        } = &object.kind
+        else {
+            return None;
+        };
+        let [n] = new_args.as_slice() else {
+            return None;
+        };
+        if property.name != "fill" || class.name != "Array" || self.lookup(ctx, "Array").is_some() {
+            return None;
+        }
+        Some(ast::Expr {
+            kind: ast::ExprKind::Call {
+                optional: false,
+                callee: Box::new(ast::Expr {
+                    kind: ast::ExprKind::Ident(ast::Ident {
+                        name: "__array_new".into(),
+                        span: e.span,
+                    }),
+                    span: e.span,
+                }),
+                type_args: type_args.clone(),
+                args: vec![n.clone(), v.clone()],
+            },
+            span: e.span,
+        })
+    }
+
     fn object_static(
         &mut self,
         ctx: &mut FnCtx,
@@ -1096,6 +1462,11 @@ impl Checker<'_> {
     ) -> hir::Expr {
         if name == "assign" {
             return self.object_assign(ctx, args, span);
+        }
+        // `Object.freeze(x)` / `Object.isFrozen(x)`: objects are not
+        // frozen (see the differences document).
+        if let ("freeze" | "seal" | "preventExtensions", [arg]) = (name, args) {
+            return self.check_expr(ctx, arg, None);
         }
         if !matches!(name, "keys" | "values" | "entries") {
             self.error(
@@ -1152,6 +1523,58 @@ impl Checker<'_> {
                 ty,
                 span,
             );
+        }
+        // Statically known objects: an array of their properties
+        // (`[name, value]` pairs for `entries`).
+        if name != "keys" && !x.ty.is_dynamic() {
+            if let Some(fields) = self.fields_of(x.ty) {
+                let fields: Vec<(String, Ty)> = fields
+                    .into_iter()
+                    .filter(|(n, _)| !crate::hidden_field(n))
+                    .collect();
+                let mut stmts = Vec::new();
+                let recv = self.bind_temp(ctx, x, &mut stmts);
+                let value_ty = if fields.is_empty() {
+                    Ty::Never
+                } else {
+                    fields
+                        .iter()
+                        .map(|f| f.1)
+                        .reduce(crate::typeops::common_type)
+                        .expect("fields")
+                };
+                let ex = |kind| ast::Expr { kind, span };
+                let items: Vec<ast::Expr> = fields
+                    .iter()
+                    .map(|(n, _)| {
+                        let v = member(&recv, n, span);
+                        if name == "values" {
+                            v
+                        } else {
+                            ex(ast::ExprKind::Array(vec![
+                                ex(ast::ExprKind::Str(n.clone())),
+                                v,
+                            ]))
+                        }
+                    })
+                    .collect();
+                let elem = if name == "values" {
+                    value_ty
+                } else {
+                    crate::typeops::tuple_type(vec![Ty::Str, value_ty])
+                };
+                let value =
+                    self.check_expr(ctx, &ex(ast::ExprKind::Array(items)), Some(Ty::array(elem)));
+                let ty = value.ty;
+                return mk(
+                    ExprKind::Seq {
+                        stmts,
+                        value: Box::new(value),
+                    },
+                    ty,
+                    span,
+                );
+            }
         }
         if name != "keys" {
             self.error(

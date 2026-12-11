@@ -2,7 +2,7 @@
 
 本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：兼容性阶段 C5b 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
+- **当前状态**：兼容性阶段 C6a 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 
@@ -59,7 +59,7 @@
 |------|-----------|----------------|
 | `s[i]` 越界或下标不是整数 | `undefined` | 在可能缺失的上下文中为 `undefined`（同数组，见 3.3），作为 `string` 使用时抛 `RangeError` |
 | 字面量中的孤立代理项转义（`"\ud83d"`） | 允许 | 尚未实现（`TSL0900`）；可用 `String.fromCharCode(0xd83d)` 构造 |
-| 与对象、数组拼接（`"" + obj`） | `"[object Object]"`、`"1,2"` | 编译错误；联合类型中的对象在运行时格式化为 `"[object]"` / `"[array]"` |
+| 与对象、数组拼接（`"" + obj`、`` `${xs}` ``、`String(xs)`） | `"[object Object]"`、`"1,2"`，有 `toString()` 的调用它 | 相同（C6a 起）；但联合类型 / `any` 中的类实例在运行时总是 `"[object Object]"`，不调用它的 `toString()` |
 | 宿主函数的 `&str` 参数、原生模块的 `str_get` | — | 孤立代理项变为 U+FFFD |
 
 ### 3.2a 字符串与数字的方法（标准库 S2）
@@ -80,6 +80,7 @@
 | 写在 `length` 之后 | 产生空洞 | 抛 `RangeError`（没有稀疏数组） |
 | 下标是非整数的 `number` | 读到 `undefined` | 抛 `RangeError` |
 | `==` 比较 | 按引用 | 按引用（相同） |
+| `new Array<T>(n)`（C6a 起） | `n` 个空洞（读到 `undefined`） | 数值 / 布尔元素填零值（`0` / `false`）；其他元素类型编译错误（`TSL0900`），用 `new Array<T>(n).fill(v)`（直接填 `v`）或 `Array.from({ length: n }, f)` |
 
 数组方法（标准库 S3）：
 
@@ -92,7 +93,7 @@
 
 `Map` / `Set`（标准库 S4）：`Map`、`Set` 是前导库中的类，用户代码不能再声明同名的类；构造参数只接受数组（不接受任意可迭代对象）；迭代期间删除或添加元素的行为与 JS 相同（按条目顺序继续），但遍历中的扩容重建会使正在进行的迭代按新顺序继续。
 
-`JSON` / `Object`（标准库 S5）：`JSON.stringify` 的 `replacer` 与对象的 `toJSON` 不支持；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 返回 `any`，不支持 `reviver`；`Object.values` / `entries` 只支持字典。`Object.assign`：目标是对象字面量时结果类型为合并后的对象类型（等价于展开）；目标是其他值时结果类型是目标自己的类型（TypeScript 为交叉类型 `T & U`），源的属性必须是目标已声明的属性（静态已知的源在编译期检查，`any` / 字典源在运行时检查，给类实例新增属性抛 `TypeError`）。`Object.freeze`、`Object.create` 等其余函数尚未实现。经 `any` 用字符串下标读写属性（`obj["name"]`、`obj[key] = v`）与 `obj.name` 相同；字典经 `any` 下标仍不支持。
+`JSON` / `Object`（标准库 S5）：`JSON.stringify` 的 `replacer` 与对象的 `toJSON` 不支持；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 返回 `any`，不支持 `reviver`；`Object.values` / `entries` 支持字典与静态已知的对象（C6a 起；结果的元素是属性类型的联合）。`Object.assign`：目标是对象字面量时结果类型为合并后的对象类型（等价于展开）；目标是其他值时结果类型是目标自己的类型（TypeScript 为交叉类型 `T & U`），源的属性必须是目标已声明的属性（静态已知的源在编译期检查，`any` / 字典源在运行时检查，给类实例新增属性抛 `TypeError`）。`Object.freeze` / `seal` / `preventExtensions`（C6a 起）原样返回参数，并不冻结（之后仍可修改）；`Object.create` 等其余函数尚未实现。经 `any` 用字符串下标读写属性（`obj["name"]`、`obj[key] = v`）与 `obj.name` 相同；字典经 `any` 下标仍不支持。
 
 `Promise` 组合子与 `Date`（标准库 S6）：`Promise.all` / `race` / `any` / `allSettled` 的参数是数组字面量时与 TypeScript 相同（元素类型不同时 `all` / `allSettled` 得到元组，`race` / `any` 得到联合，普通值按 `Promise.resolve` 处理），但元素类型全部相同时 `all` 的结果是数组 `T[]` 而非元组；参数不是数组字面量时必须是 `Promise<T>[]`；`allSettled` 的结果是类 `PromiseSettledResult<T>`（字段 `status` / `value` / `reason`），不是可辨识联合。`Date` 没有时区：本地时间即 UTC（`getHours() === getUTCHours()`，`getTimezoneOffset()` 为 0，`toString()` 总是 `GMT+0000 (Coordinated Universal Time)`）；`Date.parse` 只认 ISO 格式，且不带时区的日期时间按 UTC 解释；不能对 `Date` 做算术或比较（`d2 - d1`），要用 `getTime()`；`Date(...)` 不带 `new` 的调用、`toLocale*String`、`JSON.stringify(date)` 自动调用 `toJSON` 均不支持（需显式 `d.toJSON()` / `toISOString()`）。
 
@@ -125,7 +126,8 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| 事件循环 | 宿主（浏览器 / Node）自动运行微任务与 I/O 回调 | `Vm::load` 结束时运行一次微任务；之后由宿主调用 `Vm::run_microtasks`，或用 `Vm::run_until_idle` / `block_on_idle` 驱动异步宿主函数 |
+| 事件循环 | 宿主（浏览器 / Node）自动运行微任务、定时器与 I/O 回调 | `Vm::load` 结束时运行一次微任务；之后由宿主调用 `Vm::run_microtasks`，或用 `Vm::block_on_idle`（自建 tokio 运行时）/ 在 tokio 运行时中 `await vm.run_until_idle()` 驱动异步宿主函数与定时器（`tsl run` 会这样做）；不驱动时定时器不会触发 |
+| `setTimeout` / `setInterval`（C6a 起） | 额外参数传给回调，返回值在 Node 中是 `Timeout` 对象 | 不支持额外参数；返回 `number`；小于 1 ms 的延迟按 1 ms（同 Node）；同时到期的定时器按到期时间、再按创建顺序执行，每个回调之后运行其微任务 |
 | 拒绝异步宿主函数 | — | TS 收到 `Error`，`message` 为宿主错误的消息 |
 | 表达式中的 `await` | 按表达式求值顺序挂起 | 先求值并等待本语句中的所有 `await`，再求值其余部分（`f() + await g()` 中 `g` 先于 `f` 调用） |
 | `Promise` 的方法 | 只有 `then` / `catch` / `finally` 与静态方法 | 另有 `fulfill` / `fail`（直接兑现、拒绝）、`onSettled`、`isSettled`、`unwrap` |
@@ -159,6 +161,7 @@
 | 函数体内的函数声明 | 提升到作用域开头，可以先调用后声明 | 同样提升（C5a 起），但引用了同一块中 `let` / `const` / 类声明的函数不提升，必须先声明后使用（其捕获的变量在创建闭包时必须已存在） |
 | 展开实参的求值顺序（`f(a(), ...b())`） | 从左到右 | 展开的操作数先于其他实参求值 |
 | `数组 as [A, B]` | 只在编译期起作用 | 复制出一个新的元组；数组长度不足时抛 `RangeError`（越界读） |
+| 对象类型 `{ 0: A; 1: B }` | 与元组不同的普通对象类型 | 元组即以 `0..n-1` 为字段的对象类型，二者是同一类型（诊断中显示为 `[A, B]`） |
 | 闭包的默认参数（`(x, y = 2) => ...`） | — | 行为相同；数值等值类型的默认参数在调用者一侧的类型是 `T \| undefined`，传入时装箱 |
 
 ### 3.6a `any`
@@ -166,9 +169,9 @@
 | 场景 | TS / JS 的行为 | ts-lite 的行为 |
 |------|----------------|----------------|
 | `any` 赋给静态类型的变量 | 不检查，错误留到之后 | 运行时检查，类型不符立即抛 `TypeError`（数值之间按显式转换函数的语义转换） |
-| 对象转字符串 | `[object Object]` | `[object]` |
 | 对象字面量的表示 | 都是普通对象 | 写在 `any` 位置上的是动态对象（可增删属性），赋给静态类型的是固定布局的结构体（不能增加属性） |
 | `any` 上调用函数值属性 `o.f()` | `this` 为 `o` | 不绑定 `this` |
+| `globalThis`（C6a 起） | 全局对象 | 只能读：`globalThis.x` 即模块中可见的同名全局名字（含 `let` / `const` 与 prelude 的函数、类，TS 中它们不是 `globalThis` 的属性），被局部变量遮蔽时报错；不能赋值或增加属性；`typeof globalThis` 为 `"object"` |
 | 对象字面量方法中的 `this` | 调用时的接收者 | 方法所在的对象（C5b 起）：方法取出后单独调用或赋给别的对象，`this` 仍是原对象 |
 | 对象字面量中的 getter / setter | 对象自身的访问器属性 | 读写照常调用（C5b 起），但它们不出现在 `Object.keys`、`for...in`、`JSON.stringify` 与 `console.log` 中；对象的类型是一个匿名类，不能赋给含该属性的接口 / 对象类型 |
 | 函数内的类使用外层变量 | 闭包，共享变量 | 每个实例在创建时复制变量的值（C5b 起）；被重新赋值的变量不能使用（编译错误） |
@@ -234,11 +237,11 @@
 - 内建类型 `i32`、`i64`、`u8`、`f32`、`f64`（`number` 即 `f64`），以及转换函数 `i32(x)`、`i64(x)`、`u8(x)`、`f32(x)`、`f64(x)`。
 - 整数字面量按上下文定型（`let i: i32 = 0`、传给 `i64` 参数的 `1`）。
 - `JSON.parse<T>(s)`：按类型 `T` 直接解析成结构体（数值、布尔、字符串、数组、无方法的对象类型与接口、它们与 `null` / `undefined` 的联合、`any`，可以递归）；类型不符抛 `TypeError: JSON.parse: expected ..., got ... at $.path`，缺少必需属性也抛 `TypeError`，未知属性忽略。不写类型参数时与 TS 相同，返回 `any`。
-- 每个模块自动包含 prelude 中的 `Error`、`TypeError`、`RangeError`（不能重新声明同名类）。
+- 每个模块自动包含 prelude 中的 `Error`、`TypeError`、`RangeError`、`SyntaxError`、`ReferenceError`、`EvalError`、`URIError`（不能重新声明同名类）。
 
 ## 5. 工具与环境
 
 - 不使用 tsc 与 Node.js；类型检查、诊断由 ts-lite 自己完成，错误码为 `TSLxxxx`（不是 tsc 的 `TSxxxx`）。
-- 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），没有 `setTimeout`、`globalThis` 等其他全局 API；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行另提供 `print(s: string)`）。
+- 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），有 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 与 `globalThis`（C6a 起），没有其他宿主全局 API；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行另提供 `print(s: string)`）。
 - 动态用法（`any` 的属性访问、调用、运算与转换，动态对象，运行时检查的 `as`）会报性能警告 `TSL-P2xxx`，字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。`--deny-dynamic` / `VmConfig::deny_dynamic` 下 P2 是错误，合法的 TS 代码会因此被拒绝（`design.md` 1.2.4）。
 - 在 VS Code 中编辑时需关闭内置的 TypeScript 检查，否则 `i32` 等扩展类型会被报为错误（`design.md` 1.4）。

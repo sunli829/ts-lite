@@ -16,6 +16,7 @@ tsl-abi = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
 tsl-mir.workspace = true
 tsl-runtime.workspace = true
+tokio.workspace = true
 
 [features]
 default = ["jit", "native-dylib"]

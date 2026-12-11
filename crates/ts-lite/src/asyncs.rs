@@ -1,25 +1,28 @@
-//! Host-side asynchrony (M6.2, design doc 5.6).
+//! Host-side asynchrony (M6.2, design doc 5.6) and timers (C6a).
 //!
 //! An async host function returns a Rust [`Future`]; TypeScript sees it
 //! returning a `Promise`. The call starts the future and returns a pending
 //! promise; the VM keeps the future with the (pinned) callbacks that
 //! settle the promise. [`Vm::poll_pending`] polls the futures, settles the
 //! promises of the finished ones and runs the microtasks they queue; it is
-//! itself a poll function, so any executor can drive the VM
+//! itself a poll function, so an executor drives the VM
 //! ([`Vm::run_until_idle`] is the corresponding future, [`Vm::block_on_idle`]
-//! a minimal blocking loop).
+//! runs it on a `tokio` runtime of its own).
+//!
+//! Timers (`setTimeout` / `setInterval`, built on the host functions
+//! `__timerStart` / `__timerCancel`) are host futures sleeping with
+//! `tokio::time`, so they need a `tokio` runtime with time enabled.
 
 use std::{
     future::Future,
     pin::Pin,
-    sync::Arc,
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll},
 };
 
 use tsl_interp::SharedPins;
 use tsl_runtime::{Heap, Raw, RuntimeError};
 
-use crate::{host::HostResult, HostCx, HostFn, Result, TsValue, Type, Vm};
+use crate::{host::HostResult, Error, HostCx, HostFn, Result, TsValue, Type, Vm};
 
 /// Converts a finished host future's result into a raw value.
 type Finish = Box<dyn FnOnce(&mut Heap) -> std::result::Result<Raw, RuntimeError>>;
@@ -28,15 +31,29 @@ type Finish = Box<dyn FnOnce(&mut Heap) -> std::result::Result<Raw, RuntimeError
 struct PendingHost {
     future: Pin<Box<dyn Future<Output = Finish>>>,
     pins: SharedPins,
-    /// Pin slots of the fulfill and reject callbacks.
+    /// Pin slots of the fulfill and reject callbacks (a timer has no
+    /// reject callback).
     fulfill: u32,
-    reject: u32,
+    reject: Option<u32>,
+    timer: Option<Timer>,
+}
+
+/// What orders and cancels a timer.
+#[derive(Clone, Copy)]
+struct Timer {
+    id: f64,
+    deadline: tokio::time::Instant,
+    seq: u64,
 }
 
 /// The host futures of a VM (kept in its host data).
 #[derive(Default)]
 pub(crate) struct AsyncQueue {
     pending: Vec<PendingHost>,
+    /// Timers started so far (orders timers with the same deadline).
+    timers: u64,
+    /// Timers cancelled while finished timers run (they are skipped).
+    cancelled: Vec<f64>,
 }
 
 /// Rust closures returning futures, usable as async host functions. `M`
@@ -72,7 +89,58 @@ fn start<R: HostResult + 'static>(
         future,
         pins,
         fulfill: f,
-        reject: r,
+        reject: Some(r),
+        timer: None,
+    });
+    Ok(0)
+}
+
+/// `__timerStart(ms, id, f)`: calls `f(undefined)` after `ms`
+/// milliseconds.
+pub(crate) fn timer_start(
+    cx: &mut HostCx<'_>,
+    args: &[Raw],
+) -> std::result::Result<Raw, RuntimeError> {
+    let ms = f64::from_bits(args[0]).max(0.0);
+    let id = f64::from_bits(args[1]);
+    let pins = cx.pins();
+    let f = pins.lock().expect("pins").pin(args[2]);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs_f64(ms / 1000.0);
+    let future = Box::pin(async move {
+        tokio::time::sleep_until(deadline).await;
+        Box::new(|_: &mut Heap| Ok(0 as Raw)) as Finish
+    });
+    let Some(queue) = cx.data::<AsyncQueue>() else {
+        return Err(RuntimeError::host("timers are not set up"));
+    };
+    queue.timers += 1;
+    let seq = queue.timers;
+    queue.pending.push(PendingHost {
+        future,
+        pins,
+        fulfill: f,
+        reject: None,
+        timer: Some(Timer { id, deadline, seq }),
+    });
+    Ok(0)
+}
+
+/// `__timerCancel(id)`: cancels the timers started with `id`.
+pub(crate) fn timer_cancel(
+    cx: &mut HostCx<'_>,
+    args: &[Raw],
+) -> std::result::Result<Raw, RuntimeError> {
+    let id = f64::from_bits(args[0]);
+    let Some(queue) = cx.data::<AsyncQueue>() else {
+        return Ok(0);
+    };
+    queue.cancelled.push(id);
+    queue.pending.retain(|p| {
+        let cancel = p.timer.is_some_and(|t| t.id == id);
+        if cancel {
+            p.pins.lock().expect("pins").unpin(p.fulfill);
+        }
+        !cancel
     });
     Ok(0)
 }
@@ -115,94 +183,150 @@ into_async_fn!(A, B, C, D);
 into_async_fn!(A, B, C, D, E);
 into_async_fn!(A, B, C, D, E, G);
 
-/// Wakes the thread blocked in [`Vm::block_on_idle`].
-struct ThreadWaker(std::thread::Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
+/// A finished host future: its result and the callbacks to call.
+struct Finished {
+    out: Finish,
+    pins: SharedPins,
+    fulfill: u32,
+    reject: Option<u32>,
+    timer: Option<Timer>,
 }
 
 impl Vm {
     /// Polls the started host futures: settles the promises of those that
-    /// finished and runs the microtasks, repeatedly. Ready when no host
-    /// future is left; pending (with `cx`'s waker registered by the
-    /// futures) otherwise.
+    /// finished (and calls the callbacks of the timers that are due), each
+    /// followed by the microtasks it queues, repeatedly. Ready when no host
+    /// future and no timer is left; pending (with `cx`'s waker registered
+    /// by the futures) otherwise.
+    ///
+    /// Timers sleep with `tokio::time`: poll inside a `tokio` runtime with
+    /// time enabled.
     pub fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         loop {
             self.run_microtasks()?;
-            let machine = self.machine_mut()?;
-            let Some(queue) = machine
-                .data_mut()
-                .get_mut(&std::any::TypeId::of::<AsyncQueue>())
-                .and_then(|b| b.downcast_mut::<AsyncQueue>())
-            else {
-                return Poll::Ready(Ok(()));
-            };
-            let mut pending = std::mem::take(&mut queue.pending);
-            if pending.is_empty() {
-                return Poll::Ready(Ok(()));
+            let finished = self.poll_host(cx)?;
+            match finished {
+                Some(f) if f.is_empty() => return Poll::Pending,
+                Some(f) => self.settle(f)?,
+                None => return Poll::Ready(Ok(())),
             }
-            let mut finished = Vec::new();
-            pending.retain_mut(|p| match p.future.as_mut().poll(cx) {
+        }
+    }
+
+    /// Polls the started host futures; returns the finished ones (in the
+    /// order to settle them), or `None` when no host future is left.
+    fn poll_host(&mut self, cx: &mut Context<'_>) -> Result<Option<Vec<Finished>>> {
+        let machine = self.machine_mut()?;
+        let Some(queue) = machine
+            .data_mut()
+            .get_mut(&std::any::TypeId::of::<AsyncQueue>())
+            .and_then(|b| b.downcast_mut::<AsyncQueue>())
+        else {
+            return Ok(None);
+        };
+        if queue.pending.is_empty() {
+            return Ok(None);
+        }
+        let mut finished = Vec::new();
+        queue
+            .pending
+            .retain_mut(|p| match p.future.as_mut().poll(cx) {
                 Poll::Ready(out) => {
-                    finished.push((out, p.pins.clone(), p.fulfill, p.reject));
+                    finished.push(Finished {
+                        out,
+                        pins: p.pins.clone(),
+                        fulfill: p.fulfill,
+                        reject: p.reject,
+                        timer: p.timer,
+                    });
                     false
                 }
                 Poll::Pending => true,
             });
-            // Futures started while settling go after the remaining ones.
-            if let Some(queue) = machine
+        // Other host futures first (in the order they were started), then
+        // the timers by deadline.
+        finished.sort_by(|a, b| match (a.timer, b.timer) {
+            (None, None) => std::cmp::Ordering::Equal,
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(a), Some(b)) => (a.deadline, a.seq).cmp(&(b.deadline, b.seq)),
+        });
+        Ok(Some(finished))
+    }
+
+    /// Settles the promises of finished host futures and calls the due
+    /// timers, each followed by its microtasks.
+    fn settle(&mut self, finished: Vec<Finished>) -> Result<()> {
+        let mut result = Ok(());
+        for p in finished {
+            let machine = self.machine_mut()?;
+            let skip = result.is_err()
+                || p.timer.is_some_and(|t| {
+                    machine
+                        .data_mut()
+                        .get_mut(&std::any::TypeId::of::<AsyncQueue>())
+                        .and_then(|b| b.downcast_mut::<AsyncQueue>())
+                        .is_some_and(|q| q.cancelled.contains(&t.id))
+                });
+            let (f, r) = {
+                let p2 = p.pins.lock().expect("pins");
+                (p2.get(p.fulfill), p.reject.map(|r| p2.get(r)))
+            };
+            if !skip {
+                let value = (p.out)(machine.heap());
+                let call = match (value, r) {
+                    (Ok(v), _) => machine.call_closure(f, &[v]),
+                    (Err(e), Some(r)) => {
+                        let message = e.message.to_raw(machine.heap());
+                        machine.call_closure(r, &[message])
+                    }
+                    (Err(e), None) => Err(e),
+                };
+                result = call.map(|_| ()).map_err(Error::from);
+            }
+            {
+                let mut pins = p.pins.lock().expect("pins");
+                pins.unpin(p.fulfill);
+                if let Some(r) = p.reject {
+                    pins.unpin(r);
+                }
+            }
+            if result.is_ok() && !skip {
+                result = self.run_microtasks();
+            }
+        }
+        if let Ok(m) = self.machine_mut() {
+            if let Some(q) = m
                 .data_mut()
                 .get_mut(&std::any::TypeId::of::<AsyncQueue>())
                 .and_then(|b| b.downcast_mut::<AsyncQueue>())
             {
-                pending.append(&mut queue.pending);
-                queue.pending = pending;
-            }
-            if finished.is_empty() {
-                return Poll::Pending;
-            }
-            for (out, pins, fulfill, reject) in finished {
-                let (f, r) = {
-                    let p = pins.lock().expect("pins");
-                    (p.get(fulfill), p.get(reject))
-                };
-                let result = out(machine.heap());
-                let call = match result {
-                    Ok(v) => machine.call_closure(f, &[v]),
-                    Err(e) => {
-                        let message = e.message.to_raw(machine.heap());
-                        machine.call_closure(r, &[message])
-                    }
-                };
-                {
-                    let mut p = pins.lock().expect("pins");
-                    p.unpin(fulfill);
-                    p.unpin(reject);
-                }
-                call?;
+                q.cancelled.clear();
             }
         }
+        result
     }
 
-    /// Runs host futures and microtasks until no host future is left (a
-    /// future for any executor, e.g. `tokio`).
+    /// Runs host futures (and timers) and the microtasks they queue until
+    /// none is left (a future for a `tokio` runtime with time enabled;
+    /// other executors work when no timer is started).
     pub fn run_until_idle(&mut self) -> impl Future<Output = Result<()>> + '_ {
         std::future::poll_fn(move |cx| self.poll_pending(cx))
     }
 
-    /// Like [`Vm::run_until_idle`], blocking the current thread (for hosts
-    /// without an async runtime).
+    /// Like [`Vm::run_until_idle`], blocking the current thread on a
+    /// `tokio` runtime of its own (inside a `tokio` runtime, await
+    /// [`Vm::run_until_idle`] instead).
     pub fn block_on_idle(&mut self) -> Result<()> {
-        let waker = Waker::from(Arc::new(ThreadWaker(std::thread::current())));
-        let mut cx = Context::from_waker(&waker);
-        loop {
-            match self.poll_pending(&mut cx) {
-                Poll::Ready(r) => return r,
-                Poll::Pending => std::thread::park(),
-            }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::State(
+                "block_on_idle inside a tokio runtime: await run_until_idle instead".into(),
+            ));
         }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(|e| Error::State(format!("cannot start the event loop: {e}")))?;
+        runtime.block_on(self.run_until_idle())
     }
 }

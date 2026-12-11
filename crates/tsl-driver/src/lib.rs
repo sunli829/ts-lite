@@ -339,13 +339,44 @@ pub fn perf_report(sources: &SourceMap, file: FileId, diags: &Diagnostics) -> St
     out
 }
 
+/// Host functions every VM provides (implemented by the `ts-lite` crate,
+/// registered first): the timers of `setTimeout` / `setInterval`
+/// (`prelude/errors.ts`).
+///
+/// - `__timerStart(ms, id, f)`: calls `f(undefined)` after `ms` milliseconds
+///   (from the host's event loop);
+/// - `__timerCancel(id)`: cancels the timers started with `id`.
+pub fn builtin_hosts() -> Vec<HostSig> {
+    let f = |name: &str, params: Vec<Ty>| HostSig {
+        module: None,
+        kind: tsl_hir::HostKind::Function,
+        name: name.into(),
+        params,
+        ret: Ty::Void,
+    };
+    vec![
+        f(
+            "__timerStart",
+            vec![Ty::F64, Ty::F64, Ty::func(vec![Ty::Undefined], Ty::Void)],
+        ),
+        f("__timerCancel", vec![Ty::F64]),
+    ]
+}
+
 /// Parses and type checks a file without generating code.
 pub fn check(sources: &mut SourceMap, file: FileId, hosts: &[HostSig]) -> Diagnostics {
     let (module, mut diags) = parse_with_prelude(sources, file);
     if diags.has_errors() {
         return diags;
     }
-    let (_, type_diags) = tsl_types::check(&module, hosts);
+    // The built-in host functions, unless the caller gives them.
+    let mut all = hosts.to_vec();
+    for b in builtin_hosts() {
+        if !all.iter().any(|h| h.module.is_none() && h.name == b.name) {
+            all.push(b);
+        }
+    }
+    let (_, type_diags) = tsl_types::check(&module, &all);
     diags.extend(type_diags);
     apply_allows(sources, &mut diags);
     diags

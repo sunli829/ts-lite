@@ -1,0 +1,15 @@
+console.log: count 2
+console.log: sync
+console.log: micro
+console.log: t0
+console.log: t10
+console.log: t30
+console.log: woke
+console.log: nested
+console.log: micro2
+console.log: after
+console.log: tick 1
+console.log: tick 2
+console.log: tick 3
+console.log: ticks 3
+console.log: slept true

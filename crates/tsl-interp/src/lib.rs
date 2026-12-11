@@ -1938,6 +1938,7 @@ fn make_error(
     let class = match err.kind {
         ErrorKind::RangeError => info.range_error,
         ErrorKind::TypeError => info.type_error,
+        _ if err.name == "SyntaxError" => info.syntax_error,
         _ => info.error,
     };
     // Subclasses of `Error` keep its fields at the same offsets.
@@ -2131,9 +2132,52 @@ unsafe fn union_to_string(heap: &Heap, v: Raw) -> String {
                     _ => (x != 0).to_string(),
                 }
             }
-            ValueKind::Array => "[array]".to_string(),
-            ValueKind::Object(_) => "[object]".to_string(),
+            ValueKind::Array => {
+                let mut seen = Vec::new();
+                array_to_string(heap, v, &mut seen)
+            }
+            ValueKind::Object(_) => "[object Object]".to_string(),
         }
+    }
+}
+
+/// `String(array)`: the elements joined with `,` (`null` / `undefined` and
+/// an array already being converted are empty), as `Array.prototype.join`.
+///
+/// # Safety
+///
+/// `v` must be a live array of `heap`.
+pub(crate) unsafe fn array_to_string(heap: &Heap, v: Raw, seen: &mut Vec<Raw>) -> String {
+    // SAFETY: guaranteed by the caller; elements of reference arrays are 0
+    // or live objects.
+    unsafe {
+        if seen.contains(&v) {
+            return String::new();
+        }
+        seen.push(v);
+        let p = tsl_runtime::array_prim(v);
+        let mut out = String::new();
+        for i in 0..array_len(v) as i64 {
+            if i > 0 {
+                out.push(',');
+            }
+            let x = array_get(v, i).unwrap_or(0);
+            match p {
+                tsl_runtime::PRIM_REF => match heap.kind_of(x) {
+                    ValueKind::Undefined | ValueKind::Null => {}
+                    ValueKind::Array => out.push_str(&array_to_string(heap, x, seen)),
+                    _ => out.push_str(&union_to_string(heap, x)),
+                },
+                0 => out.push_str(&num::f64_to_string(f64::from_bits(x))),
+                1 => out.push_str(&num::f32_to_string(f32::from_bits(x as u32))),
+                2 => out.push_str(&(x as u32 as i32).to_string()),
+                3 => out.push_str(&(x as i64).to_string()),
+                4 => out.push_str(&(x as u8).to_string()),
+                _ => out.push_str(if x & 1 != 0 { "true" } else { "false" }),
+            }
+        }
+        seen.pop();
+        out
     }
 }
 

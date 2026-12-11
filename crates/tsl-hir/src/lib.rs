@@ -268,6 +268,7 @@ pub struct ErrorClasses {
     pub error: ClassId,
     pub type_error: ClassId,
     pub range_error: ClassId,
+    pub syntax_error: ClassId,
 }
 
 #[derive(Debug, Clone)]

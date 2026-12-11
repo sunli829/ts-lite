@@ -185,6 +185,7 @@ pub fn lower_program(prog: &hir::Program) -> Program {
             error: e.error.0,
             type_error: e.type_error.0,
             range_error: e.range_error.0,
+            syntax_error: e.syntax_error.0,
             name_offset: offset("name")?,
             message_offset: offset("message")?,
             stack_offset: offset("stack")?,

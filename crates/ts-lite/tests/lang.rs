@@ -137,7 +137,8 @@ fn run_with(path: &Path, config: VmConfig) -> String {
     });
     let name = file_name(path);
     add_modules(&mut vm, path);
-    match vm.load(&name, &source) {
+    // The module, then the event loop (timers).
+    match vm.load(&name, &source).and_then(|()| vm.block_on_idle()) {
         Ok(()) => {}
         Err(Error::Compile { rendered, .. }) => {
             panic!("{name} failed to compile:\n{rendered}")

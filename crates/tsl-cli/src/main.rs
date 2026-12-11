@@ -110,7 +110,8 @@ fn new_vm(jit: bool) -> Vm {
 
 fn run(path: &str, source: &str, jit: bool, report: bool, time: bool) -> ExitCode {
     let mut vm = new_vm(jit);
-    let result = vm.load(path, source);
+    // The module, then the event loop (timers, host futures).
+    let result = vm.load(path, source).and_then(|()| vm.block_on_idle());
     if time {
         let t = vm.load_timings();
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;

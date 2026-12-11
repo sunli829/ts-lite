@@ -962,6 +962,34 @@ impl Checker<'_> {
             .flatten()
     }
 
+    /// The type of the values `for...of` over a value of type `ty` gives:
+    /// array and tuple elements, the characters of a string, the values
+    /// of a generator, an object with `[Symbol.iterator]()` or an iterator
+    /// with `next()`.
+    pub(crate) fn iter_elem(&mut self, ty: Ty, span: Span) -> Option<Ty> {
+        if let Some(t) = ty.elem().or_else(|| crate::typeops::tuple_union(ty)) {
+            return Some(t);
+        }
+        if ty == Ty::Str {
+            return Some(Ty::Str);
+        }
+        if let Some(t) = self.generator_elem(ty) {
+            return Some(t);
+        }
+        let c = self.class_index(ty)?;
+        if let Some(m) = self.classes[c].method("@@iterator") {
+            let ret = self.method_ret(m.func, span);
+            if ret == ty {
+                return None;
+            }
+            return self.iter_elem(ret, span);
+        }
+        let next = self.classes[c].method("next")?.func;
+        let result = self.method_ret(next, span);
+        let fields = self.fields_of(result)?;
+        fields.into_iter().find(|f| f.0 == "value").map(|f| f.1)
+    }
+
     /// `yield v` / `yield* xs` as a statement (first pass).
     pub(crate) fn check_yield(
         &mut self,

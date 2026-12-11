@@ -315,6 +315,14 @@ impl<'a> Inspector<'a> {
                                 Shape::Map(entries)
                             };
                             (String::new(), shape, name)
+                        } else if class.name.starts_with('[') {
+                            // A tuple (fields `0`, `1`, ... in order).
+                            let items = self
+                                .class_fields(raw, class)
+                                .into_iter()
+                                .map(|(_, v)| v)
+                                .collect();
+                            (String::new(), Shape::Array(items), "Array")
                         } else if class.name.starts_with('{') || class.name.starts_with('<') {
                             // An object literal's layout.
                             (

@@ -444,23 +444,21 @@ impl Checker<'_> {
                     let t = self.check_expr(ctx, probe, None).ty;
                     self.diags = saved;
                     let t = match &item.kind {
-                        ast::ExprKind::Spread(_) => {
-                            match t.elem().or_else(|| crate::typeops::tuple_union(t)) {
-                                Some(el) => el,
-                                None => {
-                                    if t != Ty::Error {
-                                        self.error(
-                                            codes::TYPE_MISMATCH,
-                                            format!(
-                                                "a value of type `{t}` cannot be spread into an array"
-                                            ),
-                                            item.span,
-                                        );
-                                    }
-                                    Ty::Error
+                        ast::ExprKind::Spread(_) => match self.iter_elem(t, item.span) {
+                            Some(el) => el,
+                            None => {
+                                if t != Ty::Error {
+                                    self.error(
+                                        codes::TYPE_MISMATCH,
+                                        format!(
+                                            "a value of type `{t}` cannot be spread into an array"
+                                        ),
+                                        item.span,
+                                    );
                                 }
+                                Ty::Error
                             }
-                        }
+                        },
                         _ => t,
                     };
                     common = Some(match common {

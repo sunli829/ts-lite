@@ -151,6 +151,7 @@ impl Writer<'_> {
                 }
                 ValueKind::Object(t) => {
                     let mut fields: Vec<(String, ElemKind, Raw)> = Vec::new();
+                    let mut tuple = false;
                     if self.heap.is_dyn(raw) {
                         let shape = tsl_runtime::dyn_shape(raw);
                         let slots = tsl_runtime::dyn_slots(raw);
@@ -184,6 +185,8 @@ impl Writer<'_> {
                         && ((t - self.first_class) as usize) < self.prog.classes.len()
                     {
                         let class = &self.prog.classes[(t - self.first_class) as usize];
+                        // A tuple (type `[A, B]`, fields `0`, `1`, ...).
+                        tuple = class.name.starts_with('[');
                         for (name, off, elem, _) in &class.fields {
                             // ES private fields and hidden method fields.
                             if tsl_bytecode::is_hidden_field(name) {
@@ -201,6 +204,27 @@ impl Writer<'_> {
                         return Ok(false);
                     }
                     self.enter(raw)?;
+                    if tuple {
+                        fields.sort_by_key(|f| f.0.parse::<usize>().unwrap_or(usize::MAX));
+                        out.push('[');
+                        let n = fields.len();
+                        for (i, (_, elem, v)) in fields.into_iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            self.newline(depth + 1, out);
+                            // Values JSON leaves out are `null` in arrays.
+                            if !self.elem(elem, v, depth + 1, out)? {
+                                out.push_str("null");
+                            }
+                        }
+                        if n > 0 {
+                            self.newline(depth, out);
+                        }
+                        out.push(']');
+                        self.stack.pop();
+                        return Ok(true);
+                    }
                     out.push('{');
                     let mut first = true;
                     for (k, elem, v) in fields {

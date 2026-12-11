@@ -59,6 +59,14 @@ pub(crate) fn boxed_names_expr(e: &ast::Expr) -> HashSet<String> {
     w.nested.intersection(&w.assigned).cloned().collect()
 }
 
+/// Whether a function inside `e` refers to `name` (a variable used in its
+/// own initializer, e.g. `const t = setInterval(() => clearInterval(t))`).
+pub(crate) fn refers_in_closure(name: &str, e: &ast::Expr) -> bool {
+    let mut w = Walker::default();
+    w.expr(e);
+    w.nested.contains(name)
+}
+
 /// The order in which to check a statement list so that function
 /// declarations are hoisted as in JavaScript (`None`: as written). A
 /// function declaration moves to the front of its block unless it refers
@@ -139,8 +147,13 @@ impl Walker {
     fn stmt(&mut self, s: &ast::Stmt) {
         use ast::StmtKind as S;
         match &s.kind {
-            S::Let { init, .. } => {
+            S::Let { init, name, .. } => {
                 if let Some(e) = init {
+                    // `const t = setInterval(() => clearInterval(t))`: the
+                    // variable is assigned after the closure captures it.
+                    if refers_in_closure(&name.name, e) {
+                        self.assigned.insert(name.name.clone());
+                    }
                     self.expr(e);
                 }
             }

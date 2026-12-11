@@ -11,5 +11,5 @@ TypeError: cannot convert an object to `Named`
 local:8080
 Error: a string
 Error: 42
-Error: [object]
+Error: [object Object]
 RangeError: a real error

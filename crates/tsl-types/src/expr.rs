@@ -332,10 +332,90 @@ impl Checker<'_> {
         error_expr(e.span)
     }
 
-    pub(crate) fn stringify(&mut self, e: hir::Expr) -> hir::Expr {
+    /// `String(e)` in concatenation and template strings.
+    pub(crate) fn stringify(&mut self, ctx: &mut FnCtx, e: hir::Expr) -> hir::Expr {
         if self.is_bigint(e.ty) {
             let span = e.span;
             return self.bigint_call("toString", vec![e], span);
+        }
+        // An instance of a class with `toString()`: its result.
+        if let Some(c) = self.class_index(e.ty) {
+            if self.classes[c].method("toString").is_some() {
+                let span = e.span;
+                let name = ast::Ident {
+                    name: "toString".into(),
+                    span,
+                };
+                let call = self.instance_call(ctx, e, c, &name, &[], span);
+                if call.ty == Ty::Str || call.ty == Ty::Error {
+                    return call;
+                }
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!("`toString()` returns `{}`, not `string`", call.ty),
+                    span,
+                );
+                return error_expr(span);
+            }
+        }
+        // A tuple: its elements joined with `,` (`null` / `undefined` as
+        // empty strings), as for arrays.
+        if let Some(elems) = crate::typeops::tuple_elems(e.ty) {
+            let span = e.span;
+            let mut stmts = Vec::new();
+            let t = self.bind_temp(ctx, e, &mut stmts);
+            let ex = |kind| ast::Expr { kind, span };
+            let mut out: Option<hir::Expr> = None;
+            for (i, ty) in elems.iter().enumerate() {
+                let mut item = ex(ast::ExprKind::Index {
+                    object: Box::new(t.clone()),
+                    index: Box::new(crate::destructure::number(i, span)),
+                    optional: false,
+                });
+                if ty.is_nullable() {
+                    item = ex(ast::ExprKind::Logical {
+                        op: ast::LogicalOp::Coalesce,
+                        lhs: Box::new(item),
+                        rhs: Box::new(ex(ast::ExprKind::Str(String::new()))),
+                    });
+                }
+                let x = self.check_expr(ctx, &item, None);
+                let x = self.stringify(ctx, x);
+                out = Some(match out {
+                    None => x,
+                    Some(acc) => {
+                        let comma = mk(ExprKind::Const(Const::Str(",".into())), Ty::Str, span);
+                        mk(ExprKind::Concat(vec![acc, comma, x]), Ty::Str, span)
+                    }
+                });
+            }
+            let value = out
+                .unwrap_or_else(|| mk(ExprKind::Const(Const::Str(String::new())), Ty::Str, span));
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(value),
+                },
+                Ty::Str,
+                span,
+            );
+        }
+        // Arrays (their elements joined with `,`) and other objects
+        // (`[object Object]`): formatted at run time as union values.
+        if e.ty.elem().is_some()
+            || crate::typeops::tuple_elems(e.ty).is_some()
+            || (e.ty.is_reference()
+                && e.ty.signature().is_none()
+                && e.ty != Ty::Str
+                && !e.ty.is_dynamic()
+                && !e.ty.is_union()
+                && !e.ty.is_nullish()
+                && e.ty != Ty::Unknown)
+        {
+            let span = e.span;
+            let t = e.ty;
+            let u = self.coerce(e, Ty::union([t, Ty::Undefined]));
+            return mk(ExprKind::Convert(Box::new(u)), Ty::Str, span);
         }
         match e.ty {
             Ty::Str | Ty::Error | Ty::Never => e,
@@ -383,10 +463,26 @@ impl Checker<'_> {
                     | Binding::Global { mutable: false, .. }
             )
         );
-        if !immutable || have.len() >= want.len() || have[..] != want[..have.len()] {
+        let n = have.len().min(want.len());
+        // Extra parameters are allowed when they take `undefined` (as
+        // `resolve` of a `Promise<void>` passed to `setTimeout`).
+        let extra_ok = have[n..]
+            .iter()
+            .all(|t| *t == Ty::Void || t.members().contains(&Ty::Undefined));
+        if have.len() == want.len() || have[..n] != want[..n] || !extra_ok {
             return x;
         }
         let span = id.span;
+        // A variable is read once, into a constant.
+        let mut stmts = Vec::new();
+        let callee = if immutable {
+            ast::Expr {
+                kind: ast::ExprKind::Ident(id.clone()),
+                span,
+            }
+        } else {
+            self.bind_temp(ctx, x, &mut stmts)
+        };
         let arg = |i: usize| ast::Ident {
             name: format!("#arg{i}"),
             span,
@@ -394,14 +490,18 @@ impl Checker<'_> {
         let call = ast::Expr {
             kind: ast::ExprKind::Call {
                 optional: false,
-                callee: Box::new(ast::Expr {
-                    kind: ast::ExprKind::Ident(id.clone()),
-                    span,
-                }),
+                callee: Box::new(callee),
                 type_args: Vec::new(),
                 args: (0..have.len())
                     .map(|i| ast::Expr {
-                        kind: ast::ExprKind::Ident(arg(i)),
+                        kind: ast::ExprKind::Ident(if i < n {
+                            arg(i)
+                        } else {
+                            ast::Ident {
+                                name: "undefined".into(),
+                                span,
+                            }
+                        }),
                         span,
                     })
                     .collect(),
@@ -439,7 +539,19 @@ impl Checker<'_> {
             is_async: false,
             span,
         };
-        self.check_lambda_with(ctx, &lam, Some(want), Some(want_ret))
+        let value = self.check_lambda_with(ctx, &lam, Some(want), Some(want_ret));
+        if stmts.is_empty() {
+            return value;
+        }
+        let ty = value.ty;
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        )
     }
 
     pub(crate) fn check_expr(
@@ -453,6 +565,15 @@ impl Checker<'_> {
             self.evolve(ctx, e);
         }
         let span = e.span;
+        if let Some(e) = self.strip_global_this(ctx, e) {
+            return self.check_expr(ctx, &e, expected);
+        }
+        if let Some(e) = self.array_fill(ctx, e) {
+            return self.check_expr(ctx, &e, expected);
+        }
+        if let Some(e) = self.resolve_nothing(ctx, e) {
+            return self.check_expr(ctx, &e, expected);
+        }
         let ast_expr = e;
         if let Some((value, is_int)) = numeric_literal(e) {
             return self.literal(value, is_int, expected, span);
@@ -478,7 +599,7 @@ impl Checker<'_> {
                     }
                     if let Some(x) = exprs.get(i) {
                         let x = self.check_expr(ctx, x, None);
-                        parts.push(self.stringify(x));
+                        parts.push(self.stringify(ctx, x));
                     }
                 }
                 mk(ExprKind::Concat(parts), Ty::Str, span)
@@ -727,6 +848,9 @@ impl Checker<'_> {
                 type_args,
                 args,
             } => {
+                if class.name == "Array" && self.lookup(ctx, "Array").is_none() {
+                    return self.new_array(ctx, type_args, args, expected, span);
+                }
                 let new = self.new_object(ctx, class, type_args, args, span);
                 self.stage_captures(ctx, new)
             }
@@ -1337,6 +1461,9 @@ impl Checker<'_> {
                 )
             }
             ast::UnaryOp::TypeOf => {
+                if self.is_global_this(ctx, expr) {
+                    return mk(ExprKind::Const(Const::Str("object".into())), Ty::Str, span);
+                }
                 let x = self.check_maybe_missing(ctx, expr, None);
                 self.type_of(x, span)
             }
@@ -1696,7 +1823,7 @@ impl Checker<'_> {
         if op == ast::BinaryOp::Add && (l.ty == Ty::Str || r.ty == Ty::Str) {
             let mut parts = Vec::new();
             for x in [l, r] {
-                let x = self.stringify(x);
+                let x = self.stringify(ctx, x);
                 match x.kind {
                     ExprKind::Concat(inner) => parts.extend(inner),
                     _ => parts.push(x),
@@ -2523,7 +2650,7 @@ impl Checker<'_> {
         }
         let (op, value) = if op == ast::BinaryOp::Add && ty == Ty::Str {
             let v = self.check_expr(ctx, value, None);
-            (hir::CompoundOp::Concat, self.stringify(v))
+            (hir::CompoundOp::Concat, self.stringify(ctx, v))
         } else {
             let ok = if op.is_bitwise() {
                 ty.is_integer() || ty == Ty::F64
@@ -3405,7 +3532,7 @@ impl Checker<'_> {
         match (x.ty, target) {
             (Ty::Error, _) => error_expr(span),
             (from, to) if from == to => x,
-            (_, Ty::Str) => self.stringify(x),
+            (_, Ty::Str) => self.stringify(ctx, x),
             (_, Ty::Bool) => self.truthy(x),
             (from, to) if (from.is_numeric() || from == Ty::Bool || from == Ty::Str) => {
                 let x = if from == Ty::Str || from == Ty::Bool {

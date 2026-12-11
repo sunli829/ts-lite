@@ -32,6 +32,7 @@ tsl-native = { path = "crates/tsl-native" }
 libloading = "0.8"
 ryu-js = "1"
 stacker = "0.1"
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 cranelift-codegen = "0.138"
 cranelift-frontend = "0.138"
 cranelift-jit = "0.138"

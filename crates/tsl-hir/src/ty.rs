@@ -431,6 +431,25 @@ impl fmt::Display for Ty {
                 }
                 Ok(())
             }
+            // A tuple: fields `0` to `n - 1`.
+            TyKind::Object(fields)
+                if !fields.is_empty()
+                    && (0..fields.len())
+                        .all(|i| fields.iter().any(|(n, _)| *n == i.to_string())) =>
+            {
+                f.write_str("[")?;
+                for i in 0..fields.len() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    let (_, ty) = fields
+                        .iter()
+                        .find(|(n, _)| *n == i.to_string())
+                        .expect("tuple element");
+                    write!(f, "{ty}")?;
+                }
+                f.write_str("]")
+            }
             TyKind::Object(fields) => {
                 f.write_str("{ ")?;
                 for (i, (name, ty)) in fields.iter().enumerate() {

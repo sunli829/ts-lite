@@ -785,6 +785,8 @@ pub struct ErrorInfo {
     pub error: u32,
     pub type_error: u32,
     pub range_error: u32,
+    /// For errors named `SyntaxError` (`JSON.parse`).
+    pub syntax_error: u32,
     pub name_offset: u32,
     pub message_offset: u32,
     pub stack_offset: u32,
