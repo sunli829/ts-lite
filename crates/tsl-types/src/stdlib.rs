@@ -367,7 +367,13 @@ impl Checker<'_> {
         )
     }
 
-    fn intrinsic(&mut self, op: Intrinsic, args: Vec<hir::Expr>, ty: Ty, span: Span) -> hir::Expr {
+    pub(crate) fn intrinsic(
+        &mut self,
+        op: Intrinsic,
+        args: Vec<hir::Expr>,
+        ty: Ty,
+        span: Span,
+    ) -> hir::Expr {
         mk(ExprKind::Intrinsic { op, args }, ty, span)
     }
 
@@ -419,7 +425,7 @@ impl Checker<'_> {
 
     /// Checks `args` against parameters of types `params` (the first
     /// `required` must be given); absent ones are filled in.
-    fn builtin_args(
+    pub(crate) fn builtin_args(
         &mut self,
         ctx: &mut FnCtx,
         what: &str,
@@ -531,6 +537,37 @@ impl Checker<'_> {
         if obj.ty != Ty::Str {
             return Err(obj);
         }
+        // Patterns other than string literals (regular expressions) and
+        // replacement functions (C6b).
+        let mut pre = Vec::new();
+        let plain_args;
+        let mut obj = obj;
+        let mut args = args;
+        let literal = |a: &ast::Expr| matches!(a.kind, ast::ExprKind::Str(_));
+        let patterned = matches!(
+            name,
+            "match" | "matchAll" | "search" | "replace" | "replaceAll" | "split"
+        ) && !args.is_empty()
+            && !(literal(&args[0])
+                && matches!(name, "replace" | "replaceAll" | "split")
+                && args
+                    .get(1)
+                    .is_none_or(|r| !matches!(r.kind, ast::ExprKind::Lambda(_))));
+        if patterned {
+            match self.string_pattern_call(ctx, obj, name, args, span) {
+                crate::regexp::PatternCall::Done(e) => return Ok(e),
+                crate::regexp::PatternCall::Plain {
+                    obj: o,
+                    args: a,
+                    stmts,
+                } => {
+                    obj = o;
+                    plain_args = a;
+                    args = &plain_args;
+                    pre = stmts;
+                }
+            }
+        }
         use Intrinsic as I;
         let optional_str = Ty::union([Ty::Str, Ty::Undefined]);
         let (op, params, required, ret): (Intrinsic, &[Ty], usize, Ty) = match name {
@@ -575,6 +612,17 @@ impl Checker<'_> {
         let e = self.intrinsic(op, rest, ret, span);
         if op == I::StrCodePointAt {
             return Ok(self.nan_to_undefined(ctx, e));
+        }
+        if !pre.is_empty() {
+            let ty = e.ty;
+            return Ok(mk(
+                ExprKind::Seq {
+                    stmts: pre,
+                    value: Box::new(e),
+                },
+                ty,
+                span,
+            ));
         }
         Ok(e)
     }

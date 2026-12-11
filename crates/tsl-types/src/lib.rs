@@ -22,6 +22,7 @@ mod localclass;
 mod namespace;
 mod narrow;
 mod objthis;
+mod regexp;
 mod stdlib;
 mod typeops;
 
@@ -713,6 +714,10 @@ impl<'a> Checker<'a> {
             }
             // The strings of a tagged template (without `raw`).
             "TemplateStringsArray" => Ty::array(Ty::Str),
+            // Regular expression matches (C6b): arrays of
+            // `string | undefined` with `index` / `input` / `groups`.
+            "RegExpMatchArray" => Ty::match_array(false),
+            "RegExpExecArray" => Ty::match_array(true),
             other => {
                 self.error(
                     codes::UNKNOWN_TYPE,
@@ -1933,14 +1938,14 @@ impl<'a> Checker<'a> {
                 let saved = ctx.narrow.clone();
                 self.apply_facts(ctx, &t);
                 let then = self.check_body(ctx, then);
-                let then_state = (!terminates(&then)).then(|| ctx.narrow.clone());
+                let then_state = (!leaves(&then)).then(|| ctx.narrow.clone());
                 ctx.narrow = saved;
                 self.apply_facts(ctx, &f);
                 let else_ = match else_ {
                     Some(e) => self.check_body(ctx, e),
                     None => Vec::new(),
                 };
-                let else_state = (!terminates(&else_)).then(|| ctx.narrow.clone());
+                let else_state = (!leaves(&else_)).then(|| ctx.narrow.clone());
                 ctx.narrow = Self::merge_states(then_state, else_state);
                 out.push(hir::Stmt::If { cond, then, else_ });
             }
@@ -2873,6 +2878,18 @@ fn ends_clause(stmts: &[hir::Stmt], label: LabelId) -> bool {
         Some(hir::Stmt::Block(b)) => ends_clause(b, label) || terminates(stmts),
         _ => terminates(stmts),
     }
+}
+
+/// Whether control never continues after `stmts`: they terminate, or
+/// jump with `break` / `continue` (for narrowing after an `if`).
+fn leaves(stmts: &[hir::Stmt]) -> bool {
+    terminates(stmts)
+        || stmts.iter().any(|s| match s {
+            hir::Stmt::Break(_) | hir::Stmt::Continue(_) => true,
+            hir::Stmt::Block(b) => leaves(b),
+            hir::Stmt::If { then, else_, .. } => leaves(then) && leaves(else_),
+            _ => false,
+        })
 }
 
 fn terminates(stmts: &[hir::Stmt]) -> bool {

@@ -187,7 +187,13 @@ impl Writer<'_> {
                         let class = &self.prog.classes[(t - self.first_class) as usize];
                         // A tuple (type `[A, B]`, fields `0`, `1`, ...).
                         tuple = class.name.starts_with('[');
-                        for (name, off, elem, _) in &class.fields {
+                        // A `RegExp` has no own enumerable properties.
+                        let fields_of = if class.name == "RegExp" {
+                            &[][..]
+                        } else {
+                            &class.fields[..]
+                        };
+                        for (name, off, elem, _) in fields_of {
                             // ES private fields and hidden method fields.
                             if tsl_bytecode::is_hidden_field(name) {
                                 continue;

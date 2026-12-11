@@ -1019,6 +1019,10 @@ impl Checker<'_> {
                         return error_expr(span);
                     }
                 }
+                let obj = match self.match_info_read(ctx, obj, property, span) {
+                    Ok(e) => return e,
+                    Err(obj) => obj,
+                };
                 match (obj.ty, property.name.as_str()) {
                     (Ty::Error, _) => error_expr(span),
                     (Ty::Str, "length") => mk(ExprKind::StrLen(Box::new(obj)), Ty::I32, span),
@@ -3367,6 +3371,9 @@ impl Checker<'_> {
                 span,
             );
         }
+        if let Some(e) = self.regex_builtin(ctx, &name.name, args, span) {
+            return e;
+        }
         if matches!(name.name.as_str(), "parseInt" | "parseFloat") {
             return self.parse_number(ctx, &name.name, args, span);
         }
@@ -3433,6 +3440,44 @@ impl Checker<'_> {
                     mk(ExprKind::Convert(Box::new(x)), to, span)
                 }
             }
+            // `Number(x)` of an `any` / `unknown` or a union: converted at
+            // run time by its kind (prelude `__toNumber`).
+            (from, to)
+                if (from.is_dynamic() || from.is_union() || from.is_nullish())
+                    && to.is_numeric() =>
+            {
+                let mut stmts = Vec::new();
+                let tmp = self.bind_temp(ctx, x, &mut stmts);
+                let call = ast::Expr {
+                    kind: ast::ExprKind::Call {
+                        optional: false,
+                        callee: Box::new(ast::Expr {
+                            kind: ast::ExprKind::Ident(ast::Ident {
+                                name: "__toNumber".into(),
+                                span,
+                            }),
+                            span,
+                        }),
+                        type_args: Vec::new(),
+                        args: vec![tmp],
+                    },
+                    span,
+                };
+                let n = self.check_expr(ctx, &call, None);
+                let n = if to == Ty::F64 {
+                    n
+                } else {
+                    mk(ExprKind::Convert(Box::new(n)), to, span)
+                };
+                mk(
+                    ExprKind::Seq {
+                        stmts,
+                        value: Box::new(n),
+                    },
+                    to,
+                    span,
+                )
+            }
             (from, to) => {
                 self.error(
                     codes::TYPE_MISMATCH,
@@ -3467,6 +3512,9 @@ fn bin_op(op: ast::BinaryOp) -> BinOp {
 impl Checker<'_> {
     /// Whether `from` is a subclass type of class type `to`.
     pub(crate) fn upcasts_to(&self, from: Ty, to: Ty) -> bool {
+        if Self::match_array_upcast(from, to) {
+            return true;
+        }
         match (self.class_index(from), self.class_index(to)) {
             (Some(a), Some(b)) => a != b && self.is_subclass(a, b),
             _ => false,
@@ -3564,7 +3612,7 @@ impl Checker<'_> {
         )
     }
 
-    fn field_read(
+    pub(crate) fn field_read(
         &mut self,
         ctx: &mut FnCtx,
         obj: hir::Expr,

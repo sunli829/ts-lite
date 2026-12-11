@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+regress.workspace = true
 ryu-js.workspace = true
 tsl-gc.workspace = true
 tsl-hir.workspace = true

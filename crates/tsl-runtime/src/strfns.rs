@@ -664,6 +664,15 @@ impl Heap {
                         "a program intrinsic reached the heap",
                     ));
                 }
+                I::RegexCompile => ret_f(self.regex_compile(a[0], a[1])?),
+                I::RegexExec => self.regex_exec(f(a[0]), a[1], f(a[2]))?,
+                I::RegexNames => self.regex_names(f(a[0]))?,
+                I::RegexReplace => self.regex_replace(f(a[0]), a[1], a[2], f(a[3]))?,
+                I::ArrayExtra => self.array_extra(a[0]),
+                I::ArraySetExtra => {
+                    self.set_array_extra(a[0], a[1]);
+                    0
+                }
                 I::DateNow => {
                     let ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)

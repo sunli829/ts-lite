@@ -35,6 +35,13 @@ pub enum TyKind {
     Error,
     /// `T[]`
     Array(Ty),
+    /// The result of a regular expression match (C6b): an array of
+    /// `string | undefined` (groups that did not participate are
+    /// `undefined`) with `index`, `input` and `groups` kept in the array's
+    /// extra reference. `RegExpExecArray` (`true`, from `exec`, always has
+    /// `index` and `input`) or `RegExpMatchArray` (`false`). A subtype of
+    /// `(string | undefined)[]`, and the first of the second.
+    MatchArray(bool),
     /// An instance of a class, identified by a process-wide unique id
     /// (see [`Ty::new_class`]).
     Class(ClassUid),
@@ -145,6 +152,11 @@ impl Ty {
         Ty::intern(TyKind::Array(elem))
     }
 
+    /// `RegExpExecArray` (`exec`) or `RegExpMatchArray`.
+    pub fn match_array(exec: bool) -> Ty {
+        Ty::intern(TyKind::MatchArray(exec))
+    }
+
     /// Creates the type of a newly declared class. Every call creates a
     /// distinct type, even for equal names.
     pub fn new_class(name: &str) -> Ty {
@@ -209,6 +221,13 @@ impl Ty {
         }
         if flat.contains(&Ty::Error) {
             return Ty::Error;
+        }
+        // As in TypeScript, `any` and `unknown` absorb the other members.
+        if flat.contains(&Ty::Any) {
+            return Ty::Any;
+        }
+        if flat.contains(&Ty::Unknown) {
+            return Ty::Unknown;
         }
         flat.retain(|t| *t != Ty::Never);
         flat.sort_by_key(|t| t.0);
@@ -312,6 +331,7 @@ impl Ty {
     pub fn elem(self) -> Option<Ty> {
         match self.kind() {
             TyKind::Array(e) => Some(e),
+            TyKind::MatchArray(_) => Some(Ty::union([Ty::Str, Ty::Undefined])),
             _ => None,
         }
     }
@@ -336,6 +356,7 @@ impl Ty {
             || matches!(
                 self.kind(),
                 TyKind::Array(_)
+                    | TyKind::MatchArray(_)
                     | TyKind::Dict(_)
                     | TyKind::Class(_)
                     | TyKind::Interface(_)
@@ -388,6 +409,8 @@ impl fmt::Display for Ty {
             TyKind::Any => f.write_str("any"),
             TyKind::Dict(v) => write!(f, "Record<string, {v}>"),
             TyKind::Unknown => f.write_str("unknown"),
+            TyKind::MatchArray(true) => f.write_str("RegExpExecArray"),
+            TyKind::MatchArray(false) => f.write_str("RegExpMatchArray"),
             TyKind::Array(e) => match e.kind() {
                 TyKind::Union(_) | TyKind::Func(..) => write!(f, "({e})[]"),
                 _ => write!(f, "{e}[]"),

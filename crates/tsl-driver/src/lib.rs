@@ -45,6 +45,43 @@ const PRELUDE_SYMBOL_NAME: &str = "<prelude:symbol>";
 const PRELUDE_DATE: &str = include_str!("../../../prelude/date.ts");
 const PRELUDE_DATE_NAME: &str = "<prelude:date>";
 
+/// Regular expressions (C6b), compiled only into programs that use them.
+const PRELUDE_REGEXP: &str = include_str!("../../../prelude/regexp.ts");
+const PRELUDE_REGEXP_NAME: &str = "<prelude:regexp>";
+
+/// Whether `text` mentions `RegExp` or may contain a regular expression
+/// literal (a `/` that starts an operand: after `(`, `,`, `=`, `:`, `[`,
+/// `!`, `&`, `|`, `?`, `{`, `}`, `;`, `return` or at the start).
+fn uses_regexp(text: &str) -> bool {
+    // String methods that may take a pattern or a replacement function.
+    if ["RegExp", ".match(", ".matchAll(", ".search(", ".replace("]
+        .iter()
+        .any(|w| text.contains(w))
+    {
+        return true;
+    }
+    let b = text.as_bytes();
+    for i in 0..b.len() {
+        if b[i] != b'/' || matches!(b.get(i + 1), Some(b'/' | b'*')) {
+            continue;
+        }
+        if i > 0 && matches!(b[i - 1], b'/' | b'*') {
+            continue;
+        }
+        let mut j = i;
+        while j > 0 && b[j - 1].is_ascii_whitespace() {
+            j -= 1;
+        }
+        match j.checked_sub(1).map(|k| b[k]) {
+            None => return true,
+            Some(c) if b"(,=:[!&|?{};".contains(&c) => return true,
+            _ if b[..j].ends_with(b"return") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// A prelude part: whether a source uses it, its name and its text.
 type OptionalPrelude = (fn(&str) -> bool, &'static str, &'static str);
 
@@ -98,7 +135,7 @@ fn parse_with_prelude(
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
     let mut merged = prelude_module;
     let mut extra = Vec::new();
-    let parts: [OptionalPrelude; 5] = [
+    let parts: [OptionalPrelude; 6] = [
         (|_| true, PRELUDE_ARRAY_NAME, PRELUDE_ARRAY),
         (|_| true, PRELUDE_COLLECTIONS_NAME, PRELUDE_COLLECTIONS),
         (uses_bigint, PRELUDE_BIGINT_NAME, PRELUDE_BIGINT),
@@ -108,6 +145,7 @@ fn parse_with_prelude(
             PRELUDE_DATE_NAME,
             PRELUDE_DATE,
         ),
+        (uses_regexp, PRELUDE_REGEXP_NAME, PRELUDE_REGEXP),
     ];
     for (used, name, text) in parts {
         if !loader.files.iter().any(|f| used(&sources.file(*f).text)) {

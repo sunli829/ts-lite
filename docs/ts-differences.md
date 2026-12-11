@@ -2,7 +2,7 @@
 
 本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：兼容性阶段 C6a2 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
+- **当前状态**：兼容性阶段 C6b 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 
@@ -35,7 +35,7 @@
 | 类 | 与其他成员混合的索引签名（只含 `[k: string]: T` 的接口即字典 `Record<string, T>`）；把泛型方法当作值；用 getter / setter 实现接口或对象类型中的属性（实现类需要同名字段）；用方法实现接口中的可选方法 `f?(): R`（实现类需要函数类型的字段）；类型为接口或对象类型的对象字面量中的 getter / setter（类型由推断得出时支持）；函数内的类使用被重新赋值的外层变量（只用不被重新赋值的变量时支持）；标签模板的 `strings.raw` |
 | 类型 | `any` 转为接口 / 函数类型（解析 JSON 用 `JSON.parse<T>`），经 `any` 给类实例新增属性、对非 `any` 对象使用 `delete`、对字符串下标、写引用元素的数组（M4 中逐步实现）；可选元素、剩余元素与空元组，元组的下标赋值，把元组当作数组使用（`t.map(...)`、赋给数组类型）；`typeof` 局部变量与类；条件类型中的 `infer`；映射类型的键重映射（`as`）与非字面量键；含方法的类型或类的交叉；`Uppercase` 等字符串工具类型 |
 | 表达式 | 解构字典或 `any` 的剩余属性、计算属性名的模式；展开字典或 `any` 到对象字面量；参数中的展开只支持作为剩余参数的唯一实参；对 `any` 与数组的 `for...in`；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in`；对象字面量中字符串、数字字面量以外的计算属性名；数字字面量键的读取（`o[1]`）；`new` 非类名（或 `N.C`）的表达式 |
-| 其他 | `bigint` 的按位运算（`& \| ^ ~ >>>`）与 `BigInt.asIntN` 等静态方法、字符串以外进制的 `toString`；`symbol` 作为属性键（`obj[sym]`）、`Symbol.iterator` 以外的知名符号、`Symbol.for`；正则表达式；标准库（`Map`、`Set`、`Math` 的大部分、`JSON`、`Object.keys`、字符串与数组的方法等，见 `design.md` 8.2） |
+| 其他 | `bigint` 的按位运算（`& \| ^ ~ >>>`）与 `BigInt.asIntN` 等静态方法、字符串以外进制的 `toString`；`symbol` 作为属性键（`obj[sym]`）、`Symbol.iterator` 以外的知名符号、`Symbol.for`；标准库（`Map`、`Set`、`Math` 的大部分、`JSON`、`Object.keys`、字符串与数组的方法等，见 `design.md` 8.2） |
 
 ## 3. 运行时语义差异 ⚠️
 
@@ -66,7 +66,22 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| `replace` / `replaceAll` | 支持正则与函数替换 | 只支持字符串模式（替换模式 `$$`、`$&`、`` $` ``、`$'` 与 JS 相同） |
+| `replace` / `replaceAll` | 支持正则与函数替换 | 相同（C6b 起支持正则与替换函数，替换模式 `$$`、`$&`、`` $` ``、`$'`、`$n`、`$<name>` 与 JS 相同）；替换函数最多 6 个参数、不能用剩余参数，除第一个参数（`string`）外参数类型为 `any`（同 TS） |
+
+### 3.2b 正则表达式（C6b）
+
+引擎为 `regress`（按 ECMAScript 语义匹配 UTF-16 码元，支持 `dgimsuvy` 标志、命名分组、前后查找、`\p{...}`）。
+
+| 场景 | JS / TS 的行为 | ts-lite 的行为 |
+|------|----------------|----------------|
+| 匹配结果 `RegExpMatchArray` / `RegExpExecArray` 的元素 | TS 声明为 `string`，未参与匹配的分组运行时为 `undefined` | 类型为 `string \| undefined`（如实描述值，见 design.md 的兼容原则），使用前需检查或写 `m[1]!`；因此匹配结果是 `(string \| undefined)[]` 的子类型而不是 `string[]` 的，不能直接赋给 `string[]` |
+| `s.match(/.../g)`（标志在字面量或 `new RegExp(p, "g")` 中写明） | `RegExpMatchArray \| null` | `string[] \| null`（全局匹配的结果只有匹配到的字符串）；写明不带 `g` 时为 `RegExpExecArray \| null`；标志在编译期未知时同 TS |
+| `m.groups` | 原型为 `null` 的对象，`console.log` 显示 `[Object: null prototype] {...}` | 字典 `Record<string, string \| undefined>`；单独 `console.log(m.groups)` 时没有 `[Object: null prototype]` 前缀（打印整个匹配结果时有） |
+| `split` 以正则分隔且分组未参与匹配 | 结果中为 `undefined` | 结果中为 `""`（`split` 的类型是 `string[]`） |
+| 无效的正则 | `SyntaxError`，消息由 V8 给出 | 字面量在编译期报错；`new RegExp(s)` 抛 `SyntaxError`，消息措辞来自 `regress`（如 `Unbalanced parenthesis`） |
+| `Object.keys(re)`、`for...in`、`JSON.stringify(re)` | 没有自身可枚举属性（`[]`、`{}`） | `JSON.stringify` 为 `{}`；`Object.keys` / `for...in` 列出 `source`、`flags`、`lastIndex` |
+| `d` 标志的 `m.indices`；`RegExp(...)` 不带 `new`；`Symbol.match` / `Symbol.replace` 等协议；`replace` 对 `y` 标志的 `lastIndex` | 支持 | 不支持（`indices` 编译错误；`replace` 忽略 `y` 的起点） |
+| `match` / `search` / `matchAll` 的字符串参数 | 按正则解释 | 相同 |
 | `toUpperCase` / `toLowerCase` | 默认区域的完整大小写映射 | 相同（Unicode 默认映射，含 `ß` → `SS`、词尾 `ς`） |
 | `localeCompare` | 依赖区域设置（ICU 排序） | 按 UTF-16 码元比较 |
 | `console.log(obj)` | Node 的 `util.inspect` 格式 | 相同格式（深度 2、单行 / 换行规则、超过 6 项的数组分列、`Map(n) {...}`、`[Circular *1]`），但函数总是 `[Function (anonymous)]`，错误对象显示 ts-lite 的 `stack`（抛出前为 `Name: message`），`bigint` 只在顶层显示为 `5n`，`symbol` 显示为对象 |

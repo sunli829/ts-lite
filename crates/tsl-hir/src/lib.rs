@@ -609,6 +609,20 @@ pub enum Intrinsic {
     /// A `console.log` argument as text (Node's `util.inspect` format;
     /// strings as they are).
     Inspect,
+    /// Regular expressions (C6b, `tsl_runtime::regex`):
+    /// `RegexCompile(source, flags)` gives a handle (`number`);
+    /// `RegexExec(handle, text, start)` the match as start / end pairs
+    /// (`number[]`, empty if none); `RegexNames(handle)` the group names
+    /// (`string[]`); `RegexReplace(handle, text, replacement, all)` the
+    /// replaced text.
+    RegexCompile,
+    RegexExec,
+    RegexNames,
+    RegexReplace,
+    /// The extra reference of an array (`RegExpMatchArray` details) and
+    /// setting it: `ArrayExtra(array)`, `ArraySetExtra(array, value)`.
+    ArrayExtra,
+    ArraySetExtra,
 }
 
 impl Intrinsic {
@@ -641,11 +655,15 @@ impl Intrinsic {
                 | JsonParse
                 | AnyKeys
                 | Inspect
+                | RegexExec
+                | RegexNames
+                | RegexReplace
+                | ArrayExtra
         )
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 41] = {
+    pub const ALL: [Intrinsic; 47] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -689,6 +707,12 @@ impl Intrinsic {
             DateNow,
             PerfNow,
             Inspect,
+            RegexCompile,
+            RegexExec,
+            RegexNames,
+            RegexReplace,
+            ArrayExtra,
+            ArraySetExtra,
         ]
     };
 }

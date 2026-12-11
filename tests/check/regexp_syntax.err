@@ -1,0 +1,21 @@
+error[TSL0001]: Flag g is mentioned twice in regular expression literal
+ --> regexp_syntax.ts:2:19
+  |
+2 | const flags = /a/gg;
+  |                   ^
+  |
+  = help: Remove the duplicated flag here
+
+error[TSL0001]: Invalid regular expression: Unterminated capturing group
+ --> regexp_syntax.ts:1:14
+  |
+1 | const bad = /(/;
+  |              ^
+  |
+  = help: Add the missing closing delimiter
+
+error[TSL0001]: Unexpected token
+ --> regexp_syntax.ts:2:15
+  |
+2 | const flags = /a/gg;
+  |               ^^^^^

@@ -265,8 +265,13 @@ impl<'a> Inspector<'a> {
                 Map(Vec<(Val, Val)>),
                 Set(Vec<Val>),
             }
+            // `index`, `input` and `groups` of a regular expression match.
+            let mut extras: Vec<(String, Val)> = Vec::new();
             let (prefix, shape, constructor) = match kind {
-                ValueKind::Array => (String::new(), Shape::Array(self.array_items(raw)), "Array"),
+                ValueKind::Array => {
+                    extras = self.match_extras(raw);
+                    (String::new(), Shape::Array(self.array_items(raw)), "Array")
+                }
                 ValueKind::Object(t) => {
                     if self.heap.is_dyn(raw) {
                         let shape = tsl_runtime::dyn_shape(raw);
@@ -298,6 +303,15 @@ impl<'a> Inspector<'a> {
                         let name = display_name(&class.name);
                         if self.is_error(class) {
                             return self.error_text(raw, class);
+                        }
+                        if class.name == "RegExp" {
+                            let text = |v: Option<Val>| match v {
+                                Some(Val::Ref(r)) if r != 0 => str_ref(r).into_owned(),
+                                _ => String::new(),
+                            };
+                            let source = text(self.field_named(raw, class, "source"));
+                            let flags = text(self.field_named(raw, class, "flags"));
+                            return format!("/{source}/{flags}");
                         }
                         if class.name.starts_with("Map<") || class.name.starts_with("Set<") {
                             let map_raw = if class.name.starts_with("Set<") {
@@ -341,7 +355,8 @@ impl<'a> Inspector<'a> {
                 _ => unreachable!("an array or object"),
             };
             let len = match &shape {
-                Shape::Array(v) | Shape::Set(v) => v.len(),
+                Shape::Array(v) => v.len() + extras.len(),
+                Shape::Set(v) => v.len(),
                 Shape::Props(p) => p.len(),
                 Shape::Map(m) => m.len(),
             };
@@ -378,7 +393,16 @@ impl<'a> Inspector<'a> {
                             if more > 1 { "s" } else { "" }
                         ));
                     }
-                    values_for_grouping = Some(items);
+                    if extras.is_empty() {
+                        values_for_grouping = Some(items);
+                    }
+                    for (k, v) in std::mem::take(&mut extras) {
+                        let mut text = self.value(v, recurse + 1);
+                        if k == "groups" && text != "undefined" {
+                            text = format!("[Object: null prototype] {text}");
+                        }
+                        output.push(format!("{k}: {text}"));
+                    }
                 }
                 Shape::Props(props) => {
                     for (k, v) in props {
@@ -413,6 +437,32 @@ impl<'a> Inspector<'a> {
                 }
             }
             self.reduce_to_single_string(output, &open, close, entries, recurse)
+        }
+    }
+
+    /// `index`, `input` and `groups` of a regular expression match array
+    /// (from its extra `__MatchInfo`, C6b), when it has an index.
+    unsafe fn match_extras(&self, raw: Raw) -> Vec<(String, Val)> {
+        // SAFETY: `raw` is a live array; its extra is 0 or a live object.
+        unsafe {
+            let info = self.heap.array_extra(raw);
+            if info == 0 {
+                return Vec::new();
+            }
+            let ValueKind::Object(t) = self.heap.kind_of(info) else {
+                return Vec::new();
+            };
+            let Some(class) = self.class_of(t) else {
+                return Vec::new();
+            };
+            let fields = self.class_fields(info, class);
+            if fields
+                .iter()
+                .any(|(n, v)| n == "index" && matches!(v, Val::Ref(0)))
+            {
+                return Vec::new();
+            }
+            fields
         }
     }
 

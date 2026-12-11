@@ -10,7 +10,12 @@
 //! +16 capacity: u32                     (1, 4 or 8 bytes each)
 //! +20 element size: u8
 //! +21 elements are references: u8
+//! +24 extra: a reference or 0
 //! ```
+//!
+//! The extra reference holds what a special array has besides its
+//! elements: the `index` / `input` / `groups` of a regular expression
+//! match (`RegExpMatchArray`, C6b).
 //!
 //! Buffers of reference elements are traced slot by slot (`aux` slots);
 //! unused slots are always zero.
@@ -19,7 +24,7 @@ use tsl_gc::{ObjHeader, HEADER_SIZE};
 
 use crate::{Heap, Raw};
 
-pub(crate) const ARRAY_SIZE: usize = 24;
+pub(crate) const ARRAY_SIZE: usize = 32;
 
 /// Element layout of an array type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +76,7 @@ struct ArrayObj {
     elem_size: u8,
     is_ref: u8,
     prim: u8,
+    extra: u64,
 }
 
 fn obj(arr: Raw) -> *mut ArrayObj {
@@ -215,6 +221,27 @@ impl Heap {
         };
         let bytes = HEADER_SIZE + cap as usize * layout.size as usize;
         self.gc.alloc(ty, bytes, cap).as_ptr() as Raw
+    }
+
+    /// The extra reference of an array (0 if none).
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_extra(&self, arr: Raw) -> Raw {
+        // SAFETY: guaranteed by the caller.
+        unsafe { (*obj(arr)).extra }
+    }
+
+    /// Sets the extra reference of an array.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap, `v` a live reference or 0.
+    pub unsafe fn set_array_extra(&mut self, arr: Raw, v: Raw) {
+        self.gc.shade(v);
+        // SAFETY: guaranteed by the caller.
+        unsafe { (*obj(arr)).extra = v }
     }
 
     /// `arr[i] = v` with the write barrier; `false` out of range.

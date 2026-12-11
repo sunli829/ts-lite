@@ -2845,9 +2845,21 @@ impl Lowerer {
                 ExprKind::Object(props)
             }
             o::Expression::BigIntLiteral(b) => ExprKind::BigInt(b.value.to_string()),
+            // `/p/f` is `new RegExp("p", "f")` (a new object each time, as in
+            // JavaScript; the compiled expression is shared, C6b).
             o::Expression::RegExpLiteral(r) => {
-                self.not_implemented("regular expressions", r.span);
-                return None;
+                let str_expr = |text: String| Expr {
+                    kind: ExprKind::Str(text),
+                    span: self.span(r.span),
+                };
+                ExprKind::New {
+                    class: self.ident("RegExp", r.span),
+                    type_args: Vec::new(),
+                    args: vec![
+                        str_expr(r.regex.pattern.text.to_string()),
+                        str_expr(r.regex.flags.to_string()),
+                    ],
+                }
             }
             o::Expression::AwaitExpression(a) => ExprKind::Await(self.boxed(&a.argument)?),
             o::Expression::YieldExpression(y) => ExprKind::Yield {

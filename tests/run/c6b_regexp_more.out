@@ -1,0 +1,17 @@
+console.log: /a/g [ /a/g ] {"re":{}} object true
+console.log: true 1 true 2 false 0
+console.log: true 6 false
+console.log: [ 'héllo', 'wörld' ] [ '😀', '😀' ] -😀-😀-
+console.log: price: $30.00 a[a|b|c]c
+console.log: 05/01/2024
+console.log: [ 'a', 'b' ] [ 'a', 'b', 'c' ] [ 'a', 'b', 'c' ]
+console.log: 42 true
+console.log: [ '1', '22' ] [ 0, 1 ]
+console.log: key value 0 key=value
+console.log: Hello@4 Wo@7rld
+console.log: a+b+c abc
+console.log: TypeError
+console.log: TypeError
+console.log: g i x+ (?:) /\n/
+console.log: [ 'line1', 'line2' ] true false
+console.log: [ 'x', undefined, index: 0, input: 'x', groups: undefined ] 1 [ 'a', index: 0, input: 'a.b', groups: undefined ] [ 'a', 'b', '' ]

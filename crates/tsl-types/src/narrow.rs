@@ -68,8 +68,14 @@ impl Checker<'_> {
         }
         if e.ty.is_union() {
             // A union is accepted when each of its members is a member of
-            // the target (the representation is the same).
-            if e.ty.members().iter().all(|m| members.contains(m)) {
+            // the target, or a reference to a subtype of one (the
+            // representation is the same).
+            if e.ty.members().iter().all(|m| {
+                members.contains(m)
+                    || (m.is_reference()
+                        && !m.is_nullish()
+                        && members.iter().any(|t| self.upcasts_to(*m, *t)))
+            }) {
                 let mut e = e;
                 e.ty = target;
                 return Ok(e);

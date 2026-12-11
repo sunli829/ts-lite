@@ -124,6 +124,7 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
+mod regex;
 mod strfns;
 pub mod string;
 pub use strfns::Console;
@@ -140,6 +141,8 @@ pub struct Heap {
     /// One-byte sequential strings.
     str_one_ty: tsl_gc::TypeId,
     array_ty: tsl_gc::TypeId,
+    /// Compiled regular expressions (C6b).
+    regexes: regex::Regexes,
     leaf_buffer_ty: tsl_gc::TypeId,
     ref_buffer_ty: tsl_gc::TypeId,
     leaf_box_ty: tsl_gc::TypeId,
@@ -226,7 +229,7 @@ impl Heap {
     pub fn new(config: GcConfig) -> Self {
         let mut gc = tsl_gc::Heap::new(config);
         let str_one_ty = gc.register_type(tsl_gc::Trace::Leaf);
-        let array_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
+        let array_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 24].into_boxed_slice()));
         let leaf_buffer_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let ref_buffer_ty = gc.register_type(tsl_gc::Trace::Slots {
             start: tsl_gc::HEADER_SIZE as u32,
@@ -255,6 +258,7 @@ impl Heap {
             gc,
             str_one_ty,
             array_ty,
+            regexes: Default::default(),
             leaf_buffer_ty,
             ref_buffer_ty,
             leaf_box_ty,

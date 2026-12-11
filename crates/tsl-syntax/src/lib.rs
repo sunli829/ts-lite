@@ -20,7 +20,14 @@ use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, Span};
 /// the namespace `ns` (e.g. `#m1`).
 pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics) {
     let allocator = Allocator::default();
-    let ret = Parser::new(&allocator, text, SourceType::ts()).parse();
+    // Regular expression literals are validated (C6b).
+    let options = oxc_parser::ParseOptions {
+        parse_regular_expression: true,
+        ..Default::default()
+    };
+    let ret = Parser::new(&allocator, text, SourceType::ts())
+        .with_options(options)
+        .parse();
     let mut diags = Diagnostics::new();
     for err in ret.diagnostics.into_vec() {
         let mut d = Diagnostic::error(codes::SYNTAX, err.message.to_string());
