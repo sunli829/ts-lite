@@ -1,4 +1,3 @@
 const a = 1n + 1;
-const b = ~5n;
+const b = 5n >>> 1n;
 const c: bigint = 3;
-const d = 5n | 3n;

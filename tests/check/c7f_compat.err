@@ -1,0 +1,23 @@
+error[TSL3003]: `n` is declared more than once
+ --> c7f_compat.ts:2:7
+  |
+2 |   let n = 1;
+  |       ^
+
+error[TSL3003]: `x` is declared more than once
+ --> c7f_compat.ts:6:9
+  |
+6 |   const x = "hi";
+  |         ^
+
+error[TSL3003]: `a` is declared more than once
+  --> c7f_compat.ts:10:7
+   |
+10 |   let a = 2;
+   |       ^
+
+error[TSL3003]: `k` is declared more than once
+  --> c7f_compat.ts:15:11
+   |
+15 |     const k = 3;
+   |           ^

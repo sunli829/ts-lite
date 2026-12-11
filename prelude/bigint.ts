@@ -245,6 +245,18 @@ class __bigint {
   eq(o: __bigint): boolean {
     return this.cmp(o) === 0;
   }
+  bitNot(): __bigint {
+    return this.add(new __bigint(1, [1])).neg();
+  }
+  bitAnd(o: __bigint): __bigint {
+    return __biBitOp(this, o, 0);
+  }
+  bitOr(o: __bigint): __bigint {
+    return __biBitOp(this, o, 1);
+  }
+  bitXor(o: __bigint): __bigint {
+    return __biBitOp(this, o, 2);
+  }
   toNumber(): number {
     let x = 0;
     for (let i = this.digits.length - 1; i >= 0; i--) {
@@ -252,21 +264,143 @@ class __bigint {
     }
     return this.sign < 0 ? -x : x;
   }
-  toString(): string {
+  toString(radix?: number): string {
+    const r = radix === undefined ? 10 : Math.trunc(radix);
+    if (r < 2 || r > 36 || r !== r) {
+      throw new RangeError("toString() radix must be between 2 and 36");
+    }
     if (this.sign === 0) {
       return "0";
     }
-    let s = this.sign < 0 ? "-" : "";
-    s += "" + this.digits[this.digits.length - 1];
-    for (let i = this.digits.length - 2; i >= 0; i--) {
-      let part = "" + this.digits[i];
-      while (part.length < 7) {
-        part = "0" + part;
+    if (r === 10) {
+      let s = this.sign < 0 ? "-" : "";
+      s += "" + this.digits[this.digits.length - 1];
+      for (let i = this.digits.length - 2; i >= 0; i--) {
+        let part = "" + this.digits[i];
+        while (part.length < 7) {
+          part = "0" + part;
+        }
+        s += part;
       }
-      s += part;
+      return s;
     }
-    return s;
+    const chars = "0123456789abcdefghijklmnopqrstuvwxyz";
+    const base = new __bigint(1, [r]);
+    let mag = new __bigint(1, this.digits);
+    const rev: string[] = [];
+    while (mag.sign !== 0) {
+      const qr = __biDivMod(mag.digits, base.digits);
+      const rem = qr[1].length > 0 ? qr[1][0] : 0;
+      rev.push(chars[i32(rem)]);
+      mag = new __bigint(1, qr[0]);
+    }
+    let out = this.sign < 0 ? "-" : "";
+    for (let i = rev.length - 1; i >= 0; i--) {
+      out += rev[i];
+    }
+    return out;
   }
+}
+
+/** Converts a non-negative `__bigint` to little-endian 24-bit limbs. */
+function __biToLimbs(digits: number[]): i32[] {
+  const limbs: i32[] = [];
+  let cur = digits;
+  const base24 = [6777216, 1]; // 16777216 = 2^24 in base 10^7
+  while (cur.length > 0) {
+    const qr = __biDivMod(cur, base24);
+    let rem: i32 = 0;
+    if (qr[1].length > 0) {
+      rem = i32(qr[1][0]);
+      if (qr[1].length > 1) {
+        rem = rem + i32(qr[1][1]) * i32(10000000);
+      }
+    }
+    limbs.push(rem);
+    cur = qr[0];
+  }
+  return limbs;
+}
+
+/** Converts little-endian 24-bit limbs back to a non-negative `__bigint`. */
+function __biFromLimbs(limbs: i32[]): __bigint {
+  const base = new __bigint(1, [6777216, 1]);
+  let acc = new __bigint(0, []);
+  for (let i = limbs.length - 1; i >= 0; i--) {
+    acc = acc.mul(base);
+    const v = limbs[i];
+    if (v !== 0) {
+      const lo = f64(v % i32(10000000));
+      const hi = f64(v / i32(10000000));
+      const limbBi = hi > 0 ? new __bigint(1, [lo, hi]) : new __bigint(1, [lo]);
+      acc = acc.add(limbBi);
+    }
+  }
+  return acc;
+}
+
+/** Converts signed `__bigint` into two's-complement 24-bit limbs of length `n`. */
+function __biTwos(x: __bigint, n: i32): i32[] {
+  const mask: i32 = 16777215; // 2^24 - 1
+  if (x.sign >= 0) {
+    const limbs = __biToLimbs(x.digits);
+    while (limbs.length < n) {
+      limbs.push(0);
+    }
+    return limbs;
+  }
+  // Two's complement of `-m`: `(~m) + 1`, sign-extended with `mask`.
+  const limbs = __biToLimbs(x.digits);
+  const out: i32[] = [];
+  let carry: i32 = 1;
+  for (let i: i32 = 0; i < n; i++) {
+    const v = i < limbs.length ? limbs[i] : 0;
+    const inv = (v ^ mask) + carry;
+    out.push(inv & mask);
+    carry = inv >> 24;
+  }
+  return out;
+}
+
+/** Bitwise op on two `__bigint` values: 0 = &, 1 = |, 2 = ^. */
+function __biBitOp(a: __bigint, b: __bigint, op: i32): __bigint {
+  const la = __biToLimbs(a.digits);
+  const lb = __biToLimbs(b.digits);
+  const n: i32 = (la.length > lb.length ? la.length : lb.length) + 1;
+  const ta = __biTwos(a, n);
+  const tb = __biTwos(b, n);
+  const sa: i32 = a.sign < 0 ? 1 : 0;
+  const sb: i32 = b.sign < 0 ? 1 : 0;
+  const neg =
+    op === 0 ? (sa & sb) === 1 : op === 1 ? (sa | sb) === 1 : (sa ^ sb) === 1;
+  const mask: i32 = 16777215;
+  const res: i32[] = [];
+  for (let i: i32 = 0; i < n; i++) {
+    let v: i32 = 0;
+    if (op === 0) {
+      v = ta[i] & tb[i];
+    } else if (op === 1) {
+      v = ta[i] | tb[i];
+    } else {
+      v = ta[i] ^ tb[i];
+    }
+    res.push(v & mask);
+  }
+  if (!neg) {
+    return __biFromLimbs(res);
+  }
+  // Convert negative two's complement back to magnitude: `(~res) + 1`.
+  const mag: i32[] = [];
+  let carry: i32 = 1;
+  for (let i: i32 = 0; i < n; i++) {
+    const inv = (res[i] ^ mask) + carry;
+    mag.push(inv & mask);
+    carry = inv >> 24;
+  }
+  if (carry > 0) {
+    mag.push(carry);
+  }
+  return __biFromLimbs(mag).neg();
 }
 
 function __biSyntax(s: string): Error {

@@ -265,6 +265,9 @@ enum Binding {
     Enum(usize),
     /// Index into `Module::namespaces`.
     Namespace(usize),
+    /// A host module imported as a namespace (`import * as M from "node:fs"`
+    /// or `import M from "node:fs"`): index into `Checker::host_namespaces`.
+    HostNamespace(usize),
     /// Inside a closure: captured variable `index`.
     Captured(u32),
     /// Inside a named function expression or nested function: the
@@ -420,6 +423,9 @@ struct Checker<'a> {
     ts_imports: Vec<ast::ImportDecl>,
     ts_exports: Vec<ast::ExportDecl>,
     linked_imports: HashSet<(String, String)>,
+    /// Imported host modules bound as namespaces (`import * as M from
+    /// "node:fs"`).
+    host_namespaces: Vec<String>,
     /// Explicit export bindings of a module (`(module_ns, exported_name)`):
     /// `export { a as b }`, `export { ... } from`, `export * [as ns] from`.
     module_exports: HashMap<(String, String), Binding>,
@@ -598,6 +604,7 @@ impl<'a> Checker<'a> {
             ts_imports: Vec::new(),
             ts_exports: Vec::new(),
             linked_imports: HashSet::new(),
+            host_namespaces: Vec::new(),
             module_exports: HashMap::new(),
             imported_locals: HashSet::new(),
             bound_methods: HashMap::new(),
@@ -997,13 +1004,6 @@ impl<'a> Checker<'a> {
             );
             return;
         }
-        if let Some(n) = d.default.as_ref().or(d.namespace.as_ref()) {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                "default and namespace imports of host modules are not supported",
-                n.span,
-            );
-        }
         let in_module = |h: &HostSig| {
             h.module.as_deref() == Some(d.source.as_str())
                 && matches!(
@@ -1018,6 +1018,28 @@ impl<'a> Checker<'a> {
                 d.source_span,
             );
             return;
+        }
+        if let Some(ns_local) = &d.namespace {
+            let idx = self.host_ns_id(&d.source);
+            self.declare_module_name(ns_local, Binding::HostNamespace(idx));
+        }
+        if let Some(def_local) = &d.default {
+            let found = self
+                .hosts
+                .iter()
+                .position(|h| in_module(h) && h.name == "default");
+            let binding = match found {
+                Some(i) => {
+                    let id = HostFnId(i as u32);
+                    if self.hosts[i].kind == hir::HostKind::Class {
+                        Binding::HostClass(id)
+                    } else {
+                        Binding::Host(id)
+                    }
+                }
+                None => Binding::HostNamespace(self.host_ns_id(&d.source)),
+            };
+            self.declare_module_name(def_local, binding);
         }
         for n in &d.names {
             let found = self
@@ -1044,6 +1066,31 @@ impl<'a> Checker<'a> {
                 ),
             }
         }
+    }
+
+    fn host_ns_id(&mut self, module: &str) -> usize {
+        if let Some(i) = self.host_namespaces.iter().position(|m| m == module) {
+            return i;
+        }
+        self.host_namespaces.push(module.to_string());
+        self.host_namespaces.len() - 1
+    }
+
+    pub(crate) fn host_member_in(&self, module: &str, name: &str) -> Option<Binding> {
+        let i = self.hosts.iter().position(|h| {
+            h.module.as_deref() == Some(module)
+                && h.name == name
+                && matches!(
+                    h.kind,
+                    hir::HostKind::Function | hir::HostKind::AsyncFunction | hir::HostKind::Class
+                )
+        })?;
+        let id = HostFnId(i as u32);
+        Some(if self.hosts[i].kind == hir::HostKind::Class {
+            Binding::HostClass(id)
+        } else {
+            Binding::Host(id)
+        })
     }
 
     fn declare_export(&mut self, d: &ast::ExportDecl) {
@@ -1077,11 +1124,10 @@ impl<'a> Checker<'a> {
         }
         if let Some(alias) = &d.all {
             if let Some(a) = alias {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    "namespace re-exports of host modules are not supported",
-                    a.span,
-                );
+                let idx = self.host_ns_id(src);
+                self.module_exports
+                    .entry((d.ns.clone(), a.name.clone()))
+                    .or_insert(Binding::HostNamespace(idx));
                 return;
             }
             for (i, h) in self.hosts.iter().enumerate() {
@@ -2069,8 +2115,13 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_local(&mut self, ctx: &mut FnCtx, name: &ast::Ident, binding: Binding) {
+        let dup_param = !ctx.is_init
+            && !name.name.starts_with('#')
+            && ctx.scopes.len() >= 2
+            && ctx.scopes.len() - 1 == ctx.var_scope
+            && ctx.scopes[ctx.var_scope - 1].contains_key(&name.name);
         let scope = ctx.scopes.last_mut().expect("scope");
-        if scope.contains_key(&name.name) {
+        if dup_param || scope.contains_key(&name.name) {
             self.error(
                 codes::DUPLICATE,
                 format!("`{}` is declared more than once", name.name),
@@ -2490,6 +2541,12 @@ impl<'a> Checker<'a> {
                             keys.into_iter().map(|k| e(ast::ExprKind::Str(k))).collect(),
                         )),
                     ])),
+                    None if t.elem().is_some() => e(ast::ExprKind::Call {
+                        optional: false,
+                        callee: Box::new(e(ast::ExprKind::Ident(ident("__array_keys")))),
+                        type_args: Vec::new(),
+                        args: vec![object.clone()],
+                    }),
                     None if t.dict_value().is_some() => e(ast::ExprKind::Call {
                         optional: false,
                         callee: Box::new(e(ast::ExprKind::Member {

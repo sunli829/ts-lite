@@ -341,7 +341,12 @@ impl Checker<'_> {
     pub(crate) fn stringify(&mut self, ctx: &mut FnCtx, e: hir::Expr) -> hir::Expr {
         if self.is_bigint(e.ty) {
             let span = e.span;
-            return self.bigint_call("toString", vec![e], span);
+            let undef = mk(
+                ExprKind::Const(hir::Const::Undefined),
+                Ty::union([Ty::F64, Ty::Undefined]),
+                span,
+            );
+            return self.bigint_call("toString", vec![e, undef], span);
         }
         // An instance of a class with `toString()`: its result.
         if let Some(c) = self.class_index(e.ty) {
@@ -1145,18 +1150,27 @@ impl Checker<'_> {
         object_span: Span,
         span: Span,
     ) -> hir::Expr {
-        // `t[0]` on a tuple reads field `"0"`.
-        if let (Some(_), ast::ExprKind::Number { value, .. }) =
-            (crate::typeops::tuple_elems(obj.ty), &index.kind)
+        // `t[0]` on a tuple, or `o[1]` on an object / class / interface with a
+        // numeric property name.
+        if let ast::ExprKind::Number {
+            value,
+            is_int: true,
+        } = &index.kind
         {
-            let name = ast::Ident {
-                name: (*value as i64).to_string(),
-                span: index.span,
-            };
-            if let Some(e) = self.iface_field_read(obj, &name, span) {
-                return e;
+            if *value >= 0.0
+                && value.fract() == 0.0
+                && !obj.ty.is_dynamic()
+                && obj.ty != Ty::Str
+                && obj.ty.elem().is_none()
+                && obj.ty.dict_value().is_none()
+                && (obj.ty.is_structural() || self.class_index(obj.ty).is_some())
+            {
+                let name = ast::Ident {
+                    name: (*value as u64).to_string(),
+                    span: index.span,
+                };
+                return self.member_access(ctx, obj, &name, span);
             }
-            return error_expr(span);
         }
         {
             {
@@ -1311,7 +1325,7 @@ impl Checker<'_> {
                 );
                 error_expr(span)
             }
-            Some(Binding::Namespace(_)) => {
+            Some(Binding::Namespace(_) | Binding::HostNamespace(_)) => {
                 self.error(
                     codes::NOT_IMPLEMENTED,
                     format!(
@@ -1512,15 +1526,12 @@ impl Checker<'_> {
             ast::UnaryOp::Neg | ast::UnaryOp::BitNot => {
                 let x = self.check_expr(ctx, expr, expected.filter(|t| t.is_numeric()));
                 if self.is_bigint(x.ty) {
-                    if op == ast::UnaryOp::Neg {
-                        return self.bigint_call("neg", vec![x], span);
-                    }
-                    self.error(
-                        codes::NOT_IMPLEMENTED,
-                        "`~` on `bigint` is not supported yet",
-                        span,
-                    );
-                    return error_expr(span);
+                    let method = if op == ast::UnaryOp::Neg {
+                        "neg"
+                    } else {
+                        "bitNot"
+                    };
+                    return self.bigint_call(method, vec![x], span);
                 }
                 let ok = match op {
                     ast::UnaryOp::Neg => x.ty.is_numeric() && x.ty != Ty::U8,
@@ -2391,6 +2402,7 @@ impl Checker<'_> {
                 | Binding::Alias(_)
                 | Binding::Enum(_)
                 | Binding::Namespace(_)
+                | Binding::HostNamespace(_)
                 | Binding::HostClass(_),
             ) => {
                 self.error(
@@ -2971,6 +2983,50 @@ impl Checker<'_> {
             return self.tuple_method(ctx, obj, elems.len(), method, type_args, args, span);
         }
         if let Some(class) = self.class_index(obj.ty) {
+            // `p.then(cb)` where `cb` returns a `Promise<V>` unwraps to
+            // `Promise<V>` via `Promise.__thenAsync<V>(cb)`.
+            if method.name == "then"
+                && args.len() == 1
+                && type_args.is_empty()
+                && self.promise_elem(obj.ty).is_some()
+            {
+                if let Some(async_g) = self.classes[class]
+                    .generic_methods
+                    .iter()
+                    .find(|g| g.name == "__thenAsync" && !g.is_static)
+                    .cloned()
+                {
+                    if let Some(then_g) = self.classes[class]
+                        .generic_methods
+                        .iter()
+                        .find(|g| g.name == "then" && !g.is_static)
+                        .cloned()
+                    {
+                        let saved_expected = self.call_expected.take();
+                        let mut inner_ty = None;
+                        self.probe(ctx, Some(span), |this, ctx| {
+                            let res = this.generic_method_call(
+                                ctx,
+                                obj.clone(),
+                                class,
+                                then_g.clone(),
+                                &[],
+                                args,
+                                span,
+                            );
+                            if let Some(u) = this.promise_elem(res.ty) {
+                                inner_ty = this.promise_elem(u);
+                            }
+                        });
+                        self.call_expected = saved_expected;
+                        if let Some(v) = inner_ty {
+                            let ta = vec![ast::TypeExpr::Internal(v.to_raw(), span)];
+                            return self
+                                .generic_method_call(ctx, obj, class, async_g, &ta, args, span);
+                        }
+                    }
+                }
+            }
             if let Some(g) = self.classes[class]
                 .generic_methods
                 .iter()
@@ -3317,7 +3373,8 @@ impl Checker<'_> {
                 | Binding::Alias(_)
                 | Binding::HostClass(_)
                 | Binding::Enum(_)
-                | Binding::Namespace(_),
+                | Binding::Namespace(_)
+                | Binding::HostNamespace(_),
             ) => {
                 self.error(
                     codes::NOT_CALLABLE,
@@ -3733,6 +3790,7 @@ impl Checker<'_> {
                 span,
             );
         }
+        self.resolve_class(c);
         let access = self.classes[c].ctor_access;
         self.check_access(ctx, access, c, "constructor", span);
         let ctor = self.classes[c].ctor;

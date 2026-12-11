@@ -1,0 +1,21 @@
+console.log: 110
+console.log: zero 42 ok
+console.log: 0,1,2
+console.log: true false true true true false
+console.log: true false
+console.log: true false
+console.log: true
+console.log: 10 20
+console.log: v1 v2
+console.log: 1 2 x y true 7
+console.log: 1n 7n 6n -6n -1n 0n
+console.log: 3n -5n -8n -7n -1n 6n
+console.log: 100000000ab00ef003400
+console.log: 100000000ffcdff12ff56
+console.log: 54cd1012cb56
+console.log: -100000000abcdef123457
+console.log: 11111111 ff -ff 2n9c
+console.log: true false shared undefined
+console.log: 51
+console.log: caught:inner boom
+console.log: -1

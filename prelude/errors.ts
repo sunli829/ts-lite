@@ -185,6 +185,30 @@ export function __runMicrotasks(): void {
   __microtaskNext = 0;
 }
 
+function __array_keys<T>(a: T[]): string[] {
+  const out: string[] = [];
+  for (let i: i32 = 0; i < a.length; i++) {
+    out.push("" + i);
+  }
+  return out;
+}
+
+function __object_fromEntries<V>(entries: [string, V][]): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const e of entries) {
+    out[e[0]] = e[1];
+  }
+  return out;
+}
+
+function __object_fromEntriesMap<V>(m: Map<string, V>): Record<string, V> {
+  const out: Record<string, V> = {};
+  for (const e of m) {
+    out[e[0]] = e[1];
+  }
+  return out;
+}
+
 /** `Number(x)` of a value whose kind is known only at run time. */
 function __toNumber(x: unknown): number {
   if (typeof x === "number") {
@@ -318,6 +342,28 @@ class Promise<T> {
       }
       try {
         p.fulfill(f(this.value));
+      } catch (e) {
+        p.fail(e);
+      }
+    });
+    return p;
+  }
+  __thenAsync<U>(f: (value: T) => Promise<U>): Promise<U> {
+    const p = new Promise<U>();
+    this.onSettled((): void => {
+      if (this.state === 2) {
+        p.fail(this.reason!);
+        return;
+      }
+      try {
+        const inner = f(this.value);
+        inner.onSettled((): void => {
+          if (inner.state === 2) {
+            p.fail(inner.reason!);
+          } else {
+            p.fulfill(inner.value);
+          }
+        });
       } catch (e) {
         p.fail(e);
       }

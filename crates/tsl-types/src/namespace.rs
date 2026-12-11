@@ -58,20 +58,33 @@ impl Checker<'_> {
                 return Some(*b);
             }
             // Resolve through namespace aliases (`M.Type`, `B.sub.Type`,
-            // `new M.Vec()`).
-            if let Some(Binding::Namespace(i)) = self.module_get(head) {
-                let mut cur = self.module.namespaces[i].clone();
-                let mut parts = tail.split('.').peekable();
-                while let Some(seg) = parts.next() {
-                    let b = self.resolve_export(&cur, seg)?;
-                    if parts.peek().is_none() {
-                        return Some(b);
-                    }
-                    match b {
-                        Binding::Namespace(j) => cur = self.module.namespaces[j].clone(),
-                        _ => return None,
+            // `new M.Vec()`, or host module namespace `fs.Stats`).
+            match self.module_get(head) {
+                Some(Binding::Namespace(i)) => {
+                    let mut cur = self.module.namespaces[i].clone();
+                    let mut parts = tail.split('.').peekable();
+                    while let Some(seg) = parts.next() {
+                        let b = self.resolve_export(&cur, seg)?;
+                        if parts.peek().is_none() {
+                            return Some(b);
+                        }
+                        match b {
+                            Binding::Namespace(j) => cur = self.module.namespaces[j].clone(),
+                            Binding::HostNamespace(j) => {
+                                let rest: Vec<&str> = parts.collect();
+                                if rest.len() == 1 {
+                                    return self.host_member_in(&self.host_namespaces[j], rest[0]);
+                                }
+                                return None;
+                            }
+                            _ => return None,
+                        }
                     }
                 }
+                Some(Binding::HostNamespace(i)) if !tail.contains('.') => {
+                    return self.host_member_in(&self.host_namespaces[i], tail);
+                }
+                _ => {}
             }
             return None;
         }
@@ -125,6 +138,7 @@ impl Checker<'_> {
         match &e.kind {
             ast::ExprKind::Ident(id) => match self.lookup(ctx, &id.name)? {
                 Binding::Namespace(i) => Some(self.module.namespaces[i].clone()),
+                Binding::HostNamespace(_) => Some(id.name.clone()),
                 _ => None,
             },
             ast::ExprKind::Member {
@@ -135,6 +149,7 @@ impl Checker<'_> {
                 let outer = self.ns_path(ctx, object)?;
                 match self.resolve_export(&outer, &property.name) {
                     Some(Binding::Namespace(i)) => Some(self.module.namespaces[i].clone()),
+                    Some(Binding::HostNamespace(_)) => Some(format!("{outer}.{}", property.name)),
                     _ => None,
                 }
             }
@@ -145,7 +160,7 @@ impl Checker<'_> {
     /// `N.x` (also as the callee of a call) with `N` a namespace: the same
     /// expression with `N.x` as a qualified name.
     pub(crate) fn ns_rewrite(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<ast::Expr> {
-        if self.module.namespaces.is_empty() {
+        if self.module.namespaces.is_empty() && self.host_namespaces.is_empty() {
             return None;
         }
         let kind = match &e.kind {

@@ -163,6 +163,40 @@ impl Checker<'_> {
                 }
             }
         }
+        if let ast::TypeExpr::Generic { name, args, .. } = te {
+            if args.len() == 1
+                && matches!(
+                    name.name.as_str(),
+                    "Uppercase" | "Lowercase" | "Capitalize" | "Uncapitalize"
+                )
+            {
+                let inner = self.key_names(&args[0])?;
+                return Some(
+                    inner
+                        .into_iter()
+                        .map(|s| match name.name.as_str() {
+                            "Uppercase" => s.to_uppercase(),
+                            "Lowercase" => s.to_lowercase(),
+                            "Capitalize" => {
+                                let mut ch = s.chars();
+                                match ch.next() {
+                                    Some(c) => format!("{}{}", c.to_uppercase(), ch.as_str()),
+                                    None => String::new(),
+                                }
+                            }
+                            "Uncapitalize" => {
+                                let mut ch = s.chars();
+                                match ch.next() {
+                                    Some(c) => format!("{}{}", c.to_lowercase(), ch.as_str()),
+                                    None => String::new(),
+                                }
+                            }
+                            _ => unreachable!(),
+                        })
+                        .collect(),
+                );
+            }
+        }
         let values = literal_values(te)?;
         values
             .into_iter()
@@ -657,6 +691,17 @@ impl Checker<'_> {
                         );
                         Ty::Error
                     }
+                }
+            }
+            "Uppercase" | "Lowercase" | "Capitalize" | "Uncapitalize" => {
+                if let Some(e) = one(self) {
+                    return Some(e);
+                }
+                let t = self.resolve_type(&args[0]);
+                if t == Ty::Error {
+                    Ty::Error
+                } else {
+                    Ty::Str
                 }
             }
             "Pick" | "Omit" => {

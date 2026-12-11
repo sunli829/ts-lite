@@ -249,3 +249,33 @@ export function run(): i32 { return apply(add); }
         assert_eq!(run.call(&mut vm, ()).unwrap(), 42);
     }
 }
+
+#[test]
+fn host_namespace_and_default_imports() {
+    struct Boxed(i32);
+    let src = r#"
+import * as ops from "host:ops";
+import defOps from "host:ops";
+export function run(): i32 {
+    const b: ops.Boxed = new ops.Boxed(10);
+    const c: defOps.Boxed = new defOps.Boxed(20);
+    return ops.add(b.get(), c.get()) + defOps.add(5, 7);
+}
+"#;
+    for config in configs() {
+        let mut vm = Vm::with_config(config);
+        vm.register_module(
+            HostModule::new("host:ops")
+                .func("add", |a: i32, b: i32| a + b)
+                .class(
+                    ts_lite::HostClass::<Boxed>::new("Boxed")
+                        .constructor(|v: i32| Boxed(v))
+                        .method("get", |b: &mut Boxed| b.0),
+                ),
+        )
+        .unwrap();
+        vm.load("ns_host.ts", src).unwrap();
+        let run = vm.get_func::<(), i32>("run").unwrap();
+        assert_eq!(run.call(&mut vm, ()).unwrap(), 42);
+    }
+}

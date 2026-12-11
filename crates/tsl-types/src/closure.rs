@@ -749,6 +749,7 @@ impl Checker<'_> {
                 );
             }
             child.scopes.push(HashMap::new());
+            child.var_scope = child.scopes.len() - 1;
 
             let parent = std::mem::replace(ctx, child);
             self.outer.push(parent);

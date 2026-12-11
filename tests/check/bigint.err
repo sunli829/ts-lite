@@ -4,20 +4,14 @@ error[TSL2004]: cannot mix `bigint` and `number`; convert with `BigInt(...)` or 
 1 | const a = 1n + 1;
   |           ^^^^^^
 
-error[TSL0900]: `~` on `bigint` is not supported yet
+error[TSL0900]: operator `>>>` on `bigint` is not supported yet
  --> bigint.ts:2:11
   |
-2 | const b = ~5n;
-  |           ^^^
+2 | const b = 5n >>> 1n;
+  |           ^^^^^^^^^
 
 error[TSL2001]: expected `bigint`, found `number`
  --> bigint.ts:3:19
   |
 3 | const c: bigint = 3;
   |                   ^
-
-error[TSL0900]: operator `|` on `bigint` is not supported yet
- --> bigint.ts:4:11
-  |
-4 | const d = 5n | 3n;
-  |           ^^^^^^^

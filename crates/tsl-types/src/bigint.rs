@@ -84,6 +84,9 @@ impl Checker<'_> {
             B::Exp => "pow",
             B::Shl => "shl",
             B::Shr => "shr",
+            B::BitAnd => "bitAnd",
+            B::BitOr => "bitOr",
+            B::BitXor => "bitXor",
             B::Eq | B::Ne => {
                 let eq = self.bigint_call("eq", vec![l, r], span);
                 return Ok(if op == B::Eq {

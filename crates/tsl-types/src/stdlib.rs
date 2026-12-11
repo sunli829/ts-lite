@@ -155,6 +155,30 @@ impl Checker<'_> {
         if let Some(e) = self.promise_tuple(ctx, object, property, args, span) {
             return Some(e);
         }
+        // `Symbol.for(key)` and `Symbol.keyFor(sym)` (prelude/symbol.ts).
+        if let ast::ExprKind::Ident(id) = &object.kind {
+            if id.name == "Symbol"
+                && matches!(self.lookup(ctx, "Symbol"), Some(crate::Binding::Func(_)))
+            {
+                let target = match property.name.as_str() {
+                    "for" => Some("__symbolFor"),
+                    "keyFor" => Some("__symbolKeyFor"),
+                    _ => None,
+                };
+                if let Some(helper) = target {
+                    let call = ast::Expr {
+                        kind: ast::ExprKind::Call {
+                            optional: false,
+                            callee: Box::new(name_expr(helper, property.span)),
+                            type_args: Vec::new(),
+                            args: args.to_vec(),
+                        },
+                        span,
+                    };
+                    return Some(self.check_expr(ctx, &call, None));
+                }
+            }
+        }
         let obj = self.builtin_object(ctx, object)?;
         let name = property.name.as_str();
         match obj {
@@ -1466,6 +1490,285 @@ impl Checker<'_> {
         })
     }
 
+    /// `Object.is(a, b)`: SameValue equality (`NaN` equals `NaN`, `+0` !==
+    /// `-0`).
+    fn object_is(&mut self, ctx: &mut FnCtx, args: &[ast::Expr], span: Span) -> hir::Expr {
+        let [a_expr, b_expr] = args else {
+            self.error(codes::ARG_COUNT, "`Object.is` takes 2 arguments", span);
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        };
+        let a = self.check_expr(ctx, a_expr, None);
+        let b = self.check_expr(ctx, b_expr, None);
+        if a.ty == Ty::Error || b.ty == Ty::Error {
+            return error_expr(span);
+        }
+        if a.ty.is_numeric() && b.ty.is_numeric() {
+            let mut stmts = Vec::new();
+            let a = self.coerce(a, Ty::F64);
+            let b = self.coerce(b, Ty::F64);
+            let ta = self.bind_temp(ctx, a, &mut stmts);
+            let tb = self.bind_temp(ctx, b, &mut stmts);
+            let ex = |kind| ast::Expr { kind, span };
+            let bin = |op, lhs, rhs| {
+                ex(ast::ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                })
+            };
+            let zero = ex(ast::ExprKind::Number {
+                value: 0.0,
+                is_int: false,
+            });
+            let one = ex(ast::ExprKind::Number {
+                value: 1.0,
+                is_int: false,
+            });
+            // `a === b ? (a !== 0 || 1 / a === 1 / b) : (a !== a && b !== b)`
+            let cond = ex(ast::ExprKind::Cond {
+                cond: Box::new(bin(ast::BinaryOp::Eq, ta.clone(), tb.clone())),
+                then: Box::new(ex(ast::ExprKind::Logical {
+                    op: ast::LogicalOp::Or,
+                    lhs: Box::new(bin(ast::BinaryOp::Ne, ta.clone(), zero)),
+                    rhs: Box::new(bin(
+                        ast::BinaryOp::Eq,
+                        bin(ast::BinaryOp::Div, one.clone(), ta.clone()),
+                        bin(ast::BinaryOp::Div, one, tb.clone()),
+                    )),
+                })),
+                else_: Box::new(ex(ast::ExprKind::Logical {
+                    op: ast::LogicalOp::And,
+                    lhs: Box::new(bin(ast::BinaryOp::Ne, ta.clone(), ta)),
+                    rhs: Box::new(bin(ast::BinaryOp::Ne, tb.clone(), tb)),
+                })),
+            });
+            let value = self.check_expr(ctx, &cond, None);
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(value),
+                },
+                Ty::Bool,
+                span,
+            );
+        }
+        let eq = ast::Expr {
+            kind: ast::ExprKind::Binary {
+                op: ast::BinaryOp::Eq,
+                lhs: Box::new(a_expr.clone()),
+                rhs: Box::new(b_expr.clone()),
+            },
+            span,
+        };
+        self.check_expr(ctx, &eq, None)
+    }
+
+    /// `Object.hasOwn(obj, key)` -> `key in obj` (or
+    /// `Object.keys(obj).includes(key)` for `any`).
+    fn object_has_own(&mut self, ctx: &mut FnCtx, args: &[ast::Expr], span: Span) -> hir::Expr {
+        let [obj_expr, key_expr] = args else {
+            self.error(codes::ARG_COUNT, "`Object.hasOwn` takes 2 arguments", span);
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        };
+        let mut stmts = Vec::new();
+        let obj = self.check_expr(ctx, obj_expr, None);
+        let key = self.check_expr_coerce(ctx, key_expr, Ty::Str);
+        if obj.ty == Ty::Error || key.ty == Ty::Error {
+            return error_expr(span);
+        }
+        if obj.ty.dict_value().is_some() {
+            return mk(
+                ExprKind::DictHas {
+                    dict: Box::new(obj),
+                    key: Box::new(key),
+                },
+                Ty::Bool,
+                span,
+            );
+        }
+        if obj.ty == Ty::Any {
+            let t_obj = self.bind_temp(ctx, obj, &mut stmts);
+            let t_key = self.bind_temp(ctx, key, &mut stmts);
+            let keys_call = ast::Expr {
+                kind: ast::ExprKind::Call {
+                    optional: false,
+                    callee: Box::new(member(&name_expr("Object", span), "keys", span)),
+                    type_args: Vec::new(),
+                    args: vec![t_obj],
+                },
+                span,
+            };
+            let inc = ast::Expr {
+                kind: ast::ExprKind::Call {
+                    optional: false,
+                    callee: Box::new(member(&keys_call, "includes", span)),
+                    type_args: Vec::new(),
+                    args: vec![t_key],
+                },
+                span,
+            };
+            let val = self.check_expr(ctx, &inc, None);
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(val),
+                },
+                Ty::Bool,
+                span,
+            );
+        }
+        if let Some(fields) = self.fields_of(obj.ty) {
+            if let ast::ExprKind::Str(k) = &key_expr.kind {
+                let found = fields.iter().any(|(n, _)| n == k);
+                return mk(
+                    ExprKind::Seq {
+                        stmts: vec![hir::Stmt::Expr(obj)],
+                        value: Box::new(mk(ExprKind::Const(Const::Bool(found)), Ty::Bool, span)),
+                    },
+                    Ty::Bool,
+                    span,
+                );
+            }
+            // Dynamic string key on static object: check against compile-time
+            // key list.
+            let t_key = self.bind_temp(ctx, key, &mut stmts);
+            stmts.push(hir::Stmt::Expr(obj));
+            let key_lits: Vec<ast::Expr> = fields
+                .into_iter()
+                .map(|(n, _)| ast::Expr {
+                    kind: ast::ExprKind::Str(n),
+                    span,
+                })
+                .collect();
+            let arr = ast::Expr {
+                kind: ast::ExprKind::Array(key_lits),
+                span,
+            };
+            let inc = ast::Expr {
+                kind: ast::ExprKind::Call {
+                    optional: false,
+                    callee: Box::new(member(&arr, "includes", span)),
+                    type_args: Vec::new(),
+                    args: vec![t_key],
+                },
+                span,
+            };
+            let val = self.check_expr(ctx, &inc, None);
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(val),
+                },
+                Ty::Bool,
+                span,
+            );
+        }
+        self.error(
+            codes::TYPE_MISMATCH,
+            format!("`Object.hasOwn` cannot inspect `{}`", obj.ty),
+            obj_expr.span,
+        );
+        error_expr(span)
+    }
+
+    /// `Object.fromEntries(entries)` -> `Record<string, V>`.
+    fn object_from_entries(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let [arg] = args else {
+            self.error(
+                codes::ARG_COUNT,
+                "`Object.fromEntries` takes 1 argument",
+                span,
+            );
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        };
+        let x = self.check_expr(ctx, arg, None);
+        if x.ty == Ty::Error {
+            return error_expr(span);
+        }
+        // `[string, V][]`
+        if let Some(elem) = x.ty.elem() {
+            if let Some(pair) = crate::typeops::tuple_elems(elem) {
+                if pair.len() == 2 && pair[0] == Ty::Str {
+                    let mut stmts = Vec::new();
+                    let tmp = self.bind_temp(ctx, x, &mut stmts);
+                    let call = ast::Expr {
+                        kind: ast::ExprKind::Call {
+                            optional: false,
+                            callee: Box::new(name_expr("__object_fromEntries", span)),
+                            type_args: vec![ast::TypeExpr::Internal(pair[1].to_raw(), span)],
+                            args: vec![tmp],
+                        },
+                        span,
+                    };
+                    let val = self.check_expr(ctx, &call, None);
+                    let ty = val.ty;
+                    return mk(
+                        ExprKind::Seq {
+                            stmts,
+                            value: Box::new(val),
+                        },
+                        ty,
+                        span,
+                    );
+                }
+            }
+        }
+        // `Map<string, V>`
+        if let Some(c) = self.class_index(x.ty) {
+            let info = &self.classes[c];
+            if info.name.starts_with("Map<")
+                && info.type_args.len() == 2
+                && info.type_args[0].1 == Ty::Str
+            {
+                let vty = info.type_args[1].1;
+                let mut stmts = Vec::new();
+                let tmp = self.bind_temp(ctx, x, &mut stmts);
+                let call = ast::Expr {
+                    kind: ast::ExprKind::Call {
+                        optional: false,
+                        callee: Box::new(name_expr("__object_fromEntriesMap", span)),
+                        type_args: vec![ast::TypeExpr::Internal(vty.to_raw(), span)],
+                        args: vec![tmp],
+                    },
+                    span,
+                };
+                let val = self.check_expr(ctx, &call, None);
+                let ty = val.ty;
+                return mk(
+                    ExprKind::Seq {
+                        stmts,
+                        value: Box::new(val),
+                    },
+                    ty,
+                    span,
+                );
+            }
+        }
+        self.error(
+            codes::TYPE_MISMATCH,
+            format!(
+                "`Object.fromEntries` expects `[string, V][]` or `Map<string, V>`, found `{}`",
+                x.ty
+            ),
+            arg.span,
+        );
+        error_expr(span)
+    }
+
     fn object_static(
         &mut self,
         ctx: &mut FnCtx,
@@ -1476,6 +1779,15 @@ impl Checker<'_> {
     ) -> hir::Expr {
         if name == "assign" {
             return self.object_assign(ctx, args, span);
+        }
+        if name == "is" {
+            return self.object_is(ctx, args, span);
+        }
+        if name == "hasOwn" {
+            return self.object_has_own(ctx, args, span);
+        }
+        if name == "fromEntries" {
+            return self.object_from_entries(ctx, args, span);
         }
         // `Object.freeze(x)` / `Object.isFrozen(x)`: objects are not
         // frozen (see the differences document).
