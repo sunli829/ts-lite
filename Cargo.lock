@@ -1213,6 +1213,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsl-std-crypto"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+ "tsl-std-core",
+]
+
+[[package]]
 name = "tsl-std-fs"
 version = "0.1.0"
 dependencies = [
@@ -1240,6 +1248,22 @@ dependencies = [
 
 [[package]]
 name = "tsl-std-process"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+ "tsl-std-core",
+]
+
+[[package]]
+name = "tsl-std-stream"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+ "tsl-std-core",
+]
+
+[[package]]
+name = "tsl-std-zlib"
 version = "0.1.0"
 dependencies = [
  "ts-lite",

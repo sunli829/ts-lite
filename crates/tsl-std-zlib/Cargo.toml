@@ -1,0 +1,10 @@
+[package]
+name = "tsl-std-zlib"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ts-lite.workspace = true
+tsl-std-core.workspace = true
