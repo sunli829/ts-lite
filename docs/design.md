@@ -1503,7 +1503,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 - **C7d 模块收尾**：在 M7.8 的命名空间方案上加别名导出与再导出；匿名 `export default`（函数、类、表达式）给一个隐藏名字。
 - **C7e 类作为值**：需要类对象的运行时表示（构造函数 + 静态成员），`typeof C` 解析为其类型；`typeops.rs` 中 “`typeof {}` is only supported for variables and functions” 的错误随之去掉。
 - **C7f 零散兼容**：首项为函数体顶层 `let n` 与参数 `n` 同名时报 TS2300（现在静默遮蔽，记于 ts-differences 4.2）；其余从 `ts-differences.md` 的 🚧 列表中挑选。
-- **H1 宿主 API**：见第 1 节（“宿主 API 不进核心”）：`net` / `fs` / `crypto` 等各为独立 crate，经宿主扩展注册，不进入核心。
+- **H1 宿主 API**：见第 1 节“核心与标准库扩展的划界”：`net` / `fs` / `crypto` 等各为独立 crate，经宿主扩展注册，不进入核心。
 
 每个阶段的流程不变：实现 → `cargo +nightly fmt --all`、`cargo clippy -q --all-targets -- -D warnings`、`cargo test -q`（诊断与运行测试的期望输出用 `TSL_BLESS=1 cargo test -q -p ts-lite --test lang` 更新，运行测试的输出须先与 tsc 6.0.3 `--strict` + node 对照一致）→ 审计探针与基准（`python benchmarks/run.py`）→ 更新本节阶段表与说明、`ts-differences.md` → 在 `implementation` 工作树提交后快进合并到 `main`。
 
