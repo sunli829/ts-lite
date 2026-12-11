@@ -134,6 +134,7 @@ fn parse_with_prelude(
     let root = sources.file(file).name.clone();
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
     let mut merged = prelude_module;
+    merged.prelude_files.push(prelude);
     let mut extra = Vec::new();
     let parts: [OptionalPrelude; 6] = [
         (|_| true, PRELUDE_ARRAY_NAME, PRELUDE_ARRAY),
@@ -157,6 +158,7 @@ fn parse_with_prelude(
             .unwrap_or_else(|| sources.add(name, text));
         let (m, more) = tsl_syntax::parse(id, &sources.file(id).text);
         diags.extend(more);
+        merged.prelude_files.push(id);
         extra.push(m);
     }
     for m in extra.into_iter().chain(loader.modules).chain([module]) {

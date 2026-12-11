@@ -53,16 +53,10 @@ print(any1.name);
 const twice = (new Cat("kit") as unknown) as Animal;
 print(twice.name);
 
-// To interfaces (structural), checked at run time.
-const named = unk as Named;
+// To interfaces (structural): from a class instance, checked at run time
+// (`any` / `unknown` to an interface is a compile-time error).
+const named = (unk as Dog) as Named;
 print(named.name);
-const lit: any = { name: "literal" };
-try {
-  const bad = lit as Named;
-  print(bad.name);
-} catch (e) {
-  print(e.name + ": " + e.message);
-}
 
 // `satisfies` checks without changing the type.
 const conf = { port: 8080, host: "local" } satisfies { port: number; host: string };

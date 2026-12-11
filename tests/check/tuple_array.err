@@ -1,0 +1,31 @@
+error[TSL2001]: `push` would change tuple `[number, string]`, which has a fixed length and layout
+ --> tuple_array.ts:4:3
+  |
+4 | t.push(2);
+  |   ^^^^
+  |
+  = help: copy it into an array first: `[...t].push(...)`
+
+error[TSL2001]: `sort` would change tuple `[number, string]`, which has a fixed length and layout
+ --> tuple_array.ts:5:3
+  |
+5 | t.sort();
+  |   ^^^^
+  |
+  = help: copy it into an array first: `[...t].sort(...)`
+
+error[TSL2001]: expected `(number | string)[]`, found `[number, string]`
+ --> tuple_array.ts:6:33
+  |
+6 | const xs: (number | string)[] = t;
+  |                                 ^
+  |
+  = help: a tuple is a fixed-length struct, not an array; copy it into one with `[...t]`
+
+error[TSL2001]: expected `number[]`, found `[number, number]`
+  --> tuple_array.ts:11:3
+   |
+11 | f(n);
+   |   ^
+   |
+   = help: a tuple is a fixed-length struct, not an array; copy it into one with `[...t]`

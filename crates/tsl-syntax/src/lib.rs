@@ -48,6 +48,7 @@ pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics
                 namespaces: Vec::new(),
                 stmt_ns: Vec::new(),
                 default_exports: Vec::new(),
+                prelude_files: Vec::new(),
             },
             diags,
         );

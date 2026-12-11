@@ -17,6 +17,8 @@ pub struct Module {
     pub stmt_ns: Vec<(usize, String)>,
     /// `export default name`: namespace (empty at the top level), name.
     pub default_exports: Vec<(String, String)>,
+    /// The files of the prelude (set by the driver).
+    pub prelude_files: Vec<FileId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

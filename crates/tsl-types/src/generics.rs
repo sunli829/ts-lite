@@ -22,6 +22,7 @@ pub(crate) struct GenericSig<'d> {
     pub name: &'d str,
     pub type_params: &'d [ast::TypeParam],
     pub params: &'d [ast::Param],
+    pub ret: Option<&'d ast::TypeExpr>,
     pub outer: Vec<(String, Ty)>,
 }
 
@@ -175,6 +176,7 @@ impl Checker<'_> {
             type_args: env,
         });
         self.fn_instances.insert((template, args), id);
+        self.record_site(id, span);
         Some(id)
     }
 
@@ -190,6 +192,13 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Option<(Vec<Ty>, Vec<Option<hir::Expr>>)> {
+        let expected = match self.call_expected {
+            Some((s, t)) if s == span => {
+                self.call_expected = None;
+                Some(t).filter(|t| !matches!(*t, Ty::Error | Ty::Void))
+            }
+            _ => None,
+        };
         if !type_args.is_empty() {
             let tys = type_args.iter().map(|t| self.resolve_type(t)).collect();
             return Some((tys, Vec::new()));
@@ -282,6 +291,17 @@ impl Checker<'_> {
                 self.unify_te(p, e.ty, &vars, &mut bindings);
             }
             checked[i] = Some(e);
+        }
+        // Type parameters not inferred from the arguments: from the
+        // expected type of the call, matched against the return type.
+        if let (Some(ret), Some(expected)) = (sig.ret, expected) {
+            if param_names.iter().any(|n| !bindings.contains_key(n)) {
+                let mut from_ret = HashMap::new();
+                self.unify_te(ret, expected, &vars, &mut from_ret);
+                for (k, v) in from_ret {
+                    bindings.entry(k).or_insert(v);
+                }
+            }
         }
         let mut tys = Vec::new();
         for (name, p) in param_names.iter().zip(sig.type_params) {
@@ -415,6 +435,7 @@ impl Checker<'_> {
             name: &decl.name.name,
             type_params: &decl.type_params,
             params: &decl.params,
+            ret: decl.ret.as_ref(),
             outer: Vec::new(),
         };
         let Some((tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {
@@ -555,7 +576,12 @@ impl Checker<'_> {
         }
         match te {
             ast::TypeExpr::Named(id) if vars.contains(&id.name) => {
-                bindings.entry(id.name.clone()).or_insert(ty);
+                // `null` / `undefined` candidates join the others (as in
+                // TypeScript: `first(xs, null)` is `T | null`).
+                let b = bindings.entry(id.name.clone()).or_insert(ty);
+                if *b != ty && (b.is_nullish() || ty.is_nullish()) {
+                    *b = Ty::union([*b, ty]);
+                }
             }
             ast::TypeExpr::Array(e, _) => {
                 if let Some(el) = ty.elem() {

@@ -34,7 +34,7 @@ impl Checker<'_> {
         let name = id.name.as_str();
         (matches!(
             name,
-            "Math" | "Number" | "String" | "console" | "JSON" | "Object" | "performance" | "Array"
+            "Math" | "Number" | "String" | "console" | "Object" | "performance" | "Array"
         ) && self.lookup(ctx, name).is_none())
         .then_some(name)
     }
@@ -164,7 +164,6 @@ impl Checker<'_> {
             "Number" => return Some(self.number_call(ctx, name, property, args, span)),
             "String" => return Some(self.string_static(ctx, name, property, args, span)),
             "console" => return Some(self.console(ctx, name, property, args, span)),
-            "JSON" => return Some(self.json(ctx, name, property, type_args, args, span)),
             "Object" => return Some(self.object_static(ctx, name, property, args, span)),
             "Array" => {
                 return Some(self.array_static(ctx, name, property, type_args, args, span));
@@ -735,99 +734,64 @@ impl Checker<'_> {
         self.intrinsic(op, vec![text], Ty::Void, span)
     }
 
-    /// `JSON.stringify(value, null, indent)` / `JSON.parse(text)`.
-    fn json(
+    /// `__jsonStringify(value, indent)` (the prelude's `JSON.stringify`).
+    pub(crate) fn json_stringify(
         &mut self,
         ctx: &mut FnCtx,
-        name: &str,
-        property: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let [v, indent] = args else {
+            self.error(
+                codes::ARG_COUNT,
+                "`__jsonStringify` takes 2 arguments",
+                span,
+            );
+            return error_expr(span);
+        };
+        let v = self.check_expr(ctx, v, None);
+        let v = self.coerce(v, Ty::Any);
+        let indent = self.check_expr(ctx, indent, None);
+        let indent = self.coerce(indent, Ty::Any);
+        self.intrinsic(Intrinsic::JsonStringify, vec![v, indent], Ty::Str, span)
+    }
+
+    /// `__jsonParse<T>(text)` (the prelude's `JSON.parse<T>`): parses
+    /// straight into `T`.
+    pub(crate) fn json_parse(
+        &mut self,
+        ctx: &mut FnCtx,
         type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        match name {
-            "stringify" => {
-                if args.is_empty() || args.len() > 3 {
-                    self.error(
-                        codes::ARG_COUNT,
-                        "`JSON.stringify` takes 1 to 3 arguments",
-                        span,
-                    );
-                    return error_expr(span);
-                }
-                if let Some(r) = args.get(1) {
-                    if !matches!(r.kind, ast::ExprKind::Null) {
-                        self.error(
-                            codes::NOT_IMPLEMENTED,
-                            "a replacer for `JSON.stringify` is not supported yet; pass `null`",
-                            r.span,
-                        );
-                    }
-                }
-                let v = self.check_expr(ctx, &args[0], None);
-                let v = self.coerce(v, Ty::Any);
-                let indent = match args.get(2) {
-                    Some(a) => {
-                        let x = self.check_expr(ctx, a, None);
-                        self.coerce(x, Ty::Any)
-                    }
-                    None => mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span),
-                };
-                self.intrinsic(Intrinsic::JsonStringify, vec![v, indent], Ty::Str, span)
-            }
-            "parse" => {
-                let Some(Some(args)) = self
-                    .builtin_args(
-                        ctx,
-                        "JSON.parse",
-                        &[Ty::Str],
-                        1,
-                        &args[..args.len().min(1)],
-                        span,
-                    )
-                    .map(Some)
-                else {
-                    return error_expr(span);
-                };
-                match type_args {
-                    [] => self.intrinsic(Intrinsic::JsonParse, args, Ty::Any, span),
-                    [t] => {
-                        let ty = self.resolve_type(t);
-                        if ty == Ty::Error {
-                            return error_expr(span);
-                        }
-                        let Some(into) = self.json_type(ty, &mut Vec::new(), t.span()) else {
-                            return error_expr(span);
-                        };
-                        let text = args.into_iter().next().expect("one argument");
-                        mk(
-                            ExprKind::JsonParse {
-                                text: Box::new(text),
-                                into,
-                            },
-                            ty,
-                            span,
-                        )
-                    }
-                    _ => {
-                        self.error(
-                            codes::ARG_COUNT,
-                            "`JSON.parse` takes at most 1 type argument",
-                            span,
-                        );
-                        error_expr(span)
-                    }
-                }
-            }
-            _ => {
-                self.error(
-                    codes::NO_PROPERTY,
-                    format!("`JSON` has no function `{name}`"),
-                    property.span,
-                );
-                error_expr(span)
-            }
+        let Some(args) = self.builtin_args(ctx, "JSON.parse", &[Ty::Str], 1, args, span) else {
+            return error_expr(span);
+        };
+        let [t] = type_args else {
+            self.error(
+                codes::ARG_COUNT,
+                "`__jsonParse` takes 1 type argument",
+                span,
+            );
+            return error_expr(span);
+        };
+        let ty = self.resolve_type(t);
+        if ty == Ty::Error {
+            return error_expr(span);
         }
+        let Some(into) = self.json_type(ty, &mut Vec::new(), span) else {
+            return error_expr(span);
+        };
+        let text = args.into_iter().next().expect("one argument");
+        mk(
+            ExprKind::JsonParse {
+                text: Box::new(text),
+                into,
+            },
+            ty,
+            span,
+        )
     }
 
     /// What `JSON.parse<T>` parses into for type `ty` (`None` after an

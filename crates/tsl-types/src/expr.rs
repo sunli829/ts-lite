@@ -328,6 +328,11 @@ impl Checker<'_> {
                 e.ty
             ));
         }
+        if crate::typeops::tuple_elems(e.ty).is_some() && target.non_null().elem().is_some() {
+            d = d.with_help(
+                "a tuple is a fixed-length struct, not an array; copy it into one with `[...t]`",
+            );
+        }
         self.diags.push(d);
         error_expr(e.span)
     }
@@ -657,7 +662,7 @@ impl Checker<'_> {
             }
             ast::ExprKind::Unary { op, expr } => self.unary(ctx, *op, expr, expected, span),
             ast::ExprKind::As { expr, ty } => {
-                let target = self.resolve_type(ty);
+                let target = self.resolve_type_in(ctx, ty);
                 let x = self.check_expr(ctx, expr, Some(target));
                 if let (Some(_), Some(elems)) = (x.ty.elem(), crate::typeops::tuple_elems(target)) {
                     return self.array_to_tuple(ctx, x, elems.len(), target, span);
@@ -665,7 +670,7 @@ impl Checker<'_> {
                 self.as_cast(x, target, span)
             }
             ast::ExprKind::Satisfies { expr, ty } => {
-                let target = self.resolve_type(ty);
+                let target = self.resolve_type_in(ctx, ty);
                 let x = self.check_expr(ctx, expr, Some(target));
                 // Only checked: the expression keeps its own type.
                 let _ = self.coerce(x.clone(), target);
@@ -750,7 +755,12 @@ impl Checker<'_> {
                 type_args,
                 args,
                 ..
-            } => self.call_spread(ctx, callee, type_args, args, span),
+            } => {
+                let saved = std::mem::replace(&mut self.call_expected, expected.map(|t| (span, t)));
+                let e = self.call_spread(ctx, callee, type_args, args, span);
+                self.call_expected = saved;
+                e
+            }
             ast::ExprKind::Array(items)
                 if items
                     .iter()
@@ -1809,6 +1819,21 @@ impl Checker<'_> {
 
     /// Converts an `any` value to a static type with a run-time check.
     pub(crate) fn cast_dynamic(&mut self, e: hir::Expr, target: Ty) -> hir::Expr {
+        if has_structural(target) {
+            // A dynamic object has no fixed layout: it cannot become an
+            // interface or object type without a copy (design doc 3.9).
+            self.diags.push(
+                Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    format!("a value of type `{}` cannot be used as `{target}`", e.ty),
+                )
+                .with_span(e.span)
+                .with_help(
+                    "for JSON, parse into the type (`JSON.parse<T>(text)`, or `JSON.parse(text)` where `T` is expected); for a class instance, narrow with `instanceof`",
+                ),
+            );
+            return error_expr(e.span);
+        }
         if e.ty == Ty::Unknown {
             self.diags.push(
                 Diagnostic::error(
@@ -1999,6 +2024,9 @@ impl Checker<'_> {
                 return y;
             }
             self.diags.truncate(mark);
+        }
+        if x.ty == Ty::Unknown && has_structural(target) {
+            return self.cast_dynamic(x, target);
         }
         let overlaps = x.ty == Ty::Unknown || self.may_overlap(x.ty, target.non_null());
         if x.ty.is_reference() && overlaps && self.castable(target) {
@@ -2757,6 +2785,76 @@ impl Checker<'_> {
         self.method_call_on(ctx, obj, method, type_args, args, span)
     }
 
+    /// An array method on a tuple (a fixed-length struct): the methods
+    /// that do not modify the receiver run on an array of its elements
+    /// (`[#t[0], .., #t[n-1]].m(args)`, the same result as in JS); those
+    /// that modify it are errors.
+    #[allow(clippy::too_many_arguments)]
+    fn tuple_method(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        len: usize,
+        method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let name = method.name.as_str();
+        if matches!(
+            name,
+            "push"
+                | "pop"
+                | "shift"
+                | "unshift"
+                | "splice"
+                | "sort"
+                | "reverse"
+                | "fill"
+                | "copyWithin"
+        ) {
+            let ty = obj.ty;
+            self.diags.push(
+                Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    format!(
+                        "`{name}` would change tuple `{ty}`, which has a fixed length and layout"
+                    ),
+                )
+                .with_span(method.span)
+                .with_help(format!("copy it into an array first: `[...t].{name}(...)`")),
+            );
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        }
+        let span0 = obj.span;
+        let mut stmts = Vec::new();
+        let t = self.bind_temp(ctx, obj, &mut stmts);
+        let ex = |kind| ast::Expr { kind, span: span0 };
+        let items = (0..len)
+            .map(|i| {
+                ex(ast::ExprKind::Index {
+                    object: Box::new(t.clone()),
+                    index: Box::new(crate::destructure::number(i, span0)),
+                    optional: false,
+                })
+            })
+            .collect();
+        let array = self.check_expr(ctx, &ex(ast::ExprKind::Array(items)), None);
+        let value = self.method_call_on(ctx, array, method, type_args, args, span);
+        let ty = value.ty;
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        )
+    }
+
     /// `obj.method(args)` for a checked receiver.
     /// `array.pop()`: the last element, or `undefined` when the array is
     /// empty (`(#a = array, #a.length > 0 ? #a.pop() : undefined)`).
@@ -2853,6 +2951,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if let Some(elems) = crate::typeops::tuple_elems(obj.ty) {
+            return self.tuple_method(ctx, obj, elems.len(), method, type_args, args, span);
+        }
         if let Some(class) = self.class_index(obj.ty) {
             if let Some(g) = self.classes[class]
                 .generic_methods
@@ -3142,7 +3243,9 @@ impl Checker<'_> {
             }
             return self.method_call(ctx, object, property, type_args, args, span);
         }
-        if let Some(t) = type_args.first() {
+        let typed_builtin =
+            matches!(&callee.kind, ast::ExprKind::Ident(id) if id.name == "__jsonParse");
+        if let Some(t) = type_args.first().filter(|_| !typed_builtin) {
             self.error(
                 codes::TYPE_MISMATCH,
                 "this function is not generic",
@@ -3214,6 +3317,8 @@ impl Checker<'_> {
                 );
                 error_expr(span)
             }
+            None if name.name == "__jsonParse" => self.json_parse(ctx, type_args, args, span),
+            None if name.name == "__jsonStringify" => self.json_stringify(ctx, args, span),
             None => self.builtin_call(ctx, name, args, span),
         }
     }
@@ -4028,6 +4133,7 @@ impl Checker<'_> {
             name: &m.name.name,
             type_params: &m.type_params,
             params: &m.params,
+            ret: m.ret.as_ref(),
             outer: self.classes[g.owner].type_args.clone(),
         };
         self.infer_call(ctx, &sig, type_args, args, span)
@@ -4118,4 +4224,13 @@ impl Checker<'_> {
         all.extend(rest);
         mk(ExprKind::Call { func, args: all }, ret, span)
     }
+}
+
+/// Whether `t` is or contains (as a union member or array element) an
+/// interface or object type.
+fn has_structural(t: Ty) -> bool {
+    if t.is_union() {
+        return t.members().into_iter().any(has_structural);
+    }
+    t.is_structural() || t.elem().is_some_and(has_structural)
 }

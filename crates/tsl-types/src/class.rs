@@ -827,6 +827,7 @@ impl Checker<'_> {
             self.build_abstract_stub(func, owner, &params);
         }
         self.method_instances.insert((owner, mi, args), func);
+        self.record_site(func, span);
         Some(func)
     }
 

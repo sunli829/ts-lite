@@ -16,12 +16,6 @@ error[TSL2010]: type `User` has no property `missing`
 7 | type C = User["missing"];
   |          ^^^^^^^^^^^^^^^
 
-error[TSL0900]: `typeof local` is only supported for module variables and functions
-  --> type_ops.ts:10:10
-   |
-10 |   let x: typeof local = 2;
-   |          ^^^^^^^^^^^^
-
 error[TSL2010]: type `[number, string]` has no property `2`
   --> type_ops.ts:13:15
    |

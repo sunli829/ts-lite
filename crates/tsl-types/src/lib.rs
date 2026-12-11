@@ -377,6 +377,19 @@ struct Checker<'a> {
     adapters: HashMap<(u8, u32), FuncId>,
     /// Bound type parameters, innermost last.
     type_env: Vec<HashMap<String, Ty>>,
+    /// The expected type of the call being checked, by its span: type
+    /// arguments not inferred from the arguments are inferred from it.
+    pub(crate) call_expected: Option<(Span, Ty)>,
+    /// Where instances of the prelude's generics were first needed in user
+    /// code: their diagnostics are reported there.
+    inst_sites: HashMap<FuncId, Span>,
+    /// The user-code site of the prelude instance being checked.
+    site: Option<Span>,
+    /// The types of the local variables visible where a type annotation
+    /// with `typeof x` is being resolved.
+    typeof_locals: HashMap<String, Ty>,
+    /// Module variables whose type is being inferred for `typeof`.
+    typeof_pending: HashSet<GlobalId>,
     fn_instances: HashMap<(FuncId, Vec<Ty>), FuncId>,
     /// Functions filling in omitted arguments, by (function, number of
     /// arguments given).
@@ -561,6 +574,11 @@ impl<'a> Checker<'a> {
             outer: Vec::new(),
             adapters: HashMap::new(),
             type_env: Vec::new(),
+            call_expected: None,
+            inst_sites: HashMap::new(),
+            site: None,
+            typeof_locals: HashMap::new(),
+            typeof_pending: HashSet::new(),
             fn_instances: HashMap::new(),
             default_fillers: HashMap::new(),
             temps: 0,
@@ -1600,6 +1618,9 @@ impl<'a> Checker<'a> {
             CheckState::Pending => {}
         }
         self.funcs[id.0 as usize].state = CheckState::InProgress;
+        let n_diags = self.diags.len();
+        let site = self.inst_sites.get(&id).copied();
+        let outer_site = std::mem::replace(&mut self.site, site);
         let ret_before = self.funcs[id.0 as usize].ret;
         let env = self.funcs[id.0 as usize].type_args.clone();
         let ns = self.func_ns(id);
@@ -1616,8 +1637,34 @@ impl<'a> Checker<'a> {
         self.gen_iter_types = iter_types;
         self.await_types = await_types;
         self.await_reported = await_reported;
+        self.site = outer_site;
+        if let Some(site) = site {
+            let name = self.funcs[id.0 as usize].name.clone();
+            let prelude = &self.module.prelude_files;
+            for d in self.diags.iter_mut().skip(n_diags) {
+                if d.span.is_some_and(|s| prelude.contains(&s.file)) {
+                    d.span = Some(site);
+                    d.notes.push(format!("in `{name}` (the standard library)"));
+                }
+            }
+        }
         if !self.rec_guess.is_empty() {
             self.guess_dependents.push((id, ret_before));
+        }
+    }
+
+    /// Records where instance `id` (created for a use at `span`) is first
+    /// needed: `span` itself in user code, or the site of the prelude
+    /// instance being checked.
+    pub(crate) fn record_site(&mut self, id: FuncId, span: Span) {
+        let prelude = &self.module.prelude_files;
+        let site = if prelude.contains(&span.file) {
+            self.site
+        } else {
+            Some(span)
+        };
+        if let Some(site) = site {
+            self.inst_sites.insert(id, site);
         }
     }
 
@@ -1774,6 +1821,65 @@ impl<'a> Checker<'a> {
         scope.insert(name.name.clone(), binding);
     }
 
+    /// Resolves a type annotation inside a function body: `typeof x` may
+    /// name a local variable (of this function or an enclosing one).
+    pub(crate) fn resolve_type_in(&mut self, ctx: &FnCtx, t: &ast::TypeExpr) -> Ty {
+        if !typeops::has_typeof(t) {
+            return self.resolve_type(t);
+        }
+        let mut locals = HashMap::new();
+        for c in self.outer.iter().chain([ctx]) {
+            for scope in &c.scopes {
+                for (name, b) in scope {
+                    match b {
+                        Binding::Local { id, .. } => {
+                            locals.insert(name.clone(), c.locals[id.0 as usize].ty);
+                        }
+                        _ => {
+                            locals.remove(name);
+                        }
+                    }
+                }
+            }
+        }
+        let saved = std::mem::replace(&mut self.typeof_locals, locals);
+        let ty = self.resolve_type(t);
+        self.typeof_locals = saved;
+        ty
+    }
+
+    /// The type of module variable `id` declared without a type, for
+    /// `typeof`, before its initializer is checked: its initializer's type,
+    /// found by a probe (`None` when it has none, or refers to itself).
+    pub(crate) fn global_type_on_demand(&mut self, id: GlobalId) -> Option<Ty> {
+        let span = self.globals[id.0 as usize].span;
+        let module = self.module;
+        let init = module.items.iter().find_map(|i| match i {
+            ast::Item::Stmt(ast::Stmt {
+                kind:
+                    ast::StmtKind::Let {
+                        init: Some(e),
+                        ty: None,
+                        ..
+                    },
+                span: s,
+            }) if *s == span => Some(e),
+            _ => None,
+        })?;
+        if !self.typeof_pending.insert(id) {
+            return None;
+        }
+        let before = self.diags.len();
+        let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
+        let mut ty = None;
+        self.probe(&mut ctx, None, |this, ctx| {
+            ty = Some(this.check_expr(ctx, init, None).ty);
+        });
+        self.diags.truncate(before);
+        self.typeof_pending.remove(&id);
+        ty.filter(|t| *t != Ty::Error)
+    }
+
     fn lookup(&self, ctx: &FnCtx, name: &str) -> Option<Binding> {
         for scope in ctx.scopes.iter().rev() {
             if let Some(b) = scope.get(name) {
@@ -1814,7 +1920,7 @@ impl<'a> Checker<'a> {
                 ty,
                 init,
             } => {
-                let mut declared = ty.as_ref().map(|t| self.resolve_type(t));
+                let mut declared = ty.as_ref().map(|t| self.resolve_type_in(ctx, t));
                 let evolving = evolve::evolving_decl(stmt);
                 if let Some(at) = evolving {
                     declared = self.evolving_type(ctx, at, init.is_none());

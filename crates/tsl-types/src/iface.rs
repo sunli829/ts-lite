@@ -1257,6 +1257,7 @@ impl Checker<'_> {
             name: &name,
             type_params: &type_params,
             params: &params,
+            ret: Some(&ret),
             outer: outer.clone(),
         };
         let Some((tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {

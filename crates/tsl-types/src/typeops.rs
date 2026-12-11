@@ -250,8 +250,14 @@ impl Checker<'_> {
                 self.resolve_type(inner);
                 Ty::Str
             }
+            ast::TypeExpr::TypeOf(name) if self.typeof_locals.contains_key(&name.name) => {
+                self.typeof_locals[&name.name]
+            }
             ast::TypeExpr::TypeOf(name) => match self.module_get(&name.name) {
-                Some(Binding::Global { id, .. }) => match self.globals[id.0 as usize].ty {
+                Some(Binding::Global { id, .. }) => match self.globals[id.0 as usize]
+                    .ty
+                    .or_else(|| self.global_type_on_demand(id))
+                {
                     Some(t) => t,
                     None => {
                         self.error(
@@ -283,7 +289,7 @@ impl Checker<'_> {
                     self.error(
                         codes::NOT_IMPLEMENTED,
                         format!(
-                            "`typeof {}` is only supported for module variables and functions",
+                            "`typeof {}` is only supported for variables and functions (classes as values are not implemented yet)",
                             name.name
                         ),
                         name.span,
@@ -702,5 +708,34 @@ impl Checker<'_> {
             }
             _ => return None,
         })
+    }
+}
+
+/// Whether type expression `te` contains `typeof x`.
+pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
+    match te {
+        ast::TypeExpr::TypeOf(_) => true,
+        ast::TypeExpr::Named(_) | ast::TypeExpr::Literal(..) | ast::TypeExpr::Internal(..) => false,
+        ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => has_typeof(e),
+        ast::TypeExpr::Generic { args, .. }
+        | ast::TypeExpr::Union(args, _)
+        | ast::TypeExpr::Tuple(args, _)
+        | ast::TypeExpr::Intersection(args, _) => args.iter().any(has_typeof),
+        ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {
+            ast::MemberSig::Property { ty, .. } => has_typeof(ty),
+            ast::MemberSig::Method { params, ret, .. } => {
+                has_typeof(ret) || params.iter().any(|p| p.ty.as_ref().is_some_and(has_typeof))
+            }
+        }),
+        ast::TypeExpr::Func { params, ret, .. } => has_typeof(ret) || params.iter().any(has_typeof),
+        ast::TypeExpr::Index { object, index, .. } => has_typeof(object) || has_typeof(index),
+        ast::TypeExpr::Conditional {
+            check,
+            extends,
+            then,
+            else_,
+            ..
+        } => [check, extends, then, else_].iter().any(|x| has_typeof(x)),
+        ast::TypeExpr::Mapped { keys, value, .. } => has_typeof(keys) || has_typeof(value),
     }
 }
