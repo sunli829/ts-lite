@@ -59,6 +59,11 @@ ts-lite 反其道而行：**把 TypeScript 的类型当作真实的、可信的�
 - **类型如实描述值，约束放在类型系统中**：每个特性都要能用 TypeScript 的类型系统描述，并且静态类型就是运行时可能取到的值的集合。`string` 就是 `string`，不可能是 `undefined`，所以不会出现“判断一个 `string` 是不是 `undefined`”的代码路径。官方声明本身不严密时（例如正则匹配结果 `RegExpMatchArray` 声明为 `Array<string>`，未参与匹配的分组实际却是 `undefined`），ts-lite 采用如实的类型（`Array<string | undefined>`），由类型检查要求使用者处理缺失的情况（`m[1] ?? ""`、`m[1]!`），而不是沿用官方类型再靠运行时检查兜底。
 - 每一处与官方不一致的地方都记录在 `docs/ts-differences.md`。
 
+### 核心与标准库扩展的划界
+
+- **语言层**放在核心（语法层、检查器、HIR / MIR、运行时）：ECMAScript 规范定义的语法与内建对象，例如正则字面量与 `RegExp`、`JSON`、`Map` / `Set`、`Date`、`Promise`。它们可以使用运行时内建运算（`Intrinsic`）与前导库（prelude）。
+- **宿主 API** 不进核心：网络、文件系统（fs）、加密（crypto）等不属于 ECMAScript 的能力，各自做成独立的 crate，通过宿主扩展机制（宿主函数 / 宿主模块）注册到 VM。
+
 ---
 
 ## 1. 语言子集定义
