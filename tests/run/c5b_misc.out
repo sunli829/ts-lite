@@ -1,6 +1,7 @@
 console.log: A 1 B 0
-console.log: X Z none true
-console.log: B undefined
+console.log: X Z
+console.log: true
+console.log: B string
 console.log: a|b|c1,2 x\ny
 console.log: hello WORLD!  \tworldA
 console.log: 3 4

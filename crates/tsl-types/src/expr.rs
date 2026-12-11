@@ -899,7 +899,7 @@ impl Checker<'_> {
                 e
             }
             ast::ExprKind::Index { object, index, .. } => {
-                if let Some(e) = self.enum_index(ctx, e, false) {
+                if let Some(e) = self.enum_index(ctx, e) {
                     return self.check_expr(ctx, &e, expected);
                 }
                 let obj = self.check_expr(ctx, object, None);
@@ -1081,133 +1081,20 @@ impl Checker<'_> {
 
     /// Checks `e` where `undefined` is an expected result (`e ?? x`,
     /// `e === undefined`, `typeof e`, `e?.p`, a condition, a value of a
-    /// type that includes `undefined`): an element read `a[i]` / `s[i]`
-    /// then gives `undefined` out of range, as in JavaScript, and has type
-    /// `T | undefined`. Elsewhere such a read is `T` and fails out of range.
+    /// type that includes `undefined`): an optional chain then gives
+    /// `undefined` when it short-circuits. Element reads `a[i]` / `s[i]`
+    /// are `T` here too and fail out of range (a `T` is never `undefined`;
+    /// `a.at(i)` is the read that may be missing).
     pub(crate) fn check_maybe_missing(
         &mut self,
         ctx: &mut FnCtx,
         e: &ast::Expr,
         expected: Option<Ty>,
     ) -> hir::Expr {
-        let (object, index) = match &e.kind {
-            ast::ExprKind::Index {
-                object,
-                index,
-                optional: false,
-            } => (object, index),
-            ast::ExprKind::Chain(inner) => {
-                return self.optional_chain(ctx, inner, expected, true);
-            }
-            _ => return self.check_expr(ctx, e, expected),
-        };
-        if let Some(e) = self.enum_index(ctx, e, true) {
-            return self.check_maybe_missing(ctx, &e, expected);
+        match &e.kind {
+            ast::ExprKind::Chain(inner) => self.optional_chain(ctx, inner, expected, true),
+            _ => self.check_expr(ctx, e, expected),
         }
-        let obj = self.check_expr(ctx, object, None);
-        let elem = match obj.ty.elem() {
-            Some(t) => t,
-            None if obj.ty == Ty::Str => Ty::Str,
-            None => return self.index_expr(ctx, obj, object.span, index, e.span),
-        };
-        let idx = self.check_index(ctx, index);
-        if idx.ty == Ty::Error {
-            return error_expr(e.span);
-        }
-        let span = e.span;
-        let ty = Ty::union([elem, Ty::Undefined]);
-        let mut stmts = Vec::new();
-        let a = self.temp(ctx, obj, &mut stmts);
-        let i = self.temp(ctx, idx, &mut stmts);
-        let (len, read) = if elem == Ty::Str && a.ty == Ty::Str {
-            (
-                mk(ExprKind::StrLen(Box::new(a.clone())), Ty::I32, span),
-                mk(
-                    ExprKind::StrIndex {
-                        string: Box::new(a),
-                        index: Box::new(i.clone()),
-                    },
-                    Ty::Str,
-                    span,
-                ),
-            )
-        } else {
-            (
-                mk(ExprKind::ArrayLen(Box::new(a.clone())), Ty::I32, span),
-                mk(
-                    ExprKind::Load(Place::Elem {
-                        array: Box::new(a),
-                        index: Box::new(i.clone()),
-                    }),
-                    elem,
-                    span,
-                ),
-            )
-        };
-        let in_bounds = self.index_in_bounds(i, len, span);
-        let value = self.coerce(read, ty);
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(mk(
-                    ExprKind::Cond {
-                        cond: Box::new(in_bounds),
-                        then: Box::new(value),
-                        else_: Box::new(mk(ExprKind::Const(Const::Undefined), ty, span)),
-                    },
-                    ty,
-                    span,
-                )),
-            },
-            ty,
-            span,
-        )
-    }
-
-    /// Whether index `i` (an `i32` or a `number`) is an integer in
-    /// `0..len`.
-    fn index_in_bounds(&mut self, i: hir::Expr, len: hir::Expr, span: Span) -> hir::Expr {
-        let cmp = |op, lhs: hir::Expr, rhs: hir::Expr| {
-            mk(
-                ExprKind::Compare {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                Ty::Bool,
-                span,
-            )
-        };
-        let and = |lhs: hir::Expr, rhs: hir::Expr| {
-            mk(
-                ExprKind::Logical {
-                    and: true,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                Ty::Bool,
-                span,
-            )
-        };
-        if i.ty == Ty::I32 {
-            let zero = mk(ExprKind::Const(Const::I32(0)), Ty::I32, span);
-            return and(cmp(CmpOp::Ge, i.clone(), zero), cmp(CmpOp::Lt, i, len));
-        }
-        let len = self.coerce(len, Ty::F64);
-        let zero = mk(ExprKind::Const(Const::F64(0.0)), Ty::F64, span);
-        let trunc = mk(
-            ExprKind::Math {
-                op: hir::MathOp::Trunc,
-                args: vec![i.clone()],
-            },
-            Ty::F64,
-            span,
-        );
-        let range = and(
-            cmp(CmpOp::Ge, i.clone(), zero),
-            cmp(CmpOp::Lt, i.clone(), len),
-        );
-        and(range, cmp(CmpOp::Eq, trunc, i))
     }
 
     pub(crate) fn index_access(

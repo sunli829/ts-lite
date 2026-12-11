@@ -2,7 +2,7 @@
 
 本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：兼容性阶段 C6a 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
+- **当前状态**：兼容性阶段 C6a2 完成后（对照基准：官方 tsc 6.0.3 `--strict` 编译后由 node 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 
@@ -57,7 +57,7 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| `s[i]` 越界或下标不是整数 | `undefined` | 在可能缺失的上下文中为 `undefined`（同数组，见 3.3），作为 `string` 使用时抛 `RangeError` |
+| `s[i]` 越界或下标不是整数 | `undefined` | 抛 `RangeError`（同数组，见 3.3）；可能缺失的读用 `s.at(i)`（`string \| undefined`） |
 | 字面量中的孤立代理项转义（`"\ud83d"`） | 允许 | 尚未实现（`TSL0900`）；可用 `String.fromCharCode(0xd83d)` 构造 |
 | 与对象、数组拼接（`"" + obj`、`` `${xs}` ``、`String(xs)`） | `"[object Object]"`、`"1,2"`，有 `toString()` 的调用它 | 相同（C6a 起）；但联合类型 / `any` 中的类实例在运行时总是 `"[object Object]"`，不调用它的 `toString()` |
 | 宿主函数的 `&str` 参数、原生模块的 `str_get` | — | 孤立代理项变为 U+FFFD |
@@ -75,7 +75,8 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| 读越界 | `undefined` | 在可能缺失的上下文中为 `undefined`（`??` 左侧、与 `null` / `undefined` 比较、`typeof`、`?.` 的对象、条件、`&&` / `\|\|` 的左侧、目标类型含 `undefined` 的声明 / 赋值 / 参数 / 返回值）；作为元素类型 `T` 使用时抛 `RangeError`（TS 的类型为 `T`，不开 `noUncheckedIndexedAccess`） |
+| 读越界 | `undefined` | 抛 `RangeError`，在任何位置都如此（C6a2 起；此前在 `??` 左侧、与 `undefined` 比较、条件等“可能缺失”的位置得到 `undefined`）。`xs[i]` 的类型是 `T`，`T` 的值不会是 `undefined`（见 design.md 的兼容原则）；可能缺失的读用 `xs.at(i)`（`T \| undefined`），或先比较 `i < xs.length`。TS 的类型同为 `T`，但运行时得到 `undefined` |
+| 带默认值的数组解构（`const [a, b = 5] = xs`） | 元素缺失时取默认值 | 相同（按 `xs.at(i)` 读）；没有默认值的元素缺失时抛 `RangeError` |
 | 写在 `length` 处 | 追加 | 追加（相同） |
 | 写在 `length` 之后 | 产生空洞 | 抛 `RangeError`（没有稀疏数组） |
 | 下标是非整数的 `number` | 读到 `undefined` | 抛 `RangeError` |
@@ -147,7 +148,7 @@
 | 构造期间读取尚未赋值的字段 | `undefined` | 引用类型字段抛 `TypeError`；数值字段读到 `0`，布尔字段读到 `false` |
 | 字段初始化的顺序 | 取决于 `useDefineForClassFields`；ES2022 语义下字段初始化器先于参数属性 | 参数属性先于字段初始化器（与 `useDefineForClassFields: false` 相同）；派生类在 `super(...)` 之后执行 |
 | 方法调用 | 原型链查找 | 编译期确定：无子类覆盖时静态调用，否则查 vtable（行为相同，只是不能在运行时改原型） |
-| 枚举 | 运行时存在枚举对象（数字枚举有反向映射） | 成员是编译期常量，没有枚举对象；枚举类型即 `number` / `string`，字符串枚举也接受普通字符串。数字枚举的反向映射 `E[n]`（C5b 起）读一个按值排列的常量名字数组：没有对应成员的值在可能缺失的上下文中为 `undefined`，否则抛错（同数组越界读） |
+| 枚举 | 运行时存在枚举对象（数字枚举有反向映射） | 成员是编译期常量，没有枚举对象；枚举类型即 `number` / `string`，字符串枚举也接受普通字符串。数字枚举的反向映射 `E[n]`（C5b 起）读一个按值排列的常量名字数组：没有对应成员的值抛 `TypeError`，超出范围抛 `RangeError`（C6a2 起在任何位置都如此；`E[n]` 的类型是 `string`） |
 | 命名空间 | 运行时是对象；未导出的成员在外部不可见 | 编译期展开为带限定名的声明；未导出的成员在外部也可以通过 `N.x` 访问 |
 | 模块（TS 文件之间的导入） | 只能导入 `export` 的声明 | 被导入文件的所有顶层声明都可以导入（不检查 `export`） |
 | 对象字面量的属性顺序（`JSON.stringify`、`Object.keys`、`for...in`、`console.log`） | 每个对象按自己创建时的属性顺序 | 按源码顺序，但同一对象类型的所有字面量共用**第一个**字面量的顺序（`{ a, b }` 之后的 `{ b, a }` 也按 `a, b`） |

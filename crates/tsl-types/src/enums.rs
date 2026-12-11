@@ -187,14 +187,9 @@ impl Checker<'_> {
     /// `E[i]` on enum `E`: `E["A"]` is the member `A`; `E[n]` on a numeric
     /// enum is the reverse mapping, rewritten to a read of the array of
     /// member names by value (with `undefined` for values without a
-    /// member, then asserted non-null unless `maybe_missing`). `None` when
+    /// member, then asserted non-null: `E[n]` is a `string`). `None` when
     /// `e` is not such an expression.
-    pub(crate) fn enum_index(
-        &mut self,
-        ctx: &mut FnCtx,
-        e: &ast::Expr,
-        maybe_missing: bool,
-    ) -> Option<ast::Expr> {
+    pub(crate) fn enum_index(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<ast::Expr> {
         let ast::ExprKind::Index {
             object,
             index,
@@ -281,7 +276,7 @@ impl Checker<'_> {
             },
             span,
         };
-        Some(if holes && !maybe_missing {
+        Some(if holes {
             ast::Expr {
                 kind: ast::ExprKind::NonNull(Box::new(read)),
                 span,

@@ -1,10 +1,15 @@
 enum E { A, B }
 console.log(E[0], E.B, E[E.B], E["A"]);
 enum F { X = 1, Y = 3, Z = 3 }
-console.log(F[1], F[3], F[2] ?? "none", F[2] === undefined);
+console.log(F[1], F[3]);
+try {
+  console.log(F[2]);
+} catch (e) {
+  console.log(e instanceof TypeError);
+}
 const n: number = 1;
 const s: string = E[n];
-console.log(s, typeof F[0]);
+console.log(s, typeof F[1]);
 
 function tag(s: TemplateStringsArray, ...v: number[]): string { return s.join("|") + v.join(","); }
 console.log(tag`a${1}b${2}c`, String.raw`x\ny`);

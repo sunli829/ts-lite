@@ -47,20 +47,26 @@ const s = new Stack<string>();
 s.push("a");
 console.log(s.pop(), s.pop());
 
-// Out-of-range reads where `undefined` is expected.
+// Out-of-range reads: `xs[i]` is a `T` (out of range it throws
+// `RangeError`); `at(i)` is the read that may be missing.
 const a = [10, 20];
 const w = ["x", "y"];
 const t = "hi";
-console.log(a[5] ?? 0, a[1] ?? 0, a[-1] === undefined, a[0] === undefined, a[0.5] == null);
-console.log(typeof a[9], typeof a[0], t[5] ?? "-", t[1] ?? "-", t[2] === undefined);
-console.log(w[3]?.length, w[0]?.length, w[4] || "none", w[1] || "none", a[7] || 9);
-if (a[9]) console.log("bad"); else console.log("falsy");
-if (!w[9]) console.log("missing");
-const v: number | undefined = a[4];
-console.log(v, f(w[8]), f(w[0]));
+console.log(a.at(5) ?? 0, a.at(1) ?? 0, a.at(-5) === undefined, a.at(0) === undefined, a.at(2) == null);
+console.log(typeof a.at(9), typeof a[0], t.at(5) ?? "-", t.at(1) ?? "-", t.at(2) === undefined);
+console.log(w.at(3)?.length, w[0]?.length, w.at(4) || "none", w[1] || "none", a.at(7) || 9);
+if (a.at(9)) console.log("bad"); else console.log("falsy");
+if (!w.at(9)) console.log("missing");
+const v: number | undefined = a.at(4);
+console.log(v, f(w.at(8)), f(w[0]));
 let i = 0;
-while (a[i] !== undefined) i++;
+while (a.at(i) !== undefined) i++;
 console.log(i);
+try {
+  console.log(a[5] ?? 0);
+} catch (e) {
+  console.log(e instanceof RangeError);
+}
 
 // A `?.` short-circuits the rest of its chain.
 interface C { c: number; f(): number }
@@ -70,9 +76,9 @@ const o2: O = {};
 const fb: B = { b: { c: 5, f: () => 7 }, list: [1, 2] };
 const full: O = { a: fb, g: () => "g" };
 console.log(o2.a?.b.c, full.a?.b.c, o2.a?.b.f(), full.a?.b.f(), o2.g?.(), full.g?.());
-console.log(o2.a?.list[1], full.a?.list[1], o2.a?.list.length, full.a?.list[5] ?? "none");
+console.log(o2.a?.list[1], full.a?.list[1], o2.a?.list.length, full.a?.list.at(5) ?? "none");
 const bs: (B | undefined)[] = [undefined, fb];
-console.log(bs[0]?.b.c, bs[1]?.b.c, bs[3]?.b.c);
+console.log(bs[0]?.b.c, bs[1]?.b.c, bs.at(3)?.b.c);
 let calls = 0;
 function side(): number { calls++; return 1; }
 console.log(o2.a?.list[side()], calls);

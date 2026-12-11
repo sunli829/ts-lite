@@ -4,8 +4,8 @@
 //! goes to a temporary, and each part of the pattern becomes a declaration
 //! (or assignment) of an element read (`tmp[i]`) or property read
 //! (`tmp.key`). A default applies when the part is `undefined` (an array
-//! element out of range included): `part === undefined ? default : part`.
-//! The rest of an array
+//! element out of range included: read with `at`): `part === undefined ?
+//! default : part`. The rest of an array
 //! is copied into a new array, the rest of an object becomes an object
 //! literal with the remaining (statically known) fields. Spreading arrays
 //! in array literals pushes their elements; spreading objects in object
@@ -233,10 +233,23 @@ impl Checker<'_> {
                 }
                 for (i, el) in elems.iter().enumerate() {
                     let Some(el) = el else { continue };
-                    let item = index(src, number(i, span), span);
+                    // With a default, the element may be missing: `src.at(i)`
+                    // (`T | undefined`); without, `src[i]` (out of range
+                    // fails).
                     let value = match &el.default {
-                        Some(d) => or_default(item, d),
-                        None => item,
+                        Some(d) => {
+                            let at = e(
+                                ast::ExprKind::Call {
+                                    callee: Box::new(member(src, "at", span)),
+                                    type_args: Vec::new(),
+                                    args: vec![number(i, span)],
+                                    optional: false,
+                                },
+                                span,
+                            );
+                            or_default(at, d)
+                        }
+                        None => index(src, number(i, span), span),
                     };
                     self.destructure_part(ctx, mode, &el.pattern, &value, out);
                 }
