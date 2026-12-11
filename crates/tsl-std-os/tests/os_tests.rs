@@ -1,0 +1,40 @@
+use ts_lite::{Vm, VmConfig};
+
+fn run_both_modes(src: &str) {
+    for jit in [false, true] {
+        let mut vm = Vm::with_config(VmConfig {
+            jit,
+            ..VmConfig::default()
+        });
+        tsl_std_os::register(&mut vm).unwrap();
+        vm.load("test.ts", src)
+            .and_then(|()| vm.block_on_idle())
+            .unwrap_or_else(|e| panic!("failed (jit={jit}): {e}"));
+    }
+}
+
+#[test]
+fn os_parity() {
+    run_both_modes(
+        r#"
+import os, { platform, arch, endianness, EOL, tmpdir, homedir, hostname, cpus, availableParallelism, totalmem, freemem, uptime, userInfo } from "node:os";
+import assert from "node:assert/strict";
+
+assert.ok(platform().length > 0);
+assert.ok(arch().length > 0);
+assert.ok(endianness() === "LE" || endianness() === "BE");
+assert.ok(EOL === "\n" || EOL === "\r\n");
+assert.ok(tmpdir().length > 0);
+assert.ok(homedir().length > 0);
+assert.ok(hostname().length > 0);
+assert.ok(availableParallelism() >= 1);
+assert.strictEqual(cpus().length, availableParallelism());
+assert.ok(totalmem() > 0);
+assert.ok(freemem() >= 0);
+assert.ok(uptime() >= 0);
+assert.ok(userInfo().username.length > 0);
+assert.strictEqual(os.type().length > 0, true);
+assert.strictEqual(os.constants.signals.SIGINT, 2);
+"#,
+    );
+}

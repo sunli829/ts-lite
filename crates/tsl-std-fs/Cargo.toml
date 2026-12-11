@@ -1,0 +1,14 @@
+[package]
+name = "tsl-std-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+ts-lite.workspace = true
+tsl-std-core.workspace = true
+
+[dev-dependencies]
+tsl-std-os = { path = "../tsl-std-os" }
+tsl-std-path = { path = "../tsl-std-path" }

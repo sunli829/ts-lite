@@ -9,6 +9,50 @@
 
 use ts_lite::{HostError, HostModule, Result, Vm};
 
+/// Runs blocking work on a dedicated OS thread and resolves as a `Future`
+/// without blocking the VM event loop.
+pub fn spawn_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl std::future::Future<Output = T> {
+    struct State<T> {
+        result: Option<T>,
+        waker: Option<std::task::Waker>,
+    }
+    struct BlockingFut<T>(std::sync::Arc<std::sync::Mutex<State<T>>>);
+    impl<T> std::future::Future for BlockingFut<T> {
+        type Output = T;
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Self::Output> {
+            let mut g = self.0.lock().unwrap();
+            if let Some(res) = g.result.take() {
+                std::task::Poll::Ready(res)
+            } else {
+                g.waker = Some(cx.waker().clone());
+                std::task::Poll::Pending
+            }
+        }
+    }
+    let state = std::sync::Arc::new(std::sync::Mutex::new(State {
+        result: None,
+        waker: None,
+    }));
+    let state2 = state.clone();
+    std::thread::spawn(move || {
+        let res = f();
+        let waker = {
+            let mut g = state2.lock().unwrap();
+            g.result = Some(res);
+            g.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    });
+    BlockingFut(state)
+}
+
 pub const BUFFER_TS: &str = include_str!("../ts/buffer.ts");
 pub const EVENTS_TS: &str = include_str!("../ts/events.ts");
 pub const ASSERT_TS: &str = include_str!("../ts/assert.ts");

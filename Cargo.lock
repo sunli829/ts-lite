@@ -1213,6 +1213,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsl-std-fs"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+ "tsl-std-core",
+ "tsl-std-os",
+ "tsl-std-path",
+]
+
+[[package]]
+name = "tsl-std-os"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+ "tsl-std-core",
+]
+
+[[package]]
+name = "tsl-std-path"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+ "tsl-std-core",
+]
+
+[[package]]
+name = "tsl-std-process"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+ "tsl-std-core",
+]
+
+[[package]]
 name = "tsl-syntax"
 version = "0.1.0"
 dependencies = [
