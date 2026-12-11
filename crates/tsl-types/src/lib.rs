@@ -6,7 +6,6 @@
 //! implicit, numeric literals take their type from context.
 
 mod accessor;
-mod await_lift;
 mod bigint;
 mod class;
 mod closure;
@@ -17,12 +16,14 @@ mod evolve;
 mod expr;
 mod generator;
 mod generics;
+mod hirwalk;
 mod iface;
 mod localclass;
 mod namespace;
 mod narrow;
 mod objthis;
 mod regexp;
+mod resumable;
 mod stdlib;
 mod typeops;
 
@@ -365,9 +366,6 @@ struct Checker<'a> {
     /// infers the return type from the other `return`s; the body is then
     /// checked again with it.
     rec_guess: HashSet<FuncId>,
-    /// The locals and return type of a closure checked as a probe (the
-    /// first pass over an async closure).
-    closure_probe: Option<(Vec<hir::Local>, Ty)>,
     /// Functions checked while a guess was in use (with their return type
     /// before), to be checked again once it is replaced.
     guess_dependents: Vec<(FuncId, Option<Ty>)>,
@@ -414,12 +412,6 @@ struct Checker<'a> {
     /// with the names already linked.
     ts_imports: Vec<ast::ImportDecl>,
     linked_imports: HashSet<(String, String)>,
-    /// Types of `for...of` iterables in a generator's first pass.
-    gen_iter_types: HashMap<Span, Ty>,
-    /// Types of `await` operands in an async function's first pass.
-    await_types: HashMap<Span, Ty>,
-    /// `await`s whose position was already reported as unsupported.
-    await_reported: Vec<Span>,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -489,13 +481,10 @@ struct FnCtx {
     var_scope: usize,
     /// Locals declared with `var` (a second declaration assigns).
     var_locals: HashSet<LocalId>,
-    /// In the first pass over a generator: the type of the values it
-    /// yields (see `generator`).
+    /// In a generator: the type of the values it yields.
     yield_ty: Option<Ty>,
-    /// In the first pass over an async function.
-    in_async: bool,
-    /// The statement being checked is one where `await` may suspend.
-    await_slot: bool,
+    /// In a generator or async function: its hidden variables.
+    resumable: Option<generator::Resumable>,
     /// In the first pass over the statements after an evolving array's
     /// declaration (see `evolve`).
     probing: bool,
@@ -534,8 +523,7 @@ impl FnCtx {
             var_scope: 0,
             var_locals: HashSet::new(),
             yield_ty: None,
-            in_async: false,
-            await_slot: false,
+            resumable: None,
             probing: false,
             evolving: Vec::new(),
             evolved: HashMap::new(),
@@ -569,7 +557,6 @@ impl<'a> Checker<'a> {
             shape_classes: HashMap::new(),
             overloads: HashMap::new(),
             rec_guess: HashSet::new(),
-            closure_probe: None,
             guess_dependents: Vec::new(),
             outer: Vec::new(),
             adapters: HashMap::new(),
@@ -591,9 +578,6 @@ impl<'a> Checker<'a> {
             mapped_keys: Vec::new(),
             ts_imports: Vec::new(),
             linked_imports: HashSet::new(),
-            gen_iter_types: HashMap::new(),
-            await_types: HashMap::new(),
-            await_reported: Vec::new(),
             bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
@@ -1130,6 +1114,9 @@ impl<'a> Checker<'a> {
             })
             .collect();
         ctx.boxed_names = closure::boxed_names(&[], &top);
+        // Top-level `await` makes the module a state machine (see
+        // `generator`).
+        self.begin_resumable(&mut ctx, generator::Mode::Async, Ty::Undefined, Ty::Error);
         let mut body = Vec::new();
         let mut next_global = 0u32;
         for index in 0..module.items.len() {
@@ -1152,15 +1139,24 @@ impl<'a> Checker<'a> {
             self.init_item(&mut ctx, index, &mut next_global, &mut body);
         }
         self.ns = String::new();
-        self.init = Some(hir::Function {
+        let mut f = hir::Function {
             name: "<module>".to_string(),
             params: Vec::new(),
             ret: Ty::Void,
-            locals: ctx.locals,
+            locals: Vec::new(),
             body,
             span: Span::default(),
             captures: None,
-        });
+        };
+        if f.body.iter().any(hirwalk::stmt_suspends) && !self.has_errors_since(0) {
+            if let Some(outer) = self.end_resumable(&mut ctx, Ty::Undefined, f.clone()) {
+                f = outer;
+            }
+        }
+        if f.locals.is_empty() {
+            f.locals = ctx.locals;
+        }
+        self.init = Some(f);
     }
 
     /// The type of `init` (whose closures refer to the variable it
@@ -1625,18 +1621,10 @@ impl<'a> Checker<'a> {
         let env = self.funcs[id.0 as usize].type_args.clone();
         let ns = self.func_ns(id);
         let locals = std::mem::take(&mut self.local_types);
-        // The state of an enclosing generator / async function being
-        // checked (this one may be checked while it records it).
-        let iter_types = std::mem::take(&mut self.gen_iter_types);
-        let await_types = std::mem::take(&mut self.await_types);
-        let await_reported = std::mem::take(&mut self.await_reported);
         self.with_ns(ns, |this| {
             this.with_type_env(&env, |this| this.check_function_body(id))
         });
         self.local_types = locals;
-        self.gen_iter_types = iter_types;
-        self.await_types = await_types;
-        self.await_reported = await_reported;
         self.site = outer_site;
         if let Some(site) = site {
             let name = self.funcs[id.0 as usize].name.clone();
@@ -1912,7 +1900,6 @@ impl<'a> Checker<'a> {
         out: &mut Vec<hir::Stmt>,
     ) {
         let labels = std::mem::take(&mut ctx.pending_labels);
-        ctx.await_slot = ctx.in_async && generator::await_slot(stmt);
         match &stmt.kind {
             ast::StmtKind::Let {
                 kind,
@@ -2021,13 +2008,6 @@ impl<'a> Checker<'a> {
                 span,
             }) if matches!(callee.kind, ast::ExprKind::Super) => {
                 self.super_call(ctx, args, *span, out);
-            }
-            ast::StmtKind::Expr(ast::Expr {
-                kind: ast::ExprKind::Yield { arg, delegate },
-                span,
-            }) => {
-                let e = self.check_yield(ctx, arg.as_deref(), *delegate, *span);
-                out.push(hir::Stmt::Expr(e));
             }
             ast::StmtKind::Expr(e) => {
                 let e = self.check_expr(ctx, e, None);
@@ -2318,9 +2298,6 @@ impl<'a> Checker<'a> {
                 self.forget_assigned(ctx, std::slice::from_ref(stmt));
                 let it = self.check_expr(ctx, iterable, None);
                 let it = self.tuple_as_array(ctx, it);
-                if ctx.yield_ty.is_some() || ctx.in_async {
-                    self.gen_iter_types.insert(iterable.span, it.ty);
-                }
                 // A class with `[Symbol.iterator]()`: iterate over what it
                 // returns.
                 if let Some(c) = self.class_index(it.ty) {

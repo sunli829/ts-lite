@@ -340,6 +340,11 @@ pub enum Place {
     Capture(u32),
     /// Inside a closure: the variable in captured box `index`.
     CaptureBox(u32),
+    /// Inside the step function of a generator or async function: the
+    /// variable in the box held by captured box `index` (a variable
+    /// captured by closures and declared again on each loop iteration,
+    /// which makes a new box: see [`ExprKind::CellLet`]).
+    CaptureCell(u32),
 }
 
 /// The operator of a compound assignment.
@@ -874,6 +879,17 @@ pub enum ExprKind {
     BoxOf(LocalId),
     /// Inside a closure: captured box `index` itself (to capture it again).
     CaptureBoxOf(u32),
+    /// The box of [`Place::CaptureCell`] `index` (to capture it).
+    CaptureCellOf(u32),
+    /// Declares the variable of [`Place::CaptureCell`] `index` again: a
+    /// new box holding `value` (type `void`).
+    CellLet {
+        index: u32,
+        value: Box<Expr>,
+    },
+    /// A new box holding the box of boxed local `local` (to capture it as
+    /// a [`Place::CaptureCell`]).
+    NewCell(LocalId),
     /// Calls a function value.
     CallClosure {
         callee: Box<Expr>,
@@ -1010,5 +1026,23 @@ pub enum ExprKind {
     StrIndex {
         string: Box<Expr>,
         index: Box<Expr>,
+    },
+    /// `await operand` in an async function (removed by the checker's
+    /// state machine rewrite; never reaches MIR): `temp = operand`, then
+    /// `subscribe` (`temp.onSettled(#self)`) and suspend; on resumption
+    /// the value is `result` (`temp.unwrap()`).
+    Await {
+        temp: LocalId,
+        operand: Box<Expr>,
+        subscribe: Box<Expr>,
+        result: Box<Expr>,
+    },
+    /// `yield value` in a generator (removed like `Await`): `temp = value`,
+    /// then `store` (`#g.value = temp`) and suspend; the expression's value
+    /// is `undefined`.
+    Yield {
+        temp: Option<LocalId>,
+        value: Option<Box<Expr>>,
+        store: Option<Box<Expr>>,
     },
 }

@@ -1,29 +1,23 @@
-error[TSL0900]: `await` on the right of `&&`, `||` or `??` is not supported yet
- --> async.ts:5:21
-  |
-5 |   const a = flag && (await f()) > 0;
-  |                     ^^^^^^^^^^^^^^^
-
-error[TSL0900]: `try` with `finally` containing `await` is not supported in async functions yet
- --> async.ts:6:3
-  |
-6 |   try {
-  |   ^^^^^
-
-error[TSL0900]: `await` in the condition of `do...while` is not supported yet
-  --> async.ts:13:12
-   |
-13 |   } while (await f());
-   |            ^^^^^^^^^
-
 error[TSL2001]: expected `number`, found `string`
-  --> async.ts:14:10
-   |
-14 |   return "s";
-   |          ^^^
+ --> async.ts:6:10
+  |
+6 |   return "s";
+  |          ^^^
 
 error[TSL2008]: function `k` must return a value of type `string` on every path
-  --> async.ts:16:16
+ --> async.ts:8:16
+  |
+8 | async function k(): Promise<string> {
+  |                ^
+
+error[TSL2007]: async function `fact` needs an explicit return type: it calls itself
+  --> async.ts:11:16
    |
-16 | async function k(): Promise<string> {
-   |                ^
+11 | async function fact(n: number) {
+   |                ^^^^
+
+error[TSL2007]: async function `f2` needs an explicit return type: it calls itself
+  --> async.ts:15:15
+   |
+15 | const fact2 = async function f2(n: number) {
+   |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

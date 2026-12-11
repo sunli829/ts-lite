@@ -10,8 +10,6 @@
 
 use tsl_syntax::ast;
 
-use crate::await_lift::children_mut;
-
 /// Replaces `this` in a method body by the identifier `name`, not looking
 /// into nested functions (other than arrow functions) and classes; returns
 /// whether there was one.
@@ -174,5 +172,34 @@ fn expr(e: &mut ast::Expr, name: &str, found: &mut bool) {
     }
     for c in children_mut(e) {
         expr(c, name, found);
+    }
+}
+
+/// The direct subexpressions of `e` (not looking into functions).
+fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
+    use ast::ExprKind as E;
+    match &mut e.kind {
+        E::AssignPattern { value, .. } => vec![value],
+        E::Comma(xs) | E::Array(xs) | E::Template { exprs: xs, .. } => xs.iter_mut().collect(),
+        E::Spread(x)
+        | E::Await(x)
+        | E::NonNull(x)
+        | E::Chain(x)
+        | E::Instantiation { expr: x, .. }
+        | E::As { expr: x, .. }
+        | E::Satisfies { expr: x, .. }
+        | E::Unary { expr: x, .. }
+        | E::Update { target: x, .. }
+        | E::Member { object: x, .. }
+        | E::InstanceOf { expr: x, .. } => vec![x],
+        E::Yield { arg, .. } => arg.iter_mut().map(|x| &mut **x).collect(),
+        E::Binary { lhs, rhs, .. } | E::Logical { lhs, rhs, .. } => vec![lhs, rhs],
+        E::Assign { target, value, .. } => vec![target, value],
+        E::Call { callee, args, .. } => std::iter::once(&mut **callee).chain(args).collect(),
+        E::Cond { cond, then, else_ } => vec![cond, then, else_],
+        E::Index { object, index, .. } => vec![object, index],
+        E::Object(props) => props.iter_mut().map(|(_, v)| v).collect(),
+        E::New { args, .. } => args.iter_mut().collect(),
+        _ => Vec::new(),
     }
 }

@@ -575,6 +575,23 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// The variable box held by the box in capture `index` (see
+    /// [`Place::CaptureCell`]).
+    fn cell_box(&mut self, index: u32) -> Var {
+        let cell = self.new_var(MTy::Ref);
+        self.emit(Inst::CaptureGet {
+            dst: cell,
+            env: Var(0),
+            index,
+        });
+        let boxed = self.new_var(MTy::Ref);
+        self.emit(Inst::BoxGet {
+            dst: boxed,
+            boxed: cell,
+        });
+        boxed
+    }
+
     fn stmt(&mut self, s: &hir::Stmt) {
         match s {
             hir::Stmt::Let { local, init } => {
@@ -1429,6 +1446,40 @@ impl<'a> FnBuilder<'a> {
                 });
                 Some(dst)
             }
+            ExprKind::CaptureCellOf(i) => Some(self.cell_box(*i)),
+            ExprKind::CellLet { index, value } => {
+                let v = self.expr(value).expect("value");
+                let is_ref = self.vars[v.0 as usize].is_ref();
+                let fresh = self.new_var(MTy::Ref);
+                self.emit(Inst::BoxNew { dst: fresh, is_ref });
+                self.emit(Inst::BoxSet {
+                    boxed: fresh,
+                    value: v,
+                });
+                let cell = self.new_var(MTy::Ref);
+                self.emit(Inst::CaptureGet {
+                    dst: cell,
+                    env: Var(0),
+                    index: *index,
+                });
+                self.emit(Inst::BoxSet {
+                    boxed: cell,
+                    value: fresh,
+                });
+                None
+            }
+            ExprKind::NewCell(l) => {
+                let cell = self.new_var(MTy::Ref);
+                self.emit(Inst::BoxNew {
+                    dst: cell,
+                    is_ref: true,
+                });
+                self.emit(Inst::BoxSet {
+                    boxed: cell,
+                    value: self.locals[l.0 as usize],
+                });
+                Some(cell)
+            }
             ExprKind::CallClosure { callee, args } => {
                 let mut refs: Vec<&hir::Expr> = vec![callee];
                 refs.extend(args.iter());
@@ -1479,6 +1530,9 @@ impl<'a> FnBuilder<'a> {
                 self.emit(Inst::ArrayPop { dst, array, elem });
                 Some(dst)
             }
+            ExprKind::Await { .. } | ExprKind::Yield { .. } => {
+                unreachable!("`await` / `yield` are rewritten by the checker")
+            }
             ExprKind::StrIndex { string, index } => {
                 let vs = self.operands(&[string, index]);
                 let dst = self.new_var(MTy::Str);
@@ -1526,6 +1580,10 @@ impl<'a> FnBuilder<'a> {
                 });
                 PlaceRef::Boxed { boxed, ty: m }
             }
+            Place::CaptureCell(i) => PlaceRef::Boxed {
+                boxed: self.cell_box(*i),
+                ty: m,
+            },
             Place::Global(g) => PlaceRef::Global(g.0, m),
             Place::Elem { array, index } => {
                 let vs = self.operands(&[array, index]);
@@ -1828,10 +1886,17 @@ fn has_side_effects(e: &hir::Expr) -> bool {
     match &e.kind {
         ExprKind::Const(_)
         | ExprKind::Load(
-            Place::Local(_) | Place::Global(_) | Place::Capture(_) | Place::CaptureBox(_),
+            Place::Local(_)
+            | Place::Global(_)
+            | Place::Capture(_)
+            | Place::CaptureBox(_)
+            | Place::CaptureCell(_),
         )
         | ExprKind::BoxOf(_)
-        | ExprKind::CaptureBoxOf(_) => false,
+        | ExprKind::CaptureBoxOf(_)
+        | ExprKind::CaptureCellOf(_)
+        | ExprKind::NewCell(_) => false,
+        ExprKind::CellLet { .. } => true,
         ExprKind::Closure { captures, .. } => captures.iter().any(has_side_effects),
         ExprKind::CheckedCast(_) | ExprKind::JsonParse { .. } | ExprKind::DynGet { .. } => true,
         ExprKind::DynAdd(..)
@@ -1888,6 +1953,9 @@ fn has_side_effects(e: &hir::Expr) -> bool {
             has_side_effects(expr)
         }
         ExprKind::StrIndex { string, index } => has_side_effects(string) || has_side_effects(index),
+        ExprKind::Await { .. } | ExprKind::Yield { .. } => {
+            unreachable!("`await` / `yield` are rewritten by the checker")
+        }
         ExprKind::Concat(parts) => parts.iter().any(has_side_effects),
         ExprKind::Cond { cond, then, else_ } => {
             has_side_effects(cond) || has_side_effects(then) || has_side_effects(else_)

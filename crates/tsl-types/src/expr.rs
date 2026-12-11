@@ -809,13 +809,8 @@ impl Checker<'_> {
             }
             ast::ExprKind::Await(x) => self.check_await(ctx, x, span),
             ast::ExprKind::BigInt(digits) => self.bigint_literal(digits, span),
-            ast::ExprKind::Yield { .. } => {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    "`yield` is only supported as a statement (its value is not available)",
-                    span,
-                );
-                error_expr(span)
+            ast::ExprKind::Yield { arg, delegate } => {
+                self.check_yield(ctx, arg.as_deref(), *delegate, span)
             }
             ast::ExprKind::Lambda(lam) => self.check_lambda(ctx, lam, expected),
             ast::ExprKind::This if ctx.is_lambda => match self.capture(ctx, "this") {

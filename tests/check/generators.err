@@ -1,8 +1,10 @@
-error[TSL0900]: `yield` is only supported as a statement (its value is not available)
- --> generators.ts:2:13
+error[TSL2001]: expected `number`, found `undefined`
+ --> generators.ts:2:21
   |
-2 |   const x = yield 1;
-  |             ^^^^^^^
+2 |   const x: number = yield 1;
+  |                     ^^^^^^^
+  |
+  = help: `number` does not include `undefined`; use `number | undefined`
 
 error[TSL2001]: expected `number`, found `string`
  --> generators.ts:3:9
@@ -10,26 +12,8 @@ error[TSL2001]: expected `number`, found `string`
 3 |   yield "s";
   |         ^^^
 
-error[TSL0900]: `try` with `finally` containing `yield` is not supported in generators yet
- --> generators.ts:6:3
-  |
-6 |   try {
-  |   ^^^^^
-
-error[TSL0900]: `n` redeclares a parameter; rename it (generators hoist their variables)
-  --> generators.ts:12:7
-   |
-12 |   let n = 2;
-   |       ^
-
-error[TSL0900]: function declarations inside generators are not supported; use a function outside it or an arrow function
-  --> generators.ts:16:12
-   |
-16 |   function inner(): void {}
-   |            ^^^^^
-
 error[TSL2001]: `yield*` needs an array or generator of `number`, found `string[]`
-  --> generators.ts:20:10
-   |
-20 |   yield* ["a"];
-   |          ^^^^^
+ --> generators.ts:6:10
+  |
+6 |   yield* ["a"];
+  |          ^^^^^

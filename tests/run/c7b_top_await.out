@@ -1,0 +1,4 @@
+console.log: start
+console.log: x 6
+console.log: total 18
+console.log: later true

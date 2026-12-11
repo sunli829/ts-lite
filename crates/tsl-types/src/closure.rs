@@ -585,8 +585,7 @@ impl Checker<'_> {
                 boxed,
                 self_name,
                 lexical_this: lam.is_arrow,
-                probe: false,
-                hoisted: Vec::new(),
+                is_async: false,
                 span,
             },
         )
@@ -655,8 +654,7 @@ impl Checker<'_> {
                     ret.map(|r| Ty::func_rest(params, r, rest)),
                 )),
                 lexical_this: false,
-                probe: false,
-                hoisted: Vec::new(),
+                is_async: false,
                 span: f.span,
             },
         );
@@ -698,7 +696,6 @@ impl Checker<'_> {
             child.boxed_names = spec.boxed.clone();
             child.is_lambda = true;
             child.lexical_this = spec.lexical_this;
-            child.in_async = spec.probe;
             child.class_scope = ctx.class_scope;
             child.this_class = if spec.lexical_this {
                 ctx.this_class
@@ -735,19 +732,8 @@ impl Checker<'_> {
             let parent = std::mem::replace(ctx, child);
             self.outer.push(parent);
             let mut body = Vec::new();
-            for (name, ty) in &spec.hoisted {
-                let local = ctx.add_local(name, *ty);
-                ctx.scopes.last_mut().expect("scope").insert(
-                    name.clone(),
-                    Binding::Local {
-                        id: local,
-                        mutable: true,
-                    },
-                );
-                body.push(hir::Stmt::Let {
-                    local,
-                    init: crate::zero_value(*ty, spec.span),
-                });
+            if spec.is_async {
+                self.begin_resumable(ctx, crate::generator::Mode::Async, Ty::Error, Ty::Error);
             }
             self.param_defaults(ctx, spec.params, &spec.defaults, &mut body);
             self.param_patterns(ctx, spec.params, &mut body);
@@ -779,6 +765,19 @@ impl Checker<'_> {
             }
             let child = std::mem::replace(ctx, self.outer.pop().expect("parent context"));
             match self.finish_ret(&child, &mut body, &spec.name, spec.span) {
+                Ok(_) if guessing && child.self_used && spec.is_async => {
+                    // As in TypeScript (TS7023).
+                    self.drop_diags(before, Some(spec.span));
+                    self.error(
+                        codes::NEEDS_RETURN_TYPE,
+                        format!(
+                            "async function `{}` needs an explicit return type: it calls itself",
+                            spec.name
+                        ),
+                        spec.span,
+                    );
+                    return error_expr(spec.span);
+                }
                 Ok(ret) if guessing && child.self_used => {
                     guessing = false;
                     self.drop_diags(before, Some(spec.span));
@@ -807,13 +806,6 @@ impl Checker<'_> {
                 }
             }
         };
-        if spec.probe {
-            self.closure_probe = Some((child.locals, ret));
-            return error_expr(spec.span);
-        }
-        let fty = Ty::func_rest(spec.param_tys.clone(), ret, rest);
-        let mut locals = child.locals;
-        locals[0].ty = fty;
         let captures: Vec<hir::Capture> = child
             .captures
             .iter()
@@ -822,6 +814,48 @@ impl Checker<'_> {
                 boxed: c.boxed,
             })
             .collect();
+        let (child, ret, function) = if spec.is_async {
+            // The state machine (see `generator`), built in the closure's
+            // context.
+            let elem = if ret == Ty::Void { Ty::Undefined } else { ret };
+            let ret = self.promise_of(elem, spec.span);
+            if ret == Ty::Error || self.has_errors_since(before) {
+                return error_expr(spec.span);
+            }
+            let mut child = child;
+            child.locals[0].ty = Ty::func_rest(spec.param_tys.clone(), ret, rest);
+            let parent = std::mem::replace(ctx, child);
+            self.outer.push(parent);
+            let f = hir::Function {
+                name: spec.name.clone(),
+                params,
+                ret,
+                locals: Vec::new(),
+                body,
+                span: spec.span,
+                captures: Some(captures),
+            };
+            let outer = self.end_resumable(ctx, elem, f);
+            let child = std::mem::replace(ctx, self.outer.pop().expect("parent context"));
+            let Some(outer) = outer else {
+                return error_expr(spec.span);
+            };
+            (child, ret, outer)
+        } else {
+            let mut locals = child.locals.clone();
+            locals[0].ty = Ty::func_rest(spec.param_tys.clone(), ret, rest);
+            let f = hir::Function {
+                name: spec.name.clone(),
+                params,
+                ret,
+                locals,
+                body,
+                span: spec.span,
+                captures: Some(captures),
+            };
+            (child, ret, f)
+        };
+        let fty = Ty::func_rest(spec.param_tys.clone(), ret, rest);
         let func = FuncId(self.funcs.len() as u32);
         self.funcs.push(FuncInfo {
             name: spec.name.clone(),
@@ -829,15 +863,7 @@ impl Checker<'_> {
             params: spec.param_tys.clone(),
             ret: Some(ret),
             state: CheckState::Done,
-            hir: Some(hir::Function {
-                name: spec.name,
-                params,
-                ret,
-                locals,
-                body,
-                span: spec.span,
-                captures: Some(captures),
-            }),
+            hir: Some(function),
             exported: false,
             this_class: None,
             class_scope: ctx.class_scope,
@@ -984,11 +1010,8 @@ impl Checker<'_> {
         )
     }
 
-    /// An async arrow function or function expression: checked like an
-    /// async function (see `generator`): a first pass over the body as
-    /// written (a probe that learns the variables' types and, without a
-    /// return type, the result type), then the state-machine rewrite as a
-    /// closure returning `Promise<T>`.
+    /// An async arrow function or function expression: a closure returning
+    /// `Promise<T>`, checked like an async function (see `generator`).
     fn check_async_lambda(
         &mut self,
         ctx: &mut FnCtx,
@@ -1027,58 +1050,23 @@ impl Checker<'_> {
                 span: e.span,
             }],
         };
-        // The state of an enclosing async function or generator.
-        let outer_iter = std::mem::take(&mut self.gen_iter_types);
-        let outer_await = std::mem::take(&mut self.await_types);
-        let outer_reported = std::mem::take(&mut self.await_reported);
-        let mut lifter = crate::await_lift::Lifter::new();
-        let stmts = lifter.block(&body);
-        for (msg, at) in lifter.errors {
-            self.error(codes::NOT_IMPLEMENTED, msg, at);
-        }
-        self.await_reported = lifter.reported;
-        let result = self.async_lambda_passes(
-            ctx,
-            lam,
-            &stmts,
-            (param_tys, defaults),
-            (declared, declared_elem),
-        );
-        self.gen_iter_types = outer_iter;
-        self.await_types = outer_await;
-        self.await_reported = outer_reported;
-        result.unwrap_or_else(|| error_expr(span))
-    }
-
-    fn async_lambda_passes(
-        &mut self,
-        ctx: &mut FnCtx,
-        lam: &ast::Lambda,
-        stmts: &[ast::Stmt],
-        (param_tys, defaults): (Vec<Ty>, Vec<Option<Ty>>),
-        (declared, declared_elem): (Option<Ty>, Option<Ty>),
-    ) -> Option<hir::Expr> {
-        let span = lam.span;
         let name = lam
             .name
             .as_ref()
             .map(|n| n.name.clone())
             .unwrap_or("<async lambda>".into());
         let rest = lam.params.last().is_some_and(|p| p.rest);
-        let start = self.diags.len();
-        // First pass.
-        let pass1_ret = declared_elem.map(|e| if e == Ty::Undefined { Ty::Void } else { e });
         self.check_closure_body(
             ctx,
             ClosureSpec {
-                name: name.clone(),
+                name,
                 params: &lam.params,
                 param_tys: param_tys.clone(),
-                defaults: defaults.clone(),
-                ret: pass1_ret,
-                stmts,
+                defaults,
+                ret: declared_elem.map(|e| if e == Ty::Undefined { Ty::Void } else { e }),
+                stmts: &body,
                 expr: None,
-                boxed: boxed_names(&lam.params, stmts),
+                boxed: boxed_names(&lam.params, &body),
                 self_name: lam.name.as_ref().map(|n| {
                     (
                         n.name.clone(),
@@ -1086,95 +1074,10 @@ impl Checker<'_> {
                     )
                 }),
                 lexical_this: lam.is_arrow,
-                probe: true,
-                hoisted: Vec::new(),
+                is_async: true,
                 span,
             },
-        );
-        let (locals, t) = self.closure_probe.take()?;
-        let elem = match declared_elem {
-            Some(e) => e,
-            None if t == Ty::Void => Ty::Undefined,
-            None => t,
-        };
-        let ret = self.promise_of(elem, span);
-        let failed = self
-            .diags
-            .iter()
-            .skip(start)
-            .any(|d| d.severity == tsl_diagnostics::Severity::Error);
-        if ret == Ty::Error || failed {
-            return None;
-        }
-        let mut var_types: HashMap<String, Option<Ty>> = HashMap::new();
-        for l in &locals {
-            if (l.name.starts_with('#') && !l.name.starts_with("#av")) || l.name.starts_with('<') {
-                continue;
-            }
-            var_types
-                .entry(l.name.clone())
-                .and_modify(|t| {
-                    if *t != Some(l.ty) {
-                        *t = None;
-                    }
-                })
-                .or_insert(Some(l.ty));
-        }
-        // The rewrite, checked as a closure returning `Promise<T>`.
-        let param_names: Vec<String> = lam.params.iter().map(|p| p.name.name.clone()).collect();
-        let (new_body, mut hoisted) = self.resumable_body(
-            crate::generator::Mode::Async,
-            stmts,
-            &var_types,
-            &param_names,
-            (elem, ret, elem == Ty::Undefined),
-            None,
-            start,
-            span,
-        )?;
-        hoisted.push((crate::generator::STATE.to_string(), Ty::I32));
-        let mut boxed = boxed_names(&lam.params, &new_body);
-        boxed.extend(hoisted.iter().map(|h| h.0.clone()));
-        let before = self.diags.len();
-        let closure = self.check_closure_body(
-            ctx,
-            ClosureSpec {
-                name,
-                params: &lam.params,
-                param_tys: param_tys.clone(),
-                defaults,
-                ret: Some(ret),
-                stmts: &new_body,
-                expr: None,
-                boxed,
-                self_name: lam.name.as_ref().map(|n| {
-                    (
-                        n.name.clone(),
-                        Some(Ty::func_rest(param_tys.clone(), ret, rest)),
-                    )
-                }),
-                lexical_this: lam.is_arrow,
-                probe: false,
-                hoisted,
-                span,
-            },
-        );
-        let first = self
-            .diags
-            .iter()
-            .skip(before)
-            .find(|d| d.severity == tsl_diagnostics::Severity::Error)
-            .map(|d| d.message.clone());
-        if let Some(first) = first {
-            self.diags.truncate(before);
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                format!("this async function could not be compiled ({first})"),
-                span,
-            );
-            return None;
-        }
-        Some(closure)
+        )
     }
 
     /// The parameter types of a closure as seen by callers, and for
@@ -1325,12 +1228,8 @@ struct ClosureSpec<'a> {
     boxed: HashSet<String>,
     self_name: Option<(String, Option<Ty>)>,
     lexical_this: bool,
-    /// The first pass over an async closure: `await` is allowed, and the
-    /// closure is not created (its locals and return type go to
-    /// `Checker::closure_probe`).
-    probe: bool,
-    /// Variables declared (boxed, zero) before the body: those of an
-    /// async closure's state machine.
-    hoisted: Vec<(String, Ty)>,
+    /// An async closure: `ret` is the type its `return`s give (the `T`
+    /// of its `Promise<T>`, `void` for `Promise<void>`).
+    is_async: bool,
     span: Span,
 }
