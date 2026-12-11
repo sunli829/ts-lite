@@ -147,6 +147,12 @@ impl Lowerer {
                 o::Statement::ExportDeclaration(e) => {
                     matches!(e.declaration, o::Declaration::FunctionDeclaration(_))
                 }
+                o::Statement::ExportDefaultDeclaration(e) => {
+                    matches!(
+                        e.declaration,
+                        o::ExportDefaultDeclarationKind::FunctionDeclaration(_)
+                    )
+                }
                 _ => false,
             };
             if is_fn {
@@ -213,12 +219,18 @@ impl Lowerer {
                     }
                     self.stmt_ns.push((k, ns.clone()));
                 }
-                // Imports at the top level of an imported file.
+                // Imports and exports at the top level of an imported file.
                 Item::Import(i) if ns.starts_with("#m") && !ns.contains('.') => {
                     i.ns = ns.clone();
                 }
                 Item::Import(i) => {
                     self.not_implemented_at("imports inside a namespace", i.span);
+                }
+                Item::Export(e) if ns.starts_with("#m") && !ns.contains('.') => {
+                    e.ns = ns.clone();
+                }
+                Item::Export(e) => {
+                    self.not_implemented_at("export lists inside a namespace", e.span);
                 }
             }
         }
@@ -275,31 +287,111 @@ impl Lowerer {
                     items.push(Item::Function(f));
                 }
             }
-            // `export { a, b }`: marks the declarations as exported.
+            // `export { a, b as c }`
             o::Statement::ExportNamedDeclaration(e) => {
+                let mut names = Vec::new();
                 for s in &e.specifiers {
                     match (export_name(&s.local), export_name(&s.exported)) {
-                        (Some(l), Some(x)) if l == x => self.export_names.push(l),
-                        _ => self.not_implemented("renaming exports", s.span),
+                        (Some(l), Some(x)) => {
+                            if l == x {
+                                self.export_names.push(l.clone());
+                            }
+                            names.push(ExportName {
+                                local: self.ident(&l, s.local.span()),
+                                exported: self.ident(&x, s.exported.span()),
+                            });
+                        }
+                        _ => self.not_implemented("exporting this name", s.span),
                     }
                 }
+                if !names.is_empty() {
+                    items.push(Item::Export(ExportDecl {
+                        source: None,
+                        source_span: self.span(e.span),
+                        names,
+                        all: None,
+                        ns: String::new(),
+                        module_ns: None,
+                        span: self.span(e.span),
+                    }));
+                }
+            }
+            // `export { a, b as c } from "./mod"`
+            o::Statement::ExportFromDeclaration(e) => {
+                let Some(src) = e.source.value.as_str() else {
+                    self.not_implemented("module names with lone surrogates", e.source.span);
+                    return;
+                };
+                let mut names = Vec::new();
+                for s in &e.specifiers {
+                    match (export_name(&s.local), export_name(&s.exported)) {
+                        (Some(l), Some(x)) => names.push(ExportName {
+                            local: self.ident(&l, s.local.span()),
+                            exported: self.ident(&x, s.exported.span()),
+                        }),
+                        _ => self.not_implemented("re-exporting this name", s.span),
+                    }
+                }
+                items.push(Item::Export(ExportDecl {
+                    source: Some(src.to_string()),
+                    source_span: self.span(e.source.span),
+                    names,
+                    all: None,
+                    ns: String::new(),
+                    module_ns: None,
+                    span: self.span(e.span),
+                }));
+            }
+            // `export * from "./mod"` / `export * as ns from "./mod"`
+            o::Statement::ExportAllDeclaration(e) => {
+                let Some(src) = e.source.value.as_str() else {
+                    self.not_implemented("module names with lone surrogates", e.source.span);
+                    return;
+                };
+                let alias = match &e.exported {
+                    Some(n) => match export_name(n) {
+                        Some(name) => Some(self.ident(&name, n.span())),
+                        None => {
+                            self.not_implemented("re-exporting this namespace name", n.span());
+                            return;
+                        }
+                    },
+                    None => None,
+                };
+                items.push(Item::Export(ExportDecl {
+                    source: Some(src.to_string()),
+                    source_span: self.span(e.source.span),
+                    names: Vec::new(),
+                    all: Some(alias),
+                    ns: String::new(),
+                    module_ns: None,
+                    span: self.span(e.span),
+                }));
             }
             o::Statement::ExportDefaultDeclaration(e) => match &e.declaration {
-                o::ExportDefaultDeclarationKind::FunctionDeclaration(f) if f.id.is_some() => {
-                    let name = f.id.as_ref().expect("named").name.to_string();
+                o::ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                    let (name, override_name) = match &f.id {
+                        Some(id) => (id.name.to_string(), None),
+                        None => ("#default".to_string(), Some(self.ident("#default", f.span))),
+                    };
                     self.default_exports.push((self.ns.clone(), name));
-                    if let Some(f) = self.function(f, true) {
+                    if let Some(f) = self.function_named(f, true, override_name) {
                         items.push(Item::Function(f));
                     }
                 }
-                o::ExportDefaultDeclarationKind::ClassDeclaration(c) if c.id.is_some() => {
-                    let name = c.id.as_ref().expect("named").name.to_string();
+                o::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                    let (name, override_name) = match &c.id {
+                        Some(id) => (id.name.to_string(), None),
+                        None => ("#default".to_string(), Some(self.ident("#default", c.span))),
+                    };
                     self.default_exports.push((self.ns.clone(), name));
-                    if let Some(c) = self.class(c, true) {
+                    if let Some(c) = self.class_named(c, true, override_name) {
                         items.push(Item::Class(c));
                     }
                 }
                 o::ExportDefaultDeclarationKind::TSInterfaceDeclaration(d) => {
+                    self.default_exports
+                        .push((self.ns.clone(), d.id.name.to_string()));
                     if let Some(i) = self.interface(d) {
                         items.push(i);
                     }
@@ -310,7 +402,24 @@ impl Lowerer {
                     self.default_exports
                         .push((self.ns.clone(), i.name.to_string()));
                 }
-                _ => self.not_implemented("`export default` of an anonymous value", e.span),
+                other => match other.as_expression() {
+                    Some(expr) => {
+                        if let Some(init) = self.expr(expr) {
+                            self.default_exports
+                                .push((self.ns.clone(), "#default".to_string()));
+                            items.push(Item::Stmt(Stmt {
+                                kind: StmtKind::Let {
+                                    kind: LetKind::Const,
+                                    name: self.ident("#default", e.span),
+                                    ty: None,
+                                    init: Some(init),
+                                },
+                                span: self.span(e.span),
+                            }));
+                        }
+                    }
+                    None => self.not_implemented("`export default` of this declaration", e.span),
+                },
             },
             o::Statement::ClassDeclaration(c) => {
                 if let Some(c) = self.class(c, false) {
@@ -554,10 +663,23 @@ impl Lowerer {
     }
 
     fn function(&mut self, f: &o::Function<'_>, exported: bool) -> Option<FnDecl> {
+        self.function_named(f, exported, None)
+    }
+
+    fn function_named(
+        &mut self,
+        f: &o::Function<'_>,
+        exported: bool,
+        override_name: Option<Ident>,
+    ) -> Option<FnDecl> {
         let type_params = self.type_params(f.type_parameters.as_deref())?;
-        let Some(id) = &f.id else {
-            self.not_implemented("anonymous function declarations", f.span);
-            return None;
+        let name = match (&f.id, override_name) {
+            (Some(id), _) => self.ident(id.name.as_str(), id.span),
+            (None, Some(name)) => name,
+            (None, None) => {
+                self.not_implemented("anonymous function declarations", f.span);
+                return None;
+            }
         };
         let Some(body) = &f.body else {
             // An overload signature: kept for the implementation that
@@ -589,14 +711,13 @@ impl Lowerer {
                 ret,
                 span: self.span(f.span),
             };
-            self.overloads.push((id.name.to_string(), sig));
+            self.overloads.push((name.name, sig));
             return None;
         };
         let overloads: Vec<OverloadSig> = {
-            let name = id.name.as_str();
             let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.overloads)
                 .into_iter()
-                .partition(|(n, _)| n == name);
+                .partition(|(n, _)| *n == name.name);
             self.overloads = rest;
             mine.into_iter().map(|(_, s)| s).collect()
         };
@@ -615,7 +736,7 @@ impl Lowerer {
         let ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
         let body = self.function_body(body);
         Some(FnDecl {
-            name: self.ident(id.name.as_str(), id.span),
+            name,
             type_params,
             params,
             ret,

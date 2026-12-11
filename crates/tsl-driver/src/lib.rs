@@ -193,15 +193,20 @@ impl Loader {
         diags: &mut Diagnostics,
     ) {
         for item in &mut module.items {
-            let tsl_syntax::ast::Item::Import(d) = item else {
-                continue;
+            let (source, module_ns) = match item {
+                tsl_syntax::ast::Item::Import(d) => (d.source.as_str(), &mut d.module_ns),
+                tsl_syntax::ast::Item::Export(d) => match d.source.as_deref() {
+                    Some(s) => (s, &mut d.module_ns),
+                    None => continue,
+                },
+                _ => continue,
             };
-            if !(d.source.starts_with("./") || d.source.starts_with("../")) {
+            if !(source.starts_with("./") || source.starts_with("../")) {
                 continue;
             }
-            let target = resolve_path(path, &d.source);
+            let target = resolve_path(path, source);
             if let Some((_, ns)) = self.loaded.iter().find(|(p, _)| *p == target) {
-                d.module_ns = Some(ns.clone());
+                *module_ns = Some(ns.clone());
                 continue;
             }
             let existing = (0..sources.len())
@@ -218,7 +223,7 @@ impl Loader {
             self.files.push(file);
             let ns = format!("#m{}", self.loaded.len() + 1);
             self.loaded.push((target.clone(), ns.clone()));
-            d.module_ns = Some(ns.clone());
+            *module_ns = Some(ns.clone());
             let text = sources.file(file).text.clone();
             let (mut m, more) = tsl_syntax::parse_in(file, &text, &ns);
             diags.extend(more);

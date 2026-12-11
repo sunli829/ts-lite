@@ -27,7 +27,7 @@ pub(crate) fn item_ns_of(item: &ast::Item) -> String {
         ast::Item::Interface(i) => ns_of(&i.name.name),
         ast::Item::TypeAlias { name, .. } => ns_of(&name.name),
         ast::Item::Enum(d) => ns_of(&d.name.name),
-        ast::Item::Stmt(_) | ast::Item::Import(_) => String::new(),
+        ast::Item::Stmt(_) | ast::Item::Import(_) | ast::Item::Export(_) => String::new(),
     }
 }
 
@@ -44,6 +44,36 @@ impl Checker<'_> {
                 return Some(*b);
             }
             ns = ns.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+        }
+        if let Some((head, tail)) = name.split_once('.') {
+            // `#mK.prop` from outside `#mK` (produced by `ns_rewrite`)
+            // resolves against module exports first (aliases, re-exports,
+            // `default`).
+            if !tail.contains('.') && self.ns != head {
+                if let Some(b) = self.resolve_export(head, tail) {
+                    return Some(b);
+                }
+            }
+            if let Some(b) = self.module_scope.get(name) {
+                return Some(*b);
+            }
+            // Resolve through namespace aliases (`M.Type`, `B.sub.Type`,
+            // `new M.Vec()`).
+            if let Some(Binding::Namespace(i)) = self.module_get(head) {
+                let mut cur = self.module.namespaces[i].clone();
+                let mut parts = tail.split('.').peekable();
+                while let Some(seg) = parts.next() {
+                    let b = self.resolve_export(&cur, seg)?;
+                    if parts.peek().is_none() {
+                        return Some(b);
+                    }
+                    match b {
+                        Binding::Namespace(j) => cur = self.module.namespaces[j].clone(),
+                        _ => return None,
+                    }
+                }
+            }
+            return None;
         }
         self.module_scope.get(name).copied()
     }
@@ -86,7 +116,7 @@ impl Checker<'_> {
                 .find(|(k, _)| *k == index)
                 .map(|(_, ns)| ns.clone())
                 .unwrap_or_default(),
-            ast::Item::Import(_) => String::new(),
+            ast::Item::Import(_) | ast::Item::Export(_) => String::new(),
         }
     }
 
@@ -103,9 +133,8 @@ impl Checker<'_> {
                 optional: false,
             } => {
                 let outer = self.ns_path(ctx, object)?;
-                let full = format!("{outer}.{}", property.name);
-                match self.module_scope.get(&full) {
-                    Some(Binding::Namespace(_)) => Some(full),
+                match self.resolve_export(&outer, &property.name) {
+                    Some(Binding::Namespace(i)) => Some(self.module.namespaces[i].clone()),
                     _ => None,
                 }
             }

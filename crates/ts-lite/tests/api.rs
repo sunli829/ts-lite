@@ -401,3 +401,35 @@ export function get(): i32 { return result; }
     vm.run_microtasks().unwrap();
     assert_eq!(get.call(&mut vm, ()).unwrap(), 42);
 }
+
+#[test]
+fn reexported_and_aliased_host_exports() {
+    let mut vm = Vm::new();
+    vm.add_source(
+        "lib.ts",
+        r#"
+function add(a: i32, b: i32): i32 { return a + b; }
+export { add as sum };
+export function triple(x: i32): i32 { return x * 3; }
+"#,
+    );
+    vm.load(
+        "main.ts",
+        r#"
+function inc(x: i32): i32 { return x + 1; }
+export { inc as bump };
+export { sum as total } from "./lib";
+export * from "./lib";
+export default function (x: i32): i32 { return x * 2; }
+"#,
+    )
+    .unwrap();
+    let bump = vm.get_func::<(i32,), i32>("bump").unwrap();
+    let total = vm.get_func::<(i32, i32), i32>("total").unwrap();
+    let triple = vm.get_func::<(i32,), i32>("triple").unwrap();
+    let def = vm.get_func::<(i32,), i32>("default").unwrap();
+    assert_eq!(bump.call(&mut vm, (4,)).unwrap(), 5);
+    assert_eq!(total.call(&mut vm, (3, 7)).unwrap(), 10);
+    assert_eq!(triple.call(&mut vm, (6,)).unwrap(), 18);
+    assert_eq!(def.call(&mut vm, (9,)).unwrap(), 18);
+}

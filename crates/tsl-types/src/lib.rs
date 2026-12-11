@@ -408,10 +408,17 @@ struct Checker<'a> {
     discriminants: HashMap<(Ty, String), Vec<hir::Const>>,
     /// The keys being mapped over in mapped types: parameter, key.
     mapped_keys: Vec<(String, String)>,
-    /// Imports of TS files, linked once the imported names are declared;
-    /// with the names already linked.
+    /// Imports and export lists / re-exports of TS files, linked once the
+    /// referenced names are declared; with the names already linked.
     ts_imports: Vec<ast::ImportDecl>,
+    ts_exports: Vec<ast::ExportDecl>,
     linked_imports: HashSet<(String, String)>,
+    /// Explicit export bindings of a module (`(module_ns, exported_name)`):
+    /// `export { a as b }`, `export { ... } from`, `export * [as ns] from`.
+    module_exports: HashMap<(String, String), Binding>,
+    /// Qualified names in `module_scope` that came from `import` statements
+    /// (not re-exported by `export *` unless explicitly exported).
+    imported_locals: HashSet<String>,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -577,7 +584,10 @@ impl<'a> Checker<'a> {
             discriminants: HashMap::new(),
             mapped_keys: Vec::new(),
             ts_imports: Vec::new(),
+            ts_exports: Vec::new(),
             linked_imports: HashSet::new(),
+            module_exports: HashMap::new(),
+            imported_locals: HashSet::new(),
             bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
@@ -775,6 +785,7 @@ impl<'a> Checker<'a> {
         for (index, item) in module.items.iter().enumerate() {
             match item {
                 ast::Item::Import(d) => self.declare_import(d),
+                ast::Item::Export(d) => self.declare_export(d),
                 ast::Item::Class(c) => self.declare_class(index, c),
                 ast::Item::Interface(d) => self.declare_interface(d),
                 ast::Item::TypeAlias { name, .. } => {
@@ -787,7 +798,7 @@ impl<'a> Checker<'a> {
                 _ => {}
             }
         }
-        self.link_imports(false);
+        self.link_modules(false);
         for (index, item) in module.items.iter().enumerate() {
             self.ns = self.item_ns(index);
             match item {
@@ -807,7 +818,7 @@ impl<'a> Checker<'a> {
                         type_params: f.type_params.clone(),
                         type_args: Vec::new(),
                     });
-                    if f.exported {
+                    if f.exported && self.ns.is_empty() {
                         self.error(
                             codes::NOT_IMPLEMENTED,
                             "exporting a generic function is not implemented yet",
@@ -855,7 +866,8 @@ impl<'a> Checker<'a> {
                 | ast::Item::Interface(_)
                 | ast::Item::TypeAlias { .. }
                 | ast::Item::Enum(_)
-                | ast::Item::Import(_) => {}
+                | ast::Item::Import(_)
+                | ast::Item::Export(_) => {}
                 ast::Item::Stmt(ast::Stmt {
                     kind: ast::StmtKind::Let { kind, name, ty, .. },
                     span,
@@ -880,7 +892,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.ns = String::new();
-        self.link_imports(true);
+        self.link_modules(true);
         for c in 0..self.classes.len() {
             self.resolve_class(c);
             let ns = namespace::ns_of(&self.classes[c].name);
@@ -1009,9 +1021,254 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn declare_export(&mut self, d: &ast::ExportDecl) {
+        if d.source.is_none() || d.module_ns.is_some() {
+            self.ts_exports.push(d.clone());
+            return;
+        }
+        let src = d.source.as_deref().unwrap_or("");
+        if src.starts_with("./") || src.starts_with("../") {
+            self.error(
+                codes::UNKNOWN_MODULE,
+                format!("cannot find module `{src}`"),
+                d.source_span,
+            );
+            return;
+        }
+        let in_module = |h: &HostSig| {
+            h.module.as_deref() == Some(src)
+                && matches!(
+                    h.kind,
+                    hir::HostKind::Function | hir::HostKind::AsyncFunction | hir::HostKind::Class
+                )
+        };
+        if !self.hosts.iter().any(in_module) {
+            self.error(
+                codes::UNKNOWN_MODULE,
+                format!("cannot find module `{src}`"),
+                d.source_span,
+            );
+            return;
+        }
+        if let Some(alias) = &d.all {
+            if let Some(a) = alias {
+                self.error(
+                    codes::NOT_IMPLEMENTED,
+                    "namespace re-exports of host modules are not supported",
+                    a.span,
+                );
+                return;
+            }
+            for (i, h) in self.hosts.iter().enumerate() {
+                if !in_module(h) {
+                    continue;
+                }
+                let id = HostFnId(i as u32);
+                let binding = if h.kind == hir::HostKind::Class {
+                    Binding::HostClass(id)
+                } else {
+                    Binding::Host(id)
+                };
+                self.module_exports
+                    .entry((d.ns.clone(), h.name.clone()))
+                    .or_insert(binding);
+            }
+            return;
+        }
+        for n in &d.names {
+            let found = self
+                .hosts
+                .iter()
+                .position(|h| in_module(h) && h.name == n.local.name);
+            match found {
+                Some(i) => {
+                    let id = HostFnId(i as u32);
+                    let binding = if self.hosts[i].kind == hir::HostKind::Class {
+                        Binding::HostClass(id)
+                    } else {
+                        Binding::Host(id)
+                    };
+                    self.module_exports
+                        .insert((d.ns.clone(), n.exported.name.clone()), binding);
+                }
+                None => self.error(
+                    codes::NO_EXPORT,
+                    format!("module `{src}` has no export named `{}`", n.local.name),
+                    n.local.span,
+                ),
+            }
+        }
+    }
+
+    /// Looks up export `name` from module namespace `target`.
+    pub(crate) fn resolve_export(&self, target: &str, name: &str) -> Option<Binding> {
+        if let Some(&b) = self
+            .module_exports
+            .get(&(target.to_string(), name.to_string()))
+        {
+            return Some(b);
+        }
+        if name == "default" {
+            let local = self
+                .module
+                .default_exports
+                .iter()
+                .find(|(ns, _)| ns == target)
+                .map(|(_, n)| n.as_str())?;
+            return if target.is_empty() {
+                self.module_scope.get(local).copied()
+            } else {
+                self.module_scope.get(&format!("{target}.{local}")).copied()
+            };
+        }
+        let q = if target.is_empty() {
+            name.to_string()
+        } else {
+            format!("{target}.{name}")
+        };
+        if self.imported_locals.contains(&q) {
+            return None;
+        }
+        self.module_scope.get(&q).copied()
+    }
+
+    /// Links module exports, re-exports, and imports to a fixpoint (first
+    /// for types, then for functions and variables); `last` reports missing
+    /// names.
+    fn link_modules(&mut self, last: bool) {
+        loop {
+            let mut progress = false;
+            progress |= self.link_exports_pass(false);
+            progress |= self.link_imports_pass(false);
+            if !progress {
+                break;
+            }
+        }
+        if last {
+            self.link_exports_pass(true);
+            self.link_imports_pass(true);
+        }
+    }
+
+    fn link_exports_pass(&mut self, report: bool) -> bool {
+        let mut progress = false;
+        let module = self.module;
+        for d in self.ts_exports.clone() {
+            match (&d.source, &d.all) {
+                // Local `export { a, b as c, d as default }`.
+                (None, None) => {
+                    for n in &d.names {
+                        let key = (d.ns.clone(), n.exported.name.clone());
+                        if self.module_exports.contains_key(&key) {
+                            continue;
+                        }
+                        let q = if d.ns.is_empty() {
+                            n.local.name.clone()
+                        } else {
+                            format!("{}.{}", d.ns, n.local.name)
+                        };
+                        match self.module_scope.get(&q).copied() {
+                            Some(b) => {
+                                self.module_exports.insert(key, b);
+                                progress = true;
+                            }
+                            None if report => self.error(
+                                codes::UNRESOLVED_NAME,
+                                format!("cannot find `{}` to export", n.local.name),
+                                n.local.span,
+                            ),
+                            None => {}
+                        }
+                    }
+                }
+                // `export * as ns from "./mod"`.
+                (Some(_), Some(Some(alias))) => {
+                    let target = d.module_ns.clone().expect("TS re-export");
+                    let key = (d.ns.clone(), alias.name.clone());
+                    if let std::collections::hash_map::Entry::Vacant(e) =
+                        self.module_exports.entry(key)
+                    {
+                        let i = module
+                            .namespaces
+                            .iter()
+                            .position(|n| *n == target)
+                            .expect("module namespace");
+                        e.insert(Binding::Namespace(i));
+                        progress = true;
+                    }
+                }
+                // `export * from "./mod"` (all named exports except `default`).
+                (Some(_), Some(None)) => {
+                    let target = d.module_ns.clone().expect("TS re-export");
+                    let prefix = format!("{target}.");
+                    let mut entries: Vec<(String, Binding)> = self
+                        .module_exports
+                        .iter()
+                        .filter(|((ns, name), _)| ns == &target && name != "default")
+                        .map(|((_, name), &b)| (name.clone(), b))
+                        .collect();
+                    for (q, &b) in &self.module_scope {
+                        if let Some(rest) = q.strip_prefix(&prefix) {
+                            if !rest.contains('.')
+                                && !rest.starts_with('#')
+                                && !self.imported_locals.contains(q)
+                            {
+                                entries.push((rest.to_string(), b));
+                            }
+                        }
+                    }
+                    for (name, b) in entries {
+                        let own_q = if d.ns.is_empty() {
+                            name.clone()
+                        } else {
+                            format!("{}.{name}", d.ns)
+                        };
+                        if self.module_scope.contains_key(&own_q)
+                            && !self.imported_locals.contains(&own_q)
+                        {
+                            continue;
+                        }
+                        let key = (d.ns.clone(), name);
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            self.module_exports.entry(key)
+                        {
+                            e.insert(b);
+                            progress = true;
+                        }
+                    }
+                }
+                // `export { a, b as c, default as d } from "./mod"`.
+                (Some(src), None) => {
+                    let target = d.module_ns.clone().expect("TS re-export");
+                    for n in &d.names {
+                        let key = (d.ns.clone(), n.exported.name.clone());
+                        if self.module_exports.contains_key(&key) {
+                            continue;
+                        }
+                        match self.resolve_export(&target, &n.local.name) {
+                            Some(b) => {
+                                self.module_exports.insert(key, b);
+                                progress = true;
+                            }
+                            None if report => self.error(
+                                codes::NO_EXPORT,
+                                format!("module `{src}` has no export named `{}`", n.local.name),
+                                n.local.span,
+                            ),
+                            None => {}
+                        }
+                    }
+                }
+                (None, Some(_)) => unreachable!("export * always has a source"),
+            }
+        }
+        progress
+    }
+
     /// Declares the names imported from TS files (types after the first
-    /// pass, then functions and variables); `last` reports what is missing.
-    fn link_imports(&mut self, last: bool) {
+    /// pass, then functions and variables); `report` reports what is missing.
+    fn link_imports_pass(&mut self, report: bool) -> bool {
+        let mut progress = false;
         let module = self.module;
         for d in self.ts_imports.clone() {
             let target = d.module_ns.clone().expect("TS import");
@@ -1022,27 +1279,17 @@ impl<'a> Checker<'a> {
                     format!("{}.{local}", d.ns)
                 }
             };
-            let mut links: Vec<(ast::Ident, Option<String>, String)> = d
+            let mut links: Vec<(ast::Ident, String)> = d
                 .names
                 .iter()
-                .map(|n| {
-                    (
-                        n.local.clone(),
-                        Some(n.imported.name.clone()),
-                        n.imported.name.clone(),
-                    )
-                })
+                .map(|n| (n.local.clone(), n.imported.name.clone()))
                 .collect();
             if let Some(local) = &d.default {
-                let name = module
-                    .default_exports
-                    .iter()
-                    .find(|(ns, _)| *ns == target)
-                    .map(|(_, n)| n.clone());
-                links.push((local.clone(), name, "default".to_string()));
+                links.push((local.clone(), "default".to_string()));
             }
             if let Some(local) = &d.namespace {
-                let key = (target.clone(), local.name.clone());
+                let qname = qualify(&local.name);
+                let key = (d.ns.clone(), qname.clone());
                 if self.linked_imports.insert(key) {
                     let i = module
                         .namespaces
@@ -1050,38 +1297,41 @@ impl<'a> Checker<'a> {
                         .position(|n| *n == target)
                         .expect("module namespace");
                     let name = ast::Ident {
-                        name: qualify(&local.name),
+                        name: qname.clone(),
                         span: local.span,
                     };
+                    self.imported_locals.insert(qname);
                     self.declare_module_name(&name, Binding::Namespace(i));
+                    progress = true;
                 }
             }
-            for (local, imported, shown) in links {
-                let key = (target.clone(), qualify(&local.name));
+            for (local, imported) in links {
+                let qname = qualify(&local.name);
+                let key = (d.ns.clone(), qname.clone());
                 if self.linked_imports.contains(&key) {
                     continue;
                 }
-                let found = imported
-                    .as_ref()
-                    .and_then(|n| self.module_scope.get(&format!("{target}.{n}")).copied());
-                match found {
+                match self.resolve_export(&target, &imported) {
                     Some(b) => {
                         self.linked_imports.insert(key);
                         let name = ast::Ident {
-                            name: qualify(&local.name),
+                            name: qname.clone(),
                             span: local.span,
                         };
+                        self.imported_locals.insert(qname);
                         self.declare_module_name(&name, b);
+                        progress = true;
                     }
-                    None if last => self.error(
+                    None if report => self.error(
                         codes::NO_EXPORT,
-                        format!("module `{}` has no export named `{shown}`", d.source),
+                        format!("module `{}` has no export named `{imported}`", d.source),
                         local.span,
                     ),
                     None => {}
                 }
             }
         }
+        progress
     }
 
     fn declare_module_name(&mut self, name: &ast::Ident, binding: Binding) {
@@ -3037,12 +3287,20 @@ impl<'a> Checker<'a> {
         let (ifaces, itables) = self.finish_ifaces();
         let mut funcs: Vec<hir::Function> = Vec::new();
         let mut exports = Vec::new();
+        let mut exported_names: HashSet<String> = HashSet::new();
         for (i, info) in self.funcs.iter_mut().enumerate() {
             if info.exported {
-                exports.push(hir::Export {
-                    name: info.name.clone(),
-                    func: FuncId(i as u32),
-                });
+                let name = if info.name == "#default" {
+                    "default".to_string()
+                } else {
+                    info.name.clone()
+                };
+                if exported_names.insert(name.clone()) {
+                    exports.push(hir::Export {
+                        name,
+                        func: FuncId(i as u32),
+                    });
+                }
             }
             funcs.push(info.hir.take().unwrap_or_else(|| hir::Function {
                 name: info.name.clone(),
@@ -3053,6 +3311,28 @@ impl<'a> Checker<'a> {
                 span: Span::default(),
                 captures: None,
             }));
+        }
+        // Root-level aliased / re-exported functions.
+        let mut root_exports: Vec<(&String, FuncId)> = self
+            .module_exports
+            .iter()
+            .filter_map(|((ns, name), b)| match b {
+                Binding::Func(id)
+                    if ns.is_empty() && self.funcs[id.0 as usize].type_params.is_empty() =>
+                {
+                    Some((name, *id))
+                }
+                _ => None,
+            })
+            .collect();
+        root_exports.sort_by(|a, b| a.0.cmp(b.0));
+        for (name, func) in root_exports {
+            if exported_names.insert(name.clone()) {
+                exports.push(hir::Export {
+                    name: name.clone(),
+                    func,
+                });
+            }
         }
         let init = FuncId(funcs.len() as u32);
         funcs.push(self.init.take().expect("init checked"));

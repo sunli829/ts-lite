@@ -1,0 +1,5 @@
+console.log: leaf: 10 999 10 7 7 2 123
+console.log: defaults: hi ts-lite cfg 42 42
+console.log: barrel: 105 10 555 6 cfg 42 8 11 17 1
+console.log: ns: 555 10 12 13 42 101
+console.log: transitive: 42 42 18 102 10 cfg 42

@@ -37,6 +37,9 @@ pub enum Item {
     Stmt(Stmt),
     /// `import { a, b as c } from "source";`
     Import(ImportDecl),
+    /// `export { a as b }`, `export { a } from "source"`, `export * [as ns]
+    /// from "source"`.
+    Export(ExportDecl),
     /// `enum Name { A, B = 2 }` (also `const enum`).
     Enum(EnumDecl),
 }
@@ -102,6 +105,34 @@ pub struct ImportDecl {
 pub struct ImportName {
     pub imported: Ident,
     pub local: Ident,
+}
+
+/// `export { a, b as c }`, `export { a, b as c } from "./m"`,
+/// `export * from "./m"`, or `export * as ns from "./m"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportDecl {
+    /// Source module specifier (`None` for local `export { ... }`).
+    pub source: Option<String>,
+    pub source_span: Span,
+    /// Named specifiers: `(local_or_imported, exported)`.
+    pub names: Vec<ExportName>,
+    /// `export * from "..."` (`Some(None)`) or `export * as ns from "..."`
+    /// (`Some(Some(ns))`).
+    pub all: Option<Option<Ident>>,
+    /// The namespace of the exporting module (`""` at root, `"#mK"` in
+    /// imported files).
+    pub ns: String,
+    /// For a re-export from a TS file: the target file's namespace (set by
+    /// the driver).
+    pub module_ns: Option<String>,
+    pub span: Span,
+}
+
+/// One exported name: `local` or `local as exported`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportName {
+    pub local: Ident,
+    pub exported: Ident,
 }
 
 #[derive(Debug, Clone, PartialEq)]

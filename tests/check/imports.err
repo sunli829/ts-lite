@@ -21,3 +21,33 @@ error[TSL2001]: expected `string`, found `number`
   |
 4 | const x: string = f();
   |                   ^^^
+
+error[TSL2003]: cannot find `noSuchLocal` to export
+ --> imports.ts:5:10
+  |
+5 | export { noSuchLocal as renamed };
+  |          ^^^^^^^^^^^
+
+error[TSL2021]: module `./modules/lib` has no export named `noSuchExport`
+ --> imports.ts:6:10
+  |
+6 | export { noSuchExport } from "./modules/lib";
+  |          ^^^^^^^^^^^^
+
+error[TSL2020]: cannot find module `./modules/missing2`
+ --> imports.ts:7:15
+  |
+7 | export * from "./modules/missing2";
+  |               ^^^^^^^^^^^^^^^^^^^^
+
+error[TSL2020]: cannot find module `./modules/missing3`
+ --> imports.ts:8:24
+  |
+8 | export * as badNs from "./modules/missing3";
+  |                        ^^^^^^^^^^^^^^^^^^^^
+
+error[TSL2021]: module `./modules/reexport_private` has no export named `f`
+ --> imports.ts:9:15
+  |
+9 | import { f as leaked } from "./modules/reexport_private";
+  |               ^^^^^^
