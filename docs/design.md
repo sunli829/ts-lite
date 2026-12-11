@@ -56,6 +56,7 @@ ts-lite 反其道而行：**把 TypeScript 的类型当作真实的、可信的�
 
 - 能继承官方行为的地方就保持一致，不另起一套。
 - 无法保持一致时，**显式地改变**：提供新的写法或接口，而不是给标准写法暗中附加不同的语义。例如解析 JSON 到接口类型：官方 `const u: U = JSON.parse(s)` / `JSON.parse(s) as U` 在运行时不检查也不报错，ts-lite 不改变这两种写法的含义，而是扩展标准库，提供 `JSON.parse<U>(s)` 按类型直接解析并检查。
+- **类型如实描述值，约束放在类型系统中**：每个特性都要能用 TypeScript 的类型系统描述，并且静态类型就是运行时可能取到的值的集合。`string` 就是 `string`，不可能是 `undefined`，所以不会出现“判断一个 `string` 是不是 `undefined`”的代码路径。官方声明本身不严密时（例如正则匹配结果 `RegExpMatchArray` 声明为 `Array<string>`，未参与匹配的分组实际却是 `undefined`），ts-lite 采用如实的类型（`Array<string | undefined>`），由类型检查要求使用者处理缺失的情况（`m[1] ?? ""`、`m[1]!`），而不是沿用官方类型再靠运行时检查兜底。
 - 每一处与官方不一致的地方都记录在 `docs/ts-differences.md`。
 
 ---
