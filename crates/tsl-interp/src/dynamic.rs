@@ -27,7 +27,7 @@ pub(crate) fn to_f64(kind: u8, raw: Raw) -> f64 {
 
 /// A number as a raw primitive of `kind` (with the explicit conversion
 /// functions' semantics).
-fn from_f64(kind: u8, x: f64) -> Raw {
+pub(crate) fn from_f64(kind: u8, x: f64) -> Raw {
     match kind {
         0 => x.to_bits(),
         1 => (x as f32).to_bits() as Raw,

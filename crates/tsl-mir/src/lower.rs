@@ -202,6 +202,7 @@ pub fn lower_program(prog: &hir::Program) -> Program {
             .map(|g| mty(g.ty).unwrap_or(MTy::I32))
             .collect(),
         casts: std::mem::take(&mut strings.casts),
+        json_types: std::mem::take(&mut strings.json_types),
         n_ics: strings.n_ics,
         key_lists: std::mem::take(&mut strings.key_lists),
         strings: strings.list,
@@ -229,6 +230,35 @@ pub fn lower_program(prog: &hir::Program) -> Program {
 }
 
 /// The checked conversion from `any` to `t`, if supported.
+fn json_type(t: &hir::JsonType) -> JsonType {
+    match t {
+        hir::JsonType::Any => JsonType::Any,
+        hir::JsonType::Value(Ty::Str) => JsonType::Str,
+        hir::JsonType::Value(t) => JsonType::Prim(prim_kind(*t)),
+        hir::JsonType::OrNullish {
+            inner,
+            null,
+            undefined,
+        } => JsonType::OrNullish {
+            inner: Box::new(json_type(inner)),
+            null: *null,
+            undefined: *undefined,
+        },
+        hir::JsonType::Array { elem, elem_ty } => JsonType::Array {
+            elem: Box::new(json_type(elem)),
+            kind: elem_kind(*elem_ty),
+        },
+        hir::JsonType::Object { class, fields } => JsonType::Object {
+            class: class.0,
+            fields: fields
+                .iter()
+                .map(|(n, t)| (n.clone(), json_type(t)))
+                .collect(),
+        },
+        hir::JsonType::Enclosing(n) => JsonType::Enclosing(*n),
+    }
+}
+
 fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
     Some(match t {
         Ty::Str => CastTarget::Str,
@@ -291,6 +321,8 @@ struct Strings {
     index: HashMap<String, u32>,
     /// Targets of checked casts (shared by all functions too).
     casts: Vec<CastTarget>,
+    /// Types of `JSON.parse<T>`.
+    json_types: Vec<JsonType>,
     /// Inline cache sites allocated so far.
     n_ics: u32,
     /// Property names of dynamic object literals.
@@ -1058,8 +1090,7 @@ impl<'a> FnBuilder<'a> {
                 let refs: Vec<&hir::Expr> = items.iter().collect();
                 let items = self.operands(&refs);
                 let dst = self.new_var(MTy::Ref);
-                // A literal converted to `T[] | null` keeps its element type.
-                let elem = elem_kind(e.ty.non_null().elem().expect("array type"));
+                let elem = elem_kind(e.ty.elem().expect("array type"));
                 self.emit(Inst::ArrayNew { dst, elem, items });
                 Some(dst)
             }
@@ -1152,6 +1183,14 @@ impl<'a> FnBuilder<'a> {
                     kind: prim_kind(inner.ty),
                     src,
                 });
+                Some(dst)
+            }
+            ExprKind::JsonParse { text, into } => {
+                let src = self.expr(text).expect("string");
+                self.strings.json_types.push(json_type(into));
+                let ty = self.strings.json_types.len() as u32 - 1;
+                let dst = self.new_var(mty(e.ty).expect("parsed value"));
+                self.emit(Inst::JsonParse { dst, src, ty });
                 Some(dst)
             }
             ExprKind::CheckedCast(inner) => {
@@ -1793,7 +1832,7 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::BoxOf(_)
         | ExprKind::CaptureBoxOf(_) => false,
         ExprKind::Closure { captures, .. } => captures.iter().any(has_side_effects),
-        ExprKind::CheckedCast(_) | ExprKind::DynGet { .. } => true,
+        ExprKind::CheckedCast(_) | ExprKind::JsonParse { .. } | ExprKind::DynGet { .. } => true,
         ExprKind::DynAdd(..)
         | ExprKind::DynCall { .. }
         | ExprKind::DynSet { .. }

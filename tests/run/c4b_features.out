@@ -1,0 +1,9 @@
+console.log: 1 one
+console.log: 4 undefined
+console.log: abc null
+console.log: 1 undefined
+console.log: 42 5
+console.log: 2 s!
+console.log: 12 6
+console.log: 3 undefined
+console.log: 3 7

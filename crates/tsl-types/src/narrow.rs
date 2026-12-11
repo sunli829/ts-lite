@@ -93,6 +93,18 @@ impl Checker<'_> {
         let span = e.span;
         if is_boxed_in_union(m) {
             Ok(mk(ExprKind::BoxValue(Box::new(e)), target, span))
+        } else if !matches!(e.kind, ExprKind::Load(_) | ExprKind::Const(_)) {
+            // The expression keeps its own type: lowering may depend on it
+            // (a new array needs its element type, a conversion its result
+            // type).
+            Ok(mk(
+                ExprKind::Seq {
+                    stmts: Vec::new(),
+                    value: Box::new(e),
+                },
+                target,
+                span,
+            ))
         } else {
             let mut e = e;
             e.ty = target;

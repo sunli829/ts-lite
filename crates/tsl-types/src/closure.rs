@@ -531,6 +531,13 @@ impl Checker<'_> {
         out: &mut Vec<hir::Stmt>,
     ) {
         let mut params = Vec::new();
+        if let Some(o) = f.overloads.first() {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                "overload signatures of nested functions are not implemented yet",
+                o.span,
+            );
+        }
         if let Some(p) = f.params.iter().find(|p| p.rest || p.default.is_some()) {
             self.error(
                 codes::NOT_IMPLEMENTED,
@@ -580,87 +587,80 @@ impl Checker<'_> {
     }
 
     fn check_closure_body(&mut self, ctx: &mut FnCtx, spec: ClosureSpec<'_>) -> hir::Expr {
-        let ret_mode = match spec.ret {
+        let mut ret_mode = match spec.ret {
             Some(t) => RetMode::Known(t),
             None => RetMode::Infer(None),
         };
-        let mut child = FnCtx::new(ret_mode, false, self.globals.len());
-        child.is_lambda = true;
-        child.lexical_this = spec.lexical_this;
-        child.class_scope = ctx.class_scope;
-        child.this_class = if spec.lexical_this {
-            ctx.this_class
-        } else {
-            None
-        };
-        child.boxed_names = spec.boxed;
-        child.self_name = spec.self_name.clone();
-        // Local 0 is the closure object itself; its type is fixed below.
-        child.add_local("<closure>", Ty::Error);
-        let mut params = vec![LocalId(0)];
-        for (p, &ty) in spec.params.iter().zip(&spec.param_tys) {
-            let local = child.add_local(&p.name.name, ty);
-            params.push(local);
-            self.declare_local(
-                &mut child,
-                &p.name,
-                Binding::Local {
-                    id: local,
-                    mutable: true,
-                },
-            );
-        }
-        child.scopes.push(HashMap::new());
+        let before = self.diags.len();
+        let (child, params, body, ret) = loop {
+            let mut child = FnCtx::new(ret_mode, false, self.globals.len());
+            child.boxed_names = spec.boxed.clone();
+            child.is_lambda = true;
+            child.lexical_this = spec.lexical_this;
+            child.class_scope = ctx.class_scope;
+            child.this_class = if spec.lexical_this {
+                ctx.this_class
+            } else {
+                None
+            };
+            child.self_name = spec.self_name.clone();
+            // Local 0 is the closure object itself; its type is fixed below.
+            child.add_local("<closure>", Ty::Error);
+            let mut params = vec![LocalId(0)];
+            for (p, &ty) in spec.params.iter().zip(&spec.param_tys) {
+                let local = child.add_local(&p.name.name, ty);
+                params.push(local);
+                self.declare_local(
+                    &mut child,
+                    &p.name,
+                    Binding::Local {
+                        id: local,
+                        mutable: true,
+                    },
+                );
+            }
+            child.scopes.push(HashMap::new());
 
-        let parent = std::mem::replace(ctx, child);
-        self.outer.push(parent);
-        let mut body = Vec::new();
-        self.param_patterns(ctx, spec.params, &mut body);
-        if let Some(e) = spec.expr {
-            // `x => expr` returns the expression.
-            let v = match spec.ret {
-                Some(Ty::Void) => {
-                    let v = self.check_expr(ctx, e, None);
-                    body.push(hir::Stmt::Expr(v));
-                    None
-                }
-                Some(t) => Some(self.check_expr_coerce(ctx, e, t)),
-                None => {
-                    let v = self.check_expr(ctx, e, None);
-                    if v.ty == Ty::Void {
+            let parent = std::mem::replace(ctx, child);
+            self.outer.push(parent);
+            let mut body = Vec::new();
+            self.param_patterns(ctx, spec.params, &mut body);
+            if let Some(e) = spec.expr {
+                // `x => expr` returns the expression.
+                let v = match spec.ret {
+                    Some(Ty::Void) => {
+                        let v = self.check_expr(ctx, e, None);
                         body.push(hir::Stmt::Expr(v));
                         None
-                    } else {
-                        Some(v)
                     }
+                    Some(t) => Some(self.check_expr_coerce(ctx, e, t)),
+                    None => {
+                        let v = self.check_expr(ctx, e, None);
+                        if v.ty == Ty::Void {
+                            body.push(hir::Stmt::Expr(v));
+                            None
+                        } else {
+                            Some(v)
+                        }
+                    }
+                };
+                if let Some(v) = &v {
+                    ctx.ret = RetMode::Known(v.ty);
                 }
-            };
-            if let Some(v) = &v {
-                ctx.ret = RetMode::Known(v.ty);
+                body.push(hir::Stmt::Return(v));
+            } else {
+                self.check_stmts(ctx, spec.stmts, &mut body);
             }
-            body.push(hir::Stmt::Return(v));
-        } else {
-            self.check_stmts(ctx, spec.stmts, &mut body);
-        }
-        let child = std::mem::replace(ctx, self.outer.pop().expect("parent context"));
-
-        let ret = match child.ret {
-            RetMode::Known(t) => t,
-            RetMode::Infer(t) => t.unwrap_or(Ty::Void),
+            let child = std::mem::replace(ctx, self.outer.pop().expect("parent context"));
+            match self.finish_ret(&child, &mut body, &spec.name, spec.span) {
+                Ok(ret) => break (child, params, body, ret),
+                Err(ret) => {
+                    // Check again with the widened type.
+                    self.drop_diags(before, Some(spec.span));
+                    ret_mode = RetMode::Known(ret);
+                }
+            }
         };
-        if spec.expr.is_none()
-            && !matches!(ret, Ty::Void | Ty::Error | Ty::Never)
-            && !crate::terminates(&body)
-        {
-            self.error(
-                codes::MISSING_RETURN,
-                format!(
-                    "function `{}` must return a value of type `{ret}` on every path",
-                    spec.name
-                ),
-                spec.span,
-            );
-        }
         let fty = Ty::func(spec.param_tys.clone(), ret);
         let mut locals = child.locals;
         locals[0].ty = fty;

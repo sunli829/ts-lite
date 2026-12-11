@@ -3,7 +3,7 @@
 //! metadata (field names and kinds).
 
 use tsl_bytecode::Program;
-use tsl_mir::ElemKind;
+use tsl_mir::{ElemKind, JsonType, PrimKind};
 use tsl_runtime::{
     array_get, array_len, array_prim, dict_get, num, str_ref, ErrorKind, Heap, Intrinsic, Raw,
     RuntimeError, StrBuilder, Units, ValueKind, NULL, PRIM_REF,
@@ -337,6 +337,69 @@ impl Parser<'_, '_> {
         Ok(out)
     }
 
+    /// A number literal at the position.
+    fn number(&mut self) -> Result<f64, RuntimeError> {
+        let start = self.i;
+        if self.peek() == Some('-') {
+            self.i += 1;
+        }
+        let digits = |p: &mut Self| {
+            let st = p.i;
+            while p.peek().is_some_and(|c| c.is_ascii_digit()) {
+                p.i += 1;
+            }
+            p.i > st
+        };
+        if !digits(self) {
+            return self.fail();
+        }
+        if self.peek() == Some('.') {
+            self.i += 1;
+            if !digits(self) {
+                return self.fail();
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.i += 1;
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.i += 1;
+            }
+            if !digits(self) {
+                return self.fail();
+            }
+        }
+        let x = match self.s.slice(start, self.i) {
+            Units::One(b) => std::str::from_utf8(b).ok().and_then(|t| t.parse().ok()),
+            u => u.to_string_lossy().parse().ok(),
+        };
+        Ok(x.unwrap_or(f64::NAN))
+    }
+
+    /// A property key at the position, compared without decoding when it
+    /// has no escapes: the index of the matching name in `names`, if any.
+    fn key<'n>(
+        &mut self,
+        mut names: impl Iterator<Item = &'n str>,
+    ) -> Result<Option<usize>, RuntimeError> {
+        self.eat('"')?;
+        let start = self.i;
+        while self.i < self.s.len() {
+            match self.s.at(self.i) {
+                0x22 => {
+                    let key = self.s.slice(start, self.i);
+                    self.i += 1;
+                    return Ok(names.position(|n| units_eq(key, n)));
+                }
+                0x5C | 0..=0x1F => break,
+                _ => self.i += 1,
+            }
+        }
+        // Escapes (or an error): decode it.
+        self.i = start - 1;
+        let k = self.string()?;
+        Ok(names.position(|n| units_eq(k.units(), n)))
+    }
+
     fn value(&mut self) -> Result<Raw, RuntimeError> {
         self.ws();
         let Some(c) = self.peek() else {
@@ -426,41 +489,347 @@ impl Parser<'_, '_> {
                 Ok(NULL)
             }
             '-' | '0'..='9' => {
-                let start = self.i;
-                if c == '-' {
-                    self.i += 1;
-                }
-                let digits = |p: &mut Self| {
-                    let st = p.i;
-                    while p.peek().is_some_and(|c| c.is_ascii_digit()) {
-                        p.i += 1;
-                    }
-                    p.i > st
-                };
-                if !digits(self) {
-                    return self.fail();
-                }
-                if self.peek() == Some('.') {
-                    self.i += 1;
-                    if !digits(self) {
-                        return self.fail();
-                    }
-                }
-                if matches!(self.peek(), Some('e' | 'E')) {
-                    self.i += 1;
-                    if matches!(self.peek(), Some('+' | '-')) {
-                        self.i += 1;
-                    }
-                    if !digits(self) {
-                        return self.fail();
-                    }
-                }
-                let text = self.s.slice(start, self.i).to_string_lossy();
-                let x: f64 = text.parse().unwrap_or(f64::NAN);
+                let x = self.number()?;
                 Ok(self.heap.alloc_prim(0, x.to_bits()))
             }
             _ => self.fail(),
         }
+    }
+}
+
+/// Whether `u` holds the UTF-16 encoding of `s`.
+fn units_eq(u: Units<'_>, s: &str) -> bool {
+    let mut n = 0;
+    for (i, c) in s.encode_utf16().enumerate() {
+        if i >= u.len() || u.at(i) != c {
+            return false;
+        }
+        n = i + 1;
+    }
+    n == u.len()
+}
+
+/// The JSON value kind starting with `c`, for messages.
+fn token_kind(c: Option<char>) -> &'static str {
+    match c {
+        Some('{') => "an object",
+        Some('[') => "an array",
+        Some('"') => "a string",
+        Some('t' | 'f') => "a boolean",
+        Some('n') => "null",
+        Some('-' | '0'..='9') => "a number",
+        _ => "invalid JSON",
+    }
+}
+
+fn json_type_name(ty: &JsonType) -> String {
+    match ty {
+        JsonType::Any => "any value".into(),
+        JsonType::Prim(PrimKind::Bool) => "a boolean".into(),
+        JsonType::Prim(_) => "a number".into(),
+        JsonType::Str => "a string".into(),
+        JsonType::OrNullish { inner, null, .. } => {
+            let inner = json_type_name(inner);
+            if *null {
+                format!("{inner} or null")
+            } else {
+                inner
+            }
+        }
+        JsonType::Array { .. } => "an array".into(),
+        JsonType::Object { .. } | JsonType::Enclosing(_) => "an object".into(),
+    }
+}
+
+/// Parses straight into the representation of a static type
+/// (`JSON.parse<T>`, design doc 4.x).
+struct TypedParser<'a, 'h, 'p> {
+    p: Parser<'a, 'h>,
+    prog: &'p Program,
+    /// The object types being parsed, innermost last.
+    objects: Vec<&'p JsonType>,
+    first_class: u32,
+    /// After a type error, the property path to the value, innermost
+    /// first (built as the error propagates).
+    path: Vec<String>,
+    /// Whether a type error (rather than a syntax error) occurred.
+    type_failed: bool,
+}
+
+impl<'p> TypedParser<'_, '_, 'p> {
+    fn mismatch<T>(&mut self, ty: &JsonType) -> Result<T, RuntimeError> {
+        let found = token_kind(self.p.peek());
+        if found == "invalid JSON" {
+            return self.p.fail();
+        }
+        Err(self.type_error(format!("expected {}, got {found}", json_type_name(ty))))
+    }
+
+    fn type_error(&mut self, what: String) -> RuntimeError {
+        self.type_failed = true;
+        RuntimeError::new(ErrorKind::TypeError, what)
+    }
+
+    /// Records path segment `seg` for an error from a nested value.
+    fn at(&mut self, e: RuntimeError, seg: impl FnOnce() -> String) -> RuntimeError {
+        if self.type_failed {
+            self.path.push(seg());
+        }
+        e
+    }
+
+    /// Parses a value of type `ty`: a raw primitive for primitive types,
+    /// a reference otherwise.
+    ///
+    /// # Safety
+    ///
+    /// Class indices in `ty` must be classes of the program.
+    unsafe fn value(&mut self, ty: &'p JsonType) -> Result<Raw, RuntimeError> {
+        if let JsonType::Enclosing(n) = ty {
+            let t = self.objects[self.objects.len() - 1 - *n as usize];
+            // SAFETY: guaranteed by the caller.
+            return unsafe { self.value(t) };
+        }
+        self.p.ws();
+        let c = self.p.peek();
+        match ty {
+            JsonType::Any => self.p.value(),
+            JsonType::Prim(PrimKind::Bool) => {
+                if c == Some('t') && self.p.rest_starts_with("true") {
+                    self.p.i += 4;
+                    Ok(1)
+                } else if c == Some('f') && self.p.rest_starts_with("false") {
+                    self.p.i += 5;
+                    Ok(0)
+                } else {
+                    self.mismatch(ty)
+                }
+            }
+            JsonType::Prim(k) => {
+                if matches!(c, Some('-' | '0'..='9')) {
+                    let x = self.p.number()?;
+                    Ok(crate::dynamic::from_f64(prim_tag(*k), x))
+                } else {
+                    self.mismatch(ty)
+                }
+            }
+            JsonType::Str => {
+                if c == Some('"') {
+                    let s = self.p.string()?;
+                    Ok(self.p.heap.alloc_built(&s))
+                } else {
+                    self.mismatch(ty)
+                }
+            }
+            JsonType::OrNullish { inner, null, .. } => {
+                if *null && c == Some('n') && self.p.rest_starts_with("null") {
+                    self.p.i += 4;
+                    return Ok(NULL);
+                }
+                // SAFETY: guaranteed by the caller.
+                let v = unsafe { self.value(inner)? };
+                Ok(match &**inner {
+                    // Primitives in unions are boxed.
+                    JsonType::Prim(k) => self.p.heap.alloc_prim(prim_tag(*k), v),
+                    _ => v,
+                })
+            }
+            JsonType::Array { elem, kind } => {
+                if c != Some('[') {
+                    return self.mismatch(ty);
+                }
+                self.p.i += 1;
+                let mut items: Vec<Raw> = Vec::new();
+                self.p.ws();
+                if self.p.peek() == Some(']') {
+                    self.p.i += 1;
+                } else {
+                    loop {
+                        // SAFETY: guaranteed by the caller.
+                        let v = unsafe { self.value(elem) };
+                        let n = items.len();
+                        items.push(v.map_err(|e| self.at(e, || format!("[{n}]")))?);
+                        self.p.ws();
+                        match self.p.peek() {
+                            Some(',') => self.p.i += 1,
+                            Some(']') => {
+                                self.p.i += 1;
+                                break;
+                            }
+                            _ => return self.p.fail(),
+                        }
+                    }
+                }
+                let layout = tsl_runtime::ElemLayout {
+                    size: kind.size(),
+                    is_ref: kind.is_ref(),
+                    prim: kind.prim_tag(),
+                };
+                let arr = self.p.heap.alloc_array(layout, items.len() as u32);
+                for (i, v) in items.into_iter().enumerate() {
+                    // SAFETY: `arr` was just allocated with this length.
+                    unsafe { tsl_runtime::array_set(arr, i as i64, v) };
+                }
+                Ok(arr)
+            }
+            JsonType::Enclosing(_) => unreachable!("resolved above"),
+            JsonType::Object { class, fields } => {
+                if c != Some('{') {
+                    return self.mismatch(ty);
+                }
+                self.p.i += 1;
+                self.objects.push(ty);
+                let meta = &self.prog.classes[*class as usize];
+                let obj = self
+                    .p
+                    .heap
+                    .alloc_object(tsl_runtime::GcTypeId(self.first_class + class), meta.size);
+                // Bit `f` of `seen` (or `seen_more[f]` past 64 properties):
+                // property `f` was present.
+                let mut seen = 0u64;
+                let mut seen_more = vec![false; fields.len().saturating_sub(64)];
+                self.p.ws();
+                if self.p.peek() == Some('}') {
+                    self.p.i += 1;
+                } else {
+                    loop {
+                        let found = self.p.key(fields.iter().map(|(n, _)| n.as_str()))?;
+                        self.p.eat(':')?;
+                        match found {
+                            Some(f) => {
+                                let (name, fty) = &fields[f];
+                                // SAFETY: guaranteed by the caller.
+                                let v = unsafe { self.value(fty) };
+                                let v = v.map_err(|e| self.at(e, || format!(".{name}")))?;
+                                // The shape class has the properties in the
+                                // same order.
+                                let (_, off, ek, _) = match meta.fields.get(f) {
+                                    Some(m) if m.0 == *name => m,
+                                    _ => meta
+                                        .fields
+                                        .iter()
+                                        .find(|m| m.0 == *name)
+                                        .expect("shape field"),
+                                };
+                                // SAFETY: the offset is inside the object.
+                                unsafe { write_field(obj, *off, *ek, v) };
+                                if f < 64 {
+                                    seen |= 1 << f;
+                                } else {
+                                    seen_more[f - 64] = true;
+                                }
+                            }
+                            // Unknown properties are ignored.
+                            None => {
+                                self.p.value()?;
+                            }
+                        }
+                        self.p.ws();
+                        match self.p.peek() {
+                            Some(',') => self.p.i += 1,
+                            Some('}') => {
+                                self.p.i += 1;
+                                break;
+                            }
+                            _ => return self.p.fail(),
+                        }
+                    }
+                }
+                for (f, (name, fty)) in fields.iter().enumerate() {
+                    let optional = matches!(
+                        fty,
+                        JsonType::OrNullish {
+                            undefined: true,
+                            ..
+                        }
+                    );
+                    let present = if f < 64 {
+                        seen & (1 << f) != 0
+                    } else {
+                        seen_more[f - 64]
+                    };
+                    if !present && !optional {
+                        return Err(self.type_error(format!("missing property '{name}'")));
+                    }
+                }
+                self.objects.pop();
+                Ok(obj)
+            }
+        }
+    }
+}
+
+fn prim_tag(k: PrimKind) -> u8 {
+    match k {
+        PrimKind::F64 => 0,
+        PrimKind::F32 => 1,
+        PrimKind::I32 => 2,
+        PrimKind::I64 => 3,
+        PrimKind::U8 => 4,
+        PrimKind::Bool => 5,
+    }
+}
+
+/// Writes `v` to a field of representation `kind` at `off`.
+///
+/// # Safety
+///
+/// `obj` must be a live object with such a field at `off`.
+unsafe fn write_field(obj: Raw, off: u32, kind: ElemKind, v: Raw) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let p = (obj as *mut u8).add(off as usize);
+        match kind.size() {
+            1 => *p = v as u8,
+            4 => *(p as *mut u32) = v as u32,
+            _ => *(p as *mut u64) = v,
+        }
+    }
+}
+
+/// `JSON.parse<T>(s)`: parses `s` into the representation of `ty`;
+/// `SyntaxError` for invalid JSON, `TypeError` for a value that does not
+/// have the type.
+///
+/// # Safety
+///
+/// `s` must be a live string; class indices in `ty` must be classes of
+/// `prog`, whose GC type ids start at `first_class`.
+pub(crate) unsafe fn parse_into(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    s: Raw,
+    ty: &JsonType,
+) -> Result<Raw, RuntimeError> {
+    let mut t = TypedParser {
+        p: Parser {
+            s: heap.units(s),
+            i: 0,
+            heap,
+        },
+        prog,
+        objects: Vec::new(),
+        first_class,
+        path: Vec::new(),
+        type_failed: false,
+    };
+    // SAFETY: guaranteed by the caller.
+    let v = match unsafe { t.value(ty) } {
+        Ok(v) => v,
+        Err(mut e) => {
+            if t.type_failed {
+                let path: String = t.path.iter().rev().map(String::as_str).collect();
+                e.message = format!("JSON.parse: {} at ${path}", e.message);
+            }
+            return Err(e);
+        }
+    };
+    t.p.ws();
+    if t.p.i < t.p.s.len() {
+        t.p.fail()
+    } else {
+        Ok(v)
     }
 }
 

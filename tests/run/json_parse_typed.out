@@ -1,0 +1,13 @@
+console.log: 8 2 a 4 null true
+console.log: undefined [ 'x', 'y' ]
+console.log: {"id":7,"items":[{"name":"a","price":1.5},{"name":"b","price":2,"tags":["x","y"]}],"note":null,"paid":true}
+console.log: [ 1, 2.5, -300 ]
+console.log: [ 1, null, 3 ] hi
+console.log: 42
+console.log: TypeError: JSON.parse: expected a number, got a string at $.id
+console.log: TypeError: JSON.parse: expected a string, got a number at $.items[0].name
+console.log: TypeError: JSON.parse: missing property 'note' at $
+console.log: SyntaxError: Unexpected end of JSON input
+console.log: TypeError: JSON.parse: expected an object, got an array at $
+console.log: 1
+console.log: 750

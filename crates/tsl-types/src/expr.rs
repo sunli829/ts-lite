@@ -1,7 +1,7 @@
 //! Expression checking.
 
-use tsl_diagnostics::{codes, Diagnostic, Span};
-use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Place, Ty, UnOp};
+use tsl_diagnostics::{codes, Diagnostic, Severity, Span};
+use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, FuncId, Place, Ty, UnOp};
 use tsl_syntax::ast;
 
 use crate::{
@@ -51,7 +51,7 @@ impl Checker<'_> {
         e: &ast::Expr,
         target: Ty,
     ) -> hir::Expr {
-        if target.members().contains(&Ty::Undefined) {
+        if target.members().contains(&Ty::Undefined) || target.is_dynamic() {
             self.check_maybe_missing(ctx, e, Some(target))
         } else {
             self.check_expr(ctx, e, Some(target))
@@ -1828,6 +1828,8 @@ impl Checker<'_> {
     }
 
     /// `dict[key]` as `T | undefined`.
+    /// `d[key]`: `T | undefined` (as with `noUncheckedIndexedAccess`; a
+    /// value type such as `number` cannot hold `undefined`).
     fn dict_get(&mut self, dict: hir::Expr, key: hir::Expr, value: Ty, span: Span) -> hir::Expr {
         self.perf(codes::PERF_DICT, "dictionary lookup".into(), span, "");
         mk(
@@ -2898,7 +2900,7 @@ impl Checker<'_> {
                     return self.call_value(ctx, value, args, span);
                 }
             }
-            if let Some(e) = self.std_call(ctx, object, property, args, span) {
+            if let Some(e) = self.std_call(ctx, object, property, type_args, args, span) {
                 return e;
             }
             return self.method_call(ctx, object, property, type_args, args, span);
@@ -2931,6 +2933,9 @@ impl Checker<'_> {
             ) => {
                 let value = self.ident(ctx, name);
                 self.call_value(ctx, value, args, span)
+            }
+            Some(Binding::Func(id)) if self.overloads.contains_key(&id) => {
+                self.overload_call(ctx, id, &name.name, args, span)
             }
             Some(Binding::Func(id)) => {
                 if self.funcs[id.0 as usize].ret.is_none() {
@@ -2974,6 +2979,81 @@ impl Checker<'_> {
             }
             None => self.builtin_call(ctx, name, args, span),
         }
+    }
+
+    /// A call of a function with overload signatures: the first signature
+    /// the arguments fit (as in TypeScript), then the implementation
+    /// called with them; its result is converted to the signature's
+    /// return type, checked at run time.
+    fn overload_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        id: FuncId,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let sigs = self.overloads[&id].clone();
+        for sig in &sigs {
+            let literal_mismatch = args.iter().zip(&sig.literals).any(|(a, lits)| {
+                lits.as_ref()
+                    .is_some_and(|vs| self.const_of(ctx, a).is_some_and(|c| !vs.contains(&c)))
+            });
+            if literal_mismatch {
+                continue;
+            }
+            let (params, ret) = (&sig.params, &sig.ret);
+            let mark = self.diags.len();
+            let mut checked = self.check_args(ctx, name, params, args, span);
+            if self
+                .diags
+                .iter()
+                .skip(mark)
+                .any(|d| d.severity == Severity::Error)
+            {
+                self.diags.truncate(mark);
+                continue;
+            }
+            checked.truncate(args.len());
+            if self.funcs[id.0 as usize].ret.is_none() {
+                self.ensure_checked(id, Some(span));
+            }
+            let checked = checked.into_iter().map(Some).collect();
+            let (func, args) = self.finish_call(ctx, name, id, args, checked, span);
+            let impl_ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
+            let call = mk(ExprKind::Call { func, args }, impl_ret, span);
+            if impl_ret == *ret || impl_ret == Ty::Error {
+                return call;
+            }
+            let mark = self.diags.len();
+            let y = self.coerce(call.clone(), *ret);
+            if self.diags.len() == mark {
+                return y;
+            }
+            self.diags.truncate(mark);
+            return self.narrow_checked(call, *ret);
+        }
+        for a in args {
+            let mark = self.diags.len();
+            self.check_expr(ctx, a, None);
+            self.diags.truncate(mark);
+        }
+        let list: Vec<String> = sigs
+            .iter()
+            .map(|o| {
+                let ps: Vec<String> = o.params.iter().map(|t| t.to_string()).collect();
+                format!("`{name}({}): {}`", ps.join(", "), o.ret)
+            })
+            .collect();
+        self.diags.push(
+            Diagnostic::error(
+                codes::TYPE_MISMATCH,
+                format!("no overload of `{name}` matches this call"),
+            )
+            .with_span(span)
+            .with_note(format!("the overloads are {}", list.join(", "))),
+        );
+        error_expr(span)
     }
 
     pub(crate) fn check_args(

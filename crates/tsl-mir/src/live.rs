@@ -89,6 +89,7 @@ impl Inst {
             | TypeOf { dst, .. }
             | ValueEq { dst, .. }
             | CheckedCast { dst, .. }
+            | JsonParse { dst, .. }
             | DynGet { dst, .. }
             | DynObject { dst, .. }
             | DictNew { dst, .. }
@@ -141,6 +142,7 @@ impl Inst {
             | TypeOf { src, .. }
             | CheckNonNull { src }
             | CheckedCast { src, .. }
+            | JsonParse { src, .. }
             | ToError { src, .. } => f(*src),
             Binary { lhs, rhs, .. }
             | Compare { lhs, rhs, .. }

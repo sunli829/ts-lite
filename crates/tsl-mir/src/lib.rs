@@ -150,6 +150,38 @@ pub struct DynSig {
 }
 
 /// The target of a checked conversion from `any`.
+/// What `JsonParse` parses into (see `hir::JsonType`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonType {
+    Any,
+    Prim(PrimKind),
+    Str,
+    OrNullish {
+        inner: Box<JsonType>,
+        null: bool,
+        undefined: bool,
+    },
+    /// An array whose elements have representation `kind`.
+    Array {
+        elem: Box<JsonType>,
+        kind: ElemKind,
+    },
+    /// An object of class `class`; properties by field name.
+    Object {
+        class: u32,
+        fields: Vec<(String, JsonType)>,
+    },
+    /// The `n`th enclosing `Object` (0: the innermost).
+    Enclosing(u32),
+}
+
+impl JsonType {
+    /// Whether values are references (not raw primitives).
+    pub fn is_ref(&self) -> bool {
+        !matches!(self, JsonType::Prim(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum CastTarget {
     /// A primitive (numbers convert between numeric types).
@@ -565,6 +597,14 @@ pub enum Inst {
         src: Var,
         target: u32,
     },
+    /// `JSON.parse<T>`: parses string `src` into
+    /// `Program::json_types[ty]`; fails with a `SyntaxError` or
+    /// `TypeError`.
+    JsonParse {
+        dst: Var,
+        src: Var,
+        ty: u32,
+    },
     /// Property `name` of an `any` value, as `any`; `ic` is the site's
     /// inline cache.
     DynGet {
@@ -763,6 +803,8 @@ pub struct Program {
     pub hosts: Vec<HostSig>,
     /// Targets of `CheckedCast`.
     pub casts: Vec<CastTarget>,
+    /// Types of `JsonParse`.
+    pub json_types: Vec<JsonType>,
     /// Number of inline cache sites (`DynGet` / `DynSet`).
     pub n_ics: u32,
     /// Property names of dynamic object literals.

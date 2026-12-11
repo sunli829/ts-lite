@@ -1544,6 +1544,19 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let eq = unsafe { value_eq(heap, r!(a), r!(b)) };
                 set_bool!(d, eq == equal);
             }
+            Op::JsonParse { d, s, t } => {
+                // SAFETY: `s` holds a live string.
+                let r = unsafe {
+                    json::parse_into(heap, prog, first_class, r!(s), &prog.json_types[t as usize])
+                };
+                match r {
+                    Ok(v) => {
+                        r!(d) = v;
+                        safepoint!();
+                    }
+                    Err(e) => fail!(e),
+                }
+            }
             Op::CheckedCast { d, s, t } => {
                 // SAFETY: `any` registers hold 0 or live objects.
                 let r = unsafe {

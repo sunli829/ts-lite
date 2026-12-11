@@ -581,6 +581,12 @@ pub enum Op {
         s: Reg,
         t: u32,
     },
+    /// Parses string `s` into `Program::json_types[t]`.
+    JsonParse {
+        d: Reg,
+        s: Reg,
+        t: u32,
+    },
     /// Property `strings[name]` of an `any` value (inline cache `ic`).
     DynGet {
         d: Reg,
@@ -806,6 +812,8 @@ pub struct Program {
     pub hosts: Vec<HostSig>,
     /// Targets of `CheckedCast`.
     pub casts: Vec<tsl_mir::CastTarget>,
+    /// Types of `JsonParse`.
+    pub json_types: Vec<tsl_mir::JsonType>,
     /// Property names of dynamic object literals (string indices).
     pub key_lists: Vec<Vec<u32>>,
     /// Number of inline cache sites.

@@ -51,6 +51,31 @@ pub struct ITable {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassId(pub u32);
 
+/// The type `JSON.parse<T>` parses into.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonType {
+    /// Any JSON value, as `any`.
+    Any,
+    /// A number type, `boolean` or `string`.
+    Value(Ty),
+    /// `inner`, or `null` / `undefined` where allowed (a union value).
+    OrNullish {
+        inner: Box<JsonType>,
+        null: bool,
+        undefined: bool,
+    },
+    /// An array with elements of type `elem_ty`.
+    Array { elem: Box<JsonType>, elem_ty: Ty },
+    /// An object of the (anonymous) class `class`, with these properties.
+    Object {
+        class: ClassId,
+        fields: Vec<(String, JsonType)>,
+    },
+    /// The `n`th enclosing `Object` (0: the innermost), for recursive
+    /// types.
+    Enclosing(u32),
+}
+
 /// A class. Fields and virtual-method slots of the parent come first, so
 /// a field index or slot is valid for every subclass.
 #[derive(Debug, Clone)]
@@ -849,6 +874,13 @@ pub enum ExprKind {
     /// time (numbers convert between numeric types); fails with a
     /// `TypeError`.
     CheckedCast(Box<Expr>),
+    /// `JSON.parse<T>(text)`: the text parsed straight into a value of the
+    /// expression's type, checked as it is parsed; fails with a
+    /// `SyntaxError` or `TypeError`.
+    JsonParse {
+        text: Box<Expr>,
+        into: JsonType,
+    },
     /// `object.name` on an `any` value (`null` when there is no such
     /// property).
     DynGet {

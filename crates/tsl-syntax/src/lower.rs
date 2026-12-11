@@ -25,6 +25,8 @@ pub(crate) struct Lowerer {
     local_ns: Option<String>,
     local_count: usize,
     default_exports: Vec<(String, String)>,
+    /// Overload signatures waiting for their implementation, by name.
+    overloads: Vec<(String, OverloadSig)>,
 }
 
 /// `a.b.c` (identifiers only) as the dotted name `"a.b.c"`.
@@ -69,6 +71,21 @@ impl Lowerer {
             local_ns: None,
             local_count: 0,
             default_exports: Vec::new(),
+            overloads: Vec::new(),
+        }
+    }
+
+    /// Reports overload signatures without an implementation.
+    fn unimplemented_overloads(&mut self) {
+        for (name, sig) in std::mem::take(&mut self.overloads) {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::NOT_IMPLEMENTED,
+                    format!("the overload signature of `{name}` has no implementation"),
+                )
+                .with_span(sig.span)
+                .with_help("write the function with a body right after its overload signatures"),
+            );
         }
     }
 
@@ -147,6 +164,7 @@ impl Lowerer {
             *k += front.len();
         }
         items.splice(0..0, front);
+        self.unimplemented_overloads();
         let names = std::mem::take(&mut self.export_names);
         for item in &mut items {
             match item {
@@ -282,7 +300,7 @@ impl Lowerer {
                 }
                 o::ExportDefaultDeclarationKind::TSInterfaceDeclaration(d) => {
                     if let Some(i) = self.interface(d) {
-                        items.push(Item::Interface(i));
+                        items.push(i);
                     }
                 }
                 // `export default name;`
@@ -311,7 +329,7 @@ impl Lowerer {
                 }
                 o::Declaration::TSInterfaceDeclaration(d) => {
                     if let Some(i) = self.interface(d) {
-                        items.push(Item::Interface(i));
+                        items.push(i);
                     }
                 }
                 o::Declaration::TSTypeAliasDeclaration(d) => {
@@ -341,7 +359,7 @@ impl Lowerer {
             }
             o::Statement::TSInterfaceDeclaration(d) => {
                 if let Some(i) = self.interface(d) {
-                    items.push(Item::Interface(i));
+                    items.push(i);
                 }
             }
             o::Statement::TSTypeAliasDeclaration(d) => {
@@ -545,9 +563,53 @@ impl Lowerer {
             return None;
         };
         let Some(body) = &f.body else {
-            self.not_implemented("function overload signatures", f.span);
+            // An overload signature: kept for the implementation that
+            // follows.
+            if !type_params.is_empty() || f.r#async || f.generator {
+                self.not_implemented("generic, `async` or generator overloads", f.span);
+                return None;
+            }
+            let params = self.params(&f.params)?;
+            if let Some(p) = params.iter().find(|p| p.rest || p.default.is_some()) {
+                self.not_implemented(
+                    "rest and default parameters in overload signatures",
+                    p.span.into_oxc(),
+                );
+                return None;
+            }
+            let Some(ret) = &f.return_type else {
+                self.unsupported(
+                    codes::IMPLICIT_ANY,
+                    "an overload signature needs a return type",
+                    "write the return type, e.g. `: void`",
+                    f.span,
+                );
+                return None;
+            };
+            let ret = self.type_expr(&ret.type_annotation)?;
+            let sig = OverloadSig {
+                params,
+                ret,
+                span: self.span(f.span),
+            };
+            self.overloads.push((id.name.to_string(), sig));
             return None;
         };
+        let overloads: Vec<OverloadSig> = {
+            let name = id.name.as_str();
+            let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.overloads)
+                .into_iter()
+                .partition(|(n, _)| n == name);
+            self.overloads = rest;
+            mine.into_iter().map(|(_, s)| s).collect()
+        };
+        if !overloads.is_empty() && (!type_params.is_empty() || f.r#async || f.generator) {
+            self.not_implemented(
+                "overloads of generic, `async` or generator functions",
+                f.span,
+            );
+            return None;
+        }
         let params = self.params(&f.params)?;
         let ret = f
             .return_type
@@ -560,6 +622,7 @@ impl Lowerer {
             type_params,
             params,
             ret,
+            overloads,
             body,
             exported,
             generator: f.generator,
@@ -766,8 +829,30 @@ impl Lowerer {
         Some(out)
     }
 
-    fn interface(&mut self, d: &o::TSInterfaceDeclaration<'_>) -> Option<InterfaceDecl> {
+    /// An interface; one with only an index signature (`interface D {
+    /// [k: string]: T }`) is the type alias `type D = Record<string, T>`.
+    fn interface(&mut self, d: &o::TSInterfaceDeclaration<'_>) -> Option<Item> {
         let type_params = self.type_params(d.type_parameters.as_deref())?;
+        if let ([o::TSSignature::TSIndexSignature(sig)], true) =
+            (d.body.body.as_slice(), d.extends.is_empty())
+        {
+            let key = self.type_expr(&sig.parameter.type_annotation.type_annotation)?;
+            let value = self.type_expr(&sig.type_annotation.type_annotation)?;
+            let span = self.span(d.span);
+            return Some(Item::TypeAlias {
+                name: self.ident(d.id.name.as_str(), d.id.span),
+                type_params,
+                ty: TypeExpr::Generic {
+                    name: Ident {
+                        name: "Record".into(),
+                        span,
+                    },
+                    args: vec![key, value],
+                    span,
+                },
+                span,
+            });
+        }
         let mut extends = Vec::new();
         for h in &d.extends {
             match &h.type_name {
@@ -782,13 +867,13 @@ impl Lowerer {
             }
         }
         let members = self.member_sigs(&d.body.body)?;
-        Some(InterfaceDecl {
+        Some(Item::Interface(InterfaceDecl {
             name: self.ident(d.id.name.as_str(), d.id.span),
             type_params,
             extends,
             members,
             span: self.span(d.span),
-        })
+        }))
     }
 
     fn enum_decl(&mut self, d: &o::TSEnumDeclaration<'_>, exported: bool) -> Option<EnumDecl> {
@@ -958,6 +1043,10 @@ impl Lowerer {
                         params,
                         ret,
                     });
+                }
+                o::TSSignature::TSIndexSignature(sig) => {
+                    self.not_implemented("index signatures together with other members", sig.span);
+                    return None;
                 }
                 other => {
                     self.not_implemented("this kind of member signature", other.span());

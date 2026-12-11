@@ -84,6 +84,7 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         object: &ast::Expr,
         property: &ast::Ident,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> Option<hir::Expr> {
@@ -99,7 +100,7 @@ impl Checker<'_> {
             "Number" => return Some(self.number_call(ctx, name, property, args, span)),
             "String" => return Some(self.string_static(ctx, name, property, args, span)),
             "console" => return Some(self.console(ctx, name, property, args, span)),
-            "JSON" => return Some(self.json(ctx, name, property, args, span)),
+            "JSON" => return Some(self.json(ctx, name, property, type_args, args, span)),
             "Object" => return Some(self.object_static(ctx, name, property, args, span)),
             "performance" if name == "now" && args.is_empty() => {
                 return Some(self.intrinsic(Intrinsic::PerfNow, Vec::new(), Ty::F64, span));
@@ -625,6 +626,7 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         name: &str,
         property: &ast::Ident,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
@@ -672,7 +674,35 @@ impl Checker<'_> {
                 else {
                     return error_expr(span);
                 };
-                self.intrinsic(Intrinsic::JsonParse, args, Ty::Any, span)
+                match type_args {
+                    [] => self.intrinsic(Intrinsic::JsonParse, args, Ty::Any, span),
+                    [t] => {
+                        let ty = self.resolve_type(t);
+                        if ty == Ty::Error {
+                            return error_expr(span);
+                        }
+                        let Some(into) = self.json_type(ty, &mut Vec::new(), t.span()) else {
+                            return error_expr(span);
+                        };
+                        let text = args.into_iter().next().expect("one argument");
+                        mk(
+                            ExprKind::JsonParse {
+                                text: Box::new(text),
+                                into,
+                            },
+                            ty,
+                            span,
+                        )
+                    }
+                    _ => {
+                        self.error(
+                            codes::ARG_COUNT,
+                            "`JSON.parse` takes at most 1 type argument",
+                            span,
+                        );
+                        error_expr(span)
+                    }
+                }
             }
             _ => {
                 self.error(
@@ -682,6 +712,86 @@ impl Checker<'_> {
                 );
                 error_expr(span)
             }
+        }
+    }
+
+    /// What `JSON.parse<T>` parses into for type `ty` (`None` after an
+    /// error): primitives, strings, arrays, object types and interfaces
+    /// without methods, those with `null` / `undefined`, and `any`.
+    /// `outer` holds the object types being built (for recursive types).
+    fn json_type(&mut self, ty: Ty, outer: &mut Vec<Ty>, span: Span) -> Option<hir::JsonType> {
+        let unsupported = |this: &mut Self, why: String| {
+            this.error(
+                codes::NOT_IMPLEMENTED,
+                format!("`JSON.parse<{ty}>` is not supported: {why}"),
+                span,
+            );
+            None
+        };
+        if ty.is_dynamic() {
+            return Some(hir::JsonType::Any);
+        }
+        if ty.is_nullable() {
+            let inner = ty.non_null();
+            if inner == Ty::Never {
+                return unsupported(self, "no non-null type".into());
+            }
+            let members = ty.members();
+            let inner = self.json_type(inner, outer, span)?;
+            return Some(hir::JsonType::OrNullish {
+                inner: Box::new(inner),
+                null: members.contains(&Ty::Null),
+                undefined: members.contains(&Ty::Undefined),
+            });
+        }
+        match ty.kind() {
+            hir::TyKind::F64
+            | hir::TyKind::F32
+            | hir::TyKind::I32
+            | hir::TyKind::I64
+            | hir::TyKind::U8
+            | hir::TyKind::Bool
+            | hir::TyKind::Str => Some(hir::JsonType::Value(ty)),
+            hir::TyKind::Array(elem) => {
+                let e = self.json_type(elem, outer, span)?;
+                Some(hir::JsonType::Array {
+                    elem: Box::new(e),
+                    elem_ty: elem,
+                })
+            }
+            hir::TyKind::Object(_) | hir::TyKind::Interface(_) => {
+                if let Some(i) = outer.iter().position(|t| *t == ty) {
+                    return Some(hir::JsonType::Enclosing((outer.len() - 1 - i) as u32));
+                }
+                let members = self.members_of(ty)?;
+                if let Some((m, ..)) = members.methods.first() {
+                    return unsupported(self, format!("`{ty}` has method `{m}`"));
+                }
+                outer.push(ty);
+                let mut fields = Vec::new();
+                for (name, fty, _) in &members.fields {
+                    let f = self.json_type(*fty, outer, span);
+                    fields.push((name.clone(), f?));
+                }
+                outer.pop();
+                let shape = Ty::object(
+                    members
+                        .fields
+                        .iter()
+                        .map(|(n, t, _)| (n.clone(), *t))
+                        .collect(),
+                );
+                let order: Vec<String> = members.fields.iter().map(|f| f.0.clone()).collect();
+                let class = self.shape_class(shape, &order);
+                Some(hir::JsonType::Object {
+                    class: hir::ClassId(class as u32),
+                    fields,
+                })
+            }
+            _ => unsupported(
+                self,
+                "only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) can be parsed into".into(),
+            ),
         }
     }
 

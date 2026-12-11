@@ -114,12 +114,24 @@ pub struct FnDecl {
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
+    /// Overload signatures written before the implementation (`function
+    /// f(x: number): number;`); callers see these instead of the
+    /// implementation's own signature.
+    pub overloads: Vec<OverloadSig>,
     pub body: Block,
     pub exported: bool,
     /// `function*`: `ret` is `Generator<T>`.
     pub generator: bool,
     /// `async function`: `ret` is `Promise<T>`.
     pub is_async: bool,
+    pub span: Span,
+}
+
+/// An overload signature of a function.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverloadSig {
+    pub params: Vec<Param>,
+    pub ret: TypeExpr,
     pub span: Span,
 }
 

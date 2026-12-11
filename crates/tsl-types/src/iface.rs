@@ -595,7 +595,7 @@ impl Checker<'_> {
     /// that type, as written), so that `JSON.stringify`, `Object.keys`,
     /// `for...in` and `console.log` list them in source order as in
     /// JavaScript; the type itself keeps its properties sorted.
-    fn shape_class(&mut self, shape: Ty, order: &[String]) -> usize {
+    pub(crate) fn shape_class(&mut self, shape: Ty, order: &[String]) -> usize {
         if let Some(&c) = self.shape_classes.get(&shape) {
             return c;
         }
@@ -775,6 +775,15 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
+        // `Record<string, T> | undefined` (an optional property): the
+        // dictionary type.
+        let expected = expected.map(|t| {
+            if t.non_null().dict_value().is_some() {
+                t.non_null()
+            } else {
+                t
+            }
+        });
         if let Some(v) = expected.and_then(|t| t.dict_value()) {
             let mut out: Vec<(String, hir::Expr)> = Vec::new();
             for (k, e) in props {

@@ -807,6 +807,23 @@ unsafe extern "C" fn checked_cast(ctx: *mut VmCtx, v: u64, t: u32) -> u64 {
     }
 }
 
+unsafe extern "C" fn json_parse(ctx: *mut VmCtx, s: u64, t: u32) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let ty = &e.prog.json_types[t as usize];
+        match crate::json::parse_into(e.heap, e.prog, e.first_class, s, ty) {
+            Ok(r) => {
+                safepoint(ctx, if ty.is_ref() { r } else { 0 });
+                r
+            }
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn dyn_get(ctx: *mut VmCtx, obj: u64, name: u32, ic: u32) -> u64 {
     unsafe {
         let e = env(ctx);
@@ -1199,6 +1216,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::Throw => throw as *const u8,
                 Helper::Tick => tick as *const u8,
                 Helper::CheckedCast => checked_cast as *const u8,
+                Helper::JsonParse => json_parse as *const u8,
                 Helper::DynGet => dyn_get as *const u8,
                 Helper::DynAdd => dyn_add as *const u8,
                 Helper::DynCall => dyn_call_h as *const u8,

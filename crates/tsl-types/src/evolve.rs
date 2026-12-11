@@ -103,13 +103,19 @@ impl Checker<'_> {
             g.maybe_unset = unset;
         }
         self.temps = temps;
-        // Errors inside the statements are reported by the second pass;
-        // others (in generic instances created by the probe) stay.
+        // Errors inside the statements are reported by the second pass.
+        self.drop_diags(before, probed);
+    }
+
+    /// Drops the diagnostics added since `before` that are inside `range`
+    /// (those of a first pass whose code is checked again); others (in
+    /// generic instances it created) stay.
+    pub(crate) fn drop_diags(&mut self, before: usize, range: Option<Span>) {
         let mut i = 0;
         self.diags.retain(|d| {
             i += 1;
             i <= before
-                || match (d.span, probed) {
+                || match (d.span, range) {
                     (Some(s), Some(r)) => s.file != r.file || s.end <= r.start || s.start >= r.end,
                     _ => true,
                 }

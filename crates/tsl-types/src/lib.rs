@@ -317,6 +317,16 @@ struct FuncInfo {
     type_args: Vec<(String, Ty)>,
 }
 
+/// An overload signature of a function.
+#[derive(Clone)]
+struct Overload {
+    params: Vec<Ty>,
+    /// The values of parameters of literal types (`kind: "a" | "b"`),
+    /// which select the signature for literal arguments.
+    literals: Vec<Option<Vec<hir::Const>>>,
+    ret: Ty,
+}
+
 struct GlobalInfo {
     name: String,
     ty: Option<Ty>,
@@ -343,6 +353,8 @@ struct Checker<'a> {
     used_ifaces: Vec<Ty>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
+    /// The overload signatures of functions that have them.
+    overloads: HashMap<FuncId, Vec<Overload>>,
     /// Contexts of the functions enclosing the closure being checked.
     outer: Vec<FnCtx>,
     /// Adapters that make top-level and host functions usable as values.
@@ -459,6 +471,9 @@ struct FnCtx {
     evolving: Vec<(evolve::Slot, Span)>,
     /// Element types learned by probes, by initializer span.
     evolved: HashMap<Span, Ty>,
+    /// With an inferred return type: a `return` widened it (see
+    /// `inferred_ret`).
+    ret_widened: bool,
 }
 
 impl FnCtx {
@@ -490,6 +505,7 @@ impl FnCtx {
             probing: false,
             evolving: Vec::new(),
             evolved: HashMap::new(),
+            ret_widened: false,
         }
     }
 
@@ -517,6 +533,7 @@ impl<'a> Checker<'a> {
             resolving_aliases: Vec::new(),
             used_ifaces: Vec::new(),
             shape_classes: HashMap::new(),
+            overloads: HashMap::new(),
             outer: Vec::new(),
             adapters: HashMap::new(),
             type_env: Vec::new(),
@@ -768,6 +785,22 @@ impl<'a> Checker<'a> {
                     let params = self.param_list_types(&f.params);
                     let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
                     let id = FuncId(self.funcs.len() as u32);
+                    if !f.overloads.is_empty() {
+                        let sigs = f
+                            .overloads
+                            .iter()
+                            .map(|o| Overload {
+                                params: self.param_list_types(&o.params),
+                                literals: o
+                                    .params
+                                    .iter()
+                                    .map(|p| p.ty.as_ref().and_then(typeops::literal_values))
+                                    .collect(),
+                                ret: self.resolve_type(&o.ret),
+                            })
+                            .collect();
+                        self.overloads.insert(id, sigs);
+                    }
                     self.funcs.push(FuncInfo {
                         name: f.name.name.clone(),
                         source: FuncSource::Function(index),
@@ -1394,6 +1427,39 @@ impl<'a> Checker<'a> {
                 };
             }
         }
+        // Cases for every member of a discriminated union, without a
+        // `default`: as in TypeScript, the end of the switch is not reached
+        // unless a clause leaves it (it throws, for a value that does not
+        // have its declared type).
+        if entry == n {
+            if let Some((_, ty, prop)) = &disc_path {
+                let tests: Vec<Option<hir::Const>> = cases
+                    .iter()
+                    .map(|c| c.test.as_ref().and_then(|t| self.const_of(ctx, t)))
+                    .collect();
+                let exhaustive = ty.members().iter().all(|m| {
+                    self.discriminants
+                        .get(&(*m, prop.clone()))
+                        .is_some_and(|vs| vs.iter().all(|v| tests.contains(&Some(v.clone()))))
+                });
+                if exhaustive {
+                    let fail = ast::Stmt {
+                        kind: ast::StmtKind::Throw(e(ast::ExprKind::New {
+                            class: ast::Ident {
+                                name: "TypeError".into(),
+                                span,
+                            },
+                            type_args: Vec::new(),
+                            args: vec![e(ast::ExprKind::Str(format!(
+                                "no case of the switch matches `{prop}` (the value does not have                                  its declared type)"
+                            )))],
+                        })),
+                        span,
+                    };
+                    self.check_stmt(ctx, &fail, &mut body);
+                }
+            }
+        }
         ctx.scopes.pop();
         ctx.labels.retain(|l| l.id != label);
         out.push(hir::Stmt::Labeled { label, body });
@@ -1540,52 +1606,49 @@ impl<'a> Checker<'a> {
         };
         let _ = fret;
         self.check_param_order(fparams);
-        let ret_mode = match self.funcs[id.0 as usize].ret {
+        let mut ret_mode = match self.funcs[id.0 as usize].ret {
             Some(t) => RetMode::Known(t),
             None => RetMode::Infer(None),
         };
-        let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
-        ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
-        let mut params: Vec<LocalId> = if this_class.is_some() {
-            vec![LocalId(0)]
-        } else {
-            Vec::new()
-        };
         let display_name = self.funcs[id.0 as usize].name.clone();
-        for (p, &ty) in fparams
-            .iter()
-            .zip(&self.funcs[id.0 as usize].params.clone())
-        {
-            let local = ctx.add_local(&p.name.name, ty);
-            params.push(local);
-            self.declare_local(
-                &mut ctx,
-                &p.name,
-                Binding::Local {
-                    id: local,
-                    mutable: true,
-                },
-            );
-        }
-        let mut body = Vec::new();
-        ctx.scopes.push(HashMap::new());
-        ctx.var_scope = ctx.scopes.len() - 1;
-        self.param_patterns(&mut ctx, fparams, &mut body);
-        self.check_stmts(&mut ctx, &fbody.stmts, &mut body);
-        let ret = match ctx.ret {
-            RetMode::Known(t) => t,
-            RetMode::Infer(t) => t.unwrap_or(Ty::Void),
+        let before = self.diags.len();
+        let (ctx, params, body, ret) = loop {
+            let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
+            ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
+            let mut params: Vec<LocalId> = if this_class.is_some() {
+                vec![LocalId(0)]
+            } else {
+                Vec::new()
+            };
+            for (p, &ty) in fparams
+                .iter()
+                .zip(&self.funcs[id.0 as usize].params.clone())
+            {
+                let local = ctx.add_local(&p.name.name, ty);
+                params.push(local);
+                self.declare_local(
+                    &mut ctx,
+                    &p.name,
+                    Binding::Local {
+                        id: local,
+                        mutable: true,
+                    },
+                );
+            }
+            let mut body = Vec::new();
+            ctx.scopes.push(HashMap::new());
+            ctx.var_scope = ctx.scopes.len() - 1;
+            self.param_patterns(&mut ctx, fparams, &mut body);
+            self.check_stmts(&mut ctx, &fbody.stmts, &mut body);
+            match self.finish_ret(&ctx, &mut body, &fname.name, fname.span) {
+                Ok(ret) => break (ctx, params, body, ret),
+                Err(ret) => {
+                    // Check again with the widened type.
+                    self.drop_diags(before, Some(fspan));
+                    ret_mode = RetMode::Known(ret);
+                }
+            }
         };
-        if !matches!(ret, Ty::Void | Ty::Error | Ty::Never) && !terminates(&body) {
-            self.error(
-                codes::MISSING_RETURN,
-                format!(
-                    "function `{}` must return a value of type `{ret}` on every path",
-                    fname.name
-                ),
-                fname.span,
-            );
-        }
         let info = &mut self.funcs[id.0 as usize];
         info.ret = Some(ret);
         info.state = CheckState::Done;
@@ -2463,6 +2526,59 @@ impl<'a> Checker<'a> {
         self.error(codes::BAD_JUMP, msg, span);
     }
 
+    /// With an inferred return type: a `return` of type `t` where `prev`
+    /// was inferred so far.
+    fn widen_ret(&mut self, ctx: &mut FnCtx, prev: Ty, t: Ty) {
+        let new = typeops::common_type(prev, t);
+        if new != prev {
+            ctx.ret = RetMode::Infer(Some(new));
+            ctx.ret_widened = true;
+        }
+    }
+
+    /// The return type after checking a body: `Ok` when the body is done,
+    /// `Err` with the type to check it again with, when an inferred type
+    /// was widened (returns of different types, or a path that returns
+    /// nothing: `T | undefined`, as in TypeScript). A known type that
+    /// includes `undefined` may be left without a `return`.
+    fn finish_ret(
+        &mut self,
+        ctx: &FnCtx,
+        body: &mut Vec<hir::Stmt>,
+        name: &str,
+        span: Span,
+    ) -> Result<Ty, Ty> {
+        let (ret, inferred) = match ctx.ret {
+            RetMode::Known(t) => (t, false),
+            RetMode::Infer(t) => (t.unwrap_or(Ty::Void), true),
+        };
+        let open = !matches!(ret, Ty::Void | Ty::Error | Ty::Never) && !terminates(body);
+        if inferred && (ctx.ret_widened || open) {
+            return Err(if open {
+                typeops::common_type(ret, Ty::Undefined)
+            } else {
+                ret
+            });
+        }
+        if open {
+            if ret.members().contains(&Ty::Undefined) {
+                let u = hir::Expr {
+                    kind: ExprKind::Const(hir::Const::Undefined),
+                    ty: Ty::Undefined,
+                    span,
+                };
+                body.push(hir::Stmt::Return(Some(self.coerce(u, ret))));
+            } else {
+                self.error(
+                    codes::MISSING_RETURN,
+                    format!("function `{name}` must return a value of type `{ret}` on every path"),
+                    span,
+                );
+            }
+        }
+        Ok(ret)
+    }
+
     fn check_return(
         &mut self,
         ctx: &mut FnCtx,
@@ -2495,6 +2611,15 @@ impl<'a> Checker<'a> {
                 let e = self.check_expr_coerce(ctx, v, t);
                 out.push(hir::Stmt::Return(Some(e)));
             }
+            (RetMode::Known(t), None) if t.members().contains(&Ty::Undefined) => {
+                let t = *t;
+                let u = hir::Expr {
+                    kind: ExprKind::Const(hir::Const::Undefined),
+                    ty: Ty::Undefined,
+                    span,
+                };
+                out.push(hir::Stmt::Return(Some(self.coerce(u, t))));
+            }
             (RetMode::Known(t), None) => {
                 if !matches!(*t, Ty::Void | Ty::Error) {
                     let t = *t;
@@ -2507,10 +2632,29 @@ impl<'a> Checker<'a> {
                 out.push(hir::Stmt::Return(None));
             }
             (RetMode::Infer(prev), Some(v)) => {
-                let e = match prev {
+                let e = match *prev {
+                    Some(Ty::Void) => {
+                        // `return;` before: `T | undefined`.
+                        let e = self.check_expr(ctx, v, None);
+                        if !matches!(e.ty, Ty::Void | Ty::Error) {
+                            self.widen_ret(ctx, Ty::Undefined, e.ty);
+                        }
+                        e
+                    }
                     Some(t) => {
-                        let t = *t;
-                        self.check_expr_coerce(ctx, v, t)
+                        let e = self.check_expr_for(ctx, v, t);
+                        let mark = self.diags.len();
+                        let y = self.coerce(e.clone(), t);
+                        if self.diags.len() == mark || e.ty == Ty::Void {
+                            y
+                        } else {
+                            // Another type: the return type is the
+                            // common type (checked again, see
+                            // `finish_ret`).
+                            self.diags.truncate(mark);
+                            self.widen_ret(ctx, t, e.ty);
+                            e
+                        }
                     }
                     None => {
                         let e = self.check_expr(ctx, v, None);
@@ -2526,17 +2670,10 @@ impl<'a> Checker<'a> {
                 }
             }
             (RetMode::Infer(prev), None) => {
-                match prev {
+                match *prev {
                     None => ctx.ret = RetMode::Infer(Some(Ty::Void)),
-                    Some(Ty::Void) => {}
-                    Some(t) => {
-                        let t = *t;
-                        self.error(
-                            codes::TYPE_MISMATCH,
-                            format!("a value of type `{t}` must be returned"),
-                            span,
-                        );
-                    }
+                    Some(Ty::Void | Ty::Error) => {}
+                    Some(t) => self.widen_ret(ctx, t, Ty::Undefined),
                 }
                 out.push(hir::Stmt::Return(None));
             }
