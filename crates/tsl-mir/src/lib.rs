@@ -373,6 +373,13 @@ pub enum Inst {
         string: Var,
         index: Var,
     },
+    /// `s.charCodeAt(index)` (an `F64` index; result `F64`): the code
+    /// unit, NaN out of range.
+    StrCodeUnit {
+        dst: Var,
+        string: Var,
+        index: Var,
+    },
     /// The code point at unit `index` of a string, as a string.
     StrCharAt {
         dst: Var,

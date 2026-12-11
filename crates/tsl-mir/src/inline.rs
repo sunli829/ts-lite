@@ -318,6 +318,11 @@ fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
             *dst = m(*dst);
             *string = m(*string);
         }
+        Inst::StrCodeUnit { dst, string, index } => {
+            *dst = m(*dst);
+            *string = m(*string);
+            *index = m(*index);
+        }
         Inst::ArrayLen { dst, array } => {
             *dst = m(*dst);
             *array = m(*array);
@@ -430,6 +435,7 @@ fn safe(f: &Function, inst: &Inst, body: &[Inst]) -> bool {
         | Inst::GlobalGet { .. }
         | Inst::GlobalSet { .. }
         | Inst::StrLen { .. }
+        | Inst::StrCodeUnit { .. }
         | Inst::ArrayLen { .. }
         | Inst::FieldSet { .. }
         | Inst::CaptureGet { .. }

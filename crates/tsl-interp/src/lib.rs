@@ -585,6 +585,7 @@ impl Machine {
             ics: heap.ics_ptr(),
             dyn_ty: heap.dyn_type_id(),
             prim_box: heap.prim_box_base(),
+            unit_strings: heap.unit_strings_ptr(),
             ..VmCtx::default()
         };
         Self {
@@ -1263,6 +1264,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 }
                 Err(e) => fail!(e),
             },
+            Op::StrCodeUnit { d, s, i } => {
+                set_f64!(d, unsafe { heap.char_code_at(r!(s), f64_!(i)) })
+            }
             Op::StrCharAt { d, s, i } => match unsafe { heap.code_point_string(r!(s), i32_!(i)) } {
                 Ok(c) => {
                     r!(d) = c;

@@ -86,6 +86,8 @@ pub struct VmCtx {
     pub segs: *mut usize,
     pub segs_top: u32,
     pub segs_cap: u32,
+    /// The heap's shared one-unit strings ([`crate::Heap::unit_strings_ptr`]).
+    pub unit_strings: *const u64,
 }
 
 impl Default for VmCtx {
@@ -124,6 +126,7 @@ impl Default for VmCtx {
             segs: std::ptr::null_mut(),
             segs_top: 0,
             segs_cap: 0,
+            unit_strings: std::ptr::null(),
         }
     }
 }
@@ -157,6 +160,7 @@ pub mod ctx_offset {
     pub const DYN_TY: i32 = 160;
     pub const PRIM_BOX: i32 = 164;
     pub const EXIT_FP: i32 = 168;
+    pub const UNIT_STRINGS: i32 = 192;
 
     use std::mem::offset_of;
 
@@ -189,6 +193,7 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, dyn_ty) == DYN_TY as usize);
         assert!(offset_of!(VmCtx, prim_box) == PRIM_BOX as usize);
         assert!(offset_of!(VmCtx, exit_fp) == EXIT_FP as usize);
+        assert!(offset_of!(VmCtx, unit_strings) == UNIT_STRINGS as usize);
     };
 }
 
@@ -265,6 +270,9 @@ helpers! {
     StrToF64 = "tsl_str_to_f64"(Ptr) -> F64;
     /// Comparison by code units: -1, 0 or 1. Does not take the context.
     StrCmp = "tsl_str_cmp"(Ptr, Ptr) -> I32;
+    /// `s.charCodeAt(index)`: `(ctx, s, index) -> unit or NaN`; never
+    /// fails, allocates only to flatten (never collects).
+    StrCodeUnit = "tsl_str_code_unit"(Ptr, Ptr, F64) -> F64;
     /// The code point at a unit index, as a string, and its length in
     /// units: `(ctx, s, index)`; fail out of range.
     StrCharAt = "tsl_str_char_at"(Ptr, Ptr, I32) -> Ptr;

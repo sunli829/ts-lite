@@ -24,7 +24,10 @@ use tsl_mir::{
     self as mir, BinOp, CmpOp, Const, ConvOp, ElemKind, Inst, MTy, PrimKind, Terminator, TypeTest,
     UnOp,
 };
-use tsl_runtime::native::{ctx_offset, fail, pending, type_test as tt, Helper};
+use tsl_runtime::{
+    native::{ctx_offset, fail, pending, type_test as tt, Helper},
+    string,
+};
 
 use crate::{clif_ty, sig_code, Helpers};
 
@@ -572,6 +575,88 @@ impl Ctx<'_, '_> {
         self.b.ins().iadd(buf, off)
     }
 
+    /// `a === b` on strings (an `I8`): decided inline when they are the
+    /// same object, differ in length, or are both one-byte strings of one
+    /// unit (which are always the shared ones); otherwise by the runtime.
+    fn str_equal(&mut self, a: Value, b: Value) -> Value {
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I8);
+        let yes = self.b.ins().iconst(types::I8, 1);
+        let no = self.b.ins().iconst(types::I8, 0);
+        let lengths = self.b.create_block();
+        let units = self.b.create_block();
+        let slow = self.b.create_block();
+
+        let same = self.b.ins().icmp(IntCC::Equal, a, b);
+        self.b
+            .ins()
+            .brif(same, join, &[BlockArg::Value(yes)], lengths, NO_ARGS);
+
+        self.b.switch_to_block(lengths);
+        let la = self.b.ins().load(types::I32, mem(), a, AUX);
+        let lb = self.b.ins().load(types::I32, mem(), b, AUX);
+        let differ = self.b.ins().icmp(IntCC::NotEqual, la, lb);
+        self.b
+            .ins()
+            .brif(differ, join, &[BlockArg::Value(no)], units, NO_ARGS);
+
+        self.b.switch_to_block(units);
+        let ta = self.b.ins().load(types::I32, mem(), a, 0);
+        let tb = self.b.ins().load(types::I32, mem(), b, 0);
+        let one_unit = self.b.ins().icmp_imm_s(IntCC::Equal, la, 1);
+        let one_byte = string::STR_ONE_TY as i64;
+        let a_one = self.b.ins().icmp_imm_s(IntCC::Equal, ta, one_byte);
+        let b_one = self.b.ins().icmp_imm_s(IntCC::Equal, tb, one_byte);
+        let both = self.b.ins().band(a_one, b_one);
+        let shared = self.b.ins().band(one_unit, both);
+        self.b
+            .ins()
+            .brif(shared, join, &[BlockArg::Value(no)], slow, NO_ARGS);
+
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        let ord = self.rt1(Helper::StrCmp, &[a, b]);
+        let eq = self.b.ins().icmp_imm_s(IntCC::Equal, ord, 0);
+        self.b.ins().jump(join, &[BlockArg::Value(eq)]);
+
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// A string index as an `I32` and as an `F64` (for the runtime). An
+    /// `F64` index that is not an `I32` integer becomes -1 (out of
+    /// bounds), leaving the error to the runtime.
+    fn int_index(&mut self, x: Value, is_f64: bool) -> (Value, Value) {
+        if !is_f64 {
+            let xf = self.b.ins().fcvt_from_sint(types::F64, x);
+            return (x, xf);
+        }
+        let i = self.b.ins().fcvt_to_sint_sat(types::I32, x);
+        let back = self.b.ins().fcvt_from_sint(types::F64, i);
+        let exact = self.b.ins().fcmp(FloatCC::Equal, back, x);
+        let invalid = self.i32c(-1);
+        (self.b.ins().select(exact, i, invalid), x)
+    }
+
+    /// The unit at `index` (an `I32`) of a one-byte sequential string, as
+    /// an `I32`; branches to `slow` unless `s` is one and `index` is in
+    /// bounds.
+    fn one_byte_unit(&mut self, s: Value, index: Value, slow: ir::Block) -> Value {
+        let tid = self.b.ins().load(types::I32, mem(), s, 0);
+        let one = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::Equal, tid, string::STR_ONE_TY as i64);
+        let oob = self.out_of_bounds(s, index);
+        let ok = self.b.ins().band_not(one, oob);
+        let fast = self.b.create_block();
+        self.b.ins().brif(ok, fast, NO_ARGS, slow, NO_ARGS);
+        self.b.switch_to_block(fast);
+        let wide = self.b.ins().uextend(types::I64, index);
+        let at = self.b.ins().iadd(s, wide);
+        self.b.ins().uload8(types::I32, mem(), at, BODY)
+    }
+
     /// Whether `index` (an `I32`) is outside `0..length` of a string or
     /// array.
     fn out_of_bounds(&mut self, obj: Value, index: Value) -> Value {
@@ -946,13 +1031,50 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             c.set(*dst, len);
         }
         Inst::StrIndex { dst, string, index } => {
+            // Inline for a one-byte string: the shared string of the unit.
             let s = c.get(*string);
-            let mut i = c.get(*index);
-            if c.ty(*index) != MTy::F64 {
-                i = c.b.ins().fcvt_from_sint(types::F64, i);
-            }
-            let r = c.rt1(Helper::StrIndex, &[ctx, s, i]);
+            let x = c.get(*index);
+            let slow = c.b.create_block();
+            let join = c.b.create_block();
+            c.b.append_block_param(join, types::I64);
+            let (i, xf) = c.int_index(x, c.ty(*index) == MTy::F64);
+            let unit = c.one_byte_unit(s, i, slow);
+            let table =
+                c.b.ins()
+                    .load(types::I64, mem(), ctx, ctx_offset::UNIT_STRINGS);
+            let wide = c.b.ins().uextend(types::I64, unit);
+            let off = c.b.ins().ishl_imm_u(wide, 3);
+            let at = c.b.ins().iadd(table, off);
+            let r = c.b.ins().load(types::I64, mem(), at, 0);
+            c.b.ins().jump(join, &[BlockArg::Value(r)]);
+
+            c.b.set_cold_block(slow);
+            c.b.switch_to_block(slow);
+            let r = c.rt1(Helper::StrIndex, &[ctx, s, xf]);
             c.check_pending();
+            c.b.ins().jump(join, &[BlockArg::Value(r)]);
+            c.b.switch_to_block(join);
+            let r = c.b.block_params(join)[0];
+            c.set(*dst, r);
+        }
+        Inst::StrCodeUnit { dst, string, index } => {
+            // Inline for a one-byte string and an integer index in bounds.
+            let s = c.get(*string);
+            let x = c.get(*index);
+            let slow = c.b.create_block();
+            let join = c.b.create_block();
+            c.b.append_block_param(join, types::F64);
+            let (i, _) = c.int_index(x, true);
+            let unit = c.one_byte_unit(s, i, slow);
+            let r = c.b.ins().fcvt_from_uint(types::F64, unit);
+            c.b.ins().jump(join, &[BlockArg::Value(r)]);
+
+            c.b.set_cold_block(slow);
+            c.b.switch_to_block(slow);
+            let r = c.rt1(Helper::StrCodeUnit, &[ctx, s, x]);
+            c.b.ins().jump(join, &[BlockArg::Value(r)]);
+            c.b.switch_to_block(join);
+            let r = c.b.block_params(join)[0];
             c.set(*dst, r);
         }
         Inst::StrCharAt { dst, string, index } => {
@@ -1489,6 +1611,14 @@ fn compare(c: &mut Ctx<'_, '_>, op: CmpOp, ty: MTy, a: Value, b: Value) -> Value
             };
             c.b.ins().fcmp(cc, a, b)
         }
+        MTy::Str if matches!(op, CmpOp::Eq | CmpOp::Ne) => {
+            let eq = c.str_equal(a, b);
+            if op == CmpOp::Eq {
+                eq
+            } else {
+                c.b.ins().bxor_imm_u(eq, 1)
+            }
+        }
         MTy::Str => {
             let ord = c.rt1(Helper::StrCmp, &[a, b]);
             c.b.ins().icmp_imm_s(int_cc, ord, 0)
@@ -1718,6 +1848,7 @@ fn helper_may_collect(h: Helper) -> bool {
     !matches!(
         h,
         Helper::StrCmp
+            | Helper::StrCodeUnit
             | Helper::Fail
             | Helper::ArrayIndexFail
             | Helper::Tick
@@ -1748,6 +1879,7 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
         | Inst::GlobalGet { .. }
         | Inst::GlobalSet { .. }
         | Inst::StrLen { .. }
+        | Inst::StrCodeUnit { .. }
         | Inst::ArrayLen { .. }
         | Inst::ArrayGet { .. }
         | Inst::FieldGet { .. }

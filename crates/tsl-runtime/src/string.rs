@@ -218,6 +218,7 @@ impl StrBuilder {
         }
     }
 
+    #[inline]
     pub fn push_units(&mut self, u: Units<'_>) {
         match (u, &mut self.two) {
             (Units::One(b), None) => self.one.extend_from_slice(b),
@@ -232,8 +233,8 @@ impl StrBuilder {
         }
     }
 
-    /// Appends one-byte units written by `f` (number text, ...).
-    pub fn push_bytes_with(&mut self, f: impl FnOnce(&mut Vec<u8>)) {
+    /// Appends ASCII text written by `f` (number text, ...).
+    pub fn push_ascii_with(&mut self, f: impl FnOnce(&mut Vec<u8>)) {
         match &mut self.two {
             None => f(&mut self.one),
             Some(t) => {
@@ -242,6 +243,11 @@ impl StrBuilder {
                 t.extend(b.iter().map(|&c| c as u16));
             }
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.one.clear();
+        self.two = None;
     }
 
     /// Appends ASCII or other text.
@@ -270,11 +276,6 @@ impl StrBuilder {
             Some(t) => Units::Two(t),
             None => Units::One(&self.one),
         }
-    }
-
-    pub fn clear(&mut self) {
-        self.one.clear();
-        self.two = None;
     }
 }
 
@@ -320,42 +321,79 @@ unsafe fn ref_at(raw: Raw, off: usize) -> Raw {
 pub unsafe fn flat_units<'a>(raw: Raw) -> Option<Units<'a>> {
     // SAFETY: guaranteed by the caller.
     unsafe {
+        if type_of(raw) == STR_ONE_TY {
+            Some(seq_units(raw))
+        } else {
+            other_units(raw)
+        }
+    }
+}
+
+/// [`flat_units`] of a string that is not a one-byte sequential string.
+///
+/// # Safety
+///
+/// As for [`flat_units`].
+unsafe fn other_units<'a>(raw: Raw) -> Option<Units<'a>> {
+    // SAFETY: guaranteed by the caller; the parent of a slice and the flat
+    // string of a flattened cons are sequential.
+    unsafe {
+        match type_of(raw) {
+            STR_TWO_TY => Some(seq_units(raw)),
+            STR_SLICE_TY => {
+                let off = *((raw as *const u8).add(SLICE_OFFSET) as *const u32) as usize;
+                Some(seq_units(ref_at(raw, SLICE_PARENT)).slice(off, off + str_len(raw)))
+            }
+            _ if ref_at(raw, CONS_SECOND) == 0 => Some(seq_units(ref_at(raw, CONS_FIRST))),
+            _ => None,
+        }
+    }
+}
+
+/// The units of a sequential string.
+///
+/// # Safety
+///
+/// As for [`flat_units`], and `raw` must be sequential.
+#[inline]
+unsafe fn seq_units<'a>(raw: Raw) -> Units<'a> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
         let len = str_len(raw);
-        let t = type_of(raw);
-        if t == STR_ONE_TY {
-            let p = (raw as *const u8).add(HDR);
-            return Some(Units::One(std::slice::from_raw_parts(p, len)));
+        let p = (raw as *const u8).add(HDR);
+        if type_of(raw) == STR_ONE_TY {
+            Units::One(std::slice::from_raw_parts(p, len))
+        } else {
+            Units::Two(std::slice::from_raw_parts(p as *const u16, len))
         }
-        if t == STR_TWO_TY {
-            let p = (raw as *const u8).add(HDR) as *const u16;
-            return Some(Units::Two(std::slice::from_raw_parts(p, len)));
-        }
-        if t == STR_SLICE_TY {
-            let parent = ref_at(raw, SLICE_PARENT);
-            let off = *((raw as *const u8).add(SLICE_OFFSET) as *const u32) as usize;
-            let whole = flat_units(parent)?;
-            return Some(whole.slice(off, off + len));
-        }
-        // A cons: flat once its second part is gone.
-        if ref_at(raw, CONS_SECOND) == 0 {
-            return flat_units(ref_at(raw, CONS_FIRST));
-        }
-        None
     }
 }
 
 /// Appends the units of any string (walking cons strings without
-/// flattening them; iterative, so deep ropes do not overflow the stack).
+/// flattening them).
 ///
 /// # Safety
 ///
 /// `raw` must be a live string.
+#[inline]
 pub unsafe fn push_all_units(raw: Raw, out: &mut StrBuilder) {
     // SAFETY: guaranteed by the caller.
-    if let Some(u) = unsafe { flat_units(raw) } {
-        out.push_units(u);
-        return;
+    unsafe {
+        match flat_units(raw) {
+            Some(u) => out.push_units(u),
+            None => push_rope(raw, out),
+        }
     }
+}
+
+/// [`push_all_units`] of a cons that is not flattened (iterative, so deep
+/// ropes do not overflow the stack).
+///
+/// # Safety
+///
+/// `raw` must be a live string.
+#[cold]
+unsafe fn push_rope(raw: Raw, out: &mut StrBuilder) {
     let mut stack = vec![raw];
     while let Some(s) = stack.pop() {
         // SAFETY: parts of a live string are live strings.
@@ -415,6 +453,11 @@ impl Heap {
 
     /// A new sequential string with these units (one-byte when they all
     /// fit); single units and the empty string are shared.
+    ///
+    /// Every sequential string of fewer than [`MIN_CONS_LENGTH`] units is
+    /// made here, so a string of one unit up to `0xFF` is always the shared
+    /// one and `""` is always [`Heap::empty_string`] (generated code
+    /// compares such strings by identity).
     pub fn alloc_units(&mut self, u: Units<'_>) -> Raw {
         match u.len() {
             0 => return self.single_chars[256],
@@ -444,11 +487,13 @@ impl Heap {
 
     /// The one-unit string of `u` (shared for units up to `0xFF`).
     pub fn unit_string(&mut self, u: u16) -> Raw {
-        if u <= 0xFF {
-            self.single_chars[u as usize]
-        } else {
-            self.alloc_two(&[u])
-        }
+        self.alloc_units(Units::Two(&[u]))
+    }
+
+    /// The table of shared one-unit strings (indexed by the unit, up to
+    /// `0xFF`), for generated code; its address does not change.
+    pub fn unit_strings_ptr(&self) -> *const Raw {
+        self.single_chars.as_ptr()
     }
 
     /// The empty string.
@@ -497,6 +542,56 @@ impl Heap {
         }
     }
 
+    /// Concatenates `parts`: strings, and numbers and booleans formatted as
+    /// by `String(x)`, with operand `i`'s kind in bits `4 * i` of `kinds`
+    /// (0 string, otherwise as in [`Heap::prim_string`]; see
+    /// `tsl_mir::concat_kinds`). A long string first operand (`s += x`)
+    /// becomes the first part of a cons string; otherwise the operands are
+    /// written to a reused builder and the result allocated once.
+    ///
+    /// # Safety
+    ///
+    /// The string operands must be live strings.
+    pub unsafe fn concat(&mut self, parts: &[Raw], kinds: u64) -> Result<Raw, crate::RuntimeError> {
+        let kind = |i: usize| if i < 16 { (kinds >> (4 * i)) & 15 } else { 0 };
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            if parts.len() >= 2 && kind(0) == 0 && str_len(parts[0]) >= MIN_CONS_LENGTH {
+                let rest = self.concat(&parts[1..], kinds >> 4)?;
+                return self.str_concat(parts[0], rest);
+            }
+            if let ([p], 0) = (parts, kind(0)) {
+                return Ok(*p);
+            }
+            let mut out = std::mem::take(&mut self.scratch);
+            out.clear();
+            for (i, &p) in parts.iter().enumerate() {
+                match kind(i) {
+                    0 => push_all_units(p, &mut out),
+                    k => out.push_ascii_with(|b| push_prim(b, k, p)),
+                }
+            }
+            let r = if out.len() > MAX_LENGTH {
+                Err(crate::RuntimeError::range("Invalid string length"))
+            } else {
+                Ok(self.alloc_built(&out))
+            };
+            self.scratch = out;
+            r
+        }
+    }
+
+    /// `String(x)` of a number or boolean of `kind` (1 `i32`, 2 `i64`,
+    /// 3 `f64`, 4 `f32`, 5 boolean).
+    pub fn prim_string(&mut self, kind: u64, raw: Raw) -> Raw {
+        let mut out = std::mem::take(&mut self.scratch);
+        out.clear();
+        out.push_ascii_with(|b| push_prim(b, kind, raw));
+        let s = self.alloc_built(&out);
+        self.scratch = out;
+        s
+    }
+
     /// The flat string with the same units: the string itself, or for a
     /// cons the sequential string it is flattened into.
     ///
@@ -530,11 +625,14 @@ impl Heap {
     ///
     /// `raw` must be a live string; the view must not be used after it may
     /// have been collected.
+    #[inline]
     pub unsafe fn units<'a>(&mut self, raw: Raw) -> Units<'a> {
         // SAFETY: guaranteed by the caller.
         unsafe {
-            let flat = self.flatten(raw);
-            flat_units(flat).expect("a flat string")
+            match flat_units(raw) {
+                Some(u) => u,
+                None => flat_units(self.flatten(raw)).expect("a flat string"),
+            }
         }
     }
 
@@ -574,6 +672,18 @@ impl Heap {
     /// Allocates the string a builder holds.
     pub fn alloc_built(&mut self, b: &StrBuilder) -> Raw {
         self.alloc_units(b.units())
+    }
+}
+
+/// Appends `String(x)` of a number or boolean (kinds as in
+/// [`Heap::prim_string`]).
+fn push_prim(out: &mut Vec<u8>, kind: u64, p: Raw) {
+    match kind {
+        1 => crate::num::push_i64(out, p as u32 as i32 as i64),
+        2 => crate::num::push_i64(out, p as i64),
+        3 => crate::num::push_f64(out, f64::from_bits(p)),
+        4 => out.extend_from_slice(crate::num::f32_to_string(f32::from_bits(p as u32)).as_bytes()),
+        _ => out.extend_from_slice(if p as u8 != 0 { b"true" } else { b"false" }),
     }
 }
 
@@ -638,6 +748,23 @@ impl Heap {
             }
             let u = self.units(raw).at(index as usize);
             Ok(self.unit_string(u))
+        }
+    }
+
+    /// `s.charCodeAt(index)`: the unit at `index` (truncated; NaN is 0),
+    /// NaN out of range.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a live string.
+    pub unsafe fn char_code_at(&mut self, raw: Raw, index: f64) -> f64 {
+        // SAFETY: guaranteed by the caller.
+        let u = unsafe { self.units(raw) };
+        let i = if index.is_nan() { 0.0 } else { index.trunc() };
+        if (0.0..u.len() as f64).contains(&i) {
+            u.at(i as usize) as f64
+        } else {
+            f64::NAN
         }
     }
 

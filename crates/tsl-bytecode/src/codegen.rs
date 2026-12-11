@@ -244,6 +244,11 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         _ => Op::StrIndex { d, s, i },
                     });
                 }
+                Inst::StrCodeUnit { dst, string, index } => code.push(Op::StrCodeUnit {
+                    d: reg(*dst),
+                    s: reg(*string),
+                    i: reg(*index),
+                }),
                 Inst::StrCharAt { dst, string, index } => code.push(Op::StrCharAt {
                     d: reg(*dst),
                     s: reg(*string),

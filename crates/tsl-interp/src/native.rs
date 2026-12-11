@@ -176,6 +176,10 @@ unsafe extern "C" fn str_cmp_h(a: u64, b: u64) -> i32 {
     unsafe { str_cmp(a, b) as i32 }
 }
 
+unsafe extern "C" fn str_code_unit(ctx: *mut VmCtx, s: u64, i: f64) -> f64 {
+    unsafe { env(ctx).heap.char_code_at(s, i) }
+}
+
 unsafe extern "C" fn str_char_at(ctx: *mut VmCtx, s: u64, i: i32) -> u64 {
     unsafe {
         let r = env(ctx).heap.code_point_string(s, i);
@@ -1168,6 +1172,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::UnionTruthy => union_truthy_h as *const u8,
                 Helper::StrToF64 => str_to_f64 as *const u8,
                 Helper::StrCmp => str_cmp_h as *const u8,
+                Helper::StrCodeUnit => str_code_unit as *const u8,
                 Helper::StrCharAt => str_char_at as *const u8,
                 Helper::StrCharLen => str_char_len as *const u8,
                 Helper::StrIndex => str_index as *const u8,

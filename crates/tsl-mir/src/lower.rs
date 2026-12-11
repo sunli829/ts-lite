@@ -826,6 +826,19 @@ impl<'a> FnBuilder<'a> {
                 let v = self.expr(expr).expect("operand value");
                 Some(self.unary(*op, e.ty, v))
             }
+            ExprKind::Intrinsic {
+                op: hir::Intrinsic::StrCharCodeAt,
+                args,
+            } => {
+                let vs = self.operands(&[&args[0], &args[1]]);
+                let dst = self.new_var(MTy::F64);
+                self.emit(Inst::StrCodeUnit {
+                    dst,
+                    string: vs[0],
+                    index: vs[1],
+                });
+                Some(dst)
+            }
             ExprKind::Intrinsic { op, args } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);

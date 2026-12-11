@@ -471,12 +471,12 @@ impl Heap {
                         None => 0,
                     }
                 }
-                I::StrCharCodeAt | I::StrCodePointAt => {
+                I::StrCharCodeAt => ret_f(self.char_code_at(a[0], f(a[1]))),
+                I::StrCodePointAt => {
                     let t = self.units(a[0]);
                     let r = match unit_index(f(a[1]), t.len(), false) {
-                        None => f64::NAN,
-                        Some(i) if op == I::StrCharCodeAt => t.at(i) as f64,
                         Some(i) => t.code_point_at(i).0 as f64,
+                        None => f64::NAN,
                     };
                     ret_f(r)
                 }

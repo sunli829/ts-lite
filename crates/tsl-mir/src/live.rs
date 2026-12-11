@@ -67,6 +67,7 @@ impl Inst {
             | GlobalGet { dst, .. }
             | StrLen { dst, .. }
             | StrIndex { dst, .. }
+            | StrCodeUnit { dst, .. }
             | StrCharAt { dst, .. }
             | StrCharLen { dst, .. }
             | ToIndex { dst, .. }
@@ -160,6 +161,7 @@ impl Inst {
             | DictNew { values: vs, .. } => vs.iter().for_each(|v| f(*v)),
             StrLen { string, .. } => f(*string),
             StrIndex { string, index, .. }
+            | StrCodeUnit { string, index, .. }
             | StrCharAt { string, index, .. }
             | StrCharLen { string, index, .. } => {
                 f(*string);

@@ -142,8 +142,9 @@ pub struct Heap {
     str_cons_ty: tsl_gc::TypeId,
     str_slice_ty: tsl_gc::TypeId,
     /// The shared strings of one unit up to 0xFF (indexed by the unit),
-    /// then the empty string; always live.
-    single_chars: [Raw; 257],
+    /// then the empty string; always live. Boxed: generated code reads it
+    /// at a fixed address ([`Heap::unit_strings_ptr`]).
+    single_chars: Box<[Raw; 257]>,
     /// A reused buffer for building strings ([`Heap::concat`]).
     scratch: StrBuilder,
 }
@@ -243,7 +244,7 @@ impl Heap {
             str_two_ty,
             str_cons_ty,
             str_slice_ty,
-            single_chars: [0; 257],
+            single_chars: Box::new([0; 257]),
             scratch: StrBuilder::new(),
         };
         heap.alloc_single_chars();
@@ -271,51 +272,6 @@ impl Heap {
     pub unsafe fn is_host(&self, raw: Raw) -> bool {
         // SAFETY: guaranteed by the caller.
         unsafe { type_id_of(raw) == self.host_ty.0 }
-    }
-
-    /// Concatenates `parts`: strings, and numbers and booleans formatted as
-    /// by `String(x)`, with operand `i`'s kind in bits `4 * i` of `kinds`
-    /// (0 string, otherwise as in [`Heap::prim_string`]; see
-    /// `tsl_mir::concat_kinds`). A long string first operand (`s += x`)
-    /// becomes the first part of a cons string.
-    ///
-    /// # Safety
-    ///
-    /// The string operands must be live strings.
-    pub unsafe fn concat(&mut self, parts: &[Raw], kinds: u64) -> Result<Raw, RuntimeError> {
-        // SAFETY: guaranteed by the caller.
-        unsafe {
-            if parts.len() >= 2 && kinds & 15 == 0 && str_len(parts[0]) >= string::MIN_CONS_LENGTH {
-                let rest = self.concat(&parts[1..], kinds >> 4)?;
-                return self.str_concat(parts[0], rest);
-            }
-            if let ([p], 0) = (parts, kinds & 15) {
-                return Ok(*p);
-            }
-            let mut out = std::mem::take(&mut self.scratch);
-            out.clear();
-            for (i, &p) in parts.iter().enumerate() {
-                match if i < 16 { (kinds >> (4 * i)) & 15 } else { 0 } {
-                    0 => string::push_all_units(p, &mut out),
-                    kind => push_prim(&mut out, kind, p),
-                }
-            }
-            let r = if out.len() > string::MAX_LENGTH {
-                Err(RuntimeError::range("Invalid string length"))
-            } else {
-                Ok(self.alloc_built(&out))
-            };
-            self.scratch = out;
-            r
-        }
-    }
-
-    /// `String(x)` of a number or boolean of `kind` (1 `i32`, 2 `i64`,
-    /// 3 `f64`, 4 `f32`, 5 boolean).
-    pub fn prim_string(&mut self, kind: u64, raw: Raw) -> Raw {
-        let mut out = StrBuilder::new();
-        push_prim(&mut out, kind, raw);
-        self.alloc_built(&out)
     }
 
     /// Registers the object type of a class whose reference fields are at
@@ -452,18 +408,6 @@ impl Heap {
     pub fn stats(&self) -> GcStats {
         self.gc.stats()
     }
-}
-
-/// Appends `String(x)` of a number or boolean (kinds as in
-/// [`Heap::prim_string`]).
-fn push_prim(out: &mut StrBuilder, kind: u64, p: Raw) {
-    out.push_bytes_with(|b| match kind {
-        1 => num::push_i64(b, p as u32 as i32 as i64),
-        2 => num::push_i64(b, p as i64),
-        3 => num::push_f64(b, f64::from_bits(p)),
-        4 => b.extend_from_slice(num::f32_to_string(f32::from_bits(p as u32)).as_bytes()),
-        _ => b.extend_from_slice(if p as u8 != 0 { b"true" } else { b"false" }),
-    });
 }
 
 /// The type id stored in an object's header.

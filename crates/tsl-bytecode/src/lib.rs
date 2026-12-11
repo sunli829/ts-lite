@@ -378,6 +378,13 @@ pub enum Op {
         s: Reg,
         i: Reg,
     },
+    /// `d = s.charCodeAt(i)` (`number` index and result; NaN out of
+    /// range).
+    StrCodeUnit {
+        d: Reg,
+        s: Reg,
+        i: Reg,
+    },
     /// The code point at unit `i` of `s`, as a string.
     StrCharAt {
         d: Reg,
