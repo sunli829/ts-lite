@@ -194,6 +194,12 @@ pub enum MemberSig {
         params: Vec<Param>,
         ret: TypeExpr,
     },
+    /// `new (...params): Ret`
+    Ctor {
+        params: Vec<Param>,
+        ret: TypeExpr,
+        span: Span,
+    },
 }
 
 /// A type parameter `T` or `T extends Constraint`.
@@ -328,6 +334,14 @@ pub enum TypeExpr {
     /// A type already resolved by the checker (a `Ty` handle), in code the
     /// checker generates.
     Internal(u32, Span),
+    /// `[abstract] new (...params) => ret`
+    Ctor {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+        rest: bool,
+        is_abstract: bool,
+        span: Span,
+    },
     /// `[A, B]`
     Tuple(Vec<TypeExpr>, Span),
     /// `A & B`
@@ -385,6 +399,7 @@ impl TypeExpr {
             | TypeExpr::Generic { span, .. }
             | TypeExpr::Object(_, span)
             | TypeExpr::Func { span, .. }
+            | TypeExpr::Ctor { span, .. }
             | TypeExpr::Union(_, span) => *span,
         }
     }
@@ -771,9 +786,17 @@ pub enum ExprKind {
     /// `super`, as the callee of `super(...)` or the object of
     /// `super.method(...)`.
     Super,
-    /// `new Class(args)`
+    /// `new Class(args)` (dotted name callee; may also resolve to a local
+    /// variable holding a class value).
     New {
         class: Ident,
+        type_args: Vec<TypeExpr>,
+        args: Vec<Expr>,
+    },
+    /// `new expr(args)` where `expr` is an arbitrary expression evaluating
+    /// to a class / constructor value.
+    NewExpr {
+        callee: Box<Expr>,
         type_args: Vec<TypeExpr>,
         args: Vec<Expr>,
     },
@@ -781,6 +804,12 @@ pub enum ExprKind {
     InstanceOf {
         expr: Box<Expr>,
         class: Ident,
+    },
+    /// `expr instanceof rhs` where `rhs` is an arbitrary expression
+    /// evaluating to a class / constructor value.
+    InstanceOfExpr {
+        expr: Box<Expr>,
+        rhs: Box<Expr>,
     },
     /// An arrow function or function expression.
     Lambda(Box<Lambda>),

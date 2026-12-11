@@ -185,6 +185,9 @@ impl Writer<'_> {
                         && ((t - self.first_class) as usize) < self.prog.classes.len()
                     {
                         let class = &self.prog.classes[(t - self.first_class) as usize];
+                        if class.name.starts_with("#class:") {
+                            return Ok(false);
+                        }
                         // A tuple (type `[A, B]`, fields `0`, `1`, ...).
                         tuple = class.name.starts_with('[');
                         // A `RegExp` has no own enumerable properties.

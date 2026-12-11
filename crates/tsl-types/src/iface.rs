@@ -17,6 +17,15 @@ use crate::{
     Binding, Checker, FnCtx,
 };
 
+/// Construct signature of a constructor / class-value interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CtorSig {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub rest: bool,
+    pub is_abstract: bool,
+}
+
 /// The members of an interface-like type.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Members {
@@ -27,6 +36,9 @@ pub(crate) struct Members {
     /// Generic methods: name, the interface declaring it, the index of its
     /// signature there, and its number of type parameters.
     pub generic: Vec<(String, usize, usize, usize)>,
+    /// Construct signature (`new (...) => Ret`), when this interface
+    /// describes a class / constructor value.
+    pub ctor: Option<CtorSig>,
 }
 
 pub(crate) struct IfaceInfo {
@@ -257,6 +269,9 @@ impl Checker<'_> {
                             members.generic.push(g);
                         }
                     }
+                    if members.ctor.is_none() {
+                        members.ctor = bm.ctor;
+                    }
                 }
                 _ => self.error(
                     codes::NOT_A_CLASS,
@@ -265,7 +280,12 @@ impl Checker<'_> {
                 ),
             }
         }
-        for (si, sig) in self.ifaces[idx].sigs.clone().into_iter().enumerate() {
+        let sigs_list = self.ifaces[idx].sigs.clone();
+        let has_ctor = members.ctor.is_some()
+            || sigs_list
+                .iter()
+                .any(|s| matches!(s, ast::MemberSig::Ctor { .. }));
+        for (si, sig) in sigs_list.into_iter().enumerate() {
             match sig {
                 ast::MemberSig::Property {
                     name,
@@ -279,7 +299,43 @@ impl Checker<'_> {
                     } else {
                         t
                     };
-                    self.add_member_field(&mut members, &name, t, readonly);
+                    if has_ctor {
+                        // Static properties of a constructor interface are
+                        // accessed via getter/setter methods on companion
+                        // classes.
+                        self.accessor_names.insert(name.name.clone());
+                        let g = crate::accessor::getter(&name.name);
+                        if !members.methods.iter().any(|m| m.0 == g) {
+                            members.methods.push((g, Vec::new(), t));
+                        }
+                        if !readonly {
+                            let s = crate::accessor::setter(&name.name);
+                            if !members.methods.iter().any(|m| m.0 == s) {
+                                members.methods.push((s, vec![t], Ty::Void));
+                            }
+                        }
+                    } else {
+                        self.add_member_field(&mut members, &name, t, readonly);
+                    }
+                }
+                ast::MemberSig::Ctor { params, ret, .. } => {
+                    let ps = self.param_types(&params);
+                    let rest = params.last().is_some_and(|p| p.rest);
+                    let r = self.resolve_type(&ret);
+                    members.ctor = Some(CtorSig {
+                        params: ps.clone(),
+                        ret: r,
+                        rest,
+                        is_abstract: false,
+                    });
+                    if !members.methods.iter().any(|m| m.0 == "#new") {
+                        members.methods.push(("#new".to_string(), ps, r));
+                    }
+                    if !members.methods.iter().any(|m| m.0 == "#hasInstance") {
+                        members
+                            .methods
+                            .push(("#hasInstance".to_string(), vec![Ty::Any], Ty::Bool));
+                    }
                 }
                 ast::MemberSig::Method {
                     name,
@@ -365,6 +421,7 @@ impl Checker<'_> {
                 fields: fields.into_iter().map(|(n, t)| (n, t, false)).collect(),
                 methods: Vec::new(),
                 generic: Vec::new(),
+                ctor: None,
             }),
             TyKind::Interface(uid) => {
                 let _ = uid;
@@ -379,6 +436,13 @@ impl Checker<'_> {
     /// Why class `class` does not structurally match `members`, if it
     /// does not.
     pub(crate) fn class_mismatch(&mut self, class: usize, members: &Members) -> Option<String> {
+        if let Some(wc) = &members.ctor {
+            if !wc.is_abstract && self.classes[class].method("#new").is_none() {
+                return Some(
+                    "cannot assign an abstract class to a concrete constructor type".into(),
+                );
+            }
+        }
         for (name, ty, _) in &members.fields {
             match self.classes[class].field(name) {
                 Some((_, f)) if f.ty == *ty => {}
@@ -393,6 +457,11 @@ impl Checker<'_> {
         }
         for (name, params, ret) in &members.methods {
             let Some(m) = self.classes[class].method(name).cloned() else {
+                if name == "#new" {
+                    return Some(
+                        "cannot assign an abstract class to a concrete constructor type".into(),
+                    );
+                }
                 return Some(format!("method `{name}` is missing"));
             };
             let have_params = self.funcs[m.func.0 as usize].params.clone();
@@ -402,7 +471,12 @@ impl Checker<'_> {
             } else {
                 self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
             };
-            if &have_params != params || have_ret != *ret {
+            let ret_ok = if name == "#new" {
+                self.covariant_ctor_ret(have_ret, *ret)
+            } else {
+                have_ret == *ret
+            };
+            if &have_params != params || !ret_ok {
                 return Some(format!("method `{name}` has a different signature"));
             }
         }
@@ -424,7 +498,23 @@ impl Checker<'_> {
         None
     }
 
-    fn members_mismatch(have: &Members, want: &Members) -> Option<String> {
+    fn members_mismatch(&mut self, have: &Members, want: &Members) -> Option<String> {
+        if let Some(wc) = &want.ctor {
+            let Some(hc) = &have.ctor else {
+                return Some("construct signature is missing".into());
+            };
+            if !wc.is_abstract && hc.is_abstract {
+                return Some(
+                    "cannot assign an abstract class to a concrete constructor type".into(),
+                );
+            }
+            if hc.params != wc.params
+                || hc.rest != wc.rest
+                || !self.covariant_ctor_ret(hc.ret, wc.ret)
+            {
+                return Some("construct signature does not match".into());
+            }
+        }
         for (name, ty, _) in &want.fields {
             match have.fields.iter().find(|f| &f.0 == name) {
                 Some(f) if f.1 == *ty => {}
@@ -439,7 +529,16 @@ impl Checker<'_> {
         }
         for (name, params, ret) in &want.methods {
             match have.methods.iter().find(|m| &m.0 == name) {
-                Some(m) if &m.1 == params && m.2 == *ret => {}
+                Some(m) if &m.1 == params => {
+                    let ret_ok = if name == "#new" {
+                        self.covariant_ctor_ret(m.2, *ret)
+                    } else {
+                        m.2 == *ret
+                    };
+                    if !ret_ok {
+                        return Some(format!("method `{name}` has a different signature"));
+                    }
+                }
                 Some(_) => return Some(format!("method `{name}` has a different signature")),
                 None => return Some(format!("method `{name}` is missing")),
             }
@@ -466,7 +565,7 @@ impl Checker<'_> {
             return Some(self.class_mismatch(class, &want));
         }
         if let Some(have) = self.members_of(from) {
-            return Some(Self::members_mismatch(&have, &want));
+            return Some(self.members_mismatch(&have, &want));
         }
         Some(Some(format!("`{from}` is not an object type")))
     }
@@ -500,6 +599,32 @@ impl Checker<'_> {
                 ty,
                 span,
             ));
+        }
+        let gname = crate::accessor::getter(&property.name);
+        if let Some(gi) = members.methods.iter().position(|m| m.0 == gname) {
+            let ret = members.methods[gi].2;
+            let iface = self.iface_id(obj.ty);
+            return Some(mk(
+                ExprKind::CallIface {
+                    iface,
+                    method: gi as u32,
+                    args: vec![obj],
+                },
+                ret,
+                span,
+            ));
+        }
+        if members
+            .methods
+            .iter()
+            .any(|m| m.0 == crate::accessor::setter(&property.name))
+        {
+            self.error(
+                codes::NO_PROPERTY,
+                format!("property `{}` has a setter but no getter", property.name),
+                property.span,
+            );
+            return Some(error_expr(span));
         }
         let msg = if members.methods.iter().any(|m| m.0 == property.name) {
             "using a method as a value is not implemented yet".to_string()

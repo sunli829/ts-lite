@@ -195,7 +195,10 @@ fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
         E::Yield { arg, .. } => arg.iter_mut().map(|x| &mut **x).collect(),
         E::Binary { lhs, rhs, .. } | E::Logical { lhs, rhs, .. } => vec![lhs, rhs],
         E::Assign { target, value, .. } => vec![target, value],
-        E::Call { callee, args, .. } => std::iter::once(&mut **callee).chain(args).collect(),
+        E::Call { callee, args, .. } | E::NewExpr { callee, args, .. } => {
+            std::iter::once(&mut **callee).chain(args).collect()
+        }
+        E::InstanceOfExpr { expr, rhs } => vec![expr, rhs],
         E::Cond { cond, then, else_ } => vec![cond, then, else_],
         E::Index { object, index, .. } => vec![object, index],
         E::Object(props) => props.iter_mut().map(|(_, v)| v).collect(),

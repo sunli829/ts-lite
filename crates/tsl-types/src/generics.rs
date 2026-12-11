@@ -603,6 +603,14 @@ impl Checker<'_> {
                     self.unify_te(ret, r, vars, bindings);
                 }
             }
+            ast::TypeExpr::Ctor { params, ret, .. } => {
+                if let Some(c) = self.ctor_sig_of(ty) {
+                    for (p, t) in params.iter().zip(c.params) {
+                        self.unify_te(p, t, vars, bindings);
+                    }
+                    self.unify_te(ret, c.ret, vars, bindings);
+                }
+            }
             ast::TypeExpr::Generic { name, args, .. } => {
                 if let Some(inst_args) = self.instance_args_of(&name.name, ty) {
                     for (a, t) in args.iter().zip(inst_args) {
@@ -613,10 +621,23 @@ impl Checker<'_> {
             ast::TypeExpr::Object(members, _) => {
                 if let Some(m) = self.members_of(ty) {
                     for sig in members {
-                        if let ast::MemberSig::Property { name, ty: pt, .. } = sig {
-                            if let Some(f) = m.fields.iter().find(|f| f.0 == name.name) {
-                                self.unify_te(pt, f.1, vars, bindings);
+                        match sig {
+                            ast::MemberSig::Property { name, ty: pt, .. } => {
+                                if let Some(f) = m.fields.iter().find(|f| f.0 == name.name) {
+                                    self.unify_te(pt, f.1, vars, bindings);
+                                }
                             }
+                            ast::MemberSig::Ctor { params, ret, .. } => {
+                                if let Some(c) = &m.ctor {
+                                    for (p, &t) in params.iter().zip(&c.params) {
+                                        if let Some(pt) = &p.ty {
+                                            self.unify_te(pt, t, vars, bindings);
+                                        }
+                                    }
+                                    self.unify_te(ret, c.ret, vars, bindings);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -982,7 +1003,8 @@ fn mentions_unbound(
         }
         ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {
             ast::MemberSig::Property { ty, .. } => mentions_unbound(ty, vars, bindings),
-            ast::MemberSig::Method { params, ret, .. } => {
+            ast::MemberSig::Method { params, ret, .. }
+            | ast::MemberSig::Ctor { params, ret, .. } => {
                 mentions_unbound(ret, vars, bindings)
                     || params.iter().any(|p| {
                         p.ty.as_ref()
@@ -990,7 +1012,7 @@ fn mentions_unbound(
                     })
             }
         }),
-        ast::TypeExpr::Func { params, ret, .. } => {
+        ast::TypeExpr::Func { params, ret, .. } | ast::TypeExpr::Ctor { params, ret, .. } => {
             mentions_unbound(ret, vars, bindings)
                 || params.iter().any(|p| mentions_unbound(p, vars, bindings))
         }

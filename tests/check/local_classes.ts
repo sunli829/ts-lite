@@ -8,5 +8,12 @@ function f(): number {
   base = 11;
   return new A().get();
 }
-const B = class {};
-const x = B;
+function g(): void {
+  const k = 1;
+  class Cap {
+    get(): number {
+      return k;
+    }
+  }
+  const x = Cap;
+}

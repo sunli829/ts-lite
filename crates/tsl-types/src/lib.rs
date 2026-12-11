@@ -8,6 +8,7 @@
 mod accessor;
 mod bigint;
 mod class;
+mod classval;
 mod closure;
 mod defaults;
 mod destructure;
@@ -359,6 +360,12 @@ struct Checker<'a> {
     used_ifaces: Vec<Ty>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
+    /// Interned constructor type interfaces (`[abstract] new (...) => R`).
+    ctor_ifaces: HashMap<(Vec<Ty>, Ty, bool, bool), Ty>,
+    /// `typeof C` structural interfaces, by class index.
+    class_typeofs: HashMap<usize, Ty>,
+    /// Companion class & singleton global for classes used as values.
+    class_values: HashMap<usize, (usize, GlobalId)>,
     /// The overload signatures of functions that have them.
     overloads: HashMap<FuncId, Vec<Overload>>,
     /// Functions without a return type called recursively while being
@@ -427,6 +434,8 @@ struct Checker<'a> {
     iface_instances: HashMap<(usize, Vec<Ty>), Ty>,
     alias_instances: HashMap<(usize, Vec<Ty>), Ty>,
     globals: Vec<GlobalInfo>,
+    /// Maps a top-level `StmtKind::Let` module item index to its `GlobalId`.
+    let_globals: HashMap<usize, GlobalId>,
     module_scope: HashMap<String, Binding>,
     init: Option<hir::Function>,
     next_label: u32,
@@ -562,6 +571,9 @@ impl<'a> Checker<'a> {
             resolving_aliases: Vec::new(),
             used_ifaces: Vec::new(),
             shape_classes: HashMap::new(),
+            ctor_ifaces: HashMap::new(),
+            class_typeofs: HashMap::new(),
+            class_values: HashMap::new(),
             overloads: HashMap::new(),
             rec_guess: HashSet::new(),
             guess_dependents: Vec::new(),
@@ -594,6 +606,7 @@ impl<'a> Checker<'a> {
             iface_instances: HashMap::new(),
             alias_instances: HashMap::new(),
             globals: Vec::new(),
+            let_globals: HashMap::new(),
             module_scope: HashMap::new(),
             init: None,
             next_label: 0,
@@ -639,6 +652,17 @@ impl<'a> Checker<'a> {
                 let ps = params.iter().map(|p| self.resolve_type(p)).collect();
                 let r = self.resolve_type(ret);
                 return Ty::func_rest(ps, r, *rest);
+            }
+            ast::TypeExpr::Ctor {
+                params,
+                ret,
+                rest,
+                is_abstract,
+                ..
+            } => {
+                let ps = params.iter().map(|p| self.resolve_type(p)).collect();
+                let r = self.resolve_type(ret);
+                return self.ctor_type(ps, r, *rest, *is_abstract);
             }
             ast::TypeExpr::Internal(raw, _) => return Ty::from_raw(*raw),
             ast::TypeExpr::Literal(..)
@@ -874,6 +898,7 @@ impl<'a> Checker<'a> {
                 }) => {
                     let ty = ty.as_ref().map(|t| self.resolve_type(t));
                     let id = GlobalId(self.globals.len() as u32);
+                    self.let_globals.insert(index, id);
                     self.globals.push(GlobalInfo {
                         name: name.name.clone(),
                         ty,
@@ -1374,7 +1399,6 @@ impl<'a> Checker<'a> {
             Ty::Error,
         );
         let mut body = Vec::new();
-        let mut next_global = 0u32;
         for index in 0..module.items.len() {
             // An evolving array: probe the rest of the module (see
             // `evolve`).
@@ -1382,17 +1406,16 @@ impl<'a> Checker<'a> {
                 if let Some(at) = evolve::evolving_decl(stmt) {
                     if !ctx.evolved.contains_key(&at) {
                         let range = Span::new(stmt.span.file, stmt.span.start, u32::MAX);
-                        let mut next = next_global;
                         self.probe(&mut ctx, Some(range), |this, ctx| {
                             let mut scratch = Vec::new();
                             for i in index..module.items.len() {
-                                this.init_item(ctx, i, &mut next, &mut scratch);
+                                this.init_item(ctx, i, &mut scratch);
                             }
                         });
                     }
                 }
             }
-            self.init_item(&mut ctx, index, &mut next_global, &mut body);
+            self.init_item(&mut ctx, index, &mut body);
         }
         self.ns = String::new();
         let mut f = hir::Function {
@@ -1426,13 +1449,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Checks module item `index` as part of the init function.
-    fn init_item(
-        &mut self,
-        ctx: &mut FnCtx,
-        index: usize,
-        next_global: &mut u32,
-        body: &mut Vec<hir::Stmt>,
-    ) {
+    fn init_item(&mut self, ctx: &mut FnCtx, index: usize, body: &mut Vec<hir::Stmt>) {
         let module = self.module;
         let item = &module.items[index];
         self.ns = self.item_ns(index);
@@ -1444,8 +1461,7 @@ impl<'a> Checker<'a> {
             return;
         };
         if let ast::StmtKind::Let { name, ty, init, .. } = &stmt.kind {
-            let id = GlobalId(*next_global);
-            *next_global += 1;
+            let id = self.let_globals[&index];
             let mut declared = self.globals[id.0 as usize].ty;
             let evolving = evolve::evolving_decl(stmt).filter(|_| declared.is_none());
             if let Some(at) = evolving {
@@ -3284,6 +3300,7 @@ impl<'a> Checker<'a> {
     }
 
     fn finish(mut self) -> hir::Program {
+        self.prepend_class_value_inits();
         let (ifaces, itables) = self.finish_ifaces();
         let mut funcs: Vec<hir::Function> = Vec::new();
         let mut exports = Vec::new();

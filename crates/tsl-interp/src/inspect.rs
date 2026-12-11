@@ -337,6 +337,8 @@ impl<'a> Inspector<'a> {
                                 .map(|(_, v)| v)
                                 .collect();
                             (String::new(), Shape::Array(items), "Array")
+                        } else if let Some(short) = class.name.strip_prefix("#class:") {
+                            return format!("[class {short}]");
                         } else if class.name.starts_with('{') || class.name.starts_with('<') {
                             // An object literal's layout.
                             (

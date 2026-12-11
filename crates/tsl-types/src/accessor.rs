@@ -128,14 +128,25 @@ impl Checker<'_> {
                 {
                     return None;
                 }
-                let setter_ty = match statics.get(&setter(&property.name)) {
-                    Some(crate::class::StaticMember::Method { func, .. }) => Some(*func),
+                let setter_param = match statics.get(&setter(&property.name)) {
+                    Some(crate::class::StaticMember::Method { func, .. }) => self.funcs
+                        [func.0 as usize]
+                        .params
+                        .first()
+                        .copied()
+                        .or(Some(Ty::Error)),
                     _ => None,
                 };
                 let recv = (**object).clone();
-                return Some(
-                    self.write_accessor(ctx, recv, property, setter_ty, write, stmts, span),
-                );
+                return Some(self.write_accessor(
+                    ctx,
+                    recv,
+                    property,
+                    setter_param,
+                    write,
+                    stmts,
+                    span,
+                ));
             }
         }
         // An instance accessor: the receiver's type is needed first. Paths
@@ -180,16 +191,40 @@ impl Checker<'_> {
                 ));
             }
         };
+        if let Some(members) = self.members_of(ty) {
+            let gname = getter(&property.name);
+            let sname = setter(&property.name);
+            let has_get = members.methods.iter().any(|m| m.0 == gname);
+            let set_param = members
+                .methods
+                .iter()
+                .find(|m| m.0 == sname)
+                .map(|m| m.1.first().copied().unwrap_or(Ty::Error));
+            if has_get || set_param.is_some() {
+                let obj = self.check_expr(ctx, object, None);
+                let recv = self.bind_temp(ctx, obj, &mut stmts);
+                return Some(
+                    self.write_accessor(ctx, recv, property, set_param, write, stmts, span),
+                );
+            }
+            return None;
+        }
         let class = self.class_index(ty)?;
         if !self.has_accessor(class, &property.name) {
             return None;
         }
-        let set = self.classes[class]
+        let set_param = self.classes[class]
             .method(&setter(&property.name))
-            .map(|m| m.func);
+            .map(|m| {
+                self.funcs[m.func.0 as usize]
+                    .params
+                    .first()
+                    .copied()
+                    .unwrap_or(Ty::Error)
+            });
         let obj = self.check_expr(ctx, object, None);
         let recv = self.bind_temp(ctx, obj, &mut stmts);
-        Some(self.write_accessor(ctx, recv, property, set, write, stmts, span))
+        Some(self.write_accessor(ctx, recv, property, set_param, write, stmts, span))
     }
 
     /// Calls the setter of `recv.property` (`recv` may be evaluated more
@@ -201,23 +236,18 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         recv: ast::Expr,
         property: &ast::Ident,
-        set: Option<FuncId>,
+        set_param: Option<Ty>,
         write: Write,
         mut stmts: Vec<hir::Stmt>,
         span: Span,
     ) -> hir::Expr {
-        let Some(set) = set else {
+        let Some(param) = set_param else {
             self.readonly(property);
             if let Write::Assign(_, v) = write {
                 self.check_expr(ctx, v, None);
             }
             return error_expr(span);
         };
-        let param = self.funcs[set.0 as usize]
-            .params
-            .first()
-            .copied()
-            .unwrap_or(Ty::Error);
         let read = member(&recv, &property.name, property.span);
         let binary = |op, lhs: ast::Expr, rhs: ast::Expr| {
             e(

@@ -327,8 +327,28 @@ impl Walker {
             }
             E::Array(items) => items.iter().for_each(|x| self.expr(x)),
             E::Object(props) => props.iter().for_each(|(_, x)| self.expr(x)),
-            E::New { args, .. } => args.iter().for_each(|x| self.expr(x)),
-            E::InstanceOf { expr, .. } => self.expr(expr),
+            E::New { class, args, .. } => {
+                if self.depth > 0 {
+                    let head = class.name.split('.').next().unwrap_or(&class.name);
+                    self.nested.insert(head.to_string());
+                }
+                args.iter().for_each(|x| self.expr(x));
+            }
+            E::NewExpr { callee, args, .. } => {
+                self.expr(callee);
+                args.iter().for_each(|x| self.expr(x));
+            }
+            E::InstanceOf { expr, class } => {
+                self.expr(expr);
+                if self.depth > 0 {
+                    let head = class.name.split('.').next().unwrap_or(&class.name);
+                    self.nested.insert(head.to_string());
+                }
+            }
+            E::InstanceOfExpr { expr, rhs } => {
+                self.expr(expr);
+                self.expr(rhs);
+            }
             E::NonNull(x)
             | E::Chain(x)
             | E::As { expr: x, .. }

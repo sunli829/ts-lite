@@ -594,7 +594,7 @@ impl Checker<'_> {
         let matched: Vec<Ty> = ty
             .members()
             .into_iter()
-            .filter(|m| typeof_tag(*m) == tag)
+            .filter(|m| self.typeof_tag_of(*m) == tag)
             .collect();
         if matched.is_empty() {
             return (Vec::new(), Vec::new());
@@ -605,6 +605,15 @@ impl Checker<'_> {
     }
 
     // ----- expressions -----
+
+    /// `typeof` tag for a non-union type (including constructor types, which
+    /// are `"function"` in JavaScript).
+    pub(crate) fn typeof_tag_of(&self, t: Ty) -> &'static str {
+        if self.is_ctor_type(t) {
+            return "function";
+        }
+        typeof_tag(t)
+    }
 
     /// `other op lit` (or `lit op other`), where `op` is an equality
     /// operator and `lit` the type of a `null` or `undefined` literal.
@@ -701,7 +710,7 @@ impl Checker<'_> {
         if e.ty.is_union() || e.ty.is_dynamic() {
             return mk(ExprKind::TypeOf(Box::new(e)), Ty::Str, span);
         }
-        let tag = typeof_tag(e.ty).to_string();
+        let tag = self.typeof_tag_of(e.ty).to_string();
         // Evaluate the operand for its side effects, then the constant.
         mk(
             ExprKind::Seq {
@@ -993,9 +1002,13 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
                 expr(lhs, l, f);
                 expr(rhs, l, f);
             }
-            E::Call { callee, args, .. } => {
+            E::Call { callee, args, .. } | E::NewExpr { callee, args, .. } => {
                 expr(callee, l, f);
                 args.iter().for_each(|x| expr(x, l, f));
+            }
+            E::InstanceOfExpr { expr: x, rhs } => {
+                expr(x, l, f);
+                expr(rhs, l, f);
             }
             E::Cond { cond, then, else_ } => {
                 expr(cond, l, f);

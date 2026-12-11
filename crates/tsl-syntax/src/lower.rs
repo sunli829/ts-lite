@@ -1202,6 +1202,28 @@ impl Lowerer {
                         ret,
                     });
                 }
+                o::TSSignature::TSConstructSignatureDeclaration(c) => {
+                    if c.type_parameters.is_some() {
+                        self.not_implemented("generic construct signatures", c.span);
+                        return None;
+                    }
+                    let params = self.params(&c.params)?;
+                    let Some(ret) = &c.return_type else {
+                        self.unsupported(
+                            codes::IMPLICIT_ANY,
+                            "a construct signature needs a return type",
+                            "write the return type, e.g. `: MyClass`",
+                            c.span,
+                        );
+                        return None;
+                    };
+                    let ret = self.type_expr(&ret.type_annotation)?;
+                    out.push(MemberSig::Ctor {
+                        params,
+                        ret,
+                        span: self.span(c.span),
+                    });
+                }
                 o::TSSignature::TSIndexSignature(sig) => {
                     self.not_implemented("index signatures together with other members", sig.span);
                     return None;
@@ -1780,6 +1802,50 @@ impl Lowerer {
                     members.push(self.type_expr(t)?);
                 }
                 Some(TypeExpr::Union(members, self.span(u.span)))
+            }
+            o::TSType::TSConstructorType(c) => {
+                if c.type_parameters.is_some() {
+                    self.not_implemented("generic constructor types", c.span);
+                    return None;
+                }
+                let params = self.params(&c.params)?;
+                let rest = params.last().is_some_and(|p| p.rest);
+                let mut tys = Vec::new();
+                for p in params {
+                    match p.ty {
+                        Some(t) if p.optional => {
+                            let span = t.span();
+                            tys.push(TypeExpr::Union(
+                                vec![
+                                    t,
+                                    TypeExpr::Named(Ident {
+                                        name: "undefined".into(),
+                                        span,
+                                    }),
+                                ],
+                                span,
+                            ))
+                        }
+                        Some(t) => tys.push(t),
+                        None => {
+                            self.unsupported(
+                                codes::IMPLICIT_ANY,
+                                "a parameter of a constructor type needs a type annotation",
+                                "write the type",
+                                p.span.into_oxc(),
+                            );
+                            return None;
+                        }
+                    }
+                }
+                let ret = self.type_expr(&c.return_type.type_annotation)?;
+                Some(TypeExpr::Ctor {
+                    params: tys,
+                    rest,
+                    ret: Box::new(ret),
+                    is_abstract: c.r#abstract,
+                    span: self.span(c.span),
+                })
             }
             o::TSType::TSFunctionType(f) => {
                 if f.type_parameters.is_some() || f.this_param.is_some() {
@@ -2633,14 +2699,20 @@ impl Lowerer {
                     o::BinaryOperator::GreaterEqualThan => BinaryOp::Ge,
                     o::BinaryOperator::In => BinaryOp::In,
                     o::BinaryOperator::Instanceof => {
-                        let Some(class) = dotted(&b.right) else {
-                            self.not_implemented("`instanceof` with a non-class operand", b.span);
-                            return None;
-                        };
+                        let expr = self.boxed(&b.left)?;
+                        if let Some(class) = dotted(&b.right) {
+                            return Some(Expr {
+                                kind: ExprKind::InstanceOf {
+                                    expr,
+                                    class: self.ident(&class, b.right.span()),
+                                },
+                                span,
+                            });
+                        }
                         return Some(Expr {
-                            kind: ExprKind::InstanceOf {
-                                expr: self.boxed(&b.left)?,
-                                class: self.ident(&class, b.right.span()),
+                            kind: ExprKind::InstanceOfExpr {
+                                expr,
+                                rhs: self.boxed(&b.right)?,
                             },
                             span,
                         });
@@ -2791,11 +2863,6 @@ impl Lowerer {
                         _ => {}
                     }
                 }
-                let Some(class) = dotted(&n.callee) else {
-                    self.not_implemented("`new` with a non-class callee", n.span);
-                    return None;
-                };
-                let class = self.ident(&class, n.callee.span());
                 let type_args = self.type_args(n.type_arguments.as_deref())?;
                 let mut args = Vec::new();
                 for a in &n.arguments {
@@ -2807,10 +2874,18 @@ impl Lowerer {
                         other => args.push(self.expr(other.to_expression())?),
                     }
                 }
-                ExprKind::New {
-                    class,
-                    type_args,
-                    args,
+                if let Some(class) = dotted(&n.callee) {
+                    ExprKind::New {
+                        class: self.ident(&class, n.callee.span()),
+                        type_args,
+                        args,
+                    }
+                } else {
+                    ExprKind::NewExpr {
+                        callee: self.boxed(&n.callee)?,
+                        type_args,
+                        args,
+                    }
                 }
             }
             o::Expression::ThisExpression(_) => ExprKind::This,

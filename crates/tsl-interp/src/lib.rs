@@ -1536,7 +1536,12 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 set_bool!(d, ok);
             }
             Op::TypeOf { d, s } => {
-                let tag = typeof_tag(unsafe { heap.kind_of(r!(s)) }, closure_range);
+                let tag = typeof_tag(
+                    prog,
+                    first_class,
+                    unsafe { heap.kind_of(r!(s)) },
+                    closure_range,
+                );
                 r!(d) = heap.alloc_str(tag);
                 safepoint!();
             }
@@ -2031,13 +2036,27 @@ fn prim_index(k: PrimKind) -> u8 {
 
 /// JavaScript's `typeof` of a value of `kind`; closures have GC type ids in
 /// `closures`.
-fn typeof_tag(kind: ValueKind, closures: (u32, u32)) -> &'static str {
+fn typeof_tag(
+    prog: &Program,
+    first_class: u32,
+    kind: ValueKind,
+    closures: (u32, u32),
+) -> &'static str {
     match kind {
         ValueKind::Undefined => "undefined",
         ValueKind::Str => "string",
         ValueKind::Prim(5) => "boolean",
         ValueKind::Prim(_) => "number",
         ValueKind::Object(t) if t >= closures.0 && t < closures.1 => "function",
+        ValueKind::Object(t)
+            if t >= first_class
+                && ((t - first_class) as usize) < prog.classes.len()
+                && prog.classes[(t - first_class) as usize]
+                    .name
+                    .starts_with("#class:") =>
+        {
+            "function"
+        }
         ValueKind::Null | ValueKind::Array | ValueKind::Object(_) => "object",
     }
 }

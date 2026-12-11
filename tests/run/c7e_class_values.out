@@ -1,0 +1,30 @@
+console.log: woof:Rex
+console.log: Counter ctr 0
+console.log: 10 10
+console.log: 15 17 17
+console.log: 2 23 23
+console.log: 42
+console.log: woof:Buddy meow:Mimi
+console.log: 1:Dog:dog:woof:Max
+console.log: 2:Cat:cat:meow:Luna
+console.log: woof:Fido
+console.log: meow:Neko
+console.log: woof:P0
+console.log: meow:P1
+console.log: woof:A
+console.log: meow:B
+console.log: Animal:animal Dog:dog Cat:cat
+console.log: true true false
+console.log: true false
+console.log: true true
+console.log: true true true
+console.log: function function function
+console.log: function
+console.log: fn:Dog str:hi
+console.log: [class Point]
+console.log: {"a":1}
+console.log: [null,2]
+console.log: woof:Spot 7
+console.log: woof:First
+console.log: meow:Second
+console.log: Dog Animal 3

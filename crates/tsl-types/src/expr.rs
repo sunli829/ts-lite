@@ -860,9 +860,31 @@ impl Checker<'_> {
                 let new = self.new_object(ctx, class, type_args, args, span);
                 self.stage_captures(ctx, new)
             }
+            ast::ExprKind::NewExpr {
+                callee,
+                type_args,
+                args,
+            } => self.new_from_value(ctx, callee, type_args, args, span),
             ast::ExprKind::InstanceOf { expr, class } => {
                 let x = self.check_expr(ctx, expr, None);
-                let Some(target) = self.class_by_name(class) else {
+                let direct_class = if !class.name.contains('.') {
+                    match self.lookup(ctx, &class.name) {
+                        Some(Binding::Class(c)) => Some(c),
+                        Some(
+                            Binding::Local { .. } | Binding::Captured(_) | Binding::Global { .. },
+                        ) => {
+                            let rhs = Self::dotted_to_expr(class);
+                            return self.instanceof_value(ctx, x, &rhs, span);
+                        }
+                        _ => None,
+                    }
+                } else if let Some(Binding::Class(c)) = self.module_get(&class.name) {
+                    Some(c)
+                } else {
+                    let rhs = Self::dotted_to_expr(class);
+                    return self.instanceof_value(ctx, x, &rhs, span);
+                };
+                let Some(target) = direct_class.or_else(|| self.class_by_name(class)) else {
                     return error_expr(span);
                 };
                 if x.ty == Ty::Error {
@@ -884,6 +906,10 @@ impl Checker<'_> {
                     Ty::Bool,
                     span,
                 )
+            }
+            ast::ExprKind::InstanceOfExpr { expr, rhs } => {
+                let x = self.check_expr(ctx, expr, None);
+                self.instanceof_value(ctx, x, rhs, span)
             }
             ast::ExprKind::Member {
                 object, property, ..
@@ -1304,17 +1330,7 @@ impl Checker<'_> {
                 );
                 error_expr(span)
             }
-            Some(Binding::Class(_)) => {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    format!(
-                        "using class `{}` as a value is not implemented yet",
-                        id.name
-                    ),
-                    span,
-                );
-                error_expr(span)
-            }
+            Some(Binding::Class(c)) => self.class_as_value(c, span),
             None if self.captured_by_class(ctx, &id.name, span).is_some() => {
                 let e = self
                     .captured_by_class(ctx, &id.name, span)
@@ -3665,6 +3681,20 @@ impl Checker<'_> {
             let args = self.check_args(ctx, &class.name, &sig.params, args, span);
             return mk(ExprKind::CallHost { host: ctor, args }, sig.ret, span);
         }
+        // A variable / parameter / member holding a class value (`new Ctor(x)`
+        // or `new obj.Ctor(x)`).
+        if !class.name.contains('.') {
+            if matches!(
+                self.lookup(ctx, &class.name),
+                Some(Binding::Local { .. } | Binding::Captured(_) | Binding::Global { .. })
+            ) {
+                let callee = Self::dotted_to_expr(class);
+                return self.new_from_value(ctx, &callee, type_args, args, span);
+            }
+        } else if !matches!(self.module_get(&class.name), Some(Binding::Class(_))) {
+            let callee = Self::dotted_to_expr(class);
+            return self.new_from_value(ctx, &callee, type_args, args, span);
+        }
         let Some(mut c) = self.class_by_name(class) else {
             for a in args {
                 self.check_expr(ctx, a, None);
@@ -3791,7 +3821,11 @@ impl Checker<'_> {
                 ..
             }) => {
                 self.check_access(ctx, access, owner, &property.name, property.span);
-                match self.globals[global.0 as usize].ty {
+                let ty = self.globals[global.0 as usize].ty.or_else(|| {
+                    let t = self.static_field_ty(c, &property.name, global);
+                    (t != Ty::Error).then_some(t)
+                });
+                match ty {
                     Some(ty) => mk(ExprKind::Load(Place::Global(global)), ty, span),
                     None => {
                         self.error(
@@ -3840,6 +3874,10 @@ impl Checker<'_> {
                     span,
                 )
             }
+            None if property.name == "name" => {
+                let short = crate::classval::short_class_name(&self.classes[c].name).to_string();
+                mk(ExprKind::Const(Const::Str(short)), Ty::Str, span)
+            }
             None => {
                 self.error(
                     codes::NO_PROPERTY,
@@ -3876,7 +3914,9 @@ impl Checker<'_> {
                             self.readonly(property);
                             return None;
                         }
-                        let ty = self.globals[global.0 as usize].ty.unwrap_or(Ty::Error);
+                        let ty = self.globals[global.0 as usize]
+                            .ty
+                            .unwrap_or_else(|| self.static_field_ty(c, &property.name, global));
                         Some((Place::Global(global), ty))
                     }
                     _ => {

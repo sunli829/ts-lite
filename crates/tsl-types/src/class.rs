@@ -212,7 +212,11 @@ impl Checker<'_> {
                 continue;
             }
             let params = self.param_types(&m.params);
-            let ret = m.ret.as_ref().map(|t| self.resolve_type(t));
+            let ret = if m.name.name.starts_with("set#") {
+                Some(Ty::Void)
+            } else {
+                m.ret.as_ref().map(|t| self.resolve_type(t))
+            };
             let func = FuncId(self.funcs.len() as u32);
             self.funcs.push(FuncInfo {
                 name: format!("{}.{}", self.classes[idx].name, m.name.name),
@@ -286,7 +290,7 @@ impl Checker<'_> {
         self.classes.iter().position(|c| c.ty.class() == Some(uid))
     }
 
-    fn param_types(&mut self, params: &[ast::Param]) -> Vec<Ty> {
+    pub(crate) fn param_types(&mut self, params: &[ast::Param]) -> Vec<Ty> {
         self.param_list_types(params)
     }
 
@@ -494,6 +498,14 @@ impl Checker<'_> {
             );
         }
 
+        // Inherit parent static members (a subclass may override them with
+        // its own static declarations of the same name).
+        if let Some(p) = parent {
+            let inherited = self.classes[p].statics.clone();
+            self.classes[idx].statics.extend(inherited);
+        }
+        let mut own_statics: std::collections::HashSet<String> = std::collections::HashSet::new();
+
         // Methods.
         let mut method_names: HashMap<String, Span> = HashMap::new();
         for (mi, m) in decl.methods.iter().enumerate() {
@@ -545,7 +557,11 @@ impl Checker<'_> {
                 continue;
             }
             let params = self.param_types(&m.params);
-            let ret = m.ret.as_ref().map(|t| self.resolve_type(t));
+            let ret = if m.name.name.starts_with("set#") {
+                Some(Ty::Void)
+            } else {
+                m.ret.as_ref().map(|t| self.resolve_type(t))
+            };
             let is_abstract = m.body.is_none();
             if is_abstract && ret.is_none() {
                 self.error(
@@ -593,6 +609,7 @@ impl Checker<'_> {
                 self.build_abstract_stub(func, idx, &params);
             }
             if m.is_static {
+                own_statics.insert(m.name.name.clone());
                 self.classes[idx].statics.insert(
                     m.name.name.clone(),
                     StaticMember::Method {
@@ -637,7 +654,7 @@ impl Checker<'_> {
                 span: f.span,
                 maybe_unset: false,
             });
-            if self.classes[idx].statics.contains_key(&f.name.name) {
+            if !own_statics.insert(f.name.name.clone()) {
                 self.error(
                     codes::DUPLICATE,
                     format!("static member `{}` is declared more than once", f.name.name),

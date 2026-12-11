@@ -4,8 +4,8 @@ error[TSL0900]: class `A` uses variable `base`, which is reassigned; a class dec
 3 |   class A {
   |         ^
 
-error[TSL0900]: using class `B` as a value is not implemented yet
-  --> local_classes.ts:12:11
+error[TSL0900]: cannot use local class `Cap` that captures outer variables as a value
+  --> local_classes.ts:18:13
    |
-12 | const x = B;
-   |           ^
+18 |   const x = Cap;
+   |             ^^^

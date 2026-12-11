@@ -427,7 +427,7 @@ unsafe extern "C" fn type_test(ctx: *mut VmCtx, v: u64, test: u32, arg: u32) -> 
 unsafe extern "C" fn type_of(ctx: *mut VmCtx, v: u64) -> u64 {
     unsafe {
         let e = env(ctx);
-        let tag = crate::typeof_tag(e.heap.kind_of(v), e.closure_range);
+        let tag = crate::typeof_tag(e.prog, e.first_class, e.heap.kind_of(v), e.closure_range);
         let s = e.heap.alloc_str(tag);
         safepoint(ctx, s)
     }

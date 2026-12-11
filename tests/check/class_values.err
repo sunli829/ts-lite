@@ -1,0 +1,55 @@
+error[TSL2001]: expected `new () => Base`, found `typeof Base`
+  --> class_values.ts:13:30
+   |
+13 | const bad1: new () => Base = Base;
+   |                              ^^^^
+   |
+   = note: cannot assign an abstract class to a concrete constructor type
+
+error[TSL2016]: cannot create an instance of abstract type `typeof Base`
+  --> class_values.ts:15:10
+   |
+15 |   return new C();
+   |          ^^^^^^^
+
+error[TSL2016]: cannot create an instance of abstract type `abstract new () => Base`
+  --> class_values.ts:18:10
+   |
+18 |   return new C();
+   |          ^^^^^^^
+
+error[TSL3001]: cannot assign to `tag` because it is read-only
+  --> class_values.ts:23:5
+   |
+23 |   C.tag = "x";
+   |     ^^^
+
+error[TSL2001]: expected `number`, found `string`
+  --> class_values.ts:28:23
+   |
+28 | const bad5 = new Ctor("not a number");
+   |                       ^^^^^^^^^^^^^^
+
+error[TSL2005]: `number` is not constructible with `new`
+  --> class_values.ts:32:18
+   |
+32 | const bad6 = new notCtor();
+   |                  ^^^^^^^
+
+error[TSL2018]: `number` is not a class constructor
+  --> class_values.ts:34:27
+   |
+34 | const bad7 = c instanceof notCtor;
+   |                           ^^^^^^^
+
+error[TSL0900]: using generic class `Box` as a value is not supported
+  --> class_values.ts:37:14
+   |
+37 | const bad8 = Box;
+   |              ^^^
+
+error[TSL0900]: using generic class `Box` as a value is not supported
+  --> class_values.ts:38:13
+   |
+38 | type Bad9 = typeof Box;
+   |             ^^^^^^^^^^

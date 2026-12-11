@@ -285,11 +285,12 @@ impl Checker<'_> {
                         }
                     }
                 }
+                Some(Binding::Class(c)) => self.class_typeof(c, name.span),
                 _ => {
                     self.error(
                         codes::NOT_IMPLEMENTED,
                         format!(
-                            "`typeof {}` is only supported for variables and functions (classes as values are not implemented yet)",
+                            "`typeof {}` is only supported for variables, functions and classes",
                             name.name
                         ),
                         name.span,
@@ -632,6 +633,32 @@ impl Checker<'_> {
                     }
                 }
             }
+            "InstanceType" | "ConstructorParameters" => {
+                if args.len() != 1 {
+                    self.error(
+                        codes::ARG_COUNT,
+                        format!("`{}` takes 1 type argument", name.name),
+                        span,
+                    );
+                    return Some(Ty::Error);
+                }
+                let t = self.resolve_type(&args[0]);
+                if t == Ty::Error {
+                    return Some(Ty::Error);
+                }
+                match self.ctor_sig_of(t) {
+                    Some(c) if name.name == "InstanceType" => c.ret,
+                    Some(c) => tuple_type(c.params),
+                    None => {
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            format!("`{t}` is not a constructor type"),
+                            span,
+                        );
+                        Ty::Error
+                    }
+                }
+            }
             "Pick" | "Omit" => {
                 if args.len() != 2 {
                     self.error(
@@ -723,11 +750,14 @@ pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
         | ast::TypeExpr::Intersection(args, _) => args.iter().any(has_typeof),
         ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {
             ast::MemberSig::Property { ty, .. } => has_typeof(ty),
-            ast::MemberSig::Method { params, ret, .. } => {
+            ast::MemberSig::Method { params, ret, .. }
+            | ast::MemberSig::Ctor { params, ret, .. } => {
                 has_typeof(ret) || params.iter().any(|p| p.ty.as_ref().is_some_and(has_typeof))
             }
         }),
-        ast::TypeExpr::Func { params, ret, .. } => has_typeof(ret) || params.iter().any(has_typeof),
+        ast::TypeExpr::Func { params, ret, .. } | ast::TypeExpr::Ctor { params, ret, .. } => {
+            has_typeof(ret) || params.iter().any(has_typeof)
+        }
         ast::TypeExpr::Index { object, index, .. } => has_typeof(object) || has_typeof(index),
         ast::TypeExpr::Conditional {
             check,
