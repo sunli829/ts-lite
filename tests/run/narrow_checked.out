@@ -1,0 +1,6 @@
+console.log: 3
+console.log: v: a null or undefined value was used where a non-null value is required
+console.log: w: cannot convert a number to `string`
+console.log: f: a null or undefined value was used where a non-null value is required
+console.log: 3
+console.log: global f: a null or undefined value was used where a non-null value is required

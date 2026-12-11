@@ -640,9 +640,7 @@ impl Checker<'_> {
             }
             body.push(hir::Stmt::Return(v));
         } else {
-            for s in spec.stmts {
-                self.check_stmt(ctx, s, &mut body);
-            }
+            self.check_stmts(ctx, spec.stmts, &mut body);
         }
         let child = std::mem::replace(ctx, self.outer.pop().expect("parent context"));
 

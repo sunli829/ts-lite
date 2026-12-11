@@ -1099,9 +1099,7 @@ impl Checker<'_> {
         ctx.var_scope = ctx.scopes.len() - 1;
         let mut scratch = Vec::new();
         self.param_patterns(&mut ctx, fparams, &mut scratch);
-        for s in &stmts {
-            self.check_stmt(&mut ctx, s, &mut scratch);
-        }
+        self.check_stmts(&mut ctx, &stmts, &mut scratch);
         if pass1_ret != Ty::Void && !crate::terminates(&scratch) {
             self.error(
                 codes::MISSING_RETURN,
@@ -1411,9 +1409,7 @@ impl Checker<'_> {
             });
         }
         let before = self.diags.len();
-        for s in &body {
-            self.check_stmt(&mut ctx, s, &mut out);
-        }
+        self.check_stmts(&mut ctx, &body, &mut out);
         let first = self
             .diags
             .iter()

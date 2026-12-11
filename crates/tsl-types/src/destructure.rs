@@ -428,35 +428,47 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        // The element type: from the expected type, or the first item.
+        // The element type: from the expected type, or the common type of
+        // the items (the element types of spread items).
         let mut stmts = Vec::new();
         let elem_ty = match expected.and_then(|t| t.elem()) {
             Some(t) => t,
             None => {
-                let first = &items[0];
-                let probe = match &first.kind {
-                    ast::ExprKind::Spread(inner) => inner,
-                    _ => first,
-                };
-                let saved = std::mem::take(&mut self.diags);
-                let t = self.check_expr(ctx, probe, None).ty;
-                self.diags = saved;
-                match &first.kind {
-                    ast::ExprKind::Spread(_) => match t.elem() {
-                        Some(el) => el,
-                        None => {
-                            if t != Ty::Error {
-                                self.error(
-                                    codes::TYPE_MISMATCH,
-                                    format!("a value of type `{t}` cannot be spread into an array"),
-                                    first.span,
-                                );
+                let mut common: Option<Ty> = None;
+                for item in items {
+                    let probe = match &item.kind {
+                        ast::ExprKind::Spread(inner) => inner,
+                        _ => item,
+                    };
+                    let saved = std::mem::take(&mut self.diags);
+                    let t = self.check_expr(ctx, probe, None).ty;
+                    self.diags = saved;
+                    let t = match &item.kind {
+                        ast::ExprKind::Spread(_) => {
+                            match t.elem().or_else(|| crate::typeops::tuple_union(t)) {
+                                Some(el) => el,
+                                None => {
+                                    if t != Ty::Error {
+                                        self.error(
+                                            codes::TYPE_MISMATCH,
+                                            format!(
+                                                "a value of type `{t}` cannot be spread into an array"
+                                            ),
+                                            item.span,
+                                        );
+                                    }
+                                    Ty::Error
+                                }
                             }
-                            Ty::Error
                         }
-                    },
-                    _ => t,
+                        _ => t,
+                    };
+                    common = Some(match common {
+                        None => t,
+                        Some(c) => crate::typeops::common_type(c, t),
+                    });
                 }
+                common.unwrap_or(Ty::Error)
             }
         };
         if elem_ty == Ty::Error {

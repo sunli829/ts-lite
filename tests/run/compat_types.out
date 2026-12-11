@@ -1,0 +1,30 @@
+console.log: anon 3 true
+console.log: x
+console.log: true
+console.log: loud: loud
+console.log: loud: again
+console.log: false
+console.log: arrow: arrow
+console.log: arrow: again
+console.log: false
+console.log: [ 1, 'a', true ] 3
+console.log: [ undefined, 2, undefined ]
+console.log: 2
+console.log: [ 1, 'a', true, 4.5 ]
+console.log: 2 7 seven
+console.log: number 7
+console.log: string seven
+console.log: [ 7, 'seven', 'x' ]
+console.log: 8 SEVEN
+console.log: 0
+console.log: [ 1, 'two' ]
+console.log: [ 0, 2, 4, 6 ]
+console.log: 11
+console.log: p-q
+console.log: [ 2, 2, 10 ]
+console.log: [ 'A', 'B', 'C' ]
+console.log: [ 1.5, 2.5 ]
+console.log: [ 1, 2, 3 ]
+console.log: { a: 1, inner: { b: 'in' } } undefined
+console.log: held
+console.log: [ { w: 1, h: 2 }, { r: 3 } ]

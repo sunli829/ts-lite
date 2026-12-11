@@ -19,12 +19,20 @@ use crate::{Binding, Checker, FnCtx};
 pub(crate) enum NKey {
     Local(LocalId),
     Global(hir::GlobalId),
-    /// `local.field` or `this.field` (`None` is `this`).
-    Field(Option<LocalId>, String),
+    /// `x.field`.
+    Field(Base, String),
     /// A local declared without a value that may not be assigned yet (the
     /// type is unused). Unlike facts, these survive a merge if either
     /// branch has them.
     Unassigned(LocalId),
+}
+
+/// The object of a narrowed field path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Base {
+    This,
+    Local(LocalId),
+    Global(hir::GlobalId),
 }
 
 pub(crate) type Facts = Vec<(NKey, Ty)>;
@@ -110,6 +118,24 @@ impl Checker<'_> {
         e
     }
 
+    /// `e` narrowed to `to`, checked at run time: for paths a call may
+    /// change (fields and module variables), unlike locals. Removing
+    /// `null` / `undefined` is a `!`; other narrowing a checked cast.
+    pub(crate) fn narrow_checked(&mut self, e: hir::Expr, to: Ty) -> hir::Expr {
+        if e.ty == to || to == Ty::Error || e.ty.is_dynamic() {
+            return self.narrow_expr(e, to);
+        }
+        let span = e.span;
+        if to == e.ty.non_null() {
+            let ty = e.ty;
+            return self.narrow_expr(mk(ExprKind::NonNull(Box::new(e)), ty, span), to);
+        }
+        if e.ty.is_reference() && self.castable(to) {
+            return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
+        }
+        self.narrow_expr(e, to)
+    }
+
     /// A clear error for using a nullable or union value where one of its
     /// members is expected.
     pub(crate) fn union_mismatch(&mut self, e: &hir::Expr, target: Ty) {
@@ -150,14 +176,16 @@ impl Checker<'_> {
     pub(crate) fn forget_local(&self, ctx: &mut FnCtx, l: LocalId) {
         ctx.narrow.retain(|k, _| match k {
             NKey::Local(x) => *x != l,
-            NKey::Field(Some(x), _) => *x != l,
-            NKey::Field(None, _) | NKey::Global(_) | NKey::Unassigned(_) => true,
+            NKey::Field(Base::Local(x), _) => *x != l,
+            NKey::Field(..) | NKey::Global(_) | NKey::Unassigned(_) => true,
         });
     }
 
     /// Forgets facts about a module variable (after it is assigned).
     pub(crate) fn forget_global(&self, ctx: &mut FnCtx, g: hir::GlobalId) {
-        ctx.narrow.remove(&NKey::Global(g));
+        ctx.narrow.retain(
+            |k, _| !matches!(k, NKey::Global(x) | NKey::Field(Base::Global(x), _) if *x == g),
+        );
     }
 
     /// Forgets facts about fields named `name` (after one is assigned).
@@ -240,7 +268,7 @@ impl Checker<'_> {
             } => {
                 let (base, class_ty) = match &object.kind {
                     ast::ExprKind::This if !ctx.is_lambda => {
-                        (None, self.classes[ctx.this_class?].ty)
+                        (Base::This, self.classes[ctx.this_class?].ty)
                     }
                     ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
                         Binding::Local { id: l, .. } if !ctx.locals[l.0 as usize].boxed => {
@@ -248,7 +276,12 @@ impl Checker<'_> {
                             let ty = self
                                 .narrowed(ctx, &key)
                                 .unwrap_or(ctx.locals[l.0 as usize].ty);
-                            (Some(l), ty)
+                            (Base::Local(l), ty)
+                        }
+                        Binding::Global { id: g, .. } => {
+                            let declared = self.globals[g.0 as usize].ty?;
+                            let ty = self.narrowed(ctx, &NKey::Global(g)).unwrap_or(declared);
+                            (Base::Global(g), ty)
                         }
                         _ => return None,
                     },

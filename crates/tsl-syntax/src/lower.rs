@@ -911,10 +911,6 @@ impl Lowerer {
                     }
                 }
                 o::TSSignature::TSMethodSignature(m) => {
-                    if m.optional {
-                        self.not_implemented("optional method signatures", m.span);
-                        return None;
-                    }
                     let name = self.property_key(&m.key)?;
                     let params = self.params(&m.params)?;
                     let Some(ret) = &m.return_type else {
@@ -928,6 +924,34 @@ impl Lowerer {
                     };
                     let ret = self.type_expr(&ret.type_annotation)?;
                     let type_params = self.type_params(m.type_parameters.as_deref())?;
+                    if m.optional {
+                        // `f?(x: T): R`: an optional property of type
+                        // `(x: T) => R`.
+                        let simple = params
+                            .iter()
+                            .all(|p| !p.optional && !p.rest && p.default.is_none());
+                        let types: Option<Vec<TypeExpr>> = simple
+                            .then(|| params.iter().map(|p| p.ty.clone()).collect())
+                            .flatten();
+                        let (Some(types), true) = (types, type_params.is_empty()) else {
+                            self.not_implemented(
+                                "optional methods with type parameters, or optional, rest or                                  default parameters",
+                                m.span,
+                            );
+                            return None;
+                        };
+                        out.push(MemberSig::Property {
+                            name,
+                            ty: TypeExpr::Func {
+                                params: types,
+                                ret: Box::new(ret),
+                                span: self.span(m.span),
+                            },
+                            readonly: false,
+                            optional: true,
+                        });
+                        continue;
+                    }
                     out.push(MemberSig::Method {
                         name,
                         type_params,

@@ -81,8 +81,16 @@ impl Checker<'_> {
         {
             let mut fields = Vec::new();
             for s in sigs {
-                if let ast::MemberSig::Property { name, ty, .. } = s {
+                if let ast::MemberSig::Property {
+                    name, ty, optional, ..
+                } = s
+                {
                     let t = self.resolve_type(ty);
+                    let t = if *optional {
+                        Ty::union([t, Ty::Undefined])
+                    } else {
+                        t
+                    };
                     if fields.iter().any(|(n, _)| n == &name.name) {
                         self.error(
                             codes::DUPLICATE,
@@ -728,6 +736,38 @@ impl Checker<'_> {
         });
     }
 
+    /// The member of the union `t` an object literal with `props` is
+    /// checked against: the only object type whose fields the literal can
+    /// fill (all its properties are fields, and all required fields are
+    /// given). `None` when there is no such member, or more than one.
+    fn literal_target(&mut self, t: Ty, props: &[(ast::Ident, ast::Expr)]) -> Option<Ty> {
+        let mut found = None;
+        for m in t.members() {
+            if !m.is_structural() {
+                continue;
+            }
+            let Some(members) = self.members_of(m) else {
+                continue;
+            };
+            let given = |name: &str| props.iter().any(|(k, _)| k.name == name);
+            let fits = props.iter().all(|(k, _)| {
+                members.fields.iter().any(|f| f.0 == k.name)
+                    || members.methods.iter().any(|m| m.0 == k.name)
+            }) && members
+                .fields
+                .iter()
+                .all(|f| f.1.is_nullable() || given(&f.0))
+                && members.methods.iter().all(|m| given(&m.0));
+            if fits {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(m);
+            }
+        }
+        found
+    }
+
     pub(crate) fn object_literal(
         &mut self,
         ctx: &mut FnCtx,
@@ -769,6 +809,7 @@ impl Checker<'_> {
                 return error_expr(span);
             }
             Some(t) if t.is_structural() => Some(t),
+            Some(t) if t.is_union() => self.literal_target(t, props),
             Some(t) if self.class_index(t).is_some() => {
                 self.diags.push(
                     Diagnostic::error(

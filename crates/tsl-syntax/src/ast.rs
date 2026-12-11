@@ -239,7 +239,7 @@ pub struct CtorDecl {
 pub struct Param {
     pub name: Ident,
     pub ty: Option<TypeExpr>,
-    /// `x?: T`: the argument may be omitted (it is then `null`).
+    /// `x?: T`: the argument may be omitted (it is then `undefined`).
     pub optional: bool,
     /// `x = value`: the value used when the argument is omitted.
     pub default: Option<Expr>,

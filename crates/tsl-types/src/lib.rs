@@ -13,6 +13,7 @@ mod closure;
 mod defaults;
 mod destructure;
 mod enums;
+mod evolve;
 mod expr;
 mod generator;
 mod generics;
@@ -389,6 +390,7 @@ struct Checker<'a> {
     next_label: u32,
 }
 
+#[derive(Clone)]
 struct Label {
     name: Option<String>,
     id: LabelId,
@@ -397,12 +399,14 @@ struct Label {
     is_switch: bool,
 }
 
+#[derive(Clone)]
 enum RetMode {
     Known(Ty),
     Infer(Option<Ty>),
 }
 
 /// Per-function checking state.
+#[derive(Clone)]
 struct FnCtx {
     locals: Vec<hir::Local>,
     scopes: Vec<HashMap<String, Binding>>,
@@ -447,6 +451,14 @@ struct FnCtx {
     in_async: bool,
     /// The statement being checked is one where `await` may suspend.
     await_slot: bool,
+    /// In the first pass over the statements after an evolving array's
+    /// declaration (see `evolve`).
+    probing: bool,
+    /// While probing: the evolving arrays, with the span of their
+    /// initializer.
+    evolving: Vec<(evolve::Slot, Span)>,
+    /// Element types learned by probes, by initializer span.
+    evolved: HashMap<Span, Ty>,
 }
 
 impl FnCtx {
@@ -475,6 +487,9 @@ impl FnCtx {
             yield_ty: None,
             in_async: false,
             await_slot: false,
+            probing: false,
+            evolving: Vec::new(),
+            evolved: HashMap::new(),
         }
     }
 
@@ -1033,63 +1048,24 @@ impl<'a> Checker<'a> {
         ctx.boxed_names = closure::boxed_names(&[], &top);
         let mut body = Vec::new();
         let mut next_global = 0u32;
-        for (index, item) in module.items.iter().enumerate() {
-            self.ns = self.item_ns(index);
-            if let ast::Item::Class(c) = item {
-                self.init_statics(&mut ctx, c, &mut body);
-                continue;
-            }
-            let ast::Item::Stmt(stmt) = item else {
-                continue;
-            };
-            if let ast::StmtKind::Let { name, ty, init, .. } = &stmt.kind {
-                let id = GlobalId(next_global);
-                next_global += 1;
-                let declared = self.globals[id.0 as usize].ty;
-                let Some(init) = init else {
-                    // `let x: T;`: a zero value until assigned.
-                    match declared {
-                        Some(t) => {
-                            if t.is_reference() && !t.is_nullable() {
-                                self.globals[id.0 as usize].maybe_unset = true;
+        for index in 0..module.items.len() {
+            // An evolving array: probe the rest of the module (see
+            // `evolve`).
+            if let ast::Item::Stmt(stmt) = &module.items[index] {
+                if let Some(at) = evolve::evolving_decl(stmt) {
+                    if !ctx.evolved.contains_key(&at) {
+                        let range = Span::new(stmt.span.file, stmt.span.start, u32::MAX);
+                        let mut next = next_global;
+                        self.probe(&mut ctx, Some(range), |this, ctx| {
+                            let mut scratch = Vec::new();
+                            for i in index..module.items.len() {
+                                this.init_item(ctx, i, &mut next, &mut scratch);
                             }
-                            ctx.declared_globals[id.0 as usize] = true;
-                            body.push(hir::Stmt::InitGlobal {
-                                global: id,
-                                init: zero_value(t, name.span),
-                            });
-                        }
-                        None => self.needs_type_or_value(name),
+                        });
                     }
-                    continue;
-                };
-                let value = match declared {
-                    Some(t) => {
-                        let e = self.check_expr_for(&mut ctx, init, t);
-                        let it = e.ty;
-                        let e = self.coerce(e, t);
-                        if t.is_union() && it != t && it.is_value() && it != Ty::Error {
-                            ctx.narrow.insert(narrow::NKey::Global(id), it);
-                        }
-                        e
-                    }
-                    None => {
-                        let e = self.check_expr(&mut ctx, init, None);
-                        self.check_storable(&e, ty.as_ref().map(|t| t.span()).unwrap_or(name.span));
-                        e
-                    }
-                };
-                if declared.is_none() {
-                    self.globals[id.0 as usize].ty = Some(value.ty);
                 }
-                ctx.declared_globals[id.0 as usize] = true;
-                body.push(hir::Stmt::InitGlobal {
-                    global: id,
-                    init: value,
-                });
-            } else {
-                self.check_stmt(&mut ctx, stmt, &mut body);
             }
+            self.init_item(&mut ctx, index, &mut next_global, &mut body);
         }
         self.ns = String::new();
         self.init = Some(hir::Function {
@@ -1101,6 +1077,82 @@ impl<'a> Checker<'a> {
             span: Span::default(),
             captures: None,
         });
+    }
+
+    /// Checks module item `index` as part of the init function.
+    fn init_item(
+        &mut self,
+        ctx: &mut FnCtx,
+        index: usize,
+        next_global: &mut u32,
+        body: &mut Vec<hir::Stmt>,
+    ) {
+        let module = self.module;
+        let item = &module.items[index];
+        self.ns = self.item_ns(index);
+        if let ast::Item::Class(c) = item {
+            self.init_statics(ctx, c, body);
+            return;
+        }
+        let ast::Item::Stmt(stmt) = item else {
+            return;
+        };
+        if let ast::StmtKind::Let { name, ty, init, .. } = &stmt.kind {
+            let id = GlobalId(*next_global);
+            *next_global += 1;
+            let mut declared = self.globals[id.0 as usize].ty;
+            let evolving = evolve::evolving_decl(stmt).filter(|_| declared.is_none());
+            if let Some(at) = evolving {
+                declared = self.evolving_type(ctx, at);
+                self.globals[id.0 as usize].ty = declared;
+                if ctx.probing {
+                    ctx.evolving.push((evolve::Slot::Global(id), at));
+                }
+            }
+            let Some(init) = init else {
+                // `let x: T;`: a zero value until assigned.
+                match declared {
+                    Some(t) => {
+                        if t.is_reference() && !t.is_nullable() {
+                            self.globals[id.0 as usize].maybe_unset = true;
+                        }
+                        ctx.declared_globals[id.0 as usize] = true;
+                        body.push(hir::Stmt::InitGlobal {
+                            global: id,
+                            init: zero_value(t, name.span),
+                        });
+                    }
+                    None => self.needs_type_or_value(name),
+                }
+                return;
+            };
+            let value = match declared {
+                Some(t) => {
+                    let e = self.check_expr_for(ctx, init, t);
+                    let it = e.ty;
+                    let e = self.coerce(e, t);
+                    if t.is_union() && it != t && it.is_value() && it != Ty::Error {
+                        ctx.narrow.insert(narrow::NKey::Global(id), it);
+                    }
+                    e
+                }
+                None => {
+                    let e = self.check_expr(ctx, init, None);
+                    self.check_storable(&e, ty.as_ref().map(|t| t.span()).unwrap_or(name.span));
+                    e
+                }
+            };
+            if declared.is_none() {
+                self.globals[id.0 as usize].ty = Some(value.ty);
+            }
+            ctx.declared_globals[id.0 as usize] = true;
+            body.push(hir::Stmt::InitGlobal {
+                global: id,
+                init: value,
+            });
+        } else {
+            self.check_stmt(ctx, stmt, body);
+        }
     }
 
     /// Initializes the static fields of a class in the module init code.
@@ -1519,9 +1571,7 @@ impl<'a> Checker<'a> {
         ctx.scopes.push(HashMap::new());
         ctx.var_scope = ctx.scopes.len() - 1;
         self.param_patterns(&mut ctx, fparams, &mut body);
-        for s in &fbody.stmts {
-            self.check_stmt(&mut ctx, s, &mut body);
-        }
+        self.check_stmts(&mut ctx, &fbody.stmts, &mut body);
         let ret = match ctx.ret {
             RetMode::Known(t) => t,
             RetMode::Infer(t) => t.unwrap_or(Ty::Void),
@@ -1575,9 +1625,7 @@ impl<'a> Checker<'a> {
     fn check_block(&mut self, ctx: &mut FnCtx, stmts: &[ast::Stmt]) -> Vec<hir::Stmt> {
         ctx.scopes.push(HashMap::new());
         let mut out = Vec::new();
-        for s in stmts {
-            self.check_stmt(ctx, s, &mut out);
-        }
+        self.check_stmts(ctx, stmts, &mut out);
         ctx.scopes.pop();
         out
     }
@@ -1600,7 +1648,11 @@ impl<'a> Checker<'a> {
                 ty,
                 init,
             } => {
-                let declared = ty.as_ref().map(|t| self.resolve_type(t));
+                let mut declared = ty.as_ref().map(|t| self.resolve_type(t));
+                let evolving = evolve::evolving_decl(stmt);
+                if let Some(at) = evolving {
+                    declared = self.evolving_type(ctx, at);
+                }
                 // A second `var` of the same name assigns.
                 if *kind == ast::LetKind::Var {
                     let existing = ctx.scopes[ctx.var_scope].get(&name.name).copied();
@@ -1654,6 +1706,9 @@ impl<'a> Checker<'a> {
                     }
                 };
                 let local = ctx.add_local(&name.name, value.ty);
+                if let (Some(at), true) = (evolving, ctx.probing) {
+                    ctx.evolving.push((evolve::Slot::Local(local), at));
+                }
                 if let Some(it) = init_ty {
                     // `let x: T | null = new T()` narrows `x` to `T`.
                     if value.ty.is_union() && it != value.ty && it.is_value() && it != Ty::Error {
@@ -1948,6 +2003,7 @@ impl<'a> Checker<'a> {
             } => {
                 self.forget_assigned(ctx, std::slice::from_ref(stmt));
                 let it = self.check_expr(ctx, iterable, None);
+                let it = self.tuple_as_array(ctx, it);
                 if ctx.yield_ty.is_some() {
                     self.gen_iter_types.insert(iterable.span, it.ty);
                 }

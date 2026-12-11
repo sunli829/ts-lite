@@ -7,6 +7,7 @@ use tsl_syntax::ast;
 use crate::{
     accessor::{getter, Write},
     class::StaticMember,
+    destructure::e,
     narrow::{nullish_literal, NKey},
     Binding, Checker, FnCtx,
 };
@@ -447,6 +448,9 @@ impl Checker<'_> {
         expected: Option<Ty>,
     ) -> hir::Expr {
         self.in_loop = ctx.labels.iter().any(|l| l.is_loop);
+        if ctx.probing && !ctx.evolving.is_empty() {
+            self.evolve(ctx, e);
+        }
         let span = e.span;
         let ast_expr = e;
         if let Some((value, is_int)) = numeric_literal(e) {
@@ -758,7 +762,7 @@ impl Checker<'_> {
                 // A narrowed field path (`x.f` after `x.f !== null`).
                 if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, ast_expr) {
                     if let Some(t) = self.narrowed(ctx, &key) {
-                        return self.narrow_expr(e, t);
+                        return self.narrow_checked(e, t);
                     }
                 }
                 e
@@ -846,6 +850,23 @@ impl Checker<'_> {
                 }
                 if let Some(class) = self.class_index(obj.ty) {
                     return self.field_read(ctx, obj, class, property, span);
+                }
+                if property.name == "length" {
+                    if let Some(elems) = crate::typeops::tuple_elems(obj.ty) {
+                        let n = mk(
+                            ExprKind::Const(hir::Const::I32(elems.len() as i32)),
+                            Ty::I32,
+                            span,
+                        );
+                        return mk(
+                            ExprKind::Seq {
+                                stmts: vec![hir::Stmt::Expr(obj)],
+                                value: Box::new(n),
+                            },
+                            Ty::I32,
+                            span,
+                        );
+                    }
                 }
                 if obj.ty.is_structural() {
                     if let Some(e) = self.iface_field_read(obj, property, span) {
@@ -1191,7 +1212,7 @@ impl Checker<'_> {
                             e = mk(ExprKind::NonNull(Box::new(e)), ty, span);
                         }
                         match self.narrowed(ctx, &NKey::Global(global)) {
-                            Some(t) => self.narrow_expr(e, t),
+                            Some(t) => self.narrow_checked(e, t),
                             None => e,
                         }
                     }
@@ -2471,6 +2492,52 @@ impl Checker<'_> {
         }
     }
 
+    /// A tuple read as an array (to iterate or spread it): a new array of
+    /// its elements, of their common type. Other values are returned as
+    /// they are.
+    pub(crate) fn tuple_as_array(&mut self, ctx: &mut FnCtx, value: hir::Expr) -> hir::Expr {
+        let (Some(elems), Some(elem)) = (
+            crate::typeops::tuple_elems(value.ty),
+            crate::typeops::tuple_union(value.ty),
+        ) else {
+            return value;
+        };
+        let span = value.span;
+        let mut stmts = Vec::new();
+        let tmp = self.bind_temp(ctx, value, &mut stmts);
+        let items = (0..elems.len())
+            .map(|i| {
+                e(
+                    ast::ExprKind::Index {
+                        object: Box::new(tmp.clone()),
+                        index: Box::new(e(
+                            ast::ExprKind::Number {
+                                value: i as f64,
+                                is_int: true,
+                            },
+                            span,
+                        )),
+                        optional: false,
+                    },
+                    span,
+                )
+            })
+            .collect();
+        let array = self.check_expr(
+            ctx,
+            &e(ast::ExprKind::Array(items), span),
+            Some(Ty::array(elem)),
+        );
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(array),
+            },
+            Ty::array(elem),
+            span,
+        )
+    }
+
     fn array_literal(
         &mut self,
         ctx: &mut FnCtx,
@@ -2505,7 +2572,9 @@ impl Checker<'_> {
                             "cannot infer the element type of an empty array",
                         )
                         .with_span(span)
-                        .with_help("add a type annotation, e.g. `let a: number[] = [];`"),
+                        .with_help(
+                            "add a type annotation (`let a: number[] = [];`), or put values                              into the array later in the same block (`a.push(x)`)",
+                        ),
                     );
                     error_expr(span)
                 }
@@ -2520,29 +2589,21 @@ impl Checker<'_> {
             }
             None => {
                 // Infer: check each item with the type found so far as a
-                // hint, then widen everything to a common type.
+                // hint, then convert everything to the common type (as in
+                // TypeScript, `[1, "a"]` is a `(number | string)[]`).
                 let mut ty: Option<Ty> = None;
                 for item in items {
                     let x = self.check_expr(ctx, item, ty.filter(|t| t.is_numeric()));
                     ty = Some(match ty {
                         None => x.ty,
-                        Some(t) if t == x.ty || x.ty.widens_to(t) || x.ty == Ty::Error => t,
-                        Some(t) if t.widens_to(x.ty) || t == Ty::Error => x.ty,
-                        Some(t) => {
-                            self.error(
-                                codes::TYPE_MISMATCH,
-                                format!(
-                                    "array elements have different types: `{t}` and `{}`",
-                                    x.ty
-                                ),
-                                x.span,
-                            );
-                            return error_expr(span);
-                        }
+                        Some(t) => crate::typeops::common_type(t, x.ty),
                     });
                     out.push(x);
                 }
                 let t = ty.expect("non-empty");
+                if t == Ty::Error {
+                    return error_expr(span);
+                }
                 if !t.is_value() {
                     self.error(
                         codes::TYPE_MISMATCH,
@@ -2826,6 +2887,17 @@ impl Checker<'_> {
             object, property, ..
         } = &callee.kind
         {
+            // A function-valued field narrowed to its function type
+            // (`if (o.f) o.f()` with an optional `f`).
+            if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, callee) {
+                if self
+                    .narrowed(ctx, &key)
+                    .is_some_and(|t| t.signature().is_some())
+                {
+                    let value = self.check_expr(ctx, callee, None);
+                    return self.call_value(ctx, value, args, span);
+                }
+            }
             if let Some(e) = self.std_call(ctx, object, property, args, span) {
                 return e;
             }

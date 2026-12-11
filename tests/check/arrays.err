@@ -4,13 +4,7 @@ error[TSL2012]: cannot infer the element type of an empty array
 1 | const empty = [];
   |               ^^
   |
-  = help: add a type annotation, e.g. `let a: number[] = [];`
-
-error[TSL2001]: array elements have different types: `number` and `string`
- --> arrays.ts:2:19
-  |
-2 | const mixed = [1, "a"];
-  |                   ^^^
+  = help: add a type annotation (`let a: number[] = [];`), or put values                              into the array later in the same block (`a.push(x)`)
 
 error[TSL2001]: expected `number`, found `string`
  --> arrays.ts:3:22

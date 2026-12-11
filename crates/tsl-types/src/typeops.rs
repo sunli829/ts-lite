@@ -50,6 +50,28 @@ pub(crate) fn tuple_type(elems: Vec<Ty>) -> Ty {
     )
 }
 
+/// The common type of two values, e.g. of the elements of an array
+/// literal: the wider of two numeric types, or their union.
+pub(crate) fn common_type(a: Ty, b: Ty) -> Ty {
+    if a == Ty::Error || b == Ty::Error {
+        return Ty::Error;
+    }
+    let covers = |t: Ty, x: Ty| t.members().iter().any(|&m| m == x || x.widens_to(m));
+    if covers(a, b) {
+        a
+    } else if !b.is_union() && a.members().iter().all(|&m| m == b || m.widens_to(b)) {
+        b
+    } else {
+        Ty::union([a, b])
+    }
+}
+
+/// The element type of a tuple read as an array: the common type of its
+/// elements.
+pub(crate) fn tuple_union(ty: Ty) -> Option<Ty> {
+    tuple_elems(ty)?.into_iter().reduce(common_type)
+}
+
 /// The element types of a tuple type (an object type whose fields are
 /// exactly `"0"` .. `"n-1"`).
 pub(crate) fn tuple_elems(ty: Ty) -> Option<Vec<Ty>> {
