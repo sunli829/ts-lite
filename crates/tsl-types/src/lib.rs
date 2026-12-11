@@ -18,8 +18,10 @@ mod expr;
 mod generator;
 mod generics;
 mod iface;
+mod localclass;
 mod namespace;
 mod narrow;
+mod objthis;
 mod stdlib;
 mod typeops;
 
@@ -387,6 +389,8 @@ struct Checker<'a> {
     ns: String,
     /// Classes declared in the function being checked.
     local_types: Vec<(String, Binding)>,
+    /// The variables captured by local classes (see `localclass`).
+    class_captures: HashMap<usize, Vec<localclass::ClassCapture>>,
     /// Literal values of properties declared with literal types, by
     /// object type and property (see `typeops`).
     discriminants: HashMap<(Ty, String), Vec<hir::Const>>,
@@ -563,6 +567,7 @@ impl<'a> Checker<'a> {
             enums: Vec::new(),
             ns: String::new(),
             local_types: Vec::new(),
+            class_captures: HashMap::new(),
             discriminants: HashMap::new(),
             mapped_keys: Vec::new(),
             ts_imports: Vec::new(),
@@ -706,6 +711,8 @@ impl<'a> Checker<'a> {
                     _ => unreachable!(),
                 }
             }
+            // The strings of a tagged template (without `raw`).
+            "TemplateStringsArray" => Ty::array(Ty::Str),
             other => {
                 self.error(
                     codes::UNKNOWN_TYPE,
@@ -2027,9 +2034,14 @@ impl<'a> Checker<'a> {
                 ty,
                 init,
             } => self.check_let_pattern(ctx, *kind, pattern, ty.as_ref(), init, out),
-            ast::StmtKind::LocalClass { name, qualified } => {
+            ast::StmtKind::LocalClass {
+                name, qualified, ..
+            } => {
                 if let Some(b) = self.module_scope.get(qualified).copied() {
                     self.local_types.push((name.name.clone(), b));
+                    if let Binding::Class(c) = b {
+                        self.bind_class_captures(ctx, c);
+                    }
                 }
             }
             ast::StmtKind::Switch { disc, cases } => {
@@ -2059,6 +2071,7 @@ impl<'a> Checker<'a> {
                         self.classes[c]
                             .fields
                             .iter()
+                            .filter(|f| !hidden_field(&f.name))
                             .map(|f| f.name.clone())
                             .collect(),
                     )
@@ -2910,9 +2923,16 @@ pub(crate) fn all_defaulted(params: &[ast::TypeParam]) -> bool {
     params.iter().all(|p| p.default.is_some())
 }
 
+/// Whether a class field is not a property of the object: a private field
+/// `#x` or one the checker adds (`m#fn`, `x#cap`; as
+/// `tsl_bytecode::is_hidden_field`).
+pub(crate) fn hidden_field(name: &str) -> bool {
+    name.starts_with('#') || name.ends_with("#fn") || name.ends_with("#cap")
+}
+
 /// The value of a variable declared without one: zero, `false`, or
 /// `undefined` (for references it is never read before an assignment).
-fn zero_value(t: Ty, span: Span) -> hir::Expr {
+pub(crate) fn zero_value(t: Ty, span: Span) -> hir::Expr {
     let c = match t {
         Ty::I32 => hir::Const::I32(0),
         Ty::I64 => hir::Const::I64(0),

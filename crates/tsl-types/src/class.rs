@@ -389,6 +389,20 @@ impl Checker<'_> {
             }
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
+        // Variables of the function a local class uses: hidden fields,
+        // initialized first (see `localclass`).
+        for name in self.capture_fields(&decl.captures, &fields) {
+            fields.push(FieldInfo {
+                name,
+                ty: Ty::Undefined,
+                readonly: true,
+                access: ast::Access::Public,
+                owner: idx,
+                span: decl.name.span,
+                init: None,
+                param: None,
+            });
+        }
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut add_field = |this: &mut Self, f: FieldInfo, fields: &mut Vec<FieldInfo>| {
             if fields.iter().any(|g| g.name == f.name) || seen.contains_key(&f.name) {
@@ -912,6 +926,10 @@ impl Checker<'_> {
             let c = &self.classes[idx];
             if c.anonymous || !c.type_params.is_empty() || c.template.is_some() {
                 // Instances are checked when they are created.
+                continue;
+            }
+            if self.has_capture_fields(idx) {
+                // Checked at the class declaration (`bind_class_captures`).
                 continue;
             }
             self.check_class_initializers(idx);

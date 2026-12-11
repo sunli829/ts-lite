@@ -11,6 +11,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 oxc_allocator = "0.162"
 oxc_ast = "0.162"
+oxc_ast_visit = "0.162"
 oxc_parser = "0.162"
 oxc_span = "0.162"
 tsl-diagnostics = { path = "crates/tsl-diagnostics" }

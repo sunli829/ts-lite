@@ -1174,7 +1174,7 @@ impl Checker<'_> {
             Some(fields) => {
                 let names: Vec<hir::Expr> = fields
                     .into_iter()
-                    .filter(|(n, _)| !n.starts_with('#') && !n.ends_with("#fn"))
+                    .filter(|(n, _)| !crate::hidden_field(n))
                     .map(|(n, _)| mk(ExprKind::Const(Const::Str(n)), Ty::Str, span))
                     .collect();
                 mk(

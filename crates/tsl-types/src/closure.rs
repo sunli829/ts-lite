@@ -220,7 +220,9 @@ impl Walker {
                     self.stmts(&b.stmts);
                 }
             }
-            S::Break(_) | S::Continue(_) | S::Empty | S::LocalClass { .. } => {}
+            // The class's methods are nested functions.
+            S::LocalClass { uses, .. } => self.nested.extend(uses.iter().cloned()),
+            S::Break(_) | S::Continue(_) | S::Empty => {}
         }
     }
 
@@ -1167,7 +1169,7 @@ impl Checker<'_> {
     /// declared type, the expected one (from the context) or that of the
     /// default value. A parameter with a default value accepts `undefined`
     /// (an omitted argument).
-    fn closure_param_types(
+    pub(crate) fn closure_param_types(
         &mut self,
         params: &[ast::Param],
         expected: Option<&[Ty]>,

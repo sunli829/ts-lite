@@ -726,7 +726,10 @@ impl Checker<'_> {
                 class,
                 type_args,
                 args,
-            } => self.new_object(ctx, class, type_args, args, span),
+            } => {
+                let new = self.new_object(ctx, class, type_args, args, span);
+                self.stage_captures(ctx, new)
+            }
             ast::ExprKind::InstanceOf { expr, class } => {
                 let x = self.check_expr(ctx, expr, None);
                 let Some(target) = self.class_by_name(class) else {
@@ -772,6 +775,9 @@ impl Checker<'_> {
                 e
             }
             ast::ExprKind::Index { object, index, .. } => {
+                if let Some(e) = self.enum_index(ctx, e, false) {
+                    return self.check_expr(ctx, &e, expected);
+                }
                 let obj = self.check_expr(ctx, object, None);
                 self.index_expr(ctx, obj, object.span, index, span)
             }
@@ -971,6 +977,9 @@ impl Checker<'_> {
             }
             _ => return self.check_expr(ctx, e, expected),
         };
+        if let Some(e) = self.enum_index(ctx, e, true) {
+            return self.check_maybe_missing(ctx, &e, expected);
+        }
         let obj = self.check_expr(ctx, object, None);
         let elem = match obj.ty.elem() {
             Some(t) => t,
@@ -1280,6 +1289,12 @@ impl Checker<'_> {
                     span,
                 );
                 error_expr(span)
+            }
+            None if self.captured_by_class(ctx, &id.name, span).is_some() => {
+                let e = self
+                    .captured_by_class(ctx, &id.name, span)
+                    .expect("capture");
+                self.check_expr(ctx, &e, None)
             }
             None => match id.name.as_str() {
                 "NaN" => mk(ExprKind::Const(Const::F64(f64::NAN)), Ty::F64, span),

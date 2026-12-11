@@ -186,7 +186,7 @@ impl Writer<'_> {
                         let class = &self.prog.classes[(t - self.first_class) as usize];
                         for (name, off, elem, _) in &class.fields {
                             // ES private fields and hidden method fields.
-                            if name.starts_with('#') || name.ends_with("#fn") {
+                            if tsl_bytecode::is_hidden_field(name) {
                                 continue;
                             }
                             let off = *off as u16;
@@ -913,7 +913,7 @@ pub(crate) unsafe fn program_intrinsic(
                     } else if t >= first_class && ((t - first_class) as usize) < prog.classes.len()
                     {
                         for (name, ..) in &prog.classes[(t - first_class) as usize].fields {
-                            if !name.starts_with('#') && !name.ends_with("#fn") {
+                            if !tsl_bytecode::is_hidden_field(name) {
                                 keys.push(name.clone());
                             }
                         }

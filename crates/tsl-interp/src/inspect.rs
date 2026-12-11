@@ -162,7 +162,7 @@ impl<'a> Inspector<'a> {
     unsafe fn class_fields(&self, raw: Raw, class: &tsl_bytecode::Class) -> Vec<(String, Val)> {
         let mut out = Vec::new();
         for (name, off, elem, _) in &class.fields {
-            if name.starts_with('#') || name.ends_with("#fn") {
+            if tsl_bytecode::is_hidden_field(name) {
                 continue;
             }
             let off = *off as u16;

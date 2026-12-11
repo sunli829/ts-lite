@@ -195,6 +195,9 @@ pub struct ClassDecl {
     /// before it (static initialization runs in declaration order).
     pub static_blocks: Vec<(usize, Block)>,
     pub exported: bool,
+    /// For a class declared inside a function: the names it refers to that
+    /// it does not declare itself (variables it may capture).
+    pub captures: Vec<String>,
     pub span: Span,
 }
 
@@ -451,6 +454,8 @@ pub enum StmtKind {
     LocalClass {
         name: Ident,
         qualified: String,
+        /// The names the class refers to (see `ClassDecl::captures`).
+        uses: Vec<String>,
     },
     Throw(Expr),
     Try {

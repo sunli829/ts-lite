@@ -1138,8 +1138,14 @@ impl Lowerer {
         let name = decl.name.clone();
         let qualified = format!("{ns}.{}", name.name);
         decl.name.name = qualified.clone();
+        let uses = free_names(c);
+        decl.captures = uses.clone();
         self.hoisted.push(Item::Class(decl));
-        Some(StmtKind::LocalClass { name, qualified })
+        Some(StmtKind::LocalClass {
+            name,
+            qualified,
+            uses,
+        })
     }
 
     fn class_named(
@@ -1426,6 +1432,7 @@ impl Lowerer {
             ctor,
             static_blocks,
             exported,
+            captures: Vec::new(),
             span: self.span(c.span),
         })
     }
@@ -2365,6 +2372,61 @@ impl Lowerer {
                 }
                 ExprKind::Template { quasis, exprs }
             }
+            // ``tag`a${x}b` `` calls `tag(["a", "b"], x)`; ``String.raw`...` ``
+            // is the template of the raw strings.
+            o::Expression::TaggedTemplateExpression(t) => {
+                if t.type_arguments.is_some() {
+                    self.not_implemented("type arguments of tagged templates", t.span);
+                    return None;
+                }
+                let mut exprs = Vec::new();
+                for x in &t.quasi.expressions {
+                    exprs.push(self.expr(x)?);
+                }
+                let string_raw = matches!(&t.tag, o::Expression::StaticMemberExpression(m)
+                    if m.property.name.as_str() == "raw"
+                        && matches!(&m.object, o::Expression::Identifier(i) if i.name.as_str() == "String"));
+                if string_raw {
+                    let quasis = t
+                        .quasi
+                        .quasis
+                        .iter()
+                        .map(|q| {
+                            q.value
+                                .raw
+                                .as_str()
+                                .replace("\r\n", "\n")
+                                .replace('\r', "\n")
+                        })
+                        .collect();
+                    ExprKind::Template { quasis, exprs }
+                } else {
+                    let mut strings = Vec::new();
+                    for q in &t.quasi.quasis {
+                        match q.value.cooked.and_then(|c| c.as_str()) {
+                            Some(v) => strings.push(Expr {
+                                kind: ExprKind::Str(v.to_string()),
+                                span: self.span(q.span),
+                            }),
+                            None => {
+                                self.not_implemented("this template string", q.span);
+                                return None;
+                            }
+                        }
+                    }
+                    let mut args = vec![Expr {
+                        kind: ExprKind::Array(strings),
+                        span: self.span(t.quasi.span),
+                    }];
+                    args.extend(exprs);
+                    ExprKind::Call {
+                        optional: false,
+                        callee: self.boxed(&t.tag)?,
+                        type_args: Vec::new(),
+                        args,
+                    }
+                }
+            }
             o::Expression::Identifier(id) => {
                 if id.name.as_str() == "arguments" {
                     self.arguments(id.span);
@@ -2735,19 +2797,24 @@ impl Lowerer {
                         // `m(x) { ... }`: a property holding a function.
                         o::ObjectPropertyKind::MethodProperty(m) => {
                             let f = &m.value;
-                            if m.kind != o::ObjectMethodKind::Method
-                                || f.generator
-                                || f.r#async
-                                || f.type_parameters.is_some()
-                            {
+                            if f.generator || f.r#async || f.type_parameters.is_some() {
                                 self.not_implemented(
-                                    "getters, setters, generator, async or generic methods in \
-                                     object literals",
+                                    "generator, async or generic methods in object literals",
                                     m.span,
                                 );
                                 return None;
                             }
-                            let name = self.property_key(&m.key)?;
+                            // Accessors are recorded as `get#x` / `set#x`.
+                            let mut name = self.property_key(&m.key)?;
+                            match m.kind {
+                                o::ObjectMethodKind::Get => {
+                                    name.name = format!("get#{}", name.name)
+                                }
+                                o::ObjectMethodKind::Set => {
+                                    name.name = format!("set#{}", name.name)
+                                }
+                                o::ObjectMethodKind::Method => {}
+                            }
                             let params = self.params(&f.params)?;
                             let ret = match &f.return_type {
                                 Some(t) => Some(self.type_expr(&t.type_annotation)?),
@@ -2982,4 +3049,32 @@ impl IntoOxcSpan for Span {
     fn into_oxc(self) -> oxc_span::Span {
         oxc_span::Span::new(self.start, self.end)
     }
+}
+
+/// The names a class refers to and does not declare inside itself.
+fn free_names(c: &o::Class<'_>) -> Vec<String> {
+    use oxc_ast_visit::Visit;
+    #[derive(Default)]
+    struct Names {
+        refs: Vec<String>,
+        bound: std::collections::HashSet<String>,
+    }
+    impl<'a> Visit<'a> for Names {
+        fn visit_identifier_reference(&mut self, it: &o::IdentifierReference<'a>) {
+            self.refs.push(it.name.to_string());
+        }
+        fn visit_binding_identifier(&mut self, it: &o::BindingIdentifier<'a>) {
+            self.bound.insert(it.name.to_string());
+        }
+    }
+    let mut n = Names::default();
+    n.visit_class(c);
+    let mut out: Vec<String> = n
+        .refs
+        .into_iter()
+        .filter(|r| !n.bound.contains(r))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }

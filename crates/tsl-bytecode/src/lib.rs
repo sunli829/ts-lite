@@ -772,6 +772,14 @@ pub struct ITable {
     pub methods: Vec<u32>,
 }
 
+/// Whether a class field is not a property of the object (not listed by
+/// `Object.keys`, `JSON.stringify`, `console.log`): a private field `#x`,
+/// or a field the compiler adds (`m#fn` for methods and accessors of
+/// object literals, `x#cap` for variables captured by local classes).
+pub fn is_hidden_field(name: &str) -> bool {
+    name.starts_with('#') || name.ends_with("#fn") || name.ends_with("#cap")
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Class {
     pub name: String,

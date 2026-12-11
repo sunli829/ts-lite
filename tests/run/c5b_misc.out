@@ -1,0 +1,10 @@
+console.log: A 1 B 0
+console.log: X Z none true
+console.log: B undefined
+console.log: a|b|c1,2 x\ny
+console.log: hello WORLD!  \tworldA
+console.log: 3 4
+console.log: 15 20 20 c20 c20
+console.log: z1z
+console.log: x
+console.log: R { x: 1 } {"x":1} x 5

@@ -1,11 +1,11 @@
-error[TSL2003]: cannot find `base` in this scope
- --> local_classes.ts:5:14
+error[TSL0900]: class `A` uses variable `base`, which is reassigned; a class declared in a function can only use variables that are not reassigned
+ --> local_classes.ts:3:9
   |
-5 |       return base;
-  |              ^^^^
+3 |   class A {
+  |         ^
 
 error[TSL0900]: using class `B` as a value is not implemented yet
-  --> local_classes.ts:11:11
+  --> local_classes.ts:12:11
    |
-11 | const x = B;
+12 | const x = B;
    |           ^

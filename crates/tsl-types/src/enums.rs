@@ -2,13 +2,14 @@
 //!
 //! Every member is a compile-time constant: `E.A` is replaced by its value,
 //! and the enum type is `number` (numeric enums) or `string` (string
-//! enums). There is no enum object at run time.
+//! enums). There is no enum object at run time: the reverse mapping of a
+//! numeric enum, `E[n]`, reads a constant array of the member names.
 
 use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, Const, ExprKind, Ty};
 use tsl_syntax::ast;
 
-use crate::{expr::error_expr, Binding, Checker};
+use crate::{expr::error_expr, Binding, Checker, FnCtx};
 
 pub(crate) struct EnumInfo {
     pub name: String,
@@ -181,5 +182,112 @@ impl Checker<'_> {
                 error_expr(span)
             }
         }
+    }
+
+    /// `E[i]` on enum `E`: `E["A"]` is the member `A`; `E[n]` on a numeric
+    /// enum is the reverse mapping, rewritten to a read of the array of
+    /// member names by value (with `undefined` for values without a
+    /// member, then asserted non-null unless `maybe_missing`). `None` when
+    /// `e` is not such an expression.
+    pub(crate) fn enum_index(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        maybe_missing: bool,
+    ) -> Option<ast::Expr> {
+        let ast::ExprKind::Index {
+            object,
+            index,
+            optional: false,
+        } = &e.kind
+        else {
+            return None;
+        };
+        let ast::ExprKind::Ident(id) = &object.kind else {
+            return None;
+        };
+        let Some(Binding::Enum(idx)) = self.resolve_name(ctx, &id.name) else {
+            return None;
+        };
+        let span = e.span;
+        if let ast::ExprKind::Str(name) = &index.kind {
+            return Some(ast::Expr {
+                kind: ast::ExprKind::Member {
+                    object: object.clone(),
+                    property: ast::Ident {
+                        name: name.clone(),
+                        span: index.span,
+                    },
+                    optional: false,
+                },
+                span,
+            });
+        }
+        let info = &self.enums[idx];
+        let mut names: Vec<Option<String>> = Vec::new();
+        let mut ok = info.ty == Ty::F64;
+        for (name, value) in &info.members {
+            match value {
+                Const::F64(v) if v.fract() == 0.0 && *v >= 0.0 && *v < 4096.0 => {
+                    let v = *v as usize;
+                    if names.len() <= v {
+                        names.resize(v + 1, None);
+                    }
+                    // A later member with the same value wins, as in
+                    // JavaScript.
+                    names[v] = Some(name.clone());
+                }
+                _ => ok = false,
+            }
+        }
+        if !ok {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!(
+                    "the reverse mapping of enum `{}` is not supported; it needs numeric members \
+                     with small non-negative integer values",
+                    id.name
+                ),
+                span,
+            );
+            // Reported: checked as a string.
+            return Some(ast::Expr {
+                kind: ast::ExprKind::Str(String::new()),
+                span,
+            });
+        }
+        let holes = names.iter().any(|n| n.is_none());
+        let items = names
+            .into_iter()
+            .map(|n| ast::Expr {
+                kind: match n {
+                    Some(n) => ast::ExprKind::Str(n),
+                    None => ast::ExprKind::Ident(ast::Ident {
+                        name: "undefined".into(),
+                        span,
+                    }),
+                },
+                span,
+            })
+            .collect();
+        let read = ast::Expr {
+            kind: ast::ExprKind::Index {
+                object: Box::new(ast::Expr {
+                    kind: ast::ExprKind::Array(items),
+                    span: object.span,
+                }),
+                index: index.clone(),
+                optional: false,
+            },
+            span,
+        };
+        Some(if holes && !maybe_missing {
+            ast::Expr {
+                kind: ast::ExprKind::NonNull(Box::new(read)),
+                span,
+            }
+        } else {
+            read
+        })
     }
 }

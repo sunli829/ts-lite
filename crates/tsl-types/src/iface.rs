@@ -775,6 +775,160 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
+        // Methods using `this` refer to a hidden variable holding the
+        // object (see `objthis`).
+        let uses_this = props
+            .iter()
+            .any(|(_, v)| matches!(&v.kind, ast::ExprKind::Lambda(l) if !l.is_arrow))
+            && expected != Some(Ty::Any);
+        if uses_this {
+            self.temps += 1;
+            let name = format!("#self{}", self.temps);
+            let mut rewritten = props.to_vec();
+            let mut found = false;
+            for (_, v) in &mut rewritten {
+                if let ast::ExprKind::Lambda(l) = &mut v.kind {
+                    if l.is_arrow {
+                        continue;
+                    }
+                    found |= match &mut l.body {
+                        ast::LambdaBody::Block(b) => {
+                            crate::objthis::replace_this(&mut b.stmts, &name)
+                        }
+                        ast::LambdaBody::Expr(_) => false,
+                    };
+                }
+            }
+            if found {
+                return self.object_with_self(ctx, &rewritten, expected, span, &name);
+            }
+        }
+        self.object_literal_inner(ctx, props, expected, span)
+    }
+
+    /// An object literal whose methods refer to the object as `name`.
+    fn object_with_self(
+        &mut self,
+        ctx: &mut FnCtx,
+        props: &[(ast::Ident, ast::Expr)],
+        expected: Option<Ty>,
+        span: Span,
+        name: &str,
+    ) -> hir::Expr {
+        let target = match expected {
+            Some(t) if t.is_structural() => Some(t),
+            Some(t) if t.is_union() => self.literal_target(t, props),
+            _ => None,
+        };
+        let self_ty = match target {
+            Some(t) => t,
+            None => {
+                // The type of the object: from a first guess (methods
+                // return their declared type, or `never`), checked again
+                // until it no longer changes.
+                let mut guess = None;
+                for _ in 0..4 {
+                    let mut found = Ty::Error;
+                    self.probe(ctx, Some(span), |this, ctx| {
+                        let g = match guess {
+                            Some(g) => g,
+                            None => this.self_guess(ctx, props),
+                        };
+                        found = this.bind_self(ctx, props, expected, span, name, g).ty;
+                    });
+                    if found == Ty::Error || Some(found) == guess {
+                        break;
+                    }
+                    guess = Some(found);
+                }
+                guess.unwrap_or(Ty::Error)
+            }
+        };
+        if self_ty == Ty::Error {
+            return self.object_literal_inner(ctx, props, expected, span);
+        }
+        self.bind_self(ctx, props, expected, span, name, self_ty)
+    }
+
+    /// The first guess of the type of an object literal with methods
+    /// using `this`.
+    fn self_guess(&mut self, ctx: &mut FnCtx, props: &[(ast::Ident, ast::Expr)]) -> Ty {
+        let mut fields = Vec::new();
+        for (k, v) in props {
+            let ty = match &v.kind {
+                ast::ExprKind::Lambda(l) if !l.is_arrow => {
+                    let (params, _) = self.closure_param_types(&l.params, None);
+                    let ret = match &l.ret {
+                        Some(t) => self.resolve_type(t),
+                        None => Ty::Never,
+                    };
+                    Ty::func_rest(params, ret, l.params.last().is_some_and(|p| p.rest))
+                }
+                _ => self.check_expr(ctx, v, None).ty,
+            };
+            fields.push((k.name.clone(), ty));
+        }
+        Ty::object(fields)
+    }
+
+    /// Declares the hidden variable `name` of type `self_ty` and assigns
+    /// it the object literal.
+    fn bind_self(
+        &mut self,
+        ctx: &mut FnCtx,
+        props: &[(ast::Ident, ast::Expr)],
+        expected: Option<Ty>,
+        span: Span,
+        name: &str,
+        self_ty: Ty,
+    ) -> hir::Expr {
+        ctx.boxed_names.insert(name.to_string());
+        let local = ctx.add_local(name, self_ty);
+        ctx.scopes.last_mut().expect("scope").insert(
+            name.to_string(),
+            Binding::Local {
+                id: local,
+                mutable: true,
+            },
+        );
+        let value = self.object_literal_inner(ctx, props, expected, span);
+        if value.ty == Ty::Error {
+            return value;
+        }
+        // While guessing, the object's type may differ from the guess.
+        let value = if value.ty == self_ty || ctx.probing {
+            value
+        } else {
+            self.coerce(value, self_ty)
+        };
+        let ty = value.ty;
+        mk(
+            ExprKind::Seq {
+                stmts: vec![hir::Stmt::Let {
+                    local,
+                    init: crate::zero_value(self_ty, span),
+                }],
+                value: Box::new(mk(
+                    ExprKind::Assign {
+                        place: hir::Place::Local(local),
+                        value: Box::new(value),
+                    },
+                    ty,
+                    span,
+                )),
+            },
+            ty,
+            span,
+        )
+    }
+
+    fn object_literal_inner(
+        &mut self,
+        ctx: &mut FnCtx,
+        props: &[(ast::Ident, ast::Expr)],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
         // `Record<string, T> | undefined` (an optional property): the
         // dictionary type.
         let expected = expected.map(|t| {
@@ -832,17 +986,50 @@ impl Checker<'_> {
             }
             _ => None,
         };
-        let mut seen: Vec<&str> = Vec::new();
+        // Accessors (`get#x` / `set#x`, see the lowering) conflict with a
+        // property `x` only.
+        let accessor = |n: &str| {
+            n.strip_prefix("get#")
+                .or_else(|| n.strip_prefix("set#"))
+                .map(str::to_string)
+        };
+        let mut seen: Vec<String> = Vec::new();
         for (name, _) in props {
-            if seen.contains(&name.name.as_str()) {
+            let key = name.name.clone();
+            let clash = seen.contains(&key)
+                || match accessor(&name.name) {
+                    Some(p) => seen.contains(&p),
+                    None => seen
+                        .iter()
+                        .any(|s| accessor(s).as_deref() == Some(name.name.as_str())),
+                };
+            if clash {
+                let shown = accessor(&name.name).unwrap_or_else(|| name.name.clone());
                 self.error(
                     codes::DUPLICATE,
-                    format!("property `{}` is specified more than once", name.name),
+                    format!("property `{shown}` is specified more than once"),
                     name.span,
                 );
                 return error_expr(span);
             }
-            seen.push(&name.name);
+            seen.push(key);
+        }
+        let has_accessors = props.iter().any(|(n, _)| accessor(&n.name).is_some());
+        for (n, _) in props {
+            if let Some(p) = accessor(&n.name) {
+                self.accessor_names.insert(p);
+            }
+        }
+        if let Some(t) = target.filter(|_| has_accessors) {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!(
+                    "getters and setters in an object literal of type `{t}` are not supported; \
+                     use a class, or leave the literal's type to be inferred"
+                ),
+                span,
+            );
+            return error_expr(span);
         }
         let (shape, values): (Ty, Vec<(String, hir::Expr)>) = match target {
             Some(t) => {
@@ -918,8 +1105,27 @@ impl Checker<'_> {
                 (shape, values)
             }
             None => {
-                let mut values = Vec::new();
+                let mut values: Vec<(String, hir::Expr)> = Vec::new();
                 for (name, v) in props {
+                    if accessor(&name.name).is_some() {
+                        // An accessor: a function in hidden field
+                        // `get#x#fn`, called by method `get#x` of the
+                        // object's class (see `shape_class`). A setter's
+                        // parameter has the getter's type.
+                        let expected = name.name.strip_prefix("set#").and_then(|p| {
+                            let getter = format!("get#{p}#fn");
+                            let (_, ret) = values
+                                .iter()
+                                .find(|(n, _)| *n == getter)?
+                                .1
+                                .ty
+                                .signature()?;
+                            Some(Ty::func(vec![ret], Ty::Void))
+                        });
+                        let e = self.check_expr(ctx, v, expected);
+                        values.push((format!("{}#fn", name.name), e));
+                        continue;
+                    }
                     let e = self.check_expr(ctx, v, None);
                     self.check_storable(&e, v.span);
                     values.push((name.name.clone(), e));
@@ -940,12 +1146,19 @@ impl Checker<'_> {
                 (fi as u32, e)
             })
             .collect();
+        // With accessors, the object has the class type (reads and writes
+        // of `x` call them).
+        let ty = if has_accessors {
+            self.classes[class].ty
+        } else {
+            target.unwrap_or(shape)
+        };
         mk(
             ExprKind::ObjectLit {
                 class: hir::ClassId(class as u32),
                 fields,
             },
-            target.unwrap_or(shape),
+            ty,
             span,
         )
     }

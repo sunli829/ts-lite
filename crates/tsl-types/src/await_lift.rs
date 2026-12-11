@@ -42,7 +42,7 @@ fn children(e: &ast::Expr) -> Vec<&ast::Expr> {
     }
 }
 
-fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
+pub(crate) fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
     use ast::ExprKind as E;
     match &mut e.kind {
         E::AssignPattern { value, .. } => vec![value],
