@@ -12,3 +12,6 @@ tsl-hir.workspace = true
 tsl-mir.workspace = true
 tsl-syntax.workspace = true
 tsl-types.workspace = true
+
+[features]
+compressed-ptrs = ["tsl-mir/compressed-ptrs", "tsl-bytecode/compressed-ptrs"]

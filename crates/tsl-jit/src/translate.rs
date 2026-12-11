@@ -244,7 +244,12 @@ impl Ctx<'_, '_> {
         self.b.switch_to_block(hit);
         let buf = self.b.ins().load(types::I64, mem(), slots, 8);
         let wide = self.b.ins().uextend(types::I64, slot);
-        let byte = self.b.ins().ishl_imm_u(wide, 3);
+        let shift = if cfg!(feature = "compressed-ptrs") {
+            2
+        } else {
+            3
+        };
+        let byte = self.b.ins().ishl_imm_u(wide, shift);
         let at = self.b.ins().iadd(buf, byte);
         self.b.ins().iadd_imm_s(at, 8)
     }
@@ -560,24 +565,45 @@ impl Ctx<'_, '_> {
     }
 
     fn load_elem(&mut self, elem: ElemKind, addr: Value, off: i32) -> Value {
-        let ins = self.b.ins();
         match elem {
-            ElemKind::U8 => ins.uload8(types::I32, mem(), addr, off),
-            ElemKind::Bool => ins.load(types::I8, mem(), addr, off),
-            ElemKind::I32 => ins.load(types::I32, mem(), addr, off),
-            ElemKind::F32 => ins.load(types::F32, mem(), addr, off),
-            ElemKind::F64 => ins.load(types::F64, mem(), addr, off),
-            ElemKind::I64 | ElemKind::Ref | ElemKind::NullableRef => {
-                ins.load(types::I64, mem(), addr, off)
+            ElemKind::U8 => self.b.ins().uload8(types::I32, mem(), addr, off),
+            ElemKind::Bool => self.b.ins().load(types::I8, mem(), addr, off),
+            ElemKind::I32 => self.b.ins().load(types::I32, mem(), addr, off),
+            ElemKind::F32 => self.b.ins().load(types::F32, mem(), addr, off),
+            ElemKind::F64 => self.b.ins().load(types::F64, mem(), addr, off),
+            ElemKind::I64 => self.b.ins().load(types::I64, mem(), addr, off),
+            #[cfg(feature = "compressed-ptrs")]
+            ElemKind::Ref | ElemKind::NullableRef => {
+                let low = self.b.ins().uload32(mem(), addr, off);
+                let is_small = self.b.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThan,
+                    low,
+                    tsl_gc::MIN_ADDRESS as i64,
+                );
+                let hi = self.b.ins().ushr_imm_u(addr, 32);
+                let base = self.b.ins().ishl_imm_u(hi, 32);
+                let full = self.b.ins().bor(base, low);
+                self.b.ins().select(is_small, low, full)
+            }
+            #[cfg(not(feature = "compressed-ptrs"))]
+            ElemKind::Ref | ElemKind::NullableRef => {
+                self.b.ins().load(types::I64, mem(), addr, off)
             }
         }
     }
 
     fn store_elem(&mut self, elem: ElemKind, v: Value, addr: Value, off: i32) {
-        if elem == ElemKind::U8 {
-            self.b.ins().istore8(mem(), v, addr, off);
-        } else {
-            self.b.ins().store(mem(), v, addr, off);
+        match elem {
+            ElemKind::U8 => {
+                self.b.ins().istore8(mem(), v, addr, off);
+            }
+            #[cfg(feature = "compressed-ptrs")]
+            ElemKind::Ref | ElemKind::NullableRef => {
+                self.b.ins().istore32(mem(), v, addr, off);
+            }
+            _ => {
+                self.b.ins().store(mem(), v, addr, off);
+            }
         }
     }
 
@@ -1428,7 +1454,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let slow = c.b.create_block();
             // A dynamic object of the shape cached at this site.
             let at = c.dyn_slot_addr(o, *ic, slow);
-            let v = c.b.ins().load(types::I64, mem(), at, 0);
+            let v = c.load_elem(ElemKind::NullableRef, at, 0);
             c.b.ins().jump(join, &[BlockArg::Value(v)]);
             c.b.switch_to_block(slow);
             let n = c.i32c(name.0 as i64);
@@ -1468,7 +1494,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             // An existing property of a dynamic object of the cached shape.
             let at = c.dyn_slot_addr(o, *ic, slow);
             c.barrier(v);
-            c.b.ins().store(mem(), v, at, 0);
+            c.store_elem(ElemKind::NullableRef, v, at, 0);
             c.b.ins().jump(join, NO_ARGS);
             c.b.switch_to_block(slow);
             let k = c.i32c(name.0 as i64);

@@ -147,7 +147,7 @@ class Node {
 }
 export function run(): i32 {
   let keep: Node | null = null;
-  for (let i: i32 = 0; i < 200000; i++) {
+  for (let i: i32 = 0; i < 300000; i++) {
     const n = new Node(null, i);
     if (i % 4 === 0) keep = new Node(keep, i);
   }
@@ -171,7 +171,7 @@ export function run(): i32 {
         });
         vm.load("limit.ts", src).unwrap();
         let f = vm.get_func::<(), i32>("run").unwrap();
-        assert_eq!(f.call(&mut vm, ()).unwrap(), 50000);
+        assert_eq!(f.call(&mut vm, ()).unwrap(), 75000);
         vm.gc_stats()
     };
     let free = run(0);
@@ -185,4 +185,48 @@ export function run(): i32 {
         limited.collections,
         free.collections
     );
+}
+
+#[test]
+fn binary_tree_footprint_reflects_pointer_size() {
+    let src = r#"
+class Node {
+    left: Node | null;
+    right: Node | null;
+    constructor(l: Node | null, r: Node | null) {
+        this.left = l;
+        this.right = r;
+    }
+}
+function make(d: i32): Node {
+    if (d <= 0) return new Node(null, null);
+    return new Node(make(d - 1), make(d - 1));
+}
+function check(n: Node | null): i32 {
+    if (n === null) return 0;
+    return 1 + check(n.left) + check(n.right);
+}
+let root: Node | null = make(12);
+export function count(): i32 {
+    return check(root);
+}
+"#;
+    let mut vm = Vm::new();
+    vm.load("tree_size.ts", src).unwrap();
+    let count = vm.get_func::<(), i32>("count").unwrap();
+    assert_eq!(count.call(&mut vm, ()).unwrap(), 8191);
+    let live = vm.gc_stats().bytes_in_use;
+    if cfg!(feature = "compressed-ptrs") {
+        // 8191 nodes * 16 B = 131_056 B (+ runtime single-char strings).
+        assert!(
+            live < 170_000,
+            "expected compressed-ptrs tree live bytes < 170_000, got {live}"
+        );
+    } else {
+        // 8191 nodes * 32 B = 262_112 B (+ runtime single-char strings).
+        assert!(
+            live >= 262_112,
+            "expected uncompressed tree live bytes >= 262_112, got {live}"
+        );
+    }
 }

@@ -372,6 +372,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     let (d, o, off) = (reg(*dst), reg(*object), field_offset(&f.name, *offset)?);
                     code.push(match elem {
                         ElemKind::Ref => Op::FGetRef { d, o, off },
+                        ElemKind::NullableRef => Op::FGetRefNull { d, o, off },
                         e => match e.size() {
                             1 => Op::FGet8 { d, o, off },
                             4 => Op::FGet32 { d, o, off },

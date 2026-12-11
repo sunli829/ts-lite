@@ -8,3 +8,6 @@ license.workspace = true
 [dependencies]
 tsl-mir.workspace = true
 tsl-runtime.workspace = true
+
+[features]
+compressed-ptrs = ["tsl-mir/compressed-ptrs", "tsl-runtime/compressed-ptrs"]

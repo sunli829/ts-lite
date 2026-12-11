@@ -338,7 +338,7 @@ ts-lite/
 | `jit` | 开 | 链接 `tsl-jit` 与 Cranelift；关闭后只有解释器（WASM、iOS） |
 | `native-dylib` | 开 | 链接 `tsl-loader`，允许加载动态原生模块；不支持动态加载的平台关闭 |
 | `concurrent-gc` | 开 | 后台标记线程；关闭后为增量标记（4.5） |
-| `pointer-compression` | 关 | 指针压缩（4.4），后续阶段 |
+| `compressed-ptrs` | 关 | 指针压缩（4.4 / M6.4e）：4 GiB 虚拟地址笼内 32 位堆引用 |
 
 ### 2.2 关键技术选型
 
@@ -1402,9 +1402,9 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | M6.3 | `bigint`（前导库中的 TS 实现，运算符映射为方法调用）、`symbol`（`Symbol()`、`description`）、`[Symbol.iterator]()` 与迭代器协议（`for...of` 遍历自定义可迭代对象与带 `next()` 的迭代器） | 已完成 |
 | M6.4a | 增量标记（GC v2）：插入式写屏障、分配慢路径上的分步标记、结束时重扫根 | 已完成 |
 | M6.4b | 惰性清扫、暂停统计（`GcStats` 的暂停次数、最长、分桶与 `pause_quantile_us`，`tsl run --time` 输出）、`memory_limit` 软上限、`tsl run --gc-stw` 对照 | 已完成 |
-| M6.4c | 后台并发标记线程（GC v3） | 未开始 |
+| M6.4c | 后台并发标记线程（GC v3） | 暂不做 |
 | M6.4d | 分层编译（`VmConfig::jit_tier_calls`，默认 100） | 已完成 |
-| M6.4e | 磁盘代码缓存、指针压缩 | 未开始 |
+| M6.4e | 指针压缩（`compressed-ptrs` feature）；磁盘代码缓存暂不做 | 已完成（指针压缩） |
 
 **async / await（M6.1）**：`async` 函数复用生成器的改写（见 M7.9），两遍检查。第一遍前先把表达式中的 `await` 移出成语句 `const #avN = await p;`（循环条件中的 `await` 改为 `while (true) { ...; if (!cond) break; ... }`；`&&` / `||` / `??` 右侧、`?:` 分支、`do...while` 条件中的 `await` 不支持），于是挂起点只有 `await p;`、`x = await p;`、`const x = await p;`、`return await p;` 四种语句。第二遍的函数体为：`#p = new Promise<T>(); #self = () => { try { 状态机 } catch (e) { #p.fail(e); } }; #self(); return #p;`。`await p` 把 `p` 存入提升的变量、设置下一个状态、`p.onSettled(#self)` 后返回；恢复时 `p.unwrap()` 取值（被拒绝时抛出）。`return v` 为 `#p.fulfill(v)`。跨挂起点的 `try` / `catch`：进入时把捕获状态写入 `#h`，状态机外层的 `try` 把错误交给 `#h` 指向的状态（没有时继续抛出）；跳出 `try` 的 `break` / `continue` 同时恢复 `#h`。`Promise<T>` 与微任务队列写在前导库中（TS 代码）：兑现或拒绝时把回调放入队列，`__runMicrotasks` 依次执行直到队列为空；`Vm::load` 执行完顶层代码后运行一次，宿主调用 TS 之后可以调用 `Vm::run_microtasks`。程序没有用到 `Promise` 时不导出 `__runMicrotasks`，加载时也不运行。`Promise<void>` 按 `Promise<null>` 实例化，`void` 结果在需要 `null` 处求值后为 `null`。（C7b 起改为只检查一遍、在 HIR 上改写，见 C7b。）
 
@@ -1500,10 +1500,11 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **C7f**（已完成）：零散兼容（C 系列收官）。函数体顶层与参数同名的 `let` / `const`（含普通函数、方法、箭头函数；嵌套块内仍允许遮蔽，`var` 不受影响）在 `declare_local` 中报 `TSL3003`（同 TS2300），并修正闭包体 `var_scope` 设置。宿主模块支持命名空间导入（`import * as M from "host:..."`）、默认导入（`import M from "host:..."`）与命名空间再导出（`export * as M from "host:..."`），在 `Checker` 中以 `Binding::HostNamespace` 表示并经 `namespace.rs` 的 `module_get` / `ns_path` 解析函数调用、宿主类构造与类型标注（为 H1 的 `node:*` 兼容打通语法）。`Promise.prototype.then` 当回调返回 `Promise<V>` 时，探测到嵌套 `Promise` 后改调前导库 `Promise.__thenAsync<V>`，自动展平为 `Promise<V>`。`bigint` 在 `prelude/bigint.ts` 中补齐精确无限精度补码按位运算（`&`、`|`、`^`、`~`）与 `toString(radix)`（2~36 进制，非法进制抛 `RangeError`）。`Symbol` 在 `prelude/symbol.ts` 中补齐 `Symbol.for` / `Symbol.keyFor`（全局注册表，驱动层 `uses_symbol` 同步识别）。表达式与标准库：`index_access` 支持对任意类 / 接口 / 对象类型以非负整数字面量读取属性（`o[0]`、`o[1]`）；`for...in` 支持数组（经 `__array_keys` 产出 `"0"`, `"1"`, ...）；`Object` 新增 `Object.is`（SameValue 语义，处理 `NaN` 与 `±0`）、`Object.hasOwn`（字典、静态对象含动态键、`any`）与 `Object.fromEntries`（`[string, V][]` 与 `Map<string, V>`）；类型系统补齐 `Uppercase` / `Lowercase` / `Capitalize` / `Uncapitalize`（含在 `key_names` 中对字符串字面量键做变换，`Record<Uppercase<"a" | "b">, number>` 展开为 `{ A: number; B: number }`）；顺带修正 `new_object` 构造前按需解析类，防止在 `collect` 期间实例化泛型类字段初始化式时读到未解析构造函数。测试：`c7f_compat.ts`（输出与 tsc `--strict` + node 逐字节一致），`host.rs::host_namespace_and_default_imports`，诊断测试 `c7f_compat.ts` 与 `bigint.ts`。
 
-**后续计划（M6.4e / H1）**：
+**指针压缩（M6.4e）**：可选 feature `compressed-ptrs`（贯穿 `tsl-gc` / `tsl-runtime` / `tsl-mir` / `tsl-bytecode` / `tsl-driver` / `tsl-interp` / `tsl-jit` / `ts-lite` / `tsl-cli`）。每个 `Heap` 通过 `tsl-gc::cage::Cage` 预留一段 4 GiB 对齐的虚拟地址空间（Windows 使用 `VirtualAlloc(MEM_RESERVE/COMMIT)` + `VirtualFree(MEM_DECOMMIT/RELEASE)`，Unix 使用 `mmap` + `mprotect` + `madvise` + `munmap`，零外部依赖）；槽 0（`[base, base + 1 MiB)`）永久保留，确保哨兵值 `undefined = 0`、`null = 8` 恒小于 `MIN_ADDRESS (4096)`。由于 `cage_base` 4 GiB 对齐，堆内任意对象指针的高 32 位即为 `cage_base`：压缩为 `raw as u32`（零分支），解压由任意同堆对象地址 `anchor` 计算 `if c < 4096 { c } else { (anchor & !0xFFFF_FFFF) | c }`（JIT 内联为 `uload32` + `ushr_imm_u 32` + `ishl_imm_u 32` + `bor` + `select`，无需在 `VmCtx` 中增加字段）。所有用户类实例的引用字段（`Trace::CompressedFields`）与引用数组元素缓冲（`Trace::CompressedSlots`）占用 4 字节而非 8 字节，字节码新增 `Op::FGetRefNull` 区分可空引用字段解压；寄存器、栈槽、全局变量、闭包捕获环境、嵌入 API 与 `tsl-abi` 原生插件接口保持 64 位不变。效果：二叉树 `Node { left, right }` 单节点由 32 B 降至 16 B（省 50%），1000 元素引用数组缓冲由 16384 B 降至 5120 B（省 68.75%）。测试：`tsl-gc::tests::compressed_fields_and_slots_trace_in_cage`、`ts-lite::tests::gc::binary_tree_footprint_reflects_pointer_size`，以及默认与 `--features compressed-ptrs` 两套全量工作区测试均通过。
 
-- **M6.4e 指针压缩**：可选 feature `compressed-ptrs`（32 位堆内偏移）；后台并发标记线程（M6.4c）与磁盘代码缓存暂不做。
-- **H1 宿主 API 标准库**：独立 crate 实现尽可能贴近 Node.js 的 `node:*` 标准库模块（`fs`、`path`、`os`、`process`、`crypto`、`net`、`http`、`url`、`querystring`、`buffer`、`events`、`assert`、`util`、`stream`、`zlib`、`child_process`、`dns`、`dgram`、`timers`、`perf_hooks`、`readline` 等）及汇总 crate `tsl-std`。
+**后续计划（H1）**：
+
+- **H1 宿主 API 标准库**：独立 crate 实现尽可能贴近 Node.js 的 `node:*` 标准库模块（`fs`、`path`、`os`、`process`、`crypto`、`net`、`http`、`url`、`querystring`、`buffer`、`events`、`assert`、`util`、`stream`、`zlib`、`child_process`、`dns`、`dgram`、`timers`、`perf_hooks`、`readline`、`string_decoder` 等）及汇总 crate `tsl-std`。
 
 每个阶段的流程不变：实现 → `cargo +nightly fmt --all`、`cargo clippy -q --all-targets -- -D warnings`、`cargo test -q`（诊断与运行测试的期望输出用 `TSL_BLESS=1 cargo test -q -p ts-lite --test lang` 更新，运行测试的输出须先与 tsc 6.0.3 `--strict` + node 对照一致）→ 审计探针与基准（`python benchmarks/run.py`）→ 更新本节阶段表与说明、`ts-differences.md` → 在 `implementation` 工作树提交后快进合并到 `main`。
 

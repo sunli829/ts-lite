@@ -202,10 +202,14 @@ impl Writer<'_> {
                                 continue;
                             }
                             let off = *off as u16;
-                            let v = match elem.size() {
-                                1 => field::<u8>(raw, off) as Raw,
-                                4 => field::<u32>(raw, off) as Raw,
-                                _ => field::<u64>(raw, off),
+                            let v = if elem.is_ref() {
+                                tsl_runtime::read_ref_field(raw, off)
+                            } else {
+                                match elem.size() {
+                                    1 => field::<u8>(raw, off) as Raw,
+                                    4 => field::<u32>(raw, off) as Raw,
+                                    _ => field::<u64>(raw, off),
+                                }
                             };
                             fields.push((name.clone(), *elem, v));
                         }
@@ -811,11 +815,15 @@ fn prim_tag(k: PrimKind) -> u8 {
 unsafe fn write_field(obj: Raw, off: u32, kind: ElemKind, v: Raw) {
     // SAFETY: guaranteed by the caller.
     unsafe {
-        let p = (obj as *mut u8).add(off as usize);
-        match kind.size() {
-            1 => *p = v as u8,
-            4 => *(p as *mut u32) = v as u32,
-            _ => *(p as *mut u64) = v,
+        if kind.is_ref() {
+            tsl_runtime::write_ref_field(obj, off as u16, v);
+        } else {
+            let p = (obj as *mut u8).add(off as usize);
+            match kind.size() {
+                1 => *p = v as u8,
+                4 => *(p as *mut u32) = v as u32,
+                _ => *(p as *mut u64) = v,
+            }
         }
     }
 }

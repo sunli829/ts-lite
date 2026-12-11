@@ -168,10 +168,14 @@ impl<'a> Inspector<'a> {
             let off = *off as u16;
             // SAFETY: the class layout has this field.
             let v = unsafe {
-                match elem.size() {
-                    1 => field::<u8>(raw, off) as Raw,
-                    4 => field::<u32>(raw, off) as Raw,
-                    _ => field::<u64>(raw, off),
+                if elem.is_ref() {
+                    tsl_runtime::read_ref_field(raw, off)
+                } else {
+                    match elem.size() {
+                        1 => field::<u8>(raw, off) as Raw,
+                        4 => field::<u32>(raw, off) as Raw,
+                        _ => field::<u64>(raw, off),
+                    }
                 }
             };
             out.push((name.clone(), elem_val(*elem, v)));

@@ -322,13 +322,17 @@ unsafe extern "C" fn iface_get(ctx: *mut VmCtx, obj: u64, iface: u32, member: u3
             raise(ctx, no_itable());
             return 0;
         };
-        let (off, size, is_ref, _) = t.fields[member as usize];
-        let v = match size {
-            1 => field::<u8>(obj, off) as Raw,
-            4 => field::<u32>(obj, off) as Raw,
-            _ => field::<u64>(obj, off),
+        let (off, size, check_init, is_ref) = t.fields[member as usize];
+        let v = if is_ref {
+            tsl_runtime::read_ref_field(obj, off)
+        } else {
+            match size {
+                1 => field::<u8>(obj, off) as Raw,
+                4 => field::<u32>(obj, off) as Raw,
+                _ => field::<u64>(obj, off),
+            }
         };
-        if is_ref && v == 0 {
+        if check_init && v == 0 {
             fail(ctx, fail_code::UNINIT_FIELD);
         }
         v
@@ -345,11 +349,13 @@ unsafe extern "C" fn iface_set(ctx: *mut VmCtx, obj: u64, iface: u32, member: u3
         let (off, size, _, is_ref) = t.fields[member as usize];
         if is_ref {
             e.heap.shade(v);
-        }
-        match size {
-            1 => set_field::<u8>(obj, off, v as u8),
-            4 => set_field::<u32>(obj, off, v as u32),
-            _ => set_field::<u64>(obj, off, v),
+            tsl_runtime::write_ref_field(obj, off, v);
+        } else {
+            match size {
+                1 => set_field::<u8>(obj, off, v as u8),
+                4 => set_field::<u32>(obj, off, v as u32),
+                _ => set_field::<u64>(obj, off, v),
+            }
         }
     }
 }

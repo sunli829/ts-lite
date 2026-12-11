@@ -114,7 +114,10 @@ unsafe fn slot(arr: Raw, i: u32) -> *mut u8 {
 #[inline(always)]
 pub unsafe fn array_get_unchecked(arr: Raw, i: u32) -> Raw {
     // SAFETY: guaranteed by the caller.
-    unsafe { read(slot(arr, i), (*obj(arr)).elem_size) }
+    unsafe {
+        let a = &*obj(arr);
+        read_elem(arr, slot(arr, i), a)
+    }
 }
 
 /// Reads element `i`, or `None` when out of bounds.
@@ -128,7 +131,8 @@ pub unsafe fn array_get(arr: Raw, i: i64) -> Option<Raw> {
         if i < 0 || i >= array_len(arr) as i64 {
             return None;
         }
-        Some(read(slot(arr, i as u32), (*obj(arr)).elem_size))
+        let a = &*obj(arr);
+        Some(read_elem(arr, slot(arr, i as u32), a))
     }
 }
 
@@ -162,13 +166,33 @@ pub unsafe fn array_pop(arr: Raw) -> Option<Raw> {
         }
         let a = &mut *obj(arr);
         let p = slot(arr, len - 1);
-        let v = read(p, a.elem_size);
+        let v = read_elem(arr, p, a);
         // Unused slots stay zero so the collector never sees stale
         // references.
         write(p, a.elem_size, 0);
         a.header.aux = len - 1;
         Some(v)
     }
+}
+
+/// Reads one element of `arr` at `p`, decompressing references when
+/// `compressed-ptrs` is enabled.
+///
+/// # Safety
+///
+/// `p` must point to an element of `arr`.
+#[inline(always)]
+unsafe fn read_elem(arr: Raw, p: *const u8, a: &ArrayObj) -> Raw {
+    #[cfg(feature = "compressed-ptrs")]
+    if a.is_ref != 0 {
+        // SAFETY: reference slots are 4-byte aligned 32-bit compressed
+        // pointers.
+        return tsl_gc::decompress_ptr(arr, unsafe { *(p as *const u32) });
+    }
+    #[cfg(not(feature = "compressed-ptrs"))]
+    let _ = arr;
+    // SAFETY: guaranteed by the caller.
+    unsafe { read(p, a.elem_size) }
 }
 
 /// # Safety
@@ -203,6 +227,14 @@ unsafe fn write(p: *mut u8, size: u8, v: Raw) {
 impl Heap {
     /// Allocates an array of `len` zero elements.
     pub fn alloc_array(&mut self, layout: ElemLayout, len: u32) -> Raw {
+        let layout = if layout.is_ref {
+            ElemLayout {
+                size: crate::REF_SIZE,
+                ..layout
+            }
+        } else {
+            layout
+        };
         let arr = self.gc.alloc(self.array_ty, ARRAY_SIZE, 0).as_ptr() as Raw;
         // SAFETY: freshly allocated array object.
         unsafe {
@@ -376,7 +408,7 @@ mod tests {
             memory_limit: 0,
         });
         let layout = ElemLayout {
-            size: 8,
+            size: crate::REF_SIZE,
             is_ref: true,
             prim: PRIM_REF,
         };
@@ -397,12 +429,17 @@ mod tests {
         }
         let _ = popped;
         // Exactly 999 strings (16-byte slots), the array object (32-byte
-        // slot) and its buffer (1024 slots of 8 bytes plus the header: a
-        // large object of two 8 KiB pages) remain besides the shared
-        // strings; the garbage is gone.
+        // slot) and its buffer (1024 slots of `REF_SIZE` bytes plus the header:
+        // 5120 B small slot with compressed pointers, or two 8 KiB pages
+        // without) remain besides the shared strings; the garbage is gone.
+        let buf_bytes = if cfg!(feature = "compressed-ptrs") {
+            tsl_gc::CLASS_SIZES[tsl_gc::class_of(HEADER_SIZE + 1024 * 4).unwrap()] as usize
+        } else {
+            2 * 8192
+        };
         assert_eq!(
             heap.stats().bytes_in_use,
-            999 * 16 + 32 + 2 * 8192 + crate::string::SHARED_BYTES
+            999 * 16 + 32 + buf_bytes + crate::string::SHARED_BYTES
         );
     }
 }

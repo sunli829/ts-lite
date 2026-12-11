@@ -334,7 +334,7 @@ pub(crate) unsafe fn dyn_get(
                     ElemKind::F32 => heap.alloc_prim(1, field::<u32>(obj, off) as Raw),
                     ElemKind::I64 => heap.alloc_prim(3, field::<u64>(obj, off)),
                     ElemKind::F64 => heap.alloc_prim(0, field::<u64>(obj, off)),
-                    ElemKind::Ref | ElemKind::NullableRef => field::<u64>(obj, off),
+                    ElemKind::Ref | ElemKind::NullableRef => tsl_runtime::read_ref_field(obj, off),
                 })
             }
         }
@@ -439,7 +439,11 @@ pub(crate) unsafe fn dyn_set(
         match elem {
             ElemKind::U8 | ElemKind::Bool => crate::set_field::<u8>(obj, off, raw as u8),
             ElemKind::I32 | ElemKind::F32 => crate::set_field::<u32>(obj, off, raw as u32),
-            _ => crate::set_field::<u64>(obj, off, raw),
+            ElemKind::I64 | ElemKind::F64 => crate::set_field::<u64>(obj, off, raw),
+            ElemKind::Ref | ElemKind::NullableRef => {
+                heap.shade(raw);
+                tsl_runtime::write_ref_field(obj, off, raw);
+            }
         }
     }
     Ok(())

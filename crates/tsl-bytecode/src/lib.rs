@@ -474,6 +474,13 @@ pub enum Op {
         o: Reg,
         off: u16,
     },
+    /// Nullable reference field load (decompresses when `compressed-ptrs` is
+    /// on, without failing when zero).
+    FGetRefNull {
+        d: Reg,
+        o: Reg,
+        off: u16,
+    },
     FSet8 {
         o: Reg,
         off: u16,

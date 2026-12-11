@@ -22,6 +22,8 @@
 //! decides when collecting is safe (at a safepoint, when every live
 //! pointer is visible to the root callback).
 
+#[cfg(feature = "compressed-ptrs")]
+mod cage;
 mod size_class;
 
 use std::{alloc::Layout, ptr::NonNull};
@@ -54,10 +56,35 @@ pub struct TypeId(pub u32);
 pub enum Trace {
     /// No pointers (strings, numeric arrays): allocated in noscan spans.
     Leaf,
-    /// Pointers at fixed byte offsets from the object start.
+    /// Full 64-bit pointers at fixed byte offsets from the object start.
     Fields(Box<[u32]>),
-    /// `aux` pointer slots starting at byte offset `start`.
+    /// `aux` full 64-bit pointer slots starting at byte offset `start`.
     Slots { start: u32 },
+    /// 32-bit compressed pointers (M6.4e) at fixed byte offsets from the object
+    /// start, decompressed relative to the containing object's 4 GiB cage.
+    CompressedFields(Box<[u32]>),
+    /// `aux` 32-bit compressed pointer slots starting at byte offset `start`.
+    CompressedSlots { start: u32 },
+}
+
+/// Compresses a 64-bit heap pointer (or small sentinel `< MIN_ADDRESS`) to its
+/// 32-bit low half inside the 4 GiB-aligned cage.
+#[inline(always)]
+pub fn compress_ptr(raw: u64) -> u32 {
+    raw as u32
+}
+
+/// Decompresses a 32-bit compressed pointer using any live pointer `anchor`
+/// from the same 4 GiB-aligned cage. Small sentinels (`< MIN_ADDRESS`, i.e.
+/// `undefined = 0` and `null = 8`) pass through unchanged.
+#[inline(always)]
+pub fn decompress_ptr(anchor: u64, compressed: u32) -> u64 {
+    let c = compressed as u64;
+    if c < MIN_ADDRESS {
+        c
+    } else {
+        (anchor & !0xFFFF_FFFFu64) | c
+    }
 }
 
 /// Free slots of one size class being allocated by bumping `next` up to
@@ -217,6 +244,8 @@ const SWEEP_PER_REFILL: usize = 2;
 
 /// A garbage-collected heap.
 pub struct Heap {
+    #[cfg(feature = "compressed-ptrs")]
+    cage: cage::Cage,
     arenas: Vec<Arena>,
     spans: Vec<Span>,
     free_span_slots: Vec<u32>,
@@ -271,6 +300,12 @@ impl Drop for Heap {
                 unsafe { f(obj) };
             }
         }
+        #[cfg(feature = "compressed-ptrs")]
+        {
+            // Dropping `self.cage` releases all arenas in a single OS call.
+            self.arenas.clear();
+        }
+        #[cfg(not(feature = "compressed-ptrs"))]
         for arena in self.arenas.drain(..) {
             // SAFETY: allocated in `new_arena` with this layout.
             unsafe { std::alloc::dealloc(arena.base.as_ptr(), arena.layout) };
@@ -282,6 +317,8 @@ impl Heap {
     pub fn new(config: Config) -> Self {
         let n = CLASS_SIZES.len();
         Self {
+            #[cfg(feature = "compressed-ptrs")]
+            cage: cage::Cage::new(),
             arenas: Vec::new(),
             spans: Vec::new(),
             free_span_slots: Vec::new(),
@@ -571,10 +608,16 @@ impl Heap {
     fn new_arena(&mut self, size: usize, huge: bool) -> u32 {
         let size = size.div_ceil(ARENA_SIZE) * ARENA_SIZE;
         let layout = Layout::from_size_align(size, ARENA_SIZE).expect("arena layout");
-        // SAFETY: the layout has a non-zero size.
-        let base = unsafe { std::alloc::alloc(layout) };
-        let Some(base) = NonNull::new(base) else {
-            std::alloc::handle_alloc_error(layout)
+        #[cfg(feature = "compressed-ptrs")]
+        let base = self.cage.alloc_arena(size);
+        #[cfg(not(feature = "compressed-ptrs"))]
+        let base = {
+            // SAFETY: the layout has a non-zero size.
+            let raw = unsafe { std::alloc::alloc(layout) };
+            match NonNull::new(raw) {
+                Some(p) => p,
+                None => std::alloc::handle_alloc_error(layout),
+            }
         };
         // SAFETY: the first page is ours; initialize the header.
         unsafe {
@@ -877,9 +920,14 @@ impl Heap {
             if empty {
                 let arena = self.arenas.swap_remove(i);
                 self.stats.arena_bytes -= arena.layout.size();
+                #[cfg(feature = "compressed-ptrs")]
+                self.cage.dealloc_arena(arena.base, arena.layout.size());
+                #[cfg(not(feature = "compressed-ptrs"))]
                 // SAFETY: allocated in `new_arena` with this layout; no span
                 // refers to it any more.
-                unsafe { std::alloc::dealloc(arena.base.as_ptr(), arena.layout) };
+                unsafe {
+                    std::alloc::dealloc(arena.base.as_ptr(), arena.layout)
+                };
                 // The arena that moved into slot `i` changes index.
                 let moved = self.arenas.len() as u32;
                 if (i as u32) < moved {
@@ -972,6 +1020,27 @@ impl Marker<'_> {
                         // SAFETY: the object holds `aux` pointer slots.
                         let v = unsafe { (base.add(start + i * 8) as *const u64).read() };
                         self.mark(v);
+                    }
+                }
+                Trace::CompressedFields(offsets) => {
+                    let anchor = base as u64;
+                    let offsets: *const [u32] = &**offsets;
+                    // SAFETY: the type table is not modified while marking.
+                    for &off in unsafe { &*offsets } {
+                        // SAFETY: the type says a 32-bit compressed pointer
+                        // lives here.
+                        let c = unsafe { (base.add(off as usize) as *const u32).read() };
+                        self.mark(decompress_ptr(anchor, c));
+                    }
+                }
+                Trace::CompressedSlots { start } => {
+                    let anchor = base as u64;
+                    let start = *start as usize;
+                    for i in 0..header.aux as usize {
+                        // SAFETY: the object holds `aux` 32-bit compressed
+                        // pointer slots.
+                        let c = unsafe { (base.add(start + i * 4) as *const u32).read() };
+                        self.mark(decompress_ptr(anchor, c));
                     }
                 }
             }

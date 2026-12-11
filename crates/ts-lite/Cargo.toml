@@ -24,3 +24,11 @@ default = ["jit", "native-dylib"]
 jit = ["dep:tsl-jit"]
 # Loading native modules (cdylib) at run time with `Vm::load_native`.
 native-dylib = ["dep:libloading", "dep:tsl-abi"]
+# 32-bit compressed heap references inside a 4 GiB-aligned virtual address cage (M6.4e).
+compressed-ptrs = [
+    "tsl-driver/compressed-ptrs",
+    "tsl-interp/compressed-ptrs",
+    "tsl-mir/compressed-ptrs",
+    "tsl-runtime/compressed-ptrs",
+    "tsl-jit?/compressed-ptrs",
+]

@@ -11,7 +11,7 @@ pub trait TsValue: Sized {
     /// inside unions such as `T | null`).
     const PRIM: Option<u8> = None;
     /// Size of an array element of this type in bytes.
-    const ELEM_SIZE: u8 = 8;
+    const ELEM_SIZE: u8 = tsl_runtime::REF_SIZE;
 
     /// The TypeScript type.
     fn ts_type() -> Type;

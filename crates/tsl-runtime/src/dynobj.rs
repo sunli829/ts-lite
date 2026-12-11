@@ -91,7 +91,7 @@ impl Heap {
     pub fn alloc_dyn(&mut self, keys: &[&str], values: &[Raw]) -> Raw {
         let shape = keys.iter().fold(0, |s, k| self.shapes.add(s, k));
         let layout = ElemLayout {
-            size: 8,
+            size: crate::REF_SIZE,
             is_ref: true,
             prim: PRIM_REF,
         };

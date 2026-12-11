@@ -6,3 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+
+[features]
+# 32-bit compressed heap references inside a 4 GiB-aligned virtual address cage (M6.4e).
+compressed-ptrs = []

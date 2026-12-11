@@ -10,3 +10,6 @@ regress.workspace = true
 ryu-js.workspace = true
 tsl-gc.workspace = true
 tsl-hir.workspace = true
+
+[features]
+compressed-ptrs = ["tsl-gc/compressed-ptrs"]

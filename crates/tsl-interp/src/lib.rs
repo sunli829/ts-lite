@@ -14,9 +14,10 @@ use tsl_bytecode::{ConvOp, Op, PrimKind, Program, Reg, TypeTest, NO_REG};
 use tsl_runtime::{
     array_get, array_get_unchecked, array_len, array_pop, array_set, aux_of, is_nullish,
     native::{NativeCode, VmCtx},
-    num, str_cmp, str_eq, str_len, str_ref,
+    num, read_ref_field, str_cmp, str_eq, str_len, str_ref,
     string::push_all_units,
-    type_id_of, ElemLayout, ErrorKind, GcConfig, Heap, Raw, RuntimeError, StrBuilder, ValueKind,
+    type_id_of, write_ref_field, ElemLayout, ErrorKind, GcConfig, Heap, Raw, RuntimeError,
+    StrBuilder, ValueKind,
 };
 
 /// Maximum number of nested TypeScript calls.
@@ -560,7 +561,7 @@ impl Machine {
                         .filter(|(_, r)| **r)
                         .map(|(i, _)| 8 + 8 * i as u32)
                         .collect();
-                    heap.register_class(&offsets)
+                    heap.register_closure(&offsets)
                 })
             })
             .collect();
@@ -1403,7 +1404,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::FGet32 { d, o, off } => r!(d) = unsafe { field::<u32>(r!(o), off) } as Raw,
             Op::FGet64 { d, o, off } => r!(d) = unsafe { field::<u64>(r!(o), off) },
             Op::FGetRef { d, o, off } => {
-                let v = unsafe { field::<u64>(r!(o), off) };
+                let v = unsafe { read_ref_field(r!(o), off) };
                 if v == 0 {
                     fail!(RuntimeError::new(
                         ErrorKind::TypeError,
@@ -1412,12 +1413,13 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 }
                 r!(d) = v;
             }
+            Op::FGetRefNull { d, o, off } => r!(d) = unsafe { read_ref_field(r!(o), off) },
             Op::FSet8 { o, off, v } => unsafe { set_field::<u8>(r!(o), off, r!(v) as u8) },
             Op::FSet32 { o, off, v } => unsafe { set_field::<u32>(r!(o), off, r!(v) as u32) },
             Op::FSet64 { o, off, v } => unsafe { set_field::<u64>(r!(o), off, r!(v)) },
             Op::FSetRef { o, off, v } => {
                 heap.shade(r!(v));
-                unsafe { set_field::<u64>(r!(o), off, r!(v)) }
+                unsafe { write_ref_field(r!(o), off, r!(v)) }
             }
             Op::IGet {
                 d,
@@ -1429,16 +1431,20 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let Some(t) = itable(prog, obj, first_class, iface) else {
                     fail!(no_itable());
                 };
-                let (off, size, is_ref, _) = t.fields[member as usize];
+                let (off, size, check_init, is_ref) = t.fields[member as usize];
                 // SAFETY: the itable gives a field of the object's class.
                 let v = unsafe {
-                    match size {
-                        1 => field::<u8>(obj, off) as Raw,
-                        4 => field::<u32>(obj, off) as Raw,
-                        _ => field::<u64>(obj, off),
+                    if is_ref {
+                        read_ref_field(obj, off)
+                    } else {
+                        match size {
+                            1 => field::<u8>(obj, off) as Raw,
+                            4 => field::<u32>(obj, off) as Raw,
+                            _ => field::<u64>(obj, off),
+                        }
                     }
                 };
-                if is_ref && v == 0 {
+                if check_init && v == 0 {
                     fail!(RuntimeError::new(
                         ErrorKind::TypeError,
                         "a field was read before it was initialized"
@@ -1458,15 +1464,17 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 };
                 let (off, size, _, is_ref) = t.fields[member as usize];
                 let value = r!(v);
-                if is_ref {
-                    heap.shade(value);
-                }
                 // SAFETY: as above.
                 unsafe {
-                    match size {
-                        1 => set_field::<u8>(obj, off, value as u8),
-                        4 => set_field::<u32>(obj, off, value as u32),
-                        _ => set_field::<u64>(obj, off, value),
+                    if is_ref {
+                        heap.shade(value);
+                        write_ref_field(obj, off, value);
+                    } else {
+                        match size {
+                            1 => set_field::<u8>(obj, off, value as u8),
+                            4 => set_field::<u32>(obj, off, value as u32),
+                            _ => set_field::<u64>(obj, off, value),
+                        }
                     }
                 }
             }
@@ -2042,9 +2050,9 @@ fn make_error(
     let empty = heap.alloc_str("");
     // SAFETY: the object has the `Error` fields at these offsets.
     unsafe {
-        set_field::<u64>(obj, info.name_offset as u16, name);
-        set_field::<u64>(obj, info.message_offset as u16, message);
-        set_field::<u64>(obj, info.stack_offset as u16, empty);
+        write_ref_field(obj, info.name_offset as u16, name);
+        write_ref_field(obj, info.message_offset as u16, message);
+        write_ref_field(obj, info.stack_offset as u16, empty);
     }
     obj
 }
@@ -2054,7 +2062,7 @@ fn make_error(
 fn has_stack(info: &tsl_bytecode::ErrorInfo, exc: Raw) -> bool {
     // SAFETY: thrown values are live error objects.
     unsafe {
-        let stack = field::<u64>(exc, info.stack_offset as u16);
+        let stack = read_ref_field(exc, info.stack_offset as u16);
         stack != 0 && str_len(stack) != 0
     }
 }
@@ -2064,21 +2072,21 @@ fn has_stack(info: &tsl_bytecode::ErrorInfo, exc: Raw) -> bool {
 fn fill_stack(heap: &mut Heap, info: &tsl_bytecode::ErrorInfo, exc: Raw, names: &[&str]) {
     // SAFETY: thrown values are live error objects.
     unsafe {
-        let stack = field::<u64>(exc, info.stack_offset as u16);
+        let stack = read_ref_field(exc, info.stack_offset as u16);
         if stack != 0 && str_len(stack) != 0 {
             return;
         }
         let mut text = StrBuilder::new();
-        push_all_units(field::<u64>(exc, info.name_offset as u16), &mut text);
+        push_all_units(read_ref_field(exc, info.name_offset as u16), &mut text);
         text.push_str(": ");
-        push_all_units(field::<u64>(exc, info.message_offset as u16), &mut text);
+        push_all_units(read_ref_field(exc, info.message_offset as u16), &mut text);
         for n in names {
             text.push_str("\n    at ");
             text.push_str(n);
         }
         let s = heap.alloc_built(&text);
         heap.shade(s);
-        set_field::<u64>(exc, info.stack_offset as u16, s);
+        write_ref_field(exc, info.stack_offset as u16, s);
     }
 }
 
@@ -2087,9 +2095,9 @@ fn error_of_object(info: &tsl_bytecode::ErrorInfo, exc: Raw) -> RuntimeError {
     // SAFETY: thrown values are live error objects.
     let (name, message, stack) = unsafe {
         (
-            str_ref(field::<u64>(exc, info.name_offset as u16)).to_string(),
-            str_ref(field::<u64>(exc, info.message_offset as u16)).to_string(),
-            str_ref(field::<u64>(exc, info.stack_offset as u16)).to_string(),
+            str_ref(read_ref_field(exc, info.name_offset as u16)).to_string(),
+            str_ref(read_ref_field(exc, info.message_offset as u16)).to_string(),
+            str_ref(read_ref_field(exc, info.stack_offset as u16)).to_string(),
         )
     };
     let kind = match name.as_str() {

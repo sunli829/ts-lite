@@ -21,7 +21,7 @@ const EMPTY: u32 = u32::MAX;
 const DELETED: u32 = u32::MAX - 1;
 
 const KEYS: ElemLayout = ElemLayout {
-    size: 8,
+    size: crate::REF_SIZE,
     is_ref: true,
     prim: PRIM_REF,
 };
