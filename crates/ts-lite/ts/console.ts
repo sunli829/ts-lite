@@ -1,5 +1,5 @@
 /**
- * Console logging, formatting, assertions, timers, and counters for `tsl:console`.
+ * Console logging, formatting, assertions, timers, and counters for `console`.
  *
  * Provides a configurable {@link Console} class that writes to custom output
  * streams or process stdout/stderr, as well as top-level convenience functions
@@ -7,7 +7,7 @@
  *
  * @example
  * ```ts
- * import { log, time, timeEnd, Console } from "tsl:console";
+ * import { log, time, timeEnd, Console } from "console";
  *
  * time("work");
  * log("Hello, %s!", "ts-lite");
@@ -17,8 +17,8 @@
  * @module
  */
 
-import * as _core from "host:tsl_std_core";
-import { format, inspect } from "tsl:util";
+import * as _core from "native:core";
+import { format, inspect } from "util";
 
 /**
  * Minimal writable stream interface accepted by {@link Console} for routing
@@ -40,7 +40,7 @@ export interface ConsoleOutputStream {
  *
  * @example
  * ```ts
- * import { Console } from "tsl:console";
+ * import { Console } from "console";
  *
  * const lines: string[] = [];
  * const custom = new Console({ write: (s) => { lines.push(s); return true; } });
@@ -89,7 +89,7 @@ export class Console {
   /**
    * Formats and prints a message followed by a newline to stdout.
    *
-   * Supports `printf`-style placeholders via `format` from `tsl:util`.
+   * Supports `printf`-style placeholders via `format` from `util`.
    * Calling with no arguments prints an empty line.
    *
    * @param first - Optional format string or initial value to log.

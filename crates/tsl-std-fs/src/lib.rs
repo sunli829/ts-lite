@@ -1,4 +1,4 @@
-//! Node.js-compatible `tsl:fs` and `tsl:fs/promises` modules for `ts-lite`,
+//! Standard library `fs` and `fs/promises` modules for `ts-lite`,
 //! backed by `tokio::fs`, `notify`, and `filetime`.
 
 use std::{
@@ -26,12 +26,12 @@ async fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'stati
 pub const FS_TS: &str = include_str!("../ts/fs.ts");
 pub const FS_PROMISES_TS: &str = include_str!("../ts/fs_promises.ts");
 
-/// Builds the `tsl-std-fs` extension (`tsl:fs` and `tsl:fs/promises`).
+/// Builds the `tsl-std-fs` extension (`fs` and `fs/promises`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-fs")
-        .requires_all(["tsl:buffer", "tsl:events", "tsl:stream"])
+        .requires_all(["buffer", "events", "stream"])
         .host_module(host_module())
-        .ts_modules([("tsl:fs", FS_TS), ("tsl:fs/promises", FS_PROMISES_TS)])
+        .ts_modules([("fs", FS_TS), ("fs/promises", FS_PROMISES_TS)])
 }
 
 tsl_native::define_extension!(extension());
@@ -281,7 +281,7 @@ fn strip_win_prefix(p: std::path::PathBuf) -> String {
     s
 }
 
-#[ts_module(name = "host:tsl_std_fs")]
+#[ts_module(name = "native:fs")]
 mod host_fs {
     use super::*;
 

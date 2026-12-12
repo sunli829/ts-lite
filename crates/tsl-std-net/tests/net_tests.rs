@@ -28,9 +28,9 @@ fn js_str_literal(s: &str) -> String {
 fn net_tcp_echo_and_ip_checks() {
     run_both_modes(
         r#"
-import net, { isIP, isIPv4, isIPv6, createServer, createConnection, Socket } from "tsl:net";
-import { Buffer } from "tsl:buffer";
-import assert from "tsl:assert/strict";
+import net, { isIP, isIPv4, isIPv6, createServer, createConnection, Socket } from "net";
+import { Buffer } from "buffer";
+import assert from "assert";
 
 assert.strictEqual(isIP("127.0.0.1"), 4);
 assert.strictEqual(isIP("::1"), 6);
@@ -68,10 +68,10 @@ server.listen(0, "127.0.0.1", () => {
 fn dgram_udp_and_dns_lookup() {
     run_both_modes(
         r#"
-import dgram, { RemoteInfo } from "tsl:dgram";
-import dnsP from "tsl:dns/promises";
-import { Buffer } from "tsl:buffer";
-import assert from "tsl:assert/strict";
+import dgram, { RemoteInfo } from "dgram";
+import dnsP from "dns/promises";
+import { Buffer } from "buffer";
+import assert from "assert";
 
 async function testDns(): Promise<void> {
   const res = await dnsP.lookup("localhost", { family: 4 });
@@ -107,9 +107,9 @@ receiver.bind(0, "127.0.0.1", () => {
 fn http_server_and_client_loopback_with_streaming() {
     run_both_modes(
         r#"
-import http, { IncomingMessage, ServerResponse } from "tsl:http";
-import { Buffer } from "tsl:buffer";
-import assert from "tsl:assert/strict";
+import http, { IncomingMessage, ServerResponse } from "http";
+import { Buffer } from "buffer";
+import assert from "assert";
 
 assert.strictEqual(http.STATUS_CODES["200"], "OK");
 assert.strictEqual(http.STATUS_CODES["404"], "Not Found");
@@ -179,9 +179,9 @@ fn tls_server_and_client_loopback() {
     let (cert_pem, key_pem) = generate_test_cert();
     let src = format!(
         r#"
-import tls, {{ TLSSocket }} from "tsl:tls";
-import {{ Buffer }} from "tsl:buffer";
-import assert from "tsl:assert/strict";
+import tls, {{ TLSSocket }} from "tls";
+import {{ Buffer }} from "buffer";
+import assert from "assert";
 
 const CERT = {cert};
 const KEY = {key};
@@ -238,8 +238,8 @@ fn https_server_and_client_loopback() {
     let (cert_pem, key_pem) = generate_test_cert();
     let src = format!(
         r#"
-import https, {{ IncomingMessage, ServerResponse }} from "tsl:https";
-import assert from "tsl:assert/strict";
+import https, {{ IncomingMessage, ServerResponse }} from "https";
+import assert from "assert";
 
 const CERT = {cert};
 const KEY = {key};
@@ -287,9 +287,9 @@ fn http2_h2c_and_secure_h2_multiplexed_loopback() {
     let (cert_pem, key_pem) = generate_test_cert();
     let src = format!(
         r#"
-import http2, {{ ServerHttp2Stream }} from "tsl:http2";
-import {{ Buffer }} from "tsl:buffer";
-import assert from "tsl:assert/strict";
+import http2, {{ ServerHttp2Stream }} from "http2";
+import {{ Buffer }} from "buffer";
+import assert from "assert";
 
 const CERT = {cert};
 const KEY = {key};

@@ -187,6 +187,7 @@ impl Lowerer {
             stmt_ns: std::mem::take(&mut self.stmt_ns),
             default_exports: std::mem::take(&mut self.default_exports),
             prelude_files: Vec::new(),
+            virtual_modules: Vec::new(),
         }
     }
 

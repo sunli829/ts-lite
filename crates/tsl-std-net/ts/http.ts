@@ -1,11 +1,11 @@
 /**
- * HTTP/1.1 client and server networking (`tsl:http`), compatible with Node.js `http`.
+ * HTTP/1.1 client and server networking (`http`), compatible with Node.js `http`.
  *
  * Backed by Hyper 1.x with support for keep-alive connections and streaming responses.
  *
  * @example
  * ```ts
- * import { createServer, get } from "tsl:http";
+ * import { createServer, get } from "http";
  *
  * const server = createServer((req, res) => {
  *   res.writeHead(200, { "content-type": "text/plain" });
@@ -24,11 +24,11 @@
  * @module
  */
 
-import * as _net from "host:tsl_std_net";
-import { EventEmitter } from "tsl:events";
-import { Buffer } from "tsl:buffer";
-import { URL } from "tsl:url";
-import { AddressInfo } from "tsl:net";
+import * as _net from "native:net";
+import { EventEmitter } from "events";
+import { Buffer } from "buffer";
+import { URL } from "url";
+import { AddressInfo } from "net";
 
 /**
  * Configuration options for an HTTP {@link Agent}.
@@ -921,7 +921,7 @@ export function _parseRequestArgs(
  *
  * @example
  * ```ts
- * import { createServer } from "tsl:http";
+ * import { createServer } from "http";
  *
  * const server = createServer((req, res) => {
  *   res.end(`Hello from ${req.url}`);
@@ -1006,5 +1006,5 @@ class HttpModule {
   }
 }
 
-/** Default export providing the `tsl:http` namespace object. */
+/** Default export providing the `http` namespace object. */
 export default new HttpModule();

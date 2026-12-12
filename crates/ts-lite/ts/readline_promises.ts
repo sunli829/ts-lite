@@ -1,14 +1,14 @@
 /**
- * Promise-based readline interface for `tsl:readline/promises`.
+ * Promise-based readline interface for `readline/promises`.
  *
- * Extends the event-driven {@link BaseInterface} from `tsl:readline` with an
+ * Extends the event-driven {@link BaseInterface} from `readline` with an
  * async {@link Interface.question} method that writes a prompt and resolves
  * with the next received line.
  *
  * @example
  * ```ts
- * import { createInterface } from "tsl:readline/promises";
- * import { Readable } from "tsl:stream";
+ * import { createInterface } from "readline/promises";
+ * import { Readable } from "stream";
  *
  * const rl = createInterface({ input: Readable.from(["Alice\n"]) });
  * const name = await rl.question("Name? ");
@@ -18,16 +18,16 @@
  * @module
  */
 
-import { Interface as BaseInterface, ReadlineOptions } from "tsl:readline";
+import { Interface as BaseInterface, ReadlineOptions } from "readline";
 
 export { ReadlineOptions };
 
 /**
- * Promise-enabled readline interface extending `Interface` from `tsl:readline`.
+ * Promise-enabled readline interface extending `Interface` from `readline`.
  *
  * @example
  * ```ts
- * import { Interface } from "tsl:readline/promises";
+ * import { Interface } from "readline/promises";
  *
  * const rl = new Interface();
  * const answerPromise = rl.question("Continue? ");

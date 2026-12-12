@@ -1,5 +1,5 @@
 /**
- * Scoped context propagation primitives for `tsl:async_hooks`.
+ * Scoped context propagation primitives for `async_hooks`.
  *
  * Provides a strongly-typed {@link AsyncLocalStorage} container for carrying
  * contextual values through nested synchronous execution scopes without
@@ -7,7 +7,7 @@
  *
  * @example
  * ```ts
- * import { AsyncLocalStorage } from "tsl:async_hooks";
+ * import { AsyncLocalStorage } from "async_hooks";
  *
  * const requestId = new AsyncLocalStorage<string>();
  * const result = requestId.run("req-123", () => requestId.getStore());
@@ -25,7 +25,7 @@
  *
  * @example
  * ```ts
- * import { AsyncLocalStorage } from "tsl:async_hooks";
+ * import { AsyncLocalStorage } from "async_hooks";
  *
  * const als = new AsyncLocalStorage<number>();
  * als.run(42, () => {

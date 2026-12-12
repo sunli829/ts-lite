@@ -4,8 +4,8 @@
 use ts_lite::{CompiledModule, Error, Type, Vm, VmConfig};
 
 const COMPLEX_SRC: &str = r#"
-import { Buffer } from "tsl:buffer";
-import { URL } from "tsl:url";
+import { Buffer } from "buffer";
+import { URL } from "url";
 
 interface Item {
   name: string;

@@ -1,5 +1,5 @@
 /**
- * Asynchronous TLS/SSL encrypted sockets and servers (`tsl:tls`),
+ * Asynchronous TLS/SSL encrypted sockets and servers (`tls`),
  * compatible with Node.js `tls`.
  *
  * Backed by `rustls` and `tokio-rustls` with support for custom CA bundles,
@@ -7,7 +7,7 @@
  *
  * @example
  * ```ts
- * import { createServer, connect } from "tsl:tls";
+ * import { createServer, connect } from "tls";
  *
  * const server = createServer({ cert, key }, (socket) => {
  *   socket.write("welcome");
@@ -26,10 +26,10 @@
  * @module
  */
 
-import * as _net from "host:tsl_std_net";
-import { EventEmitter } from "tsl:events";
-import { Buffer } from "tsl:buffer";
-import { AddressInfo } from "tsl:net";
+import * as _net from "native:net";
+import { EventEmitter } from "events";
+import { Buffer } from "buffer";
+import { AddressInfo } from "net";
 
 /** Default minimum supported TLS protocol version (`"TLSv1.2"`). */
 export const DEFAULT_MIN_VERSION: string = "TLSv1.2";
@@ -530,5 +530,5 @@ class TlsModule {
   }
 }
 
-/** Default export providing the `tsl:tls` namespace object. */
+/** Default export providing the `tls` namespace object. */
 export default new TlsModule();

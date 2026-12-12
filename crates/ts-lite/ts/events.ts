@@ -7,7 +7,7 @@
  *
  * @example
  * ```ts
- * import { EventEmitter } from "tsl:events";
+ * import { EventEmitter } from "events";
  *
  * const emitter = new EventEmitter();
  * emitter.on("data", (msg: string) => console.log(msg));
@@ -363,7 +363,7 @@ export function listenerCount(
  * @returns A promise resolving to the emitted argument list.
  * @example
  * ```ts
- * import { EventEmitter, once } from "tsl:events";
+ * import { EventEmitter, once } from "events";
  *
  * const ee = new EventEmitter();
  * const wait = once(ee, "done");

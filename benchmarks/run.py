@@ -8,10 +8,10 @@ Targets (comma-separated, default: all available):
     jit, interp, node, go, python
 
 Each benchmark lives in:
-    benchmarks/ts/<name>.ts
-    benchmarks/node/<name>.mjs
-    benchmarks/go/<name>.go
-    benchmarks/py/<name>.py
+    benchmarks/speed/ts/<name>.ts
+    benchmarks/speed/node/<name>.mjs
+    benchmarks/speed/go/<name>.go
+    benchmarks/speed/py/<name>.py
 
 Times are measured inside each program (`run X.XX ms` on stderr), so process
 startup is excluded; the best of N runs is reported, and stdout of every
@@ -26,8 +26,8 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = pathlib.Path(__file__).resolve().parent
-REPO = ROOT.parent
+ROOT = pathlib.Path(__file__).resolve().parent / "speed"
+REPO = ROOT.parent.parent
 EXE = ".exe" if sys.platform == "win32" else ""
 ALL_TARGETS = ["jit", "interp", "node", "go", "python"]
 

@@ -6,7 +6,7 @@
  *
  * @example
  * ```ts
- * import { parse, stringify } from "tsl:querystring";
+ * import { parse, stringify } from "querystring";
  *
  * const params = parse("foo=bar&tag=a&tag=b"); // { foo: "bar", tag: ["a", "b"] }
  * const qs = stringify({ foo: "bar", page: 2 }); // "foo=bar&page=2"
@@ -14,7 +14,7 @@
  *
  * @module
  */
-import * as _core from "host:tsl_std_core";
+import * as _core from "native:core";
 
 function hexDigit(ch: number): number {
   if (ch >= 48 && ch <= 57) return ch - 48;

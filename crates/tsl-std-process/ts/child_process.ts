@@ -1,5 +1,5 @@
 /**
- * Subprocess spawning and command execution APIs (`tsl:child_process`).
+ * Subprocess spawning and command execution APIs (`child_process`).
  *
  * Supports streaming child processes via {@link spawn} and {@link ChildProcess},
  * as well as synchronous and promise-based command helpers (`spawnSync`,
@@ -8,17 +8,17 @@
  * @module
  * @example
  * ```ts
- * import { execFile } from "tsl:child_process";
+ * import { execFile } from "child_process";
  *
  * const { stdout } = await execFile("echo", ["hello"]);
  * console.log(stdout.trim());
  * ```
  */
 
-import * as _proc from "host:tsl_std_process";
-import { Buffer } from "tsl:buffer";
-import { EventEmitter } from "tsl:events";
-import { Readable, Writable } from "tsl:stream";
+import * as _proc from "native:process";
+import { Buffer } from "buffer";
+import { EventEmitter } from "events";
+import { Readable, Writable } from "stream";
 
 /** Configuration options for {@link spawn}. */
 export interface SpawnOptions {
@@ -382,5 +382,5 @@ class ChildProcessModule {
   }
 }
 
-/** Default export exposing all `tsl:child_process` APIs on a single object. */
+/** Default export exposing all `child_process` APIs on a single object. */
 export default new ChildProcessModule();

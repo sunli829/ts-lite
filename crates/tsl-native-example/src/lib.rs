@@ -99,8 +99,8 @@ mod example {
 
 pub fn extension() -> Extension {
     Extension::new("native:example")
-        .requires("tsl:buffer")
-        .host_module(example::module())
+        .requires("buffer")
+        .public_host_module(example::module())
         .ts_module("ext:example", EXAMPLE_TS)
 }
 

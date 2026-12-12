@@ -1,23 +1,23 @@
-//! Built-in core Node.js-compatible standard library modules for `ts-lite`
+//! Built-in core standard library modules for `ts-lite`
 //! (zero Tokio, zero OS/network/filesystem permissions):
 //!
-//! - `tsl:buffer` (`buffer`) — `Buffer`, `Blob`, `atob`, `btoa`
-//! - `tsl:events` (`events`)
-//! - `tsl:assert` (`assert`) and `tsl:assert/strict` (`assert/strict`)
-//! - `tsl:url` (`url`) — WHATWG `URL` (`url` + `idna`), `URLSearchParams`,
+//! - `buffer` — `Buffer`, `Blob`, `atob`, `btoa`
+//! - `events`
+//! - `assert`
+//! - `url` — WHATWG `URL` (`url` + `idna`), `URLSearchParams`,
 //!   `domainToASCII`, `domainToUnicode`, `fileURLToPath`, `pathToFileURL`
-//! - `tsl:querystring` (`querystring`)
-//! - `tsl:util` (`util`) & `tsl:util/types` (`util/types`) — `format`,
+//! - `querystring`
+//! - `util` & `util/types` — `format`,
 //!   `inspect`, `isDeepStrictEqual`, `TextEncoder`, `TextDecoder`
 //!   (`encoding_rs`), `parseArgs`, `promisify`, `callbackify`, `types`
-//! - `tsl:punycode` (`punycode`)
-//! - `tsl:constants` (`constants`)
-//! - `tsl:console` (`console`)
-//! - `tsl:diagnostics_channel` (`diagnostics_channel`)
-//! - `tsl:async_hooks` (`async_hooks`) — `AsyncLocalStorage`
-//! - `tsl:stream`, `tsl:stream/promises`, `tsl:stream/consumers`,
-//!   `tsl:stream/web`, `tsl:string_decoder`, `tsl:readline`,
-//!   `tsl:readline/promises`
+//! - `punycode`
+//! - `constants`
+//! - `console`
+//! - `diagnostics_channel`
+//! - `async_hooks` — `AsyncLocalStorage`
+//! - `stream`, `stream/promises`, `stream/consumers`,
+//!   `stream/web`, `string_decoder`, `readline`,
+//!   `readline/promises`
 
 use base64::Engine as _;
 
@@ -26,7 +26,6 @@ use crate::{ts_module, HostError, HostModule, Vm};
 const BUFFER_TS: &str = include_str!("../ts/buffer.ts");
 const EVENTS_TS: &str = include_str!("../ts/events.ts");
 const ASSERT_TS: &str = include_str!("../ts/assert.ts");
-const ASSERT_STRICT_TS: &str = include_str!("../ts/assert_strict.ts");
 const URL_TS: &str = include_str!("../ts/url.ts");
 const QUERYSTRING_TS: &str = include_str!("../ts/querystring.ts");
 const UTIL_TS: &str = include_str!("../ts/util.ts");
@@ -44,33 +43,41 @@ const STREAM_WEB_TS: &str = include_str!("../ts/stream_web.ts");
 const READLINE_TS: &str = include_str!("../ts/readline.ts");
 const READLINE_PROMISES_TS: &str = include_str!("../ts/readline_promises.ts");
 
-/// Registers built-in `host:tsl_std_core` and all pure-computation `tsl:*`
-/// virtual TypeScript modules on `vm`.
+const CORE_MODULES: &[(&str, &str)] = &[
+    ("buffer", BUFFER_TS),
+    ("events", EVENTS_TS),
+    ("util", UTIL_TS),
+    ("util/types", UTIL_TYPES_TS),
+    ("assert", ASSERT_TS),
+    ("url", URL_TS),
+    ("querystring", QUERYSTRING_TS),
+    ("punycode", PUNYCODE_TS),
+    ("constants", CONSTANTS_TS),
+    ("console", CONSOLE_TS),
+    ("diagnostics_channel", DIAGNOSTICS_CHANNEL_TS),
+    ("async_hooks", ASYNC_HOOKS_TS),
+    ("string_decoder", STRING_DECODER_TS),
+    ("stream", STREAM_TS),
+    ("stream/promises", STREAM_PROMISES_TS),
+    ("stream/consumers", STREAM_CONSUMERS_TS),
+    ("stream/web", STREAM_WEB_TS),
+    ("readline", READLINE_TS),
+    ("readline/promises", READLINE_PROMISES_TS),
+];
+
+/// Returns whether `name` is one of the pure-computation standard library
+/// modules built directly into `ts-lite`.
+pub(crate) fn is_core_module(name: &str) -> bool {
+    CORE_MODULES.iter().any(|(n, _)| *n == name)
+}
+
+/// Registers built-in private `native:core` and all pure-computation virtual
+/// TypeScript standard library modules on `vm`.
 pub(crate) fn register(vm: &mut Vm) {
-    vm.register_module(host_module())
-        .expect("register built-in host:tsl_std_core");
-    for (name, src) in [
-        ("tsl:buffer", BUFFER_TS),
-        ("tsl:events", EVENTS_TS),
-        ("tsl:util", UTIL_TS),
-        ("tsl:util/types", UTIL_TYPES_TS),
-        ("tsl:assert", ASSERT_TS),
-        ("tsl:assert/strict", ASSERT_STRICT_TS),
-        ("tsl:url", URL_TS),
-        ("tsl:querystring", QUERYSTRING_TS),
-        ("tsl:punycode", PUNYCODE_TS),
-        ("tsl:constants", CONSTANTS_TS),
-        ("tsl:console", CONSOLE_TS),
-        ("tsl:diagnostics_channel", DIAGNOSTICS_CHANNEL_TS),
-        ("tsl:async_hooks", ASYNC_HOOKS_TS),
-        ("tsl:string_decoder", STRING_DECODER_TS),
-        ("tsl:stream", STREAM_TS),
-        ("tsl:stream/promises", STREAM_PROMISES_TS),
-        ("tsl:stream/consumers", STREAM_CONSUMERS_TS),
-        ("tsl:stream/web", STREAM_WEB_TS),
-        ("tsl:readline", READLINE_TS),
-        ("tsl:readline/promises", READLINE_PROMISES_TS),
-    ] {
+    let owners = CORE_MODULES.iter().map(|(name, _)| *name);
+    vm.register_module(host_module().private_to(owners))
+        .expect("register built-in native:core");
+    for &(name, src) in CORE_MODULES {
         vm.register_ts_module(name, src)
             .expect("register built-in virtual TS module");
     }
@@ -183,7 +190,7 @@ fn percent_decode_bytes(s: &str) -> std::result::Result<Vec<u8>, HostError> {
     Ok(out)
 }
 
-#[ts_module(name = "host:tsl_std_core")]
+#[ts_module(name = "native:core")]
 mod host_core {
     use super::*;
 

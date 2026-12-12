@@ -1,24 +1,24 @@
 /**
- * Filesystem operations, streams, file handles, and directory watchers (`tsl:fs`).
+ * Filesystem operations, streams, file handles, and directory watchers (`fs`).
  *
  * Provides Node.js-compatible synchronous APIs (`*Sync`), Promise-based APIs via
- * {@link promises} (and `tsl:fs/promises`), streaming file I/O (`ReadStream`,
+ * {@link promises} (and `fs/promises`), streaming file I/O (`ReadStream`,
  * `WriteStream`), and filesystem change monitoring (`watch` / `FSWatcher`).
  *
  * @module
  * @example
  * ```ts
- * import * as fs from "tsl:fs";
+ * import * as fs from "fs";
  *
  * fs.writeFileSync("greeting.txt", "hello");
  * const text = fs.readTextFileSync("greeting.txt");
  * ```
  */
 
-import * as _fs from "host:tsl_std_fs";
-import { Buffer } from "tsl:buffer";
-import { EventEmitter } from "tsl:events";
-import { Readable, Writable } from "tsl:stream";
+import * as _fs from "native:fs";
+import { Buffer } from "buffer";
+import { EventEmitter } from "events";
+import { Readable, Writable } from "stream";
 
 /** Bitmask constants used with {@link accessSync}, {@link copyFileSync}, and their async counterparts. */
 export interface FsConstants {
@@ -1168,7 +1168,7 @@ export async function _openAsync(path: string, flags?: string): Promise<FileHand
 
 /**
  * Namespace class providing Promise-based asynchronous filesystem operations.
- * Exposed as {@link promises} and as the default export of `tsl:fs/promises`.
+ * Exposed as {@link promises} and as the default export of `fs/promises`.
  */
 export class FsPromises {
   /** Filesystem access and copy mode constants. */

@@ -1,5 +1,5 @@
 /**
- * Cryptographic primitives, key management, and secure randomness (`tsl:crypto`).
+ * Cryptographic primitives, key management, and secure randomness (`crypto`).
  *
  * Provides Node.js-compatible hashing (`createHash`, `hash`), HMAC, symmetric
  * encryption/decryption (`Cipheriv`, `Decipheriv`), digital signatures
@@ -11,15 +11,15 @@
  * @module
  * @example
  * ```ts
- * import * as crypto from "tsl:crypto";
+ * import * as crypto from "crypto";
  *
  * const digest = crypto.createHash("sha256").update("hello").digest("hex");
  * const id = crypto.randomUUID();
  * ```
  */
 
-import * as _crypto from "host:tsl_std_crypto";
-import { Buffer } from "tsl:buffer";
+import * as _crypto from "native:crypto";
+import { Buffer } from "buffer";
 
 /** RSA padding and PSS salt-length constants exposed on {@link constants}. */
 export interface CryptoConstants {
@@ -1911,5 +1911,5 @@ class CryptoModule {
   }
 }
 
-/** Default export exposing all `tsl:crypto` classes, functions, and constants on a single object. */
+/** Default export exposing all `crypto` classes, functions, and constants on a single object. */
 export default new CryptoModule();

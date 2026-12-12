@@ -12,6 +12,7 @@ fn check_src(src: &str) -> (hir::Program, Diagnostics) {
         name: "print".into(),
         params: vec![Ty::Str],
         ret: Ty::Void,
+        allowed_importers: None,
     }];
     check(&module, &hosts)
 }

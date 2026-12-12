@@ -1,11 +1,11 @@
 /**
  * Streaming binary-to-string decoder preserving incomplete multi-byte
- * character sequences across chunks via `tsl:string_decoder`.
+ * character sequences across chunks via `string_decoder`.
  *
  * @example
  * ```ts
- * import { StringDecoder } from "tsl:string_decoder";
- * import { Buffer } from "tsl:buffer";
+ * import { StringDecoder } from "string_decoder";
+ * import { Buffer } from "buffer";
  *
  * const decoder = new StringDecoder("utf8");
  * const part1 = decoder.write(Buffer.from([0xe2, 0x82])); // ""
@@ -15,7 +15,7 @@
  * @module
  */
 
-import { Buffer } from "tsl:buffer";
+import { Buffer } from "buffer";
 
 function utf8ExpectedLen(firstByte: number): number {
   if ((firstByte & 0x80) === 0) return 1;
@@ -33,8 +33,8 @@ function utf8ExpectedLen(firstByte: number): number {
  *
  * @example
  * ```ts
- * import { StringDecoder } from "tsl:string_decoder";
- * import { Buffer } from "tsl:buffer";
+ * import { StringDecoder } from "string_decoder";
+ * import { Buffer } from "buffer";
  *
  * const decoder = new StringDecoder("utf8");
  * const a = decoder.write(Buffer.from([0xc2]));

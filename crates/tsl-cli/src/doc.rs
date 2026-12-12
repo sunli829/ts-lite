@@ -13,13 +13,13 @@ pub(crate) const DOC_USAGE: &str = "\
 usage: tsl doc [options] [file.ts | dir]...
 
 Generate static HTML API documentation from TypeScript source files and TSDoc comments.
-By default, includes all enabled standard library (`tsl:*`) and built-in global APIs.
+By default, includes all enabled standard library and built-in global APIs.
 
 options:
   -o, --out <dir>       Output directory (default: docs-html)
   --title <title>       Documentation site title
   --theme <name>        Default color theme: auto, light, dark, tokyo-night, solarized, forest
-  --no-std, --no-stdlib Exclude standard library (`tsl:*`) and built-in prelude globals
+  --no-std, --no-stdlib Exclude standard library and built-in prelude globals
   --no-prelude          Exclude built-in prelude globals only
   --exclude <pattern>   Exclude modules or file paths matching substring (repeatable)
   --custom-css <file>   Append custom CSS to the generated stylesheet
@@ -204,7 +204,7 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
         }
     }
 
-    // 2. Standard library (`tsl:*`) & loaded extensions' TS modules (never Rust host modules)
+    // 2. Standard library & loaded extensions' TS modules (never Rust host modules)
     if include_std || !exts.is_empty() || !ext_dirs.is_empty() {
         let vm = match new_vm(false, include_std, &exts, &ext_dirs, Vec::new()) {
             Ok(vm) => vm,
@@ -214,7 +214,7 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
             }
         };
         for (name, src) in vm.ts_modules() {
-            if !include_std && name.starts_with("tsl:") {
+            if !include_std && ts_lite::Vm::is_builtin_std_module(name) {
                 continue;
             }
             if is_excluded(name, None) {
@@ -230,15 +230,14 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
         }
     }
 
-    // 3. Built-in prelude globals (`prelude/*.ts`)
-    if include_prelude {
+    // 3. Built-in prelude globals (merged into one pinned top-level `Globals` module)
+    if include_prelude && !is_excluded("globals", Some("Globals")) {
         for (short, src) in tsl_driver::prelude_sources() {
-            let mod_name = format!("globals/{short}");
-            if is_excluded(&mod_name, Some(short)) {
+            if is_excluded(short, None) {
                 continue;
             }
             modules.push(ModuleInput {
-                name: mod_name,
+                name: short.to_string(),
                 category: ModuleCategory::Globals,
                 source: src.to_string(),
                 source_label: Some(format!("prelude/{short}.ts")),

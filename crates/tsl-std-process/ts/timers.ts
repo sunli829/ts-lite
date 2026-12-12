@@ -1,5 +1,5 @@
 /**
- * Callback-based timer scheduling utilities (`tsl:timers`).
+ * Callback-based timer scheduling utilities (`timers`).
  *
  * Provides Node.js-compatible `setTimeout`, `clearTimeout`, `setInterval`,
  * `clearInterval`, `setImmediate`, and `clearImmediate` functions.
@@ -7,7 +7,7 @@
  * @module
  * @example
  * ```ts
- * import * as timers from "tsl:timers";
+ * import * as timers from "timers";
  *
  * const id = timers.setTimeout(() => {
  *   console.log("fired");
@@ -107,5 +107,5 @@ class TimersModule {
   }
 }
 
-/** Default export exposing all `tsl:timers` functions on a single module object. */
+/** Default export exposing all `timers` functions on a single module object. */
 export default new TimersModule();

@@ -10,8 +10,8 @@ use std::{
 };
 
 use tsl_abi::{
-    error_kind, fn_flags, TslAsyncTask, TslCx, TslError, TslExtensionDesc, TslHostApi, TslRaw,
-    TslStr, TslWaker, TSL_ERROR, TSL_OK, TSL_POLL_READY,
+    error_kind, fn_flags, module_flags, TslAsyncTask, TslCx, TslError, TslExtensionDesc,
+    TslHostApi, TslRaw, TslStr, TslWaker, TSL_ERROR, TSL_OK, TSL_POLL_READY,
 };
 use tsl_runtime::{array_get, array_len, ElemLayout, ErrorKind, Heap, RuntimeError};
 
@@ -606,6 +606,11 @@ impl Vm {
             )
         };
 
+        let ts_names: Vec<String> = ts_modules
+            .iter()
+            .map(|ts_desc| unsafe { ts_desc.name.as_str() }.to_string())
+            .collect();
+
         for mod_desc in modules {
             // SAFETY: module descriptor holds valid UTF-8 and function table.
             let (mod_name, funcs) = unsafe {
@@ -654,6 +659,9 @@ impl Vm {
                 )));
             }
             let mut module = HostModule::new(mod_name);
+            if (mod_desc.flags & module_flags::PRIVATE) != 0 {
+                module = module.private_to(ts_names.iter().cloned());
+            }
             for (f, sig) in funcs.iter().zip(sigs) {
                 let data = f.data;
                 let call = f.call;

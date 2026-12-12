@@ -1,6 +1,6 @@
 /**
  * Named publish/subscribe channels for lightweight diagnostic instrumentation
- * via `tsl:diagnostics_channel`.
+ * via `diagnostics_channel`.
  *
  * Publishers obtain a {@link Channel} with {@link channel}, check
  * {@link Channel.hasSubscribers} to avoid unnecessary work when unobserved, and
@@ -8,7 +8,7 @@
  *
  * @example
  * ```ts
- * import { channel, subscribe } from "tsl:diagnostics_channel";
+ * import { channel, subscribe } from "diagnostics_channel";
  *
  * subscribe("http:request", (msg, name) => {
  *   console.log(name, msg);
@@ -37,7 +37,7 @@ export type ChannelSubscriber = (message: any, name: string) => void;
  *
  * @example
  * ```ts
- * import { channel } from "tsl:diagnostics_channel";
+ * import { channel } from "diagnostics_channel";
  *
  * const dbChannel = channel("db:query");
  * dbChannel.subscribe((msg) => console.log(msg));

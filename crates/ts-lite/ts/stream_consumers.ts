@@ -1,11 +1,11 @@
 /**
  * Convenience helpers for consuming a {@link Readable} stream into a
- * {@link Buffer}, UTF-8 string, or parsed JSON value via `tsl:stream/consumers`.
+ * {@link Buffer}, UTF-8 string, or parsed JSON value via `stream/consumers`.
  *
  * @example
  * ```ts
- * import { Readable } from "tsl:stream";
- * import { json } from "tsl:stream/consumers";
+ * import { Readable } from "stream";
+ * import { json } from "stream/consumers";
  *
  * const data = await json(Readable.from(['{"ok":true}']));
  * ```
@@ -13,8 +13,8 @@
  * @module
  */
 
-import { Buffer } from "tsl:buffer";
-import { Readable } from "tsl:stream";
+import { Buffer } from "buffer";
+import { Readable } from "stream";
 
 /**
  * Consumes all chunks emitted by `stream` and concatenates them into a single

@@ -1,12 +1,12 @@
 /**
- * Asynchronous TCP client/server sockets and IP address utilities (`tsl:net`),
+ * Asynchronous TCP client/server sockets and IP address utilities (`net`),
  * compatible with Node.js `net`.
  *
  * Backed by Tokio's asynchronous TCP implementation.
  *
  * @example
  * ```ts
- * import { createServer, connect } from "tsl:net";
+ * import { createServer, connect } from "net";
  *
  * const server = createServer((socket) => {
  *   socket.on("data", (data) => socket.end(data));
@@ -25,9 +25,9 @@
  * @module
  */
 
-import * as _net from "host:tsl_std_net";
-import { EventEmitter } from "tsl:events";
-import { Buffer } from "tsl:buffer";
+import * as _net from "native:net";
+import { EventEmitter } from "events";
+import { Buffer } from "buffer";
 
 /**
  * Bound local IP address, address family, and port of a socket or server.
@@ -533,5 +533,5 @@ class NetModule {
   }
 }
 
-/** Default export providing the `tsl:net` namespace object. */
+/** Default export providing the `net` namespace object. */
 export default new NetModule();

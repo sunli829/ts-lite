@@ -46,8 +46,8 @@ use std::{
 
 pub use tsl_abi as abi;
 use tsl_abi::{
-    error_kind, fn_flags, TslAsyncTask, TslCx, TslError, TslExtensionDesc, TslFnDesc, TslHostApi,
-    TslModuleDesc, TslRaw, TslStr, TslTsModuleDesc, TslWaker, TSL_OK, TSL_POLL_PENDING,
+    error_kind, fn_flags, module_flags, TslAsyncTask, TslCx, TslError, TslExtensionDesc, TslFnDesc,
+    TslHostApi, TslModuleDesc, TslRaw, TslStr, TslTsModuleDesc, TslWaker, TSL_OK, TSL_POLL_PENDING,
     TSL_POLL_READY,
 };
 pub use tsl_macros::{native_module as ts_module, ts_fn};
@@ -598,7 +598,9 @@ impl HostModule {
 /// via [`export_extension!`] + `Vm::load_native` / `Vm::load_native_dir`.
 pub struct Extension {
     name: String,
-    modules: Vec<HostModule>,
+    /// `(module, is_private)` — private by default so only this extension's
+    /// embedded TypeScript modules can import it.
+    modules: Vec<(HostModule, bool)>,
     ts_modules: Vec<(String, String)>,
     requires: Vec<String>,
 }
@@ -613,11 +615,21 @@ impl Extension {
         }
     }
 
-    /// Adds a Rust host module (ignored if a host module with the same name is
-    /// already present in this extension).
+    /// Adds a **private** Rust host module (default): only TypeScript modules
+    /// bundled in this same extension may `import` it. Ignored if a host module
+    /// with the same name is already present.
     pub fn host_module(mut self, module: HostModule) -> Self {
-        if !self.modules.iter().any(|m| m.name == module.name) {
-            self.modules.push(module);
+        if !self.modules.iter().any(|(m, _)| m.name == module.name) {
+            self.modules.push((module, true));
+        }
+        self
+    }
+
+    /// Adds a **public** Rust host module that user TypeScript code may import
+    /// directly without going through a TypeScript wrapper module.
+    pub fn public_host_module(mut self, module: HostModule) -> Self {
+        if !self.modules.iter().any(|(m, _)| m.name == module.name) {
+            self.modules.push((module, false));
         }
         self
     }
@@ -641,7 +653,7 @@ impl Extension {
     }
 
     /// Declares a host or virtual TS module name that must be registered on
-    /// the VM before scripts run (e.g. `"tsl:buffer"`).
+    /// the VM before scripts run (e.g. `"buffer"`).
     pub fn requires(mut self, module_name: impl Into<String>) -> Self {
         let name = module_name.into();
         if !self.requires.contains(&name) {
@@ -661,8 +673,12 @@ impl Extension {
     /// Includes all host modules, embedded TypeScript modules, and requirements
     /// from another extension, deduplicating by name.
     pub fn with(mut self, other: Extension) -> Self {
-        for m in other.modules {
-            self = self.host_module(m);
+        for (m, is_private) in other.modules {
+            if is_private {
+                self = self.host_module(m);
+            } else {
+                self = self.public_host_module(m);
+            }
         }
         for (name, source) in other.ts_modules {
             self = self.ts_module(name, source);
@@ -1214,8 +1230,9 @@ pub mod __private {
         let modules: Vec<TslModuleDesc> = ext
             .modules
             .into_iter()
-            .map(|module| {
+            .map(|(module, is_private)| {
                 let poll_guard = module.poll_guard;
+                let mod_flags = if is_private { module_flags::PRIVATE } else { 0 };
                 let funcs: Vec<TslFnDesc> = module
                     .funcs
                     .into_iter()
@@ -1251,6 +1268,7 @@ pub mod __private {
                 let n_funcs = funcs.len() as u32;
                 TslModuleDesc {
                     size: std::mem::size_of::<TslModuleDesc>() as u32,
+                    flags: mod_flags,
                     name: leak_str(module.name),
                     funcs: Box::leak(funcs.into_boxed_slice()).as_ptr(),
                     n_funcs,
@@ -1352,15 +1370,15 @@ macro_rules! export_extension {
     };
 }
 
-/// Shorthand for exporting a single [`HostModule`] as both a static and dynamic
-/// extension: `tsl_native::export!(text::module());`.
+/// Shorthand for exporting a single public [`HostModule`] as both a static and
+/// dynamic extension: `tsl_native::export!(text::module());`.
 #[macro_export]
 macro_rules! export {
     ($module:expr) => {
         $crate::export_extension!({
             let m: $crate::HostModule = $module;
             let name = m.name().to_string();
-            $crate::Extension::new(name).host_module(m)
+            $crate::Extension::new(name).public_host_module(m)
         });
     };
 }

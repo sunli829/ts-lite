@@ -1,4 +1,4 @@
-//! Node.js-compatible `tsl:zlib` module for `ts-lite`, backed by `flate2`,
+//! Standard library `zlib` module for `ts-lite`, backed by `flate2`,
 //! `brotli`, and `crc32fast`.
 
 use std::io::{Read, Write};
@@ -12,12 +12,12 @@ use tsl_native::{spawn_blocking, ts_module, Extension, HostError, HostModule};
 
 pub const ZLIB_TS: &str = include_str!("../ts/zlib.ts");
 
-/// Builds the `tsl-std-zlib` extension (`tsl:zlib`).
+/// Builds the `tsl-std-zlib` extension (`zlib`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-zlib")
-        .requires_all(["tsl:buffer", "tsl:stream"])
+        .requires_all(["buffer", "stream"])
         .host_module(host_module())
-        .ts_module("tsl:zlib", ZLIB_TS)
+        .ts_module("zlib", ZLIB_TS)
 }
 
 tsl_native::define_extension!(extension());
@@ -130,7 +130,7 @@ fn do_crc32(data: &[u8], init: u32) -> u32 {
     h.finalize()
 }
 
-#[ts_module(name = "host:tsl_std_zlib")]
+#[ts_module(name = "native:zlib")]
 mod host_zlib {
     use super::*;
 

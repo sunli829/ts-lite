@@ -3,28 +3,28 @@
 /// High-level category for grouping modules in the navigation sidebar and landing page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ModuleCategory {
+    /// Built-in global declarations (`prelude/*.ts`), merged into one pinned `Globals` module.
+    Globals,
     /// User project TypeScript files.
     Project,
-    /// Standard library virtual modules (`tsl:*`) and extensions.
+    /// Standard library virtual modules and extensions.
     Stdlib,
-    /// Built-in global declarations (`prelude/*.ts`).
-    Globals,
 }
 
 impl ModuleCategory {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Globals => "Globals",
             Self::Project => "Project",
             Self::Stdlib => "Standard Library",
-            Self::Globals => "Built-in Globals",
         }
     }
 
     pub fn slug(self) -> &'static str {
         match self {
+            Self::Globals => "globals",
             Self::Project => "project",
             Self::Stdlib => "stdlib",
-            Self::Globals => "globals",
         }
     }
 }
@@ -68,7 +68,7 @@ impl Theme {
 /// One TypeScript source input to document.
 #[derive(Debug, Clone)]
 pub struct ModuleInput {
-    /// Display name (e.g. `"tsl:fs"`, `"src/router.ts"`, `"globals/promise"`).
+    /// Display name (e.g. `"fs"`, `"src/router.ts"`, `"Globals"`).
     pub name: String,
     /// Category for sidebar grouping.
     pub category: ModuleCategory,
@@ -115,7 +115,7 @@ pub struct DocSite {
 /// Extracted documentation for a single TypeScript module.
 #[derive(Debug, Clone)]
 pub struct DocModule {
-    /// Display name (`tsl:fs`, `src/math.ts`, `globals/promise`).
+    /// Display name (`fs`, `src/math.ts`, `Globals`).
     pub name: String,
     /// URL-safe filename stem (unique across the site).
     pub slug: String,

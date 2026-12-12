@@ -17,9 +17,9 @@ fn run_both_modes(src: &str) {
 fn buffer_full_parity() {
     run_both_modes(
         r#"
-import { Buffer, atob, btoa } from "tsl:buffer";
+import { Buffer, atob, btoa } from "buffer";
 import bufMod from "buffer";
-import assert from "tsl:assert/strict";
+import assert from "assert";
 
 assert.strictEqual(Buffer === bufMod.Buffer, true);
 assert.strictEqual(Buffer.isEncoding("utf8"), true);
@@ -100,9 +100,9 @@ assert.strictEqual(Buffer.compare(Buffer.from("abd"), Buffer.from("abc")), 1);
 fn events_full_parity() {
     run_both_modes(
         r#"
-import { EventEmitter, once } from "tsl:events";
+import { EventEmitter, once } from "events";
 import DefaultEE from "events";
-import assert from "tsl:assert/strict";
+import assert from "assert";
 
 assert.strictEqual(EventEmitter === DefaultEE, true);
 
@@ -157,9 +157,9 @@ testOnce();
 fn url_and_querystring_parity() {
     run_both_modes(
         r##"
-import { URL, URLSearchParams, fileURLToPath, pathToFileURL, resolve } from "tsl:url";
-import * as qs from "tsl:querystring";
-import assert from "tsl:assert/strict";
+import { URL, URLSearchParams, fileURLToPath, pathToFileURL, resolve } from "url";
+import * as qs from "querystring";
+import assert from "assert";
 
 const u = new URL("https://user:pass@Example.COM:443/a/b/../c?x=1&y=hello+world#frag");
 assert.strictEqual(u.protocol, "https:");
@@ -214,9 +214,9 @@ assert.strictEqual(qs.stringify({ a: 1, b: 2 }, ";", ":"), "a:1;b:2");
 fn util_and_assert_parity() {
     run_both_modes(
         r#"
-import * as util from "tsl:util";
-import assert, { AssertionError, throws, rejects, match, doesNotMatch } from "tsl:assert";
-import { Buffer } from "tsl:buffer";
+import * as util from "util";
+import assert, { AssertionError, throws, rejects, match, doesNotMatch } from "assert";
+import { Buffer } from "buffer";
 
 assert.strictEqual(util.format("%s:%d:%i:%%", "foo", 3.5, 3.9, "extra"), "foo:3.5:3:% extra");
 assert.strictEqual(util.format("%j", { a: 1 }), '{"a":1}');
@@ -259,8 +259,8 @@ testRejects();
 fn buffer_bigint_varint_and_blob_parity() {
     run_both_modes(
         r#"
-import { Buffer, Blob } from "tsl:buffer";
-import assert from "tsl:assert/strict";
+import { Buffer, Blob } from "buffer";
+import assert from "assert";
 
 // 64-bit BigInt LE/BE signed & unsigned
 const b = Buffer.alloc(16);
@@ -310,16 +310,16 @@ testBlob();
 fn url_idna_punycode_encoding_util_and_new_core_modules() {
     run_both_modes(
         r#"
-import { URL, domainToASCII, domainToUnicode } from "tsl:url";
-import punycode from "tsl:punycode";
-import { TextDecoder, parseArgs, promisify, callbackify } from "tsl:util";
-import utilTypes from "tsl:util/types";
-import nodeConstants from "tsl:constants";
-import { Console, ConsoleOutputStream } from "tsl:console";
-import diagnosticsChannel from "tsl:diagnostics_channel";
-import { AsyncLocalStorage } from "tsl:async_hooks";
-import { Buffer } from "tsl:buffer";
-import assert from "tsl:assert/strict";
+import { URL, domainToASCII, domainToUnicode } from "url";
+import punycode from "punycode";
+import { TextDecoder, parseArgs, promisify, callbackify } from "util";
+import utilTypes from "util/types";
+import nodeConstants from "constants";
+import { Console, ConsoleOutputStream } from "console";
+import diagnosticsChannel from "diagnostics_channel";
+import { AsyncLocalStorage } from "async_hooks";
+import { Buffer } from "buffer";
+import assert from "assert";
 
 // WHATWG URL + IDNA + punycode
 const u = new URL("https://münchen.de/path?q=1#top");
@@ -391,7 +391,7 @@ async function testPromisifyCallbackify(): Promise<void> {
 }
 testPromisifyCallbackify();
 
-// tsl:util/types
+// util/types
 assert.strictEqual(utilTypes.isDate(new Date()), true);
 assert.strictEqual(utilTypes.isRegExp(/abc/), true);
 assert.strictEqual(utilTypes.isMap(new Map<string, number>()), true);
@@ -402,13 +402,13 @@ assert.strictEqual(utilTypes.isBuffer(Buffer.from("x")), true);
 assert.strictEqual(utilTypes.isArray([1, 2]), true);
 assert.strictEqual(utilTypes.isDate("not-date"), false);
 
-// tsl:constants
+// constants
 assert.strictEqual(nodeConstants.O_RDONLY, 0);
 assert.strictEqual(nodeConstants.S_IFREG, 0o100000);
 assert.strictEqual(nodeConstants.SIGINT, 2);
 assert.ok(nodeConstants.ENOENT > 0);
 
-// tsl:console (custom Console capturing stdout/stderr)
+// console (custom Console capturing stdout/stderr)
 class CaptureStream implements ConsoleOutputStream {
   lines: string[] = [];
   write(chunk: string): boolean {
@@ -429,7 +429,7 @@ c.assert(false, "boom");
 assert.deepStrictEqual(outCap.lines, ["hello world 42\n", "hits: 1\n", "hits: 2\n", "hits: 1\n"]);
 assert.deepStrictEqual(errCap.lines, ["careful\n", "Assertion failed: boom\n"]);
 
-// tsl:diagnostics_channel
+// diagnostics_channel
 const seenEvents: string[] = [];
 const sub = (msg: any, name: string): void => {
   seenEvents.push(`${name}:${String(msg)}`);
@@ -443,7 +443,7 @@ assert.strictEqual(diagnosticsChannel.hasSubscribers("app:req"), false);
 diagnosticsChannel.channel("app:req").publish("ignored");
 assert.deepStrictEqual(seenEvents, ["app:req:GET /"]);
 
-// tsl:async_hooks AsyncLocalStorage<T>
+// async_hooks AsyncLocalStorage<T>
 const als = new AsyncLocalStorage<string>();
 assert.strictEqual(als.getStore(), undefined);
 const outer = als.run("req-1", (): string => {

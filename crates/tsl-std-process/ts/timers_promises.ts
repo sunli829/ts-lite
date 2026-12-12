@@ -1,5 +1,5 @@
 /**
- * Promise-based timer utilities (`tsl:timers/promises`).
+ * Promise-based timer utilities (`timers/promises`).
  *
  * Provides async/await-friendly versions of `setTimeout` and `setImmediate`
  * that resolve with an optional value after the requested delay.
@@ -7,7 +7,7 @@
  * @module
  * @example
  * ```ts
- * import { setTimeout } from "tsl:timers/promises";
+ * import { setTimeout } from "timers/promises";
  *
  * const result = await setTimeout(50, "ready");
  * ```

@@ -25,43 +25,31 @@ pub struct Compiled {
 
 /// Core prelude modules compiled with every program, in dependency order.
 const CORE_PRELUDES: &[(&str, &str)] = &[
-    (
-        "<prelude:errors>",
-        include_str!("../../../prelude/errors.ts"),
-    ),
-    ("<prelude:core>", include_str!("../../../prelude/core.ts")),
-    (
-        "<prelude:promise>",
-        include_str!("../../../prelude/promise.ts"),
-    ),
+    ("<prelude:errors>", include_str!("../prelude/errors.ts")),
+    ("<prelude:core>", include_str!("../prelude/core.ts")),
+    ("<prelude:promise>", include_str!("../prelude/promise.ts")),
     (
         "<prelude:generator>",
-        include_str!("../../../prelude/generator.ts"),
+        include_str!("../prelude/generator.ts"),
     ),
-    (
-        "<prelude:timers>",
-        include_str!("../../../prelude/timers.ts"),
-    ),
-    ("<prelude:json>", include_str!("../../../prelude/json.ts")),
-    ("<prelude:array>", include_str!("../../../prelude/array.ts")),
+    ("<prelude:timers>", include_str!("../prelude/timers.ts")),
+    ("<prelude:json>", include_str!("../prelude/json.ts")),
+    ("<prelude:array>", include_str!("../prelude/array.ts")),
     (
         "<prelude:collections>",
-        include_str!("../../../prelude/collections.ts"),
+        include_str!("../prelude/collections.ts"),
     ),
-    (
-        "<prelude:object>",
-        include_str!("../../../prelude/object.ts"),
-    ),
+    ("<prelude:object>", include_str!("../prelude/object.ts")),
 ];
 
 /// Optional prelude modules compiled only into programs that reference them.
-const PRELUDE_BIGINT: &str = include_str!("../../../prelude/bigint.ts");
+const PRELUDE_BIGINT: &str = include_str!("../prelude/bigint.ts");
 const PRELUDE_BIGINT_NAME: &str = "<prelude:bigint>";
-const PRELUDE_SYMBOL: &str = include_str!("../../../prelude/symbol.ts");
+const PRELUDE_SYMBOL: &str = include_str!("../prelude/symbol.ts");
 const PRELUDE_SYMBOL_NAME: &str = "<prelude:symbol>";
-const PRELUDE_DATE: &str = include_str!("../../../prelude/date.ts");
+const PRELUDE_DATE: &str = include_str!("../prelude/date.ts");
 const PRELUDE_DATE_NAME: &str = "<prelude:date>";
-const PRELUDE_REGEXP: &str = include_str!("../../../prelude/regexp.ts");
+const PRELUDE_REGEXP: &str = include_str!("../prelude/regexp.ts");
 const PRELUDE_REGEXP_NAME: &str = "<prelude:regexp>";
 
 /// All built-in prelude TypeScript sources (`(logical_name, source)`), for API
@@ -164,6 +152,7 @@ fn parse_with_prelude(
         modules: Vec::new(),
         files: vec![file],
         virtual_files: Vec::new(),
+        virtual_modules: Vec::new(),
     };
     let root = sources.file(file).name.clone();
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
@@ -204,6 +193,7 @@ fn parse_with_prelude(
     let mut merged = mods.next().expect("CORE_PRELUDES is non-empty");
     merged.prelude_files = prelude_files;
     merged.prelude_files.extend(loader.virtual_files);
+    merged.virtual_modules = loader.virtual_modules;
     for m in mods.chain(loader.modules).chain([module]) {
         let offset = merged.items.len();
         merged
@@ -228,6 +218,8 @@ struct Loader {
     /// Virtual standard-library modules loaded via bare specifiers (treated as
     /// prelude files for diagnostic mapping).
     virtual_files: Vec<FileId>,
+    /// `(internal_ns, logical_name)` for each loaded virtual TypeScript module.
+    virtual_modules: Vec<(String, String)>,
 }
 
 impl Loader {
@@ -249,16 +241,10 @@ impl Loader {
             };
             let (target, is_virtual) = if source.starts_with("./") || source.starts_with("../") {
                 (resolve_path(path, source), false)
-            } else if !source.starts_with("host:") {
+            } else if !source.starts_with("host:") && !source.starts_with("native:") {
                 let found = (0..sources.len())
                     .map(|i| FileId(i as u32))
-                    .find(|f| sources.file(*f).name == source)
-                    .or_else(|| {
-                        let prefixed = format!("tsl:{source}");
-                        (0..sources.len())
-                            .map(|i| FileId(i as u32))
-                            .find(|f| sources.file(*f).name == prefixed)
-                    });
+                    .find(|f| sources.file(*f).name == source);
                 match found {
                     Some(f) => (sources.file(f).name.clone(), true),
                     None => continue,
@@ -282,10 +268,11 @@ impl Loader {
                 },
             };
             self.files.push(file);
+            let ns = format!("#m{}", self.loaded.len() + 1);
             if is_virtual {
                 self.virtual_files.push(file);
+                self.virtual_modules.push((ns.clone(), target.clone()));
             }
-            let ns = format!("#m{}", self.loaded.len() + 1);
             self.loaded.push((target.clone(), ns.clone()));
             *module_ns = Some(ns.clone());
             let text = sources.file(file).text.clone();
@@ -462,6 +449,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         name: name.into(),
         params,
         ret: Ty::Void,
+        allowed_importers: None,
     };
     vec![
         f(

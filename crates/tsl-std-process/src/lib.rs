@@ -1,5 +1,5 @@
-//! Node.js-compatible `tsl:process`, `tsl:child_process`, `tsl:timers`,
-//! `tsl:timers/promises`, and `tsl:perf_hooks` modules for `ts-lite`, backed
+//! Standard library `process`, `child_process`, `timers`,
+//! `timers/promises`, and `perf_hooks` modules for `ts-lite`, backed
 //! by `tokio::process` and `sysinfo`.
 
 use std::{
@@ -66,19 +66,19 @@ fn process_timing<'a>(cx: &'a mut HostCx<'_>) -> &'a ProcessTiming {
     unsafe { cx.get_or_init_data("tsl_std_process::timing", |_| ProcessTiming::now()) }
 }
 
-/// Builds the `tsl-std-process` extension (`tsl:process`,
-/// `tsl:child_process`, `tsl:timers`, `tsl:timers/promises`,
-/// `tsl:perf_hooks`).
+/// Builds the `tsl-std-process` extension (`process`,
+/// `child_process`, `timers`, `timers/promises`,
+/// `perf_hooks`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-process")
-        .requires_all(["tsl:buffer", "tsl:events", "tsl:stream"])
+        .requires_all(["buffer", "events", "stream"])
         .host_module(host_module())
         .ts_modules([
-            ("tsl:process", PROCESS_TS),
-            ("tsl:child_process", CHILD_PROCESS_TS),
-            ("tsl:timers", TIMERS_TS),
-            ("tsl:timers/promises", TIMERS_PROMISES_TS),
-            ("tsl:perf_hooks", PERF_HOOKS_TS),
+            ("process", PROCESS_TS),
+            ("child_process", CHILD_PROCESS_TS),
+            ("timers", TIMERS_TS),
+            ("timers/promises", TIMERS_PROMISES_TS),
+            ("perf_hooks", PERF_HOOKS_TS),
         ])
 }
 
@@ -223,7 +223,7 @@ async fn run_command_async(
     Ok(vec![status, stdout, stderr])
 }
 
-#[ts_module(name = "host:tsl_std_process")]
+#[ts_module(name = "native:process")]
 mod host_process {
     use super::*;
 

@@ -1,5 +1,5 @@
 /**
- * Cross-platform file and directory path manipulation utilities (`tsl:path`).
+ * Cross-platform file and directory path manipulation utilities (`path`).
  *
  * Uses host platform semantics (`win32` on Windows, `posix` elsewhere) by
  * default, while also exposing explicit {@link posix} and {@link win32}
@@ -8,14 +8,14 @@
  * @module
  * @example
  * ```ts
- * import * as path from "tsl:path";
+ * import * as path from "path";
  *
  * const joined = path.join("src", "lib", "index.ts");
  * const parsed = path.parse(joined);
  * ```
  */
 
-import * as _path from "host:tsl_std_path";
+import * as _path from "native:path";
 
 /** Component breakdown of a file path returned by {@link parse}. */
 export interface ParsedPath {

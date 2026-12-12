@@ -6,7 +6,7 @@
  *
  * @example
  * ```ts
- * import { O_RDONLY, O_CREAT, SIGTERM, ENOENT } from "tsl:constants";
+ * import { O_RDONLY, O_CREAT, SIGTERM, ENOENT } from "constants";
  *
  * const flags = O_RDONLY | O_CREAT;
  * ```

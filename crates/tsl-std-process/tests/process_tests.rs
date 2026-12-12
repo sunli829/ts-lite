@@ -18,13 +18,13 @@ fn run_both_modes(src: &str) {
 fn process_timers_perf_and_child_process_parity() {
     run_both_modes(
         r#"
-import process, { argv, pid, cwd, hrtime, hrtimeBigInt, nextTick, memoryUsage, setEnv, getEnv, deleteEnv, ProcessExitError } from "tsl:process";
-import { execSync, exec, spawn } from "tsl:child_process";
-import { Buffer } from "tsl:buffer";
-import timers from "tsl:timers";
-import timersP from "tsl:timers/promises";
-import { performance } from "tsl:perf_hooks";
-import assert from "tsl:assert/strict";
+import process, { argv, pid, cwd, hrtime, hrtimeBigInt, nextTick, memoryUsage, setEnv, getEnv, deleteEnv, ProcessExitError } from "process";
+import { execSync, exec, spawn } from "child_process";
+import { Buffer } from "buffer";
+import timers from "timers";
+import timersP from "timers/promises";
+import { performance } from "perf_hooks";
+import assert from "assert";
 
 // process
 assert.deepStrictEqual(argv, ["tsl", "script.ts", "--flag"]);

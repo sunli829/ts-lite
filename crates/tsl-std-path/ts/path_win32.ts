@@ -1,5 +1,5 @@
 /**
- * Windows-specific file path manipulation utilities (`tsl:path/win32`).
+ * Windows-specific file path manipulation utilities (`path/win32`).
  *
  * Always uses backslashes (`\`) as path separators and semicolons (`;`) as
  * path delimiters, handling Windows drive letters and UNC paths regardless of
@@ -8,14 +8,14 @@
  * @module
  * @example
  * ```ts
- * import * as path from "tsl:path/win32";
+ * import * as path from "path/win32";
  *
  * const full = path.join("C:\\Users", "alice", "docs");
  * // "C:\\Users\\alice\\docs"
  * ```
  */
 
-import { win32, ParsedPath, FormatInputPathObject } from "tsl:path";
+import { win32, ParsedPath, FormatInputPathObject } from "path";
 
 /** Windows path segment separator (`"\\"`). */
 export const sep: string = win32.sep;

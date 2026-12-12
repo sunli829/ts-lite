@@ -1,5 +1,5 @@
 /**
- * Strongly-typed Fetch API with `AbortController` and `AbortSignal` (`tsl:fetch`),
+ * Strongly-typed Fetch API with `AbortController` and `AbortSignal` (`fetch`),
  * backed by Hyper and Rustls.
  *
  * Provides standard `fetch`, `Request`, `Response`, `Headers`, `AbortController`,
@@ -7,7 +7,7 @@
  *
  * @example
  * ```ts
- * import { fetch } from "tsl:fetch";
+ * import { fetch } from "fetch";
  *
  * const res = await fetch("https://example.com/api/data");
  * if (res.ok) {
@@ -19,14 +19,14 @@
  * @module
  */
 
-import { Buffer } from "tsl:buffer";
-import { URL } from "tsl:url";
+import { Buffer } from "buffer";
+import { URL } from "url";
 import {
   fetchAbortClose,
   fetchAbortCreate,
   fetchAbortTrigger,
   httpFetch,
-} from "host:tsl_std_net";
+} from "native:net";
 
 /**
  * Listener function invoked when an {@link AbortSignal} transitions to the aborted state.
@@ -186,7 +186,7 @@ export class AbortSignal {
  *
  * @example
  * ```ts
- * import { AbortController, fetch } from "tsl:fetch";
+ * import { AbortController, fetch } from "fetch";
  *
  * const controller = new AbortController();
  * setTimeout(() => controller.abort(), 1000);
@@ -792,7 +792,7 @@ function unpackFetchResponse(packed: u8[]): Response {
  *
  * @example
  * ```ts
- * import { fetch } from "tsl:fetch";
+ * import { fetch } from "fetch";
  *
  * const res = await fetch("https://example.com/items", {
  *   method: "POST",

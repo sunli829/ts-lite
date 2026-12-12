@@ -1,5 +1,5 @@
 /**
- * Current process state, environment, standard I/O, and timing utilities (`tsl:process`).
+ * Current process state, environment, standard I/O, and timing utilities (`process`).
  *
  * Exposes Node.js-compatible process metadata (`argv`, `pid`, `platform`, `arch`,
  * `env`), working directory helpers, high-resolution timers, `stdout`/`stderr`
@@ -8,14 +8,14 @@
  * @module
  * @example
  * ```ts
- * import * as process from "tsl:process";
+ * import * as process from "process";
  *
  * console.log(process.cwd(), process.platform, process.pid);
  * ```
  */
 
-import * as _proc from "host:tsl_std_process";
-import { Buffer } from "tsl:buffer";
+import * as _proc from "native:process";
+import { Buffer } from "buffer";
 
 /** Version strings reported by {@link versions}. */
 export interface ProcessVersions {
@@ -316,5 +316,5 @@ class ProcessModule {
   }
 }
 
-/** Default export providing the `tsl:process` module singleton. */
+/** Default export providing the `process` module singleton. */
 export default new ProcessModule();

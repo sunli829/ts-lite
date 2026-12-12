@@ -9,7 +9,7 @@
  *
  * @example
  * ```ts
- * import { format, inspect, parseArgs } from "tsl:util";
+ * import { format, inspect, parseArgs } from "util";
  *
  * const msg = format("Hello %s, count=%d", "world", 3);
  * const { values } = parseArgs({
@@ -20,8 +20,8 @@
  *
  * @module
  */
-import * as _core from "host:tsl_std_core";
-import { Buffer } from "tsl:buffer";
+import * as _core from "native:core";
+import { Buffer } from "buffer";
 
 /**
  * Strips ANSI/VT escape sequences and control characters from a string.
@@ -590,7 +590,7 @@ export function callbackify<A, R>(
 }
 
 /**
- * Collection of runtime type-checking predicates exposed as {@link types} and `tsl:util/types`.
+ * Collection of runtime type-checking predicates exposed as {@link types} and `util/types`.
  */
 export class UtilTypes {
   /** Returns `true` if `v` is an `Array`. */
@@ -662,5 +662,5 @@ class UtilModule {
   }
 }
 
-/** Default export exposing all `tsl:util` utilities, classes, and {@link types}. */
+/** Default export exposing all `util` utilities, classes, and {@link types}. */
 export default new UtilModule();

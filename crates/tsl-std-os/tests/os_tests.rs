@@ -17,8 +17,8 @@ fn run_both_modes(src: &str) {
 fn os_parity() {
     run_both_modes(
         r#"
-import os, { platform, arch, endianness, EOL, tmpdir, homedir, hostname, cpus, availableParallelism, totalmem, freemem, uptime, loadavg, networkInterfaces, userInfo } from "tsl:os";
-import assert from "tsl:assert/strict";
+import os, { platform, arch, endianness, EOL, tmpdir, homedir, hostname, cpus, availableParallelism, totalmem, freemem, uptime, loadavg, networkInterfaces, userInfo } from "os";
+import assert from "assert";
 
 assert.ok(platform().length > 0);
 assert.ok(arch().length > 0);

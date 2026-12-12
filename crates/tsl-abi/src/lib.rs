@@ -102,6 +102,14 @@ pub mod fn_flags {
     pub const ASYNC: u32 = 1 << 0;
 }
 
+/// Bit flags on [`TslModuleDesc::flags`].
+pub mod module_flags {
+    /// Module is private to the extension that defines it: only embedded
+    /// TypeScript modules belonging to the same [`super::TslExtensionDesc`]
+    /// may `import` it, and it is omitted from public host declarations.
+    pub const PRIVATE: u32 = 1 << 0;
+}
+
 /// An error returned by a native function, or by a TypeScript function it
 /// called. `message` was allocated by the side that filled it in, which
 /// also provides `free`.
@@ -261,8 +269,9 @@ pub struct TslFnDesc {
 #[repr(C)]
 pub struct TslModuleDesc {
     pub size: u32,
-    /// The module name used in `import`, e.g. `native:image` or
-    /// `host:tsl_std_fs`.
+    /// Bitmask of [`module_flags`].
+    pub flags: u32,
+    /// The module name used in `import`, e.g. `native:path` or `host:math`.
     pub name: TslStr,
     pub funcs: *const TslFnDesc,
     pub n_funcs: u32,
@@ -272,7 +281,7 @@ pub struct TslModuleDesc {
 #[repr(C)]
 pub struct TslTsModuleDesc {
     pub size: u32,
-    /// The module name used in `import`, e.g. `ext:image` or `tsl:fs`.
+    /// The module name used in `import`, e.g. `ext:image` or `fs`.
     pub name: TslStr,
     /// The UTF-8 TypeScript source code.
     pub source: TslStr,
@@ -294,7 +303,7 @@ pub struct TslExtensionDesc {
     pub n_modules: u32,
     pub ts_modules: *const TslTsModuleDesc,
     pub n_ts_modules: u32,
-    /// Required host or virtual TS module names (e.g. `"tsl:buffer"`).
+    /// Required host or virtual TS module names (e.g. `"buffer"`).
     pub requires: *const TslStr,
     pub n_requires: u32,
 }

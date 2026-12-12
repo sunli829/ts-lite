@@ -1,5 +1,5 @@
 /**
- * High-resolution performance measurement APIs (`tsl:perf_hooks`).
+ * High-resolution performance measurement APIs (`perf_hooks`).
  *
  * Exposes a Web/Node.js-compatible `performance` singleton along with the
  * `Performance` and `PerformanceEntry` classes for timing marks and measures.
@@ -7,7 +7,7 @@
  * @module
  * @example
  * ```ts
- * import { performance } from "tsl:perf_hooks";
+ * import { performance } from "perf_hooks";
  *
  * performance.mark("start");
  * // ... work ...
@@ -17,7 +17,7 @@
  * ```
  */
 
-import * as _proc from "host:tsl_std_process";
+import * as _proc from "native:process";
 
 /**
  * Represents a single recorded performance metric such as a mark or measure.

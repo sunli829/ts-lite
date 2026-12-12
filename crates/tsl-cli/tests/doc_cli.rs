@@ -45,7 +45,7 @@ export function greet(name: string, opts?: GreetOptions): string {
     )
     .unwrap();
 
-    // 1. Default invocation: includes project + tsl:* stdlib + prelude globals, never host:* Rust modules.
+    // 1. Default invocation: includes project + stdlib + unified Globals, never private native:* Rust modules.
     let out_full = root.join("out_full");
     let res = Command::new(bin)
         .args(["doc", "-o"])
@@ -60,10 +60,19 @@ export function greet(name: string, opts?: GreetOptions): string {
     );
     let index_html = std::fs::read_to_string(out_full.join("index.html")).unwrap();
     assert!(index_html.contains("greeter"));
-    assert!(index_html.contains("tsl:buffer"));
-    assert!(index_html.contains("tsl:fs"));
-    assert!(index_html.contains("globals/promise"));
-    assert!(!index_html.contains("host:tsl_std_"));
+    assert!(index_html.contains(">buffer<"));
+    assert!(index_html.contains(">fs<"));
+    assert!(index_html.contains("modules/globals.html"));
+    assert!(index_html.contains("id=\"doc-frame\""));
+    assert!(!index_html.contains("globals/promise"));
+    assert!(!index_html.contains("native:core"));
+    assert!(!index_html.contains("native:fs"));
+    assert!(!index_html.contains("tsl:buffer"));
+
+    let globals_html = std::fs::read_to_string(out_full.join("modules/globals.html")).unwrap();
+    assert!(globals_html.contains("Promise"));
+    assert!(globals_html.contains("RegExp"));
+    assert!(globals_html.contains("WeakMap"));
 
     let greeter_html =
         std::fs::read_to_string(out_full.join("modules/project-greeter.html")).unwrap();
@@ -104,8 +113,8 @@ export function greet(name: string, opts?: GreetOptions): string {
     assert!(index2.contains("data-default-theme=\"tokyo-night\""));
     assert!(index2.contains("greeter"));
     assert!(!index2.contains("internal_util"));
-    assert!(!index2.contains("tsl:buffer"));
-    assert!(!index2.contains("globals/promise"));
+    assert!(!index2.contains("modules/stdlib-buffer.html"));
+    assert!(!index2.contains("modules/globals.html"));
 
     let _ = std::fs::remove_dir_all(&root);
 }

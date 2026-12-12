@@ -1,5 +1,5 @@
 /**
- * Operating system metadata and system-level constants (`tsl:os`).
+ * Operating system metadata and system-level constants (`os`).
  *
  * Provides Node.js-compatible utilities for querying CPU, memory, user,
  * hostname, directory paths, network interfaces, endianness, and OS constants.
@@ -7,13 +7,13 @@
  * @module
  * @example
  * ```ts
- * import * as os from "tsl:os";
+ * import * as os from "os";
  *
  * console.log(os.platform(), os.arch(), os.cpus().length);
  * ```
  */
 
-import * as _os from "host:tsl_std_os";
+import * as _os from "native:os";
 
 /** Per-CPU time spent in each execution mode, in milliseconds. */
 export interface CpuTimes {
@@ -415,5 +415,5 @@ class OsModule {
   }
 }
 
-/** Default export providing the `tsl:os` module object. */
+/** Default export providing the `os` module object. */
 export default new OsModule();

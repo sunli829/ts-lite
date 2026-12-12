@@ -1,4 +1,4 @@
-//! Node.js-compatible `tsl:os` module for `ts-lite`, backed by `sysinfo`.
+//! Standard library `os` module for `ts-lite`, backed by `sysinfo`.
 
 use std::net::IpAddr;
 
@@ -7,11 +7,11 @@ use tsl_native::{ts_module, Extension, HostModule};
 
 pub const OS_TS: &str = include_str!("../ts/os.ts");
 
-/// Builds the `tsl-std-os` extension (`tsl:os`).
+/// Builds the `tsl-std-os` extension (`os`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-os")
         .host_module(host_module())
-        .ts_module("tsl:os", OS_TS)
+        .ts_module("os", OS_TS)
 }
 
 tsl_native::define_extension!(extension());
@@ -43,7 +43,7 @@ fn prefix_to_netmask_v6(prefix: u8) -> String {
     std::net::Ipv6Addr::from(mask).to_string()
 }
 
-#[ts_module(name = "host:tsl_std_os")]
+#[ts_module(name = "native:os")]
 mod host_os {
     use super::*;
 

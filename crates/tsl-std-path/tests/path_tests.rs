@@ -17,10 +17,10 @@ fn run_both_modes(src: &str) {
 fn path_posix_and_win32_parity() {
     run_both_modes(
         r#"
-import path, { posix, win32 } from "tsl:path";
-import posixMod from "tsl:path/posix";
-import win32Mod from "tsl:path/win32";
-import assert from "tsl:assert/strict";
+import path, { posix, win32 } from "path";
+import posixMod from "path/posix";
+import win32Mod from "path/win32";
+import assert from "assert";
 
 // POSIX
 assert.strictEqual(posix.sep, "/");
@@ -62,4 +62,59 @@ assert.ok(path.sep === "/" || path.sep === "\\");
 assert.ok(path.isAbsolute(path.resolve("foo")));
 "#,
     );
+}
+
+#[test]
+fn private_native_modules_are_enforced_and_hidden_from_dts() {
+    // 1. User scripts cannot import private `native:path` or `native:core`.
+    for bad_import in [
+        r#"import * as p from "native:path"; print(p.cwd());"#,
+        r#"import { isWindows } from "native:path"; print("" + isWindows());"#,
+        r#"import * as c from "native:core"; print("" + c.btoa("hi"));"#,
+        r#"export * from "native:path";"#,
+    ] {
+        let mut vm = Vm::new();
+        vm.register_extension(tsl_std_path::entry).unwrap();
+        let err = vm
+            .load("user.ts", bad_import)
+            .expect_err("private native module import must be rejected");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("TSL2022"),
+            "expected TSL2022 for `{bad_import}`, got:\n{rendered}"
+        );
+    }
+
+    // 2. Unrelated virtual TS modules also cannot import `native:path`.
+    {
+        let mut vm = Vm::new();
+        vm.register_extension(tsl_std_path::entry).unwrap();
+        vm.register_ts_module(
+            "rogue",
+            r#"import * as p from "native:path"; export function leak(): string { return p.cwd(); }"#,
+        )
+        .unwrap();
+        let err = vm
+            .load("main.ts", r#"import { leak } from "rogue"; leak();"#)
+            .expect_err("unrelated virtual module must not import native:path");
+        assert!(
+            err.to_string().contains("TSL2022"),
+            "expected TSL2022, got:\n{err}"
+        );
+    }
+
+    // 3. Private native modules are omitted from public host declarations (`tsl dts`).
+    {
+        let mut vm = Vm::new();
+        vm.register_extension(tsl_std_path::entry).unwrap();
+        let dts = vm.host_declarations();
+        assert!(
+            !dts.contains("native:path"),
+            "native:path leaked into dts:\n{dts}"
+        );
+        assert!(
+            !dts.contains("native:core"),
+            "native:core leaked into dts:\n{dts}"
+        );
+    }
 }

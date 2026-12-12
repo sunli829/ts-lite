@@ -1,10 +1,10 @@
 /**
  * Strongly-typed WHATWG Web Streams API (`ReadableStream`, `WritableStream`,
- * and `TransformStream`) for `tsl:stream/web`.
+ * and `TransformStream`) for `stream/web`.
  *
  * @example
  * ```ts
- * import { ReadableStream, TransformStream } from "tsl:stream/web";
+ * import { ReadableStream, TransformStream } from "stream/web";
  *
  * const source = new ReadableStream<number>({
  *   start(controller) {
@@ -172,7 +172,7 @@ export class ReadableStreamDefaultReader<T> {
  *
  * @example
  * ```ts
- * import { ReadableStream } from "tsl:stream/web";
+ * import { ReadableStream } from "stream/web";
  *
  * const stream = new ReadableStream<string>({
  *   start(c) {
@@ -423,7 +423,7 @@ export class WritableStreamDefaultWriter<T> {
  *
  * @example
  * ```ts
- * import { WritableStream } from "tsl:stream/web";
+ * import { WritableStream } from "stream/web";
  *
  * const out: string[] = [];
  * const writable = new WritableStream<string>({
@@ -566,7 +566,7 @@ export interface Transformer<I, O> {
  *
  * @example
  * ```ts
- * import { TransformStream } from "tsl:stream/web";
+ * import { TransformStream } from "stream/web";
  *
  * const upper = new TransformStream<string, string>({
  *   transform(chunk, ctrl) { ctrl.enqueue(chunk.toUpperCase()); },

@@ -1,10 +1,10 @@
 /**
- * Promise-based DNS lookup and record resolution (`tsl:dns/promises`),
+ * Promise-based DNS lookup and record resolution (`dns/promises`),
  * compatible with Node.js `dns/promises`.
  *
  * @example
  * ```ts
- * import { lookup, resolve4 } from "tsl:dns/promises";
+ * import { lookup, resolve4 } from "dns/promises";
  *
  * const { address, family } = await lookup("localhost");
  * console.log(address, family);
@@ -33,7 +33,7 @@ import {
   _resolveSoaAsync,
   _resolveCaaAsync,
   _reverseAsync,
-} from "tsl:dns";
+} from "dns";
 
 export { LookupAddress, LookupOptions, MxRecord, SrvRecord, SoaRecord, CaaRecord };
 
@@ -46,7 +46,7 @@ export { LookupAddress, LookupOptions, MxRecord, SrvRecord, SoaRecord, CaaRecord
  *
  * @example
  * ```ts
- * import { lookup } from "tsl:dns/promises";
+ * import { lookup } from "dns/promises";
  *
  * const res = await lookup("localhost", 4);
  * console.log(res.address);

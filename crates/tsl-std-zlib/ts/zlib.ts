@@ -1,5 +1,5 @@
 /**
- * Compression, decompression, and CRC-32 checksum utilities (`tsl:zlib`).
+ * Compression, decompression, and CRC-32 checksum utilities (`zlib`).
  *
  * Provides synchronous, callback-based asynchronous, and streaming (`Transform`)
  * APIs for Gzip, Deflate, raw Deflate, auto-detect Unzip, and Brotli, along with
@@ -8,16 +8,16 @@
  * @module
  * @example
  * ```ts
- * import * as zlib from "tsl:zlib";
+ * import * as zlib from "zlib";
  *
  * const compressed = zlib.gzipSync("hello world");
  * const original = zlib.gunzipSync(compressed).toString("utf8");
  * ```
  */
 
-import * as _zlib from "host:tsl_std_zlib";
-import { Buffer } from "tsl:buffer";
-import { Transform } from "tsl:stream";
+import * as _zlib from "native:zlib";
+import { Buffer } from "buffer";
+import { Transform } from "stream";
 
 /** Flush mode, compression level, and Brotli parameter constants exposed on {@link constants}. */
 export interface ZlibConstants {
@@ -622,5 +622,5 @@ class ZlibModule {
   }
 }
 
-/** Default export exposing all `tsl:zlib` functions and constants on a single object. */
+/** Default export exposing all `zlib` functions and constants on a single object. */
 export default new ZlibModule();

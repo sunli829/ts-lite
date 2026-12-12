@@ -1,8 +1,8 @@
 //! TypeScript API documentation extractor and static HTML generator (`tsl doc`).
 //!
 //! Extracts declarations and TSDoc / JSDoc comments (`/** ... */`) exclusively
-//! from TypeScript source files (user projects, `tsl:*` standard library virtual
-//! modules, and `prelude/*.ts` built-ins) and renders a self-contained, themed,
+//! from TypeScript source files (user projects, standard library virtual
+//! modules, and built-in prelude globals) and renders a self-contained, themed,
 //! searchable static HTML site.
 
 mod assets;
@@ -26,8 +26,16 @@ use extract::{extract_module, slugify};
 pub fn generate_docs(config: DocConfig, inputs: &[ModuleInput]) -> DocSite {
     let mut used_slugs = HashSet::new();
     let mut modules = Vec::with_capacity(inputs.len());
+    let mut global_items = Vec::new();
+    let mut global_reexports = Vec::new();
 
     for input in inputs {
+        if input.category == ModuleCategory::Globals {
+            let extracted = extract_module(input, "globals".to_string());
+            global_items.extend(extracted.items);
+            global_reexports.extend(extracted.reexports);
+            continue;
+        }
         let cat_slug = input.category.slug();
         let raw_slug = if input
             .name
@@ -49,11 +57,36 @@ pub fn generate_docs(config: DocConfig, inputs: &[ModuleInput]) -> DocSite {
             n += 1;
         }
         let m = extract_module(input, slug);
-        // Skip prelude/internal files that have no public symbols and no module doc.
-        if m.category == ModuleCategory::Globals && m.items.is_empty() {
-            continue;
-        }
         modules.push(m);
+    }
+
+    if !global_items.is_empty() {
+        global_items.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
+        // Ensure unique anchors across merged prelude files.
+        let mut seen_anchors = HashSet::new();
+        for item in &mut global_items {
+            if !seen_anchors.insert(item.anchor.clone()) {
+                let base = item.anchor.clone();
+                let mut n = 2usize;
+                while !seen_anchors.insert(format!("{base}-{n}")) {
+                    n += 1;
+                }
+                item.anchor = format!("{base}-{n}");
+            }
+        }
+        used_slugs.insert("globals".to_string());
+        modules.push(DocModule {
+            name: "Globals".to_string(),
+            slug: "globals".to_string(),
+            category: ModuleCategory::Globals,
+            source_label: Some("built-in globals".to_string()),
+            doc: Some(DocComment {
+                summary: "Built-in global classes, interfaces, functions, and types available in every ts-lite module without importing.".to_string(),
+                ..DocComment::default()
+            }),
+            items: global_items,
+            reexports: global_reexports,
+        });
     }
 
     // Sort modules within each category alphabetically for deterministic navigation.
@@ -210,7 +243,7 @@ export enum Color {
                 custom_css: Some(".custom-marker { color: red; }".into()),
             },
             &[ModuleInput {
-                name: "tsl:demo".into(),
+                name: "demo".into(),
                 category: ModuleCategory::Stdlib,
                 source: "/** Greets a user.\n * @param name - User name.\n * @returns Greeting.\n */\nexport function greet(name: string): string { return 'hi ' + name; }".into(),
                 source_label: None,
@@ -228,7 +261,7 @@ export enum Color {
         assert!(css.contains("[data-theme=\"forest\"]"));
         let search = std::fs::read_to_string(dir.join("assets/search-index.js")).unwrap();
         assert!(search.contains("greet"));
-        let mod_html = std::fs::read_to_string(dir.join("modules/stdlib-tsl-demo.html")).unwrap();
+        let mod_html = std::fs::read_to_string(dir.join("modules/stdlib-demo.html")).unwrap();
         assert!(mod_html.contains("Greets a user."));
         assert!(mod_html.contains("User name."));
         let _ = std::fs::remove_dir_all(&dir);

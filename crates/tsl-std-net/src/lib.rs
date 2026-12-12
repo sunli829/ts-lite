@@ -1,11 +1,11 @@
-//! Node.js-compatible networking modules for `ts-lite`:
-//! - `tsl:net` (Tokio async TCP)
-//! - `tsl:dgram` (Tokio async UDP)
-//! - `tsl:tls` (`rustls` + `tokio-rustls`)
-//! - `tsl:http` (`hyper` 1.x HTTP/1.1 keep-alive & streaming)
-//! - `tsl:https` (`hyper` 1.x + `rustls`)
-//! - `tsl:http2` (`hyper` 1.x + `h2` + `rustls` h2c & h2-over-TLS ALPN)
-//! - `tsl:dns` & `tsl:dns/promises` (`tokio` + `hickory-resolver`)
+//! Standard library networking modules for `ts-lite`:
+//! - `net` (Tokio async TCP)
+//! - `dgram` (Tokio async UDP)
+//! - `tls` (`rustls` + `tokio-rustls`)
+//! - `http` (`hyper` 1.x HTTP/1.1 keep-alive & streaming)
+//! - `https` (`hyper` 1.x + `rustls`)
+//! - `http2` (`hyper` 1.x + `h2` + `rustls` h2c & h2-over-TLS ALPN)
+//! - `dns` & `dns/promises` (`tokio` + `hickory-resolver`)
 
 mod dns;
 mod http_engine;
@@ -42,23 +42,22 @@ pub const HTTPS_TS: &str = include_str!("../ts/https.ts");
 pub const HTTP2_TS: &str = include_str!("../ts/http2.ts");
 pub const FETCH_TS: &str = include_str!("../ts/fetch.ts");
 
-/// Builds the `tsl-std-net` extension (`tsl:net`, `tsl:dgram`, `tsl:tls`,
-/// `tsl:dns`, `tsl:dns/promises`, `tsl:http`, `tsl:https`, `tsl:http2`,
-/// `tsl:fetch`).
+/// Builds the `tsl-std-net` extension (`net`, `dgram`, `tls`, `dns`,
+/// `dns/promises`, `http`, `https`, `http2`, `fetch`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-net")
-        .requires_all(["tsl:buffer", "tsl:events", "tsl:stream", "tsl:url"])
+        .requires_all(["buffer", "events", "stream", "url"])
         .host_module(host_module())
         .ts_modules([
-            ("tsl:net", NET_TS),
-            ("tsl:dgram", DGRAM_TS),
-            ("tsl:tls", TLS_TS),
-            ("tsl:dns", DNS_TS),
-            ("tsl:dns/promises", DNS_PROMISES_TS),
-            ("tsl:http", HTTP_TS),
-            ("tsl:https", HTTPS_TS),
-            ("tsl:http2", HTTP2_TS),
-            ("tsl:fetch", FETCH_TS),
+            ("net", NET_TS),
+            ("dgram", DGRAM_TS),
+            ("tls", TLS_TS),
+            ("dns", DNS_TS),
+            ("dns/promises", DNS_PROMISES_TS),
+            ("http", HTTP_TS),
+            ("https", HTTPS_TS),
+            ("http2", HTTP2_TS),
+            ("fetch", FETCH_TS),
         ])
 }
 
@@ -68,7 +67,7 @@ pub fn host_module() -> HostModule {
     host_net::module()
 }
 
-#[ts_module(name = "host:tsl_std_net")]
+#[ts_module(name = "native:net")]
 mod host_net {
     use super::*;
 

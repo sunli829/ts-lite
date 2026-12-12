@@ -1,12 +1,12 @@
 /**
- * Asynchronous DNS lookup and record resolution (`tsl:dns`), compatible with Node.js `dns`.
+ * Asynchronous DNS lookup and record resolution (`dns`), compatible with Node.js `dns`.
  *
  * Provides both callback-based functions and a promise-based {@link promises} API
  * backed by the host resolver (`tokio` and `hickory-resolver`).
  *
  * @example
  * ```ts
- * import { lookup, promises } from "tsl:dns";
+ * import { lookup, promises } from "dns";
  *
  * lookup("localhost", (err, address, family) => {
  *   if (!err) console.log(address, family);
@@ -19,7 +19,7 @@
  * @module
  */
 
-import * as _net from "host:tsl_std_net";
+import * as _net from "native:net";
 
 /**
  * Resolved IP address and address family returned by DNS lookup operations.
@@ -222,7 +222,7 @@ export async function _reverseAsync(ip: string): Promise<string[]> {
  *
  * @example
  * ```ts
- * import { lookup } from "tsl:dns";
+ * import { lookup } from "dns";
  *
  * lookup("example.com", 4, (err, address, family) => {
  *   if (!err) console.log(`${address} (IPv${family})`);
@@ -476,7 +476,7 @@ export function reverse(ip: string, cb: DnsResultCallback<string[]>): void {
 /**
  * Promise-based DNS lookup and resolution interface.
  *
- * Exposed as {@link promises} from `tsl:dns` and as the default export of `tsl:dns/promises`.
+ * Exposed as {@link promises} from `dns` and as the default export of `dns/promises`.
  */
 export class DnsPromises {
   /**
@@ -664,5 +664,5 @@ class DnsModule {
   }
 }
 
-/** Default export providing the `tsl:dns` namespace object. */
+/** Default export providing the `dns` namespace object. */
 export default new DnsModule();

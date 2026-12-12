@@ -1,5 +1,5 @@
 /**
- * Line-by-line stream reader interface for `tsl:readline`.
+ * Line-by-line stream reader interface for `readline`.
  *
  * Splits incoming text or {@link Buffer} chunks on `\n` and `\r\n` boundaries
  * and emits `"line"` events for each completed line, followed by `"close"`
@@ -7,8 +7,8 @@
  *
  * @example
  * ```ts
- * import { createInterface } from "tsl:readline";
- * import { Readable } from "tsl:stream";
+ * import { createInterface } from "readline";
+ * import { Readable } from "stream";
  *
  * const rl = createInterface({ input: Readable.from(["first\nsecond\n"]) });
  * rl.on("line", (line: string) => console.log(line));
@@ -17,9 +17,9 @@
  * @module
  */
 
-import { EventEmitter } from "tsl:events";
-import { Buffer } from "tsl:buffer";
-import { Writable } from "tsl:stream";
+import { EventEmitter } from "events";
+import { Buffer } from "buffer";
+import { Writable } from "stream";
 
 /**
  * Configuration options passed to {@link createInterface} and
@@ -39,7 +39,7 @@ export interface ReadlineOptions {
  *
  * @example
  * ```ts
- * import { Interface } from "tsl:readline";
+ * import { Interface } from "readline";
  *
  * const rl = new Interface();
  * rl.on("line", (line: string) => console.log("got:", line));

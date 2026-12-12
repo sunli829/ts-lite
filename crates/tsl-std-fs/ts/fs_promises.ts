@@ -1,20 +1,20 @@
 /**
- * Promise-based asynchronous filesystem APIs (`tsl:fs/promises`).
+ * Promise-based asynchronous filesystem APIs (`fs/promises`).
  *
- * Re-exports the async filesystem operations from `tsl:fs` alongside
+ * Re-exports the async filesystem operations from `fs` alongside
  * `constants`, `Stats`, `Dirent`, and `FileHandle`.
  *
  * @module
  * @example
  * ```ts
- * import * as fs from "tsl:fs/promises";
+ * import * as fs from "fs/promises";
  *
  * await fs.writeFile("hello.txt", "world");
  * const text = await fs.readFile("hello.txt", "utf8");
  * ```
  */
 
-import { Buffer } from "tsl:buffer";
+import { Buffer } from "buffer";
 import {
   constants,
   Stats,
@@ -49,7 +49,7 @@ import {
   _chmodAsync,
   _utimesAsync,
   _openAsync,
-} from "tsl:fs";
+} from "fs";
 
 export { constants, Stats, Dirent, FileHandle };
 

@@ -39,6 +39,9 @@ pub struct HostModule {
     pub(crate) name: String,
     pub(crate) funcs: Vec<HostFnDef>,
     pub(crate) classes: Vec<crate::class::HostClassDef>,
+    /// When `Some`, this module is private and may only be imported by the
+    /// listed virtual TypeScript module names.
+    pub(crate) allowed_importers: Option<Vec<String>>,
 }
 
 pub(crate) struct HostFnDef {
@@ -61,7 +64,19 @@ impl HostModule {
             name: name.into(),
             funcs: Vec::new(),
             classes: Vec::new(),
+            allowed_importers: None,
         }
+    }
+
+    /// Restricts this host module so that only the specified virtual TypeScript
+    /// modules may `import` it, and omits it from public host declarations.
+    pub fn private_to<I, S>(mut self, importers: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowed_importers = Some(importers.into_iter().map(Into::into).collect());
+        self
     }
 
     /// Adds a function exported as `name`. Parameters and the result are

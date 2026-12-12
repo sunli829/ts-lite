@@ -7,7 +7,7 @@
  *
  * @example
  * ```ts
- * import { Buffer } from "tsl:buffer";
+ * import { Buffer } from "buffer";
  *
  * const buf = Buffer.from("hello", "utf8");
  * const hex = buf.toString("hex"); // "68656c6c6f"
@@ -15,7 +15,7 @@
  *
  * @module
  */
-import * as _core from "host:tsl_std_core";
+import * as _core from "native:core";
 
 /** Maximum allowed size in bytes of a single `Buffer` instance (`2^31 - 1`). */
 export const kMaxLength: number = 2147483647;

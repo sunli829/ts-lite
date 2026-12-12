@@ -153,6 +153,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                     kind: hir::HostKind::Class,
                     params: Vec::new(),
                     ret: ty,
+                    allowed_importers: None,
                 });
                 if let Some(ps) = &c.ctor {
                     if let Some(ps) = params(ps, &c.module, &classes, &mut diags) {
@@ -162,6 +163,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                             kind: hir::HostKind::Constructor(index),
                             params: ps,
                             ret: ty,
+                            allowed_importers: None,
                         });
                     }
                 }
@@ -180,6 +182,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                         kind: hir::HostKind::Method(index),
                         params: all,
                         ret,
+                        allowed_importers: None,
                     });
                 }
             }
@@ -205,6 +208,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                     kind,
                     params: ps,
                     ret,
+                    allowed_importers: None,
                 });
             }
         }
@@ -267,8 +271,8 @@ enum Binding {
     Enum(usize),
     /// Index into `Module::namespaces`.
     Namespace(usize),
-    /// A host module imported as a namespace (`import * as M from "tsl:fs"`
-    /// or `import M from "tsl:fs"`): index into `Checker::host_namespaces`.
+    /// A host module imported as a namespace (`import * as M from "fs"`
+    /// or `import M from "fs"`): index into `Checker::host_namespaces`.
     HostNamespace(usize),
     /// Inside a closure: captured variable `index`.
     Captured(u32),
@@ -442,7 +446,7 @@ struct Checker<'a> {
     ts_exports: Vec<ast::ExportDecl>,
     linked_imports: HashSet<(String, String)>,
     /// Imported host modules bound as namespaces (`import * as M from
-    /// "tsl:fs"`).
+    /// "fs"`).
     host_namespaces: Vec<String>,
     /// Explicit export bindings of a module (`(module_ns, exported_name)`):
     /// `export { a as b }`, `export { ... } from`, `export * [as ns] from`.
@@ -1437,13 +1441,32 @@ impl<'a> Checker<'a> {
                     hir::HostKind::Function | hir::HostKind::AsyncFunction | hir::HostKind::Class
                 )
         };
-        if !self.hosts.iter().any(in_module) {
+        let Some(first_host) = self.hosts.iter().find(|h| in_module(h)) else {
             self.error(
                 codes::UNKNOWN_MODULE,
                 format!("cannot find module `{}`", d.source),
                 d.source_span,
             );
             return;
+        };
+        if let Some(allowed) = &first_host.allowed_importers {
+            let importer = self
+                .module
+                .virtual_modules
+                .iter()
+                .find(|(ns, _)| ns == &d.ns)
+                .map(|(_, name)| name.as_str());
+            if !importer.is_some_and(|m| allowed.iter().any(|a| a == m)) {
+                self.error(
+                    codes::PRIVATE_MODULE,
+                    format!(
+                        "module `{}` is private and can only be imported by its owning extension",
+                        d.source
+                    ),
+                    d.source_span,
+                );
+                return;
+            }
         }
         let qualify = |local: &ast::Ident| ast::Ident {
             name: if d.ns.is_empty() {
@@ -1554,13 +1577,31 @@ impl<'a> Checker<'a> {
                     hir::HostKind::Function | hir::HostKind::AsyncFunction | hir::HostKind::Class
                 )
         };
-        if !self.hosts.iter().any(in_module) {
+        let Some(first_host) = self.hosts.iter().find(|h| in_module(h)) else {
             self.error(
                 codes::UNKNOWN_MODULE,
                 format!("cannot find module `{src}`"),
                 d.source_span,
             );
             return;
+        };
+        if let Some(allowed) = &first_host.allowed_importers {
+            let importer = self
+                .module
+                .virtual_modules
+                .iter()
+                .find(|(ns, _)| ns == &d.ns)
+                .map(|(_, name)| name.as_str());
+            if !importer.is_some_and(|m| allowed.iter().any(|a| a == m)) {
+                self.error(
+                    codes::PRIVATE_MODULE,
+                    format!(
+                        "module `{src}` is private and can only be imported by its owning extension"
+                    ),
+                    d.source_span,
+                );
+                return;
+            }
         }
         if let Some(alias) = &d.all {
             if let Some(a) = alias {

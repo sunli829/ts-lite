@@ -1,5 +1,5 @@
-//! `rustls` + `tokio-rustls` TLS engine backing `tsl:tls`, `tsl:https`, and
-//! `tsl:http2`.
+//! `rustls` + `tokio-rustls` TLS engine backing `tls`, `https`, and
+//! `http2`.
 
 use std::{
     collections::HashMap,
@@ -142,7 +142,7 @@ pub fn parse_server_name(host: &str) -> Result<ServerName<'static>, HostError> {
 }
 
 // ============================================================================
-// Raw TLS socket handles for `tsl:tls`
+// Raw TLS socket handles for `tls`
 // ============================================================================
 
 trait DynAsyncRead: AsyncRead + Unpin + Send {}

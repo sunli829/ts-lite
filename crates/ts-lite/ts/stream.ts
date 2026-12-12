@@ -1,5 +1,5 @@
 /**
- * Node-compatible streaming primitives for `tsl:stream`.
+ * Node-compatible streaming primitives for `stream`.
  *
  * Provides {@link Stream}, {@link Readable}, {@link Writable}, {@link Duplex},
  * {@link Transform}, and {@link PassThrough} classes along with the
@@ -7,7 +7,7 @@
  *
  * @example
  * ```ts
- * import { Readable, Writable, Transform, pipeline } from "tsl:stream";
+ * import { Readable, Writable, Transform, pipeline } from "stream";
  *
  * const src = Readable.from(["hello ", "world"]);
  * const upper = new Transform({
@@ -25,11 +25,11 @@
  * @module
  */
 
-import { EventEmitter } from "tsl:events";
-import { Buffer } from "tsl:buffer";
+import { EventEmitter } from "events";
+import { Buffer } from "buffer";
 
 /**
- * Base class for all streams in `tsl:stream`, extending {@link EventEmitter}.
+ * Base class for all streams in `stream`, extending {@link EventEmitter}.
  */
 export class Stream extends EventEmitter {}
 
@@ -51,7 +51,7 @@ export interface WritableOptions {
  *
  * @example
  * ```ts
- * import { Writable } from "tsl:stream";
+ * import { Writable } from "stream";
  *
  * const collected: string[] = [];
  * const ws = new Writable({
@@ -246,7 +246,7 @@ export class Writable extends Stream {
  *
  * @example
  * ```ts
- * import { Readable } from "tsl:stream";
+ * import { Readable } from "stream";
  *
  * const rs = Readable.from(["a", "b", "c"]);
  * rs.on("data", (chunk) => console.log(chunk));
@@ -485,7 +485,7 @@ export class Readable extends Stream {
  *
  * @example
  * ```ts
- * import { Transform } from "tsl:stream";
+ * import { Transform } from "stream";
  *
  * const trim = new Transform({
  *   transform(chunk, _enc, cb) {

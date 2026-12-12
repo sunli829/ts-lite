@@ -7,7 +7,7 @@
  *
  * @example
  * ```ts
- * import { URL, URLSearchParams } from "tsl:url";
+ * import { URL, URLSearchParams } from "url";
  *
  * const url = new URL("/search?q=ts-lite", "https://example.com");
  * url.searchParams.append("page", "1");
@@ -16,7 +16,7 @@
  *
  * @module
  */
-import * as _core from "host:tsl_std_core";
+import * as _core from "native:core";
 
 function encodeFormComponent(str: string): string {
   const bytes = _core.strToBytes(str, "utf8");

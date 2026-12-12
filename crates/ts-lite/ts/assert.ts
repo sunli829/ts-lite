@@ -6,7 +6,7 @@
  *
  * @example
  * ```ts
- * import assert, { strictEqual, deepStrictEqual } from "tsl:assert";
+ * import assert, { strictEqual, deepStrictEqual } from "assert";
  *
  * strictEqual(1 + 1, 2);
  * deepStrictEqual({ a: 1 }, { a: 1 });
@@ -15,7 +15,7 @@
  *
  * @module
  */
-import { inspect, isDeepStrictEqual, _isDeepEqual, _sameValue } from "tsl:util";
+import { inspect, isDeepStrictEqual, _isDeepEqual, _sameValue } from "util";
 
 /**
  * Error thrown when an assertion fails.

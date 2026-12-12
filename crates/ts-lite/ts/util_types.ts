@@ -1,11 +1,11 @@
 /**
  * Runtime type-checking predicates for built-in JavaScript and ts-lite values.
  *
- * Mirrors Node.js `util/types` and delegates to {@link types} from `tsl:util`.
+ * Mirrors Node.js `util/types` and delegates to {@link types} from `util`.
  *
  * @example
  * ```ts
- * import { isDate, isMap, isBuffer } from "tsl:util/types";
+ * import { isDate, isMap, isBuffer } from "util/types";
  *
  * isDate(new Date()); // true
  * isMap(new Map());   // true
@@ -13,7 +13,7 @@
  *
  * @module
  */
-import { types } from "tsl:util";
+import { types } from "util";
 
 /**
  * Returns `true` if `v` is an `Array`.

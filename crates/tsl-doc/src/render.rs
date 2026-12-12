@@ -85,15 +85,26 @@ fn render_shell_start(
     root_prefix: &str,
     active_slug: Option<&str>,
     has_toc: bool,
+    is_shell: bool,
 ) -> String {
     let mut h = String::with_capacity(4096);
     h.push_str("<!DOCTYPE html>\n<html lang=\"en\" data-default-theme=\"");
     h.push_str(site.config.default_theme.as_str());
     h.push_str("\" data-root-prefix=\"");
     h.push_str(root_prefix);
+    if is_shell {
+        h.push_str("\" data-shell=\"1");
+    } else if let Some(slug) = active_slug {
+        h.push_str("\" data-module-slug=\"");
+        h.push_str(&escape_html(slug));
+    }
     h.push_str("\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>");
     h.push_str(&escape_html(page_title));
-    h.push_str("</title>\n  <link rel=\"stylesheet\" href=\"");
+    h.push_str("</title>\n");
+    if !is_shell {
+        h.push_str("  <script>if(window.self!==window.top)document.documentElement.setAttribute('data-embedded','1');</script>\n");
+    }
+    h.push_str("  <link rel=\"stylesheet\" href=\"");
     h.push_str(root_prefix);
     h.push_str("assets/style.css\">\n  <script src=\"");
     h.push_str(root_prefix);
@@ -104,7 +115,7 @@ fn render_shell_start(
     // Topbar
     h.push_str("<header class=\"topbar\">\n  <div class=\"topbar-left\">\n");
     h.push_str("    <button id=\"menu-btn\" class=\"menu-btn\" type=\"button\" aria-label=\"Toggle navigation\">&#9776;</button>\n");
-    h.push_str("    <a class=\"brand\" href=\"");
+    h.push_str("    <a id=\"brand-home\" class=\"brand\" href=\"");
     h.push_str(root_prefix);
     h.push_str("index.html\"><span class=\"brand-logo\">TS</span><span>");
     h.push_str(&escape_html(&site.config.title));
@@ -133,17 +144,47 @@ fn render_shell_start(
 
     // Layout + Sidebar
     h.push_str("<div class=\"layout");
-    if !has_toc {
+    if is_shell {
+        h.push_str(" shell-layout");
+    } else if !has_toc {
         h.push_str(" no-toc");
     }
     h.push_str("\">\n<aside id=\"sidebar\" class=\"sidebar\">\n");
     h.push_str("  <input id=\"sidebar-filter\" class=\"sidebar-filter\" type=\"search\" placeholder=\"Filter modules...\" aria-label=\"Filter modules\">\n");
 
-    for cat in [
-        ModuleCategory::Project,
-        ModuleCategory::Stdlib,
-        ModuleCategory::Globals,
-    ] {
+    let target_attr = if is_shell {
+        " target=\"doc-frame\""
+    } else {
+        ""
+    };
+
+    // Pinned Globals special module at the very top of the sidebar.
+    if let Some(gm) = site
+        .modules
+        .iter()
+        .find(|m| m.category == ModuleCategory::Globals)
+    {
+        let active = active_slug == Some(gm.slug.as_str());
+        h.push_str("  <div class=\"nav-pinned-wrap\">\n    <a class=\"nav-link nav-pinned");
+        if active {
+            h.push_str(" active");
+        }
+        h.push_str("\" data-slug=\"");
+        h.push_str(&gm.slug);
+        h.push_str("\" href=\"");
+        h.push_str(root_prefix);
+        h.push_str("modules/");
+        h.push_str(&gm.slug);
+        h.push_str(".html\"");
+        h.push_str(target_attr);
+        h.push_str("><span class=\"nav-link-name\">&#10022; ");
+        h.push_str(&escape_html(&gm.name));
+        h.push_str("</span><span class=\"nav-link-count\">");
+        h.push_str(&gm.items.len().to_string());
+        h.push_str("</span></a>\n  </div>\n");
+    }
+
+    for cat in [ModuleCategory::Project, ModuleCategory::Stdlib] {
         let group: Vec<&DocModule> = site.modules.iter().filter(|m| m.category == cat).collect();
         if group.is_empty() {
             continue;
@@ -160,11 +201,15 @@ fn render_shell_start(
             if active {
                 h.push_str(" active");
             }
+            h.push_str("\" data-slug=\"");
+            h.push_str(&m.slug);
             h.push_str("\" href=\"");
             h.push_str(root_prefix);
             h.push_str("modules/");
             h.push_str(&m.slug);
-            h.push_str(".html\"><span class=\"nav-link-name\">");
+            h.push_str(".html\"");
+            h.push_str(target_attr);
+            h.push_str("><span class=\"nav-link-name\">");
             h.push_str(&escape_html(&m.name));
             h.push_str("</span><span class=\"nav-link-count\">");
             h.push_str(&m.items.len().to_string());
@@ -172,15 +217,23 @@ fn render_shell_start(
         }
         h.push_str("    </ul>\n  </div>\n");
     }
-    h.push_str("</aside>\n<main class=\"content\">\n");
+    h.push_str("</aside>\n");
+    if is_shell {
+        h.push_str("<div class=\"shell-main\">\n<main id=\"overview\" class=\"content\">\n");
+    } else {
+        h.push_str("<main class=\"content\">\n");
+    }
     h
 }
 
-fn render_shell_end(toc_html: Option<&str>) -> String {
+fn render_shell_end(toc_html: Option<&str>, is_shell: bool) -> String {
     let mut h = String::new();
     h.push_str("<footer class=\"footer\"><span>Generated by <strong>tsl doc</strong></span><span>Press <span class=\"kbd\">/</span> or <span class=\"kbd\">Ctrl K</span> to search</span></footer>\n");
     h.push_str("</main>\n");
-    if let Some(toc) = toc_html {
+    if is_shell {
+        h.push_str("<iframe id=\"doc-frame\" name=\"doc-frame\" class=\"doc-frame\" title=\"API documentation content\"></iframe>\n");
+        h.push_str("</div>\n");
+    } else if let Some(toc) = toc_html {
         h.push_str(toc);
     }
     h.push_str("</div>\n");
@@ -198,7 +251,7 @@ fn render_shell_end(toc_html: Option<&str>) -> String {
 }
 
 fn render_index_page(site: &DocSite, _links: &HashMap<String, String>) -> String {
-    let mut h = render_shell_start(site, &site.config.title, "", None, false);
+    let mut h = render_shell_start(site, &site.config.title, "", None, false, true);
 
     let total_modules = site.modules.len();
     let mut classes = 0usize;
@@ -243,9 +296,9 @@ fn render_index_page(site: &DocSite, _links: &HashMap<String, String>) -> String
     h.push_str("  </div>\n</section>\n");
 
     for cat in [
+        ModuleCategory::Globals,
         ModuleCategory::Project,
         ModuleCategory::Stdlib,
-        ModuleCategory::Globals,
     ] {
         let group: Vec<&DocModule> = site.modules.iter().filter(|m| m.category == cat).collect();
         if group.is_empty() {
@@ -253,11 +306,16 @@ fn render_index_page(site: &DocSite, _links: &HashMap<String, String>) -> String
         }
         h.push_str("<h2 class=\"section-heading\">");
         h.push_str(cat.label());
-        h.push_str(" <span class=\"nav-group-count\">");
-        h.push_str(&group.len().to_string());
-        h.push_str("</span></h2>\n<div class=\"module-grid\">\n");
+        if cat != ModuleCategory::Globals {
+            h.push_str(" <span class=\"nav-group-count\">");
+            h.push_str(&group.len().to_string());
+            h.push_str("</span>");
+        }
+        h.push_str("</h2>\n<div class=\"module-grid\">\n");
         for m in group {
-            h.push_str("  <a class=\"module-card\" href=\"modules/");
+            h.push_str("  <a class=\"module-card\" data-slug=\"");
+            h.push_str(&m.slug);
+            h.push_str("\" target=\"doc-frame\" href=\"modules/");
             h.push_str(&m.slug);
             h.push_str(".html\">\n    <div class=\"module-card-title\"><span>");
             h.push_str(&escape_html(&m.name));
@@ -289,7 +347,7 @@ fn render_index_page(site: &DocSite, _links: &HashMap<String, String>) -> String
         h.push_str("</div>\n");
     }
 
-    h.push_str(&render_shell_end(None));
+    h.push_str(&render_shell_end(None, true));
     h
 }
 
@@ -300,7 +358,7 @@ fn render_module_page(
 ) -> String {
     let page_title = format!("{} — {}", module.name, site.config.title);
     let has_toc = !module.items.is_empty();
-    let mut h = render_shell_start(site, &page_title, "../", Some(&module.slug), has_toc);
+    let mut h = render_shell_start(site, &page_title, "../", Some(&module.slug), has_toc, false);
 
     // Breadcrumb & header
     h.push_str(
@@ -438,7 +496,7 @@ fn render_module_page(
         None
     };
 
-    h.push_str(&render_shell_end(toc_opt.as_deref()));
+    h.push_str(&render_shell_end(toc_opt.as_deref(), false));
     h
 }
 

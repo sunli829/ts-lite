@@ -74,7 +74,7 @@ impl SendVm {
         self.inner.add_source(name, source);
     }
 
-    /// Sets script arguments visible via `tsl:process` / `HostCx::vm_args`.
+    /// Sets script arguments visible via `process` / `HostCx::vm_args`.
     pub fn set_args(&mut self, args: Vec<String>) {
         self.inner.set_args(args);
     }

@@ -1,13 +1,13 @@
 /**
- * Promise-based stream lifecycle and piping utilities for `tsl:stream/promises`.
+ * Promise-based stream lifecycle and piping utilities for `stream/promises`.
  *
- * Wraps the callback-based `finished` and `pipeline` helpers from `tsl:stream`
+ * Wraps the callback-based `finished` and `pipeline` helpers from `stream`
  * in `Promise`-returning functions suitable for `async`/`await`.
  *
  * @example
  * ```ts
- * import { Readable, Writable } from "tsl:stream";
- * import { pipeline } from "tsl:stream/promises";
+ * import { Readable, Writable } from "stream";
+ * import { pipeline } from "stream/promises";
  *
  * const chunks: string[] = [];
  * const src = Readable.from(["hello ", "world"]);
@@ -20,7 +20,7 @@
  * @module
  */
 
-import { finished as _finished, pipeline as _pipeline } from "tsl:stream";
+import { finished as _finished, pipeline as _pipeline } from "stream";
 
 /**
  * Returns a promise that resolves when `stream` finishes, ends, or closes, and

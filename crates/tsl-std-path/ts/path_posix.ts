@@ -1,5 +1,5 @@
 /**
- * POSIX-specific file path manipulation utilities (`tsl:path/posix`).
+ * POSIX-specific file path manipulation utilities (`path/posix`).
  *
  * Always uses forward slashes (`/`) as path separators and colons (`:`) as
  * path delimiters, regardless of the host operating system.
@@ -7,14 +7,14 @@
  * @module
  * @example
  * ```ts
- * import * as path from "tsl:path/posix";
+ * import * as path from "path/posix";
  *
  * const full = path.join("/usr", "local", "bin");
  * // "/usr/local/bin"
  * ```
  */
 
-import { posix, ParsedPath, FormatInputPathObject } from "tsl:path";
+import { posix, ParsedPath, FormatInputPathObject } from "path";
 
 /** POSIX path segment separator (`"/"`). */
 export const sep: string = posix.sep;

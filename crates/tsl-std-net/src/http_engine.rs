@@ -684,7 +684,7 @@ pub async fn http_client_request(
 }
 
 // ============================================================================
-// Persistent HTTP/2 Client Session (`tsl:http2.connect`)
+// Persistent HTTP/2 Client Session (`http2.connect`)
 // ============================================================================
 
 pub async fn h2_connect(

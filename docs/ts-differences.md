@@ -2,7 +2,7 @@
 
 本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：C7f、M5.10、M6（含分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`、指针压缩）、自研 `tsl-regex`、嵌入与生态（`ExecMode`/`SendVm`/`#[derive(TsValue)]`/`tsl bindgen`/`tslite.json`/`tsl doc`）、H1（`tsl:*` 标准库）与 TS 特性 1-3 梯队全部完成后（对照基准：官方 tsc `--strict` 编译后由 node v22.12.0 运行）。
+- **当前状态**：C7f、M5.10、M6（含分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`、指针压缩）、自研 `tsl-regex`、嵌入与生态（`ExecMode`/`SendVm`/`#[derive(TsValue)]`/`tsl bindgen`/`tslite.json`/`tsl doc`）、H1（裸名标准库 + 默认私有 `native:*`）与 TS 特性 1-3 梯队全部完成后（对照基准：官方 tsc `--strict` 编译后由 node v22.12.0 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 
@@ -30,12 +30,12 @@
 
 | 类别 | 尚未实现 |
 |------|----------|
-| 声明 | 在声明之前使用 `var` 变量（提升）；把枚举或命名空间本身当作值（数字枚举的反向映射 `E[n]` 除外，任意整数值均支持）；命名空间内的 `import`；非相对路径（包名）的 TS 导入（`tsl:*` 虚拟标准库除外） |
+| 声明 | 在声明之前使用 `var` 变量（提升）；把枚举或命名空间本身当作值（数字枚举的反向映射 `E[n]` 除外，任意整数值均支持）；命名空间内的 `import`；非相对路径（包名）的 TS 导入（标准库与已注册扩展虚拟模块除外） |
 | 函数 | 数组（非元组）展开到非剩余参数（TS 同样报错，`Math.max(...xs)` / `Math.min(...xs)` 除外） |
 | 类 | 与其他成员混合的索引签名（只含 `[k: string]: T` / `[k: number]: T` 的接口即字典 `Record<K, T>`）；把泛型方法当作值 |
 | 类型 | `any` 转为函数类型，经 `any` 给类实例新增属性、对非 `any` 对象使用 `delete`、对字符串下标、写引用元素的数组；把未实例化的泛型类模板或捕获外层变量的局部类当作值（泛型类实例化表达式 `Box<number>` 与 `typeof Box<number>`、默认类型参数类值均已支持）；映射类型的非字面量键 |
 | 表达式 | 解构 `any` 的剩余属性、计算属性名的模式（字典的剩余解构与展开已支持）；展开 `any` 到对象字面量；对 `any` 的 `for...in`（数组与字典已支持）；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in` |
-| 其他 | `symbol` 动态作为普通静态对象的运行时属性键（编译期 `const sym = Symbol(...)` 键与 `Symbol.iterator` / `asyncIterator` / `dispose` / `asyncDispose` / `toStringTag` 知名符号已支持）；`tsl:*` 标准库通过独立可选 crate `tsl-std-*` 提供 |
+| 其他 | `symbol` 动态作为普通静态对象的运行时属性键（编译期 `const sym = Symbol(...)` 键与 `Symbol.iterator` / `asyncIterator` / `dispose` / `asyncDispose` / `toStringTag` 知名符号已支持）；标准库按裸模块名（`path`、`fs`、`crypto` 等）提供，底层私有 `native:*` 模块仅限所属扩展内部引入（外部引入报 `TSL2022`） |
 
 ## 3. 运行时语义差异 ⚠️
 
@@ -265,4 +265,4 @@
 - 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），有 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 与 `globalThis`（C6a 起），没有其他宿主全局 API；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行另提供 `print(s: string)`）。
 - 动态用法（`any` 的属性访问、调用、运算与转换，动态对象，运行时检查的 `as`）会报性能警告 `TSL-P2xxx`，字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。`--deny-dynamic` / `VmConfig::deny_dynamic` 下 P2 是错误，合法的 TS 代码会因此被拒绝（`design.md` 1.2.4）。
 - 在 VS Code 中编辑时需关闭内置的 TypeScript 检查，否则 `i32` 等扩展类型会被报为错误（`design.md` 1.4）。
-- Node.js 兼容标准库（`tsl-std` / `tsl:*`）优先采用强类型接口与显式方法重载而非 `any` 动态返回：例如 `tsl:crypto` 的 `Hash.digest()` / `Hmac.digest()` / `Sign.sign()` / `ECDH.*` 已通过类方法重载区分无编码（`Buffer`）与带编码（`string`）返回，`generateKeyPairSync`/`generateKeyPair` 固定返回 `{ publicKey: KeyObject; privateKey: KeyObject }`（导出 PEM 使用 `generateKeyPairPemSync` 或 `KeyObject.exportPem`/`exportDer`），`Cipheriv`/`Decipheriv` 的 `update`/`final` 固定返回 `Buffer`；`tsl:dns/promises` 的 `lookup` 固定返回 `Promise<LookupAddress>`（查询全部地址用 `lookupAll`），`resolveMx`/`Srv`/`Soa`/`Caa` 返回具名记录接口；`tsl:http` 的 `ServerResponse.writeHead` 通过方法重载支持 `(status, headers?)` 与 `(status, statusMessage, headers?)`；`tsl:stream/web` 的 `UnderlyingSink` 用 `write`/`writeAsync` 区分同步与异步回调（联合不允许包含 `void`）。
+- 标准库（内置核心模块 + 可选 `tsl-std-*` crate）优先采用强类型接口与显式方法重载而非 `any` 动态返回：例如 `crypto` 的 `Hash.digest()` / `Hmac.digest()` / `Sign.sign()` / `ECDH.*` 已通过类方法重载区分无编码（`Buffer`）与带编码（`string`）返回，`generateKeyPairSync`/`generateKeyPair` 固定返回 `{ publicKey: KeyObject; privateKey: KeyObject }`（导出 PEM 使用 `generateKeyPairPemSync` 或 `KeyObject.exportPem`/`exportDer`），`Cipheriv`/`Decipheriv` 的 `update`/`final` 固定返回 `Buffer`；`dns/promises` 的 `lookup` 固定返回 `Promise<LookupAddress>`（查询全部地址用 `lookupAll`），`resolveMx`/`Srv`/`Soa`/`Caa` 返回具名记录接口；`http` 的 `ServerResponse.writeHead` 通过方法重载支持 `(status, headers?)` 与 `(status, statusMessage, headers?)`；`stream/web` 的 `UnderlyingSink` 用 `write`/`writeAsync` 区分同步与异步回调（联合不允许包含 `void`）。

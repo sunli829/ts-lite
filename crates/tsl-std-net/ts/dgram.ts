@@ -1,12 +1,12 @@
 /**
- * Asynchronous UDP datagram sockets (`tsl:dgram`), compatible with Node.js `dgram`.
+ * Asynchronous UDP datagram sockets (`dgram`), compatible with Node.js `dgram`.
  *
  * Provides IPv4 (`"udp4"`) and IPv6 (`"udp6"`) datagram sockets backed by Tokio's
  * asynchronous UDP implementation.
  *
  * @example
  * ```ts
- * import { createSocket } from "tsl:dgram";
+ * import { createSocket } from "dgram";
  *
  * const server = createSocket("udp4", (msg, rinfo) => {
  *   console.log(`Received ${msg.toString("utf8")} from ${rinfo.address}:${rinfo.port}`);
@@ -17,9 +17,9 @@
  * @module
  */
 
-import * as _net from "host:tsl_std_net";
-import { EventEmitter } from "tsl:events";
-import { Buffer } from "tsl:buffer";
+import * as _net from "native:net";
+import { EventEmitter } from "events";
+import { Buffer } from "buffer";
 
 /**
  * Metadata describing the remote sender of a received UDP datagram.
@@ -256,7 +256,7 @@ export class Socket extends EventEmitter {
  *
  * @example
  * ```ts
- * import { createSocket } from "tsl:dgram";
+ * import { createSocket } from "dgram";
  *
  * const client = createSocket("udp4");
  * client.send("ping", 41234, "127.0.0.1", () => client.close());
@@ -280,5 +280,5 @@ class DgramModule {
   }
 }
 
-/** Default export providing the `tsl:dgram` namespace object. */
+/** Default export providing the `dgram` namespace object. */
 export default new DgramModule();

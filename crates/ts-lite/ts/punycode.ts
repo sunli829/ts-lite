@@ -6,7 +6,7 @@
  *
  * @example
  * ```ts
- * import { toASCII, toUnicode } from "tsl:punycode";
+ * import { toASCII, toUnicode } from "punycode";
  *
  * const ascii = toASCII("bücher.example"); // "xn--bcher-kva.example"
  * const unicode = toUnicode(ascii);        // "bücher.example"
@@ -14,7 +14,7 @@
  *
  * @module
  */
-import * as _core from "host:tsl_std_core";
+import * as _core from "native:core";
 
 /**
  * Converts a Unicode domain name into its ASCII-compatible (Punycode/IDNA) form.

@@ -1,13 +1,13 @@
 /**
- * HTTPS (HTTP over TLS) client and server networking (`tsl:https`),
+ * HTTPS (HTTP over TLS) client and server networking (`https`),
  * compatible with Node.js `https`.
  *
  * Backed by Hyper 1.x and Rustls, reusing the core HTTP request/response types
- * from `tsl:http`.
+ * from `http`.
  *
  * @example
  * ```ts
- * import { createServer, get } from "tsl:https";
+ * import { createServer, get } from "https";
  *
  * const server = createServer({ cert, key }, (req, res) => {
  *   res.writeHead(200);
@@ -19,7 +19,7 @@
  * @module
  */
 
-import { URL } from "tsl:url";
+import { URL } from "url";
 import {
   Agent,
   ClientRequest,
@@ -31,7 +31,7 @@ import {
   Server as HttpServer,
   ServerResponse,
   _parseRequestArgs,
-} from "tsl:http";
+} from "http";
 
 export {
   Agent,
@@ -48,7 +48,7 @@ export {
 export const globalAgent: Agent = new Agent({ keepAlive: true });
 
 /**
- * TLS-encrypted HTTPS server extending `tsl:http` {@link HttpServer}.
+ * TLS-encrypted HTTPS server extending `http` {@link HttpServer}.
  *
  * Emits `"listening"`, `"request"`, `"error"`, and `"close"` events.
  */
@@ -76,7 +76,7 @@ export class Server extends HttpServer {
  *
  * @example
  * ```ts
- * import { createServer } from "tsl:https";
+ * import { createServer } from "https";
  *
  * const server = createServer({ cert: certPem, key: keyPem }, (req, res) => {
  *   res.end("ok");
@@ -157,5 +157,5 @@ class HttpsModule {
   }
 }
 
-/** Default export providing the `tsl:https` namespace object. */
+/** Default export providing the `https` namespace object. */
 export default new HttpsModule();

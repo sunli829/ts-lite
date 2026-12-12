@@ -105,6 +105,11 @@ pub struct HostSig {
     pub kind: HostKind,
     pub params: Vec<Ty>,
     pub ret: Ty,
+    /// When `Some`, this host module is private and may only be imported by
+    /// the listed virtual TypeScript module names (typically the TS wrapper
+    /// modules bundled in the same extension).
+    #[serde(default)]
+    pub allowed_importers: Option<Vec<String>>,
 }
 
 /// What a host entry is.

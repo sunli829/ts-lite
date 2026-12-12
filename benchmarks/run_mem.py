@@ -9,10 +9,10 @@ Targets (comma-separated, default: jit,interp,node,go,python):
     jit, interp, cptr, node, go, python
 
 Each benchmark lives in:
-    benchmarks/mem/ts/<name>.ts
-    benchmarks/mem/node/<name>.mjs
-    benchmarks/mem/go/<name>.go
-    benchmarks/mem/py/<name>.py
+    benchmarks/memory/ts/<name>.ts
+    benchmarks/memory/node/<name>.mjs
+    benchmarks/memory/go/<name>.go
+    benchmarks/memory/py/<name>.py
 
 Peak RSS (PeakWorkingSetSize on Windows, ru_maxrss on Unix) is read directly
 from the OS kernel for each child process; the median of N runs is reported,
@@ -29,7 +29,7 @@ import subprocess
 import sys
 import tempfile
 
-ROOT = pathlib.Path(__file__).resolve().parent / "mem"
+ROOT = pathlib.Path(__file__).resolve().parent / "memory"
 REPO = ROOT.parent.parent
 EXE = ".exe" if sys.platform == "win32" else ""
 ALL_TARGETS = ["jit", "interp", "cptr", "node", "go", "python"]

@@ -1,12 +1,12 @@
 /**
- * HTTP/2 client and server networking (`tsl:http2`), compatible with Node.js `http2`.
+ * HTTP/2 client and server networking (`http2`), compatible with Node.js `http2`.
  *
  * Supports cleartext HTTP/2 (`h2c`) and HTTP/2 over TLS (`h2` via ALPN),
  * backed by Hyper 1.x, `h2`, and Rustls.
  *
  * @example
  * ```ts
- * import { createServer, connect, constants } from "tsl:http2";
+ * import { createServer, connect, constants } from "http2";
  *
  * const server = createServer((stream, headers) => {
  *   stream.respond({ [constants.HTTP2_HEADER_STATUS]: 200 });
@@ -28,17 +28,17 @@
  * @module
  */
 
-import * as _net from "host:tsl_std_net";
-import { EventEmitter } from "tsl:events";
-import { Buffer } from "tsl:buffer";
-import { AddressInfo } from "tsl:net";
+import * as _net from "native:net";
+import { EventEmitter } from "events";
+import { Buffer } from "buffer";
+import { AddressInfo } from "net";
 import {
   OutgoingHttpHeaders,
   _headersArrayToRecord,
   _pemToString,
   _recordToHeadersJson,
   _unpackMetaAndBody,
-} from "tsl:http";
+} from "http";
 
 /**
  * TLS options for creating an HTTP/2 server.
@@ -814,5 +814,5 @@ class Http2Module {
   }
 }
 
-/** Default export providing the `tsl:http2` namespace object. */
+/** Default export providing the `http2` namespace object. */
 export default new Http2Module();

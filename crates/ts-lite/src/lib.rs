@@ -240,6 +240,7 @@ impl Vm {
             name: name.to_string(),
             params: params.to_vec(),
             ret,
+            allowed_importers: None,
         });
         self.host_fns.push(Box::new(f));
         Ok(())
@@ -260,11 +261,9 @@ impl Vm {
             .any(|i| self.sources.file(tsl_diagnostics::FileId(i as u32)).name == name)
     }
 
-    /// Registers a virtual TypeScript module (such as `"tsl:buffer"` or
-    /// `"tsl:fs"`) that scripts can import by bare specifier. For names
-    /// starting with `"tsl:"`, the bare name without `"tsl:"` resolves to
-    /// the same module automatically. Unimported modules are never parsed or
-    /// compiled.
+    /// Registers a virtual TypeScript module (such as `"buffer"` or
+    /// `"fs"`) that scripts can import by bare specifier. Unimported modules
+    /// are never parsed or compiled.
     pub fn register_ts_module(
         &mut self,
         name: impl Into<String>,
@@ -285,8 +284,14 @@ impl Vm {
         Ok(())
     }
 
+    /// Returns whether `name` is a pure-computation standard library module
+    /// built directly into `ts-lite` (such as `"buffer"`, `"stream"`, `"url"`).
+    pub fn is_builtin_std_module(name: &str) -> bool {
+        std_core::is_core_module(name)
+    }
+
     /// Lists all registered virtual TypeScript modules (`(name, source)`),
-    /// including built-in `tsl:*` modules and extension TS wrappers.
+    /// including built-in standard library modules and extension TS wrappers.
     pub fn ts_modules(&self) -> Vec<(&str, &str)> {
         (0..self.sources.len())
             .map(|i| {
@@ -320,6 +325,7 @@ impl Vm {
             )));
         }
         self.modules.push(module.name.clone());
+        let allowed = module.allowed_importers;
         for c in module.classes {
             // The class entry is never called.
             let class = self.host_sigs.len() as u32;
@@ -330,6 +336,7 @@ impl Vm {
                 name: c.name.clone(),
                 params: Vec::new(),
                 ret: c.ty,
+                allowed_importers: allowed.clone(),
             });
             self.host_fns.push(Box::new(|_, _| {
                 Err(RuntimeError::host("a host class is not a function"))
@@ -347,6 +354,7 @@ impl Vm {
                     name: f.name,
                     params: f.params,
                     ret: f.ret,
+                    allowed_importers: allowed.clone(),
                 });
                 self.host_fns.push(f.f);
             }
@@ -363,6 +371,7 @@ impl Vm {
                 name: f.name,
                 params: f.params,
                 ret: f.ret,
+                allowed_importers: allowed.clone(),
             });
             self.host_fns.push(f.f);
         }
@@ -430,7 +439,7 @@ impl Vm {
     }
 
     /// Sets the VM's CLI / script argument list (exposed to native extensions
-    /// via `tsl_native::HostCx::vm_args`, e.g. `tsl:process`'s
+    /// via `tsl_native::HostCx::vm_args`, e.g. `process`'s
     /// `process.argv`).
     pub fn set_args(&mut self, args: Vec<String>) {
         self.set_data(native::VmArgs(args));
@@ -981,6 +990,9 @@ fn declarations(decls: &[HostDecl<'_>], builtins: usize) -> String {
     }
     let mut modules: Vec<&str> = Vec::new();
     for d in user_decls {
+        if d.sig.allowed_importers.is_some() {
+            continue;
+        }
         if let Some(m) = d.sig.module.as_deref() {
             if !modules.contains(&m) {
                 modules.push(m);
