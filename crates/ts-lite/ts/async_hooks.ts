@@ -1,4 +1,4 @@
-// Strongly-typed `AsyncLocalStorage<T>` for `node:async_hooks`.
+// Strongly-typed `AsyncLocalStorage<T>` for `tsl:async_hooks`.
 
 export class AsyncLocalStorage<T> {
   _hasStore: boolean = false;

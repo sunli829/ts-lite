@@ -1,5 +1,5 @@
 import * as _crypto from "host:tsl_std_crypto";
-import { Buffer } from "node:buffer";
+import { Buffer } from "tsl:buffer";
 
 export interface CryptoConstants {
   RSA_PKCS1_PADDING: number;

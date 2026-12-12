@@ -1,4 +1,4 @@
-import { posix, ParsedPath, FormatInputPathObject } from "node:path";
+import { posix, ParsedPath, FormatInputPathObject } from "tsl:path";
 
 export const sep: string = posix.sep;
 export const delimiter: string = posix.delimiter;

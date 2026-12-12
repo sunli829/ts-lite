@@ -1,7 +1,7 @@
 import * as _net from "host:tsl_std_net";
-import { EventEmitter } from "node:events";
-import { Buffer } from "node:buffer";
-import { AddressInfo } from "node:net";
+import { EventEmitter } from "tsl:events";
+import { Buffer } from "tsl:buffer";
+import { AddressInfo } from "tsl:net";
 
 export const DEFAULT_MIN_VERSION: string = "TLSv1.2";
 export const DEFAULT_MAX_VERSION: string = "TLSv1.3";

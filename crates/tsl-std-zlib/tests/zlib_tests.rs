@@ -36,9 +36,9 @@ import zlib, {
   crc32,
   gzip,
   gunzip,
-} from "node:zlib";
-import { Buffer } from "node:buffer";
-import assert from "node:assert/strict";
+} from "tsl:zlib";
+import { Buffer } from "tsl:buffer";
+import assert from "tsl:assert/strict";
 
 const sample = "The quick brown fox jumps over the lazy dog. ".repeat(10);
 

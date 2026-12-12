@@ -1,7 +1,7 @@
 import * as _proc from "host:tsl_std_process";
-import { Buffer } from "node:buffer";
-import { EventEmitter } from "node:events";
-import { Readable, Writable } from "node:stream";
+import { Buffer } from "tsl:buffer";
+import { EventEmitter } from "tsl:events";
+import { Readable, Writable } from "tsl:stream";
 
 export interface SpawnOptions {
   cwd?: string;

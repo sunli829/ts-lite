@@ -1,5 +1,5 @@
-import { Buffer } from "node:buffer";
-import { Readable } from "node:stream";
+import { Buffer } from "tsl:buffer";
+import { Readable } from "tsl:stream";
 
 export function buffer(stream: Readable): Promise<Buffer> {
   return new Promise<Buffer>((resolve, reject) => {

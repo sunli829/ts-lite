@@ -1,7 +1,7 @@
 // Strongly-typed Fetch API + AbortController / AbortSignal backed by Hyper + Rustls.
 
-import { Buffer } from "node:buffer";
-import { URL } from "node:url";
+import { Buffer } from "tsl:buffer";
+import { URL } from "tsl:url";
 import {
   fetchAbortClose,
   fetchAbortCreate,

@@ -1,4 +1,4 @@
-import { win32, ParsedPath, FormatInputPathObject } from "node:path";
+import { win32, ParsedPath, FormatInputPathObject } from "tsl:path";
 
 export const sep: string = win32.sep;
 export const delimiter: string = win32.delimiter;

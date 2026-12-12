@@ -1,4 +1,4 @@
-//! Node.js-compatible `node:crypto` module for `ts-lite`, backed by RustCrypto.
+//! Node.js-compatible `tsl:crypto` module for `ts-lite`, backed by RustCrypto.
 
 mod aria;
 mod asymmetric;
@@ -11,12 +11,12 @@ use crate::hashes::HashAlg;
 
 pub const CRYPTO_TS: &str = include_str!("../ts/crypto.ts");
 
-/// Builds the `tsl-std-crypto` extension (`node:crypto`).
+/// Builds the `tsl-std-crypto` extension (`tsl:crypto`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-crypto")
-        .requires("node:buffer")
+        .requires("tsl:buffer")
         .host_module(host_module())
-        .ts_module("node:crypto", CRYPTO_TS)
+        .ts_module("tsl:crypto", CRYPTO_TS)
 }
 
 tsl_native::define_extension!(extension());

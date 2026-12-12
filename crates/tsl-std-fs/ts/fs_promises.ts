@@ -1,4 +1,4 @@
-import { Buffer } from "node:buffer";
+import { Buffer } from "tsl:buffer";
 import {
   constants,
   Stats,
@@ -33,7 +33,7 @@ import {
   _chmodAsync,
   _utimesAsync,
   _openAsync,
-} from "node:fs";
+} from "tsl:fs";
 
 export { constants, Stats, Dirent, FileHandle };
 

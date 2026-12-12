@@ -1,23 +1,23 @@
 //! Built-in core Node.js-compatible standard library modules for `ts-lite`
 //! (zero Tokio, zero OS/network/filesystem permissions):
 //!
-//! - `node:buffer` (`buffer`) — `Buffer`, `Blob`, `atob`, `btoa`
-//! - `node:events` (`events`)
-//! - `node:assert` (`assert`) and `node:assert/strict` (`assert/strict`)
-//! - `node:url` (`url`) — WHATWG `URL` (`url` + `idna`), `URLSearchParams`,
+//! - `tsl:buffer` (`buffer`) — `Buffer`, `Blob`, `atob`, `btoa`
+//! - `tsl:events` (`events`)
+//! - `tsl:assert` (`assert`) and `tsl:assert/strict` (`assert/strict`)
+//! - `tsl:url` (`url`) — WHATWG `URL` (`url` + `idna`), `URLSearchParams`,
 //!   `domainToASCII`, `domainToUnicode`, `fileURLToPath`, `pathToFileURL`
-//! - `node:querystring` (`querystring`)
-//! - `node:util` (`util`) & `node:util/types` (`util/types`) — `format`,
+//! - `tsl:querystring` (`querystring`)
+//! - `tsl:util` (`util`) & `tsl:util/types` (`util/types`) — `format`,
 //!   `inspect`, `isDeepStrictEqual`, `TextEncoder`, `TextDecoder`
 //!   (`encoding_rs`), `parseArgs`, `promisify`, `callbackify`, `types`
-//! - `node:punycode` (`punycode`)
-//! - `node:constants` (`constants`)
-//! - `node:console` (`console`)
-//! - `node:diagnostics_channel` (`diagnostics_channel`)
-//! - `node:async_hooks` (`async_hooks`) — `AsyncLocalStorage`
-//! - `node:stream`, `node:stream/promises`, `node:stream/consumers`,
-//!   `node:stream/web`, `node:string_decoder`, `node:readline`,
-//!   `node:readline/promises`
+//! - `tsl:punycode` (`punycode`)
+//! - `tsl:constants` (`constants`)
+//! - `tsl:console` (`console`)
+//! - `tsl:diagnostics_channel` (`diagnostics_channel`)
+//! - `tsl:async_hooks` (`async_hooks`) — `AsyncLocalStorage`
+//! - `tsl:stream`, `tsl:stream/promises`, `tsl:stream/consumers`,
+//!   `tsl:stream/web`, `tsl:string_decoder`, `tsl:readline`,
+//!   `tsl:readline/promises`
 
 use base64::Engine as _;
 
@@ -44,32 +44,32 @@ const STREAM_WEB_TS: &str = include_str!("../ts/stream_web.ts");
 const READLINE_TS: &str = include_str!("../ts/readline.ts");
 const READLINE_PROMISES_TS: &str = include_str!("../ts/readline_promises.ts");
 
-/// Registers built-in `host:tsl_std_core` and all pure-computation `node:*`
+/// Registers built-in `host:tsl_std_core` and all pure-computation `tsl:*`
 /// virtual TypeScript modules on `vm`.
 pub(crate) fn register(vm: &mut Vm) {
     vm.register_module(host_module())
         .expect("register built-in host:tsl_std_core");
     for (name, src) in [
-        ("node:buffer", BUFFER_TS),
-        ("node:events", EVENTS_TS),
-        ("node:util", UTIL_TS),
-        ("node:util/types", UTIL_TYPES_TS),
-        ("node:assert", ASSERT_TS),
-        ("node:assert/strict", ASSERT_STRICT_TS),
-        ("node:url", URL_TS),
-        ("node:querystring", QUERYSTRING_TS),
-        ("node:punycode", PUNYCODE_TS),
-        ("node:constants", CONSTANTS_TS),
-        ("node:console", CONSOLE_TS),
-        ("node:diagnostics_channel", DIAGNOSTICS_CHANNEL_TS),
-        ("node:async_hooks", ASYNC_HOOKS_TS),
-        ("node:string_decoder", STRING_DECODER_TS),
-        ("node:stream", STREAM_TS),
-        ("node:stream/promises", STREAM_PROMISES_TS),
-        ("node:stream/consumers", STREAM_CONSUMERS_TS),
-        ("node:stream/web", STREAM_WEB_TS),
-        ("node:readline", READLINE_TS),
-        ("node:readline/promises", READLINE_PROMISES_TS),
+        ("tsl:buffer", BUFFER_TS),
+        ("tsl:events", EVENTS_TS),
+        ("tsl:util", UTIL_TS),
+        ("tsl:util/types", UTIL_TYPES_TS),
+        ("tsl:assert", ASSERT_TS),
+        ("tsl:assert/strict", ASSERT_STRICT_TS),
+        ("tsl:url", URL_TS),
+        ("tsl:querystring", QUERYSTRING_TS),
+        ("tsl:punycode", PUNYCODE_TS),
+        ("tsl:constants", CONSTANTS_TS),
+        ("tsl:console", CONSOLE_TS),
+        ("tsl:diagnostics_channel", DIAGNOSTICS_CHANNEL_TS),
+        ("tsl:async_hooks", ASYNC_HOOKS_TS),
+        ("tsl:string_decoder", STRING_DECODER_TS),
+        ("tsl:stream", STREAM_TS),
+        ("tsl:stream/promises", STREAM_PROMISES_TS),
+        ("tsl:stream/consumers", STREAM_CONSUMERS_TS),
+        ("tsl:stream/web", STREAM_WEB_TS),
+        ("tsl:readline", READLINE_TS),
+        ("tsl:readline/promises", READLINE_PROMISES_TS),
     ] {
         vm.register_ts_module(name, src)
             .expect("register built-in virtual TS module");

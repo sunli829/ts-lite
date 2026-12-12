@@ -1,6 +1,6 @@
 import * as _net from "host:tsl_std_net";
-import { EventEmitter } from "node:events";
-import { Buffer } from "node:buffer";
+import { EventEmitter } from "tsl:events";
+import { Buffer } from "tsl:buffer";
 
 export interface RemoteInfo {
   address: string;

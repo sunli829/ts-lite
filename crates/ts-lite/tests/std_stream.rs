@@ -18,12 +18,12 @@ fn run_both_modes(src: &str) {
 fn stream_string_decoder_and_readline_parity() {
     run_both_modes(
         r#"
-import { Readable, Writable, Transform, PassThrough } from "node:stream";
-import { pipeline } from "node:stream/promises";
-import { StringDecoder } from "node:string_decoder";
-import readline from "node:readline";
-import { Buffer } from "node:buffer";
-import assert from "node:assert/strict";
+import { Readable, Writable, Transform, PassThrough } from "tsl:stream";
+import { pipeline } from "tsl:stream/promises";
+import { StringDecoder } from "tsl:string_decoder";
+import readline from "tsl:readline";
+import { Buffer } from "tsl:buffer";
+import assert from "tsl:assert/strict";
 
 // StringDecoder splitting a 3-byte UTF-8 character (€ = E2 82 AC) across chunks
 const sd = new StringDecoder("utf8");
@@ -76,14 +76,14 @@ runStreams();
 fn stream_consumers_web_streams_backpressure_and_readline_promises() {
     run_both_modes(
         r#"
-import { Readable, Writable } from "node:stream";
-import consumers from "node:stream/consumers";
-import { ReadableStream, WritableStream, TransformStream } from "node:stream/web";
-import rlPromises from "node:readline/promises";
-import assert from "node:assert/strict";
+import { Readable, Writable } from "tsl:stream";
+import consumers from "tsl:stream/consumers";
+import { ReadableStream, WritableStream, TransformStream } from "tsl:stream/web";
+import rlPromises from "tsl:readline/promises";
+import assert from "tsl:assert/strict";
 
 async function runAll(): Promise<void> {
-  // 1. node:stream/consumers (text, json, buffer)
+  // 1. tsl:stream/consumers (text, json, buffer)
   assert.strictEqual(await consumers.text(Readable.from(["foo", "-", "bar"])), "foo-bar");
   const buf = await consumers.buffer(Readable.from(["abc", "def"]));
   assert.strictEqual(buf.toString("utf8"), "abcdef");
@@ -144,7 +144,7 @@ async function runAll(): Promise<void> {
   await webSrc.pipeThrough(webTx).pipeTo(webDst);
   assert.deepStrictEqual(webOut, ["ALPHA", "BETA", "END"]);
 
-  // 4. node:readline/promises question()
+  // 4. tsl:readline/promises question()
   const prompts: string[] = [];
   const outStream = new Writable({
     write(chunk: any, _enc: string, cb: (err?: Error | null) => void) {

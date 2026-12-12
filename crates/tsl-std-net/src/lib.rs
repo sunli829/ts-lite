@@ -1,11 +1,11 @@
 //! Node.js-compatible networking modules for `ts-lite`:
-//! - `node:net` (Tokio async TCP)
-//! - `node:dgram` (Tokio async UDP)
-//! - `node:tls` (`rustls` + `tokio-rustls`)
-//! - `node:http` (`hyper` 1.x HTTP/1.1 keep-alive & streaming)
-//! - `node:https` (`hyper` 1.x + `rustls`)
-//! - `node:http2` (`hyper` 1.x + `h2` + `rustls` h2c & h2-over-TLS ALPN)
-//! - `node:dns` & `node:dns/promises` (`tokio` + `hickory-resolver`)
+//! - `tsl:net` (Tokio async TCP)
+//! - `tsl:dgram` (Tokio async UDP)
+//! - `tsl:tls` (`rustls` + `tokio-rustls`)
+//! - `tsl:http` (`hyper` 1.x HTTP/1.1 keep-alive & streaming)
+//! - `tsl:https` (`hyper` 1.x + `rustls`)
+//! - `tsl:http2` (`hyper` 1.x + `h2` + `rustls` h2c & h2-over-TLS ALPN)
+//! - `tsl:dns` & `tsl:dns/promises` (`tokio` + `hickory-resolver`)
 
 mod dns;
 mod http_engine;
@@ -42,23 +42,23 @@ pub const HTTPS_TS: &str = include_str!("../ts/https.ts");
 pub const HTTP2_TS: &str = include_str!("../ts/http2.ts");
 pub const FETCH_TS: &str = include_str!("../ts/fetch.ts");
 
-/// Builds the `tsl-std-net` extension (`node:net`, `node:dgram`, `node:tls`,
-/// `node:dns`, `node:dns/promises`, `node:http`, `node:https`, `node:http2`,
-/// `node:fetch`).
+/// Builds the `tsl-std-net` extension (`tsl:net`, `tsl:dgram`, `tsl:tls`,
+/// `tsl:dns`, `tsl:dns/promises`, `tsl:http`, `tsl:https`, `tsl:http2`,
+/// `tsl:fetch`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-net")
-        .requires_all(["node:buffer", "node:events", "node:stream", "node:url"])
+        .requires_all(["tsl:buffer", "tsl:events", "tsl:stream", "tsl:url"])
         .host_module(host_module())
         .ts_modules([
-            ("node:net", NET_TS),
-            ("node:dgram", DGRAM_TS),
-            ("node:tls", TLS_TS),
-            ("node:dns", DNS_TS),
-            ("node:dns/promises", DNS_PROMISES_TS),
-            ("node:http", HTTP_TS),
-            ("node:https", HTTPS_TS),
-            ("node:http2", HTTP2_TS),
-            ("node:fetch", FETCH_TS),
+            ("tsl:net", NET_TS),
+            ("tsl:dgram", DGRAM_TS),
+            ("tsl:tls", TLS_TS),
+            ("tsl:dns", DNS_TS),
+            ("tsl:dns/promises", DNS_PROMISES_TS),
+            ("tsl:http", HTTP_TS),
+            ("tsl:https", HTTPS_TS),
+            ("tsl:http2", HTTP2_TS),
+            ("tsl:fetch", FETCH_TS),
         ])
 }
 

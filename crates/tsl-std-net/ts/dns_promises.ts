@@ -18,7 +18,7 @@ import {
   _resolveSoaAsync,
   _resolveCaaAsync,
   _reverseAsync,
-} from "node:dns";
+} from "tsl:dns";
 
 export { LookupAddress, LookupOptions, MxRecord, SrvRecord, SoaRecord, CaaRecord };
 

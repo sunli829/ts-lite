@@ -40,12 +40,12 @@ import fs, {
   fstatSync,
   closeSync,
   constants,
-} from "node:fs";
-import * as fsp from "node:fs/promises";
-import path from "node:path";
-import os from "node:os";
-import { Buffer } from "node:buffer";
-import assert from "node:assert/strict";
+} from "tsl:fs";
+import * as fsp from "tsl:fs/promises";
+import path from "tsl:path";
+import os from "tsl:os";
+import { Buffer } from "tsl:buffer";
+import assert from "tsl:assert/strict";
 
 const base = mkdtempSync(path.join(os.tmpdir(), "tsl-fs-test-"));
 try {

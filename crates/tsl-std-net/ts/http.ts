@@ -1,8 +1,8 @@
 import * as _net from "host:tsl_std_net";
-import { EventEmitter } from "node:events";
-import { Buffer } from "node:buffer";
-import { URL } from "node:url";
-import { AddressInfo } from "node:net";
+import { EventEmitter } from "tsl:events";
+import { Buffer } from "tsl:buffer";
+import { URL } from "tsl:url";
+import { AddressInfo } from "tsl:net";
 
 export interface AgentOptions {
   keepAlive?: boolean;

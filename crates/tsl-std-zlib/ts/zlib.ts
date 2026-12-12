@@ -1,6 +1,6 @@
 import * as _zlib from "host:tsl_std_zlib";
-import { Buffer } from "node:buffer";
-import { Transform } from "node:stream";
+import { Buffer } from "tsl:buffer";
+import { Transform } from "tsl:stream";
 
 export interface ZlibConstants {
   Z_NO_FLUSH: number;

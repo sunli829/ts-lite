@@ -1,4 +1,4 @@
-//! Async Tokio TCP and UDP socket handles for `node:net` and `node:dgram`.
+//! Async Tokio TCP and UDP socket handles for `tsl:net` and `tsl:dgram`.
 
 use std::{
     collections::HashMap,

@@ -1,4 +1,4 @@
-import { Interface as BaseInterface, ReadlineOptions } from "node:readline";
+import { Interface as BaseInterface, ReadlineOptions } from "tsl:readline";
 
 export { ReadlineOptions };
 

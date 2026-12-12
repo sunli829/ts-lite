@@ -1,6 +1,6 @@
-import { EventEmitter } from "node:events";
-import { Buffer } from "node:buffer";
-import { Writable } from "node:stream";
+import { EventEmitter } from "tsl:events";
+import { Buffer } from "tsl:buffer";
+import { Writable } from "tsl:stream";
 
 export interface ReadlineOptions {
   input?: EventEmitter;

@@ -1,5 +1,5 @@
 import * as _core from "host:tsl_std_core";
-import { format, inspect } from "node:util";
+import { format, inspect } from "tsl:util";
 
 export interface ConsoleOutputStream {
   write(chunk: string): boolean;

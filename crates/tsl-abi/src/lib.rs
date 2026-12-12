@@ -272,7 +272,7 @@ pub struct TslModuleDesc {
 #[repr(C)]
 pub struct TslTsModuleDesc {
     pub size: u32,
-    /// The module name used in `import`, e.g. `ext:image` or `node:fs`.
+    /// The module name used in `import`, e.g. `ext:image` or `tsl:fs`.
     pub name: TslStr,
     /// The UTF-8 TypeScript source code.
     pub source: TslStr,
@@ -294,7 +294,7 @@ pub struct TslExtensionDesc {
     pub n_modules: u32,
     pub ts_modules: *const TslTsModuleDesc,
     pub n_ts_modules: u32,
-    /// Required host or virtual TS module names (e.g. `"node:buffer"`).
+    /// Required host or virtual TS module names (e.g. `"tsl:buffer"`).
     pub requires: *const TslStr,
     pub n_requires: u32,
 }

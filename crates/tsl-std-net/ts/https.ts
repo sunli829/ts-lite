@@ -1,4 +1,4 @@
-import { URL } from "node:url";
+import { URL } from "tsl:url";
 import {
   Agent,
   ClientRequest,
@@ -10,7 +10,7 @@ import {
   Server as HttpServer,
   ServerResponse,
   _parseRequestArgs,
-} from "node:http";
+} from "tsl:http";
 
 export {
   Agent,

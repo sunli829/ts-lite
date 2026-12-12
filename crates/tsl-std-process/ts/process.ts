@@ -1,5 +1,5 @@
 import * as _proc from "host:tsl_std_process";
-import { Buffer } from "node:buffer";
+import { Buffer } from "tsl:buffer";
 
 export interface ProcessVersions {
   node: string;

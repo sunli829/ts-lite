@@ -267,8 +267,8 @@ enum Binding {
     Enum(usize),
     /// Index into `Module::namespaces`.
     Namespace(usize),
-    /// A host module imported as a namespace (`import * as M from "node:fs"`
-    /// or `import M from "node:fs"`): index into `Checker::host_namespaces`.
+    /// A host module imported as a namespace (`import * as M from "tsl:fs"`
+    /// or `import M from "tsl:fs"`): index into `Checker::host_namespaces`.
     HostNamespace(usize),
     /// Inside a closure: captured variable `index`.
     Captured(u32),
@@ -434,7 +434,7 @@ struct Checker<'a> {
     ts_exports: Vec<ast::ExportDecl>,
     linked_imports: HashSet<(String, String)>,
     /// Imported host modules bound as namespaces (`import * as M from
-    /// "node:fs"`).
+    /// "tsl:fs"`).
     host_namespaces: Vec<String>,
     /// Explicit export bindings of a module (`(module_ns, exported_name)`):
     /// `export { a as b }`, `export { ... } from`, `export * [as ns] from`.

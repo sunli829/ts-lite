@@ -1,4 +1,4 @@
-import { types } from "node:util";
+import { types } from "tsl:util";
 
 export function isArray(v: any): boolean {
   return types.isArray(v);

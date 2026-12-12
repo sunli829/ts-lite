@@ -1,4 +1,4 @@
-//! Node.js-compatible `node:os` module for `ts-lite`, backed by `sysinfo`.
+//! Node.js-compatible `tsl:os` module for `ts-lite`, backed by `sysinfo`.
 
 use std::net::IpAddr;
 
@@ -7,11 +7,11 @@ use tsl_native::{ts_module, Extension, HostModule};
 
 pub const OS_TS: &str = include_str!("../ts/os.ts");
 
-/// Builds the `tsl-std-os` extension (`node:os`).
+/// Builds the `tsl-std-os` extension (`tsl:os`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-os")
         .host_module(host_module())
-        .ts_module("node:os", OS_TS)
+        .ts_module("tsl:os", OS_TS)
 }
 
 tsl_native::define_extension!(extension());

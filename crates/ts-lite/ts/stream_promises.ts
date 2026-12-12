@@ -1,4 +1,4 @@
-import { finished as _finished, pipeline as _pipeline } from "node:stream";
+import { finished as _finished, pipeline as _pipeline } from "tsl:stream";
 
 export function finished(stream: any): Promise<void> {
   return new Promise<void>((resolve, reject) => {

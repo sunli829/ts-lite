@@ -35,9 +35,9 @@ import crypto, {
   timingSafeEqual,
   getHashes,
   getCiphers,
-} from "node:crypto";
-import { Buffer } from "node:buffer";
-import assert from "node:assert/strict";
+} from "tsl:crypto";
+import { Buffer } from "tsl:buffer";
+import assert from "tsl:assert/strict";
 
 // All 52 Node.js v22.12.0 getHashes() names must be present and executable
 const hashes = getHashes();
@@ -202,9 +202,9 @@ import crypto, {
   privateDecrypt,
   diffieHellman,
   createECDH,
-} from "node:crypto";
-import { Buffer } from "node:buffer";
-import assert from "node:assert/strict";
+} from "tsl:crypto";
+import { Buffer } from "tsl:buffer";
+import assert from "tsl:assert/strict";
 
 // 1. Symmetric KeyObject
 const aesKey = generateKeySync("aes", { length: 256 });
@@ -380,9 +380,9 @@ process.stdout.write(JSON.stringify(payload));
     vm.register_extension(tsl_std_crypto::entry).unwrap();
     let src = format!(
         r#"
-import {{ sign, verify, privateDecrypt, publicEncrypt, diffieHellman, generateKeyPairPemSync }} from "node:crypto";
-import {{ Buffer }} from "node:buffer";
-import assert from "node:assert/strict";
+import {{ sign, verify, privateDecrypt, publicEncrypt, diffieHellman, generateKeyPairPemSync }} from "tsl:crypto";
+import {{ Buffer }} from "tsl:buffer";
+import assert from "tsl:assert/strict";
 
 interface NodeInteropPayload {{
   edPub: string;

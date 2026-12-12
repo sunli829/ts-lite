@@ -1,4 +1,4 @@
-//! Node.js-compatible `node:path`, `node:path/posix`, and `node:path/win32`
+//! Node.js-compatible `tsl:path`, `tsl:path/posix`, and `tsl:path/win32`
 //! modules for `ts-lite`.
 
 use tsl_native::{ts_module, Extension, HostModule};
@@ -7,15 +7,15 @@ pub const PATH_TS: &str = include_str!("../ts/path.ts");
 pub const PATH_POSIX_TS: &str = include_str!("../ts/path_posix.ts");
 pub const PATH_WIN32_TS: &str = include_str!("../ts/path_win32.ts");
 
-/// Builds the `tsl-std-path` extension (`node:path`, `node:path/posix`,
-/// `node:path/win32`).
+/// Builds the `tsl-std-path` extension (`tsl:path`, `tsl:path/posix`,
+/// `tsl:path/win32`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-path")
         .host_module(host_module())
         .ts_modules([
-            ("node:path", PATH_TS),
-            ("node:path/posix", PATH_POSIX_TS),
-            ("node:path/win32", PATH_WIN32_TS),
+            ("tsl:path", PATH_TS),
+            ("tsl:path/posix", PATH_POSIX_TS),
+            ("tsl:path/win32", PATH_WIN32_TS),
         ])
 }
 

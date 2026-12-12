@@ -13,7 +13,7 @@ import {
   doesNotMatch,
   fail,
   ifError,
-} from "node:assert";
+} from "tsl:assert";
 
 export {
   AssertionError,

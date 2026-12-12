@@ -1,5 +1,5 @@
 // Strongly-typed WHATWG Web Streams (`ReadableStream<T>`, `WritableStream<T>`,
-// `TransformStream<I, O>`) for `node:stream/web`.
+// `TransformStream<I, O>`) for `tsl:stream/web`.
 
 export interface ReadResult<T> {
   value: T | undefined;

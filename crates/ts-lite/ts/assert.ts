@@ -1,4 +1,4 @@
-import { inspect, isDeepStrictEqual, _isDeepEqual, _sameValue } from "node:util";
+import { inspect, isDeepStrictEqual, _isDeepEqual, _sameValue } from "tsl:util";
 
 export class AssertionError extends Error {
   actual: any;

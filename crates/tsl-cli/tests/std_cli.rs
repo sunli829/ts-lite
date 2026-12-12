@@ -9,10 +9,10 @@ fn tsl_run_and_check_with_node_stdlib() {
     std::fs::write(
         &script,
         r#"
-import { createHash } from "node:crypto";
-import { gzipSync, gunzipSync } from "node:zlib";
-import { argv, exit } from "node:process";
-import assert from "node:assert/strict";
+import { createHash } from "tsl:crypto";
+import { gzipSync, gunzipSync } from "tsl:zlib";
+import { argv, exit } from "tsl:process";
+import assert from "tsl:assert/strict";
 
 const msg = "hello-tsl-cli";
 assert.strictEqual(gunzipSync(gzipSync(msg)).toString("utf8"), msg);
@@ -25,7 +25,7 @@ if (argv[2] === "--exit7") {
     )
     .unwrap();
 
-    // 1. `tsl check` succeeds with node:* stdlib enabled.
+    // 1. `tsl check` succeeds with tsl:* stdlib enabled.
     let chk = Command::new(bin)
         .arg("check")
         .arg(&script)
@@ -37,7 +37,7 @@ if (argv[2] === "--exit7") {
         String::from_utf8_lossy(&chk.stderr)
     );
 
-    // 2. `tsl run` runs with node:* stdlib and forwards script arguments.
+    // 2. `tsl run` runs with tsl:* stdlib and forwards script arguments.
     let run = Command::new(bin)
         .arg("run")
         .arg(&script)

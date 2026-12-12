@@ -233,9 +233,9 @@ impl Vm {
             .any(|i| self.sources.file(tsl_diagnostics::FileId(i as u32)).name == name)
     }
 
-    /// Registers a virtual TypeScript module (such as `"node:buffer"` or
-    /// `"node:fs"`) that scripts can import by bare specifier. For names
-    /// starting with `"node:"`, the bare name without `"node:"` resolves to
+    /// Registers a virtual TypeScript module (such as `"tsl:buffer"` or
+    /// `"tsl:fs"`) that scripts can import by bare specifier. For names
+    /// starting with `"tsl:"`, the bare name without `"tsl:"` resolves to
     /// the same module automatically. Unimported modules are never parsed or
     /// compiled.
     pub fn register_ts_module(
@@ -392,7 +392,7 @@ impl Vm {
     }
 
     /// Sets the VM's CLI / script argument list (exposed to native extensions
-    /// via `tsl_native::HostCx::vm_args`, e.g. `node:process`'s
+    /// via `tsl_native::HostCx::vm_args`, e.g. `tsl:process`'s
     /// `process.argv`).
     pub fn set_args(&mut self, args: Vec<String>) {
         self.set_data(native::VmArgs(args));

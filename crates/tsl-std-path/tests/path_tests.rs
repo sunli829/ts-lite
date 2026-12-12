@@ -17,10 +17,10 @@ fn run_both_modes(src: &str) {
 fn path_posix_and_win32_parity() {
     run_both_modes(
         r#"
-import path, { posix, win32 } from "node:path";
-import posixMod from "node:path/posix";
-import win32Mod from "node:path/win32";
-import assert from "node:assert/strict";
+import path, { posix, win32 } from "tsl:path";
+import posixMod from "tsl:path/posix";
+import win32Mod from "tsl:path/win32";
+import assert from "tsl:assert/strict";
 
 // POSIX
 assert.strictEqual(posix.sep, "/");

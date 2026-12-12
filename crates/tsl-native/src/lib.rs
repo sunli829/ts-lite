@@ -641,7 +641,7 @@ impl Extension {
     }
 
     /// Declares a host or virtual TS module name that must be registered on
-    /// the VM before scripts run (e.g. `"node:buffer"`).
+    /// the VM before scripts run (e.g. `"tsl:buffer"`).
     pub fn requires(mut self, module_name: impl Into<String>) -> Self {
         let name = module_name.into();
         if !self.requires.contains(&name) {

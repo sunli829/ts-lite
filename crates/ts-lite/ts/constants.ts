@@ -1,4 +1,4 @@
-// Node.js-compatible `node:constants` module (POSIX errno, signals, fs & crypto constants).
+// Node.js-compatible `tsl:constants` module (POSIX errno, signals, fs & crypto constants).
 
 export const SIGHUP: number = 1;
 export const SIGINT: number = 2;

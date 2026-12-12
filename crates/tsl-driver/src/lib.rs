@@ -216,7 +216,7 @@ impl Loader {
                     .map(|i| FileId(i as u32))
                     .find(|f| sources.file(*f).name == source)
                     .or_else(|| {
-                        let prefixed = format!("node:{source}");
+                        let prefixed = format!("tsl:{source}");
                         (0..sources.len())
                             .map(|i| FileId(i as u32))
                             .find(|f| sources.file(*f).name == prefixed)

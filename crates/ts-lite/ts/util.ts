@@ -1,5 +1,5 @@
 import * as _core from "host:tsl_std_core";
-import { Buffer } from "node:buffer";
+import { Buffer } from "tsl:buffer";
 
 export function stripVTControlCharacters(str: string): string {
   return _core.stripVt(str);

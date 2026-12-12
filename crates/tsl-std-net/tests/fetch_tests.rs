@@ -19,8 +19,8 @@ fn run_both_modes(src: &str) {
 #[test]
 fn fetch_headers_redirects_and_abort_controller() {
     let src = r#"
-import assert from "node:assert/strict";
-import http, { IncomingMessage, ServerResponse } from "node:http";
+import assert from "tsl:assert/strict";
+import http, { IncomingMessage, ServerResponse } from "tsl:http";
 import {
   AbortController,
   AbortSignal,

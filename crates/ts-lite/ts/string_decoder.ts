@@ -1,4 +1,4 @@
-import { Buffer } from "node:buffer";
+import { Buffer } from "tsl:buffer";
 
 function utf8ExpectedLen(firstByte: number): number {
   if ((firstByte & 0x80) === 0) return 1;
