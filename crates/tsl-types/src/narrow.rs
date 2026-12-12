@@ -27,8 +27,9 @@ pub(crate) enum PropPresence {
 pub(crate) enum NKey {
     Local(LocalId),
     Global(hir::GlobalId),
-    /// `x.field`.
-    Field(Base, String),
+    Capture(u32),
+    /// `x.a.b...` (non-empty path of property names).
+    Field(Base, Vec<String>),
     /// A local declared without a value that may not be assigned yet (the
     /// type is unused). Unlike facts, these survive a merge if either
     /// branch has them.
@@ -41,6 +42,7 @@ pub(crate) enum Base {
     This,
     Local(LocalId),
     Global(hir::GlobalId),
+    Capture(u32),
 }
 
 pub(crate) type Facts = Vec<(NKey, Ty)>;
@@ -203,7 +205,7 @@ impl Checker<'_> {
         ctx.narrow.retain(|k, _| match k {
             NKey::Local(x) => *x != l,
             NKey::Field(Base::Local(x), _) => *x != l,
-            NKey::Field(..) | NKey::Global(_) | NKey::Unassigned(_) => true,
+            NKey::Field(..) | NKey::Global(_) | NKey::Capture(_) | NKey::Unassigned(_) => true,
         });
     }
 
@@ -214,10 +216,11 @@ impl Checker<'_> {
         );
     }
 
-    /// Forgets facts about fields named `name` (after one is assigned).
+    /// Forgets facts about fields named `name` (after one is assigned),
+    /// including any deeper path that traverses `name`.
     pub(crate) fn forget_field(&self, ctx: &mut FnCtx, name: &str) {
         ctx.narrow
-            .retain(|k, _| !matches!(k, NKey::Field(_, f) if f == name));
+            .retain(|k, _| !matches!(k, NKey::Field(_, path) if path.iter().any(|f| f == name)));
     }
 
     /// Merges the states at the end of two branches (`None` for a branch
@@ -279,6 +282,13 @@ impl Checker<'_> {
                         .unwrap_or(ctx.locals[l.0 as usize].ty);
                     Some((key, ty))
                 }
+                Binding::Captured(i) if !ctx.captures[i as usize].boxed => {
+                    let key = NKey::Capture(i);
+                    let ty = self
+                        .narrowed(ctx, &key)
+                        .unwrap_or(ctx.captures[i as usize].ty);
+                    Some((key, ty))
+                }
                 Binding::Global { id: g, .. } => {
                     let declared = self.globals[g.0 as usize].ty?;
                     let key = NKey::Global(g);
@@ -292,36 +302,32 @@ impl Checker<'_> {
                 property,
                 optional: false,
             } => {
-                let (base, class_ty) = match &object.kind {
+                let (base, mut path, owner_ty) = match &object.kind {
                     ast::ExprKind::This if !ctx.is_lambda => {
-                        (Base::This, self.classes[ctx.this_class?].ty)
+                        (Base::This, Vec::new(), self.classes[ctx.this_class?].ty)
                     }
-                    ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
-                        Binding::Local { id: l, .. } if !ctx.locals[l.0 as usize].boxed => {
-                            let key = NKey::Local(l);
-                            let ty = self
-                                .narrowed(ctx, &key)
-                                .unwrap_or(ctx.locals[l.0 as usize].ty);
-                            (Base::Local(l), ty)
-                        }
-                        Binding::Global { id: g, .. } => {
-                            let declared = self.globals[g.0 as usize].ty?;
-                            let ty = self.narrowed(ctx, &NKey::Global(g)).unwrap_or(declared);
-                            (Base::Global(g), ty)
-                        }
-                        _ => return None,
+                    ast::ExprKind::This if ctx.lexical_this => {
+                        let i = ctx.captures.iter().position(|c| c.name == "this")?;
+                        (Base::Capture(i as u32), Vec::new(), ctx.captures[i].ty)
+                    }
+                    _ => match self.path_of(ctx, object)? {
+                        (NKey::Local(l), ty) => (Base::Local(l), Vec::new(), ty),
+                        (NKey::Global(g), ty) => (Base::Global(g), Vec::new(), ty),
+                        (NKey::Capture(i), ty) => (Base::Capture(i), Vec::new(), ty),
+                        (NKey::Field(b, p), ty) => (b, p, ty),
+                        (NKey::Unassigned(_), _) => return None,
                     },
-                    _ => return None,
                 };
-                let field_ty = if let Some(c) = self.class_index(class_ty) {
+                let field_ty = if let Some(c) = self.class_index(owner_ty) {
                     self.classes[c].field(&property.name)?.1.ty
-                } else if class_ty.is_structural() {
-                    let m = self.members_of(class_ty)?;
+                } else if owner_ty.is_structural() {
+                    let m = self.members_of(owner_ty)?;
                     m.fields.iter().find(|f| f.0 == property.name)?.1
                 } else {
                     return None;
                 };
-                let key = NKey::Field(base, property.name.clone());
+                path.push(property.name.clone());
+                let key = NKey::Field(base, path);
                 let ty = self.narrowed(ctx, &key).unwrap_or(field_ty);
                 Some((key, ty))
             }

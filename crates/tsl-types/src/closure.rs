@@ -441,7 +441,17 @@ impl Checker<'_> {
             for scope in c.scopes.iter().rev() {
                 if let Some(Binding::Local { id, mutable }) = scope.get(name) {
                     let l = &c.locals[id.0 as usize];
-                    return Some((CaptureSource::Local(*id), l.ty, l.boxed, *mutable));
+                    // Non-boxed locals are never reassigned, so capturing their
+                    // currently narrowed value by copy is always sound.
+                    let ty = if !l.boxed {
+                        c.narrow
+                            .get(&crate::narrow::NKey::Local(*id))
+                            .copied()
+                            .unwrap_or(l.ty)
+                    } else {
+                        l.ty
+                    };
+                    return Some((CaptureSource::Local(*id), ty, l.boxed, *mutable));
                 }
                 if scope.contains_key(name) {
                     return None;
@@ -459,7 +469,15 @@ impl Checker<'_> {
         }
         if let Some(i) = c.captures.iter().position(|x| x.name == name) {
             let x = &c.captures[i];
-            return Some((CaptureSource::Capture(i as u32), x.ty, x.boxed, x.mutable));
+            let ty = if !x.boxed {
+                c.narrow
+                    .get(&crate::narrow::NKey::Capture(i as u32))
+                    .copied()
+                    .unwrap_or(x.ty)
+            } else {
+                x.ty
+            };
+            return Some((CaptureSource::Capture(i as u32), ty, x.boxed, x.mutable));
         }
         if level == 0 {
             return None;
@@ -481,15 +499,21 @@ impl Checker<'_> {
         ))
     }
 
-    /// Reads a captured variable.
-    pub(crate) fn read_capture(&self, ctx: &FnCtx, index: u32, span: Span) -> hir::Expr {
+    /// Reads a captured variable (applying any local narrowing inside the closure).
+    pub(crate) fn read_capture(&mut self, ctx: &FnCtx, index: u32, span: Span) -> hir::Expr {
         let c = &ctx.captures[index as usize];
         let place = if c.boxed {
             Place::CaptureBox(index)
         } else {
             Place::Capture(index)
         };
-        mk(ExprKind::Load(place), c.ty, span)
+        let e = mk(ExprKind::Load(place), c.ty, span);
+        if !c.boxed {
+            if let Some(t) = self.narrowed(ctx, &crate::narrow::NKey::Capture(index)) {
+                return self.narrow_expr(e, t);
+            }
+        }
+        e
     }
 
     /// The place of a captured variable for assignment.
@@ -728,6 +752,17 @@ impl Checker<'_> {
                 None
             };
             child.self_name = self_name.clone();
+            // Inherit narrowing facts for immutable (`const`) globals.
+            for (k, &v) in &ctx.narrow {
+                if let crate::narrow::NKey::Global(g) = k {
+                    let is_const = self.module_scope.values().any(|b| {
+                        matches!(b, Binding::Global { id, mutable: false } if id == g)
+                    });
+                    if is_const {
+                        child.narrow.insert(k.clone(), v);
+                    }
+                }
+            }
             // Local 0 is the closure object itself; its type is fixed below.
             child.add_local("<closure>", Ty::Error);
             let mut params = vec![LocalId(0)];
@@ -924,14 +959,18 @@ impl Checker<'_> {
                     if c.boxed {
                         mk(ExprKind::BoxOf(l), c.ty, spec.span)
                     } else {
-                        mk(ExprKind::Load(Place::Local(l)), c.ty, spec.span)
+                        let declared = ctx.locals[l.0 as usize].ty;
+                        let load = mk(ExprKind::Load(Place::Local(l)), declared, spec.span);
+                        self.narrow_expr(load, c.ty)
                     }
                 }
                 CaptureSource::Capture(i) => {
                     if c.boxed {
                         mk(ExprKind::CaptureBoxOf(i), c.ty, spec.span)
                     } else {
-                        mk(ExprKind::Load(Place::Capture(i)), c.ty, spec.span)
+                        let declared = ctx.captures[i as usize].ty;
+                        let load = mk(ExprKind::Load(Place::Capture(i)), declared, spec.span);
+                        self.narrow_expr(load, c.ty)
                     }
                 }
             });
