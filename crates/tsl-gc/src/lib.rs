@@ -1194,31 +1194,37 @@ impl Marker<'_> {
         match &self.heap.types[header.type_id as usize] {
             Trace::Leaf => 1,
             Trace::Fields(offsets) => {
-                let offsets: *const [u32] = &**offsets;
-                // SAFETY: the type table is not modified while marking.
-                let slice = unsafe { &*offsets };
-                for &off in slice {
+                // Use raw pointer + length rather than holding `&[u32]` across
+                // `&mut self` calls to `self.mark` (Stacked Borrows soundness).
+                let ptr = offsets.as_ptr();
+                let len = offsets.len();
+                for i in 0..len {
+                    // SAFETY: `self.heap.types` entries are immutable once
+                    // registered, and `i < len`.
+                    let off = unsafe { ptr.add(i).read() };
                     // SAFETY: the type says a pointer lives here.
                     let v = unsafe { (base.add(off as usize) as *const u64).read() };
                     self.mark(v);
                 }
-                1 + slice.len() / SLOTS_PER_WORK
+                1 + len / SLOTS_PER_WORK
             }
             Trace::Slots { .. } | Trace::CompressedSlots { .. } => {
                 self.scan_array_chunk(obj, 0, chunked)
             }
             Trace::CompressedFields(offsets) => {
                 let anchor = base as u64;
-                let offsets: *const [u32] = &**offsets;
-                // SAFETY: the type table is not modified while marking.
-                let slice = unsafe { &*offsets };
-                for &off in slice {
-                    // SAFETY: the type says a 32-bit compressed pointer
-                    // lives here.
+                let ptr = offsets.as_ptr();
+                let len = offsets.len();
+                for i in 0..len {
+                    // SAFETY: `self.heap.types` entries are immutable once
+                    // registered, and `i < len`.
+                    let off = unsafe { ptr.add(i).read() };
+                    // SAFETY: the type says a 32-bit compressed pointer lives
+                    // here.
                     let c = unsafe { (base.add(off as usize) as *const u32).read() };
                     self.mark(decompress_ptr(anchor, c));
                 }
-                1 + slice.len() / SLOTS_PER_WORK
+                1 + len / SLOTS_PER_WORK
             }
         }
     }

@@ -221,7 +221,11 @@ impl Checker<'_> {
                         let Some(el) = el else { continue };
                         let item = index(src, number(i, span), span);
                         let value = match &el.default {
-                            Some(d) => or_default(item, d),
+                            Some(d) => {
+                                let v = self.check_expr(ctx, &item, None);
+                                let tmp = self.bind_temp(ctx, v, out);
+                                or_default(tmp, d)
+                            }
                             None => item,
                         };
                         self.destructure_part(ctx, mode, &el.pattern, &value, out);
