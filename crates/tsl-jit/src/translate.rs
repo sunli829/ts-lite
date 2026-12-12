@@ -119,6 +119,11 @@ struct Ctx<'a, 'b> {
     /// safepoint in the current block (guaranteed non-black; write barriers
     /// on stores into them can be skipped).
     fresh_objs: HashSet<mir::Var>,
+    /// Index of the MIR block currently being translated.
+    cur_block: usize,
+    /// Loop-invariant array buffer pointers hoisted into preheader variables:
+    /// `(block_index, array_var) -> Cranelift Variable holding `arr.buffer``.
+    hoisted_buf: HashMap<(usize, mir::Var), Variable>,
 }
 
 impl Ctx<'_, '_> {
@@ -163,6 +168,71 @@ impl Ctx<'_, '_> {
             self.known_const.get(&v),
             Some(Const::Null | Const::Undefined)
         )
+    }
+
+    /// Allocates a closure object inline from its size-class allocation run,
+    /// falling back to [`Helper::NewClosure`] when the run is exhausted.
+    fn new_closure(&mut self, func: mir::FuncId, captures: &[mir::Var]) -> Value {
+        let ctx = self.ctx;
+        let size = 8 + 8 * captures.len();
+        let Some(class) = (self.h.inline_alloc)
+            .then(|| tsl_gc::class_of(size))
+            .flatten()
+        else {
+            let addr = self.raw_array(captures);
+            let k = self.i32c(func.0 as i64);
+            let n = self.i32c(captures.len() as i64);
+            return self.rt1(Helper::NewClosure, &[ctx, k, addr, n]);
+        };
+        let scan = self.h.closure_scan[func.0 as usize];
+        let slot_size = tsl_gc::CLASS_SIZES[class] as i64;
+        let off = (tsl_gc::run_index(class, scan) * size_of::<tsl_gc::Run>()) as i32;
+        let runs = self
+            .b
+            .ins()
+            .load(types::I64, mem(), ctx, ctx_offset::ALLOC_RUNS);
+        let next = self.b.ins().load(types::I64, mem(), runs, off);
+        let end = self.b.ins().load(types::I64, mem(), runs, off + 8);
+        let bumped = self.b.ins().iadd_imm_s(next, slot_size);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, bumped, end);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I64);
+        self.b.ins().brif(fits, fast, NO_ARGS, slow, NO_ARGS);
+
+        self.b.switch_to_block(fast);
+        self.b.ins().store(mem(), bumped, runs, off);
+        let ct_ptr = self
+            .b
+            .ins()
+            .load(types::I64, mem(), ctx, ctx_offset::CLOSURE_TYPES);
+        let ty = self
+            .b
+            .ins()
+            .load(types::I32, mem(), ct_ptr, (func.0 * 4) as i32);
+        let fid = self.i32c(func.0 as i64);
+        self.b.ins().store(mem(), ty, next, 0);
+        self.b.ins().store(mem(), fid, next, AUX);
+        for (k, v) in captures.iter().enumerate() {
+            let raw = self.get_raw(*v);
+            self.b.ins().store(mem(), raw, next, (8 + 8 * k) as i32);
+        }
+        self.b.ins().jump(join, &[BlockArg::Value(next)]);
+
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        let addr = self.raw_array(captures);
+        let k = self.i32c(func.0 as i64);
+        let n = self.i32c(captures.len() as i64);
+        let o = self.rt1(Helper::NewClosure, &[ctx, k, addr, n]);
+        self.b.ins().jump(join, &[BlockArg::Value(o)]);
+
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
     }
 
     /// Allocates a 16-byte closure box inline from the class-0 allocation run,
@@ -266,8 +336,10 @@ impl Ctx<'_, '_> {
 
     /// A new zeroed object of class `class`: bumps the allocation run of
     /// its size class, or calls the runtime when the run is used up (which
-    /// also collects when needed).
-    fn new_object(&mut self, class: u32) -> Value {
+    /// also collects when needed). Words whose bit is set in `skip_zero`
+    /// (`bit k` = 8-byte word at offset `8 + 8 * k`) are guaranteed to be
+    /// completely overwritten before any read or safepoint.
+    fn new_object(&mut self, class: u32, skip_zero: u32) -> Value {
         let ctx = self.ctx;
         let (size, scan) = self.h.classes[class as usize];
         let size_class = tsl_gc::class_of(size as usize);
@@ -302,11 +374,16 @@ impl Ctx<'_, '_> {
             .load(types::I32, mem(), ctx, ctx_offset::FIRST_CLASS);
         let tid = self.b.ins().iadd_imm_s(first, class as i64);
         let tid = self.b.ins().uextend(types::I64, tid);
-        // Header: type id, then `aux` = 0; then zeroed fields.
+        // Header: type id, then `aux` = 0; then zeroed fields (skipping words
+        // immediately overwritten by constructor field stores).
         self.b.ins().store(mem(), tid, next, 0);
-        let zero = self.b.ins().iconst(types::I64, 0);
-        for at in (8..size.div_ceil(8) * 8).step_by(8) {
-            self.b.ins().store(mem(), zero, next, at as i32);
+        let mut zero = None;
+        for (k, at) in (8..size.div_ceil(8) * 8).step_by(8).enumerate() {
+            if k < 32 && (skip_zero & (1u32 << k)) != 0 {
+                continue;
+            }
+            let z = *zero.get_or_insert_with(|| self.b.ins().iconst(types::I64, 0));
+            self.b.ins().store(mem(), z, next, at as i32);
         }
         self.b.ins().jump(join, &[BlockArg::Value(next)]);
 
@@ -320,10 +397,10 @@ impl Ctx<'_, '_> {
         self.b.block_params(join)[0]
     }
 
-    /// The address of the value slot of a dynamic object `o` whose shape
-    /// is the one cached at inline cache `ic`; branches to `slow`
+    /// The buffer object and address of the value slot of a dynamic object `o`
+    /// whose shape is the one cached at inline cache `ic`; branches to `slow`
     /// otherwise (`null`, other objects, other shapes).
-    fn dyn_slot_addr(&mut self, o: Value, ic: u32, slow: ir::Block) -> Value {
+    fn dyn_slot_addr(&mut self, o: Value, ic: u32, slow: ir::Block) -> (Value, Value) {
         let ctx = self.ctx;
         let obj = self.b.create_block();
         let dynamic = self.b.create_block();
@@ -364,7 +441,7 @@ impl Ctx<'_, '_> {
         };
         let byte = self.b.ins().ishl_imm_u(wide, shift);
         let at = self.b.ins().iadd(buf, byte);
-        self.b.ins().iadd_imm_s(at, 8)
+        (buf, self.b.ins().iadd_imm_s(at, 8))
     }
 
     /// The class index of object `obj` (clamped to 0) and whether it is a
@@ -589,11 +666,24 @@ impl Ctx<'_, '_> {
         self.b.inst_results(call)[0]
     }
 
-    /// Calls a runtime helper; returns its result, if any.
-    /// The write barrier for a reference `v` about to be stored into a
-    /// heap object: shaded while the collector marks incrementally (one
-    /// load and a predicted branch otherwise).
-    fn barrier(&mut self, v: Value) {
+    /// Write barrier for storing reference `v` into heap object `container`:
+    /// 1. Marks `container`'s page dirty in its `ArenaHeader` (remembered set
+    ///    for generational sticky-mark minor GC; branchless, 5 instructions).
+    /// 2. Shades `v` while an incremental major marking cycle is active.
+    fn barrier(&mut self, container: Value, v: Value) {
+        let mask = self
+            .b
+            .ins()
+            .iconst(types::I64, !(tsl_gc::ARENA_SIZE as i64 - 1));
+        let arena = self.b.ins().band(container, mask);
+        let off = self.b.ins().isub(container, arena);
+        let page = self.b.ins().ushr_imm_u(off, 13); // PAGE_SIZE == 8192
+        let dirty_addr = self.b.ins().iadd(arena, page);
+        let one = self.b.ins().iconst(types::I8, 1);
+        self.b
+            .ins()
+            .store(mem(), one, dirty_addr, tsl_gc::ARENA_DIRTY_OFFSET as i32);
+
         let marking = self
             .b
             .ins()
@@ -729,13 +819,39 @@ impl Ctx<'_, '_> {
         }
     }
 
-    /// Address of element `index` (an `I32` known to be in bounds), minus
-    /// the buffer header.
-    fn elem_addr(&mut self, arr: Value, index: Value, elem: ElemKind) -> Value {
+    /// Buffer object and address of element `index` (an `I32` known to be in
+    /// bounds), minus the buffer header, reusing a loop-hoisted buffer pointer
+    /// when available.
+    fn elem_addr_for(
+        &mut self,
+        arr_var: mir::Var,
+        arr: Value,
+        index: Value,
+        elem: ElemKind,
+    ) -> (Value, Value) {
+        let buf = if let Some(&v) = self.hoisted_buf.get(&(self.cur_block, arr_var)) {
+            self.b.use_var(v)
+        } else {
+            self.b.ins().load(types::I64, mem(), arr, BODY)
+        };
+        let wide = self.b.ins().uextend(types::I64, index);
+        let off = match elem.size() {
+            1 => wide,
+            s => self.b.ins().imul_imm_u(wide, s as i64),
+        };
+        (buf, self.b.ins().iadd(buf, off))
+    }
+
+    /// Buffer object and address of element `index` (an `I32` known to be in
+    /// bounds), minus the buffer header.
+    fn elem_addr(&mut self, arr: Value, index: Value, elem: ElemKind) -> (Value, Value) {
         let buf = self.b.ins().load(types::I64, mem(), arr, BODY);
         let wide = self.b.ins().uextend(types::I64, index);
-        let off = self.b.ins().imul_imm_u(wide, elem.size() as i64);
-        self.b.ins().iadd(buf, off)
+        let off = match elem.size() {
+            1 => wide,
+            s => self.b.ins().imul_imm_u(wide, s as i64),
+        };
+        (buf, self.b.ins().iadd(buf, off))
     }
 
     /// `a === b` on strings (an `I8`): decided inline when they are the
@@ -858,9 +974,11 @@ pub(crate) fn function(
     }
     let leaf = !helpers.limits && is_leaf(f);
     // References live across a call during which the collector may run get
-    // a place in the root slot (leaf functions have no such calls).
+    // a place in the root slot (leaf/no-GC functions have no such calls).
     let live = (!leaf && f.vars.iter().any(|t| t.is_ref())).then(|| tsl_mir::live::liveness(f));
-    let rooted = live.as_ref().map(|l| rooted_vars(f, l));
+    let rooted = live
+        .as_ref()
+        .map(|l| rooted_vars(f, l, ids, &helpers.no_gc));
     let mut n_refs = 0u32;
     let offsets: Vec<Option<u32>> = f
         .vars
@@ -893,6 +1011,7 @@ pub(crate) fn function(
         (slot, offsets)
     });
     let live = live.filter(|_| roots.is_some());
+    let (hoist_at_pre, hoisted_buf) = plan_loop_buf_hoisting(f, &mut b);
     let blocks: Vec<ir::Block> = f.blocks.iter().map(|_| b.create_block()).collect();
     let bail = b.create_block();
     b.set_cold_block(bail);
@@ -911,6 +1030,8 @@ pub(crate) fn function(
         live_across: None,
         known_const: HashMap::new(),
         fresh_objs: HashSet::new(),
+        cur_block: 0,
+        hoisted_buf,
     };
 
     // Stack overflow checks (a leaf's frame and the helpers it may call to
@@ -928,6 +1049,7 @@ pub(crate) fn function(
 
     for (bi, block) in f.blocks.iter().enumerate() {
         c.b.switch_to_block(c.blocks[bi]);
+        c.cur_block = bi;
         c.known_const.clear();
         c.fresh_objs.clear();
         c.err = match block.handler {
@@ -948,9 +1070,16 @@ pub(crate) fn function(
                 }
                 s
             });
-            translate_inst(&mut c, inst);
+            translate_inst(&mut c, block, i, inst);
         }
         c.live_across = live.as_ref().map(|l| l.live_out[bi].clone());
+        if let Some(entries) = hoist_at_pre.get(&bi) {
+            for &(arr_var, buf_var) in entries {
+                let a = c.get(arr_var);
+                let buf = c.b.ins().load(types::I64, mem(), a, BODY);
+                c.b.def_var(buf_var, buf);
+            }
+        }
         match &block.term {
             Terminator::Jump(t) => {
                 if (t.0 as usize) <= bi {
@@ -1048,7 +1177,7 @@ pub(crate) fn function(
     c.b.finalize(config);
 }
 
-fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
+fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst: &Inst) {
     let ctx = c.ctx;
     match inst {
         Inst::Const { dst, value } => {
@@ -1149,7 +1278,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let a = c.get(args[0]);
             let v = c.get_raw(args[1]);
             if !c.is_nullish_const(args[1]) {
-                c.barrier(v);
+                c.barrier(a, v);
             }
             c.b.ins().store(mem(), v, a, 24);
             if let Some(d) = dst {
@@ -1262,9 +1391,11 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             for a in args {
                 vals.push(c.get(*a));
             }
-            let spilled = c.spill_roots();
             let call = c.b.ins().call(fref, &vals);
-            c.stack_map(call, &spilled);
+            if !c.h.no_gc[func.0 as usize] {
+                let spilled = c.spill_roots();
+                c.stack_map(call, &spilled);
+            }
             let result = c.b.inst_results(call).first().copied();
             if !c.h.no_fail[func.0 as usize] {
                 c.check_pending();
@@ -1392,7 +1523,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
                 let wide = c.b.ins().sextend(types::I64, i);
                 c.fail_call(oob, Helper::ArrayIndexFail, &[ctx, a, wide]);
             }
-            let addr = c.elem_addr(a, i, *elem);
+            let (_, addr) = c.elem_addr_for(*array, a, i, *elem);
             let v = c.load_elem(*elem, addr, BODY);
             c.set(*dst, v);
         }
@@ -1408,10 +1539,10 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let v = c.get(*value);
             let need_barrier = elem.is_ref() && !c.is_nullish_const(*value);
             if !*checked {
+                let (buf, addr) = c.elem_addr_for(*array, a, i, *elem);
                 if need_barrier {
-                    c.barrier(v);
+                    c.barrier(buf, v);
                 }
-                let addr = c.elem_addr(a, i, *elem);
                 c.store_elem(*elem, v, addr, BODY);
             } else {
                 let oob = c.out_of_bounds(a, i);
@@ -1420,10 +1551,10 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
                 let join = c.b.create_block();
                 c.b.ins().brif(oob, slow, NO_ARGS, fast, NO_ARGS);
                 c.b.switch_to_block(fast);
+                let (buf, addr) = c.elem_addr(a, i, *elem);
                 if need_barrier {
-                    c.barrier(v);
+                    c.barrier(buf, v);
                 }
-                let addr = c.elem_addr(a, i, *elem);
                 c.store_elem(*elem, v, addr, BODY);
                 c.b.ins().jump(join, NO_ARGS);
                 c.b.set_cold_block(slow);
@@ -1456,10 +1587,10 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let new_len = c.b.append_block_param(join, types::I32);
             c.b.ins().brif(room, fast, NO_ARGS, slow, NO_ARGS);
             c.b.switch_to_block(fast);
+            let (buf, addr) = c.elem_addr(a, len, *elem);
             if need_barrier {
-                c.barrier(v);
+                c.barrier(buf, v);
             }
-            let addr = c.elem_addr(a, len, *elem);
             c.store_elem(*elem, v, addr, BODY);
             let next = c.b.ins().iadd_imm_u(len, 1);
             c.b.ins().store(mem(), next, a, AUX);
@@ -1481,7 +1612,8 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             c.set_raw(*dst, raw);
         }
         Inst::NewObject { dst, class } => {
-            let o = c.new_object(*class);
+            let skip_zero = new_object_skip_zero(c, block, inst_idx, *dst, *class);
+            let o = c.new_object(*class, skip_zero);
             c.set(*dst, o);
         }
         Inst::FieldGet {
@@ -1508,7 +1640,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let o = c.get(*object);
             let v = c.get(*value);
             if elem.is_ref() && !c.is_nullish_const(*value) && !c.fresh_objs.contains(object) {
-                c.barrier(v);
+                c.barrier(o, v);
             }
             c.store_elem(*elem, v, o, *offset as i32);
         }
@@ -1559,7 +1691,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let raw = c.get_raw(*value);
             if matches!(c.ty(*value), mir::MTy::Ref | mir::MTy::Str) && !c.is_nullish_const(*value)
             {
-                c.barrier(raw);
+                c.barrier(b, raw);
             }
             c.b.ins().store(mem(), raw, b, BODY);
         }
@@ -1672,7 +1804,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             c.b.append_block_param(join, types::I64);
             let slow = c.b.create_block();
             // A dynamic object of the shape cached at this site.
-            let at = c.dyn_slot_addr(o, *ic, slow);
+            let (_, at) = c.dyn_slot_addr(o, *ic, slow);
             let v = c.load_elem(ElemKind::NullableRef, at, 0);
             c.b.ins().jump(join, &[BlockArg::Value(v)]);
             c.b.switch_to_block(slow);
@@ -1711,8 +1843,8 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let join = c.b.create_block();
             let slow = c.b.create_block();
             // An existing property of a dynamic object of the cached shape.
-            let at = c.dyn_slot_addr(o, *ic, slow);
-            c.barrier(v);
+            let (buf, at) = c.dyn_slot_addr(o, *ic, slow);
+            c.barrier(buf, v);
             c.store_elem(ElemKind::NullableRef, v, at, 0);
             c.b.ins().jump(join, NO_ARGS);
             c.b.switch_to_block(slow);
@@ -1953,16 +2085,22 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             func,
             captures,
         } => {
-            let addr = c.raw_array(captures);
-            let k = c.i32c(func.0 as i64);
-            let n = c.i32c(captures.len() as i64);
-            let o = c.rt1(Helper::NewClosure, &[ctx, k, addr, n]);
+            let o = c.new_closure(*func, captures);
             c.set(*dst, o);
         }
         Inst::CaptureGet { dst, env, index } => {
             let e = c.get(*env);
             let raw = c.b.ins().load(types::I64, mem(), e, (8 + 8 * index) as i32);
             c.set_raw(*dst, raw);
+        }
+        Inst::CaptureSet { env, index, value } => {
+            let e = c.get(*env);
+            let raw = c.get_raw(*value);
+            if matches!(c.ty(*value), mir::MTy::Ref | mir::MTy::Str) && !c.is_nullish_const(*value)
+            {
+                c.barrier(e, raw);
+            }
+            c.b.ins().store(mem(), raw, e, (8 + 8 * index) as i32);
         }
     }
     if !matches!(inst, Inst::Const { .. } | Inst::Copy { .. }) {
@@ -1986,7 +2124,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             }
         }
         other => {
-            if may_collect(c.f, other) {
+            if may_collect_inst(c.f, other, c.ids, &c.h.no_gc) {
                 c.fresh_objs.clear();
             } else if let Some(d) = other.def() {
                 c.fresh_objs.remove(&d);
@@ -2249,15 +2387,221 @@ pub(crate) fn trampoline(
     b.finalize(module.target_config());
 }
 
+/// Identifies simple single-entry loops whose blocks never reallocate any array
+/// buffer and plans preheader hoisting of `arr.buffer` into a Cranelift
+/// `Variable`, avoiding repeated reloads across in-loop element stores.
+#[allow(clippy::type_complexity)]
+fn plan_loop_buf_hoisting(
+    f: &mir::Function,
+    b: &mut FunctionBuilder<'_>,
+) -> (
+    HashMap<usize, Vec<(mir::Var, Variable)>>,
+    HashMap<(usize, mir::Var), Variable>,
+) {
+    let n = f.blocks.len();
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, blk) in f.blocks.iter().enumerate() {
+        match blk.term {
+            Terminator::Jump(t) => preds[t.0 as usize].push(bi),
+            Terminator::Branch { then, else_, .. } => {
+                preds[then.0 as usize].push(bi);
+                preds[else_.0 as usize].push(bi);
+            }
+            _ => {}
+        }
+    }
+
+    let mut hoist_at_pre: HashMap<usize, Vec<(mir::Var, Variable)>> = HashMap::new();
+    let mut hoisted_buf: HashMap<(usize, mir::Var), Variable> = HashMap::new();
+
+    for head in 0..n {
+        if preds[head].len() != 2 {
+            continue;
+        }
+        let Terminator::Branch { then, else_, .. } = f.blocks[head].term else {
+            continue;
+        };
+        let body = then.0 as usize;
+        if body == head || body == else_.0 as usize || preds[body].as_slice() != [head] {
+            continue;
+        }
+        let Terminator::Jump(cont_id) = f.blocks[body].term else {
+            continue;
+        };
+        let cont = cont_id.0 as usize;
+        if cont == head || cont == body || preds[cont].as_slice() != [body] {
+            continue;
+        }
+        if f.blocks[cont].term != Terminator::Jump(mir::BlockId(head as u32)) {
+            continue;
+        }
+        let pre = if preds[head][0] == cont {
+            preds[head][1]
+        } else if preds[head][1] == cont {
+            preds[head][0]
+        } else {
+            continue;
+        };
+        if pre == head
+            || pre == body
+            || pre == cont
+            || f.blocks[pre].term != Terminator::Jump(mir::BlockId(head as u32))
+        {
+            continue;
+        }
+        let loop_blocks = [head, body, cont];
+        // Loop must not contain any instruction that can reallocate an array buffer.
+        let mut safe = true;
+        let mut arrays = Vec::new();
+        for &bi in &loop_blocks {
+            for inst in &f.blocks[bi].insts {
+                match *inst {
+                    Inst::ArrayGet { array, .. }
+                    | Inst::ArraySet {
+                        array,
+                        checked: false,
+                        ..
+                    } => {
+                        if !arrays.contains(&array) {
+                            arrays.push(array);
+                        }
+                    }
+                    Inst::ArraySet { checked: true, .. }
+                    | Inst::ArrayPush { .. }
+                    | Inst::ArrayPop { .. }
+                    | Inst::Call { .. }
+                    | Inst::CallVirtual { .. }
+                    | Inst::CallIface { .. }
+                    | Inst::CallClosure { .. }
+                    | Inst::CallHost { .. }
+                    | Inst::DynCall { .. } => {
+                        safe = false;
+                        break;
+                    }
+                    Inst::Intrinsic { .. } if may_collect(f, inst) => {
+                        safe = false;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !safe {
+                break;
+            }
+        }
+        if !safe || arrays.is_empty() {
+            continue;
+        }
+        // Only hoist arrays that are never reassigned within the loop.
+        arrays.retain(|&arr| {
+            !loop_blocks.iter().any(|&bi| {
+                f.blocks[bi]
+                    .insts
+                    .iter()
+                    .any(|inst| inst.def() == Some(arr))
+            })
+        });
+        for arr in arrays {
+            let var = b.declare_var(types::I64);
+            hoist_at_pre.entry(pre).or_default().push((arr, var));
+            for &bi in &loop_blocks {
+                hoisted_buf.insert((bi, arr), var);
+            }
+        }
+    }
+
+    (hoist_at_pre, hoisted_buf)
+}
+
+/// Computes which 8-byte words (`bit k` = `[8 + 8*k .. 16 + 8*k)`) of a freshly
+/// allocated object are completely overwritten by `FieldSet` instructions in the
+/// same block before any read, safepoint, or potentially failing instruction.
+fn new_object_skip_zero(
+    c: &Ctx<'_, '_>,
+    block: &mir::Block,
+    inst_idx: usize,
+    dst: mir::Var,
+    class: u32,
+) -> u32 {
+    if block.handler.is_some() {
+        return 0;
+    }
+    let (size, _) = c.h.classes[class as usize];
+    if size <= 8 || size > 256 {
+        return 0;
+    }
+    let mut aliases = vec![dst];
+    let mut written_bytes = [0u8; 32];
+    for inst in &block.insts[inst_idx + 1..] {
+        if may_collect_inst(c.f, inst, c.ids, &c.h.no_gc) {
+            break;
+        }
+        match inst {
+            Inst::Copy { dst: d, src } => {
+                if aliases.contains(src) {
+                    if !aliases.contains(d) {
+                        aliases.push(*d);
+                    }
+                } else {
+                    aliases.retain(|a| a != d);
+                }
+            }
+            Inst::FieldSet {
+                object,
+                offset,
+                value,
+                elem,
+            } if aliases.contains(object) && !aliases.contains(value) => {
+                let start = *offset as usize;
+                let end = start + elem.size() as usize;
+                for b in start..end {
+                    if b >= 8 {
+                        let rel = b - 8;
+                        let w = rel >> 3;
+                        if w < 32 {
+                            written_bytes[w] |= 1u8 << (rel & 7);
+                        }
+                    }
+                }
+            }
+            other => {
+                if !is_no_fail_inst(c.f, other) {
+                    break;
+                }
+                let mut uses_alias = false;
+                other.uses(|v| uses_alias |= aliases.contains(&v));
+                if uses_alias {
+                    break;
+                }
+                if let Some(d) = other.def() {
+                    aliases.retain(|a| a != &d);
+                }
+            }
+        }
+    }
+    let mut mask = 0u32;
+    for (k, &bm) in written_bytes.iter().enumerate() {
+        if bm == 0xFF {
+            mask |= 1u32 << k;
+        }
+    }
+    mask
+}
+
 /// The variables live across an instruction during which the collector
 /// may run, or into an exception handler (whose error object is allocated).
-fn rooted_vars(f: &mir::Function, live: &tsl_mir::live::Liveness) -> Vec<bool> {
+fn rooted_vars(
+    f: &mir::Function,
+    live: &tsl_mir::live::Liveness,
+    ids: &HashMap<u32, FuncId>,
+    no_gc: &[bool],
+) -> Vec<bool> {
     let mut rooted = vec![false; f.vars.len()];
     for (bi, block) in f.blocks.iter().enumerate() {
         let after =
             tsl_mir::live::live_after(block, &live.live_out[bi], live.handler_live[bi].as_ref());
         for (i, inst) in block.insts.iter().enumerate() {
-            if may_collect(f, inst) {
+            if may_collect_inst(f, inst, ids, no_gc) {
                 let def = inst.def();
                 for v in after[i].iter() {
                     if Some(v) != def {
@@ -2278,6 +2622,93 @@ fn rooted_vars(f: &mir::Function, live: &tsl_mir::live::Liveness) -> Vec<bool> {
         }
     }
     rooted
+}
+
+/// Computes which functions (and everything they directly call) can never
+/// allocate or trigger garbage collection.
+pub(crate) fn compute_no_gc(prog: &mir::Program, limits: bool) -> Vec<bool> {
+    let n = prog.funcs.len();
+    if limits {
+        return vec![false; n];
+    }
+    let mut no_gc = vec![true; n];
+    loop {
+        let mut changed = false;
+        for (fi, f) in prog.funcs.iter().enumerate() {
+            if !no_gc[fi] {
+                continue;
+            }
+            let ok = f.blocks.iter().all(|b| {
+                b.handler.is_none()
+                    && !matches!(b.term, Terminator::Throw(_))
+                    && b.insts.iter().all(|inst| match inst {
+                        Inst::Call { func, .. } => no_gc[func.0 as usize],
+                        _ => !may_collect(f, inst),
+                    })
+            });
+            if !ok {
+                no_gc[fi] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    no_gc
+}
+
+fn may_collect_inst(
+    f: &mir::Function,
+    inst: &Inst,
+    ids: &HashMap<u32, FuncId>,
+    no_gc: &[bool],
+) -> bool {
+    match inst {
+        Inst::Call { func, .. } if ids.contains_key(&func.0) && no_gc[func.0 as usize] => false,
+        _ => may_collect(f, inst),
+    }
+}
+
+fn is_no_fail_inst(f: &mir::Function, inst: &Inst) -> bool {
+    match inst {
+        Inst::Const { .. }
+        | Inst::Copy { .. }
+        | Inst::Unary { .. }
+        | Inst::Math { .. }
+        | Inst::Compare { .. }
+        | Inst::GlobalGet { .. }
+        | Inst::GlobalSet { .. }
+        | Inst::StrLen { .. }
+        | Inst::StrCodeUnit { .. }
+        | Inst::ArrayLen { .. }
+        | Inst::ArrayGet { checked: false, .. }
+        | Inst::ArraySet { checked: false, .. }
+        | Inst::FieldSet { .. }
+        | Inst::BoxGet { .. }
+        | Inst::BoxSet { .. }
+        | Inst::CaptureGet { .. }
+        | Inst::CaptureSet { .. }
+        | Inst::TypeTest {
+            test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,
+            ..
+        } => true,
+        Inst::Intrinsic {
+            op:
+                mir::Intrinsic::HashStr
+                | mir::Intrinsic::HashRef
+                | mir::Intrinsic::ParseInt
+                | mir::Intrinsic::ArrayExtra
+                | mir::Intrinsic::ArraySetExtra,
+            ..
+        } => true,
+        Inst::FieldGet { elem, .. } => *elem != ElemKind::Ref,
+        Inst::Binary { op, ty, .. } => {
+            !matches!(op, BinOp::Div | BinOp::Rem) || matches!(ty, MTy::F64 | MTy::F32)
+        }
+        Inst::Convert { dst, .. } => !f.vars[dst.0 as usize].is_ref(),
+        _ => false,
+    }
 }
 
 /// Whether the collector may run during a call of helper `h` (it may
@@ -2321,6 +2752,7 @@ pub(crate) fn is_no_fail(f: &mir::Function) -> bool {
                 | Inst::BoxGet { .. }
                 | Inst::BoxSet { .. }
                 | Inst::CaptureGet { .. }
+                | Inst::CaptureSet { .. }
                 | Inst::TypeTest {
                     test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,
                     ..
@@ -2349,9 +2781,11 @@ pub(crate) fn is_no_fail(f: &mir::Function) -> bool {
 /// stack check. Errors it raises (bounds, `null`) may allocate, so it must
 /// not catch them.
 fn is_leaf(f: &mir::Function) -> bool {
-    f.blocks
-        .iter()
-        .all(|b| b.handler.is_none() && b.insts.iter().all(|i| !may_collect(f, i)))
+    f.blocks.iter().all(|b| {
+        b.handler.is_none()
+            && !matches!(b.term, Terminator::Throw(_))
+            && b.insts.iter().all(|i| !may_collect(f, i))
+    })
 }
 
 /// Whether the collector may run during `inst` (it calls or allocates).
@@ -2375,6 +2809,7 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
         | Inst::BoxGet { .. }
         | Inst::BoxSet { .. }
         | Inst::CaptureGet { .. }
+        | Inst::CaptureSet { .. }
         | Inst::CheckNonNull { .. }
         | Inst::TypeTest {
             test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,

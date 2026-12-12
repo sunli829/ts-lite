@@ -88,6 +88,9 @@ pub struct VmCtx {
     pub segs_cap: u32,
     /// The heap's shared one-unit strings ([`crate::Heap::unit_strings_ptr`]).
     pub unit_strings: *const u64,
+    /// GC type id of each closure function (indexed by MIR function index; 0 if
+    /// not a closure), used by inline `NewClosure` allocation.
+    pub closure_types: *const u32,
 }
 
 impl Default for VmCtx {
@@ -127,6 +130,7 @@ impl Default for VmCtx {
             segs_top: 0,
             segs_cap: 0,
             unit_strings: std::ptr::null(),
+            closure_types: std::ptr::null(),
         }
     }
 }
@@ -161,6 +165,7 @@ pub mod ctx_offset {
     pub const PRIM_BOX: i32 = 164;
     pub const EXIT_FP: i32 = 168;
     pub const UNIT_STRINGS: i32 = 192;
+    pub const CLOSURE_TYPES: i32 = 200;
 
     use std::mem::offset_of;
 
@@ -194,6 +199,7 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, prim_box) == PRIM_BOX as usize);
         assert!(offset_of!(VmCtx, exit_fp) == EXIT_FP as usize);
         assert!(offset_of!(VmCtx, unit_strings) == UNIT_STRINGS as usize);
+        assert!(offset_of!(VmCtx, closure_types) == CLOSURE_TYPES as usize);
     };
 }
 

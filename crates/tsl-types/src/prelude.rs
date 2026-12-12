@@ -58,6 +58,7 @@ pub(crate) enum IntrinsicFn {
     ToExecArray,
     ToMatchArray,
     ToIndicesArray,
+    ArrayReserve,
 }
 
 impl IntrinsicFn {
@@ -76,6 +77,7 @@ impl IntrinsicFn {
             "__toExecArray" => Some(Self::ToExecArray),
             "__toMatchArray" => Some(Self::ToMatchArray),
             "__toIndicesArray" => Some(Self::ToIndicesArray),
+            "__arrayReserve" => Some(Self::ArrayReserve),
             _ => None,
         }
     }
@@ -480,6 +482,19 @@ impl Checker<'_> {
                         args: Vec::new(),
                     },
                     Ty::F64,
+                    span,
+                )
+            }
+            IntrinsicFn::ArrayReserve => {
+                let a = self.check_expr(ctx, &args[0], None);
+                let n = self.check_expr(ctx, &args[1], Some(Ty::F64));
+                let n = self.coerce(n, Ty::F64);
+                mk(
+                    ExprKind::Intrinsic {
+                        op: Intrinsic::ArrayReserve,
+                        args: vec![a, n],
+                    },
+                    Ty::Void,
                     span,
                 )
             }

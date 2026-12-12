@@ -722,6 +722,13 @@ impl Heap {
                 }
                 I::RegexNames => self.regex_names(f(a[0]))?,
                 I::RegexReplace => self.regex_replace(f(a[0]), a[1], a[2], f(a[3]))?,
+                I::ArrayReserve => {
+                    let cap = f(a[1]);
+                    if cap.is_finite() && cap > 0.0 && cap <= u32::MAX as f64 {
+                        self.array_reserve(a[0], cap as u32);
+                    }
+                    0
+                }
                 I::ArrayExtra => self.array_extra(a[0]),
                 I::ArraySetExtra => {
                     self.set_array_extra(a[0], a[1]);

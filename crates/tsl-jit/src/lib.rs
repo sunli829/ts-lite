@@ -57,6 +57,8 @@ pub(crate) struct Helpers {
     pub inline_alloc: bool,
     /// Size and "has reference fields" of each class's objects.
     pub classes: Vec<(u32, bool)>,
+    /// Whether closure function `i` has any reference captures (needs GC scan).
+    pub closure_scan: Vec<bool>,
     /// The program's checked cast targets.
     pub casts: Vec<mir::CastTarget>,
     /// Dispatch table dimensions (compile-time constants of `prog`).
@@ -67,6 +69,9 @@ pub(crate) struct Helpers {
     /// Whether function `i` is a leaf function that can never fail (set
     /// `VmCtx::pending`).
     pub no_fail: Vec<bool>,
+    /// Whether function `i` (and everything it calls directly) can never
+    /// allocate or trigger garbage collection.
+    pub no_gc: Vec<bool>,
     /// Signature code of each MIR function (matches [`sig_code`]).
     pub func_sigs: Vec<u32>,
     /// For interface methods with 1..=4 implementing classes: `(class, func)`.
@@ -322,6 +327,7 @@ impl Jit {
             .iter()
             .map(|f| !limits && translate::is_no_fail(f))
             .collect();
+        let no_gc = translate::compute_no_gc(&prog, limits);
         let func_sigs: Vec<u32> = prog
             .funcs
             .iter()
@@ -359,12 +365,18 @@ impl Jit {
                 .iter()
                 .map(|c| (c.size, !c.ptr_offsets.is_empty()))
                 .collect(),
+            closure_scan: prog
+                .funcs
+                .iter()
+                .map(|f| f.captures.as_ref().is_some_and(|c| c.iter().any(|&r| r)))
+                .collect(),
             casts: prog.casts.clone(),
             n_classes,
             vt_stride,
             n_ifaces,
             it_stride,
             no_fail,
+            no_gc,
             func_sigs,
             iface_targets,
         };

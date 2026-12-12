@@ -555,6 +555,18 @@ pub enum Op {
         env: Reg,
         idx: u16,
     },
+    /// Stores a non-reference value in mutable capture slot `idx` of closure `env`.
+    CapSet {
+        env: Reg,
+        idx: u16,
+        v: Reg,
+    },
+    /// Stores a reference value in mutable capture slot `idx` of closure `env` (with write barrier).
+    CapSetRef {
+        env: Reg,
+        idx: u16,
+        v: Reg,
+    },
     /// A closure of `func` with `n` captures from the argument pool.
     NewClo {
         d: Reg,

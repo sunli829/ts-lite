@@ -324,6 +324,9 @@ pub struct Machine {
     first_class: u32,
     /// GC type of each closure function's closure objects.
     closure_types: Vec<Option<tsl_runtime::GcTypeId>>,
+    /// Flat `u32` GC type id per function (0 if not a closure), pointed to by
+    /// `VmCtx::closure_types` for inline closure allocation.
+    _closure_type_ids: Box<[u32]>,
     /// GC type ids of closures: `first_closure..end_closure`.
     closure_range: (u32, u32),
     /// Natively compiled functions, if any.
@@ -569,6 +572,10 @@ impl Machine {
             .iter()
             .enumerate()
             .all(|(i, t)| t.0 == first_class + i as u32));
+        let closure_type_ids: Box<[u32]> = closure_types
+            .iter()
+            .map(|t| t.map_or(0, |id| id.0))
+            .collect();
         let dispatch = dispatch_tables(&prog);
         let ctx = VmCtx {
             entries: native
@@ -587,6 +594,7 @@ impl Machine {
             dyn_ty: heap.dyn_type_id(),
             prim_box: heap.prim_box_base(),
             unit_strings: heap.unit_strings_ptr(),
+            closure_types: closure_type_ids.as_ptr(),
             ..VmCtx::default()
         };
         Self {
@@ -608,6 +616,7 @@ impl Machine {
             class_types,
             first_class,
             closure_types,
+            _closure_type_ids: closure_type_ids,
             native,
             _dispatch: (dispatch.0, dispatch.1),
             ctx,
@@ -1423,7 +1432,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::FSet32 { o, off, v } => unsafe { set_field::<u32>(r!(o), off, r!(v) as u32) },
             Op::FSet64 { o, off, v } => unsafe { set_field::<u64>(r!(o), off, r!(v)) },
             Op::FSetRef { o, off, v } => {
-                heap.shade(r!(v));
+                heap.write_barrier(r!(o), r!(v));
                 unsafe { write_ref_field(r!(o), off, r!(v)) }
             }
             Op::IGet {
@@ -1472,7 +1481,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 // SAFETY: as above.
                 unsafe {
                     if is_ref {
-                        heap.shade(value);
+                        heap.write_barrier(obj, value);
                         write_ref_field(obj, off, value);
                     } else {
                         match size {
@@ -1505,11 +1514,18 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::BoxGet { d, b } => r!(d) = unsafe { field::<u64>(r!(b), 8) },
             Op::BoxSet { b, v } => unsafe { set_field::<u64>(r!(b), 8, r!(v)) },
             Op::BoxSetRef { b, v } => {
-                heap.shade(r!(v));
+                heap.write_barrier(r!(b), r!(v));
                 unsafe { set_field::<u64>(r!(b), 8, r!(v)) }
             }
             Op::CapGet { d, env, idx } => {
                 r!(d) = unsafe { field::<u64>(r!(env), 8 + 8 * idx) };
+            }
+            Op::CapSet { env, idx, v } => {
+                unsafe { set_field::<u64>(r!(env), 8 + 8 * idx, r!(v)) };
+            }
+            Op::CapSetRef { env, idx, v } => {
+                heap.write_barrier(r!(env), r!(v));
+                unsafe { set_field::<u64>(r!(env), 8 + 8 * idx, r!(v)) };
             }
             Op::NewClo {
                 d,
@@ -2090,7 +2106,7 @@ fn fill_stack(heap: &mut Heap, info: &tsl_bytecode::ErrorInfo, exc: Raw, names: 
             text.push_str(n);
         }
         let s = heap.alloc_built(&text);
-        heap.shade(s);
+        heap.write_barrier(exc, s);
         write_ref_field(exc, info.stack_offset as u16, s);
     }
 }

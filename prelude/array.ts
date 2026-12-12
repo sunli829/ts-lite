@@ -385,8 +385,11 @@ class __Array {
       throw new RangeError("Invalid array length");
     }
     const out: T[] = [];
-    for (let i = 0; i < n; i++) {
-      out.push(zero);
+    if (n > 0) {
+      __arrayReserve(out, n);
+      for (let i = 0; i < n; i++) {
+        out.push(zero);
+      }
     }
     return out;
   }
@@ -396,8 +399,11 @@ class __Array {
     const n = src.length;
     const len = n > 0 ? Math.min(Math.floor(n), 4294967295) : 0;
     const out: T[] = [];
-    for (let i = 0; i < len; i++) {
-      out.push(f(undefined, i));
+    if (len > 0) {
+      __arrayReserve(out, len);
+      for (let i = 0; i < len; i++) {
+        out.push(f(undefined, i));
+      }
     }
     return out;
   }
@@ -407,8 +413,11 @@ class __Array {
     const n = src.length;
     const len = n > 0 ? Math.min(Math.floor(n), 4294967295) : 0;
     const out: undefined[] = [];
-    for (let i = 0; i < len; i++) {
-      out.push(undefined);
+    if (len > 0) {
+      __arrayReserve(out, len);
+      for (let i = 0; i < len; i++) {
+        out.push(undefined);
+      }
     }
     return out;
   }
@@ -416,8 +425,11 @@ class __Array {
   /** `for (const k in arr)` index keys. */
   static keys<T>(a: T[]): string[] {
     const out: string[] = [];
-    for (let i: i32 = 0; i < a.length; i++) {
-      out.push("" + i);
+    if (a.length > 0) {
+      __arrayReserve(out, a.length);
+      for (let i: i32 = 0; i < a.length; i++) {
+        out.push("" + i);
+      }
     }
     return out;
   }

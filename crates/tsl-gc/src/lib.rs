@@ -101,12 +101,20 @@ pub fn run_index(class: usize, scan: bool) -> usize {
     scan as usize * CLASS_SIZES.len() + class
 }
 
+/// Byte offset of [`ArenaHeader::dirty_page`] from the arena base address.
+pub const ARENA_DIRTY_OFFSET: usize = PAGES_PER_ARENA * 4;
+
 /// Metadata in the first page of every arena.
 #[repr(C)]
 struct ArenaHeader {
     /// Span index owning each page, or [`NO_SPAN`].
     page_span: [u32; PAGES_PER_ARENA],
+    /// Non-zero when a reference was stored into an object on page `p` since
+    /// the last GC (remembered set for generational sticky-mark minor GC).
+    dirty_page: [u8; PAGES_PER_ARENA],
 }
+
+const _: () = assert!(std::mem::offset_of!(ArenaHeader, dirty_page) == ARENA_DIRTY_OFFSET);
 
 struct Arena {
     base: NonNull<u8>,
@@ -147,26 +155,34 @@ fn span_div_magic(obj_size: u32) -> u32 {
     (1u32 << 24).div_ceil(s)
 }
 
+#[repr(C, align(64))]
 struct Span {
-    kind: SpanKind,
-    arena: u32,
-    first_page: u32,
-    n_pages: u32,
     /// Start address of the span (`arena.base + first_page * PAGE_SIZE`).
     base: usize,
-    /// Slot size; for large objects the object size.
-    obj_size: u32,
     /// Fixed-point reciprocal for `locate()`, or 0 for large/free spans.
     div_magic: u32,
-    n_objs: u32,
+    /// Bytes counted toward `marked_bytes` (`obj_size` for small, `n_pages *
+    /// PAGE_SIZE` for large), with `scan` packed in bit 0 (sizes are multiples
+    /// of 8). Kept together with `base`, `div_magic`, and `mark[0..6]` in the
+    /// first 64-byte cache line for single-line marking.
+    obj_bytes_scan: u32,
+    mark: [u64; MAX_SPAN_WORDS],
+    // Allocator / sweeper metadata (not touched during marking).
+    alloc: [u64; MAX_SPAN_WORDS],
+    kind: SpanKind,
     class: u8,
     words: u8,
     scan: bool,
-    alloc: [u64; MAX_SPAN_WORDS],
-    mark: [u64; MAX_SPAN_WORDS],
+    /// Whether this span has received young allocations since the last GC.
+    has_young: bool,
+    obj_size: u32,
+    n_objs: u32,
     /// Next slot to look at when allocating.
     cursor: u32,
     live: u32,
+    arena: u32,
+    first_page: u32,
+    n_pages: u32,
 }
 
 impl Span {
@@ -318,6 +334,14 @@ pub struct Heap {
     /// swept when the allocator needs space, a few at each refill, and all
     /// before the next cycle starts.
     unswept: Vec<u32>,
+    /// Surviving bytes currently marked (`mark == 1`, old generation).
+    old_bytes: usize,
+    /// `old_bytes` threshold that triggers a full (major) GC instead of a
+    /// sticky-mark minor GC.
+    major_threshold: usize,
+    /// Spans that received allocations since the last GC (the only spans that
+    /// can hold unmarked young objects and need sweeping after a minor GC).
+    young_spans: Vec<u32>,
 }
 
 /// Runs when an object of a type registered with
@@ -383,6 +407,9 @@ impl Heap {
             mark_start_bytes: 0,
             mark_last_bytes: 0,
             unswept: Vec::new(),
+            old_bytes: 0,
+            major_threshold: config.min_heap.saturating_mul(2),
+            young_spans: Vec::new(),
         }
     }
 
@@ -530,15 +557,15 @@ impl Heap {
     /// Claims a new run for a size class (the old one is used up).
     fn refill(&mut self, class: usize, scan: bool) {
         let s = scan as usize;
-        // Lazy sweeping makes progress with allocation.
-        for _ in 0..SWEEP_PER_REFILL {
-            let Some(id) = self.unswept.pop() else { break };
-            self.sweep_span(id);
-        }
         loop {
             let span_id = self.current[s][class];
             if span_id != NO_SPAN {
                 if let Some(run) = self.take_run(span_id) {
+                    // Lazy sweeping makes progress with allocation.
+                    for _ in 0..SWEEP_PER_REFILL {
+                        let Some(id) = self.unswept.pop() else { break };
+                        self.sweep_span(id);
+                    }
                     self.runs[run_index(class, scan)] = run;
                     return;
                 }
@@ -607,6 +634,10 @@ impl Heap {
                     span.cursor = index + count;
                     let size = span.obj_size as usize;
                     let base = span.base;
+                    if !span.has_young {
+                        span.has_young = true;
+                        self.young_spans.push(span_id);
+                    }
                     self.stats.bytes_in_use += count as usize * size;
                     let next = base + index as usize * size;
                     return Some(Run {
@@ -625,21 +656,23 @@ impl Heap {
             return id;
         }
         self.spans.push(Span {
-            kind: SpanKind::Free,
-            arena: 0,
-            first_page: 0,
-            n_pages: 0,
             base: 0,
-            obj_size: 0,
             div_magic: 0,
-            n_objs: 0,
+            obj_bytes_scan: 0,
+            mark: [0; MAX_SPAN_WORDS],
+            alloc: [0; MAX_SPAN_WORDS],
+            kind: SpanKind::Free,
             class: 0,
             words: 0,
             scan: false,
-            alloc: [0; MAX_SPAN_WORDS],
-            mark: [0; MAX_SPAN_WORDS],
+            has_young: false,
+            obj_size: 0,
+            n_objs: 0,
             cursor: 0,
             live: 0,
+            arena: 0,
+            first_page: 0,
+            n_pages: 0,
         });
         self.spans.len() as u32 - 1
     }
@@ -655,21 +688,23 @@ impl Heap {
         let base =
             self.arenas[arena as usize].base.as_ptr() as usize + first_page as usize * PAGE_SIZE;
         self.spans[id as usize] = Span {
-            kind: SpanKind::Small,
-            arena,
-            first_page,
-            n_pages: n_pages as u32,
             base,
-            obj_size: obj_size as u32,
             div_magic: span_div_magic(obj_size as u32),
-            n_objs,
+            obj_bytes_scan: (obj_size as u32) | (scan as u32),
+            mark: [0; MAX_SPAN_WORDS],
+            alloc: [0; MAX_SPAN_WORDS],
+            kind: SpanKind::Small,
             class: class as u8,
             words: words as u8,
             scan,
-            alloc: [0; MAX_SPAN_WORDS],
-            mark: [0; MAX_SPAN_WORDS],
+            has_young: false,
+            obj_size: obj_size as u32,
+            n_objs,
             cursor: 0,
             live: 0,
+            arena,
+            first_page,
+            n_pages: n_pages as u32,
         };
         self.set_page_owner(arena, first_page, n_pages, id);
         id
@@ -688,22 +723,25 @@ impl Heap {
         let mut alloc = [0; MAX_SPAN_WORDS];
         alloc[0] = 1;
         self.spans[id as usize] = Span {
-            kind: SpanKind::Large,
-            arena,
-            first_page,
-            n_pages: n_pages as u32,
             base,
-            obj_size: size as u32,
             div_magic: 0,
-            n_objs: 1,
+            obj_bytes_scan: ((n_pages * PAGE_SIZE) as u32) | (scan as u32),
+            mark: [0; MAX_SPAN_WORDS],
+            alloc,
+            kind: SpanKind::Large,
             class: 0,
             words: 1,
             scan,
-            alloc,
-            mark: [0; MAX_SPAN_WORDS],
+            has_young: true,
+            obj_size: size as u32,
+            n_objs: 1,
             cursor: 0,
             live: 1,
+            arena,
+            first_page,
+            n_pages: n_pages as u32,
         };
+        self.young_spans.push(id);
         self.set_page_owner(arena, first_page, n_pages.min(PAGES_PER_ARENA - 1), id);
         let p = self.spans[id as usize].base_ptr();
         (NonNull::new(p).expect("arena memory"), n_pages * PAGE_SIZE)
@@ -726,10 +764,21 @@ impl Heap {
         let mask: u128 = if n == 128 { !0 } else { (1u128 << n) - 1 };
         loop {
             for (i, arena) in self.arenas.iter_mut().enumerate() {
-                if arena.huge {
+                if arena.huge || arena.free_pages == 0 {
                     continue;
                 }
-                let mut start = 1;
+                if n == 1 {
+                    let p = arena.free_pages.trailing_zeros() as usize;
+                    if p < PAGES_PER_ARENA {
+                        let bit = 1u128 << p;
+                        arena.free_pages &= !bit;
+                        arena.idle_free_pages &= !bit;
+                        arena.scavenged_pages &= !bit;
+                        return (i as u32, p as u32);
+                    }
+                    continue;
+                }
+                let mut start = (arena.free_pages.trailing_zeros() as usize).max(1);
                 while start + n <= PAGES_PER_ARENA {
                     let want = mask << start;
                     if arena.free_pages & want == want {
@@ -771,6 +820,7 @@ impl Heap {
         unsafe {
             (base.as_ptr() as *mut ArenaHeader).write(ArenaHeader {
                 page_span: [NO_SPAN; PAGES_PER_ARENA],
+                dirty_page: [0; PAGES_PER_ARENA],
             })
         };
         self.arenas.push(Arena {
@@ -823,43 +873,153 @@ impl Heap {
         }
     }
 
-    /// Does some collection work at a safepoint (when
-    /// [`Heap::should_collect`]): starts a cycle, marks a little, or
-    /// finishes the cycle. Without incremental marking, collects fully.
-    /// `roots` must report every live reference (it is called when a
-    /// cycle starts or ends).
-    pub fn step(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
-        if !self.config.incremental {
-            self.collect(roots);
-            return;
+    /// Full write barrier for storing reference `val` into heap object
+    /// `container`: marks `container`'s page dirty for generational sticky-mark
+    /// minor GCs and shades `val` when an incremental major cycle is active.
+    #[inline(always)]
+    pub fn write_barrier(&mut self, container: u64, val: u64) {
+        if val >= MIN_ADDRESS {
+            if container >= MIN_ADDRESS {
+                let addr = container as usize;
+                let base = addr & !(ARENA_SIZE - 1);
+                let page = (addr - base) >> 13;
+                // SAFETY: `container` lies in an arena whose page 0 holds
+                // `ArenaHeader`.
+                unsafe {
+                    (*(base as *mut ArenaHeader)).dirty_page[page] = 1;
+                }
+            }
+            if self.marking {
+                Marker { heap: self }.mark(val);
+            }
         }
-        let start = std::time::Instant::now();
+    }
+
+    /// Clears all sticky mark bits before starting a full (major) collection.
+    fn clear_all_marks(&mut self) {
+        for span in &mut self.spans {
+            if span.kind != SpanKind::Free {
+                span.mark = [0; MAX_SPAN_WORDS];
+            }
+        }
+        self.old_bytes = 0;
+    }
+
+    /// Clears all per-page remembered-set dirty flags across every arena.
+    fn clear_dirty_pages(&mut self) {
+        for arena in &self.arenas {
+            let header = arena.base.as_ptr() as *mut ArenaHeader;
+            // SAFETY: page 0 of every arena holds `ArenaHeader`.
+            unsafe { (*header).dirty_page = [0; PAGES_PER_ARENA] };
+        }
+    }
+
+    /// Young-generation allocation budget between minor collections.
+    fn minor_budget(&self) -> usize {
+        let grown = self.old_bytes / 100 * self.config.gc_percent as usize;
+        let cap = self.config.min_heap.max(4 << 20);
+        grown.min(cap)
+    }
+
+    /// Does some collection work at a safepoint (when
+    /// [`Heap::should_collect`]): runs a fast sticky-mark minor collection when
+    /// old-generation live bytes are below `major_threshold`, or starts/steps/
+    /// finishes an incremental major collection otherwise.
+    /// `roots` must report every live reference.
+    pub fn step(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
         if !self.marking {
-            // Start: the last cycle's sweeping is completed, the roots are
-            // marked; the program continues.
+            let limit = self.config.memory_limit;
+            let need_major = self.old_bytes == 0
+                || self.old_bytes >= self.major_threshold
+                || (limit > 0 && self.old_bytes >= limit * 3 / 4);
+            if !need_major {
+                let start = std::time::Instant::now();
+                self.minor_collect(roots);
+                self.record_pause(start.elapsed());
+                return;
+            }
+            if !self.config.incremental {
+                self.collect(roots);
+                return;
+            }
+            let start = std::time::Instant::now();
+            // Start incremental major cycle: complete pending sweeping, reset
+            // sticky mark bits, mark roots, and resume mutator.
             self.finish_sweep();
             self.runs.fill(Run::default());
+            self.clear_all_marks();
             self.marking = true;
             self.mark_start_bytes = self.stats.bytes_in_use;
             self.mark_last_bytes = self.stats.bytes_in_use;
             let mut marker = Marker { heap: self };
             roots(&mut marker);
-        } else {
-            let budget = self.pacer_budget();
-            self.mark_last_bytes = self.stats.bytes_in_use;
-            let done = Marker { heap: self }.drain_some(budget);
-            // Finish when the work is done, or when the program allocates
-            // much faster than marking proceeds.
-            let limit = self.config.memory_limit;
-            if done
-                || self.stats.bytes_in_use >= self.threshold.saturating_mul(2)
-                || (limit > 0 && self.stats.bytes_in_use >= limit)
-            {
-                self.finish(roots);
-                self.stats.incremental_collections += 1;
-            }
+            self.record_pause(start.elapsed());
+            return;
+        }
+        if !self.config.incremental {
+            self.collect(roots);
+            return;
+        }
+        let start = std::time::Instant::now();
+        let budget = self.pacer_budget();
+        self.mark_last_bytes = self.stats.bytes_in_use;
+        let done = Marker { heap: self }.drain_some(budget);
+        // Finish when the work is done, or when the program allocates
+        // much faster than marking proceeds.
+        let limit = self.config.memory_limit;
+        if done
+            || self.stats.bytes_in_use >= self.threshold.saturating_mul(2)
+            || (limit > 0 && self.stats.bytes_in_use >= limit)
+        {
+            self.finish_major(roots);
+            self.stats.incremental_collections += 1;
         }
         self.record_pause(start.elapsed());
+    }
+
+    /// Sticky-mark minor collection: leaves old-generation `mark` bits intact,
+    /// traces only from dirty pages (old->young references) and roots into
+    /// unmarked young objects, and queues only `young_spans` for lazy sweeping.
+    fn minor_collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+        self.finish_sweep();
+        self.runs.fill(Run::default());
+        {
+            let mut marker = Marker { heap: self };
+            marker.scan_dirty_pages();
+            roots(&mut marker);
+            marker.drain();
+        }
+        self.finalize_unmarked();
+        for s in 0..2 {
+            for class in 0..CLASS_SIZES.len() {
+                let cur = self.current[s][class];
+                if cur != NO_SPAN && self.spans[cur as usize].has_young {
+                    self.current[s][class] = NO_SPAN;
+                }
+            }
+        }
+        self.unswept.clear();
+        let young = std::mem::take(&mut self.young_spans);
+        for id in young {
+            let span = &mut self.spans[id as usize];
+            if span.kind != SpanKind::Free && span.has_young {
+                span.has_young = false;
+                self.unswept.push(id);
+            }
+        }
+        let promoted = std::mem::take(&mut self.marked_bytes);
+        self.old_bytes += promoted;
+        self.stats.bytes_in_use = self.old_bytes;
+        self.stats.collections += 1;
+        self.stats.live_after_last_gc = self.old_bytes;
+        let nursery = self.minor_budget();
+        self.threshold = (self.old_bytes + nursery).max(self.config.min_heap);
+        let limit = self.config.memory_limit;
+        if limit > 0 {
+            self.threshold = self
+                .threshold
+                .min(limit.max(self.old_bytes + self.old_bytes / 8));
+        }
     }
 
     /// Computes the dynamic incremental mark budget for this step based on
@@ -888,13 +1048,16 @@ impl Heap {
         base.saturating_add(assist).min(MAX_MARK_BUDGET)
     }
 
-    /// Runs a full stop-the-world collection (finishing the current
+    /// Runs a full stop-the-world major collection (finishing the current
     /// incremental cycle, if any, and sweeping everything). `roots` must
     /// report every live reference by calling [`Marker::mark`].
     pub fn collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
         let start = std::time::Instant::now();
         self.finish_sweep();
-        self.finish(roots);
+        if !self.marking {
+            self.clear_all_marks();
+        }
+        self.finish_major(roots);
         self.finish_sweep();
         self.record_pause(start.elapsed());
     }
@@ -910,10 +1073,11 @@ impl Heap {
         st.pause_buckets[bucket] += 1;
     }
 
-    /// Marks from the roots (again, when a cycle is in progress: objects
-    /// allocated since its start are white and reachable only from them,
-    /// or through shaded stores), then sweeps.
-    fn finish(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+    /// Finishes a full (major) collection: marks from the roots (again, when
+    /// an incremental cycle is in progress), leaves live `mark` bits sticky for
+    /// subsequent minor collections, clears dirty pages, and queues all spans
+    /// for lazy sweeping.
+    fn finish_major(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
         // The unused slots of the runs are freed by the sweep.
         self.runs.fill(Run::default());
         {
@@ -923,6 +1087,7 @@ impl Heap {
         }
         self.marking = false;
         self.finalize_unmarked();
+        self.clear_dirty_pages();
         // Sweeping is lazy: the spans are swept as the allocator needs
         // them. The live data is what was marked.
         for list in self.partial.iter_mut().flatten() {
@@ -931,22 +1096,28 @@ impl Heap {
         for current in self.current.iter_mut().flatten() {
             *current = NO_SPAN;
         }
+        self.young_spans.clear();
         self.unswept.clear();
-        for (id, span) in self.spans.iter().enumerate() {
+        for (id, span) in self.spans.iter_mut().enumerate() {
+            span.has_young = false;
             if span.kind != SpanKind::Free {
                 self.unswept.push(id as u32);
             }
         }
         let live = std::mem::take(&mut self.marked_bytes);
+        self.old_bytes = live;
         self.stats.bytes_in_use = live;
         self.stats.collections += 1;
         self.stats.live_after_last_gc = live;
         let grown = live / 100 * self.config.gc_percent as usize;
-        self.threshold = (live + grown).max(self.config.min_heap);
+        self.major_threshold = (live + grown).max(self.config.min_heap);
+        let nursery = self.minor_budget();
+        self.threshold = (live + nursery).max(self.config.min_heap);
         let limit = self.config.memory_limit;
         if limit > 0 {
             // Collect earlier near the limit, but not continuously.
             self.threshold = self.threshold.min(limit.max(live + live / 8));
+            self.major_threshold = self.major_threshold.min(limit.max(live + live / 4));
         }
     }
 
@@ -955,12 +1126,48 @@ impl Heap {
     fn sweep_for(&mut self, class: usize, scan: bool) -> Option<u32> {
         let s = scan as usize;
         while let Some(id) = self.unswept.pop() {
+            if self.try_recycle_empty_span(id, class, scan) {
+                return Some(id);
+            }
             self.sweep_span(id);
             if let Some(found) = self.partial[s][class].pop() {
                 return Some(found);
             }
         }
         None
+    }
+
+    /// If `id` is a completely dead small span of `(class, scan)`, resets it in
+    /// place for immediate reuse without releasing and re-allocating pages.
+    fn try_recycle_empty_span(&mut self, id: u32, class: usize, scan: bool) -> bool {
+        let span = &mut self.spans[id as usize];
+        if span.kind != SpanKind::Small || span.class as usize != class || span.scan != scan {
+            return false;
+        }
+        let words = span.words as usize;
+        let mut any = 0u64;
+        for &m in &span.mark[..words] {
+            any |= m;
+        }
+        if any != 0 {
+            return false;
+        }
+        if cfg!(debug_assertions) {
+            let base = span.base_ptr();
+            let len = span.n_pages as usize * PAGE_SIZE;
+            // SAFETY: the span has no live objects.
+            unsafe { std::ptr::write_bytes(base, 0xdd, len) };
+        }
+        span.alloc = [0; MAX_SPAN_WORDS];
+        span.live = 0;
+        span.cursor = 0;
+        let (arena, first, n) = (span.arena, span.first_page as usize, span.n_pages as usize);
+        let header = self.header_of(arena);
+        for p in first..(first + n).min(PAGES_PER_ARENA) {
+            // SAFETY: `p < PAGES_PER_ARENA`.
+            unsafe { (*header).dirty_page[p] = 0 };
+        }
+        true
     }
 
     /// Sweeps all remaining spans, then returns unused arenas.
@@ -1002,9 +1209,21 @@ impl Heap {
         match span.kind {
             SpanKind::Free => {}
             SpanKind::Small => {
+                let words = span.words as usize;
+                if !cfg!(debug_assertions) {
+                    let mut any = 0u64;
+                    for &m in &span.mark[..words] {
+                        any |= m;
+                    }
+                    if any == 0 {
+                        span.live = 0;
+                        span.cursor = 0;
+                        self.release_span(id);
+                        return;
+                    }
+                }
                 let base = span.base_ptr();
                 let size = span.obj_size as usize;
-                let words = span.words as usize;
                 let mut live = 0;
                 for w in 0..words {
                     let a = &mut span.alloc[w];
@@ -1025,7 +1244,7 @@ impl Heap {
                     }
                     *a &= *m;
                     live += a.count_ones();
-                    *m = 0;
+                    debug_assert_eq!(*m & !*a, 0);
                 }
                 span.live = live;
                 span.cursor = 0;
@@ -1042,8 +1261,6 @@ impl Heap {
             SpanKind::Large => {
                 if span.mark[0] & 1 == 0 {
                     self.release_span(id);
-                } else {
-                    span.mark[0] = 0;
                 }
             }
         }
@@ -1071,7 +1288,9 @@ impl Heap {
         }
         span.kind = SpanKind::Free;
         span.div_magic = 0;
+        span.obj_bytes_scan = 0;
         span.words = 0;
+        span.has_young = false;
         span.alloc = [0; MAX_SPAN_WORDS];
         span.mark = [0; MAX_SPAN_WORDS];
         let a = &mut self.arenas[arena as usize];
@@ -1084,7 +1303,10 @@ impl Heap {
         let header = self.header_of(arena);
         for p in first as usize..(first as usize + n).min(PAGES_PER_ARENA) {
             // SAFETY: the header occupies the first page of the arena.
-            unsafe { (*header).page_span[p] = NO_SPAN };
+            unsafe {
+                (*header).page_span[p] = NO_SPAN;
+                (*header).dirty_page[p] = 0;
+            }
         }
         self.free_span_slots.push(id);
     }
@@ -1237,14 +1459,9 @@ impl Marker<'_> {
             return;
         }
         *word |= bit;
-        let bytes = if span.kind == SpanKind::Small {
-            span.obj_size as usize
-        } else {
-            span.n_pages as usize * PAGE_SIZE
-        };
-        let scan = span.scan;
-        self.heap.marked_bytes += bytes;
-        if scan {
+        let obs = span.obj_bytes_scan;
+        self.heap.marked_bytes += (obs & !1) as usize;
+        if (obs & 1) != 0 {
             self.heap.mark_stack.push(obj);
         }
     }
@@ -1261,9 +1478,104 @@ impl Marker<'_> {
             let Some(obj) = self.heap.mark_stack.pop() else {
                 return true;
             };
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&next) = self.heap.mark_stack.last() {
+                unsafe {
+                    std::arch::x86_64::_mm_prefetch(
+                        next.as_ptr() as *const i8,
+                        std::arch::x86_64::_MM_HINT_T0,
+                    );
+                }
+            }
             work += self.scan(obj, true);
         }
         self.heap.mark_stack.is_empty() && self.heap.mark_chunks.is_empty()
+    }
+
+    /// Scans all dirty pages across every arena for old (`mark == 1`) objects
+    /// that may hold newly stored references to young (`mark == 0`) objects.
+    fn scan_dirty_pages(&mut self) {
+        let n_arenas = self.heap.arenas.len();
+        for ai in 0..n_arenas {
+            let header = self.heap.arenas[ai].base.as_ptr() as *mut ArenaHeader;
+            // Fast scan 8 dirty-page bytes per load (16 u64 words per 1 MiB arena).
+            // SAFETY: page 0 of every arena holds `ArenaHeader`.
+            let dirty_words = unsafe { (*header).dirty_page.as_ptr() as *const u64 };
+            for w in 0..(PAGES_PER_ARENA / 8) {
+                // SAFETY: `w < 16` stays inside `dirty_page: [u8; 128]`.
+                let word = unsafe { dirty_words.add(w).read_unaligned() };
+                if word == 0 {
+                    continue;
+                }
+                for b in 0..8 {
+                    if ((word >> (b * 8)) & 0xFF) == 0 {
+                        continue;
+                    }
+                    let page = w * 8 + b;
+                    // Re-check because scanning a multi-page span clears all its pages.
+                    // SAFETY: `page < PAGES_PER_ARENA`.
+                    if unsafe { (*header).dirty_page[page] } == 0 {
+                        continue;
+                    }
+                    let span_id = unsafe { (*header).page_span[page] };
+                    if span_id == NO_SPAN {
+                        unsafe { (*header).dirty_page[page] = 0 };
+                        continue;
+                    }
+                    self.scan_dirty_span(span_id);
+                }
+            }
+        }
+    }
+
+    /// Clears the dirty flags of `span_id` and scans every already-marked (old)
+    /// object in it.
+    fn scan_dirty_span(&mut self, span_id: u32) {
+        let (kind, scan, base, obj_size, words, marks, arena, first, n_pages) = {
+            let span = &self.heap.spans[span_id as usize];
+            (
+                span.kind,
+                span.scan,
+                span.base,
+                span.obj_size as usize,
+                span.words as usize,
+                span.mark,
+                span.arena,
+                span.first_page as usize,
+                span.n_pages as usize,
+            )
+        };
+        let header = self.heap.header_of(arena);
+        for p in first..(first + n_pages).min(PAGES_PER_ARENA) {
+            // SAFETY: `p < PAGES_PER_ARENA`.
+            unsafe { (*header).dirty_page[p] = 0 };
+        }
+        if !scan {
+            return;
+        }
+        match kind {
+            SpanKind::Free => {}
+            SpanKind::Small => {
+                for (w, &bits_init) in marks.iter().enumerate().take(words) {
+                    let mut bits = bits_init;
+                    while bits != 0 {
+                        let bit = bits.trailing_zeros() as usize;
+                        bits &= bits - 1;
+                        let addr = base + (w * 64 + bit) * obj_size;
+                        // SAFETY: every marked slot is a live allocated object.
+                        let obj = unsafe { NonNull::new_unchecked(addr as *mut ObjHeader) };
+                        self.scan(obj, false);
+                    }
+                }
+            }
+            SpanKind::Large => {
+                if (marks[0] & 1) != 0 {
+                    // SAFETY: large marked span holds a live object at `base`.
+                    let obj = unsafe { NonNull::new_unchecked(base as *mut ObjHeader) };
+                    self.scan(obj, false);
+                }
+            }
+        }
     }
 
     fn drain(&mut self) {
@@ -1271,6 +1583,15 @@ impl Marker<'_> {
             if let Some(chunk) = self.heap.mark_chunks.pop() {
                 self.scan_array_chunk(chunk.obj, chunk.next, false);
             } else if let Some(obj) = self.heap.mark_stack.pop() {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(&next) = self.heap.mark_stack.last() {
+                    unsafe {
+                        std::arch::x86_64::_mm_prefetch(
+                            next.as_ptr() as *const i8,
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                    }
+                }
                 self.scan(obj, false);
             } else {
                 break;

@@ -959,6 +959,8 @@ enum Home {
     Local(LocalId),
     /// Captured by value (read-only in step; no heap box).
     Val(u32),
+    /// Mutable inline slot in the step closure (only accessed by step; no heap box).
+    Slot(u32),
     /// Captured box `index`.
     Box(u32),
     /// The box held by captured box `index` (see [`Place::CaptureCell`]).
@@ -978,11 +980,14 @@ impl Remap {
                 *p = match self.homes[l] {
                     Home::Local(n) => Place::Local(n),
                     Home::Val(i) => Place::Capture(i),
+                    Home::Slot(i) => Place::CaptureSlot(i),
                     Home::Box(i) => Place::CaptureBox(i),
                     Home::Cell(i) => Place::CaptureCell(i),
                 }
             }
-            Place::Capture(i) | Place::CaptureBox(i) => *i += self.capture_base,
+            Place::Capture(i) | Place::CaptureSlot(i) | Place::CaptureBox(i) => {
+                *i += self.capture_base
+            }
             _ => {}
         }
     }
@@ -996,7 +1001,9 @@ impl Remap {
             ExprKind::BoxOf(l) => {
                 x.kind = match self.homes[l] {
                     Home::Local(n) => ExprKind::BoxOf(n),
-                    Home::Val(_) => unreachable!("read-only capture cannot be boxed"),
+                    Home::Val(_) | Home::Slot(_) => {
+                        unreachable!("unboxed capture cannot be boxed")
+                    }
                     Home::Box(i) => ExprKind::CaptureBoxOf(i),
                     Home::Cell(i) => ExprKind::CaptureCellOf(i),
                 }
@@ -1035,6 +1042,21 @@ impl Remap {
                         span,
                     ));
                 }
+                Home::Slot(i) => {
+                    let init = std::mem::replace(
+                        init,
+                        mk(ExprKind::Const(Const::Undefined), Ty::Undefined, init.span),
+                    );
+                    let (ty, span) = (init.ty, init.span);
+                    *s = Stmt::Expr(mk(
+                        ExprKind::Assign {
+                            place: Place::CaptureSlot(i),
+                            value: Box::new(init),
+                        },
+                        ty,
+                        span,
+                    ));
+                }
                 Home::Box(i) => {
                     let init = std::mem::replace(
                         init,
@@ -1056,7 +1078,7 @@ impl Remap {
                 ..
             } => match self.homes[p] {
                 Home::Local(n) => *p = n,
-                Home::Val(_) | Home::Box(_) | Home::Cell(_) => {
+                Home::Val(_) | Home::Slot(_) | Home::Box(_) | Home::Cell(_) => {
                     unreachable!("catch parameters are made step locals")
                 }
             },
@@ -1295,30 +1317,70 @@ pub(crate) fn try_lower_sync_async(f: &mut hir::Function, glue: &Glue) -> bool {
     }
     let span = glue.span;
     let ret = f.ret;
-    let failed = locals_push(&mut f.locals, "#x", glue.error_ty);
     let body = std::mem::take(&mut f.body);
+    let can_throw = body.iter().any(stmt_may_throw);
     let mut try_body = rewrite_sync_returns(body, fulfill, p_local, ret, span);
     try_body.push(fulfill_and_return(None, fulfill, p_local, ret, span));
-    let fail_expr = subst(fail.clone(), *x, &load(failed, glue.error_ty, span));
     let mut outer_body = vec![Stmt::Let {
         local: p_local,
         init: crate::zero_value(ret, span),
     }];
     outer_body.extend(glue.prologue.iter().cloned());
-    outer_body.push(Stmt::Try {
-        body: try_body,
-        catch: Some((
-            Some(failed),
-            vec![
-                Stmt::Expr(fail_expr),
-                Stmt::Return(Some(load(p_local, ret, span))),
-            ],
-        )),
-        finally: None,
-    });
+    if can_throw {
+        let failed = locals_push(&mut f.locals, "#x", glue.error_ty);
+        let fail_expr = subst(fail.clone(), *x, &load(failed, glue.error_ty, span));
+        outer_body.push(Stmt::Try {
+            body: try_body,
+            catch: Some((
+                Some(failed),
+                vec![
+                    Stmt::Expr(fail_expr),
+                    Stmt::Return(Some(load(p_local, ret, span))),
+                ],
+            )),
+            finally: None,
+        });
+    } else {
+        outer_body.extend(try_body);
+    }
     outer_body.push(Stmt::Return(Some(load(p_local, ret, span))));
     f.body = outer_body;
     true
+}
+
+/// Conservatively reports whether `s` could possibly throw a runtime exception.
+fn stmt_may_throw(s: &Stmt) -> bool {
+    match s {
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+        Stmt::Let { init, .. } => expr_may_throw(init),
+        Stmt::Expr(e) => expr_may_throw(e),
+        Stmt::Return(e) => e.as_ref().is_some_and(expr_may_throw),
+        Stmt::If { cond, then, else_ } => {
+            expr_may_throw(cond)
+                || then.iter().any(stmt_may_throw)
+                || else_.iter().any(stmt_may_throw)
+        }
+        Stmt::Block(ss) | Stmt::Labeled { body: ss, .. } => ss.iter().any(stmt_may_throw),
+        _ => true,
+    }
+}
+
+fn expr_may_throw(e: &hir::Expr) -> bool {
+    match &e.kind {
+        ExprKind::Const(_) | ExprKind::Load(_) => false,
+        ExprKind::Unary { expr, .. } | ExprKind::Convert(expr) => expr_may_throw(expr),
+        ExprKind::Binary { op, lhs, rhs } => {
+            matches!(op, hir::BinOp::Div | hir::BinOp::Rem)
+                && matches!(e.ty, Ty::I32 | Ty::I64 | Ty::U8)
+                || expr_may_throw(lhs)
+                || expr_may_throw(rhs)
+        }
+        ExprKind::Compare { lhs, rhs, .. } => expr_may_throw(lhs) || expr_may_throw(rhs),
+        ExprKind::Cond { cond, then, else_ } => {
+            expr_may_throw(cond) || expr_may_throw(then) || expr_may_throw(else_)
+        }
+        _ => true,
+    }
 }
 
 /// Splits the checked function `f` into the outer function and the step
@@ -1534,11 +1596,23 @@ pub(crate) fn lower(
         .copied()
         .filter(|l| !cells.contains(l) && !written.contains(l) && !locals[l.0 as usize].boxed)
         .collect();
+    let in_slot: HashSet<LocalId> = boxes
+        .iter()
+        .copied()
+        .filter(|l| {
+            !cells.contains(l)
+                && !by_value.contains(l)
+                && !locals[l.0 as usize].boxed
+                && !outer_uses.contains(l)
+        })
+        .collect();
     for (i, &l) in boxes.iter().enumerate() {
         let home = if cells.contains(&l) {
             Home::Cell(i as u32)
         } else if by_value.contains(&l) {
             Home::Val(i as u32)
+        } else if in_slot.contains(&l) {
+            Home::Slot(i as u32)
         } else {
             Home::Box(i as u32)
         };
@@ -1567,7 +1641,7 @@ pub(crate) fn lower(
         .iter()
         .map(|l| hir::Capture {
             ty: locals[l.0 as usize].ty,
-            boxed: !by_value.contains(l),
+            boxed: !by_value.contains(l) && !in_slot.contains(l),
         })
         .collect();
     let mut values: Vec<hir::Expr> = boxes
@@ -1575,7 +1649,7 @@ pub(crate) fn lower(
         .map(|&l| {
             let kind = if cells.contains(&l) {
                 ExprKind::NewCell(l)
-            } else if by_value.contains(&l) {
+            } else if by_value.contains(&l) || in_slot.contains(&l) {
                 ExprKind::Load(Place::Local(l))
             } else {
                 ExprKind::BoxOf(l)
@@ -1607,7 +1681,7 @@ pub(crate) fn lower(
     // The outer function: boxes for the captured variables, then the glue.
     let mut outer_body = Vec::new();
     for &l in &boxes {
-        if !by_value.contains(&l) {
+        if !by_value.contains(&l) && !in_slot.contains(&l) {
             locals[l.0 as usize].boxed = true;
         }
         if params.contains(&l) {

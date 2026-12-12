@@ -132,6 +132,11 @@ enum PlaceRef {
         boxed: Var,
         ty: MTy,
     },
+    /// A mutable inline capture slot of the current closure (`Var(0)`).
+    CaptureSlot {
+        index: u32,
+        ty: MTy,
+    },
     IfaceField {
         object: Var,
         iface: u32,
@@ -1572,6 +1577,7 @@ impl<'a> FnBuilder<'a> {
                 });
                 PlaceRef::Local(dst)
             }
+            Place::CaptureSlot(i) => PlaceRef::CaptureSlot { index: *i, ty: m },
             Place::CaptureBox(i) => {
                 let boxed = self.new_var(MTy::Ref);
                 self.emit(Inst::CaptureGet {
@@ -1681,6 +1687,15 @@ impl<'a> FnBuilder<'a> {
                 self.emit(Inst::BoxGet { dst, boxed });
                 dst
             }
+            PlaceRef::CaptureSlot { index, ty } => {
+                let dst = self.new_var(ty);
+                self.emit(Inst::CaptureGet {
+                    dst,
+                    env: Var(0),
+                    index,
+                });
+                dst
+            }
             PlaceRef::IfaceField {
                 object,
                 iface,
@@ -1724,6 +1739,11 @@ impl<'a> FnBuilder<'a> {
                 elem,
             }),
             PlaceRef::Boxed { boxed, .. } => self.emit(Inst::BoxSet { boxed, value: v }),
+            PlaceRef::CaptureSlot { index, .. } => self.emit(Inst::CaptureSet {
+                env: Var(0),
+                index,
+                value: v,
+            }),
             PlaceRef::IfaceField {
                 object,
                 iface,
@@ -1892,6 +1912,7 @@ fn has_side_effects(e: &hir::Expr) -> bool {
             Place::Local(_)
             | Place::Global(_)
             | Place::Capture(_)
+            | Place::CaptureSlot(_)
             | Place::CaptureBox(_)
             | Place::CaptureCell(_),
         )

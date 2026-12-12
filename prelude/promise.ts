@@ -18,12 +18,14 @@ let __microtaskHead: i32 = 0;
 let __microtaskTail: i32 = 0;
 
 function __queueMicrotask(f: () => void): void {
-  if (__microtaskTail < __microtasks.length) {
-    __microtasks[__microtaskTail] = f;
+  const q = __microtasks;
+  const tail = __microtaskTail;
+  if (tail >= 0 && tail < q.length) {
+    q[tail] = f;
   } else {
-    __microtasks.push(f);
+    q.push(f);
   }
-  __microtaskTail++;
+  __microtaskTail = tail + 1;
 }
 
 /**
@@ -33,17 +35,26 @@ function __queueMicrotask(f: () => void): void {
  */
 export function __runMicrotasks(): void {
   while (__microtaskHead < __microtaskTail) {
-    const f = __microtasks[__microtaskHead]!;
-    __microtasks[__microtaskHead] = null;
-    __microtaskHead++;
-    if (__microtaskHead === __microtaskTail) {
+    const q = __microtasks;
+    const head = __microtaskHead;
+    let f: (() => void) | null = null;
+    if (head >= 0 && head < q.length) {
+      f = q[head];
+      q[head] = null;
+    }
+    const next = head + 1;
+    if (next === __microtaskTail) {
       __microtaskHead = 0;
       __microtaskTail = 0;
-      if (__microtasks.length > 256) {
+      if (q.length > 256) {
         __microtasks = [];
       }
+    } else {
+      __microtaskHead = next;
     }
-    f();
+    if (f !== null) {
+      f();
+    }
   }
 }
 
@@ -69,9 +80,9 @@ class Promise<T> {
   private state: i32 = 0;
   /** The fulfilled value once settled (uninitialized while pending or rejected). */
   value!: T;
-  private reason: Error | null = null;
-  private reaction1: (() => void) | null = null;
-  private reactions: (() => void)[] | null = null;
+  private reason: Error | undefined = undefined;
+  private reaction1: (() => void) | undefined = undefined;
+  private reactions: (() => void)[] | undefined = undefined;
   /**
    * Creates a new `Promise`.
    *
@@ -83,15 +94,20 @@ class Promise<T> {
    * @param executor - Optional executor function receiving `resolve` and `reject` callbacks.
    */
   constructor(executor?: (resolve: (value: T) => void, reject: (reason: Error) => void) => void) {
-    if (executor) {
-      try {
-        executor(
-          (v: T): void => this.fulfill(v),
-          (e: Error): void => this.fail(e),
-        );
-      } catch (e) {
-        this.fail(e);
-      }
+    if (executor !== undefined) {
+      this.runExecutor(executor);
+    }
+  }
+  private runExecutor(
+    executor: (resolve: (value: T) => void, reject: (reason: Error) => void) => void,
+  ): void {
+    try {
+      executor(
+        (v: T): void => this.fulfill(v),
+        (e: Error): void => this.fail(e),
+      );
+    } catch (e) {
+      this.fail(e);
     }
   }
   /**
@@ -106,7 +122,14 @@ class Promise<T> {
     }
     this.value = value;
     this.state = 1;
-    this.settle();
+    const r1 = this.reaction1;
+    if (r1 !== undefined) {
+      this.reaction1 = undefined;
+      __queueMicrotask(r1);
+      if (this.reactions !== undefined) {
+        this.settleRest();
+      }
+    }
   }
   /**
    * Transitions the promise to the rejected state with `reason` if it is still
@@ -120,20 +143,30 @@ class Promise<T> {
     }
     this.reason = reason;
     this.state = 2;
-    this.settle();
-  }
-  private settle(): void {
     const r1 = this.reaction1;
-    if (r1 !== null) {
-      this.reaction1 = null;
+    if (r1 !== undefined) {
+      this.reaction1 = undefined;
       __queueMicrotask(r1);
-    }
-    const rs = this.reactions;
-    if (rs !== null) {
-      this.reactions = null;
-      for (const r of rs) {
-        __queueMicrotask(r);
+      if (this.reactions !== undefined) {
+        this.settleRest();
       }
+    }
+  }
+  private settleRest(): void {
+    const rs = this.reactions;
+    if (rs !== undefined) {
+      this.reactions = undefined;
+      for (let i: i32 = 0; i >= 0 && i < rs.length; i++) {
+        __queueMicrotask(rs[i]);
+      }
+    }
+  }
+  private pushReaction(f: () => void): void {
+    const rs = this.reactions;
+    if (rs === undefined) {
+      this.reactions = [f];
+    } else {
+      rs.push(f);
     }
   }
   /**
@@ -143,16 +176,12 @@ class Promise<T> {
    * @param f - Reaction callback to invoke after settlement.
    */
   onSettled(f: () => void): void {
-    if (this.state === 0) {
-      if (this.reaction1 === null) {
-        this.reaction1 = f;
-      } else if (this.reactions === null) {
-        this.reactions = [f];
-      } else {
-        this.reactions.push(f);
-      }
-    } else {
+    if (this.state !== 0) {
       __queueMicrotask(f);
+    } else if (this.reaction1 === undefined) {
+      this.reaction1 = f;
+    } else {
+      this.pushReaction(f);
     }
   }
   /**

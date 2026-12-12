@@ -300,7 +300,11 @@ fn lazy_jit_compiles_functions_on_first_call() {
     let src = r#"
 export function fib(n: i32): i32 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 export function twice(n: i32): i32 { return double(n); }
-function double(n: i32): i32 { return n > 0 ? n * 2 : n + n; }
+function double(n: i32): i32 {
+  let r: i32 = 0;
+  for (let i: i32 = 0; i < 2; i++) r += n;
+  return r;
+}
 export function never(): i32 { return 0; }
 export function small(n: i32): i32 { return triple(n) + 1; }
 function triple(n: i32): i32 { return n * 3; }

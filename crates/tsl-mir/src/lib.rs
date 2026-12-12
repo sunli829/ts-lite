@@ -13,7 +13,7 @@ mod inline;
 pub mod live;
 mod lower;
 
-pub use bce::eliminate_bounds_checks;
+pub use bce::{eliminate_bounds_checks, eliminate_bounds_checks_dataflow};
 pub use devirt::devirtualize_interfaces;
 pub use escape::scalar_replace_aggregates;
 pub use fold::fold_constants;
@@ -567,6 +567,12 @@ pub enum Inst {
         dst: Var,
         env: Var,
         index: u32,
+    },
+    /// Stores `value` into mutable capture slot `index` of closure object `env`.
+    CaptureSet {
+        env: Var,
+        index: u32,
+        value: Var,
     },
     /// A closure of `func` holding `captures`.
     NewClosure {

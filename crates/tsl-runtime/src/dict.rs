@@ -192,7 +192,7 @@ impl Heap {
             }
             set_parts(d, new_keys, new_values, index);
             for part in [new_keys, new_values, index] {
-                self.gc.shade(part);
+                self.gc.write_barrier(d, part);
             }
         }
     }

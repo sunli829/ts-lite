@@ -496,6 +496,13 @@ impl Heap {
         self.gc.shade(raw)
     }
 
+    /// Full write barrier for storing reference `val` into heap object
+    /// `container`.
+    #[inline(always)]
+    pub fn write_barrier(&mut self, container: Raw, val: Raw) {
+        self.gc.write_barrier(container, val);
+    }
+
     /// Sets the shape and slots of a dynamic object, with the write
     /// barrier.
     ///
@@ -503,7 +510,7 @@ impl Heap {
     ///
     /// As for [`set_dyn`].
     pub unsafe fn set_dyn_shaded(&mut self, obj: Raw, shape: u32, slots: Raw) {
-        self.gc.shade(slots);
+        self.gc.write_barrier(obj, slots);
         // SAFETY: guaranteed by the caller.
         unsafe { set_dyn(obj, shape, slots) }
     }

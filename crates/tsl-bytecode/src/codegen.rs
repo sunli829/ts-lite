@@ -429,6 +429,25 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     idx: u16::try_from(*index)
                         .map_err(|_| CodegenError("too many captured variables".into()))?,
                 }),
+                Inst::CaptureSet { env, index, value } => {
+                    let idx = u16::try_from(*index)
+                        .map_err(|_| CodegenError("too many captured variables".into()))?;
+                    code.push(
+                        if matches!(f.vars[value.0 as usize], mir::MTy::Ref | mir::MTy::Str) {
+                            Op::CapSetRef {
+                                env: reg(*env),
+                                idx,
+                                v: reg(*value),
+                            }
+                        } else {
+                            Op::CapSet {
+                                env: reg(*env),
+                                idx,
+                                v: reg(*value),
+                            }
+                        },
+                    );
+                }
                 Inst::NewClosure {
                     dst,
                     func,

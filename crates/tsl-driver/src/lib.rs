@@ -509,6 +509,7 @@ pub fn compile(
     }
     let mut mir = tsl_mir::lower_program(&hir);
     tsl_mir::devirtualize_interfaces(&mut mir);
+    tsl_mir::eliminate_bounds_checks_dataflow(&mut mir);
     tsl_mir::inline_small_functions(&mut mir);
     if tsl_mir::devirtualize_interfaces(&mut mir) {
         tsl_mir::inline_small_functions(&mut mir);

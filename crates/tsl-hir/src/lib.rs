@@ -338,6 +338,10 @@ pub enum Place {
     },
     /// Inside a closure: captured value `index` (read only).
     Capture(u32),
+    /// Inside the step closure of a generator or async function: mutable
+    /// inline capture slot `index` (not shared outside the step closure, so
+    /// it needs no heap box).
+    CaptureSlot(u32),
     /// Inside a closure: the variable in captured box `index`.
     CaptureBox(u32),
     /// Inside the step function of a generator or async function: the
@@ -627,6 +631,9 @@ pub enum Intrinsic {
     RegexExecParts,
     RegexNames,
     RegexReplace,
+    /// Pre-allocates backing capacity for an array without changing its length:
+    /// `ArrayReserve(array, capacity)`.
+    ArrayReserve,
     /// The extra reference of an array (`RegExpMatchArray` details) and
     /// setting it: `ArrayExtra(array)`, `ArraySetExtra(array, value)`.
     ArrayExtra,
@@ -672,7 +679,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 49] = {
+    pub const ALL: [Intrinsic; 50] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -722,6 +729,7 @@ impl Intrinsic {
             RegexExecParts,
             RegexNames,
             RegexReplace,
+            ArrayReserve,
             ArrayExtra,
             ArraySetExtra,
         ]

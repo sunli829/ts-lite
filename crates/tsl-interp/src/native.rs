@@ -372,7 +372,7 @@ unsafe extern "C" fn iface_set(ctx: *mut VmCtx, obj: u64, iface: u32, member: u3
         };
         let (off, size, _, is_ref) = t.fields[member as usize];
         if is_ref {
-            e.heap.shade(v);
+            e.heap.write_barrier(obj, v);
             tsl_runtime::write_ref_field(obj, off, v);
         } else {
             match size {

@@ -11,10 +11,11 @@
 //! the code generators from the final code, so allocations in inlined
 //! bodies need no special care.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
-    BinOp, Const, ConvOp, ElemKind, FuncId, Function, Inst, MTy, Program, Terminator, TypeTest, Var,
+    BinOp, Block, BlockId, Const, ConvOp, ElemKind, FuncId, Function, Inst, MTy, Program,
+    Terminator, TypeTest, Var,
 };
 
 /// Most instructions of a function body that is inlined.
@@ -43,7 +44,10 @@ pub fn inline_small_functions(prog: &mut Program) {
             .funcs
             .iter_mut()
             .fold(false, |c, f| resolve_function(f) | c);
-        if !inline_round(prog) && !resolved {
+        let inlined_seq = inline_round(prog);
+        let inlined_const_undef = inline_undef_guard_round(prog);
+        let inlined_cfg = inline_small_cfg_round(prog);
+        if !inlined_seq && !inlined_const_undef && !inlined_cfg && !resolved {
             break;
         }
     }
@@ -327,6 +331,47 @@ fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
             *dst = m(*dst);
             *array = m(*array);
         }
+        Inst::ArrayNew { dst, items, .. } => {
+            *dst = m(*dst);
+            for item in items {
+                *item = m(*item);
+            }
+        }
+        Inst::ArrayGet {
+            dst, array, index, ..
+        } => {
+            *dst = m(*dst);
+            *array = m(*array);
+            *index = m(*index);
+        }
+        Inst::ArraySet {
+            array,
+            index,
+            value,
+            ..
+        } => {
+            *array = m(*array);
+            *index = m(*index);
+            *value = m(*value);
+        }
+        Inst::ArrayPush {
+            dst, array, value, ..
+        } => {
+            if let Some(d) = dst {
+                *d = m(*d);
+            }
+            *array = m(*array);
+            *value = m(*value);
+        }
+        Inst::BoxNew { dst, .. } => *dst = m(*dst),
+        Inst::BoxGet { dst, boxed } => {
+            *dst = m(*dst);
+            *boxed = m(*boxed);
+        }
+        Inst::BoxSet { boxed, value } => {
+            *boxed = m(*boxed);
+            *value = m(*value);
+        }
         Inst::FieldGet { dst, object, .. } => {
             *dst = m(*dst);
             *object = m(*object);
@@ -338,6 +383,10 @@ fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
         Inst::CaptureGet { dst, env, .. } => {
             *dst = m(*dst);
             *env = m(*env);
+        }
+        Inst::CaptureSet { env, value, .. } => {
+            *env = m(*env);
+            *value = m(*value);
         }
         Inst::NewClosure { dst, captures, .. } => {
             *dst = m(*dst);
@@ -437,6 +486,13 @@ fn safe(f: &Function, inst: &Inst, body: &[Inst]) -> bool {
         | Inst::StrLen { .. }
         | Inst::StrCodeUnit { .. }
         | Inst::ArrayLen { .. }
+        | Inst::ArrayNew { .. }
+        | Inst::ArrayPush { .. }
+        | Inst::ArrayGet { checked: false, .. }
+        | Inst::ArraySet { checked: false, .. }
+        | Inst::BoxNew { .. }
+        | Inst::BoxGet { .. }
+        | Inst::BoxSet { .. }
         | Inst::FieldSet { .. }
         | Inst::CaptureGet { .. }
         | Inst::NewClosure { .. }
@@ -482,6 +538,513 @@ fn nonzero_constant(f: &Function, v: Var, body: &[Inst]) -> bool {
         }
     }
     any
+}
+
+/// Maximum blocks and instructions for acyclic multi-block function inlining.
+const MAX_CFG_BLOCKS: usize = 10;
+const MAX_CFG_INSTS: usize = 32;
+/// Cap caller block count after multi-block inlining to avoid code bloat.
+const MAX_CALLER_BLOCKS: usize = 256;
+
+struct CfgBody {
+    vars: Vec<MTy>,
+    params: Vec<Var>,
+    blocks: Vec<Block>,
+}
+
+/// Computes which functions in `prog` can never fail (throw / bounds / div0 /
+/// null-check / unknown call) by a simple fixpoint over direct calls.
+fn compute_no_fail(prog: &Program) -> Vec<bool> {
+    let n = prog.funcs.len();
+    let mut no_fail = vec![true; n];
+    loop {
+        let mut changed = false;
+        for (fi, f) in prog.funcs.iter().enumerate() {
+            if !no_fail[fi] {
+                continue;
+            }
+            let ok = f.blocks.iter().all(|b| {
+                b.handler.is_none()
+                    && matches!(
+                        b.term,
+                        Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::Return(_)
+                    )
+                    && b.insts.iter().all(|inst| match inst {
+                        Inst::Call { func, .. } => no_fail[func.0 as usize],
+                        _ => safe(f, inst, &b.insts),
+                    })
+            });
+            if !ok {
+                no_fail[fi] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    no_fail
+}
+
+/// Returns `Some(CfgBody)` if `f` is a small acyclic multi-block function
+/// (`2..=MAX_CFG_BLOCKS`, `<= MAX_CFG_INSTS`) that cannot fail, has no
+/// exception handlers, and defines every local before any read on all paths.
+fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
+    let nb = f.blocks.len();
+    if !(2..=MAX_CFG_BLOCKS).contains(&nb) {
+        return None;
+    }
+    let total_insts: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+    if total_insts > MAX_CFG_INSTS {
+        return None;
+    }
+    // Check acyclic (DFS 3-color) and non-failing instructions/terminators.
+    let mut color = vec![0u8; nb]; // 0=unvisited, 1=visiting, 2=done
+    fn check_acyclic(f: &Function, b: usize, color: &mut [u8]) -> bool {
+        color[b] = 1;
+        let ok = match f.blocks[b].term {
+            Terminator::Jump(t) => {
+                let ti = t.0 as usize;
+                color[ti] != 1 && (color[ti] == 2 || check_acyclic(f, ti, color))
+            }
+            Terminator::Branch { then, else_, .. } => {
+                let t = then.0 as usize;
+                let e = else_.0 as usize;
+                color[t] != 1
+                    && (color[t] == 2 || check_acyclic(f, t, color))
+                    && color[e] != 1
+                    && (color[e] == 2 || check_acyclic(f, e, color))
+            }
+            Terminator::Return(_) => true,
+            Terminator::Throw(_) | Terminator::Unreachable => false,
+        };
+        color[b] = 2;
+        ok
+    }
+    if !check_acyclic(f, 0, &mut color) {
+        return None;
+    }
+    for (bi, b) in f.blocks.iter().enumerate() {
+        if color[bi] == 0 {
+            continue;
+        }
+        if b.handler.is_some() {
+            return None;
+        }
+        for inst in &b.insts {
+            let ok = match inst {
+                Inst::Call { func, .. } => func.0 as usize != fi && no_fail[func.0 as usize],
+                _ => safe(f, inst, &b.insts),
+            };
+            if !ok {
+                return None;
+            }
+        }
+    }
+
+    // Verify every variable read in any reachable block is defined along all paths
+    // from entry (so inlining inside a loop can never observe stale values).
+    let nv = f.vars.len();
+    let mut def_in: Vec<Option<Vec<bool>>> = vec![None; nb];
+    let mut entry_def = vec![false; nv];
+    for p in &f.params {
+        entry_def[p.0 as usize] = true;
+    }
+    def_in[0] = Some(entry_def);
+    loop {
+        let mut changed = false;
+        for bi in 0..nb {
+            let Some(mut cur) = def_in[bi].clone() else {
+                continue;
+            };
+            for inst in &f.blocks[bi].insts {
+                if let Some(d) = inst.def() {
+                    cur[d.0 as usize] = true;
+                }
+            }
+            let mut prop = |t: usize, out: &[bool]| match &mut def_in[t] {
+                None => {
+                    def_in[t] = Some(out.to_vec());
+                    changed = true;
+                }
+                Some(prev) => {
+                    for i in 0..nv {
+                        if prev[i] && !out[i] {
+                            prev[i] = false;
+                            changed = true;
+                        }
+                    }
+                }
+            };
+            match f.blocks[bi].term {
+                Terminator::Jump(t) => prop(t.0 as usize, &cur),
+                Terminator::Branch { then, else_, .. } => {
+                    prop(then.0 as usize, &cur);
+                    prop(else_.0 as usize, &cur);
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for bi in 0..nb {
+        let Some(mut cur) = def_in[bi].clone() else {
+            continue;
+        };
+        for inst in &f.blocks[bi].insts {
+            let mut ok = true;
+            inst.uses(|v| ok &= cur[v.0 as usize]);
+            if !ok {
+                return None;
+            }
+            if let Some(d) = inst.def() {
+                cur[d.0 as usize] = true;
+            }
+        }
+        match f.blocks[bi].term {
+            Terminator::Branch { cond, .. } if !cur[cond.0 as usize] => return None,
+            Terminator::Return(Some(v)) if !cur[v.0 as usize] => return None,
+            _ => {}
+        }
+    }
+
+    let blocks = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, b)| {
+            if color[bi] == 0 {
+                Block {
+                    insts: Vec::new(),
+                    term: Terminator::Unreachable,
+                    handler: None,
+                }
+            } else {
+                b.clone()
+            }
+        })
+        .collect();
+    Some(CfgBody {
+        vars: f.vars.clone(),
+        params: f.params.clone(),
+        blocks,
+    })
+}
+
+/// Inlines direct calls to small acyclic non-failing multi-block functions.
+fn inline_small_cfg_round(prog: &mut Program) -> bool {
+    let no_fail = compute_no_fail(prog);
+    let bodies: Vec<Option<CfgBody>> = prog
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(fi, f)| inlinable_cfg(f, fi, &no_fail))
+        .collect();
+    if bodies.iter().all(Option::is_none) {
+        return false;
+    }
+
+    let mut changed = false;
+    for (fi, f) in prog.funcs.iter_mut().enumerate() {
+        let mut bi = 0usize;
+        while bi < f.blocks.len() && f.blocks.len() < MAX_CALLER_BLOCKS {
+            let call_pos = f.blocks[bi].insts.iter().position(|inst| {
+                matches!(
+                    inst,
+                    Inst::Call { func, .. }
+                        if func.0 as usize != fi && bodies[func.0 as usize].is_some()
+                )
+            });
+            let Some(ii) = call_pos else {
+                bi += 1;
+                continue;
+            };
+            let Inst::Call { dst, func, args } = f.blocks[bi].insts[ii].clone() else {
+                unreachable!()
+            };
+            let body = bodies[func.0 as usize].as_ref().expect("cfg body");
+            if f.blocks.len() + body.blocks.len() + 1 > MAX_CALLER_BLOCKS {
+                bi += 1;
+                continue;
+            }
+
+            let caller_handler = f.blocks[bi].handler;
+            let orig_term = std::mem::replace(&mut f.blocks[bi].term, Terminator::Unreachable);
+            let tail_insts = f.blocks[bi].insts.split_off(ii + 1);
+            f.blocks[bi].insts.pop(); // remove the `Inst::Call`
+
+            let var_base = f.vars.len() as u32;
+            f.vars.extend_from_slice(&body.vars);
+            let vmap = |v: Var| Var(var_base + v.0);
+
+            let entry_id = BlockId(f.blocks.len() as u32);
+            let blk_base = entry_id.0;
+            let cont_id = BlockId(blk_base + body.blocks.len() as u32);
+
+            // Parameter copies in caller block, then jump to callee entry.
+            for (p, a) in body.params.iter().zip(&args) {
+                f.blocks[bi].insts.push(Inst::Copy {
+                    dst: vmap(*p),
+                    src: *a,
+                });
+            }
+            f.blocks[bi].term = Terminator::Jump(entry_id);
+
+            // Cloned callee blocks with remapped vars/blocks and returns -> jump to cont_id.
+            for cb in &body.blocks {
+                let mut insts: Vec<Inst> = cb.insts.iter().map(|i| rename(i, vmap)).collect();
+                let term = match cb.term {
+                    Terminator::Jump(t) => Terminator::Jump(BlockId(blk_base + t.0)),
+                    Terminator::Branch { cond, then, else_ } => Terminator::Branch {
+                        cond: vmap(cond),
+                        then: BlockId(blk_base + then.0),
+                        else_: BlockId(blk_base + else_.0),
+                    },
+                    Terminator::Return(ret_v) => {
+                        if let (Some(d), Some(r)) = (dst, ret_v) {
+                            insts.push(Inst::Copy {
+                                dst: d,
+                                src: vmap(r),
+                            });
+                        }
+                        Terminator::Jump(cont_id)
+                    }
+                    Terminator::Unreachable => Terminator::Unreachable,
+                    Terminator::Throw(_) => unreachable!(),
+                };
+                f.blocks.push(Block {
+                    insts,
+                    term,
+                    handler: caller_handler,
+                });
+            }
+
+            // Continuation block holds the rest of the caller block (placed after
+            // callee blocks so returns jump forward, not backward).
+            f.blocks.push(Block {
+                insts: tail_insts,
+                term: orig_term,
+                handler: caller_handler,
+            });
+            changed = true;
+            // Re-scan from continuation block (or next block) on subsequent iterations.
+            bi += 1;
+        }
+    }
+    changed
+}
+
+/// Straight-line body obtained when parameter `param_idx` is known to be
+/// `undefined` (e.g. `new Promise()` omitting optional `executor`).
+struct UndefGuardBody {
+    param_idx: usize,
+    body: Body,
+}
+
+fn inlinable_undef_guard(f: &Function) -> Option<UndefGuardBody> {
+    if f.blocks.len() < 2 || f.blocks.len() > 8 {
+        return None;
+    }
+    let b0 = &f.blocks[0];
+    if b0.handler.is_some() {
+        return None;
+    }
+    let Terminator::Branch { cond, then, else_ } = b0.term else {
+        return None;
+    };
+    // Look for `cond = TypeTest(Undefined, param)` or `!TypeTest(Undefined, param)`
+    // (or `Compare(Eq/Ne, param, Const::Undefined)`) in block 0.
+    let mut undef_vars: HashSet<Var> = HashSet::new();
+    let mut is_undef_test: HashMap<Var, (usize, bool)> = HashMap::new(); // var -> (param_idx, true_when_undef)
+    for inst in &b0.insts {
+        if !safe(f, inst, &b0.insts) {
+            return None;
+        }
+        match *inst {
+            Inst::Const {
+                dst,
+                value: Const::Undefined,
+            } => {
+                undef_vars.insert(dst);
+            }
+            Inst::TypeTest {
+                dst,
+                src,
+                test: TypeTest::Undefined | TypeTest::Nullish,
+            } => {
+                if let Some(pi) = f.params.iter().position(|&p| p == src) {
+                    is_undef_test.insert(dst, (pi, true));
+                }
+            }
+            Inst::Unary {
+                dst,
+                op: crate::UnOp::Not,
+                src,
+                ..
+            } => {
+                if let Some(&(pi, twu)) = is_undef_test.get(&src) {
+                    is_undef_test.insert(dst, (pi, !twu));
+                }
+            }
+            Inst::Compare {
+                dst,
+                op: crate::CmpOp::Eq | crate::CmpOp::Ne,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let eq = matches!(
+                    inst,
+                    Inst::Compare {
+                        op: crate::CmpOp::Eq,
+                        ..
+                    }
+                );
+                if undef_vars.contains(&rhs) {
+                    if let Some(pi) = f.params.iter().position(|&p| p == lhs) {
+                        is_undef_test.insert(dst, (pi, eq));
+                    }
+                } else if undef_vars.contains(&lhs) {
+                    if let Some(pi) = f.params.iter().position(|&p| p == rhs) {
+                        is_undef_test.insert(dst, (pi, eq));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let &(param_idx, true_when_undef) = is_undef_test.get(&cond)?;
+    let taken = if true_when_undef { then } else { else_ };
+
+    // Follow straight-line blocks from `taken` to a `Return`.
+    let mut insts = b0.insts.clone();
+    let mut cur = taken.0 as usize;
+    let mut seen = vec![false; f.blocks.len()];
+    seen[0] = true;
+    let ret = loop {
+        if seen[cur] {
+            return None;
+        }
+        seen[cur] = true;
+        let blk = &f.blocks[cur];
+        if blk.handler.is_some() {
+            return None;
+        }
+        for inst in &blk.insts {
+            if !safe(f, inst, &blk.insts) {
+                return None;
+            }
+        }
+        insts.extend(blk.insts.iter().cloned());
+        if insts.len() > MAX_INLINE {
+            return None;
+        }
+        match blk.term {
+            Terminator::Jump(t) => cur = t.0 as usize,
+            Terminator::Return(v) => break v,
+            _ => return None,
+        }
+    };
+    let mut defined = vec![false; f.vars.len()];
+    for p in &f.params {
+        defined[p.0 as usize] = true;
+    }
+    for inst in &insts {
+        let mut ok = true;
+        inst.uses(|v| ok &= defined[v.0 as usize]);
+        if !ok {
+            return None;
+        }
+        if let Some(d) = inst.def() {
+            defined[d.0 as usize] = true;
+        }
+    }
+    if ret.is_some_and(|v| !defined[v.0 as usize]) {
+        return None;
+    }
+    Some(UndefGuardBody {
+        param_idx,
+        body: Body {
+            vars: f.vars.clone(),
+            params: f.params.clone(),
+            insts,
+            ret,
+        },
+    })
+}
+
+/// Specializes calls passing a known `Const::Undefined` to a callee whose entry
+/// branches on that parameter and returns via a safe straight-line path.
+fn inline_undef_guard_round(prog: &mut Program) -> bool {
+    let guards: Vec<Option<UndefGuardBody>> =
+        prog.funcs.iter().map(inlinable_undef_guard).collect();
+    if guards.iter().all(Option::is_none) {
+        return false;
+    }
+    let mut changed = false;
+    for f in &mut prog.funcs {
+        for bi in 0..f.blocks.len() {
+            let has_candidate = f.blocks[bi].insts.iter().any(|inst| {
+                matches!(
+                    inst,
+                    Inst::Call { func, .. } if guards[func.0 as usize].is_some()
+                )
+            });
+            if !has_candidate {
+                continue;
+            }
+            let insts = std::mem::take(&mut f.blocks[bi].insts);
+            let mut out = Vec::with_capacity(insts.len());
+            let mut undef_vars: HashSet<Var> = HashSet::new();
+            for inst in insts {
+                if let Inst::Call {
+                    dst,
+                    func,
+                    ref args,
+                } = inst
+                {
+                    if let Some(ref g) = guards[func.0 as usize] {
+                        if args
+                            .get(g.param_idx)
+                            .is_some_and(|a| undef_vars.contains(a))
+                        {
+                            expand(f, &mut out, &g.body, dst, args);
+                            if let Some(d) = dst {
+                                undef_vars.remove(&d);
+                            }
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                match inst {
+                    Inst::Const {
+                        dst,
+                        value: Const::Undefined,
+                    } => {
+                        undef_vars.insert(dst);
+                    }
+                    Inst::Copy { dst, src } => {
+                        if undef_vars.contains(&src) {
+                            undef_vars.insert(dst);
+                        } else {
+                            undef_vars.remove(&dst);
+                        }
+                    }
+                    _ => {
+                        if let Some(d) = inst.def() {
+                            undef_vars.remove(&d);
+                        }
+                    }
+                }
+                out.push(inst);
+            }
+            f.blocks[bi].insts = out;
+        }
+    }
+    changed
 }
 
 /// Most specialized copies made for one program.

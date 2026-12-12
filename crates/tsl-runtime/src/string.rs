@@ -716,8 +716,8 @@ impl Heap {
             let p = raw as *mut u8;
             *(p.add(CONS_FIRST) as *mut Raw) = flat;
             *(p.add(CONS_SECOND) as *mut Raw) = 0;
-            // The cons may already be marked (insertion barrier).
-            self.gc.shade(flat);
+            // The cons may already be marked (generational + insertion barrier).
+            self.gc.write_barrier(raw, flat);
             flat
         }
     }

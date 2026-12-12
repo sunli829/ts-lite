@@ -338,6 +338,58 @@ impl Heap {
         self.gc.alloc(ty, bytes, cap).as_ptr() as Raw
     }
 
+    /// Allocates a backing buffer for growth/reservation: leaves primitive
+    /// (leaf) element slots uninitialized since only `0..len` are ever read,
+    /// avoiding redundant zeroing and physical page faults on large arrays.
+    fn alloc_buffer_grow(&mut self, layout: ElemLayout, cap: u32) -> Raw {
+        let bytes = HEADER_SIZE + cap as usize * layout.size as usize;
+        if layout.is_ref {
+            self.gc.alloc(self.ref_buffer_ty, bytes, cap).as_ptr() as Raw
+        } else {
+            self.gc
+                .alloc_leaf_uninit(self.leaf_buffer_ty, bytes, cap)
+                .as_ptr() as Raw
+        }
+    }
+
+    /// Ensures `arr` has backing capacity for at least `min_cap` elements.
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap.
+    pub unsafe fn array_reserve(&mut self, arr: Raw, min_cap: u32) {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let (len, cap, layout) = {
+                let a = &*obj(arr);
+                (
+                    a.header.aux,
+                    a.cap,
+                    ElemLayout {
+                        size: a.elem_size,
+                        is_ref: a.is_ref != 0,
+                        prim: a.prim,
+                    },
+                )
+            };
+            if min_cap <= cap {
+                return;
+            }
+            let buffer = self.alloc_buffer_grow(layout, min_cap);
+            let a = &mut *obj(arr);
+            if a.buffer != 0 && len > 0 {
+                std::ptr::copy_nonoverlapping(
+                    (a.buffer as *const u8).add(HEADER_SIZE),
+                    (buffer as *mut u8).add(HEADER_SIZE),
+                    len as usize * layout.size as usize,
+                );
+            }
+            a.buffer = buffer;
+            a.cap = min_cap;
+            self.gc.write_barrier(arr, buffer);
+        }
+    }
+
     /// The extra reference of an array (0 if none).
     ///
     /// # Safety
@@ -354,7 +406,7 @@ impl Heap {
     ///
     /// `arr` must be a live array of this heap, `v` a live reference or 0.
     pub unsafe fn set_array_extra(&mut self, arr: Raw, v: Raw) {
-        self.gc.shade(v);
+        self.gc.write_barrier(arr, v);
         // SAFETY: guaranteed by the caller.
         unsafe { (*obj(arr)).extra = v }
     }
@@ -370,11 +422,14 @@ impl Heap {
     pub unsafe fn array_set_unchecked_shaded(&mut self, arr: Raw, i: u32, v: Raw) {
         // SAFETY: guaranteed by the caller.
         unsafe {
-            let a = &*obj(arr);
-            if a.is_ref != 0 {
-                self.gc.shade(v);
+            let (is_ref, buf, elem_size) = {
+                let a = &*obj(arr);
+                (a.is_ref != 0, a.buffer, a.elem_size)
+            };
+            if is_ref {
+                self.gc.write_barrier(buf, v);
             }
-            write(slot(arr, i), a.elem_size, v);
+            write(slot(arr, i), elem_size, v);
         }
     }
 
@@ -387,8 +442,12 @@ impl Heap {
     pub unsafe fn array_set_shaded(&mut self, arr: Raw, i: i64, v: Raw) -> bool {
         // SAFETY: guaranteed by the caller.
         unsafe {
-            if (*obj(arr)).is_ref != 0 {
-                self.gc.shade(v);
+            let (is_ref, buf) = {
+                let a = &*obj(arr);
+                (a.is_ref != 0, a.buffer)
+            };
+            if is_ref && buf != 0 {
+                self.gc.write_barrier(buf, v);
             }
             array_set(arr, i, v)
         }
@@ -416,7 +475,7 @@ impl Heap {
             };
             if len == cap {
                 let new_cap = (cap.saturating_mul(2)).max(4);
-                let buffer = self.alloc_buffer(layout, new_cap);
+                let buffer = self.alloc_buffer_grow(layout, new_cap);
                 let a = &mut *obj(arr);
                 if a.buffer != 0 {
                     std::ptr::copy_nonoverlapping(
@@ -427,10 +486,11 @@ impl Heap {
                 }
                 a.buffer = buffer;
                 a.cap = new_cap;
-                self.gc.shade(buffer);
+                self.gc.write_barrier(arr, buffer);
             }
             if layout.is_ref {
-                self.gc.shade(v);
+                let buf = (*obj(arr)).buffer;
+                self.gc.write_barrier(buf, v);
             }
             write(slot(arr, len), layout.size, v);
             (*obj(arr)).header.aux = len + 1;

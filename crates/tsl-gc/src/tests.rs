@@ -352,3 +352,43 @@ fn span_div_magic_exact_for_all_classes() {
         }
     }
 }
+
+#[test]
+fn sticky_mark_minor_gc_and_remembered_set() {
+    let mut heap = Heap::new(Config {
+        gc_percent: 100,
+        min_heap: 4096,
+        incremental: true,
+        memory_limit: 0,
+    });
+    let leaf = heap.register_type(Trace::Leaf);
+    let node = heap.register_type(Trace::Fields(vec![8].into_boxed_slice()));
+
+    // Create an old container node and promote it via a major collection.
+    let old_root = heap.alloc(node, 16, 1);
+    heap.collect(|m| m.mark(raw(old_root)));
+    assert_eq!(heap.stats().bytes_in_use, 16);
+
+    // Allocate a young child + young garbage, attach child to old_root with write_barrier.
+    let young_child = heap.alloc(leaf, 32, 42);
+    set_field(old_root, 8, raw(young_child));
+    heap.write_barrier(raw(old_root), raw(young_child));
+    for _ in 0..200 {
+        heap.alloc(leaf, 32, 999);
+    }
+
+    // Minor GC via `step`: old_root is already marked, so young_child is only
+    // reachable through the dirty-page remembered set!
+    heap.step(|m| m.mark(raw(old_root)));
+    assert!(!heap.is_marking(), "minor GC completes in one pause");
+    assert_eq!(heap.stats().bytes_in_use, 16 + 32);
+    unsafe {
+        assert_eq!(old_root.as_ptr().read().aux, 1);
+        assert_eq!(young_child.as_ptr().read().aux, 42);
+    }
+
+    // Detach young_child and run explicit major collect -> young_child is reclaimed.
+    set_field(old_root, 8, 0);
+    heap.collect(|m| m.mark(raw(old_root)));
+    assert_eq!(heap.stats().bytes_in_use, 16);
+}

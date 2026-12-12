@@ -459,7 +459,7 @@ pub(crate) unsafe fn dyn_set(
             ElemKind::I32 | ElemKind::F32 => crate::set_field::<u32>(obj, off, raw as u32),
             ElemKind::I64 | ElemKind::F64 => crate::set_field::<u64>(obj, off, raw),
             ElemKind::Ref | ElemKind::NullableRef => {
-                heap.shade(raw);
+                heap.write_barrier(obj, raw);
                 tsl_runtime::write_ref_field(obj, off, raw);
             }
         }

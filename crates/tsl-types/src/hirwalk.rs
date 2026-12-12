@@ -11,6 +11,7 @@ pub(crate) fn place_exprs_mut(p: &mut Place) -> Vec<&mut hir::Expr> {
         Place::Local(_)
         | Place::Global(_)
         | Place::Capture(_)
+        | Place::CaptureSlot(_)
         | Place::CaptureBox(_)
         | Place::CaptureCell(_) => Vec::new(),
     }
@@ -23,6 +24,7 @@ fn place_exprs(p: &Place) -> Vec<&hir::Expr> {
         Place::Local(_)
         | Place::Global(_)
         | Place::Capture(_)
+        | Place::CaptureSlot(_)
         | Place::CaptureBox(_)
         | Place::CaptureCell(_) => Vec::new(),
     }

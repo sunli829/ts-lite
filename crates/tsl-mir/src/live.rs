@@ -114,6 +114,7 @@ impl Inst {
             | FieldSet { .. }
             | IfaceSet { .. }
             | BoxSet { .. }
+            | CaptureSet { .. }
             | CheckNonNull { .. }
             | DictSet { .. }
             | DynSet { .. }
@@ -205,6 +206,10 @@ impl Inst {
                 f(*value);
             }
             CaptureGet { env, .. } => f(*env),
+            CaptureSet { env, value, .. } => {
+                f(*env);
+                f(*value);
+            }
             DictGet { dict, key, .. }
             | DictDelete { dict, key, .. }
             | DictHas { dict, key, .. } => {
