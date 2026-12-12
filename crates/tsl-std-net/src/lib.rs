@@ -22,6 +22,7 @@ pub const DNS_PROMISES_TS: &str = include_str!("../ts/dns_promises.ts");
 pub const HTTP_TS: &str = include_str!("../ts/http.ts");
 pub const HTTPS_TS: &str = include_str!("../ts/https.ts");
 pub const HTTP2_TS: &str = include_str!("../ts/http2.ts");
+pub const FETCH_TS: &str = include_str!("../ts/fetch.ts");
 
 /// Registers `node:net`, `node:dgram`, `node:tls`, `node:dns`,
 /// `node:dns/promises`, `node:http`, `node:https`, and `node:http2` (and their
@@ -41,6 +42,7 @@ pub fn register(vm: &mut Vm) -> Result<()> {
         ("node:http", HTTP_TS),
         ("node:https", HTTPS_TS),
         ("node:http2", HTTP2_TS),
+        ("node:fetch", FETCH_TS),
     ] {
         if !vm.has_ts_module(name) {
             vm.register_ts_module(name, src)?;
@@ -318,6 +320,48 @@ mod host_net {
     #[ts_fn]
     pub fn h2_close(session_id: i32) {
         http_engine::h2_close(session_id);
+    }
+
+    // ======================== Fetch + AbortController ========================
+
+    #[ts_fn]
+    pub fn fetch_abort_create() -> i32 {
+        http_engine::fetch_abort_create()
+    }
+
+    #[ts_fn]
+    pub fn fetch_abort_trigger(id: i32) {
+        http_engine::fetch_abort_trigger(id);
+    }
+
+    #[ts_fn]
+    pub fn fetch_abort_close(id: i32) {
+        http_engine::fetch_abort_close(id);
+    }
+
+    #[ts_fn]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn http_fetch(
+        method: String,
+        url: String,
+        headers_json: String,
+        body: Vec<u8>,
+        abort_id: i32,
+        redirect_mode: String,
+        ca_pem: String,
+        reject_unauthorized: bool,
+    ) -> std::result::Result<Vec<u8>, HostError> {
+        http_engine::http_fetch(
+            method,
+            url,
+            headers_json,
+            body,
+            abort_id,
+            redirect_mode,
+            ca_pem,
+            reject_unauthorized,
+        )
+        .await
     }
 
     // ======================== DNS ========================

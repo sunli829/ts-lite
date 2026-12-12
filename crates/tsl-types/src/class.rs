@@ -572,7 +572,7 @@ impl Checker<'_> {
                     access: m.access,
                     is_static: m.is_static,
                 };
-                generic_methods.retain(|x| x.name != g.name);
+                generic_methods.retain(|x| x.name != g.name || x.is_static != g.is_static);
                 generic_methods.push(g);
                 continue;
             }
@@ -853,16 +853,21 @@ impl Checker<'_> {
         if let Some(&f) = self.method_instances.get(&(owner, mi, args.clone())) {
             return Some(f);
         }
-        let env = self.with_type_env(&class_env, |this| {
-            this.type_arguments(&m.type_params, &args, &m.name.name, span)
+        let owner_ns = crate::namespace::ns_of(&self.classes[owner].name);
+        let env = self.with_ns(owner_ns.clone(), |this| {
+            this.with_type_env(&class_env, |this| {
+                this.type_arguments(&m.type_params, &args, &m.name.name, span)
+            })
         })?;
         let mut full = class_env;
         full.extend(env);
-        let (params, ret, pred) = self.with_type_env(&full, |this| {
-            let params = this.param_types(&m.params);
-            let ret = m.ret.as_ref().map(|t| this.resolve_type(t));
-            let pred = this.resolve_predicate(&m.params, m.ret.as_ref());
-            (params, ret, pred)
+        let (params, ret, pred) = self.with_ns(owner_ns, |this| {
+            this.with_type_env(&full, |this| {
+                let params = this.param_types(&m.params);
+                let ret = m.ret.as_ref().map(|t| this.resolve_type(t));
+                let pred = this.resolve_predicate(&m.params, m.ret.as_ref());
+                (params, ret, pred)
+            })
         });
         let is_abstract = m.body.is_none();
         let func = FuncId(self.funcs.len() as u32);

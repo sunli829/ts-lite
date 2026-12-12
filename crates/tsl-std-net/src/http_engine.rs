@@ -26,7 +26,7 @@ use hyper_util::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify},
+    sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use ts_lite::HostError;
@@ -103,6 +103,7 @@ struct HttpEngineState {
     servers: HashMap<i32, HttpServerEntry>,
     pending_resps: HashMap<i32, PendingResponse>,
     h2_sessions: HashMap<i32, H2SessionEntry>,
+    aborts: HashMap<i32, watch::Sender<bool>>,
 }
 
 fn engine() -> &'static Mutex<HttpEngineState> {
@@ -112,6 +113,7 @@ fn engine() -> &'static Mutex<HttpEngineState> {
             servers: HashMap::new(),
             pending_resps: HashMap::new(),
             h2_sessions: HashMap::new(),
+            aborts: HashMap::new(),
         })
     })
 }
@@ -815,4 +817,206 @@ pub async fn h2_request(
 
 pub fn h2_close(session_id: i32) {
     engine().lock().unwrap().h2_sessions.remove(&session_id);
+}
+
+// ======================== Fetch + AbortController ========================
+
+#[derive(Serialize)]
+struct FetchRespMeta {
+    status: u16,
+    status_text: String,
+    url: String,
+    redirected: bool,
+    headers: Vec<(String, String)>,
+}
+
+#[derive(Deserialize)]
+struct UnpackedClientMeta {
+    status: u16,
+    status_message: String,
+    headers: Vec<(String, String)>,
+}
+
+pub fn fetch_abort_create() -> i32 {
+    let id = alloc_id();
+    let (tx, _rx) = watch::channel(false);
+    engine().lock().unwrap().aborts.insert(id, tx);
+    id
+}
+
+pub fn fetch_abort_trigger(id: i32) {
+    if let Some(tx) = engine().lock().unwrap().aborts.get(&id) {
+        let _ = tx.send(true);
+    }
+}
+
+pub fn fetch_abort_close(id: i32) {
+    engine().lock().unwrap().aborts.remove(&id);
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, HostError> {
+    if location.starts_with("http://") || location.starts_with("https://") {
+        return Ok(location.to_string());
+    }
+    let (scheme, host, port, cur_path) = parse_url_parts(current_url)?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let authority = if port == default_port {
+        host
+    } else {
+        format!("{host}:{port}")
+    };
+    if location.starts_with("//") {
+        Ok(format!("{scheme}:{location}"))
+    } else if location.starts_with('/') {
+        Ok(format!("{scheme}://{authority}{location}"))
+    } else {
+        let base_dir = match cur_path.rfind('/') {
+            Some(i) => &cur_path[..=i],
+            None => "/",
+        };
+        Ok(format!("{scheme}://{authority}{base_dir}{location}"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_inner(
+    mut method: String,
+    mut url: String,
+    headers_json: String,
+    mut body: Vec<u8>,
+    redirect_mode: String,
+    ca_pem: String,
+    reject_unauthorized: bool,
+) -> Result<Vec<u8>, HostError> {
+    let mut redirected = false;
+    let max_redirects = 20usize;
+    for hop in 0..=max_redirects {
+        let packed = http_client_request(
+            method.clone(),
+            url.clone(),
+            headers_json.clone(),
+            body.clone(),
+            "auto".into(),
+            ca_pem.clone(),
+            reject_unauthorized,
+        )
+        .await?;
+        if packed.len() < 4 {
+            return Err(HostError::msg("Malformed HTTP response payload"));
+        }
+        let mlen = u32::from_le_bytes([packed[0], packed[1], packed[2], packed[3]]) as usize;
+        let meta: UnpackedClientMeta = serde_json::from_slice(&packed[4..4 + mlen])
+            .map_err(|e| HostError::msg(format!("Invalid response metadata: {e}")))?;
+        let resp_body = &packed[4 + mlen..];
+
+        let is_redirect = matches!(meta.status, 301 | 302 | 303 | 307 | 308);
+        let location = meta
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            .map(|(_, v)| v.clone());
+
+        if is_redirect {
+            if let Some(loc) = location {
+                match redirect_mode.as_str() {
+                    "error" => {
+                        return Err(HostError::type_error(
+                            "fetch failed: redirect mode is set to 'error'",
+                        ));
+                    }
+                    "manual" => {}
+                    _ => {
+                        if hop == max_redirects {
+                            return Err(HostError::type_error(
+                                "fetch failed: maximum redirect count exceeded",
+                            ));
+                        }
+                        url = resolve_redirect_url(&url, &loc)?;
+                        redirected = true;
+                        if meta.status == 303
+                            || ((meta.status == 301 || meta.status == 302)
+                                && method.eq_ignore_ascii_case("POST"))
+                        {
+                            method = "GET".into();
+                            body.clear();
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let out_meta = FetchRespMeta {
+            status: meta.status,
+            status_text: meta.status_message,
+            url,
+            redirected,
+            headers: meta.headers,
+        };
+        let out_json = serde_json::to_string(&out_meta)
+            .map_err(|e| HostError::msg(format!("JSON serialize failed: {e}")))?;
+        return Ok(pack_meta_and_body(&out_json, resp_body));
+    }
+    Err(HostError::type_error(
+        "fetch failed: maximum redirect count exceeded",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn http_fetch(
+    method: String,
+    url: String,
+    headers_json: String,
+    body: Vec<u8>,
+    abort_id: i32,
+    redirect_mode: String,
+    ca_pem: String,
+    reject_unauthorized: bool,
+) -> Result<Vec<u8>, HostError> {
+    let abort_rx = if abort_id > 0 {
+        engine()
+            .lock()
+            .unwrap()
+            .aborts
+            .get(&abort_id)
+            .map(|tx| tx.subscribe())
+    } else {
+        None
+    };
+
+    if let Some(mut rx) = abort_rx {
+        if *rx.borrow() {
+            return Err(HostError::msg("AbortError: The operation was aborted"));
+        }
+        let fut = fetch_inner(
+            method,
+            url,
+            headers_json,
+            body,
+            redirect_mode,
+            ca_pem,
+            reject_unauthorized,
+        );
+        tokio::select! {
+            res = fut => res,
+            _ = async {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => Err(HostError::msg("AbortError: The operation was aborted")),
+        }
+    } else {
+        fetch_inner(
+            method,
+            url,
+            headers_json,
+            body,
+            redirect_mode,
+            ca_pem,
+            reject_unauthorized,
+        )
+        .await
+    }
 }

@@ -1066,11 +1066,24 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        // `Record<string, T> | undefined` (an optional property): the
-        // dictionary type.
+        // `Record<string, T> | undefined` or a union with a single dictionary
+        // member and no structural object/interface members (e.g.
+        // `Headers | Record<string, string> | [string, string][]`): check as
+        // that dictionary type.
         let expected = expected.map(|t| {
             if t.non_null().dict_value().is_some() {
                 t.non_null()
+            } else if t.is_union() && !t.members().iter().any(|m| m.is_structural()) {
+                let dicts: Vec<Ty> = t
+                    .members()
+                    .into_iter()
+                    .filter(|m| m.dict_value().is_some())
+                    .collect();
+                if dicts.len() == 1 {
+                    dicts[0]
+                } else {
+                    t
+                }
             } else {
                 t
             }

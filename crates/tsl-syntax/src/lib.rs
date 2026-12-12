@@ -179,8 +179,9 @@ mod tests {
 
     #[test]
     fn reports_not_implemented_features() {
+        assert!(codes_of("const f = <T>(x: T): T => x;").is_empty());
         assert_eq!(
-            codes_of("const f = <T>(x: T): T => x;"),
+            codes_of("type F = <T>(x: T) => T;"),
             vec![codes::NOT_IMPLEMENTED]
         );
     }
