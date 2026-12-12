@@ -4,7 +4,9 @@
 //! only the host capabilities they want:
 //!
 //! - [`core`] (`tsl-std-core`): `node:buffer`, `node:events`, `node:assert`,
-//!   `node:assert/strict`, `node:url`, `node:querystring`, `node:util`
+//!   `node:assert/strict`, `node:url`, `node:querystring`, `node:util`,
+//!   `node:util/types`, `node:punycode`, `node:constants`, `node:console`,
+//!   `node:diagnostics_channel`, `node:async_hooks`
 //! - [`path`] (`tsl-std-path`): `node:path`, `node:path/posix`,
 //!   `node:path/win32`
 //! - [`os`] (`tsl-std-os`): `node:os`
@@ -14,7 +16,8 @@
 //! - [`crypto`] (`tsl-std-crypto`): `node:crypto`
 //! - [`zlib`] (`tsl-std-zlib`): `node:zlib`
 //! - [`stream`] (`tsl-std-stream`): `node:stream`, `node:stream/promises`,
-//!   `node:string_decoder`, `node:readline`
+//!   `node:stream/consumers`, `node:stream/web`, `node:string_decoder`,
+//!   `node:readline`, `node:readline/promises`
 //! - [`net`] (`tsl-std-net`): `node:net`, `node:dgram`, `node:tls`, `node:dns`,
 //!   `node:dns/promises`, `node:http`, `node:https`, `node:http2`
 

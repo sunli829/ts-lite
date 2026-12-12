@@ -3,19 +3,28 @@ import { Buffer } from "node:buffer";
 
 export class Stream extends EventEmitter {}
 
+export interface WritableOptions {
+  highWaterMark?: number;
+  write?: (chunk: any, encoding: string, cb: (err?: Error | null) => void) => void;
+  final?: (cb: (err?: Error | null) => void) => void;
+}
+
 export class Writable extends Stream {
   writable: boolean = true;
   writableEnded: boolean = false;
   writableFinished: boolean = false;
+  writableHighWaterMark: number = 16384;
+  writableLength: number = 0;
+  writableNeedDrain: boolean = false;
   destroyed: boolean = false;
   _writeFn: ((chunk: any, encoding: string, cb: (err?: Error | null) => void) => void) | null;
   _finalFn: ((cb: (err?: Error | null) => void) => void) | null;
 
-  constructor(options?: {
-    write?: (chunk: any, encoding: string, cb: (err?: Error | null) => void) => void;
-    final?: (cb: (err?: Error | null) => void) => void;
-  }) {
+  constructor(options?: WritableOptions) {
     super();
+    if (options !== undefined && options.highWaterMark !== undefined) {
+      this.writableHighWaterMark = options.highWaterMark;
+    }
     this._writeFn =
       options !== undefined && options.write !== undefined ? options.write : null;
     this._finalFn =
@@ -25,6 +34,14 @@ export class Writable extends Stream {
   _write(chunk: any, encoding: string, callback: (err?: Error | null) => void): void {
     if (this._writeFn !== null) {
       this._writeFn(chunk, encoding, callback);
+    } else {
+      callback(null);
+    }
+  }
+
+  _final(callback: (err?: Error | null) => void): void {
+    if (this._finalFn !== null) {
+      this._finalFn(callback);
     } else {
       callback(null);
     }
@@ -44,13 +61,30 @@ export class Writable extends Stream {
     } else if (typeof encodingOrCb === "function") {
       cb = encodingOrCb;
     }
+    const chunkLen =
+      chunk instanceof Buffer
+        ? chunk.length
+        : typeof chunk === "string"
+          ? chunk.length
+          : 1;
+    this.writableLength += chunkLen;
+    const belowHwm = this.writableLength < this.writableHighWaterMark;
+    if (!belowHwm) {
+      this.writableNeedDrain = true;
+    }
     this._write(chunk, encoding, (err?: Error | null) => {
+      this.writableLength = Math.max(0, this.writableLength - chunkLen);
       if (err !== undefined && err !== null) {
         this.emit("error", err);
+      } else if (this.writableNeedDrain && this.writableLength < this.writableHighWaterMark) {
+        this.writableNeedDrain = false;
+        Promise.resolve(undefined).then(() => {
+          this.emit("drain");
+        });
       }
       if (cb !== null) cb(err);
     });
-    return true;
+    return belowHwm;
   }
 
   end(chunkOrCb?: any, encodingOrCb?: any, maybeCb?: any): Writable {
@@ -76,11 +110,7 @@ export class Writable extends Stream {
       this.emit("finish");
       if (cb !== null) cb();
     };
-    if (this._finalFn !== null) {
-      this._finalFn(finish);
-    } else {
-      finish(null);
-    }
+    this._final(finish);
     return this;
   }
 

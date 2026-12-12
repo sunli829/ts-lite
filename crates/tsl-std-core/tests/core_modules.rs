@@ -256,3 +256,216 @@ testRejects();
 "#,
     );
 }
+
+#[test]
+fn buffer_bigint_varint_and_blob_parity() {
+    run_both_modes(
+        r#"
+import { Buffer, Blob } from "node:buffer";
+import assert from "node:assert/strict";
+
+// 64-bit BigInt LE/BE signed & unsigned
+const b = Buffer.alloc(16);
+b.writeBigInt64BE(-1234567890123456789n, 0);
+assert.ok(b.readBigInt64BE(0) === -1234567890123456789n);
+b.writeBigInt64LE(-987654321098765432n, 8);
+assert.ok(b.readBigInt64LE(8) === -987654321098765432n);
+
+b.writeBigUInt64BE(18446744073709551615n, 0);
+assert.ok(b.readBigUInt64BE(0) === 18446744073709551615n);
+b.writeBigUInt64LE(0x0102030405060708n, 8);
+assert.ok(b.readBigUInt64LE(8) === 0x0102030405060708n);
+assert.strictEqual(b.at(8), 0x08);
+assert.strictEqual(b.at(15), 0x01);
+
+// Variable-length signed/unsigned 1..6 byte LE/BE
+const v = Buffer.alloc(12);
+v.writeUIntBE(0x123456, 0, 3);
+assert.strictEqual(v.readUIntBE(0, 3), 0x123456);
+v.writeUIntLE(0xabcdef123456, 3, 6);
+assert.strictEqual(v.readUIntLE(3, 6), 0xabcdef123456);
+v.writeIntBE(-100000, 0, 3);
+assert.strictEqual(v.readIntBE(0, 3), -100000);
+v.writeIntLE(-123456789012, 3, 6);
+assert.strictEqual(v.readIntLE(3, 6), -123456789012);
+
+// Blob API
+async function testBlob(): Promise<void> {
+  const blob = new Blob(["hello ", Buffer.from("world!")], { type: "TEXT/PLAIN" });
+  assert.strictEqual(blob.size, 12);
+  assert.strictEqual(blob.type, "text/plain");
+  assert.strictEqual(await blob.text(), "hello world!");
+  const sliced = blob.slice(6, 11, "text/x-sub");
+  assert.strictEqual(sliced.size, 5);
+  assert.strictEqual(sliced.type, "text/x-sub");
+  assert.strictEqual(await sliced.text(), "world");
+  const raw = await sliced.bytes();
+  assert.strictEqual(raw.length, 5);
+  assert.strictEqual(new Buffer(raw).toString("utf8"), "world");
+}
+testBlob();
+"#,
+    );
+}
+
+#[test]
+fn url_idna_punycode_encoding_util_and_new_core_modules() {
+    run_both_modes(
+        r#"
+import { URL, domainToASCII, domainToUnicode } from "node:url";
+import punycode from "node:punycode";
+import { TextDecoder, parseArgs, promisify, callbackify } from "node:util";
+import utilTypes from "node:util/types";
+import nodeConstants from "node:constants";
+import { Console, ConsoleOutputStream } from "node:console";
+import diagnosticsChannel from "node:diagnostics_channel";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { Buffer } from "node:buffer";
+import assert from "node:assert/strict";
+
+// WHATWG URL + IDNA + punycode
+const u = new URL("https://münchen.de/path?q=1#top");
+assert.strictEqual(u.hostname, "xn--mnchen-3ya.de");
+assert.strictEqual(domainToASCII("münchen.de"), "xn--mnchen-3ya.de");
+assert.strictEqual(domainToUnicode("xn--mnchen-3ya.de"), "münchen.de");
+assert.strictEqual(punycode.toASCII("bücher.example"), "xn--bcher-kva.example");
+assert.strictEqual(punycode.toUnicode("xn--bcher-kva.example"), "bücher.example");
+assert.strictEqual(punycode.decode(punycode.encode("münchen")), "münchen");
+
+// Multi-encoding TextDecoder (encoding_rs)
+const tdUtf8 = new TextDecoder("utf-8");
+assert.strictEqual(tdUtf8.encoding, "utf-8");
+assert.strictEqual(tdUtf8.decode(Buffer.from([0xef, 0xbb, 0xbf, 0x68, 0x69])), "hi");
+
+const tdUtf16le = new TextDecoder("utf-16le");
+assert.strictEqual(tdUtf16le.decode(Buffer.from([0x41, 0x00, 0x42, 0x00])), "AB");
+
+const tdUtf16be = new TextDecoder("utf-16be");
+assert.strictEqual(tdUtf16be.decode(Buffer.from([0x00, 0x41, 0x00, 0x42])), "AB");
+
+// GBK for "你好" = C4 E3 BA C3
+const tdGbk = new TextDecoder("gbk");
+assert.strictEqual(tdGbk.decode(Buffer.from([0xc4, 0xe3, 0xba, 0xc3])), "你好");
+
+// Fatal invalid UTF-8 throws TypeError
+const tdFatal = new TextDecoder("utf-8", { fatal: true });
+assert.throws(() => {
+  tdFatal.decode(Buffer.from([0xff, 0xfe]));
+});
+
+// util.parseArgs
+const parsed = parseArgs({
+  args: ["-v", "--name=alice", "--tag", "a", "--tag", "b", "--", "pos1"],
+  options: {
+    verbose: { type: "boolean", short: "v" },
+    name: { type: "string" },
+    tag: { type: "string", multiple: true },
+    mode: { type: "string", default: "prod" },
+  },
+  allowPositionals: true,
+});
+assert.strictEqual(parsed.values["verbose"], true);
+assert.strictEqual(parsed.values["name"], "alice");
+assert.strictEqual(parsed.values["mode"], "prod");
+assert.deepStrictEqual(parsed.values["tag"], ["a", "b"]);
+assert.deepStrictEqual(parsed.positionals, ["pos1"]);
+
+assert.throws(() => {
+  parseArgs({ args: ["--unknown"], strict: true });
+});
+
+// util.promisify & util.callbackify
+const doubleCb = (n: number, cb: (err: Error | null, res: number) => void): void => {
+  cb(null, n * 2);
+};
+const doubleAsync = promisify<number, number>(doubleCb);
+const backToCb = callbackify<number, number>(doubleAsync);
+
+async function testPromisifyCallbackify(): Promise<void> {
+  assert.strictEqual(await doubleAsync(21), 42);
+  const res = await new Promise<number>((resolve, reject) => {
+    backToCb(15, (err: Error | null, v: number | undefined) => {
+      if (err !== null) reject(err);
+      else resolve(v!);
+    });
+  });
+  assert.strictEqual(res, 30);
+}
+testPromisifyCallbackify();
+
+// node:util/types
+assert.strictEqual(utilTypes.isDate(new Date()), true);
+assert.strictEqual(utilTypes.isRegExp(/abc/), true);
+assert.strictEqual(utilTypes.isMap(new Map<string, number>()), true);
+assert.strictEqual(utilTypes.isSet(new Set<number>()), true);
+assert.strictEqual(utilTypes.isPromise(Promise.resolve(1)), true);
+assert.strictEqual(utilTypes.isNativeError(new TypeError("x")), true);
+assert.strictEqual(utilTypes.isBuffer(Buffer.from("x")), true);
+assert.strictEqual(utilTypes.isArray([1, 2]), true);
+assert.strictEqual(utilTypes.isDate("not-date"), false);
+
+// node:constants
+assert.strictEqual(nodeConstants.O_RDONLY, 0);
+assert.strictEqual(nodeConstants.S_IFREG, 0o100000);
+assert.strictEqual(nodeConstants.SIGINT, 2);
+assert.ok(nodeConstants.ENOENT > 0);
+
+// node:console (custom Console capturing stdout/stderr)
+class CaptureStream implements ConsoleOutputStream {
+  lines: string[] = [];
+  write(chunk: string): boolean {
+    this.lines.push(chunk);
+    return true;
+  }
+}
+const outCap = new CaptureStream();
+const errCap = new CaptureStream();
+const c = new Console(outCap, errCap);
+c.log("hello %s %d", "world", 42);
+c.warn("careful");
+c.count("hits");
+c.count("hits");
+c.countReset("hits");
+c.count("hits");
+c.assert(false, "boom");
+assert.deepStrictEqual(outCap.lines, ["hello world 42\n", "hits: 1\n", "hits: 2\n", "hits: 1\n"]);
+assert.deepStrictEqual(errCap.lines, ["careful\n", "Assertion failed: boom\n"]);
+
+// node:diagnostics_channel
+const seenEvents: string[] = [];
+const sub = (msg: any, name: string): void => {
+  seenEvents.push(`${name}:${String(msg)}`);
+};
+assert.strictEqual(diagnosticsChannel.hasSubscribers("app:req"), false);
+diagnosticsChannel.subscribe("app:req", sub);
+assert.strictEqual(diagnosticsChannel.hasSubscribers("app:req"), true);
+diagnosticsChannel.channel("app:req").publish("GET /");
+diagnosticsChannel.unsubscribe("app:req", sub);
+assert.strictEqual(diagnosticsChannel.hasSubscribers("app:req"), false);
+diagnosticsChannel.channel("app:req").publish("ignored");
+assert.deepStrictEqual(seenEvents, ["app:req:GET /"]);
+
+// node:async_hooks AsyncLocalStorage<T>
+const als = new AsyncLocalStorage<string>();
+assert.strictEqual(als.getStore(), undefined);
+const outer = als.run("req-1", (): string => {
+  assert.strictEqual(als.getStore(), "req-1");
+  const inner = als.run("req-2", (): string => {
+    assert.strictEqual(als.getStore(), "req-2");
+    const exited = als.exit((): string => {
+      assert.strictEqual(als.getStore(), undefined);
+      return "exited";
+    });
+    assert.strictEqual(exited, "exited");
+    assert.strictEqual(als.getStore(), "req-2");
+    return "inner-ok";
+  });
+  assert.strictEqual(inner, "inner-ok");
+  assert.strictEqual(als.getStore(), "req-1");
+  return "outer-ok";
+});
+assert.strictEqual(outer, "outer-ok");
+assert.strictEqual(als.getStore(), undefined);
+"#,
+    );
+}

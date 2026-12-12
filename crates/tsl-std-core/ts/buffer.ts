@@ -645,6 +645,148 @@ export class Buffer {
     return off + 8;
   }
 
+  readBigInt64LE(offset?: number): bigint {
+    const off = offset !== undefined ? Math.trunc(offset) : 0;
+    return BigInt(_core.bytesToBigint64Str(this._bytes, i32(off), true, true));
+  }
+
+  readBigInt64BE(offset?: number): bigint {
+    const off = offset !== undefined ? Math.trunc(offset) : 0;
+    return BigInt(_core.bytesToBigint64Str(this._bytes, i32(off), false, true));
+  }
+
+  readBigUInt64LE(offset?: number): bigint {
+    const off = offset !== undefined ? Math.trunc(offset) : 0;
+    return BigInt(_core.bytesToBigint64Str(this._bytes, i32(off), true, false));
+  }
+
+  readBigUInt64BE(offset?: number): bigint {
+    const off = offset !== undefined ? Math.trunc(offset) : 0;
+    return BigInt(_core.bytesToBigint64Str(this._bytes, i32(off), false, false));
+  }
+
+  writeBigInt64LE(value: bigint, offset?: number): number {
+    const off = offset !== undefined ? Math.trunc(offset) : 0;
+    checkRange(off, 8, f64(this._bytes.length));
+    const bs = _core.bigint64StrToBytes(value.toString(), true, true);
+    for (let i: i32 = 0; i < 8; i++) {
+      this._bytes[i32(off) + i] = bs[i];
+    }
+    return off + 8;
+  }
+
+  writeBigInt64BE(value: bigint, offset?: number): number {
+    const off = offset !== undefined ? Math.trunc(offset) : 0;
+    checkRange(off, 8, f64(this._bytes.length));
+    const bs = _core.bigint64StrToBytes(value.toString(), false, true);
+    for (let i: i32 = 0; i < 8; i++) {
+      this._bytes[i32(off) + i] = bs[i];
+    }
+    return off + 8;
+  }
+
+  writeBigUInt64LE(value: bigint, offset?: number): number {
+    const off = offset !== undefined ? Math.trunc(offset) : 0;
+    checkRange(off, 8, f64(this._bytes.length));
+    const bs = _core.bigint64StrToBytes(value.toString(), true, false);
+    for (let i: i32 = 0; i < 8; i++) {
+      this._bytes[i32(off) + i] = bs[i];
+    }
+    return off + 8;
+  }
+
+  writeBigUInt64BE(value: bigint, offset?: number): number {
+    const off = offset !== undefined ? Math.trunc(offset) : 0;
+    checkRange(off, 8, f64(this._bytes.length));
+    const bs = _core.bigint64StrToBytes(value.toString(), false, false);
+    for (let i: i32 = 0; i < 8; i++) {
+      this._bytes[i32(off) + i] = bs[i];
+    }
+    return off + 8;
+  }
+
+  readUIntLE(offset: number, byteLength: number): number {
+    const off = Math.trunc(offset);
+    const bl = Math.trunc(byteLength);
+    if (bl < 1 || bl > 6) throw new RangeError("byteLength must be 1..6");
+    checkRange(off, bl, f64(this._bytes.length));
+    let val = 0;
+    let mul = 1;
+    for (let i = 0; i < bl; i++) {
+      val += f64(this._bytes[i32(off + i)]) * mul;
+      mul *= 256;
+    }
+    return val;
+  }
+
+  readUIntBE(offset: number, byteLength: number): number {
+    const off = Math.trunc(offset);
+    const bl = Math.trunc(byteLength);
+    if (bl < 1 || bl > 6) throw new RangeError("byteLength must be 1..6");
+    checkRange(off, bl, f64(this._bytes.length));
+    let val = 0;
+    for (let i = 0; i < bl; i++) {
+      val = val * 256 + f64(this._bytes[i32(off + i)]);
+    }
+    return val;
+  }
+
+  readIntLE(offset: number, byteLength: number): number {
+    const bl = Math.trunc(byteLength);
+    let val = this.readUIntLE(offset, bl);
+    const limit = Math.pow(2, bl * 8 - 1);
+    if (val >= limit) val -= limit * 2;
+    return val;
+  }
+
+  readIntBE(offset: number, byteLength: number): number {
+    const bl = Math.trunc(byteLength);
+    let val = this.readUIntBE(offset, bl);
+    const limit = Math.pow(2, bl * 8 - 1);
+    if (val >= limit) val -= limit * 2;
+    return val;
+  }
+
+  writeUIntLE(value: number, offset: number, byteLength: number): number {
+    const off = Math.trunc(offset);
+    const bl = Math.trunc(byteLength);
+    if (bl < 1 || bl > 6) throw new RangeError("byteLength must be 1..6");
+    checkRange(off, bl, f64(this._bytes.length));
+    let v = Math.trunc(value);
+    for (let i = 0; i < bl; i++) {
+      this._bytes[i32(off + i)] = u8(v & 0xff);
+      v = Math.floor(v / 256);
+    }
+    return off + bl;
+  }
+
+  writeUIntBE(value: number, offset: number, byteLength: number): number {
+    const off = Math.trunc(offset);
+    const bl = Math.trunc(byteLength);
+    if (bl < 1 || bl > 6) throw new RangeError("byteLength must be 1..6");
+    checkRange(off, bl, f64(this._bytes.length));
+    let v = Math.trunc(value);
+    for (let i = bl - 1; i >= 0; i--) {
+      this._bytes[i32(off + i)] = u8(v & 0xff);
+      v = Math.floor(v / 256);
+    }
+    return off + bl;
+  }
+
+  writeIntLE(value: number, offset: number, byteLength: number): number {
+    const bl = Math.trunc(byteLength);
+    let v = Math.trunc(value);
+    if (v < 0) v += Math.pow(2, bl * 8);
+    return this.writeUIntLE(v, offset, bl);
+  }
+
+  writeIntBE(value: number, offset: number, byteLength: number): number {
+    const bl = Math.trunc(byteLength);
+    let v = Math.trunc(value);
+    if (v < 0) v += Math.pow(2, bl * 8);
+    return this.writeUIntBE(v, offset, bl);
+  }
+
   swap16(): Buffer {
     const n = this._bytes.length;
     if (n % 2 !== 0) {
@@ -718,8 +860,68 @@ export class Buffer {
   }
 }
 
+export interface BlobOptions {
+  type?: string;
+}
+
+export class Blob {
+  _bytes: u8[];
+  size: number;
+  type: string;
+
+  constructor(sources?: (string | Buffer | Blob)[], options?: BlobOptions) {
+    const parts: u8[] = [];
+    if (sources !== undefined) {
+      for (let i = 0; i < sources.length; i++) {
+        const src = sources[i];
+        let bs: u8[];
+        if (src instanceof Buffer) {
+          bs = src._bytes;
+        } else if (src instanceof Blob) {
+          bs = src._bytes;
+        } else {
+          bs = _core.strToBytes(src, "utf8");
+        }
+        for (let j: i32 = 0; j < bs.length; j++) {
+          parts.push(bs[j]);
+        }
+      }
+    }
+    this._bytes = parts;
+    this.size = f64(parts.length);
+    this.type = options !== undefined && options.type !== undefined ? options.type.toLowerCase() : "";
+  }
+
+  async text(): Promise<string> {
+    return _core.bytesToStr(this._bytes, "utf8");
+  }
+
+  async bytes(): Promise<u8[]> {
+    const out: u8[] = [];
+    for (let i: i32 = 0; i < this._bytes.length; i++) {
+      out.push(this._bytes[i]);
+    }
+    return out;
+  }
+
+  slice(start?: number, end?: number, contentType?: string): Blob {
+    const len = this.size;
+    const s = clampIndex(start !== undefined ? start : 0, len);
+    const e = clampIndex(end !== undefined ? end : len, len);
+    const sub: u8[] = [];
+    for (let i: i32 = i32(s); i < i32(e); i++) {
+      sub.push(this._bytes[i]);
+    }
+    const b = new Blob([], { type: contentType !== undefined ? contentType : "" });
+    b._bytes = sub;
+    b.size = f64(sub.length);
+    return b;
+  }
+}
+
 export default {
   Buffer,
+  Blob,
   kMaxLength,
   INSPECT_MAX_BYTES,
   atob,

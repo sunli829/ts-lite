@@ -8,3 +8,7 @@ license.workspace = true
 [dependencies]
 ts-lite.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "fs", "process"] }
+url = "2"
+idna = "1"
+encoding_rs = "0.8"
+base64 = "0.22"

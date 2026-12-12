@@ -1,45 +1,59 @@
+import { URL } from "node:url";
 import {
   Agent,
   ClientRequest,
+  HttpRequestListener,
+  HttpResponseListener,
+  HttpServerOptions,
   IncomingMessage,
+  RequestOptions,
   Server as HttpServer,
   ServerResponse,
   _parseRequestArgs,
 } from "node:http";
 
-export { Agent, ClientRequest, IncomingMessage, ServerResponse };
+export {
+  Agent,
+  ClientRequest,
+  HttpRequestListener,
+  HttpResponseListener,
+  HttpServerOptions,
+  IncomingMessage,
+  RequestOptions,
+  ServerResponse,
+};
 
 export const globalAgent: Agent = new Agent({ keepAlive: true });
 
 export class Server extends HttpServer {
   constructor(
-    options: any,
-    requestListener?: (req: IncomingMessage, res: ServerResponse) => void
+    options: HttpServerOptions,
+    requestListener?: HttpRequestListener
   ) {
     super(options, requestListener, "https");
   }
 }
 
 export function createServer(
-  options: any,
-  requestListener?: (req: IncomingMessage, res: ServerResponse) => void
+  options: HttpServerOptions,
+  requestListener?: HttpRequestListener
 ): Server {
   return new Server(options, requestListener);
 }
 
 export function request(
-  urlOrOpts: any,
-  optsOrCb?: any,
-  maybeCb?: any
+  urlOrOpts: string | URL | RequestOptions,
+  optsOrCb?: RequestOptions | HttpResponseListener,
+  maybeCb?: HttpResponseListener
 ): ClientRequest {
   const parsed = _parseRequestArgs(urlOrOpts, optsOrCb, maybeCb, "https:");
   return new ClientRequest(parsed.opts, parsed.cb, "https:");
 }
 
 export function get(
-  urlOrOpts: any,
-  optsOrCb?: any,
-  maybeCb?: any
+  urlOrOpts: string | URL | RequestOptions,
+  optsOrCb?: RequestOptions | HttpResponseListener,
+  maybeCb?: HttpResponseListener
 ): ClientRequest {
   const req = request(urlOrOpts, optsOrCb, maybeCb);
   req.end();
@@ -52,15 +66,23 @@ class HttpsModule {
   Server = Server;
 
   createServer(
-    options: any,
-    requestListener?: (req: IncomingMessage, res: ServerResponse) => void
+    options: HttpServerOptions,
+    requestListener?: HttpRequestListener
   ): Server {
     return createServer(options, requestListener);
   }
-  request(urlOrOpts: any, optsOrCb?: any, maybeCb?: any): ClientRequest {
+  request(
+    urlOrOpts: string | URL | RequestOptions,
+    optsOrCb?: RequestOptions | HttpResponseListener,
+    maybeCb?: HttpResponseListener
+  ): ClientRequest {
     return request(urlOrOpts, optsOrCb, maybeCb);
   }
-  get(urlOrOpts: any, optsOrCb?: any, maybeCb?: any): ClientRequest {
+  get(
+    urlOrOpts: string | URL | RequestOptions,
+    optsOrCb?: RequestOptions | HttpResponseListener,
+    maybeCb?: HttpResponseListener
+  ): ClientRequest {
     return get(urlOrOpts, optsOrCb, maybeCb);
   }
 }

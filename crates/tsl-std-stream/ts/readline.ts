@@ -1,23 +1,33 @@
 import { EventEmitter } from "node:events";
 import { Buffer } from "node:buffer";
+import { Writable } from "node:stream";
+
+export interface ReadlineOptions {
+  input?: EventEmitter;
+  output?: Writable;
+}
 
 export class Interface extends EventEmitter {
   _buf: string = "";
   _closed: boolean = false;
-  _input: any;
+  _input: EventEmitter | undefined;
+  _output: Writable | undefined;
 
-  constructor(options?: { input?: any; output?: any }) {
+  constructor(options?: ReadlineOptions) {
     super();
     this._input = undefined;
+    this._output = undefined;
     if (options !== undefined) {
       this._input = options.input;
+      this._output = options.output;
     }
-    if (this._input !== undefined && this._input !== null) {
-      this._input.on("data", (chunk: any) => {
+    const inp = this._input;
+    if (inp !== undefined) {
+      inp.on("data", (chunk: any) => {
         const text = chunk instanceof Buffer ? chunk.toString("utf8") : String(chunk);
         this.write(text);
       });
-      this._input.on("end", () => {
+      inp.on("end", () => {
         this.close();
       });
     }
@@ -57,7 +67,7 @@ export class Interface extends EventEmitter {
   }
 }
 
-export function createInterface(options?: { input?: any; output?: any }): Interface {
+export function createInterface(options?: ReadlineOptions): Interface {
   return new Interface(options);
 }
 

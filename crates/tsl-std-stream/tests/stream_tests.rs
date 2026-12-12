@@ -70,3 +70,98 @@ runStreams();
 "#,
     );
 }
+
+#[test]
+fn stream_consumers_web_streams_backpressure_and_readline_promises() {
+    run_both_modes(
+        r#"
+import { Readable, Writable } from "node:stream";
+import consumers from "node:stream/consumers";
+import { ReadableStream, WritableStream, TransformStream } from "node:stream/web";
+import rlPromises from "node:readline/promises";
+import assert from "node:assert/strict";
+
+async function runAll(): Promise<void> {
+  // 1. node:stream/consumers (text, json, buffer)
+  assert.strictEqual(await consumers.text(Readable.from(["foo", "-", "bar"])), "foo-bar");
+  const buf = await consumers.buffer(Readable.from(["abc", "def"]));
+  assert.strictEqual(buf.toString("utf8"), "abcdef");
+  const obj: any = await consumers.json(Readable.from(['{"ok":', "true}"]));
+  assert.strictEqual(obj.ok, true);
+
+  // 2. Writable highWaterMark + "drain" backpressure + _final hook
+  let drained = false;
+  let finalized = false;
+  const written: string[] = [];
+  const slowSink = new Writable({
+    highWaterMark: 4,
+    write(chunk: any, _enc: string, cb: (err?: Error | null) => void) {
+      written.push(String(chunk));
+      Promise.resolve(undefined).then(() => cb(null));
+    },
+    final(cb: (err?: Error | null) => void) {
+      finalized = true;
+      cb(null);
+    },
+  });
+  slowSink.on("drain", () => {
+    drained = true;
+  });
+  const ok1 = slowSink.write("123456"); // exceeds highWaterMark=4
+  assert.strictEqual(ok1, false);
+  assert.strictEqual(slowSink.writableNeedDrain, true);
+  await new Promise<void>((resolve) => {
+    slowSink.on("finish", () => resolve(undefined));
+    slowSink.end();
+  });
+  assert.strictEqual(drained, true);
+  assert.strictEqual(finalized, true);
+  assert.deepStrictEqual(written, ["123456"]);
+
+  // 3. WHATWG Web Streams: ReadableStream -> TransformStream -> WritableStream
+  const webSrc = new ReadableStream<string>({
+    start: (ctrl) => {
+      ctrl.enqueue("alpha");
+      ctrl.enqueue("beta");
+      ctrl.close();
+    },
+  });
+  const webTx = new TransformStream<string, string>({
+    transform: (chunk, ctrl) => {
+      ctrl.enqueue(chunk.toUpperCase());
+    },
+    flush: (ctrl) => {
+      ctrl.enqueue("END");
+    },
+  });
+  const webOut: string[] = [];
+  const webDst = new WritableStream<string>({
+    write: (chunk) => {
+      webOut.push(chunk);
+    },
+  });
+  await webSrc.pipeThrough(webTx).pipeTo(webDst);
+  assert.deepStrictEqual(webOut, ["ALPHA", "BETA", "END"]);
+
+  // 4. node:readline/promises question()
+  const prompts: string[] = [];
+  const outStream = new Writable({
+    write(chunk: any, _enc: string, cb: (err?: Error | null) => void) {
+      prompts.push(String(chunk));
+      cb(null);
+    },
+  });
+  const inStream = new Readable();
+  const rl = rlPromises.createInterface({ input: inStream, output: outStream });
+  const qPromise = rl.question("Name? ");
+  inStream.push("Alice\n");
+  const answer = await qPromise;
+  assert.strictEqual(answer, "Alice");
+  assert.deepStrictEqual(prompts, ["Name? "]);
+  rl.close();
+}
+
+runAll();
+"#,
+    );
+}

@@ -78,8 +78,11 @@ export class Socket extends EventEmitter {
           }
           const buf = new Buffer(bytes);
           const enc = this._encoding;
-          const payload: any = enc !== null ? buf.toString(enc) : buf;
-          this.emit("data", payload);
+          if (enc !== null) {
+            this.emit("data", buf.toString(enc));
+          } else {
+            this.emit("data", buf);
+          }
           pump();
         })
         .catch((err: Error) => {
@@ -97,16 +100,20 @@ export class Socket extends EventEmitter {
     return this;
   }
 
-  connect(port: number, hostOrCb?: any, maybeCb?: any): Socket {
+  connect(
+    port: number,
+    hostOrCb?: string | (() => void),
+    maybeCb?: () => void
+  ): Socket {
     let host = "127.0.0.1";
-    let cb: any = null;
+    let cb: (() => void) | undefined = undefined;
     if (typeof hostOrCb === "string") {
       host = hostOrCb;
-      if (typeof maybeCb === "function") cb = maybeCb;
+      cb = maybeCb;
     } else if (typeof hostOrCb === "function") {
       cb = hostOrCb;
     }
-    if (cb !== null) {
+    if (cb !== undefined) {
       this.once("connect", cb);
     }
     _net
@@ -127,23 +134,28 @@ export class Socket extends EventEmitter {
     return this;
   }
 
-  write(data: any, encodingOrCb?: any, maybeCb?: any): boolean {
+  write(
+    data: string | Buffer,
+    encodingOrCb?: string | (() => void),
+    maybeCb?: () => void
+  ): boolean {
     if (this._destroyed) return false;
     let enc = "utf8";
-    let cb: any = null;
+    let cb: (() => void) | undefined = undefined;
     if (typeof encodingOrCb === "string") {
       enc = encodingOrCb;
-      if (typeof maybeCb === "function") cb = maybeCb;
+      cb = maybeCb;
     } else if (typeof encodingOrCb === "function") {
       cb = encodingOrCb;
     }
     const bytes: u8[] =
-      data instanceof Buffer ? data.toBytes() : Buffer.from(String(data), enc)._bytes;
+      data instanceof Buffer ? data.toBytes() : Buffer.from(data, enc)._bytes;
+    const onDone = cb;
     this._writeChain = this._writeChain.then(async () => {
       if (this._destroyed || this._id < 0) return;
       try {
         await _net.tcpWrite(this._id, bytes);
-        if (cb !== null) cb();
+        if (onDone !== undefined) onDone!();
       } catch (err) {
         if (!this._destroyed) this.emit("error", err);
       }
@@ -151,22 +163,27 @@ export class Socket extends EventEmitter {
     return true;
   }
 
-  end(dataOrCb?: any, encodingOrCb?: any, maybeCb?: any): Socket {
-    let cb: any = null;
+  end(
+    dataOrCb?: string | Buffer | (() => void),
+    encodingOrCb?: string | (() => void),
+    maybeCb?: () => void
+  ): Socket {
+    let cb: (() => void) | undefined = undefined;
     if (typeof dataOrCb === "function") {
       cb = dataOrCb;
     } else if (dataOrCb !== undefined) {
       this.write(dataOrCb, typeof encodingOrCb === "string" ? encodingOrCb : "utf8");
       if (typeof encodingOrCb === "function") cb = encodingOrCb;
-      else if (typeof maybeCb === "function") cb = maybeCb;
+      else cb = maybeCb;
     }
+    const onDone = cb;
     this._writeChain = this._writeChain.then(() => {
       if (this._id >= 0) {
         _net.tcpShutdownWrite(this._id);
       }
       this._writeFinished = true;
       this.emit("finish");
-      if (cb !== null) cb();
+      if (onDone !== undefined) onDone!();
       if (this._ended) {
         this.destroy();
       }
@@ -212,17 +229,21 @@ export class Server extends EventEmitter {
     }
   }
 
-  listen(port?: number, hostOrCb?: any, maybeCb?: any): Server {
+  listen(
+    port?: number,
+    hostOrCb?: string | (() => void),
+    maybeCb?: () => void
+  ): Server {
     const p = port !== undefined ? Math.trunc(port) : 0;
     let host = "127.0.0.1";
-    let cb: any = null;
+    let cb: (() => void) | undefined = undefined;
     if (typeof hostOrCb === "string") {
       host = hostOrCb;
-      if (typeof maybeCb === "function") cb = maybeCb;
+      cb = maybeCb;
     } else if (typeof hostOrCb === "function") {
       cb = hostOrCb;
     }
-    if (cb !== null) {
+    if (cb !== undefined) {
       this.once("listening", cb);
     }
     try {
@@ -298,14 +319,18 @@ export function createServer(connectionListener?: (socket: Socket) => void): Ser
 
 export function createConnection(
   port: number,
-  hostOrCb?: any,
-  maybeCb?: any
+  hostOrCb?: string | (() => void),
+  maybeCb?: () => void
 ): Socket {
   const sock = new Socket();
   return sock.connect(port, hostOrCb, maybeCb);
 }
 
-export function connect(port: number, hostOrCb?: any, maybeCb?: any): Socket {
+export function connect(
+  port: number,
+  hostOrCb?: string | (() => void),
+  maybeCb?: () => void
+): Socket {
   return createConnection(port, hostOrCb, maybeCb);
 }
 
@@ -324,10 +349,18 @@ class NetModule {
   createServer(cb?: (socket: Socket) => void): Server {
     return createServer(cb);
   }
-  createConnection(port: number, hostOrCb?: any, maybeCb?: any): Socket {
+  createConnection(
+    port: number,
+    hostOrCb?: string | (() => void),
+    maybeCb?: () => void
+  ): Socket {
     return createConnection(port, hostOrCb, maybeCb);
   }
-  connect(port: number, hostOrCb?: any, maybeCb?: any): Socket {
+  connect(
+    port: number,
+    hostOrCb?: string | (() => void),
+    maybeCb?: () => void
+  ): Socket {
     return connect(port, hostOrCb, maybeCb);
   }
 }

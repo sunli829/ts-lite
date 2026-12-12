@@ -15,6 +15,8 @@ export interface UdpAddressInfo {
   port: number;
 }
 
+export type UdpSendCallback = (err: Error | null, bytes: number) => void;
+
 export class Socket extends EventEmitter {
   _type: string;
   _id: i32 = -1;
@@ -26,17 +28,21 @@ export class Socket extends EventEmitter {
     this._type = type;
   }
 
-  bind(port?: number, addressOrCb?: any, maybeCb?: any): Socket {
+  bind(
+    port?: number,
+    addressOrCb?: string | (() => void),
+    maybeCb?: () => void
+  ): Socket {
     const p = port !== undefined ? Math.trunc(port) : 0;
     let host = this._type === "udp6" ? "::" : "127.0.0.1";
-    let cb: any = null;
+    let cb: (() => void) | undefined = undefined;
     if (typeof addressOrCb === "string") {
       host = addressOrCb;
-      if (typeof maybeCb === "function") cb = maybeCb;
+      cb = maybeCb;
     } else if (typeof addressOrCb === "function") {
       cb = addressOrCb;
     }
-    if (cb !== null) {
+    if (cb !== undefined) {
       this.once("listening", cb);
     }
     const id = _net.udpBind(host, i32(p));
@@ -97,7 +103,12 @@ export class Socket extends EventEmitter {
     loop();
   }
 
-  send(msg: string | Buffer, port: number, address?: string, cb?: any): void {
+  send(
+    msg: string | Buffer,
+    port: number,
+    address?: string,
+    cb?: UdpSendCallback
+  ): void {
     if (this._id < 0) {
       // Auto-bind ephemeral port like Node.js dgram.
       const defaultHost = this._type === "udp6" ? "::" : "0.0.0.0";
@@ -117,13 +128,14 @@ export class Socket extends EventEmitter {
           : "127.0.0.1";
     const bytes: u8[] =
       msg instanceof Buffer ? msg.toBytes() : Buffer.from(msg, "utf8")._bytes;
+    const onDone = cb;
     _net
       .udpSend(this._id, bytes, i32(Math.trunc(port)), targetHost)
       .then((n: i32) => {
-        if (typeof cb === "function") cb(null, f64(n));
+        if (onDone !== undefined) onDone!(null, f64(n));
       })
       .catch((err: Error) => {
-        if (typeof cb === "function") cb(err, 0);
+        if (onDone !== undefined) onDone!(err, 0);
         else this.emit("error", err);
       });
   }

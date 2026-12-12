@@ -352,66 +352,18 @@ export class URL {
   }
 
   _parseUrl(rawInput: string, base?: string | URL): void {
-    const input = rawInput.trim();
-    let baseUrl: URL | null = null;
-    if (base !== undefined) {
-      baseUrl = base instanceof URL ? base : new URL(base);
-    }
-
-    const schemeEnd = findSchemeEnd(input);
-    if (schemeEnd === -1) {
-      if (baseUrl === null) {
-        throw new TypeError(`Invalid URL: ${rawInput}`);
-      }
-      this._resolveRelative(input, baseUrl);
-      this.searchParams._parse(this._search);
-      return;
-    }
-
-    this._protocol = input.slice(0, schemeEnd + 1).toLowerCase();
-    let rest = input.slice(schemeEnd + 1);
-
-    // Hash
-    const hashIdx = rest.indexOf("#");
-    if (hashIdx !== -1) {
-      const h = rest.slice(hashIdx);
-      this._hash = h === "#" ? "" : h;
-      rest = rest.slice(0, hashIdx);
-    } else {
-      this._hash = "";
-    }
-
-    // Query
-    const queryIdx = rest.indexOf("?");
-    if (queryIdx !== -1) {
-      const q = rest.slice(queryIdx);
-      this._search = q === "?" ? "" : q;
-      rest = rest.slice(0, queryIdx);
-    } else {
-      this._search = "";
-    }
-
-    if (rest.startsWith("//")) {
-      this._hasAuthority = true;
-      rest = rest.slice(2);
-      const slashIdx = rest.indexOf("/");
-      const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
-      const rawPath = slashIdx === -1 ? "" : rest.slice(slashIdx);
-      this._parseAuthority(authority);
-      if (isSpecialScheme(this._protocol)) {
-        this._pathname = rawPath === "" ? "/" : normalizePath(rawPath);
-      } else {
-        this._pathname = rawPath;
-      }
-    } else {
-      this._hasAuthority = false;
-      this._username = "";
-      this._password = "";
-      this._hostname = "";
-      this._port = "";
-      this._pathname = rest;
-    }
-
+    const baseStr =
+      base === undefined ? "" : base instanceof URL ? base.href : base;
+    const parts = _core.parseUrl(rawInput.trim(), baseStr);
+    this._protocol = parts[0];
+    this._username = parts[1];
+    this._password = parts[2];
+    this._hostname = parts[3];
+    this._port = parts[4];
+    this._pathname = parts[5];
+    this._search = parts[6];
+    this._hash = parts[7];
+    this._hasAuthority = parts[8] === "1";
     this.searchParams._parse(this._search);
   }
 
@@ -668,6 +620,14 @@ export class URL {
   }
 }
 
+export function domainToASCII(domain: string): string {
+  return _core.domainToAscii(domain);
+}
+
+export function domainToUnicode(domain: string): string {
+  return _core.domainToUnicode(domain);
+}
+
 export function fileURLToPath(url: string | URL): string {
   const s = url instanceof URL ? url.href : url;
   return _core.fileUrlToPath(s);
@@ -688,6 +648,8 @@ export function format(urlObject: URL): string {
 export default {
   URL,
   URLSearchParams,
+  domainToASCII,
+  domainToUnicode,
   fileURLToPath,
   pathToFileURL,
   resolve,

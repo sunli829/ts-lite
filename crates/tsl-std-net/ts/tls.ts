@@ -6,30 +6,38 @@ import { AddressInfo } from "node:net";
 export const DEFAULT_MIN_VERSION: string = "TLSv1.2";
 export const DEFAULT_MAX_VERSION: string = "TLSv1.3";
 
-function pemToString(val: any): string {
-  if (val === undefined || val === null) return "";
-  if (val instanceof Buffer) return val.toString("utf8");
-  if (Array.isArray(val)) {
-    let out = "";
-    for (let i = 0; i < val.length; i++) {
-      out += pemToString(val[i]) + "\n";
-    }
-    return out;
-  }
-  return String(val);
+export type TlsPem = string | Buffer | (string | Buffer)[];
+
+export interface TlsServerOptions {
+  cert?: TlsPem;
+  key?: TlsPem;
+  ALPNProtocols?: string[];
 }
 
-function alpnToCsv(val: any): string {
-  if (val === undefined || val === null) return "";
-  if (Array.isArray(val)) {
-    const parts: string[] = [];
-    for (let i = 0; i < val.length; i++) {
-      const item: any = val[i];
-      parts.push(item instanceof Buffer ? item.toString("utf8") : String(item));
-    }
-    return parts.join(",");
+export interface TlsConnectOptions {
+  host?: string;
+  port?: number;
+  servername?: string;
+  ca?: TlsPem;
+  rejectUnauthorized?: boolean;
+  ALPNProtocols?: string[];
+}
+
+function pemToString(val?: TlsPem): string {
+  if (val === undefined) return "";
+  if (val instanceof Buffer) return val.toString("utf8");
+  if (typeof val === "string") return val;
+  let out = "";
+  for (let i = 0; i < val.length; i++) {
+    const item = val[i];
+    out += (item instanceof Buffer ? item.toString("utf8") : item) + "\n";
   }
-  return String(val);
+  return out;
+}
+
+function alpnToCsv(val?: string[]): string {
+  if (val === undefined) return "";
+  return val.join(",");
 }
 
 export class TLSSocket extends EventEmitter {
@@ -108,21 +116,26 @@ export class TLSSocket extends EventEmitter {
     }
   }
 
-  write(data: any, encodingOrCb?: any, maybeCb?: any): boolean {
+  write(
+    data: string | Buffer,
+    encodingOrCb?: string | (() => void),
+    maybeCb?: () => void
+  ): boolean {
     if (this.destroyed || this._id <= 0) return false;
     let enc = "utf8";
-    let cb: any = null;
+    let cb: (() => void) | undefined = undefined;
     if (typeof encodingOrCb === "string") {
       enc = encodingOrCb;
-      if (typeof maybeCb === "function") cb = maybeCb;
+      cb = maybeCb;
     } else if (typeof encodingOrCb === "function") {
       cb = encodingOrCb;
     }
-    const bytes = data instanceof Buffer ? data._bytes : Buffer.from(String(data), enc)._bytes;
+    const bytes = data instanceof Buffer ? data._bytes : Buffer.from(data, enc)._bytes;
+    const onDone = cb;
     _net
       .tlsWrite(this._id, bytes)
       .then(() => {
-        if (cb !== null) cb();
+        if (onDone !== undefined) onDone!();
       })
       .catch((err: Error) => {
         this.emit("error", err);
@@ -130,27 +143,35 @@ export class TLSSocket extends EventEmitter {
     return true;
   }
 
-  end(data?: any, encodingOrCb?: any, maybeCb?: any): TLSSocket {
+  end(
+    data?: string | Buffer | (() => void),
+    encodingOrCb?: string | (() => void),
+    maybeCb?: () => void
+  ): TLSSocket {
     const id = this._id;
-    let cb: any = null;
+    let cb: (() => void) | undefined = undefined;
+    let payload: string | Buffer | undefined = undefined;
     if (typeof data === "function") {
       cb = data;
-      data = undefined;
-    } else if (typeof encodingOrCb === "function") {
-      cb = encodingOrCb;
-    } else if (typeof maybeCb === "function") {
-      cb = maybeCb;
+    } else {
+      payload = data;
+      if (typeof encodingOrCb === "function") {
+        cb = encodingOrCb;
+      } else {
+        cb = maybeCb;
+      }
     }
-    if (data !== undefined) {
-      this.write(data, typeof encodingOrCb === "string" ? encodingOrCb : "utf8", () => {
+    const onDone = cb;
+    if (payload !== undefined) {
+      this.write(payload, typeof encodingOrCb === "string" ? encodingOrCb : "utf8", () => {
         if (id > 0) _net.tlsShutdownWrite(id);
         this.emit("finish");
-        if (cb !== null) cb();
+        if (onDone !== undefined) onDone!();
       });
     } else {
       if (id > 0) _net.tlsShutdownWrite(id);
       this.emit("finish");
-      if (cb !== null) cb();
+      if (onDone !== undefined) onDone();
     }
     return this;
   }
@@ -184,27 +205,34 @@ export class Server extends EventEmitter {
   _alpn: string;
   listening: boolean = false;
 
-  constructor(options?: any, secureConnectionListener?: (socket: TLSSocket) => void) {
+  constructor(
+    options?: TlsServerOptions,
+    secureConnectionListener?: (socket: TLSSocket) => void
+  ) {
     super();
-    this._cert = options !== undefined && options !== null ? pemToString(options.cert) : "";
-    this._key = options !== undefined && options !== null ? pemToString(options.key) : "";
-    this._alpn = options !== undefined && options !== null ? alpnToCsv(options.ALPNProtocols) : "";
+    this._cert = options !== undefined ? pemToString(options.cert) : "";
+    this._key = options !== undefined ? pemToString(options.key) : "";
+    this._alpn = options !== undefined ? alpnToCsv(options.ALPNProtocols) : "";
     if (secureConnectionListener !== undefined) {
       this.on("secureConnection", secureConnectionListener);
     }
   }
 
-  listen(port?: number, hostOrCb?: any, maybeCb?: any): Server {
+  listen(
+    port?: number,
+    hostOrCb?: string | (() => void),
+    maybeCb?: () => void
+  ): Server {
     const p = port !== undefined ? Math.trunc(port) : 0;
     let host = "127.0.0.1";
-    let cb: any = null;
+    let cb: (() => void) | undefined = undefined;
     if (typeof hostOrCb === "string") {
       host = hostOrCb;
-      if (typeof maybeCb === "function") cb = maybeCb;
+      cb = maybeCb;
     } else if (typeof hostOrCb === "function") {
       cb = hostOrCb;
     }
-    if (cb !== null) {
+    if (cb !== undefined) {
       this.once("listening", cb);
     }
     this._id = _net.tlsListen(host, i32(p), this._cert, this._key, this._alpn);
@@ -260,17 +288,17 @@ export class Server extends EventEmitter {
 }
 
 export function createServer(
-  options: any,
+  options: TlsServerOptions,
   secureConnectionListener?: (socket: TLSSocket) => void
 ): Server {
   return new Server(options, secureConnectionListener);
 }
 
 export function connect(
-  portOrOptions: any,
-  hostOrCb?: any,
-  optionsOrCb?: any,
-  maybeCb?: any
+  portOrOptions: number | TlsConnectOptions,
+  hostOrOptionsOrCb?: string | TlsConnectOptions | (() => void),
+  optionsOrCb?: TlsConnectOptions | (() => void),
+  maybeCb?: () => void
 ): TLSSocket {
   let port = 443;
   let host = "127.0.0.1";
@@ -278,43 +306,40 @@ export function connect(
   let ca = "";
   let rejectUnauthorized = true;
   let alpn = "";
-  let cb: any = null;
+  let cb: (() => void) | undefined = undefined;
+
+  const applyOpts = (o: TlsConnectOptions): void => {
+    if (o.port !== undefined) port = Math.trunc(o.port);
+    if (o.host !== undefined) host = o.host;
+    if (o.servername !== undefined) servername = o.servername;
+    if (o.ca !== undefined) ca = pemToString(o.ca);
+    if (o.rejectUnauthorized === false) rejectUnauthorized = false;
+    if (o.ALPNProtocols !== undefined) alpn = alpnToCsv(o.ALPNProtocols);
+  };
 
   if (typeof portOrOptions === "number") {
     port = Math.trunc(portOrOptions);
-    if (typeof hostOrCb === "string") {
-      host = hostOrCb;
+    if (typeof hostOrOptionsOrCb === "string") {
+      host = hostOrOptionsOrCb;
       if (typeof optionsOrCb === "function") {
         cb = optionsOrCb;
-      } else if (optionsOrCb !== undefined && optionsOrCb !== null) {
-        if (optionsOrCb.servername !== undefined) servername = String(optionsOrCb.servername);
-        if (optionsOrCb.ca !== undefined) ca = pemToString(optionsOrCb.ca);
-        if (optionsOrCb.rejectUnauthorized === false) rejectUnauthorized = false;
-        if (optionsOrCb.ALPNProtocols !== undefined) alpn = alpnToCsv(optionsOrCb.ALPNProtocols);
-        if (typeof maybeCb === "function") cb = maybeCb;
+      } else if (optionsOrCb !== undefined) {
+        applyOpts(optionsOrCb);
+        cb = maybeCb;
       }
-    } else if (typeof hostOrCb === "function") {
-      cb = hostOrCb;
-    } else if (hostOrCb !== undefined && hostOrCb !== null) {
-      if (hostOrCb.host !== undefined) host = String(hostOrCb.host);
-      if (hostOrCb.servername !== undefined) servername = String(hostOrCb.servername);
-      if (hostOrCb.ca !== undefined) ca = pemToString(hostOrCb.ca);
-      if (hostOrCb.rejectUnauthorized === false) rejectUnauthorized = false;
-      if (hostOrCb.ALPNProtocols !== undefined) alpn = alpnToCsv(hostOrCb.ALPNProtocols);
+    } else if (typeof hostOrOptionsOrCb === "function") {
+      cb = hostOrOptionsOrCb;
+    } else if (hostOrOptionsOrCb !== undefined) {
+      applyOpts(hostOrOptionsOrCb);
       if (typeof optionsOrCb === "function") cb = optionsOrCb;
     }
-  } else if (portOrOptions !== undefined && portOrOptions !== null) {
-    if (portOrOptions.port !== undefined) port = Math.trunc(Number(portOrOptions.port));
-    if (portOrOptions.host !== undefined) host = String(portOrOptions.host);
-    if (portOrOptions.servername !== undefined) servername = String(portOrOptions.servername);
-    if (portOrOptions.ca !== undefined) ca = pemToString(portOrOptions.ca);
-    if (portOrOptions.rejectUnauthorized === false) rejectUnauthorized = false;
-    if (portOrOptions.ALPNProtocols !== undefined) alpn = alpnToCsv(portOrOptions.ALPNProtocols);
-    if (typeof hostOrCb === "function") cb = hostOrCb;
+  } else {
+    applyOpts(portOrOptions);
+    if (typeof hostOrOptionsOrCb === "function") cb = hostOrOptionsOrCb;
   }
 
   const sock = new TLSSocket(i32(-1));
-  if (cb !== null) {
+  if (cb !== undefined) {
     sock.once("secureConnect", cb);
   }
   _net
@@ -337,11 +362,19 @@ class TlsModule {
   TLSSocket = TLSSocket;
   Server = Server;
 
-  createServer(options: any, cb?: (socket: TLSSocket) => void): Server {
+  createServer(
+    options: TlsServerOptions,
+    cb?: (socket: TLSSocket) => void
+  ): Server {
     return createServer(options, cb);
   }
-  connect(a: any, b?: any, c?: any, d?: any): TLSSocket {
-    return connect(a, b, c, d);
+  connect(
+    portOrOptions: number | TlsConnectOptions,
+    hostOrOptionsOrCb?: string | TlsConnectOptions | (() => void),
+    optionsOrCb?: TlsConnectOptions | (() => void),
+    maybeCb?: () => void
+  ): TLSSocket {
+    return connect(portOrOptions, hostOrOptionsOrCb, optionsOrCb, maybeCb);
   }
 }
 

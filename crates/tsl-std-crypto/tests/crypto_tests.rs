@@ -43,7 +43,7 @@ import assert from "node:assert/strict";
 const hashes = getHashes();
 assert.strictEqual(hashes.length, 52);
 for (let i = 0; i < hashes.length; i++) {
-  const d = createHash(hashes[i]).update("test").digest();
+  const d = createHash(hashes[i]).update("test").digestBuffer();
   assert.ok(d.length >= 16);
 }
 
@@ -62,8 +62,8 @@ assert.strictEqual(createHash("blake2b512").update("hello world").digest("hex"),
 assert.strictEqual(createHash("blake2s256").update("hello world").digest("hex"), "9aec6806794561107e594b1f6a8a6b0c92a0cba9acf5e5e93cca06f781813b0b");
 assert.strictEqual(createHash("ripemd160").update("hello world").digest("hex"), "98c615784ccb5fe5936fbc0cbe9dfdb408d92f0f");
 assert.strictEqual(createHash("sm3").update("hello world").digest("hex"), "44f0061e69fa6fdfc290c494654a05dc0c053da7e5c52b84ef93a9d67d3fff88");
-assert.strictEqual(createHash("shake128").update("hello").digest().length, 16);
-assert.strictEqual(createHash("shake256").update("hello").digest().length, 32);
+assert.strictEqual(createHash("shake128").update("hello").digestBuffer().length, 16);
+assert.strictEqual(createHash("shake256").update("hello").digestBuffer().length, 32);
 assert.strictEqual(createHash("shake128", { outputLength: 32 }).update("hello").digest("hex"), "8eb4b6a932f280335ee1a279f8c208a349e7bc65daf831d3021c213825292463");
 
 // Hash copy
@@ -73,7 +73,7 @@ assert.strictEqual(h2.digest("hex"), "b94d27b9934d3e08a52e52d7da7dabfac484efe37a
 
 // HMAC, PBKDF2, HKDF, scrypt (all exact Node.js v22.12.0 vectors)
 assert.strictEqual(createHmac("sha256", "secret").update("message").digest("hex"), "8b5f48702995c1598c573db1e21866a9b825d4a794d169d7060a03605796360b");
-assert.strictEqual(createHmac("blake2s256", "secret").update("message").digest().length, 32);
+assert.strictEqual(createHmac("blake2s256", "secret").update("message").digestBuffer().length, 32);
 assert.strictEqual(pbkdf2Sync("password", "salt", 100, 32, "sha256").toString("hex"), "07e6997180cf7f12904f04100d405d34888fdf62af6d506a0ecc23b196fe99d8");
 assert.strictEqual(hkdfSync("sha256", "ikm", "salt", "info", 32).toString("hex"), "fe8f9615d2374c0d17f77d1aeaf408c2e75fe0466073d0def23c733e2f862dfd");
 assert.strictEqual(scryptSync("password", "salt", 32, { N: 1024, r: 8, p: 1 }).toString("hex"), "16dbc8906763c7f048977a68f9d305f7710e068ca2cd95dab372125bb3f19608");
@@ -210,7 +210,7 @@ import assert from "node:assert/strict";
 const aesKey = generateKeySync("aes", { length: 256 });
 assert.strictEqual(aesKey.type, "secret");
 assert.strictEqual(aesKey.symmetricKeySize, 32);
-assert.strictEqual(aesKey.export().length, 32);
+assert.strictEqual(aesKey.exportDer().length, 32);
 
 // 2. Ed25519 KeyObject + PEM + one-shot sign/verify
 const ed = generateKeyPairSync("ed25519");
@@ -218,12 +218,12 @@ assert.strictEqual(ed.publicKey.type, "public");
 assert.strictEqual(ed.publicKey.asymmetricKeyType, "ed25519");
 assert.strictEqual(ed.privateKey.type, "private");
 assert.strictEqual(ed.privateKey.asymmetricKeyType, "ed25519");
-const edPubPem: string = ed.publicKey.export({ type: "spki", format: "pem" });
-const edPrivPem: string = ed.privateKey.export({ type: "pkcs8", format: "pem" });
+const edPubPem: string = ed.publicKey.exportPem("spki");
+const edPrivPem: string = ed.privateKey.exportPem("pkcs8");
 assert.ok(edPubPem.startsWith("-----BEGIN PUBLIC KEY-----"));
 assert.ok(edPrivPem.startsWith("-----BEGIN PRIVATE KEY-----"));
 const derivedPub = createPublicKey(ed.privateKey);
-assert.strictEqual(derivedPub.export({ type: "spki", format: "pem" }), edPubPem);
+assert.strictEqual(derivedPub.exportPem("spki"), edPubPem);
 const edSig = sign(null, Buffer.from("ed25519 message"), ed.privateKey);
 assert.strictEqual(edSig.length, 64);
 assert.strictEqual(verify(null, Buffer.from("ed25519 message"), ed.publicKey, edSig), true);
@@ -266,7 +266,7 @@ assert.strictEqual(alice2.getPublicKey("hex"), alice.getPublicKey("hex"));
 // 6. RSA: PKCS#1 v1.5 sign/verify, RSA-PSS sign/verify, OAEP & PKCS#1 encrypt/decrypt
 const rsa = generateKeyPairSync("rsa", { modulusLength: 1024 });
 assert.strictEqual(rsa.privateKey.asymmetricKeyType, "rsa");
-assert.strictEqual(rsa.privateKey.asymmetricKeyDetails.modulusLength, 1024);
+assert.strictEqual(rsa.privateKey.asymmetricKeyDetails!.modulusLength, 1024);
 
 const rsaSig = createSign("sha256").update("rsa msg").sign(rsa.privateKey);
 assert.strictEqual(createVerify("sha256").update("rsa msg").verify(rsa.publicKey, rsaSig), true);
@@ -307,7 +307,7 @@ const pkcs1Pt = privateDecrypt(
 assert.strictEqual(pkcs1Pt.toString("utf8"), "secret pkcs1");
 
 // DER roundtrip via createPrivateKey
-const privDer = rsa.privateKey.export({ type: "pkcs8", format: "der" });
+const privDer = rsa.privateKey.exportDer("pkcs8");
 const reloaded = createPrivateKey({ key: privDer, format: "der" });
 assert.strictEqual(reloaded.asymmetricKeyType, "rsa");
 
@@ -380,24 +380,36 @@ process.stdout.write(JSON.stringify(payload));
     tsl_std_crypto::register(&mut vm).unwrap();
     let src = format!(
         r#"
-import {{ sign, verify, privateDecrypt, publicEncrypt, diffieHellman, generateKeyPairSync }} from "node:crypto";
+import {{ sign, verify, privateDecrypt, publicEncrypt, diffieHellman, generateKeyPairPemSync }} from "node:crypto";
 import {{ Buffer }} from "node:buffer";
 import assert from "node:assert/strict";
 
-const d: any = JSON.parse({json_lit});
+interface NodeInteropPayload {{
+  edPub: string;
+  edPriv: string;
+  edSig: string;
+  ecPub: string;
+  ecPriv: string;
+  ecSig: string;
+  rsaPub: string;
+  rsaPriv: string;
+  rsaSig: string;
+  rsaOaep: string;
+  xPub: string;
+  xPriv: string;
+}}
+
+const d: NodeInteropPayload = JSON.parse({json_lit});
 
 // Verify Node.js signatures & decrypt Node.js RSA-OAEP in ts-lite
-assert.strictEqual(verify(null, "from-node", d.edPub, Buffer.from(String(d.edSig), "hex")), true);
-assert.strictEqual(verify("sha256", "from-node-p521", d.ecPub, Buffer.from(String(d.ecSig), "hex")), true);
-assert.strictEqual(verify("sha256", "from-node-rsa", d.rsaPub, Buffer.from(String(d.rsaSig), "hex")), true);
-const pt = privateDecrypt({{ key: d.rsaPriv, oaepHash: "sha256" }}, Buffer.from(String(d.rsaOaep), "hex"));
+assert.strictEqual(verify(null, "from-node", d.edPub, Buffer.from(d.edSig, "hex")), true);
+assert.strictEqual(verify("sha256", "from-node-p521", d.ecPub, Buffer.from(d.ecSig, "hex")), true);
+assert.strictEqual(verify("sha256", "from-node-rsa", d.rsaPub, Buffer.from(d.rsaSig, "hex")), true);
+const pt = privateDecrypt({{ key: d.rsaPriv, oaepHash: "sha256" }}, Buffer.from(d.rsaOaep, "hex"));
 assert.strictEqual(pt.toString("utf8"), "node-secret");
 
 // Produce ts-lite signatures, RSA-OAEP ciphertext, and X25519 shared secret for Node.js to verify
-const xLocal = generateKeyPairSync("x25519", {{
-  publicKeyEncoding: {{ type: "spki", format: "pem" }},
-  privateKeyEncoding: {{ type: "pkcs8", format: "pem" }},
-}});
+const xLocal = generateKeyPairPemSync("x25519");
 const shared = diffieHellman({{ privateKey: xLocal.privateKey, publicKey: d.xPub }});
 
 export function exportForNode(): string {{

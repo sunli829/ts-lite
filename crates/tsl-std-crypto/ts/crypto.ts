@@ -21,7 +21,80 @@ export const constants: CryptoConstants = {
   RSA_PSS_SALTLEN_AUTO: -2,
 };
 
-function toBytes(data: any, encoding?: string): u8[] {
+export interface HashOptions {
+  outputLength?: number;
+}
+
+export interface CipherOptions {
+  authTagLength?: number;
+}
+
+export interface SetAADOptions {
+  plaintextLength?: number;
+}
+
+export interface ScryptOptions {
+  N?: number;
+  cost?: number;
+  r?: number;
+  blockSize?: number;
+  p?: number;
+  parallelization?: number;
+  maxmem?: number;
+}
+
+export interface KeyExportOptions {
+  type?: string;
+  format?: string;
+}
+
+export interface KeyPairOptions {
+  modulusLength?: number;
+  namedCurve?: string;
+  publicKeyEncoding?: KeyExportOptions;
+  privateKeyEncoding?: KeyExportOptions;
+}
+
+export interface GenerateKeyOptions {
+  length: number;
+}
+
+export interface AsymmetricKeyDetails {
+  modulusLength?: number;
+  publicExponent?: number;
+  namedCurve?: string;
+}
+
+export interface KeyObjectInput {
+  key: string | Buffer | KeyObject;
+  format?: string;
+  type?: string;
+  padding?: number;
+  saltLength?: number;
+  dsaEncoding?: string;
+  oaepHash?: string;
+  oaepLabel?: string | Buffer;
+}
+
+export interface DiffieHellmanOptions {
+  privateKey: string | Buffer | KeyObject;
+  publicKey: string | Buffer | KeyObject;
+}
+
+export interface KeyPairResult {
+  publicKey: KeyObject;
+  privateKey: KeyObject;
+}
+
+export interface PemKeyPairResult {
+  publicKey: string;
+  privateKey: string;
+}
+
+export type BinaryLike = string | Buffer;
+export type KeyInput = string | Buffer | KeyObject | KeyObjectInput;
+
+function toBytes(data: BinaryLike | KeyObject | null | undefined, encoding?: string): u8[] {
   if (data === null || data === undefined) {
     return [];
   }
@@ -31,17 +104,24 @@ function toBytes(data: any, encoding?: string): u8[] {
   if (data instanceof KeyObject) {
     return data._bytes;
   }
-  if (typeof data === "string") {
-    return Buffer.from(data, encoding !== undefined ? encoding : "utf8")._bytes;
-  }
-  return Buffer.from(String(data), "utf8")._bytes;
+  return Buffer.from(data, encoding !== undefined ? encoding : "utf8")._bytes;
 }
 
-function extractKeyInput(key: any): { bytes: u8[]; format: string; padding: i32; saltLength: i32; dsaEncoding: string; oaepHash: string; oaepLabel: u8[] } {
+interface ExtractedKey {
+  bytes: u8[];
+  format: string;
+  padding: i32;
+  saltLength: i32;
+  dsaEncoding: string;
+  oaepHash: string;
+  oaepLabel: u8[];
+}
+
+function extractKeyInput(key: KeyInput): ExtractedKey {
   let bytes: u8[] = [];
   let format = "pem";
-  let padding: i32 = 0;
-  let saltLength: i32 = -2;
+  let padding: i32 = i32(0);
+  let saltLength: i32 = i32(-2);
   let dsaEncoding = "der";
   let oaepHash = "sha1";
   let oaepLabel: u8[] = [];
@@ -55,34 +135,22 @@ function extractKeyInput(key: any): { bytes: u8[]; format: string; padding: i32;
   } else if (typeof key === "string") {
     bytes = Buffer.from(key, "utf8")._bytes;
     format = "pem";
-  } else if (key !== null && key !== undefined) {
-    const k: any = key;
-    if (k.key !== undefined) {
-      if (k.key instanceof KeyObject) {
-        bytes = k.key._bytes;
-        format = k.key._format;
-      } else {
-        bytes = toBytes(k.key, "utf8");
-      }
+  } else {
+    const inner = key.key;
+    if (inner instanceof KeyObject) {
+      bytes = inner._bytes;
+      format = inner._format;
+    } else if (inner instanceof Buffer) {
+      bytes = inner._bytes;
+    } else {
+      bytes = Buffer.from(inner, "utf8")._bytes;
     }
-    if (k.format !== undefined && k.format !== null) {
-      format = String(k.format);
-    }
-    if (k.padding !== undefined && k.padding !== null) {
-      padding = i32(Math.trunc(Number(k.padding)));
-    }
-    if (k.saltLength !== undefined && k.saltLength !== null) {
-      saltLength = i32(Math.trunc(Number(k.saltLength)));
-    }
-    if (k.dsaEncoding !== undefined && k.dsaEncoding !== null) {
-      dsaEncoding = String(k.dsaEncoding);
-    }
-    if (k.oaepHash !== undefined && k.oaepHash !== null) {
-      oaepHash = String(k.oaepHash);
-    }
-    if (k.oaepLabel !== undefined && k.oaepLabel !== null) {
-      oaepLabel = toBytes(k.oaepLabel, "utf8");
-    }
+    if (key.format !== undefined) format = key.format;
+    if (key.padding !== undefined) padding = i32(Math.trunc(key.padding));
+    if (key.saltLength !== undefined) saltLength = i32(Math.trunc(key.saltLength));
+    if (key.dsaEncoding !== undefined) dsaEncoding = key.dsaEncoding;
+    if (key.oaepHash !== undefined) oaepHash = key.oaepHash;
+    if (key.oaepLabel !== undefined) oaepLabel = toBytes(key.oaepLabel, "utf8");
   }
   return { bytes, format, padding, saltLength, dsaEncoding, oaepHash, oaepLabel };
 }
@@ -91,7 +159,7 @@ export class KeyObject {
   type: string;
   asymmetricKeyType: string | undefined;
   symmetricKeySize: number | undefined;
-  asymmetricKeyDetails: any;
+  asymmetricKeyDetails: AsymmetricKeyDetails | undefined;
   _bytes: u8[];
   _format: string;
 
@@ -107,7 +175,7 @@ export class KeyObject {
     this._bytes = bytes;
     this._format = format;
     if (keyType === "secret") {
-      this.symmetricKeySize = bytes.length;
+      this.symmetricKeySize = f64(bytes.length);
       this.asymmetricKeyType = undefined;
       this.asymmetricKeyDetails = undefined;
     } else {
@@ -123,19 +191,15 @@ export class KeyObject {
     }
   }
 
-  export(options?: any): any {
+  export(options?: KeyExportOptions): BinaryLike {
     if (this.type === "secret") {
       return new Buffer(this._bytes);
     }
     let outType = this.type === "private" ? "pkcs8" : "spki";
     let outFormat = "pem";
-    if (options !== undefined && options !== null) {
-      if (options.type !== undefined) {
-        outType = String(options.type);
-      }
-      if (options.format !== undefined) {
-        outFormat = String(options.format);
-      }
+    if (options !== undefined) {
+      if (options.type !== undefined) outType = options.type;
+      if (options.format !== undefined) outFormat = options.format;
     }
     const raw = _crypto.exportKey(
       this._bytes,
@@ -150,6 +214,33 @@ export class KeyObject {
     }
     return buf.toString("utf8");
   }
+
+  exportPem(type?: string): string {
+    const outType = type !== undefined ? type : this.type === "private" ? "pkcs8" : "spki";
+    const raw = _crypto.exportKey(
+      this._bytes,
+      this.type === "private",
+      this._format,
+      outType,
+      "pem"
+    );
+    return new Buffer(raw).toString("utf8");
+  }
+
+  exportDer(type?: string): Buffer {
+    if (this.type === "secret") {
+      return new Buffer(this._bytes);
+    }
+    const outType = type !== undefined ? type : this.type === "private" ? "pkcs8" : "spki";
+    const raw = _crypto.exportKey(
+      this._bytes,
+      this.type === "private",
+      this._format,
+      outType,
+      "der"
+    );
+    return new Buffer(raw);
+  }
 }
 
 function makeKeyObjectFromBytes(bytes: u8[], isPrivate: boolean, format: string): KeyObject {
@@ -162,12 +253,12 @@ function makeKeyObjectFromBytes(bytes: u8[], isPrivate: boolean, format: string)
   return new KeyObject(kType, bytes, format, asymType, modLen, curve);
 }
 
-export function createSecretKey(key: any, encoding?: string): KeyObject {
+export function createSecretKey(key: BinaryLike, encoding?: string): KeyObject {
   const bytes = toBytes(key, encoding);
   return new KeyObject("secret", bytes, "raw");
 }
 
-export function createPrivateKey(key: any): KeyObject {
+export function createPrivateKey(key: KeyInput): KeyObject {
   if (key instanceof KeyObject) {
     if (key.type !== "private") {
       throw new TypeError("KeyObject is not a private key");
@@ -178,7 +269,7 @@ export function createPrivateKey(key: any): KeyObject {
   return makeKeyObjectFromBytes(info.bytes, true, info.format);
 }
 
-export function createPublicKey(key: any): KeyObject {
+export function createPublicKey(key: KeyInput): KeyObject {
   if (key instanceof KeyObject) {
     if (key.type === "public") {
       return key;
@@ -200,17 +291,17 @@ export class Hash {
   _finalized: boolean;
   _outputLength: i32;
 
-  constructor(algorithm: string, options?: any) {
+  constructor(algorithm: string, options?: HashOptions) {
     this._alg = algorithm;
     this._chunks = [];
     this._finalized = false;
-    this._outputLength = -1;
-    if (options !== undefined && options !== null && options.outputLength !== undefined) {
-      this._outputLength = i32(Math.trunc(Number(options.outputLength)));
-    }
+    this._outputLength =
+      options !== undefined && options.outputLength !== undefined
+        ? i32(Math.trunc(options.outputLength))
+        : i32(-1);
   }
 
-  update(data: any, inputEncoding?: string): Hash {
+  update(data: BinaryLike, inputEncoding?: string): Hash {
     if (this._finalized) {
       throw new Error("Digest already called");
     }
@@ -221,9 +312,9 @@ export class Hash {
     return this;
   }
 
-  copy(options?: any): Hash {
+  copy(options?: HashOptions): Hash {
     const h = new Hash(this._alg, options);
-    if (options === undefined || options === null || options.outputLength === undefined) {
+    if (options === undefined || options.outputLength === undefined) {
       h._outputLength = this._outputLength;
     }
     for (let i: i32 = 0; i < this._chunks.length; i++) {
@@ -232,13 +323,17 @@ export class Hash {
     return h;
   }
 
-  digest(encoding?: string): any {
+  digestBuffer(): Buffer {
     if (this._finalized) {
       throw new Error("Digest already called");
     }
     this._finalized = true;
-    const raw = new Buffer(_crypto.hash(this._alg, this._chunks, this._outputLength));
-    return encoding !== undefined ? raw.toString(encoding) : raw;
+    return new Buffer(_crypto.hash(this._alg, this._chunks, this._outputLength));
+  }
+
+  digest(encoding?: string): string {
+    const raw = this.digestBuffer();
+    return raw.toString(encoding !== undefined ? encoding : "hex");
   }
 }
 
@@ -248,14 +343,14 @@ export class Hmac {
   _chunks: u8[];
   _finalized: boolean;
 
-  constructor(algorithm: string, key: any) {
+  constructor(algorithm: string, key: BinaryLike | KeyObject) {
     this._alg = algorithm;
     this._key = toBytes(key, "utf8");
     this._chunks = [];
     this._finalized = false;
   }
 
-  update(data: any, inputEncoding?: string): Hmac {
+  update(data: BinaryLike, inputEncoding?: string): Hmac {
     if (this._finalized) {
       throw new Error("Digest already called");
     }
@@ -266,13 +361,17 @@ export class Hmac {
     return this;
   }
 
-  digest(encoding?: string): any {
+  digestBuffer(): Buffer {
     if (this._finalized) {
       throw new Error("Digest already called");
     }
     this._finalized = true;
-    const raw = new Buffer(_crypto.hmac(this._alg, this._key, this._chunks));
-    return encoding !== undefined ? raw.toString(encoding) : raw;
+    return new Buffer(_crypto.hmac(this._alg, this._key, this._chunks));
+  }
+
+  digest(encoding?: string): string {
+    const raw = this.digestBuffer();
+    return raw.toString(encoding !== undefined ? encoding : "hex");
   }
 }
 
@@ -287,7 +386,12 @@ export class Cipheriv {
   _autoPadding: boolean;
   _authTagLength: i32;
 
-  constructor(algorithm: string, key: any, iv: any, options?: any) {
+  constructor(
+    algorithm: string,
+    key: BinaryLike | KeyObject,
+    iv: BinaryLike | null,
+    options?: CipherOptions
+  ) {
     this._alg = algorithm;
     this._key = toBytes(key, "utf8");
     this._iv = toBytes(iv, "utf8");
@@ -296,10 +400,10 @@ export class Cipheriv {
     this._tag = null;
     this._finalized = false;
     this._autoPadding = true;
-    this._authTagLength = 0;
-    if (options !== undefined && options !== null && options.authTagLength !== undefined) {
-      this._authTagLength = i32(Math.trunc(Number(options.authTagLength)));
-    }
+    this._authTagLength =
+      options !== undefined && options.authTagLength !== undefined
+        ? i32(Math.trunc(options.authTagLength))
+        : i32(0);
   }
 
   setAutoPadding(autoPadding?: boolean): Cipheriv {
@@ -307,7 +411,7 @@ export class Cipheriv {
     return this;
   }
 
-  setAAD(buffer: any, _options?: any): Cipheriv {
+  setAAD(buffer: BinaryLike, _options?: SetAADOptions): Cipheriv {
     const bs = toBytes(buffer, "utf8");
     for (let i: i32 = 0; i < bs.length; i++) {
       this._aad.push(bs[i]);
@@ -315,11 +419,7 @@ export class Cipheriv {
     return this;
   }
 
-  update(
-    data: any,
-    inputEncoding?: string,
-    outputEncoding?: string
-  ): any {
+  update(data: BinaryLike, inputEncoding?: string): Buffer {
     if (this._finalized) {
       throw new Error("Cipher already finalized");
     }
@@ -327,11 +427,10 @@ export class Cipheriv {
     for (let i: i32 = 0; i < bs.length; i++) {
       this._buf.push(bs[i]);
     }
-    const empty = Buffer.alloc(0);
-    return outputEncoding !== undefined ? empty.toString(outputEncoding) : empty;
+    return Buffer.alloc(0);
   }
 
-  final(outputEncoding?: string): any {
+  final(): Buffer {
     if (this._finalized) {
       throw new Error("Cipher already finalized");
     }
@@ -357,8 +456,11 @@ export class Cipheriv {
     for (let i: i32 = 1 + tagLen; i < packed.length; i++) {
       ct.push(packed[i]);
     }
-    const out = new Buffer(ct);
-    return outputEncoding !== undefined ? out.toString(outputEncoding) : out;
+    return new Buffer(ct);
+  }
+
+  finalEncoded(outputEncoding: string): string {
+    return this.final().toString(outputEncoding);
   }
 
   getAuthTag(): Buffer {
@@ -379,7 +481,12 @@ export class Decipheriv {
   _finalized: boolean;
   _autoPadding: boolean;
 
-  constructor(algorithm: string, key: any, iv: any, _options?: any) {
+  constructor(
+    algorithm: string,
+    key: BinaryLike | KeyObject,
+    iv: BinaryLike | null,
+    _options?: CipherOptions
+  ) {
     this._alg = algorithm;
     this._key = toBytes(key, "utf8");
     this._iv = toBytes(iv, "utf8");
@@ -395,7 +502,7 @@ export class Decipheriv {
     return this;
   }
 
-  setAAD(buffer: any, _options?: any): Decipheriv {
+  setAAD(buffer: BinaryLike, _options?: SetAADOptions): Decipheriv {
     const bs = toBytes(buffer, "utf8");
     for (let i: i32 = 0; i < bs.length; i++) {
       this._aad.push(bs[i]);
@@ -408,11 +515,7 @@ export class Decipheriv {
     return this;
   }
 
-  update(
-    data: any,
-    inputEncoding?: string,
-    outputEncoding?: string
-  ): any {
+  update(data: BinaryLike, inputEncoding?: string): Buffer {
     if (this._finalized) {
       throw new Error("Decipher already finalized");
     }
@@ -420,16 +523,15 @@ export class Decipheriv {
     for (let i: i32 = 0; i < bs.length; i++) {
       this._buf.push(bs[i]);
     }
-    const empty = Buffer.alloc(0);
-    return outputEncoding !== undefined ? empty.toString(outputEncoding) : empty;
+    return Buffer.alloc(0);
   }
 
-  final(outputEncoding?: string): any {
+  final(): Buffer {
     if (this._finalized) {
       throw new Error("Decipher already finalized");
     }
     this._finalized = true;
-    const pt = new Buffer(
+    return new Buffer(
       _crypto.cipherDecrypt(
         this._alg,
         this._key,
@@ -440,7 +542,10 @@ export class Decipheriv {
         this._autoPadding
       )
     );
-    return outputEncoding !== undefined ? pt.toString(outputEncoding) : pt;
+  }
+
+  finalEncoded(outputEncoding: string): string {
+    return this.final().toString(outputEncoding);
   }
 }
 
@@ -453,7 +558,7 @@ export class Sign {
     this._buf = [];
   }
 
-  update(data: any, inputEncoding?: string): Sign {
+  update(data: BinaryLike, inputEncoding?: string): Sign {
     const bs = toBytes(data, inputEncoding);
     for (let i: i32 = 0; i < bs.length; i++) {
       this._buf.push(bs[i]);
@@ -461,7 +566,7 @@ export class Sign {
     return this;
   }
 
-  sign(privateKey: any, outputEncoding?: string): any {
+  sign(privateKey: KeyInput, outputEncoding?: string): BinaryLike {
     const k = extractKeyInput(privateKey);
     const sig = new Buffer(
       _crypto.signData(
@@ -487,7 +592,7 @@ export class Verify {
     this._buf = [];
   }
 
-  update(data: any, inputEncoding?: string): Verify {
+  update(data: BinaryLike, inputEncoding?: string): Verify {
     const bs = toBytes(data, inputEncoding);
     for (let i: i32 = 0; i < bs.length; i++) {
       this._buf.push(bs[i]);
@@ -495,7 +600,7 @@ export class Verify {
     return this;
   }
 
-  verify(publicKey: any, signature: any, signatureEncoding?: string): boolean {
+  verify(publicKey: KeyInput, signature: BinaryLike, signatureEncoding?: string): boolean {
     const k = extractKeyInput(publicKey);
     const sigBytes = toBytes(signature, signatureEncoding);
     return _crypto.verifyData(
@@ -518,32 +623,32 @@ export class ECDH {
     this._id = _crypto.ecdhCreate(curveName);
   }
 
-  generateKeys(encoding?: string, format?: string): any {
+  generateKeys(encoding?: string, format?: string): BinaryLike {
     const compressed = format === "compressed";
     const buf = new Buffer(_crypto.ecdhGenerateKeys(this._id, compressed));
     return encoding !== undefined ? buf.toString(encoding) : buf;
   }
 
-  getPublicKey(encoding?: string, format?: string): any {
+  getPublicKey(encoding?: string, format?: string): BinaryLike {
     const compressed = format === "compressed";
     const buf = new Buffer(_crypto.ecdhGetPublicKey(this._id, compressed));
     return encoding !== undefined ? buf.toString(encoding) : buf;
   }
 
-  getPrivateKey(encoding?: string): any {
+  getPrivateKey(encoding?: string): BinaryLike {
     const buf = new Buffer(_crypto.ecdhGetPrivateKey(this._id));
     return encoding !== undefined ? buf.toString(encoding) : buf;
   }
 
-  setPrivateKey(privateKey: any, encoding?: string): void {
+  setPrivateKey(privateKey: BinaryLike, encoding?: string): void {
     _crypto.ecdhSetPrivateKey(this._id, toBytes(privateKey, encoding));
   }
 
   computeSecret(
-    otherPublicKey: any,
+    otherPublicKey: BinaryLike,
     inputEncoding?: string,
     outputEncoding?: string
-  ): any {
+  ): BinaryLike {
     const secret = new Buffer(
       _crypto.ecdhComputeSecret(this._id, toBytes(otherPublicKey, inputEncoding))
     );
@@ -551,38 +656,37 @@ export class ECDH {
   }
 }
 
-export function createHash(algorithm: string, options?: any): Hash {
+export function createHash(algorithm: string, options?: HashOptions): Hash {
   return new Hash(algorithm, options);
 }
 
-export function createHmac(algorithm: string, key: any): Hmac {
+export function createHmac(algorithm: string, key: BinaryLike | KeyObject): Hmac {
   return new Hmac(algorithm, key);
 }
 
-export function hash(
-  algorithm: string,
-  data: any,
-  outputEncoding?: string
-): any {
+export function hashBuffer(algorithm: string, data: BinaryLike): Buffer {
+  return new Buffer(_crypto.hash(algorithm, toBytes(data, "utf8"), i32(-1)));
+}
+
+export function hash(algorithm: string, data: BinaryLike, outputEncoding?: string): string {
   const enc = outputEncoding !== undefined ? outputEncoding : "hex";
-  const raw = new Buffer(_crypto.hash(algorithm, toBytes(data, "utf8"), -1));
-  return enc === "buffer" ? raw : raw.toString(enc);
+  return hashBuffer(algorithm, data).toString(enc);
 }
 
 export function createCipheriv(
   algorithm: string,
-  key: any,
-  iv: any,
-  options?: any
+  key: BinaryLike | KeyObject,
+  iv: BinaryLike | null,
+  options?: CipherOptions
 ): Cipheriv {
   return new Cipheriv(algorithm, key, iv, options);
 }
 
 export function createDecipheriv(
   algorithm: string,
-  key: any,
-  iv: any,
-  options?: any
+  key: BinaryLike | KeyObject,
+  iv: BinaryLike | null,
+  options?: CipherOptions
 ): Decipheriv {
   return new Decipheriv(algorithm, key, iv, options);
 }
@@ -595,7 +699,7 @@ export function createVerify(algorithm: string): Verify {
   return new Verify(algorithm);
 }
 
-export function sign(algorithm: string | null | undefined, data: any, key: any): Buffer {
+export function sign(algorithm: string | null | undefined, data: BinaryLike, key: KeyInput): Buffer {
   const k = extractKeyInput(key);
   const alg = algorithm !== null && algorithm !== undefined ? algorithm : "";
   return new Buffer(
@@ -613,9 +717,9 @@ export function sign(algorithm: string | null | undefined, data: any, key: any):
 
 export function verify(
   algorithm: string | null | undefined,
-  data: any,
-  key: any,
-  signature: any
+  data: BinaryLike,
+  key: KeyInput,
+  signature: BinaryLike
 ): boolean {
   const k = extractKeyInput(key);
   const alg = algorithm !== null && algorithm !== undefined ? algorithm : "";
@@ -631,30 +735,30 @@ export function verify(
   );
 }
 
-export function publicEncrypt(key: any, buffer: any): Buffer {
+export function publicEncrypt(key: KeyInput, buffer: BinaryLike): Buffer {
   const k = extractKeyInput(key);
-  const pad = k.padding === 0 ? constants.RSA_PKCS1_OAEP_PADDING : k.padding;
+  const pad = k.padding === 0 ? constants.RSA_PKCS1_OAEP_PADDING : f64(k.padding);
   return new Buffer(
     _crypto.publicEncrypt(
       k.bytes,
       k.format,
       toBytes(buffer, "utf8"),
-      i32(pad),
+      i32(Math.trunc(pad)),
       k.oaepHash,
       k.oaepLabel
     )
   );
 }
 
-export function privateDecrypt(key: any, buffer: any): Buffer {
+export function privateDecrypt(key: KeyInput, buffer: BinaryLike): Buffer {
   const k = extractKeyInput(key);
-  const pad = k.padding === 0 ? constants.RSA_PKCS1_OAEP_PADDING : k.padding;
+  const pad = k.padding === 0 ? constants.RSA_PKCS1_OAEP_PADDING : f64(k.padding);
   return new Buffer(
     _crypto.privateDecrypt(
       k.bytes,
       k.format,
       toBytes(buffer, "utf8"),
-      i32(pad),
+      i32(Math.trunc(pad)),
       k.oaepHash,
       k.oaepLabel
     )
@@ -665,7 +769,7 @@ export function createECDH(curveName: string): ECDH {
   return new ECDH(curveName);
 }
 
-export function diffieHellman(options: any): Buffer {
+export function diffieHellman(options: DiffieHellmanOptions): Buffer {
   const privK = extractKeyInput(options.privateKey);
   const pubK = extractKeyInput(options.publicKey);
   return new Buffer(
@@ -673,11 +777,7 @@ export function diffieHellman(options: any): Buffer {
   );
 }
 
-function unpackKeyPair(
-  packed: u8[],
-  pubEncoding: any,
-  privEncoding: any
-): { publicKey: any; privateKey: any } {
+function splitPackedKeyPair(packed: u8[]): { pubBytes: u8[]; privBytes: u8[] } {
   const pubLen =
     i32(f64(packed[0])) |
     (i32(f64(packed[1])) << 8) |
@@ -691,52 +791,33 @@ function unpackKeyPair(
   for (let i: i32 = 4 + pubLen; i < packed.length; i++) {
     privBytes.push(packed[i]);
   }
-
-  let publicKey: any;
-  if (pubEncoding !== undefined && pubEncoding !== null) {
-    const fmt = pubEncoding.format !== undefined ? String(pubEncoding.format) : "pem";
-    publicKey = fmt === "der" ? new Buffer(pubBytes) : new Buffer(pubBytes).toString("utf8");
-  } else {
-    publicKey = makeKeyObjectFromBytes(pubBytes, false, "pem");
-  }
-
-  let privateKey: any;
-  if (privEncoding !== undefined && privEncoding !== null) {
-    const fmt = privEncoding.format !== undefined ? String(privEncoding.format) : "pem";
-    privateKey = fmt === "der" ? new Buffer(privBytes) : new Buffer(privBytes).toString("utf8");
-  } else {
-    privateKey = makeKeyObjectFromBytes(privBytes, true, "pem");
-  }
-
-  return { publicKey, privateKey };
+  return { pubBytes, privBytes };
 }
 
-export function generateKeyPairSync(type: string, options?: any): { publicKey: any; privateKey: any } {
-  let modLen: i32 = 2048;
+function unpackKeyPairObjects(packed: u8[]): KeyPairResult {
+  const parts = splitPackedKeyPair(packed);
+  return {
+    publicKey: makeKeyObjectFromBytes(parts.pubBytes, false, "pem"),
+    privateKey: makeKeyObjectFromBytes(parts.privBytes, true, "pem"),
+  };
+}
+
+export function generateKeyPairSync(type: string, options?: KeyPairOptions): KeyPairResult {
+  let modLen: i32 = i32(2048);
   let curve = "";
   let pubType = "spki";
-  let pubFormat = "pem";
   let privType = "pkcs8";
-  let privFormat = "pem";
-  let pubEnc: any = undefined;
-  let privEnc: any = undefined;
 
-  if (options !== undefined && options !== null) {
-    if (options.modulusLength !== undefined) {
-      modLen = i32(Math.trunc(Number(options.modulusLength)));
+  if (options !== undefined) {
+    if (options.modulusLength !== undefined) modLen = i32(Math.trunc(options.modulusLength));
+    if (options.namedCurve !== undefined) curve = options.namedCurve;
+    if (options.publicKeyEncoding !== undefined) {
+      const pubEnc = options.publicKeyEncoding;
+      if (pubEnc.type !== undefined) pubType = pubEnc.type;
     }
-    if (options.namedCurve !== undefined) {
-      curve = String(options.namedCurve);
-    }
-    if (options.publicKeyEncoding !== undefined && options.publicKeyEncoding !== null) {
-      pubEnc = options.publicKeyEncoding;
-      if (pubEnc.type !== undefined) pubType = String(pubEnc.type);
-      if (pubEnc.format !== undefined) pubFormat = String(pubEnc.format);
-    }
-    if (options.privateKeyEncoding !== undefined && options.privateKeyEncoding !== null) {
-      privEnc = options.privateKeyEncoding;
-      if (privEnc.type !== undefined) privType = String(privEnc.type);
-      if (privEnc.format !== undefined) privFormat = String(privEnc.format);
+    if (options.privateKeyEncoding !== undefined) {
+      const privEnc = options.privateKeyEncoding;
+      if (privEnc.type !== undefined) privType = privEnc.type;
     }
   }
 
@@ -745,42 +826,52 @@ export function generateKeyPairSync(type: string, options?: any): { publicKey: a
     modLen,
     curve,
     pubType,
-    pubFormat,
+    "pem",
     privType,
-    privFormat
+    "pem"
   );
-  return unpackKeyPair(packed, pubEnc, privEnc);
+  return unpackKeyPairObjects(packed);
+}
+
+export function generateKeyPairPemSync(type: string, options?: KeyPairOptions): PemKeyPairResult {
+  const kp = generateKeyPairSync(type, options);
+  let pubType = "spki";
+  let privType = "pkcs8";
+  if (options !== undefined) {
+    if (options.publicKeyEncoding !== undefined) {
+      const pubEnc = options.publicKeyEncoding;
+      if (pubEnc.type !== undefined) pubType = pubEnc.type;
+    }
+    if (options.privateKeyEncoding !== undefined) {
+      const privEnc = options.privateKeyEncoding;
+      if (privEnc.type !== undefined) privType = privEnc.type;
+    }
+  }
+  return {
+    publicKey: kp.publicKey.exportPem(pubType),
+    privateKey: kp.privateKey.exportPem(privType),
+  };
 }
 
 export async function generateKeyPair(
   type: string,
-  options?: any
-): Promise<{ publicKey: any; privateKey: any }> {
-  let modLen: i32 = 2048;
+  options?: KeyPairOptions
+): Promise<KeyPairResult> {
+  let modLen: i32 = i32(2048);
   let curve = "";
   let pubType = "spki";
-  let pubFormat = "pem";
   let privType = "pkcs8";
-  let privFormat = "pem";
-  let pubEnc: any = undefined;
-  let privEnc: any = undefined;
 
-  if (options !== undefined && options !== null) {
-    if (options.modulusLength !== undefined) {
-      modLen = i32(Math.trunc(Number(options.modulusLength)));
+  if (options !== undefined) {
+    if (options.modulusLength !== undefined) modLen = i32(Math.trunc(options.modulusLength));
+    if (options.namedCurve !== undefined) curve = options.namedCurve;
+    if (options.publicKeyEncoding !== undefined) {
+      const pubEnc = options.publicKeyEncoding;
+      if (pubEnc.type !== undefined) pubType = pubEnc.type;
     }
-    if (options.namedCurve !== undefined) {
-      curve = String(options.namedCurve);
-    }
-    if (options.publicKeyEncoding !== undefined && options.publicKeyEncoding !== null) {
-      pubEnc = options.publicKeyEncoding;
-      if (pubEnc.type !== undefined) pubType = String(pubEnc.type);
-      if (pubEnc.format !== undefined) pubFormat = String(pubEnc.format);
-    }
-    if (options.privateKeyEncoding !== undefined && options.privateKeyEncoding !== null) {
-      privEnc = options.privateKeyEncoding;
-      if (privEnc.type !== undefined) privType = String(privEnc.type);
-      if (privEnc.format !== undefined) privFormat = String(privEnc.format);
+    if (options.privateKeyEncoding !== undefined) {
+      const privEnc = options.privateKeyEncoding;
+      if (privEnc.type !== undefined) privType = privEnc.type;
     }
   }
 
@@ -789,15 +880,15 @@ export async function generateKeyPair(
     modLen,
     curve,
     pubType,
-    pubFormat,
+    "pem",
     privType,
-    privFormat
+    "pem"
   );
-  return unpackKeyPair(packed, pubEnc, privEnc);
+  return unpackKeyPairObjects(packed);
 }
 
-export function generateKeySync(type: string, options: any): KeyObject {
-  const bits = Math.trunc(Number(options.length));
+export function generateKeySync(type: string, options: GenerateKeyOptions): KeyObject {
+  const bits = Math.trunc(options.length);
   if (type === "aes" && bits !== 128 && bits !== 192 && bits !== 256) {
     throw new RangeError("AES key length must be 128, 192, or 256 bits");
   }
@@ -807,7 +898,7 @@ export function generateKeySync(type: string, options: any): KeyObject {
   return createSecretKey(randomBytes(bits / 8));
 }
 
-export async function generateKey(type: string, options: any): Promise<KeyObject> {
+export async function generateKey(type: string, options: GenerateKeyOptions): Promise<KeyObject> {
   return generateKeySync(type, options);
 }
 
@@ -815,11 +906,7 @@ export function randomBytes(size: number): Buffer {
   return new Buffer(_crypto.randomBytes(i32(Math.trunc(size))));
 }
 
-export function randomFillSync(
-  buffer: Buffer,
-  offset?: number,
-  size?: number
-): Buffer {
+export function randomFillSync(buffer: Buffer, offset?: number, size?: number): Buffer {
   const off = offset !== undefined ? Math.trunc(offset) : 0;
   const len = size !== undefined ? Math.trunc(size) : buffer.length - off;
   const rnd = _crypto.randomBytes(i32(len));
@@ -845,8 +932,8 @@ export function timingSafeEqual(a: Buffer, b: Buffer): boolean {
 }
 
 export function pbkdf2Sync(
-  password: string | Buffer,
-  salt: string | Buffer,
+  password: BinaryLike,
+  salt: BinaryLike,
   iterations: number,
   keylen: number,
   digest: string
@@ -863,8 +950,8 @@ export function pbkdf2Sync(
 }
 
 export async function pbkdf2(
-  password: string | Buffer,
-  salt: string | Buffer,
+  password: BinaryLike,
+  salt: BinaryLike,
   iterations: number,
   keylen: number,
   digest: string
@@ -881,9 +968,9 @@ export async function pbkdf2(
 
 export function hkdfSync(
   digest: string,
-  ikm: string | Buffer,
-  salt: string | Buffer,
-  info: string | Buffer,
+  ikm: BinaryLike,
+  salt: BinaryLike,
+  info: BinaryLike,
   keylen: number
 ): Buffer {
   return new Buffer(
@@ -899,9 +986,9 @@ export function hkdfSync(
 
 export async function hkdf(
   digest: string,
-  ikm: string | Buffer,
-  salt: string | Buffer,
-  info: string | Buffer,
+  ikm: BinaryLike,
+  salt: BinaryLike,
+  info: BinaryLike,
   keylen: number
 ): Promise<Buffer> {
   const out = await _crypto.hkdfAsync(
@@ -914,65 +1001,58 @@ export async function hkdf(
   return new Buffer(out);
 }
 
-export function scryptSync(
-  password: string | Buffer,
-  salt: string | Buffer,
-  keylen: number,
-  options?: any
-): Buffer {
+function resolveScrypt(options?: ScryptOptions): { n: number; r: i32; p: i32; maxmem: number } {
   let n = 16384;
-  let r: i32 = 8;
-  let p: i32 = 1;
+  let r: i32 = i32(8);
+  let p: i32 = i32(1);
   let maxmem = 32 * 1024 * 1024;
-  if (options !== undefined && options !== null) {
-    if (options.N !== undefined) n = Number(options.N);
-    if (options.cost !== undefined) n = Number(options.cost);
-    if (options.r !== undefined) r = i32(Math.trunc(Number(options.r)));
-    if (options.blockSize !== undefined) r = i32(Math.trunc(Number(options.blockSize)));
-    if (options.p !== undefined) p = i32(Math.trunc(Number(options.p)));
-    if (options.parallelization !== undefined) p = i32(Math.trunc(Number(options.parallelization)));
-    if (options.maxmem !== undefined) maxmem = Number(options.maxmem);
+  if (options !== undefined) {
+    if (options.N !== undefined) n = options.N;
+    if (options.cost !== undefined) n = options.cost;
+    if (options.r !== undefined) r = i32(Math.trunc(options.r));
+    if (options.blockSize !== undefined) r = i32(Math.trunc(options.blockSize));
+    if (options.p !== undefined) p = i32(Math.trunc(options.p));
+    if (options.parallelization !== undefined) p = i32(Math.trunc(options.parallelization));
+    if (options.maxmem !== undefined) maxmem = options.maxmem;
   }
+  return { n, r, p, maxmem };
+}
+
+export function scryptSync(
+  password: BinaryLike,
+  salt: BinaryLike,
+  keylen: number,
+  options?: ScryptOptions
+): Buffer {
+  const opts = resolveScrypt(options);
   return new Buffer(
     _crypto.scryptSync(
       toBytes(password, "utf8"),
       toBytes(salt, "utf8"),
       i32(Math.trunc(keylen)),
-      n,
-      r,
-      p,
-      maxmem
+      opts.n,
+      opts.r,
+      opts.p,
+      opts.maxmem
     )
   );
 }
 
 export async function scrypt(
-  password: string | Buffer,
-  salt: string | Buffer,
+  password: BinaryLike,
+  salt: BinaryLike,
   keylen: number,
-  options?: any
+  options?: ScryptOptions
 ): Promise<Buffer> {
-  let n = 16384;
-  let r: i32 = 8;
-  let p: i32 = 1;
-  let maxmem = 32 * 1024 * 1024;
-  if (options !== undefined && options !== null) {
-    if (options.N !== undefined) n = Number(options.N);
-    if (options.cost !== undefined) n = Number(options.cost);
-    if (options.r !== undefined) r = i32(Math.trunc(Number(options.r)));
-    if (options.blockSize !== undefined) r = i32(Math.trunc(Number(options.blockSize)));
-    if (options.p !== undefined) p = i32(Math.trunc(Number(options.p)));
-    if (options.parallelization !== undefined) p = i32(Math.trunc(Number(options.parallelization)));
-    if (options.maxmem !== undefined) maxmem = Number(options.maxmem);
-  }
+  const opts = resolveScrypt(options);
   const out = await _crypto.scryptAsync(
     toBytes(password, "utf8"),
     toBytes(salt, "utf8"),
     i32(Math.trunc(keylen)),
-    n,
-    r,
-    p,
-    maxmem
+    opts.n,
+    opts.r,
+    opts.p,
+    opts.maxmem
   );
   return new Buffer(out);
 }
@@ -990,7 +1070,7 @@ export function getCurves(): string[] {
 }
 
 class CryptoModule {
-  constants = constants;
+  constants: CryptoConstants = constants;
   Hash = Hash;
   Hmac = Hmac;
   Cipheriv = Cipheriv;
@@ -1000,19 +1080,32 @@ class CryptoModule {
   KeyObject = KeyObject;
   ECDH = ECDH;
 
-  createHash(alg: string, options?: any): Hash {
+  createHash(alg: string, options?: HashOptions): Hash {
     return createHash(alg, options);
   }
-  createHmac(alg: string, key: any): Hmac {
+  createHmac(alg: string, key: BinaryLike | KeyObject): Hmac {
     return createHmac(alg, key);
   }
-  hash(alg: string, data: any, enc?: string): any {
+  hash(alg: string, data: BinaryLike, enc?: string): string {
     return hash(alg, data, enc);
   }
-  createCipheriv(alg: string, key: any, iv: any, options?: any): Cipheriv {
+  hashBuffer(alg: string, data: BinaryLike): Buffer {
+    return hashBuffer(alg, data);
+  }
+  createCipheriv(
+    alg: string,
+    key: BinaryLike | KeyObject,
+    iv: BinaryLike | null,
+    options?: CipherOptions
+  ): Cipheriv {
     return createCipheriv(alg, key, iv, options);
   }
-  createDecipheriv(alg: string, key: any, iv: any, options?: any): Decipheriv {
+  createDecipheriv(
+    alg: string,
+    key: BinaryLike | KeyObject,
+    iv: BinaryLike | null,
+    options?: CipherOptions
+  ): Decipheriv {
     return createDecipheriv(alg, key, iv, options);
   }
   createSign(alg: string): Sign {
@@ -1021,43 +1114,51 @@ class CryptoModule {
   createVerify(alg: string): Verify {
     return createVerify(alg);
   }
-  sign(alg: string | null | undefined, data: any, key: any): Buffer {
+  sign(alg: string | null | undefined, data: BinaryLike, key: KeyInput): Buffer {
     return sign(alg, data, key);
   }
-  verify(alg: string | null | undefined, data: any, key: any, sig: any): boolean {
+  verify(
+    alg: string | null | undefined,
+    data: BinaryLike,
+    key: KeyInput,
+    sig: BinaryLike
+  ): boolean {
     return verify(alg, data, key, sig);
   }
-  createPublicKey(key: any): KeyObject {
+  createPublicKey(key: KeyInput): KeyObject {
     return createPublicKey(key);
   }
-  createPrivateKey(key: any): KeyObject {
+  createPrivateKey(key: KeyInput): KeyObject {
     return createPrivateKey(key);
   }
-  createSecretKey(key: any, enc?: string): KeyObject {
+  createSecretKey(key: BinaryLike, enc?: string): KeyObject {
     return createSecretKey(key, enc);
   }
-  generateKeyPairSync(type: string, options?: any): { publicKey: any; privateKey: any } {
+  generateKeyPairSync(type: string, options?: KeyPairOptions): KeyPairResult {
     return generateKeyPairSync(type, options);
   }
-  generateKeyPair(type: string, options?: any): Promise<{ publicKey: any; privateKey: any }> {
+  generateKeyPairPemSync(type: string, options?: KeyPairOptions): PemKeyPairResult {
+    return generateKeyPairPemSync(type, options);
+  }
+  generateKeyPair(type: string, options?: KeyPairOptions): Promise<KeyPairResult> {
     return generateKeyPair(type, options);
   }
-  generateKeySync(type: string, options: any): KeyObject {
+  generateKeySync(type: string, options: GenerateKeyOptions): KeyObject {
     return generateKeySync(type, options);
   }
-  generateKey(type: string, options: any): Promise<KeyObject> {
+  generateKey(type: string, options: GenerateKeyOptions): Promise<KeyObject> {
     return generateKey(type, options);
   }
-  publicEncrypt(key: any, buffer: any): Buffer {
+  publicEncrypt(key: KeyInput, buffer: BinaryLike): Buffer {
     return publicEncrypt(key, buffer);
   }
-  privateDecrypt(key: any, buffer: any): Buffer {
+  privateDecrypt(key: KeyInput, buffer: BinaryLike): Buffer {
     return privateDecrypt(key, buffer);
   }
   createECDH(curve: string): ECDH {
     return createECDH(curve);
   }
-  diffieHellman(options: any): Buffer {
+  diffieHellman(options: DiffieHellmanOptions): Buffer {
     return diffieHellman(options);
   }
   randomBytes(size: number): Buffer {
@@ -1075,22 +1176,22 @@ class CryptoModule {
   timingSafeEqual(a: Buffer, b: Buffer): boolean {
     return timingSafeEqual(a, b);
   }
-  pbkdf2Sync(p: string | Buffer, s: string | Buffer, it: number, kl: number, d: string): Buffer {
+  pbkdf2Sync(p: BinaryLike, s: BinaryLike, it: number, kl: number, d: string): Buffer {
     return pbkdf2Sync(p, s, it, kl, d);
   }
-  pbkdf2(p: string | Buffer, s: string | Buffer, it: number, kl: number, d: string): Promise<Buffer> {
+  pbkdf2(p: BinaryLike, s: BinaryLike, it: number, kl: number, d: string): Promise<Buffer> {
     return pbkdf2(p, s, it, kl, d);
   }
-  hkdfSync(d: string, ikm: string | Buffer, salt: string | Buffer, info: string | Buffer, kl: number): Buffer {
+  hkdfSync(d: string, ikm: BinaryLike, salt: BinaryLike, info: BinaryLike, kl: number): Buffer {
     return hkdfSync(d, ikm, salt, info, kl);
   }
-  hkdf(d: string, ikm: string | Buffer, salt: string | Buffer, info: string | Buffer, kl: number): Promise<Buffer> {
+  hkdf(d: string, ikm: BinaryLike, salt: BinaryLike, info: BinaryLike, kl: number): Promise<Buffer> {
     return hkdf(d, ikm, salt, info, kl);
   }
-  scryptSync(p: string | Buffer, s: string | Buffer, kl: number, opts?: any): Buffer {
+  scryptSync(p: BinaryLike, s: BinaryLike, kl: number, opts?: ScryptOptions): Buffer {
     return scryptSync(p, s, kl, opts);
   }
-  scrypt(p: string | Buffer, s: string | Buffer, kl: number, opts?: any): Promise<Buffer> {
+  scrypt(p: BinaryLike, s: BinaryLike, kl: number, opts?: ScryptOptions): Promise<Buffer> {
     return scrypt(p, s, kl, opts);
   }
   getHashes(): string[] {
