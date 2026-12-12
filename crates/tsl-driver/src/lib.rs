@@ -4,7 +4,7 @@ use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, SourceMap};
 use tsl_hir::{HostSig, Ty};
 
 /// An exported function of a compiled module.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExportInfo {
     pub name: String,
     pub func: u32,

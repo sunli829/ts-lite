@@ -2904,8 +2904,10 @@ dependencies = [
  "encoding_rs",
  "idna",
  "libloading",
+ "serde",
  "tokio",
  "tsl-abi",
+ "tsl-bytecode",
  "tsl-diagnostics",
  "tsl-driver",
  "tsl-hir",
@@ -2926,6 +2928,7 @@ version = "0.1.0"
 name = "tsl-bytecode"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tsl-mir",
  "tsl-runtime",
 ]
@@ -2954,6 +2957,7 @@ version = "0.1.0"
 name = "tsl-driver"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tsl-bytecode",
  "tsl-diagnostics",
  "tsl-hir",
@@ -2970,6 +2974,7 @@ version = "0.1.0"
 name = "tsl-hir"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tsl-diagnostics",
 ]
 
@@ -3010,6 +3015,7 @@ dependencies = [
 name = "tsl-mir"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "tsl-hir",
 ]
 

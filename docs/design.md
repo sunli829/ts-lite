@@ -1514,6 +1514,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 - **`tsl-std-zlib`**（`flate2` + `brotli` + `crc32fast`，零 Tokio，复用宿主 `tsl_native::spawn_blocking`）：`tsl:zlib`（gzip/deflate/inflate/Brotli 同步/异步与流式 `Transform`、`crc32`）。
 - **`tsl-std-net`**（`tokio` + `hyper 1.x` + `rustls` + `h2` + `hickory-resolver`）：`tsl:net`、`tsl:dgram`、`tsl:tls`、`tsl:dns` / `tsl:dns/promises`、`tsl:http`、`tsl:https`、`tsl:http2`、`tsl:fetch`。
 - **按需静态选配**：已移除汇总包 `tsl-std`；嵌入方直接按需依赖想要的 `tsl-std-*` 并通过 `vm.register_extension(tsl_std_xxx::entry)` 注册，`tsl-cli` 提供 `std-path` / `std-os` / `std-fs` / `std-process` / `std-crypto` / `std-zlib` / `std-net` / `std-all`（默认全开）Cargo features 以及 `--ext` / `--ext-dir` 动态加载用户扩展。
+- **预编译二进制（`.tslc`）**：`ts-lite` 提供 `CompiledModule`、`Vm::compile`、`CompiledModule::{to_bytes, from_bytes, strip_mir, is_tslc}`、`Vm::load_compiled`、`Vm::load_bytes`，以自定义零依赖紧凑二进制编解码器（LEB128 varint + `TSLC` 头 + 格式版本 + `compressed-ptrs` 标志 + 宿主函数签名表 FNV-1a 哈希校验 + 跨进程类型重驻留）序列化寄存器字节码、可选 MIR 与导出签名表；`tsl build [-o out.tslc] [--no-jit] <file.ts>` 可直接生成 `.tslc` 制品，`tsl run` 自动识别 `TSLC` 魔数跳过全部前端解析、类型检查、prelude 编译与 MIR 优化直接加载运行。
 
 **类型检查器与前导库架构整理（方法/泛型重载 + HIR 级前导库分派）**：
 - **方法与泛型重载**（`tsl-types/src/overload.rs`）：语法层为 `OverloadSig` 增加 `type_params`、为 `MethodDecl` 增加 `overloads`，放行顶层函数与类实例/静态/虚/`super` 方法的重载，以及泛型和带剩余参数的重载签名；检查器在统一重载模块中按签名顺序试探，支持泛型类型参数推断与实现体单态化，并补齐 `unify_te` 对元组与字典（`Tuple` / `Record`）的泛型统一。`tsl-std-crypto`（`Hash.digest`、`Hmac.digest`、`Sign.sign`、`ECDH.*`）与 `tsl-std-net`（`ServerResponse.writeHead`）已升级为真方法重载，保持零 `any`。

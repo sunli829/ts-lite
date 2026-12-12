@@ -16,7 +16,7 @@ pub type Reg = u16;
 /// Marker for "no destination register" (calls of `void` functions).
 pub const NO_REG: Reg = Reg::MAX;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Op {
     ConstI32 {
         d: Reg,
@@ -805,7 +805,7 @@ pub enum Op {
     Unreachable,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Function {
     pub name: String,
     pub n_regs: u32,
@@ -825,7 +825,7 @@ pub struct Function {
     pub handlers: Vec<Handler>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Handler {
     pub start: u32,
     pub end: u32,
@@ -834,7 +834,7 @@ pub struct Handler {
 }
 
 /// How a class implements an interface.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ITable {
     /// Offset, size in bytes and "must not be null" of each field.
     /// Offset, size, whether it is a non-null reference (checked when
@@ -851,7 +851,7 @@ pub fn is_hidden_field(name: &str) -> bool {
     name.starts_with('#') || name.ends_with("#fn") || name.ends_with("#cap")
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Class {
     pub name: String,
     pub parent: Option<u32>,
@@ -865,14 +865,14 @@ pub struct Class {
     pub methods: Vec<(String, u32)>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HostSig {
     pub name: String,
     pub params: Vec<MTy>,
     pub ret: Option<MTy>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Program {
     pub funcs: Vec<Function>,
     pub classes: Vec<Class>,

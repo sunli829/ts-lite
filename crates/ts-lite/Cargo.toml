@@ -15,8 +15,10 @@ tsl-macros.workspace = true
 tsl-abi.workspace = true
 libloading = { workspace = true, optional = true }
 tsl-mir.workspace = true
+tsl-bytecode.workspace = true
 tsl-runtime.workspace = true
 tokio.workspace = true
+serde.workspace = true
 url = "2"
 idna = "1"
 encoding_rs = "0.8"

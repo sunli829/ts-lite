@@ -21,6 +21,7 @@
 extern crate self as ts_lite;
 
 mod asyncs;
+mod binary;
 mod callback;
 mod class;
 mod host;
@@ -31,6 +32,7 @@ mod value;
 use std::{collections::HashMap, fmt, marker::PhantomData};
 
 pub use asyncs::IntoAsyncHostFn;
+pub use binary::CompiledModule;
 pub use callback::{GcRef, Root, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
@@ -63,6 +65,8 @@ pub enum Error {
     State(String),
     /// A native module could not be loaded.
     Native(String),
+    /// A precompiled `.tslc` binary could not be encoded, decoded, or loaded.
+    Binary(String),
 }
 
 impl fmt::Display for Error {
@@ -71,7 +75,9 @@ impl fmt::Display for Error {
             Error::Compile { rendered, .. } => f.write_str(rendered),
             Error::Runtime(e) => write!(f, "{e}"),
             Error::NotFound(name) => write!(f, "no exported function named `{name}`"),
-            Error::Signature(msg) | Error::State(msg) | Error::Native(msg) => f.write_str(msg),
+            Error::Signature(msg) | Error::State(msg) | Error::Native(msg) | Error::Binary(msg) => {
+                f.write_str(msg)
+            }
         }
     }
 }
@@ -432,16 +438,22 @@ impl Vm {
         self.sources.add(name, source);
     }
 
-    /// Compiles `source` and runs its top-level code.
-    pub fn load(&mut self, name: &str, source: &str) -> Result<()> {
+    /// Compiles `source` into a reusable [`CompiledModule`] (bytecode, MIR, and
+    /// export signatures) without executing its top-level code.
+    ///
+    /// The returned artifact can be serialized with
+    /// [`CompiledModule::to_bytes`] into a `.tslc` file and loaded later into a
+    /// VM with the same registered host API via [`Vm::load_compiled`] or
+    /// [`Vm::load_bytes`], skipping the parser, type checker, prelude
+    /// compilation, and MIR optimization passes.
+    pub fn compile(&mut self, name: &str, source: &str) -> Result<CompiledModule> {
         if self.machine.is_some() {
             return Err(Error::State(
-                "this version supports one module per VM".into(),
+                "compile must be called before loading a module".into(),
             ));
         }
         self.validate_extension_requires()?;
         let file = self.sources.add(name, source);
-        let start = std::time::Instant::now();
         let deny = self.config.deny_dynamic;
         // P1 notes are only shown by `tsl check --perf-verbose`.
         let prepare = |diags: &mut Diagnostics| {
@@ -468,22 +480,78 @@ impl Vm {
             rendered: self.sources.render_all(&diagnostics),
             diagnostics,
         })?;
-        self.exports = compiled
+        Ok(CompiledModule {
+            bytecode: compiled.bytecode,
+            mir: Some(compiled.mir),
+            exports: compiled.exports,
+            warnings: compiled.warnings,
+            host_sig_hash: binary::host_sig_hash(&self.host_sigs),
+            host_count: self.host_sigs.len() as u32,
+            compressed_ptrs: cfg!(feature = "compressed-ptrs"),
+        })
+    }
+
+    /// Loads a precompiled [`CompiledModule`] and runs its top-level code
+    /// without running the frontend compiler.
+    pub fn load_compiled(&mut self, module: &CompiledModule) -> Result<()> {
+        self.load_compiled_inner(module.clone(), std::time::Duration::ZERO)
+    }
+
+    /// Decodes a `.tslc` binary produced by [`CompiledModule::to_bytes`] and
+    /// runs its top-level code.
+    pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let start = std::time::Instant::now();
+        let module = CompiledModule::from_bytes(bytes)?;
+        let decode_time = start.elapsed();
+        self.load_compiled_inner(module, decode_time)
+    }
+
+    fn load_compiled_inner(
+        &mut self,
+        module: CompiledModule,
+        compile_time: std::time::Duration,
+    ) -> Result<()> {
+        if self.machine.is_some() {
+            return Err(Error::State(
+                "this version supports one module per VM".into(),
+            ));
+        }
+        self.validate_extension_requires()?;
+        let vm_compressed = cfg!(feature = "compressed-ptrs");
+        if module.compressed_ptrs != vm_compressed {
+            return Err(Error::Binary(format!(
+                "compiled module was built with compressed-ptrs={}, but this VM has compressed-ptrs={}",
+                module.compressed_ptrs, vm_compressed
+            )));
+        }
+        let vm_hosts = self.host_sigs.len() as u32;
+        if module.host_count != vm_hosts
+            || module.host_sig_hash != binary::host_sig_hash(&self.host_sigs)
+        {
+            return Err(Error::Binary(format!(
+                "compiled module was built for a different set of host functions (module expects {} host entries, VM has {})",
+                module.host_count, vm_hosts
+            )));
+        }
+        self.exports = module
             .exports
             .into_iter()
             .map(|e| (e.name.clone(), e))
             .collect();
-        self.warnings = compiled.warnings;
+        self.warnings = module.warnings;
         let hosts = std::mem::take(&mut self.host_fns);
-        let compiled_at = std::time::Instant::now();
+        let jit_start = std::time::Instant::now();
         let native = if self.config.jit {
-            compile_native(&compiled.mir, &self.config)
+            module
+                .mir
+                .as_ref()
+                .and_then(|mir| compile_native(mir, &self.config))
         } else {
             None
         };
         let jitted_at = std::time::Instant::now();
         let machine = self.machine.insert(Machine::with_native(
-            compiled.bytecode,
+            module.bytecode,
             hosts,
             self.config,
             native,
@@ -500,11 +568,19 @@ impl Vm {
             Err(e) => Err(Error::from(e)),
         };
         self.timings = LoadTimings {
-            compile: compiled_at - start,
-            jit: jitted_at - compiled_at,
+            compile: compile_time,
+            jit: jitted_at - jit_start,
             init: jitted_at.elapsed(),
         };
         micro
+    }
+
+    /// Compiles `source` and runs its top-level code.
+    pub fn load(&mut self, name: &str, source: &str) -> Result<()> {
+        let start = std::time::Instant::now();
+        let compiled = self.compile(name, source)?;
+        let compile_time = start.elapsed();
+        self.load_compiled_inner(compiled, compile_time)
     }
 
     /// Runs the callbacks of settled promises (and those they queue) until

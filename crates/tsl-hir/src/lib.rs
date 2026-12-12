@@ -96,7 +96,7 @@ pub struct Field {
 }
 
 /// The signature of a function provided by the Rust host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HostSig {
     /// The module that provides the function (imported with `import`), or
     /// `None` for a global function.
@@ -108,7 +108,7 @@ pub struct HostSig {
 }
 
 /// What a host entry is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum HostKind {
     /// A function.
     #[default]
@@ -357,7 +357,7 @@ pub enum CompoundOp {
 
 /// `Math` functions on `number` (standard library S1). Some compile to a
 /// single instruction, the others call [`eval_math`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MathOp {
     Sqrt,
     Floor,
@@ -561,7 +561,7 @@ pub fn eval_math(op: MathOp, a: f64, b: f64) -> f64 {
 
 /// Standard library functions implemented in the runtime (S2), called
 /// with raw arguments (see `tsl_runtime::Heap::intrinsic`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Intrinsic {
     StrCharAt,
     StrCharCodeAt,

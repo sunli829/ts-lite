@@ -30,6 +30,7 @@ tsl-macros = { path = "crates/tsl-macros" }
 tsl-abi = { path = "crates/tsl-abi" }
 tsl-native = { path = "crates/tsl-native" }
 libloading = "0.8"
+serde = { version = "1", features = ["derive"] }
 ryu-js = "1"
 regress = { version = "0.12", features = ["utf16"] }
 stacker = "0.1"

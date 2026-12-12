@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 tsl-hir.workspace = true
+serde.workspace = true
 
 [features]
 compressed-ptrs = []

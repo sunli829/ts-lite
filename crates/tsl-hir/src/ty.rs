@@ -493,6 +493,100 @@ impl fmt::Debug for Ty {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+enum SerTy {
+    F64,
+    F32,
+    I32,
+    I64,
+    U8,
+    Bool,
+    Str,
+    Void,
+    Never,
+    Error,
+    Array(Ty),
+    MatchArray(bool),
+    Class(String),
+    Interface(String),
+    Object(Vec<(String, Ty)>),
+    Func(Vec<Ty>, Ty, bool),
+    Null,
+    Undefined,
+    Dict(Ty),
+    Any,
+    Unknown,
+    Union(Vec<Ty>),
+}
+
+impl serde::Serialize for Ty {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let ser = match self.kind() {
+            TyKind::F64 => SerTy::F64,
+            TyKind::F32 => SerTy::F32,
+            TyKind::I32 => SerTy::I32,
+            TyKind::I64 => SerTy::I64,
+            TyKind::U8 => SerTy::U8,
+            TyKind::Bool => SerTy::Bool,
+            TyKind::Str => SerTy::Str,
+            TyKind::Void => SerTy::Void,
+            TyKind::Never => SerTy::Never,
+            TyKind::Error => SerTy::Error,
+            TyKind::Array(e) => SerTy::Array(e),
+            TyKind::MatchArray(exec) => SerTy::MatchArray(exec),
+            TyKind::Class(uid) => {
+                let name =
+                    interner().read().expect("type interner").class_names[uid.0 as usize].clone();
+                SerTy::Class(name)
+            }
+            TyKind::Interface(uid) => {
+                let name =
+                    interner().read().expect("type interner").class_names[uid.0 as usize].clone();
+                SerTy::Interface(name)
+            }
+            TyKind::Object(fields) => SerTy::Object(fields),
+            TyKind::Func(params, ret, rest) => SerTy::Func(params, ret, rest),
+            TyKind::Null => SerTy::Null,
+            TyKind::Undefined => SerTy::Undefined,
+            TyKind::Dict(v) => SerTy::Dict(v),
+            TyKind::Any => SerTy::Any,
+            TyKind::Unknown => SerTy::Unknown,
+            TyKind::Union(members) => SerTy::Union(members),
+        };
+        ser.serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Ty {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let ser = SerTy::deserialize(deserializer)?;
+        Ok(match ser {
+            SerTy::F64 => Ty::F64,
+            SerTy::F32 => Ty::F32,
+            SerTy::I32 => Ty::I32,
+            SerTy::I64 => Ty::I64,
+            SerTy::U8 => Ty::U8,
+            SerTy::Bool => Ty::Bool,
+            SerTy::Str => Ty::Str,
+            SerTy::Void => Ty::Void,
+            SerTy::Never => Ty::Never,
+            SerTy::Error => Ty::Error,
+            SerTy::Array(e) => Ty::array(e),
+            SerTy::MatchArray(exec) => Ty::match_array(exec),
+            SerTy::Class(name) => Ty::new_class(&name),
+            SerTy::Interface(name) => Ty::new_interface(&name),
+            SerTy::Object(fields) => Ty::object(fields),
+            SerTy::Func(params, ret, rest) => Ty::func_rest(params, ret, rest),
+            SerTy::Null => Ty::Null,
+            SerTy::Undefined => Ty::Undefined,
+            SerTy::Dict(v) => Ty::intern(TyKind::Dict(v)),
+            SerTy::Any => Ty::Any,
+            SerTy::Unknown => Ty::Unknown,
+            SerTy::Union(members) => Ty::union(members),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

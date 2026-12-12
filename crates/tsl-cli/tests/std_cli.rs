@@ -63,6 +63,63 @@ if (argv[2] === "--exit7") {
         .expect("run tsl exit");
     assert_eq!(ex.status.code(), Some(7));
 
+    // 4. `tsl build` compiles to `.tslc` and `tsl run` runs the binary
+    //    directly.
+    let bin_out = dir.join("std_demo.tslc");
+    let built = Command::new(bin)
+        .args(["build", "-o"])
+        .arg(&bin_out)
+        .arg(&script)
+        .output()
+        .expect("run tsl build");
+    assert!(
+        built.status.success(),
+        "tsl build failed:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let raw = std::fs::read(&bin_out).expect("read .tslc");
+    assert!(raw.starts_with(b"TSLC"), "missing TSLC header");
+
+    let run_bin = Command::new(bin)
+        .args(["run", "--time"])
+        .arg(&bin_out)
+        .arg("bin1")
+        .arg("bin2")
+        .output()
+        .expect("run tsl .tslc");
+    assert!(
+        run_bin.status.success(),
+        "tsl run .tslc failed:\n{}",
+        String::from_utf8_lossy(&run_bin.stderr)
+    );
+    let out_bin = String::from_utf8_lossy(&run_bin.stdout);
+    assert!(
+        out_bin.contains(":bin1:bin2"),
+        "unexpected .tslc stdout: {out_bin}"
+    );
+
+    // 5. `tsl build --no-jit` produces a smaller bytecode-only `.tslc` that
+    //    runs cleanly.
+    let slim_out = dir.join("std_demo_slim.tslc");
+    let built_slim = Command::new(bin)
+        .args(["build", "--no-jit", "-o"])
+        .arg(&slim_out)
+        .arg(&script)
+        .output()
+        .expect("run tsl build --no-jit");
+    assert!(built_slim.status.success());
+    let slim_raw = std::fs::read(&slim_out).expect("read slim .tslc");
+    assert!(slim_raw.len() < raw.len());
+    let run_slim = Command::new(bin)
+        .arg("run")
+        .arg(&slim_out)
+        .arg("slim1")
+        .arg("slim2")
+        .output()
+        .expect("run slim .tslc");
+    assert!(run_slim.status.success());
+    assert!(String::from_utf8_lossy(&run_slim.stdout).contains(":slim1:slim2"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -22,7 +22,7 @@ pub use lower::lower_program;
 pub use tsl_hir::{eval_math, Intrinsic, MathOp};
 
 /// Machine-level type of a [`Var`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MTy {
     /// `boolean`, stored as 0 / 1.
     Bool,
@@ -45,7 +45,7 @@ impl MTy {
 }
 
 /// Element representation of an array.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ElemKind {
     U8,
     Bool,
@@ -94,19 +94,27 @@ impl ElemKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct Var(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct BlockId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct FuncId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct StrId(pub u32);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Const {
     Bool(bool),
     I32(i32),
@@ -119,7 +127,7 @@ pub enum Const {
 }
 
 /// The kind of a boxed primitive value in a union.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PrimKind {
     F64,
     F32,
@@ -131,7 +139,7 @@ pub enum PrimKind {
 
 /// How an `any` value is passed to a parameter (or stored in a field)
 /// through a dynamic call (or write).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DynParam {
     /// The parameter is `any`: passed as it is.
     Any,
@@ -142,7 +150,7 @@ pub enum DynParam {
 }
 
 /// How the result of a dynamic call becomes `any`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DynRet {
     Void,
     /// Boxed.
@@ -152,7 +160,7 @@ pub enum DynRet {
 }
 
 /// A function's signature for calls through `any`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DynSig {
     /// All parameters (for closures and methods, `params[0]` is the
     /// closure object or `this`).
@@ -162,7 +170,7 @@ pub struct DynSig {
 
 /// The target of a checked conversion from `any`.
 /// What `JsonParse` parses into (see `hir::JsonType`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum JsonType {
     Any,
     Prim(PrimKind),
@@ -193,7 +201,7 @@ impl JsonType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CastTarget {
     /// A primitive (numbers convert between numeric types).
     Prim(PrimKind),
@@ -218,7 +226,7 @@ pub enum CastTarget {
 }
 
 /// A runtime type test on a union value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TypeTest {
     Null,
     Undefined,
@@ -232,7 +240,7 @@ pub enum TypeTest {
     Object,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UnOp {
     Neg,
     Not,
@@ -241,7 +249,7 @@ pub enum UnOp {
 
 /// Binary operations; the operand type is given by the instruction.
 /// `Div` / `Rem` on integers fail with a `RangeError` when dividing by zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BinOp {
     Add,
     Sub,
@@ -257,7 +265,7 @@ pub enum BinOp {
     Xor,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CmpOp {
     Eq,
     Ne,
@@ -268,7 +276,7 @@ pub enum CmpOp {
 }
 
 /// Value conversions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConvOp {
     I32ToI64,
     I32ToF32,
@@ -339,7 +347,7 @@ pub fn concat_kinds(types: impl Iterator<Item = MTy>) -> u64 {
     kinds
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Inst {
     Const {
         dst: Var,
@@ -716,7 +724,7 @@ pub enum Inst {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Terminator {
     Jump(BlockId),
     Branch {
@@ -731,7 +739,7 @@ pub enum Terminator {
     Unreachable,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     pub insts: Vec<Inst>,
     pub term: Terminator,
@@ -740,7 +748,7 @@ pub struct Block {
     pub handler: Option<(BlockId, Var)>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Function {
     pub name: String,
     /// The first `params.len()` variables are the parameters.
@@ -756,7 +764,7 @@ pub struct Function {
 }
 
 /// How objects of `class` implement interface `iface`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ITable {
     pub class: u32,
     pub iface: u32,
@@ -766,7 +774,7 @@ pub struct ITable {
 }
 
 /// The memory layout and dispatch table of a class.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClassLayout {
     pub name: String,
     pub parent: Option<u32>,
@@ -786,7 +794,7 @@ pub struct ClassLayout {
     pub vtable: Vec<FuncId>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HostSig {
     pub name: String,
     pub params: Vec<MTy>,
@@ -794,7 +802,7 @@ pub struct HostSig {
 }
 
 /// The built-in error classes and the byte offsets of their fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ErrorInfo {
     pub error: u32,
     pub type_error: u32,
@@ -806,7 +814,7 @@ pub struct ErrorInfo {
     pub stack_offset: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Program {
     pub funcs: Vec<Function>,
     pub errors: Option<ErrorInfo>,

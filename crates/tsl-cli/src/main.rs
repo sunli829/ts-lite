@@ -2,10 +2,11 @@
 
 use std::process::ExitCode;
 
-use ts_lite::{Error, Type, Vm};
+use ts_lite::{CompiledModule, Error, Type, Vm};
 
 const USAGE: &str = "\
-usage: tsl run [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] <file.ts> [args...]
+usage: tsl run [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] <file.ts|file.tslc> [args...]
+       tsl build [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [-o <out.tslc>] <file.ts>
        tsl check [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] <file.ts>
        tsl dts [--no-std] [--ext <module>]... [--ext-dir <dir>]...";
 
@@ -81,6 +82,15 @@ fn real_main() -> ExitCode {
         ext_dirs.push(args.remove(i + 1));
         args.remove(i);
     }
+    let mut out_path: Option<String> = None;
+    while let Some(i) = args.iter().position(|a| a == "-o" || a == "--out") {
+        if i + 1 >= args.len() {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        out_path = Some(args.remove(i + 1));
+        args.remove(i);
+    }
     if args == ["dts"] {
         match new_vm(false, enable_std, &exts, &ext_dirs, Vec::new()) {
             Ok(vm) => {
@@ -100,32 +110,59 @@ fn real_main() -> ExitCode {
     let cmd = args[0].as_str();
     let path = args[1].as_str();
     let script_args: Vec<String> = args[2..].to_vec();
-    if cmd == "check" && !script_args.is_empty() {
+    if (cmd == "check" || cmd == "build") && !script_args.is_empty() {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
-    let source = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: cannot read `{path}`: {e}");
-            return ExitCode::from(2);
-        }
-    };
     match cmd {
-        "run" => run(
-            path,
-            &source,
-            RunOpts {
-                jit,
-                enable_std,
-                exts: &exts,
-                ext_dirs: &ext_dirs,
-                script_args,
-                report,
-                time,
-            },
-        ),
-        "check" => check(path, &source, enable_std, &exts, &ext_dirs, &decls, perf),
+        "run" => {
+            let bytes = match std::fs::read(path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: cannot read `{path}`: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            run(
+                path,
+                &bytes,
+                RunOpts {
+                    jit,
+                    enable_std,
+                    exts: &exts,
+                    ext_dirs: &ext_dirs,
+                    script_args,
+                    report,
+                    time,
+                },
+            )
+        }
+        "build" => {
+            let source = match std::fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: cannot read `{path}`: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let dest = out_path.unwrap_or_else(|| {
+                std::path::Path::new(path)
+                    .with_extension("tslc")
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            build(path, &source, &dest, jit, enable_std, &exts, &ext_dirs)
+        }
+        "check" => {
+            let source = match std::fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: cannot read `{path}`: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            check(path, &source, enable_std, &exts, &ext_dirs, &decls, perf)
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -197,7 +234,57 @@ struct RunOpts<'a> {
     time: bool,
 }
 
-fn run(path: &str, source: &str, opts: RunOpts<'_>) -> ExitCode {
+fn build(
+    path: &str,
+    source: &str,
+    dest: &str,
+    include_mir: bool,
+    enable_std: bool,
+    exts: &[String],
+    ext_dirs: &[String],
+) -> ExitCode {
+    let mut vm = match new_vm(
+        include_mir,
+        enable_std,
+        exts,
+        ext_dirs,
+        vec!["tsl".to_string(), path.to_string()],
+    ) {
+        Ok(vm) => vm,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut compiled = match vm.compile(path, source) {
+        Ok(c) => c,
+        Err(Error::Compile { rendered, .. }) => {
+            eprint!("{rendered}");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if !include_mir {
+        compiled.strip_mir();
+    }
+    let bytes = match compiled.to_bytes() {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = std::fs::write(dest, &bytes) {
+        eprintln!("error: cannot write `{dest}`: {e}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn run(path: &str, input: &[u8], opts: RunOpts<'_>) -> ExitCode {
     let RunOpts {
         jit,
         enable_std,
@@ -219,9 +306,20 @@ fn run(path: &str, source: &str, opts: RunOpts<'_>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The module, then the event loop (timers, host futures).
+    // The module (source or precompiled .tslc), then the event loop.
     let mut idle = std::time::Duration::ZERO;
-    let result = vm.load(path, source).and_then(|()| {
+    let load_res = if CompiledModule::is_tslc(input) {
+        vm.load_bytes(input)
+    } else {
+        match std::str::from_utf8(input) {
+            Ok(source) => vm.load(path, source),
+            Err(e) => {
+                eprintln!("error: `{path}` is not valid UTF-8 or a .tslc binary: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    };
+    let result = load_res.and_then(|()| {
         let start = std::time::Instant::now();
         let r = vm.block_on_idle();
         idle = start.elapsed();
