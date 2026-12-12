@@ -780,9 +780,10 @@ impl Checker<'_> {
             // Inherit narrowing facts for immutable (`const`) globals.
             for (k, &v) in &ctx.narrow {
                 if let crate::narrow::NKey::Global(g) = k {
-                    let is_const = self.module_scope.values().any(|b| {
-                        matches!(b, Binding::Global { id, mutable: false } if id == g)
-                    });
+                    let is_const = self
+                        .module_scope
+                        .values()
+                        .any(|b| matches!(b, Binding::Global { id, mutable: false } if id == g));
                     if is_const {
                         child.narrow.insert(k.clone(), v);
                     }

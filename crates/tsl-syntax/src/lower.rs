@@ -3793,7 +3793,10 @@ impl Lowerer {
                                 let value = self.expr(&p.value)?;
                                 if self.static_property_key(&p.key).is_none() {
                                     let Some(ke) = p.key.as_expression() else {
-                                        self.not_implemented("this computed property key", p.key.span());
+                                        self.not_implemented(
+                                            "this computed property key",
+                                            p.key.span(),
+                                        );
                                         return None;
                                     };
                                     entries.push(ObjEntry::Computed(self.expr(ke)?, value));
@@ -3805,13 +3808,20 @@ impl Lowerer {
                             o::ObjectPropertyKind::MethodProperty(m) => {
                                 let f = &m.value;
                                 if f.type_parameters.is_some() {
-                                    self.not_implemented("generic methods in object literals", m.span);
+                                    self.not_implemented(
+                                        "generic methods in object literals",
+                                        m.span,
+                                    );
                                     return None;
                                 }
                                 let mut name = self.property_key(&m.key)?;
                                 match m.kind {
-                                    o::ObjectMethodKind::Get => name.name = format!("get#{}", name.name),
-                                    o::ObjectMethodKind::Set => name.name = format!("set#{}", name.name),
+                                    o::ObjectMethodKind::Get => {
+                                        name.name = format!("get#{}", name.name)
+                                    }
+                                    o::ObjectMethodKind::Set => {
+                                        name.name = format!("set#{}", name.name)
+                                    }
                                     o::ObjectMethodKind::Method => {}
                                 }
                                 let params = self.params(&f.params)?;
@@ -3820,7 +3830,8 @@ impl Lowerer {
                                     None => None,
                                 };
                                 if (f.r#async || f.generator) && ret.is_some() {
-                                    ret = self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
+                                    ret =
+                                        self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
                                 }
                                 let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
                                 let lambda = Expr {
@@ -3857,7 +3868,10 @@ impl Lowerer {
                             o::ObjectPropertyKind::MethodProperty(m) => {
                                 let f = &m.value;
                                 if f.type_parameters.is_some() {
-                                    self.not_implemented("generic methods in object literals", m.span);
+                                    self.not_implemented(
+                                        "generic methods in object literals",
+                                        m.span,
+                                    );
                                     return None;
                                 }
                                 // Accessors are recorded as `get#x` / `set#x`.
@@ -3877,7 +3891,8 @@ impl Lowerer {
                                     None => None,
                                 };
                                 if (f.r#async || f.generator) && ret.is_some() {
-                                    ret = self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
+                                    ret =
+                                        self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
                                 }
                                 let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
                                 let lambda = Expr {

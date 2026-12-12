@@ -134,9 +134,7 @@ impl Checker<'_> {
         );
         let field = self.field_read(ctx, info, c, property, span);
         // `exec` results always have `index` and `input`.
-        if exec
-            && !matches!(property.name.as_str(), "groups" | "indices")
-            && field.ty.is_nullable()
+        if exec && !matches!(property.name.as_str(), "groups" | "indices") && field.ty.is_nullable()
         {
             let ty = field.ty.non_null();
             return Ok(self.narrow_checked(field, ty));
@@ -216,14 +214,8 @@ impl Checker<'_> {
                 let entry = Ty::union([pair, Ty::Undefined]);
                 let elems = Ty::array(entry);
                 let groups_ty = Ty::union([Ty::dict(entry), Ty::Undefined]);
-                let checked = self.builtin_args(
-                    ctx,
-                    "__toIndicesArray",
-                    &[elems, groups_ty],
-                    2,
-                    args,
-                    span,
-                )?;
+                let checked =
+                    self.builtin_args(ctx, "__toIndicesArray", &[elems, groups_ty], 2, args, span)?;
                 let [arr, groups]: [hir::Expr; 2] = checked.try_into().ok()?;
                 let mut stmts = Vec::new();
                 let a = self.temp(ctx, arr, &mut stmts);

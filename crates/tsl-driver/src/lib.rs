@@ -25,15 +25,33 @@ pub struct Compiled {
 
 /// Core prelude modules compiled with every program, in dependency order.
 const CORE_PRELUDES: &[(&str, &str)] = &[
-    ("<prelude:errors>", include_str!("../../../prelude/errors.ts")),
+    (
+        "<prelude:errors>",
+        include_str!("../../../prelude/errors.ts"),
+    ),
     ("<prelude:core>", include_str!("../../../prelude/core.ts")),
-    ("<prelude:promise>", include_str!("../../../prelude/promise.ts")),
-    ("<prelude:generator>", include_str!("../../../prelude/generator.ts")),
-    ("<prelude:timers>", include_str!("../../../prelude/timers.ts")),
+    (
+        "<prelude:promise>",
+        include_str!("../../../prelude/promise.ts"),
+    ),
+    (
+        "<prelude:generator>",
+        include_str!("../../../prelude/generator.ts"),
+    ),
+    (
+        "<prelude:timers>",
+        include_str!("../../../prelude/timers.ts"),
+    ),
     ("<prelude:json>", include_str!("../../../prelude/json.ts")),
     ("<prelude:array>", include_str!("../../../prelude/array.ts")),
-    ("<prelude:collections>", include_str!("../../../prelude/collections.ts")),
-    ("<prelude:object>", include_str!("../../../prelude/object.ts")),
+    (
+        "<prelude:collections>",
+        include_str!("../../../prelude/collections.ts"),
+    ),
+    (
+        "<prelude:object>",
+        include_str!("../../../prelude/object.ts"),
+    ),
 ];
 
 /// Optional prelude modules compiled only into programs that reference them.

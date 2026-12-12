@@ -875,7 +875,8 @@ impl Checker<'_> {
         // Initialize static fields of instantiated generic classes.
         let generic_insts: Vec<usize> = (0..self.classes.len())
             .filter(|&i| {
-                self.classes[i].template.is_some()
+                self.class_values.contains_key(&i)
+                    && self.classes[i].template.is_some()
                     && !self.classes[i].statics.is_empty()
                     && self.classes[i].item != usize::MAX
             })

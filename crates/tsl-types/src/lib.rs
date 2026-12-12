@@ -1922,8 +1922,8 @@ impl<'a> Checker<'a> {
     /// `await using` declarations.
     fn init_range(&mut self, ctx: &mut FnCtx, start: usize, end: usize, body: &mut Vec<hir::Stmt>) {
         let module = self.module;
-        for index in start..end {
-            if let ast::Item::Stmt(stmt) = &module.items[index] {
+        for (index, item) in module.items.iter().enumerate().take(end).skip(start) {
+            if let ast::Item::Stmt(stmt) = item {
                 if let ast::StmtKind::Using {
                     name,
                     ty,
@@ -2011,8 +2011,7 @@ impl<'a> Checker<'a> {
 
     fn type_has_method(&mut self, ty: Ty, name: &str) -> bool {
         if let Some(c) = self.class_index(ty) {
-            return self.classes[c].method(name).is_some()
-                || self.classes[c].field(name).is_some();
+            return self.classes[c].method(name).is_some() || self.classes[c].field(name).is_some();
         }
         if ty.is_structural() {
             if let Some(m) = self.members_of(ty) {
@@ -2032,9 +2031,7 @@ impl<'a> Checker<'a> {
     ) -> ast::Block {
         let res_ty = match self.resolve_name(ctx, &name.name) {
             Some(Binding::Local { id, .. }) => ctx.locals[id.0 as usize].ty,
-            Some(Binding::Global { id, .. }) => {
-                self.globals[id.0 as usize].ty.unwrap_or(Ty::Error)
-            }
+            Some(Binding::Global { id, .. }) => self.globals[id.0 as usize].ty.unwrap_or(Ty::Error),
             _ => Ty::Error,
         };
         if res_ty == Ty::Error || res_ty == Ty::Null || res_ty == Ty::Undefined {
@@ -2213,9 +2210,6 @@ impl<'a> Checker<'a> {
         let Some(Binding::Class(idx)) = self.module_scope.get(&c.name.name).copied() else {
             return;
         };
-        if !self.classes[idx].type_params.is_empty() {
-            return;
-        }
         self.init_statics_for(ctx, idx, c, body);
     }
 
@@ -3016,7 +3010,16 @@ impl<'a> Checker<'a> {
                 init,
                 is_async,
             } => {
-                self.check_using_chain(ctx, name, ty.as_ref(), init, *is_async, stmt.span, &[], out);
+                self.check_using_chain(
+                    ctx,
+                    name,
+                    ty.as_ref(),
+                    init,
+                    *is_async,
+                    stmt.span,
+                    &[],
+                    out,
+                );
             }
             ast::StmtKind::Expr(ast::Expr {
                 kind: ast::ExprKind::Call { callee, args, .. },

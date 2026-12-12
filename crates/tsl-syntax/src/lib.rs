@@ -180,8 +180,9 @@ mod tests {
     #[test]
     fn reports_not_implemented_features() {
         assert!(codes_of("const f = <T>(x: T): T => x;").is_empty());
+        assert!(codes_of("type F = <T>(x: T) => T;").is_empty());
         assert_eq!(
-            codes_of("type F = <T>(x: T) => T;"),
+            codes_of("class C { [k: string]: number; }"),
             vec![codes::NOT_IMPLEMENTED]
         );
     }

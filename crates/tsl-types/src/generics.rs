@@ -1173,9 +1173,7 @@ fn mentions_unbound(
         ast::TypeExpr::Literal(..)
         | ast::TypeExpr::TypeOf(_)
         | ast::TypeExpr::TypeOfGeneric { .. }
-        | ast::TypeExpr::Internal(..) => {
-            false
-        }
+        | ast::TypeExpr::Internal(..) => false,
         ast::TypeExpr::Intersection(xs, _) => {
             xs.iter().any(|x| mentions_unbound(x, vars, bindings))
         }

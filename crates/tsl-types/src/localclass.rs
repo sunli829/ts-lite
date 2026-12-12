@@ -114,11 +114,7 @@ impl Checker<'_> {
                 }
                 _ => continue,
             };
-            let stored_ty = if boxed {
-                Ty::func(Vec::new(), ty)
-            } else {
-                ty
-            };
+            let stored_ty = if boxed { Ty::func(Vec::new(), ty) } else { ty };
             let existing = self
                 .class_captures
                 .get(&class)
@@ -300,9 +296,7 @@ impl Checker<'_> {
             for cap in self.class_captures.get(&k).cloned().unwrap_or_default() {
                 if let Some(sg) = cap.set_global {
                     // Boxed/reassigned variable: stage `() => x` and `(v: T) => { x = v; }`.
-                    let get_ty = self.globals[cap.global.0 as usize]
-                        .ty
-                        .unwrap_or(Ty::Error);
+                    let get_ty = self.globals[cap.global.0 as usize].ty.unwrap_or(Ty::Error);
                     let set_ty = self.globals[sg.0 as usize].ty.unwrap_or(Ty::Error);
                     let get_lam = ast::Expr {
                         kind: ast::ExprKind::Lambda(Box::new(ast::Lambda {
@@ -401,9 +395,7 @@ impl Checker<'_> {
                         }),
                         span,
                     };
-                    let ty = self.globals[cap.global.0 as usize]
-                        .ty
-                        .unwrap_or(Ty::Error);
+                    let ty = self.globals[cap.global.0 as usize].ty.unwrap_or(Ty::Error);
                     let value = self.check_expr_coerce(ctx, &id, ty);
                     stmts.push(hir::Stmt::Expr(hir::Expr {
                         kind: ExprKind::Assign {

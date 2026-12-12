@@ -176,7 +176,10 @@ impl Checker<'_> {
             // An alias of a literal union.
             if let Some(Binding::Alias(item)) = self.module_get(&id.name) {
                 let module = self.module;
-                if let ast::Item::TypeAlias { ty, type_params, .. } = &module.items[item] {
+                if let ast::Item::TypeAlias {
+                    ty, type_params, ..
+                } = &module.items[item]
+                {
                     if type_params.is_empty() {
                         return self.key_names(ty);
                     }
@@ -528,7 +531,10 @@ impl Checker<'_> {
                     _ => {
                         self.error(
                             codes::TYPE_MISMATCH,
-                            format!("`typeof {}<...>` requires a generic class or function", name.name),
+                            format!(
+                                "`typeof {}<...>` requires a generic class or function",
+                                name.name
+                            ),
                             *span,
                         );
                         Ty::Error
@@ -1411,11 +1417,7 @@ pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
             as_name,
             value,
             ..
-        } => {
-            has_typeof(keys)
-                || as_name.as_deref().is_some_and(has_typeof)
-                || has_typeof(value)
-        }
+        } => has_typeof(keys) || as_name.as_deref().is_some_and(has_typeof) || has_typeof(value),
         ast::TypeExpr::TemplateLiteral { types, .. } => types.iter().any(has_typeof),
         ast::TypeExpr::Infer { constraint, .. } => constraint.as_deref().is_some_and(has_typeof),
         ast::TypeExpr::Predicate(p) => p.ty.as_ref().is_some_and(has_typeof),

@@ -461,13 +461,14 @@ impl<'a> Inspector<'a> {
             let Some(class) = self.class_of(t) else {
                 return Vec::new();
             };
-            let fields = self.class_fields(info, class);
+            let mut fields = self.class_fields(info, class);
             if fields
                 .iter()
                 .any(|(n, v)| n == "index" && matches!(v, Val::Ref(0)))
             {
                 return Vec::new();
             }
+            fields.retain(|(n, v)| !(n == "indices" && matches!(v, Val::Ref(0))));
             fields
         }
     }

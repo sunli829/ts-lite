@@ -313,8 +313,7 @@ impl Checker<'_> {
                     } else {
                         t
                     };
-                    let is_opt_method =
-                        optional && matches!(ty, ast::TypeExpr::Func { .. });
+                    let is_opt_method = optional && matches!(ty, ast::TypeExpr::Func { .. });
                     if has_ctor || is_opt_method || self.accessor_names.contains(&name.name) {
                         // Accessor-backed property (constructor static,
                         // optional method, or property with a getter/setter
@@ -554,7 +553,9 @@ impl Checker<'_> {
                         params.first().copied().unwrap_or(Ty::Error)
                     ));
                 }
-                return Some(format!("property `{prop}` is read-only or missing a setter"));
+                return Some(format!(
+                    "property `{prop}` is read-only or missing a setter"
+                ));
             }
             if name == "#new" {
                 return Some(
@@ -972,13 +973,31 @@ impl Checker<'_> {
             };
             let given = |name: &str| props.iter().any(|(k, _)| k.name == name);
             let fits = props.iter().all(|(k, _)| {
+                let g = crate::accessor::getter(&k.name);
+                let s = crate::accessor::setter(&k.name);
                 members.fields.iter().any(|f| f.0 == k.name)
-                    || members.methods.iter().any(|m| m.0 == k.name)
+                    || members
+                        .methods
+                        .iter()
+                        .any(|m| m.0 == k.name || m.0 == g || m.0 == s)
             }) && members
                 .fields
                 .iter()
                 .all(|f| f.1.is_nullable() || given(&f.0))
-                && members.methods.iter().all(|m| given(&m.0));
+                && members.methods.iter().all(|(mname, _, ret)| {
+                    if let Some(p) = mname.strip_prefix("get#") {
+                        ret.is_nullable() || given(p) || given(mname)
+                    } else if let Some(p) = mname.strip_prefix("set#") {
+                        let g = crate::accessor::getter(p);
+                        let nullable = members
+                            .methods
+                            .iter()
+                            .any(|(gn, _, gret)| *gn == g && gret.is_nullable());
+                        nullable || given(p) || given(mname)
+                    } else {
+                        given(mname)
+                    }
+                });
             let disc_ok = props.iter().all(|(k, v)| {
                 let Some(allowed) = self.discriminants.get(&(m, k.name.clone())) else {
                     return true;
@@ -1441,12 +1460,7 @@ impl Checker<'_> {
                         );
                     }
                 }
-                let shape = Ty::object(
-                    all_fields
-                        .into_iter()
-                        .chain(method_fields)
-                        .collect(),
-                );
+                let shape = Ty::object(all_fields.into_iter().chain(method_fields).collect());
                 (shape, values)
             }
             None => {

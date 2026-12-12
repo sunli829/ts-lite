@@ -384,9 +384,17 @@ impl Checker<'_> {
                 };
                 let tag = self.field_read(ctx, e, c, &prop, span);
                 let tag_str = self.stringify(ctx, tag);
-                let prefix = mk(ExprKind::Const(Const::Str("[object ".into())), Ty::Str, span);
+                let prefix = mk(
+                    ExprKind::Const(Const::Str("[object ".into())),
+                    Ty::Str,
+                    span,
+                );
                 let suffix = mk(ExprKind::Const(Const::Str("]".into())), Ty::Str, span);
-                return mk(ExprKind::Concat(vec![prefix, tag_str, suffix]), Ty::Str, span);
+                return mk(
+                    ExprKind::Concat(vec![prefix, tag_str, suffix]),
+                    Ty::Str,
+                    span,
+                );
             }
         }
         // A tuple: its elements joined with `,` (`null` / `undefined` as
@@ -672,12 +680,16 @@ impl Checker<'_> {
             ast::ExprKind::Instantiation { expr, type_args } => {
                 if let ast::ExprKind::Ident(id) = &expr.kind {
                     match self.resolve_name(ctx, &id.name) {
-                        Some(Binding::Func(f)) if !self.funcs[f.0 as usize].type_params.is_empty() => {
+                        Some(Binding::Func(f))
+                            if !self.funcs[f.0 as usize].type_params.is_empty() =>
+                        {
                             return self.generic_value(f, type_args, expected, span);
                         }
                         Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
-                            let tys: Vec<Ty> =
-                                type_args.iter().map(|t| self.resolve_type_in(ctx, t)).collect();
+                            let tys: Vec<Ty> = type_args
+                                .iter()
+                                .map(|t| self.resolve_type_in(ctx, t))
+                                .collect();
                             return match self.instantiate_class(c, tys, span) {
                                 Some(inst) => self.class_as_value(inst, span),
                                 None => error_expr(span),
@@ -735,7 +747,9 @@ impl Checker<'_> {
                 let _ = self.coerce(x.clone(), target);
                 x
             }
-            ast::ExprKind::ConstAssert(inner) => self.check_const_assert(ctx, inner, expected, span),
+            ast::ExprKind::ConstAssert(inner) => {
+                self.check_const_assert(ctx, inner, expected, span)
+            }
             ast::ExprKind::Binary { op, lhs, rhs } => {
                 self.binary(ctx, *op, lhs, rhs, expected, span)
             }
@@ -1261,13 +1275,10 @@ impl Checker<'_> {
             };
         }
         if let ast::ExprKind::Ident(id) = &key.kind {
-            let sym_ty = self
-                .module_scope
-                .get("__symbol")
-                .and_then(|b| match *b {
-                    Binding::Class(c) => Some(self.classes[c].ty),
-                    _ => None,
-                });
+            let sym_ty = self.module_scope.get("__symbol").and_then(|b| match *b {
+                Binding::Class(c) => Some(self.classes[c].ty),
+                _ => None,
+            });
             if let Some(sty) = sym_ty {
                 match self.resolve_name(ctx, &id.name) {
                     Some(Binding::Local {
@@ -2584,10 +2595,7 @@ impl Checker<'_> {
                             callee: Box::new(e(
                                 ast::ExprKind::Member {
                                     object: Box::new(e(ast::ExprKind::This, span)),
-                                    property: ast::Ident {
-                                        name: get_f,
-                                        span,
-                                    },
+                                    property: ast::Ident { name: get_f, span },
                                     optional: false,
                                 },
                                 span,
@@ -2626,10 +2634,7 @@ impl Checker<'_> {
                             callee: Box::new(e(
                                 ast::ExprKind::Member {
                                     object: Box::new(e(ast::ExprKind::This, span)),
-                                    property: ast::Ident {
-                                        name: set_f,
-                                        span,
-                                    },
+                                    property: ast::Ident { name: set_f, span },
                                     optional: false,
                                 },
                                 span,
@@ -2881,10 +2886,7 @@ impl Checker<'_> {
                                     callee: Box::new(e(
                                         ast::ExprKind::Member {
                                             object: Box::new(e(ast::ExprKind::This, span)),
-                                            property: ast::Ident {
-                                                name: get_f,
-                                                span,
-                                            },
+                                            property: ast::Ident { name: get_f, span },
                                             optional: false,
                                         },
                                         span,
@@ -2914,10 +2916,7 @@ impl Checker<'_> {
                             callee: Box::new(e(
                                 ast::ExprKind::Member {
                                     object: Box::new(e(ast::ExprKind::This, span)),
-                                    property: ast::Ident {
-                                        name: set_f,
-                                        span,
-                                    },
+                                    property: ast::Ident { name: set_f, span },
                                     optional: false,
                                 },
                                 span,
@@ -3229,9 +3228,7 @@ impl Checker<'_> {
                     .collect();
                 self.object_literal(ctx, &props, expected, span)
             }
-            ast::ExprKind::Object(props)
-                if !props.iter().any(|(k, _)| k.name == "...") =>
-            {
+            ast::ExprKind::Object(props) if !props.iter().any(|(k, _)| k.name == "...") => {
                 let wrapped: Vec<(ast::Ident, ast::Expr)> = props
                     .iter()
                     .map(|(k, v)| {
@@ -3647,6 +3644,26 @@ impl Checker<'_> {
             return error_expr(span);
         }
         if let Some(class) = self.class_index(obj.ty) {
+            if self.classes[class].name == "TemplateStringsArray"
+                && self.classes[class].method(&method.name).is_none()
+                && !matches!(
+                    method.name.as_str(),
+                    "push"
+                        | "pop"
+                        | "shift"
+                        | "unshift"
+                        | "splice"
+                        | "sort"
+                        | "reverse"
+                        | "fill"
+                        | "copyWithin"
+                )
+            {
+                let cooked = self.template_strings_as_array(obj.clone());
+                if let Ok(e) = self.builtin_method(ctx, cooked, method, args, span) {
+                    return e;
+                }
+            }
             return self.instance_call(ctx, obj, class, method, args, span);
         }
         if let Some(class) = self.host_class_of(obj.ty) {
@@ -3932,9 +3949,7 @@ impl Checker<'_> {
             return self.call_value(ctx, value, args, span);
         };
         match self.resolve_name(ctx, &name.name) {
-            Some(Binding::Local { id, .. })
-                if ctx.local_overloads.contains_key(&id) =>
-            {
+            Some(Binding::Local { id, .. }) if ctx.local_overloads.contains_key(&id) => {
                 let sigs = ctx.local_overloads[&id].clone();
                 let value = self.ident(ctx, name);
                 self.overload_call_value(ctx, value, sigs, &name.name, args, span)

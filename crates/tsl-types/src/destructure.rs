@@ -243,7 +243,12 @@ impl Checker<'_> {
                         } else {
                             let props: Vec<(ast::Ident, ast::Expr)> = (tail_start..tys.len())
                                 .enumerate()
-                                .map(|(j, i)| (ident(&j.to_string(), span), index(src, number(i, span), span)))
+                                .map(|(j, i)| {
+                                    (
+                                        ident(&j.to_string(), span),
+                                        index(src, number(i, span), span),
+                                    )
+                                })
                                 .collect();
                             e(ast::ExprKind::Object(props), span)
                         };
