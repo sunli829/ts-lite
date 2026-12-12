@@ -154,14 +154,32 @@ impl Checker<'_> {
         checked: Vec<Option<hir::Expr>>,
         span: Span,
     ) -> (FuncId, Vec<hir::Expr>) {
-        self.finish_call_inner(ctx, name, func, args, checked, span)
+        self.finish_call_inner(ctx, name, func, None, args, checked, span)
     }
 
+    /// Like [`Self::finish_call`], when argument 0 has already been checked
+    /// to `first` and `rest` corresponds to parameters `1..`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_call_with_first(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        func: FuncId,
+        first: hir::Expr,
+        rest: &[ast::Expr],
+        checked_rest: Vec<Option<hir::Expr>>,
+        span: Span,
+    ) -> (FuncId, Vec<hir::Expr>) {
+        self.finish_call_inner(ctx, name, func, Some(first), rest, checked_rest, span)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn finish_call_inner(
         &mut self,
         ctx: &mut FnCtx,
         name: &str,
         func: FuncId,
+        first: Option<hir::Expr>,
         args: &[ast::Expr],
         checked: Vec<Option<hir::Expr>>,
         span: Span,
@@ -181,7 +199,16 @@ impl Checker<'_> {
             vec![None; args.len()]
         };
         let mut out = Vec::new();
-        for (i, a) in args.iter().enumerate().take(fixed) {
+        let offset = if let Some(f0) = first {
+            if !params.is_empty() {
+                out.push(self.coerce(f0, params[0]));
+            }
+            1
+        } else {
+            0
+        };
+        let rest_fixed = fixed.saturating_sub(offset);
+        for (i, a) in args.iter().enumerate().take(rest_fixed) {
             if let ast::ExprKind::Spread(_) = a.kind {
                 self.error(
                     codes::NOT_IMPLEMENTED,
@@ -192,14 +219,15 @@ impl Checker<'_> {
                 continue;
             }
             let e = match checked[i].take() {
-                Some(e) => self.coerce(e, params[i]),
-                None => self.check_expr_coerce(ctx, a, params[i]),
+                Some(e) => self.coerce(e, params[i + offset]),
+                None => self.check_expr_coerce(ctx, a, params[i + offset]),
             };
             out.push(e);
         }
-        let given = args.len().min(fixed);
+        let total_args = args.len() + offset;
+        let given = total_args.min(fixed);
         let mut callee = func;
-        let mut count_ok = rest || args.len() <= fixed;
+        let mut count_ok = rest || total_args <= fixed;
         if given < fixed {
             let missing = &decls.get(given..fixed).unwrap_or(&[]);
             if !missing.is_empty()
@@ -220,12 +248,14 @@ impl Checker<'_> {
                 .iter()
                 .position(|p| p.default.is_some() || p.optional || p.rest)
                 .unwrap_or(params.len());
+            let expected_min = min.saturating_sub(offset);
+            let expected_fixed = fixed.saturating_sub(offset);
             let expected = if rest {
-                format!("at least {min}")
-            } else if min < fixed {
-                format!("{min} to {fixed}")
+                format!("at least {expected_min}")
+            } else if expected_min < expected_fixed {
+                format!("{expected_min} to {expected_fixed}")
             } else {
-                format!("{fixed}")
+                format!("{expected_fixed}")
             };
             self.error(
                 codes::ARG_COUNT,
@@ -239,7 +269,7 @@ impl Checker<'_> {
             );
         }
         if !rest {
-            for (i, a) in args.iter().enumerate().skip(fixed) {
+            for (i, a) in args.iter().enumerate().skip(rest_fixed) {
                 if checked[i].take().is_none() {
                     self.check_expr(ctx, a, None);
                 }
@@ -247,8 +277,8 @@ impl Checker<'_> {
             return (callee, out);
         }
         // The rest parameter.
-        let tail = args.get(fixed..).unwrap_or(&[]);
-        let checked = checked.split_off(fixed.min(checked.len()));
+        let tail = args.get(rest_fixed..).unwrap_or(&[]);
+        let checked = checked.split_off(rest_fixed.min(checked.len()));
         let array = self.rest_array_checked(ctx, tail, checked, params[fixed], span);
         out.push(array);
         (callee, out)

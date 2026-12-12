@@ -192,6 +192,32 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Option<(Vec<Ty>, Vec<Option<hir::Expr>>)> {
+        self.infer_call_inner(ctx, sig, None, type_args, args, span)
+    }
+
+    /// Like [`Self::infer_call`], when parameter 0 has already been checked
+    /// to `first_ty` and `rest` corresponds to parameters `1..`.
+    pub(crate) fn infer_call_with_first(
+        &mut self,
+        ctx: &mut FnCtx,
+        sig: &GenericSig<'_>,
+        first_ty: Ty,
+        type_args: &[ast::TypeExpr],
+        rest: &[ast::Expr],
+        span: Span,
+    ) -> Option<(Vec<Ty>, Vec<Option<hir::Expr>>)> {
+        self.infer_call_inner(ctx, sig, Some(first_ty), type_args, rest, span)
+    }
+
+    fn infer_call_inner(
+        &mut self,
+        ctx: &mut FnCtx,
+        sig: &GenericSig<'_>,
+        first_ty: Option<Ty>,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<(Vec<Ty>, Vec<Option<hir::Expr>>)> {
         let expected = match self.call_expected {
             Some((s, t)) if s == span => {
                 self.call_expected = None;
@@ -210,6 +236,14 @@ impl Checker<'_> {
             .collect();
         let mut bindings = HashMap::new();
         let vars: HashSet<String> = param_names.iter().cloned().collect();
+        let offset = if let Some(ft) = first_ty {
+            if let Some(p0) = arg_type_expr(sig.params, 0) {
+                self.unify_te(p0, ft, &vars, &mut bindings);
+            }
+            1
+        } else {
+            0
+        };
         let mut checked: Vec<Option<hir::Expr>> = vec![None; args.len()];
         // Lambdas and generic functions passed as values are checked after
         // the other arguments, with the parameter types inferred so far.
@@ -241,7 +275,7 @@ impl Checker<'_> {
                 }
                 continue;
             }
-            let param_te = arg_type_expr(sig.params, i);
+            let param_te = arg_type_expr(sig.params, i + offset);
             let e = match param_te {
                 // A parameter that does not use the type parameters is
                 // checked against its declared type, as usual.
@@ -273,7 +307,7 @@ impl Checker<'_> {
             if !deferred(self, ctx, a) {
                 continue;
             }
-            let expected = arg_type_expr(sig.params, i)
+            let expected = arg_type_expr(sig.params, i + offset)
                 .and_then(|t| self.partial_signature(t, &vars, &bindings, &sig.outer));
             let e = match (&a.kind, expected) {
                 (ast::ExprKind::Lambda(lam), Some((ps, r))) => {
@@ -287,7 +321,7 @@ impl Checker<'_> {
                     self.check_expr(ctx, a, t)
                 }
             };
-            if let Some(p) = arg_type_expr(sig.params, i) {
+            if let Some(p) = arg_type_expr(sig.params, i + offset) {
                 self.unify_te(p, e.ty, &vars, &mut bindings);
             }
             checked[i] = Some(e);
@@ -591,11 +625,27 @@ impl Checker<'_> {
                     self.unify_te(e, el, vars, bindings);
                 }
             }
+            ast::TypeExpr::Tuple(elems, _) => {
+                if let Some(ts) = crate::typeops::tuple_elems(ty) {
+                    if ts.len() == elems.len() {
+                        for (e, t) in elems.iter().zip(ts) {
+                            self.unify_te(e, t, vars, bindings);
+                        }
+                    }
+                }
+            }
             ast::TypeExpr::Generic { name, args, .. }
                 if name.name == "Array" && args.len() == 1 =>
             {
                 if let Some(el) = ty.elem() {
                     self.unify_te(&args[0], el, vars, bindings);
+                }
+            }
+            ast::TypeExpr::Generic { name, args, .. }
+                if name.name == "Record" && args.len() == 2 =>
+            {
+                if let Some(val) = ty.dict_value() {
+                    self.unify_te(&args[1], val, vars, bindings);
                 }
             }
             ast::TypeExpr::Func { params, ret, .. } => {

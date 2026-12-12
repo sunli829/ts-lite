@@ -201,46 +201,65 @@ class Set<T> {
   }
 }
 
-// Object.values / entries of dictionaries (S5); `Object.keys` is built in.
+// Object helpers (S5, C7f): dictionary values/entries/assign and overloaded
+// `Object.fromEntries`.
 
-function __object_values<T>(d: Record<string, T>): T[] {
-  const out: T[] = [];
-  for (const k in d) {
-    out.push(d[k]!);
+class __Object {
+  static values<T>(d: Record<string, T>): T[] {
+    const out: T[] = [];
+    for (const k in d) {
+      out.push(d[k]!);
+    }
+    return out;
   }
-  return out;
-}
 
-function __object_entries<T>(d: Record<string, T>): [string, T][] {
-  const out: [string, T][] = [];
-  for (const k in d) {
-    const e: [string, T] = [k, d[k]!];
-    out.push(e);
+  static entries<T>(d: Record<string, T>): [string, T][] {
+    const out: [string, T][] = [];
+    for (const k in d) {
+      const e: [string, T] = [k, d[k]!];
+      out.push(e);
+    }
+    return out;
   }
-  return out;
-}
 
-/** `Object.assign` from an `any` value or a dictionary: copies at run time. */
-function __object_assign(target: any, src: any): void {
-  for (const k of Object.keys(src)) {
-    target[k] = src[k];
+  static fromEntries<V>(entries: [string, V][]): Record<string, V>;
+  static fromEntries<V>(entries: Map<string, V>): Record<string, V>;
+  static fromEntries<V>(entries: [string, V][] | Map<string, V>): Record<string, V> {
+    const out: Record<string, V> = {};
+    if (Array.isArray(entries)) {
+      for (const e of entries) {
+        out[e[0]] = e[1];
+      }
+    } else {
+      for (const e of entries) {
+        out[e[0]] = e[1];
+      }
+    }
+    return out;
   }
-}
 
-function __object_assign_dict<T>(target: Record<string, T>, src: Record<string, T>): void {
-  for (const k in src) {
-    target[k] = src[k]!;
+  /** `Object.assign` from an `any` value or a dictionary: copies at run time. */
+  static assign(target: any, src: any): void {
+    for (const k of Object.keys(src)) {
+      target[k] = src[k];
+    }
   }
-}
 
-function __object_assign_to_dict<T>(target: Record<string, T>, src: any): void {
-  for (const k of Object.keys(src)) {
-    target[k] = src[k] as T;
+  static assignDict<T>(target: Record<string, T>, src: Record<string, T>): void {
+    for (const k in src) {
+      target[k] = src[k]!;
+    }
   }
-}
 
-function __object_assign_from_dict<T>(target: any, src: Record<string, T>): void {
-  for (const k in src) {
-    target[k] = src[k]!;
+  static assignToDict<T>(target: Record<string, T>, src: any): void {
+    for (const k of Object.keys(src)) {
+      target[k] = src[k] as T;
+    }
+  }
+
+  static assignFromDict<T>(target: any, src: Record<string, T>): void {
+    for (const k in src) {
+      target[k] = src[k]!;
+    }
   }
 }

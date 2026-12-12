@@ -580,10 +580,7 @@ impl Checker<'_> {
             return self.check_expr(ctx, &e, expected);
         }
         if let Some(e) = self.array_fill(ctx, e) {
-            return self.check_expr(ctx, &e, expected);
-        }
-        if let Some(e) = self.resolve_nothing(ctx, e) {
-            return self.check_expr(ctx, &e, expected);
+            return e;
         }
         let ast_expr = e;
         if let Some((value, is_int)) = numeric_literal(e) {
@@ -1206,7 +1203,13 @@ impl Checker<'_> {
         }
     }
 
-    fn literal(&mut self, value: f64, is_int: bool, expected: Option<Ty>, span: Span) -> hir::Expr {
+    pub(crate) fn literal(
+        &mut self,
+        value: f64,
+        is_int: bool,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
         let out_of_range = |this: &mut Self, ty: Ty| {
             this.error(
                 codes::LITERAL_RANGE,
@@ -3345,8 +3348,11 @@ impl Checker<'_> {
             }
             return self.method_call(ctx, object, property, type_args, args, span);
         }
-        let typed_builtin =
-            matches!(&callee.kind, ast::ExprKind::Ident(id) if id.name == "__jsonParse");
+        let intrinsic_fn = match &callee.kind {
+            ast::ExprKind::Ident(id) => crate::prelude::IntrinsicFn::from_name(&id.name),
+            _ => None,
+        };
+        let typed_builtin = intrinsic_fn.is_some_and(|f| f.accepts_type_args());
         if let Some(t) = type_args.first().filter(|_| !typed_builtin) {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -3425,8 +3431,9 @@ impl Checker<'_> {
                 );
                 error_expr(span)
             }
-            None if name.name == "__jsonParse" => self.json_parse(ctx, type_args, args, span),
-            None if name.name == "__jsonStringify" => self.json_stringify(ctx, args, span),
+            None if intrinsic_fn.is_some() => {
+                self.dispatch_intrinsic_fn(ctx, intrinsic_fn.unwrap(), type_args, args, span)
+            }
             None => self.builtin_call(ctx, name, args, span),
         }
     }
@@ -3478,40 +3485,6 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        // `__hash(k)` (prelude/collections.ts): a hash consistent with `===`,
-        // chosen by the key's static type.
-        if let ("__hash", [arg]) = (name.name.as_str(), args) {
-            let x = self.check_expr(ctx, arg, None);
-            let (op, x) = match x.ty {
-                Ty::Str => (hir::Intrinsic::HashStr, x),
-                t if t.is_numeric() => (hir::Intrinsic::HashNum, self.coerce(x, Ty::F64)),
-                Ty::Bool => {
-                    let x = self.coerce(x, Ty::F64);
-                    (hir::Intrinsic::HashNum, x)
-                }
-                t if t.is_union() || t.is_dynamic() => (hir::Intrinsic::HashValue, x),
-                _ => (hir::Intrinsic::HashRef, x),
-            };
-            return mk(ExprKind::Intrinsic { op, args: vec![x] }, Ty::I32, span);
-        }
-        if let ("__dateNow" | "__perfNow", []) = (name.name.as_str(), args) {
-            let op = if name.name == "__dateNow" {
-                hir::Intrinsic::DateNow
-            } else {
-                hir::Intrinsic::PerfNow
-            };
-            return mk(
-                ExprKind::Intrinsic {
-                    op,
-                    args: Vec::new(),
-                },
-                Ty::F64,
-                span,
-            );
-        }
-        if let Some(e) = self.regex_builtin(ctx, &name.name, args, span) {
-            return e;
-        }
         if matches!(name.name.as_str(), "parseInt" | "parseFloat") {
             return self.parse_number(ctx, &name.name, args, span);
         }
@@ -3584,37 +3557,17 @@ impl Checker<'_> {
                 if (from.is_dynamic() || from.is_union() || from.is_nullish())
                     && to.is_numeric() =>
             {
-                let mut stmts = Vec::new();
-                let tmp = self.bind_temp(ctx, x, &mut stmts);
-                let call = ast::Expr {
-                    kind: ast::ExprKind::Call {
-                        optional: false,
-                        callee: Box::new(ast::Expr {
-                            kind: ast::ExprKind::Ident(ast::Ident {
-                                name: "__toNumber".into(),
-                                span,
-                            }),
-                            span,
-                        }),
-                        type_args: Vec::new(),
-                        args: vec![tmp],
-                    },
+                let n = self.call_prelude_fn_hir(
+                    crate::prelude::PreludeFn::ToNumber,
+                    &[],
+                    vec![x],
                     span,
-                };
-                let n = self.check_expr(ctx, &call, None);
-                let n = if to == Ty::F64 {
+                );
+                if to == Ty::F64 {
                     n
                 } else {
                     mk(ExprKind::Convert(Box::new(n)), to, span)
-                };
-                mk(
-                    ExprKind::Seq {
-                        stmts,
-                        value: Box::new(n),
-                    },
-                    to,
-                    span,
-                )
+                }
             }
             (from, to) => {
                 self.error(
@@ -4162,7 +4115,7 @@ impl Checker<'_> {
         mk(ExprKind::Call { func, args: all }, ret, span)
     }
 
-    fn static_call(
+    pub(crate) fn static_call(
         &mut self,
         ctx: &mut FnCtx,
         class: usize,

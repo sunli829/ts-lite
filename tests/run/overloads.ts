@@ -110,3 +110,13 @@ const csv: string = bx.fold((acc, x) => (acc === "" ? String(x) : `${acc},${x}`)
 const b1: Box<string> = Box.of("x");
 const b2: Box<number> = Box.of(5, 6);
 console.log(total, csv, b1.items.length, b2.items.length, b2.items[1]);
+
+// 4. Prelude built-ins via classes & overloads (Array.from on variable, Array.of, Promise.resolve, Symbol.for).
+const like: { length: number } = { length: 4 };
+const fromVar: number[] = Array.from(like, (_v, i) => i * 10);
+const fromOf: string[] = Array.of("p", "q");
+const sFor = Symbol.for("overload-test");
+console.log(fromVar.join(","), fromOf.join(":"), Symbol.keyFor(sFor));
+Promise.resolve().then(() => {
+  console.log("resolved-void");
+});

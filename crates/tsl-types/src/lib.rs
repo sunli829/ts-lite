@@ -24,6 +24,7 @@ mod namespace;
 mod narrow;
 mod objthis;
 mod overload;
+mod prelude;
 mod regexp;
 mod resumable;
 mod stdlib;
@@ -2548,12 +2549,18 @@ impl<'a> Checker<'a> {
                             keys.into_iter().map(|k| e(ast::ExprKind::Str(k))).collect(),
                         )),
                     ])),
-                    None if t.elem().is_some() => e(ast::ExprKind::Call {
-                        optional: false,
-                        callee: Box::new(e(ast::ExprKind::Ident(ident("__array_keys")))),
-                        type_args: Vec::new(),
-                        args: vec![object.clone()],
-                    }),
+                    None if t.elem().is_some() => {
+                        let elem = t.elem().unwrap();
+                        let obj_hir = self.check_expr(ctx, object, None);
+                        let keys_hir = self.call_prelude_static_hir(
+                            "__Array",
+                            "keys",
+                            &[elem],
+                            vec![obj_hir],
+                            span,
+                        );
+                        self.bind_temp(ctx, keys_hir, out)
+                    }
                     None if t.dict_value().is_some() => e(ast::ExprKind::Call {
                         optional: false,
                         callee: Box::new(e(ast::ExprKind::Member {

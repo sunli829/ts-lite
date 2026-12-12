@@ -155,28 +155,21 @@ impl Checker<'_> {
         if let Some(e) = self.promise_tuple(ctx, object, property, args, span) {
             return Some(e);
         }
-        // `Symbol.for(key)` and `Symbol.keyFor(sym)` (prelude/symbol.ts).
+        // `Symbol.for(key)` and `Symbol.keyFor(sym)` (`__symbol.for` /
+        // `keyFor`).
         if let ast::ExprKind::Ident(id) = &object.kind {
             if id.name == "Symbol"
                 && matches!(self.lookup(ctx, "Symbol"), Some(crate::Binding::Func(_)))
+                && matches!(property.name.as_str(), "for" | "keyFor")
             {
-                let target = match property.name.as_str() {
-                    "for" => Some("__symbolFor"),
-                    "keyFor" => Some("__symbolKeyFor"),
-                    _ => None,
-                };
-                if let Some(helper) = target {
-                    let call = ast::Expr {
-                        kind: ast::ExprKind::Call {
-                            optional: false,
-                            callee: Box::new(name_expr(helper, property.span)),
-                            type_args: Vec::new(),
-                            args: args.to_vec(),
-                        },
-                        span,
-                    };
-                    return Some(self.check_expr(ctx, &call, None));
-                }
+                return Some(self.call_prelude_static_ast(
+                    ctx,
+                    "__symbol",
+                    &property.name,
+                    &[],
+                    args,
+                    span,
+                ));
             }
         }
         let obj = self.builtin_object(ctx, object)?;
@@ -516,46 +509,26 @@ impl Checker<'_> {
             return Ok(self.stringify(ctx, obj));
         }
         if let Some(elem) = obj.ty.elem() {
-            // `xs.f(args)` is `__array_f(xs, args)` (prelude/array.ts);
-            // `reduce` without an initial value is `__array_reduce1`.
-            let f = match name {
-                "reduce" | "reduceRight" if args.len() == 1 => format!("__array_{name}1"),
-                "sort" if args.is_empty() => "__array_sort0".to_string(),
+            // `xs.f(args)` dispatches directly to `class __Array` static
+            // methods in HIR (prelude/array.ts); `reduce` without an initial
+            // value uses `reduce1`, `sort()` without a comparator uses `sort0`.
+            let target = match name {
+                "reduce" | "reduceRight" if args.len() == 1 => format!("{name}1"),
+                "sort" if args.is_empty() => "sort0".to_string(),
                 "flat" if elem.elem().is_none() => return Err(obj),
-                _ => format!("__array_{name}"),
+                "of" | "newFilled" | "fromLength" | "fromLengthEmpty" | "keys" => return Err(obj),
+                _ => name.to_string(),
             };
-            if !matches!(self.module_scope.get(&f), Some(crate::Binding::Func(_))) {
-                return Err(obj);
-            }
-            let mut stmts = Vec::new();
-            let recv = self.bind_temp(ctx, obj, &mut stmts);
-            let mut all = vec![recv];
-            all.extend(args.iter().cloned());
-            let call = ast::Expr {
-                kind: ast::ExprKind::Call {
-                    optional: false,
-                    callee: Box::new(ast::Expr {
-                        kind: ast::ExprKind::Ident(ast::Ident {
-                            name: f,
-                            span: method.span,
-                        }),
-                        span: method.span,
-                    }),
-                    type_args: Vec::new(),
-                    args: all,
-                },
+            return self.call_prelude_static_with_first(
+                ctx,
+                "__Array",
+                &target,
+                name,
+                obj,
+                &[],
+                args,
                 span,
-            };
-            let value = self.check_expr(ctx, &call, None);
-            let ty = value.ty;
-            return Ok(mk(
-                ExprKind::Seq {
-                    stmts,
-                    value: Box::new(value),
-                },
-                ty,
-                span,
-            ));
+            );
         }
         if obj.ty != Ty::Str {
             return Err(obj);
@@ -994,16 +967,14 @@ impl Checker<'_> {
             if name == "allSettled" {
                 let mut outcomes = Vec::new();
                 for p in sources {
-                    let call = ast::Expr {
-                        kind: ast::ExprKind::Call {
-                            optional: false,
-                            callee: Box::new(name_expr("__promise_outcome", span)),
-                            type_args: Vec::new(),
-                            args: vec![p],
-                        },
+                    let ph = self.check_expr(ctx, &p, None);
+                    let elem = self.promise_elem(ph.ty).unwrap_or(Ty::Error);
+                    let x = self.call_prelude_fn_hir(
+                        crate::prelude::PreludeFn::PromiseOutcome,
+                        &[elem],
+                        vec![ph],
                         span,
-                    };
-                    let x = self.check_expr(ctx, &call, None);
+                    );
                     outcomes.push(self.bind_temp(ctx, x, &mut stmts));
                 }
                 sources = outcomes;
@@ -1119,8 +1090,8 @@ impl Checker<'_> {
                     // Dictionaries are read and written with their value
                     // type; other objects through `any`.
                     let (helper, value_ty) = match (ty.dict_value(), sty.dict_value()) {
-                        (Some(t), Some(_)) => ("__object_assign_dict", Some(t)),
-                        (Some(t), None) if sty.is_dynamic() => ("__object_assign_to_dict", Some(t)),
+                        (Some(t), Some(_)) => ("assignDict", Some(t)),
+                        (Some(t), None) if sty.is_dynamic() => ("assignToDict", Some(t)),
                         (Some(_), None) => {
                             // A statically known object into a dictionary.
                             let fields = self.fields_of(sty).unwrap_or_default();
@@ -1149,21 +1120,21 @@ impl Checker<'_> {
                             }
                             continue;
                         }
-                        (None, Some(t)) => ("__object_assign_from_dict", Some(t)),
-                        (None, None) => ("__object_assign", None),
+                        (None, Some(t)) => ("assignFromDict", Some(t)),
+                        (None, None) => ("assign", None),
                     };
-                    vec![ast::Expr {
-                        kind: ast::ExprKind::Call {
-                            optional: false,
-                            callee: Box::new(name_expr(helper, s.span)),
-                            type_args: value_ty
-                                .map(|t| ast::TypeExpr::Internal(t.to_raw(), s.span))
-                                .into_iter()
-                                .collect(),
-                            args: vec![tgt.clone(), src],
-                        },
-                        span: s.span,
-                    }]
+                    let tgt_hir = self.check_expr(ctx, &tgt, None);
+                    let src_hir = self.check_expr(ctx, &src, None);
+                    let targs: Vec<Ty> = value_ty.into_iter().collect();
+                    let call = self.call_prelude_static_hir(
+                        "__Object",
+                        helper,
+                        &targs,
+                        vec![tgt_hir, src_hir],
+                        s.span,
+                    );
+                    stmts.push(hir::Stmt::Expr(call));
+                    continue;
                 }
                 None => {
                     self.error(
@@ -1240,44 +1211,51 @@ impl Checker<'_> {
                 known(false, x)
             }
             ("of", _) => {
-                let lit = ex(ast::ExprKind::Array(args.to_vec()));
-                self.check_expr(ctx, &lit, elem.map(Ty::array))
+                if args.is_empty() {
+                    let lit = ex(ast::ExprKind::Array(Vec::new()));
+                    self.check_expr(ctx, &lit, elem.map(Ty::array))
+                } else {
+                    self.call_prelude_static_ast(ctx, "__Array", "of", type_args, args, span)
+                }
             }
             ("from", [src, rest @ ..]) if rest.len() <= 1 => {
-                // `Array.from({ length: n }, f)`.
-                if let ast::ExprKind::Object(props) = &src.kind {
-                    if let [(k, n)] = props.as_slice() {
-                        if k.name == "length" {
-                            let f = match rest.first() {
-                                Some(f) => f.clone(),
-                                None => ex(ast::ExprKind::Lambda(Box::new(ast::Lambda {
-                                    name: None,
-                                    params: Vec::new(),
-                                    ret: None,
-                                    body: ast::LambdaBody::Expr(Box::new(ex(
-                                        ast::ExprKind::Ident(ast::Ident {
-                                            name: "undefined".into(),
-                                            span,
-                                        }),
-                                    ))),
-                                    is_arrow: true,
-                                    is_async: false,
-                                    is_generator: false,
-                                    span,
-                                }))),
-                            };
-                            let call = ex(ast::ExprKind::Call {
-                                optional: false,
-                                callee: Box::new(ex(ast::ExprKind::Ident(ast::Ident {
-                                    name: "__array_fromLength".into(),
-                                    span,
-                                }))),
-                                type_args: type_args.to_vec(),
-                                args: vec![n.clone(), f],
-                            });
-                            return self.check_expr(ctx, &call, None);
-                        }
-                    }
+                // Check whether `src` is an array-like `{ length: number }`
+                // (works for both object literals and variables, not only
+                // `{ length: n }` literals).
+                let saved = std::mem::take(&mut self.diags);
+                let probed_ty = self.check_expr(ctx, src, None).ty;
+                self.diags = saved;
+                let is_array_like = probed_ty != Ty::Error
+                    && probed_ty != Ty::Str
+                    && probed_ty.elem().is_none()
+                    && crate::typeops::tuple_elems(probed_ty).is_none()
+                    && self.iter_elem(probed_ty, src.span).is_none()
+                    && self
+                        .fields_of(probed_ty)
+                        .is_some_and(|fs| fs.iter().any(|(k, t)| k == "length" && t.is_numeric()));
+                if is_array_like {
+                    let src_hir = self.check_expr(ctx, src, None);
+                    return match rest.first() {
+                        Some(f) => self
+                            .call_prelude_static_with_first(
+                                ctx,
+                                "__Array",
+                                "fromLength",
+                                "Array.from",
+                                src_hir,
+                                type_args,
+                                std::slice::from_ref(f),
+                                span,
+                            )
+                            .unwrap_or_else(|_| error_expr(span)),
+                        None => self.call_prelude_static_hir(
+                            "__Array",
+                            "fromLengthEmpty",
+                            &[],
+                            vec![src_hir],
+                            span,
+                        ),
+                    };
                 }
                 // Anything iterable: `[...src]`, then `.map(f)`.
                 let spread = ex(ast::ExprKind::Array(vec![ex(ast::ExprKind::Spread(
@@ -1330,15 +1308,9 @@ impl Checker<'_> {
             let x = self.check_expr(ctx, n, None);
             if x.ty.is_numeric() {
                 let zero = match elem {
-                    t if t.is_numeric() => ast::ExprKind::Number {
-                        value: 0.0,
-                        is_int: true,
-                    },
-                    Ty::Bool => ast::ExprKind::Bool(false),
-                    Ty::Any => ast::ExprKind::Ident(ast::Ident {
-                        name: "undefined".into(),
-                        span,
-                    }),
+                    t if t.is_numeric() => self.literal(0.0, true, Some(t), span),
+                    Ty::Bool => mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span),
+                    Ty::Any => mk(ExprKind::Const(Const::Undefined), Ty::Any, span),
                     t => {
                         self.diags.push(
                             tsl_diagnostics::Diagnostic::error(
@@ -1351,24 +1323,11 @@ impl Checker<'_> {
                         return error_expr(span);
                     }
                 };
-                let n = self.bind_temp(ctx, x, &mut stmts);
-                let call = ex(ast::ExprKind::Call {
-                    optional: false,
-                    callee: Box::new(ex(ast::ExprKind::Ident(ast::Ident {
-                        name: "__array_new".into(),
-                        span,
-                    }))),
-                    type_args: vec![ast::TypeExpr::Internal(elem.to_raw(), span)],
-                    args: vec![n, ex(zero)],
-                });
-                let value = self.check_expr(ctx, &call, None);
-                let ty = value.ty;
-                return mk(
-                    ExprKind::Seq {
-                        stmts,
-                        value: Box::new(value),
-                    },
-                    ty,
+                return self.call_prelude_static_hir(
+                    "__Array",
+                    "newFilled",
+                    &[elem],
+                    vec![x, zero],
                     span,
                 );
             }
@@ -1395,56 +1354,9 @@ impl Checker<'_> {
         )
     }
 
-    /// `new Array<T>(n).fill(v)`: `__array_new<T>(n, v)`.
-    /// `Promise.resolve()` (a `Promise<void>`) becomes
-    /// `Promise.resolve(undefined)`.
-    pub(crate) fn resolve_nothing(&self, ctx: &FnCtx, e: &ast::Expr) -> Option<ast::Expr> {
-        let ast::ExprKind::Call {
-            callee,
-            args,
-            type_args,
-            optional,
-        } = &e.kind
-        else {
-            return None;
-        };
-        let ast::ExprKind::Member {
-            object,
-            property,
-            optional: false,
-        } = &callee.kind
-        else {
-            return None;
-        };
-        let ast::ExprKind::Ident(class) = &object.kind else {
-            return None;
-        };
-        if !args.is_empty()
-            || property.name != "resolve"
-            || class.name != "Promise"
-            || !matches!(self.lookup(ctx, "Promise"), Some(crate::Binding::Class(c)) if self.classes[c].name == "Promise")
-        {
-            return None;
-        }
-        let undefined = ast::Expr {
-            kind: ast::ExprKind::Ident(ast::Ident {
-                name: "undefined".into(),
-                span: e.span,
-            }),
-            span: e.span,
-        };
-        Some(ast::Expr {
-            kind: ast::ExprKind::Call {
-                callee: callee.clone(),
-                args: vec![undefined],
-                type_args: type_args.clone(),
-                optional: *optional,
-            },
-            span: e.span,
-        })
-    }
-
-    pub(crate) fn array_fill(&self, ctx: &FnCtx, e: &ast::Expr) -> Option<ast::Expr> {
+    /// `new Array<T>(n).fill(v)` -> `__Array.newFilled<T>(n, v)` directly in
+    /// HIR.
+    pub(crate) fn array_fill(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<hir::Expr> {
         let ast::ExprKind::Call { callee, args, .. } = &e.kind else {
             return None;
         };
@@ -1473,21 +1385,14 @@ impl Checker<'_> {
         if property.name != "fill" || class.name != "Array" || self.lookup(ctx, "Array").is_some() {
             return None;
         }
-        Some(ast::Expr {
-            kind: ast::ExprKind::Call {
-                optional: false,
-                callee: Box::new(ast::Expr {
-                    kind: ast::ExprKind::Ident(ast::Ident {
-                        name: "__array_new".into(),
-                        span: e.span,
-                    }),
-                    span: e.span,
-                }),
-                type_args: type_args.clone(),
-                args: vec![n.clone(), v.clone()],
-            },
-            span: e.span,
-        })
+        Some(self.call_prelude_static_ast(
+            ctx,
+            "__Array",
+            "newFilled",
+            type_args,
+            &[n.clone(), v.clone()],
+            e.span,
+        ))
     }
 
     /// `Object.is(a, b)`: SameValue equality (`NaN` equals `NaN`, `+0` !==
@@ -1677,96 +1582,15 @@ impl Checker<'_> {
         error_expr(span)
     }
 
-    /// `Object.fromEntries(entries)` -> `Record<string, V>`.
+    /// `Object.fromEntries(entries)` -> `Record<string, V>` (overloaded on
+    /// `class __Object` for `[string, V][]` and `Map<string, V>`).
     fn object_from_entries(
         &mut self,
         ctx: &mut FnCtx,
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let [arg] = args else {
-            self.error(
-                codes::ARG_COUNT,
-                "`Object.fromEntries` takes 1 argument",
-                span,
-            );
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
-            return error_expr(span);
-        };
-        let x = self.check_expr(ctx, arg, None);
-        if x.ty == Ty::Error {
-            return error_expr(span);
-        }
-        // `[string, V][]`
-        if let Some(elem) = x.ty.elem() {
-            if let Some(pair) = crate::typeops::tuple_elems(elem) {
-                if pair.len() == 2 && pair[0] == Ty::Str {
-                    let mut stmts = Vec::new();
-                    let tmp = self.bind_temp(ctx, x, &mut stmts);
-                    let call = ast::Expr {
-                        kind: ast::ExprKind::Call {
-                            optional: false,
-                            callee: Box::new(name_expr("__object_fromEntries", span)),
-                            type_args: vec![ast::TypeExpr::Internal(pair[1].to_raw(), span)],
-                            args: vec![tmp],
-                        },
-                        span,
-                    };
-                    let val = self.check_expr(ctx, &call, None);
-                    let ty = val.ty;
-                    return mk(
-                        ExprKind::Seq {
-                            stmts,
-                            value: Box::new(val),
-                        },
-                        ty,
-                        span,
-                    );
-                }
-            }
-        }
-        // `Map<string, V>`
-        if let Some(c) = self.class_index(x.ty) {
-            let info = &self.classes[c];
-            if info.name.starts_with("Map<")
-                && info.type_args.len() == 2
-                && info.type_args[0].1 == Ty::Str
-            {
-                let vty = info.type_args[1].1;
-                let mut stmts = Vec::new();
-                let tmp = self.bind_temp(ctx, x, &mut stmts);
-                let call = ast::Expr {
-                    kind: ast::ExprKind::Call {
-                        optional: false,
-                        callee: Box::new(name_expr("__object_fromEntriesMap", span)),
-                        type_args: vec![ast::TypeExpr::Internal(vty.to_raw(), span)],
-                        args: vec![tmp],
-                    },
-                    span,
-                };
-                let val = self.check_expr(ctx, &call, None);
-                let ty = val.ty;
-                return mk(
-                    ExprKind::Seq {
-                        stmts,
-                        value: Box::new(val),
-                    },
-                    ty,
-                    span,
-                );
-            }
-        }
-        self.error(
-            codes::TYPE_MISMATCH,
-            format!(
-                "`Object.fromEntries` expects `[string, V][]` or `Map<string, V>`, found `{}`",
-                x.ty
-            ),
-            arg.span,
-        );
-        error_expr(span)
+        self.call_prelude_static_ast(ctx, "__Object", "fromEntries", &[], args, span)
     }
 
     fn object_static(
@@ -1822,33 +1646,7 @@ impl Checker<'_> {
             return mk(ExprKind::DictKeys(Box::new(x)), Ty::array(Ty::Str), span);
         }
         if let Some(value_ty) = x.ty.dict_value() {
-            let mut stmts = Vec::new();
-            let recv = self.bind_temp(ctx, x, &mut stmts);
-            let call = ast::Expr {
-                kind: ast::ExprKind::Call {
-                    optional: false,
-                    callee: Box::new(ast::Expr {
-                        kind: ast::ExprKind::Ident(ast::Ident {
-                            name: format!("__object_{name}"),
-                            span,
-                        }),
-                        span,
-                    }),
-                    type_args: vec![ast::TypeExpr::Internal(value_ty.to_raw(), span)],
-                    args: vec![recv],
-                },
-                span,
-            };
-            let value = self.check_expr(ctx, &call, None);
-            let ty = value.ty;
-            return mk(
-                ExprKind::Seq {
-                    stmts,
-                    value: Box::new(value),
-                },
-                ty,
-                span,
-            );
+            return self.call_prelude_static_hir("__Object", name, &[value_ty], vec![x], span);
         }
         // Statically known objects: an array of their properties
         // (`[name, value]` pairs for `entries`).

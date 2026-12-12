@@ -185,30 +185,6 @@ export function __runMicrotasks(): void {
   __microtaskNext = 0;
 }
 
-function __array_keys<T>(a: T[]): string[] {
-  const out: string[] = [];
-  for (let i: i32 = 0; i < a.length; i++) {
-    out.push("" + i);
-  }
-  return out;
-}
-
-function __object_fromEntries<V>(entries: [string, V][]): Record<string, V> {
-  const out: Record<string, V> = {};
-  for (const e of entries) {
-    out[e[0]] = e[1];
-  }
-  return out;
-}
-
-function __object_fromEntriesMap<V>(m: Map<string, V>): Record<string, V> {
-  const out: Record<string, V> = {};
-  for (const e of m) {
-    out[e[0]] = e[1];
-  }
-  return out;
-}
-
 /** `Number(x)` of a value whose kind is known only at run time. */
 function __toNumber(x: unknown): number {
   if (typeof x === "number") {
@@ -402,9 +378,15 @@ class Promise<T> {
     });
     return p;
   }
-  static resolve<T>(value: T): Promise<T> {
+  static resolve(): Promise<void>;
+  static resolve<T>(value: T): Promise<T>;
+  static resolve<T = undefined>(value?: T): Promise<T> {
     const p = new Promise<T>();
-    p.fulfill(value);
+    if (value !== undefined) {
+      p.fulfill(value);
+    } else {
+      p.state = 1;
+    }
     return p;
   }
   static reject<T>(reason: Error): Promise<T> {
