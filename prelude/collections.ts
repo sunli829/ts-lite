@@ -1,8 +1,19 @@
-// Map and Set (standard library S4): generic classes, compiled only when
-// used. Entries keep their insertion order; an open-addressing table of
-// entry indices finds keys by `__hash` (a hash consistent with `===`, made
-// by the compiler for the key type). Keys are compared with SameValueZero
-// (`NaN` equals `NaN`).
+/**
+ * Built-in generic collection classes: {@link Map} and {@link Set}.
+ *
+ * Both collections preserve insertion order during iteration and compare keys
+ * using the SameValueZero algorithm (where `NaN` equals `NaN` and `-0` equals
+ * `+0`).
+ *
+ * @example
+ * ```ts
+ * const counts = new Map<string, number>([["a", 1]]);
+ * counts.set("b", 2);
+ * const tags = new Set<string>(["x", "y", "x"]);
+ * ```
+ *
+ * @module
+ */
 
 function __sameKey<K>(a: K, b: K): boolean {
   return a === b || (a !== a && b !== b);
@@ -26,12 +37,32 @@ class __HashIndex {
   }
 }
 
+/**
+ * An insertion-ordered collection of key-value pairs supporting arbitrary key
+ * types compared with SameValueZero equality.
+ *
+ * @template K - Type of keys stored in the map.
+ * @template V - Type of values stored in the map.
+ *
+ * @example
+ * ```ts
+ * const map = new Map<string, number>();
+ * map.set("apples", 3).set("pears", 5);
+ * console.log(map.get("apples")); // 3
+ * ```
+ */
 class Map<K, V> {
   private ks: K[] = [];
   private vs: V[] = [];
   private live: boolean[] = [];
   private count: i32 = 0;
   private index: __HashIndex = new __HashIndex();
+  /**
+   * Creates a new `Map`, optionally populated from an initial array of
+   * `[key, value]` entries.
+   *
+   * @param entries - Optional initial `[key, value]` tuples inserted in order.
+   */
   constructor(entries?: [K, V][]) {
     this.index.reset(8);
     if (entries !== undefined) {
@@ -40,6 +71,11 @@ class Map<K, V> {
       }
     }
   }
+  /**
+   * The number of key-value entries currently in the map.
+   *
+   * @returns Entry count.
+   */
   get size(): number {
     return this.count;
   }
@@ -86,6 +122,13 @@ class Map<K, V> {
       this.insertSlot(ks[i], i);
     }
   }
+  /**
+   * Inserts or updates the entry for key `k` with value `v`.
+   *
+   * @param k - Key to insert or update.
+   * @param v - Value to associate with `k`.
+   * @returns This `Map` instance for method chaining.
+   */
   set(k: K, v: V): Map<K, V> {
     const e = this.find(k);
     if (e >= 0) {
@@ -103,13 +146,32 @@ class Map<K, V> {
     this.count++;
     return this;
   }
+  /**
+   * Returns the value associated with key `k`, or `undefined` if `k` is not in
+   * the map.
+   *
+   * @param k - Key to look up.
+   * @returns The associated value, or `undefined` if absent.
+   */
   get(k: K): V | undefined {
     const e = this.find(k);
     return e < 0 ? undefined : this.vs[e];
   }
+  /**
+   * Checks whether an entry with key `k` exists in the map.
+   *
+   * @param k - Key to test for membership.
+   * @returns `true` if `k` is present; otherwise `false`.
+   */
   has(k: K): boolean {
     return this.find(k) >= 0;
   }
+  /**
+   * Removes the entry for key `k` from the map.
+   *
+   * @param k - Key to remove.
+   * @returns `true` if the key existed and was removed; `false` otherwise.
+   */
   delete(k: K): boolean {
     const e = this.find(k);
     if (e < 0) {
@@ -119,6 +181,7 @@ class Map<K, V> {
     this.count--;
     return true;
   }
+  /** Removes all entries from the map. */
   clear(): void {
     this.ks = [];
     this.vs = [];
@@ -126,6 +189,11 @@ class Map<K, V> {
     this.count = 0;
     this.index.reset(8);
   }
+  /**
+   * Invokes `f` once for each entry in the map in insertion order.
+   *
+   * @param f - Callback receiving `(value, key, map)` for each live entry.
+   */
   forEach(f: (v: V, k: K, m: Map<K, V>) => void): void {
     for (let i: i32 = 0; i < this.ks.length; i++) {
       if (this.live[i]) {
@@ -133,6 +201,11 @@ class Map<K, V> {
       }
     }
   }
+  /**
+   * Returns a generator yielding every key in the map in insertion order.
+   *
+   * @returns Generator of map keys.
+   */
   *keys(): Generator<K> {
     for (let i: i32 = 0; i < this.ks.length; i++) {
       if (this.live[i]) {
@@ -140,6 +213,11 @@ class Map<K, V> {
       }
     }
   }
+  /**
+   * Returns a generator yielding every value in the map in insertion order.
+   *
+   * @returns Generator of map values.
+   */
   *values(): Generator<V> {
     for (let i: i32 = 0; i < this.ks.length; i++) {
       if (this.live[i]) {
@@ -147,6 +225,11 @@ class Map<K, V> {
       }
     }
   }
+  /**
+   * Returns a generator yielding `[key, value]` tuples in insertion order.
+   *
+   * @returns Generator of `[key, value]` entry tuples.
+   */
   *entries(): Generator<[K, V]> {
     for (let i: i32 = 0; i < this.ks.length; i++) {
       if (this.live[i]) {
@@ -155,13 +238,36 @@ class Map<K, V> {
       }
     }
   }
+  /**
+   * Default iterator for `Map`, yielding `[key, value]` tuples in insertion
+   * order (equivalent to {@link entries}).
+   *
+   * @returns Generator of `[key, value]` entry tuples.
+   */
   *[Symbol.iterator](): Generator<[K, V]> {
     yield* this.entries();
   }
 }
 
+/**
+ * An insertion-ordered collection of unique values compared with SameValueZero
+ * equality.
+ *
+ * @template T - Type of elements stored in the set.
+ *
+ * @example
+ * ```ts
+ * const set = new Set<number>([1, 2, 2, 3]);
+ * console.log(set.size); // 3
+ * ```
+ */
 class Set<T> {
   private map: Map<T, boolean> = new Map<T, boolean>();
+  /**
+   * Creates a new `Set`, optionally populated from an initial array of items.
+   *
+   * @param items - Optional initial elements added in order (duplicates ignored).
+   */
   constructor(items?: T[]) {
     if (items !== undefined) {
       for (const x of items) {
@@ -169,33 +275,78 @@ class Set<T> {
       }
     }
   }
+  /**
+   * The number of unique values currently in the set.
+   *
+   * @returns Element count.
+   */
   get size(): number {
     return this.map.size;
   }
+  /**
+   * Adds `x` to the set if it is not already present.
+   *
+   * @param x - Value to add.
+   * @returns This `Set` instance for method chaining.
+   */
   add(x: T): Set<T> {
     this.map.set(x, true);
     return this;
   }
+  /**
+   * Checks whether `x` is a member of the set.
+   *
+   * @param x - Value to test for membership.
+   * @returns `true` if `x` is present; otherwise `false`.
+   */
   has(x: T): boolean {
     return this.map.has(x);
   }
+  /**
+   * Removes `x` from the set.
+   *
+   * @param x - Value to remove.
+   * @returns `true` if `x` was present and removed; `false` otherwise.
+   */
   delete(x: T): boolean {
     return this.map.delete(x);
   }
+  /** Removes all elements from the set. */
   clear(): void {
     this.map.clear();
   }
+  /**
+   * Invokes `f` once for each element in the set in insertion order.
+   *
+   * @param f - Callback receiving `(value, value, set)` for each element.
+   */
   forEach(f: (x: T, y: T, s: Set<T>) => void): void {
     for (const x of this.map.keys()) {
       f(x, x, this);
     }
   }
+  /**
+   * Returns a generator yielding every element in the set in insertion order.
+   *
+   * @returns Generator of set elements.
+   */
   values(): Generator<T> {
     return this.map.keys();
   }
+  /**
+   * Alias for {@link values}, yielding every element in the set in insertion
+   * order.
+   *
+   * @returns Generator of set elements.
+   */
   keys(): Generator<T> {
     return this.map.keys();
   }
+  /**
+   * Default iterator for `Set`, yielding every element in insertion order.
+   *
+   * @returns Generator of set elements.
+   */
   *[Symbol.iterator](): Generator<T> {
     yield* this.map.keys();
   }

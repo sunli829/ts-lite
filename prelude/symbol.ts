@@ -1,7 +1,21 @@
-// Symbols (M6.3, C7f). Compiled only into programs that mention `Symbol(`,
-// `Symbol.for`, `Symbol.keyFor` or `symbol`; the checker maps the `symbol`
-// type to this class. Each call of `Symbol()` creates a distinct value;
-// equality is identity.
+/**
+ * Built-in {@link Symbol} primitive support, well-known symbols, the global
+ * symbol registry (`Symbol.for`, `Symbol.keyFor`), and resource management
+ * interfaces ({@link Disposable}, {@link AsyncDisposable}).
+ *
+ * Each call to `Symbol()` returns a unique symbol compared by identity.
+ * Well-known symbols provided on `Symbol` include `Symbol.iterator`,
+ * `Symbol.asyncIterator`, `Symbol.dispose`, `Symbol.asyncDispose`, and
+ * `Symbol.toStringTag`.
+ *
+ * @example
+ * ```ts
+ * const key = Symbol("secret");
+ * const shared = Symbol.for("app.shared");
+ * ```
+ *
+ * @module
+ */
 
 const __symReg = new Map<string, __symbol>();
 const __symRev = new Map<__symbol, string>();
@@ -31,14 +45,63 @@ class __symbol {
   }
 }
 
+/**
+ * An object holding resources that can be synchronously released via `using`
+ * declarations.
+ *
+ * @example
+ * ```ts
+ * class Handle implements Disposable {
+ *   [Symbol.dispose](): void {
+ *     // release resource
+ *   }
+ * }
+ * ```
+ */
 interface Disposable {
+  /** Releases resources held by this object synchronously. */
   [Symbol.dispose](): void;
 }
 
+/**
+ * An object holding resources that can be asynchronously released via
+ * `await using` declarations.
+ *
+ * @example
+ * ```ts
+ * class AsyncHandle implements AsyncDisposable {
+ *   async [Symbol.asyncDispose](): Promise<void> {
+ *     // release resource asynchronously
+ *   }
+ * }
+ * ```
+ */
 interface AsyncDisposable {
+  /**
+   * Releases resources held by this object asynchronously.
+   *
+   * @returns A promise that resolves once cleanup has completed.
+   */
   [Symbol.asyncDispose](): Promise<void>;
 }
 
+/**
+ * Creates a new, unique `symbol` value.
+ *
+ * Two calls to `Symbol()` always produce distinct symbols, even when given the
+ * same description. Use `Symbol.for(key)` to look up or create shared symbols
+ * in the global symbol registry.
+ *
+ * @param description - Optional human-readable description used for debugging and `toString()`.
+ * @returns A newly allocated unique symbol.
+ *
+ * @example
+ * ```ts
+ * const s1 = Symbol("id");
+ * const s2 = Symbol("id");
+ * // s1 !== s2
+ * ```
+ */
 function Symbol(description?: string): __symbol {
   return new __symbol(description);
 }

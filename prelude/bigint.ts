@@ -1,6 +1,20 @@
-// Arbitrary-precision integers (M6.3). Compiled only into programs that
-// mention `bigint` / `BigInt` or a __bigint literal; the checker maps the
-// `bigint` type and its operators to this class.
+/**
+ * Arbitrary-precision integer (`bigint`) support and the global {@link BigInt}
+ * conversion function.
+ *
+ * The compiler maps the `bigint` primitive type, integer literals (`123n`),
+ * arithmetic/bitwise operators, `toString(radix?)`, `BigInt.asUintN`, and
+ * `BigInt.asIntN` to the runtime implementation in this module.
+ *
+ * @example
+ * ```ts
+ * const a = BigInt("9007199254740993");
+ * const b = BigInt(42);
+ * console.log((a + b).toString());
+ * ```
+ *
+ * @module
+ */
 
 /** Digits are in base 10^7 (products of two digits stay exact in `number`). */
 const __BI_BASE: number = 10000000;
@@ -465,7 +479,20 @@ function __bigintLit(s: string): __bigint {
   return new __bigint(sign, digits);
 }
 
-/** `BigInt(x)`: from an integer `number` or a decimal string. */
+/**
+ * Converts an integer `number` or decimal `string` into a `bigint` value.
+ *
+ * @param x - An integer number or an optionally signed base-10 digit string.
+ * @returns The corresponding arbitrary-precision `bigint`.
+ * @throws {RangeError} If `x` is a non-integer, `NaN`, or infinite `number`.
+ * @throws {SyntaxError} If `x` is a `string` that cannot be parsed as a decimal integer.
+ *
+ * @example
+ * ```ts
+ * const n = BigInt(100);
+ * const huge = BigInt("-123456789012345678901234567890");
+ * ```
+ */
 function BigInt(x: number | string): __bigint {
   if (typeof x === "string") {
     return __bigintLit(x);

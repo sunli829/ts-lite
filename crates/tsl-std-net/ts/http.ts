@@ -1,24 +1,67 @@
+/**
+ * HTTP/1.1 client and server networking (`tsl:http`), compatible with Node.js `http`.
+ *
+ * Backed by Hyper 1.x with support for keep-alive connections and streaming responses.
+ *
+ * @example
+ * ```ts
+ * import { createServer, get } from "tsl:http";
+ *
+ * const server = createServer((req, res) => {
+ *   res.writeHead(200, { "content-type": "text/plain" });
+ *   res.end("hello");
+ * });
+ * server.listen(0, "127.0.0.1", () => {
+ *   const addr = server.address()!;
+ *   get(`http://127.0.0.1:${addr.port}/`, (res) => {
+ *     res.setEncoding("utf8");
+ *     res.on("data", (chunk) => console.log(chunk));
+ *     res.on("end", () => server.close());
+ *   });
+ * });
+ * ```
+ *
+ * @module
+ */
+
 import * as _net from "host:tsl_std_net";
 import { EventEmitter } from "tsl:events";
 import { Buffer } from "tsl:buffer";
 import { URL } from "tsl:url";
 import { AddressInfo } from "tsl:net";
 
+/**
+ * Configuration options for an HTTP {@link Agent}.
+ */
 export interface AgentOptions {
+  /** Whether to keep sockets alive for reuse across requests (defaults to `false`). */
   keepAlive?: boolean;
+  /** Maximum number of concurrent sockets per origin (defaults to `256`). */
   maxSockets?: number;
 }
 
+/**
+ * Configuration options for creating an HTTP or HTTPS {@link Server}.
+ */
 export interface HttpServerOptions {
+  /** PEM-encoded TLS certificate chain (used for HTTPS servers). */
   cert?: string | Buffer;
+  /** PEM-encoded TLS private key (used for HTTPS servers). */
   key?: string | Buffer;
 }
 
+/** Valid scalar value type for an outgoing HTTP header. */
 export type HttpHeaderValue = string | number;
+/** Map of outgoing HTTP header names to values. */
 export type OutgoingHttpHeaders = Record<string, HttpHeaderValue>;
+/** Listener invoked by {@link Server} when an incoming HTTP request arrives. */
 export type HttpRequestListener = (req: IncomingMessage, res: ServerResponse) => void;
+/** Listener invoked by {@link ClientRequest} when an HTTP response is received. */
 export type HttpResponseListener = (res: IncomingMessage) => void;
 
+/**
+ * List of standard HTTP request methods recognized by this module.
+ */
 export const METHODS: string[] = [
   "ACL",
   "BIND",
@@ -56,6 +99,9 @@ export const METHODS: string[] = [
   "UNSUBSCRIBE",
 ];
 
+/**
+ * Map of standard HTTP status codes (as decimal strings) to their canonical reason phrases.
+ */
 export const STATUS_CODES: Record<string, string> = {
   "100": "Continue",
   "101": "Switching Protocols",
@@ -103,6 +149,7 @@ export const STATUS_CODES: Record<string, string> = {
   "505": "HTTP Version Not Supported",
 };
 
+/** @internal */
 export function _unpackMetaAndBody(packed: u8[]): { meta: any; body: Buffer } {
   const metaLen =
     i32(f64(packed[0])) |
@@ -121,6 +168,7 @@ export function _unpackMetaAndBody(packed: u8[]): { meta: any; body: Buffer } {
   return { meta: JSON.parse(metaText), body: new Buffer(bodyBytes) };
 }
 
+/** @internal */
 export function _headersArrayToRecord(pairs: any): Record<string, string> {
   const out: Record<string, string> = {};
   if (pairs === undefined || pairs === null) return out;
@@ -138,12 +186,14 @@ export function _headersArrayToRecord(pairs: any): Record<string, string> {
   return out;
 }
 
+/** @internal */
 export function _pemToString(val?: string | Buffer): string {
   if (val === undefined) return "";
   if (val instanceof Buffer) return val.toString("utf8");
   return val;
 }
 
+/** @internal */
 export function _recordToHeadersJson(hdrs: Record<string, string>): string {
   const ks = Object.keys(hdrs);
   const pairs: string[][] = [];
@@ -156,10 +206,20 @@ export function _recordToHeadersJson(hdrs: Record<string, string>): string {
   return JSON.stringify(pairs);
 }
 
+/**
+ * Manages connection persistence and reuse configuration for HTTP clients.
+ */
 export class Agent {
+  /** Whether keep-alive connection pooling is enabled. */
   keepAlive: boolean;
+  /** Maximum number of concurrent sockets allowed per origin. */
   maxSockets: number;
 
+  /**
+   * Creates a new HTTP `Agent`.
+   *
+   * @param options - Optional agent configuration.
+   */
   constructor(options?: AgentOptions) {
     this.keepAlive = options !== undefined && options.keepAlive === true;
     this.maxSockets =
@@ -168,24 +228,49 @@ export class Agent {
         : 256;
   }
 
+  /**
+   * Destroys any idle sockets managed by this agent.
+   */
   destroy(): void {}
 }
 
+/** Default global {@link Agent} instance used for HTTP client requests. */
 export const globalAgent: Agent = new Agent({ keepAlive: true });
 
+/**
+ * Readable representation of an incoming HTTP request (on a {@link Server}) or
+ * HTTP response (from a {@link ClientRequest}).
+ *
+ * Emits `"data"` (as a `Buffer`, or `string` when {@link setEncoding} is called)
+ * followed by `"end"`.
+ */
 export class IncomingMessage extends EventEmitter {
+  /** HTTP request method (e.g. `"GET"`, `"POST"`), populated on server requests. */
   method: string = "";
+  /** Request URL path and query string, populated on server requests. */
   url: string = "";
+  /** HTTP protocol version string (e.g. `"1.1"`). */
   httpVersion: string = "1.1";
+  /** Lowercased map of HTTP headers; duplicate headers are joined with `", "`. */
   headers: Record<string, string> = {};
+  /** Flat array of alternating raw header names and values as received. */
   rawHeaders: string[] = [];
+  /** HTTP response status code, populated on client responses. */
   statusCode: number = 0;
+  /** HTTP response status reason phrase, populated on client responses. */
   statusMessage: string = "";
+  /** `true` once the complete message body has been delivered. */
   complete: boolean = false;
   _encoding: string | null = null;
   _body: Buffer = Buffer.alloc(0);
   _delivered: boolean = false;
 
+  /**
+   * Sets the character encoding used to decode `"data"` event chunks into strings.
+   *
+   * @param encoding - Text encoding name (e.g. `"utf8"`).
+   * @returns This `IncomingMessage` instance for chaining.
+   */
   setEncoding(encoding: string): IncomingMessage {
     this._encoding = encoding;
     return this;
@@ -210,45 +295,109 @@ export class IncomingMessage extends EventEmitter {
   }
 }
 
+/**
+ * Writable HTTP response object passed to {@link Server} `"request"` listeners.
+ *
+ * Emits a `"finish"` event once {@link end} has been called and the final chunk
+ * has been handed to the underlying transport.
+ */
 export class ServerResponse extends EventEmitter {
+  /** HTTP status code to send when headers are flushed (defaults to `200`). */
   statusCode: number = 200;
+  /** Optional HTTP status reason phrase. */
   statusMessage: string = "";
+  /** `true` once the response status line and headers have been sent. */
   headersSent: boolean = false;
+  /** `true` once {@link end} has been called. */
   writableEnded: boolean = false;
   _reqId: i32;
   _headers: Record<string, string> = {};
 
+  /**
+   * Creates a `ServerResponse` bound to an internal host request identifier.
+   *
+   * @param reqId - Internal request handle assigned by the host HTTP engine.
+   */
   constructor(reqId: i32) {
     super();
     this._reqId = reqId;
   }
 
+  /**
+   * Sets a single outgoing response header value (case-insensitive).
+   *
+   * @param name - Header field name.
+   * @param value - Header field value.
+   * @returns This `ServerResponse` instance for chaining.
+   */
   setHeader(name: string, value: HttpHeaderValue): ServerResponse {
     this._headers[name.toLowerCase()] = String(value);
     return this;
   }
 
+  /**
+   * Retrieves the value of an outgoing response header.
+   *
+   * @param name - Header field name (case-insensitive).
+   * @returns The header value string, or `undefined` if not set.
+   */
   getHeader(name: string): string | undefined {
     return this._headers[name.toLowerCase()];
   }
 
+  /**
+   * Returns an array of lowercased names for all currently queued response headers.
+   *
+   * @returns Array of header names.
+   */
   getHeaderNames(): string[] {
     return Object.keys(this._headers);
   }
 
+  /**
+   * Returns the record of currently queued response headers.
+   *
+   * @returns Map of lowercased header names to string values.
+   */
   getHeaders(): Record<string, string> {
     return this._headers;
   }
 
+  /**
+   * Checks whether an outgoing header with the given name has been set.
+   *
+   * @param name - Header field name (case-insensitive).
+   * @returns `true` if the header is present.
+   */
   hasHeader(name: string): boolean {
     return this._headers[name.toLowerCase()] !== undefined;
   }
 
+  /**
+   * Removes an outgoing header queued for implicit sending.
+   *
+   * @param name - Header field name (case-insensitive).
+   */
   removeHeader(name: string): void {
     delete this._headers[name.toLowerCase()];
   }
 
+  /**
+   * Sets the HTTP status code and optional headers for the response.
+   *
+   * @param statusCode - Three-digit HTTP status code.
+   * @param headers - Optional map of response headers to apply.
+   * @returns This `ServerResponse` instance for chaining.
+   */
   writeHead(statusCode: number, headers?: OutgoingHttpHeaders): ServerResponse;
+  /**
+   * Sets the HTTP status code, custom status message, and optional headers for the response.
+   *
+   * @param statusCode - Three-digit HTTP status code.
+   * @param statusMessage - Custom HTTP reason phrase.
+   * @param headers - Optional map of response headers to apply.
+   * @returns This `ServerResponse` instance for chaining.
+   */
   writeHead(
     statusCode: number,
     statusMessage: string,
@@ -289,6 +438,13 @@ export class ServerResponse extends EventEmitter {
     );
   }
 
+  /**
+   * Streams a chunk of the response body, flushing headers first if not yet sent.
+   *
+   * @param chunk - Body chunk as a string or {@link Buffer}.
+   * @param encoding - Text encoding when `chunk` is a string (defaults to `"utf8"`).
+   * @returns `true` if the chunk was written, or `false` if the response already ended.
+   */
   write(chunk: string | Buffer, encoding?: string): boolean {
     if (this.writableEnded) return false;
     this._flushHeaders();
@@ -300,6 +456,16 @@ export class ServerResponse extends EventEmitter {
     return true;
   }
 
+  /**
+   * Signals that all response headers and body chunks have been sent and completes the response.
+   *
+   * Emits a `"finish"` event and invokes `cb` if supplied.
+   *
+   * @param chunk - Optional final body chunk, or completion callback.
+   * @param encoding - Text encoding for a string `chunk`, or completion callback.
+   * @param cb - Optional callback invoked once the response has finished.
+   * @returns This `ServerResponse` instance for chaining.
+   */
   end(
     chunk?: string | Buffer | (() => void),
     encoding?: string | (() => void),
@@ -337,14 +503,28 @@ export class ServerResponse extends EventEmitter {
   }
 }
 
+/**
+ * Asynchronous HTTP/1.1 server.
+ *
+ * Emits `"listening"`, `"request"` (`(req: IncomingMessage, res: ServerResponse)`),
+ * `"error"`, and `"close"` events.
+ */
 export class Server extends EventEmitter {
   _id: i32 = -1;
   _closed: boolean = false;
   _mode: string;
   _cert: string;
   _key: string;
+  /** Whether the server is currently bound and accepting incoming requests. */
   listening: boolean = false;
 
+  /**
+   * Creates a new HTTP `Server`.
+   *
+   * @param optionsOrListener - Optional {@link HttpServerOptions} or initial `"request"` listener.
+   * @param maybeListener - Optional `"request"` listener when options are provided first.
+   * @param mode - Internal transport mode (`"http1"` by default, or `"https"` for TLS subclasses).
+   */
   constructor(
     optionsOrListener?: HttpServerOptions | HttpRequestListener,
     maybeListener?: HttpRequestListener,
@@ -369,6 +549,16 @@ export class Server extends EventEmitter {
     }
   }
 
+  /**
+   * Starts listening for incoming HTTP connections on the specified port and host.
+   *
+   * Emits a `"listening"` event asynchronously once bound.
+   *
+   * @param port - TCP port to bind (`0` or omitted selects an ephemeral port).
+   * @param hostOrCb - Hostname/IP to bind (defaults to `"127.0.0.1"`), or a `"listening"` callback.
+   * @param maybeCb - Optional `"listening"` callback when a host is provided.
+   * @returns This `Server` instance for chaining.
+   */
   listen(
     port?: number,
     hostOrCb?: string | (() => void),
@@ -427,6 +617,11 @@ export class Server extends EventEmitter {
     }
   }
 
+  /**
+   * Returns the bound local address, family, and port of the server, or `null` if not listening.
+   *
+   * @returns The server's {@link AddressInfo}, or `null` when closed/unbound.
+   */
   address(): AddressInfo | null {
     if (this._id <= 0) return null;
     const info = _net.httpServerAddr(this._id);
@@ -437,6 +632,12 @@ export class Server extends EventEmitter {
     };
   }
 
+  /**
+   * Stops the server from accepting new connections and emits a `"close"` event.
+   *
+   * @param cb - Optional callback attached as a one-time `"close"` listener.
+   * @returns This `Server` instance for chaining.
+   */
   close(cb?: () => void): Server {
     if (cb !== undefined) {
       this.once("close", cb);
@@ -454,18 +655,36 @@ export class Server extends EventEmitter {
   }
 }
 
+/**
+ * Options describing an outgoing HTTP or HTTPS client request.
+ */
 export interface RequestOptions {
+  /** URL protocol scheme including trailing colon (e.g. `"http:"` or `"https:"`). */
   protocol?: string;
+  /** Target server hostname or IP address (takes precedence over {@link host}). */
   hostname?: string;
+  /** Target server hostname or IP address (fallback when {@link hostname} is omitted). */
   host?: string;
+  /** Destination TCP port (defaults to `80` for HTTP or `443` for HTTPS). */
   port?: number;
+  /** Request path and optional query string (defaults to `"/"`). */
   path?: string;
+  /** HTTP request method (defaults to `"GET"`). */
   method?: string;
+  /** Outgoing request headers. */
   headers?: OutgoingHttpHeaders;
+  /** Optional PEM-encoded CA certificate bundle for custom TLS trust. */
   ca?: string | Buffer;
+  /** Whether to verify the server TLS certificate (defaults to `true`). */
   rejectUnauthorized?: boolean;
 }
 
+/**
+ * In-progress outgoing HTTP client request created by {@link request} or {@link get}.
+ *
+ * Buffers request body chunks written via {@link write} and dispatches the request
+ * when {@link end} is called. Emits `"response"` (`(res: IncomingMessage)`) or `"error"`.
+ */
 export class ClientRequest extends EventEmitter {
   _protocol: string;
   _host: string;
@@ -478,6 +697,13 @@ export class ClientRequest extends EventEmitter {
   _rejectUnauthorized: boolean = true;
   _ended: boolean = false;
 
+  /**
+   * Creates a new `ClientRequest`.
+   *
+   * @param options - Request destination, method, headers, and TLS options.
+   * @param cb - Optional one-time `"response"` listener.
+   * @param defaultProtocol - Default URL protocol when `options.protocol` is omitted (`"http:"` by default).
+   */
   constructor(
     options: RequestOptions,
     cb?: HttpResponseListener,
@@ -521,18 +747,42 @@ export class ClientRequest extends EventEmitter {
     }
   }
 
+  /**
+   * Sets a single outgoing request header value (case-insensitive).
+   *
+   * @param name - Header field name.
+   * @param value - Header field value.
+   */
   setHeader(name: string, value: HttpHeaderValue): void {
     this._headers[name.toLowerCase()] = String(value);
   }
 
+  /**
+   * Retrieves an outgoing request header value.
+   *
+   * @param name - Header field name (case-insensitive).
+   * @returns The header value string, or `undefined` if not set.
+   */
   getHeader(name: string): string | undefined {
     return this._headers[name.toLowerCase()];
   }
 
+  /**
+   * Removes a previously set outgoing request header.
+   *
+   * @param name - Header field name (case-insensitive).
+   */
   removeHeader(name: string): void {
     delete this._headers[name.toLowerCase()];
   }
 
+  /**
+   * Appends a chunk of data to the outgoing request body.
+   *
+   * @param chunk - Body data as a string or {@link Buffer}.
+   * @param encoding - Text encoding when `chunk` is a string (defaults to `"utf8"`).
+   * @returns `true` once queued.
+   */
   write(chunk: string | Buffer, encoding?: string): boolean {
     const buf =
       chunk instanceof Buffer
@@ -542,6 +792,16 @@ export class ClientRequest extends EventEmitter {
     return true;
   }
 
+  /**
+   * Finishes building the request and transmits it to the server.
+   *
+   * Emits `"response"` with the resulting {@link IncomingMessage}, or `"error"` on failure.
+   *
+   * @param chunk - Optional final body chunk, or completion callback.
+   * @param encoding - Text encoding for a string `chunk`, or completion callback.
+   * @param cb - Optional callback invoked after the response is emitted.
+   * @returns This `ClientRequest` instance for chaining.
+   */
   end(
     chunk?: string | Buffer | (() => void),
     encoding?: string | (() => void),
@@ -600,6 +860,7 @@ export class ClientRequest extends EventEmitter {
   }
 }
 
+/** @internal */
 export function _parseRequestArgs(
   urlOrOpts: string | URL | RequestOptions,
   optsOrCb: RequestOptions | HttpResponseListener | undefined,
@@ -651,6 +912,23 @@ export function _parseRequestArgs(
   return { opts, cb };
 }
 
+/**
+ * Creates a new HTTP/1.1 {@link Server}.
+ *
+ * @param optionsOrListener - Optional {@link HttpServerOptions} or `"request"` listener.
+ * @param maybeListener - Optional `"request"` listener when options are provided first.
+ * @returns The newly created HTTP server.
+ *
+ * @example
+ * ```ts
+ * import { createServer } from "tsl:http";
+ *
+ * const server = createServer((req, res) => {
+ *   res.end(`Hello from ${req.url}`);
+ * });
+ * server.listen(8080);
+ * ```
+ */
 export function createServer(
   optionsOrListener?: HttpServerOptions | HttpRequestListener,
   maybeListener?: HttpRequestListener
@@ -658,6 +936,16 @@ export function createServer(
   return new Server(optionsOrListener, maybeListener, "http1");
 }
 
+/**
+ * Initiates an HTTP client request and returns a writable {@link ClientRequest}.
+ *
+ * Call {@link ClientRequest.end} to transmit the request.
+ *
+ * @param urlOrOpts - Target URL string, {@link URL}, or {@link RequestOptions}.
+ * @param optsOrCb - Additional {@link RequestOptions} or a one-time `"response"` listener.
+ * @param maybeCb - Optional one-time `"response"` listener when options are supplied.
+ * @returns The created `ClientRequest`.
+ */
 export function request(
   urlOrOpts: string | URL | RequestOptions,
   optsOrCb?: RequestOptions | HttpResponseListener,
@@ -667,6 +955,15 @@ export function request(
   return new ClientRequest(parsed.opts, parsed.cb, "http:");
 }
 
+/**
+ * Convenience wrapper around {@link request} that performs an HTTP `GET` request
+ * and immediately calls {@link ClientRequest.end}.
+ *
+ * @param urlOrOpts - Target URL string, {@link URL}, or {@link RequestOptions}.
+ * @param optsOrCb - Additional {@link RequestOptions} or a one-time `"response"` listener.
+ * @param maybeCb - Optional one-time `"response"` listener when options are supplied.
+ * @returns The dispatched `ClientRequest`.
+ */
 export function get(
   urlOrOpts: string | URL | RequestOptions,
   optsOrCb?: RequestOptions | HttpResponseListener,
@@ -709,4 +1006,5 @@ class HttpModule {
   }
 }
 
+/** Default export providing the `tsl:http` namespace object. */
 export default new HttpModule();

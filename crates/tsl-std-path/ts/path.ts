@@ -1,18 +1,47 @@
+/**
+ * Cross-platform file and directory path manipulation utilities (`tsl:path`).
+ *
+ * Uses host platform semantics (`win32` on Windows, `posix` elsewhere) by
+ * default, while also exposing explicit {@link posix} and {@link win32}
+ * implementations.
+ *
+ * @module
+ * @example
+ * ```ts
+ * import * as path from "tsl:path";
+ *
+ * const joined = path.join("src", "lib", "index.ts");
+ * const parsed = path.parse(joined);
+ * ```
+ */
+
 import * as _path from "host:tsl_std_path";
 
+/** Component breakdown of a file path returned by {@link parse}. */
 export interface ParsedPath {
+  /** Root of the path (e.g. `"/"` on POSIX or `"C:\\"` on Windows), or `""` for relative paths. */
   root: string;
+  /** Full directory path including root, without trailing separator (except for root itself). */
   dir: string;
+  /** File name including extension (e.g. `"index.ts"`). */
   base: string;
+  /** File extension including the leading dot (e.g. `".ts"`), or `""`. */
   ext: string;
+  /** File name without extension (e.g. `"index"`). */
   name: string;
 }
 
+/** Input component object accepted by {@link format}. */
 export interface FormatInputPathObject {
+  /** Directory path; takes precedence over `root` when both are provided. */
   dir?: string;
+  /** Root prefix used when `dir` is omitted or empty. */
   root?: string;
+  /** File name with extension; takes precedence over `name` and `ext` when provided. */
   base?: string;
+  /** File name without extension, combined with `ext` when `base` is omitted. */
   name?: string;
+  /** File extension (a leading `"."` is prepended automatically if omitted). */
   ext?: string;
 }
 
@@ -373,111 +402,267 @@ function win32ToNamespacedPath(p: string): string {
   return p;
 }
 
+/**
+ * Platform-specific path utility implementation supporting either POSIX or Windows path rules.
+ */
 export class PlatformPath {
   _win: boolean;
+  /** Platform-specific path segment separator (`"/"` on POSIX, `"\\"` on Windows). */
   sep: string;
+  /** Platform-specific path list delimiter (`":"` on POSIX, `";"` on Windows). */
   delimiter: string;
 
+  /**
+   * Creates a new `PlatformPath` instance.
+   *
+   * @param win - When `true`, uses Windows (`win32`) rules; when `false`, uses POSIX rules.
+   */
   constructor(win: boolean) {
     this._win = win;
     this.sep = win ? "\\" : "/";
     this.delimiter = win ? ";" : ":";
   }
 
+  /**
+   * Determines whether `p` is an absolute path under this platform's rules.
+   *
+   * @param p - Path string to inspect.
+   * @returns `true` if `p` is absolute, otherwise `false`.
+   */
   isAbsolute(p: string): boolean {
     return this._win ? win32IsAbsolute(p) : posixIsAbsolute(p);
   }
 
+  /**
+   * Normalizes `p`, resolving `"."` and `".."` segments and collapsing redundant separators.
+   *
+   * @param p - Path string to normalize.
+   * @returns The normalized path string, or `"."` if empty.
+   */
   normalize(p: string): string {
     return this._win ? win32Normalize(p) : posixNormalize(p);
   }
 
+  /**
+   * Joins path segments with the platform separator and normalizes the resulting path.
+   *
+   * @param paths - Path segments to join.
+   * @returns The joined and normalized path, or `"."` if empty.
+   */
   join(...paths: string[]): string {
     return this._win ? win32JoinArr(paths) : posixJoinArr(paths);
   }
 
+  /**
+   * Resolves a sequence of paths or path segments into an absolute path.
+   *
+   * @param paths - Path segments processed right-to-left until an absolute path is constructed.
+   * @returns The resolved absolute path.
+   */
   resolve(...paths: string[]): string {
     return this._win ? win32ResolveArr(paths) : posixResolveArr(paths);
   }
 
+  /**
+   * Returns the directory name of `p`, excluding trailing separators.
+   *
+   * @param p - Path string to inspect.
+   * @returns The parent directory path, or `"."` if none is present.
+   */
   dirname(p: string): string {
     return this._win ? win32Dirname(p) : posixDirname(p);
   }
 
+  /**
+   * Returns the last portion of `p`, optionally stripping a matching trailing `suffix`.
+   *
+   * @param p - Path string to inspect.
+   * @param suffix - Optional trailing suffix to remove from the base name.
+   * @returns The final path segment.
+   */
   basename(p: string, suffix?: string): string {
     return this._win ? win32Basename(p, suffix) : posixBasename(p, suffix);
   }
 
+  /**
+   * Returns the extension of `p`, from the last occurrence of `"."` in the base name to the end.
+   *
+   * @param p - Path string to inspect.
+   * @returns Extension string including the leading `"."`, or `""` if none exists.
+   */
   extname(p: string): string {
     return this._win ? win32Extname(p) : posixExtname(p);
   }
 
+  /**
+   * Parses `p` into a {@link ParsedPath} object with `root`, `dir`, `base`, `ext`, and `name`.
+   *
+   * @param p - Path string to parse.
+   * @returns Parsed path components.
+   */
   parse(p: string): ParsedPath {
     return this._win ? win32Parse(p) : posixParse(p);
   }
 
+  /**
+   * Formats a path component object back into a path string.
+   *
+   * @param obj - Component object describing the path.
+   * @returns Formatted path string.
+   */
   format(obj: FormatInputPathObject | ParsedPath): string {
     return this._win ? win32Format(obj) : posixFormat(obj);
   }
 
+  /**
+   * Computes the relative path from `from` to `to` based on the current working directory.
+   *
+   * @param from - Starting path.
+   * @param to - Target path.
+   * @returns Relative path string, or `""` if both resolve to the same location.
+   */
   relative(from: string, to: string): string {
     return this._win ? win32Relative(from, to) : posixRelative(from, to);
   }
 
+  /**
+   * On Windows, returns an equivalent namespace-prefixed path (`\\?\...` or `\\?\UNC\...`);
+   * on POSIX, returns `p` unchanged.
+   *
+   * @param p - Path string to convert.
+   * @returns Namespace-prefixed path on Windows, or `p` unchanged on POSIX.
+   */
   toNamespacedPath(p: string): string {
     return this._win ? win32ToNamespacedPath(p) : p;
   }
 }
 
+/** Explicit POSIX {@link PlatformPath} implementation (`sep = "/"`, `delimiter = ":"`). */
 export const posix: PlatformPath = new PlatformPath(false);
+/** Explicit Windows {@link PlatformPath} implementation (`sep = "\\"`, `delimiter = ";"`). */
 export const win32: PlatformPath = new PlatformPath(true);
 
 const isWin: boolean = _path.isWindows();
 const current: PlatformPath = isWin ? win32 : posix;
 
+/** Host platform path segment separator (`"\\"` on Windows, `"/"` on POSIX). */
 export const sep: string = current.sep;
+/** Host platform path list delimiter (`";"` on Windows, `":"` on POSIX). */
 export const delimiter: string = current.delimiter;
 
+/**
+ * Determines whether `p` is an absolute path using the host platform's rules.
+ *
+ * @param p - Path string to inspect.
+ * @returns `true` if `p` is absolute, otherwise `false`.
+ */
 export function isAbsolute(p: string): boolean {
   return current.isAbsolute(p);
 }
 
+/**
+ * Normalizes `p` using the host platform's rules, resolving `"."` and `".."` segments.
+ *
+ * @param p - Path string to normalize.
+ * @returns The normalized path string, or `"."` if empty.
+ */
 export function normalize(p: string): string {
   return current.normalize(p);
 }
 
+/**
+ * Joins all given path segments together using the host platform separator and normalizes the result.
+ *
+ * @param paths - Path segments to join.
+ * @returns The joined and normalized path string.
+ * @example
+ * ```ts
+ * join("a", "b", "..", "c.ts"); // "a/c.ts" (POSIX) or "a\\c.ts" (Windows)
+ * ```
+ */
 export function join(...paths: string[]): string {
   return isWin ? win32JoinArr(paths) : posixJoinArr(paths);
 }
 
+/**
+ * Resolves a sequence of paths or path segments into an absolute path using the current working directory.
+ *
+ * @param paths - Path segments to resolve right-to-left.
+ * @returns The resolved absolute path string.
+ */
 export function resolve(...paths: string[]): string {
   return isWin ? win32ResolveArr(paths) : posixResolveArr(paths);
 }
 
+/**
+ * Returns the directory name of `p`, excluding trailing path separators.
+ *
+ * @param p - Path string to inspect.
+ * @returns The parent directory path, or `"."` if none exists.
+ */
 export function dirname(p: string): string {
   return current.dirname(p);
 }
 
+/**
+ * Returns the last portion of `p`, optionally stripping a matching trailing `suffix`.
+ *
+ * @param p - Path string to inspect.
+ * @param suffix - Optional trailing suffix (e.g. file extension) to strip.
+ * @returns The final path segment.
+ */
 export function basename(p: string, suffix?: string): string {
   return current.basename(p, suffix);
 }
 
+/**
+ * Returns the extension of `p`, from the last `"."` in the base name to the end of the string.
+ *
+ * @param p - Path string to inspect.
+ * @returns The extension including the leading `"."`, or `""` if none exists.
+ */
 export function extname(p: string): string {
   return current.extname(p);
 }
 
+/**
+ * Parses `p` into its component parts (`root`, `dir`, `base`, `ext`, `name`).
+ *
+ * @param p - Path string to parse.
+ * @returns A {@link ParsedPath} object.
+ */
 export function parse(p: string): ParsedPath {
   return current.parse(p);
 }
 
+/**
+ * Returns a path string constructed from a path component object.
+ *
+ * @param obj - Component object describing the path.
+ * @returns The formatted path string.
+ */
 export function format(obj: FormatInputPathObject | ParsedPath): string {
   return current.format(obj);
 }
 
+/**
+ * Computes the relative path from `from` to `to` based on the current working directory.
+ *
+ * @param from - Starting path.
+ * @param to - Target path.
+ * @returns The relative path string, or `""` if both resolve to the same path.
+ */
 export function relative(from: string, to: string): string {
   return current.relative(from, to);
 }
 
+/**
+ * On Windows, returns an equivalent extended-length namespace-prefixed path;
+ * on POSIX, returns `p` without modification.
+ *
+ * @param p - Path string to convert.
+ * @returns Namespace-prefixed path on Windows, or `p` unchanged on POSIX.
+ */
 export function toNamespacedPath(p: string): string {
   return current.toNamespacedPath(p);
 }
@@ -490,4 +675,5 @@ class DefaultPath extends PlatformPath {
   }
 }
 
+/** Default export providing host-platform path helpers plus `.posix` and `.win32` namespaces. */
 export default new DefaultPath();

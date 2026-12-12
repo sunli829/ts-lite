@@ -1,3 +1,19 @@
+/**
+ * URL query string parsing, serialization, and percent-encoding utilities.
+ *
+ * Mirrors Node.js `querystring` for encoding and decoding `key=value&...`
+ * strings using custom or default separators.
+ *
+ * @example
+ * ```ts
+ * import { parse, stringify } from "tsl:querystring";
+ *
+ * const params = parse("foo=bar&tag=a&tag=b"); // { foo: "bar", tag: ["a", "b"] }
+ * const qs = stringify({ foo: "bar", page: 2 }); // "foo=bar&page=2"
+ * ```
+ *
+ * @module
+ */
 import * as _core from "host:tsl_std_core";
 
 function hexDigit(ch: number): number {
@@ -7,6 +23,15 @@ function hexDigit(ch: number): number {
   return -1;
 }
 
+/**
+ * Percent-encodes a string for safe inclusion in a URL query string.
+ *
+ * Leaves ASCII alphanumerics and `! ' ( ) * - . _ ~` unescaped and encodes all
+ * other UTF-8 bytes as uppercase `%XX` sequences.
+ *
+ * @param str - Input string to percent-encode.
+ * @returns The percent-encoded string.
+ */
 export function escape(str: string): string {
   const bytes = _core.strToBytes(str, "utf8");
   const hex = "0123456789ABCDEF";
@@ -35,6 +60,15 @@ export function escape(str: string): string {
   return out;
 }
 
+/**
+ * Decodes a percent-encoded query string component back into a UTF-8 string.
+ *
+ * Converts `+` characters to ASCII spaces (`0x20`) and valid `%XX` hexadecimal
+ * escapes to their corresponding bytes.
+ *
+ * @param str - Percent-encoded string to decode.
+ * @returns The decoded UTF-8 string.
+ */
 export function unescape(str: string): string {
   const bytes: u8[] = [];
   let i = 0;
@@ -64,6 +98,20 @@ export function unescape(str: string): string {
   return _core.bytesToStr(bytes, "utf8");
 }
 
+/**
+ * Parses a URL query string into a plain object mapping keys to values.
+ *
+ * Repeated keys are collected into a `string[]`; single occurrences map to a `string`.
+ *
+ * @param str - Query string to parse (without a leading `?`).
+ * @param sep - Substring separating key-value pairs. Defaults to `"&"`.
+ * @param eq - Substring separating keys and values. Defaults to `"="`.
+ * @returns An object mapping decoded parameter names to decoded string values or arrays of values.
+ * @example
+ * ```ts
+ * parse("a=1&b=2&b=3"); // { a: "1", b: ["2", "3"] }
+ * ```
+ */
 export function parse(
   str: string,
   sep?: string,
@@ -99,6 +147,22 @@ export function parse(
   return out;
 }
 
+/**
+ * Serializes an object of key-value pairs into a URL query string.
+ *
+ * String, number, and boolean values are percent-encoded; arrays emit one
+ * `key=value` pair per element; unsupported value types serialize as empty values.
+ *
+ * @param obj - Record of keys and values to serialize.
+ * @param sep - Substring used to join key-value pairs. Defaults to `"&"`.
+ * @param eq - Substring used between keys and values. Defaults to `"="`.
+ * @returns The encoded query string.
+ * @example
+ * ```ts
+ * stringify({ q: "hello world", tag: ["ts", "lite"] });
+ * // "q=hello%20world&tag=ts&tag=lite"
+ * ```
+ */
 export function stringify(
   obj: Record<string, any>,
   sep?: string,
@@ -138,9 +202,12 @@ export function stringify(
   return parts.join(separator);
 }
 
+/** Alias for {@link stringify}. */
 export const encode = stringify;
+/** Alias for {@link parse}. */
 export const decode = parse;
 
+/** Default export containing all query string utilities. */
 export default {
   parse,
   stringify,

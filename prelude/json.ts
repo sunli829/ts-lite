@@ -1,5 +1,19 @@
-// `JSON`: `parse<T>` parses straight into `T` (inferred from the expected
-// type when not written; `any` without one, as in TypeScript).
+/**
+ * Built-in {@link JSON} utility for parsing and serializing JSON text.
+ *
+ * `JSON.parse<T>` parses directly into `T` (inferred from the expected context
+ * type when omitted, or `any` otherwise). `JSON.stringify` supports custom
+ * `toJSON` methods, replacer functions or property allow-lists, and indentation
+ * formatting.
+ *
+ * @example
+ * ```ts
+ * const data = JSON.parse<{ name: string; count: number }>('{"name":"demo","count":3}');
+ * const text = JSON.stringify(data, null, 2);
+ * ```
+ *
+ * @module
+ */
 
 function __jsonRevive(key: string, val: any, reviver: (k: string, v: any) => any): any {
   if (val !== null && typeof val === "object") {
@@ -131,7 +145,24 @@ function __jsonApplyReplacer(
   return out;
 }
 
+/**
+ * Built-in namespace providing methods for parsing JSON strings and serializing
+ * values to JSON text.
+ */
 class JSON {
+  /**
+   * Parses a JSON string and constructs the value described by the text.
+   *
+   * @template T - Target type to parse into (defaults to `any`, or inferred from context).
+   * @param text - Valid JSON string to parse.
+   * @returns The parsed value typed as `T`.
+   * @throws {SyntaxError} If `text` is not valid JSON or does not match the expected structure.
+   *
+   * @example
+   * ```ts
+   * const obj = JSON.parse<{ ok: boolean }>('{"ok":true}');
+   * ```
+   */
   static parse<T = any>(text: string): T {
     return __jsonParse<T>(text);
   }
@@ -139,6 +170,25 @@ class JSON {
     const raw: any = __jsonParse<any>(text);
     return __jsonRevive("", raw, reviver);
   }
+  /**
+   * Converts a value to a JSON string, optionally replacing values or filtering
+   * object properties and inserting whitespace for readability.
+   *
+   * Objects implementing a `toJSON(key)` method are transformed before
+   * serialization.
+   *
+   * @template T - Type of the value being serialized.
+   * @param value - The value to convert to a JSON string.
+   * @param replacer - Optional function `(key, value) => any` that transforms results, or an array of property names to include.
+   * @param space - Optional number of spaces (or indentation string) used for pretty-printing.
+   * @returns JSON-formatted string representation of `value`.
+   * @throws {TypeError} If a circular object reference is encountered.
+   *
+   * @example
+   * ```ts
+   * JSON.stringify({ a: 1, b: 2 }, ["a"], 2);
+   * ```
+   */
   // Generic so that an object literal argument keeps its own type.
   static stringify<T>(
     value: T,

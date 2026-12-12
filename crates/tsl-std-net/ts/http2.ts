@@ -1,3 +1,33 @@
+/**
+ * HTTP/2 client and server networking (`tsl:http2`), compatible with Node.js `http2`.
+ *
+ * Supports cleartext HTTP/2 (`h2c`) and HTTP/2 over TLS (`h2` via ALPN),
+ * backed by Hyper 1.x, `h2`, and Rustls.
+ *
+ * @example
+ * ```ts
+ * import { createServer, connect, constants } from "tsl:http2";
+ *
+ * const server = createServer((stream, headers) => {
+ *   stream.respond({ [constants.HTTP2_HEADER_STATUS]: 200 });
+ *   stream.end("hello h2");
+ * });
+ * server.listen(0, "127.0.0.1", () => {
+ *   const addr = server.address()!;
+ *   const client = connect(`http://127.0.0.1:${addr.port}`);
+ *   const req = client.request({ ":path": "/" });
+ *   req.setEncoding("utf8");
+ *   req.on("data", (chunk) => console.log(chunk));
+ *   req.on("end", () => {
+ *     client.close();
+ *     server.close();
+ *   });
+ * });
+ * ```
+ *
+ * @module
+ */
+
 import * as _net from "host:tsl_std_net";
 import { EventEmitter } from "tsl:events";
 import { Buffer } from "tsl:buffer";
@@ -10,43 +40,82 @@ import {
   _unpackMetaAndBody,
 } from "tsl:http";
 
+/**
+ * TLS options for creating an HTTP/2 server.
+ */
 export interface Http2ServerOptions {
+  /** PEM-encoded TLS certificate chain (required for {@link createSecureServer}). */
   cert?: string | Buffer;
+  /** PEM-encoded TLS private key (required for {@link createSecureServer}). */
   key?: string | Buffer;
 }
 
+/**
+ * TLS options for establishing a client HTTP/2 session via {@link connect}.
+ */
 export interface Http2ConnectOptions {
+  /** Optional PEM-encoded CA certificate bundle for custom TLS trust. */
   ca?: string | Buffer;
+  /** Whether to verify the server TLS certificate (defaults to `true`). */
   rejectUnauthorized?: boolean;
 }
 
+/**
+ * Per-stream options for {@link ClientHttp2Session.request} and {@link ServerHttp2Stream.respond}.
+ */
 export interface Http2StreamOptions {
+  /** When `true`, immediately ends the writable side of the stream after sending headers. */
   endStream?: boolean;
 }
 
+/** Listener invoked by {@link Http2Server} when a new client stream arrives. */
 export type Http2StreamListener = (stream: ServerHttp2Stream, headers: any) => void;
+/** Listener invoked by {@link ClientHttp2Session} once the HTTP/2 connection is established. */
 export type Http2ConnectListener = (session: ClientHttp2Session) => void;
 
+/**
+ * Standard HTTP/2 header names, nghttp2 error codes, and common HTTP status codes.
+ */
 export interface Http2Constants {
+  /** Pseudo-header name `":status"`. */
   HTTP2_HEADER_STATUS: string;
+  /** Pseudo-header name `":method"`. */
   HTTP2_HEADER_METHOD: string;
+  /** Pseudo-header name `":authority"`. */
   HTTP2_HEADER_AUTHORITY: string;
+  /** Pseudo-header name `":scheme"`. */
   HTTP2_HEADER_SCHEME: string;
+  /** Pseudo-header name `":path"`. */
   HTTP2_HEADER_PATH: string;
+  /** Header name `"content-type"`. */
   HTTP2_HEADER_CONTENT_TYPE: string;
+  /** Header name `"content-length"`. */
   HTTP2_HEADER_CONTENT_LENGTH: string;
+  /** HTTP/2 error code `0` (`NO_ERROR`). */
   NGHTTP2_NO_ERROR: number;
+  /** HTTP/2 error code `1` (`PROTOCOL_ERROR`). */
   NGHTTP2_PROTOCOL_ERROR: number;
+  /** HTTP/2 error code `2` (`INTERNAL_ERROR`). */
   NGHTTP2_INTERNAL_ERROR: number;
+  /** HTTP/2 error code `8` (`CANCEL`). */
   NGHTTP2_CANCEL: number;
+  /** HTTP status code `200` (`OK`). */
   HTTP_STATUS_OK: number;
+  /** HTTP status code `201` (`Created`). */
   HTTP_STATUS_CREATED: number;
+  /** HTTP status code `204` (`No Content`). */
   HTTP_STATUS_NO_CONTENT: number;
+  /** HTTP status code `400` (`Bad Request`). */
   HTTP_STATUS_BAD_REQUEST: number;
+  /** HTTP status code `404` (`Not Found`). */
   HTTP_STATUS_NOT_FOUND: number;
+  /** HTTP status code `500` (`Internal Server Error`). */
   HTTP_STATUS_INTERNAL_SERVER_ERROR: number;
 }
 
+/**
+ * Standard HTTP/2 header names, error codes, and HTTP status code constants.
+ */
 export const constants: Http2Constants = {
   HTTP2_HEADER_STATUS: ":status",
   HTTP2_HEADER_METHOD: ":method",
@@ -67,20 +136,40 @@ export const constants: Http2Constants = {
   HTTP_STATUS_INTERNAL_SERVER_ERROR: 500,
 };
 
+/**
+ * Bidirectional server-side HTTP/2 stream passed to {@link Http2Server} `"stream"` listeners.
+ *
+ * Emits `"data"` and `"end"` for the incoming request body, and `"finish"` and `"close"`
+ * once the response has been completed.
+ */
 export class ServerHttp2Stream extends EventEmitter {
   _reqId: i32;
+  /** Whether response headers have already been sent via {@link respond}. */
   headersSent: boolean = false;
+  /** Whether the stream has been closed. */
   closed: boolean = false;
+  /** Whether the stream has been destroyed. */
   destroyed: boolean = false;
   _encoding: string | null = null;
   _body: Buffer = Buffer.alloc(0);
   _delivered: boolean = false;
 
+  /**
+   * Creates a server HTTP/2 stream bound to an internal host request identifier.
+   *
+   * @param reqId - Internal request handle assigned by the host HTTP/2 engine.
+   */
   constructor(reqId: i32) {
     super();
     this._reqId = reqId;
   }
 
+  /**
+   * Sets the character encoding used to decode incoming `"data"` chunks into strings.
+   *
+   * @param encoding - Text encoding name (e.g. `"utf8"`).
+   * @returns This stream instance for chaining.
+   */
   setEncoding(encoding: string): ServerHttp2Stream {
     this._encoding = encoding;
     return this;
@@ -103,6 +192,15 @@ export class ServerHttp2Stream extends EventEmitter {
     });
   }
 
+  /**
+   * Sends the initial HTTP/2 response headers for this stream.
+   *
+   * Uses `":status"` (defaulting to `200`) for the response status code and ignores
+   * any other pseudo-headers.
+   *
+   * @param headers - Optional map of response headers including `":status"`.
+   * @param options - Optional stream options (set `endStream: true` to close immediately without a body).
+   */
   respond(headers?: OutgoingHttpHeaders, options?: Http2StreamOptions): void {
     if (this.headersSent) return;
     this.headersSent = true;
@@ -126,6 +224,14 @@ export class ServerHttp2Stream extends EventEmitter {
     }
   }
 
+  /**
+   * Writes a response body chunk to the stream, implicitly sending a `200` status
+   * header if {@link respond} has not been called yet.
+   *
+   * @param chunk - Body chunk as a string or {@link Buffer}.
+   * @param encoding - Text encoding when `chunk` is a string (defaults to `"utf8"`).
+   * @returns `true` if written, or `false` if the stream is already closed.
+   */
   write(chunk: string | Buffer, encoding?: string): boolean {
     if (this.closed) return false;
     if (!this.headersSent) {
@@ -139,6 +245,16 @@ export class ServerHttp2Stream extends EventEmitter {
     return true;
   }
 
+  /**
+   * Ends the response stream, optionally writing a final body chunk.
+   *
+   * Emits `"finish"` and `"close"` events and invokes `cb` if provided.
+   *
+   * @param chunk - Optional final body chunk, or completion callback.
+   * @param encoding - Text encoding for a string `chunk`, or completion callback.
+   * @param cb - Optional callback invoked once the stream finishes.
+   * @returns This stream instance for chaining.
+   */
   end(
     chunk?: string | Buffer | (() => void),
     encoding?: string | (() => void),
@@ -176,6 +292,9 @@ export class ServerHttp2Stream extends EventEmitter {
     return this;
   }
 
+  /**
+   * Closes the stream if it has not already been closed.
+   */
   close(): void {
     if (!this.closed) {
       this.end();
@@ -183,14 +302,28 @@ export class ServerHttp2Stream extends EventEmitter {
   }
 }
 
+/**
+ * Asynchronous HTTP/2 server supporting cleartext (`h2c`) or TLS (`h2`) modes.
+ *
+ * Emits `"listening"`, `"stream"` (`(stream: ServerHttp2Stream, headers: any)`),
+ * `"error"`, and `"close"` events.
+ */
 export class Http2Server extends EventEmitter {
   _id: i32 = -1;
   _closed: boolean = false;
   _mode: string;
   _cert: string;
   _key: string;
+  /** Whether the server is currently bound and accepting incoming streams. */
   listening: boolean = false;
 
+  /**
+   * Creates a new `Http2Server`.
+   *
+   * @param mode - Transport mode (`"h2c"` for cleartext or `"h2"` for TLS).
+   * @param options - Optional {@link Http2ServerOptions} or initial `"stream"` listener.
+   * @param onStreamListener - Optional `"stream"` listener when options are provided first.
+   */
   constructor(
     mode: string,
     options?: Http2ServerOptions | Http2StreamListener,
@@ -215,6 +348,16 @@ export class Http2Server extends EventEmitter {
     }
   }
 
+  /**
+   * Binds the server and begins accepting HTTP/2 connections.
+   *
+   * Emits a `"listening"` event asynchronously once bound.
+   *
+   * @param port - TCP port to bind (`0` or omitted assigns an ephemeral port).
+   * @param hostOrCb - Hostname/IP to bind (defaults to `"127.0.0.1"`), or a `"listening"` callback.
+   * @param maybeCb - Optional `"listening"` callback when a host is provided.
+   * @returns This server instance for chaining.
+   */
   listen(
     port?: number,
     hostOrCb?: string | (() => void),
@@ -271,6 +414,11 @@ export class Http2Server extends EventEmitter {
     }
   }
 
+  /**
+   * Returns the bound local address, family, and port of the server, or `null` if not listening.
+   *
+   * @returns The server's {@link AddressInfo}, or `null` when closed/unbound.
+   */
   address(): AddressInfo | null {
     if (this._id <= 0) return null;
     const info = _net.httpServerAddr(this._id);
@@ -281,6 +429,12 @@ export class Http2Server extends EventEmitter {
     };
   }
 
+  /**
+   * Stops the server from accepting new connections and emits a `"close"` event.
+   *
+   * @param cb - Optional callback attached as a one-time `"close"` listener.
+   * @returns This server instance for chaining.
+   */
   close(cb?: () => void): Http2Server {
     if (cb !== undefined) {
       this.once("close", cb);
@@ -298,6 +452,12 @@ export class Http2Server extends EventEmitter {
   }
 }
 
+/**
+ * Client-side HTTP/2 request/response stream returned by {@link ClientHttp2Session.request}.
+ *
+ * Emits `"response"` (with response headers including `":status"`), `"data"`,
+ * `"end"`, `"close"`, and `"error"` events.
+ */
 export class ClientHttp2Stream extends EventEmitter {
   _session: ClientHttp2Session;
   _method: string;
@@ -306,8 +466,18 @@ export class ClientHttp2Stream extends EventEmitter {
   _bodyChunks: Buffer[] = [];
   _encoding: string | null = null;
   _ended: boolean = false;
+  /** Whether the stream has completed and closed. */
   closed: boolean = false;
 
+  /**
+   * Creates a client HTTP/2 stream associated with `session`.
+   *
+   * @param session - Parent {@link ClientHttp2Session}.
+   * @param method - HTTP request method (e.g. `"GET"`, `"POST"`).
+   * @param path - Request path and query string.
+   * @param headers - Lowercased outgoing request headers.
+   * @param endStream - When `true`, automatically calls {@link end} on the next microtask.
+   */
   constructor(
     session: ClientHttp2Session,
     method: string,
@@ -329,11 +499,24 @@ export class ClientHttp2Stream extends EventEmitter {
     }
   }
 
+  /**
+   * Sets the character encoding used to decode incoming `"data"` chunks into strings.
+   *
+   * @param encoding - Text encoding name (e.g. `"utf8"`).
+   * @returns This stream instance for chaining.
+   */
   setEncoding(encoding: string): ClientHttp2Stream {
     this._encoding = encoding;
     return this;
   }
 
+  /**
+   * Appends a chunk of data to the outgoing request body.
+   *
+   * @param chunk - Body chunk as a string or {@link Buffer}.
+   * @param encoding - Text encoding when `chunk` is a string (defaults to `"utf8"`).
+   * @returns `true` if buffered, or `false` if {@link end} was already called.
+   */
   write(chunk: string | Buffer, encoding?: string): boolean {
     if (this._ended) return false;
     const buf =
@@ -344,6 +527,14 @@ export class ClientHttp2Stream extends EventEmitter {
     return true;
   }
 
+  /**
+   * Finishes the outgoing request body and dispatches the HTTP/2 request over the session.
+   *
+   * @param chunk - Optional final body chunk, or completion callback.
+   * @param encoding - Text encoding for a string `chunk`, or completion callback.
+   * @param cb - Optional callback invoked once the response completes.
+   * @returns This stream instance for chaining.
+   */
   end(
     chunk?: string | Buffer | (() => void),
     encoding?: string | (() => void),
@@ -412,16 +603,31 @@ export class ClientHttp2Stream extends EventEmitter {
   }
 }
 
+/**
+ * Multiplexed HTTP/2 client session connected to a remote authority.
+ *
+ * Emits `"connect"` (`(session: ClientHttp2Session)`), `"error"`, and `"close"` events.
+ */
 export class ClientHttp2Session extends EventEmitter {
   _url: string;
   _ca: string;
   _rejectUnauthorized: boolean;
   _connectPromise: Promise<i32>;
   _id: i32 = -1;
+  /** Negotiated TLS ALPN protocol (e.g. `"h2"`), or `""` for cleartext connections. */
   alpnProtocol: string = "";
+  /** Whether the session has been closed. */
   closed: boolean = false;
+  /** Whether the session has been destroyed. */
   destroyed: boolean = false;
 
+  /**
+   * Establishes a new `ClientHttp2Session` to `authority`.
+   *
+   * @param authority - Remote HTTP/2 origin URL (e.g. `"https://127.0.0.1:8443"` or `"http://127.0.0.1:8080"`).
+   * @param options - Optional TLS configuration.
+   * @param listener - Optional one-time `"connect"` listener.
+   */
   constructor(
     authority: string,
     options?: Http2ConnectOptions,
@@ -461,6 +667,17 @@ export class ClientHttp2Session extends EventEmitter {
     return sid;
   }
 
+  /**
+   * Opens a new HTTP/2 request stream on this session.
+   *
+   * Reads `":method"` (default `"GET"`) and `":path"` (default `"/"`) from `headers`.
+   * Automatically sets `endStream` to `true` for `GET`, `HEAD`, and `DELETE` requests
+   * unless overridden in `options`.
+   *
+   * @param headers - Request pseudo-headers and regular headers.
+   * @param options - Optional stream configuration.
+   * @returns The newly created {@link ClientHttp2Stream}.
+   */
   request(
     headers?: OutgoingHttpHeaders,
     options?: Http2StreamOptions
@@ -489,6 +706,11 @@ export class ClientHttp2Session extends EventEmitter {
     return new ClientHttp2Stream(this, method, path, rec, endStream);
   }
 
+  /**
+   * Closes the HTTP/2 session and releases its underlying connection.
+   *
+   * @param cb - Optional callback attached as a one-time `"close"` listener.
+   */
   close(cb?: () => void): void {
     if (cb !== undefined) {
       this.once("close", cb);
@@ -504,11 +726,21 @@ export class ClientHttp2Session extends EventEmitter {
     this.emit("close");
   }
 
+  /**
+   * Immediately terminates the HTTP/2 session (alias for {@link close}).
+   */
   destroy(): void {
     this.close();
   }
 }
 
+/**
+ * Creates a cleartext HTTP/2 (`h2c`) {@link Http2Server}.
+ *
+ * @param options - Optional {@link Http2ServerOptions} or `"stream"` listener.
+ * @param onStreamListener - Optional `"stream"` listener when options are provided first.
+ * @returns The newly created cleartext HTTP/2 server.
+ */
 export function createServer(
   options?: Http2ServerOptions | Http2StreamListener,
   onStreamListener?: Http2StreamListener
@@ -516,6 +748,13 @@ export function createServer(
   return new Http2Server("h2c", options, onStreamListener);
 }
 
+/**
+ * Creates a TLS-encrypted HTTP/2 (`h2` ALPN) {@link Http2Server}.
+ *
+ * @param options - TLS options containing PEM-encoded `cert` and `key`.
+ * @param onStreamListener - Optional `"stream"` listener.
+ * @returns The newly created secure HTTP/2 server.
+ */
 export function createSecureServer(
   options: Http2ServerOptions,
   onStreamListener?: Http2StreamListener
@@ -523,6 +762,14 @@ export function createSecureServer(
   return new Http2Server("h2", options, onStreamListener);
 }
 
+/**
+ * Connects to a remote HTTP/2 server and returns a {@link ClientHttp2Session}.
+ *
+ * @param authority - Remote HTTP/2 origin URL (e.g. `"https://127.0.0.1:8443"`).
+ * @param optionsOrListener - Optional {@link Http2ConnectOptions} or a `"connect"` listener.
+ * @param maybeListener - Optional `"connect"` listener when options are provided.
+ * @returns The newly created `ClientHttp2Session`.
+ */
 export function connect(
   authority: string,
   optionsOrListener?: Http2ConnectOptions | Http2ConnectListener,
@@ -567,4 +814,5 @@ class Http2Module {
   }
 }
 
+/** Default export providing the `tsl:http2` namespace object. */
 export default new Http2Module();

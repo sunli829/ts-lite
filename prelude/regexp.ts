@@ -1,11 +1,19 @@
-// Regular expressions (C6b), compiled only into programs that use them.
-// Matching is done by the runtime (`tsl_runtime::regex`, the `regress`
-// engine); this file keeps `lastIndex` and builds the results.
-//
-// A match result is a real array of `string | undefined` (groups that did
-// not participate are `undefined`), typed `RegExpExecArray` /
-// `RegExpMatchArray`; its `index`, `input` and `groups` are a
-// `__MatchInfo` kept in the array's extra reference.
+/**
+ * Built-in {@link RegExp} class for ECMAScript regular expression matching,
+ * search, replacement, and splitting.
+ *
+ * Pattern compilation and execution are backed by the native regex engine;
+ * this module maintains {@link RegExp.lastIndex}, flag accessors, capture
+ * groups, and match index arrays.
+ *
+ * @example
+ * ```ts
+ * const re = new RegExp("(\\w+)=(\\d+)", "g");
+ * const match = re.exec("a=1 b=2");
+ * ```
+ *
+ * @module
+ */
 
 /** What a match array has besides its elements. */
 class __MatchInfo {
@@ -75,14 +83,35 @@ function __regexAdvance(s: string, i: number, unicode: boolean): number {
   return i + 1;
 }
 
+/**
+ * Compiled ECMAScript regular expression supporting standard flags (`d`, `g`,
+ * `i`, `m`, `s`, `u`, `v`, `y`), named capture groups, and match indices.
+ *
+ * @example
+ * ```ts
+ * const digits = /\d+/g;
+ * console.log(digits.test("item 42")); // true
+ * ```
+ */
 class RegExp {
+  /** Escaped pattern source string (or `"(?:)"` for an empty pattern). */
   readonly source: string;
+  /** Canonical alphabetically sorted string of enabled flag characters. */
   readonly flags: string;
+  /** Zero-based index at which to start the next match when {@link global} or {@link sticky} is set. */
   lastIndex: number = 0;
   #re: number;
   #names: string[];
   #named: boolean;
 
+  /**
+   * Compiles a regular expression from a pattern string or clones an existing
+   * `RegExp`.
+   *
+   * @param pattern - Regular expression pattern text or an existing `RegExp` to copy.
+   * @param flags - Optional flag characters (`d`, `g`, `i`, `m`, `s`, `u`, `v`, `y`). Overrides `pattern.flags` when cloning a `RegExp`.
+   * @throws {SyntaxError} If the pattern or flags are invalid.
+   */
   constructor(pattern: string | RegExp, flags?: string) {
     const text = pattern instanceof RegExp ? pattern.#pattern() : pattern;
     const f = flags !== undefined ? flags : pattern instanceof RegExp ? pattern.flags : "";
@@ -98,35 +127,93 @@ class RegExp {
     return this.source === "(?:)" ? "" : this.source;
   }
 
+  /**
+   * Whether the global (`g`) flag is set.
+   *
+   * @returns `true` if matching finds all occurrences and advances {@link lastIndex}.
+   */
   get global(): boolean {
     return this.flags.includes("g");
   }
+  /**
+   * Whether the case-insensitive (`i`) flag is set.
+   *
+   * @returns `true` if matching ignores letter case.
+   */
   get ignoreCase(): boolean {
     return this.flags.includes("i");
   }
+  /**
+   * Whether the multiline (`m`) flag is set.
+   *
+   * @returns `true` if `^` and `$` match line boundaries in addition to input boundaries.
+   */
   get multiline(): boolean {
     return this.flags.includes("m");
   }
+  /**
+   * Whether the sticky (`y`) flag is set.
+   *
+   * @returns `true` if matching is anchored strictly at {@link lastIndex}.
+   */
   get sticky(): boolean {
     return this.flags.includes("y");
   }
+  /**
+   * Whether the Unicode (`u`) flag is set.
+   *
+   * @returns `true` if Unicode code-point matching semantics are enabled.
+   */
   get unicode(): boolean {
     return this.flags.includes("u");
   }
+  /**
+   * Whether the Unicode sets (`v`) flag is set.
+   *
+   * @returns `true` if extended Unicode character class set operations are enabled.
+   */
   get unicodeSets(): boolean {
     return this.flags.includes("v");
   }
+  /**
+   * Whether the dotAll (`s`) flag is set.
+   *
+   * @returns `true` if `.` matches line terminator characters.
+   */
   get dotAll(): boolean {
     return this.flags.includes("s");
   }
+  /**
+   * Whether the match indices (`d`) flag is set.
+   *
+   * @returns `true` if {@link exec} populates start/end index spans on the result.
+   */
   get hasIndices(): boolean {
     return this.flags.includes("d");
   }
 
+  /**
+   * Tests whether this regular expression matches anywhere in `s`.
+   *
+   * Updates {@link lastIndex} when {@link global} or {@link sticky} is enabled.
+   *
+   * @param s - Input string to test.
+   * @returns `true` if a match is found; otherwise `false`.
+   */
   test(s: string): boolean {
     return this.#find(s) !== null;
   }
 
+  /**
+   * Executes a search for a match in `s` and returns detailed match results.
+   *
+   * Updates {@link lastIndex} when {@link global} or {@link sticky} is enabled.
+   * Unmatched capturing groups appear as `undefined` entries in the returned
+   * array.
+   *
+   * @param s - Input string to search.
+   * @returns A `RegExpExecArray` containing the full match, capture groups, `index`, `input`, and optional `groups`/`indices`, or `null` if no match was found.
+   */
   exec(s: string): RegExpExecArray | null {
     const r = this.#find(s);
     if (r === null) {
@@ -172,6 +259,11 @@ class RegExp {
     return __toExecArray(parts, new __MatchInfo(r[0], s, groups, indices));
   }
 
+  /**
+   * Formats this regular expression in literal notation (`"/" + source + "/" + flags`).
+   *
+   * @returns String representation of the regular expression.
+   */
   toString(): string {
     return "/" + this.source + "/" + this.flags;
   }

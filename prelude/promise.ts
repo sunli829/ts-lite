@@ -1,4 +1,16 @@
-// Promises and the microtask queue (M6.1).
+/**
+ * Built-in {@link Promise} implementation and settled-result types
+ * ({@link PromiseFulfilledResult}, {@link PromiseRejectedResult},
+ * {@link PromiseSettledResult}), backed by the runtime microtask queue.
+ *
+ * @example
+ * ```ts
+ * const p = Promise.resolve(21).then((x) => x * 2);
+ * const value = await p; // 42
+ * ```
+ *
+ * @module
+ */
 
 /** Callbacks of settled promises waiting to run (the microtask queue). */
 let __microtasks: (() => void)[] = [];
@@ -24,15 +36,39 @@ export function __runMicrotasks(): void {
 }
 
 /**
- * A value available later. Besides the standard API, `fulfill` / `fail`
- * settle a promise directly.
+ * Represents the eventual completion (or failure) of an asynchronous operation
+ * and its resulting value.
+ *
+ * In addition to the standard ECMAScript `Promise` API, ts-lite exposes
+ * {@link fulfill}, {@link fail}, {@link onSettled}, {@link isSettled}, and
+ * {@link unwrap} for direct settlement and host integration.
+ *
+ * @template T - Type of the fulfilled value.
+ *
+ * @example
+ * ```ts
+ * const p = new Promise<number>((resolve) => {
+ *   resolve(42);
+ * });
+ * ```
  */
 class Promise<T> {
   /** 0: pending, 1: fulfilled, 2: rejected. */
   private state: i32 = 0;
+  /** The fulfilled value once settled (uninitialized while pending or rejected). */
   value!: T;
   private reason: Error | null = null;
   private reactions: (() => void)[] = [];
+  /**
+   * Creates a new `Promise`.
+   *
+   * If `executor` is provided, it runs synchronously with `resolve` and
+   * `reject` callbacks; any synchronous error thrown by `executor` rejects the
+   * promise. When omitted, the promise starts pending and can be settled via
+   * {@link fulfill} or {@link fail}.
+   *
+   * @param executor - Optional executor function receiving `resolve` and `reject` callbacks.
+   */
   constructor(executor?: (resolve: (value: T) => void, reject: (reason: Error) => void) => void) {
     if (executor) {
       try {
@@ -45,7 +81,12 @@ class Promise<T> {
       }
     }
   }
-  /** Fulfills the promise (if it is still pending). */
+  /**
+   * Transitions the promise to the fulfilled state with `value` if it is still
+   * pending. Subsequent calls after settlement are ignored.
+   *
+   * @param value - Value with which to fulfill the promise.
+   */
   fulfill(value: T): void {
     if (this.state !== 0) {
       return;
@@ -54,7 +95,12 @@ class Promise<T> {
     this.state = 1;
     this.settle();
   }
-  /** Rejects the promise (if it is still pending). */
+  /**
+   * Transitions the promise to the rejected state with `reason` if it is still
+   * pending. Subsequent calls after settlement are ignored.
+   *
+   * @param reason - Error describing why the promise was rejected.
+   */
   fail(reason: Error): void {
     if (this.state !== 0) {
       return;
@@ -69,7 +115,12 @@ class Promise<T> {
     }
     this.reactions = [];
   }
-  /** Runs `f` (as a microtask) once the promise is settled. */
+  /**
+   * Registers a callback to be queued as a microtask once the promise settles.
+   * If the promise is already settled, `f` is queued immediately.
+   *
+   * @param f - Reaction callback to invoke after settlement.
+   */
   onSettled(f: () => void): void {
     if (this.state === 0) {
       this.reactions.push(f);
@@ -77,16 +128,39 @@ class Promise<T> {
       __queueMicrotask(f);
     }
   }
+  /**
+   * Reports whether the promise has already been fulfilled or rejected.
+   *
+   * @returns `true` if settled; `false` if still pending.
+   */
   isSettled(): boolean {
     return this.state !== 0;
   }
-  /** The value; throws the reason if the promise was rejected. */
+  /**
+   * Returns the fulfilled value synchronously, or throws the rejection reason
+   * if the promise was rejected.
+   *
+   * @returns The fulfilled value.
+   * @throws {Error} The rejection reason if this promise is rejected.
+   */
   unwrap(): T {
     if (this.state === 2) {
       throw this.reason!;
     }
     return this.value;
   }
+  /**
+   * Attaches a fulfillment callback and returns a new promise resolved with the
+   * callback's return value.
+   *
+   * If this promise is rejected, the returned promise rejects with the same
+   * reason without invoking `f`. If `f` throws, the returned promise rejects
+   * with the thrown error.
+   *
+   * @template U - Type returned by the fulfillment handler.
+   * @param f - Callback invoked with the fulfilled value.
+   * @returns A new `Promise<U>` reflecting the outcome of `f`.
+   */
   then<U>(f: (value: T) => U): Promise<U> {
     const p = new Promise<U>();
     this.onSettled((): void => {
@@ -124,6 +198,16 @@ class Promise<T> {
     });
     return p;
   }
+  /**
+   * Attaches a rejection handler and returns a new promise that recovers with
+   * the handler's return value.
+   *
+   * If this promise is fulfilled, the returned promise fulfills with the same
+   * value without invoking `f`.
+   *
+   * @param f - Callback invoked with the rejection error.
+   * @returns A new `Promise<T>` resolved with either the original value or the recovery value.
+   */
   catch(f: (reason: Error) => T): Promise<T> {
     const p = new Promise<T>();
     this.onSettled((): void => {
@@ -139,6 +223,16 @@ class Promise<T> {
     });
     return p;
   }
+  /**
+   * Schedules a cleanup callback to run once the promise settles, regardless of
+   * whether it fulfilled or rejected.
+   *
+   * The returned promise preserves the original fulfillment value or rejection
+   * reason unless `f` throws, in which case it rejects with the thrown error.
+   *
+   * @param f - Callback invoked upon settlement.
+   * @returns A new `Promise<T>` mirroring this promise's settlement.
+   */
   finally(f: () => void): Promise<T> {
     const p = new Promise<T>();
     this.onSettled((): void => {
@@ -156,7 +250,19 @@ class Promise<T> {
     });
     return p;
   }
+  /**
+   * Creates an already-fulfilled `Promise<void>`.
+   *
+   * @returns A fulfilled promise resolving to `undefined`.
+   */
   static resolve(): Promise<void>;
+  /**
+   * Creates a `Promise` already fulfilled with `value`.
+   *
+   * @template T - Type of the fulfilled value.
+   * @param value - Value to wrap in a fulfilled promise.
+   * @returns A fulfilled `Promise<T>`.
+   */
   static resolve<T>(value: T): Promise<T>;
   static resolve<T = undefined>(value?: T): Promise<T> {
     const p = new Promise<T>();
@@ -167,6 +273,13 @@ class Promise<T> {
     }
     return p;
   }
+  /**
+   * Creates a `Promise` already rejected with `reason`.
+   *
+   * @template T - Phantom fulfillment type of the rejected promise.
+   * @param reason - Error describing why the promise is rejected.
+   * @returns A rejected `Promise<T>`.
+   */
   static reject<T>(reason: Error): Promise<T> {
     const p = new Promise<T>();
     p.fail(reason);
@@ -184,7 +297,15 @@ class Promise<T> {
     });
     return p;
   }
-  /** Fulfills with all values (in order) or rejects with the first reason. */
+  /**
+   * Returns a promise that fulfills with an array of all fulfilled values in
+   * input order once every promise in `ps` fulfills, or rejects immediately
+   * with the first rejection reason.
+   *
+   * @template T - Fulfillment type of the input promises.
+   * @param ps - Array of promises to await.
+   * @returns A promise resolving to an array of all fulfilled values.
+   */
   static all<T>(ps: Promise<T>[]): Promise<T[]> {
     const p = new Promise<T[]>();
     let left = ps.length;
@@ -212,7 +333,14 @@ class Promise<T> {
     }
     return p;
   }
-  /** Settles like the first of `ps` to settle. */
+  /**
+   * Returns a promise that settles (fulfills or rejects) with the outcome of
+   * the first promise in `ps` to settle.
+   *
+   * @template T - Fulfillment type of the input promises.
+   * @param ps - Array of promises to race.
+   * @returns A promise adopting the settlement of the first settled input promise.
+   */
   static race<T>(ps: Promise<T>[]): Promise<T> {
     const p = new Promise<T>();
     for (const q of ps) {
@@ -226,7 +354,15 @@ class Promise<T> {
     }
     return p;
   }
-  /** Fulfills with the first value; rejects with an `AggregateError` if all reject. */
+  /**
+   * Returns a promise that fulfills as soon as any promise in `ps` fulfills,
+   * or rejects with an {@link AggregateError} containing all rejection reasons
+   * (in input order) if every promise rejects or `ps` is empty.
+   *
+   * @template T - Fulfillment type of the input promises.
+   * @param ps - Array of promises to await.
+   * @returns A promise resolving to the first fulfilled value.
+   */
   static any<T>(ps: Promise<T>[]): Promise<T> {
     const p = new Promise<T>();
     let left = ps.length;
@@ -254,7 +390,15 @@ class Promise<T> {
     }
     return p;
   }
-  /** Fulfills, once all of `ps` have settled, with their outcomes. */
+  /**
+   * Returns a promise that always fulfills once every promise in `ps` has
+   * settled, resolving to an array of {@link PromiseSettledResult} objects in
+   * input order describing each promise's outcome.
+   *
+   * @template T - Fulfillment type of the input promises.
+   * @param ps - Array of promises to observe.
+   * @returns A promise resolving to the settled result of every input promise.
+   */
   static allSettled<T>(ps: Promise<T>[]): Promise<PromiseSettledResult<T>[]> {
     const p = new Promise<PromiseSettledResult<T>[]>();
     const slots: (PromiseSettledResult<T> | null)[] = [];
@@ -311,17 +455,32 @@ function __promise_outcome<T>(p: Promise<T>): Promise<PromiseSettledResult<T>> {
   return out;
 }
 
-/** A fulfilled outcome of `Promise.allSettled`. */
+/**
+ * Fulfilled outcome entry returned by {@link Promise.allSettled}.
+ *
+ * @template T - Type of the fulfilled value.
+ */
 interface PromiseFulfilledResult<T> {
+  /** Discriminant indicating the promise fulfilled. */
   status: "fulfilled";
+  /** The value with which the promise fulfilled. */
   value: T;
 }
 
-/** A rejected outcome of `Promise.allSettled`. */
+/**
+ * Rejected outcome entry returned by {@link Promise.allSettled}.
+ */
 interface PromiseRejectedResult {
+  /** Discriminant indicating the promise rejected. */
   status: "rejected";
+  /** The error with which the promise rejected. */
   reason: Error;
 }
 
-/** Discriminated union outcome of `Promise.allSettled`. */
+/**
+ * Discriminated union describing the settled outcome of an individual promise
+ * in {@link Promise.allSettled}.
+ *
+ * @template T - Type of the fulfilled value.
+ */
 type PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult;
