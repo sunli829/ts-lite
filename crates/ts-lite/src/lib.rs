@@ -810,6 +810,38 @@ pub mod __private {
         r.into_result(cx.heap())
     }
 
+    pub fn start_async<R: crate::HostResult + 'static>(
+        cx: &mut crate::HostCx<'_>,
+        future: impl std::future::Future<Output = R> + 'static,
+        fulfill: crate::Raw,
+        reject: crate::Raw,
+    ) -> Result<crate::Raw, crate::RuntimeError> {
+        crate::asyncs::start(cx, future, fulfill, reject)
+    }
+
+    /// The elements of an array argument, borrowed immutably.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be an array argument of type `T[]` of a running host
+    /// function; the result must not outlive the call.
+    pub unsafe fn slice_arg_ref<'a, T: crate::ArrayElem>(
+        _: &mut crate::HostCx<'_>,
+        raw: crate::Raw,
+    ) -> &'a [T] {
+        // SAFETY: guaranteed by the caller; arrays of `T` store their
+        // elements contiguously with `T`'s size (`ArrayElem`), after the
+        // buffer header.
+        unsafe {
+            let len = tsl_runtime::array_len(raw) as usize;
+            if len == 0 {
+                return &[];
+            }
+            let buffer = *((raw as *const u8).add(8) as *const *const u8);
+            std::slice::from_raw_parts(buffer.add(8) as *const T, len)
+        }
+    }
+
     /// The elements of an array argument, borrowed.
     ///
     /// # Safety

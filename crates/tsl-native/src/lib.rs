@@ -556,6 +556,22 @@ pub mod __private {
     /// # Safety
     ///
     /// `raw` must be an array argument of type `T[]`; the result must not
+    /// outlive the call.
+    pub unsafe fn slice_arg_ref<'a, T: ArrayElem>(cx: &mut HostCx<'_>, raw: Raw) -> &'a [T] {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let len = (cx.api.array_len)(cx.cx, raw) as usize;
+            if len == 0 {
+                return &[];
+            }
+            let data = (cx.api.array_data)(cx.cx, raw);
+            std::slice::from_raw_parts(data as *const T, len)
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `raw` must be an array argument of type `T[]`; the result must not
     /// outlive the call nor alias another borrow.
     pub unsafe fn slice_arg<'a, T: ArrayElem>(cx: &mut HostCx<'_>, raw: Raw) -> &'a mut [T] {
         // SAFETY: guaranteed by the caller.

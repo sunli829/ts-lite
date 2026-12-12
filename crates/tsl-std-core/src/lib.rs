@@ -7,50 +7,38 @@
 //! - `node:querystring` (`querystring`)
 //! - `node:util` (`util`)
 
+use std::sync::OnceLock;
+
 use ts_lite::{HostError, HostModule, Result, Vm};
 
-/// Runs blocking work on a dedicated OS thread and resolves as a `Future`
-/// without blocking the VM event loop.
-pub fn spawn_blocking<T: Send + 'static>(
-    f: impl FnOnce() -> T + Send + 'static,
-) -> impl std::future::Future<Output = T> {
-    struct State<T> {
-        result: Option<T>,
-        waker: Option<std::task::Waker>,
-    }
-    struct BlockingFut<T>(std::sync::Arc<std::sync::Mutex<State<T>>>);
-    impl<T> std::future::Future for BlockingFut<T> {
-        type Output = T;
-        fn poll(
-            self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Self::Output> {
-            let mut g = self.0.lock().unwrap();
-            if let Some(res) = g.result.take() {
-                std::task::Poll::Ready(res)
-            } else {
-                g.waker = Some(cx.waker().clone());
-                std::task::Poll::Pending
-            }
-        }
-    }
-    let state = std::sync::Arc::new(std::sync::Mutex::new(State {
-        result: None,
-        waker: None,
-    }));
-    let state2 = state.clone();
-    std::thread::spawn(move || {
-        let res = f();
-        let waker = {
-            let mut g = state2.lock().unwrap();
-            g.result = Some(res);
-            g.waker.take()
-        };
-        if let Some(w) = waker {
-            w.wake();
-        }
-    });
-    BlockingFut(state)
+static SHARED_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+/// Returns the current Tokio runtime handle if called inside a Tokio context,
+/// otherwise falls back to a lazily-initialized shared multi-threaded Tokio
+/// runtime (e.g. when top-level JS calls an async/IO starter before
+/// `Vm::block_on_idle()` enters its runtime).
+pub fn tokio_handle() -> tokio::runtime::Handle {
+    tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
+        SHARED_RT
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to initialize shared tokio runtime")
+            })
+            .handle()
+            .clone()
+    })
+}
+
+/// Runs blocking work on Tokio's managed blocking thread pool
+/// (`tokio::task::spawn_blocking`) and resolves as a `Future` without blocking
+/// the VM event loop.
+pub async fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio_handle()
+        .spawn_blocking(f)
+        .await
+        .expect("blocking task panicked")
 }
 
 pub const BUFFER_TS: &str = include_str!("../ts/buffer.ts");

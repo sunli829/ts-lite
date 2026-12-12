@@ -199,7 +199,7 @@ fn expand_module(
                 ))
             }
         };
-        funcs.push(expand_fn(&k, f, ts_name)?);
+        funcs.push(expand_fn(&k, is_static, f, ts_name)?);
     }
     let doc = format!("The `{name}` host module.");
     items.push(syn::parse2(quote! {
@@ -211,14 +211,27 @@ fn expand_module(
     Ok(quote! { #module })
 }
 
-/// `.raw_func(...)` (and names and docs) for one function.
-fn expand_fn(k: &Tokens, f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tokens> {
+/// `.raw_func(...)` / `.raw_async_func(...)` (and names and docs) for one
+/// function.
+fn expand_fn(
+    k: &Tokens,
+    is_static: bool,
+    f: &ItemFn,
+    ts_name: Option<String>,
+) -> syn::Result<Tokens> {
     let rust_name = &f.sig.ident;
     let ts_name = ts_name.unwrap_or_else(|| camel_case(&rust_name.to_string()));
-    if !f.sig.generics.params.is_empty() || f.sig.asyncness.is_some() {
+    let is_async = f.sig.asyncness.is_some();
+    if !f.sig.generics.params.is_empty() {
         return Err(syn::Error::new(
             f.sig.span(),
-            "`#[ts_fn]` functions cannot be generic or `async`",
+            "`#[ts_fn]` functions cannot be generic",
+        ));
+    }
+    if is_async && !is_static {
+        return Err(syn::Error::new(
+            f.sig.span(),
+            "`async #[ts_fn]` is only supported with static linking",
         ));
     }
     let mut types = Vec::new();
@@ -235,6 +248,12 @@ fn expand_fn(k: &Tokens, f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tok
         };
         let ty = &*arg.ty;
         if is_host_cx(ty) {
+            if is_async {
+                return Err(syn::Error::new(
+                    ty.span(),
+                    "`async #[ts_fn]` cannot take `&mut HostCx`",
+                ));
+            }
             if i != 0 {
                 return Err(syn::Error::new(
                     ty.span(),
@@ -250,15 +269,31 @@ fn expand_fn(k: &Tokens, f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tok
         };
         names.push(camel_case(name.trim_start_matches('_')));
         let v = syn::Ident::new(&format!("__a{index}"), Span::call_site());
-        if let Some(elem) = slice_elem(ty) {
+        if let Some((elem, is_mut)) = slice_elem(ty) {
+            if is_async {
+                return Err(syn::Error::new(
+                    ty.span(),
+                    "`async #[ts_fn]` cannot borrow slices; use `Vec<T>` instead",
+                ));
+            }
             types.push(quote_spanned! {ty.span()=> #k::__private::slice_ty::<#elem>() });
+            let helper = if is_mut {
+                quote! { slice_arg }
+            } else {
+                quote! { slice_arg_ref }
+            };
             lets.push(quote_spanned! {ty.span()=>
                 // SAFETY: the argument is an array of the VM's heap, which
-                // is not collected while the host function runs; each
-                // argument is a distinct borrow.
-                let #v = unsafe { #k::__private::slice_arg::<#elem>(&mut *__cx, __args[#index]) };
+                // is not collected while the host function runs.
+                let #v = unsafe { #k::__private::#helper::<#elem>(&mut *__cx, __args[#index]) };
             });
         } else if is_str_ref(ty) {
+            if is_async {
+                return Err(syn::Error::new(
+                    ty.span(),
+                    "`async #[ts_fn]` cannot borrow `&str`; use `String` instead",
+                ));
+            }
             types.push(quote! { #k::__private::str_ty() });
             lets.push(quote_spanned! {ty.span()=>
                 // SAFETY: the argument is a string of the VM's heap, which
@@ -281,20 +316,39 @@ fn expand_fn(k: &Tokens, f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tok
     };
     let doc = doc_text(&f.attrs);
     let doc = doc.map(|d| quote! { .with_doc(#d) });
-    Ok(quote! {
-        .raw_func(
-            #ts_name,
-            &[#(#types),*],
-            #k::__private::ret_ty::<#ret>(),
-            |__cx: &mut #k::HostCx<'_>, __args: &[#k::Raw]| {
-                #(#lets)*
-                let __r: #ret = #rust_name(#(#args),*);
-                #k::__private::ret(&mut *__cx, __r)
-            },
-        )
-        .with_param_names(&[#(#names),*])
-        #doc
-    })
+    if is_async {
+        let fulfill_idx = index;
+        let reject_idx = index + 1;
+        Ok(quote! {
+            .raw_async_func(
+                #ts_name,
+                &[#(#types),*],
+                #k::__private::ret_ty::<#ret>(),
+                |__cx: &mut #k::HostCx<'_>, __args: &[#k::Raw]| {
+                    #(#lets)*
+                    let __fut = #rust_name(#(#args),*);
+                    #k::__private::start_async(&mut *__cx, __fut, __args[#fulfill_idx], __args[#reject_idx])
+                },
+            )
+            .with_param_names(&[#(#names),*])
+            #doc
+        })
+    } else {
+        Ok(quote! {
+            .raw_func(
+                #ts_name,
+                &[#(#types),*],
+                #k::__private::ret_ty::<#ret>(),
+                |__cx: &mut #k::HostCx<'_>, __args: &[#k::Raw]| {
+                    #(#lets)*
+                    let __r: #ret = #rust_name(#(#args),*);
+                    #k::__private::ret(&mut *__cx, __r)
+                },
+            )
+            .with_param_names(&[#(#names),*])
+            #doc
+        })
+    }
 }
 
 /// `.class(...)` for an `impl` block.
@@ -388,11 +442,11 @@ fn is_host_cx(ty: &Type) -> bool {
     }
 }
 
-/// `T` of `&[T]` or `&mut [T]`.
-fn slice_elem(ty: &Type) -> Option<&Type> {
+/// `(T, is_mut)` of `&[T]` or `&mut [T]`.
+fn slice_elem(ty: &Type) -> Option<(&Type, bool)> {
     match ty {
         Type::Reference(r) => match &*r.elem {
-            Type::Slice(s) => Some(&s.elem),
+            Type::Slice(s) => Some((&s.elem, r.mutability.is_some())),
             _ => None,
         },
         _ => None,

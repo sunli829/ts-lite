@@ -7,3 +7,4 @@ license.workspace = true
 
 [dependencies]
 ts-lite.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "sync", "fs", "process"] }

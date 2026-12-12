@@ -67,7 +67,7 @@ pub trait IntoAsyncHostFn<M> {
 
 /// Starts `future` for the promise settled by the callbacks `fulfill` and
 /// `reject` (the last two arguments of the call).
-fn start<R: HostResult + 'static>(
+pub(crate) fn start<R: HostResult + 'static>(
     cx: &mut HostCx<'_>,
     future: impl Future<Output = R> + 'static,
     fulfill: Raw,
@@ -324,7 +324,7 @@ impl Vm {
             ));
         }
         let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
+            .enable_all()
             .build()
             .map_err(|e| Error::State(format!("cannot start the event loop: {e}")))?;
         runtime.block_on(self.run_until_idle())

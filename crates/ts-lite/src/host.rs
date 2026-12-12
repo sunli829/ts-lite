@@ -146,6 +146,26 @@ impl HostModule {
         self
     }
 
+    /// Adds an async function that works on raw values.
+    pub fn raw_async_func(
+        mut self,
+        name: &str,
+        params: &[Type],
+        ret: Type,
+        f: impl Fn(&mut HostCx<'_>, &[Raw]) -> Result<Raw, RuntimeError> + 'static,
+    ) -> Self {
+        self.funcs.push(HostFnDef {
+            name: name.to_string(),
+            params: params.to_vec(),
+            ret,
+            f: Box::new(f),
+            param_names: Vec::new(),
+            doc: None,
+            is_async: true,
+        });
+        self
+    }
+
     /// Names the parameters of the last added function (for
     /// declarations).
     pub fn with_param_names(mut self, names: &[&str]) -> Self {

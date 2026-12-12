@@ -34,7 +34,7 @@ libloading = "0.8"
 ryu-js = "1"
 regress = { version = "0.12", features = ["utf16"] }
 stacker = "0.1"
-tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "net"] }
 cranelift-codegen = "0.138"
 cranelift-frontend = "0.138"
 cranelift-jit = "0.138"

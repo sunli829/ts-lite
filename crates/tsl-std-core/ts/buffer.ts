@@ -30,17 +30,13 @@ function checkRange(offset: number, size: number, len: number): void {
 
 export class Buffer {
   _bytes: u8[];
+  length: number;
+  byteLength: number;
 
   constructor(bytes: u8[]) {
     this._bytes = bytes;
-  }
-
-  get length(): number {
-    return f64(this._bytes.length);
-  }
-
-  get byteLength(): number {
-    return f64(this._bytes.length);
+    this.length = f64(bytes.length);
+    this.byteLength = f64(bytes.length);
   }
 
   get byteOffset(): number {
