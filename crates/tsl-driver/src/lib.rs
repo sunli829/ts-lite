@@ -87,9 +87,11 @@ type OptionalPrelude = (fn(&str) -> bool, &'static str, &'static str);
 
 fn uses_symbol(text: &str) -> bool {
     text.contains("Symbol(")
-        || text.contains("Symbol.for")
-        || text.contains("Symbol.keyFor")
+        || text.contains("Symbol.")
         || text.contains("symbol")
+        || text.contains("Disposable")
+        || text.contains("AsyncDisposable")
+        || text.contains("using ")
 }
 
 /// Whether `text` mentions `bigint`, `BigInt` or a bigint literal (`12n`).

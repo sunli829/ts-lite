@@ -1513,24 +1513,7 @@ impl<'a> Checker<'a> {
             Ty::Error,
         );
         let mut body = Vec::new();
-        for index in 0..module.items.len() {
-            // An evolving array: probe the rest of the module (see
-            // `evolve`).
-            if let ast::Item::Stmt(stmt) = &module.items[index] {
-                if let Some(at) = evolve::evolving_decl(stmt) {
-                    if !ctx.evolved.contains_key(&at) {
-                        let range = Span::new(stmt.span.file, stmt.span.start, u32::MAX);
-                        self.probe(&mut ctx, Some(range), |this, ctx| {
-                            let mut scratch = Vec::new();
-                            for i in index..module.items.len() {
-                                this.init_item(ctx, i, &mut scratch);
-                            }
-                        });
-                    }
-                }
-            }
-            self.init_item(&mut ctx, index, &mut body);
-        }
+        self.init_range(&mut ctx, 0, module.items.len(), &mut body);
         self.ns = String::new();
         let mut f = hir::Function {
             name: "<module>".to_string(),
@@ -1560,6 +1543,209 @@ impl<'a> Checker<'a> {
             ty = Some(this.check_expr(ctx, init, None).ty);
         });
         ty.filter(|t| *t != Ty::Error && t.is_value())
+    }
+
+    /// Checks module items `start..end` as part of the init function,
+    /// wrapping remaining items in `try / finally` for top-level `using` /
+    /// `await using` declarations.
+    fn init_range(&mut self, ctx: &mut FnCtx, start: usize, end: usize, body: &mut Vec<hir::Stmt>) {
+        let module = self.module;
+        for index in start..end {
+            if let ast::Item::Stmt(stmt) = &module.items[index] {
+                if let ast::StmtKind::Using {
+                    name,
+                    ty,
+                    init,
+                    is_async,
+                } = &stmt.kind
+                {
+                    let decl = ast::Stmt {
+                        kind: ast::StmtKind::Let {
+                            kind: ast::LetKind::Const,
+                            name: name.clone(),
+                            ty: ty.clone(),
+                            init: Some(init.clone()),
+                        },
+                        span: stmt.span,
+                    };
+                    self.check_stmt(ctx, &decl, body);
+                    let finally_ast = self.build_dispose_block(ctx, name, *is_async, stmt.span);
+                    let mut try_body = Vec::new();
+                    self.init_range(ctx, index + 1, end, &mut try_body);
+                    let mut fin_body = Vec::new();
+                    self.check_stmts(ctx, &finally_ast.stmts, &mut fin_body);
+                    body.push(hir::Stmt::Try {
+                        body: try_body,
+                        catch: None,
+                        finally: (!fin_body.is_empty()).then_some(fin_body),
+                    });
+                    return;
+                }
+                if let Some(at) = evolve::evolving_decl(stmt) {
+                    if !ctx.evolved.contains_key(&at) {
+                        let range = Span::new(stmt.span.file, stmt.span.start, u32::MAX);
+                        self.probe(ctx, Some(range), |this, ctx| {
+                            let mut scratch = Vec::new();
+                            for i in index..end {
+                                this.init_item(ctx, i, &mut scratch);
+                            }
+                        });
+                    }
+                }
+            }
+            self.init_item(ctx, index, body);
+        }
+    }
+
+    /// Checks `using x = init` / `await using x = init` followed by `rest` in
+    /// the same block: binds `const x = init`, then checks `try { rest }
+    /// finally { dispose(x) }`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_using_chain(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &ast::Ident,
+        ty: Option<&ast::TypeExpr>,
+        init: &ast::Expr,
+        is_async: bool,
+        span: Span,
+        rest: &[ast::Stmt],
+        out: &mut Vec<hir::Stmt>,
+    ) {
+        let decl = ast::Stmt {
+            kind: ast::StmtKind::Let {
+                kind: ast::LetKind::Const,
+                name: name.clone(),
+                ty: ty.cloned(),
+                init: Some(init.clone()),
+            },
+            span,
+        };
+        self.check_stmt(ctx, &decl, out);
+        let finally = self.build_dispose_block(ctx, name, is_async, span);
+        let try_stmt = ast::Stmt {
+            kind: ast::StmtKind::Try {
+                body: ast::Block {
+                    stmts: rest.to_vec(),
+                    span,
+                },
+                catch: None,
+                finally: Some(finally),
+            },
+            span,
+        };
+        self.check_stmt(ctx, &try_stmt, out);
+    }
+
+    fn type_has_method(&mut self, ty: Ty, name: &str) -> bool {
+        if let Some(c) = self.class_index(ty) {
+            return self.classes[c].method(name).is_some()
+                || self.classes[c].field(name).is_some();
+        }
+        if ty.is_structural() {
+            if let Some(m) = self.members_of(ty) {
+                return m.methods.iter().any(|x| x.0 == name)
+                    || m.fields.iter().any(|x| x.0 == name);
+            }
+        }
+        false
+    }
+
+    fn build_dispose_block(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &ast::Ident,
+        is_async: bool,
+        span: Span,
+    ) -> ast::Block {
+        let res_ty = match self.resolve_name(ctx, &name.name) {
+            Some(Binding::Local { id, .. }) => ctx.locals[id.0 as usize].ty,
+            Some(Binding::Global { id, .. }) => {
+                self.globals[id.0 as usize].ty.unwrap_or(Ty::Error)
+            }
+            _ => Ty::Error,
+        };
+        if res_ty == Ty::Error || res_ty == Ty::Null || res_ty == Ty::Undefined {
+            return ast::Block {
+                stmts: Vec::new(),
+                span,
+            };
+        }
+        let non_null = res_ty.non_null();
+        let (method_name, do_await) = if is_async {
+            if self.type_has_method(non_null, "@@asyncDispose") {
+                ("@@asyncDispose", true)
+            } else if self.type_has_method(non_null, "@@dispose") {
+                ("@@dispose", false)
+            } else {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!(
+                        "`await using` requires `[Symbol.asyncDispose]()` or `[Symbol.dispose]()`, \
+                         not `{res_ty}`"
+                    ),
+                    span,
+                );
+                return ast::Block {
+                    stmts: Vec::new(),
+                    span,
+                };
+            }
+        } else if self.type_has_method(non_null, "@@dispose") {
+            ("@@dispose", false)
+        } else {
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!("`using` requires `[Symbol.dispose]()`, not `{res_ty}`"),
+                span,
+            );
+            return ast::Block {
+                stmts: Vec::new(),
+                span,
+            };
+        };
+        let ex = |kind| ast::Expr { kind, span };
+        let var_ref = ex(ast::ExprKind::Ident(name.clone()));
+        let call = ex(ast::ExprKind::Call {
+            optional: false,
+            callee: Box::new(ex(ast::ExprKind::Member {
+                object: Box::new(var_ref.clone()),
+                property: ast::Ident {
+                    name: method_name.into(),
+                    span,
+                },
+                optional: false,
+            })),
+            type_args: Vec::new(),
+            args: Vec::new(),
+        });
+        let dispose_expr = if do_await {
+            ex(ast::ExprKind::Await(Box::new(call)))
+        } else {
+            call
+        };
+        let dispose_stmt = ast::Stmt {
+            kind: ast::StmtKind::Expr(dispose_expr),
+            span,
+        };
+        let stmts = if res_ty.is_nullable() {
+            let not_null = ex(ast::ExprKind::Binary {
+                op: ast::BinaryOp::LooseNe,
+                lhs: Box::new(var_ref),
+                rhs: Box::new(ex(ast::ExprKind::Null)),
+            });
+            vec![ast::Stmt {
+                kind: ast::StmtKind::If {
+                    cond: not_null,
+                    then: Box::new(dispose_stmt),
+                    else_: None,
+                },
+                span,
+            }]
+        } else {
+            vec![dispose_stmt]
+        };
+        ast::Block { stmts, span }
     }
 
     /// Checks module item `index` as part of the init function.
@@ -2419,6 +2605,14 @@ impl<'a> Checker<'a> {
                 }
                 self.declare_let(ctx, *kind, name, local);
                 out.push(hir::Stmt::Let { local, init: value });
+            }
+            ast::StmtKind::Using {
+                name,
+                ty,
+                init,
+                is_async,
+            } => {
+                self.check_using_chain(ctx, name, ty.as_ref(), init, *is_async, stmt.span, &[], out);
             }
             ast::StmtKind::Expr(ast::Expr {
                 kind: ast::ExprKind::Call { callee, args, .. },

@@ -33,6 +33,7 @@ fn stmt(s: &mut ast::Stmt, name: &str, found: &mut bool) {
             expr(init, name, found);
             pattern_defaults(pattern, name, found);
         }
+        S::Using { init, .. } => expr(init, name, found),
         S::Expr(e) | S::Throw(e) => expr(e, name, found),
         S::Return(e) => {
             if let Some(e) = e {

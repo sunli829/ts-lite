@@ -1,0 +1,6 @@
+symbol:Symbol.dispose
+symbol:Symbol.asyncDispose
+symbol:Symbol.toStringTag
+[object MyTag]
+ret:R
+open:A | open:B | body:AB | close:B | close:A | open:R | early | close:R | open:E1 | open:E2 | before-throw:E1E2 | close:E2 | close:E1 | caught:boom | open:L1 | open:L2 | loop:L1 | close:L1 | loop:L2 | close:L2 | aopen:AR | open:SR | async-body:ARSR | close:SR | aclose:AR

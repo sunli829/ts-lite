@@ -104,14 +104,35 @@ impl Checker<'_> {
         Some(out)
     }
 
-    /// `Math.PI`, `Number.MAX_SAFE_INTEGER`, ...
+    /// `Math.PI`, `Number.MAX_SAFE_INTEGER`, `Symbol.dispose`, ...
     pub(crate) fn std_member(
         &mut self,
-        ctx: &FnCtx,
+        ctx: &mut FnCtx,
         object: &ast::Expr,
         property: &ast::Ident,
         span: Span,
     ) -> Option<hir::Expr> {
+        // Well-known symbols (`Symbol.iterator`, `Symbol.dispose`, ...).
+        if let ast::ExprKind::Ident(id) = &object.kind {
+            if id.name == "Symbol"
+                && matches!(self.lookup(ctx, "Symbol"), Some(crate::Binding::Func(_)))
+                && matches!(
+                    property.name.as_str(),
+                    "iterator" | "asyncIterator" | "dispose" | "asyncDispose" | "toStringTag"
+                )
+            {
+                let sym_obj = ast::Expr {
+                    kind: ast::ExprKind::Ident(ast::Ident {
+                        name: "__symbol".into(),
+                        span: id.span,
+                    }),
+                    span: id.span,
+                };
+                if let Some(e) = self.static_member(ctx, &sym_obj, property, span) {
+                    return Some(e);
+                }
+            }
+        }
         let obj = self.builtin_object(ctx, object)?;
         use std::f64::consts as c;
         let value = match (obj, property.name.as_str()) {

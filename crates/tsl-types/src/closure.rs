@@ -159,6 +159,12 @@ impl Walker {
                     self.expr(e);
                 }
             }
+            S::Using { init, name, .. } => {
+                if refers_in_closure(&name.name, init) {
+                    self.assigned.insert(name.name.clone());
+                }
+                self.expr(init);
+            }
             S::Expr(e) => self.expr(e),
             S::Return(e) => {
                 if let Some(e) = e {

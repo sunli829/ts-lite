@@ -75,6 +75,25 @@ impl Checker<'_> {
             None => stmts,
         };
         for (i, s) in stmts.iter().enumerate() {
+            if let ast::StmtKind::Using {
+                name,
+                ty,
+                init,
+                is_async,
+            } = &s.kind
+            {
+                self.check_using_chain(
+                    ctx,
+                    name,
+                    ty.as_ref(),
+                    init,
+                    *is_async,
+                    s.span,
+                    &stmts[i + 1..],
+                    out,
+                );
+                return;
+            }
             if let Some(at) = evolving_decl(s) {
                 if !ctx.probing && !ctx.evolved.contains_key(&at) {
                     self.probe(ctx, range(&stmts[i..]), |this, ctx| {

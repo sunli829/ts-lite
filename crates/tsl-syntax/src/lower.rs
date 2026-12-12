@@ -1260,16 +1260,22 @@ impl Lowerer {
             o::PropertyKey::PrivateIdentifier(id) => {
                 Some(self.ident(&format!("#{}", id.name.as_str()), id.span))
             }
-            // `[Symbol.iterator]` / `[Symbol.asyncIterator]`: iteration
-            // methods.
+            // Well-known symbol member names: `[Symbol.iterator]`,
+            // `[Symbol.asyncIterator]`, `[Symbol.dispose]`,
+            // `[Symbol.asyncDispose]`, `[Symbol.toStringTag]`.
             o::PropertyKey::StaticMemberExpression(m)
-                if matches!(m.property.name.as_str(), "iterator" | "asyncIterator")
-                    && matches!(&m.object, o::Expression::Identifier(i) if i.name == "Symbol") =>
+                if matches!(
+                    m.property.name.as_str(),
+                    "iterator" | "asyncIterator" | "dispose" | "asyncDispose" | "toStringTag"
+                ) && matches!(&m.object, o::Expression::Identifier(i) if i.name == "Symbol") =>
             {
-                let name = if m.property.name == "iterator" {
-                    "@@iterator"
-                } else {
-                    "@@asyncIterator"
+                let name = match m.property.name.as_str() {
+                    "iterator" => "@@iterator",
+                    "asyncIterator" => "@@asyncIterator",
+                    "dispose" => "@@dispose",
+                    "asyncDispose" => "@@asyncDispose",
+                    "toStringTag" => "@@toStringTag",
+                    _ => unreachable!(),
                 };
                 Some(self.ident(name, m.span))
             }
@@ -2530,9 +2536,11 @@ impl Lowerer {
                     self.not_implemented("`for...of` without a declaration", s.span);
                     return;
                 };
-                let kind = match d.kind {
-                    o::VariableDeclarationKind::Let => LetKind::Let,
-                    o::VariableDeclarationKind::Const => LetKind::Const,
+                let (kind, using_async) = match d.kind {
+                    o::VariableDeclarationKind::Let => (LetKind::Let, None),
+                    o::VariableDeclarationKind::Const => (LetKind::Const, None),
+                    o::VariableDeclarationKind::Using => (LetKind::Const, Some(false)),
+                    o::VariableDeclarationKind::AwaitUsing => (LetKind::Const, Some(true)),
                     _ => {
                         self.not_implemented("this `for...of` declaration", d.span);
                         return;
@@ -2550,35 +2558,72 @@ impl Lowerer {
                 else {
                     return;
                 };
-                match &decl.id {
-                    o::BindingPattern::BindingIdentifier(id) => StmtKind::ForOf {
-                        kind,
-                        name: self.ident(id.name.as_str(), id.span),
+                if let Some(is_async_using) = using_async {
+                    let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
+                        self.not_implemented(
+                            "destructuring in `for (using ... of ...)`",
+                            decl.span,
+                        );
+                        return;
+                    };
+                    let tmp = self.ident("#using_item", decl.span);
+                    let u_stmt = Stmt {
+                        kind: StmtKind::Using {
+                            name: self.ident(id.name.as_str(), id.span),
+                            ty: None,
+                            init: Expr {
+                                kind: ExprKind::Ident(tmp.clone()),
+                                span: self.span(decl.span),
+                            },
+                            is_async: is_async_using,
+                        },
+                        span: self.span(decl.span),
+                    };
+                    let body_span = body.span;
+                    StmtKind::ForOf {
+                        kind: LetKind::Const,
+                        name: tmp,
                         iterable,
-                        body,
-                        is_await,
-                    },
-                    other => {
-                        // `for (const [k, v] of xs)`: each element is bound
-                        // to an internal name, then destructured.
-                        let Some(pattern) = self.binding_pattern(other) else {
-                            return;
-                        };
-                        let name = self.ident("#elem", decl.span);
-                        let first = self.destructure_stmt(kind, pattern, &name);
-                        let body_span = body.span;
-                        StmtKind::ForOf {
-                            kind: LetKind::Const,
-                            name,
-                            iterable,
-                            body: Box::new(Stmt {
-                                kind: StmtKind::Block(Block {
-                                    stmts: vec![first, *body],
-                                    span: body_span,
-                                }),
+                        body: Box::new(Stmt {
+                            kind: StmtKind::Block(Block {
+                                stmts: vec![u_stmt, *body],
                                 span: body_span,
                             }),
+                            span: body_span,
+                        }),
+                        is_await,
+                    }
+                } else {
+                    match &decl.id {
+                        o::BindingPattern::BindingIdentifier(id) => StmtKind::ForOf {
+                            kind,
+                            name: self.ident(id.name.as_str(), id.span),
+                            iterable,
+                            body,
                             is_await,
+                        },
+                        other => {
+                            // `for (const [k, v] of xs)`: each element is bound
+                            // to an internal name, then destructured.
+                            let Some(pattern) = self.binding_pattern(other) else {
+                                return;
+                            };
+                            let name = self.ident("#elem", decl.span);
+                            let first = self.destructure_stmt(kind, pattern, &name);
+                            let body_span = body.span;
+                            StmtKind::ForOf {
+                                kind: LetKind::Const,
+                                name,
+                                iterable,
+                                body: Box::new(Stmt {
+                                    kind: StmtKind::Block(Block {
+                                        stmts: vec![first, *body],
+                                        span: body_span,
+                                    }),
+                                    span: body_span,
+                                }),
+                                is_await,
+                            }
                         }
                     }
                 }
@@ -2653,14 +2698,41 @@ impl Lowerer {
     }
 
     fn var_decl(&mut self, d: &o::VariableDeclaration<'_>, out: &mut Vec<Stmt>) {
+        if matches!(
+            d.kind,
+            o::VariableDeclarationKind::Using | o::VariableDeclarationKind::AwaitUsing
+        ) {
+            let is_async = d.kind == o::VariableDeclarationKind::AwaitUsing;
+            for decl in &d.declarations {
+                let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
+                    self.not_implemented("destructuring in `using` declarations", decl.span);
+                    continue;
+                };
+                let ty = decl
+                    .type_annotation
+                    .as_ref()
+                    .and_then(|t| self.type_expr(&t.type_annotation));
+                let Some(init) = decl.init.as_ref().and_then(|e| self.expr(e)) else {
+                    self.not_implemented("`using` declaration without an initializer", decl.span);
+                    continue;
+                };
+                out.push(Stmt {
+                    kind: StmtKind::Using {
+                        name: self.ident(id.name.as_str(), id.span),
+                        ty,
+                        init,
+                        is_async,
+                    },
+                    span: self.span(decl.span),
+                });
+            }
+            return;
+        }
         let kind = match d.kind {
             o::VariableDeclarationKind::Let => LetKind::Let,
             o::VariableDeclarationKind::Const => LetKind::Const,
             o::VariableDeclarationKind::Var => LetKind::Var,
-            _ => {
-                self.not_implemented("`using` declarations", d.span);
-                return;
-            }
+            _ => unreachable!(),
         };
         for decl in &d.declarations {
             let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
@@ -3558,6 +3630,30 @@ impl Lowerer {
     }
 
     fn computed_member(&mut self, m: &o::ComputedMemberExpression<'_>) -> Option<Expr> {
+        // `o[Symbol.dispose]`, `o[Symbol.asyncDispose]`, `o[Symbol.iterator]`,
+        // `o[Symbol.asyncIterator]`, `o[Symbol.toStringTag]`.
+        if let o::Expression::StaticMemberExpression(sym) = &m.expression {
+            if matches!(&sym.object, o::Expression::Identifier(i) if i.name == "Symbol") {
+                let well_known = match sym.property.name.as_str() {
+                    "iterator" => Some("@@iterator"),
+                    "asyncIterator" => Some("@@asyncIterator"),
+                    "dispose" => Some("@@dispose"),
+                    "asyncDispose" => Some("@@asyncDispose"),
+                    "toStringTag" => Some("@@toStringTag"),
+                    _ => None,
+                };
+                if let Some(name) = well_known {
+                    return Some(Expr {
+                        kind: ExprKind::Member {
+                            object: self.boxed(&m.object)?,
+                            property: self.ident(name, sym.span),
+                            optional: m.optional,
+                        },
+                        span: self.span(m.span),
+                    });
+                }
+            }
+        }
         // `o["name"]` is `o.name` (also for names that are not identifiers).
         if let o::Expression::StringLiteral(s) = &m.expression {
             if let Some(name) = s.value.as_str() {

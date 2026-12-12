@@ -350,7 +350,7 @@ impl Checker<'_> {
             );
             return self.bigint_call("toString", vec![e, undef], span);
         }
-        // An instance of a class with `toString()`: its result.
+        // An instance of a class with `toString()` (or `[Symbol.toStringTag]`):
         if let Some(c) = self.class_index(e.ty) {
             if self.classes[c].method("toString").is_some() {
                 let span = e.span;
@@ -368,6 +368,20 @@ impl Checker<'_> {
                     span,
                 );
                 return error_expr(span);
+            }
+            if self.classes[c].field("@@toStringTag").is_some()
+                || self.classes[c].method("get#@@toStringTag").is_some()
+            {
+                let span = e.span;
+                let prop = ast::Ident {
+                    name: "@@toStringTag".into(),
+                    span,
+                };
+                let tag = self.field_read(ctx, e, c, &prop, span);
+                let tag_str = self.stringify(ctx, tag);
+                let prefix = mk(ExprKind::Const(Const::Str("[object ".into())), Ty::Str, span);
+                let suffix = mk(ExprKind::Const(Const::Str("]".into())), Ty::Str, span);
+                return mk(ExprKind::Concat(vec![prefix, tag_str, suffix]), Ty::Str, span);
             }
         }
         // A tuple: its elements joined with `,` (`null` / `undefined` as
@@ -3886,7 +3900,7 @@ impl Checker<'_> {
     }
 
     /// `Class.member` for static fields; `None` if `object` is not a class.
-    fn static_member(
+    pub(crate) fn static_member(
         &mut self,
         ctx: &mut FnCtx,
         object: &ast::Expr,

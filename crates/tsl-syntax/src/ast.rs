@@ -573,6 +573,13 @@ pub enum StmtKind {
         ty: Option<TypeExpr>,
         init: Expr,
     },
+    /// `using x = init` or `await using x = init` (TS 5.2 explicit resource management).
+    Using {
+        name: Ident,
+        ty: Option<TypeExpr>,
+        init: Expr,
+        is_async: bool,
+    },
     /// `switch (disc) { case ...: ... }`
     Switch {
         disc: Expr,

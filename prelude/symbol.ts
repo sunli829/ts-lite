@@ -7,6 +7,11 @@ const __symReg = new Map<string, __symbol>();
 const __symRev = new Map<__symbol, string>();
 
 class __symbol {
+  static readonly iterator: __symbol = new __symbol("Symbol.iterator");
+  static readonly asyncIterator: __symbol = new __symbol("Symbol.asyncIterator");
+  static readonly dispose: __symbol = new __symbol("Symbol.dispose");
+  static readonly asyncDispose: __symbol = new __symbol("Symbol.asyncDispose");
+  static readonly toStringTag: __symbol = new __symbol("Symbol.toStringTag");
   constructor(readonly description: string | undefined) {}
   toString(): string {
     return "Symbol(" + (this.description ?? "") + ")";
@@ -24,6 +29,14 @@ class __symbol {
   static keyFor(sym: __symbol): string | undefined {
     return __symRev.get(sym);
   }
+}
+
+interface Disposable {
+  [Symbol.dispose](): void;
+}
+
+interface AsyncDisposable {
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 function Symbol(description?: string): __symbol {
