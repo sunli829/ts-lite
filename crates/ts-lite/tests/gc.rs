@@ -145,12 +145,14 @@ fn pauses_are_recorded_and_memory_limit_collects_earlier() {
 class Node {
   constructor(public next: Node | null, public v: i32) {}
 }
+let sink: Node | null = null;
 export function run(): i32 {
   let keep: Node | null = null;
   for (let i: i32 = 0; i < 300000; i++) {
-    const n = new Node(null, i);
+    sink = new Node(null, i);
     if (i % 4 === 0) keep = new Node(keep, i);
   }
+  sink = null;
   let k: i32 = 0;
   while (keep !== null) {
     k++;
@@ -229,4 +231,77 @@ export function count(): i32 {
             "expected uncompressed tree live bytes >= 262_112, got {live}"
         );
     }
+}
+
+#[test]
+fn escape_analysis_eliminates_non_escaping_allocations() {
+    let src = r#"
+interface Area {
+    area(): number;
+}
+class Rect implements Area {
+    w: number;
+    h: number;
+    constructor(w: number, h: number) {
+        this.w = w;
+        this.h = h;
+    }
+    area(): number {
+        return this.w * this.h;
+    }
+}
+class Circle implements Area {
+    r: number;
+    constructor(r: number) {
+        this.r = r;
+    }
+    area(): number {
+        return this.r * this.r * 3;
+    }
+}
+function makeRect(w: number, h: number): Area {
+    return new Rect(w, h);
+}
+export function work(n: i32): number {
+    let sum = 0;
+    for (let i: i32 = 0; i < n; i++) {
+        const p = new Rect(i, i + 1);
+        const pair: [number, number] = [p.w, p.h];
+        const nested = { a: new Rect(pair[0], 2), b: pair[1] };
+        const shape = makeRect(nested.a.w, nested.b);
+        sum += shape.area() + nested.a.h;
+    }
+    return sum;
+}
+export function keepCircle(): number {
+    return new Circle(2).area();
+}
+"#;
+    let mut vm = Vm::with_config(VmConfig {
+        gc: ts_lite::GcConfig {
+            gc_percent: 100,
+            min_heap: 64 << 10,
+            incremental: true,
+            memory_limit: 0,
+        },
+        ..VmConfig::default()
+    });
+    vm.load("sra.ts", src).unwrap();
+    let f = vm.get_func::<(i32,), f64>("work").unwrap();
+    let before = vm.gc_stats();
+    let res = f.call(&mut vm, (200_000,)).unwrap();
+    let after = vm.gc_stats();
+    assert!(res > 0.0);
+    // 200,000 iterations * 4 objects/iter would be > 25 MB if not
+    // scalar-replaced.
+    assert_eq!(
+        after.collections, before.collections,
+        "non-escaping loop should trigger zero GC collections"
+    );
+    assert!(
+        after.bytes_in_use <= before.bytes_in_use + 4096,
+        "bytes_in_use grew from {} to {}",
+        before.bytes_in_use,
+        after.bytes_in_use
+    );
 }

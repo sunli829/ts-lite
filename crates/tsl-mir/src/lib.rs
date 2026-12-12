@@ -7,6 +7,7 @@
 
 mod bce;
 mod devirt;
+mod escape;
 mod fold;
 mod inline;
 pub mod live;
@@ -14,6 +15,7 @@ mod lower;
 
 pub use bce::eliminate_bounds_checks;
 pub use devirt::devirtualize_interfaces;
+pub use escape::scalar_replace_aggregates;
 pub use fold::fold_constants;
 pub use inline::inline_small_functions;
 pub use lower::lower_program;
