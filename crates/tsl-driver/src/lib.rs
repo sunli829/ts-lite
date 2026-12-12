@@ -23,29 +23,26 @@ pub struct Compiled {
     pub warnings: Diagnostics,
 }
 
-/// The built-in declarations compiled with every module (design doc 8.1).
-pub const PRELUDE: &str = include_str!("../../../prelude/errors.ts");
-const PRELUDE_NAME: &str = "<prelude>";
-/// `bigint` (M6.3), compiled only into programs that use it.
+/// Core prelude modules compiled with every program, in dependency order.
+const CORE_PRELUDES: &[(&str, &str)] = &[
+    ("<prelude:errors>", include_str!("../../../prelude/errors.ts")),
+    ("<prelude:core>", include_str!("../../../prelude/core.ts")),
+    ("<prelude:promise>", include_str!("../../../prelude/promise.ts")),
+    ("<prelude:generator>", include_str!("../../../prelude/generator.ts")),
+    ("<prelude:timers>", include_str!("../../../prelude/timers.ts")),
+    ("<prelude:json>", include_str!("../../../prelude/json.ts")),
+    ("<prelude:array>", include_str!("../../../prelude/array.ts")),
+    ("<prelude:collections>", include_str!("../../../prelude/collections.ts")),
+    ("<prelude:object>", include_str!("../../../prelude/object.ts")),
+];
+
+/// Optional prelude modules compiled only into programs that reference them.
 const PRELUDE_BIGINT: &str = include_str!("../../../prelude/bigint.ts");
 const PRELUDE_BIGINT_NAME: &str = "<prelude:bigint>";
-/// Array methods (standard library S3): generic templates, compiled only
-/// when used.
-const PRELUDE_ARRAY: &str = include_str!("../../../prelude/array.ts");
-const PRELUDE_ARRAY_NAME: &str = "<prelude:array>";
-/// `Map` / `Set` (standard library S4): generic classes, compiled only
-/// when used.
-const PRELUDE_COLLECTIONS: &str = include_str!("../../../prelude/collections.ts");
-const PRELUDE_COLLECTIONS_NAME: &str = "<prelude:collections>";
-/// `symbol` (M6.3), compiled only into programs that use it.
 const PRELUDE_SYMBOL: &str = include_str!("../../../prelude/symbol.ts");
 const PRELUDE_SYMBOL_NAME: &str = "<prelude:symbol>";
-
-/// `Date` (standard library S6), compiled only into programs that use it.
 const PRELUDE_DATE: &str = include_str!("../../../prelude/date.ts");
 const PRELUDE_DATE_NAME: &str = "<prelude:date>";
-
-/// Regular expressions (C6b), compiled only into programs that use them.
 const PRELUDE_REGEXP: &str = include_str!("../../../prelude/regexp.ts");
 const PRELUDE_REGEXP_NAME: &str = "<prelude:regexp>";
 
@@ -122,12 +119,7 @@ fn parse_with_prelude(
     sources: &mut SourceMap,
     file: FileId,
 ) -> (tsl_syntax::ast::Module, Diagnostics) {
-    let prelude = (0..)
-        .map(FileId)
-        .take_while(|id| (id.0 as usize) < sources.len())
-        .find(|id| sources.file(*id).name == PRELUDE_NAME)
-        .unwrap_or_else(|| sources.add(PRELUDE_NAME, PRELUDE));
-    let (prelude_module, mut diags) = tsl_syntax::parse(prelude, &sources.file(prelude).text);
+    let mut diags = Diagnostics::new();
     let (mut module, user_diags) = tsl_syntax::parse(file, &sources.file(file).text);
     diags.extend(user_diags);
     // Imported TS files, dependencies first.
@@ -139,13 +131,24 @@ fn parse_with_prelude(
     };
     let root = sources.file(file).name.clone();
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
-    let mut merged = prelude_module;
-    merged.prelude_files.push(prelude);
-    merged.prelude_files.extend(loader.virtual_files);
-    let mut extra = Vec::new();
-    let parts: [OptionalPrelude; 6] = [
-        (|_| true, PRELUDE_ARRAY_NAME, PRELUDE_ARRAY),
-        (|_| true, PRELUDE_COLLECTIONS_NAME, PRELUDE_COLLECTIONS),
+
+    let mut prelude_files = Vec::new();
+    let mut prelude_mods = Vec::new();
+    let mut load_prelude = |sources: &mut SourceMap, name: &'static str, text: &'static str| {
+        let id = (0..sources.len())
+            .map(|i| FileId(i as u32))
+            .find(|id| sources.file(*id).name == name)
+            .unwrap_or_else(|| sources.add(name, text));
+        let (m, more) = tsl_syntax::parse(id, &sources.file(id).text);
+        diags.extend(more);
+        prelude_files.push(id);
+        prelude_mods.push(m);
+    };
+
+    for &(name, text) in CORE_PRELUDES {
+        load_prelude(sources, name, text);
+    }
+    let optional: [OptionalPrelude; 4] = [
         (uses_bigint, PRELUDE_BIGINT_NAME, PRELUDE_BIGINT),
         (uses_symbol, PRELUDE_SYMBOL_NAME, PRELUDE_SYMBOL),
         (
@@ -155,20 +158,17 @@ fn parse_with_prelude(
         ),
         (uses_regexp, PRELUDE_REGEXP_NAME, PRELUDE_REGEXP),
     ];
-    for (used, name, text) in parts {
-        if !loader.files.iter().any(|f| used(&sources.file(*f).text)) {
-            continue;
+    for (used, name, text) in optional {
+        if loader.files.iter().any(|f| used(&sources.file(*f).text)) {
+            load_prelude(sources, name, text);
         }
-        let id = (0..sources.len())
-            .map(|i| FileId(i as u32))
-            .find(|id| sources.file(*id).name == name)
-            .unwrap_or_else(|| sources.add(name, text));
-        let (m, more) = tsl_syntax::parse(id, &sources.file(id).text);
-        diags.extend(more);
-        merged.prelude_files.push(id);
-        extra.push(m);
     }
-    for m in extra.into_iter().chain(loader.modules).chain([module]) {
+
+    let mut mods = prelude_mods.into_iter();
+    let mut merged = mods.next().expect("CORE_PRELUDES is non-empty");
+    merged.prelude_files = prelude_files;
+    merged.prelude_files.extend(loader.virtual_files);
+    for m in mods.chain(loader.modules).chain([module]) {
         let offset = merged.items.len();
         merged
             .stmt_ns
