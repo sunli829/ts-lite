@@ -23,6 +23,7 @@ mod localclass;
 mod namespace;
 mod narrow;
 mod objthis;
+mod overload;
 mod regexp;
 mod resumable;
 mod stdlib;
@@ -327,16 +328,6 @@ struct FuncInfo {
     type_args: Vec<(String, Ty)>,
 }
 
-/// An overload signature of a function.
-#[derive(Clone)]
-struct Overload {
-    params: Vec<Ty>,
-    /// The values of parameters of literal types (`kind: "a" | "b"`),
-    /// which select the signature for literal arguments.
-    literals: Vec<Option<Vec<hir::Const>>>,
-    ret: Ty,
-}
-
 struct GlobalInfo {
     name: String,
     ty: Option<Ty>,
@@ -369,8 +360,11 @@ struct Checker<'a> {
     class_typeofs: HashMap<usize, Ty>,
     /// Companion class & singleton global for classes used as values.
     class_values: HashMap<usize, (usize, GlobalId)>,
-    /// The overload signatures of functions that have them.
-    overloads: HashMap<FuncId, Vec<Overload>>,
+    /// The resolved non-generic overload signatures of functions/methods.
+    overloads: HashMap<FuncId, Vec<overload::Overload>>,
+    /// Non-generic functions/methods whose overload signatures contain type
+    /// parameters: `(outer_type_env, overload_sigs)`.
+    generic_overloads: HashMap<FuncId, overload::GenericOverloads>,
     /// Functions without a return type called recursively while being
     /// checked: their calls have type `never` on the first pass, which
     /// infers the return type from the other `return`s; the body is then
@@ -581,6 +575,7 @@ impl<'a> Checker<'a> {
             class_typeofs: HashMap::new(),
             class_values: HashMap::new(),
             overloads: HashMap::new(),
+            generic_overloads: HashMap::new(),
             rec_guess: HashSet::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),
@@ -863,20 +858,18 @@ impl<'a> Checker<'a> {
                     let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
                     let id = FuncId(self.funcs.len() as u32);
                     if !f.overloads.is_empty() {
-                        let sigs = f
-                            .overloads
-                            .iter()
-                            .map(|o| Overload {
-                                params: self.param_list_types(&o.params),
-                                literals: o
-                                    .params
-                                    .iter()
-                                    .map(|p| p.ty.as_ref().and_then(typeops::literal_values))
-                                    .collect(),
-                                ret: self.resolve_type(&o.ret),
-                            })
-                            .collect();
-                        self.overloads.insert(id, sigs);
+                        if f.overloads.iter().any(|o| !o.type_params.is_empty()) {
+                            self.generic_overloads.insert(
+                                id,
+                                overload::GenericOverloads {
+                                    outer: Vec::new(),
+                                    sigs: f.overloads.clone(),
+                                },
+                            );
+                        } else {
+                            let sigs = self.resolve_overloads(&f.overloads);
+                            self.overloads.insert(id, sigs);
+                        }
                     }
                     self.funcs.push(FuncInfo {
                         name: f.name.name.clone(),

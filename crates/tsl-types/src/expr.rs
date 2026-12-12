@@ -1,7 +1,7 @@
 //! Expression checking.
 
-use tsl_diagnostics::{codes, Diagnostic, Severity, Span};
-use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, FuncId, Place, Ty, UnOp};
+use tsl_diagnostics::{codes, Diagnostic, Span};
+use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Place, Ty, UnOp};
 use tsl_syntax::ast;
 
 use crate::{
@@ -12,7 +12,7 @@ use crate::{
     Binding, Checker, FnCtx,
 };
 
-fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
+pub(crate) fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
 }
 
@@ -3035,6 +3035,24 @@ impl Checker<'_> {
             {
                 return self.generic_method_call(ctx, obj, class, g, type_args, args, span);
             }
+            if let Some(m) = self.classes[class].method(&method.name).cloned() {
+                if self.generic_overloads.contains_key(&m.func) {
+                    self.check_access(ctx, m.access, m.owner, &method.name, method.span);
+                    return self.concrete_generic_overload_call(
+                        ctx,
+                        crate::overload::OverloadTarget::Instance {
+                            obj,
+                            class,
+                            method: &m,
+                        },
+                        m.func,
+                        &method.name,
+                        type_args,
+                        args,
+                        span,
+                    );
+                }
+            }
         }
         if let Some(t) = type_args.first().filter(|_| !obj.ty.is_structural()) {
             self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
@@ -3291,6 +3309,17 @@ impl Checker<'_> {
     ) -> hir::Expr {
         if let ast::ExprKind::Ident(name) = &callee.kind {
             if let Some(Binding::Func(id)) = self.resolve_name(ctx, &name.name) {
+                if self.generic_overloads.contains_key(&id) {
+                    return self.concrete_generic_overload_call(
+                        ctx,
+                        crate::overload::OverloadTarget::Direct,
+                        id,
+                        &name.name,
+                        type_args,
+                        args,
+                        span,
+                    );
+                }
                 if !self.funcs[id.0 as usize].type_params.is_empty() {
                     return self.generic_call(ctx, id, type_args, args, span);
                 }
@@ -3347,9 +3376,14 @@ impl Checker<'_> {
                 let value = self.ident(ctx, name);
                 self.call_value(ctx, value, args, span)
             }
-            Some(Binding::Func(id)) if self.overloads.contains_key(&id) => {
-                self.overload_call(ctx, id, &name.name, args, span)
-            }
+            Some(Binding::Func(id)) if self.overloads.contains_key(&id) => self.overload_call_with(
+                ctx,
+                crate::overload::OverloadTarget::Direct,
+                id,
+                &name.name,
+                args,
+                span,
+            ),
             Some(Binding::Func(id)) => {
                 if self.funcs[id.0 as usize].ret.is_none() {
                     self.ensure_checked(id, Some(span));
@@ -3395,81 +3429,6 @@ impl Checker<'_> {
             None if name.name == "__jsonStringify" => self.json_stringify(ctx, args, span),
             None => self.builtin_call(ctx, name, args, span),
         }
-    }
-
-    /// A call of a function with overload signatures: the first signature
-    /// the arguments fit (as in TypeScript), then the implementation
-    /// called with them; its result is converted to the signature's
-    /// return type, checked at run time.
-    fn overload_call(
-        &mut self,
-        ctx: &mut FnCtx,
-        id: FuncId,
-        name: &str,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        let sigs = self.overloads[&id].clone();
-        for sig in &sigs {
-            let literal_mismatch = args.iter().zip(&sig.literals).any(|(a, lits)| {
-                lits.as_ref()
-                    .is_some_and(|vs| self.const_of(ctx, a).is_some_and(|c| !vs.contains(&c)))
-            });
-            if literal_mismatch {
-                continue;
-            }
-            let (params, ret) = (&sig.params, &sig.ret);
-            let mark = self.diags.len();
-            let mut checked = self.check_args(ctx, name, params, args, span);
-            if self
-                .diags
-                .iter()
-                .skip(mark)
-                .any(|d| d.severity == Severity::Error)
-            {
-                self.diags.truncate(mark);
-                continue;
-            }
-            checked.truncate(args.len());
-            if self.funcs[id.0 as usize].ret.is_none() {
-                self.ensure_checked(id, Some(span));
-            }
-            let checked = checked.into_iter().map(Some).collect();
-            let (func, args) = self.finish_call(ctx, name, id, args, checked, span);
-            let impl_ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
-            let call = mk(ExprKind::Call { func, args }, impl_ret, span);
-            if impl_ret == *ret || impl_ret == Ty::Error {
-                return call;
-            }
-            let mark = self.diags.len();
-            let y = self.coerce(call.clone(), *ret);
-            if self.diags.len() == mark {
-                return y;
-            }
-            self.diags.truncate(mark);
-            return self.narrow_checked(call, *ret);
-        }
-        for a in args {
-            let mark = self.diags.len();
-            self.check_expr(ctx, a, None);
-            self.diags.truncate(mark);
-        }
-        let list: Vec<String> = sigs
-            .iter()
-            .map(|o| {
-                let ps: Vec<String> = o.params.iter().map(|t| t.to_string()).collect();
-                format!("`{name}({}): {}`", ps.join(", "), o.ret)
-            })
-            .collect();
-        self.diags.push(
-            Diagnostic::error(
-                codes::TYPE_MISMATCH,
-                format!("no overload of `{name}` matches this call"),
-            )
-            .with_span(span)
-            .with_note(format!("the overloads are {}", list.join(", "))),
-        );
-        error_expr(span)
     }
 
     pub(crate) fn check_args(
@@ -4074,6 +4033,20 @@ impl Checker<'_> {
             return error_expr(span);
         };
         self.check_access(ctx, m.access, m.owner, &method.name, method.span);
+        if self.overloads.contains_key(&m.func) {
+            return self.overload_call_with(
+                ctx,
+                crate::overload::OverloadTarget::Instance {
+                    obj,
+                    class,
+                    method: &m,
+                },
+                m.func,
+                &method.name,
+                args,
+                span,
+            );
+        }
         let ret = self.method_ret(m.func, span);
         let (callee, rest) = self.finish_call(ctx, &method.name, m.func, args, Vec::new(), span);
         let mut all = vec![obj];
@@ -4160,6 +4133,27 @@ impl Checker<'_> {
             self.classes[parent].ty,
             span,
         );
+        if self.generic_overloads.contains_key(&m.func) {
+            return self.concrete_generic_overload_call(
+                ctx,
+                crate::overload::OverloadTarget::Super { this },
+                m.func,
+                &method.name,
+                type_args,
+                args,
+                span,
+            );
+        }
+        if self.overloads.contains_key(&m.func) {
+            return self.overload_call_with(
+                ctx,
+                crate::overload::OverloadTarget::Super { this },
+                m.func,
+                &method.name,
+                args,
+                span,
+            );
+        }
         let ret = self.method_ret(m.func, span);
         // `super.m()` always calls the base implementation directly.
         let (func, rest) = self.finish_call(ctx, &method.name, m.func, args, Vec::new(), span);
@@ -4185,6 +4179,25 @@ impl Checker<'_> {
         {
             return self.generic_direct_call(ctx, None, g, type_args, args, span);
         }
+        if let Some(StaticMember::Method {
+            func,
+            access,
+            owner,
+        }) = self.classes[class].statics.get(&method.name).copied()
+        {
+            if self.generic_overloads.contains_key(&func) {
+                self.check_access(ctx, access, owner, &method.name, method.span);
+                return self.concrete_generic_overload_call(
+                    ctx,
+                    crate::overload::OverloadTarget::Direct,
+                    func,
+                    &method.name,
+                    type_args,
+                    args,
+                    span,
+                );
+            }
+        }
         if let Some(t) = type_args.first() {
             self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
         }
@@ -4208,6 +4221,16 @@ impl Checker<'_> {
             return error_expr(span);
         };
         self.check_access(ctx, access, owner, &method.name, method.span);
+        if self.overloads.contains_key(&func) {
+            return self.overload_call_with(
+                ctx,
+                crate::overload::OverloadTarget::Direct,
+                func,
+                &method.name,
+                args,
+                span,
+            );
+        }
         let ret = self.method_ret(func, span);
         let (func, args) = self.finish_call(ctx, &method.name, func, args, Vec::new(), span);
         mk(ExprKind::Call { func, args }, ret, span)
@@ -4252,6 +4275,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if !self.class_decl(g.owner).methods[g.mi].overloads.is_empty() {
+            return self.generic_method_overload_call(ctx, obj, class, g, type_args, args, span);
+        }
         let Some((tys, checked)) = self.generic_method_args(ctx, &g, type_args, args, span) else {
             return error_expr(span);
         };
@@ -4297,6 +4323,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if !self.class_decl(g.owner).methods[g.mi].overloads.is_empty() {
+            return self.generic_direct_overload_call(ctx, this, g, type_args, args, span);
+        }
         let Some((tys, checked)) = self.generic_method_args(ctx, &g, type_args, args, span) else {
             return error_expr(span);
         };

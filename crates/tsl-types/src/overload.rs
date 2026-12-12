@@ -1,0 +1,631 @@
+//! Overload resolution for functions, instance methods, static methods, and
+//! generic functions/methods.
+
+use std::collections::{HashMap, HashSet};
+
+use tsl_diagnostics::{codes, Diagnostic, Severity, Span};
+use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
+use tsl_syntax::ast;
+
+use crate::{
+    class::{GenericMethod, MethodInfo},
+    expr::{error_expr, mk},
+    generics::GenericSig,
+    typeops, Checker, FnCtx, FuncSource,
+};
+
+/// A resolved non-generic overload signature of a function or method.
+#[derive(Clone)]
+pub(crate) struct Overload {
+    pub params: Vec<Ty>,
+    pub has_rest: bool,
+    /// The values of parameters of literal types (`kind: "a" | "b"`),
+    /// which select the signature for literal arguments.
+    pub literals: Vec<Option<Vec<hir::Const>>>,
+    pub ret: Ty,
+}
+
+/// Non-generic function/method whose overload signatures contain type params.
+#[derive(Clone)]
+pub(crate) struct GenericOverloads {
+    pub outer: Vec<(String, Ty)>,
+    pub sigs: Vec<ast::OverloadSig>,
+}
+
+/// How an overloaded call invokes its implementation.
+pub(crate) enum OverloadTarget<'a> {
+    /// Top-level function or static method (no receiver).
+    Direct,
+    /// Instance method on `obj` of `class` (supports virtual dispatch &
+    /// fillers).
+    Instance {
+        obj: hir::Expr,
+        class: usize,
+        method: &'a MethodInfo,
+    },
+    /// `super.method(...)` (direct call with `this` as receiver).
+    Super { this: hir::Expr },
+}
+
+impl Checker<'_> {
+    /// Resolves non-generic overload signatures in the current `type_env`.
+    pub(crate) fn resolve_overloads(&mut self, sigs: &[ast::OverloadSig]) -> Vec<Overload> {
+        sigs.iter()
+            .map(|o| Overload {
+                params: self.param_list_types(&o.params),
+                has_rest: o.params.last().is_some_and(|p| p.rest),
+                literals: o
+                    .params
+                    .iter()
+                    .map(|p| p.ty.as_ref().and_then(typeops::literal_values))
+                    .collect(),
+                ret: self.resolve_type(&o.ret),
+            })
+            .collect()
+    }
+
+    /// Checks `args` against a candidate overload's `(params, has_rest)`,
+    /// reusing any expressions already checked in `checked`. Returns the
+    /// updated `checked` vector (indexed by AST argument position) on success.
+    fn check_overload_args(
+        &mut self,
+        ctx: &mut FnCtx,
+        params: &[Ty],
+        has_rest: bool,
+        args: &[ast::Expr],
+        mut checked: Vec<Option<hir::Expr>>,
+    ) -> Option<Vec<Option<hir::Expr>>> {
+        if checked.len() != args.len() {
+            checked = vec![None; args.len()];
+        }
+        let fixed = if has_rest {
+            params.len().saturating_sub(1)
+        } else {
+            params.len()
+        };
+        if !has_rest && args.len() > fixed {
+            return None;
+        }
+        if args.len() < fixed && !params[args.len()..fixed].iter().all(|t| t.is_nullable()) {
+            return None;
+        }
+        let mark = self.diags.len();
+        for (i, a) in args.iter().enumerate().take(fixed) {
+            if matches!(a.kind, ast::ExprKind::Spread(_)) {
+                return None;
+            }
+            let e = match checked[i].take() {
+                Some(e) => self.coerce(e, params[i]),
+                None => self.check_expr_coerce(ctx, a, params[i]),
+            };
+            checked[i] = Some(e);
+        }
+        if has_rest && args.len() > fixed {
+            let rest_ty = params[fixed];
+            let elem_ty = rest_ty.elem().unwrap_or(Ty::Error);
+            let tail = &args[fixed..];
+            if tail.len() == 1 {
+                if let ast::ExprKind::Spread(inner) = &tail[0].kind {
+                    let e = self.check_expr_coerce(ctx, inner, rest_ty);
+                    let _ = e;
+                } else {
+                    let e = match checked[fixed].take() {
+                        Some(e) => self.coerce(e, elem_ty),
+                        None => self.check_expr_coerce(ctx, &tail[0], elem_ty),
+                    };
+                    checked[fixed] = Some(e);
+                }
+            } else {
+                for (offset, a) in tail.iter().enumerate() {
+                    if matches!(a.kind, ast::ExprKind::Spread(_)) {
+                        return None;
+                    }
+                    let idx = fixed + offset;
+                    let e = match checked[idx].take() {
+                        Some(e) => self.coerce(e, elem_ty),
+                        None => self.check_expr_coerce(ctx, a, elem_ty),
+                    };
+                    checked[idx] = Some(e);
+                }
+            }
+        }
+        if self
+            .diags
+            .iter()
+            .skip(mark)
+            .any(|d| d.severity == Severity::Error)
+        {
+            self.diags.truncate(mark);
+            return None;
+        }
+        Some(checked)
+    }
+
+    /// Converts an implementation's return value to the selected overload's
+    /// return type, checking at run time when narrowing is required.
+    fn convert_overload_ret(&mut self, call: hir::Expr, impl_ret: Ty, ov_ret: Ty) -> hir::Expr {
+        if impl_ret == ov_ret || impl_ret == Ty::Error || ov_ret == Ty::Error {
+            return call;
+        }
+        let mark = self.diags.len();
+        let y = self.coerce(call.clone(), ov_ret);
+        if !self
+            .diags
+            .iter()
+            .skip(mark)
+            .any(|d| d.severity == Severity::Error)
+        {
+            return y;
+        }
+        self.diags.truncate(mark);
+        self.narrow_checked(call, ov_ret)
+    }
+
+    /// Emits a call to concrete implementation `id` with `target` and converts
+    /// its result to `ov_ret`.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_concrete_overload(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: OverloadTarget<'_>,
+        id: FuncId,
+        name: &str,
+        args: &[ast::Expr],
+        checked: Vec<Option<hir::Expr>>,
+        ov_ret: Ty,
+        span: Span,
+    ) -> hir::Expr {
+        if self.funcs[id.0 as usize].ret.is_none() {
+            self.ensure_checked(id, Some(span));
+        }
+        let (callee, rest) = self.finish_call(ctx, name, id, args, checked, span);
+        let impl_ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
+        let call = match target {
+            OverloadTarget::Direct => mk(
+                ExprKind::Call {
+                    func: callee,
+                    args: rest,
+                },
+                impl_ret,
+                span,
+            ),
+            OverloadTarget::Super { this } => {
+                let mut all = vec![this];
+                all.extend(rest);
+                mk(
+                    ExprKind::Call {
+                        func: callee,
+                        args: all,
+                    },
+                    impl_ret,
+                    span,
+                )
+            }
+            OverloadTarget::Instance { obj, class, method } => {
+                let mut all = vec![obj];
+                all.extend(rest);
+                let kind = if let Some(given) = self.filler_given(callee) {
+                    if self.is_virtual(class, method.slot) {
+                        ExprKind::CallVirtual {
+                            slot: self.filler_slot(class, name, given),
+                            args: all,
+                        }
+                    } else {
+                        ExprKind::Call {
+                            func: callee,
+                            args: all,
+                        }
+                    }
+                } else if self.is_virtual(class, method.slot) {
+                    ExprKind::CallVirtual {
+                        slot: method.slot,
+                        args: all,
+                    }
+                } else {
+                    ExprKind::Call {
+                        func: method.func,
+                        args: all,
+                    }
+                };
+                mk(kind, impl_ret, span)
+            }
+        };
+        self.convert_overload_ret(call, impl_ret, ov_ret)
+    }
+
+    /// A call of a non-generic function or method with non-generic overload
+    /// signatures (`self.overloads[&id]`).
+    pub(crate) fn overload_call_with(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: OverloadTarget<'_>,
+        id: FuncId,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let sigs = self.overloads[&id].clone();
+        for sig in &sigs {
+            let literal_mismatch = args.iter().zip(&sig.literals).any(|(a, lits)| {
+                lits.as_ref()
+                    .is_some_and(|vs| self.const_of(ctx, a).is_some_and(|c| !vs.contains(&c)))
+            });
+            if literal_mismatch {
+                continue;
+            }
+            let mark = self.diags.len();
+            let Some(checked) =
+                self.check_overload_args(ctx, &sig.params, sig.has_rest, args, Vec::new())
+            else {
+                self.diags.truncate(mark);
+                continue;
+            };
+            return self
+                .emit_concrete_overload(ctx, target, id, name, args, checked, sig.ret, span);
+        }
+        for a in args {
+            let mark = self.diags.len();
+            self.check_expr(ctx, a, None);
+            self.diags.truncate(mark);
+        }
+        let list: Vec<String> = sigs
+            .iter()
+            .map(|o| {
+                let ps: Vec<String> = o.params.iter().map(|t| t.to_string()).collect();
+                format!("`{name}({}): {}`", ps.join(", "), o.ret)
+            })
+            .collect();
+        self.diags.push(
+            Diagnostic::error(
+                codes::TYPE_MISMATCH,
+                format!("no overload of `{name}` matches this call"),
+            )
+            .with_span(span)
+            .with_note(format!("the overloads are {}", list.join(", "))),
+        );
+        error_expr(span)
+    }
+
+    /// Matches a call against AST overload signatures where one or more
+    /// signatures (or the implementation) may be generic.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn match_generic_overload(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &str,
+        overloads: &[ast::OverloadSig],
+        outer: &[(String, Ty)],
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<(Vec<(String, Ty)>, Ty, Vec<Option<hir::Expr>>)> {
+        let saved_expected = self.call_expected;
+        for ov in overloads {
+            // Check explicit type argument arity against this overload.
+            if !type_args.is_empty() {
+                let req = ov
+                    .type_params
+                    .iter()
+                    .filter(|p| p.default.is_none())
+                    .count();
+                if type_args.len() < req || type_args.len() > ov.type_params.len() {
+                    continue;
+                }
+            }
+            // Quick literal-type mismatch check.
+            let literal_mismatch = args.iter().zip(&ov.params).any(|(a, p)| {
+                p.ty.as_ref()
+                    .and_then(typeops::literal_values)
+                    .is_some_and(|vs| self.const_of(ctx, a).is_some_and(|c| !vs.contains(&c)))
+            });
+            if literal_mismatch {
+                continue;
+            }
+            let mark = self.diags.len();
+            self.call_expected = saved_expected;
+            let (ov_env, pre_checked) = if !ov.type_params.is_empty() {
+                let ov_sig = GenericSig {
+                    name,
+                    type_params: &ov.type_params,
+                    params: &ov.params,
+                    ret: Some(&ov.ret),
+                    outer: outer.to_vec(),
+                };
+                let Some((ov_tys, checked)) = self.infer_call(ctx, &ov_sig, type_args, args, span)
+                else {
+                    self.diags.truncate(mark);
+                    continue;
+                };
+                let Some(env) = self.type_arguments(&ov.type_params, &ov_tys, name, span) else {
+                    self.diags.truncate(mark);
+                    continue;
+                };
+                (env, checked)
+            } else {
+                (Vec::new(), vec![None; args.len()])
+            };
+            if self
+                .diags
+                .iter()
+                .skip(mark)
+                .any(|d| d.severity == Severity::Error)
+            {
+                self.diags.truncate(mark);
+                continue;
+            }
+            let mut full_env = outer.to_vec();
+            full_env.extend(ov_env.iter().cloned());
+            let (ov_params, ov_ret) = self.with_type_env(&full_env, |this| {
+                let ps = this.param_list_types(&ov.params);
+                let ret = this.resolve_type(&ov.ret);
+                (ps, ret)
+            });
+            let ov_has_rest = ov.params.last().is_some_and(|p| p.rest);
+            let Some(checked) =
+                self.check_overload_args(ctx, &ov_params, ov_has_rest, args, pre_checked)
+            else {
+                self.diags.truncate(mark);
+                continue;
+            };
+            if self
+                .diags
+                .iter()
+                .skip(mark)
+                .any(|d| d.severity == Severity::Error)
+            {
+                self.diags.truncate(mark);
+                continue;
+            }
+            return Some((ov_env, ov_ret, checked));
+        }
+        self.call_expected = saved_expected;
+        for a in args {
+            let mark = self.diags.len();
+            self.check_expr(ctx, a, None);
+            self.diags.truncate(mark);
+        }
+        self.diags.push(
+            Diagnostic::error(
+                codes::TYPE_MISMATCH,
+                format!("no overload of `{name}` matches this call"),
+            )
+            .with_span(span),
+        );
+        None
+    }
+
+    /// Computes type arguments for a generic implementation after an overload
+    /// signature has matched.
+    #[allow(clippy::too_many_arguments)]
+    fn infer_impl_type_args(
+        &mut self,
+        impl_type_params: &[ast::TypeParam],
+        impl_params: &[ast::Param],
+        impl_ret: Option<&ast::TypeExpr>,
+        outer: &[(String, Ty)],
+        ov_env: &[(String, Ty)],
+        ov_ret: Ty,
+        checked: &[Option<hir::Expr>],
+    ) -> Vec<Ty> {
+        let vars: HashSet<String> = impl_type_params
+            .iter()
+            .map(|p| p.name.name.clone())
+            .collect();
+        let mut bindings: HashMap<String, Ty> = HashMap::new();
+        for (n, t) in ov_env {
+            if vars.contains(n) {
+                bindings.insert(n.clone(), *t);
+            }
+        }
+        for (i, p) in impl_params.iter().enumerate() {
+            let Some(te) = &p.ty else {
+                continue;
+            };
+            if p.rest {
+                if let Some(Some(e)) = checked.get(i) {
+                    self.unify_te(te, Ty::array(e.ty), &vars, &mut bindings);
+                }
+            } else if let Some(Some(e)) = checked.get(i) {
+                self.unify_te(te, e.ty, &vars, &mut bindings);
+            }
+        }
+        if let Some(ret_te) = impl_ret {
+            self.unify_te(ret_te, ov_ret, &vars, &mut bindings);
+        }
+        let mut env = outer.to_vec();
+        let mut out = Vec::with_capacity(impl_type_params.len());
+        for p in impl_type_params {
+            let t = if let Some(&t) = bindings.get(&p.name.name) {
+                t
+            } else if let Some(d) = &p.default {
+                self.with_type_env(&env, |this| this.resolve_type(d))
+            } else {
+                Ty::Any
+            };
+            env.push((p.name.name.clone(), t));
+            out.push(t);
+        }
+        out
+    }
+
+    /// Calls a concrete (non-generic) function or method whose overload
+    /// signatures contain type parameters (`self.generic_overloads[&id]`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn concrete_generic_overload_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: OverloadTarget<'_>,
+        id: FuncId,
+        name: &str,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let GenericOverloads { outer, sigs } = self.generic_overloads[&id].clone();
+        let Some((_ov_env, ov_ret, checked)) =
+            self.match_generic_overload(ctx, name, &sigs, &outer, type_args, args, span)
+        else {
+            return error_expr(span);
+        };
+        self.emit_concrete_overload(ctx, target, id, name, args, checked, ov_ret, span)
+    }
+
+    /// Calls a generic top-level function that has overload signatures.
+    pub(crate) fn generic_fn_overload_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        template: FuncId,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
+            unreachable!()
+        };
+        let decl = match &self.module.items[item] {
+            ast::Item::Function(d) => d.clone(),
+            _ => unreachable!(),
+        };
+        let Some((ov_env, ov_ret, checked)) = self.match_generic_overload(
+            ctx,
+            &decl.name.name,
+            &decl.overloads,
+            &[],
+            type_args,
+            args,
+            span,
+        ) else {
+            return error_expr(span);
+        };
+        let impl_tys = self.infer_impl_type_args(
+            &decl.type_params,
+            &decl.params,
+            decl.ret.as_ref(),
+            &[],
+            &ov_env,
+            ov_ret,
+            &checked,
+        );
+        let Some(func) = self.instantiate_fn(template, impl_tys, span) else {
+            return error_expr(span);
+        };
+        self.emit_concrete_overload(
+            ctx,
+            OverloadTarget::Direct,
+            func,
+            &decl.name.name,
+            args,
+            checked,
+            ov_ret,
+            span,
+        )
+    }
+
+    /// Calls a generic instance method with overload signatures.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn generic_method_overload_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        class: usize,
+        g: GenericMethod,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let decl = self.class_decl(g.owner).clone();
+        let m = &decl.methods[g.mi];
+        self.check_access(ctx, g.access, g.owner, &m.name.name, span);
+        let outer = self.classes[g.owner].type_args.clone();
+        let Some((ov_env, ov_ret, checked)) = self.match_generic_overload(
+            ctx,
+            &m.name.name,
+            &m.overloads,
+            &outer,
+            type_args,
+            args,
+            span,
+        ) else {
+            return error_expr(span);
+        };
+        let impl_tys = self.infer_impl_type_args(
+            &m.type_params,
+            &m.params,
+            m.ret.as_ref(),
+            &outer,
+            &ov_env,
+            ov_ret,
+            &checked,
+        );
+        if self
+            .instantiate_method(g.owner, g.mi, impl_tys.clone(), span)
+            .is_none()
+        {
+            return error_expr(span);
+        }
+        let slot = self.generic_slot(class, &g.name, &impl_tys);
+        let Some(&func) = self.classes[class].vtable.get(slot as usize) else {
+            return error_expr(span);
+        };
+        let impl_ret = self.method_ret(func, span);
+        let (callee, rest) = self.finish_call(ctx, &g.name, func, args, checked, span);
+        let mut all = vec![obj];
+        all.extend(rest);
+        let kind = if callee != func {
+            ExprKind::Call {
+                func: callee,
+                args: all,
+            }
+        } else if self.is_virtual(class, slot) {
+            ExprKind::CallVirtual { slot, args: all }
+        } else {
+            ExprKind::Call { func, args: all }
+        };
+        let call = mk(kind, impl_ret, span);
+        self.convert_overload_ret(call, impl_ret, ov_ret)
+    }
+
+    /// Calls a generic static or `super` method with overload signatures.
+    pub(crate) fn generic_direct_overload_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        this: Option<hir::Expr>,
+        g: GenericMethod,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let decl = self.class_decl(g.owner).clone();
+        let m = &decl.methods[g.mi];
+        self.check_access(ctx, g.access, g.owner, &m.name.name, span);
+        let outer = self.classes[g.owner].type_args.clone();
+        let Some((ov_env, ov_ret, checked)) = self.match_generic_overload(
+            ctx,
+            &m.name.name,
+            &m.overloads,
+            &outer,
+            type_args,
+            args,
+            span,
+        ) else {
+            return error_expr(span);
+        };
+        let impl_tys = self.infer_impl_type_args(
+            &m.type_params,
+            &m.params,
+            m.ret.as_ref(),
+            &outer,
+            &ov_env,
+            ov_ret,
+            &checked,
+        );
+        let Some(func) = self.instantiate_method(g.owner, g.mi, impl_tys, span) else {
+            return error_expr(span);
+        };
+        let target = match this {
+            Some(this) => OverloadTarget::Super { this },
+            None => OverloadTarget::Direct,
+        };
+        self.emit_concrete_overload(ctx, target, func, &g.name, args, checked, ov_ret, span)
+    }
+}

@@ -684,14 +684,14 @@ impl Lowerer {
         let Some(body) = &f.body else {
             // An overload signature: kept for the implementation that
             // follows.
-            if !type_params.is_empty() || f.r#async || f.generator {
-                self.not_implemented("generic, `async` or generator overloads", f.span);
+            if f.r#async || f.generator {
+                self.not_implemented("`async` or generator overload signatures", f.span);
                 return None;
             }
             let params = self.params(&f.params)?;
-            if let Some(p) = params.iter().find(|p| p.rest || p.default.is_some()) {
+            if let Some(p) = params.iter().find(|p| p.default.is_some()) {
                 self.not_implemented(
-                    "rest and default parameters in overload signatures",
+                    "default parameters in overload signatures",
                     p.span.into_oxc(),
                 );
                 return None;
@@ -707,6 +707,7 @@ impl Lowerer {
             };
             let ret = self.type_expr(&ret.type_annotation)?;
             let sig = OverloadSig {
+                type_params,
                 params,
                 ret,
                 span: self.span(f.span),
@@ -721,11 +722,8 @@ impl Lowerer {
             self.overloads = rest;
             mine.into_iter().map(|(_, s)| s).collect()
         };
-        if !overloads.is_empty() && (!type_params.is_empty() || f.r#async || f.generator) {
-            self.not_implemented(
-                "overloads of generic, `async` or generator functions",
-                f.span,
-            );
+        if !overloads.is_empty() && f.generator {
+            self.not_implemented("overloads of generator functions", f.span);
             return None;
         }
         let params = self.params(&f.params)?;
@@ -1384,6 +1382,7 @@ impl Lowerer {
         }
         let mut fields = Vec::new();
         let mut methods = Vec::new();
+        let mut method_overloads: Vec<(String, bool, OverloadSig)> = Vec::new();
         let mut ctor = None;
         let mut static_blocks = Vec::new();
         let mut ok = true;
@@ -1505,27 +1504,84 @@ impl Lowerer {
                                 ok = false;
                                 continue;
                             };
-                            let is_abstract =
-                                m.r#type == o::MethodDefinitionType::TSAbstractMethodDefinition;
-                            let body = match (&f.body, is_abstract) {
-                                (Some(b), false) => Some(self.function_body(b)),
-                                (None, true) => None,
-                                _ => {
-                                    self.not_implemented("method overloads", m.span);
-                                    ok = false;
-                                    continue;
-                                }
-                            };
                             let Some(type_params) = self.type_params(f.type_parameters.as_deref())
                             else {
                                 ok = false;
                                 continue;
+                            };
+                            let is_abstract =
+                                m.r#type == o::MethodDefinitionType::TSAbstractMethodDefinition;
+                            if f.body.is_none() && !is_abstract {
+                                // Method overload signature.
+                                if kind != o::MethodDefinitionKind::Method
+                                    || f.r#async
+                                    || f.generator
+                                {
+                                    self.not_implemented(
+                                        "accessor, `async` or generator overload signatures",
+                                        m.span,
+                                    );
+                                    ok = false;
+                                    continue;
+                                }
+                                if let Some(p) = params.iter().find(|p| p.default.is_some()) {
+                                    self.not_implemented(
+                                        "default parameters in overload signatures",
+                                        p.span.into_oxc(),
+                                    );
+                                    ok = false;
+                                    continue;
+                                }
+                                let Some(ret) = ret else {
+                                    self.unsupported(
+                                        codes::IMPLICIT_ANY,
+                                        "an overload signature needs a return type",
+                                        "write the return type, e.g. `: void`",
+                                        m.span,
+                                    );
+                                    ok = false;
+                                    continue;
+                                };
+                                method_overloads.push((
+                                    name.name,
+                                    m.r#static,
+                                    OverloadSig {
+                                        type_params,
+                                        params,
+                                        ret,
+                                        span: self.span(m.span),
+                                    },
+                                ));
+                                continue;
+                            }
+                            let overloads: Vec<OverloadSig> = {
+                                let (mine, rest): (Vec<_>, Vec<_>) =
+                                    std::mem::take(&mut method_overloads).into_iter().partition(
+                                        |(n, st, _)| *n == name.name && *st == m.r#static,
+                                    );
+                                method_overloads = rest;
+                                mine.into_iter().map(|(_, _, s)| s).collect()
+                            };
+                            if !overloads.is_empty() && f.generator {
+                                self.not_implemented("overloads of generator methods", m.span);
+                                ok = false;
+                                continue;
+                            }
+                            let body = match (&f.body, is_abstract) {
+                                (Some(b), false) => Some(self.function_body(b)),
+                                (None, true) => None,
+                                _ => {
+                                    self.not_implemented("abstract method with body", m.span);
+                                    ok = false;
+                                    continue;
+                                }
                             };
                             methods.push(MethodDecl {
                                 name,
                                 type_params,
                                 params,
                                 ret,
+                                overloads,
                                 body,
                                 is_static: m.r#static,
                                 access: access(m.accessibility),
@@ -1599,6 +1655,17 @@ impl Lowerer {
                     ok = false;
                 }
             }
+        }
+        for (mname, _, sig) in method_overloads {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    format!("the overload signature of `{mname}` has no implementation"),
+                )
+                .with_span(sig.span)
+                .with_help("write the method with a body right after its overload signatures"),
+            );
+            ok = false;
         }
         if !ok {
             return None;

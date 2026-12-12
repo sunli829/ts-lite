@@ -248,30 +248,35 @@ export class ServerResponse extends EventEmitter {
     delete this._headers[name.toLowerCase()];
   }
 
+  writeHead(statusCode: number, headers?: OutgoingHttpHeaders): ServerResponse;
   writeHead(
     statusCode: number,
+    statusMessage: string,
     headers?: OutgoingHttpHeaders
+  ): ServerResponse;
+  writeHead(
+    statusCode: number,
+    reasonOrHeaders?: string | OutgoingHttpHeaders,
+    maybeHeaders?: OutgoingHttpHeaders
   ): ServerResponse {
     this.statusCode = Math.trunc(statusCode);
-    if (headers !== undefined) {
-      const ks = Object.keys(headers);
+    let hdrs: OutgoingHttpHeaders | undefined = undefined;
+    if (typeof reasonOrHeaders === "string") {
+      this.statusMessage = reasonOrHeaders;
+      hdrs = maybeHeaders;
+    } else {
+      hdrs = reasonOrHeaders;
+    }
+    if (hdrs !== undefined) {
+      const ks = Object.keys(hdrs);
       for (let i = 0; i < ks.length; i++) {
-        const val = headers[ks[i]];
+        const val = hdrs[ks[i]];
         if (val !== undefined) {
           this.setHeader(ks[i], val);
         }
       }
     }
     return this;
-  }
-
-  writeHeadWithReason(
-    statusCode: number,
-    statusMessage: string,
-    headers?: OutgoingHttpHeaders
-  ): ServerResponse {
-    this.statusMessage = statusMessage;
-    return this.writeHead(statusCode, headers);
   }
 
   _flushHeaders(): void {

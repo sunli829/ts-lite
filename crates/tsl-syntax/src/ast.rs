@@ -160,9 +160,10 @@ pub struct FnDecl {
     pub span: Span,
 }
 
-/// An overload signature of a function.
+/// An overload signature of a function or method.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverloadSig {
+    pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret: TypeExpr,
     pub span: Span,
@@ -262,6 +263,8 @@ pub struct MethodDecl {
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
+    /// Overload signatures written before the method implementation.
+    pub overloads: Vec<OverloadSig>,
     /// `None` for abstract methods.
     pub body: Option<Block>,
     pub is_static: bool,

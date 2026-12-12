@@ -331,9 +331,11 @@ export class Hash {
     return new Buffer(_crypto.hash(this._alg, this._chunks, this._outputLength));
   }
 
-  digest(encoding?: string): string {
+  digest(): Buffer;
+  digest(encoding: string): string;
+  digest(encoding?: string): Buffer | string {
     const raw = this.digestBuffer();
-    return raw.toString(encoding !== undefined ? encoding : "hex");
+    return encoding !== undefined ? raw.toString(encoding) : raw;
   }
 }
 
@@ -369,9 +371,11 @@ export class Hmac {
     return new Buffer(_crypto.hmac(this._alg, this._key, this._chunks));
   }
 
-  digest(encoding?: string): string {
+  digest(): Buffer;
+  digest(encoding: string): string;
+  digest(encoding?: string): Buffer | string {
     const raw = this.digestBuffer();
-    return raw.toString(encoding !== undefined ? encoding : "hex");
+    return encoding !== undefined ? raw.toString(encoding) : raw;
   }
 }
 
@@ -566,7 +570,9 @@ export class Sign {
     return this;
   }
 
-  sign(privateKey: KeyInput, outputEncoding?: string): BinaryLike {
+  sign(privateKey: KeyInput): Buffer;
+  sign(privateKey: KeyInput, outputEncoding: string): string;
+  sign(privateKey: KeyInput, outputEncoding?: string): Buffer | string {
     const k = extractKeyInput(privateKey);
     const sig = new Buffer(
       _crypto.signData(
@@ -623,19 +629,25 @@ export class ECDH {
     this._id = _crypto.ecdhCreate(curveName);
   }
 
-  generateKeys(encoding?: string, format?: string): BinaryLike {
+  generateKeys(): Buffer;
+  generateKeys(encoding: string, format?: string): string;
+  generateKeys(encoding?: string, format?: string): Buffer | string {
     const compressed = format === "compressed";
     const buf = new Buffer(_crypto.ecdhGenerateKeys(this._id, compressed));
     return encoding !== undefined ? buf.toString(encoding) : buf;
   }
 
-  getPublicKey(encoding?: string, format?: string): BinaryLike {
+  getPublicKey(): Buffer;
+  getPublicKey(encoding: string, format?: string): string;
+  getPublicKey(encoding?: string, format?: string): Buffer | string {
     const compressed = format === "compressed";
     const buf = new Buffer(_crypto.ecdhGetPublicKey(this._id, compressed));
     return encoding !== undefined ? buf.toString(encoding) : buf;
   }
 
-  getPrivateKey(encoding?: string): BinaryLike {
+  getPrivateKey(): Buffer;
+  getPrivateKey(encoding: string): string;
+  getPrivateKey(encoding?: string): Buffer | string {
     const buf = new Buffer(_crypto.ecdhGetPrivateKey(this._id));
     return encoding !== undefined ? buf.toString(encoding) : buf;
   }
@@ -644,11 +656,17 @@ export class ECDH {
     _crypto.ecdhSetPrivateKey(this._id, toBytes(privateKey, encoding));
   }
 
+  computeSecret(otherPublicKey: BinaryLike, inputEncoding?: string): Buffer;
+  computeSecret(
+    otherPublicKey: BinaryLike,
+    inputEncoding: string | undefined,
+    outputEncoding: string
+  ): string;
   computeSecret(
     otherPublicKey: BinaryLike,
     inputEncoding?: string,
     outputEncoding?: string
-  ): BinaryLike {
+  ): Buffer | string {
     const secret = new Buffer(
       _crypto.ecdhComputeSecret(this._id, toBytes(otherPublicKey, inputEncoding))
     );

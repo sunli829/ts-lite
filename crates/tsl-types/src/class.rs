@@ -223,6 +223,20 @@ impl Checker<'_> {
                 m.ret.as_ref().map(|t| self.resolve_type(t))
             };
             let func = FuncId(self.funcs.len() as u32);
+            if !m.overloads.is_empty() {
+                if m.overloads.iter().any(|o| !o.type_params.is_empty()) {
+                    self.generic_overloads.insert(
+                        func,
+                        crate::overload::GenericOverloads {
+                            outer: self.classes[idx].type_args.clone(),
+                            sigs: m.overloads.clone(),
+                        },
+                    );
+                } else {
+                    let sigs = self.resolve_overloads(&m.overloads);
+                    self.overloads.insert(func, sigs);
+                }
+            }
             self.funcs.push(FuncInfo {
                 name: format!("{}.{}", self.classes[idx].name, m.name.name),
                 source: FuncSource::Method {
@@ -595,6 +609,20 @@ impl Checker<'_> {
                 );
             }
             let func = FuncId(self.funcs.len() as u32);
+            if !m.overloads.is_empty() {
+                if m.overloads.iter().any(|o| !o.type_params.is_empty()) {
+                    self.generic_overloads.insert(
+                        func,
+                        crate::overload::GenericOverloads {
+                            outer: self.classes[idx].type_args.clone(),
+                            sigs: m.overloads.clone(),
+                        },
+                    );
+                } else {
+                    let sigs = self.resolve_overloads(&m.overloads);
+                    self.overloads.insert(func, sigs);
+                }
+            }
             self.funcs.push(FuncInfo {
                 name: format!("{}.{}", self.classes[idx].name, m.name.name),
                 source: if is_abstract {

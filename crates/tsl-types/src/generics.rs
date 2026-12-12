@@ -431,6 +431,9 @@ impl Checker<'_> {
         let ast::Item::Function(decl) = &module.items[item] else {
             unreachable!()
         };
+        if !decl.overloads.is_empty() {
+            return self.generic_fn_overload_call(ctx, template, type_args, args, span);
+        }
         let sig = GenericSig {
             name: &decl.name.name,
             type_params: &decl.type_params,
