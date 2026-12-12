@@ -2,12 +2,18 @@
  * Core runtime helpers and tagged template literal support
  * ({@link TemplateStringsArray}).
  *
+ * @remarks
+ * Tagged template literals pass a {@link TemplateStringsArray} as the first
+ * argument to the tag function, followed by each interpolated expression value.
+ * Indexing `strings[i]` returns the cooked string segment (escape sequences
+ * interpreted), while `strings.raw[i]` preserves escape sequences verbatim.
+ *
  * @example
  * ```ts
  * function rawTag(strings: TemplateStringsArray, value: number): string {
  *   return strings.raw[0] + value + strings.raw[1];
  * }
- * rawTag`a\n${1}b`;
+ * console.log(rawTag`a\n${1}b`); // "a\\n1b"
  * ```
  *
  * @module
@@ -35,13 +41,36 @@ function __toNumber(x: unknown): number {
  * literal function.
  *
  * Indexed elements yield the cooked template segments (with escape sequences
- * processed), while {@link raw} exposes the raw, unescaped source segments.
+ * such as `\n` and `\t` processed), while {@link raw} exposes the raw,
+ * unescaped source segments exactly as written in the template literal.
+ *
+ * @remarks
+ * A template with `N` interpolated `${...}` expressions always produces
+ * `N + 1` string segments in both the cooked elements and {@link raw} (even
+ * when an expression appears at the very start or end of the template, in
+ * which case the boundary segment is `""`).
  *
  * @example
+ * Building a simple SQL-style parameterized query tag:
  * ```ts
- * function tag(strings: TemplateStringsArray, ...values: unknown[]): string {
- *   return strings.raw.join("|");
+ * function sql(strings: TemplateStringsArray, ...params: unknown[]): { text: string; params: unknown[] } {
+ *   let text = strings[0];
+ *   for (let i = 0; i < params.length; i++) {
+ *     text += "$" + (i + 1) + strings[i + 1];
+ *   }
+ *   return { text, params };
  * }
+ * const q = sql`SELECT * FROM users WHERE id = ${42} AND active = ${true}`;
+ * // q.text === "SELECT * FROM users WHERE id = $1 AND active = $2"
+ * ```
+ *
+ * @example
+ * Inspecting raw escape sequences with `strings.raw`:
+ * ```ts
+ * function inspect(strings: TemplateStringsArray): string {
+ *   return strings.raw[0];
+ * }
+ * console.log(inspect`line1\nline2`); // "line1\\nline2"
  * ```
  */
 class TemplateStringsArray {
@@ -55,7 +84,18 @@ class TemplateStringsArray {
   /**
    * The number of template string segments in this array.
    *
+   * Always equals the number of interpolated expressions plus one, and matches
+   * `this.raw.length`.
+   *
    * @returns Segment count as a 32-bit integer.
+   *
+   * @example
+   * ```ts
+   * function countSegments(strings: TemplateStringsArray, ..._vals: unknown[]): number {
+   *   return strings.length;
+   * }
+   * console.log(countSegments`a${1}b${2}c`); // 3
+   * ```
    */
   get length(): i32 {
     return this.__cooked.length;

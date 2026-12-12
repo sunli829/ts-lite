@@ -8,10 +8,18 @@
  * `Symbol.asyncIterator`, `Symbol.dispose`, `Symbol.asyncDispose`, and
  * `Symbol.toStringTag`.
  *
+ * @remarks
+ * Symbols are guaranteed unique unless retrieved through the global symbol
+ * registry (`Symbol.for(key)`). Well-known symbols customize language protocols
+ * such as `for...of` iteration, `for await...of` iteration, and explicit
+ * resource management (`using` / `await using`).
+ *
  * @example
  * ```ts
  * const key = Symbol("secret");
  * const shared = Symbol.for("app.shared");
+ * console.log(Symbol.keyFor(shared)); // "app.shared"
+ * console.log(Symbol.keyFor(key));    // undefined
  * ```
  *
  * @module
@@ -49,12 +57,23 @@ class __symbol {
  * An object holding resources that can be synchronously released via `using`
  * declarations.
  *
+ * @remarks
+ * When a variable is declared with `using resource = ...`, the runtime invokes
+ * `resource[Symbol.dispose]()` automatically in LIFO order when the enclosing
+ * block exits, whether normally or via an exception.
+ *
  * @example
  * ```ts
  * class Handle implements Disposable {
+ *   closed = false;
  *   [Symbol.dispose](): void {
- *     // release resource
+ *     this.closed = true;
  *   }
+ * }
+ *
+ * function run(): void {
+ *   using h = new Handle();
+ *   // `h[Symbol.dispose]()` runs automatically at the end of `run()`.
  * }
  * ```
  */
@@ -67,12 +86,24 @@ interface Disposable {
  * An object holding resources that can be asynchronously released via
  * `await using` declarations.
  *
+ * @remarks
+ * When a variable is declared with `await using resource = ...` inside an
+ * `async` function, the runtime awaits `resource[Symbol.asyncDispose]()`
+ * automatically in LIFO order when leaving the enclosing block.
+ *
  * @example
  * ```ts
  * class AsyncHandle implements AsyncDisposable {
+ *   closed = false;
  *   async [Symbol.asyncDispose](): Promise<void> {
- *     // release resource asynchronously
+ *     await Promise.resolve();
+ *     this.closed = true;
  *   }
+ * }
+ *
+ * async function run(): Promise<void> {
+ *   await using h = new AsyncHandle();
+ *   // `await h[Symbol.asyncDispose]()` runs automatically on scope exit.
  * }
  * ```
  */
@@ -92,14 +123,59 @@ interface AsyncDisposable {
  * same description. Use `Symbol.for(key)` to look up or create shared symbols
  * in the global symbol registry.
  *
+ * @remarks
+ * Static members and properties available on `Symbol`:
+ * - `Symbol.for(key: string)` — returns the shared symbol registered under
+ *   `key`, creating and storing a new one if none exists yet.
+ * - `Symbol.keyFor(sym: symbol)` — returns the string key for a symbol created
+ *   via `Symbol.for`, or `undefined` for non-registered symbols (including
+ *   symbols created with `Symbol()` and well-known symbols).
+ * - `Symbol.iterator` — default synchronous iterator method key (`for...of`).
+ * - `Symbol.asyncIterator` — default asynchronous iterator method key (`for await...of`).
+ * - `Symbol.dispose` — synchronous resource cleanup method key (`using`).
+ * - `Symbol.asyncDispose` — asynchronous resource cleanup method key (`await using`).
+ * - `Symbol.toStringTag` — customizes the default string tag of objects.
+ *
+ * Every symbol exposes a read-only `description: string | undefined` property
+ * and a `toString()` method returning `"Symbol(" + (description ?? "") + ")"`.
+ *
  * @param description - Optional human-readable description used for debugging and `toString()`.
  * @returns A newly allocated unique symbol.
  *
  * @example
+ * Creating distinct local symbols:
  * ```ts
  * const s1 = Symbol("id");
  * const s2 = Symbol("id");
- * // s1 !== s2
+ * console.log(s1 === s2);       // false
+ * console.log(s1.description);  // "id"
+ * console.log(s1.toString());   // "Symbol(id)"
+ * ```
+ *
+ * @example
+ * Sharing symbols through the global symbol registry (`Symbol.for` and `Symbol.keyFor`):
+ * ```ts
+ * const a = Symbol.for("app.token");
+ * const b = Symbol.for("app.token");
+ * console.log(a === b);             // true
+ * console.log(Symbol.keyFor(a));    // "app.token"
+ * console.log(Symbol.keyFor(Symbol("local"))); // undefined
+ * ```
+ *
+ * @example
+ * Implementing a custom iterable with `Symbol.iterator`:
+ * ```ts
+ * class Counter {
+ *   constructor(private max: number) {}
+ *   *[Symbol.iterator](): Generator<number> {
+ *     for (let i = 1; i <= this.max; i++) {
+ *       yield i;
+ *     }
+ *   }
+ * }
+ * for (const n of new Counter(3)) {
+ *   console.log(n); // 1, 2, 3
+ * }
  * ```
  */
 function Symbol(description?: string): __symbol {

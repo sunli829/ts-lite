@@ -6,11 +6,20 @@
  * arithmetic/bitwise operators, `toString(radix?)`, `BigInt.asUintN`, and
  * `BigInt.asIntN` to the runtime implementation in this module.
  *
+ * @remarks
+ * Unlike `number` (IEEE-754 double-precision float, exact only up to
+ * `2^53 - 1`), `bigint` values represent arbitrarily large signed integers
+ * without loss of precision. Arithmetic and bitwise operators cannot mix
+ * `bigint` and `number` operands directly; convert explicitly with
+ * {@link BigInt} or `Number`. Division (`/`) truncates toward zero, and
+ * remainder (`%`) preserves the sign of the dividend.
+ *
  * @example
  * ```ts
  * const a = BigInt("9007199254740993");
  * const b = BigInt(42);
- * console.log((a + b).toString());
+ * console.log((a + b).toString()); // "9007199254741035"
+ * console.log(BigInt(255).toString(16)); // "ff"
  * ```
  *
  * @module
@@ -482,15 +491,56 @@ function __bigintLit(s: string): __bigint {
 /**
  * Converts an integer `number` or decimal `string` into a `bigint` value.
  *
+ * @remarks
+ * `BigInt` is called as a conversion function (not with `new`). Numeric inputs
+ * must be finite whole numbers; fractional numbers, `NaN`, and `±Infinity`
+ * throw a `RangeError`. String inputs must consist of base-10 ASCII digits with
+ * an optional leading `-` sign; empty strings, whitespace, or non-digit
+ * characters throw a `SyntaxError`.
+ *
+ * Companion static utilities available on `BigInt`:
+ * - `BigInt.asUintN(bits, value)` — wraps `value` modulo `2^bits` into an
+ *   unsigned integer in `[0, 2^bits - 1]`. Throws `RangeError` if `bits` is
+ *   negative, non-integer, non-finite, or exceeds `Number.MAX_SAFE_INTEGER`.
+ * - `BigInt.asIntN(bits, value)` — wraps `value` into a two's-complement signed
+ *   integer in `[-2^(bits - 1), 2^(bits - 1) - 1]` (or `0n` when `bits === 0`).
+ *
+ * Instance formatting:
+ * - `value.toString(radix?)` — formats the `bigint` in any integer base from
+ *   `2` to `36` (default `10`), throwing `RangeError` if `radix` is out of
+ *   range.
+ *
  * @param x - An integer number or an optionally signed base-10 digit string.
  * @returns The corresponding arbitrary-precision `bigint`.
  * @throws {RangeError} If `x` is a non-integer, `NaN`, or infinite `number`.
  * @throws {SyntaxError} If `x` is a `string` that cannot be parsed as a decimal integer.
  *
  * @example
+ * Constructing `bigint` values from numbers and strings:
  * ```ts
  * const n = BigInt(100);
  * const huge = BigInt("-123456789012345678901234567890");
+ * console.log((huge + n).toString()); // "-123456789012345678901234567790"
+ * ```
+ *
+ * @example
+ * Formatting in binary, hexadecimal, and base-36:
+ * ```ts
+ * const v = BigInt(255);
+ * console.log(v.toString(2));  // "11111111"
+ * console.log(v.toString(16)); // "ff"
+ * console.log(v.toString(36)); // "73"
+ * ```
+ *
+ * @example
+ * Clamping values to fixed bit widths with `BigInt.asIntN` and `BigInt.asUintN`:
+ * ```ts
+ * const maxI64 = BigInt("9223372036854775807");
+ * const wrappedSigned = BigInt.asIntN(64, maxI64 + BigInt(1));
+ * console.log(wrappedSigned.toString()); // "-9223372036854775808"
+ *
+ * const unsigned8 = BigInt.asUintN(8, BigInt(-1));
+ * console.log(unsigned8.toString()); // "255"
  * ```
  */
 function BigInt(x: number | string): __bigint {

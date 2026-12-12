@@ -58,8 +58,33 @@ export type UdpSendCallback = (err: Error | null, bytes: number) => void;
 /**
  * An asynchronous UDP datagram socket.
  *
- * Emits `"listening"`, `"message"` (`(msg: Buffer, rinfo: RemoteInfo)`),
- * `"error"`, and `"close"` events.
+ * Supports both connectionless sending and receiving over IPv4 (`"udp4"`) or IPv6 (`"udp6"`).
+ *
+ * Lifecycle events:
+ * - `"listening"`: emitted once the socket has bound to a local address and port via {@link bind}.
+ * - `"message"`: emitted with `(msg: Buffer, rinfo: RemoteInfo)` for each incoming datagram.
+ * - `"error"`: emitted with `(err: Error)` on receive errors, or on send errors when no callback is passed to {@link send}.
+ * - `"close"`: emitted once {@link close} has shut down the socket.
+ *
+ * @example
+ * ```ts
+ * import { createSocket } from "dgram";
+ *
+ * const server = createSocket("udp4");
+ * server.on("listening", () => {
+ *   const addr = server.address();
+ *   console.log(`UDP server listening on ${addr.address}:${addr.port}`);
+ * });
+ * server.on("message", (msg, rinfo) => {
+ *   // Echo the datagram back to the sender
+ *   server.send(msg, rinfo.port, rinfo.address);
+ * });
+ * server.on("error", (err) => {
+ *   console.error("UDP error:", err.message);
+ *   server.close();
+ * });
+ * server.bind(0, "127.0.0.1");
+ * ```
  */
 export class Socket extends EventEmitter {
   _type: string;
@@ -70,7 +95,10 @@ export class Socket extends EventEmitter {
   /**
    * Creates a new unbound UDP socket.
    *
-   * @param type - Socket address family, either `"udp4"` or `"udp6"`.
+   * Prefer {@link createSocket} when you also want to register a `"message"` listener
+   * at creation time.
+   *
+   * @param type - Socket address family, either `"udp4"` (IPv4) or `"udp6"` (IPv6).
    */
   constructor(type: string) {
     super();
@@ -78,14 +106,31 @@ export class Socket extends EventEmitter {
   }
 
   /**
-   * Binds the socket to a local port and address to listen for incoming datagrams.
+   * Binds the socket to a local port and IP address to begin receiving datagrams.
    *
-   * Emits a `"listening"` event once bound and begins receiving datagrams.
+   * Defaults to port `0` (OS-assigned ephemeral port) and address `"127.0.0.1"` for `"udp4"`
+   * or `"::"` for `"udp6"`. Once bound, {@link address} immediately returns the resolved local
+   * binding, the `"listening"` event is emitted asynchronously on the next microtask, and an
+   * internal receive loop begins emitting `"message"` events for incoming datagrams.
    *
-   * @param port - Local port to bind (`0` or omitted assigns an ephemeral port).
-   * @param addressOrCb - Local IP address to bind, or a `"listening"` callback.
-   * @param maybeCb - Optional `"listening"` callback when an address is provided.
+   * @param port - Local UDP port to bind (`0` or omitted assigns an ephemeral port).
+   * @param addressOrCb - Local IP address to bind, or a one-time `"listening"` callback.
+   * @param maybeCb - Optional one-time `"listening"` callback when an address is provided.
    * @returns This socket instance for chaining.
+   * @throws {Error} If the OS fails to bind the requested address or port (for example, address already in use).
+   *
+   * @example
+   * ```ts
+   * import { createSocket } from "dgram";
+   *
+   * const sock = createSocket("udp4", (msg, rinfo) => {
+   *   console.log(`From ${rinfo.address}:${rinfo.port}: ${msg.toString("utf8")}`);
+   * });
+   * sock.bind(0, "127.0.0.1", () => {
+   *   const { address, port } = sock.address();
+   *   console.log(`Bound to ${address}:${port}`);
+   * });
+   * ```
    */
   bind(
     port?: number,
@@ -165,13 +210,32 @@ export class Socket extends EventEmitter {
   /**
    * Sends a UDP datagram to the specified destination port and address.
    *
-   * If the socket has not been bound yet, it is automatically bound to an ephemeral
-   * local port before sending.
+   * If the socket has not yet been bound via {@link bind}, it automatically binds to an
+   * ephemeral port on `"0.0.0.0"` (`"udp4"`) or `"::"` (`"udp6"`) before transmitting.
+   * String payloads are UTF-8 encoded. If transmission fails and `cb` is provided, the error
+   * is passed as `(err, 0)` to `cb`; otherwise an `"error"` event is emitted on the socket.
    *
    * @param msg - Payload to transmit as a UTF-8 string or {@link Buffer}.
    * @param port - Destination UDP port.
    * @param address - Destination IP address or hostname (defaults to `"127.0.0.1"` for `"udp4"` or `"::1"` for `"udp6"`).
    * @param cb - Optional completion callback receiving `(err, bytes)`.
+   *
+   * @example
+   * ```ts
+   * import { createSocket } from "dgram";
+   * import { Buffer } from "buffer";
+   *
+   * const client = createSocket("udp4");
+   * const payload = Buffer.from("hello udp", "utf8");
+   * client.send(payload, 41234, "127.0.0.1", (err, bytes) => {
+   *   if (err) {
+   *     console.error("Send failed:", err.message);
+   *   } else {
+   *     console.log(`Sent ${bytes} bytes`);
+   *   }
+   *   client.close();
+   * });
+   * ```
    */
   send(
     msg: string | Buffer,
@@ -211,10 +275,25 @@ export class Socket extends EventEmitter {
   }
 
   /**
-   * Returns the local address information for this socket.
+   * Returns the local address information (`address`, `family`, `port`) for this socket.
    *
-   * @returns The bound local address, family, and port.
+   * Must be called after {@link bind} (or after an auto-binding {@link send} call).
+   * Particularly useful when binding to port `0` to discover the OS-assigned ephemeral port.
+   *
+   * @returns The bound local {@link UdpAddressInfo}.
    * @throws {Error} If the socket is not yet bound.
+   *
+   * @example
+   * ```ts
+   * import { createSocket } from "dgram";
+   *
+   * const sock = createSocket("udp4");
+   * sock.bind(0, "127.0.0.1", () => {
+   *   const info = sock.address();
+   *   console.log(`${info.family} ${info.address}:${info.port}`);
+   *   sock.close();
+   * });
+   * ```
    */
   address(): UdpAddressInfo {
     if (this._addr === null) {
@@ -224,11 +303,25 @@ export class Socket extends EventEmitter {
   }
 
   /**
-   * Closes the underlying UDP socket and stops listening for datagrams.
+   * Closes the underlying UDP socket and stops listening for incoming datagrams.
    *
-   * Emits a `"close"` event asynchronously once closed.
+   * Releases the underlying OS socket handle immediately and emits a `"close"` event
+   * asynchronously on the next microtask. Calling `close()` on an already-closed socket
+   * is a no-op.
    *
    * @param cb - Optional callback attached as a one-time `"close"` listener.
+   *
+   * @example
+   * ```ts
+   * import { createSocket } from "dgram";
+   *
+   * const sock = createSocket("udp4");
+   * sock.bind(0, "127.0.0.1", () => {
+   *   sock.close(() => {
+   *     console.log("UDP socket closed");
+   *   });
+   * });
+   * ```
    */
   close(cb?: () => void): void {
     if (cb !== undefined) {
@@ -248,18 +341,29 @@ export class Socket extends EventEmitter {
 }
 
 /**
- * Creates a new UDP {@link Socket} of the specified type.
+ * Creates a new UDP {@link Socket} of the specified address family.
  *
- * @param type - Socket address family (`"udp4"` or `"udp6"`).
+ * The returned socket is initially unbound; call {@link Socket.bind} to listen for
+ * incoming datagrams, or call {@link Socket.send} directly to auto-bind an ephemeral port.
+ *
+ * @param type - Socket address family (`"udp4"` for IPv4 or `"udp6"` for IPv6).
  * @param callback - Optional listener automatically attached to the `"message"` event.
- * @returns The newly created UDP socket.
+ * @returns The newly created UDP {@link Socket}.
  *
  * @example
  * ```ts
  * import { createSocket } from "dgram";
  *
- * const client = createSocket("udp4");
- * client.send("ping", 41234, "127.0.0.1", () => client.close());
+ * const server = createSocket("udp4", (msg, rinfo) => {
+ *   console.log(`Received ${msg.toString("utf8")} (${rinfo.size}B) from ${rinfo.address}:${rinfo.port}`);
+ *   server.close();
+ * });
+ *
+ * server.bind(0, "127.0.0.1", () => {
+ *   const { port } = server.address();
+ *   const client = createSocket("udp4");
+ *   client.send("ping", port, "127.0.0.1", () => client.close());
+ * });
  * ```
  */
 export function createSocket(

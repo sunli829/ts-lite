@@ -39,6 +39,10 @@ export class Interface extends BaseInterface {
   /**
    * Creates a new promise-based readline {@link Interface}.
    *
+   * Automatically listens to `options.input`'s `"data"` and `"end"` events
+   * when provided, and writes prompts passed to {@link Interface.question} to
+   * `options.output` if configured.
+   *
    * @param options - Optional input and output streams for this interface.
    */
   constructor(options?: ReadlineOptions) {
@@ -46,11 +50,32 @@ export class Interface extends BaseInterface {
   }
 
   /**
-   * Writes `query` to the configured output stream (if any) and resolves with
-   * the next line emitted by this interface.
+   * Writes `query` to the configured `output` stream (if provided) and returns
+   * a promise that resolves with the next `"line"` emitted by this interface.
+   *
+   * Attaches a one-shot listener (`this.once("line", ...)`) so each call
+   * consumes a single line with its trailing `\n` or `\r\n` stripped. If no
+   * `output` stream was configured, the prompt is skipped and the method
+   * simply waits for the next line.
    *
    * @param query - Prompt string written to `output` before waiting for input.
-   * @returns A promise resolving to the user's input line without trailing line breaks.
+   * @returns A promise resolving to the next received line without trailing line breaks.
+   *
+   * @example
+   * ```ts
+   * import { createInterface } from "readline/promises";
+   * import { Writable } from "stream";
+   *
+   * const prompts: string[] = [];
+   * const output = new Writable({
+   *   write(chunk, _enc, cb) { prompts.push(String(chunk)); cb(); },
+   * });
+   * const rl = createInterface({ output });
+   * const p = rl.question("Username: ");
+   * rl.write("alice\n");
+   * const username = await p; // "alice"
+   * rl.close();
+   * ```
    */
   question(query: string): Promise<string> {
     if (this._output !== undefined) {
@@ -67,8 +92,23 @@ export class Interface extends BaseInterface {
 /**
  * Creates and returns a new promise-based readline {@link Interface}.
  *
+ * The returned interface inherits all event-driven capabilities from
+ * `readline` (`"line"`, `"close"`, `write()`, `close()`) and adds the
+ * promise-returning {@link Interface.question} method.
+ *
  * @param options - Optional input and output streams for the interface.
- * @returns A newly constructed {@link Interface} instance.
+ * @returns A newly constructed promise-based {@link Interface} instance.
+ *
+ * @example
+ * ```ts
+ * import { createInterface } from "readline/promises";
+ * import { Readable } from "stream";
+ *
+ * const rl = createInterface({ input: Readable.from(["42\n"]) });
+ * const answer = await rl.question("Answer? ");
+ * console.log(answer); // "42"
+ * rl.close();
+ * ```
  */
 export function createInterface(options?: ReadlineOptions): Interface {
   return new Interface(options);

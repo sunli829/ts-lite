@@ -26,11 +26,19 @@ function hexDigit(ch: number): number {
 /**
  * Percent-encodes a string for safe inclusion in a URL query string.
  *
- * Leaves ASCII alphanumerics and `! ' ( ) * - . _ ~` unescaped and encodes all
- * other UTF-8 bytes as uppercase `%XX` sequences.
+ * Encodes the input as UTF-8 bytes, leaving ASCII alphanumerics (`A-Z`, `a-z`,
+ * `0-9`) and `! ' ( ) * - . _ ~` unescaped while formatting all other bytes
+ * (including spaces as `%20` and multi-byte UTF-8 sequences) as uppercase `%XX`
+ * hex escapes.
  *
  * @param str - Input string to percent-encode.
  * @returns The percent-encoded string.
+ * @example
+ * ```ts
+ * import { escape } from "querystring";
+ *
+ * escape("hello world & café"); // "hello%20world%20%26%20caf%C3%A9"
+ * ```
  */
 export function escape(str: string): string {
   const bytes = _core.strToBytes(str, "utf8");
@@ -64,10 +72,17 @@ export function escape(str: string): string {
  * Decodes a percent-encoded query string component back into a UTF-8 string.
  *
  * Converts `+` characters to ASCII spaces (`0x20`) and valid `%XX` hexadecimal
- * escapes to their corresponding bytes.
+ * escapes (case-insensitive) to their corresponding UTF-8 bytes. Malformed `%`
+ * sequences that are not followed by two hex digits are preserved literally.
  *
  * @param str - Percent-encoded string to decode.
  * @returns The decoded UTF-8 string.
+ * @example
+ * ```ts
+ * import { unescape } from "querystring";
+ *
+ * unescape("hello+world%20%26%20caf%C3%A9"); // "hello world & café"
+ * ```
  */
 export function unescape(str: string): string {
   const bytes: u8[] = [];
@@ -99,9 +114,13 @@ export function unescape(str: string): string {
 }
 
 /**
- * Parses a URL query string into a plain object mapping keys to values.
+ * Parses a URL query string into a plain object mapping keys to decoded values.
  *
- * Repeated keys are collected into a `string[]`; single occurrences map to a `string`.
+ * Keys and values are decoded with {@link unescape} (so `+` becomes a space).
+ * Repeated keys are collected into a `string[]`, while single occurrences map
+ * to a `string`. Empty segments are skipped, and segments without `eq` yield an
+ * empty string value (`""`). If `sep` or `eq` is omitted or empty, `"&"` and
+ * `"="` are used respectively.
  *
  * @param str - Query string to parse (without a leading `?`).
  * @param sep - Substring separating key-value pairs. Defaults to `"&"`.
@@ -109,7 +128,11 @@ export function unescape(str: string): string {
  * @returns An object mapping decoded parameter names to decoded string values or arrays of values.
  * @example
  * ```ts
- * parse("a=1&b=2&b=3"); // { a: "1", b: ["2", "3"] }
+ * import { parse } from "querystring";
+ *
+ * parse("a=1&b=2&b=3");        // { a: "1", b: ["2", "3"] }
+ * parse("k1:v1;k2:v2", ";", ":"); // { k1: "v1", k2: "v2" }
+ * parse("flag&name=a+b");      // { flag: "", name: "a b" }
  * ```
  */
 export function parse(
@@ -150,8 +173,11 @@ export function parse(
 /**
  * Serializes an object of key-value pairs into a URL query string.
  *
- * String, number, and boolean values are percent-encoded; arrays emit one
- * `key=value` pair per element; unsupported value types serialize as empty values.
+ * Keys and primitive values (`string`, `number`, `boolean`) are percent-encoded
+ * with {@link escape}. Array values emit one `key=value` pair per element in
+ * order (an empty array emits nothing). Unsupported value types (such as
+ * `null`, `undefined`, or nested objects) serialize as `key=` with an empty
+ * value.
  *
  * @param obj - Record of keys and values to serialize.
  * @param sep - Substring used to join key-value pairs. Defaults to `"&"`.
@@ -159,8 +185,13 @@ export function parse(
  * @returns The encoded query string.
  * @example
  * ```ts
+ * import { stringify } from "querystring";
+ *
  * stringify({ q: "hello world", tag: ["ts", "lite"] });
  * // "q=hello%20world&tag=ts&tag=lite"
+ *
+ * stringify({ a: 1, b: true }, ";", ":");
+ * // "a:1;b:true"
  * ```
  */
 export function stringify(

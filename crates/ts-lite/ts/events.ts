@@ -59,9 +59,19 @@ export class EventEmitter {
   /**
    * Sets the maximum number of listeners allowed for this emitter instance.
    *
+   * Pass `0` or `Infinity` to indicate an unlimited number of listeners.
+   *
    * @param n - Non-negative maximum listener count (`0` or `Infinity` for unlimited).
    * @returns This `EventEmitter` instance for chaining.
    * @throws {RangeError} If `n` is negative or `NaN`.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * ee.setMaxListeners(50);
+   * console.log(ee.getMaxListeners()); // 50
+   * ```
    */
   setMaxListeners(n: number): EventEmitter {
     if (n < 0 || Number.isNaN(n)) {
@@ -89,9 +99,24 @@ export class EventEmitter {
   /**
    * Appends a listener to the end of the listeners list for `eventName`.
    *
+   * No deduplication is performed: adding the same function multiple times
+   * causes it to be invoked once per registration on each {@link emit}. If any
+   * `"newListener"` listeners are registered, `"newListener"` is emitted with
+   * `(eventName, listener)` before the listener is added.
+   *
    * @param eventName - Name of the event to listen for.
    * @param listener - Callback invoked whenever the event is emitted.
    * @returns This `EventEmitter` instance for chaining.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * ee.on("message", (user: string, text: string) => {
+   *   console.log(`${user}: ${text}`);
+   * });
+   * ee.emit("message", "alice", "hello");
+   * ```
    */
   on(eventName: string, listener: EventListener): EventEmitter {
     return this._add(eventName, listener, false, false);
@@ -109,33 +134,77 @@ export class EventEmitter {
   }
 
   /**
-   * Adds a one-time listener for `eventName` that is automatically removed before invocation.
+   * Adds a one-time listener to the end of the listeners list for `eventName`.
+   *
+   * The listener is automatically removed right before it is invoked the next
+   * time `eventName` is emitted, ensuring it runs at most once even if it
+   * recursively emits the same event.
    *
    * @param eventName - Name of the event to listen for.
    * @param listener - Callback invoked at most once when the event is next emitted.
    * @returns This `EventEmitter` instance for chaining.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * let calls = 0;
+   * ee.once("connect", () => { calls++; });
+   * ee.emit("connect");
+   * ee.emit("connect");
+   * // calls === 1
+   * ```
    */
   once(eventName: string, listener: EventListener): EventEmitter {
     return this._add(eventName, listener, true, false);
   }
 
   /**
-   * Prepends a listener to the beginning of the listeners list for `eventName`.
+   * Prepends a listener to the beginning of the listeners list for `eventName`
+   * so that it executes before any previously registered listeners.
+   *
+   * Emits `"newListener"` before inserting the listener if any `"newListener"`
+   * listeners are attached.
    *
    * @param eventName - Name of the event to listen for.
-   * @param listener - Callback invoked before subsequently added listeners.
+   * @param listener - Callback invoked before previously added listeners.
    * @returns This `EventEmitter` instance for chaining.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * const order: string[] = [];
+   * ee.on("tick", () => order.push("second"));
+   * ee.prependListener("tick", () => order.push("first"));
+   * ee.emit("tick");
+   * // order is ["first", "second"]
+   * ```
    */
   prependListener(eventName: string, listener: EventListener): EventEmitter {
     return this._add(eventName, listener, false, true);
   }
 
   /**
-   * Prepends a one-time listener to the beginning of the listeners list for `eventName`.
+   * Prepends a one-time listener to the beginning of the listeners list for
+   * `eventName`.
+   *
+   * Executes before previously registered listeners the next time `eventName`
+   * is emitted and is removed automatically before invocation.
    *
    * @param eventName - Name of the event to listen for.
-   * @param listener - Callback invoked at most once before subsequently added listeners.
+   * @param listener - Callback invoked at most once before previously added listeners.
    * @returns This `EventEmitter` instance for chaining.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * ee.on("init", () => console.log("regular"));
+   * ee.prependOnceListener("init", () => console.log("first-time setup"));
+   * ee.emit("init"); // logs "first-time setup", then "regular"
+   * ee.emit("init"); // logs "regular"
+   * ```
    */
   prependOnceListener(
     eventName: string,
@@ -168,11 +237,22 @@ export class EventEmitter {
   }
 
   /**
-   * Alias for {@link removeListener}.
+   * Alias for {@link removeListener}. Removes the most recently added occurrence
+   * of `listener` for `eventName`.
    *
    * @param eventName - Name of the event.
    * @param listener - Listener function to remove.
    * @returns This `EventEmitter` instance for chaining.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * const handler = (n: number) => console.log(n);
+   * ee.on("data", handler);
+   * ee.off("data", handler);
+   * ee.emit("data", 1); // false (no listeners left)
+   * ```
    */
   off(eventName: string, listener: EventListener): EventEmitter {
     return this.removeListener(eventName, listener);
@@ -181,11 +261,23 @@ export class EventEmitter {
   /**
    * Removes the most recently added occurrence of `listener` for `eventName`.
    *
-   * Emits a `"removeListener"` event if any `"removeListener"` listeners are registered.
+   * If the same listener was registered multiple times, this removes only the
+   * last registration (LIFO order). Emits a `"removeListener"` event with
+   * `(eventName, listener)` after removal if any `"removeListener"` listeners
+   * are registered. Does nothing if `listener` is not found.
    *
    * @param eventName - Name of the event.
    * @param listener - Listener function to remove.
    * @returns This `EventEmitter` instance for chaining.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * const onPing = () => console.log("pong");
+   * ee.on("ping", onPing);
+   * ee.removeListener("ping", onPing);
+   * ```
    */
   removeListener(eventName: string, listener: EventListener): EventEmitter {
     const list = this._events.get(eventName);
@@ -209,10 +301,21 @@ export class EventEmitter {
   }
 
   /**
-   * Removes all listeners, or all listeners registered for a specific `eventName`.
+   * Removes all listeners across all events, or all listeners registered for a
+   * specific `eventName`.
    *
-   * @param eventName - Optional event name whose listeners should be cleared. When omitted, all events are cleared.
+   * @param eventName - Optional event name whose listeners should be cleared.
+   *   When omitted, listeners for every event are removed.
    * @returns This `EventEmitter` instance for chaining.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * ee.on("a", () => {}).on("b", () => {});
+   * ee.removeAllListeners("a");
+   * console.log(ee.eventNames()); // ["b"]
+   * ```
    */
   removeAllListeners(eventName?: string): EventEmitter {
     if (eventName === undefined) {
@@ -224,12 +327,30 @@ export class EventEmitter {
   }
 
   /**
-   * Synchronously invokes each listener registered for `eventName` in order, forwarding `args`.
+   * Synchronously invokes each listener registered for `eventName` in
+   * registration order, forwarding up to 6 positional arguments from `args`.
+   *
+   * Listeners are snapshotted before invocation so adding or removing listeners
+   * during dispatch does not skip or repeat entries in the current cycle.
+   * One-time listeners registered via {@link once} or {@link prependOnceListener}
+   * are removed before they are called.
+   *
+   * If `eventName` is `"error"` and no `"error"` listeners are registered, this
+   * method throws `args[0]` (if it is an `Error`) or a newly constructed `Error`.
    *
    * @param eventName - Name of the event to emit.
-   * @param args - Arguments passed to each listener.
+   * @param args - Positional arguments forwarded to each listener.
    * @returns `true` if the event had at least one listener; otherwise `false`.
    * @throws {Error} If `eventName` is `"error"` and no `"error"` listeners are registered.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * ee.on("sum", (a: number, b: number) => console.log(a + b));
+   * const hadListeners = ee.emit("sum", 3, 4); // logs 7, returns true
+   * const none = ee.emit("other");             // returns false
+   * ```
    */
   emit(eventName: string, ...args: any[]): boolean {
     const list = this._events.get(eventName);
@@ -276,10 +397,22 @@ export class EventEmitter {
   }
 
   /**
-   * Returns a copy of the array of listeners currently registered for `eventName`.
+   * Returns a shallow copy of the array of listeners currently registered for
+   * `eventName` in invocation order.
+   *
+   * Mutating the returned array does not affect the emitter's internal listener list.
    *
    * @param eventName - Name of the event.
-   * @returns An array of listener functions.
+   * @returns An array of listener functions (empty if none are registered).
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * const fn = () => {};
+   * ee.on("ready", fn);
+   * console.log(ee.listeners("ready").length); // 1
+   * ```
    */
   listeners(eventName: string): EventListener[] {
     const list = this._events.get(eventName);
@@ -313,9 +446,18 @@ export class EventEmitter {
   }
 
   /**
-   * Returns an array of event names for which this emitter has registered listeners.
+   * Returns an array of event names for which this emitter currently has at
+   * least one registered listener.
    *
    * @returns An array of registered event names.
+   * @example
+   * ```ts
+   * import { EventEmitter } from "events";
+   *
+   * const ee = new EventEmitter();
+   * ee.on("open", () => {}).on("close", () => {});
+   * console.log(ee.eventNames()); // ["open", "close"]
+   * ```
    */
   eventNames(): string[] {
     const out: string[] = [];
@@ -355,20 +497,25 @@ export function listenerCount(
 }
 
 /**
- * Creates a `Promise` that resolves with an array of the arguments emitted the next
- * time `emitter` emits `eventName`, or rejects if `"error"` is emitted first.
+ * Creates a `Promise` that resolves with an array of the arguments emitted the
+ * next time `emitter` emits `eventName`, or rejects if an `"error"` event is
+ * emitted first.
+ *
+ * When `eventName` is `"error"`, the promise resolves (rather than rejects)
+ * with the emitted error arguments. Temporary listeners on both `eventName` and
+ * `"error"` are automatically cleaned up once the promise settles.
  *
  * @param emitter - Target {@link EventEmitter} instance.
  * @param eventName - Name of the event to await.
- * @returns A promise resolving to the emitted argument list.
+ * @returns A promise resolving to an array of all arguments passed to `emit(eventName, ...)`.
  * @example
  * ```ts
  * import { EventEmitter, once } from "events";
  *
  * const ee = new EventEmitter();
  * const wait = once(ee, "done");
- * ee.emit("done", 42);
- * const [value] = await wait; // 42
+ * ee.emit("done", 42, "ok");
+ * const [code, status] = await wait; // 42, "ok"
  * ```
  */
 export function once(

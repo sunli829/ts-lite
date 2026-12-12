@@ -262,6 +262,25 @@ export class Dirent {
 
 /**
  * Object wrapper around an open numeric file descriptor, returned by {@link FsPromises.open}.
+ *
+ * Provides positional `read` and `write`, metadata inspection via `stat`, whole-file reading
+ * via `readFile`, and explicit cleanup via `close`. Always close handles in a `finally` block
+ * to prevent file descriptor leaks.
+ *
+ * @example
+ * ```ts
+ * import { promises as fs } from "fs";
+ * import { Buffer } from "buffer";
+ *
+ * const fh = await fs.open("notes.txt", "w+");
+ * try {
+ *   await fh.write("hello world");
+ *   const text = await fh.readFile("utf8");
+ *   console.log(text);
+ * } finally {
+ *   await fh.close();
+ * }
+ * ```
  */
 export class FileHandle {
   /** Underlying numeric file descriptor. */
@@ -280,11 +299,29 @@ export class FileHandle {
   /**
    * Asynchronously reads data from this file into `buffer`.
    *
-   * @param buffer - Destination buffer to populate.
-   * @param offset - Starting byte offset in `buffer` (defaults to `0`).
-   * @param length - Maximum number of bytes to read (defaults to remaining buffer space).
+   * If `position` is `null` or `undefined`, reads from and advances the current file offset;
+   * otherwise reads from the specified byte offset without changing the file position.
+   *
+   * @param buffer - Destination `Buffer` to populate.
+   * @param offset - Starting byte offset in `buffer` where data is written (defaults to `0`).
+   * @param length - Maximum number of bytes to read (defaults to `buffer.length - offset`).
    * @param position - Byte offset in the file to read from, or `null`/`undefined` for current position.
-   * @returns A promise resolving to a {@link FileReadResult}.
+   * @returns A promise resolving to a {@link FileReadResult} with `bytesRead` and `buffer`.
+   * @throws {Error} Rejects if the handle is closed or the underlying read fails.
+   * @example
+   * ```ts
+   * import { promises as fs } from "fs";
+   * import { Buffer } from "buffer";
+   *
+   * const fh = await fs.open("data.bin", "r");
+   * try {
+   *   const buf = Buffer.alloc(16);
+   *   const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+   *   console.log("read bytes:", bytesRead);
+   * } finally {
+   *   await fh.close();
+   * }
+   * ```
    */
   async read(
     buffer: Buffer,
@@ -306,11 +343,28 @@ export class FileHandle {
   /**
    * Asynchronously writes a `Buffer` or UTF-8 string to this file.
    *
-   * @param data - Data to write.
-   * @param offset - Starting offset in `data` (for `Buffer`) or file position (for `string`).
-   * @param length - Number of bytes to write from `data` (for `Buffer`).
+   * When `data` is a `string`, it is UTF-8 encoded and `offset` acts as the optional file
+   * position. When `data` is a `Buffer`, `offset` and `length` slice `data`, and `position`
+   * selects the file byte offset (`null`/`undefined` writes at the current file position).
+   *
+   * @param data - `Buffer` or UTF-8 string to write.
+   * @param offset - Starting byte offset in `data` (for `Buffer`) or file position (for `string`).
+   * @param length - Number of bytes to write from `data` (for `Buffer`, defaults to `data.length - offset`).
    * @param position - File byte offset to write at, or `null`/`undefined` for current position.
-   * @returns A promise resolving to a {@link FileWriteResult}.
+   * @returns A promise resolving to a {@link FileWriteResult} with `bytesWritten` and `buffer`.
+   * @throws {Error} Rejects if the handle is closed, read-only, or the write fails.
+   * @example
+   * ```ts
+   * import { promises as fs } from "fs";
+   * import { Buffer } from "buffer";
+   *
+   * const fh = await fs.open("out.bin", "w");
+   * try {
+   *   await fh.write(Buffer.from([0xde, 0xad, 0xbe, 0xef]), 0, 4, 0);
+   * } finally {
+   *   await fh.close();
+   * }
+   * ```
    */
   async write(
     data: Buffer | string,
@@ -345,8 +399,21 @@ export class FileHandle {
   /**
    * Asynchronously reads the entire file from offset `0` via this handle.
    *
-   * @param encoding - Optional character encoding; when omitted returns a `Buffer`.
-   * @returns A promise resolving to a decoded `string` or `Buffer`.
+   * @param encoding - Optional character encoding (e.g. `"utf8"`); when omitted, resolves to a `Buffer`.
+   * @returns A promise resolving to a decoded `string` or raw `Buffer`.
+   * @throws {Error} Rejects if the handle is closed or unreadable.
+   * @example
+   * ```ts
+   * import { promises as fs } from "fs";
+   *
+   * const fh = await fs.open("config.json", "r");
+   * try {
+   *   const text = await fh.readFile("utf8");
+   *   console.log(text);
+   * } finally {
+   *   await fh.close();
+   * }
+   * ```
    */
   async readFile(encoding?: string): Promise<Buffer | string> {
     const st = await this.stat();
@@ -369,6 +436,10 @@ export class FileHandle {
 
 /**
  * Watches a file or directory for filesystem changes and emits `"change"` and `"close"` events.
+ *
+ * `"change"` listeners receive `(eventType, filename)` where `eventType` is typically
+ * `"rename"` or `"change"`. Call {@link close} when monitoring is no longer needed to
+ * release OS watcher resources.
  */
 export class FSWatcher extends EventEmitter {
   _id: i32;
@@ -419,7 +490,9 @@ export class FSWatcher extends EventEmitter {
 /**
  * Readable stream that asynchronously reads chunks from a file on disk.
  *
- * Emits `"open"`, `"data"`, `"end"`, `"close"`, and `"error"` events.
+ * Emits `"open"` `(fd)`, `"data"` `(chunk)`, `"end"`, `"close"`, and `"error"` `(err)` events.
+ * Defaults to `65536`-byte chunks (`highWaterMark`) and supports optional byte ranges via
+ * `options.start` and inclusive `options.end`.
  */
 export class ReadStream extends Readable {
   /** Path to the file being read. */
@@ -497,7 +570,8 @@ export class ReadStream extends Readable {
 /**
  * Writable stream that writes chunks asynchronously to a file on disk.
  *
- * Emits `"open"`, `"finish"`, `"close"`, and `"error"` events.
+ * Emits `"open"` `(fd)`, `"finish"`, `"close"`, and `"error"` `(err)` events.
+ * String chunks are UTF-8 encoded by default unless an explicit encoding is passed to `write()`.
  */
 export class WriteStream extends Writable {
   /** Path to the file being written. */
@@ -585,11 +659,18 @@ function timeToSec(t: number | Date): number {
 /**
  * Synchronously reads the entire contents of a file.
  *
+ * Returns a raw `Buffer` when `options` is omitted or has no `encoding`. When an encoding
+ * string (such as `"utf8"`, `"hex"`, or `"base64"`) or `{ encoding }` object is supplied,
+ * returns the decoded `string`.
+ *
  * @param path - File path to read.
- * @param options - Optional character encoding string or options object.
+ * @param options - Optional character encoding string or {@link EncodingOptions} object.
  * @returns A decoded `string` if an encoding is given, otherwise a `Buffer`.
+ * @throws {Error} If the file does not exist, is a directory, or cannot be read.
  * @example
  * ```ts
+ * import { readFileSync } from "fs";
+ *
  * const raw = readFileSync("data.bin");
  * const text = readFileSync("readme.md", "utf8");
  * ```
@@ -627,11 +708,20 @@ export function readBytesSync(path: string): Buffer {
 }
 
 /**
- * Synchronously writes data to a file, replacing the file if it already exists.
+ * Synchronously writes data to a file, creating it if it does not exist or replacing it if it does.
+ *
+ * String data is encoded using `options` (defaulting to `"utf8"`); `Buffer` data is written verbatim.
  *
  * @param path - Destination file path.
  * @param data - String or `Buffer` contents to write.
- * @param options - Optional encoding (defaults to `"utf8"` for strings).
+ * @param options - Optional encoding string or {@link EncodingOptions} (defaults to `"utf8"` for strings).
+ * @throws {Error} If the parent directory does not exist or the file cannot be written.
+ * @example
+ * ```ts
+ * import { writeFileSync } from "fs";
+ *
+ * writeFileSync("greeting.txt", "hello world\n", "utf8");
+ * ```
  */
 export function writeFileSync(
   path: string,
@@ -647,7 +737,14 @@ export function writeFileSync(
  *
  * @param path - Target file path.
  * @param data - String or `Buffer` contents to append.
- * @param options - Optional encoding (defaults to `"utf8"` for strings).
+ * @param options - Optional encoding string or {@link EncodingOptions} (defaults to `"utf8"` for strings).
+ * @throws {Error} If the path is a directory or cannot be opened for appending.
+ * @example
+ * ```ts
+ * import { appendFileSync } from "fs";
+ *
+ * appendFileSync("events.log", "server started\n");
+ * ```
  */
 export function appendFileSync(
   path: string,
@@ -661,8 +758,18 @@ export function appendFileSync(
 /**
  * Synchronously checks whether a file or directory exists at `path`.
  *
+ * Does not throw if the path is missing.
+ *
  * @param path - Path to check.
  * @returns `true` if the path exists, otherwise `false`.
+ * @example
+ * ```ts
+ * import { existsSync } from "fs";
+ *
+ * if (existsSync("config.json")) {
+ *   console.log("config found");
+ * }
+ * ```
  */
 export function existsSync(path: string): boolean {
   return _fs.existsSync(path);
@@ -671,8 +778,18 @@ export function existsSync(path: string): boolean {
 /**
  * Synchronously retrieves {@link Stats} metadata for `path`, following symbolic links.
  *
+ * Use {@link lstatSync} to inspect a symbolic link itself without resolving its target.
+ *
  * @param path - Path to inspect.
- * @returns A {@link Stats} object for the target.
+ * @returns A {@link Stats} object with `size`, `mode`, timestamps, and type predicates.
+ * @throws {Error} If `path` does not exist or cannot be accessed.
+ * @example
+ * ```ts
+ * import { statSync } from "fs";
+ *
+ * const st = statSync("package.json");
+ * console.log(st.isFile(), st.size, st.mtime);
+ * ```
  */
 export function statSync(path: string): Stats {
   return new Stats(_fs.statSync(path, true));
@@ -691,8 +808,18 @@ export function lstatSync(path: string): Stats {
 /**
  * Synchronously creates a directory at `path`.
  *
+ * Fails if parent directories are missing or `path` already exists unless
+ * `{ recursive: true }` is passed.
+ *
  * @param path - Directory path to create.
  * @param options - Pass `{ recursive: true }` to create intermediate parent directories.
+ * @throws {Error} If the directory cannot be created (e.g. missing parent without `recursive: true`).
+ * @example
+ * ```ts
+ * import { mkdirSync } from "fs";
+ *
+ * mkdirSync("dist/assets/images", { recursive: true });
+ * ```
  */
 export function mkdirSync(path: string, options?: MkdirOptions): void {
   const recursive = options !== undefined && options.recursive === true;
@@ -713,8 +840,18 @@ export function rmdirSync(path: string, options?: MkdirOptions): void {
 /**
  * Synchronously removes a file or directory at `path`.
  *
+ * Set `{ recursive: true }` to remove directories and all their contents, and `{ force: true }`
+ * to suppress errors when `path` does not exist.
+ *
  * @param path - Path to remove.
- * @param options - Options controlling recursive deletion and ignoring missing paths (`force`).
+ * @param options - Optional {@link RmOptions} controlling recursive deletion and `force`.
+ * @throws {Error} If `path` does not exist (unless `force: true`) or is a non-empty directory without `recursive: true`.
+ * @example
+ * ```ts
+ * import { rmSync } from "fs";
+ *
+ * rmSync("tmp/build", { recursive: true, force: true });
+ * ```
  */
 export function rmSync(path: string, options?: RmOptions): void {
   const recursive = options !== undefined && options.recursive === true;
@@ -736,6 +873,13 @@ export function unlinkSync(path: string): void {
  *
  * @param oldPath - Existing path.
  * @param newPath - Destination path.
+ * @throws {Error} If `oldPath` does not exist or the rename fails.
+ * @example
+ * ```ts
+ * import { renameSync } from "fs";
+ *
+ * renameSync("old-name.txt", "new-name.txt");
+ * ```
  */
 export function renameSync(oldPath: string, newPath: string): void {
   _fs.renameSync(oldPath, newPath);
@@ -744,9 +888,19 @@ export function renameSync(oldPath: string, newPath: string): void {
 /**
  * Synchronously copies `src` to `dest`.
  *
+ * Overwrites `dest` by default. Pass `constants.COPYFILE_EXCL` as `mode` to fail if
+ * `dest` already exists.
+ *
  * @param src - Source file path.
  * @param dest - Destination file path.
  * @param mode - Optional copy modifier bitmask (e.g. `constants.COPYFILE_EXCL`).
+ * @throws {Error} If `src` cannot be read, or `dest` already exists with `COPYFILE_EXCL`.
+ * @example
+ * ```ts
+ * import { copyFileSync, constants } from "fs";
+ *
+ * copyFileSync("template.env", ".env", constants.COPYFILE_EXCL);
+ * ```
  */
 export function copyFileSync(src: string, dest: string, mode?: number): void {
   const excl = mode !== undefined && (Math.trunc(mode) & constants.COPYFILE_EXCL) !== 0;
@@ -756,9 +910,19 @@ export function copyFileSync(src: string, dest: string, mode?: number): void {
 /**
  * Synchronously copies a file or directory tree from `src` to `dest`.
  *
+ * Pass `{ recursive: true }` when copying directories. Existing destination files are
+ * overwritten unless `{ force: false }` is set.
+ *
  * @param src - Source path.
  * @param dest - Destination path.
- * @param options - Options controlling recursive copying and overwriting (`force`, default `true`).
+ * @param options - Optional {@link CpOptions} controlling `recursive` copying and `force` overwriting (default `true`).
+ * @throws {Error} If `src` is a directory without `recursive: true` or the copy fails.
+ * @example
+ * ```ts
+ * import { cpSync } from "fs";
+ *
+ * cpSync("public", "dist/public", { recursive: true });
+ * ```
  */
 export function cpSync(src: string, dest: string, options?: CpOptions): void {
   const recursive = options !== undefined && options.recursive === true;
@@ -767,11 +931,25 @@ export function cpSync(src: string, dest: string, options?: CpOptions): void {
 }
 
 /**
- * Synchronously reads the entries of a directory.
+ * Synchronously reads the entries of a directory, excluding `"."` and `".."`.
+ *
+ * Returns `string[]` by default. Pass `{ withFileTypes: true }` to receive {@link Dirent}
+ * instances so you can check `isFile()`, `isDirectory()`, or `isSymbolicLink()` without
+ * extra `statSync` calls.
  *
  * @param path - Directory path to read.
- * @param options - Pass `{ withFileTypes: true }` to return {@link Dirent} objects instead of strings.
+ * @param options - Optional {@link ReaddirOptions}; set `{ withFileTypes: true }` for {@link Dirent} entries.
  * @returns Array of entry names (`string[]`) or {@link Dirent} instances.
+ * @throws {Error} If `path` does not exist or is not a directory.
+ * @example
+ * ```ts
+ * import { readdirSync } from "fs";
+ *
+ * const entries = readdirSync(".", { withFileTypes: true });
+ * for (const entry of entries) {
+ *   if (entry.isFile()) console.log(entry.name);
+ * }
+ * ```
  */
 export function readdirSync(path: string, options?: ReaddirOptions): any {
   const flat = _fs.readdirSync(path);
@@ -802,8 +980,20 @@ export function realpathSync(path: string): string {
 /**
  * Synchronously creates a unique temporary directory prefixed with `prefix`.
  *
+ * Appends six random characters to `prefix` to ensure uniqueness.
+ *
  * @param prefix - Path prefix for the created temporary directory.
  * @returns Path of the newly created temporary directory.
+ * @throws {Error} If the parent directory does not exist or cannot be written.
+ * @example
+ * ```ts
+ * import { mkdtempSync } from "fs";
+ * import { tmpdir } from "os";
+ * import { join } from "path";
+ *
+ * const dir = mkdtempSync(join(tmpdir(), "test-"));
+ * console.log(dir);
+ * ```
  */
 export function mkdtempSync(prefix: string): string {
   return _fs.mkdtempSync(prefix);
@@ -812,9 +1002,18 @@ export function mkdtempSync(prefix: string): string {
 /**
  * Synchronously tests accessibility permissions for `path`.
  *
+ * Combine flags from {@link constants} (`F_OK`, `R_OK`, `W_OK`, `X_OK`). Returns
+ * `undefined` if all requested checks pass, or throws an `Error` otherwise.
+ *
  * @param path - File or directory path to test.
  * @param mode - Optional permission bitmask (defaults to `constants.F_OK`).
  * @throws {Error} If the path does not exist or the requested permission check fails.
+ * @example
+ * ```ts
+ * import { accessSync, constants } from "fs";
+ *
+ * accessSync("script.sh", constants.R_OK | constants.X_OK);
+ * ```
  */
 export function accessSync(path: string, mode?: number): void {
   _fs.accessSync(path, i32(mode !== undefined ? Math.trunc(mode) : 0));
@@ -834,7 +1033,14 @@ export function truncateSync(path: string, len?: number): void {
  * Synchronously reads the target path of a symbolic link.
  *
  * @param path - Path to the symbolic link.
- * @returns Target path stored in the link.
+ * @returns Literal target path stored in the link.
+ * @throws {Error} If `path` does not exist or is not a symbolic link.
+ * @example
+ * ```ts
+ * import { readlinkSync } from "fs";
+ *
+ * const target = readlinkSync("latest");
+ * ```
  */
 export function readlinkSync(path: string): string {
   return _fs.readlinkSync(path);
@@ -845,7 +1051,15 @@ export function readlinkSync(path: string): string {
  *
  * @param target - Target path referenced by the link.
  * @param path - Location where the symbolic link will be created.
- * @param type - Optional Windows symlink type (`"file"` or `"dir"`).
+ * @param type - Optional Windows symlink type hint (`"file"` or `"dir"`). Ignored on POSIX.
+ * @throws {Error} If `path` already exists or symlink creation is not permitted.
+ * @example
+ * ```ts
+ * import { symlinkSync, readlinkSync } from "fs";
+ *
+ * symlinkSync("release-v1", "current", "dir");
+ * console.log(readlinkSync("current"));
+ * ```
  */
 export function symlinkSync(target: string, path: string, type?: string): void {
   _fs.symlinkSync(target, path, type !== undefined ? type : "");
@@ -864,8 +1078,17 @@ export function linkSync(existingPath: string, newPath: string): void {
 /**
  * Synchronously changes the file permission bits of `path`.
  *
+ * On Windows, only the write permission bit can be changed.
+ *
  * @param path - Target path.
- * @param mode - Numeric POSIX permission mode (e.g. `0o644`).
+ * @param mode - Numeric POSIX permission mode (e.g. `0o755`, `0o644`).
+ * @throws {Error} If `path` does not exist or permission is denied.
+ * @example
+ * ```ts
+ * import { chmodSync } from "fs";
+ *
+ * chmodSync("run.sh", 0o755);
+ * ```
  */
 export function chmodSync(path: string, mode: number): void {
   _fs.chmodSync(path, i32(Math.trunc(mode)));
@@ -885,9 +1108,27 @@ export function utimesSync(path: string, atime: number | Date, mtime: number | D
 /**
  * Synchronously opens a file and returns its numeric file descriptor.
  *
+ * Always close the returned descriptor with {@link closeSync} in a `finally` block.
+ *
  * @param path - File path to open.
- * @param flags - Open mode flags (e.g. `"r"`, `"w"`, `"a"`, `"r+"`; defaults to `"r"`).
+ * @param flags - Open mode flags (e.g. `"r"`, `"w"`, `"a"`, `"r+"`, `"w+"`; defaults to `"r"`).
  * @returns Numeric file descriptor.
+ * @throws {Error} If the file cannot be opened with the requested flags.
+ * @example
+ * ```ts
+ * import { openSync, writeSync, readSync, closeSync } from "fs";
+ * import { Buffer } from "buffer";
+ *
+ * const fd = openSync("temp.bin", "w+");
+ * try {
+ *   writeSync(fd, Buffer.from("hello"), 0, 5, 0);
+ *   const out = Buffer.alloc(5);
+ *   readSync(fd, out, 0, 5, 0);
+ *   console.log(out.toString("utf8"));
+ * } finally {
+ *   closeSync(fd);
+ * }
+ * ```
  */
 export function openSync(path: string, flags?: string): number {
   const f = flags !== undefined ? flags : "r";
@@ -974,9 +1215,20 @@ export function closeSync(fd: number): void {
 /**
  * Creates a {@link ReadStream} to stream bytes asynchronously from `path`.
  *
+ * Supports optional byte-range reading (`start` to inclusive `end`), custom chunk sizes
+ * (`highWaterMark`, default `65536`), and automatic text decoding (`encoding`).
+ *
  * @param path - File path to read.
  * @param options - Optional stream settings (`start`, `end`, `encoding`, `highWaterMark`, `flags`).
  * @returns A new {@link ReadStream}.
+ * @example
+ * ```ts
+ * import { createReadStream } from "fs";
+ *
+ * const stream = createReadStream("large.log", { encoding: "utf8", highWaterMark: 16384 });
+ * stream.on("data", (chunk) => console.log(chunk));
+ * stream.on("end", () => console.log("done"));
+ * ```
  */
 export function createReadStream(path: string, options?: ReadStreamOptions): ReadStream {
   return new ReadStream(path, options);
@@ -985,9 +1237,21 @@ export function createReadStream(path: string, options?: ReadStreamOptions): Rea
 /**
  * Creates a {@link WriteStream} to stream bytes asynchronously to `path`.
  *
+ * Defaults to `flags: "w"` (truncate or create). Pass `{ flags: "a" }` to append.
+ *
  * @param path - Destination file path.
  * @param options - Optional stream settings (`flags`, `encoding`).
  * @returns A new {@link WriteStream}.
+ * @throws {Error} If the file cannot be opened with the requested flags.
+ * @example
+ * ```ts
+ * import { createWriteStream } from "fs";
+ *
+ * const out = createWriteStream("output.txt");
+ * out.write("line 1\n");
+ * out.end("line 2\n");
+ * out.on("finish", () => console.log("write complete"));
+ * ```
  */
 export function createWriteStream(path: string, options?: WriteStreamOptions): WriteStream {
   return new WriteStream(path, options);
@@ -996,10 +1260,24 @@ export function createWriteStream(path: string, options?: WriteStreamOptions): W
 /**
  * Watches `filename` (file or directory) for filesystem changes.
  *
+ * Emits `"change"` events with `(eventType, filename)` whenever changes are detected.
+ * Always call {@link FSWatcher.close} when done so native watcher resources are released.
+ *
  * @param filename - File or directory path to watch.
- * @param options - Optional watch configuration (e.g. `{ recursive: true }`).
- * @param listener - Optional callback invoked on `"change"` events with `(eventType, filename)`.
+ * @param options - Optional watch configuration (`{ recursive: true }` to watch subdirectories).
+ * @param listener - Optional callback attached directly to the `"change"` event.
  * @returns An active {@link FSWatcher}; call {@link FSWatcher.close} when finished.
+ * @throws {Error} If `filename` does not exist or cannot be watched.
+ * @example
+ * ```ts
+ * import { watch } from "fs";
+ *
+ * const watcher = watch("src", { recursive: true }, (eventType, file) => {
+ *   console.log(eventType, file);
+ * });
+ * // Later:
+ * watcher.close();
+ * ```
  */
 export function watch(
   filename: string,
@@ -1177,19 +1455,36 @@ export class FsPromises {
   /**
    * Asynchronously reads the entire contents of a file.
    *
+   * Returns a `Buffer` when no encoding is provided, or a decoded `string` when an
+   * encoding string (e.g. `"utf8"`) or `{ encoding }` object is supplied.
+   *
    * @param path - Path to the file.
-   * @param options - Optional encoding string or options object.
+   * @param options - Optional encoding string or {@link EncodingOptions} object.
    * @returns Promise resolving to a `string` (when encoded) or a `Buffer`.
+   * @throws {Error} Rejects if the file does not exist or cannot be read.
+   * @example
+   * ```ts
+   * import { promises as fs } from "fs";
+   *
+   * const json = await fs.readFile("package.json", "utf8");
+   * ```
    */
   readFile(path: string, options?: string | EncodingOptions): Promise<any> {
     return _readFileAsync(path, options);
   }
   /**
-   * Asynchronously writes data to a file, replacing it if it exists.
+   * Asynchronously writes data to a file, creating it or replacing it if it exists.
    *
    * @param path - Destination file path.
    * @param data - String or `Buffer` data to write.
    * @param options - Optional encoding (defaults to `"utf8"` for strings).
+   * @throws {Error} Rejects if the file cannot be written.
+   * @example
+   * ```ts
+   * import { promises as fs } from "fs";
+   *
+   * await fs.writeFile("out.txt", "hello\n", "utf8");
+   * ```
    */
   writeFile(path: string, data: string | Buffer, options?: string | EncodingOptions): Promise<void> {
     return _writeFileAsync(path, data, options);
@@ -1285,10 +1580,18 @@ export class FsPromises {
     return _cpAsync(src, dest, options);
   }
   /**
-   * Asynchronously reads the contents of a directory.
+   * Asynchronously reads the contents of a directory, excluding `"."` and `".."`.
    *
    * @param path - Directory path to read.
-   * @param options - Pass `{ withFileTypes: true }` to return {@link Dirent} entries.
+   * @param options - Pass `{ withFileTypes: true }` to return {@link Dirent} entries instead of `string[]`.
+   * @returns Promise resolving to `string[]` or `Dirent[]`.
+   * @throws {Error} Rejects if `path` does not exist or is not a directory.
+   * @example
+   * ```ts
+   * import { promises as fs } from "fs";
+   *
+   * const entries = await fs.readdir("src", { withFileTypes: true });
+   * ```
    */
   readdir(path: string, options?: ReaddirOptions): Promise<any> {
     return _readdirAsync(path, options);
@@ -1377,7 +1680,20 @@ export class FsPromises {
    * Asynchronously opens a file and resolves to a {@link FileHandle}.
    *
    * @param path - File path to open.
-   * @param flags - Open mode flags (defaults to `"r"`).
+   * @param flags - Open mode flags (e.g. `"r"`, `"w"`, `"a"`, `"r+"`; defaults to `"r"`).
+   * @returns Promise resolving to an open {@link FileHandle}.
+   * @throws {Error} Rejects if the file cannot be opened.
+   * @example
+   * ```ts
+   * import { promises as fs } from "fs";
+   *
+   * const fh = await fs.open("data.txt", "r");
+   * try {
+   *   console.log(await fh.readFile("utf8"));
+   * } finally {
+   *   await fh.close();
+   * }
+   * ```
    */
   open(path: string, flags?: string): Promise<FileHandle> {
     return _openAsync(path, flags);

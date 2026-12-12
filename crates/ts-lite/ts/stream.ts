@@ -85,7 +85,23 @@ export class Writable extends Stream {
   /**
    * Creates a new {@link Writable} stream.
    *
+   * `options.highWaterMark` defaults to `16384`. Supply `options.write` and
+   * `options.final` to customize chunk handling without subclassing.
+   *
    * @param options - Optional high-water mark and custom `write` / `final` handlers.
+   *
+   * @example
+   * ```ts
+   * import { Writable } from "stream";
+   *
+   * const chunks: string[] = [];
+   * const ws = new Writable({
+   *   highWaterMark: 1024,
+   *   write(chunk, _enc, cb) { chunks.push(String(chunk)); cb(); },
+   *   final(cb) { chunks.push("<EOF>"); cb(); },
+   * });
+   * ws.end("data");
+   * ```
    */
   constructor(options?: WritableOptions) {
     super();
@@ -102,11 +118,27 @@ export class Writable extends Stream {
    * Subclass hook invoked by {@link Writable.write} to process a single chunk.
    *
    * Calls the `write` callback provided in {@link WritableOptions} if present,
-   * or invokes `callback(null)` immediately.
+   * or invokes `callback(null)` immediately. Implementations MUST invoke
+   * `callback()` when processing completes so buffered length is decremented
+   * and `"drain"` can fire; passing an {@link Error} emits `"error"` on the
+   * stream.
    *
    * @param chunk - The chunk being written.
-   * @param encoding - Character encoding when `chunk` is a string.
+   * @param encoding - Character encoding when `chunk` is a string (defaults to `"utf8"`).
    * @param callback - Must be invoked (with an optional error) when processing finishes.
+   *
+   * @example
+   * ```ts
+   * import { Writable } from "stream";
+   *
+   * class UpperSink extends Writable {
+   *   output: string[] = [];
+   *   _write(chunk: any, _enc: string, cb: (err?: Error | null) => void): void {
+   *     this.output.push(String(chunk).toUpperCase());
+   *     cb(null);
+   *   }
+   * }
+   * ```
    */
   _write(chunk: any, encoding: string, callback: (err?: Error | null) => void): void {
     if (this._writeFn !== null) {
@@ -117,12 +149,31 @@ export class Writable extends Stream {
   }
 
   /**
-   * Subclass hook invoked by {@link Writable.end} before emitting `"finish"`.
+   * Subclass hook invoked once by {@link Writable.end} before setting
+   * {@link Writable.writableFinished} and emitting `"finish"`.
    *
    * Calls the `final` callback provided in {@link WritableOptions} if present,
-   * or invokes `callback(null)` immediately.
+   * or invokes `callback(null)` immediately. Passing an {@link Error} to
+   * `callback` emits an `"error"` event before `"finish"`.
    *
    * @param callback - Must be invoked (with an optional error) once finalization completes.
+   *
+   * @example
+   * ```ts
+   * import { Writable } from "stream";
+   *
+   * class FooterSink extends Writable {
+   *   lines: string[] = [];
+   *   _write(chunk: any, _enc: string, cb: (err?: Error | null) => void): void {
+   *     this.lines.push(String(chunk));
+   *     cb(null);
+   *   }
+   *   _final(cb: (err?: Error | null) => void): void {
+   *     this.lines.push("-- END --");
+   *     cb(null);
+   *   }
+   * }
+   * ```
    */
   _final(callback: (err?: Error | null) => void): void {
     if (this._finalFn !== null) {
@@ -133,15 +184,37 @@ export class Writable extends Stream {
   }
 
   /**
-   * Writes a chunk to the stream and returns `false` when buffered length
-   * reaches {@link Writable.writableHighWaterMark} to signal backpressure.
+   * Writes a chunk to the stream and returns whether the internal buffer
+   * remains below {@link Writable.writableHighWaterMark}.
    *
-   * Emits an `"error"` event if called after the stream has ended or been destroyed.
+   * Buffered length is incremented by `chunk.length` for {@link Buffer} and
+   * `string` chunks, or `1` for other values, and decremented when
+   * {@link Writable._write} invokes its callback. When the buffered length
+   * reaches or exceeds `writableHighWaterMark`, {@link Writable.writableNeedDrain}
+   * becomes `true` and `write()` returns `false` to signal backpressure; once
+   * pending writes drop the buffered length below the threshold, a `"drain"`
+   * event is emitted asynchronously on a microtask.
+   *
+   * Calling `write()` after {@link Writable.end} or {@link Writable.destroy}
+   * emits an `"error"` event (`Error("write after end")`) and returns `false`.
    *
    * @param chunk - Data chunk to write.
-   * @param encodingOrCb - Optional string encoding or completion callback.
+   * @param encodingOrCb - Optional string encoding (defaults to `"utf8"`) or completion callback.
    * @param maybeCb - Optional completion callback when `encodingOrCb` is an encoding string.
-   * @returns `true` if the stream can accept more data immediately, or `false` to wait for `"drain"`.
+   * @returns `true` if more data can be written immediately, or `false` when callers should wait for `"drain"`.
+   *
+   * @example
+   * ```ts
+   * import { Writable } from "stream";
+   *
+   * const ws = new Writable({
+   *   highWaterMark: 4,
+   *   write(_chunk, _enc, cb) { cb(); },
+   * });
+   * ws.on("drain", () => console.log("ready for more"));
+   * const ok = ws.write("12345", "utf8", () => console.log("chunk written"));
+   * // ok === false because 5 >= highWaterMark (4)
+   * ```
    */
   write(chunk: any, encodingOrCb?: any, maybeCb?: any): boolean {
     if (this.writableEnded || this.destroyed) {
@@ -185,13 +258,31 @@ export class Writable extends Stream {
 
   /**
    * Signals that no more data will be written to this stream, optionally
-   * writing one final chunk before invoking {@link Writable._final} and
-   * emitting `"finish"`.
+   * writing one final chunk before invoking {@link Writable._final}, marking
+   * {@link Writable.writableFinished} as `true` and {@link Writable.writable}
+   * as `false`, and emitting `"finish"`.
+   *
+   * Calling `end()` more than once is safe: subsequent calls invoke the
+   * provided callback (if any) immediately without re-emitting `"finish"`.
    *
    * @param chunkOrCb - Optional final chunk or completion callback.
-   * @param encodingOrCb - Optional encoding string or completion callback.
+   * @param encodingOrCb - Optional encoding string (defaults to `"utf8"`) or completion callback.
    * @param maybeCb - Optional completion callback when both chunk and encoding are supplied.
    * @returns This {@link Writable} instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { Writable } from "stream";
+   *
+   * const log: string[] = [];
+   * const ws = new Writable({
+   *   write(chunk, _enc, cb) { log.push(String(chunk)); cb(); },
+   * });
+   * ws.write("part 1");
+   * ws.end("part 2", "utf8", () => {
+   *   console.log("finished:", log);
+   * });
+   * ```
    */
   end(chunkOrCb?: any, encodingOrCb?: any, maybeCb?: any): Writable {
     let cb: any = null;
@@ -221,11 +312,24 @@ export class Writable extends Stream {
   }
 
   /**
-   * Destroys the stream, optionally emitting an `"error"` event followed by
-   * `"close"`. Subsequent calls are no-ops.
+   * Immediately destroys the stream, marking {@link Writable.destroyed} as
+   * `true` and {@link Writable.writable} as `false`, then optionally emitting
+   * `"error"` (when `err` is provided) followed by `"close"`.
+   *
+   * Subsequent calls after the stream is already destroyed are no-ops.
    *
    * @param err - Optional error to emit before `"close"`.
    * @returns This {@link Writable} instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { Writable } from "stream";
+   *
+   * const ws = new Writable();
+   * ws.on("error", (err: Error) => console.log("failed:", err.message));
+   * ws.on("close", () => console.log("closed"));
+   * ws.destroy(new Error("aborted"));
+   * ```
    */
   destroy(err?: Error): Writable {
     if (this.destroyed) return this;
@@ -266,9 +370,25 @@ export class Readable extends Stream {
   _readFn: ((size: number) => void) | null;
 
   /**
-   * Creates a new {@link Readable} stream.
+   * Creates a new {@link Readable} stream in paused mode.
+   *
+   * Pass `options.read` to supply a pull handler without subclassing, or omit
+   * `options` and push chunks manually via {@link Readable.push}.
    *
    * @param options - Optional configuration with a custom `read(size)` pull implementation.
+   *
+   * @example
+   * ```ts
+   * import { Readable } from "stream";
+   *
+   * let n = 0;
+   * const counter = new Readable({
+   *   read() {
+   *     n++;
+   *     counter.push(n <= 3 ? String(n) : null);
+   *   },
+   * });
+   * ```
    */
   constructor(options?: { read?: (size: number) => void }) {
     super();
@@ -278,10 +398,23 @@ export class Readable extends Stream {
 
   /**
    * Creates a {@link Readable} stream pre-populated with all elements from
-   * `iterable`, terminated immediately with EOF.
+   * `iterable` in order and already terminated with EOF.
    *
-   * @param iterable - Array of chunks to push into the readable stream.
-   * @returns A new {@link Readable} yielding each element in order.
+   * The returned stream starts in paused mode and can be consumed either via
+   * {@link Readable.read} or by switching to flowing mode with `"data"`
+   * listeners or {@link Readable.pipe}.
+   *
+   * @param iterable - Array of chunks to enqueue into the readable stream.
+   * @returns A new {@link Readable} yielding each element in order before emitting `"end"`.
+   *
+   * @example
+   * ```ts
+   * import { Readable } from "stream";
+   *
+   * const rs = Readable.from(["one", "two", "three"]);
+   * const first = rs.read(); // "one"
+   * const second = rs.read(); // "two"
+   * ```
    */
   static from(iterable: any[]): Readable {
     const r = new Readable();
@@ -293,11 +426,24 @@ export class Readable extends Stream {
   }
 
   /**
-   * Sets the character encoding used to convert pushed {@link Buffer} chunks
-   * into strings.
+   * Sets the character encoding used to decode subsequently pushed
+   * {@link Buffer} chunks into strings via `Buffer.prototype.toString`.
    *
-   * @param encoding - Encoding name passed to `Buffer.prototype.toString` (e.g. `"utf8"`).
+   * Chunks already queued prior to calling `setEncoding()` are left unchanged.
+   *
+   * @param encoding - Encoding name (e.g. `"utf8"`, `"hex"`, `"base64"`).
    * @returns This {@link Readable} instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   * import { Readable } from "stream";
+   *
+   * const rs = new Readable().setEncoding("utf8");
+   * rs.push(Buffer.from("hello"));
+   * rs.push(null);
+   * const chunk = rs.read(); // "hello" (string)
+   * ```
    */
   setEncoding(encoding: string): Readable {
     this._encoding = encoding;
@@ -305,13 +451,26 @@ export class Readable extends Stream {
   }
 
   /**
-   * Subclass hook invoked when the stream needs more data to satisfy a read
-   * or drain operation.
+   * Subclass hook invoked automatically with an advisory byte count (`16384`)
+   * whenever {@link Readable.read} or flowing drain needs data and the
+   * internal queue is empty before EOF.
    *
-   * Implementations should call {@link Readable.push} with new chunks or
-   * `null` to signal EOF.
+   * Implementations should call {@link Readable.push} with one or more chunks,
+   * or `push(null)` when no more data will be produced.
    *
-   * @param size - Advisory number of bytes to read.
+   * @param size - Advisory number of bytes requested.
+   *
+   * @example
+   * ```ts
+   * import { Readable } from "stream";
+   *
+   * class RangeStream extends Readable {
+   *   cur = 1;
+   *   _read(_size: number): void {
+   *     this.push(this.cur <= 3 ? String(this.cur++) : null);
+   *   }
+   * }
+   * ```
    */
   _read(size: number): void {
     if (this._readFn !== null) {
@@ -320,11 +479,26 @@ export class Readable extends Stream {
   }
 
   /**
-   * Appends a chunk to the internal read queue, or signals end-of-stream when
-   * `chunk` is `null`.
+   * Appends a chunk to the internal read queue, or marks end-of-stream (EOF)
+   * when `chunk` is `null`.
    *
-   * @param chunk - Chunk to enqueue, or `null` to mark EOF.
+   * If an encoding was configured via {@link Readable.setEncoding} and `chunk`
+   * is a {@link Buffer}, it is converted to a string before queueing. When the
+   * stream is in flowing mode, pushing a chunk or `null` immediately drains
+   * queued items as `"data"` events and emits `"end"` upon reaching EOF.
+   *
+   * @param chunk - Chunk to enqueue, or `null` to signal EOF.
    * @returns `false` when `chunk` is `null` (EOF), otherwise `true`.
+   *
+   * @example
+   * ```ts
+   * import { Readable } from "stream";
+   *
+   * const rs = new Readable();
+   * rs.push("chunk-1");
+   * rs.push("chunk-2");
+   * rs.push(null); // signal EOF
+   * ```
    */
   push(chunk: any): boolean {
     if (chunk === null) {
@@ -346,12 +520,29 @@ export class Readable extends Stream {
   }
 
   /**
-   * Pulls and returns the next buffered chunk from the stream, or `null` if no
-   * data is available.
+   * Pulls and returns the next buffered chunk from the stream in paused mode,
+   * or `null` when no chunk is currently available.
    *
-   * Emits `"end"` once all buffered chunks have been consumed after EOF.
+   * If the internal queue is empty and EOF has not been reached, calls
+   * {@link Readable._read} first to attempt to populate data synchronously.
+   * Once the final buffered chunk is consumed after EOF (or when reading from
+   * an already-ended empty stream), sets {@link Readable.readableEnded} to
+   * `true` and {@link Readable.readable} to `false` and emits `"end"`.
    *
    * @returns The next chunk, or `null` when empty or ended.
+   *
+   * @example
+   * ```ts
+   * import { Readable } from "stream";
+   *
+   * const rs = Readable.from(["a", "b"]);
+   * const items: string[] = [];
+   * let chunk: any;
+   * while ((chunk = rs.read()) !== null) {
+   *   items.push(chunk);
+   * }
+   * // items === ["a", "b"]
+   * ```
    */
   read(): any {
     if (this._buffer.length === 0 && !this._eof) {
@@ -392,9 +583,20 @@ export class Readable extends Stream {
 
   /**
    * Switches the stream into flowing mode and schedules asynchronous draining
-   * of buffered chunks as `"data"` events.
+   * of buffered chunks as `"data"` events (followed by `"end"` at EOF) on a
+   * microtask.
    *
    * @returns This {@link Readable} instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { Readable } from "stream";
+   *
+   * const rs = Readable.from(["x", "y"]);
+   * rs.pause();
+   * rs.on("end", () => console.log("drained"));
+   * rs.resume();
+   * ```
    */
   resume(): Readable {
     this._flowing = true;
@@ -405,9 +607,24 @@ export class Readable extends Stream {
   }
 
   /**
-   * Stops the stream from emitting `"data"` events, returning it to paused mode.
+   * Stops the stream from emitting `"data"` events, returning it to paused
+   * mode.
+   *
+   * Any unread chunks remain buffered and can still be pulled with
+   * {@link Readable.read} or emitted later by calling {@link Readable.resume}.
    *
    * @returns This {@link Readable} instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { Readable } from "stream";
+   *
+   * const rs = Readable.from(["first", "second"]);
+   * rs.on("data", (chunk) => {
+   *   console.log(chunk);
+   *   rs.pause(); // stop emitting after first chunk
+   * });
+   * ```
    */
   pause(): Readable {
     this._flowing = false;
@@ -417,6 +634,10 @@ export class Readable extends Stream {
   /**
    * Returns whether this stream is currently in paused (non-flowing) mode.
    *
+   * Newly constructed streams begin paused (`true`) until
+   * {@link Readable.resume}, {@link Readable.pipe}, or `on("data", ...)` is
+   * called.
+   *
    * @returns `true` if paused, `false` if flowing.
    */
   isPaused(): boolean {
@@ -424,12 +645,25 @@ export class Readable extends Stream {
   }
 
   /**
-   * Registers an event listener on the stream. Attaching a `"data"` listener
-   * automatically switches the stream into flowing mode via {@link Readable.resume}.
+   * Registers an event listener on the stream.
    *
-   * @param eventName - Name of the event to listen for (e.g. `"data"`, `"end"`, `"error"`).
+   * Attaching a `"data"` listener automatically switches the stream into
+   * flowing mode by calling {@link Readable.resume}, scheduling queued chunks
+   * to be emitted on a microtask.
+   *
+   * @param eventName - Name of the event to listen for (e.g. `"data"`, `"end"`, `"error"`, `"close"`).
    * @param listener - Callback invoked when the event fires.
    * @returns This {@link Readable} instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { Readable } from "stream";
+   *
+   * const chunks: string[] = [];
+   * const rs = Readable.from(["hello", "world"]);
+   * rs.on("data", (chunk: string) => chunks.push(chunk));
+   * rs.on("end", () => console.log(chunks.join(" ")));
+   * ```
    */
   on(eventName: string, listener: any): Readable {
     super.on(eventName, listener);
@@ -440,11 +674,30 @@ export class Readable extends Stream {
   }
 
   /**
-   * Connects this readable stream to `dest`, forwarding `"data"` chunks to
-   * `dest.write`, `"end"` to `dest.end`, and `"error"` to `dest.emit("error", err)`.
+   * Connects this readable stream to `dest`, switching the source to flowing
+   * mode and forwarding `"data"` chunks to `dest.write(...)`, `"end"` to
+   * `dest.end()`, and `"error"` to `dest.emit("error", err)`.
    *
-   * @param dest - Writable or transform destination stream.
+   * Returns `dest` so multiple {@link Transform} or {@link PassThrough} stages
+   * can be chained fluently (`src.pipe(t1).pipe(t2).pipe(dst)`).
+   *
+   * @param dest - Writable, duplex, or transform destination stream.
    * @returns The destination stream `dest` to allow chained piping.
+   *
+   * @example
+   * ```ts
+   * import { Readable, Transform, Writable } from "stream";
+   *
+   * const out: string[] = [];
+   * const src = Readable.from(["hello", "world"]);
+   * const exclaim = new Transform({
+   *   transform(chunk, _enc, cb) { cb(null, String(chunk) + "!"); },
+   * });
+   * const dst = new Writable({
+   *   write(chunk, _enc, cb) { out.push(String(chunk)); cb(); },
+   * });
+   * src.pipe(exclaim).pipe(dst);
+   * ```
    */
   pipe(dest: any): any {
     this.on("data", (chunk: any) => {
@@ -460,8 +713,11 @@ export class Readable extends Stream {
   }
 
   /**
-   * Destroys the stream, stops flowing mode, and optionally emits `"error"`
-   * followed by `"close"`. Subsequent calls are no-ops.
+   * Destroys the stream, stops flowing mode, marks {@link Readable.destroyed}
+   * as `true` and {@link Readable.readable} as `false`, and optionally emits
+   * `"error"` (if `err` is provided) followed by `"close"`.
+   *
+   * Subsequent calls after the stream is already destroyed are no-ops.
    *
    * @param err - Optional error to emit before `"close"`.
    * @returns This {@link Readable} instance for chaining.
@@ -507,7 +763,27 @@ export class Transform extends Readable {
   /**
    * Creates a new {@link Transform} stream.
    *
+   * Supply `options.transform` to transform each incoming chunk and
+   * `options.flush` to emit trailing data when the writable side ends. When
+   * omitted, chunks pass through unchanged.
+   *
    * @param options - Optional custom `transform` and `flush` handlers.
+   *
+   * @example
+   * ```ts
+   * import { Transform } from "stream";
+   *
+   * let count = 0;
+   * const tagger = new Transform({
+   *   transform(chunk, _enc, cb) {
+   *     count++;
+   *     cb(null, `${count}: ${String(chunk)}`);
+   *   },
+   *   flush(cb) {
+   *     cb(null, `total=${count}`);
+   *   },
+   * });
+   * ```
    */
   constructor(options?: {
     transform?: (chunk: any, encoding: string, cb: (err?: Error | null, data?: any) => void) => void;
@@ -523,14 +799,36 @@ export class Transform extends Readable {
   }
 
   /**
-   * Subclass hook invoked for each written chunk to produce transformed output.
+   * Subclass hook invoked for each chunk written via {@link Transform.write}
+   * to produce zero, one, or more output chunks on the readable side.
    *
-   * Defaults to passing `chunk` through unchanged when no `transform` option
-   * was supplied.
+   * Implementations may call `this.push(out)` multiple times before calling
+   * `callback(null)`, pass a single output chunk directly via
+   * `callback(null, out)`, or report failure via `callback(err)` (which emits
+   * `"error"`). Defaults to passing `chunk` through unchanged when no
+   * `transform` option was supplied.
    *
    * @param chunk - Incoming chunk written to the stream.
-   * @param encoding - Encoding name when `chunk` is a string.
-   * @param callback - Callback invoked with `(err, transformedChunk)`.
+   * @param encoding - Encoding name when `chunk` is a string (defaults to `"utf8"`).
+   * @param callback - Must be invoked with `(err?, transformedChunk?)` when done.
+   *
+   * @example
+   * ```ts
+   * import { Transform } from "stream";
+   *
+   * class SplitWords extends Transform {
+   *   _transform(
+   *     chunk: any,
+   *     _enc: string,
+   *     cb: (err?: Error | null, data?: any) => void
+   *   ): void {
+   *     for (const word of String(chunk).split(" ")) {
+   *       this.push(word);
+   *     }
+   *     cb(null);
+   *   }
+   * }
+   * ```
    */
   _transform(
     chunk: any,
@@ -545,10 +843,32 @@ export class Transform extends Readable {
   }
 
   /**
-   * Subclass hook invoked when {@link Transform.end} is called, allowing any
-   * remaining buffered output to be pushed before EOF.
+   * Subclass hook invoked once by {@link Transform.end} after all written
+   * chunks have been processed and right before EOF (`null`) is pushed to the
+   * readable side and `"finish"` is emitted.
    *
-   * @param callback - Callback invoked with `(err, finalChunk)` when flushing completes.
+   * Use `_flush` to emit buffered trailing state, summaries, or delimiters.
+   * Passing an {@link Error} to `callback` emits `"error"` before finishing.
+   *
+   * @param callback - Must be invoked with `(err?, finalChunk?)` when flushing completes.
+   *
+   * @example
+   * ```ts
+   * import { Transform } from "stream";
+   *
+   * class LineBuffer extends Transform {
+   *   pending = "";
+   *   _transform(chunk: any, _enc: string, cb: (err?: Error | null, data?: any) => void): void {
+   *     const parts = (this.pending + String(chunk)).split("\n");
+   *     this.pending = parts.pop()!;
+   *     for (const line of parts) this.push(line);
+   *     cb(null);
+   *   }
+   *   _flush(cb: (err?: Error | null, data?: any) => void): void {
+   *     cb(null, this.pending.length > 0 ? this.pending : undefined);
+   *   }
+   * }
+   * ```
    */
   _flush(callback: (err?: Error | null, data?: any) => void): void {
     if (this._flushFn !== null) {
@@ -560,13 +880,30 @@ export class Transform extends Readable {
 
   /**
    * Writes a chunk to the transform stream, passing it through
-   * {@link Transform._transform} and pushing any resulting output to the
-   * readable side.
+   * {@link Transform._transform} and pushing any non-`undefined` output chunk
+   * to the readable side.
+   *
+   * If `_transform` passes an error to its callback, `"error"` is emitted on
+   * the stream. Calling `write()` after {@link Transform.end} or
+   * {@link Readable.destroy} emits `Error("write after end")` and returns
+   * `false`.
    *
    * @param chunk - Input chunk to transform.
-   * @param encodingOrCb - Optional string encoding or completion callback.
+   * @param encodingOrCb - Optional string encoding (defaults to `"utf8"`) or completion callback.
    * @param maybeCb - Optional completion callback when `encodingOrCb` is an encoding string.
    * @returns `true` if accepted, or `false` if the stream has already ended or been destroyed.
+   *
+   * @example
+   * ```ts
+   * import { Transform } from "stream";
+   *
+   * const t = new Transform({
+   *   transform(chunk, _enc, cb) { cb(null, String(chunk).toUpperCase()); },
+   * });
+   * t.write("hello");
+   * t.end();
+   * const out = t.read(); // "HELLO"
+   * ```
    */
   write(chunk: any, encodingOrCb?: any, maybeCb?: any): boolean {
     if (this.writableEnded || this.destroyed) {
@@ -593,14 +930,28 @@ export class Transform extends Readable {
   }
 
   /**
-   * Ends the writable side of the transform stream, flushing any remaining
-   * data via {@link Transform._flush}, pushing `null` (EOF) to the readable
-   * side, and emitting `"finish"`.
+   * Ends the writable side of the transform stream, optionally writing one
+   * final chunk, then flushing remaining output via {@link Transform._flush},
+   * pushing `null` (EOF) to the readable side, and emitting `"finish"`.
+   *
+   * Subsequent calls after the stream has already ended invoke `cb` (if
+   * provided) immediately and return `this`.
    *
    * @param chunkOrCb - Optional final chunk or completion callback.
-   * @param encodingOrCb - Optional encoding string or completion callback.
+   * @param encodingOrCb - Optional encoding string (defaults to `"utf8"`) or completion callback.
    * @param maybeCb - Optional completion callback when both chunk and encoding are supplied.
    * @returns This {@link Transform} instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { Transform } from "stream";
+   *
+   * const t = new Transform({
+   *   transform(chunk, _enc, cb) { cb(null, `[${String(chunk)}]`); },
+   * });
+   * t.write("a");
+   * t.end("b", () => console.log("transform finished"));
+   * ```
    */
   end(chunkOrCb?: any, encodingOrCb?: any, maybeCb?: any): Transform {
     let cb: any = null;
@@ -635,6 +986,20 @@ export class Transform extends Readable {
 /**
  * Trivial {@link Transform} stream that passes every written chunk through to
  * its readable side without modification.
+ *
+ * Useful for inspecting or tapping a stream pipeline, or buffering writes into
+ * a {@link Readable}-compatible source for stream consumers.
+ *
+ * @example
+ * ```ts
+ * import { PassThrough } from "stream";
+ *
+ * const pt = new PassThrough();
+ * pt.write("alpha");
+ * pt.end("beta");
+ * const a = pt.read(); // "alpha"
+ * const b = pt.read(); // "beta"
+ * ```
  */
 export class PassThrough extends Transform {
   /** Creates a new {@link PassThrough} stream. */
@@ -646,6 +1011,16 @@ export class PassThrough extends Transform {
 /**
  * Bidirectional stream that is both readable and writable, extending
  * {@link Transform}.
+ *
+ * @example
+ * ```ts
+ * import { Duplex } from "stream";
+ *
+ * const d = new Duplex();
+ * d.write("ping");
+ * d.end();
+ * const msg = d.read(); // "ping"
+ * ```
  */
 export class Duplex extends Transform {}
 
@@ -653,8 +1028,27 @@ export class Duplex extends Transform {}
  * Registers a one-time notification callback invoked when `stream` finishes,
  * ends, closes, or emits an `"error"`.
  *
+ * Listens once to `"finish"`, `"end"`, `"close"`, and `"error"`; only the
+ * first event to fire invokes `callback`. Non-{@link Error} values emitted on
+ * `"error"` are wrapped in `new Error(String(err))`.
+ *
  * @param stream - Stream instance emitting `"finish"`, `"end"`, `"close"`, or `"error"`.
  * @param callback - Invoked once with `null` on clean completion or with the emitted {@link Error}.
+ *
+ * @example
+ * ```ts
+ * import { Readable, finished } from "stream";
+ *
+ * const rs = Readable.from(["a", "b"]);
+ * rs.on("data", () => {});
+ * finished(rs, (err) => {
+ *   if (err !== null) {
+ *     console.error("stream failed:", err);
+ *   } else {
+ *     console.log("stream completed");
+ *   }
+ * });
+ * ```
  */
 export function finished(stream: any, callback: (err?: Error | null) => void): void {
   let done = false;
@@ -672,12 +1066,33 @@ export function finished(stream: any, callback: (err?: Error | null) => void): v
 }
 
 /**
- * Pipes two or more streams together in sequence and optionally invokes a
- * trailing completion callback via {@link finished} when the last stream
- * completes or errors.
+ * Pipes two or more streams together in sequence via `.pipe()` and optionally
+ * invokes a trailing completion callback via {@link finished} when the last
+ * stream completes or receives a forwarded error.
+ *
+ * If the final argument is a function, it is treated as the completion
+ * callback `(err?: Error | null) => void`; otherwise all arguments are piped
+ * as streams.
  *
  * @param streamsAndCb - Two or more streams, optionally followed by a `(err?: Error | null) => void` callback.
  * @throws {TypeError} If fewer than two arguments are provided.
+ *
+ * @example
+ * ```ts
+ * import { Readable, Transform, Writable, pipeline } from "stream";
+ *
+ * const result: string[] = [];
+ * const src = Readable.from(["one", "two"]);
+ * const upper = new Transform({
+ *   transform(chunk, _enc, cb) { cb(null, String(chunk).toUpperCase()); },
+ * });
+ * const dst = new Writable({
+ *   write(chunk, _enc, cb) { result.push(String(chunk)); cb(); },
+ * });
+ * pipeline(src, upper, dst, (err) => {
+ *   if (err === null) console.log(result); // ["ONE", "TWO"]
+ * });
+ * ```
  */
 export function pipeline(...streamsAndCb: any[]): void {
   if (streamsAndCb.length < 2) {

@@ -3,14 +3,22 @@
  * since the Unix epoch (`1970-01-01T00:00:00.000Z`), or `NaN` for an invalid
  * date.
  *
- * Because ts-lite does not bundle a local time zone database, local time is
- * always UTC: `getHours()` equals `getUTCHours()` and `getTimezoneOffset()`
- * returns `0` for valid dates.
+ * @remarks
+ * - **Valid range**: Timestamps are clipped to `±8.64e15` ms (`±100,000,000`
+ *   days around `1970-01-01T00:00:00.000Z`). Any value outside this range or
+ *   non-finite becomes an invalid date (`getTime()` returns `NaN`).
+ * - **UTC-only environment**: Because ts-lite does not bundle a local time
+ *   zone database, local time is always UTC: `getHours()` equals
+ *   `getUTCHours()`, `setHours()` equals `setUTCHours()`, and
+ *   `getTimezoneOffset()` returns `0` for valid dates.
+ * - **Zero-based months**: Month arguments and return values use `0` for
+ *   January through `11` for December, while days of the month are `1`-based.
  *
  * @example
  * ```ts
  * const d = new Date("2026-12-10T08:30:00.000Z");
  * console.log(d.getUTCFullYear(), d.toISOString());
+ * // 2026 "2026-12-10T08:30:00.000Z"
  * ```
  *
  * @module
@@ -188,7 +196,18 @@ function __parseDate(s: string): number {
  * Represents a single moment in time as milliseconds since the Unix epoch
  * (`1970-01-01T00:00:00.000Z`), or `NaN` if the date is invalid.
  *
- * All local-time getters and setters operate in UTC in ts-lite.
+ * @remarks
+ * All local-time getters and setters operate in UTC in ts-lite. Setter methods
+ * mutate the `Date` instance in place and return the updated epoch timestamp
+ * (or `NaN` if the resulting date is invalid).
+ *
+ * @example
+ * Constructing, mutating, and formatting a `Date`:
+ * ```ts
+ * const d = new Date(Date.UTC(2026, 0, 15, 12, 0, 0));
+ * d.setUTCDate(d.getUTCDate() + 10);
+ * console.log(d.toISOString()); // "2026-01-25T12:00:00.000Z"
+ * ```
  */
 class Date {
   private t: number = 0;
@@ -200,6 +219,12 @@ class Date {
    * - `new Date(isoString)` — parsed via {@link Date.parse}.
    * - `new Date(year, month, day?, hours?, minutes?, seconds?, ms?)` — date/time components in UTC (two-digit years `0..99` map to `1900..1999`).
    *
+   * @remarks
+   * Out-of-range component values roll over naturally (e.g. `new Date(2026, 1, 0)`
+   * is `2026-01-31`). Invalid strings, non-finite numbers, or timestamps
+   * exceeding `±8.64e15` ms construct an invalid date whose {@link getTime}
+   * returns `NaN`.
+   *
    * @param value - Epoch milliseconds, an ISO 8601 date string, or the year component when `month` is provided.
    * @param month - Zero-based month (`0` = January through `11` = December).
    * @param day - Day of the month (`1..31`, defaults to `1`).
@@ -207,6 +232,16 @@ class Date {
    * @param minutes - Minutes (`0..59`, defaults to `0`).
    * @param seconds - Seconds (`0..59`, defaults to `0`).
    * @param ms - Milliseconds (`0..999`, defaults to `0`).
+   *
+   * @example
+   * Creating dates from timestamps, ISO strings, and components:
+   * ```ts
+   * const now = new Date();
+   * const epoch = new Date(0);
+   * const parsed = new Date("2026-12-10T08:30:00Z");
+   * const parts = new Date(2026, 11, 10, 8, 30, 0);
+   * console.log(parsed.getTime() === parts.getTime()); // true
+   * ```
    */
   constructor(
     value?: number | string,
@@ -231,17 +266,45 @@ class Date {
    * Returns the current timestamp in milliseconds since the Unix epoch.
    *
    * @returns Current epoch time in milliseconds.
+   *
+   * @example
+   * Measuring elapsed wall-clock time:
+   * ```ts
+   * const start = Date.now();
+   * // ... work ...
+   * const elapsedMs = Date.now() - start;
+   * console.log(elapsedMs);
+   * ```
    */
   static now(): number {
     return __dateNow();
   }
   /**
-   * Parses an ISO 8601 date/time string (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`,
-   * optionally followed by `THH:mm[:ss[.sss]]` and `Z` or `±HH:mm`, with
-   * optional expanded years `±YYYYYY`) into epoch milliseconds.
+   * Parses an ISO 8601 date/time string into epoch milliseconds.
+   *
+   * @remarks
+   * Accepted format:
+   * - Date part: `YYYY`, `YYYY-MM`, or `YYYY-MM-DD`, with optional expanded
+   *   signed 6-digit years `±YYYYYY` (excluding `-000000`). Omitted month or day
+   *   defaults to `01`.
+   * - Optional time part: separated by `T` or a single space, formatted as
+   *   `HH:mm`, `HH:mm:ss`, or `HH:mm:ss.sss...` (sub-millisecond digits are
+   *   truncated toward zero). `24:00:00.000` is accepted as midnight of the next
+   *   day.
+   * - Optional time zone suffix: `Z` or `±HH:mm`. When omitted, the timestamp
+   *   is interpreted in UTC.
+   *
+   * Any trailing characters or malformed fields return `NaN`.
    *
    * @param s - ISO 8601 date string to parse.
    * @returns Milliseconds since the Unix epoch, or `NaN` if `s` cannot be parsed.
+   *
+   * @example
+   * ```ts
+   * console.log(Date.parse("1970-01-01T00:00:00.000Z")); // 0
+   * console.log(Date.parse("2026-06-15T10:00:00+02:00")); // 2026-06-15T08:00:00.000Z
+   * console.log(isNaN(Date.parse("not-a-date")));         // true
+   * ```
    */
   static parse(s: string): number {
     return __parseDate(s);
@@ -249,8 +312,12 @@ class Date {
   /**
    * Computes epoch milliseconds from UTC date and time components.
    *
-   * Years in `0..99` are interpreted as `1900..1999`. Out-of-range component
-   * values roll over naturally.
+   * @remarks
+   * Years whose truncated integer value is in `0..99` are interpreted as
+   * `1900..1999` (to represent years `0..99` CE directly, create a `Date` and
+   * call {@link setUTCFullYear}). Out-of-range component values roll over
+   * naturally: for example, `month = 12` rolls into January of the following
+   * year and `day = 0` yields the last day of the previous month.
    *
    * @param year - Year component (values `0..99` map to `1900..1999`).
    * @param month - Zero-based month (`0..11`, defaults to `0`).
@@ -260,6 +327,16 @@ class Date {
    * @param seconds - Seconds (`0..59`, defaults to `0`).
    * @param ms - Milliseconds (`0..999`, defaults to `0`).
    * @returns Milliseconds since the Unix epoch, or `NaN` if any argument is non-finite or out of range.
+   *
+   * @example
+   * ```ts
+   * const ts = Date.UTC(2026, 0, 1, 0, 0, 0);
+   * console.log(new Date(ts).toISOString()); // "2026-01-01T00:00:00.000Z"
+   *
+   * // Day 0 of March (month 2) rolls back to the last day of February:
+   * const febEnd = new Date(Date.UTC(2024, 2, 0));
+   * console.log(febEnd.toISOString()); // "2024-02-29T00:00:00.000Z"
+   * ```
    */
   static UTC(
     year: number,
@@ -283,6 +360,14 @@ class Date {
    * `NaN` for an invalid date.
    *
    * @returns Timestamp in milliseconds, or `NaN`.
+   *
+   * @example
+   * Checking whether a `Date` is valid and comparing two dates:
+   * ```ts
+   * const a = new Date("2026-01-01T00:00:00Z");
+   * const b = new Date("2026-01-02T00:00:00Z");
+   * console.log((b.getTime() - a.getTime()) / 3600000); // 24
+   * ```
    */
   getTime(): number {
     return this.t;
@@ -297,10 +382,20 @@ class Date {
     return this.t;
   }
   /**
-   * Sets the date's timestamp to `t` milliseconds since the Unix epoch.
+   * Sets the date's timestamp in place to `t` milliseconds since the Unix epoch.
+   *
+   * Values outside `±8.64e15` ms or non-finite values mark the date as invalid
+   * (`NaN`). Fractional milliseconds are truncated toward zero.
    *
    * @param t - New epoch timestamp in milliseconds.
    * @returns The clipped timestamp, or `NaN` if out of the valid date range.
+   *
+   * @example
+   * ```ts
+   * const d = new Date(0);
+   * d.setTime(86400000);
+   * console.log(d.toISOString()); // "1970-01-02T00:00:00.000Z"
+   * ```
    */
   setTime(t: number): number {
     this.t = __timeClip(t);
@@ -492,44 +587,68 @@ class Date {
     return this.t;
   }
   /**
-   * Sets the full year (and optionally month and day) for this date.
+   * Sets the full year (and optionally month and day) for this date in place.
    *
-   * @param year - Full year value.
+   * @remarks
+   * Unlike the other setter methods, calling `setFullYear` on an invalid date
+   * (`NaN`) resets the remaining components from the Unix epoch (`1970-01-01
+   * 00:00:00.000Z`) before applying `year`, `month`, and `day`. Out-of-range
+   * values roll over naturally.
+   *
+   * @param year - Full year value (not offset by `1900`).
    * @param month - Optional zero-based month (`0..11`).
    * @param day - Optional day of the month (`1..31`).
    * @returns The updated timestamp in milliseconds, or `NaN`.
+   *
+   * @example
+   * ```ts
+   * const d = new Date("2025-03-15T10:00:00Z");
+   * d.setFullYear(2026, 5, 1);
+   * console.log(d.toISOString()); // "2026-06-01T10:00:00.000Z"
+   * ```
    */
   setFullYear(year: number, month?: number, day?: number): number {
     return this.set(0, year, month, day);
   }
   /**
-   * Sets the zero-based month (and optionally day of the month) for this date.
+   * Sets the zero-based month (and optionally day of the month) for this date
+   * in place. Out-of-range values roll over into adjacent years or months.
    *
    * @param month - Zero-based month (`0..11`).
    * @param day - Optional day of the month (`1..31`).
-   * @returns The updated timestamp in milliseconds, or `NaN`.
+   * @returns The updated timestamp in milliseconds, or `NaN` if this date is invalid or the result overflows.
    */
   setMonth(month: number, day?: number): number {
     return this.set(1, month, day);
   }
   /**
-   * Sets the day of the month for this date.
+   * Sets the day of the month for this date in place.
+   *
+   * Values below `1` or above the month's length roll over into adjacent
+   * months (e.g. `setDate(0)` moves to the last day of the previous month).
    *
    * @param day - Day of the month (`1..31`).
-   * @returns The updated timestamp in milliseconds, or `NaN`.
+   * @returns The updated timestamp in milliseconds, or `NaN` if this date is invalid or the result overflows.
+   *
+   * @example
+   * ```ts
+   * const d = new Date("2026-01-30T00:00:00Z");
+   * d.setDate(d.getDate() + 5);
+   * console.log(d.toISOString()); // "2026-02-04T00:00:00.000Z"
+   * ```
    */
   setDate(day: number): number {
     return this.set(2, day);
   }
   /**
    * Sets the hours (and optionally minutes, seconds, and milliseconds) for this
-   * date.
+   * date in place. Out-of-range values roll over into adjacent days/hours.
    *
    * @param hours - Hours (`0..23`).
    * @param minutes - Optional minutes (`0..59`).
    * @param seconds - Optional seconds (`0..59`).
    * @param ms - Optional milliseconds (`0..999`).
-   * @returns The updated timestamp in milliseconds, or `NaN`.
+   * @returns The updated timestamp in milliseconds, or `NaN` if this date is invalid or the result overflows.
    */
   setHours(hours: number, minutes?: number, seconds?: number, ms?: number): number {
     return this.set(3, hours, minutes, seconds, ms);
@@ -641,8 +760,18 @@ class Date {
    * Formats the date as an ISO 8601 UTC string (e.g.
    * `"2026-12-10T08:30:00.000Z"`).
    *
+   * @remarks
+   * Years in `0..9999` are zero-padded to 4 digits (`YYYY`); negative years or
+   * years above `9999` use the extended signed 6-digit format (`±YYYYYY`).
+   *
    * @returns ISO 8601 formatted UTC timestamp string.
    * @throws {RangeError} If this date represents an invalid time value (`NaN`).
+   *
+   * @example
+   * ```ts
+   * const d = new Date(Date.UTC(2026, 11, 10, 8, 30, 0, 5));
+   * console.log(d.toISOString()); // "2026-12-10T08:30:00.005Z"
+   * ```
    */
   toISOString(): string {
     if (isNaN(this.t)) {
@@ -656,7 +785,17 @@ class Date {
   /**
    * Returns the JSON representation of this date for {@link JSON.stringify}.
    *
+   * Unlike {@link toISOString}, calling `toJSON()` on an invalid date returns
+   * `null` instead of throwing a {@link RangeError}.
+   *
    * @returns The {@link toISOString} result, or `null` if the date is invalid.
+   *
+   * @example
+   * ```ts
+   * const payload = { at: new Date("2026-12-10T08:30:00Z") };
+   * console.log(JSON.stringify(payload));
+   * // '{"at":"2026-12-10T08:30:00.000Z"}'
+   * ```
    */
   toJSON(): string | null {
     return isNaN(this.t) ? null : this.toISOString();
@@ -700,6 +839,13 @@ class Date {
    * `"Invalid Date"` if invalid.
    *
    * @returns Combined {@link toDateString} and {@link toTimeString} output.
+   *
+   * @example
+   * ```ts
+   * const d = new Date("2026-12-10T08:30:00Z");
+   * console.log(d.toString());
+   * // "Thu Dec 10 2026 08:30:00 GMT+0000 (Coordinated Universal Time)"
+   * ```
    */
   toString(): string {
     if (isNaN(this.t)) {
@@ -708,10 +854,16 @@ class Date {
     return this.toDateString() + " " + this.toTimeString();
   }
   /**
-   * Formats the date in RFC 7231 / UTC format (e.g.
+   * Formats the date in RFC 7231 / HTTP-date UTC format (e.g.
    * `"Thu, 10 Dec 2026 08:30:00 GMT"`), or `"Invalid Date"` if invalid.
    *
    * @returns UTC formatted date-time string.
+   *
+   * @example
+   * ```ts
+   * const d = new Date("2026-12-10T08:30:00Z");
+   * console.log(d.toUTCString()); // "Thu, 10 Dec 2026 08:30:00 GMT"
+   * ```
    */
   toUTCString(): string {
     if (isNaN(this.t)) {

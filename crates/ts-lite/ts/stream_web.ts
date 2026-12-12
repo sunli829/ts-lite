@@ -58,30 +58,62 @@ export class ReadableStreamDefaultController<T> {
   }
 
   /**
-   * Enqueues `chunk` into the readable stream, immediately fulfilling any
-   * pending reader request or buffering it for future reads.
+   * Enqueues `chunk` into the readable stream.
    *
-   * Ignored if the stream is already closed or errored.
+   * If a reader is currently awaiting {@link ReadableStreamDefaultReader.read},
+   * the oldest pending read resolves immediately with `{ value: chunk, done: false }`;
+   * otherwise `chunk` is buffered in FIFO order for future reads. Ignored if
+   * the stream is already closed or errored.
    *
    * @param chunk - The chunk to enqueue.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream } from "stream/web";
+   *
+   * const stream = new ReadableStream<number>({
+   *   start(controller) {
+   *     controller.enqueue(10);
+   *     controller.enqueue(20);
+   *     controller.close();
+   *   },
+   * });
+   * ```
    */
   enqueue(chunk: T): void {
     this._stream._enqueue(chunk);
   }
 
   /**
-   * Closes the readable stream so subsequent reads resolve with
+   * Closes the readable stream so all pending and subsequent reads (once any
+   * already-buffered chunks are drained) resolve with
    * `{ value: undefined, done: true }`.
+   *
+   * Calling `close()` on an already-closed stream is a no-op.
    */
   close(): void {
     this._stream._close();
   }
 
   /**
-   * Transitions the readable stream into an errored state with `e`, rejecting
-   * all pending and future reads.
+   * Transitions the readable stream into an errored state with `e`,
+   * immediately rejecting all pending reader promises and causing future reads
+   * (after any already-queued chunks) to reject with `e`.
+   *
+   * Subsequent calls after the stream is already errored are ignored.
    *
    * @param e - The error to propagate to readers.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream } from "stream/web";
+   *
+   * const failing = new ReadableStream<string>({
+   *   start(controller) {
+   *     controller.error(new Error("source failed"));
+   *   },
+   * });
+   * ```
    */
   error(e: Error): void {
     this._stream._error(e);
@@ -138,24 +170,62 @@ export class ReadableStreamDefaultReader<T> {
   }
 
   /**
-   * Reads the next chunk from the stream.
+   * Reads the next chunk from the underlying {@link ReadableStream}.
+   *
+   * Returns a queued chunk immediately when available; otherwise invokes
+   * `underlyingSource.pull` (if configured) to request one, or returns a
+   * pending promise that settles when the controller calls `enqueue`, `close`,
+   * or `error`.
    *
    * @returns A promise resolving to `{ value, done }`, or rejecting if the stream is errored.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream } from "stream/web";
+   *
+   * const stream = new ReadableStream<string>({
+   *   start(c) { c.enqueue("a"); c.enqueue("b"); c.close(); },
+   * });
+   * const reader = stream.getReader();
+   * const items: string[] = [];
+   * while (true) {
+   *   const { value, done } = await reader.read();
+   *   if (done) break;
+   *   if (value !== undefined) items.push(value);
+   * }
+   * reader.releaseLock();
+   * ```
    */
   read(): Promise<ReadResult<T>> {
     return this._stream._readNext();
   }
 
   /**
-   * Releases this reader's lock on the underlying {@link ReadableStream} so
-   * another reader can be acquired.
+   * Releases this reader's lock on the underlying {@link ReadableStream}
+   * (`stream.locked = false`) so another reader can be acquired or the stream
+   * can be passed to {@link ReadableStream.pipeTo} / {@link ReadableStream.pipeThrough}.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream } from "stream/web";
+   *
+   * const stream = new ReadableStream<number>({
+   *   start(c) { c.enqueue(1); c.enqueue(2); c.close(); },
+   * });
+   * const r1 = stream.getReader();
+   * const first = await r1.read(); // { value: 1, done: false }
+   * r1.releaseLock();
+   * const r2 = stream.getReader();
+   * const second = await r2.read(); // { value: 2, done: false }
+   * ```
    */
   releaseLock(): void {
     this._stream.locked = false;
   }
 
   /**
-   * Cancels the underlying {@link ReadableStream} with an optional reason.
+   * Cancels the underlying {@link ReadableStream} with an optional reason,
+   * closing it and invoking `underlyingSource.cancel(reason)` if present.
    *
    * @param reason - Optional cancellation reason forwarded to the underlying source.
    * @returns A promise that resolves once cancellation completes.
@@ -199,10 +269,28 @@ export class ReadableStream<T> {
    * Creates a new {@link ReadableStream} backed by an optional
    * {@link UnderlyingSource}.
    *
-   * If `underlyingSource.start` is provided, it is invoked synchronously with
-   * the stream's controller.
+   * If `underlyingSource.start` is provided, it is invoked synchronously
+   * during construction with the stream's controller. If `underlyingSource.pull`
+   * is provided, it is invoked on demand whenever a reader calls `read()` and
+   * the internal queue is empty.
    *
    * @param underlyingSource - Optional source callbacks controlling chunk production.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream } from "stream/web";
+   *
+   * let i = 0;
+   * const lazy = new ReadableStream<number>({
+   *   pull(controller) {
+   *     if (i < 3) {
+   *       controller.enqueue(i++);
+   *     } else {
+   *       controller.close();
+   *     }
+   *   },
+   * });
+   * ```
    */
   constructor(underlyingSource?: UnderlyingSource<T>) {
     this._source = underlyingSource !== undefined ? underlyingSource : null;
@@ -281,10 +369,27 @@ export class ReadableStream<T> {
   }
 
   /**
-   * Creates a {@link ReadableStreamDefaultReader} and locks this stream to it.
+   * Creates a {@link ReadableStreamDefaultReader} and locks this stream to it
+   * (`this.locked = true`).
+   *
+   * Only one reader may hold a lock at a time; call
+   * {@link ReadableStreamDefaultReader.releaseLock} before acquiring another
+   * reader or piping the stream.
    *
    * @returns A new reader locked to this stream.
    * @throws {TypeError} If the stream is already locked to another reader.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream } from "stream/web";
+   *
+   * const stream = new ReadableStream<string>({
+   *   start(c) { c.enqueue("item"); c.close(); },
+   * });
+   * const reader = stream.getReader();
+   * const { value } = await reader.read(); // "item"
+   * reader.releaseLock();
+   * ```
    */
   getReader(): ReadableStreamDefaultReader<T> {
     if (this.locked) {
@@ -295,11 +400,24 @@ export class ReadableStream<T> {
   }
 
   /**
-   * Closes the stream and invokes the underlying source's `cancel` callback if
-   * defined.
+   * Closes the stream (resolving any pending reads with
+   * `{ value: undefined, done: true }`) and invokes the underlying source's
+   * `cancel` callback if defined.
    *
    * @param reason - Optional cancellation reason passed to `underlyingSource.cancel`.
    * @returns A promise that resolves once cancellation completes.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream } from "stream/web";
+   *
+   * let cancelReason: string | undefined;
+   * const stream = new ReadableStream<string>({
+   *   cancel(reason) { cancelReason = reason; },
+   * });
+   * await stream.cancel("user aborted");
+   * // cancelReason === "user aborted"
+   * ```
    */
   async cancel(reason?: string): Promise<void> {
     this._close();
@@ -312,11 +430,30 @@ export class ReadableStream<T> {
   }
 
   /**
-   * Pipes all chunks from this readable stream into `dest` and closes `dest`
-   * when this stream completes, releasing both locks afterwards.
+   * Pipes all chunks from this readable stream sequentially into `dest` and
+   * closes `dest` once this stream finishes.
+   *
+   * Acquires exclusive locks on both `this` and `dest` for the duration of
+   * piping and guarantees both locks are released in a `finally` block even if
+   * reading or writing fails. Rejects with a {@link TypeError} if either
+   * stream is already locked, or with any error emitted by the source or sink.
    *
    * @param dest - The destination {@link WritableStream} to pipe chunks into.
-   * @returns A promise that resolves when piping finishes and `dest` is closed.
+   * @returns A promise that resolves when all chunks have been written and `dest` is closed.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream, WritableStream } from "stream/web";
+   *
+   * const received: number[] = [];
+   * const src = new ReadableStream<number>({
+   *   start(c) { c.enqueue(1); c.enqueue(2); c.close(); },
+   * });
+   * const dst = new WritableStream<number>({
+   *   write(chunk) { received.push(chunk); },
+   * });
+   * await src.pipeTo(dst); // received === [1, 2]
+   * ```
    */
   async pipeTo(dest: WritableStream<T>): Promise<void> {
     const reader = this.getReader();
@@ -337,12 +474,30 @@ export class ReadableStream<T> {
   }
 
   /**
-   * Pipes this stream through `transform`'s writable side and returns its
-   * readable side for chaining.
+   * Pipes this stream into `transform.writable` via {@link ReadableStream.pipeTo}
+   * and immediately returns `transform.readable` for chaining additional
+   * transforms or piping to a final {@link WritableStream}.
    *
    * @template O - Output chunk type produced by `transform`.
    * @param transform - The {@link TransformStream} to pipe chunks through.
    * @returns The readable side of `transform`.
+   *
+   * @example
+   * ```ts
+   * import { ReadableStream, TransformStream, WritableStream } from "stream/web";
+   *
+   * const out: string[] = [];
+   * const src = new ReadableStream<number>({
+   *   start(c) { c.enqueue(1); c.enqueue(2); c.close(); },
+   * });
+   * const toLabel = new TransformStream<number, string>({
+   *   transform(n, ctrl) { ctrl.enqueue(`#${n}`); },
+   * });
+   * const dst = new WritableStream<string>({
+   *   write(s) { out.push(s); },
+   * });
+   * await src.pipeThrough(toLabel).pipeTo(dst); // out === ["#1", "#2"]
+   * ```
    */
   pipeThrough<O>(transform: TransformStream<T, O>): ReadableStream<O> {
     this.pipeTo(transform.writable);
@@ -391,19 +546,38 @@ export class WritableStreamDefaultWriter<T> {
   }
 
   /**
-   * Writes a single `chunk` to the underlying {@link WritableStream}.
+   * Writes a single `chunk` to the underlying {@link WritableStream}, awaiting
+   * `underlyingSink.writeAsync(chunk)` if defined or calling
+   * `underlyingSink.write(chunk)` otherwise.
    *
    * @param chunk - The chunk to write.
-   * @returns A promise that resolves once the underlying sink accepts the chunk.
-   * @throws {TypeError} If the stream is already closed.
+   * @returns A promise that resolves once the underlying sink finishes accepting the chunk.
+   * @throws {TypeError} Rejects with a `TypeError` if the stream has already been closed.
+   *
+   * @example
+   * ```ts
+   * import { WritableStream } from "stream/web";
+   *
+   * const log: string[] = [];
+   * const ws = new WritableStream<string>({
+   *   write(chunk) { log.push(chunk); },
+   * });
+   * const writer = ws.getWriter();
+   * await writer.write("first");
+   * await writer.write("second");
+   * await writer.close();
+   * writer.releaseLock();
+   * ```
    */
   async write(chunk: T): Promise<void> {
     await this._stream._write(chunk);
   }
 
   /**
-   * Closes the underlying {@link WritableStream} and invokes its sink's close
-   * handler if provided.
+   * Closes the underlying {@link WritableStream} and invokes its sink's
+   * `closeAsync` (if defined) or `close` handler.
+   *
+   * Subsequent calls after the stream is already closed are no-ops.
    *
    * @returns A promise that resolves once the stream is closed.
    */
@@ -448,7 +622,26 @@ export class WritableStream<T> {
    * Creates a new {@link WritableStream} backed by an optional
    * {@link UnderlyingSink}.
    *
+   * When both synchronous and asynchronous handlers are specified on
+   * `underlyingSink`, `writeAsync` takes precedence over `write` and
+   * `closeAsync` takes precedence over `close`.
+   *
    * @param underlyingSink - Optional sink callbacks handling writes and closing.
+   *
+   * @example
+   * ```ts
+   * import { WritableStream } from "stream/web";
+   *
+   * const saved: string[] = [];
+   * const sink = new WritableStream<string>({
+   *   async writeAsync(chunk) {
+   *     saved.push(chunk);
+   *   },
+   *   async closeAsync() {
+   *     saved.push("DONE");
+   *   },
+   * });
+   * ```
    */
   constructor(underlyingSink?: UnderlyingSink<T>) {
     this._sink = underlyingSink !== undefined ? underlyingSink : null;
@@ -490,10 +683,27 @@ export class WritableStream<T> {
   }
 
   /**
-   * Creates a {@link WritableStreamDefaultWriter} and locks this stream to it.
+   * Creates a {@link WritableStreamDefaultWriter} and locks this stream to it
+   * (`this.locked = true`).
+   *
+   * Only one writer may hold a lock at a time; release it with
+   * {@link WritableStreamDefaultWriter.releaseLock} before acquiring another
+   * writer or calling {@link ReadableStream.pipeTo}.
    *
    * @returns A new writer locked to this stream.
    * @throws {TypeError} If the stream is already locked to another writer.
+   *
+   * @example
+   * ```ts
+   * import { WritableStream } from "stream/web";
+   *
+   * const chunks: number[] = [];
+   * const ws = new WritableStream<number>({ write(n) { chunks.push(n); } });
+   * const writer = ws.getWriter();
+   * await writer.write(42);
+   * await writer.close();
+   * writer.releaseLock();
+   * ```
    */
   getWriter(): WritableStreamDefaultWriter<T> {
     if (this.locked) {
@@ -526,6 +736,9 @@ export class TransformStreamDefaultController<O> {
    * Enqueues a transformed output chunk onto the readable side of the
    * {@link TransformStream}.
    *
+   * May be called zero, one, or multiple times inside `transformer.transform`
+   * or `transformer.flush` to filter, map, or expand chunks.
+   *
    * @param chunk - Output chunk to enqueue.
    */
   enqueue(chunk: O): void {
@@ -533,7 +746,21 @@ export class TransformStreamDefaultController<O> {
   }
 
   /**
-   * Closes the readable side of the {@link TransformStream} immediately.
+   * Closes the readable side of the {@link TransformStream} immediately so
+   * downstream readers observe EOF without waiting for the writable side to
+   * close.
+   *
+   * @example
+   * ```ts
+   * import { TransformStream } from "stream/web";
+   *
+   * const stopOnZero = new TransformStream<number, number>({
+   *   transform(n, ctrl) {
+   *     if (n === 0) ctrl.terminate();
+   *     else ctrl.enqueue(n);
+   *   },
+   * });
+   * ```
    */
   terminate(): void {
     this._readable._close();
@@ -589,7 +816,30 @@ export class TransformStream<I, O> {
    * Creates a new {@link TransformStream} configured with an optional
    * {@link Transformer}.
    *
+   * Each chunk written to {@link TransformStream.writable} invokes
+   * `transformer.transform(chunk, controller)` if provided; when the writable
+   * side closes, `transformer.flush(controller)` (if provided) runs before
+   * {@link TransformStream.readable} is closed. Note that if `transformer` or
+   * `transformer.transform` is omitted, written chunks are not forwarded
+   * automatically.
+   *
    * @param transformer - Optional `transform` and `flush` callbacks.
+   *
+   * @example
+   * ```ts
+   * import { TransformStream } from "stream/web";
+   *
+   * let sum = 0;
+   * const runningTotal = new TransformStream<number, number>({
+   *   transform(n, ctrl) {
+   *     sum += n;
+   *     ctrl.enqueue(sum);
+   *   },
+   *   flush(ctrl) {
+   *     ctrl.enqueue(sum);
+   *   },
+   * });
+   * ```
    */
   constructor(transformer?: Transformer<I, O>) {
     const readable = new ReadableStream<O>();

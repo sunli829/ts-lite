@@ -24,10 +24,28 @@ import { finished as _finished, pipeline as _pipeline } from "stream";
 
 /**
  * Returns a promise that resolves when `stream` finishes, ends, or closes, and
- * rejects if `stream` emits an `"error"` event.
+ * rejects if `stream` emits an `"error"` event first.
  *
- * @param stream - A readable, writable, or transform stream to observe.
+ * Useful for awaiting stream completion in `async` functions without manually
+ * wiring `"finish"`, `"end"`, `"close"`, and `"error"` listeners. Only the
+ * first terminal event settles the returned promise.
+ *
+ * @param stream - A readable, writable, duplex, or transform stream to observe.
  * @returns A promise that resolves once the stream has completed, or rejects on error.
+ *
+ * @example
+ * ```ts
+ * import { Writable } from "stream";
+ * import { finished } from "stream/promises";
+ *
+ * const out: string[] = [];
+ * const ws = new Writable({
+ *   write(chunk, _enc, cb) { out.push(String(chunk)); cb(); },
+ * });
+ * ws.write("a");
+ * ws.end("b");
+ * await finished(ws); // out === ["a", "b"]
+ * ```
  */
 export function finished(stream: any): Promise<void> {
   return new Promise<void>((resolve, reject) => {
@@ -42,13 +60,31 @@ export function finished(stream: any): Promise<void> {
 }
 
 /**
- * Pipes a sequence of streams together in order and returns a promise that
- * resolves when the final stream finishes or rejects if an error occurs.
+ * Pipes a sequence of streams together in order via `.pipe()` and returns a
+ * promise that resolves when the final stream finishes or rejects if any
+ * stream in the chain forwards an `"error"` event.
  *
- * Rejects with a {@link TypeError} if fewer than two streams are provided.
+ * Rejects immediately with a {@link TypeError} if fewer than two streams are
+ * supplied.
  *
- * @param streams - Two or more streams to connect via `.pipe()`.
- * @returns A promise that settles when the pipeline completes or fails.
+ * @param streams - Two or more streams (source, optional intermediate transforms, and destination).
+ * @returns A promise that settles when the pipeline completes or encounters an error.
+ *
+ * @example
+ * ```ts
+ * import { Readable, Transform, Writable } from "stream";
+ * import { pipeline } from "stream/promises";
+ *
+ * const out: string[] = [];
+ * const src = Readable.from(["foo", "bar"]);
+ * const upper = new Transform({
+ *   transform(chunk, _enc, cb) { cb(null, String(chunk).toUpperCase()); },
+ * });
+ * const dst = new Writable({
+ *   write(chunk, _enc, cb) { out.push(String(chunk)); cb(); },
+ * });
+ * await pipeline(src, upper, dst); // out === ["FOO", "BAR"]
+ * ```
  */
 export function pipeline(...streams: any[]): Promise<void> {
   return new Promise<void>((resolve, reject) => {

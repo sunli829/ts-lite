@@ -24,7 +24,14 @@ export const delimiter: string = posix.delimiter;
  * Determines whether a POSIX path is absolute (starts with `"/"`).
  *
  * @param p - Path string to inspect.
- * @returns `true` if `p` is an absolute POSIX path, otherwise `false`.
+ * @returns `true` if `p` starts with `"/"`, otherwise `false`.
+ * @example
+ * ```ts
+ * import { isAbsolute } from "path/posix";
+ *
+ * isAbsolute("/etc/hosts"); // true
+ * isAbsolute("src/app.ts"); // false
+ * ```
  */
 export function isAbsolute(p: string): boolean {
   return posix.isAbsolute(p);
@@ -32,8 +39,16 @@ export function isAbsolute(p: string): boolean {
 /**
  * Normalizes a POSIX path, resolving `"."` and `".."` segments and collapsing duplicate slashes.
  *
+ * Trailing slashes are preserved on non-empty paths. Returns `"."` when the input is empty.
+ *
  * @param p - Path string to normalize.
  * @returns The normalized POSIX path, or `"."` if the input is empty.
+ * @example
+ * ```ts
+ * import { normalize } from "path/posix";
+ *
+ * normalize("/foo//bar/baz/../qux/"); // "/foo/bar/qux/"
+ * ```
  */
 export function normalize(p: string): string {
   return posix.normalize(p);
@@ -41,10 +56,14 @@ export function normalize(p: string): string {
 /**
  * Joins path segments using `"/"` and normalizes the resulting POSIX path.
  *
+ * Empty segments are skipped; returns `"."` if no non-empty segments are provided.
+ *
  * @param paths - Path segments to join.
  * @returns The joined and normalized POSIX path, or `"."` if empty.
  * @example
  * ```ts
+ * import { join } from "path/posix";
+ *
  * join("/foo", "bar", "baz/asdf", ".."); // "/foo/bar/baz"
  * ```
  */
@@ -54,8 +73,17 @@ export function join(...paths: string[]): string {
 /**
  * Resolves a sequence of paths or path segments into an absolute POSIX path.
  *
+ * Segments are processed right-to-left until a leading `"/"` is encountered; if none is
+ * absolute, the current working directory (with slashes normalized to `"/"`) is prepended.
+ *
  * @param paths - Path segments processed right-to-left until an absolute path is formed.
  * @returns The resolved absolute POSIX path.
+ * @example
+ * ```ts
+ * import { resolve } from "path/posix";
+ *
+ * resolve("/var/www", "../log", "access.log"); // "/var/log/access.log"
+ * ```
  */
 export function resolve(...paths: string[]): string {
   return posix.resolve(...paths);
@@ -64,7 +92,13 @@ export function resolve(...paths: string[]): string {
  * Returns the directory name of a POSIX path, omitting trailing slashes.
  *
  * @param p - Path string to inspect.
- * @returns The parent directory path, or `"."` if no directory component is present.
+ * @returns The parent directory path, `"/"` for root paths, or `"."` if no directory component is present.
+ * @example
+ * ```ts
+ * import { dirname } from "path/posix";
+ *
+ * dirname("/usr/local/bin/tsl"); // "/usr/local/bin"
+ * ```
  */
 export function dirname(p: string): string {
   return posix.dirname(p);
@@ -72,9 +106,18 @@ export function dirname(p: string): string {
 /**
  * Returns the last portion (file or directory name) of a POSIX path.
  *
+ * Trailing `"/"` characters are ignored. When `suffix` is supplied and matches the end of
+ * the base name, it is stripped.
+ *
  * @param p - Path string to inspect.
  * @param suffix - Optional trailing suffix (such as a file extension) to strip if matched.
  * @returns The final segment of `p`, with `suffix` removed when applicable.
+ * @example
+ * ```ts
+ * import { basename } from "path/posix";
+ *
+ * basename("/foo/bar/index.ts", ".ts"); // "index"
+ * ```
  */
 export function basename(p: string, suffix?: string): string {
   return posix.basename(p, suffix);
@@ -82,8 +125,17 @@ export function basename(p: string, suffix?: string): string {
 /**
  * Returns the extension of a POSIX path, from the last `"."` in the base name to the end.
  *
+ * Returns `""` if there is no `"."` or only a leading dot on a hidden file (e.g. `".bashrc"`).
+ *
  * @param p - Path string to inspect.
  * @returns The file extension including the leading `"."`, or `""` if none exists.
+ * @example
+ * ```ts
+ * import { extname } from "path/posix";
+ *
+ * extname("/app/config.yaml"); // ".yaml"
+ * extname("/app/.env");        // ""
+ * ```
  */
 export function extname(p: string): string {
   return posix.extname(p);
@@ -93,6 +145,13 @@ export function extname(p: string): string {
  *
  * @param p - Path string to parse.
  * @returns A {@link ParsedPath} object describing the path components.
+ * @example
+ * ```ts
+ * import { parse } from "path/posix";
+ *
+ * parse("/home/user/notes.md");
+ * // { root: "/", dir: "/home/user", base: "notes.md", ext: ".md", name: "notes" }
+ * ```
  */
 export function parse(p: string): ParsedPath {
   return posix.parse(p);
@@ -100,8 +159,18 @@ export function parse(p: string): ParsedPath {
 /**
  * Constructs a POSIX path string from a path component object.
  *
- * @param obj - Path components to format. `dir` takes precedence over `root`, and `base` over `name` + `ext`.
+ * `dir` takes precedence over `root`, and `base` takes precedence over `name` + `ext`.
+ * If `ext` does not begin with `"."`, a leading dot is added automatically.
+ *
+ * @param obj - Path components to format.
  * @returns The formatted POSIX path string.
+ * @example
+ * ```ts
+ * import { format } from "path/posix";
+ *
+ * format({ dir: "/home/user", name: "notes", ext: ".md" });
+ * // "/home/user/notes.md"
+ * ```
  */
 export function format(obj: FormatInputPathObject | ParsedPath): string {
   return posix.format(obj);
@@ -112,6 +181,13 @@ export function format(obj: FormatInputPathObject | ParsedPath): string {
  * @param from - Starting path.
  * @param to - Target path.
  * @returns The relative path from `from` to `to`, or `""` if both resolve to the same path.
+ * @example
+ * ```ts
+ * import { relative } from "path/posix";
+ *
+ * relative("/data/app/src", "/data/app/dist/main.js");
+ * // "../dist/main.js"
+ * ```
  */
 export function relative(from: string, to: string): string {
   return posix.relative(from, to);

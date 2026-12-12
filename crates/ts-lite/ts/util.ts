@@ -24,23 +24,53 @@ import * as _core from "native:core";
 import { Buffer } from "buffer";
 
 /**
- * Strips ANSI/VT escape sequences and control characters from a string.
+ * Strips ANSI/VT escape sequences (such as SGR color codes and cursor-control
+ * sequences) and terminal control characters from `str`.
+ *
+ * Useful for computing display lengths, normalizing CLI output in tests, or
+ * writing plain-text logs from styled terminal strings.
  *
  * @param str - Input string potentially containing terminal escape sequences.
- * @returns The string with VT control characters removed.
+ * @returns The string with VT control sequences removed.
+ *
+ * @example
+ * ```ts
+ * import { stripVTControlCharacters } from "util";
+ *
+ * const colored = "\x1b[31mError:\x1b[0m file not found";
+ * stripVTControlCharacters(colored); // "Error: file not found"
+ * ```
  */
 export function stripVTControlCharacters(str: string): string {
   return _core.stripVt(str);
 }
 
 /**
- * Returns a human-readable string representation of `value` for debugging.
+ * Returns a human-readable string representation of `value` intended for
+ * debugging and logging.
  *
- * Formats primitives, functions, `Buffer` (up to 50 hex bytes), `Date`, `RegExp`,
- * arrays, and plain objects.
+ * Formatting behavior by type:
+ * - `null` / `undefined` / `number` / `boolean`: literal text (`"null"`, `"42"`, etc.).
+ * - `string`: wrapped in single quotes with backslashes and `'` escaped.
+ * - `function`: `"[Function]"`.
+ * - {@link Buffer}: `"<Buffer xx yy ...>"` showing at most 50 hex bytes, appending `... N more bytes` when truncated.
+ * - `Date`: ISO-8601 timestamp via `toISOString()`.
+ * - `RegExp`: literal pattern string via `toString()`.
+ * - `Array`: recursively formatted as `"[ elem1, elem2 ]"`.
+ * - Plain objects: `JSON.stringify(value)`, falling back to `String(value)` for circular references.
  *
  * @param value - Any value to inspect.
  * @returns Formatted string representation of `value`.
+ *
+ * @example
+ * ```ts
+ * import { Buffer } from "buffer";
+ * import { inspect } from "util";
+ *
+ * inspect("hi");                    // "'hi'"
+ * inspect([1, "a", true]);          // "[ 1, 'a', true ]"
+ * inspect(Buffer.from([0xde, 0xad])); // "<Buffer de ad>"
+ * ```
  */
 export function inspect(value: any): string {
   if (value === null) return "null";
@@ -87,18 +117,31 @@ export function inspect(value: any): string {
 }
 
 /**
- * Returns a formatted string using the first argument as a printf-like format string.
+ * Returns a formatted string using `fmt` as a printf-style template.
  *
- * Supports `%s` (string), `%d`/`%f` (number), `%i` (truncated integer), `%j` (JSON),
- * `%o`/`%O` (inspected object), and `%%` (literal `%`). Extra arguments are appended
- * separated by spaces.
+ * Supported format specifiers:
+ * - `%s` — String conversion (`String(arg)`).
+ * - `%d`, `%f` — Number conversion (`Number(arg)`).
+ * - `%i` — Integer conversion (`Math.trunc(Number(arg))`).
+ * - `%j` — JSON serialization (`JSON.stringify(arg)`, or `"[Circular]"` if serialization throws).
+ * - `%o`, `%O` — Detailed object formatting via {@link inspect}.
+ * - `%%` — Literal `"%"` (consumes no argument).
+ *
+ * If a specifier has no remaining argument, it is left verbatim. Any extra
+ * arguments beyond the specifiers are appended separated by spaces (using
+ * {@link inspect} for non-strings). If `fmt` is not a string, all arguments
+ * are formatted with {@link inspect} and joined by spaces.
  *
  * @param fmt - Format template string, or an arbitrary value if not a string.
  * @param args - Substitution values for format specifiers and trailing arguments.
  * @returns The formatted string.
+ *
  * @example
  * ```ts
- * format("%s: %d", "items", 42); // "items: 42"
+ * import { format } from "util";
+ *
+ * format("Hello %s, count=%d (100%%)", "world", 3); // "Hello world, count=3 (100%)"
+ * format("payload=%j", { ok: true }, "extra");      // 'payload={"ok":true} extra'
  * ```
  */
 export function format(fmt: any, ...args: any[]): string {
@@ -267,12 +310,30 @@ function deepEqualInner(a: any, b: any, strict: boolean, depth: number): boolean
 /**
  * Returns `true` if `val1` and `val2` are deeply strictly equal.
  *
- * Recursively compares `Buffer`, `Date`, `RegExp`, `Array`, `Map`, `Set`, and own
- * enumerable object properties using SameValue semantics for primitives.
+ * Comparison rules:
+ * - Primitives use ECMAScript SameValue semantics (`NaN` equals `NaN`, `+0` does not equal `-0`, no type coercion).
+ * - {@link Buffer}: byte-for-byte equality via `Buffer.prototype.equals`.
+ * - `Date`: timestamp equality via `Object.is(a.getTime(), b.getTime())`.
+ * - `RegExp`: identical `source` and `flags`.
+ * - `Array`: identical length and deeply equal elements at every index.
+ * - `Map`: identical size, matching keys, and deeply equal values.
+ * - `Set`: identical size and matching members.
+ * - Plain objects: identical own enumerable keys and deeply equal property values.
+ *
+ * Stops descending and returns `false` if nesting depth exceeds 64 levels.
  *
  * @param val1 - First value to compare.
  * @param val2 - Second value to compare.
  * @returns `true` if both values are deeply strictly equal; otherwise `false`.
+ *
+ * @example
+ * ```ts
+ * import { isDeepStrictEqual } from "util";
+ *
+ * isDeepStrictEqual({ a: [1, 2], b: NaN }, { a: [1, 2], b: NaN }); // true
+ * isDeepStrictEqual({ a: 1 }, { a: "1" });                         // false
+ * isDeepStrictEqual(+0, -0);                                       // false
+ * ```
  */
 export function isDeepStrictEqual(val1: any, val2: any): boolean {
   return deepEqualInner(val1, val2, true, 0);
@@ -295,10 +356,20 @@ export class TextEncoder {
   readonly encoding: string = "utf-8";
 
   /**
-   * Encodes `input` into a UTF-8 byte array.
+   * Encodes `input` into a UTF-8 byte array (`u8[]`).
+   *
+   * Returns an empty byte array when `input` is omitted or `""`.
    *
    * @param input - String to encode. Defaults to `""`.
    * @returns The UTF-8 encoded bytes.
+   *
+   * @example
+   * ```ts
+   * import { TextEncoder } from "util";
+   *
+   * const encoder = new TextEncoder();
+   * const bytes = encoder.encode("hi!"); // [104, 105, 33]
+   * ```
    */
   encode(input?: string): u8[] {
     const s = input !== undefined ? input : "";
@@ -328,10 +399,22 @@ export class TextDecoder {
   ignoreBOM: boolean;
 
   /**
-   * Creates a new `TextDecoder` for the given encoding label.
+   * Creates a new `TextDecoder` for the given encoding label and options.
    *
-   * @param label - Character encoding label. Defaults to `"utf-8"`.
+   * `label` is normalized to its canonical WHATWG encoding name (defaulting to
+   * `"utf-8"`). Both `options.fatal` and `options.ignoreBOM` default to `false`.
+   *
+   * @param label - Character encoding label (e.g. `"utf-8"`, `"latin1"`, `"utf-16le"`). Defaults to `"utf-8"`.
    * @param options - Optional decoder flags (`fatal`, `ignoreBOM`).
+   * @throws {RangeError} If `label` is not a supported WHATWG encoding label.
+   *
+   * @example
+   * ```ts
+   * import { TextDecoder } from "util";
+   *
+   * const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+   * const keepBom = new TextDecoder("utf-8", { ignoreBOM: true });
+   * ```
    */
   constructor(label?: string, options?: TextDecoderOptions) {
     this.encoding = _core.textDecoderCanonical(label !== undefined ? label : "utf-8");
@@ -340,10 +423,26 @@ export class TextDecoder {
   }
 
   /**
-   * Decodes a byte buffer or byte array into a string.
+   * Decodes a {@link Buffer} or `u8[]` byte sequence into a string using this
+   * decoder's configured {@link TextDecoder.encoding}, {@link TextDecoder.fatal},
+   * and {@link TextDecoder.ignoreBOM} settings.
+   *
+   * Returns `""` if `input` is omitted.
    *
    * @param input - Bytes to decode. Returns `""` if omitted.
    * @returns The decoded string.
+   * @throws {TypeError} When {@link TextDecoder.fatal} is `true` and `input` contains invalid byte sequences.
+   *
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   * import { TextEncoder, TextDecoder } from "util";
+   *
+   * const bytes = new TextEncoder().encode("café");
+   * const decoder = new TextDecoder("utf-8");
+   * decoder.decode(bytes);              // "café"
+   * decoder.decode(Buffer.from("ok"));  // "ok"
+   * ```
    */
   decode(input?: Buffer | u8[]): string {
     if (input === undefined) return "";
@@ -387,20 +486,37 @@ export interface ParseArgsResult {
 /**
  * Parses command-line arguments according to the supplied option schema.
  *
- * Supports long flags (`--flag`, `--key=value`, `--key value`), short flags (`-f`, `-kvalue`,
- * `-k value`), the `--` option terminator, repeated options, and positional arguments.
+ * Supported syntax:
+ * - Long flags: `--flag` (boolean), `--key=value`, or `--key value` (string).
+ * - Short flags: `-f` (boolean), `-kvalue`, or `-k value` (string), mapped via `options[name].short`.
+ * - Option terminator: `--` treats all subsequent tokens as positional arguments.
+ * - Repeated options: when `multiple: true`, values are collected into an array (`string[]` or `boolean[]`).
+ * - Defaults: `config.args` defaults to `[]`, `config.strict` defaults to `true`, and
+ *   `config.allowPositionals` defaults to `!strict` (`false` in strict mode, `true` in non-strict mode).
+ *
+ * In non-strict mode (`strict: false`), unknown options are recorded on `values`
+ * rather than throwing.
  *
  * @param config - Optional parsing configuration and option definitions.
  * @returns An object containing parsed `values` and `positionals`.
- * @throws {TypeError} In strict mode when an unknown option, missing option value, or
- *   disallowed positional argument is encountered.
+ * @throws {TypeError} When a string option's value is missing, or in strict mode
+ *   when an unknown option or disallowed positional argument is encountered.
+ *
  * @example
  * ```ts
+ * import { parseArgs } from "util";
+ *
  * const { values, positionals } = parseArgs({
- *   args: ["-o", "out.txt", "input.txt"],
- *   options: { output: { type: "string", short: "o" } },
+ *   args: ["-v", "-o", "dist/out.js", "--define=DEV", "--define=DEBUG", "src/index.ts"],
+ *   options: {
+ *     verbose: { type: "boolean", short: "v", default: false },
+ *     output: { type: "string", short: "o" },
+ *     define: { type: "string", multiple: true },
+ *   },
  *   allowPositionals: true,
  * });
+ * // values === { verbose: true, output: "dist/out.js", define: ["DEV", "DEBUG"] }
+ * // positionals === ["src/index.ts"]
  * ```
  */
 export function parseArgs(config?: ParseArgsConfig): ParseArgsResult {
@@ -544,12 +660,28 @@ export function parseArgs(config?: ParseArgsConfig): ParseArgsResult {
 }
 
 /**
- * Wraps a Node.js error-first callback function so that it returns a `Promise`.
+ * Wraps a single-argument Node.js error-first callback function `(arg, cb)` so
+ * that it returns a `Promise<R>`.
+ *
+ * The returned promise rejects with `err` if the callback receives a non-`null`
+ * error, and resolves with `res` when `err === null`.
  *
  * @template A - Argument type accepted by `fn`.
  * @template R - Resolved result type passed to the callback.
  * @param fn - Function taking `(arg, callback)` where `callback` receives `(err, result)`.
  * @returns A function taking `arg` and returning a `Promise<R>`.
+ *
+ * @example
+ * ```ts
+ * import { promisify } from "util";
+ *
+ * function doubleAsync(n: number, cb: (err: Error | null, res: number) => void): void {
+ *   cb(null, n * 2);
+ * }
+ *
+ * const doublePromise = promisify(doubleAsync);
+ * const result = await doublePromise(21); // 42
+ * ```
  */
 export function promisify<A, R>(
   fn: (arg: A, cb: (err: Error | null, res: R) => void) => void
@@ -568,12 +700,30 @@ export function promisify<A, R>(
 }
 
 /**
- * Wraps a `Promise`-returning function so that it invokes a Node.js error-first callback.
+ * Wraps a single-argument `Promise`-returning function so that it invokes a
+ * Node.js error-first callback `(err, res)`.
+ *
+ * When the returned promise fulfills with `res`, invokes `cb(null, res)`.
+ * When it rejects with `err`, invokes `cb(err, undefined)`.
  *
  * @template A - Argument type accepted by `fn`.
  * @template R - Resolved result type of the promise returned by `fn`.
  * @param fn - Async function returning a `Promise<R>`.
  * @returns A function taking `(arg, callback)` where `callback` receives `(err, result)`.
+ *
+ * @example
+ * ```ts
+ * import { callbackify } from "util";
+ *
+ * async function fetchGreeting(name: string): Promise<string> {
+ *   return `Hello, ${name}!`;
+ * }
+ *
+ * const greetCb = callbackify(fetchGreeting);
+ * greetCb("Ada", (err, greeting) => {
+ *   if (err === null) console.log(greeting); // "Hello, Ada!"
+ * });
+ * ```
  */
 export function callbackify<A, R>(
   fn: (arg: A) => Promise<R>
@@ -590,38 +740,89 @@ export function callbackify<A, R>(
 }
 
 /**
- * Collection of runtime type-checking predicates exposed as {@link types} and `util/types`.
+ * Collection of runtime type-checking predicates exposed as {@link types} and
+ * via the `util/types` module.
+ *
+ * @example
+ * ```ts
+ * import { Buffer } from "buffer";
+ * import { types } from "util";
+ *
+ * types.isDate(new Date());          // true
+ * types.isBuffer(Buffer.from("hi")); // true
+ * types.isNativeError(new TypeError("bad")); // true
+ * ```
  */
 export class UtilTypes {
-  /** Returns `true` if `v` is an `Array`. */
+  /**
+   * Returns `true` if `v` is an `Array`.
+   *
+   * @param v - Value to test.
+   * @returns `true` when `v` is an array; otherwise `false`.
+   */
   isArray(v: any): boolean {
     return Array.isArray(v);
   }
-  /** Returns `true` if `v` is a `Date` instance. */
+  /**
+   * Returns `true` if `v` is a `Date` instance (including invalid `Date` objects such as `new Date(NaN)`).
+   *
+   * @param v - Value to test.
+   * @returns `true` when `v` is a `Date`; otherwise `false`.
+   */
   isDate(v: any): boolean {
     return v instanceof Date;
   }
-  /** Returns `true` if `v` is a `RegExp` instance. */
+  /**
+   * Returns `true` if `v` is a `RegExp` instance.
+   *
+   * @param v - Value to test.
+   * @returns `true` when `v` is a `RegExp`; otherwise `false`.
+   */
   isRegExp(v: any): boolean {
     return v instanceof RegExp;
   }
-  /** Returns `true` if `v` is a `Map` instance. */
+  /**
+   * Returns `true` if `v` is a `Map` instance.
+   *
+   * @param v - Value to test.
+   * @returns `true` when `v` is a `Map`; otherwise `false`.
+   */
   isMap(v: any): boolean {
     return v instanceof Map;
   }
-  /** Returns `true` if `v` is a `Set` instance. */
+  /**
+   * Returns `true` if `v` is a `Set` instance.
+   *
+   * @param v - Value to test.
+   * @returns `true` when `v` is a `Set`; otherwise `false`.
+   */
   isSet(v: any): boolean {
     return v instanceof Set;
   }
-  /** Returns `true` if `v` is a `Promise` instance. */
+  /**
+   * Returns `true` if `v` is a `Promise` instance (returns `false` for plain thenable objects).
+   *
+   * @param v - Value to test.
+   * @returns `true` when `v` is a `Promise`; otherwise `false`.
+   */
   isPromise(v: any): boolean {
     return v instanceof Promise;
   }
-  /** Returns `true` if `v` is an `Error` instance. */
+  /**
+   * Returns `true` if `v` is an `Error` instance (including built-in subclasses like `TypeError` and `RangeError`).
+   *
+   * @param v - Value to test.
+   * @returns `true` when `v` is an `Error`; otherwise `false`.
+   */
   isNativeError(v: any): boolean {
     return v instanceof Error;
   }
-  /** Returns `true` if `v` is a `Buffer` instance. */
+  /**
+   * Returns `true` if `v` is a {@link Buffer} instance.
+   *
+   * @param v - Value to test.
+   * @returns `true` when `v` is a `Buffer`; otherwise `false`.
+   */
   isBuffer(v: any): boolean {
     return v instanceof Buffer;
   }

@@ -23,20 +23,40 @@ export const kMaxLength: number = 2147483647;
 export const INSPECT_MAX_BYTES: number = 50;
 
 /**
- * Decodes a Base64-encoded ASCII string into a binary string.
+ * Decodes a Base64-encoded ASCII string into a binary (Latin-1) string.
  *
- * @param data - Base64-encoded string.
+ * Each decoded byte becomes a character whose UTF-16 code unit is in `0x00..0xFF`.
+ * For UTF-8 text or arbitrary binary payloads, prefer `Buffer.from(data, "base64")`.
+ *
+ * @param data - Base64-encoded ASCII string (whitespace is ignored per the Web API spec).
  * @returns The decoded binary string.
+ * @throws {Error} If `data` contains invalid Base64 characters or malformed padding.
+ * @example
+ * ```ts
+ * import { atob } from "buffer";
+ *
+ * atob("SGVsbG8sIHdvcmxkIQ=="); // "Hello, world!"
+ * ```
  */
 export function atob(data: string): string {
   return _core.atob(data);
 }
 
 /**
- * Encodes a binary string into a Base64 ASCII string.
+ * Encodes a binary (Latin-1) string into a Base64 ASCII string.
  *
- * @param data - Input string (each character's code unit must be in `0x00..0xFF`).
- * @returns The Base64-encoded string.
+ * Every character in `data` must have a code unit in `0x00..0xFF`. To encode
+ * arbitrary Unicode (UTF-8) strings, use `Buffer.from(str, "utf8").toString("base64")`.
+ *
+ * @param data - Input string whose characters have code units in `0x00..0xFF`.
+ * @returns The Base64-encoded ASCII string.
+ * @throws {Error} If `data` contains a character with a code unit above `0xFF`.
+ * @example
+ * ```ts
+ * import { btoa } from "buffer";
+ *
+ * btoa("Hello, world!"); // "SGVsbG8sIHdvcmxkIQ=="
+ * ```
  */
 export function btoa(data: string): string {
   return _core.btoa(data);
@@ -61,10 +81,15 @@ function checkRange(offset: number, size: number, len: number): void {
 
 /**
  * Fixed-length mutable sequence of raw bytes with Node.js-compatible encoding,
- * searching, comparison, and typed numeric read/write methods.
+ * searching, comparison, and endianness-aware typed numeric read/write methods.
+ *
+ * Supported string encodings include `"utf8"` / `"utf-8"`, `"ascii"`, `"latin1"` /
+ * `"binary"`, `"hex"`, `"base64"`, `"base64url"`, and `"utf16le"` / `"ucs2"`.
  *
  * @example
  * ```ts
+ * import { Buffer } from "buffer";
+ *
  * const buf = Buffer.alloc(4);
  * buf.writeUInt32BE(0xdeadbeef, 0);
  * buf.toString("hex"); // "deadbeef"
@@ -107,10 +132,23 @@ export class Buffer {
   }
 
   /**
-   * Returns the unsigned byte value at `index`, supporting negative indices counted from the end.
+   * Returns the unsigned byte value at `index`, supporting negative indices
+   * counted backwards from `this.length`.
    *
-   * @param index - Zero-based (or negative) byte index.
+   * Unlike {@link get}, returns `undefined` instead of throwing when `index` is
+   * out of bounds.
+   *
+   * @param index - Zero-based (or negative) byte index (truncated toward zero).
    * @returns Byte value in `0..255`, or `undefined` if out of bounds.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from([10, 20, 30]);
+   * buf.at(0);  // 10
+   * buf.at(-1); // 30
+   * buf.at(5);  // undefined
+   * ```
    */
   at(index: number): number | undefined {
     let idx = Math.trunc(index);
@@ -121,11 +159,19 @@ export class Buffer {
   }
 
   /**
-   * Returns the unsigned byte value at `index`, throwing if out of bounds.
+   * Returns the unsigned byte value at `index`, throwing a {@link RangeError} if
+   * `index` is negative or `>= this.length`.
    *
-   * @param index - Zero-based byte index.
+   * @param index - Zero-based byte index (truncated toward zero).
    * @returns Byte value in `0..255`.
    * @throws {RangeError} If `index` is out of bounds.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from("ABC");
+   * buf.get(1); // 66 ("B")
+   * ```
    */
   get(index: number): number {
     const idx = Math.trunc(index);
@@ -134,11 +180,20 @@ export class Buffer {
   }
 
   /**
-   * Sets the byte at `index` to `value & 0xff`, throwing if out of bounds.
+   * Sets the byte at `index` to `value & 0xff`, throwing a {@link RangeError} if
+   * `index` is negative or `>= this.length`.
    *
-   * @param index - Zero-based byte index.
-   * @param value - Numeric byte value (masked to 8 bits).
+   * @param index - Zero-based byte index (truncated toward zero).
+   * @param value - Numeric byte value (truncated and masked to the low 8 bits).
    * @throws {RangeError} If `index` is out of bounds.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.alloc(3);
+   * buf.set(0, 0x41);
+   * buf.toString(); // "A\0\0"
+   * ```
    */
   set(index: number, value: number): void {
     const idx = Math.trunc(index);
@@ -161,14 +216,27 @@ export class Buffer {
   }
 
   /**
-   * Creates a new `Buffer` from a string, another `Buffer`, or an array of byte values.
+   * Creates a new `Buffer` from a string, another `Buffer`, or an array of byte
+   * values.
+   *
+   * - When `value` is a `string`, it is encoded using `encoding` (default `"utf8"`).
+   * - When `value` is a `Buffer`, its bytes are copied into a new independent `Buffer`.
+   * - When `value` is a `number[]` or `u8[]`, each element is truncated and masked
+   *   to the low 8 bits (`value & 0xff`).
    *
    * @param value - Source string, `Buffer`, `number[]`, or `u8[]`.
-   * @param encoding - Character encoding used when `value` is a string. Defaults to `"utf8"`.
+   * @param encoding - Character encoding used when `value` is a string (e.g.
+   *   `"utf8"`, `"hex"`, `"base64"`, `"base64url"`, `"latin1"`, `"ascii"`,
+   *   `"utf16le"`). Defaults to `"utf8"`.
    * @returns A newly allocated `Buffer`.
    * @example
    * ```ts
-   * Buffer.from("6869", "hex").toString("utf8"); // "hi"
+   * import { Buffer } from "buffer";
+   *
+   * Buffer.from("hello").toString("hex");         // "68656c6c6f"
+   * Buffer.from("6869", "hex").toString("utf8");  // "hi"
+   * Buffer.from("aGk=", "base64").toString();     // "hi"
+   * Buffer.from([0x41, 0x42, 0x43]).toString();   // "ABC"
    * ```
    */
   static from(
@@ -193,13 +261,25 @@ export class Buffer {
   }
 
   /**
-   * Allocates a new `Buffer` of `size` bytes, zero-filled by default or pre-filled with `fill`.
+   * Allocates a new `Buffer` of `size` bytes, zero-filled by default or
+   * pre-filled with a repeating `fill` pattern.
    *
-   * @param size - Desired buffer length in bytes (must be non-negative).
+   * If `fill` is a number, every byte is set to `fill & 0xff`. If `fill` is a
+   * string or `Buffer`, its encoded bytes are repeated until the buffer is full.
+   *
+   * @param size - Desired buffer length in bytes (truncated toward zero; must be `>= 0`).
    * @param fill - Optional fill value (byte number, string, or `Buffer`).
    * @param encoding - Encoding used when `fill` is a string. Defaults to `"utf8"`.
-   * @returns A newly allocated `Buffer`.
+   * @returns A newly allocated `Buffer` of length `size`.
    * @throws {RangeError} If `size` is negative.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const zeros = Buffer.alloc(4);                // <Buffer 00 00 00 00>
+   * const pattern = Buffer.alloc(6, "ab");        // "ababab"
+   * const hexFill = Buffer.alloc(4, "cafe", "hex"); // <Buffer ca fe ca fe>
+   * ```
    */
   static alloc(
     size: number,
@@ -224,11 +304,22 @@ export class Buffer {
   }
 
   /**
-   * Allocates a new `Buffer` of `size` bytes (zero-initialized in ts-lite).
+   * Allocates a new `Buffer` of `size` bytes.
    *
-   * @param size - Desired buffer length in bytes.
+   * Provided for Node.js API compatibility. In ts-lite, newly allocated bytes
+   * are always zero-initialized (identical to {@link Buffer.alloc}) so
+   * uninitialized memory is never exposed.
+   *
+   * @param size - Desired buffer length in bytes (must be `>= 0`).
    * @returns A newly allocated `Buffer`.
    * @throws {RangeError} If `size` is negative.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.allocUnsafe(8);
+   * buf.fill(0xff);
+   * ```
    */
   static allocUnsafe(size: number): Buffer {
     return Buffer.alloc(size);
@@ -248,9 +339,21 @@ export class Buffer {
   /**
    * Returns the encoded byte length of a string or `Buffer`.
    *
+   * For multi-byte UTF-8 strings (such as accented characters or emoji), this
+   * returns the true UTF-8 byte count rather than `str.length` (UTF-16 code
+   * units). For a `Buffer`, returns `value.length`.
+   *
    * @param value - String or `Buffer` to measure.
    * @param encoding - Character encoding when `value` is a string. Defaults to `"utf8"`.
-   * @returns Length in bytes.
+   * @returns Encoded length in bytes.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * Buffer.byteLength("café", "utf8");       // 5 (4 code units, 5 UTF-8 bytes)
+   * Buffer.byteLength("deadbeef", "hex");    // 4
+   * Buffer.byteLength("aGVsbG8=", "base64"); // 5
+   * ```
    */
   static byteLength(value: string | Buffer, encoding?: string): number {
     if (value instanceof Buffer) {
@@ -265,28 +368,59 @@ export class Buffer {
    *
    * @param obj - Value to check.
    * @returns `true` if `obj` is a `Buffer`; otherwise `false`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * Buffer.isBuffer(Buffer.from("hi")); // true
+   * Buffer.isBuffer("hi");              // false
+   * ```
    */
   static isBuffer(obj: any): boolean {
     return obj instanceof Buffer;
   }
 
   /**
-   * Returns `true` if `encoding` is a supported `Buffer` character encoding name.
+   * Returns `true` if `encoding` is a supported `Buffer` character encoding name
+   * (case-insensitive).
    *
-   * @param encoding - Encoding name to test (e.g. `"utf8"`, `"hex"`, `"base64"`).
+   * @param encoding - Encoding name to test (e.g. `"utf8"`, `"hex"`, `"base64"`, `"latin1"`).
    * @returns `true` if supported; otherwise `false`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * Buffer.isEncoding("utf8");    // true
+   * Buffer.isEncoding("base64");  // true
+   * Buffer.isEncoding("unknown"); // false
+   * ```
    */
   static isEncoding(encoding: string): boolean {
     return _core.isEncoding(encoding);
   }
 
   /**
-   * Concatenates an array of `Buffer` instances into a single new `Buffer`.
+   * Concatenates an array of `Buffer` instances into a single newly allocated
+   * `Buffer`.
    *
-   * @param list - Array of buffers to concatenate.
-   * @param totalLength - Optional total byte length of the resulting buffer (truncates or zero-pads if different from the sum).
+   * When `totalLength` is omitted, the resulting length is the sum of all buffer
+   * lengths in `list`. When `totalLength` is specified and smaller than the
+   * combined length, the result is truncated; when larger, the trailing bytes
+   * are zero-padded.
+   *
+   * @param list - Array of buffers to concatenate in order.
+   * @param totalLength - Optional exact byte length of the resulting buffer.
    * @returns A newly allocated concatenated `Buffer`.
    * @throws {RangeError} If `totalLength` is negative.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const a = Buffer.from("Hello, ");
+   * const b = Buffer.from("world!");
+   * Buffer.concat([a, b]).toString();    // "Hello, world!"
+   * Buffer.concat([a, b], 5).toString(); // "Hello"
+   * ```
    */
   static concat(list: Buffer[], totalLength?: number): Buffer {
     let total = 0;
@@ -317,23 +451,48 @@ export class Buffer {
   }
 
   /**
-   * Lexicographically compares two buffers byte-by-byte.
+   * Lexicographically compares two buffers byte-by-byte using unsigned byte
+   * ordering (`0..255`).
+   *
+   * Designed to be passed directly as the comparator callback to `Array.prototype.sort`.
    *
    * @param a - First buffer.
    * @param b - Second buffer.
-   * @returns `-1` if `a < b`, `1` if `a > b`, or `0` if equal.
+   * @returns `-1` if `a < b`, `1` if `a > b`, or `0` if both buffers have identical bytes.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const list = [Buffer.from("c"), Buffer.from("a"), Buffer.from("b")];
+   * list.sort(Buffer.compare);
+   * // list order: "a", "b", "c"
+   * ```
    */
   static compare(a: Buffer, b: Buffer): number {
     return a.compare(b);
   }
 
   /**
-   * Decodes this buffer (or a byte range of it) to a string using `encoding`.
+   * Decodes this buffer (or the byte subrange `[start, end)`) to a string using
+   * `encoding`.
    *
-   * @param encoding - Character encoding (e.g. `"utf8"`, `"hex"`, `"base64"`, `"latin1"`). Defaults to `"utf8"`.
+   * Negative `start` and `end` values are counted from the end of the buffer
+   * and clamped to `[0, this.length]`. Returns `""` if `start >= end`.
+   *
+   * @param encoding - Character encoding (e.g. `"utf8"`, `"hex"`, `"base64"`,
+   *   `"base64url"`, `"latin1"`, `"ascii"`, `"utf16le"`). Defaults to `"utf8"`.
    * @param start - Start byte offset (inclusive, supports negative indices). Defaults to `0`.
    * @param end - End byte offset (exclusive, supports negative indices). Defaults to `this.length`.
    * @returns The decoded string.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from("Hello, world!", "utf8");
+   * buf.toString("utf8", 0, 5); // "Hello"
+   * buf.toString("hex", 0, 2);  // "4865"
+   * buf.toString("base64");     // "SGVsbG8sIHdvcmxkIQ=="
+   * ```
    */
   toString(encoding?: string, start?: number, end?: number): string {
     const enc = encoding !== undefined ? encoding : "utf8";
@@ -352,11 +511,24 @@ export class Buffer {
   }
 
   /**
-   * Returns a new `Buffer` containing the bytes in `[start, end)`.
+   * Returns a new `Buffer` containing a copy of the bytes in `[start, end)`.
+   *
+   * Negative indices count backwards from `this.length` and out-of-range
+   * indices are clamped to `[0, this.length]`. If `start >= end`, returns an
+   * empty `Buffer`. Note that in ts-lite the returned `Buffer` owns an
+   * independent copy of the bytes rather than aliasing the parent buffer.
    *
    * @param start - Start byte offset (inclusive, supports negative indices). Defaults to `0`.
    * @param end - End byte offset (exclusive, supports negative indices). Defaults to `this.length`.
    * @returns A new `Buffer` containing the sliced bytes.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from("abcdef");
+   * buf.subarray(1, 4).toString(); // "bcd"
+   * buf.subarray(-2).toString();   // "ef"
+   * ```
    */
   subarray(start?: number, end?: number): Buffer {
     const len = f64(this._bytes.length);
@@ -381,13 +553,29 @@ export class Buffer {
   }
 
   /**
-   * Copies bytes from a region of this buffer into a region of `target`, safely handling overlap.
+   * Copies bytes from `[sourceStart, sourceEnd)` of this buffer into `target`
+   * starting at `targetStart`.
    *
-   * @param target - Destination `Buffer`.
+   * Overlapping regions (including copying from a buffer into itself) are
+   * handled safely via an intermediate copy. Copies at most
+   * `Math.min(sourceEnd - sourceStart, target.length - targetStart)` bytes and
+   * returns `0` if any starting offset is past the end of its buffer or
+   * `sourceStart >= sourceEnd`.
+   *
+   * @param target - Destination `Buffer` to write bytes into.
    * @param targetStart - Offset in `target` at which to begin writing. Defaults to `0`.
    * @param sourceStart - Offset in this buffer at which to begin copying. Defaults to `0`.
    * @param sourceEnd - Offset in this buffer at which to stop copying (exclusive). Defaults to `this.length`.
-   * @returns Number of bytes copied.
+   * @returns Number of bytes actually copied.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const src = Buffer.from("hello world");
+   * const dst = Buffer.alloc(5);
+   * const n = src.copy(dst, 0, 6, 11);
+   * // n === 5, dst.toString() === "world"
+   * ```
    */
   copy(
     target: Buffer,
@@ -414,13 +602,27 @@ export class Buffer {
   }
 
   /**
-   * Fills the range `[offset, end)` of this buffer with a repeated byte, string, or `Buffer` pattern.
+   * Fills the byte range `[offset, end)` of this buffer in place with a
+   * repeated byte, string, or `Buffer` pattern.
    *
-   * @param value - Fill byte, string, or `Buffer`.
-   * @param offset - Start byte offset (inclusive). Defaults to `0`.
-   * @param end - End byte offset (exclusive). Defaults to `this.length`.
+   * Negative `offset`/`end` values count from `this.length` and are clamped to
+   * `[0, this.length]`. If `value` is an empty string or empty `Buffer`, the
+   * range is filled with zero bytes (`0x00`).
+   *
+   * @param value - Fill byte (masked with `& 0xff`), string, or `Buffer`.
+   * @param offset - Start byte offset (inclusive, supports negative indices). Defaults to `0`.
+   * @param end - End byte offset (exclusive, supports negative indices). Defaults to `this.length`.
    * @param encoding - Encoding used when `value` is a string. Defaults to `"utf8"`.
-   * @returns This `Buffer` instance.
+   * @returns This `Buffer` instance for chaining.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.alloc(8);
+   * buf.fill("ab", 0, 6);
+   * buf.fill(0x21, 6, 8);
+   * buf.toString(); // "ababab!!"
+   * ```
    */
   fill(
     value: string | Buffer | number,
@@ -459,7 +661,11 @@ export class Buffer {
   }
 
   /**
-   * Encodes `str` into this buffer starting at `offset`.
+   * Encodes `str` using `encoding` and writes up to `length` bytes into this
+   * buffer starting at `offset`.
+   *
+   * Truncates the written bytes if the encoded string exceeds `length` or the
+   * remaining space (`this.length - offset`).
    *
    * @param str - String to encode and write.
    * @param offset - Byte offset at which to start writing. Defaults to `0`.
@@ -467,6 +673,14 @@ export class Buffer {
    * @param encoding - Character encoding for `str`. Defaults to `"utf8"`.
    * @returns Number of bytes actually written.
    * @throws {RangeError} If `offset` is negative or greater than `this.length`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.alloc(10);
+   * const written = buf.write("hello", 2, 5, "utf8");
+   * // written === 5, buf.toString("utf8", 2, 7) === "hello"
+   * ```
    */
   write(
     str: string,
@@ -493,10 +707,18 @@ export class Buffer {
   }
 
   /**
-   * Returns `true` if `other` has the exact same length and byte contents as this buffer.
+   * Returns `true` if `other` has the exact same length and byte contents as
+   * this buffer.
    *
    * @param other - `Buffer` to compare against.
    * @returns `true` if byte-for-byte equal; otherwise `false`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * Buffer.from("abc").equals(Buffer.from([0x61, 0x62, 0x63])); // true
+   * Buffer.from("abc").equals(Buffer.from("abd"));              // false
+   * ```
    */
   equals(other: Buffer): boolean {
     if (this._bytes.length !== other._bytes.length) return false;
@@ -507,14 +729,28 @@ export class Buffer {
   }
 
   /**
-   * Compares this buffer (or a subrange) lexicographically against `target` (or a subrange).
+   * Compares this buffer (or `[sourceStart, sourceEnd)`) lexicographically
+   * against `target` (or `[targetStart, targetEnd)`).
+   *
+   * Bytes are compared as unsigned integers (`0..255`). If one slice is a prefix
+   * of the other, the shorter slice sorts first. Negative start/end indices
+   * count from the end of their respective buffers.
    *
    * @param target - `Buffer` to compare against.
    * @param targetStart - Start offset in `target`. Defaults to `0`.
    * @param targetEnd - End offset in `target` (exclusive). Defaults to `target.length`.
    * @param sourceStart - Start offset in this buffer. Defaults to `0`.
    * @param sourceEnd - End offset in this buffer (exclusive). Defaults to `this.length`.
-   * @returns `-1` if this buffer sorts before `target`, `1` if after, or `0` if equal.
+   * @returns `-1` if this slice sorts before `target`'s slice, `1` if after, or `0` if equal.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const a = Buffer.from("123456");
+   * const b = Buffer.from("003456");
+   * a.compare(b);             // 1 ("123456" > "003456")
+   * a.compare(b, 2, 6, 2, 6); // 0 ("3456" === "3456")
+   * ```
    */
   compare(
     target: Buffer,
@@ -544,12 +780,28 @@ export class Buffer {
   }
 
   /**
-   * Finds the first index at or after `byteOffset` where `value` occurs in this buffer.
+   * Finds the first byte index at or after `byteOffset` where `value` occurs in
+   * this buffer.
+   *
+   * - If `value` is a `number`, searches for the single byte `value & 0xff`.
+   * - If `value` is a `string`, encodes it with `encoding` (default `"utf8"`) before searching.
+   * - If `value` is a `Buffer`, searches for its exact byte sequence.
+   * - If the search pattern is empty, returns the clamped starting offset.
    *
    * @param value - Byte number, string, or `Buffer` to search for.
    * @param byteOffset - Starting index (negative values count from the end). Defaults to `0`.
    * @param encoding - Encoding used when `value` is a string. Defaults to `"utf8"`.
    * @returns Zero-based byte offset of the first match, or `-1` if not found.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from("hello world hello");
+   * buf.indexOf("hello");       // 0
+   * buf.indexOf("hello", 1);    // 12
+   * buf.indexOf(0x77);          // 6 ('w')
+   * buf.indexOf("missing");     // -1
+   * ```
    */
   indexOf(
     value: string | Buffer | number,
@@ -588,12 +840,21 @@ export class Buffer {
   }
 
   /**
-   * Finds the last index at or before `byteOffset` where `value` occurs in this buffer.
+   * Finds the last byte index at or before `byteOffset` where `value` occurs in
+   * this buffer, scanning backwards toward index `0`.
    *
-   * @param value - Byte number, string, or `Buffer` to search for.
+   * @param value - Byte number (masked with `& 0xff`), string, or `Buffer` to search for.
    * @param byteOffset - Starting index searching backwards (negative values count from the end). Defaults to `this.length`.
    * @param encoding - Encoding used when `value` is a string. Defaults to `"utf8"`.
    * @returns Zero-based byte offset of the last match, or `-1` if not found.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from("banana");
+   * buf.lastIndexOf("na");    // 4
+   * buf.lastIndexOf("na", 3); // 2
+   * ```
    */
   lastIndexOf(
     value: string | Buffer | number,
@@ -632,12 +893,22 @@ export class Buffer {
   }
 
   /**
-   * Returns `true` if `value` is found in this buffer starting at `byteOffset`.
+   * Returns `true` if `value` is found in this buffer at or after `byteOffset`.
+   *
+   * Equivalent to `this.indexOf(value, byteOffset, encoding) !== -1`.
    *
    * @param value - Byte number, string, or `Buffer` to search for.
-   * @param byteOffset - Starting byte offset. Defaults to `0`.
+   * @param byteOffset - Starting byte offset (supports negative indices). Defaults to `0`.
    * @param encoding - Encoding used when `value` is a string. Defaults to `"utf8"`.
    * @returns `true` if found; otherwise `false`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from("ts-lite buffer");
+   * buf.includes("lite");    // true
+   * buf.includes("lite", 5); // false
+   * ```
    */
   includes(
     value: string | Buffer | number,
@@ -796,11 +1067,19 @@ export class Buffer {
   }
 
   /**
-   * Reads a signed 32-bit big-endian integer at `offset`.
+   * Reads a signed 32-bit big-endian (network byte order) two's-complement
+   * integer starting at `offset`.
    *
-   * @param offset - Byte offset to read from. Defaults to `0`.
+   * @param offset - Byte offset to read from (`0 <= offset <= this.length - 4`). Defaults to `0`.
    * @returns Signed integer in `-2147483648..2147483647`.
-   * @throws {RangeError} If out of bounds.
+   * @throws {RangeError} If `offset < 0` or `offset + 4 > this.length`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from([0xff, 0xff, 0xff, 0xf6]);
+   * buf.readInt32BE(0); // -10
+   * ```
    */
   readInt32BE(offset?: number): number {
     const v = this.readUInt32BE(offset);
@@ -847,11 +1126,19 @@ export class Buffer {
   }
 
   /**
-   * Reads a 64-bit IEEE 754 big-endian floating-point number at `offset`.
+   * Reads a 64-bit IEEE 754 big-endian floating-point number (`double`) at `offset`.
    *
-   * @param offset - Byte offset to read from. Defaults to `0`.
+   * @param offset - Byte offset to read from (`0 <= offset <= this.length - 8`). Defaults to `0`.
    * @returns The decoded 64-bit double value.
-   * @throws {RangeError} If out of bounds.
+   * @throws {RangeError} If `offset < 0` or `offset + 8 > this.length`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.alloc(8);
+   * buf.writeDoubleBE(Math.PI, 0);
+   * buf.readDoubleBE(0); // 3.141592653589793
+   * ```
    */
   readDoubleBE(offset?: number): number {
     const off = offset !== undefined ? Math.trunc(offset) : 0;
@@ -960,12 +1247,24 @@ export class Buffer {
   }
 
   /**
-   * Writes an unsigned 32-bit little-endian integer at `offset`.
+   * Writes an unsigned 32-bit little-endian integer at `offset` (least
+   * significant byte first).
    *
-   * @param value - Integer value to write.
-   * @param offset - Byte offset to write at. Defaults to `0`.
+   * Returns `offset + 4`, making sequential binary serialization ergonomic.
+   *
+   * @param value - Unsigned 32-bit integer value (`0..4294967295`) to write.
+   * @param offset - Byte offset to write at (`0 <= offset <= this.length - 4`). Defaults to `0`.
    * @returns `offset + 4`.
-   * @throws {RangeError} If out of bounds.
+   * @throws {RangeError} If `offset < 0` or `offset + 4 > this.length`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.alloc(8);
+   * let off = buf.writeUInt32LE(0x04030201, 0);
+   * off = buf.writeUInt32LE(0x08070605, off);
+   * buf.toString("hex"); // "0102030405060708"
+   * ```
    */
   writeUInt32LE(value: number, offset?: number): number {
     const off = offset !== undefined ? Math.trunc(offset) : 0;
@@ -1032,12 +1331,24 @@ export class Buffer {
   }
 
   /**
-   * Writes a 32-bit IEEE 754 little-endian floating-point number at `offset`.
+   * Writes a 32-bit IEEE 754 little-endian floating-point number (`f32`) at
+   * `offset`.
+   *
+   * Note that JavaScript `number` values (64-bit doubles) are rounded to
+   * single-precision `f32` when written.
    *
    * @param value - Numeric value to encode as `f32`.
-   * @param offset - Byte offset to write at. Defaults to `0`.
+   * @param offset - Byte offset to write at (`0 <= offset <= this.length - 4`). Defaults to `0`.
    * @returns `offset + 4`.
-   * @throws {RangeError} If out of bounds.
+   * @throws {RangeError} If `offset < 0` or `offset + 4 > this.length`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.alloc(4);
+   * buf.writeFloatLE(1.5, 0);
+   * buf.readFloatLE(0); // 1.5
+   * ```
    */
   writeFloatLE(value: number, offset?: number): number {
     const off = offset !== undefined ? Math.trunc(offset) : 0;
@@ -1115,10 +1426,23 @@ export class Buffer {
   }
 
   /**
-   * Reads a signed 64-bit big-endian `bigint` at `offset`.
+   * Reads a signed 64-bit big-endian (two's-complement) `bigint` starting at
+   * `offset`.
    *
-   * @param offset - Byte offset to read from. Defaults to `0`.
+   * Preserves full 64-bit precision in the range `-2^63..2^63 - 1`, unlike
+   * JavaScript `number` which loses integer precision above `2^53 - 1`.
+   *
+   * @param offset - Byte offset to read from (`0 <= offset <= this.length - 8`). Defaults to `0`.
    * @returns Signed 64-bit `bigint`.
+   * @throws {RangeError} If `offset` is out of bounds.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.alloc(8);
+   * buf.writeBigInt64BE(-9007199254740993n, 0);
+   * buf.readBigInt64BE(0); // -9007199254740993n
+   * ```
    */
   readBigInt64BE(offset?: number): bigint {
     const off = offset !== undefined ? Math.trunc(offset) : 0;
@@ -1202,12 +1526,20 @@ export class Buffer {
   }
 
   /**
-   * Writes an unsigned 64-bit big-endian `bigint` at `offset`.
+   * Writes an unsigned 64-bit big-endian `bigint` (`0n..2^64 - 1n`) at `offset`.
    *
    * @param value - Unsigned 64-bit `bigint` to write.
-   * @param offset - Byte offset to write at. Defaults to `0`.
+   * @param offset - Byte offset to write at (`0 <= offset <= this.length - 8`). Defaults to `0`.
    * @returns `offset + 8`.
-   * @throws {RangeError} If out of bounds.
+   * @throws {RangeError} If `offset < 0` or `offset + 8 > this.length`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.alloc(8);
+   * buf.writeBigUInt64BE(0x0102030405060708n, 0);
+   * buf.toString("hex"); // "0102030405060708"
+   * ```
    */
   writeBigUInt64BE(value: bigint, offset?: number): number {
     const off = offset !== undefined ? Math.trunc(offset) : 0;
@@ -1242,12 +1574,23 @@ export class Buffer {
   }
 
   /**
-   * Reads a variable-width (`1..6` bytes) unsigned big-endian integer at `offset`.
+   * Reads a variable-width (`1..6` bytes, up to 48-bit) unsigned big-endian
+   * integer at `offset`.
+   *
+   * Useful for binary protocols with 24-bit (3-byte) or 48-bit (6-byte)
+   * length prefixes or timestamps.
    *
    * @param offset - Byte offset to read from.
    * @param byteLength - Number of bytes to read (`1` through `6`).
    * @returns The decoded unsigned integer.
    * @throws {RangeError} If `byteLength` is outside `1..6` or `offset` is out of bounds.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from([0x01, 0x02, 0x03]);
+   * buf.readUIntBE(0, 3); // 0x010203 (66051)
+   * ```
    */
   readUIntBE(offset: number, byteLength: number): number {
     const off = Math.trunc(offset);
@@ -1316,13 +1659,22 @@ export class Buffer {
   }
 
   /**
-   * Writes a variable-width (`1..6` bytes) unsigned big-endian integer at `offset`.
+   * Writes a variable-width (`1..6` bytes, up to 48-bit) unsigned big-endian
+   * integer at `offset`.
    *
    * @param value - Unsigned integer value to write.
    * @param offset - Byte offset to write at.
    * @param byteLength - Number of bytes to write (`1` through `6`).
    * @returns `offset + byteLength`.
    * @throws {RangeError} If `byteLength` is outside `1..6` or `offset` is out of bounds.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.alloc(3);
+   * buf.writeUIntBE(0x123456, 0, 3);
+   * buf.toString("hex"); // "123456"
+   * ```
    */
   writeUIntBE(value: number, offset: number, byteLength: number): number {
     const off = Math.trunc(offset);
@@ -1370,10 +1722,22 @@ export class Buffer {
   }
 
   /**
-   * Swaps the byte order of this buffer in place treating it as an array of 16-bit integers.
+   * Swaps the byte order of this buffer **in place**, treating it as a packed
+   * array of 16-bit integers (swapping bytes `[0, 1]`, `[2, 3]`, ...).
    *
-   * @returns This `Buffer` instance.
-   * @throws {RangeError} If `this.length` is not a multiple of 2.
+   * Useful for converting between UTF-16LE and UTF-16BE or flipping endianness
+   * of 16-bit PCM audio samples.
+   *
+   * @returns This `Buffer` instance (mutated in place).
+   * @throws {RangeError} If `this.length` is not a multiple of `2`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from([0x01, 0x02, 0x03, 0x04]);
+   * buf.swap16();
+   * buf.toString("hex"); // "02010403"
+   * ```
    */
   swap16(): Buffer {
     const n = this._bytes.length;
@@ -1389,10 +1753,19 @@ export class Buffer {
   }
 
   /**
-   * Swaps the byte order of this buffer in place treating it as an array of 32-bit integers.
+   * Swaps the byte order of this buffer **in place**, treating it as a packed
+   * array of 32-bit integers (reversing each 4-byte chunk).
    *
-   * @returns This `Buffer` instance.
-   * @throws {RangeError} If `this.length` is not a multiple of 4.
+   * @returns This `Buffer` instance (mutated in place).
+   * @throws {RangeError} If `this.length` is not a multiple of `4`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from([0x01, 0x02, 0x03, 0x04]);
+   * buf.swap32();
+   * buf.toString("hex"); // "04030201"
+   * ```
    */
   swap32(): Buffer {
     const n = this._bytes.length;
@@ -1411,10 +1784,19 @@ export class Buffer {
   }
 
   /**
-   * Swaps the byte order of this buffer in place treating it as an array of 64-bit integers.
+   * Swaps the byte order of this buffer **in place**, treating it as a packed
+   * array of 64-bit integers (reversing each 8-byte chunk).
    *
-   * @returns This `Buffer` instance.
-   * @throws {RangeError} If `this.length` is not a multiple of 8.
+   * @returns This `Buffer` instance (mutated in place).
+   * @throws {RangeError} If `this.length` is not a multiple of `8`.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * const buf = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]);
+   * buf.swap64();
+   * buf.values(); // [8, 7, 6, 5, 4, 3, 2, 1]
+   * ```
    */
   swap64(): Buffer {
     const n = this._bytes.length;
@@ -1471,9 +1853,18 @@ export class Buffer {
   }
 
   /**
-   * Returns a JSON-serializable representation of this buffer (`{ type: "Buffer", data: [...] }`).
+   * Returns a JSON-serializable representation of this buffer in Node.js format
+   * (`{ type: "Buffer", data: [...] }`).
+   *
+   * Automatically invoked by `JSON.stringify(buf)`.
    *
    * @returns Plain object containing the `"Buffer"` type tag and byte array.
+   * @example
+   * ```ts
+   * import { Buffer } from "buffer";
+   *
+   * JSON.stringify(Buffer.from("hi")); // '{"type":"Buffer","data":[104,105]}'
+   * ```
    */
   toJSON(): { type: string; data: number[] } {
     return { type: "Buffer", data: this.values() };
@@ -1487,12 +1878,19 @@ export interface BlobOptions {
 }
 
 /**
- * Immutable raw binary data container with an optional MIME type.
+ * Immutable raw binary data container with an optional MIME content type.
+ *
+ * Compatible with the Web `Blob` API and Node.js `buffer.Blob`. Accepts strings
+ * (UTF-8 encoded), {@link Buffer} instances, and other `Blob` instances as
+ * constructor parts.
  *
  * @example
  * ```ts
- * const blob = new Blob(["hello ", "world"], { type: "text/plain" });
- * const text = await blob.text(); // "hello world"
+ * import { Blob, Buffer } from "buffer";
+ *
+ * const blob = new Blob(["hello ", Buffer.from("world")], { type: "text/plain" });
+ * console.log(blob.size, blob.type); // 11 "text/plain"
+ * const text = await blob.text();    // "hello world"
  * ```
  */
 export class Blob {
@@ -1532,18 +1930,34 @@ export class Blob {
   }
 
   /**
-   * Decodes the blob's bytes as a UTF-8 string.
+   * Decodes the blob's bytes as a UTF-8 string asynchronously.
    *
-   * @returns A promise resolving to the decoded string.
+   * @returns A promise resolving to the decoded UTF-8 string.
+   * @example
+   * ```ts
+   * import { Blob } from "buffer";
+   *
+   * const blob = new Blob(["café"], { type: "text/plain" });
+   * const str = await blob.text(); // "café"
+   * ```
    */
   async text(): Promise<string> {
     return _core.bytesToStr(this._bytes, "utf8");
   }
 
   /**
-   * Returns a copy of the blob's raw bytes.
+   * Returns a copy of the blob's raw bytes asynchronously.
+   *
+   * Mutating the returned byte array does not affect the immutable `Blob`.
    *
    * @returns A promise resolving to a `u8[]` copy of the blob contents.
+   * @example
+   * ```ts
+   * import { Blob } from "buffer";
+   *
+   * const blob = new Blob(["AB"]);
+   * const raw = await blob.bytes(); // [65, 66]
+   * ```
    */
   async bytes(): Promise<u8[]> {
     const out: u8[] = [];
@@ -1554,12 +1968,24 @@ export class Blob {
   }
 
   /**
-   * Creates a new `Blob` containing the bytes in `[start, end)`.
+   * Creates a new `Blob` containing a copy of the bytes in `[start, end)`.
+   *
+   * Negative `start` and `end` values are counted from `this.size` and clamped
+   * to `[0, this.size]`. The optional `contentType` is normalized to lowercase
+   * (defaulting to `""`).
    *
    * @param start - Start byte offset (inclusive, supports negative indices). Defaults to `0`.
    * @param end - End byte offset (exclusive, supports negative indices). Defaults to `this.size`.
    * @param contentType - Optional MIME type for the returned slice. Defaults to `""`.
    * @returns A new `Blob` containing the sliced byte range.
+   * @example
+   * ```ts
+   * import { Blob } from "buffer";
+   *
+   * const blob = new Blob(["hello world"], { type: "text/plain" });
+   * const part = blob.slice(6, 11, "text/plain");
+   * const text = await part.text(); // "world"
+   * ```
    */
   slice(start?: number, end?: number, contentType?: string): Blob {
     const len = this.size;

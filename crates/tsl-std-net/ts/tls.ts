@@ -89,8 +89,33 @@ function alpnToCsv(val?: string[]): string {
 /**
  * Bidirectional TLS-encrypted stream socket.
  *
- * Emits `"secureConnect"` (on client sockets), `"data"` (`Buffer`, or `string` after
- * {@link setEncoding}), `"end"`, `"finish"`, `"error"`, and `"close"` events.
+ * Wraps an active Rustls session created either by {@link connect} (client side) or
+ * accepted by a {@link Server} (server side). Inspect {@link authorized} and
+ * {@link alpnProtocol} after the TLS handshake completes.
+ *
+ * Lifecycle events:
+ * - `"secureConnect"`: emitted on client sockets once the TLS handshake succeeds.
+ * - `"data"`: emitted with decrypted `Buffer` chunks (or `string` after {@link setEncoding}).
+ * - `"end"`: emitted when the peer sends TLS close_notify / EOF.
+ * - `"finish"`: emitted after {@link end} shuts down the write half.
+ * - `"error"`: emitted on TLS handshake, read, or write errors.
+ * - `"close"`: emitted once {@link destroy} closes the connection.
+ *
+ * @example
+ * ```ts
+ * import { connect } from "tls";
+ *
+ * const socket = connect(
+ *   { host: "example.com", port: 443, servername: "example.com", ALPNProtocols: ["http/1.1"] },
+ *   () => {
+ *     console.log("Authorized:", socket.authorized);
+ *     console.log("ALPN protocol:", socket.alpnProtocol);
+ *     socket.end("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n");
+ *   }
+ * );
+ * socket.setEncoding("utf8");
+ * socket.on("data", (chunk) => console.log(chunk));
+ * ```
  */
 export class TLSSocket extends EventEmitter {
   _id: i32;
@@ -145,10 +170,21 @@ export class TLSSocket extends EventEmitter {
   }
 
   /**
-   * Sets the character encoding used to decode incoming `"data"` chunks into strings.
+   * Sets the character encoding used to decode incoming decrypted `"data"` chunks into strings.
    *
-   * @param encoding - Text encoding name (e.g. `"utf8"`).
+   * By default, `"data"` emits raw {@link Buffer} objects.
+   *
+   * @param encoding - Text encoding name (e.g. `"utf8"`, `"ascii"`, `"hex"`).
    * @returns This socket instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { connect } from "tls";
+   *
+   * const client = connect({ host: "example.com", port: 443 });
+   * client.setEncoding("utf8");
+   * client.on("data", (text) => console.log(text));
+   * ```
    */
   setEncoding(encoding: string): TLSSocket {
     this._encoding = encoding;
@@ -193,10 +229,24 @@ export class TLSSocket extends EventEmitter {
   /**
    * Encrypts and writes data to the TLS connection.
    *
+   * String payloads are encoded using `encodingOrCb` (defaulting to `"utf8"`). If the write
+   * fails, an `"error"` event is emitted on the socket.
+   *
    * @param data - Payload as a string or {@link Buffer}.
    * @param encodingOrCb - Text encoding for a string payload (defaults to `"utf8"`), or a completion callback.
    * @param maybeCb - Optional callback invoked once the write completes.
-   * @returns `true` if queued, or `false` if the socket is destroyed or not connected.
+   * @returns `true` if queued, or `false` if the socket is destroyed or not yet connected.
+   *
+   * @example
+   * ```ts
+   * import { connect } from "tls";
+   *
+   * const client = connect({ host: "127.0.0.1", port: 8443, rejectUnauthorized: false }, () => {
+   *   client.write("PING\n", "utf8", () => {
+   *     console.log("Encrypted payload sent");
+   *   });
+   * });
+   * ```
    */
   write(
     data: string | Buffer,
@@ -228,12 +278,24 @@ export class TLSSocket extends EventEmitter {
   /**
    * Half-closes the TLS connection after optionally writing a final payload chunk.
    *
-   * Emits `"finish"` once the write half is shut down.
+   * Sends a TLS write-half shutdown once any final payload is flushed, emits `"finish"`,
+   * and invokes the completion callback if provided.
    *
    * @param data - Optional final payload chunk, or completion callback.
-   * @param encodingOrCb - Text encoding for a string payload, or completion callback.
+   * @param encodingOrCb - Text encoding for a string payload (defaults to `"utf8"`), or completion callback.
    * @param maybeCb - Optional callback invoked once shutdown finishes.
    * @returns This socket instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "tls";
+   *
+   * const server = createServer({ cert, key }, (socket) => {
+   *   socket.end("TLS hello\n", "utf8", () => {
+   *     console.log("Response finished");
+   *   });
+   * });
+   * ```
    */
   end(
     data?: string | Buffer | (() => void),
@@ -269,9 +331,20 @@ export class TLSSocket extends EventEmitter {
   }
 
   /**
-   * Immediately closes the underlying TLS connection and emits `"close"`.
+   * Immediately closes the underlying TLS connection and emits `"close"` with `false`.
+   *
+   * Calling `destroy()` on an already-destroyed socket is a no-op.
    *
    * @returns This socket instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { connect } from "tls";
+   *
+   * const client = connect({ host: "127.0.0.1", port: 8443, rejectUnauthorized: false });
+   * client.on("close", () => console.log("TLS socket closed"));
+   * client.destroy();
+   * ```
    */
   destroy(): TLSSocket {
     if (this.destroyed) return this;
@@ -286,9 +359,20 @@ export class TLSSocket extends EventEmitter {
   }
 
   /**
-   * Returns the bound local IP address, address family, and port of this socket.
+   * Returns the bound local IP address, address family, and port of this TLS socket.
    *
-   * @returns Local {@link AddressInfo} for this socket.
+   * @returns Local {@link AddressInfo} (`address`, `family`, `port`) for this socket.
+   *
+   * @example
+   * ```ts
+   * import { connect } from "tls";
+   *
+   * const client = connect({ host: "127.0.0.1", port: 8443, rejectUnauthorized: false }, () => {
+   *   const local = client.address();
+   *   console.log(`Local TLS endpoint: ${local.address}:${local.port}`);
+   *   client.end();
+   * });
+   * ```
    */
   address(): AddressInfo {
     return {
@@ -302,8 +386,14 @@ export class TLSSocket extends EventEmitter {
 /**
  * Asynchronous TLS server accepting encrypted client connections.
  *
- * Emits `"listening"`, `"secureConnection"` (`(socket: TLSSocket)`),
- * `"tlsClientError"`, and `"close"` events.
+ * Performs the Rustls server handshake (including optional ALPN negotiation) for each
+ * incoming TCP connection before emitting `"secureConnection"` with a {@link TLSSocket}.
+ *
+ * Lifecycle events:
+ * - `"listening"`: emitted asynchronously once {@link listen} binds the port.
+ * - `"secureConnection"`: emitted with `(socket: TLSSocket)` after a client completes the TLS handshake.
+ * - `"tlsClientError"`: emitted with `(err: Error)` if a client fails the TLS handshake.
+ * - `"close"`: emitted once {@link close} stops accepting connections.
  */
 export class Server extends EventEmitter {
   _id: i32 = -1;
@@ -336,12 +426,27 @@ export class Server extends EventEmitter {
   /**
    * Binds the server and begins listening for incoming TLS connections.
    *
-   * Emits `"listening"` asynchronously once bound.
+   * Defaults to port `0` (OS-assigned ephemeral port) and host `"127.0.0.1"`. Emits
+   * `"listening"` asynchronously on the next microtask and begins accepting TLS clients.
    *
    * @param port - TCP port to bind (`0` or omitted assigns an ephemeral port).
-   * @param hostOrCb - Hostname/IP to bind (defaults to `"127.0.0.1"`), or a `"listening"` callback.
-   * @param maybeCb - Optional `"listening"` callback when a host is provided.
+   * @param hostOrCb - Hostname or IP address to bind (defaults to `"127.0.0.1"`), or a one-time `"listening"` callback.
+   * @param maybeCb - Optional one-time `"listening"` callback when a host is provided.
    * @returns This server instance for chaining.
+   * @throws {Error} If the TLS certificate/key configuration is invalid or the TCP port cannot be bound.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "tls";
+   *
+   * const server = createServer({ cert, key }, (socket) => {
+   *   socket.end("secure greeting\n");
+   * });
+   * server.listen(0, "127.0.0.1", () => {
+   *   const addr = server.address()!;
+   *   console.log(`TLS server listening on ${addr.address}:${addr.port}`);
+   * });
+   * ```
    */
   listen(
     port?: number,
@@ -386,9 +491,20 @@ export class Server extends EventEmitter {
   }
 
   /**
-   * Returns the bound local address, family, and port of the server, or `null` if not listening.
+   * Returns the bound local address, address family, and port of the server, or `null` if not listening.
    *
-   * @returns The server's {@link AddressInfo}, or `null` when closed/unbound.
+   * @returns The server's {@link AddressInfo}, or `null` when closed or not yet bound.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "tls";
+   *
+   * const server = createServer({ cert, key });
+   * server.listen(0, "127.0.0.1", () => {
+   *   console.log(server.address());
+   *   server.close();
+   * });
+   * ```
    */
   address(): AddressInfo | null {
     if (this._id <= 0) return null;
@@ -401,10 +517,22 @@ export class Server extends EventEmitter {
   }
 
   /**
-   * Stops the server from accepting new connections and emits `"close"`.
+   * Stops the server from accepting new TLS connections and emits `"close"`.
+   *
+   * Calling `close()` on an already-closed server is a no-op.
    *
    * @param cb - Optional callback attached as a one-time `"close"` listener.
    * @returns This server instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "tls";
+   *
+   * const server = createServer({ cert, key });
+   * server.listen(0, "127.0.0.1", () => {
+   *   server.close(() => console.log("TLS server closed"));
+   * });
+   * ```
    */
   close(cb?: () => void): Server {
     if (cb !== undefined) {
@@ -424,11 +552,33 @@ export class Server extends EventEmitter {
 }
 
 /**
- * Creates a new TLS {@link Server}.
+ * Creates a new TLS {@link Server} configured with PEM-encoded certificate and key material.
+ *
+ * Optionally advertises ALPN protocols via `options.ALPNProtocols`. Call {@link Server.listen}
+ * to start accepting incoming TLS connections.
  *
  * @param options - TLS configuration containing PEM-encoded `cert`, `key`, and optional `ALPNProtocols`.
- * @param secureConnectionListener - Optional `"secureConnection"` listener.
- * @returns The newly created TLS server.
+ * @param secureConnectionListener - Optional `"secureConnection"` listener receiving `(socket: TLSSocket)`.
+ * @returns The newly created TLS {@link Server}.
+ *
+ * @example
+ * ```ts
+ * import { createServer } from "tls";
+ * import { readFileSync } from "fs";
+ *
+ * const server = createServer(
+ *   {
+ *     cert: readFileSync("server-cert.pem"),
+ *     key: readFileSync("server-key.pem"),
+ *     ALPNProtocols: ["h2", "http/1.1"],
+ *   },
+ *   (socket) => {
+ *     console.log("Client negotiated ALPN:", socket.alpnProtocol);
+ *     socket.end("welcome\n");
+ *   }
+ * );
+ * server.listen(8443, "127.0.0.1");
+ * ```
  */
 export function createServer(
   options: TlsServerOptions,
@@ -440,13 +590,42 @@ export function createServer(
 /**
  * Initiates an encrypted TLS client connection and returns a {@link TLSSocket}.
  *
- * Emits `"secureConnect"` once the TLS handshake completes, or `"error"` on failure.
+ * Accepts either a {@link TlsConnectOptions} object or positional `(port, host?, options?, cb?)`
+ * arguments. Defaults to `port: 443`, `host: "127.0.0.1"`, and `rejectUnauthorized: true`.
+ * Use `servername` to specify the SNI hostname, `ca` to trust a custom PEM CA bundle, and
+ * `ALPNProtocols` to negotiate an application protocol.
+ *
+ * Emits `"secureConnect"` once the TLS handshake succeeds (with `socket.authorized` and
+ * `socket.alpnProtocol` populated), or `"error"` if TCP connection or certificate verification fails.
  *
  * @param portOrOptions - Destination TCP port or a {@link TlsConnectOptions} object.
- * @param hostOrOptionsOrCb - Hostname, {@link TlsConnectOptions}, or `"secureConnect"` callback.
- * @param optionsOrCb - Additional {@link TlsConnectOptions} or `"secureConnect"` callback.
+ * @param hostOrOptionsOrCb - Hostname, {@link TlsConnectOptions}, or one-time `"secureConnect"` callback.
+ * @param optionsOrCb - Additional {@link TlsConnectOptions} or one-time `"secureConnect"` callback.
  * @param maybeCb - Optional `"secureConnect"` callback when port, host, and options are all provided.
  * @returns The connecting {@link TLSSocket}.
+ *
+ * @example
+ * ```ts
+ * import { connect } from "tls";
+ * import { readFileSync } from "fs";
+ *
+ * const socket = connect(
+ *   {
+ *     host: "127.0.0.1",
+ *     port: 8443,
+ *     servername: "localhost",
+ *     ca: readFileSync("ca-cert.pem"),
+ *     ALPNProtocols: ["http/1.1"],
+ *   },
+ *   () => {
+ *     console.log("Connected! authorized =", socket.authorized, "alpn =", socket.alpnProtocol);
+ *     socket.write("hello\n");
+ *   }
+ * );
+ * socket.setEncoding("utf8");
+ * socket.on("data", (chunk) => console.log("Server:", chunk));
+ * socket.on("error", (err) => console.error("TLS error:", err.message));
+ * ```
  */
 export function connect(
   portOrOptions: number | TlsConnectOptions,

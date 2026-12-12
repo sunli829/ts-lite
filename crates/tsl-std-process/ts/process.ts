@@ -90,8 +90,17 @@ export const env: Record<string, string> = (() => {
 /**
  * Reads an environment variable directly from the host process environment.
  *
+ * Unlike indexing the module-load {@link env} snapshot, `getEnv` queries the live
+ * OS process environment.
+ *
  * @param key - Environment variable name.
  * @returns The variable's string value, or `undefined` if not set.
+ * @example
+ * ```ts
+ * import { getEnv } from "process";
+ *
+ * const mode = getEnv("NODE_ENV") ?? "development";
+ * ```
  */
 export function getEnv(key: string): string | undefined {
   const v = _proc.envGet(key);
@@ -101,8 +110,17 @@ export function getEnv(key: string): string | undefined {
 /**
  * Sets an environment variable in both {@link env} and the host process environment.
  *
+ * Child processes spawned after calling `setEnv` will inherit the updated value.
+ *
  * @param key - Environment variable name.
- * @param value - Value to assign.
+ * @param value - String value to assign.
+ * @example
+ * ```ts
+ * import { setEnv, getEnv } from "process";
+ *
+ * setEnv("APP_DEBUG", "1");
+ * console.log(getEnv("APP_DEBUG")); // "1"
+ * ```
  */
 export function setEnv(key: string, value: string): void {
   env[key] = value;
@@ -113,6 +131,12 @@ export function setEnv(key: string, value: string): void {
  * Removes an environment variable from both {@link env} and the host process environment.
  *
  * @param key - Environment variable name to remove.
+ * @example
+ * ```ts
+ * import { deleteEnv } from "process";
+ *
+ * deleteEnv("APP_DEBUG");
+ * ```
  */
 export function deleteEnv(key: string): void {
   delete env[key];
@@ -122,7 +146,13 @@ export function deleteEnv(key: string): void {
 /**
  * Returns the current working directory of the process.
  *
- * @returns Current working directory path string.
+ * @returns Absolute path of the current working directory.
+ * @example
+ * ```ts
+ * import { cwd } from "process";
+ *
+ * console.log(`Working directory: ${cwd()}`);
+ * ```
  */
 export function cwd(): string {
   return _proc.cwd();
@@ -131,8 +161,16 @@ export function cwd(): string {
 /**
  * Changes the current working directory of the process.
  *
- * @param directory - Target directory path.
- * @throws {Error} If the directory does not exist or cannot be accessed.
+ * @param directory - Target directory path (absolute or relative to the current working directory).
+ * @throws {Error} If the directory does not exist, is not a directory, or cannot be accessed.
+ * @example
+ * ```ts
+ * import { cwd, chdir } from "process";
+ *
+ * const prev = cwd();
+ * chdir("..");
+ * chdir(prev);
+ * ```
  */
 export function chdir(directory: string): void {
   _proc.chdir(directory);
@@ -141,7 +179,13 @@ export function chdir(directory: string): void {
 /**
  * Returns the number of seconds the current process has been running.
  *
- * @returns Process uptime in seconds.
+ * @returns Process uptime in seconds (with fractional sub-second precision).
+ * @example
+ * ```ts
+ * import { uptime } from "process";
+ *
+ * console.log(`Up for ${uptime().toFixed(2)}s`);
+ * ```
  */
 export function uptime(): number {
   return _proc.uptime();
@@ -150,13 +194,20 @@ export function uptime(): number {
 /**
  * Returns the current high-resolution real time as a `[seconds, nanoseconds]` tuple.
  *
+ * Uses a monotonic clock relative to an arbitrary past point in time. Pass a
+ * previous tuple as `prev` to compute the elapsed `[seconds, nanoseconds]` delta
+ * between two calls.
+ *
  * @param prev - Optional previous `hrtime()` tuple to compute a diff relative to.
- * @returns A `[seconds, nanoseconds]` tuple representing elapsed time.
+ * @returns A `[seconds, nanoseconds]` tuple where `0 <= nanoseconds < 1e9`.
  * @example
  * ```ts
+ * import { hrtime } from "process";
+ *
  * const start = hrtime();
  * // ... work ...
  * const [sec, ns] = hrtime(start);
+ * console.log(`Elapsed: ${sec}s ${ns}ns`);
  * ```
  */
 export function hrtime(prev?: [number, number]): [number, number] {
@@ -177,7 +228,19 @@ export function hrtime(prev?: [number, number]): [number, number] {
 /**
  * Returns the current high-resolution monotonic timestamp in nanoseconds as a `bigint`.
  *
+ * Preferred over {@link hrtime} for simple elapsed-time arithmetic using native
+ * `bigint` subtraction.
+ *
  * @returns Current monotonic timestamp in nanoseconds.
+ * @example
+ * ```ts
+ * import { hrtimeBigInt } from "process";
+ *
+ * const start = hrtimeBigInt();
+ * // ... work ...
+ * const elapsedNs = hrtimeBigInt() - start;
+ * console.log(`Elapsed: ${elapsedNs} ns`);
+ * ```
  */
 export function hrtimeBigInt(): bigint {
   return BigInt(Math.trunc(_proc.hrtimeNs()));
@@ -186,7 +249,14 @@ export function hrtimeBigInt(): bigint {
 /**
  * Returns an object describing the memory usage of the current process in bytes.
  *
- * @returns A {@link MemoryUsage} snapshot.
+ * @returns A {@link MemoryUsage} snapshot containing `rss`, `heapTotal`, `heapUsed`, `external`, and `arrayBuffers`.
+ * @example
+ * ```ts
+ * import { memoryUsage } from "process";
+ *
+ * const mem = memoryUsage();
+ * console.log(`RSS: ${(mem.rss / 1024 / 1024).toFixed(1)} MB`);
+ * ```
  */
 export function memoryUsage(): MemoryUsage {
   const info = _proc.memoryInfo();
@@ -202,9 +272,20 @@ export function memoryUsage(): MemoryUsage {
 }
 
 /**
- * Schedules `callback` to run on the microtask queue before the next I/O turn.
+ * Schedules `callback` to run on the microtask queue before the next event-loop I/O turn.
+ *
+ * Useful for deferring work until after the current synchronous call stack unwinds
+ * while still running ahead of timers and I/O callbacks.
  *
  * @param callback - Function to invoke on the next tick.
+ * @example
+ * ```ts
+ * import { nextTick } from "process";
+ *
+ * console.log("1: sync");
+ * nextTick(() => console.log("2: nextTick"));
+ * console.log("1b: still sync");
+ * ```
  */
 export function nextTick(callback: () => void): void {
   Promise.resolve(undefined).then(() => {
@@ -212,7 +293,19 @@ export function nextTick(callback: () => void): void {
   });
 }
 
-/** Standard output stream (`fd 1`) for the current process. */
+/**
+ * Standard output stream (`fd 1`) for the current process.
+ *
+ * Accepts UTF-8 strings or `Buffer` instances via `stdout.write(...)` without
+ * appending a trailing newline automatically.
+ *
+ * @example
+ * ```ts
+ * import { stdout } from "process";
+ *
+ * stdout.write("progress: 100%\n");
+ * ```
+ */
 export const stdout: ProcessWriteStream = {
   write(chunk: string | Buffer): boolean {
     const s = chunk instanceof Buffer ? chunk.toString("utf8") : chunk;
@@ -251,8 +344,19 @@ export class ProcessExitError extends Error {
 /**
  * Terminates execution by updating {@link exitCode} and throwing a {@link ProcessExitError}.
  *
- * @param code - Exit status code (defaults to the current value of {@link exitCode}).
- * @throws {ProcessExitError} Always throws with the truncated exit code.
+ * If `code` is provided, it is truncated to an integer (`Math.trunc`) and stored in
+ * {@link exitCode}; otherwise the existing value of {@link exitCode} (default `0`) is used.
+ *
+ * @param code - Optional exit status code (defaults to the current value of {@link exitCode}).
+ * @throws {ProcessExitError} Always throws with the resolved integer exit code.
+ * @example
+ * ```ts
+ * import { exit } from "process";
+ *
+ * if (!isValid) {
+ *   exit(1);
+ * }
+ * ```
  */
 export function exit(code?: number): void {
   const c = code !== undefined ? Math.trunc(code) : exitCode;

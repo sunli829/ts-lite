@@ -75,13 +75,40 @@ export const constants: ZlibConstants = {
   BROTLI_DEFAULT_WINDOW: 22,
 };
 
-/** Options for zlib/gzip/deflate compression functions. */
+/**
+ * Configuration options for zlib/gzip/deflate compression functions and streams.
+ *
+ * Pass `{ level: constants.Z_BEST_SPEED }` (`1`) for minimal CPU usage,
+ * `{ level: constants.Z_BEST_COMPRESSION }` (`9`) for smallest output size, or omit
+ * `level` (default `-1`) for the library's balanced default.
+ *
+ * @example
+ * ```ts
+ * import { gzipSync, constants } from "zlib";
+ *
+ * const fast = gzipSync("payload", { level: constants.Z_BEST_SPEED });
+ * const small = gzipSync("payload", { level: constants.Z_BEST_COMPRESSION });
+ * ```
+ */
 export interface ZlibOptions {
   /** Compression level from `0` (none) to `9` (best), or `-1` for default. */
   level?: number;
 }
 
-/** Options for Brotli compression functions. */
+/**
+ * Configuration options for Brotli compression functions and streams.
+ *
+ * Quality ranges from `0` (fastest) to `11` (maximum compression, slower). Lower values
+ * such as `4`–`6` are well suited for dynamic HTTP responses, while `11` is ideal for
+ * pre-compressed static assets.
+ *
+ * @example
+ * ```ts
+ * import { brotliCompressSync } from "zlib";
+ *
+ * const br = brotliCompressSync("hello world", { quality: 6, lgwin: 22 });
+ * ```
+ */
 export interface BrotliOptions {
   /** Compression quality from `0` (fastest) to `11` (best). */
   quality?: number;
@@ -126,14 +153,20 @@ function resolveBrotliLgwin(options?: BrotliOptions): i32 {
 }
 
 /**
- * Synchronously compresses `data` using Gzip.
+ * Synchronously compresses `data` using Gzip (RFC 1952).
+ *
+ * Strings are encoded as UTF-8 before compression. Defaults to `Z_DEFAULT_COMPRESSION`
+ * (`-1`) when `options.level` is omitted.
  *
  * @param data - Input string (UTF-8) or `Buffer` to compress.
- * @param options - Optional compression level settings.
+ * @param options - Optional compression level settings (`0`–`9` or `-1`).
  * @returns Gzip-compressed `Buffer`.
  * @example
  * ```ts
+ * import { gzipSync, gunzipSync } from "zlib";
+ *
  * const gz = gzipSync("hello world", { level: 6 });
+ * console.log(gunzipSync(gz).toString("utf8")); // "hello world"
  * ```
  */
 export function gzipSync(data: string | Buffer, options?: ZlibOptions): Buffer {
@@ -145,51 +178,90 @@ export function gzipSync(data: string | Buffer, options?: ZlibOptions): Buffer {
  *
  * @param data - Gzip-encoded `Buffer`.
  * @returns Decompressed `Buffer`.
- * @throws {Error} If `data` is not valid Gzip data.
+ * @throws {Error} If `data` is corrupted, truncated, or not valid Gzip data.
+ * @example
+ * ```ts
+ * import { gzipSync, gunzipSync } from "zlib";
+ *
+ * const gz = gzipSync("hello world");
+ * const text = gunzipSync(gz).toString("utf8");
+ * ```
  */
 export function gunzipSync(data: Buffer): Buffer {
   return new Buffer(_zlib.gunzipSync(data._bytes));
 }
 
 /**
- * Synchronously compresses `data` using Deflate with a zlib header/trailer.
+ * Synchronously compresses `data` using Deflate with a zlib header and Adler-32 trailer (RFC 1950).
+ *
+ * Strings are encoded as UTF-8 before compression.
  *
  * @param data - Input string (UTF-8) or `Buffer` to compress.
- * @param options - Optional compression level settings.
+ * @param options - Optional compression level settings (`0`–`9` or `-1` default).
  * @returns Deflate-compressed `Buffer`.
+ * @example
+ * ```ts
+ * import { deflateSync, inflateSync } from "zlib";
+ *
+ * const compressed = deflateSync("hello deflate", { level: 9 });
+ * const restored = inflateSync(compressed).toString("utf8");
+ * ```
  */
 export function deflateSync(data: string | Buffer, options?: ZlibOptions): Buffer {
   return new Buffer(_zlib.deflateSync(toBytes(data), resolveLevel(options)));
 }
 
 /**
- * Synchronously decompresses a zlib-wrapped Deflate `Buffer`.
+ * Synchronously decompresses a zlib-wrapped Deflate `Buffer` (RFC 1950).
  *
  * @param data - Deflate-encoded `Buffer`.
  * @returns Decompressed `Buffer`.
- * @throws {Error} If `data` is not valid Deflate data.
+ * @throws {Error} If `data` is corrupted or not valid zlib-wrapped Deflate data.
+ * @example
+ * ```ts
+ * import { deflateSync, inflateSync } from "zlib";
+ *
+ * const buf = deflateSync("payload");
+ * console.log(inflateSync(buf).toString("utf8")); // "payload"
+ * ```
  */
 export function inflateSync(data: Buffer): Buffer {
   return new Buffer(_zlib.inflateSync(data._bytes));
 }
 
 /**
- * Synchronously compresses `data` using raw Deflate (without zlib header/trailer).
+ * Synchronously compresses `data` using raw Deflate (RFC 1951, without zlib or Gzip framing).
+ *
+ * Commonly used in ZIP archives and WebSocket per-message-deflate extensions.
  *
  * @param data - Input string (UTF-8) or `Buffer` to compress.
- * @param options - Optional compression level settings.
+ * @param options - Optional compression level settings (`0`–`9` or `-1` default).
  * @returns Raw Deflate-compressed `Buffer`.
+ * @example
+ * ```ts
+ * import { deflateRawSync, inflateRawSync } from "zlib";
+ *
+ * const raw = deflateRawSync("raw payload");
+ * console.log(inflateRawSync(raw).toString("utf8")); // "raw payload"
+ * ```
  */
 export function deflateRawSync(data: string | Buffer, options?: ZlibOptions): Buffer {
   return new Buffer(_zlib.deflateRawSync(toBytes(data), resolveLevel(options)));
 }
 
 /**
- * Synchronously decompresses a raw Deflate `Buffer`.
+ * Synchronously decompresses a raw Deflate `Buffer` (RFC 1951).
  *
  * @param data - Raw Deflate-encoded `Buffer`.
  * @returns Decompressed `Buffer`.
  * @throws {Error} If `data` is not valid raw Deflate data.
+ * @example
+ * ```ts
+ * import { deflateRawSync, inflateRawSync } from "zlib";
+ *
+ * const raw = deflateRawSync("hello");
+ * const out = inflateRawSync(raw).toString("utf8");
+ * ```
  */
 export function inflateRawSync(data: Buffer): Buffer {
   return new Buffer(_zlib.inflateRawSync(data._bytes));
@@ -198,20 +270,39 @@ export function inflateRawSync(data: Buffer): Buffer {
 /**
  * Synchronously decompresses either a Gzip or zlib Deflate `Buffer` by auto-detecting the header.
  *
+ * Useful when handling HTTP responses or payloads whose framing could be either Gzip or Deflate.
+ *
  * @param data - Gzip- or Deflate-encoded `Buffer`.
  * @returns Decompressed `Buffer`.
- * @throws {Error} If `data` cannot be decompressed.
+ * @throws {Error} If `data` is neither valid Gzip nor valid zlib Deflate data.
+ * @example
+ * ```ts
+ * import { gzipSync, deflateSync, unzipSync } from "zlib";
+ *
+ * const a = unzipSync(gzipSync("one")).toString("utf8");
+ * const b = unzipSync(deflateSync("two")).toString("utf8");
+ * ```
  */
 export function unzipSync(data: Buffer): Buffer {
   return new Buffer(_zlib.unzipSync(data._bytes));
 }
 
 /**
- * Synchronously compresses `data` using Brotli.
+ * Synchronously compresses `data` using Brotli (RFC 7932).
+ *
+ * Typically achieves better compression ratios than Gzip for text assets. Strings are
+ * encoded as UTF-8. Defaults to library quality and `lgwin: 22` when `options` is omitted.
  *
  * @param data - Input string (UTF-8) or `Buffer` to compress.
- * @param options - Optional Brotli quality and window size settings.
+ * @param options - Optional Brotli `quality` (`0`–`11`) and `lgwin` sliding window settings.
  * @returns Brotli-compressed `Buffer`.
+ * @example
+ * ```ts
+ * import { brotliCompressSync, brotliDecompressSync } from "zlib";
+ *
+ * const br = brotliCompressSync("hello brotli", { quality: 5 });
+ * console.log(brotliDecompressSync(br).toString("utf8")); // "hello brotli"
+ * ```
  */
 export function brotliCompressSync(data: string | Buffer, options?: BrotliOptions): Buffer {
   return new Buffer(
@@ -228,22 +319,35 @@ export function brotliCompressSync(data: string | Buffer, options?: BrotliOption
  *
  * @param data - Brotli-encoded `Buffer`.
  * @returns Decompressed `Buffer`.
- * @throws {Error} If `data` is not valid Brotli data.
+ * @throws {Error} If `data` is corrupted or not valid Brotli data.
+ * @example
+ * ```ts
+ * import { brotliCompressSync, brotliDecompressSync } from "zlib";
+ *
+ * const br = brotliCompressSync("data");
+ * const plain = brotliDecompressSync(br).toString("utf8");
+ * ```
  */
 export function brotliDecompressSync(data: Buffer): Buffer {
   return new Buffer(_zlib.brotliDecompressSync(data._bytes));
 }
 
 /**
- * Computes an unsigned 32-bit CRC-32 checksum for `data`.
+ * Computes an unsigned 32-bit IEEE 802.3 CRC-32 checksum for `data`.
+ *
+ * Pass the previous checksum as `value` to compute a running CRC-32 across multiple
+ * chunks without concatenating them in memory.
  *
  * @param data - Input string (UTF-8) or `Buffer`.
  * @param value - Optional initial CRC-32 value for incremental hashing (defaults to `0`).
  * @returns Unsigned 32-bit CRC-32 checksum.
  * @example
  * ```ts
+ * import { crc32 } from "zlib";
+ *
  * let crc = crc32("hello ");
  * crc = crc32("world", crc);
+ * console.log(crc.toString(16));
  * ```
  */
 export function crc32(data: string | Buffer, value?: number): number {
@@ -254,8 +358,23 @@ export function crc32(data: string | Buffer, value?: number): number {
 /**
  * Asynchronously compresses `data` using Gzip and invokes `callback` with the result.
  *
+ * Uses the default compression level (`-1`). On error, `callback` is invoked with the
+ * `Error` as its first argument and an empty `Buffer` as its second.
+ *
  * @param data - Input string (UTF-8) or `Buffer`.
- * @param callback - Error-first callback receiving the compressed `Buffer`.
+ * @param callback - Error-first callback receiving `(err, compressedBuffer)`.
+ * @example
+ * ```ts
+ * import { gzip, gunzip } from "zlib";
+ *
+ * gzip("hello async", (err, compressed) => {
+ *   if (err) throw err;
+ *   gunzip(compressed, (err2, plain) => {
+ *     if (err2) throw err2;
+ *     console.log(plain.toString("utf8"));
+ *   });
+ * });
+ * ```
  */
 export function gzip(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
@@ -271,8 +390,19 @@ export function gzip(data: string | Buffer, callback: ZlibCallback): void {
 /**
  * Asynchronously decompresses a Gzip `Buffer` and invokes `callback` with the result.
  *
+ * If `data` is invalid Gzip input, `callback` receives the decompression `Error`.
+ *
  * @param data - Gzip-encoded `Buffer`.
- * @param callback - Error-first callback receiving the decompressed `Buffer`.
+ * @param callback - Error-first callback receiving `(err, decompressedBuffer)`.
+ * @example
+ * ```ts
+ * import { gzipSync, gunzip } from "zlib";
+ *
+ * const gz = gzipSync("hello");
+ * gunzip(gz, (err, buf) => {
+ *   if (!err) console.log(buf.toString("utf8"));
+ * });
+ * ```
  */
 export function gunzip(data: Buffer, callback: ZlibCallback): void {
   _zlib
@@ -286,10 +416,21 @@ export function gunzip(data: Buffer, callback: ZlibCallback): void {
 }
 
 /**
- * Asynchronously compresses `data` using Deflate and invokes `callback` with the result.
+ * Asynchronously compresses `data` using zlib Deflate and invokes `callback` with the result.
  *
  * @param data - Input string (UTF-8) or `Buffer`.
- * @param callback - Error-first callback receiving the compressed `Buffer`.
+ * @param callback - Error-first callback receiving `(err, compressedBuffer)`.
+ * @example
+ * ```ts
+ * import { deflate, inflate } from "zlib";
+ *
+ * deflate("hello", (err, compressed) => {
+ *   if (err) throw err;
+ *   inflate(compressed, (err2, out) => {
+ *     if (!err2) console.log(out.toString("utf8"));
+ *   });
+ * });
+ * ```
  */
 export function deflate(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
@@ -303,10 +444,18 @@ export function deflate(data: string | Buffer, callback: ZlibCallback): void {
 }
 
 /**
- * Asynchronously decompresses a Deflate `Buffer` and invokes `callback` with the result.
+ * Asynchronously decompresses a zlib Deflate `Buffer` and invokes `callback` with the result.
  *
  * @param data - Deflate-encoded `Buffer`.
- * @param callback - Error-first callback receiving the decompressed `Buffer`.
+ * @param callback - Error-first callback receiving `(err, decompressedBuffer)`.
+ * @example
+ * ```ts
+ * import { deflateSync, inflate } from "zlib";
+ *
+ * inflate(deflateSync("hello"), (err, out) => {
+ *   if (!err) console.log(out.toString("utf8"));
+ * });
+ * ```
  */
 export function inflate(data: Buffer, callback: ZlibCallback): void {
   _zlib
@@ -373,8 +522,21 @@ export function unzip(data: Buffer, callback: ZlibCallback): void {
 /**
  * Asynchronously compresses `data` using Brotli and invokes `callback` with the result.
  *
+ * Uses the default Brotli quality and window size (`lgwin: 22`).
+ *
  * @param data - Input string (UTF-8) or `Buffer`.
- * @param callback - Error-first callback receiving the compressed `Buffer`.
+ * @param callback - Error-first callback receiving `(err, compressedBuffer)`.
+ * @example
+ * ```ts
+ * import { brotliCompress, brotliDecompress } from "zlib";
+ *
+ * brotliCompress("hello brotli", (err, br) => {
+ *   if (err) throw err;
+ *   brotliDecompress(br, (err2, plain) => {
+ *     if (!err2) console.log(plain.toString("utf8"));
+ *   });
+ * });
+ * ```
  */
 export function brotliCompress(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
@@ -391,7 +553,15 @@ export function brotliCompress(data: string | Buffer, callback: ZlibCallback): v
  * Asynchronously decompresses a Brotli `Buffer` and invokes `callback` with the result.
  *
  * @param data - Brotli-encoded `Buffer`.
- * @param callback - Error-first callback receiving the decompressed `Buffer`.
+ * @param callback - Error-first callback receiving `(err, decompressedBuffer)`.
+ * @example
+ * ```ts
+ * import { brotliCompressSync, brotliDecompress } from "zlib";
+ *
+ * brotliDecompress(brotliCompressSync("hello"), (err, out) => {
+ *   if (!err) console.log(out.toString("utf8"));
+ * });
+ * ```
  */
 export function brotliDecompress(data: Buffer, callback: ZlibCallback): void {
   _zlib
@@ -452,8 +622,22 @@ export class ZlibTransform extends Transform {
 /**
  * Creates a `Transform` stream that compresses written data with Gzip.
  *
- * @param options - Optional compression level settings.
+ * Can be piped between readable and writable streams (e.g. file streams).
+ *
+ * @param options - Optional compression level settings (`0`–`9` or `-1` default).
  * @returns A Gzip {@link ZlibTransform} stream.
+ * @example
+ * ```ts
+ * import { createGzip } from "zlib";
+ * import { Buffer } from "buffer";
+ *
+ * const gzip = createGzip({ level: 6 });
+ * const chunks: Buffer[] = [];
+ * gzip.on("data", (chunk: Buffer) => chunks.push(chunk));
+ * gzip.on("end", () => console.log("compressed bytes:", Buffer.concat(chunks).length));
+ * gzip.write("hello ");
+ * gzip.end("streamed world");
+ * ```
  */
 export function createGzip(options?: ZlibOptions): ZlibTransform {
   return new ZlibTransform((b: Buffer) => gzipSync(b, options));
@@ -462,7 +646,19 @@ export function createGzip(options?: ZlibOptions): ZlibTransform {
 /**
  * Creates a `Transform` stream that decompresses Gzip data.
  *
+ * Emits an `"error"` event if the piped input is not valid Gzip data.
+ *
  * @returns A Gunzip {@link ZlibTransform} stream.
+ * @example
+ * ```ts
+ * import { createGzip, createGunzip } from "zlib";
+ *
+ * const gzip = createGzip();
+ * const gunzip = createGunzip();
+ * gzip.pipe(gunzip);
+ * gunzip.on("data", (chunk) => console.log(chunk.toString("utf8")));
+ * gzip.end("round-trip payload");
+ * ```
  */
 export function createGunzip(): ZlibTransform {
   return new ZlibTransform((b: Buffer) => gunzipSync(b));
@@ -471,8 +667,18 @@ export function createGunzip(): ZlibTransform {
 /**
  * Creates a `Transform` stream that compresses written data with zlib Deflate.
  *
- * @param options - Optional compression level settings.
+ * @param options - Optional compression level settings (`0`–`9` or `-1` default).
  * @returns A Deflate {@link ZlibTransform} stream.
+ * @example
+ * ```ts
+ * import { createDeflate, createInflate } from "zlib";
+ *
+ * const deflate = createDeflate({ level: 6 });
+ * const inflate = createInflate();
+ * deflate.pipe(inflate);
+ * inflate.on("data", (chunk) => console.log(chunk.toString("utf8")));
+ * deflate.end("deflated text");
+ * ```
  */
 export function createDeflate(options?: ZlibOptions): ZlibTransform {
   return new ZlibTransform((b: Buffer) => deflateSync(b, options));
@@ -518,8 +724,18 @@ export function createUnzip(): ZlibTransform {
 /**
  * Creates a `Transform` stream that compresses written data with Brotli.
  *
- * @param options - Optional Brotli quality and window size settings.
+ * @param options - Optional Brotli `quality` (`0`–`11`) and `lgwin` window size settings.
  * @returns A Brotli compression {@link ZlibTransform} stream.
+ * @example
+ * ```ts
+ * import { createBrotliCompress, createBrotliDecompress } from "zlib";
+ *
+ * const compress = createBrotliCompress({ quality: 4 });
+ * const decompress = createBrotliDecompress();
+ * compress.pipe(decompress);
+ * decompress.on("data", (chunk) => console.log(chunk.toString("utf8")));
+ * compress.end("brotli streamed payload");
+ * ```
  */
 export function createBrotliCompress(options?: BrotliOptions): ZlibTransform {
   return new ZlibTransform((b: Buffer) => brotliCompressSync(b, options));

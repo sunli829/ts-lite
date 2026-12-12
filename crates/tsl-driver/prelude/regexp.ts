@@ -6,10 +6,22 @@
  * this module maintains {@link RegExp.lastIndex}, flag accessors, capture
  * groups, and match index arrays.
  *
+ * @remarks
+ * Supported flags (canonically sorted in {@link RegExp.flags}):
+ * - `d` ({@link RegExp.hasIndices}): attach `[start, end]` spans in `match.indices`.
+ * - `g` ({@link RegExp.global}): match all occurrences and advance {@link RegExp.lastIndex}.
+ * - `i` ({@link RegExp.ignoreCase}): case-insensitive matching.
+ * - `m` ({@link RegExp.multiline}): `^` and `$` match start/end of each line.
+ * - `s` ({@link RegExp.dotAll}): `.` matches line terminators (`\n`, `\r`, etc.).
+ * - `u` ({@link RegExp.unicode}): full Unicode code-point semantics.
+ * - `v` ({@link RegExp.unicodeSets}): extended Unicode set notation.
+ * - `y` ({@link RegExp.sticky}): anchor match strictly at {@link RegExp.lastIndex}.
+ *
  * @example
  * ```ts
  * const re = new RegExp("(\\w+)=(\\d+)", "g");
  * const match = re.exec("a=1 b=2");
+ * console.log(match?.[1], match?.[2]); // "a" "1"
  * ```
  *
  * @module
@@ -108,10 +120,18 @@ function __regexAdvance(s: string, i: number, unicode: boolean): number {
  * Compiled ECMAScript regular expression supporting standard flags (`d`, `g`,
  * `i`, `m`, `s`, `u`, `v`, `y`), named capture groups, and match indices.
  *
+ * @remarks
+ * Regular expressions with the `g` (global) or `y` (sticky) flag are stateful:
+ * each call to {@link exec} or {@link test} reads and updates
+ * {@link lastIndex}. Reset `re.lastIndex = 0` when reusing a stateful regex on
+ * a new input string.
+ *
  * @example
+ * Matching with named capture groups and indices:
  * ```ts
- * const digits = /\d+/g;
- * console.log(digits.test("item 42")); // true
+ * const dateRe = /(?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})/d;
+ * const m = dateRe.exec("released 2026-12-10");
+ * console.log(m?.groups?.year, m?.index); // "2026" 9
  * ```
  */
 class RegExp {
@@ -139,9 +159,28 @@ class RegExp {
    * Compiles a regular expression from a pattern string or clones an existing
    * `RegExp`.
    *
+   * @remarks
+   * - Passing an empty pattern `""` sets {@link source} to `"(?:)"` so
+   *   {@link toString} produces valid literal notation `/(?:)/`.
+   * - Forward slashes `/` and line terminators in string patterns are escaped
+   *   in {@link source}.
+   * - {@link flags} is always stored in canonical alphabetical order
+   *   (`d`, `g`, `i`, `m`, `s`, `u`, `v`, `y`).
+   * - When `pattern` is an existing `RegExp`, omitting `flags` preserves its
+   *   flags; supplying `flags` (including `""`) replaces them. The new instance
+   *   always starts with `lastIndex === 0`.
+   *
    * @param pattern - Regular expression pattern text or an existing `RegExp` to copy.
    * @param flags - Optional flag characters (`d`, `g`, `i`, `m`, `s`, `u`, `v`, `y`). Overrides `pattern.flags` when cloning a `RegExp`.
-   * @throws {SyntaxError} If the pattern or flags are invalid.
+   * @throws {SyntaxError} If the pattern or flags are invalid (e.g. duplicate or unknown flags, unbalanced parentheses).
+   *
+   * @example
+   * Dynamic construction and cloning with modified flags:
+   * ```ts
+   * const word = new RegExp("\\bhello\\b", "i");
+   * const globalWord = new RegExp(word, "gi");
+   * console.log(globalWord.toString()); // "/\\bhello\\b/gi"
+   * ```
    */
   constructor(pattern: string | RegExp, flags?: string) {
     const text = pattern instanceof RegExp ? pattern.#pattern() : pattern;
@@ -239,10 +278,26 @@ class RegExp {
   /**
    * Tests whether this regular expression matches anywhere in `s`.
    *
-   * Updates {@link lastIndex} when {@link global} or {@link sticky} is enabled.
+   * @remarks
+   * When {@link global} (`g`) or {@link sticky} (`y`) is set, matching starts
+   * at {@link lastIndex}: a match advances `lastIndex` to the end of the match,
+   * and a failed match resets `lastIndex` to `0`. Avoid reusing a `/g` regex
+   * across repeated `test()` calls unless incremental scanning is intended.
    *
    * @param s - Input string to test.
    * @returns `true` if a match is found; otherwise `false`.
+   *
+   * @example
+   * Testing a string with a non-global pattern vs. a sticky pattern:
+   * ```ts
+   * const emailLike = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+   * console.log(emailLike.test("ada@example.com")); // true
+   *
+   * const stickyDigits = /\d+/y;
+   * stickyDigits.lastIndex = 5;
+   * console.log(stickyDigits.test("code=1234")); // true
+   * console.log(stickyDigits.lastIndex);         // 9
+   * ```
    */
   test(s: string): boolean {
     return this.#find(s) !== null;
@@ -251,12 +306,32 @@ class RegExp {
   /**
    * Executes a search for a match in `s` and returns detailed match results.
    *
-   * Updates {@link lastIndex} when {@link global} or {@link sticky} is enabled.
-   * Unmatched capturing groups appear as `undefined` entries in the returned
-   * array.
+   * @remarks
+   * - Element `0` of the returned array is the full matched substring; elements
+   *   `1..n` correspond to parenthesized capturing groups, with unmatched
+   *   optional groups represented as `undefined`.
+   * - When {@link global} (`g`) or {@link sticky} (`y`) is enabled, searching
+   *   starts at {@link lastIndex}. On a match, `lastIndex` is updated to the
+   *   index immediately after the match; on failure (or if `lastIndex > s.length`),
+   *   `lastIndex` is reset to `0` and `null` is returned.
+   * - If the pattern contains named capture groups (`(?<name>...)`),
+   *   `result.groups` maps each group name to its matched string or `undefined`.
+   * - If {@link hasIndices} (`d`) is enabled, `result.indices` contains
+   *   `[start, end]` pairs for the full match and each capture group.
    *
    * @param s - Input string to search.
    * @returns A `RegExpExecArray` containing the full match, capture groups, `index`, `input`, and optional `groups`/`indices`, or `null` if no match was found.
+   *
+   * @example
+   * Iterating over all matches of a global regular expression:
+   * ```ts
+   * const pair = /(?<key>\w+)=(?<val>\d+)/g;
+   * const input = "x=10 y=20";
+   * let m: RegExpExecArray | null;
+   * while ((m = pair.exec(input)) !== null) {
+   *   console.log(m.groups?.key, "->", m.groups?.val, "at", m.index);
+   * }
+   * ```
    */
   exec(s: string): RegExpExecArray | null {
     if (this.#slowExec) {
@@ -340,6 +415,12 @@ class RegExp {
    * Formats this regular expression in literal notation (`"/" + source + "/" + flags`).
    *
    * @returns String representation of the regular expression.
+   *
+   * @example
+   * ```ts
+   * console.log(new RegExp("a/b", "ig").toString()); // "/a\\/b/gi"
+   * console.log(new RegExp("").toString());          // "/(?:)/"
+   * ```
    */
   toString(): string {
     return "/" + this.source + "/" + this.flags;

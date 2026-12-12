@@ -234,6 +234,22 @@ function extractKeyInput(key: KeyInput): ExtractedKey {
 
 /**
  * Represents a symmetric (`"secret"`) or asymmetric (`"public"` / `"private"`) cryptographic key.
+ *
+ * Instances are created by {@link createSecretKey}, {@link createPrivateKey},
+ * {@link createPublicKey}, {@link generateKeySync}, {@link generateKey},
+ * {@link generateKeyPairSync}, and {@link generateKeyPair}. Use {@link export},
+ * {@link exportPem}, or {@link exportDer} to serialize key material for storage or transport.
+ *
+ * @example
+ * ```ts
+ * import { generateKeyPairSync } from "crypto";
+ *
+ * const { publicKey, privateKey } = generateKeyPairSync("ec", {
+ *   namedCurve: "prime256v1",
+ * });
+ * console.log(publicKey.type, publicKey.asymmetricKeyType, publicKey.asymmetricKeyDetails);
+ * const pem = publicKey.exportPem();
+ * ```
  */
 export class KeyObject {
   /** Key category: `"secret"`, `"public"`, or `"private"`. */
@@ -288,11 +304,21 @@ export class KeyObject {
   /**
    * Exports the key material.
    *
-   * For `"secret"` keys, returns the raw bytes as a `Buffer`. For asymmetric
-   * keys, returns a PEM `string` (default) or a DER `Buffer` when `options.format === "der"`.
+   * For `"secret"` keys, ignores `options` and returns the raw secret bytes as a `Buffer`.
+   * For asymmetric keys, defaults to `format: "pem"` and `type: "spki"` (public) or
+   * `type: "pkcs8"` (private). Pass `{ format: "der" }` to obtain binary DER bytes as a `Buffer`.
    *
-   * @param options - Optional export `type` (e.g. `"spki"`, `"pkcs8"`) and `format` (`"pem"` or `"der"`).
-   * @returns Exported key as a `string` or `Buffer`.
+   * @param options - Optional export `type` (e.g. `"spki"`, `"pkcs8"`, `"pkcs1"`, `"sec1"`) and `format` (`"pem"` or `"der"`).
+   * @returns Exported key as a PEM `string` or raw/DER `Buffer`.
+   * @throws {Error} If the requested `type` or `format` is unsupported for this key algorithm.
+   * @example
+   * ```ts
+   * import { generateKeyPairSync } from "crypto";
+   *
+   * const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+   * const spkiDer = publicKey.export({ type: "spki", format: "der" });
+   * const pkcs8Pem = privateKey.export({ type: "pkcs8", format: "pem" });
+   * ```
    */
   export(options?: KeyExportOptions): BinaryLike {
     if (this.type === "secret") {
@@ -371,9 +397,19 @@ function makeKeyObjectFromBytes(bytes: u8[], isPrivate: boolean, format: string)
 /**
  * Creates a symmetric (`"secret"`) {@link KeyObject} from raw key material.
  *
+ * The resulting `KeyObject` can be passed to {@link createHmac}, {@link createCipheriv},
+ * and {@link createDecipheriv}.
+ *
  * @param key - Secret key bytes as a `Buffer` or string.
  * @param encoding - Optional character encoding when `key` is a string (defaults to `"utf8"`).
- * @returns A secret {@link KeyObject}.
+ * @returns A secret {@link KeyObject} with `type === "secret"`.
+ * @example
+ * ```ts
+ * import { createSecretKey, randomBytes } from "crypto";
+ *
+ * const secret = createSecretKey(randomBytes(32));
+ * console.log(secret.type, secret.symmetricKeySize); // "secret", 32
+ * ```
  */
 export function createSecretKey(key: BinaryLike, encoding?: string): KeyObject {
   const bytes = toBytes(key, encoding);
@@ -383,9 +419,21 @@ export function createSecretKey(key: BinaryLike, encoding?: string): KeyObject {
 /**
  * Creates a `"private"` {@link KeyObject} from PEM, DER, or an existing private {@link KeyObject}.
  *
+ * Supports RSA, EC, Ed25519, and X25519 private keys in PKCS#8, PKCS#1, or SEC1 formats.
+ * Pass a {@link KeyObjectInput} with `{ key, format: "der", type: "pkcs8" }` for binary DER input.
+ *
  * @param key - Private key input.
- * @returns A private {@link KeyObject}.
+ * @returns A private {@link KeyObject} with `type === "private"`.
  * @throws {TypeError} If `key` is a `KeyObject` whose `type` is not `"private"`.
+ * @throws {Error} If the key material cannot be parsed.
+ * @example
+ * ```ts
+ * import { generateKeyPairPemSync, createPrivateKey } from "crypto";
+ *
+ * const { privateKey: pem } = generateKeyPairPemSync("ed25519");
+ * const keyObj = createPrivateKey(pem);
+ * console.log(keyObj.asymmetricKeyType); // "ed25519"
+ * ```
  */
 export function createPrivateKey(key: KeyInput): KeyObject {
   if (key instanceof KeyObject) {
@@ -401,9 +449,21 @@ export function createPrivateKey(key: KeyInput): KeyObject {
 /**
  * Creates a `"public"` {@link KeyObject} from a public key or derives one from a private key.
  *
+ * Passing a private key (PEM, DER, or private {@link KeyObject}) automatically derives its
+ * corresponding SPKI public key.
+ *
  * @param key - Public or private key input.
- * @returns A public {@link KeyObject}.
+ * @returns A public {@link KeyObject} with `type === "public"`.
  * @throws {TypeError} If `key` is a `"secret"` `KeyObject`.
+ * @throws {Error} If the key material cannot be parsed.
+ * @example
+ * ```ts
+ * import { generateKeyPairSync, createPublicKey } from "crypto";
+ *
+ * const { privateKey } = generateKeyPairSync("ed25519");
+ * const derivedPub = createPublicKey(privateKey);
+ * console.log(derivedPub.type, derivedPub.asymmetricKeyType);
+ * ```
  */
 export function createPublicKey(key: KeyInput): KeyObject {
   if (key instanceof KeyObject) {
@@ -466,10 +526,19 @@ export class Hash {
   }
 
   /**
-   * Creates a deep copy of the current `Hash` state so it can be finalized independently.
+   * Creates a deep copy of the current `Hash` state so it can be finalized independently
+   * without finalizing the original instance.
    *
-   * @param options - Optional override for `outputLength`.
+   * @param options - Optional override for `outputLength` (for XOF algorithms such as SHAKE).
    * @returns A new {@link Hash} containing the data accumulated so far.
+   * @example
+   * ```ts
+   * import { createHash } from "crypto";
+   *
+   * const base = createHash("sha256").update("prefix:");
+   * const h1 = base.copy().update("a").digest("hex");
+   * const h2 = base.copy().update("b").digest("hex");
+   * ```
    */
   copy(options?: HashOptions): Hash {
     const h = new Hash(this._alg, options);
@@ -594,6 +663,11 @@ export class Hmac {
 /**
  * Symmetric cipher for encrypting data with an explicit initialization vector (IV),
  * created via {@link createCipheriv}.
+ *
+ * Supports block modes (e.g. `"aes-256-cbc"`, `"aes-128-ctr"`) and authenticated
+ * encryption (AEAD) modes (e.g. `"aes-256-gcm"`, `"chacha20-poly1305"`). For AEAD modes,
+ * optionally call {@link setAAD} before {@link final}, and retrieve the authentication tag
+ * via {@link getAuthTag} **after** calling {@link final}.
  */
 export class Cipheriv {
   _alg: string;
@@ -648,9 +722,23 @@ export class Cipheriv {
   /**
    * Supplies Additional Authenticated Data (AAD) for AEAD cipher modes (e.g. GCM, ChaCha20-Poly1305).
    *
+   * AAD is authenticated by the resulting tag without being encrypted. Must be called
+   * before {@link final}, and the exact same AAD bytes must be supplied to
+   * {@link Decipheriv.setAAD} during decryption.
+   *
    * @param buffer - Additional authenticated data.
-   * @param _options - Optional AAD options.
+   * @param _options - Optional AAD options (`plaintextLength` for CCM).
    * @returns `this` for method chaining.
+   * @example
+   * ```ts
+   * import { createCipheriv, randomBytes } from "crypto";
+   *
+   * const cipher = createCipheriv("aes-256-gcm", randomBytes(32), randomBytes(12));
+   * cipher.setAAD("header-metadata");
+   * cipher.update("secret payload");
+   * const ct = cipher.final();
+   * const tag = cipher.getAuthTag();
+   * ```
    */
   setAAD(buffer: BinaryLike, _options?: SetAADOptions): Cipheriv {
     const bs = toBytes(buffer, "utf8");
@@ -729,7 +817,11 @@ export class Cipheriv {
   /**
    * Returns the AEAD authentication tag produced by {@link final}.
    *
-   * @returns Authentication tag `Buffer`.
+   * Must be called **after** {@link final} on an AEAD cipher (such as `"aes-256-gcm"` or
+   * `"chacha20-poly1305"`). Transmit or store this tag alongside the IV and ciphertext so
+   * the decryptor can pass it to {@link Decipheriv.setAuthTag}.
+   *
+   * @returns Authentication tag `Buffer` (16 bytes by default for GCM / ChaCha20-Poly1305).
    * @throws {Error} If {@link final} has not yet been called or the cipher is not an AEAD mode.
    */
   getAuthTag(): Buffer {
@@ -792,6 +884,9 @@ export class Decipheriv {
   /**
    * Supplies Additional Authenticated Data (AAD) for AEAD cipher modes.
    *
+   * Must match the exact AAD bytes passed to {@link Cipheriv.setAAD} during encryption,
+   * otherwise {@link final} will throw an authentication failure error.
+   *
    * @param buffer - Additional authenticated data matching what was used during encryption.
    * @param _options - Optional AAD options.
    * @returns `this` for method chaining.
@@ -806,6 +901,9 @@ export class Decipheriv {
 
   /**
    * Sets the expected AEAD authentication tag prior to calling {@link final}.
+   *
+   * Required for AEAD decryption modes (e.g. `"aes-256-gcm"`, `"chacha20-poly1305"`).
+   * If the tag does not match the ciphertext, IV, or AAD, {@link final} throws an error.
    *
    * @param tag - Authentication tag produced by {@link Cipheriv.getAuthTag}.
    * @returns `this` for method chaining.
@@ -1106,14 +1204,25 @@ export class ECDH {
 }
 
 /**
- * Creates and returns a {@link Hash} object for generating cryptographic digests.
+ * Creates and returns a {@link Hash} object for generating cryptographic digests incrementally.
  *
- * @param algorithm - Hash algorithm name (see {@link getHashes}).
- * @param options - Optional XOF output length configuration.
+ * Call {@link Hash.update} one or more times with string or `Buffer` chunks, then finalize
+ * with {@link Hash.digest} (or {@link Hash.digestBuffer}). For extendable-output functions
+ * (XOFs) such as `"shake128"` or `"shake256"`, specify `options.outputLength` in bytes.
+ *
+ * @param algorithm - Hash algorithm name (e.g. `"sha256"`, `"sha512"`, `"sha3-256"`, `"blake2b512"`; see {@link getHashes}).
+ * @param options - Optional XOF output length configuration (`{ outputLength }`).
  * @returns A new {@link Hash} instance.
+ * @throws {Error} On {@link Hash.digest} if `algorithm` is unsupported.
  * @example
  * ```ts
- * const hex = createHash("sha256").update("hello").digest("hex");
+ * import { createHash } from "crypto";
+ *
+ * const hex = createHash("sha256")
+ *   .update("hello ")
+ *   .update("world")
+ *   .digest("hex");
+ * console.log(hex);
  * ```
  */
 export function createHash(algorithm: string, options?: HashOptions): Hash {
@@ -1121,11 +1230,23 @@ export function createHash(algorithm: string, options?: HashOptions): Hash {
 }
 
 /**
- * Creates and returns an {@link Hmac} object using the given `algorithm` and `key`.
+ * Creates and returns an {@link Hmac} object using the given `algorithm` and shared `key`.
  *
- * @param algorithm - Hash algorithm name (e.g. `"sha256"`).
- * @param key - Shared HMAC key.
+ * Call {@link Hmac.update} with message data and finalize with {@link Hmac.digest}.
+ * Always compare MAC digests with {@link timingSafeEqual} to avoid timing side-channel leaks.
+ *
+ * @param algorithm - Underlying hash algorithm name (e.g. `"sha256"`, `"sha512"`).
+ * @param key - Shared secret key as a `string` (UTF-8), `Buffer`, or {@link KeyObject}.
  * @returns A new {@link Hmac} instance.
+ * @example
+ * ```ts
+ * import { createHmac } from "crypto";
+ *
+ * const mac = createHmac("sha256", "shared-secret")
+ *   .update("important message")
+ *   .digest("hex");
+ * console.log(mac);
+ * ```
  */
 export function createHmac(algorithm: string, key: BinaryLike | KeyObject): Hmac {
   return new Hmac(algorithm, key);
@@ -1145,10 +1266,21 @@ export function hashBuffer(algorithm: string, data: BinaryLike): Buffer {
 /**
  * One-shot helper that computes the cryptographic digest of `data` as an encoded string.
  *
- * @param algorithm - Hash algorithm name (e.g. `"sha256"`).
+ * Faster and more concise than {@link createHash} when the entire input is already in memory.
+ * Defaults to `"hex"` output encoding when `outputEncoding` is omitted.
+ *
+ * @param algorithm - Hash algorithm name (e.g. `"sha256"`, `"sha512"`, `"md5"`).
  * @param data - Input string (UTF-8) or `Buffer`.
- * @param outputEncoding - Output string encoding (defaults to `"hex"`).
+ * @param outputEncoding - Output string encoding (`"hex"`, `"base64"`, `"base64url"`; defaults to `"hex"`).
  * @returns Encoded digest string.
+ * @throws {Error} If `algorithm` is unsupported.
+ * @example
+ * ```ts
+ * import { hash } from "crypto";
+ *
+ * const sha256Hex = hash("sha256", "hello world");
+ * const sha256B64 = hash("sha256", "hello world", "base64");
+ * ```
  */
 export function hash(algorithm: string, data: BinaryLike, outputEncoding?: string): string {
   const enc = outputEncoding !== undefined ? outputEncoding : "hex";
@@ -1156,13 +1288,40 @@ export function hash(algorithm: string, data: BinaryLike, outputEncoding?: strin
 }
 
 /**
- * Creates and returns a {@link Cipheriv} object for symmetric encryption.
+ * Creates and returns a {@link Cipheriv} object for symmetric encryption with an explicit IV/nonce.
  *
- * @param algorithm - Cipher algorithm name (see {@link getCiphers}).
- * @param key - Encryption key.
- * @param iv - Initialization vector / nonce, or `null`.
- * @param options - Optional AEAD options (`authTagLength`).
+ * Prefer authenticated encryption (AEAD) modes such as `"aes-256-gcm"` (32-byte key, 12-byte
+ * unique nonce) or `"chacha20-poly1305"` over unauthenticated modes like CBC. Never reuse a
+ * `(key, iv)` pair. For AEAD modes, call {@link Cipheriv.setAAD} before {@link Cipheriv.final}
+ * and retrieve the authentication tag with {@link Cipheriv.getAuthTag} after {@link Cipheriv.final}.
+ *
+ * @param algorithm - Cipher algorithm name (e.g. `"aes-256-gcm"`, `"aes-256-cbc"`, `"chacha20-poly1305"`; see {@link getCiphers}).
+ * @param key - Encryption key matching the algorithm's required length (e.g. 32 bytes for AES-256).
+ * @param iv - Cryptographically random initialization vector / nonce, or `null` for ECB mode.
+ * @param options - Optional AEAD options (`{ authTagLength }`).
  * @returns A new {@link Cipheriv} instance.
+ * @throws {Error} On {@link Cipheriv.final} if the algorithm, key length, or IV length is invalid.
+ * @example
+ * ```ts
+ * import { createCipheriv, createDecipheriv, randomBytes } from "crypto";
+ *
+ * const key = randomBytes(32);
+ * const iv = randomBytes(12);
+ * const aad = "context-header";
+ *
+ * const cipher = createCipheriv("aes-256-gcm", key, iv);
+ * cipher.setAAD(aad);
+ * cipher.update("confidential message", "utf8");
+ * const ciphertext = cipher.final();
+ * const authTag = cipher.getAuthTag();
+ *
+ * const decipher = createDecipheriv("aes-256-gcm", key, iv);
+ * decipher.setAAD(aad);
+ * decipher.setAuthTag(authTag);
+ * decipher.update(ciphertext);
+ * const plaintext = decipher.finalEncoded("utf8");
+ * console.log(plaintext); // "confidential message"
+ * ```
  */
 export function createCipheriv(
   algorithm: string,
@@ -1174,13 +1333,33 @@ export function createCipheriv(
 }
 
 /**
- * Creates and returns a {@link Decipheriv} object for symmetric decryption.
+ * Creates and returns a {@link Decipheriv} object for symmetric decryption with an explicit IV/nonce.
  *
- * @param algorithm - Cipher algorithm name (see {@link getCiphers}).
- * @param key - Decryption key.
- * @param iv - Initialization vector / nonce, or `null`.
- * @param options - Optional cipher options.
+ * For AEAD modes (e.g. `"aes-256-gcm"`, `"chacha20-poly1305"`), you **must** supply the
+ * expected authentication tag via {@link Decipheriv.setAuthTag} (and matching AAD via
+ * {@link Decipheriv.setAAD}, if used) before calling {@link Decipheriv.final}. If
+ * authentication fails or the ciphertext was tampered with, `final()` throws an error.
+ *
+ * @param algorithm - Cipher algorithm name matching the encryption algorithm (see {@link getCiphers}).
+ * @param key - Decryption key matching the encryption key.
+ * @param iv - Initialization vector / nonce matching encryption, or `null`.
+ * @param options - Optional cipher options (`{ authTagLength }`).
  * @returns A new {@link Decipheriv} instance.
+ * @throws {Error} On {@link Decipheriv.final} if authentication fails, padding is invalid, or key/IV length is wrong.
+ * @example
+ * ```ts
+ * import { createCipheriv, createDecipheriv, randomBytes } from "crypto";
+ *
+ * const key = randomBytes(32);
+ * const iv = randomBytes(16);
+ * const enc = createCipheriv("aes-256-cbc", key, iv);
+ * enc.update("hello world", "utf8");
+ * const ct = enc.final();
+ *
+ * const dec = createDecipheriv("aes-256-cbc", key, iv);
+ * dec.update(ct);
+ * console.log(dec.finalEncoded("utf8")); // "hello world"
+ * ```
  */
 export function createDecipheriv(
   algorithm: string,
@@ -1194,18 +1373,49 @@ export function createDecipheriv(
 /**
  * Creates and returns a {@link Sign} object for incremental digital signing.
  *
- * @param algorithm - Digest algorithm name (e.g. `"SHA256"`).
+ * Feed message chunks via {@link Sign.update}, then call {@link Sign.sign} with a private
+ * key (PEM/DER, {@link KeyObject}, or {@link KeyObjectInput} for RSA-PSS or IEEE P1363 ECDSA).
+ * For one-shot signing (including Ed25519), see {@link sign}.
+ *
+ * @param algorithm - Digest algorithm name (e.g. `"SHA256"`, `"SHA384"`, `"SHA512"`).
  * @returns A new {@link Sign} instance.
+ * @example
+ * ```ts
+ * import { generateKeyPairSync, createSign, createVerify } from "crypto";
+ *
+ * const { publicKey, privateKey } = generateKeyPairSync("ec", {
+ *   namedCurve: "prime256v1",
+ * });
+ * const signer = createSign("SHA256");
+ * signer.update("hello world");
+ * const sig = signer.sign(privateKey, "base64");
+ *
+ * const verifier = createVerify("SHA256");
+ * verifier.update("hello world");
+ * console.log(verifier.verify(publicKey, sig, "base64")); // true
+ * ```
  */
 export function createSign(algorithm: string): Sign {
   return new Sign(algorithm);
 }
 
 /**
- * Creates and returns a {@link Verify} object for incremental signature verification.
+ * Creates and returns a {@link Verify} object for incremental digital signature verification.
  *
- * @param algorithm - Digest algorithm name (e.g. `"SHA256"`).
+ * Feed the original message via {@link Verify.update}, then call {@link Verify.verify} with
+ * the signer's public key and signature.
+ *
+ * @param algorithm - Digest algorithm name matching the one used to sign (e.g. `"SHA256"`).
  * @returns A new {@link Verify} instance.
+ * @example
+ * ```ts
+ * import { generateKeyPairSync, createSign, createVerify } from "crypto";
+ *
+ * const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+ * const sig = createSign("SHA256").update("payload").sign(privateKey);
+ * const ok = createVerify("SHA256").update("payload").verify(publicKey, sig);
+ * console.log(ok); // true
+ * ```
  */
 export function createVerify(algorithm: string): Verify {
   return new Verify(algorithm);
@@ -1214,12 +1424,24 @@ export function createVerify(algorithm: string): Verify {
 /**
  * One-shot digital signature calculation over `data` using `key`.
  *
- * Pass `null` or `undefined` for `algorithm` when signing with Ed25519/Ed448 keys.
+ * Pass `null` or `undefined` for `algorithm` when signing with Ed25519 keys, or a digest
+ * name (e.g. `"sha256"`) for RSA and ECDSA keys. Pass a {@link KeyObjectInput} object to
+ * customize RSA-PSS (`padding: constants.RSA_PKCS1_PSS_PADDING`, `saltLength`) or ECDSA
+ * encoding (`dsaEncoding: "ieee-p1363"`).
  *
- * @param algorithm - Digest algorithm name, or `null`/`undefined` for pure EdDSA.
+ * @param algorithm - Digest algorithm name (e.g. `"sha256"`), or `null`/`undefined` for Ed25519.
  * @param data - Message bytes or UTF-8 string to sign.
- * @param key - Private key input.
+ * @param key - Private key (PEM/DER, {@link KeyObject}, or {@link KeyObjectInput}).
  * @returns Raw signature `Buffer`.
+ * @throws {Error} If the key or algorithm is invalid.
+ * @example
+ * ```ts
+ * import { generateKeyPairSync, sign, verify } from "crypto";
+ *
+ * const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+ * const signature = sign(null, "hello ed25519", privateKey);
+ * console.log(verify(null, "hello ed25519", publicKey, signature)); // true
+ * ```
  */
 export function sign(algorithm: string | null | undefined, data: BinaryLike, key: KeyInput): Buffer {
   const k = extractKeyInput(key);
@@ -1240,11 +1462,31 @@ export function sign(algorithm: string | null | undefined, data: BinaryLike, key
 /**
  * One-shot digital signature verification over `data` using `key` and `signature`.
  *
- * @param algorithm - Digest algorithm name, or `null`/`undefined` for pure EdDSA.
+ * Pass `null` or `undefined` for `algorithm` when verifying Ed25519 signatures, and match
+ * any RSA-PSS or ECDSA `dsaEncoding` options passed to {@link sign}.
+ *
+ * @param algorithm - Digest algorithm name, or `null`/`undefined` for Ed25519.
  * @param data - Original message bytes or UTF-8 string.
- * @param key - Public key input.
- * @param signature - Signature bytes to verify.
- * @returns `true` if the signature is valid, otherwise `false`.
+ * @param key - Public key (or private key, or {@link KeyObjectInput}).
+ * @param signature - Raw signature bytes to verify.
+ * @returns `true` if the signature is valid for `data` and `key`, otherwise `false`.
+ * @example
+ * ```ts
+ * import { generateKeyPairSync, sign, verify, constants } from "crypto";
+ *
+ * const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+ * const sig = sign("sha256", "document", {
+ *   key: privateKey,
+ *   padding: constants.RSA_PKCS1_PSS_PADDING,
+ *   saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
+ * });
+ * const valid = verify("sha256", "document", {
+ *   key: publicKey,
+ *   padding: constants.RSA_PKCS1_PSS_PADDING,
+ *   saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
+ * }, sig);
+ * console.log(valid); // true
+ * ```
  */
 export function verify(
   algorithm: string | null | undefined,
@@ -1267,11 +1509,32 @@ export function verify(
 }
 
 /**
- * Encrypts `buffer` with an RSA public key (defaults to OAEP padding).
+ * Encrypts `buffer` with an RSA public key.
+ *
+ * Defaults to OAEP padding (`constants.RSA_PKCS1_OAEP_PADDING`) with `oaepHash: "sha1"`.
+ * Pass a {@link KeyObjectInput} object to specify `{ padding, oaepHash: "sha256", oaepLabel }`.
+ * RSA encryption is limited by key size minus padding overhead; for large payloads, encrypt
+ * a random symmetric key with RSA and encrypt the payload with AES-GCM.
  *
  * @param key - Public key (or {@link KeyObjectInput} specifying `padding`, `oaepHash`, `oaepLabel`).
- * @param buffer - Plaintext data to encrypt.
+ * @param buffer - Plaintext data (`Buffer` or UTF-8 string) to encrypt.
  * @returns Ciphertext `Buffer`.
+ * @throws {Error} If the key is not an RSA key or the plaintext exceeds the padded block limit.
+ * @example
+ * ```ts
+ * import { generateKeyPairSync, publicEncrypt, privateDecrypt, constants } from "crypto";
+ *
+ * const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+ * const encrypted = publicEncrypt(
+ *   { key: publicKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
+ *   "secret key material"
+ * );
+ * const decrypted = privateDecrypt(
+ *   { key: privateKey, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
+ *   encrypted
+ * );
+ * console.log(decrypted.toString("utf8")); // "secret key material"
+ * ```
  */
 export function publicEncrypt(key: KeyInput, buffer: BinaryLike): Buffer {
   const k = extractKeyInput(key);
@@ -1291,9 +1554,21 @@ export function publicEncrypt(key: KeyInput, buffer: BinaryLike): Buffer {
 /**
  * Decrypts `buffer` previously encrypted with {@link publicEncrypt} using an RSA private key.
  *
+ * The `padding`, `oaepHash`, and `oaepLabel` options (defaults: OAEP with `"sha1"`) must
+ * match those used during {@link publicEncrypt}.
+ *
  * @param key - Private key (or {@link KeyObjectInput} matching the encryption padding/OAEP options).
- * @param buffer - Ciphertext data to decrypt.
+ * @param buffer - Ciphertext `Buffer` to decrypt.
  * @returns Decrypted plaintext `Buffer`.
+ * @throws {Error} If decryption or padding verification fails.
+ * @example
+ * ```ts
+ * import { generateKeyPairSync, publicEncrypt, privateDecrypt } from "crypto";
+ *
+ * const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+ * const ct = publicEncrypt(publicKey, "top secret");
+ * console.log(privateDecrypt(privateKey, ct).toString("utf8")); // "top secret"
+ * ```
  */
 export function privateDecrypt(key: KeyInput, buffer: BinaryLike): Buffer {
   const k = extractKeyInput(key);
@@ -1313,18 +1588,52 @@ export function privateDecrypt(key: KeyInput, buffer: BinaryLike): Buffer {
 /**
  * Creates an {@link ECDH} key exchange instance for `curveName`.
  *
- * @param curveName - Named elliptic curve (see {@link getCurves}).
+ * Both parties generate keys on the same curve, exchange public keys, and call
+ * {@link ECDH.computeSecret} to derive an identical shared secret. Pass the raw shared
+ * secret through a KDF such as {@link hkdfSync} before using it as a symmetric encryption key.
+ *
+ * @param curveName - Named elliptic curve (e.g. `"prime256v1"`, `"secp384r1"`, `"secp256k1"`; see {@link getCurves}).
  * @returns A new {@link ECDH} instance.
+ * @throws {Error} If `curveName` is not supported.
+ * @example
+ * ```ts
+ * import { createECDH } from "crypto";
+ *
+ * const alice = createECDH("prime256v1");
+ * const bob = createECDH("prime256v1");
+ * const alicePub = alice.generateKeys();
+ * const bobPub = bob.generateKeys();
+ *
+ * const aliceSecret = alice.computeSecret(bobPub);
+ * const bobSecret = bob.computeSecret(alicePub);
+ * console.log(aliceSecret.equals(bobSecret)); // true
+ * ```
  */
 export function createECDH(curveName: string): ECDH {
   return new ECDH(curveName);
 }
 
 /**
- * Computes a Diffie-Hellman / X25519 / ECDH shared secret from a private and peer public key.
+ * Computes a Diffie-Hellman / X25519 / ECDH shared secret from a local private key and peer public key.
  *
- * @param options - Object containing `privateKey` and `publicKey`.
- * @returns Shared secret `Buffer`.
+ * Works with `KeyObject`s (or PEM/DER keys) generated by {@link generateKeyPairSync} for
+ * `"x25519"` or `"ec"` curves. Derive final session keys from the returned secret using
+ * {@link hkdfSync} or {@link hkdf}.
+ *
+ * @param options - Object containing `privateKey` (local) and `publicKey` (peer).
+ * @returns Raw shared secret `Buffer`.
+ * @throws {Error} If the keys have mismatched algorithms/curves or are invalid.
+ * @example
+ * ```ts
+ * import { generateKeyPairSync, diffieHellman } from "crypto";
+ *
+ * const alice = generateKeyPairSync("x25519");
+ * const bob = generateKeyPairSync("x25519");
+ *
+ * const s1 = diffieHellman({ privateKey: alice.privateKey, publicKey: bob.publicKey });
+ * const s2 = diffieHellman({ privateKey: bob.privateKey, publicKey: alice.publicKey });
+ * console.log(s1.equals(s2)); // true
+ * ```
  */
 export function diffieHellman(options: DiffieHellmanOptions): Buffer {
   const privK = extractKeyInput(options.privateKey);
@@ -1362,12 +1671,21 @@ function unpackKeyPairObjects(packed: u8[]): KeyPairResult {
 /**
  * Synchronously generates an asymmetric key pair of the specified `type`.
  *
- * @param type - Key type (e.g. `"rsa"`, `"ec"`, `"ed25519"`, `"x25519"`).
+ * Supported key types include `"rsa"` (defaults to `modulusLength: 2048`), `"ec"`
+ * (specify `namedCurve`, e.g. `"prime256v1"` or `"secp384r1"`), `"ed25519"`, and `"x25519"`.
+ * For expensive RSA key generation on an event loop, prefer async {@link generateKeyPair}.
+ *
+ * @param type - Key type (`"rsa"`, `"ec"`, `"ed25519"`, or `"x25519"`).
  * @param options - Algorithm-specific options (`modulusLength`, `namedCurve`, key encodings).
  * @returns A {@link KeyPairResult} containing `publicKey` and `privateKey` {@link KeyObject}s.
+ * @throws {Error} If `type` or the provided curve/modulus options are unsupported.
  * @example
  * ```ts
- * const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+ * import { generateKeyPairSync } from "crypto";
+ *
+ * const ed = generateKeyPairSync("ed25519");
+ * const ec = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+ * const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
  * ```
  */
 export function generateKeyPairSync(type: string, options?: KeyPairOptions): KeyPairResult {
@@ -1404,9 +1722,19 @@ export function generateKeyPairSync(type: string, options?: KeyPairOptions): Key
 /**
  * Synchronously generates an asymmetric key pair and returns both keys as PEM strings.
  *
+ * Defaults to `"spki"` for `publicKey` and `"pkcs8"` for `privateKey`.
+ *
  * @param type - Key type (e.g. `"rsa"`, `"ec"`, `"ed25519"`, `"x25519"`).
  * @param options - Algorithm-specific options and PEM encoding types.
  * @returns A {@link PemKeyPairResult} containing PEM-encoded `publicKey` and `privateKey` strings.
+ * @throws {Error} If `type` or options are unsupported.
+ * @example
+ * ```ts
+ * import { generateKeyPairPemSync } from "crypto";
+ *
+ * const { publicKey, privateKey } = generateKeyPairPemSync("ed25519");
+ * console.log(publicKey.startsWith("-----BEGIN PUBLIC KEY-----"));
+ * ```
  */
 export function generateKeyPairPemSync(type: string, options?: KeyPairOptions): PemKeyPairResult {
   const kp = generateKeyPairSync(type, options);
@@ -1429,11 +1757,24 @@ export function generateKeyPairPemSync(type: string, options?: KeyPairOptions): 
 }
 
 /**
- * Asynchronously generates an asymmetric key pair of the specified `type`.
+ * Asynchronously generates an asymmetric key pair of the specified `type` without blocking
+ * the main thread.
  *
- * @param type - Key type (e.g. `"rsa"`, `"ec"`, `"ed25519"`, `"x25519"`).
+ * Recommended over {@link generateKeyPairSync} for RSA key generation.
+ *
+ * @param type - Key type (`"rsa"`, `"ec"`, `"ed25519"`, or `"x25519"`).
  * @param options - Algorithm-specific options (`modulusLength`, `namedCurve`, key encodings).
- * @returns A promise resolving to a {@link KeyPairResult}.
+ * @returns A promise resolving to a {@link KeyPairResult} with `publicKey` and `privateKey` {@link KeyObject}s.
+ * @throws {Error} Rejects if `type` or options are unsupported.
+ * @example
+ * ```ts
+ * import { generateKeyPair } from "crypto";
+ *
+ * const { publicKey, privateKey } = await generateKeyPair("rsa", {
+ *   modulusLength: 2048,
+ * });
+ * console.log(publicKey.asymmetricKeyDetails?.modulusLength); // 2048
+ * ```
  */
 export async function generateKeyPair(
   type: string,
@@ -1472,10 +1813,20 @@ export async function generateKeyPair(
 /**
  * Synchronously generates a cryptographically random symmetric secret key.
  *
+ * For `"aes"`, `options.length` must be `128`, `192`, or `256` bits. For `"hmac"`,
+ * `options.length` may be any positive multiple of `8` bits.
+ *
  * @param type - Key type (`"aes"` or `"hmac"`).
  * @param options - Key options specifying `length` in bits.
  * @returns A `"secret"` {@link KeyObject}.
  * @throws {RangeError} If `options.length` is invalid for `type` or not a positive multiple of 8 bits.
+ * @example
+ * ```ts
+ * import { generateKeySync } from "crypto";
+ *
+ * const aesKey = generateKeySync("aes", { length: 256 });
+ * console.log(aesKey.symmetricKeySize); // 32
+ * ```
  */
 export function generateKeySync(type: string, options: GenerateKeyOptions): KeyObject {
   const bits = Math.trunc(options.length);
@@ -1501,10 +1852,20 @@ export async function generateKey(type: string, options: GenerateKeyOptions): Pr
 }
 
 /**
- * Generates `size` cryptographically strong pseudorandom bytes.
+ * Generates `size` cryptographically strong pseudorandom bytes from the OS CSPRNG.
  *
- * @param size - Number of bytes to generate.
+ * Suitable for generating encryption keys, IVs/nonces, salts, and security tokens.
+ *
+ * @param size - Non-negative number of bytes to generate.
  * @returns A `Buffer` of length `size` filled with random bytes.
+ * @throws {Error} If `size` is negative or the CSPRNG fails.
+ * @example
+ * ```ts
+ * import { randomBytes } from "crypto";
+ *
+ * const token = randomBytes(32).toString("hex");
+ * const iv = randomBytes(12);
+ * ```
  */
 export function randomBytes(size: number): Buffer {
   return new Buffer(_crypto.randomBytes(i32(Math.trunc(size))));
@@ -1513,10 +1874,18 @@ export function randomBytes(size: number): Buffer {
 /**
  * Synchronously fills a portion of `buffer` in place with cryptographically strong random bytes.
  *
- * @param buffer - Target buffer to fill.
+ * @param buffer - Target buffer to mutate in place.
  * @param offset - Starting byte offset in `buffer` (defaults to `0`).
  * @param size - Number of bytes to write (defaults to `buffer.length - offset`).
  * @returns The mutated `buffer`.
+ * @example
+ * ```ts
+ * import { randomFillSync } from "crypto";
+ * import { Buffer } from "buffer";
+ *
+ * const buf = Buffer.alloc(16);
+ * randomFillSync(buf, 4, 8);
+ * ```
  */
 export function randomFillSync(buffer: Buffer, offset?: number, size?: number): Buffer {
   const off = offset !== undefined ? Math.trunc(offset) : 0;
@@ -1529,22 +1898,38 @@ export function randomFillSync(buffer: Buffer, offset?: number, size?: number): 
 }
 
 /**
- * Generates a random RFC 4122 version 4 UUID string.
+ * Generates a random RFC 4122 version 4 UUID string using the OS CSPRNG.
  *
  * @returns A lowercase UUID v4 string (e.g. `"550e8400-e29b-41d4-a716-446655440000"`).
+ * @example
+ * ```ts
+ * import { randomUUID } from "crypto";
+ *
+ * const requestId = randomUUID();
+ * ```
  */
 export function randomUUID(): string {
   return _crypto.randomUuid();
 }
 
 /**
- * Returns a cryptographically random integer `n` such that `min <= n < max`.
+ * Returns a cryptographically random integer `n` uniformly distributed in `[min, max)`.
  *
- * If only one argument is provided, it is treated as `max` with `min = 0`.
+ * Uses rejection sampling to avoid modulo bias. When called with a single argument
+ * `randomInt(max)`, `min` defaults to `0` so the result is in `[0, max)`.
  *
  * @param min - Inclusive lower bound (or exclusive upper bound if `max` is omitted).
- * @param max - Exclusive upper bound.
- * @returns Uniformly distributed random integer in `[min, max)`.
+ * @param max - Exclusive upper bound (must be strictly greater than `min`).
+ * @returns Uniformly distributed random integer `n` where `min <= n < max`.
+ * @throws {Error} If `max <= min` or bounds are invalid.
+ * @example
+ * ```ts
+ * import { randomInt } from "crypto";
+ *
+ * const dieRoll = randomInt(1, 7);       // 1..6 inclusive
+ * const otp = randomInt(100000, 1000000); // 6-digit code
+ * const index = randomInt(10);            // 0..9
+ * ```
  */
 export function randomInt(min: number, max?: number): number {
   if (max === undefined) {
@@ -1556,23 +1941,52 @@ export function randomInt(min: number, max?: number): number {
 /**
  * Compares two `Buffer`s in constant time to prevent timing side-channel leaks.
  *
+ * Always use `timingSafeEqual` (instead of `===` or `Buffer.equals`) when comparing
+ * HMAC digests, derived password hashes, or API secrets. Both buffers must have the
+ * exact same byte length.
+ *
  * @param a - First buffer.
  * @param b - Second buffer (must have the same byte length as `a`).
  * @returns `true` if `a` and `b` have identical byte contents, otherwise `false`.
+ * @throws {Error} If `a.length !== b.length`.
+ * @example
+ * ```ts
+ * import { createHmac, timingSafeEqual } from "crypto";
+ * import { Buffer } from "buffer";
+ *
+ * const expected = createHmac("sha256", "secret").update("body").digest();
+ * const received = Buffer.from(expected.toString("hex"), "hex");
+ * if (expected.length === received.length && timingSafeEqual(expected, received)) {
+ *   console.log("HMAC verified");
+ * }
+ * ```
  */
 export function timingSafeEqual(a: Buffer, b: Buffer): boolean {
   return _crypto.timingSafeEqual(a._bytes, b._bytes);
 }
 
 /**
- * Synchronously derives a key using Password-Based Key Derivation Function 2 (PBKDF2).
+ * Synchronously derives a key using Password-Based Key Derivation Function 2 (PBKDF2, RFC 2898).
+ *
+ * Use a unique random salt of at least 16 bytes per password and a high iteration count
+ * (e.g. `100_000`+ with `"sha256"` or `"sha512"`). For non-blocking operation on the
+ * event loop, prefer async {@link pbkdf2}.
  *
  * @param password - Input password bytes or UTF-8 string.
- * @param salt - Cryptographic salt.
- * @param iterations - Iteration count.
+ * @param salt - Unique cryptographic salt (`Buffer` or string).
+ * @param iterations - Positive iteration count.
  * @param keylen - Desired derived key length in bytes.
  * @param digest - HMAC digest algorithm name (e.g. `"sha256"`, `"sha512"`).
  * @returns Derived key `Buffer` of length `keylen`.
+ * @throws {Error} If `digest` is unsupported or `iterations`/`keylen` are invalid.
+ * @example
+ * ```ts
+ * import { pbkdf2Sync, randomBytes } from "crypto";
+ *
+ * const salt = randomBytes(16);
+ * const derived = pbkdf2Sync("correct horse battery staple", salt, 100000, 32, "sha256");
+ * console.log(derived.toString("hex"));
+ * ```
  */
 export function pbkdf2Sync(
   password: BinaryLike,
@@ -1593,14 +2007,23 @@ export function pbkdf2Sync(
 }
 
 /**
- * Asynchronously derives a key using PBKDF2.
+ * Asynchronously derives a key using PBKDF2 (RFC 2898) without blocking the event loop.
  *
  * @param password - Input password bytes or UTF-8 string.
- * @param salt - Cryptographic salt.
- * @param iterations - Iteration count.
+ * @param salt - Unique cryptographic salt (at least 16 random bytes recommended).
+ * @param iterations - Positive iteration count (e.g. `100_000`+).
  * @param keylen - Desired derived key length in bytes.
  * @param digest - HMAC digest algorithm name (e.g. `"sha256"`, `"sha512"`).
- * @returns A promise resolving to the derived key `Buffer`.
+ * @returns A promise resolving to the derived key `Buffer` of length `keylen`.
+ * @throws {Error} Rejects if `digest` is unsupported or parameters are invalid.
+ * @example
+ * ```ts
+ * import { pbkdf2, randomBytes } from "crypto";
+ *
+ * const salt = randomBytes(16);
+ * const key = await pbkdf2("user-password", salt, 100000, 32, "sha512");
+ * console.log(key.length); // 32
+ * ```
  */
 export async function pbkdf2(
   password: BinaryLike,
@@ -1622,12 +2045,26 @@ export async function pbkdf2(
 /**
  * Synchronously derives a key using HMAC-based Extract-and-Expand Key Derivation Function (HKDF, RFC 5869).
  *
- * @param digest - Underlying hash algorithm name (e.g. `"sha256"`).
- * @param ikm - Input keying material.
- * @param salt - Optional/non-secret salt value.
- * @param info - Application-specific context/info string or bytes.
- * @param keylen - Desired derived key length in bytes.
+ * Designed for deriving domain-separated symmetric keys from high-entropy input keying
+ * material (such as a Diffie-Hellman shared secret). **Not** intended for low-entropy
+ * user passwords — use {@link scrypt} or {@link pbkdf2} for password hashing.
+ *
+ * @param digest - Underlying hash algorithm name (e.g. `"sha256"`, `"sha512"`).
+ * @param ikm - Input keying material (`Buffer` or UTF-8 string).
+ * @param salt - Optional non-secret salt value (may be empty `""` or random bytes).
+ * @param info - Application-specific context/domain separation string or bytes.
+ * @param keylen - Desired derived key length in bytes (at most `255 * hashLength`).
  * @returns Derived key `Buffer` of length `keylen`.
+ * @throws {Error} If `digest` is unsupported or `keylen` exceeds the maximum for `digest`.
+ * @example
+ * ```ts
+ * import { hkdfSync, randomBytes } from "crypto";
+ *
+ * const ikm = randomBytes(32);
+ * const salt = randomBytes(16);
+ * const encKey = hkdfSync("sha256", ikm, salt, "app:v1:aes-key", 32);
+ * console.log(encKey.length); // 32
+ * ```
  */
 export function hkdfSync(
   digest: string,
@@ -1650,12 +2087,20 @@ export function hkdfSync(
 /**
  * Asynchronously derives a key using HKDF (RFC 5869).
  *
- * @param digest - Underlying hash algorithm name (e.g. `"sha256"`).
- * @param ikm - Input keying material.
- * @param salt - Salt value.
- * @param info - Application-specific context/info string or bytes.
+ * @param digest - Underlying hash algorithm name (e.g. `"sha256"`, `"sha512"`).
+ * @param ikm - High-entropy input keying material.
+ * @param salt - Optional salt value.
+ * @param info - Application-specific context/domain separation bytes or string.
  * @param keylen - Desired derived key length in bytes.
- * @returns A promise resolving to the derived key `Buffer`.
+ * @returns A promise resolving to the derived key `Buffer` of length `keylen`.
+ * @throws {Error} Rejects if `digest` is unsupported or `keylen` exceeds `255 * hashLength`.
+ * @example
+ * ```ts
+ * import { hkdf, randomBytes } from "crypto";
+ *
+ * const key = await hkdf("sha256", randomBytes(32), randomBytes(16), "session-key", 32);
+ * console.log(key.toString("hex"));
+ * ```
  */
 export async function hkdf(
   digest: string,
@@ -1692,13 +2137,26 @@ function resolveScrypt(options?: ScryptOptions): { n: number; r: i32; p: i32; ma
 }
 
 /**
- * Synchronously derives a key using the memory-hard scrypt KDF.
+ * Synchronously derives a key using the memory-hard scrypt KDF (RFC 7914).
+ *
+ * Recommended for password hashing because its memory cost (`~128 * N * r` bytes) resists
+ * GPU/ASIC brute-force attacks. Defaults to `N = 16384`, `r = 8`, `p = 1`, `maxmem = 32 MiB`.
+ * For non-blocking execution, prefer async {@link scrypt}.
  *
  * @param password - Input password bytes or UTF-8 string.
- * @param salt - Cryptographic salt.
+ * @param salt - Unique cryptographic salt (at least 16 random bytes recommended).
  * @param keylen - Desired derived key length in bytes.
- * @param options - Optional scrypt cost (`N`), block size (`r`), parallelization (`p`), and `maxmem`.
+ * @param options - Optional scrypt cost (`N`/`cost`), block size (`r`/`blockSize`), parallelization (`p`/`parallelization`), and `maxmem`.
  * @returns Derived key `Buffer` of length `keylen`.
+ * @throws {Error} If parameters are invalid (e.g. `N` not a power of 2) or memory exceeds `maxmem`.
+ * @example
+ * ```ts
+ * import { scryptSync, randomBytes } from "crypto";
+ *
+ * const salt = randomBytes(16);
+ * const hash = scryptSync("my-password", salt, 32, { N: 16384, r: 8, p: 1 });
+ * console.log(hash.toString("hex"));
+ * ```
  */
 export function scryptSync(
   password: BinaryLike,
@@ -1721,13 +2179,27 @@ export function scryptSync(
 }
 
 /**
- * Asynchronously derives a key using the memory-hard scrypt KDF.
+ * Asynchronously derives a key using the memory-hard scrypt KDF (RFC 7914) without
+ * blocking the event loop.
+ *
+ * Defaults to `N = 16384`, `r = 8`, `p = 1`, and `maxmem = 32 MiB`. Pair with
+ * {@link timingSafeEqual} when verifying stored password hashes.
  *
  * @param password - Input password bytes or UTF-8 string.
- * @param salt - Cryptographic salt.
+ * @param salt - Unique cryptographic salt (at least 16 random bytes recommended).
  * @param keylen - Desired derived key length in bytes.
- * @param options - Optional scrypt cost (`N`), block size (`r`), parallelization (`p`), and `maxmem`.
- * @returns A promise resolving to the derived key `Buffer`.
+ * @param options - Optional scrypt cost (`N`/`cost`), block size (`r`/`blockSize`), parallelization (`p`/`parallelization`), and `maxmem`.
+ * @returns A promise resolving to the derived key `Buffer` of length `keylen`.
+ * @throws {Error} Rejects if parameters are invalid or memory requirements exceed `maxmem`.
+ * @example
+ * ```ts
+ * import { scrypt, randomBytes, timingSafeEqual } from "crypto";
+ *
+ * const salt = randomBytes(16);
+ * const derived = await scrypt("secret-password", salt, 32);
+ * const check = await scrypt("secret-password", salt, 32);
+ * console.log(timingSafeEqual(derived, check)); // true
+ * ```
  */
 export async function scrypt(
   password: BinaryLike,

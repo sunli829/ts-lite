@@ -100,8 +100,24 @@ export class URLSearchParams {
   /**
    * Creates a new `URLSearchParams` instance.
    *
-   * @param init - Optional initial query string (leading `?` allowed), array of `[name, value]`
-   *   tuples, plain key-value record, or another `URLSearchParams` instance to copy.
+   * Accepts four initializer forms:
+   * - `string`: query string (with or without a leading `?`), decoded as `application/x-www-form-urlencoded` (`+` becomes space).
+   * - `[string, string][]`: list of `[name, value]` pairs preserving order and duplicates.
+   * - `Record<string, string>`: plain object whose own enumerable keys become parameters.
+   * - `URLSearchParams`: creates a shallow copy of another instance's pairs.
+   *
+   * Omit `init` to create an empty collection.
+   *
+   * @param init - Optional initial query string, tuple array, record, or `URLSearchParams` to copy.
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const fromStr = new URLSearchParams("?q=hello+world&tag=a&tag=b");
+   * const fromObj = new URLSearchParams({ page: "1", limit: "20" });
+   * const fromPairs = new URLSearchParams([["k", "1"], ["k", "2"]]);
+   * ```
    */
   constructor(
     init?: string | [string, string][] | Record<string, string> | URLSearchParams
@@ -164,10 +180,22 @@ export class URLSearchParams {
   }
 
   /**
-   * Appends a new `name`/`value` pair without replacing existing entries with the same name.
+   * Appends a new `[name, value]` pair to the end of the query list without
+   * overwriting existing entries with the same `name`.
+   *
+   * When attached to a {@link URL}, automatically updates `url.search`.
    *
    * @param name - Parameter name.
    * @param value - Parameter value.
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const params = new URLSearchParams("tag=ts");
+   * params.append("tag", "wasm");
+   * params.toString(); // "tag=ts&tag=wasm"
+   * ```
    */
   append(name: string, value: string): void {
     this._pairs.push([name, value]);
@@ -175,10 +203,24 @@ export class URLSearchParams {
   }
 
   /**
-   * Deletes all entries matching `name`, or only those also matching `value` when provided.
+   * Deletes all entries matching `name`, or only those matching both `name`
+   * and `value` when `value` is provided.
+   *
+   * When attached to a {@link URL}, automatically updates `url.search`.
    *
    * @param name - Parameter name to remove.
    * @param value - Optional value filter; when given, only pairs with both matching name and value are removed.
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const params = new URLSearchParams("tag=a&tag=b&tag=c");
+   * params.delete("tag", "b"); // removes only tag=b
+   * params.toString();         // "tag=a&tag=c"
+   * params.delete("tag");      // removes all remaining "tag" entries
+   * params.toString();         // ""
+   * ```
    */
   delete(name: string, value?: string): void {
     const next: [string, string][] = [];
@@ -195,10 +237,22 @@ export class URLSearchParams {
   }
 
   /**
-   * Returns the first value associated with `name`, or `null` if not present.
+   * Returns the first value associated with `name`, or `null` if no entry
+   * with that name exists.
+   *
+   * Use {@link URLSearchParams.getAll} when a key may appear more than once.
    *
    * @param name - Parameter name to look up.
    * @returns The first matching value, or `null`.
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const params = new URLSearchParams("a=1&a=2");
+   * params.get("a"); // "1"
+   * params.get("b"); // null
+   * ```
    */
   get(name: string): string | null {
     for (let i = 0; i < this._pairs.length; i++) {
@@ -214,6 +268,15 @@ export class URLSearchParams {
    *
    * @param name - Parameter name to look up.
    * @returns An array of matching values (empty if none exist).
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const params = new URLSearchParams("color=red&size=m&color=blue");
+   * params.getAll("color"); // ["red", "blue"]
+   * params.getAll("other"); // []
+   * ```
    */
   getAll(name: string): string[] {
     const out: string[] = [];
@@ -226,11 +289,22 @@ export class URLSearchParams {
   }
 
   /**
-   * Checks whether an entry with `name` (and optionally `value`) exists.
+   * Checks whether an entry with `name` exists, or whether an exact
+   * `[name, value]` pair exists when `value` is specified.
    *
    * @param name - Parameter name to check.
    * @param value - Optional value that must also match.
    * @returns `true` if a matching entry exists; otherwise `false`.
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const params = new URLSearchParams("role=admin&role=editor");
+   * params.has("role");           // true
+   * params.has("role", "editor"); // true
+   * params.has("role", "guest");  // false
+   * ```
    */
   has(name: string, value?: string): boolean {
     for (let i = 0; i < this._pairs.length; i++) {
@@ -244,12 +318,24 @@ export class URLSearchParams {
   }
 
   /**
-   * Sets the value associated with `name` to `value`, removing any duplicate entries for `name`.
+   * Sets the value associated with `name` to `value`, removing any duplicate
+   * entries for `name`.
    *
-   * If `name` already exists, the first occurrence is updated in place; otherwise a new pair is appended.
+   * If `name` already exists, the first occurrence is updated in place and all
+   * subsequent occurrences are discarded; otherwise a new pair is appended.
+   * When attached to a {@link URL}, automatically updates `url.search`.
    *
    * @param name - Parameter name.
    * @param value - Parameter value.
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const params = new URLSearchParams("a=1&b=2&a=3");
+   * params.set("a", "9");
+   * params.toString(); // "a=9&b=2"
+   * ```
    */
   set(name: string, value: string): void {
     let found = false;
@@ -273,7 +359,20 @@ export class URLSearchParams {
   }
 
   /**
-   * Sorts all key-value pairs in place stably by parameter name (UTF-16 code unit order).
+   * Sorts all key-value pairs in place using a stable sort by parameter name
+   * (UTF-16 code unit order per the WHATWG URL specification).
+   *
+   * Entries sharing the same parameter name preserve their relative order.
+   * When attached to a {@link URL}, automatically updates `url.search`.
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const params = new URLSearchParams("b=2&a=first&c=3&a=second");
+   * params.sort();
+   * params.toString(); // "a=first&a=second&b=2&c=3"
+   * ```
    */
   sort(): void {
     // Stable sort by UTF-16 code units of key (WHATWG spec).
@@ -317,9 +416,20 @@ export class URLSearchParams {
   }
 
   /**
-   * Returns all `[name, value]` pairs in insertion order.
+   * Returns a snapshot array of all `[name, value]` pairs in insertion order
+   * (including duplicate keys).
    *
    * @returns An array of `[name, value]` tuples.
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const params = new URLSearchParams("x=1&y=2");
+   * for (const [k, v] of params.entries()) {
+   *   console.log(k, v);
+   * }
+   * ```
    */
   entries(): [string, string][] {
     const out: [string, string][] = [];
@@ -330,9 +440,22 @@ export class URLSearchParams {
   }
 
   /**
-   * Invokes `cb` once for each `(value, key, parent)` entry in insertion order.
+   * Invokes `cb` once for each entry in insertion order with `(value, key, parent)`.
+   *
+   * Note that `value` is passed as the first argument and `key` as the second,
+   * matching `Map.prototype.forEach` and the WHATWG specification.
    *
    * @param cb - Callback executed for each query parameter.
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const params = new URLSearchParams("a=1&b=2");
+   * params.forEach((value, key) => {
+   *   console.log(`${key}=${value}`);
+   * });
+   * ```
    */
   forEach(cb: (value: string, key: string, parent: URLSearchParams) => void): void {
     for (let i = 0; i < this._pairs.length; i++) {
@@ -341,10 +464,21 @@ export class URLSearchParams {
   }
 
   /**
-   * Serializes the query parameters to an `application/x-www-form-urlencoded` string
-   * (without a leading `?`).
+   * Serializes the query parameters to an `application/x-www-form-urlencoded`
+   * string without a leading `?`.
    *
-   * @returns The serialized query string.
+   * Spaces are encoded as `+` and non-unreserved UTF-8 bytes are
+   * uppercase percent-encoded (`%XX`).
+   *
+   * @returns The serialized query string, or `""` when empty.
+   *
+   * @example
+   * ```ts
+   * import { URLSearchParams } from "url";
+   *
+   * const params = new URLSearchParams({ q: "hello world", lang: "en" });
+   * params.toString(); // "q=hello+world&lang=en"
+   * ```
    */
   toString(): string {
     const out: string[] = [];
@@ -450,9 +584,26 @@ export class URL {
   /**
    * Parses `input` as a URL, optionally resolving it against `base`.
    *
+   * Leading and trailing whitespace is trimmed from `input`. When `input` is a
+   * relative URL, `base` must be a valid absolute URL string or {@link URL}
+   * instance. Default ports for special schemes (`80` for `http:`/`ws:`, `443`
+   * for `https:`/`wss:`, `21` for `ftp:`) are normalized to `""`, and
+   * {@link URL.searchParams} is kept synchronized with `search`.
+   *
    * @param input - Absolute or relative URL string.
    * @param base - Optional base URL string or `URL` instance used when `input` is relative.
    * @throws {TypeError} If `input` (or `base`) cannot be parsed as a valid URL.
+   *
+   * @example
+   * ```ts
+   * import { URL } from "url";
+   *
+   * const abs = new URL("https://example.com:443/a/../b?x=1#top");
+   * abs.href; // "https://example.com/b?x=1#top"
+   *
+   * const rel = new URL("../items?page=2", "https://example.com/api/v1/users");
+   * rel.href; // "https://example.com/api/items?page=2"
+   * ```
    */
   constructor(input: string, base?: string | URL) {
     this.searchParams = new URLSearchParams();
@@ -464,11 +615,21 @@ export class URL {
   }
 
   /**
-   * Returns `true` if `input` (with optional `base`) is a valid URL.
+   * Returns `true` if `input` (optionally resolved against `base`) can be
+   * parsed as a valid URL without throwing.
    *
    * @param input - URL string to validate.
    * @param base - Optional base URL string or `URL` instance.
    * @returns `true` if parsing succeeds; otherwise `false`.
+   *
+   * @example
+   * ```ts
+   * import { URL } from "url";
+   *
+   * URL.canParse("https://example.com");        // true
+   * URL.canParse("/docs", "https://example.com"); // true
+   * URL.canParse("not a url");                   // false
+   * ```
    */
   static canParse(input: string, base?: string | URL): boolean {
     try {
@@ -480,11 +641,20 @@ export class URL {
   }
 
   /**
-   * Parses `input` (with optional `base`) into a `URL`, returning `null` instead of throwing on failure.
+   * Parses `input` (optionally resolved against `base`) into a {@link URL},
+   * returning `null` instead of throwing a {@link TypeError} on invalid input.
    *
    * @param input - URL string to parse.
    * @param base - Optional base URL string or `URL` instance.
-   * @returns The parsed `URL`, or `null` if invalid.
+   * @returns The parsed {@link URL}, or `null` if invalid.
+   *
+   * @example
+   * ```ts
+   * import { URL } from "url";
+   *
+   * const ok = URL.parse("/status", "https://api.example.com");
+   * const bad = URL.parse("://invalid"); // null
+   * ```
    */
   static parse(input: string, base?: string | URL): URL | null {
     try {
@@ -629,7 +799,12 @@ export class URL {
     }
   }
 
-  /** Scheme portion of the URL including the trailing colon (e.g. `"https:"`). */
+  /**
+   * Scheme portion of the URL including the trailing colon (e.g. `"https:"`).
+   *
+   * Setting `protocol` lowercases the value, appends `:` if omitted, and clears
+   * {@link URL.port} if it matches the new scheme's default port.
+   */
   get protocol(): string {
     return this._protocol;
   }
@@ -665,7 +840,14 @@ export class URL {
     this._hostname = v.toLowerCase();
   }
 
-  /** Explicit port number as a decimal string, or `""` when using the protocol default. */
+  /**
+   * Explicit port number as a decimal string (`"0"`–`"65535"`), or `""` when
+   * using the protocol's default port.
+   *
+   * Setting `port` validates digits and range (`0`–`65535`), throwing a
+   * {@link TypeError} on invalid values, and normalizes the scheme's default
+   * port to `""`.
+   */
   get port(): string {
     return this._port;
   }
@@ -719,7 +901,12 @@ export class URL {
     }
   }
 
-  /** Query string including leading `?`, or `""` when empty. Updating re-parses {@link searchParams}. */
+  /**
+   * Query string including a leading `?`, or `""` when empty.
+   *
+   * Setting `search` prepends `?` if omitted, treats `""` and `"?"` as empty,
+   * and re-parses {@link URL.searchParams} to stay synchronized.
+   */
   get search(): string {
     return this._search;
   }
@@ -733,7 +920,11 @@ export class URL {
     }
   }
 
-  /** Fragment identifier including leading `#`, or `""` when empty. */
+  /**
+   * Fragment identifier including a leading `#`, or `""` when empty.
+   *
+   * Setting `hash` prepends `#` if omitted and treats `""` and `"#"` as empty.
+   */
   get hash(): string {
     return this._hash;
   }
@@ -745,7 +936,13 @@ export class URL {
     }
   }
 
-  /** Complete serialized URL string. Setting `href` re-parses the entire URL. */
+  /**
+   * Complete serialized URL string.
+   *
+   * Setting `href` re-parses the entire URL and updates all components
+   * (including {@link URL.searchParams}), throwing a {@link TypeError} if the
+   * assigned string is not a valid absolute URL.
+   */
   get href(): string {
     let out = this._protocol;
     if (this._hasAuthority) {
@@ -788,30 +985,62 @@ export class URL {
 }
 
 /**
- * Converts an internationalized Unicode domain name to its ASCII (Punycode) representation.
+ * Converts an internationalized Unicode domain name to its ASCII (Punycode /
+ * IDNA) representation.
+ *
+ * Returns `""` if `domain` is not a valid domain name.
  *
  * @param domain - Unicode domain name to convert.
- * @returns The ASCII representation of `domain`.
+ * @returns The ASCII representation of `domain`, or `""` if invalid.
+ *
+ * @example
+ * ```ts
+ * import { domainToASCII } from "url";
+ *
+ * domainToASCII("español.com"); // "xn--espaol-zwa.com"
+ * domainToASCII("example.com"); // "example.com"
+ * ```
  */
 export function domainToASCII(domain: string): string {
   return _core.domainToAscii(domain);
 }
 
 /**
- * Converts an ASCII (Punycode) domain name to its Unicode representation.
+ * Converts an ASCII (Punycode / IDNA) domain name back to its Unicode
+ * representation.
+ *
+ * Returns `""` if `domain` is not a valid domain name.
  *
  * @param domain - ASCII domain name to convert.
- * @returns The Unicode representation of `domain`.
+ * @returns The Unicode representation of `domain`, or `""` if invalid.
+ *
+ * @example
+ * ```ts
+ * import { domainToUnicode } from "url";
+ *
+ * domainToUnicode("xn--espaol-zwa.com"); // "español.com"
+ * ```
  */
 export function domainToUnicode(domain: string): string {
   return _core.domainToUnicode(domain);
 }
 
 /**
- * Converts a `file://` URL string or {@link URL} instance into a platform filesystem path.
+ * Converts a `file://` URL string or {@link URL} instance into a
+ * platform-specific local filesystem path, properly percent-decoding encoded
+ * path segments (such as `%20` for spaces).
  *
- * @param url - File URL string or `URL` object.
+ * @param url - File URL string or `URL` object with a `file:` protocol.
  * @returns The resolved local filesystem path.
+ * @throws {TypeError} If `url` is not a valid `file:` URL.
+ *
+ * @example
+ * ```ts
+ * import { URL, fileURLToPath } from "url";
+ *
+ * const p1 = fileURLToPath("file:///tmp/my%20file.txt");
+ * const p2 = fileURLToPath(new URL("file:///tmp/data.json"));
+ * ```
  */
 export function fileURLToPath(url: string | URL): string {
   const s = url instanceof URL ? url.href : url;
@@ -819,31 +1048,62 @@ export function fileURLToPath(url: string | URL): string {
 }
 
 /**
- * Converts a local filesystem path into a `file://` {@link URL} instance.
+ * Converts a local filesystem path into a properly percent-encoded `file://`
+ * {@link URL} instance.
  *
- * @param filepath - Local filesystem path.
- * @returns A `URL` representing the file path.
+ * Spaces and special URL characters (such as `#`, `?`, `%`) in `filepath` are
+ * percent-encoded so they are preserved safely in the resulting URL pathname.
+ *
+ * @param filepath - Local filesystem path (absolute or relative).
+ * @returns A `URL` with `protocol === "file:"` representing the path.
+ *
+ * @example
+ * ```ts
+ * import { pathToFileURL } from "url";
+ *
+ * const fileUrl = pathToFileURL("/tmp/hello world.txt");
+ * console.log(fileUrl.href); // "file:///tmp/hello%20world.txt"
+ * ```
  */
 export function pathToFileURL(filepath: string): URL {
   return new URL(_core.pathToFileUrl(filepath));
 }
 
 /**
- * Resolves a target URL `to` relative to a base URL `from`.
+ * Resolves a target URL `to` relative to a base URL `from` (equivalent to
+ * `new URL(to, from).href`).
  *
- * @param from - Base URL string.
- * @param to - Target (possibly relative) URL string.
+ * @param from - Absolute base URL string.
+ * @param to - Target (relative or absolute) URL string.
  * @returns The resolved absolute URL string.
+ * @throws {TypeError} If `from` is not a valid base URL or resolution fails.
+ *
+ * @example
+ * ```ts
+ * import { resolve } from "url";
+ *
+ * resolve("https://example.com/one/two", "three");  // "https://example.com/one/three"
+ * resolve("https://example.com/one/two", "/root");  // "https://example.com/root"
+ * ```
  */
 export function resolve(from: string, to: string): string {
   return new URL(to, from).href;
 }
 
 /**
- * Formats a {@link URL} object as its serialized string representation.
+ * Serializes a {@link URL} object to its full string representation
+ * (equivalent to `urlObject.href`).
  *
  * @param urlObject - `URL` instance to serialize.
  * @returns The serialized URL string.
+ *
+ * @example
+ * ```ts
+ * import { URL, format } from "url";
+ *
+ * const u = new URL("https://example.com/docs?v=1");
+ * format(u); // "https://example.com/docs?v=1"
+ * ```
  */
 export function format(urlObject: URL): string {
   return urlObject.href;

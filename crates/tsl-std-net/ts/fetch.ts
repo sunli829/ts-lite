@@ -34,7 +34,11 @@ import {
 export type AbortListener = () => void;
 
 /**
- * Error thrown or recorded as a signal reason when an asynchronous operation is aborted.
+ * Error thrown or recorded as an {@link AbortSignal.reason} when an asynchronous
+ * operation is cancelled.
+ *
+ * Sets `this.name = "AbortError"` (or `"TimeoutError"` when created by
+ * {@link AbortSignal.timeout}).
  */
 export class AbortError extends Error {
   /**
@@ -50,6 +54,11 @@ export class AbortError extends Error {
 
 /**
  * Signal object used to observe cancellation of an asynchronous operation such as {@link fetch}.
+ *
+ * Obtain an `AbortSignal` from an {@link AbortController}, or construct one directly using
+ * {@link AbortSignal.abort}, {@link AbortSignal.timeout}, or {@link AbortSignal.any}.
+ * Once aborted, {@link aborted} becomes `true`, {@link reason} holds the cancellation error,
+ * {@link onabort} is invoked, and all listeners registered via {@link addEventListener} run synchronously.
  */
 export class AbortSignal {
   private _aborted: boolean = false;
@@ -77,9 +86,26 @@ export class AbortSignal {
   }
 
   /**
-   * Throws the signal's abort {@link reason} if the signal has been aborted.
+   * Throws the signal's abort {@link reason} if the signal has already been aborted.
+   *
+   * Useful at checkpoints inside long-running async workflows to bail out early when
+   * cancellation was requested.
    *
    * @throws {Error} The abort {@link reason}, or a new {@link AbortError} if no custom reason was set.
+   *
+   * @example
+   * ```ts
+   * import { AbortController } from "fetch";
+   *
+   * const controller = new AbortController();
+   * controller.abort(new Error("User cancelled"));
+   *
+   * try {
+   *   controller.signal.throwIfAborted();
+   * } catch (err) {
+   *   console.log((err as Error).message); // "User cancelled"
+   * }
+   * ```
    */
   throwIfAborted(): void {
     if (this._aborted) {
@@ -88,10 +114,24 @@ export class AbortSignal {
   }
 
   /**
-   * Registers a listener to be invoked when the signal is aborted.
+   * Registers a listener to be invoked when the signal transitions to the aborted state.
    *
-   * @param type - Must be `"abort"`.
-   * @param listener - Callback to invoke on abort.
+   * Duplicate registrations of the same `listener` reference are ignored. Listeners are
+   * invoked synchronously in registration order when abort occurs.
+   *
+   * @param type - Event type; must be `"abort"`.
+   * @param listener - Callback to invoke when the signal aborts.
+   *
+   * @example
+   * ```ts
+   * import { AbortController } from "fetch";
+   *
+   * const controller = new AbortController();
+   * controller.signal.addEventListener("abort", () => {
+   *   console.log("Aborted:", controller.signal.reason?.message);
+   * });
+   * controller.abort();
+   * ```
    */
   addEventListener(type: "abort", listener: AbortListener): void {
     if (type !== "abort") return;
@@ -131,8 +171,20 @@ export class AbortSignal {
   /**
    * Returns an {@link AbortSignal} that is already in the aborted state.
    *
+   * Passing an already-aborted signal to {@link fetch} causes it to reject immediately
+   * without initiating any network I/O.
+   *
    * @param reason - Optional abort reason (defaults to a new {@link AbortError}).
    * @returns An already-aborted `AbortSignal`.
+   *
+   * @example
+   * ```ts
+   * import { AbortSignal } from "fetch";
+   *
+   * const signal = AbortSignal.abort(new Error("Cancelled before start"));
+   * console.log(signal.aborted);         // true
+   * console.log(signal.reason?.message); // "Cancelled before start"
+   * ```
    */
   static abort(reason?: Error): AbortSignal {
     const s = new AbortSignal();
@@ -142,10 +194,29 @@ export class AbortSignal {
 
   /**
    * Returns an {@link AbortSignal} that automatically aborts after `ms` milliseconds
-   * with a `"TimeoutError"`.
+   * with an {@link AbortError} whose `name` is `"TimeoutError"`.
+   *
+   * Ideal for imposing a deadline on a {@link fetch} call without manually managing an
+   * {@link AbortController} and `setTimeout`.
    *
    * @param ms - Timeout duration in milliseconds.
-   * @returns A new `AbortSignal` that aborts after the timeout expires.
+   * @returns A new `AbortSignal` that aborts once the timeout expires.
+   *
+   * @example
+   * ```ts
+   * import { fetch, AbortSignal } from "fetch";
+   *
+   * try {
+   *   const res = await fetch("https://example.com/slow", {
+   *     signal: AbortSignal.timeout(5000),
+   *   });
+   *   console.log(await res.text());
+   * } catch (err) {
+   *   if ((err as Error).name === "TimeoutError") {
+   *     console.error("Request timed out after 5s");
+   *   }
+   * }
+   * ```
    */
   static timeout(ms: number): AbortSignal {
     const s = new AbortSignal();
@@ -159,10 +230,24 @@ export class AbortSignal {
 
   /**
    * Returns a composite {@link AbortSignal} that aborts as soon as any of the
-   * input signals aborts.
+   * input signals aborts, forwarding that signal's {@link reason}.
+   *
+   * If any input signal is already aborted, the returned signal is immediately aborted
+   * with the first aborted input's reason.
    *
    * @param signals - Array of signals to monitor.
    * @returns A new `AbortSignal` linked to the first input signal that aborts.
+   *
+   * @example
+   * ```ts
+   * import { fetch, AbortController, AbortSignal } from "fetch";
+   *
+   * const userCancel = new AbortController();
+   * const combined = AbortSignal.any([userCancel.signal, AbortSignal.timeout(3000)]);
+   *
+   * const res = await fetch("https://example.com/data", { signal: combined });
+   * console.log(res.status);
+   * ```
    */
   static any(signals: AbortSignal[]): AbortSignal {
     const out = new AbortSignal();
@@ -205,9 +290,29 @@ export class AbortController {
   }
 
   /**
-   * Aborts the associated {@link signal}, notifying all registered listeners.
+   * Aborts the associated {@link signal}, setting `signal.aborted = true` and synchronously
+   * notifying {@link AbortSignal.onabort} and all `"abort"` listeners.
    *
-   * @param reason - Optional error explaining why the operation was aborted.
+   * Calling `abort()` more than once has no effect; the first abort reason is preserved.
+   *
+   * @param reason - Optional error explaining why the operation was aborted (defaults to a new {@link AbortError}).
+   *
+   * @example
+   * ```ts
+   * import { AbortController, fetch } from "fetch";
+   *
+   * const controller = new AbortController();
+   * const timer = setTimeout(() => {
+   *   controller.abort(new Error("Deadline exceeded"));
+   * }, 2000);
+   *
+   * try {
+   *   const res = await fetch("https://example.com/api", { signal: controller.signal });
+   *   console.log(res.status);
+   * } finally {
+   *   clearTimeout(timer);
+   * }
+   * ```
    */
   abort(reason?: Error): void {
     this.signal._trigger(reason);
@@ -221,6 +326,25 @@ export type HeadersInit = Headers | Record<string, string> | [string, string][];
 
 /**
  * Case-insensitive collection of HTTP request or response headers.
+ *
+ * Header names are normalized to lowercase internally. Multiple values for the same
+ * header name are preserved (so {@link getSetCookie} can return each `Set-Cookie` header
+ * individually) and joined with `", "` when retrieved via {@link get}.
+ *
+ * @example
+ * ```ts
+ * import { Headers } from "fetch";
+ *
+ * const headers = new Headers({
+ *   "Content-Type": "application/json",
+ *   "X-Request-Id": "abc-123",
+ * });
+ * headers.append("Accept", "application/json");
+ * headers.append("Accept", "text/plain");
+ *
+ * console.log(headers.get("content-type")); // "application/json"
+ * console.log(headers.get("accept"));       // "application/json, text/plain"
+ * ```
  */
 export class Headers {
   private _entries: [string, string][] = [];
@@ -251,10 +375,23 @@ export class Headers {
   }
 
   /**
-   * Appends a new value onto an existing header or adds the header if not present.
+   * Appends a new value onto an existing header, or adds the header if not present.
+   *
+   * Unlike {@link set}, existing values for `name` are preserved; {@link get} returns
+   * all values joined by `", "`.
    *
    * @param name - Header field name (normalized to lowercase).
    * @param value - Header field value.
+   *
+   * @example
+   * ```ts
+   * import { Headers } from "fetch";
+   *
+   * const h = new Headers();
+   * h.append("Cache-Control", "no-cache");
+   * h.append("Cache-Control", "no-store");
+   * console.log(h.get("cache-control")); // "no-cache, no-store"
+   * ```
    */
   append(name: string, value: string): void {
     this._entries.push([name.toLowerCase(), value]);
@@ -271,10 +408,19 @@ export class Headers {
   }
 
   /**
-   * Returns all values for a header joined by `", "`, or `null` if absent.
+   * Returns all values for a header joined by `", "`, or `null` if the header is absent.
    *
    * @param name - Header field name (case-insensitive).
    * @returns Combined header value string, or `null` if not set.
+   *
+   * @example
+   * ```ts
+   * import { Headers } from "fetch";
+   *
+   * const h = new Headers({ "Content-Type": "text/html; charset=utf-8" });
+   * console.log(h.get("content-type")); // "text/html; charset=utf-8"
+   * console.log(h.get("x-missing"));    // null
+   * ```
    */
   get(name: string): string | null {
     const lower = name.toLowerCase();
@@ -288,9 +434,22 @@ export class Headers {
   }
 
   /**
-   * Returns all individual `Set-Cookie` header values without joining them.
+   * Returns all individual `Set-Cookie` header values as separate strings without joining them.
    *
-   * @returns Array of `Set-Cookie` header value strings.
+   * Because cookie `Expires` attributes can contain commas, `Set-Cookie` values cannot be
+   * safely split from the comma-joined string returned by {@link get}.
+   *
+   * @returns Array of `Set-Cookie` header value strings (empty array if none present).
+   *
+   * @example
+   * ```ts
+   * import { Headers } from "fetch";
+   *
+   * const h = new Headers();
+   * h.append("Set-Cookie", "session=xyz; HttpOnly");
+   * h.append("Set-Cookie", "theme=dark; Path=/");
+   * console.log(h.getSetCookie()); // ["session=xyz; HttpOnly", "theme=dark; Path=/"]
+   * ```
    */
   getSetCookie(): string[] {
     const out: string[] = [];
@@ -317,10 +476,21 @@ export class Headers {
   }
 
   /**
-   * Replaces any existing values for `name` with a single `value`, or appends it if absent.
+   * Replaces all existing values for `name` with a single `value`, or appends it if absent.
+   *
+   * When replacing an existing header, its original position in the header list is preserved.
    *
    * @param name - Header field name (case-insensitive).
    * @param value - New header field value.
+   *
+   * @example
+   * ```ts
+   * import { Headers } from "fetch";
+   *
+   * const h = new Headers({ Authorization: "Bearer old" });
+   * h.set("authorization", "Bearer new");
+   * console.log(h.get("Authorization")); // "Bearer new"
+   * ```
    */
   set(name: string, value: string): void {
     const lower = name.toLowerCase();
@@ -386,9 +556,19 @@ export class Headers {
   }
 
   /**
-   * Invokes `cb` once for each unique header entry.
+   * Invokes `cb` once for each unique header entry in insertion order, with combined values.
    *
    * @param cb - Callback receiving `(value, key, parent)`.
+   *
+   * @example
+   * ```ts
+   * import { Headers } from "fetch";
+   *
+   * const h = new Headers({ "Content-Type": "application/json", "X-Api-Version": "2" });
+   * h.forEach((value, key) => {
+   *   console.log(`${key}: ${value}`);
+   * });
+   * ```
    */
   forEach(cb: (value: string, key: string, parent: Headers) => void): void {
     for (const pair of this.entries()) {
@@ -490,8 +670,25 @@ export class Request {
   /**
    * Creates a new `Request` from a URL string, {@link URL}, or existing `Request`.
    *
+   * When `input` is an existing `Request`, its URL, method, headers, body, signal, redirect
+   * mode, and TLS settings are copied and selectively overridden by any fields provided in `init`.
+   * Defaults to `method: "GET"`, `redirect: "follow"`, and `rejectUnauthorized: true`.
+   *
    * @param input - Request URL or template `Request` to clone from.
    * @param init - Optional overrides for method, headers, body, signal, redirect, or TLS settings.
+   *
+   * @example
+   * ```ts
+   * import { Request, fetch } from "fetch";
+   *
+   * const req = new Request("https://api.example.com/users", {
+   *   method: "POST",
+   *   headers: { "content-type": "application/json" },
+   *   body: JSON.stringify({ name: "Ada" }),
+   * });
+   * const res = await fetch(req);
+   * console.log(res.status);
+   * ```
    */
   constructor(input: string | URL | Request, init?: RequestInit) {
     this.url =
@@ -561,19 +758,51 @@ export class Request {
   /**
    * Consumes the request body and parses it as JSON.
    *
+   * Marks {@link bodyUsed} as `true`; calling any body reader method a second time throws
+   * a `TypeError`. Use {@link clone} first if you need to read the body more than once.
+   *
    * @template T - Expected parsed JSON value type.
    * @returns A promise resolving to the parsed JSON value.
    * @throws {TypeError} If the body has already been consumed.
+   * @throws {SyntaxError} If the body is not valid JSON.
+   *
+   * @example
+   * ```ts
+   * import { Request } from "fetch";
+   *
+   * const req = new Request("https://example.com/api", {
+   *   method: "POST",
+   *   body: JSON.stringify({ count: 3 }),
+   * });
+   * const payload = await req.json<{ count: number }>();
+   * console.log(payload.count); // 3
+   * ```
    */
   json<T = any>(): Promise<T> {
     return this.text().then((s) => JSON.parse<T>(s));
   }
 
   /**
-   * Creates a deep copy of this request with an unconsumed copy of its body.
+   * Creates a deep copy of this request with an independent, unconsumed copy of its body.
+   *
+   * Useful when inspecting a request's body while still sending it with {@link fetch}, or
+   * when retrying the same request.
    *
    * @returns A cloned `Request` instance.
    * @throws {TypeError} If the request body has already been consumed.
+   *
+   * @example
+   * ```ts
+   * import { Request, fetch } from "fetch";
+   *
+   * const req = new Request("https://example.com/items", {
+   *   method: "POST",
+   *   body: JSON.stringify({ id: 1 }),
+   * });
+   * const copy = req.clone();
+   * console.log("Sending:", await copy.text());
+   * const res = await fetch(req);
+   * ```
    */
   clone(): Request {
     if (this._bodyUsed) {
@@ -610,10 +839,25 @@ export class Response {
   /**
    * Creates a new `Response`.
    *
-   * @param body - Optional response body payload.
+   * Defaults to `status: 200`, `statusText: ""`, and empty headers/body. The {@link ok}
+   * property is computed as `status >= 200 && status < 300`.
+   *
+   * @param body - Optional response body payload (`string`, `Buffer`, or `u8[]`).
    * @param init - Optional status code, status text, and headers.
    * @param url - Optional response URL string.
    * @param redirected - Whether this response resulted from a redirect.
+   *
+   * @example
+   * ```ts
+   * import { Response } from "fetch";
+   *
+   * const res = new Response("Not Found", {
+   *   status: 404,
+   *   statusText: "Not Found",
+   *   headers: { "content-type": "text/plain" },
+   * });
+   * console.log(res.ok, res.status, await res.text()); // false 404 "Not Found"
+   * ```
    */
   constructor(
     body?: BodyInit,
@@ -651,18 +895,41 @@ export class Response {
   /**
    * Consumes the response body and resolves with its raw bytes as a {@link Buffer}.
    *
+   * Marks {@link bodyUsed} as `true`.
+   *
    * @returns A promise resolving to the body `Buffer`.
    * @throws {TypeError} If the body has already been consumed.
+   *
+   * @example
+   * ```ts
+   * import { fetch } from "fetch";
+   *
+   * const res = await fetch("https://example.com/logo.png");
+   * const buf = await res.bytes();
+   * console.log(`Downloaded ${buf.length} bytes`);
+   * ```
    */
   async bytes(): Promise<Buffer> {
     return Buffer.fromBytes(this._consume());
   }
 
   /**
-   * Consumes the response body and resolves with its raw bytes as a {@link Buffer}.
+   * Consumes the response body and resolves with its raw binary bytes as a {@link Buffer}.
+   *
+   * In ts-lite, `arrayBuffer()` returns a {@link Buffer} containing the response bytes and
+   * marks {@link bodyUsed} as `true`.
    *
    * @returns A promise resolving to the body `Buffer`.
    * @throws {TypeError} If the body has already been consumed.
+   *
+   * @example
+   * ```ts
+   * import { fetch } from "fetch";
+   *
+   * const res = await fetch("https://example.com/archive.bin");
+   * const data = await res.arrayBuffer();
+   * console.log("Byte length:", data.length);
+   * ```
    */
   async arrayBuffer(): Promise<Buffer> {
     return Buffer.fromBytes(this._consume());
@@ -671,29 +938,78 @@ export class Response {
   /**
    * Consumes the response body and resolves with its UTF-8 decoded text.
    *
-   * @returns A promise resolving to the body string.
+   * Marks {@link bodyUsed} as `true`; call {@link clone} first if the body must be read
+   * more than once.
+   *
+   * @returns A promise resolving to the UTF-8 decoded body string.
    * @throws {TypeError} If the body has already been consumed.
+   *
+   * @example
+   * ```ts
+   * import { fetch } from "fetch";
+   *
+   * const res = await fetch("https://example.com/robots.txt");
+   * if (res.ok) {
+   *   const text = await res.text();
+   *   console.log(text);
+   * }
+   * ```
    */
   async text(): Promise<string> {
     return Buffer.fromBytes(this._consume()).toString("utf8");
   }
 
   /**
-   * Consumes the response body and parses it as JSON.
+   * Consumes the response body, decodes it as UTF-8, and parses it as JSON.
+   *
+   * Marks {@link bodyUsed} as `true`. Check `res.ok` before calling `json()` if non-2xx
+   * responses may return plain-text or HTML error pages.
    *
    * @template T - Expected parsed JSON value type.
    * @returns A promise resolving to the parsed JSON value.
    * @throws {TypeError} If the body has already been consumed.
+   * @throws {SyntaxError} If the response body is not valid JSON.
+   *
+   * @example
+   * ```ts
+   * import { fetch } from "fetch";
+   *
+   * interface User {
+   *   id: number;
+   *   name: string;
+   * }
+   *
+   * const res = await fetch("https://api.example.com/users/1");
+   * if (!res.ok) {
+   *   throw new Error(`HTTP ${res.status}`);
+   * }
+   * const user = await res.json<User>();
+   * console.log(user.id, user.name);
+   * ```
    */
   json<T = any>(): Promise<T> {
     return this.text().then((s) => JSON.parse<T>(s));
   }
 
   /**
-   * Creates a copy of this response with an unconsumed copy of its body.
+   * Creates a copy of this response with an independent, unconsumed copy of its body.
+   *
+   * Must be called before reading the body with {@link text}, {@link json}, {@link bytes},
+   * or {@link arrayBuffer}.
    *
    * @returns A cloned `Response` instance.
    * @throws {TypeError} If the response body has already been consumed.
+   *
+   * @example
+   * ```ts
+   * import { fetch } from "fetch";
+   *
+   * const res = await fetch("https://api.example.com/status");
+   * const raw = res.clone();
+   * console.log("Raw body:", await raw.text());
+   * const parsed = await res.json();
+   * console.log("Parsed:", parsed);
+   * ```
    */
   clone(): Response {
     if (this._bodyUsed) {
@@ -708,13 +1024,23 @@ export class Response {
   }
 
   /**
-   * Creates a JSON {@link Response} by serializing `data` and setting `content-type: application/json`
-   * if not already present.
+   * Creates a JSON {@link Response} by serializing `data` with `JSON.stringify` and setting
+   * `content-type: application/json` if not already specified in `init.headers`.
+   *
+   * Defaults to status `200` and statusText `"OK"`.
    *
    * @template T - Type of the value to serialize.
    * @param data - Value to serialize with `JSON.stringify`.
    * @param init - Optional status code, status text, and headers.
    * @returns A new `Response` containing the JSON payload.
+   *
+   * @example
+   * ```ts
+   * import { Response } from "fetch";
+   *
+   * const res = Response.json({ created: true, id: 42 }, { status: 201 });
+   * console.log(res.status, res.headers.get("content-type")); // 201 "application/json"
+   * ```
    */
   static json<T>(data: T, init?: ResponseInit): Response {
     const headers = new Headers(init?.headers);
@@ -729,11 +1055,19 @@ export class Response {
   }
 
   /**
-   * Creates a redirect {@link Response} with a `Location` header pointing to `url`.
+   * Creates a redirect {@link Response} with an empty body and a `location` header pointing to `url`.
    *
-   * @param url - Destination URL for the `Location` header.
+   * @param url - Destination URL for the `location` header.
    * @param status - HTTP redirect status code (defaults to `302`).
    * @returns A new redirect `Response`.
+   *
+   * @example
+   * ```ts
+   * import { Response } from "fetch";
+   *
+   * const res = Response.redirect("https://example.com/login", 307);
+   * console.log(res.status, res.headers.get("location")); // 307 "https://example.com/login"
+   * ```
    */
   static redirect(url: string, status: number = 302): Response {
     const headers = new Headers();
@@ -781,25 +1115,58 @@ function unpackFetchResponse(packed: u8[]): Response {
 /**
  * Sends an asynchronous HTTP or HTTPS request and resolves with a {@link Response}.
  *
- * Supports cancellation via {@link RequestInit.signal}, redirect policies, custom
- * headers and bodies, and custom TLS CA certificates.
+ * Like the standard Web Fetch API, `fetch` only rejects on network failures, TLS errors,
+ * redirect errors (when `redirect: "error"`), or cancellation via {@link RequestInit.signal};
+ * HTTP error status codes such as `404` or `500` resolve normally with `res.ok === false`.
+ *
+ * Defaults: `method` is `"GET"`, `redirect` is `"follow"`, and `rejectUnauthorized` is `true`.
+ * Pass a custom PEM bundle via `init.ca` to trust private CAs, or an {@link AbortSignal}
+ * (from {@link AbortController} or {@link AbortSignal.timeout}) via `init.signal` to cancel
+ * in-flight requests.
  *
  * @param input - Request URL string, {@link URL}, or {@link Request} object.
  * @param init - Optional request settings overriding defaults or `input`.
  * @returns A promise resolving to the received {@link Response}.
  * @throws {AbortError} If the associated {@link AbortSignal} is aborted before or during the request.
- * @throws {Error} If a network, TLS, or redirect error occurs.
+ * @throws {Error} If a network, DNS, TLS, or redirect error occurs.
  *
  * @example
  * ```ts
+ * // GET request with JSON decoding
  * import { fetch } from "fetch";
  *
- * const res = await fetch("https://example.com/items", {
- *   method: "POST",
- *   headers: { "content-type": "application/json" },
- *   body: JSON.stringify({ name: "widget" }),
+ * const res = await fetch("https://api.example.com/status", {
+ *   headers: { accept: "application/json" },
  * });
- * console.log(res.status, await res.text());
+ * if (!res.ok) {
+ *   throw new Error(`Request failed: ${res.status} ${res.statusText}`);
+ * }
+ * const data = await res.json();
+ * console.log(data);
+ * ```
+ *
+ * @example
+ * ```ts
+ * // POST JSON with custom headers and AbortController timeout
+ * import { fetch, AbortController } from "fetch";
+ *
+ * const controller = new AbortController();
+ * const timer = setTimeout(() => controller.abort(), 5000);
+ *
+ * try {
+ *   const res = await fetch("https://api.example.com/items", {
+ *     method: "POST",
+ *     headers: {
+ *       "content-type": "application/json",
+ *       authorization: "Bearer secret-token",
+ *     },
+ *     body: JSON.stringify({ name: "widget", qty: 2 }),
+ *     signal: controller.signal,
+ *   });
+ *   console.log(res.status, await res.json());
+ * } finally {
+ *   clearTimeout(timer);
+ * }
  * ```
  */
 export async function fetch(

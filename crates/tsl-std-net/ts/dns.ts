@@ -216,16 +216,25 @@ export async function _reverseAsync(ip: string): Promise<string[]> {
 /**
  * Resolves a hostname into the first matching IPv4 or IPv6 address using the OS resolver.
  *
- * @param hostname - Hostname to look up.
- * @param optionsOrCb - IP family (`4` or `6`), {@link LookupOptions}, or the completion callback.
+ * Consults the operating system's name resolution facilities (including `/etc/hosts` and
+ * system DNS configuration), matching Node.js `dns.lookup`. Pass `4` or `6` (or
+ * `{ family: 4 }` / `{ family: 6 }`) to restrict the IP family, or omit/pass `0` for either.
+ * On error, the callback is invoked with `(err, "", 0)`.
+ *
+ * @param hostname - Hostname to look up (e.g. `"localhost"` or `"example.com"`).
+ * @param optionsOrCb - IP family (`4`, `6`, or `0`), {@link LookupOptions}, or the completion callback.
  * @param maybeCb - Completion callback when options are provided as the second argument.
  *
  * @example
  * ```ts
  * import { lookup } from "dns";
  *
- * lookup("example.com", 4, (err, address, family) => {
- *   if (!err) console.log(`${address} (IPv${family})`);
+ * lookup("example.com", { family: 4 }, (err, address, family) => {
+ *   if (err) {
+ *     console.error("Lookup failed:", err.message);
+ *     return;
+ *   }
+ *   console.log(`Resolved ${address} (IPv${family})`);
  * });
  * ```
  */
@@ -255,11 +264,30 @@ export function lookup(
 }
 
 /**
- * Resolves DNS records for `hostname` of the specified resource record type.
+ * Resolves DNS resource records for `hostname` directly via DNS protocol queries.
+ *
+ * Unlike {@link lookup}, `resolve` queries DNS servers directly rather than using `/etc/hosts`.
+ * The shape of the result passed to the callback depends on `rrtype` (for example, `string[]`
+ * for `"A"`/`"AAAA"`/`"CNAME"`/`"NS"`/`"PTR"`, {@link MxRecord}`[]` for `"MX"`, `string[][]`
+ * for `"TXT"`, {@link SrvRecord}`[]` for `"SRV"`, {@link SoaRecord} for `"SOA"`, and
+ * {@link CaaRecord}`[]` for `"CAA"`). Defaults to `"A"` when `rrtype` is omitted.
  *
  * @param hostname - Domain name to query.
  * @param rrtypeOrCb - Resource record type (e.g. `"A"`, `"AAAA"`, `"MX"`, `"TXT"`, `"SRV"`, `"CNAME"`, `"NS"`, `"PTR"`, `"SOA"`, `"CAA"`), defaulting to `"A"`, or the completion callback.
  * @param maybeCb - Completion callback when `rrtype` is provided as the second argument.
+ *
+ * @example
+ * ```ts
+ * import { resolve } from "dns";
+ *
+ * resolve("example.com", "MX", (err, records) => {
+ *   if (err) {
+ *     console.error("DNS resolve error:", err.message);
+ *     return;
+ *   }
+ *   console.log(records);
+ * });
+ * ```
  */
 export function resolve(
   hostname: string,
@@ -286,10 +314,22 @@ export function resolve(
 }
 
 /**
- * Resolves IPv4 (`A`) records for `hostname`.
+ * Resolves IPv4 (`A`) DNS records for `hostname`.
+ *
+ * Queries DNS servers directly (bypassing `/etc/hosts`). On failure, invokes `cb` with
+ * `(err, [])`.
  *
  * @param hostname - Domain name to query.
  * @param cb - Callback receiving `(err, addresses)`.
+ *
+ * @example
+ * ```ts
+ * import { resolve4 } from "dns";
+ *
+ * resolve4("example.com", (err, addresses) => {
+ *   if (!err) console.log("IPv4 addresses:", addresses);
+ * });
+ * ```
  */
 export function resolve4(hostname: string, cb: DnsResultCallback<string[]>): void {
   _resolve4Async(hostname)
@@ -303,10 +343,21 @@ export function resolve4(hostname: string, cb: DnsResultCallback<string[]>): voi
 }
 
 /**
- * Resolves IPv6 (`AAAA`) records for `hostname`.
+ * Resolves IPv6 (`AAAA`) DNS records for `hostname`.
+ *
+ * Queries DNS servers directly. On failure, invokes `cb` with `(err, [])`.
  *
  * @param hostname - Domain name to query.
  * @param cb - Callback receiving `(err, addresses)`.
+ *
+ * @example
+ * ```ts
+ * import { resolve6 } from "dns";
+ *
+ * resolve6("example.com", (err, addresses) => {
+ *   if (!err) console.log("IPv6 addresses:", addresses);
+ * });
+ * ```
  */
 export function resolve6(hostname: string, cb: DnsResultCallback<string[]>): void {
   _resolve6Async(hostname)
@@ -322,8 +373,23 @@ export function resolve6(hostname: string, cb: DnsResultCallback<string[]>): voi
 /**
  * Resolves mail exchange (`MX`) records for `hostname`.
  *
+ * Each {@link MxRecord} provides the mail server `exchange` hostname and numeric `priority`
+ * (lower values indicate higher preference). On failure, invokes `cb` with `(err, [])`.
+ *
  * @param hostname - Domain name to query.
  * @param cb - Callback receiving `(err, records)`.
+ *
+ * @example
+ * ```ts
+ * import { resolveMx } from "dns";
+ *
+ * resolveMx("example.com", (err, records) => {
+ *   if (err) return;
+ *   for (const r of records) {
+ *     console.log(`priority=${r.priority} exchange=${r.exchange}`);
+ *   }
+ * });
+ * ```
  */
 export function resolveMx(hostname: string, cb: DnsResultCallback<MxRecord[]>): void {
   _resolveMxAsync(hostname)
@@ -339,10 +405,24 @@ export function resolveMx(hostname: string, cb: DnsResultCallback<MxRecord[]>): 
 /**
  * Resolves text (`TXT`) records for `hostname`.
  *
- * Each TXT record is represented as an array of character-string chunks.
+ * Each TXT record is returned as an array of character-string chunks (`string[]`); join a
+ * record's chunks with `chunks.join("")` to reconstruct long values such as SPF or DKIM strings.
+ * On failure, invokes `cb` with `(err, [])`.
  *
  * @param hostname - Domain name to query.
  * @param cb - Callback receiving `(err, records)`.
+ *
+ * @example
+ * ```ts
+ * import { resolveTxt } from "dns";
+ *
+ * resolveTxt("example.com", (err, records) => {
+ *   if (err) return;
+ *   for (const chunks of records) {
+ *     console.log(chunks.join(""));
+ *   }
+ * });
+ * ```
  */
 export function resolveTxt(hostname: string, cb: DnsResultCallback<string[][]>): void {
   _resolveTxtAsync(hostname)
@@ -358,8 +438,23 @@ export function resolveTxt(hostname: string, cb: DnsResultCallback<string[][]>):
 /**
  * Resolves service (`SRV`) records for `hostname`.
  *
- * @param hostname - Service domain name to query (e.g. `"_http._tcp.example.com"`).
+ * Each {@link SrvRecord} includes the target `name`, `port`, `priority`, and `weight`.
+ * On failure, invokes `cb` with `(err, [])`.
+ *
+ * @param hostname - Service domain name to query (e.g. `"_xmpp-client._tcp.example.com"`).
  * @param cb - Callback receiving `(err, records)`.
+ *
+ * @example
+ * ```ts
+ * import { resolveSrv } from "dns";
+ *
+ * resolveSrv("_http._tcp.example.com", (err, records) => {
+ *   if (err) return;
+ *   for (const r of records) {
+ *     console.log(`${r.name}:${r.port} (prio=${r.priority}, weight=${r.weight})`);
+ *   }
+ * });
+ * ```
  */
 export function resolveSrv(hostname: string, cb: DnsResultCallback<SrvRecord[]>): void {
   _resolveSrvAsync(hostname)
@@ -373,10 +468,21 @@ export function resolveSrv(hostname: string, cb: DnsResultCallback<SrvRecord[]>)
 }
 
 /**
- * Resolves canonical name (`CNAME`) records for `hostname`.
+ * Resolves canonical name (`CNAME`) alias records for `hostname`.
+ *
+ * On failure, invokes `cb` with `(err, [])`.
  *
  * @param hostname - Domain name to query.
  * @param cb - Callback receiving `(err, addresses)`.
+ *
+ * @example
+ * ```ts
+ * import { resolveCname } from "dns";
+ *
+ * resolveCname("www.example.com", (err, targets) => {
+ *   if (!err) console.log("CNAME targets:", targets);
+ * });
+ * ```
  */
 export function resolveCname(hostname: string, cb: DnsResultCallback<string[]>): void {
   _resolveStringListAsync(hostname, "CNAME")
@@ -390,10 +496,21 @@ export function resolveCname(hostname: string, cb: DnsResultCallback<string[]>):
 }
 
 /**
- * Resolves name server (`NS`) records for `hostname`.
+ * Resolves authoritative name server (`NS`) records for `hostname`.
+ *
+ * On failure, invokes `cb` with `(err, [])`.
  *
  * @param hostname - Domain name to query.
  * @param cb - Callback receiving `(err, addresses)`.
+ *
+ * @example
+ * ```ts
+ * import { resolveNs } from "dns";
+ *
+ * resolveNs("example.com", (err, nameservers) => {
+ *   if (!err) console.log("Nameservers:", nameservers);
+ * });
+ * ```
  */
 export function resolveNs(hostname: string, cb: DnsResultCallback<string[]>): void {
   _resolveStringListAsync(hostname, "NS")
@@ -409,8 +526,21 @@ export function resolveNs(hostname: string, cb: DnsResultCallback<string[]>): vo
 /**
  * Resolves pointer (`PTR`) records for `hostname`.
  *
+ * Typically queried against reverse-DNS zone names (such as `"1.0.0.127.in-addr.arpa"`);
+ * prefer {@link reverse} when starting from a raw IP address. On failure, invokes `cb` with
+ * `(err, [])`.
+ *
  * @param hostname - Domain name to query.
  * @param cb - Callback receiving `(err, records)`.
+ *
+ * @example
+ * ```ts
+ * import { resolvePtr } from "dns";
+ *
+ * resolvePtr("8.8.8.8.in-addr.arpa", (err, records) => {
+ *   if (!err) console.log("PTR records:", records);
+ * });
+ * ```
  */
 export function resolvePtr(hostname: string, cb: DnsResultCallback<string[]>): void {
   _resolveStringListAsync(hostname, "PTR")
@@ -426,8 +556,23 @@ export function resolvePtr(hostname: string, cb: DnsResultCallback<string[]>): v
 /**
  * Resolves the Start of Authority (`SOA`) record for `hostname`.
  *
+ * Returns a single {@link SoaRecord} describing the primary nameserver (`nsname`),
+ * zone contact (`hostmaster`), `serial`, and timing parameters (`refresh`, `retry`,
+ * `expire`, `minttl`). On failure, invokes `cb` with `(err, null)`.
+ *
  * @param hostname - Domain name to query.
  * @param cb - Callback receiving `(err, record)` (`null` on error).
+ *
+ * @example
+ * ```ts
+ * import { resolveSoa } from "dns";
+ *
+ * resolveSoa("example.com", (err, soa) => {
+ *   if (!err && soa !== null) {
+ *     console.log(`Primary NS: ${soa.nsname}, serial: ${soa.serial}`);
+ *   }
+ * });
+ * ```
  */
 export function resolveSoa(hostname: string, cb: DnsResultCallback<SoaRecord | null>): void {
   _resolveSoaAsync(hostname)
@@ -442,8 +587,24 @@ export function resolveSoa(hostname: string, cb: DnsResultCallback<SoaRecord | n
 /**
  * Resolves Certification Authority Authorization (`CAA`) records for `hostname`.
  *
+ * Each {@link CaaRecord} specifies which certificate authorities are permitted to issue
+ * certificates for the domain via `tag` (such as `"issue"`, `"issuewild"`, or `"iodef"`),
+ * `value`, and `critical`. On failure, invokes `cb` with `(err, [])`.
+ *
  * @param hostname - Domain name to query.
  * @param cb - Callback receiving `(err, records)`.
+ *
+ * @example
+ * ```ts
+ * import { resolveCaa } from "dns";
+ *
+ * resolveCaa("example.com", (err, records) => {
+ *   if (err) return;
+ *   for (const r of records) {
+ *     console.log(`${r.tag}=${r.value} (critical=${r.critical})`);
+ *   }
+ * });
+ * ```
  */
 export function resolveCaa(hostname: string, cb: DnsResultCallback<CaaRecord[]>): void {
   _resolveCaaAsync(hostname)
@@ -457,10 +618,21 @@ export function resolveCaa(hostname: string, cb: DnsResultCallback<CaaRecord[]>)
 }
 
 /**
- * Performs a reverse DNS query mapping an IPv4 or IPv6 address to hostnames.
+ * Performs a reverse DNS (`PTR`) query mapping an IPv4 or IPv6 address to hostnames.
  *
- * @param ip - IP address to resolve in reverse.
+ * On failure (for example, if no PTR record exists for `ip`), invokes `cb` with `(err, [])`.
+ *
+ * @param ip - IPv4 or IPv6 address literal to resolve in reverse.
  * @param cb - Callback receiving `(err, hostnames)`.
+ *
+ * @example
+ * ```ts
+ * import { reverse } from "dns";
+ *
+ * reverse("8.8.8.8", (err, hostnames) => {
+ *   if (!err) console.log("Hostnames:", hostnames);
+ * });
+ * ```
  */
 export function reverse(ip: string, cb: DnsResultCallback<string[]>): void {
   _reverseAsync(ip)
@@ -477,24 +649,53 @@ export function reverse(ip: string, cb: DnsResultCallback<string[]>): void {
  * Promise-based DNS lookup and resolution interface.
  *
  * Exposed as {@link promises} from `dns` and as the default export of `dns/promises`.
+ * All methods reject with an `Error` if the DNS query fails or no matching records exist.
+ *
+ * @example
+ * ```ts
+ * import { promises as dns } from "dns";
+ *
+ * const { address, family } = await dns.lookup("localhost");
+ * console.log(`localhost -> ${address} (IPv${family})`);
+ * ```
  */
 export class DnsPromises {
   /**
-   * Resolves a hostname into the first matching IPv4 or IPv6 address.
+   * Resolves a hostname into the first matching IPv4 or IPv6 address using the OS resolver.
    *
    * @param hostname - Hostname to look up.
-   * @param options - Optional IP family (`4` or `6`) or {@link LookupOptions}.
+   * @param options - Optional IP family (`4`, `6`, or `0`) or {@link LookupOptions}.
    * @returns A promise resolving to the matched {@link LookupAddress}.
+   * @throws {Error} If the hostname cannot be resolved.
+   *
+   * @example
+   * ```ts
+   * import { promises as dns } from "dns";
+   *
+   * const res = await dns.lookup("example.com", { family: 4 });
+   * console.log(res.address, res.family);
+   * ```
    */
   lookup(hostname: string, options?: number | LookupOptions): Promise<LookupAddress> {
     return _lookupOneAsync(hostname, options);
   }
   /**
-   * Resolves a hostname into all matching IP addresses.
+   * Resolves a hostname into all matching IP addresses using the OS resolver.
    *
    * @param hostname - Hostname to look up.
    * @param family - Optional IP family filter (`4`, `6`, or `0` for any).
    * @returns A promise resolving to an array of {@link LookupAddress} entries.
+   * @throws {Error} If the hostname cannot be resolved.
+   *
+   * @example
+   * ```ts
+   * import { promises as dns } from "dns";
+   *
+   * const addrs = await dns.lookupAll("localhost");
+   * for (const a of addrs) {
+   *   console.log(`${a.address} (IPv${a.family})`);
+   * }
+   * ```
    */
   lookupAll(hostname: string, family?: number): Promise<LookupAddress[]> {
     return _lookupAllAsync(hostname, family);
@@ -505,6 +706,15 @@ export class DnsPromises {
    * @param hostname - Domain name to query.
    * @param rrtype - Resource record type (defaults to `"A"`).
    * @returns A promise resolving to the parsed record payload.
+   * @throws {Error} If the DNS query fails or no records of `rrtype` exist.
+   *
+   * @example
+   * ```ts
+   * import { promises as dns } from "dns";
+   *
+   * const records = await dns.resolve("example.com", "A");
+   * console.log(records);
+   * ```
    */
   resolve(hostname: string, rrtype?: string): Promise<any> {
     return _resolveAsync(hostname, rrtype);
@@ -514,6 +724,7 @@ export class DnsPromises {
    *
    * @param hostname - Domain name to query.
    * @returns A promise resolving to an array of IPv4 address strings.
+   * @throws {Error} If resolution fails or no `A` records exist.
    */
   resolve4(hostname: string): Promise<string[]> {
     return _resolve4Async(hostname);
@@ -523,6 +734,7 @@ export class DnsPromises {
    *
    * @param hostname - Domain name to query.
    * @returns A promise resolving to an array of IPv6 address strings.
+   * @throws {Error} If resolution fails or no `AAAA` records exist.
    */
   resolve6(hostname: string): Promise<string[]> {
     return _resolve6Async(hostname);
@@ -532,6 +744,7 @@ export class DnsPromises {
    *
    * @param hostname - Domain name to query.
    * @returns A promise resolving to an array of {@link MxRecord} objects.
+   * @throws {Error} If resolution fails or no `MX` records exist.
    */
   resolveMx(hostname: string): Promise<MxRecord[]> {
     return _resolveMxAsync(hostname);
@@ -541,6 +754,7 @@ export class DnsPromises {
    *
    * @param hostname - Domain name to query.
    * @returns A promise resolving to an array of TXT record chunk arrays.
+   * @throws {Error} If resolution fails or no `TXT` records exist.
    */
   resolveTxt(hostname: string): Promise<string[][]> {
     return _resolveTxtAsync(hostname);
@@ -550,6 +764,7 @@ export class DnsPromises {
    *
    * @param hostname - Service domain name to query.
    * @returns A promise resolving to an array of {@link SrvRecord} objects.
+   * @throws {Error} If resolution fails or no `SRV` records exist.
    */
   resolveSrv(hostname: string): Promise<SrvRecord[]> {
     return _resolveSrvAsync(hostname);
@@ -559,6 +774,7 @@ export class DnsPromises {
    *
    * @param hostname - Domain name to query.
    * @returns A promise resolving to an array of CNAME target hostnames.
+   * @throws {Error} If resolution fails or no `CNAME` records exist.
    */
   resolveCname(hostname: string): Promise<string[]> {
     return _resolveStringListAsync(hostname, "CNAME");
@@ -568,6 +784,7 @@ export class DnsPromises {
    *
    * @param hostname - Domain name to query.
    * @returns A promise resolving to an array of nameserver hostnames.
+   * @throws {Error} If resolution fails or no `NS` records exist.
    */
   resolveNs(hostname: string): Promise<string[]> {
     return _resolveStringListAsync(hostname, "NS");
@@ -577,6 +794,7 @@ export class DnsPromises {
    *
    * @param hostname - Domain name to query.
    * @returns A promise resolving to an array of pointer targets.
+   * @throws {Error} If resolution fails or no `PTR` records exist.
    */
   resolvePtr(hostname: string): Promise<string[]> {
     return _resolveStringListAsync(hostname, "PTR");
@@ -586,6 +804,7 @@ export class DnsPromises {
    *
    * @param hostname - Domain name to query.
    * @returns A promise resolving to the zone's {@link SoaRecord}.
+   * @throws {Error} If resolution fails or no `SOA` record exists.
    */
   resolveSoa(hostname: string): Promise<SoaRecord> {
     return _resolveSoaAsync(hostname);
@@ -595,6 +814,7 @@ export class DnsPromises {
    *
    * @param hostname - Domain name to query.
    * @returns A promise resolving to an array of {@link CaaRecord} objects.
+   * @throws {Error} If resolution fails or no `CAA` records exist.
    */
   resolveCaa(hostname: string): Promise<CaaRecord[]> {
     return _resolveCaaAsync(hostname);
@@ -604,6 +824,15 @@ export class DnsPromises {
    *
    * @param ip - IP address to resolve in reverse.
    * @returns A promise resolving to an array of associated hostnames.
+   * @throws {Error} If reverse lookup fails or no PTR record exists.
+   *
+   * @example
+   * ```ts
+   * import { promises as dns } from "dns";
+   *
+   * const hosts = await dns.reverse("8.8.8.8");
+   * console.log(hosts);
+   * ```
    */
   reverse(ip: string): Promise<string[]> {
     return _reverseAsync(ip);

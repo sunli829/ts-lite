@@ -54,7 +54,10 @@ export class PerformanceEntry {
 }
 
 /**
- * Provides high-resolution monotonic timestamps and user-timing marks/measures.
+ * Provides high-resolution monotonic timestamps and User Timing API marks and measures.
+ *
+ * Most callers should use the shared {@link performance} singleton rather than
+ * constructing a new `Performance` instance directly.
  */
 export class Performance {
   /** Unix epoch timestamp (in milliseconds) corresponding to the start of the process timeline. */
@@ -65,7 +68,20 @@ export class Performance {
    * Returns the current high-resolution monotonic timestamp in milliseconds
    * elapsed since {@link timeOrigin}.
    *
-   * @returns Milliseconds elapsed since process start.
+   * Unlike `Date.now()`, the returned clock is monotonic and unaffected by
+   * wall-clock adjustments, making it suitable for benchmarking and elapsed-time
+   * calculations with sub-millisecond precision.
+   *
+   * @returns Monotonic milliseconds elapsed since process start.
+   * @example
+   * ```ts
+   * import { performance } from "perf_hooks";
+   *
+   * const t0 = performance.now();
+   * // ... work ...
+   * const elapsedMs = performance.now() - t0;
+   * console.log(`Elapsed: ${elapsedMs.toFixed(3)} ms`);
+   * ```
    */
   now(): number {
     return _proc.perfNow();
@@ -74,8 +90,20 @@ export class Performance {
   /**
    * Records a named timestamp (`"mark"`) in the performance timeline.
    *
+   * The created {@link PerformanceEntry} has `entryType: "mark"`, `startTime` set
+   * to the current {@link now} value, and `duration: 0`. Multiple marks may share
+   * the same name; {@link measure} resolves the most recently recorded mark with
+   * that name.
+   *
    * @param name - Identifier for the mark.
    * @returns The newly created mark {@link PerformanceEntry}.
+   * @example
+   * ```ts
+   * import { performance } from "perf_hooks";
+   *
+   * const m = performance.mark("parse:start");
+   * console.log(m.name, m.startTime);
+   * ```
    */
   mark(name: string): PerformanceEntry {
     const entry = new PerformanceEntry(name, "mark", this.now(), 0);
@@ -86,16 +114,24 @@ export class Performance {
   /**
    * Records a named duration (`"measure"`) between two marks or timestamps.
    *
-   * @param name - Identifier for the measure.
-   * @param startMark - Optional name of the starting mark (defaults to time `0`).
+   * When `startMark` is omitted, measurement starts at `0` (i.e. {@link timeOrigin}).
+   * When `endMark` is omitted, measurement ends at the current {@link now} timestamp.
+   * If multiple marks share a name, the most recently recorded mark is used.
+   *
+   * @param name - Identifier for the measure entry.
+   * @param startMark - Optional name of the starting mark (defaults to `0`).
    * @param endMark - Optional name of the ending mark (defaults to {@link now}).
-   * @returns The newly created measure {@link PerformanceEntry}.
-   * @throws {Error} If `startMark` or `endMark` is specified but has not been set.
+   * @returns The newly created measure {@link PerformanceEntry} with `duration = end - start`.
+   * @throws {Error} If `startMark` or `endMark` is provided but no mark with that name exists.
    * @example
    * ```ts
+   * import { performance } from "perf_hooks";
+   *
    * performance.mark("begin");
+   * // ... work ...
    * performance.mark("finish");
    * const entry = performance.measure("total", "begin", "finish");
+   * console.log(`${entry.name}: ${entry.duration.toFixed(2)} ms`);
    * ```
    */
   measure(name: string, startMark?: string, endMark?: string): PerformanceEntry {
@@ -133,9 +169,18 @@ export class Performance {
   }
 
   /**
-   * Returns a shallow copy of all recorded entries in the performance timeline.
+   * Returns a shallow copy of all recorded entries in the performance timeline,
+   * in the order they were recorded.
    *
    * @returns Array of all {@link PerformanceEntry} instances.
+   * @example
+   * ```ts
+   * import { performance } from "perf_hooks";
+   *
+   * performance.mark("a");
+   * performance.measure("since-start", undefined, "a");
+   * console.log(performance.getEntries().length);
+   * ```
    */
   getEntries(): PerformanceEntry[] {
     const out: PerformanceEntry[] = [];
@@ -149,8 +194,16 @@ export class Performance {
    * Returns all performance entries matching `name` and optionally `type`.
    *
    * @param name - Entry name to filter by.
-   * @param type - Optional entry type (e.g. `"mark"` or `"measure"`).
-   * @returns Matching {@link PerformanceEntry} instances.
+   * @param type - Optional entry type filter (e.g. `"mark"` or `"measure"`).
+   * @returns Array of matching {@link PerformanceEntry} instances.
+   * @example
+   * ```ts
+   * import { performance } from "perf_hooks";
+   *
+   * performance.mark("step");
+   * performance.measure("step");
+   * const marks = performance.getEntriesByName("step", "mark");
+   * ```
    */
   getEntriesByName(name: string, type?: string): PerformanceEntry[] {
     const out: PerformanceEntry[] = [];
@@ -167,7 +220,13 @@ export class Performance {
    * Returns all performance entries whose {@link PerformanceEntry.entryType} equals `type`.
    *
    * @param type - Entry type to filter by (e.g. `"mark"` or `"measure"`).
-   * @returns Matching {@link PerformanceEntry} instances.
+   * @returns Array of matching {@link PerformanceEntry} instances.
+   * @example
+   * ```ts
+   * import { performance } from "perf_hooks";
+   *
+   * const allMeasures = performance.getEntriesByType("measure");
+   * ```
    */
   getEntriesByType(type: string): PerformanceEntry[] {
     const out: PerformanceEntry[] = [];
@@ -182,7 +241,16 @@ export class Performance {
   /**
    * Removes recorded `"mark"` entries from the performance timeline.
    *
-   * @param name - If provided, removes only marks with this name; otherwise clears all marks.
+   * Existing `"measure"` entries are left untouched.
+   *
+   * @param name - If provided, removes only marks with this exact name; otherwise clears all marks.
+   * @example
+   * ```ts
+   * import { performance } from "perf_hooks";
+   *
+   * performance.clearMarks("begin"); // remove only "begin" marks
+   * performance.clearMarks();        // remove all remaining marks
+   * ```
    */
   clearMarks(name?: string): void {
     this._entries = this._entries.filter(
@@ -194,7 +262,16 @@ export class Performance {
   /**
    * Removes recorded `"measure"` entries from the performance timeline.
    *
-   * @param name - If provided, removes only measures with this name; otherwise clears all measures.
+   * Existing `"mark"` entries are left untouched.
+   *
+   * @param name - If provided, removes only measures with this exact name; otherwise clears all measures.
+   * @example
+   * ```ts
+   * import { performance } from "perf_hooks";
+   *
+   * performance.clearMeasures("total"); // remove only "total" measures
+   * performance.clearMeasures();        // remove all remaining measures
+   * ```
    */
   clearMeasures(name?: string): void {
     this._entries = this._entries.filter(

@@ -21,7 +21,22 @@ import { inspect, isDeepStrictEqual, _isDeepEqual, _sameValue } from "util";
  * Error thrown when an assertion fails.
  *
  * Records the compared `actual` and `expected` values, the assertion `operator`,
- * and whether the message was automatically generated.
+ * the Node.js-compatible `code` (`"ERR_ASSERTION"`), and whether the message was
+ * automatically generated (`generatedMessage`).
+ *
+ * @example
+ * ```ts
+ * import { AssertionError, strictEqual } from "assert";
+ *
+ * try {
+ *   strictEqual(1, 2);
+ * } catch (err) {
+ *   if (err instanceof AssertionError) {
+ *     console.log(err.code, err.operator, err.actual, err.expected);
+ *     // "ERR_ASSERTION" "strictEqual" 1 2
+ *   }
+ * }
+ * ```
  */
 export class AssertionError extends Error {
   /** The actual value evaluated by the failed assertion. */
@@ -79,14 +94,22 @@ function throwAssertion(
 }
 
 /**
- * Asserts that `value` is truthy.
+ * Asserts that `value` is truthy (`Boolean(value) === true`).
+ *
+ * Throws if `value` is `false`, `0`, `""`, `null`, `undefined`, or `NaN`.
+ * If `message` is an `Error` instance, that instance is thrown directly instead
+ * of wrapping it in an {@link AssertionError}.
  *
  * @param value - Expression or value to test for truthiness.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `value` is falsy (or throws `message` if it is an `Error`).
  * @example
  * ```ts
+ * import { ok } from "assert";
+ *
  * ok(1 === 1, "math should work");
+ * ok("non-empty");
+ * // ok(0, "must be non-zero"); // throws AssertionError
  * ```
  */
 export function ok(value: any, message?: string | Error): void {
@@ -103,7 +126,12 @@ export function ok(value: any, message?: string | Error): void {
 }
 
 /**
- * Asserts strict equality between `actual` and `expected` using SameValue semantics (`Object.is`).
+ * Asserts strict equality between `actual` and `expected` using SameValue
+ * semantics (`Object.is`).
+ *
+ * Unlike `===`, SameValue treats `NaN` as equal to `NaN` and distinguishes
+ * `+0` from `-0`. Objects are compared by reference; use {@link deepStrictEqual}
+ * for structural comparison.
  *
  * @param actual - Actual value.
  * @param expected - Expected value.
@@ -111,7 +139,11 @@ export function ok(value: any, message?: string | Error): void {
  * @throws {AssertionError} If `actual` and `expected` are not strictly equal.
  * @example
  * ```ts
+ * import { strictEqual } from "assert";
+ *
+ * strictEqual(2 + 2, 4);
  * strictEqual(NaN, NaN);
+ * // strictEqual("1", 1); // throws AssertionError
  * ```
  */
 export function strictEqual(
@@ -125,12 +157,22 @@ export function strictEqual(
 }
 
 /**
- * Asserts strict inequality between `actual` and `expected` using SameValue semantics (`Object.is`).
+ * Asserts strict inequality between `actual` and `expected` using SameValue
+ * semantics (`Object.is`).
+ *
+ * Fails when `Object.is(actual, expected)` is `true` (including `NaN` vs `NaN`).
  *
  * @param actual - Actual value.
  * @param expected - Disallowed value.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `actual` and `expected` are strictly equal.
+ * @example
+ * ```ts
+ * import { notStrictEqual } from "assert";
+ *
+ * notStrictEqual(1, "1");
+ * notStrictEqual(+0, -0);
+ * ```
  */
 export function notStrictEqual(
   actual: any,
@@ -145,10 +187,20 @@ export function notStrictEqual(
 /**
  * Asserts loose equality (`==`) between `actual` and `expected`.
  *
+ * Performs standard JavaScript type coercion (e.g. `"1" == 1` passes). Prefer
+ * {@link strictEqual} for predictable, coercion-free checks.
+ *
  * @param actual - Actual value.
  * @param expected - Expected value.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `actual != expected`.
+ * @example
+ * ```ts
+ * import { equal } from "assert";
+ *
+ * equal(1, "1");
+ * equal(null, undefined);
+ * ```
  */
 export function equal(
   actual: any,
@@ -163,10 +215,18 @@ export function equal(
 /**
  * Asserts loose inequality (`!=`) between `actual` and `expected`.
  *
+ * Prefer {@link notStrictEqual} when type coercion is not desired.
+ *
  * @param actual - Actual value.
  * @param expected - Disallowed value.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `actual == expected`.
+ * @example
+ * ```ts
+ * import { notEqual } from "assert";
+ *
+ * notEqual(1, 2);
+ * ```
  */
 export function notEqual(
   actual: any,
@@ -181,8 +241,9 @@ export function notEqual(
 /**
  * Asserts deep strict equality between `actual` and `expected`.
  *
- * Recursively compares arrays, plain objects, `Buffer`, `Date`, `RegExp`, `Map`, and `Set`
- * instances using strict SameValue comparisons for primitives.
+ * Recursively compares arrays, plain objects, `Buffer`, `Date`, `RegExp`, `Map`,
+ * and `Set` instances, using SameValue (`Object.is`) semantics for primitive
+ * leaves (so `1` and `"1"` do not match, while `NaN` matches `NaN`).
  *
  * @param actual - Actual value.
  * @param expected - Expected value.
@@ -190,7 +251,10 @@ export function notEqual(
  * @throws {AssertionError} If `actual` and `expected` are not deeply strictly equal.
  * @example
  * ```ts
- * deepStrictEqual({ x: [1, 2] }, { x: [1, 2] });
+ * import { deepStrictEqual } from "assert";
+ *
+ * deepStrictEqual({ x: [1, 2], ok: true }, { x: [1, 2], ok: true });
+ * deepStrictEqual(new Set([1, 2]), new Set([1, 2]));
  * ```
  */
 export function deepStrictEqual(
@@ -206,10 +270,20 @@ export function deepStrictEqual(
 /**
  * Asserts that `actual` and `expected` are not deeply strictly equal.
  *
+ * Passes if any nested property, element, type, or primitive value differs
+ * under strict deep comparison.
+ *
  * @param actual - Actual value.
  * @param expected - Disallowed value.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `actual` and `expected` are deeply strictly equal.
+ * @example
+ * ```ts
+ * import { notDeepStrictEqual } from "assert";
+ *
+ * notDeepStrictEqual({ a: 1 }, { a: "1" });
+ * notDeepStrictEqual([1, 2], [1, 3]);
+ * ```
  */
 export function notDeepStrictEqual(
   actual: any,
@@ -224,10 +298,19 @@ export function notDeepStrictEqual(
 /**
  * Asserts deep loose equality between `actual` and `expected`.
  *
+ * Recursively compares structures using loose (`==`) comparisons on primitive
+ * values. Prefer {@link deepStrictEqual} for strict type checking.
+ *
  * @param actual - Actual value.
  * @param expected - Expected value.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `actual` and `expected` are not deeply equal.
+ * @example
+ * ```ts
+ * import { deepEqual } from "assert";
+ *
+ * deepEqual({ a: 1 }, { a: "1" });
+ * ```
  */
 export function deepEqual(
   actual: any,
@@ -246,6 +329,12 @@ export function deepEqual(
  * @param expected - Disallowed value.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `actual` and `expected` are deeply equal.
+ * @example
+ * ```ts
+ * import { notDeepEqual } from "assert";
+ *
+ * notDeepEqual({ a: 1 }, { a: 2 });
+ * ```
  */
 export function notDeepEqual(
   actual: any,
@@ -298,18 +387,31 @@ function matchesExpectedError(err: any, expected: any): boolean {
 }
 
 /**
- * Asserts that invoking `fn` synchronously throws an error.
+ * Asserts that invoking `fn` synchronously throws an exception.
  *
- * @param fn - Function expected to throw.
+ * When `expected` is provided, the thrown error is validated against it:
+ * - `RegExp`: tested against `"${err.name}: ${err.message}"` (or `String(err)`).
+ * - Error constructor (e.g. `TypeError`, `RangeError`): matches `err.name` (or any `Error` for `Error`).
+ * - Predicate function `(err) => boolean`: must return `true`.
+ * - Plain object: every own property in `expected` must match on the error (`RegExp.test` for regex values, `Object.is` otherwise).
+ * - `string`: treated as the failure message when `fn` does not throw (any thrown value passes).
+ *
+ * @param fn - Synchronous function expected to throw.
  * @param expected - Optional error matcher (`RegExp`, error constructor, predicate function,
  *   object of expected properties, or a failure message string).
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `fn` does not throw or the thrown error does not match `expected`.
  * @example
  * ```ts
+ * import { throws } from "assert";
+ *
  * throws(() => {
  *   throw new TypeError("bad input");
  * }, /bad input/);
+ *
+ * throws(() => {
+ *   throw new RangeError("out of bounds");
+ * }, { name: "RangeError", message: /bounds/ });
  * ```
  */
 export function throws(
@@ -350,11 +452,20 @@ export function throws(
 }
 
 /**
- * Asserts that invoking `fn` does not throw an exception.
+ * Asserts that invoking `fn` synchronously completes without throwing an exception.
  *
- * @param fn - Function expected to complete without throwing.
+ * If `fn` throws, the caught exception is captured as `actual` on the thrown
+ * {@link AssertionError} (unless `message` is an `Error` instance, which is thrown directly).
+ *
+ * @param fn - Synchronous function expected to complete without throwing.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `fn` throws an error.
+ * @example
+ * ```ts
+ * import { doesNotThrow } from "assert";
+ *
+ * doesNotThrow(() => JSON.parse('{"ok":true}'));
+ * ```
  */
 export function doesNotThrow(fn: () => void, message?: string | Error): void {
   try {
@@ -374,12 +485,28 @@ export function doesNotThrow(fn: () => void, message?: string | Error): void {
 /**
  * Asserts that an async function or `Promise` rejects.
  *
+ * If `asyncFn` is a function, it is invoked and the returned promise (or any
+ * synchronous throw) is awaited. When `expected` is provided, the rejection
+ * reason is validated using the same matcher rules as {@link throws} (`RegExp`,
+ * error constructor, predicate function, expected-properties object, or a
+ * failure message string).
+ *
  * @param asyncFn - A `Promise` or a zero-argument function returning a `Promise`.
  * @param expected - Optional rejection matcher (`RegExp`, error constructor, predicate function,
  *   object of expected properties, or a failure message string).
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @returns A promise that resolves when the rejection matches `expected`.
- * @throws {AssertionError} If `asyncFn` resolves or rejects with a non-matching reason.
+ * @throws {AssertionError} Rejects with `AssertionError` if `asyncFn` fulfills or rejects with a non-matching reason.
+ * @example
+ * ```ts
+ * import { rejects } from "assert";
+ *
+ * await rejects(async () => {
+ *   throw new Error("network timeout");
+ * }, /timeout/);
+ *
+ * await rejects(Promise.reject(new RangeError("too big")), RangeError);
+ * ```
  */
 export async function rejects(
   asyncFn: any,
@@ -420,12 +547,20 @@ export async function rejects(
 }
 
 /**
- * Asserts that an async function or `Promise` does not reject.
+ * Asserts that an async function or `Promise` fulfills without rejecting.
+ *
+ * If `asyncFn` is a function, it is invoked and its return value is awaited.
  *
  * @param asyncFn - A `Promise` or a zero-argument function returning a `Promise`.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @returns A promise that resolves when `asyncFn` fulfills.
- * @throws {AssertionError} If `asyncFn` rejects.
+ * @throws {AssertionError} Rejects with `AssertionError` if `asyncFn` rejects or throws.
+ * @example
+ * ```ts
+ * import { doesNotReject } from "assert";
+ *
+ * await doesNotReject(async () => 42);
+ * ```
  */
 export async function doesNotReject(
   asyncFn: any,
@@ -447,12 +582,18 @@ export async function doesNotReject(
 }
 
 /**
- * Asserts that `str` matches the regular expression `regexp`.
+ * Asserts that `str` matches the regular expression `regexp` (`regexp.test(str)`).
  *
  * @param str - Input string to test.
  * @param regexp - Regular expression that must match `str`.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `regexp.test(str)` returns `false`.
+ * @example
+ * ```ts
+ * import { match } from "assert";
+ *
+ * match("ts-lite v1.2.3", /v\d+\.\d+\.\d+/);
+ * ```
  */
 export function match(
   str: string,
@@ -472,12 +613,18 @@ export function match(
 }
 
 /**
- * Asserts that `str` does not match the regular expression `regexp`.
+ * Asserts that `str` does not match the regular expression `regexp` (`!regexp.test(str)`).
  *
  * @param str - Input string to test.
  * @param regexp - Regular expression that must not match `str`.
  * @param message - Optional custom error message or `Error` instance to throw on failure.
  * @throws {AssertionError} If `regexp.test(str)` returns `true`.
+ * @example
+ * ```ts
+ * import { doesNotMatch } from "assert";
+ *
+ * doesNotMatch("hello world", /\d+/);
+ * ```
  */
 export function doesNotMatch(
   str: string,
@@ -497,10 +644,23 @@ export function doesNotMatch(
 }
 
 /**
- * Unconditionally throws an {@link AssertionError} (or the supplied `Error`).
+ * Unconditionally throws an {@link AssertionError} (or rethrows `message` if it
+ * is an `Error` instance).
+ *
+ * Useful for marking unreachable code branches or failing tests explicitly.
  *
  * @param message - Optional failure message or `Error` instance. Defaults to `"Failed"`.
  * @throws {AssertionError} Always throws unless `message` is an `Error` instance, which is thrown directly.
+ * @example
+ * ```ts
+ * import { fail } from "assert";
+ *
+ * function checkStatus(status: number) {
+ *   if (status !== 200) {
+ *     fail(`Expected HTTP 200, got ${status}`);
+ *   }
+ * }
+ * ```
  */
 export function fail(message?: string | Error): void {
   throwAssertion(
@@ -514,10 +674,21 @@ export function fail(message?: string | Error): void {
 /**
  * Throws if `value` is neither `null` nor `undefined`.
  *
- * Useful for asserting that a Node.js-style error-first callback received no error.
+ * Useful for asserting that a Node.js-style error-first callback received no
+ * error. If `value` is an `Error` instance it is rethrown directly; any other
+ * non-nullish value (including falsy values such as `0`, `false`, or `""`) is
+ * wrapped in an {@link AssertionError}.
  *
- * @param value - Error value to check.
+ * @param value - Error value to check (`null` and `undefined` pass).
  * @throws {AssertionError} If `value` is non-nullish and not an `Error` instance (otherwise throws `value`).
+ * @example
+ * ```ts
+ * import { ifError } from "assert";
+ *
+ * ifError(null);
+ * ifError(undefined);
+ * // ifError(new Error("boom")); // rethrows Error("boom")
+ * ```
  */
 export function ifError(value: any): void {
   if (value !== null && value !== undefined) {
@@ -534,8 +705,17 @@ export function ifError(value: any): void {
 }
 
 /**
- * Strict assertion namespace where `equal`, `notEqual`, `deepEqual`, and `notDeepEqual`
- * alias their strict counterparts.
+ * Strict assertion namespace where `equal`, `notEqual`, `deepEqual`, and
+ * `notDeepEqual` alias their strict counterparts ({@link strictEqual},
+ * {@link notStrictEqual}, {@link deepStrictEqual}, and {@link notDeepStrictEqual}).
+ *
+ * @example
+ * ```ts
+ * import { strict as assert } from "assert";
+ *
+ * assert.equal(2, 2);
+ * assert.deepEqual({ a: 1 }, { a: 1 });
+ * ```
  */
 export const strict = {
   AssertionError,

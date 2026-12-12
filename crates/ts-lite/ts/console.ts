@@ -89,11 +89,21 @@ export class Console {
   /**
    * Formats and prints a message followed by a newline to stdout.
    *
-   * Supports `printf`-style placeholders via `format` from `util`.
-   * Calling with no arguments prints an empty line.
+   * Supports `printf`-style placeholders (`%s`, `%d`, `%i`, `%f`, `%j`, `%o`,
+   * `%O`, `%%`) via `format` from `util`, joining any remaining arguments with
+   * spaces. Calling with no arguments prints an empty line.
    *
    * @param first - Optional format string or initial value to log.
-   * @param rest - Additional values to format or append.
+   * @param rest - Additional values to interpolate or append.
+   * @example
+   * ```ts
+   * import { Console } from "console";
+   *
+   * const out: string[] = [];
+   * const c = new Console({ write: (s) => { out.push(s); return true; } });
+   * c.log("User %s scored %d points", "Ada", 99);
+   * // out[0] === "User Ada scored 99 points\n"
+   * ```
    */
   log(first?: any, ...rest: any[]): void {
     if (first === undefined && rest.length === 0) {
@@ -126,10 +136,19 @@ export class Console {
   /**
    * Formats and prints a warning message followed by a newline to stderr.
    *
+   * Uses the same `util.format` placeholder interpolation as {@link Console.log}.
    * Calling with no arguments prints an empty line to stderr.
    *
    * @param first - Optional format string or initial value to log.
-   * @param rest - Additional values to format or append.
+   * @param rest - Additional values to interpolate or append.
+   * @example
+   * ```ts
+   * import { Console } from "console";
+   *
+   * const errs: string[] = [];
+   * const c = new Console(undefined, { write: (s) => { errs.push(s); return true; } });
+   * c.warn("Deprecated option: %s", "--legacy");
+   * ```
    */
   warn(first?: any, ...rest: any[]): void {
     if (first === undefined && rest.length === 0) {
@@ -150,9 +169,20 @@ export class Console {
   }
 
   /**
-   * Prints a string representation of `obj` produced by `inspect` to stdout.
+   * Prints a formatted inspection string of `obj` (produced by `util.inspect`)
+   * followed by a newline to stdout.
+   *
+   * Unlike {@link Console.log}, `dir` does not interpret `printf` format
+   * specifiers in strings and always renders the inspected representation.
    *
    * @param obj - The value to inspect and display.
+   * @example
+   * ```ts
+   * import { Console } from "console";
+   *
+   * const c = new Console();
+   * c.dir({ name: "ts-lite", features: ["fast", "typed"] });
+   * ```
    */
   dir(obj: any): void {
     this._writeOut(inspect(obj));
@@ -161,10 +191,21 @@ export class Console {
   /**
    * Writes an assertion failure message to stderr when `value` is `false`.
    *
-   * Does nothing when `value` is `true`.
+   * Unlike `assert.ok`, this method does **not** throw an exception on failure;
+   * it only logs `"Assertion failed"` (or `"Assertion failed: <message>"`) to
+   * stderr. Does nothing when `value` is `true`.
    *
    * @param value - The boolean condition to assert.
    * @param message - Optional failure message appended after `"Assertion failed: "`.
+   * @example
+   * ```ts
+   * import { Console } from "console";
+   *
+   * const errs: string[] = [];
+   * const c = new Console(undefined, { write: (s) => { errs.push(s); return true; } });
+   * c.assert(2 + 2 === 5, "unexpected sum");
+   * // errs[0] === "Assertion failed: unexpected sum\n"
+   * ```
    */
   assert(value: boolean, message?: string): void {
     if (!value) {
@@ -175,9 +216,20 @@ export class Console {
   }
 
   /**
-   * Starts a timer identified by `label` to measure elapsed milliseconds.
+   * Starts (or restarts) a timer identified by `label` to measure elapsed
+   * wall-clock milliseconds until {@link Console.timeEnd} is called with the
+   * same label.
    *
    * @param label - Timer identifier. Defaults to `"default"`.
+   * @example
+   * ```ts
+   * import { Console } from "console";
+   *
+   * const c = new Console();
+   * c.time("parse");
+   * JSON.parse('{"a":1}');
+   * c.timeEnd("parse"); // prints e.g. "parse: 0ms"
+   * ```
    */
   time(label?: string): void {
     const key = label !== undefined ? label : "default";
@@ -185,12 +237,21 @@ export class Console {
   }
 
   /**
-   * Stops a timer started with {@link Console.time} and prints the elapsed
-   * duration in milliseconds to stdout.
+   * Stops a timer started with {@link Console.time}, removes it from the active
+   * timers map, and prints `"<label>: <elapsed>ms"` to stdout.
    *
    * Does nothing if no active timer exists for `label`.
    *
    * @param label - Timer identifier. Defaults to `"default"`.
+   * @example
+   * ```ts
+   * import { Console } from "console";
+   *
+   * const c = new Console();
+   * c.time("step");
+   * // ... work ...
+   * c.timeEnd("step");
+   * ```
    */
   timeEnd(label?: string): void {
     const key = label !== undefined ? label : "default";
@@ -203,10 +264,23 @@ export class Console {
   }
 
   /**
-   * Increments an internal counter for `label` and prints `"<label>: <count>"`
-   * to stdout.
+   * Increments an internal counter for `label` (starting from `1` on the first
+   * call) and prints `"<label>: <count>"` to stdout.
+   *
+   * Call {@link Console.countReset} to reset a label back to zero.
    *
    * @param label - Counter identifier. Defaults to `"default"`.
+   * @example
+   * ```ts
+   * import { Console } from "console";
+   *
+   * const out: string[] = [];
+   * const c = new Console({ write: (s) => { out.push(s); return true; } });
+   * c.count("hits"); // "hits: 1\n"
+   * c.count("hits"); // "hits: 2\n"
+   * c.countReset("hits");
+   * c.count("hits"); // "hits: 1\n"
+   * ```
    */
   count(label?: string): void {
     const key = label !== undefined ? label : "default";
@@ -232,8 +306,16 @@ const defaultConsole = new Console();
 /**
  * Formats and prints a message followed by a newline to stdout using the default console.
  *
+ * Supports `printf`-style format specifiers (`%s`, `%d`, `%j`, etc.) via `util.format`.
+ *
  * @param first - Optional format string or initial value to log.
- * @param rest - Additional values to format or append.
+ * @param rest - Additional values to interpolate or append.
+ * @example
+ * ```ts
+ * import { log } from "console";
+ *
+ * log("Listening on %s:%d", "127.0.0.1", 8080);
+ * ```
  */
 export function log(first?: any, ...rest: any[]): void {
   defaultConsole.log(first, ...rest);
@@ -280,28 +362,51 @@ export function error(first?: any, ...rest: any[]): void {
 }
 
 /**
- * Inspects `obj` and prints its formatted representation to stdout using the default console.
+ * Inspects `obj` with `util.inspect` and prints its formatted representation to
+ * stdout using the default console.
  *
  * @param obj - The value to inspect and display.
+ * @example
+ * ```ts
+ * import { dir } from "console";
+ *
+ * dir({ status: 200, headers: { "content-type": "application/json" } });
+ * ```
  */
 export function dir(obj: any): void {
   defaultConsole.dir(obj);
 }
 
 /**
- * Writes an assertion failure message to stderr when `value` is `false`.
+ * Writes an assertion failure message to stderr when `value` is `false` without
+ * throwing an error.
  *
  * @param value - The boolean condition to assert.
  * @param message - Optional failure message appended after `"Assertion failed: "`.
+ * @example
+ * ```ts
+ * import { assert } from "console";
+ *
+ * assert(items.length > 0, "items must not be empty");
+ * ```
  */
 export function assert(value: boolean, message?: string): void {
   defaultConsole.assert(value, message);
 }
 
 /**
- * Starts a named timer on the default console.
+ * Starts a named timer on the default console. Call {@link timeEnd} with the
+ * same `label` to log the elapsed milliseconds.
  *
  * @param label - Timer identifier. Defaults to `"default"`.
+ * @example
+ * ```ts
+ * import { time, timeEnd } from "console";
+ *
+ * time("compute");
+ * // ... work ...
+ * timeEnd("compute");
+ * ```
  */
 export function time(label?: string): void {
   defaultConsole.time(label);
@@ -317,9 +422,18 @@ export function timeEnd(label?: string): void {
 }
 
 /**
- * Increments a named counter on the default console and prints its current value to stdout.
+ * Increments a named counter on the default console and prints `"<label>: <count>"`
+ * to stdout.
  *
  * @param label - Counter identifier. Defaults to `"default"`.
+ * @example
+ * ```ts
+ * import { count, countReset } from "console";
+ *
+ * count("request"); // "request: 1"
+ * count("request"); // "request: 2"
+ * countReset("request");
+ * ```
  */
 export function count(label?: string): void {
   defaultConsole.count(label);

@@ -197,7 +197,14 @@ export function hostname(): string {
 /**
  * Returns the string path of the current user's home directory.
  *
- * @returns Home directory path.
+ * @returns Absolute path to the current user's home directory.
+ * @example
+ * ```ts
+ * import { homedir } from "os";
+ * import * as path from "path";
+ *
+ * const configPath = path.join(homedir(), ".myapprc");
+ * ```
  */
 export function homedir(): string {
   return _os.homedir();
@@ -206,7 +213,16 @@ export function homedir(): string {
 /**
  * Returns the operating system's default directory for temporary files.
  *
- * @returns Temporary directory path.
+ * Useful as a base directory for `fs.mkdtempSync` or scratch files.
+ *
+ * @returns Path to the OS temporary directory.
+ * @example
+ * ```ts
+ * import { tmpdir } from "os";
+ * import * as path from "path";
+ *
+ * const scratch = path.join(tmpdir(), "tsl-cache");
+ * ```
  */
 export function tmpdir(): string {
   return _os.tmpdir();
@@ -215,7 +231,13 @@ export function tmpdir(): string {
 /**
  * Returns the CPU byte order: `"LE"` for little-endian or `"BE"` for big-endian.
  *
- * @returns `"LE"` or `"BE"`.
+ * @returns `"LE"` on little-endian architectures or `"BE"` on big-endian architectures.
+ * @example
+ * ```ts
+ * import { endianness } from "os";
+ *
+ * const isLittleEndian = endianness() === "LE";
+ * ```
  */
 export function endianness(): string {
   return _os.endianness();
@@ -224,7 +246,15 @@ export function endianness(): string {
 /**
  * Returns an estimate of the default amount of parallelism (logical CPU count) available.
  *
+ * Prefer this over `cpus().length` when sizing worker pools or concurrency limits.
+ *
  * @returns Number of logical CPUs available to the program.
+ * @example
+ * ```ts
+ * import { availableParallelism } from "os";
+ *
+ * const concurrency = Math.max(1, availableParallelism() - 1);
+ * ```
  */
 export function availableParallelism(): number {
   return f64(_os.cpuCount());
@@ -233,7 +263,17 @@ export function availableParallelism(): number {
 /**
  * Returns an array of objects containing information about each logical CPU core.
  *
- * @returns Array of {@link CpuInfo} entries.
+ * Each {@link CpuInfo} entry includes the processor `model`, clock `speed` (MHz),
+ * and a `times` breakdown object.
+ *
+ * @returns Array of {@link CpuInfo} entries, one per logical core.
+ * @example
+ * ```ts
+ * import { cpus } from "os";
+ *
+ * const cores = cpus();
+ * console.log(`${cores.length} cores: ${cores[0]?.model}`);
+ * ```
  */
 export function cpus(): CpuInfo[] {
   const flat = _os.cpusFlat();
@@ -252,6 +292,13 @@ export function cpus(): CpuInfo[] {
  * Returns the total amount of system memory in bytes.
  *
  * @returns Total system RAM in bytes.
+ * @example
+ * ```ts
+ * import { totalmem, freemem } from "os";
+ *
+ * const usedGb = (totalmem() - freemem()) / 1024 ** 3;
+ * console.log(`Used RAM: ${usedGb.toFixed(2)} GB`);
+ * ```
  */
 export function totalmem(): number {
   return _os.totalmem();
@@ -278,7 +325,16 @@ export function uptime(): number {
 /**
  * Returns an array containing the 1-, 5-, and 15-minute system load averages.
  *
- * @returns Three-element array `[1m, 5m, 15m]` (always `[0, 0, 0]` on Windows).
+ * Load average is a Unix concept; on Windows this always returns `[0, 0, 0]`.
+ *
+ * @returns Three-element array `[1m, 5m, 15m]`.
+ * @example
+ * ```ts
+ * import { loadavg } from "os";
+ *
+ * const [one, five, fifteen] = loadavg();
+ * console.log(`Load average: ${one}, ${five}, ${fifteen}`);
+ * ```
  */
 export function loadavg(): number[] {
   return _os.loadavg();
@@ -287,7 +343,24 @@ export function loadavg(): number[] {
 /**
  * Returns a dictionary mapping network interface names to arrays of assigned addresses.
  *
- * @returns Record of interface names to {@link NetworkInterfaceInfo} arrays.
+ * Each address entry is a {@link NetworkInterfaceInfo} describing its IP `address`,
+ * `netmask`, `family` (`"IPv4"` or `"IPv6"`), `mac`, `cidr`, and whether it is an
+ * `internal` (loopback) interface.
+ *
+ * @returns Record mapping interface names (e.g. `"lo"`, `"eth0"`) to {@link NetworkInterfaceInfo} arrays.
+ * @example
+ * ```ts
+ * import { networkInterfaces } from "os";
+ *
+ * const nets = networkInterfaces();
+ * for (const name of Object.keys(nets)) {
+ *   for (const addr of nets[name]) {
+ *     if (!addr.internal && addr.family === "IPv4") {
+ *       console.log(name, addr.address);
+ *     }
+ *   }
+ * }
+ * ```
  */
 export function networkInterfaces(): Record<string, NetworkInterfaceInfo[]> {
   const flat = _os.networkInterfacesFlat();
@@ -315,7 +388,16 @@ export function networkInterfaces(): Record<string, NetworkInterfaceInfo[]> {
 /**
  * Returns information about the currently effective user account.
  *
- * @returns A {@link UserInfo} object for the current user.
+ * On Windows, `uid` and `gid` are `-1` and `shell` is `null`.
+ *
+ * @returns A {@link UserInfo} object containing `username`, `uid`, `gid`, `shell`, and `homedir`.
+ * @example
+ * ```ts
+ * import { userInfo } from "os";
+ *
+ * const user = userInfo();
+ * console.log(`${user.username} (${user.homedir})`);
+ * ```
  */
 export function userInfo(): UserInfo {
   return {

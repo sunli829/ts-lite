@@ -19,11 +19,18 @@ import * as _core from "native:core";
 /**
  * Converts a Unicode domain name into its ASCII-compatible (Punycode/IDNA) form.
  *
- * @param domain - Unicode domain name to convert.
- * @returns The ASCII representation of the domain.
+ * Each dot-separated label containing non-ASCII characters is Punycode-encoded
+ * and prefixed with `xn--`; pure ASCII labels are normalized and preserved as-is.
+ *
+ * @param domain - Unicode domain name to convert (e.g. `"mañana.com"`).
+ * @returns The ASCII-compatible representation of the domain.
  * @example
  * ```ts
- * toASCII("mañana.com"); // "xn--maana-pta.com"
+ * import { toASCII } from "punycode";
+ *
+ * toASCII("mañana.com");     // "xn--maana-pta.com"
+ * toASCII("bücher.example"); // "xn--bcher-kva.example"
+ * toASCII("example.com");    // "example.com"
  * ```
  */
 export function toASCII(domain: string): string {
@@ -33,11 +40,17 @@ export function toASCII(domain: string): string {
 /**
  * Converts a Punycode ASCII domain name back into its Unicode representation.
  *
- * @param domain - ASCII/Punycode domain name to convert.
- * @returns The Unicode representation of the domain.
+ * Labels starting with `xn--` are decoded to Unicode; plain ASCII labels are
+ * returned unchanged.
+ *
+ * @param domain - ASCII/Punycode domain name to convert (e.g. `"xn--maana-pta.com"`).
+ * @returns The decoded Unicode representation of the domain.
  * @example
  * ```ts
- * toUnicode("xn--maana-pta.com"); // "mañana.com"
+ * import { toUnicode } from "punycode";
+ *
+ * toUnicode("xn--maana-pta.com");     // "mañana.com"
+ * toUnicode("xn--bcher-kva.example"); // "bücher.example"
  * ```
  */
 export function toUnicode(domain: string): string {
@@ -45,10 +58,21 @@ export function toUnicode(domain: string): string {
 }
 
 /**
- * Encodes a Unicode label string into a Punycode ASCII string (without the `xn--` prefix).
+ * Encodes a single Unicode label string into a Punycode ASCII string without
+ * the `xn--` ACE prefix.
  *
- * @param input - Unicode string to encode.
- * @returns The Punycode-encoded ASCII string.
+ * If the input consists solely of ASCII characters, it is returned without an
+ * `xn--` prefix. For full multi-label domain names, use {@link toASCII}.
+ *
+ * @param input - Unicode label string to encode.
+ * @returns The Punycode-encoded ASCII string (without `xn--`).
+ * @example
+ * ```ts
+ * import { encode } from "punycode";
+ *
+ * encode("mañana"); // "maana-pta"
+ * encode("bücher"); // "bcher-kva"
+ * ```
  */
 export function encode(input: string): string {
   const ascii = _core.domainToAscii(input);
@@ -56,10 +80,21 @@ export function encode(input: string): string {
 }
 
 /**
- * Decodes a Punycode ASCII string (without the `xn--` prefix) back to Unicode.
+ * Decodes a Punycode ASCII label string (without the `xn--` ACE prefix) back
+ * to its Unicode representation.
  *
- * @param input - Punycode-encoded ASCII string to decode.
+ * Internally prepends `"xn--"` before invoking IDNA decoding. For full
+ * multi-label domain names that already include `xn--`, use {@link toUnicode}.
+ *
+ * @param input - Punycode-encoded ASCII string (without `xn--`) to decode.
  * @returns The decoded Unicode string.
+ * @example
+ * ```ts
+ * import { decode } from "punycode";
+ *
+ * decode("maana-pta"); // "mañana"
+ * decode("bcher-kva"); // "bücher"
+ * ```
  */
 export function decode(input: string): string {
   return _core.domainToUnicode("xn--" + input);

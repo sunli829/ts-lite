@@ -71,9 +71,23 @@ export class Channel {
   }
 
   /**
-   * Registers a subscriber callback to be invoked on future {@link Channel.publish} calls.
+   * Registers a subscriber callback to be invoked synchronously on every future
+   * {@link Channel.publish} call.
+   *
+   * Subscribers are invoked in registration order. Registering the same callback
+   * multiple times invokes it multiple times per publication.
    *
    * @param onMessage - Callback receiving `(message, name)` on each publication.
+   * @example
+   * ```ts
+   * import { channel } from "diagnostics_channel";
+   *
+   * const ch = channel("cache:hit");
+   * ch.subscribe((msg, name) => {
+   *   console.log(name, msg.key);
+   * });
+   * ch.publish({ key: "user:42" });
+   * ```
    */
   subscribe(onMessage: ChannelSubscriber): void {
     this._subscribers.push(onMessage);
@@ -83,8 +97,21 @@ export class Channel {
    * Removes the first matching subscriber callback previously added with
    * {@link Channel.subscribe}.
    *
+   * If the same function was subscribed more than once, only its first
+   * occurrence is removed.
+   *
    * @param onMessage - The subscriber callback to remove.
    * @returns `true` if the subscriber was found and removed, otherwise `false`.
+   * @example
+   * ```ts
+   * import { channel } from "diagnostics_channel";
+   *
+   * const ch = channel("jobs:done");
+   * const handler = (msg: any) => console.log(msg);
+   * ch.subscribe(handler);
+   * ch.unsubscribe(handler); // true
+   * ch.unsubscribe(handler); // false
+   * ```
    */
   unsubscribe(onMessage: ChannelSubscriber): boolean {
     for (let i = 0; i < this._subscribers.length; i++) {
@@ -99,7 +126,20 @@ export class Channel {
   /**
    * Publishes `message` synchronously to a snapshot of all current subscribers.
    *
+   * Because the subscriber list is snapshotted before iteration, subscribing or
+   * unsubscribing inside a callback does not affect the current broadcast. Check
+   * {@link Channel.hasSubscribers} first when constructing `message` is expensive.
+   *
    * @param message - The diagnostic payload to broadcast.
+   * @example
+   * ```ts
+   * import { channel } from "diagnostics_channel";
+   *
+   * const ch = channel("http:client");
+   * if (ch.hasSubscribers) {
+   *   ch.publish({ url: "https://example.com", status: 200 });
+   * }
+   * ```
    */
   publish(message: any): void {
     const subs: ChannelSubscriber[] = [];
@@ -116,10 +156,22 @@ const channels: Map<string, Channel> = new Map<string, Channel>();
 
 /**
  * Returns the shared {@link Channel} for `name`, creating and registering it
- * if it does not already exist.
+ * in the global channel registry if it does not already exist.
  *
- * @param name - The channel name.
- * @returns The {@link Channel} associated with `name`.
+ * Subsequent calls with the same `name` return the exact same {@link Channel}
+ * instance so publishers and subscribers can coordinate by channel name without
+ * sharing object references.
+ *
+ * @param name - The unique channel name (e.g. `"http:request"`, `"db:query"`).
+ * @returns The shared {@link Channel} associated with `name`.
+ * @example
+ * ```ts
+ * import { channel } from "diagnostics_channel";
+ *
+ * const a = channel("app:startup");
+ * const b = channel("app:startup");
+ * // a === b
+ * ```
  */
 export function channel(name: string): Channel {
   const existing = channels.get(name);
@@ -132,10 +184,23 @@ export function channel(name: string): Channel {
 }
 
 /**
- * Checks whether a named channel exists and has at least one active subscriber.
+ * Checks whether a named channel exists in the registry and has at least one
+ * active subscriber.
+ *
+ * Unlike {@link channel}, this does not allocate or register a new channel if
+ * none exists for `name`, making it a fast guard before building diagnostic
+ * payloads.
  *
  * @param name - The channel name to check.
- * @returns `true` if the channel has subscribers, otherwise `false`.
+ * @returns `true` if the channel exists and has subscribers, otherwise `false`.
+ * @example
+ * ```ts
+ * import { hasSubscribers, subscribe, channel } from "diagnostics_channel";
+ *
+ * hasSubscribers("metrics"); // false
+ * subscribe("metrics", () => {});
+ * hasSubscribers("metrics"); // true
+ * ```
  */
 export function hasSubscribers(name: string): boolean {
   const ch = channels.get(name);
@@ -143,21 +208,45 @@ export function hasSubscribers(name: string): boolean {
 }
 
 /**
- * Subscribes a callback to the named channel, creating the channel if needed.
+ * Subscribes a callback to the named channel, creating the channel in the
+ * global registry if it does not yet exist.
+ *
+ * Equivalent to `channel(name).subscribe(onMessage)`.
  *
  * @param name - The channel name to subscribe to.
- * @param onMessage - Callback invoked when messages are published to the channel.
+ * @param onMessage - Callback invoked synchronously with `(message, name)` when
+ *   messages are published to the channel.
+ * @example
+ * ```ts
+ * import { subscribe, channel } from "diagnostics_channel";
+ *
+ * subscribe("auth:login", (msg, name) => {
+ *   console.log(`[${name}] user=${msg.user}`);
+ * });
+ * channel("auth:login").publish({ user: "alice" });
+ * ```
  */
 export function subscribe(name: string, onMessage: ChannelSubscriber): void {
   channel(name).subscribe(onMessage);
 }
 
 /**
- * Unsubscribes a callback from the named channel.
+ * Unsubscribes a previously registered callback from the named channel.
+ *
+ * Removes only the first matching occurrence of `onMessage`. Returns `false`
+ * without creating the channel if `name` has never been registered.
  *
  * @param name - The channel name to unsubscribe from.
  * @param onMessage - The subscriber callback to remove.
  * @returns `true` if the channel existed and the subscriber was removed, otherwise `false`.
+ * @example
+ * ```ts
+ * import { subscribe, unsubscribe } from "diagnostics_channel";
+ *
+ * const onMsg = (msg: any) => console.log(msg);
+ * subscribe("net:connect", onMsg);
+ * const removed = unsubscribe("net:connect", onMsg); // true
+ * ```
  */
 export function unsubscribe(name: string, onMessage: ChannelSubscriber): boolean {
   const ch = channels.get(name);

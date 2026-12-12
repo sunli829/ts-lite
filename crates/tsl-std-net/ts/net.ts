@@ -42,30 +42,60 @@ export interface AddressInfo {
 }
 
 /**
- * Tests whether `input` is a valid IP address and returns its version.
+ * Tests whether `input` is a valid IP address and returns its version number.
+ *
+ * Only bare IP literals are accepted — hostnames, port suffixes (`":80"`), and CIDR
+ * masks (`"/24"`) return `0`.
  *
  * @param input - String to inspect.
  * @returns `4` for a valid IPv4 address, `6` for a valid IPv6 address, or `0` if invalid.
+ *
+ * @example
+ * ```ts
+ * import { isIP } from "net";
+ *
+ * console.log(isIP("127.0.0.1"));   // 4
+ * console.log(isIP("::1"));         // 6
+ * console.log(isIP("example.com")); // 0
+ * ```
  */
 export function isIP(input: string): number {
   return f64(_net.isIP(input));
 }
 
 /**
- * Tests whether `input` is a valid IPv4 address.
+ * Tests whether `input` is a valid IPv4 address in dotted-quad notation.
  *
  * @param input - String to inspect.
- * @returns `true` if `input` is a valid IPv4 address.
+ * @returns `true` if `input` is a valid IPv4 address, otherwise `false`.
+ *
+ * @example
+ * ```ts
+ * import { isIPv4 } from "net";
+ *
+ * console.log(isIPv4("192.168.1.1")); // true
+ * console.log(isIPv4("::1"));         // false
+ * console.log(isIPv4("999.0.0.1"));   // false
+ * ```
  */
 export function isIPv4(input: string): boolean {
   return _net.isIP(input) === 4;
 }
 
 /**
- * Tests whether `input` is a valid IPv6 address.
+ * Tests whether `input` is a valid IPv6 address (in full or compressed `::` notation).
  *
  * @param input - String to inspect.
- * @returns `true` if `input` is a valid IPv6 address.
+ * @returns `true` if `input` is a valid IPv6 address, otherwise `false`.
+ *
+ * @example
+ * ```ts
+ * import { isIPv6 } from "net";
+ *
+ * console.log(isIPv6("2001:db8::1")); // true
+ * console.log(isIPv6("::1"));         // true
+ * console.log(isIPv6("127.0.0.1"));   // false
+ * ```
  */
 export function isIPv6(input: string): boolean {
   return _net.isIP(input) === 6;
@@ -74,8 +104,18 @@ export function isIPv6(input: string): boolean {
 /**
  * Bidirectional asynchronous TCP socket.
  *
- * Emits `"connect"`, `"ready"`, `"data"` (`Buffer`, or `string` after {@link setEncoding}),
- * `"end"`, `"finish"`, `"error"`, and `"close"` (`(hadError: boolean)`) events.
+ * Created either directly (and connected via {@link connect} / {@link createConnection})
+ * or automatically by a {@link Server} when accepting an incoming client connection.
+ * Writes are serialized in call order through an internal write queue.
+ *
+ * Lifecycle events:
+ * - `"connect"`: emitted when an outgoing TCP connection succeeds.
+ * - `"ready"`: emitted immediately after `"connect"`.
+ * - `"data"`: emitted with a `Buffer` (or `string` if {@link setEncoding} was called) for each received chunk.
+ * - `"end"`: emitted when the remote peer sends FIN (half-closes its write side).
+ * - `"finish"`: emitted after {@link end} flushes queued writes and shuts down the local write half.
+ * - `"error"`: emitted on connection, read, or write failures.
+ * - `"close"`: emitted with `(hadError: boolean)` once the socket is fully closed.
  */
 export class Socket extends EventEmitter {
   _id: i32 = -1;
@@ -166,8 +206,22 @@ export class Socket extends EventEmitter {
   /**
    * Sets the character encoding used to decode incoming `"data"` chunks into strings.
    *
-   * @param encoding - Text encoding name (e.g. `"utf8"`).
+   * By default, `"data"` events deliver raw {@link Buffer} instances. Calling `setEncoding`
+   * causes subsequent `"data"` events to emit decoded strings instead.
+   *
+   * @param encoding - Text encoding name (e.g. `"utf8"`, `"ascii"`, `"hex"`, `"base64"`).
    * @returns This socket instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { connect } from "net";
+   *
+   * const client = connect(9000, "127.0.0.1");
+   * client.setEncoding("utf8");
+   * client.on("data", (text) => {
+   *   console.log("Received text:", text);
+   * });
+   * ```
    */
   setEncoding(encoding: string): Socket {
     this._encoding = encoding;
@@ -175,14 +229,29 @@ export class Socket extends EventEmitter {
   }
 
   /**
-   * Initiates a TCP connection to the specified port and host.
+   * Initiates an outgoing TCP connection to the specified port and host.
    *
-   * Emits `"connect"` and `"ready"` upon connection, or `"error"` on failure.
+   * Defaults to `"127.0.0.1"` when `hostOrCb` is omitted or is a callback. Upon connection,
+   * populates {@link localAddress}, {@link localPort}, {@link remoteAddress}, {@link remotePort},
+   * and {@link remoteFamily}, starts the read loop, and emits `"connect"` followed by `"ready"`.
+   * On connection failure, emits `"error"` and destroys the socket.
    *
    * @param port - Remote TCP port to connect to.
-   * @param hostOrCb - Remote hostname/IP (defaults to `"127.0.0.1"`), or a `"connect"` callback.
-   * @param maybeCb - Optional `"connect"` callback when a host is provided.
+   * @param hostOrCb - Remote hostname or IP address (defaults to `"127.0.0.1"`), or a one-time `"connect"` callback.
+   * @param maybeCb - Optional one-time `"connect"` callback when a host is provided.
    * @returns This socket instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { Socket } from "net";
+   *
+   * const sock = new Socket();
+   * sock.connect(8080, "127.0.0.1", () => {
+   *   console.log(`Connected to ${sock.remoteAddress}:${sock.remotePort}`);
+   *   sock.end("GET / HTTP/1.0\r\n\r\n");
+   * });
+   * sock.on("error", (err) => console.error("Connect failed:", err.message));
+   * ```
    */
   connect(
     port: number,
@@ -221,10 +290,27 @@ export class Socket extends EventEmitter {
   /**
    * Queues data to be written sequentially to the TCP connection.
    *
+   * Multiple calls to `write` are strictly ordered via an internal write chain so chunks
+   * arrive on the wire in the exact order submitted. String payloads default to `"utf8"` encoding.
+   * If a write fails on an open socket, an `"error"` event is emitted.
+   *
    * @param data - Payload as a string or {@link Buffer}.
    * @param encodingOrCb - Text encoding for a string payload (defaults to `"utf8"`), or a write-completion callback.
    * @param maybeCb - Optional callback invoked once the write completes.
-   * @returns `true` if queued, or `false` if the socket is already destroyed.
+   * @returns `true` if queued for transmission, or `false` if the socket is already destroyed.
+   *
+   * @example
+   * ```ts
+   * import { connect } from "net";
+   * import { Buffer } from "buffer";
+   *
+   * const client = connect(9000, "127.0.0.1", () => {
+   *   client.write("header\n", "utf8");
+   *   client.write(Buffer.from([0x01, 0x02, 0x03]), () => {
+   *     console.log("Binary payload flushed");
+   *   });
+   * });
+   * ```
    */
   write(
     data: string | Buffer,
@@ -256,15 +342,28 @@ export class Socket extends EventEmitter {
   }
 
   /**
-   * Half-closes the socket by sending a FIN packet after flushing queued writes.
+   * Half-closes the socket by sending a TCP FIN packet after flushing all queued writes.
    *
-   * Emits `"finish"` once the write half is shut down and destroys the socket if
-   * the remote peer has already ended its side.
+   * If a final `dataOrCb` payload is supplied, it is queued via {@link write} before shutting
+   * down the write half. Once the write half closes, `"finish"` is emitted and the optional
+   * callback is invoked. If the remote peer has already sent FIN (`"end"`), the socket is
+   * automatically destroyed.
    *
    * @param dataOrCb - Optional final payload chunk, or completion callback.
-   * @param encodingOrCb - Text encoding for a string payload, or completion callback.
+   * @param encodingOrCb - Text encoding for a string payload (defaults to `"utf8"`), or completion callback.
    * @param maybeCb - Optional callback invoked after the write half closes.
    * @returns This socket instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { connect } from "net";
+   *
+   * const client = connect(9000, "127.0.0.1", () => {
+   *   client.end("goodbye\n", "utf8", () => {
+   *     console.log("Write half closed");
+   *   });
+   * });
+   * ```
    */
   end(
     dataOrCb?: string | Buffer | (() => void),
@@ -295,10 +394,26 @@ export class Socket extends EventEmitter {
   }
 
   /**
-   * Immediately closes the underlying TCP connection and emits `"close"`.
+   * Immediately closes the underlying TCP connection and ensures no further I/O occurs.
+   *
+   * Calling `destroy()` on an already-destroyed socket is a no-op. If `err` is provided,
+   * an `"error"` event is emitted with `err` immediately before `"close"` is emitted with
+   * `hadError = true` (otherwise `"close"` is emitted with `hadError = false`).
    *
    * @param err - Optional error to emit as an `"error"` event before `"close"`.
    * @returns This socket instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { connect } from "net";
+   *
+   * const client = connect(9000, "127.0.0.1");
+   * client.on("error", (err) => console.error("Aborted:", err.message));
+   * client.on("close", (hadError) => console.log("Closed, hadError =", hadError));
+   *
+   * // Abort connection with an error
+   * client.destroy(new Error("Request timed out"));
+   * ```
    */
   destroy(err?: Error): Socket {
     if (this._destroyed) return this;
@@ -318,7 +433,20 @@ export class Socket extends EventEmitter {
   /**
    * Returns the bound local IP address, address family, and port of this socket.
    *
-   * @returns Local {@link AddressInfo} for this socket.
+   * Populated once the socket is connected (for client sockets) or accepted (for server sockets).
+   *
+   * @returns Local {@link AddressInfo} (`address`, `family`, `port`) for this socket.
+   *
+   * @example
+   * ```ts
+   * import { connect } from "net";
+   *
+   * const client = connect(9000, "127.0.0.1", () => {
+   *   const local = client.address();
+   *   console.log(`Local endpoint: ${local.address}:${local.port} (${local.family})`);
+   *   client.end();
+   * });
+   * ```
    */
   address(): AddressInfo {
     return {
@@ -332,7 +460,14 @@ export class Socket extends EventEmitter {
 /**
  * Asynchronous TCP server that accepts incoming client connections.
  *
- * Emits `"listening"`, `"connection"` (`(socket: Socket)`), `"error"`, and `"close"` events.
+ * Each accepted client is wrapped in a {@link Socket} (inheriting {@link allowHalfOpen})
+ * and passed to `"connection"` listeners.
+ *
+ * Lifecycle events:
+ * - `"listening"`: emitted asynchronously once {@link listen} binds the TCP listener.
+ * - `"connection"`: emitted with `(socket: Socket)` for each newly accepted client.
+ * - `"error"`: emitted if binding or accepting fails.
+ * - `"close"`: emitted asynchronously once {@link close} shuts down the listener.
  */
 export class Server extends EventEmitter {
   _id: i32 = -1;
@@ -357,12 +492,30 @@ export class Server extends EventEmitter {
   /**
    * Binds the server and begins listening for incoming TCP connections.
    *
-   * Emits `"listening"` asynchronously once bound, or `"error"` if binding fails.
+   * Defaults to port `0` (OS-assigned ephemeral port) and host `"127.0.0.1"`. On success,
+   * {@link address} immediately returns the resolved binding, `"listening"` is emitted
+   * asynchronously on the next microtask, and the accept loop starts. If binding fails
+   * (for example, `EADDRINUSE`), an `"error"` event is emitted asynchronously instead of
+   * throwing synchronously.
    *
    * @param port - TCP port to bind (`0` or omitted selects an ephemeral port).
-   * @param hostOrCb - Hostname/IP to bind (defaults to `"127.0.0.1"`), or a `"listening"` callback.
-   * @param maybeCb - Optional `"listening"` callback when a host is provided.
+   * @param hostOrCb - Hostname or IP address to bind (defaults to `"127.0.0.1"`), or a one-time `"listening"` callback.
+   * @param maybeCb - Optional one-time `"listening"` callback when a host is provided.
    * @returns This server instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "net";
+   *
+   * const server = createServer((socket) => {
+   *   socket.end("hello\n");
+   * });
+   * server.on("error", (err) => console.error("Listen error:", err.message));
+   * server.listen(0, "127.0.0.1", () => {
+   *   const addr = server.address()!;
+   *   console.log(`Listening on ${addr.address}:${addr.port}`);
+   * });
+   * ```
    */
   listen(
     port?: number,
@@ -426,19 +579,47 @@ export class Server extends EventEmitter {
   }
 
   /**
-   * Returns the bound local address, family, and port of the server, or `null` if not listening.
+   * Returns the bound local address, address family, and port of the server, or `null`
+   * if {@link listen} has not yet succeeded.
    *
    * @returns The server's {@link AddressInfo}, or `null` before listening.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "net";
+   *
+   * const server = createServer();
+   * server.listen(0, "127.0.0.1", () => {
+   *   const info = server.address()!;
+   *   console.log(`Bound to ${info.family} ${info.address}:${info.port}`);
+   *   server.close();
+   * });
+   * ```
    */
   address(): AddressInfo | null {
     return this._addr;
   }
 
   /**
-   * Stops the server from accepting new connections and emits `"close"` asynchronously.
+   * Stops the server from accepting new TCP connections and emits `"close"` asynchronously.
+   *
+   * Existing accepted sockets remain open until closed individually. Calling `close()` on
+   * an already-closed server is a no-op.
    *
    * @param cb - Optional callback attached as a one-time `"close"` listener.
    * @returns This server instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "net";
+   *
+   * const server = createServer();
+   * server.listen(0, "127.0.0.1", () => {
+   *   server.close(() => {
+   *     console.log("TCP server stopped");
+   *   });
+   * });
+   * ```
    */
   close(cb?: () => void): Server {
     if (cb !== undefined) {
@@ -462,8 +643,24 @@ export class Server extends EventEmitter {
 /**
  * Creates a new TCP {@link Server}.
  *
+ * Call {@link Server.listen} on the returned server to bind a port and accept incoming connections.
+ *
  * @param connectionListener - Optional listener automatically attached to the `"connection"` event.
- * @returns The newly created TCP server.
+ * @returns The newly created TCP {@link Server}.
+ *
+ * @example
+ * ```ts
+ * import { createServer } from "net";
+ *
+ * const server = createServer((socket) => {
+ *   socket.setEncoding("utf8");
+ *   socket.on("data", (chunk) => {
+ *     socket.write(`echo: ${chunk}`);
+ *   });
+ *   socket.on("end", () => socket.end());
+ * });
+ * server.listen(9000, "127.0.0.1");
+ * ```
  */
 export function createServer(connectionListener?: (socket: Socket) => void): Server {
   return new Server(connectionListener);
@@ -472,10 +669,28 @@ export function createServer(connectionListener?: (socket: Socket) => void): Ser
 /**
  * Opens a new TCP client {@link Socket} connected to the given port and host.
  *
+ * Allocates a {@link Socket} and immediately invokes {@link Socket.connect}. Defaults to
+ * `"127.0.0.1"` when `hostOrCb` is omitted or is a callback. Emits `"connect"` and `"ready"`
+ * once connected, or `"error"` if the connection fails.
+ *
  * @param port - Remote TCP port to connect to.
- * @param hostOrCb - Remote hostname/IP (defaults to `"127.0.0.1"`), or a `"connect"` callback.
- * @param maybeCb - Optional `"connect"` callback when a host is provided.
+ * @param hostOrCb - Remote hostname or IP address (defaults to `"127.0.0.1"`), or a one-time `"connect"` callback.
+ * @param maybeCb - Optional one-time `"connect"` callback when a host is provided.
  * @returns The connecting {@link Socket}.
+ *
+ * @example
+ * ```ts
+ * import { createConnection } from "net";
+ *
+ * const client = createConnection(9000, "127.0.0.1", () => {
+ *   client.write("hello server\n");
+ * });
+ * client.setEncoding("utf8");
+ * client.on("data", (data) => {
+ *   console.log(data);
+ *   client.end();
+ * });
+ * ```
  */
 export function createConnection(
   port: number,
@@ -489,10 +704,22 @@ export function createConnection(
 /**
  * Alias for {@link createConnection} that opens a new TCP client {@link Socket}.
  *
+ * Defaults to `"127.0.0.1"` when `hostOrCb` is omitted or is a callback.
+ *
  * @param port - Remote TCP port to connect to.
- * @param hostOrCb - Remote hostname/IP (defaults to `"127.0.0.1"`), or a `"connect"` callback.
- * @param maybeCb - Optional `"connect"` callback when a host is provided.
+ * @param hostOrCb - Remote hostname or IP address (defaults to `"127.0.0.1"`), or a one-time `"connect"` callback.
+ * @param maybeCb - Optional one-time `"connect"` callback when a host is provided.
  * @returns The connecting {@link Socket}.
+ *
+ * @example
+ * ```ts
+ * import { connect } from "net";
+ *
+ * const socket = connect(9000, "127.0.0.1", () => {
+ *   socket.end("ping");
+ * });
+ * socket.on("error", (err) => console.error(err.message));
+ * ```
  */
 export function connect(
   port: number,

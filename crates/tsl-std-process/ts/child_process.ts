@@ -118,9 +118,24 @@ class ChildStdinStream extends Writable {
 }
 
 /**
- * Represents a spawned asynchronous child process with piped stdio streams.
+ * Represents a spawned asynchronous child process with piped `stdin`, `stdout`, and `stderr` streams.
  *
- * Emits `"spawn"`, `"exit"`, `"close"`, and `"error"` events.
+ * Emits lifecycle events in order:
+ * - `"spawn"` — once the child process has started.
+ * - `"exit"` `(code, signal)` — as soon as the process terminates (stdio streams may still be draining).
+ * - `"close"` `(code, signal)` — after the process exits and both `stdout` and `stderr` have ended.
+ * - `"error"` `(err)` — if waiting on the child process fails.
+ *
+ * @example
+ * ```ts
+ * import { spawn } from "child_process";
+ *
+ * const child = spawn("cat");
+ * child.stdout.on("data", (chunk) => console.log(chunk.toString()));
+ * child.on("close", (code) => console.log("exited with", code));
+ * child.stdin.write("hello\n");
+ * child.stdin.end();
+ * ```
  */
 export class ChildProcess extends EventEmitter {
   /** Operating system process identifier (PID) of the child process. */
@@ -210,7 +225,14 @@ export class ChildProcess extends EventEmitter {
   /**
    * Requests termination of the child process and marks {@link killed} as `true`.
    *
-   * @returns `true` if the termination signal was delivered successfully.
+   * @returns `true` if the termination request was delivered to the OS process.
+   * @example
+   * ```ts
+   * import { spawn } from "child_process";
+   *
+   * const child = spawn("sleep", ["60"]);
+   * child.kill();
+   * ```
    */
   kill(): boolean {
     this.killed = true;
@@ -221,14 +243,28 @@ export class ChildProcess extends EventEmitter {
 /**
  * Spawns a new child process asynchronously using `command` and optional `args`.
  *
- * @param command - Executable name or path (or shell command when `options.shell` is `true`).
- * @param args - Optional list of string arguments passed to the command.
+ * By default, executes `command` directly without invoking a shell, avoiding shell
+ * injection risks. Set `options.shell` to `true` when shell features such as pipes,
+ * globs, or built-ins are needed. All three stdio streams (`stdin`, `stdout`, `stderr`)
+ * are piped to the returned {@link ChildProcess}.
+ *
+ * @param command - Executable name or path (or shell command string when `options.shell` is `true`).
+ * @param args - Optional list of string arguments passed to the executable (defaults to `[]`).
  * @param options - Optional spawn configuration (`cwd`, `env`, `shell`).
  * @returns A {@link ChildProcess} instance with piped `stdin`, `stdout`, and `stderr`.
+ * @throws {Error} If the OS fails to spawn the executable (e.g. executable not found).
  * @example
  * ```ts
- * const child = spawn("echo", ["hello"]);
- * child.stdout.on("data", (chunk) => console.log(chunk.toString()));
+ * import { spawn } from "child_process";
+ *
+ * const child = spawn("echo", ["hello", "world"]);
+ * let output = "";
+ * child.stdout.on("data", (chunk) => {
+ *   output += chunk.toString("utf8");
+ * });
+ * child.on("close", (code) => {
+ *   console.log(`exit=${code}, stdout=${output.trim()}`);
+ * });
  * ```
  */
 export function spawn(
@@ -247,10 +283,22 @@ export function spawn(
 /**
  * Spawns a child process synchronously and blocks until it exits.
  *
- * @param command - Executable name or path.
- * @param args - Optional list of string arguments.
+ * Unlike {@link execFileSync} and {@link execSync}, a non-zero exit status does **not**
+ * throw; instead, inspect `result.status`. When `options.encoding` is omitted, `stdout`
+ * and `stderr` are returned as `Buffer` instances; when specified (e.g. `"utf8"`), they
+ * are returned as decoded strings.
+ *
+ * @param command - Executable name or path (executed directly without a shell).
+ * @param args - Optional list of string arguments (defaults to `[]`).
  * @param options - Optional execution settings (`cwd`, `input`, `encoding`, `env`).
  * @returns A {@link SpawnSyncReturns} object containing exit `status`, `stdout`, `stderr`, and `signal`.
+ * @example
+ * ```ts
+ * import { spawnSync } from "child_process";
+ *
+ * const res = spawnSync("echo", ["hello"], { encoding: "utf8" });
+ * console.log(res.status, res.stdout.trim());
+ * ```
  */
 export function spawnSync(
   command: string,
@@ -270,13 +318,26 @@ export function spawnSync(
 }
 
 /**
- * Synchronously runs an executable file directly (without a shell) and returns its stdout.
+ * Synchronously runs an executable file directly (without a shell) and returns its `stdout`.
+ *
+ * Safer and faster than {@link execSync} when executing a known binary with discrete
+ * arguments. Returns a `Buffer` by default, or a decoded string when `options.encoding`
+ * is provided.
  *
  * @param file - Executable name or path.
- * @param args - Optional list of string arguments.
+ * @param args - Optional list of string arguments (defaults to `[]`).
  * @param options - Optional execution settings (`cwd`, `input`, `encoding`, `env`).
- * @returns Captured `stdout` as a `string` (if `encoding` is specified) or a `Buffer`.
- * @throws {Error} If the child process exits with a non-zero status code.
+ * @returns Captured `stdout` as a `string` (if `options.encoding` is set) or a `Buffer`.
+ * @throws {Error} If the child process exits with a non-zero status code or fails to launch.
+ * @example
+ * ```ts
+ * import { execFileSync } from "child_process";
+ *
+ * const out = execFileSync("git", ["rev-parse", "--short", "HEAD"], {
+ *   encoding: "utf8",
+ * });
+ * console.log(out.trim());
+ * ```
  */
 export function execFileSync(
   file: string,
@@ -291,12 +352,24 @@ export function execFileSync(
 }
 
 /**
- * Synchronously runs a command in the system shell and returns its stdout.
+ * Synchronously runs a command in the system shell and returns its `stdout`.
+ *
+ * Supports shell syntax such as pipelines, redirections, and environment variable
+ * expansion. Avoid interpolating untrusted input into `command`; prefer
+ * {@link execFileSync} with an argument array instead. Returns a `Buffer` by default,
+ * or a decoded string when `options.encoding` is provided.
  *
  * @param command - Shell command string to execute.
  * @param options - Optional execution settings (`cwd`, `input`, `encoding`, `env`).
- * @returns Captured `stdout` as a `string` (if `encoding` is specified) or a `Buffer`.
+ * @returns Captured `stdout` as a `string` (if `options.encoding` is set) or a `Buffer`.
  * @throws {Error} If the shell command exits with a non-zero status code.
+ * @example
+ * ```ts
+ * import { execSync } from "child_process";
+ *
+ * const text = execSync("echo hello from shell", { encoding: "utf8" });
+ * console.log(text.trim());
+ * ```
  */
 export function execSync(command: string, options?: SpawnSyncOptions): any {
   const cwd = options !== undefined && options.cwd !== undefined ? options.cwd : "";
@@ -314,11 +387,23 @@ export function execSync(command: string, options?: SpawnSyncOptions): any {
 /**
  * Asynchronously runs an executable file directly (without a shell) and collects its output.
  *
+ * Buffers both `stdout` and `stderr` as UTF-8 strings until the process terminates.
+ * For large or streaming outputs, prefer {@link spawn}.
+ *
  * @param file - Executable name or path.
- * @param args - Optional list of string arguments.
+ * @param args - Optional list of string arguments (defaults to `[]`).
  * @param options - Optional execution settings (`cwd`, `input`, `env`).
- * @returns A promise resolving to an {@link ExecResult} with `stdout` and `stderr` strings.
- * @throws {Error} Rejects if the child process exits with a non-zero status code.
+ * @returns A promise resolving to an {@link ExecResult} containing UTF-8 `stdout` and `stderr`.
+ * @throws {Error} Rejects if the child process exits with a non-zero status code or fails to launch.
+ * @example
+ * ```ts
+ * import { execFile } from "child_process";
+ *
+ * const { stdout, stderr } = await execFile("echo", ["hello"], {
+ *   env: { GREETING: "hi" },
+ * });
+ * console.log(stdout.trim(), stderr);
+ * ```
  */
 export async function execFile(
   file: string,
@@ -340,10 +425,21 @@ export async function execFile(
 /**
  * Asynchronously runs a command string in the system shell and collects its output.
  *
+ * Supports shell features such as pipes and redirects. Buffers all `stdout` and `stderr`
+ * as UTF-8 strings until completion. Avoid passing untrusted input into `command`;
+ * prefer {@link execFile} when shell interpretation is not required.
+ *
  * @param command - Shell command string to execute.
  * @param options - Optional execution settings (`cwd`, `input`, `env`).
- * @returns A promise resolving to an {@link ExecResult} with `stdout` and `stderr` strings.
+ * @returns A promise resolving to an {@link ExecResult} containing UTF-8 `stdout` and `stderr`.
  * @throws {Error} Rejects if the shell command exits with a non-zero status code.
+ * @example
+ * ```ts
+ * import { exec } from "child_process";
+ *
+ * const { stdout } = await exec("echo hello | tr a-z A-Z");
+ * console.log(stdout.trim()); // "HELLO"
+ * ```
  */
 export async function exec(
   command: string,

@@ -1,15 +1,18 @@
 /**
- * Built-in generic collection classes: {@link Map} and {@link Set}.
+ * Built-in generic collection classes: {@link Map}, {@link Set},
+ * {@link WeakRef}, {@link WeakMap}, and {@link WeakSet}.
  *
- * Both collections preserve insertion order during iteration and compare keys
- * using the SameValueZero algorithm (where `NaN` equals `NaN` and `-0` equals
- * `+0`).
+ * {@link Map} and {@link Set} preserve insertion order during iteration and
+ * compare keys using the SameValueZero algorithm (where `NaN` equals `NaN` and
+ * `-0` equals `+0`). {@link WeakRef}, {@link WeakMap}, and {@link WeakSet} hold
+ * weak references to heap objects without preventing garbage collection.
  *
  * @example
  * ```ts
  * const counts = new Map<string, number>([["a", 1]]);
  * counts.set("b", 2);
  * const tags = new Set<string>(["x", "y", "x"]);
+ * console.log(counts.size, tags.size); // 2 2
  * ```
  *
  * @module
@@ -23,6 +26,14 @@ function __sameKey<K>(a: K, b: K): boolean {
  * An insertion-ordered collection of key-value pairs supporting arbitrary key
  * types compared with SameValueZero equality.
  *
+ * @remarks
+ * - **Equality**: Uses SameValueZero (`NaN` matches `NaN`, and `-0` matches
+ *   `+0`). Object keys are compared by reference identity.
+ * - **Ordering**: Iteration (`for...of`, {@link keys}, {@link values},
+ *   {@link entries}, {@link forEach}) always visits live entries in original
+ *   insertion order. Updating the value of an existing key preserves its
+ *   position; deleting and re-inserting a key moves it to the end.
+ *
  * @template K - Type of keys stored in the map.
  * @template V - Type of values stored in the map.
  *
@@ -31,6 +42,9 @@ function __sameKey<K>(a: K, b: K): boolean {
  * const map = new Map<string, number>();
  * map.set("apples", 3).set("pears", 5);
  * console.log(map.get("apples")); // 3
+ * for (const [fruit, qty] of map) {
+ *   console.log(fruit, qty);
+ * }
  * ```
  */
 class Map<K, V> {
@@ -45,7 +59,19 @@ class Map<K, V> {
    * Creates a new `Map`, optionally populated from an initial array of
    * `[key, value]` entries.
    *
+   * If `entries` contains duplicate keys, later entries overwrite earlier
+   * values while preserving the key's first insertion position.
+   *
    * @param entries - Optional initial `[key, value]` tuples inserted in order.
+   *
+   * @example
+   * ```ts
+   * const ports = new Map<string, number>([
+   *   ["http", 80],
+   *   ["https", 443],
+   * ]);
+   * console.log(ports.size); // 2
+   * ```
    */
   constructor(entries?: [K, V][]) {
     this.resetSlots(8);
@@ -126,9 +152,21 @@ class Map<K, V> {
   /**
    * Inserts or updates the entry for key `k` with value `v`.
    *
+   * @remarks
+   * If `k` is already present (using SameValueZero equality), its value is
+   * replaced in place without changing its iteration order. Otherwise, a new
+   * entry is appended at the end.
+   *
    * @param k - Key to insert or update.
    * @param v - Value to associate with `k`.
    * @returns This `Map` instance for method chaining.
+   *
+   * @example
+   * ```ts
+   * const scores = new Map<string, number>();
+   * scores.set("alice", 10).set("bob", 20).set("alice", 15);
+   * console.log(scores.get("alice")); // 15
+   * ```
    */
   set(k: K, v: V): Map<K, V> {
     const slots = this.slots;
@@ -174,18 +212,36 @@ class Map<K, V> {
    * Returns the value associated with key `k`, or `undefined` if `k` is not in
    * the map.
    *
+   * @remarks
+   * If `V` itself allows `undefined`, use {@link has} to distinguish between a
+   * missing key and a key explicitly mapped to `undefined`.
+   *
    * @param k - Key to look up.
    * @returns The associated value, or `undefined` if absent.
+   *
+   * @example
+   * ```ts
+   * const m = new Map<string, number>([["x", 42]]);
+   * console.log(m.get("x")); // 42
+   * console.log(m.get("y")); // undefined
+   * ```
    */
   get(k: K): V | undefined {
     const e = this.find(k);
     return e < 0 ? undefined : this.vs[e];
   }
   /**
-   * Checks whether an entry with key `k` exists in the map.
+   * Checks whether an entry with key `k` exists in the map using SameValueZero
+   * equality.
    *
    * @param k - Key to test for membership.
    * @returns `true` if `k` is present; otherwise `false`.
+   *
+   * @example
+   * ```ts
+   * const m = new Map<number, string>([[NaN, "not a number"]]);
+   * console.log(m.has(NaN)); // true
+   * ```
    */
   has(k: K): boolean {
     return this.find(k) >= 0;
@@ -195,6 +251,13 @@ class Map<K, V> {
    *
    * @param k - Key to remove.
    * @returns `true` if the key existed and was removed; `false` otherwise.
+   *
+   * @example
+   * ```ts
+   * const m = new Map<string, number>([["a", 1]]);
+   * console.log(m.delete("a")); // true
+   * console.log(m.delete("a")); // false
+   * ```
    */
   delete(k: K): boolean {
     const slots = this.slots;
@@ -215,7 +278,16 @@ class Map<K, V> {
       h = (h + 1) & mask;
     }
   }
-  /** Removes all entries from the map. */
+  /**
+   * Removes all entries from the map and resets {@link size} to `0`.
+   *
+   * @example
+   * ```ts
+   * const m = new Map<string, number>([["a", 1], ["b", 2]]);
+   * m.clear();
+   * console.log(m.size); // 0
+   * ```
+   */
   clear(): void {
     this.ks = [];
     this.vs = [];
@@ -226,7 +298,19 @@ class Map<K, V> {
   /**
    * Invokes `f` once for each entry in the map in insertion order.
    *
+   * @remarks
+   * Note the ECMAScript callback parameter order: `(value, key, map)`, with
+   * the value first and the key second.
+   *
    * @param f - Callback receiving `(value, key, map)` for each live entry.
+   *
+   * @example
+   * ```ts
+   * const m = new Map<string, number>([["a", 1], ["b", 2]]);
+   * m.forEach((value, key) => {
+   *   console.log(key + "=" + value);
+   * });
+   * ```
    */
   forEach(f: (v: V, k: K, m: Map<K, V>) => void): void {
     for (let i: i32 = 0; i < this.ks.length; i++) {
@@ -239,6 +323,14 @@ class Map<K, V> {
    * Returns a generator yielding every key in the map in insertion order.
    *
    * @returns Generator of map keys.
+   *
+   * @example
+   * ```ts
+   * const m = new Map<string, number>([["first", 1], ["second", 2]]);
+   * for (const k of m.keys()) {
+   *   console.log(k);
+   * }
+   * ```
    */
   *keys(): Generator<K> {
     for (let i: i32 = 0; i < this.ks.length; i++) {
@@ -251,6 +343,16 @@ class Map<K, V> {
    * Returns a generator yielding every value in the map in insertion order.
    *
    * @returns Generator of map values.
+   *
+   * @example
+   * ```ts
+   * const m = new Map<string, number>([["a", 10], ["b", 20]]);
+   * let sum = 0;
+   * for (const v of m.values()) {
+   *   sum += v;
+   * }
+   * console.log(sum); // 30
+   * ```
    */
   *values(): Generator<V> {
     for (let i: i32 = 0; i < this.ks.length; i++) {
@@ -263,6 +365,14 @@ class Map<K, V> {
    * Returns a generator yielding `[key, value]` tuples in insertion order.
    *
    * @returns Generator of `[key, value]` entry tuples.
+   *
+   * @example
+   * ```ts
+   * const m = new Map<string, number>([["x", 1], ["y", 2]]);
+   * for (const [k, v] of m.entries()) {
+   *   console.log(k, v);
+   * }
+   * ```
    */
   *entries(): Generator<[K, V]> {
     for (let i: i32 = 0; i < this.ks.length; i++) {
@@ -287,12 +397,21 @@ class Map<K, V> {
  * An insertion-ordered collection of unique values compared with SameValueZero
  * equality.
  *
+ * @remarks
+ * Duplicate elements are ignored on insertion without changing the existing
+ * element's position. Deleting and re-adding a value places it at the end of
+ * iteration order. `NaN` is considered equal to `NaN`, and `-0` equals `+0`.
+ *
  * @template T - Type of elements stored in the set.
  *
  * @example
+ * Deduplicating values while preserving first-seen order:
  * ```ts
  * const set = new Set<number>([1, 2, 2, 3]);
  * console.log(set.size); // 3
+ * for (const n of set) {
+ *   console.log(n); // 1, 2, 3
+ * }
  * ```
  */
 class Set<T> {
@@ -320,18 +439,35 @@ class Set<T> {
   /**
    * Adds `x` to the set if it is not already present.
    *
+   * If `x` is already a member (by SameValueZero equality), the set is
+   * unchanged and the existing iteration position is preserved.
+   *
    * @param x - Value to add.
    * @returns This `Set` instance for method chaining.
+   *
+   * @example
+   * ```ts
+   * const tags = new Set<string>();
+   * tags.add("ts").add("wasm").add("ts");
+   * console.log(tags.size); // 2
+   * ```
    */
   add(x: T): Set<T> {
     this.map.set(x, true);
     return this;
   }
   /**
-   * Checks whether `x` is a member of the set.
+   * Checks whether `x` is a member of the set using SameValueZero equality.
    *
    * @param x - Value to test for membership.
    * @returns `true` if `x` is present; otherwise `false`.
+   *
+   * @example
+   * ```ts
+   * const s = new Set<string>(["read", "write"]);
+   * console.log(s.has("read"));  // true
+   * console.log(s.has("admin")); // false
+   * ```
    */
   has(x: T): boolean {
     return this.map.has(x);
@@ -341,18 +477,36 @@ class Set<T> {
    *
    * @param x - Value to remove.
    * @returns `true` if `x` was present and removed; `false` otherwise.
+   *
+   * @example
+   * ```ts
+   * const s = new Set<number>([1, 2]);
+   * console.log(s.delete(1)); // true
+   * console.log(s.delete(1)); // false
+   * ```
    */
   delete(x: T): boolean {
     return this.map.delete(x);
   }
-  /** Removes all elements from the set. */
+  /**
+   * Removes all elements from the set and resets {@link size} to `0`.
+   */
   clear(): void {
     this.map.clear();
   }
   /**
    * Invokes `f` once for each element in the set in insertion order.
    *
+   * For compatibility with {@link Map.forEach}, the element is passed as both
+   * the first and second arguments to `f`.
+   *
    * @param f - Callback receiving `(value, value, set)` for each element.
+   *
+   * @example
+   * ```ts
+   * const s = new Set<string>(["a", "b"]);
+   * s.forEach((item) => console.log(item));
+   * ```
    */
   forEach(f: (x: T, y: T, s: Set<T>) => void): void {
     for (const x of this.map.keys()) {
@@ -405,8 +559,8 @@ class WeakRef<T> {
   /**
    * Creates a weak reference targeting `target`.
    *
-   * @param target - Object to reference weakly. Throws a `TypeError` for
-   *   primitives, `null`, or `undefined`.
+   * @param target - Heap object to reference weakly.
+   * @throws {TypeError} If `target` is a primitive value, `null`, or `undefined`.
    */
   constructor(target: T) {
     this.cell = __weakRefNew(target);
@@ -416,7 +570,21 @@ class WeakRef<T> {
    * Returns the referenced object if it has not yet been reclaimed by the
    * garbage collector, or `undefined` once collected.
    *
+   * @remarks
+   * Always check for `undefined` before using the returned reference, and avoid
+   * relying on exact garbage collection timing for program correctness.
+   *
    * @returns The live target object or `undefined`.
+   *
+   * @example
+   * ```ts
+   * class Entry { constructor(public name: string) {} }
+   * const ref = new WeakRef(new Entry("cached"));
+   * const current = ref.deref();
+   * if (current !== undefined) {
+   *   console.log(current.name);
+   * }
+   * ```
    */
   deref(): T | undefined {
     return __weakRefDeref<T>(this.cell);
@@ -428,12 +596,21 @@ class WeakRef<T> {
  * once a key is no longer strongly reachable elsewhere, both the key and its
  * associated value become eligible for garbage collection.
  *
+ * @remarks
+ * Because keys may be reclaimed unpredictably by garbage collection, `WeakMap`
+ * is intentionally not iterable and does not expose `size` or `clear()`. Keys
+ * must be heap objects compared by reference identity; primitives, `null`, and
+ * `undefined` are rejected with a {@link TypeError}.
+ *
  * @template K - Weak key object type.
  * @template V - Associated value type.
  *
  * @example
+ * Attaching private metadata to objects without leaking memory:
  * ```ts
+ * class Node { constructor(public id: number) {} }
  * const cache = new WeakMap<Node, string>();
+ * const node = new Node(1);
  * cache.set(node, "metadata");
  * console.log(cache.get(node)); // "metadata"
  * ```
@@ -451,6 +628,7 @@ class WeakMap<K, V> {
    * Creates a new `WeakMap`, optionally populated from `[key, value]` entries.
    *
    * @param entries - Optional initial `[key, value]` tuples.
+   * @throws {TypeError} If any key in `entries` is a primitive, `null`, or `undefined`.
    */
   constructor(entries?: [K, V][]) {
     this.resetSlots(8);
@@ -534,9 +712,19 @@ class WeakMap<K, V> {
   /**
    * Associates `value` with weak key `key` and returns `this`.
    *
-   * @param key - Object key (throws `TypeError` for primitives, `null`, or `undefined`).
+   * @param key - Heap object key.
    * @param value - Value to associate with `key`.
-   * @returns This `WeakMap` instance.
+   * @returns This `WeakMap` instance for method chaining.
+   * @throws {TypeError} If `key` is a primitive value, `null`, or `undefined`.
+   *
+   * @example
+   * ```ts
+   * class User { constructor(public name: string) {} }
+   * const roles = new WeakMap<User, string>();
+   * const u = new User("Ada");
+   * roles.set(u, "admin");
+   * console.log(roles.get(u)); // "admin"
+   * ```
    */
   set(key: K, value: V): WeakMap<K, V> {
     const boxedVal: V | undefined = value;
@@ -618,11 +806,20 @@ class WeakMap<K, V> {
  * A collection of weakly held object values: membership does not prevent an
  * object from being garbage-collected.
  *
+ * @remarks
+ * Because members may be collected at any time, `WeakSet` is not iterable and
+ * does not expose `size` or `clear()`. Elements must be heap objects compared
+ * by reference identity; primitives, `null`, and `undefined` throw a
+ * {@link TypeError}.
+ *
  * @template T - Weak element object type.
  *
  * @example
+ * Tracking visited objects during graph traversal without retaining them:
  * ```ts
+ * class Node { constructor(public id: number) {} }
  * const seen = new WeakSet<Node>();
+ * const node = new Node(1);
  * seen.add(node);
  * console.log(seen.has(node)); // true
  * ```
@@ -635,6 +832,7 @@ class WeakSet<T> {
    * objects.
    *
    * @param values - Optional initial elements.
+   * @throws {TypeError} If any element in `values` is a primitive, `null`, or `undefined`.
    */
   constructor(values?: T[]) {
     if (values !== undefined) {
@@ -647,8 +845,18 @@ class WeakSet<T> {
   /**
    * Adds `value` to the set and returns `this`.
    *
-   * @param value - Object to add (throws `TypeError` for primitives, `null`, or `undefined`).
-   * @returns This `WeakSet` instance.
+   * @param value - Heap object to add.
+   * @returns This `WeakSet` instance for method chaining.
+   * @throws {TypeError} If `value` is a primitive value, `null`, or `undefined`.
+   *
+   * @example
+   * ```ts
+   * class Session {}
+   * const active = new WeakSet<Session>();
+   * const s = new Session();
+   * active.add(s);
+   * console.log(active.has(s)); // true
+   * ```
    */
   add(value: T): WeakSet<T> {
     this.map.set(value, true);

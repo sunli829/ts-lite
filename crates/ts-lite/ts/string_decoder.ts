@@ -48,13 +48,27 @@ export class StringDecoder {
   _pending: u8[] = [];
 
   /**
-   * Creates a new {@link StringDecoder} for the specified encoding.
+   * Creates a new {@link StringDecoder} for the specified character encoding.
    *
-   * Supported encodings: `"utf8"` / `"utf-8"`, `"utf16le"` / `"utf-16le"` /
-   * `"ucs2"` / `"ucs-2"`, `"base64"`, `"latin1"` / `"binary"`, `"ascii"`, and `"hex"`.
+   * Encoding names are matched case-insensitively and normalized onto
+   * {@link StringDecoder.encoding}:
+   * - `"utf8"`, `"utf-8"` -> `"utf8"` (default)
+   * - `"utf16le"`, `"utf-16le"`, `"ucs2"`, `"ucs-2"` -> `"utf16le"`
+   * - `"base64"` -> `"base64"`
+   * - `"latin1"`, `"binary"` -> `"latin1"`
+   * - `"ascii"` -> `"ascii"`
+   * - `"hex"` -> `"hex"`
    *
    * @param encoding - Character encoding name. Defaults to `"utf8"`.
-   * @throws {TypeError} If `encoding` is not a recognized encoding name.
+   * @throws {TypeError} If `encoding` is not one of the supported encoding names.
+   *
+   * @example
+   * ```ts
+   * import { StringDecoder } from "string_decoder";
+   *
+   * const utf8 = new StringDecoder();          // utf8.encoding === "utf8"
+   * const utf16 = new StringDecoder("utf-16le"); // utf16.encoding === "utf16le"
+   * ```
    */
   constructor(encoding?: string) {
     const enc = encoding !== undefined ? encoding.toLowerCase() : "utf8";
@@ -77,11 +91,30 @@ export class StringDecoder {
   }
 
   /**
-   * Decodes `buffer` into a string, holding back any trailing incomplete
-   * multi-byte sequence so it can be combined with the next chunk.
+   * Decodes `buffer` into a string while holding back any trailing incomplete
+   * multi-byte sequence so it can be combined with the next chunk:
+   * - `"utf8"`: retains up to 3 trailing bytes belonging to an incomplete 2–4 byte UTF-8 character.
+   * - `"utf16le"`: retains a single trailing odd byte until the next byte arrives.
+   * - `"base64"`: retains 1 or 2 trailing bytes (`length % 3`) to avoid premature `=` padding.
+   * - `"latin1"`, `"ascii"`, `"hex"`: decodes every byte immediately with no buffering.
+   *
+   * If `buffer` is a `string`, it is converted to UTF-8 bytes first. Empty
+   * inputs return `""` without disturbing pending bytes.
    *
    * @param buffer - Input bytes as a {@link Buffer} or UTF-8 string.
-   * @returns The decoded string for all complete characters available so far.
+   * @returns The decoded string for all complete characters available so far (may be `""`).
+   *
+   * @example
+   * ```ts
+   * import { StringDecoder } from "string_decoder";
+   * import { Buffer } from "buffer";
+   *
+   * const decoder = new StringDecoder("utf8");
+   * // Euro sign "€" is 3 UTF-8 bytes: 0xE2 0x82 0xAC
+   * decoder.write(Buffer.from([0xe2]));       // ""
+   * decoder.write(Buffer.from([0x82]));       // ""
+   * decoder.write(Buffer.from([0xac, 0x21])); // "€!"
+   * ```
    */
   write(buffer: Buffer | string): string {
     const input = typeof buffer === "string" ? Buffer.from(buffer, "utf8") : buffer;
@@ -149,11 +182,27 @@ export class StringDecoder {
   }
 
   /**
-   * Flushes any buffered trailing bytes as a decoded string, optionally
-   * decoding one final `buffer` chunk first.
+   * Flushes any buffered trailing bytes as a decoded string and resets the
+   * internal pending buffer, optionally decoding one final `buffer` chunk via
+   * {@link StringDecoder.write} first.
+   *
+   * For `"utf8"`, any incomplete trailing byte sequence is decoded as
+   * replacement characters (`U+FFFD`). For `"base64"`, remaining 1–2 bytes
+   * are emitted with standard `=` padding. After `end()` returns, the decoder
+   * has no pending bytes and can be reused for a new stream.
    *
    * @param buffer - Optional final chunk to decode before flushing pending bytes.
-   * @returns The remaining decoded text.
+   * @returns The remaining decoded text, or `""` if nothing was buffered.
+   *
+   * @example
+   * ```ts
+   * import { StringDecoder } from "string_decoder";
+   * import { Buffer } from "buffer";
+   *
+   * const b64 = new StringDecoder("base64");
+   * const first = b64.write(Buffer.from("abcd")); // "YWJj" (buffers "d")
+   * const last = b64.end();                        // "ZA=="
+   * ```
    */
   end(buffer?: Buffer | string): string {
     let out = "";

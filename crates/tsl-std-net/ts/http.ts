@@ -241,8 +241,32 @@ export const globalAgent: Agent = new Agent({ keepAlive: true });
  * Readable representation of an incoming HTTP request (on a {@link Server}) or
  * HTTP response (from a {@link ClientRequest}).
  *
- * Emits `"data"` (as a `Buffer`, or `string` when {@link setEncoding} is called)
- * followed by `"end"`.
+ * On server `"request"` events, {@link method}, {@link url}, {@link httpVersion},
+ * {@link headers}, and {@link rawHeaders} are populated. On client `"response"` events,
+ * {@link statusCode}, {@link statusMessage}, {@link httpVersion}, and {@link headers}
+ * are populated.
+ *
+ * Lifecycle events:
+ * - `"data"`: emitted with a {@link Buffer} (or `string` after {@link setEncoding}) if the body is non-empty.
+ * - `"end"`: emitted once the entire body has been delivered and {@link complete} is set to `true`.
+ *
+ * @example
+ * ```ts
+ * import { createServer } from "http";
+ *
+ * const server = createServer((req, res) => {
+ *   req.setEncoding("utf8");
+ *   let body = "";
+ *   req.on("data", (chunk) => {
+ *     body += chunk;
+ *   });
+ *   req.on("end", () => {
+ *     res.writeHead(200, { "content-type": "application/json" });
+ *     res.end(JSON.stringify({ method: req.method, url: req.url, body }));
+ *   });
+ * });
+ * server.listen(8080);
+ * ```
  */
 export class IncomingMessage extends EventEmitter {
   /** HTTP request method (e.g. `"GET"`, `"POST"`), populated on server requests. */
@@ -268,8 +292,23 @@ export class IncomingMessage extends EventEmitter {
   /**
    * Sets the character encoding used to decode `"data"` event chunks into strings.
    *
-   * @param encoding - Text encoding name (e.g. `"utf8"`).
+   * Call this inside the `"request"` or `"response"` listener before the body is delivered
+   * on the next microtask to receive strings instead of {@link Buffer} chunks.
+   *
+   * @param encoding - Text encoding name (e.g. `"utf8"`, `"ascii"`, `"hex"`).
    * @returns This `IncomingMessage` instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { get } from "http";
+   *
+   * get("http://127.0.0.1:8080/hello", (res) => {
+   *   res.setEncoding("utf8");
+   *   let text = "";
+   *   res.on("data", (chunk) => (text += chunk));
+   *   res.on("end", () => console.log(text));
+   * });
+   * ```
    */
   setEncoding(encoding: string): IncomingMessage {
     this._encoding = encoding;
@@ -299,6 +338,10 @@ export class IncomingMessage extends EventEmitter {
 /**
  * Writable HTTP response object passed to {@link Server} `"request"` listeners.
  *
+ * Configure status and headers using {@link writeHead} or {@link setHeader} before writing
+ * the body with {@link write} and {@link end}. Headers are flushed implicitly on the first
+ * {@link write} or {@link end} call, at which point {@link headersSent} becomes `true`.
+ *
  * Emits a `"finish"` event once {@link end} has been called and the final chunk
  * has been handed to the underlying transport.
  */
@@ -327,9 +370,24 @@ export class ServerResponse extends EventEmitter {
   /**
    * Sets a single outgoing response header value (case-insensitive).
    *
-   * @param name - Header field name.
-   * @param value - Header field value.
+   * Overwrites any previously queued value for the same header name. Must be called
+   * before headers are flushed by {@link write} or {@link end}.
+   *
+   * @param name - Header field name (normalized to lowercase).
+   * @param value - Header field value (string or number).
    * @returns This `ServerResponse` instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "http";
+   *
+   * const server = createServer((req, res) => {
+   *   res.statusCode = 200;
+   *   res.setHeader("Content-Type", "application/json");
+   *   res.setHeader("Cache-Control", "no-store");
+   *   res.end(JSON.stringify({ ok: true }));
+   * });
+   * ```
    */
   setHeader(name: string, value: HttpHeaderValue): ServerResponse {
     this._headers[name.toLowerCase()] = String(value);
@@ -386,9 +444,26 @@ export class ServerResponse extends EventEmitter {
   /**
    * Sets the HTTP status code and optional headers for the response.
    *
-   * @param statusCode - Three-digit HTTP status code.
+   * Merges any provided `headers` into the queued response headers (overwriting existing
+   * values of the same name). Headers are actually transmitted on the wire when {@link write}
+   * or {@link end} is called.
+   *
+   * @param statusCode - Three-digit HTTP status code (e.g. `200`, `201`, `404`).
    * @param headers - Optional map of response headers to apply.
    * @returns This `ServerResponse` instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "http";
+   *
+   * const server = createServer((req, res) => {
+   *   res.writeHead(201, {
+   *     "content-type": "application/json",
+   *     location: "/items/42",
+   *   });
+   *   res.end(JSON.stringify({ id: 42 }));
+   * });
+   * ```
    */
   writeHead(statusCode: number, headers?: OutgoingHttpHeaders): ServerResponse;
   /**
@@ -440,11 +515,26 @@ export class ServerResponse extends EventEmitter {
   }
 
   /**
-   * Streams a chunk of the response body, flushing headers first if not yet sent.
+   * Streams a chunk of the response body, implicitly flushing status and headers first
+   * if {@link headersSent} is still `false`.
+   *
+   * May be called multiple times to stream chunked output before finishing with {@link end}.
    *
    * @param chunk - Body chunk as a string or {@link Buffer}.
    * @param encoding - Text encoding when `chunk` is a string (defaults to `"utf8"`).
-   * @returns `true` if the chunk was written, or `false` if the response already ended.
+   * @returns `true` if the chunk was written, or `false` if {@link end} was already called.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "http";
+   *
+   * const server = createServer((req, res) => {
+   *   res.writeHead(200, { "content-type": "text/plain" });
+   *   res.write("line 1\n");
+   *   res.write("line 2\n");
+   *   res.end("line 3\n");
+   * });
+   * ```
    */
   write(chunk: string | Buffer, encoding?: string): boolean {
     if (this.writableEnded) return false;
@@ -460,12 +550,27 @@ export class ServerResponse extends EventEmitter {
   /**
    * Signals that all response headers and body chunks have been sent and completes the response.
    *
-   * Emits a `"finish"` event and invokes `cb` if supplied.
+   * Every `"request"` handler must call `res.end()` so the client receives the complete response.
+   * Flushes headers implicitly if {@link writeHead} / {@link write} has not already done so,
+   * marks {@link writableEnded} as `true`, emits `"finish"`, and invokes `cb` if provided.
+   * Subsequent calls after the response has ended are no-ops.
    *
-   * @param chunk - Optional final body chunk, or completion callback.
-   * @param encoding - Text encoding for a string `chunk`, or completion callback.
+   * @param chunk - Optional final body chunk (`string` or {@link Buffer}), or completion callback.
+   * @param encoding - Text encoding for a string `chunk` (defaults to `"utf8"`), or completion callback.
    * @param cb - Optional callback invoked once the response has finished.
    * @returns This `ServerResponse` instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "http";
+   *
+   * const server = createServer((req, res) => {
+   *   res.writeHead(200, { "content-type": "text/plain" });
+   *   res.end("done\n", "utf8", () => {
+   *     console.log("Response sent");
+   *   });
+   * });
+   * ```
    */
   end(
     chunk?: string | Buffer | (() => void),
@@ -553,12 +658,28 @@ export class Server extends EventEmitter {
   /**
    * Starts listening for incoming HTTP connections on the specified port and host.
    *
-   * Emits a `"listening"` event asynchronously once bound.
+   * Defaults to port `0` (OS-assigned ephemeral port) and host `"127.0.0.1"`. Sets
+   * {@link listening} to `true`, emits `"listening"` asynchronously on the next microtask,
+   * and starts the internal request dispatch loop.
    *
    * @param port - TCP port to bind (`0` or omitted selects an ephemeral port).
-   * @param hostOrCb - Hostname/IP to bind (defaults to `"127.0.0.1"`), or a `"listening"` callback.
-   * @param maybeCb - Optional `"listening"` callback when a host is provided.
+   * @param hostOrCb - Hostname or IP address to bind (defaults to `"127.0.0.1"`), or a one-time `"listening"` callback.
+   * @param maybeCb - Optional one-time `"listening"` callback when a host is provided.
    * @returns This `Server` instance for chaining.
+   * @throws {Error} If binding the TCP listener fails (for example, address already in use).
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "http";
+   *
+   * const server = createServer((req, res) => {
+   *   res.end("ok");
+   * });
+   * server.listen(0, "127.0.0.1", () => {
+   *   const addr = server.address()!;
+   *   console.log(`HTTP server listening at http://${addr.address}:${addr.port}`);
+   * });
+   * ```
    */
   listen(
     port?: number,
@@ -619,9 +740,22 @@ export class Server extends EventEmitter {
   }
 
   /**
-   * Returns the bound local address, family, and port of the server, or `null` if not listening.
+   * Returns the bound local address, address family, and port of the server, or `null`
+   * if the server is not currently listening.
    *
-   * @returns The server's {@link AddressInfo}, or `null` when closed/unbound.
+   * @returns The server's {@link AddressInfo}, or `null` when closed or unbound.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "http";
+   *
+   * const server = createServer();
+   * server.listen(0, "127.0.0.1", () => {
+   *   const info = server.address()!;
+   *   console.log(`Port: ${info.port}`);
+   *   server.close();
+   * });
+   * ```
    */
   address(): AddressInfo | null {
     if (this._id <= 0) return null;
@@ -634,10 +768,25 @@ export class Server extends EventEmitter {
   }
 
   /**
-   * Stops the server from accepting new connections and emits a `"close"` event.
+   * Stops the server from accepting new connections, sets {@link listening} to `false`,
+   * and emits a `"close"` event.
+   *
+   * Calling `close()` on an already-closed server is a no-op.
    *
    * @param cb - Optional callback attached as a one-time `"close"` listener.
    * @returns This `Server` instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { createServer } from "http";
+   *
+   * const server = createServer((req, res) => res.end("bye"));
+   * server.listen(0, "127.0.0.1", () => {
+   *   server.close(() => {
+   *     console.log("HTTP server closed");
+   *   });
+   * });
+   * ```
    */
   close(cb?: () => void): Server {
     if (cb !== undefined) {
@@ -683,8 +832,12 @@ export interface RequestOptions {
 /**
  * In-progress outgoing HTTP client request created by {@link request} or {@link get}.
  *
- * Buffers request body chunks written via {@link write} and dispatches the request
- * when {@link end} is called. Emits `"response"` (`(res: IncomingMessage)`) or `"error"`.
+ * Modify headers via {@link setHeader} / {@link removeHeader}, buffer optional request body
+ * chunks with {@link write}, and dispatch the request by calling {@link end}.
+ *
+ * Lifecycle events:
+ * - `"response"`: emitted with `(res: IncomingMessage)` once the server responds.
+ * - `"error"`: emitted with `(err: Error)` if connecting, writing, or reading the response fails.
  */
 export class ClientRequest extends EventEmitter {
   _protocol: string;
@@ -751,8 +904,20 @@ export class ClientRequest extends EventEmitter {
   /**
    * Sets a single outgoing request header value (case-insensitive).
    *
-   * @param name - Header field name.
+   * Must be called before {@link end} transmits the request.
+   *
+   * @param name - Header field name (normalized to lowercase).
    * @param value - Header field value.
+   *
+   * @example
+   * ```ts
+   * import { request } from "http";
+   *
+   * const req = request({ hostname: "127.0.0.1", port: 8080, path: "/api", method: "POST" });
+   * req.setHeader("Content-Type", "application/json");
+   * req.setHeader("X-Client", "ts-lite");
+   * req.end(JSON.stringify({ hello: "world" }));
+   * ```
    */
   setHeader(name: string, value: HttpHeaderValue): void {
     this._headers[name.toLowerCase()] = String(value);
@@ -778,11 +943,23 @@ export class ClientRequest extends EventEmitter {
   }
 
   /**
-   * Appends a chunk of data to the outgoing request body.
+   * Appends a chunk of data to the outgoing request body buffer.
+   *
+   * All buffered chunks are concatenated and transmitted when {@link end} is called.
    *
    * @param chunk - Body data as a string or {@link Buffer}.
    * @param encoding - Text encoding when `chunk` is a string (defaults to `"utf8"`).
    * @returns `true` once queued.
+   *
+   * @example
+   * ```ts
+   * import { request } from "http";
+   *
+   * const req = request("http://127.0.0.1:8080/upload", { method: "POST" });
+   * req.write("part 1\n");
+   * req.write("part 2\n");
+   * req.end();
+   * ```
    */
   write(chunk: string | Buffer, encoding?: string): boolean {
     const buf =
@@ -796,12 +973,29 @@ export class ClientRequest extends EventEmitter {
   /**
    * Finishes building the request and transmits it to the server.
    *
-   * Emits `"response"` with the resulting {@link IncomingMessage}, or `"error"` on failure.
+   * Optionally writes a final body `chunk` before dispatching. Emits `"response"` with the
+   * resulting {@link IncomingMessage} (and then invokes `cb` if supplied), or emits `"error"`
+   * if the request fails. Subsequent calls to `end()` are ignored.
    *
    * @param chunk - Optional final body chunk, or completion callback.
-   * @param encoding - Text encoding for a string `chunk`, or completion callback.
-   * @param cb - Optional callback invoked after the response is emitted.
+   * @param encoding - Text encoding for a string `chunk` (defaults to `"utf8"`), or completion callback.
+   * @param cb - Optional callback invoked after the `"response"` event is emitted.
    * @returns This `ClientRequest` instance for chaining.
+   *
+   * @example
+   * ```ts
+   * import { request } from "http";
+   *
+   * const req = request(
+   *   { hostname: "127.0.0.1", port: 8080, path: "/echo", method: "POST" },
+   *   (res) => {
+   *     res.setEncoding("utf8");
+   *     res.on("data", (chunk) => console.log("Response:", chunk));
+   *   }
+   * );
+   * req.on("error", (err) => console.error(err.message));
+   * req.end("payload body");
+   * ```
    */
   end(
     chunk?: string | Buffer | (() => void),
@@ -916,18 +1110,27 @@ export function _parseRequestArgs(
 /**
  * Creates a new HTTP/1.1 {@link Server}.
  *
- * @param optionsOrListener - Optional {@link HttpServerOptions} or `"request"` listener.
+ * Call {@link Server.listen} on the returned server to bind a TCP port and begin serving
+ * incoming HTTP requests.
+ *
+ * @param optionsOrListener - Optional {@link HttpServerOptions} or initial `"request"` listener.
  * @param maybeListener - Optional `"request"` listener when options are provided first.
- * @returns The newly created HTTP server.
+ * @returns The newly created HTTP {@link Server}.
  *
  * @example
  * ```ts
  * import { createServer } from "http";
  *
  * const server = createServer((req, res) => {
- *   res.end(`Hello from ${req.url}`);
+ *   if (req.method === "GET" && req.url === "/health") {
+ *     res.writeHead(200, { "content-type": "application/json" });
+ *     res.end(JSON.stringify({ status: "ok" }));
+ *     return;
+ *   }
+ *   res.writeHead(404, { "content-type": "text/plain" });
+ *   res.end("Not Found");
  * });
- * server.listen(8080);
+ * server.listen(8080, "127.0.0.1");
  * ```
  */
 export function createServer(
@@ -940,12 +1143,41 @@ export function createServer(
 /**
  * Initiates an HTTP client request and returns a writable {@link ClientRequest}.
  *
- * Call {@link ClientRequest.end} to transmit the request.
+ * Accepts a URL string, a {@link URL} instance, or a {@link RequestOptions} object, optionally
+ * followed by override options and/or a one-time `"response"` listener. Defaults to
+ * `protocol: "http:"`, `hostname: "127.0.0.1"`, `port: 80`, `path: "/"`, and `method: "GET"`.
+ * You MUST call {@link ClientRequest.end} to actually send the request.
  *
  * @param urlOrOpts - Target URL string, {@link URL}, or {@link RequestOptions}.
  * @param optsOrCb - Additional {@link RequestOptions} or a one-time `"response"` listener.
- * @param maybeCb - Optional one-time `"response"` listener when options are supplied.
- * @returns The created `ClientRequest`.
+ * @param maybeCb - Optional one-time `"response"` listener when options are supplied as the second argument.
+ * @returns The created {@link ClientRequest}.
+ *
+ * @example
+ * ```ts
+ * import { request } from "http";
+ *
+ * const payload = JSON.stringify({ title: "hello" });
+ * const req = request(
+ *   "http://127.0.0.1:8080/posts",
+ *   {
+ *     method: "POST",
+ *     headers: {
+ *       "content-type": "application/json",
+ *       "content-length": payload.length,
+ *     },
+ *   },
+ *   (res) => {
+ *     res.setEncoding("utf8");
+ *     let body = "";
+ *     res.on("data", (chunk) => (body += chunk));
+ *     res.on("end", () => console.log(res.statusCode, body));
+ *   }
+ * );
+ * req.on("error", (err) => console.error("Request error:", err.message));
+ * req.write(payload);
+ * req.end();
+ * ```
  */
 export function request(
   urlOrOpts: string | URL | RequestOptions,
@@ -960,10 +1192,28 @@ export function request(
  * Convenience wrapper around {@link request} that performs an HTTP `GET` request
  * and immediately calls {@link ClientRequest.end}.
  *
+ * Because `GET` requests normally carry no body, this removes the need to call `req.end()`.
+ * Attach an `"error"` listener to the returned {@link ClientRequest} to handle transport failures.
+ *
  * @param urlOrOpts - Target URL string, {@link URL}, or {@link RequestOptions}.
  * @param optsOrCb - Additional {@link RequestOptions} or a one-time `"response"` listener.
- * @param maybeCb - Optional one-time `"response"` listener when options are supplied.
- * @returns The dispatched `ClientRequest`.
+ * @param maybeCb - Optional one-time `"response"` listener when options are supplied as the second argument.
+ * @returns The dispatched {@link ClientRequest}.
+ *
+ * @example
+ * ```ts
+ * import { get } from "http";
+ *
+ * const req = get("http://127.0.0.1:8080/health", (res) => {
+ *   res.setEncoding("utf8");
+ *   let body = "";
+ *   res.on("data", (chunk) => (body += chunk));
+ *   res.on("end", () => {
+ *     console.log(`Status ${res.statusCode}: ${body}`);
+ *   });
+ * });
+ * req.on("error", (err) => console.error("GET failed:", err.message));
+ * ```
  */
 export function get(
   urlOrOpts: string | URL | RequestOptions,

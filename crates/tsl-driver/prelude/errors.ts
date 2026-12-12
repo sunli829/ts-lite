@@ -1,9 +1,17 @@
 /**
- * Built-in standard error classes (`Error`, `TypeError`, `AggregateError`,
- * `RangeError`, `SyntaxError`, `ReferenceError`, `EvalError`, and `URIError`).
+ * Built-in standard error classes ({@link Error}, {@link TypeError},
+ * {@link AggregateError}, {@link RangeError}, {@link SyntaxError},
+ * {@link ReferenceError}, {@link EvalError}, and {@link URIError}).
  *
- * The VM also instantiates `RangeError` and `TypeError` for runtime failures
- * and populates {@link Error.stack} when an error is thrown.
+ * The VM also instantiates `RangeError`, `SyntaxError`, and `TypeError` for
+ * runtime failures and populates {@link Error.stack} when an error is thrown.
+ *
+ * @remarks
+ * All built-in error subclasses inherit from {@link Error}, so `e instanceof
+ * Error` is `true` for every standard exception, while `instanceof` against a
+ * specific subclass (or inspecting `e.name`) narrows to the exact error
+ * category. You can also extend {@link Error} to define custom domain error
+ * classes.
  *
  * @example
  * ```ts
@@ -21,10 +29,27 @@
 /**
  * Base class for runtime and user-defined exceptions.
  *
+ * @remarks
+ * Newly constructed `Error` objects start with `stack === ""`; the VM captures
+ * and populates {@link stack} at the point where the error is thrown. Custom
+ * subclasses should override {@link name} in their constructor for clear
+ * diagnostics.
+ *
  * @example
+ * Creating, catching, and subclassing `Error`:
  * ```ts
- * const err = new Error("Something went wrong");
- * console.log(err.name, err.message);
+ * class NotFoundError extends Error {
+ *   constructor(readonly id: string) {
+ *     super("Resource not found: " + id);
+ *     this.name = "NotFoundError";
+ *   }
+ * }
+ *
+ * try {
+ *   throw new NotFoundError("user_42");
+ * } catch (err) {
+ *   console.log(err.name, err.message);
+ * }
  * ```
  */
 class Error {
@@ -47,6 +72,23 @@ class Error {
 /**
  * Represents an error when an operation cannot be performed because a value is
  * not of the expected type.
+ *
+ * @remarks
+ * Sets {@link name} to `"TypeError"`. Raised by runtime operations such as
+ * reducing an empty array without an initial value, serializing circular
+ * structures with {@link JSON.stringify}, calling `replaceAll` with a
+ * non-global {@link RegExp}, or passing a primitive to {@link WeakMap},
+ * {@link WeakSet}, or {@link WeakRef}.
+ *
+ * @example
+ * ```ts
+ * function requireNonEmpty(value: string): string {
+ *   if (value.length === 0) {
+ *     throw new TypeError("Expected a non-empty string");
+ *   }
+ *   return value;
+ * }
+ * ```
  */
 class TypeError extends Error {
   /**
@@ -64,10 +106,20 @@ class TypeError extends Error {
  * Represents multiple errors wrapped in a single error object, such as when all
  * promises passed to {@link Promise.any} reject.
  *
+ * @remarks
+ * Sets {@link name} to `"AggregateError"` and stores the underlying error list
+ * on {@link errors} in the order provided.
+ *
  * @example
+ * Inspecting individual failures inside an `AggregateError`:
  * ```ts
- * const err = new AggregateError([new Error("first"), new Error("second")], "Multiple failures");
- * console.log(err.errors.length); // 2
+ * const err = new AggregateError(
+ *   [new Error("primary timed out"), new Error("fallback refused")],
+ *   "All backends failed",
+ * );
+ * for (const cause of err.errors) {
+ *   console.log(cause.message);
+ * }
  * ```
  */
 class AggregateError extends Error {
@@ -89,6 +141,20 @@ class AggregateError extends Error {
 /**
  * Represents an error when a numeric or structural value is outside the set or
  * range of allowed values.
+ *
+ * @remarks
+ * Sets {@link name} to `"RangeError"`. Raised by operations such as invalid
+ * array lengths, out-of-range `toString(radix)` bases, `BigInt` division by
+ * zero or negative exponents, and {@link Date.toISOString} on an invalid date.
+ *
+ * @example
+ * ```ts
+ * function setPort(port: number): void {
+ *   if (port < 1 || port > 65535) {
+ *     throw new RangeError("Port must be between 1 and 65535");
+ *   }
+ * }
+ * ```
  */
 class RangeError extends Error {
   /**
@@ -104,7 +170,21 @@ class RangeError extends Error {
 
 /**
  * Represents an error raised when parsing invalid syntax (for example, in
- * `JSON.parse` or `BigInt`).
+ * {@link JSON.parse}, {@link RegExp}, or {@link BigInt}).
+ *
+ * @remarks
+ * Sets {@link name} to `"SyntaxError"`.
+ *
+ * @example
+ * ```ts
+ * try {
+ *   JSON.parse("{invalid json}");
+ * } catch (err) {
+ *   if (err instanceof SyntaxError) {
+ *     console.log("Malformed input:", err.message);
+ *   }
+ * }
+ * ```
  */
 class SyntaxError extends Error {
   /**
@@ -120,6 +200,20 @@ class SyntaxError extends Error {
 
 /**
  * Represents an error when referencing a nonexistent or uninitialized binding.
+ *
+ * @remarks
+ * Sets {@link name} to `"ReferenceError"`.
+ *
+ * @example
+ * ```ts
+ * function lookup(name: string, env: Map<string, string>): string {
+ *   const val = env.get(name);
+ *   if (val === undefined) {
+ *     throw new ReferenceError("Undefined variable: " + name);
+ *   }
+ *   return val;
+ * }
+ * ```
  */
 class ReferenceError extends Error {
   /**
@@ -135,6 +229,15 @@ class ReferenceError extends Error {
 
 /**
  * Represents an error regarding the global `eval()` function.
+ *
+ * @remarks
+ * Sets {@link name} to `"EvalError"`. Retained for ECMAScript compatibility.
+ *
+ * @example
+ * ```ts
+ * const err = new EvalError("Dynamic evaluation is disabled");
+ * console.log(err.name); // "EvalError"
+ * ```
  */
 class EvalError extends Error {
   /**
@@ -149,8 +252,22 @@ class EvalError extends Error {
 }
 
 /**
- * Represents an error raised when a global URI handling function is used with a
- * malformed URI.
+ * Represents an error raised when a global URI handling function (such as
+ * `decodeURI` or `decodeURIComponent`) is given a malformed URI or incomplete
+ * percent-encoding sequence.
+ *
+ * @remarks
+ * Sets {@link name} to `"URIError"`.
+ *
+ * @example
+ * ```ts
+ * function requireValidPercentEncoding(raw: string): string {
+ *   if (raw.includes("%ZZ")) {
+ *     throw new URIError("Malformed percent-encoding in URI");
+ *   }
+ *   return raw;
+ * }
+ * ```
  */
 class URIError extends Error {
   /**

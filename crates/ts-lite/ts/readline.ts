@@ -57,9 +57,23 @@ export class Interface extends EventEmitter {
    * Creates a new readline {@link Interface}.
    *
    * When `options.input` is provided, listeners are automatically attached to
-   * its `"data"` and `"end"` events.
+   * its `"data"` event (decoding {@link Buffer} chunks as UTF-8 and coercing
+   * other chunks via `String(...)` before passing them to {@link Interface.write})
+   * and its `"end"` event (calling {@link Interface.close}). When `options` or
+   * `options.input` is omitted, feed text manually via {@link Interface.write}
+   * and {@link Interface.close}.
    *
    * @param options - Optional input and output streams for this interface.
+   *
+   * @example
+   * ```ts
+   * import { Interface } from "readline";
+   * import { Readable } from "stream";
+   *
+   * const rl = new Interface({ input: Readable.from(["line 1\n", "line 2\n"]) });
+   * rl.on("line", (line: string) => console.log(line));
+   * rl.on("close", () => console.log("done"));
+   * ```
    */
   constructor(options?: ReadlineOptions) {
     super();
@@ -82,12 +96,28 @@ export class Interface extends EventEmitter {
   }
 
   /**
-   * Feeds text into the line buffer and emits a `"line"` event for each
-   * complete line terminated by `\n` or `\r\n`.
+   * Feeds text into the internal line buffer and synchronously emits a `"line"`
+   * event for every complete line terminated by `\n` or `\r\n` (with the line
+   * terminator stripped).
    *
-   * Ignored once the interface has been closed via {@link Interface.close}.
+   * Any trailing text without a newline remains buffered until a subsequent
+   * `write()` completes the line or {@link Interface.close} flushes it. Calls
+   * made after the interface has been closed are silently ignored.
    *
    * @param data - Text chunk to append to the internal line buffer.
+   *
+   * @example
+   * ```ts
+   * import { createInterface } from "readline";
+   *
+   * const lines: string[] = [];
+   * const rl = createInterface();
+   * rl.on("line", (line: string) => lines.push(line));
+   * rl.write("hel");
+   * rl.write("lo\r\nwor");
+   * rl.write("ld\n");
+   * // lines === ["hello", "world"]
+   * ```
    */
   write(data: string): void {
     if (this._closed) return;
@@ -109,10 +139,24 @@ export class Interface extends EventEmitter {
   }
 
   /**
-   * Closes the interface, flushing any remaining buffered text as a final
-   * `"line"` event before emitting `"close"`.
+   * Closes the interface, flushing any remaining unterminated text in the
+   * buffer (stripping a single trailing `\r` if present) as a final `"line"`
+   * event before emitting `"close"`.
    *
-   * Subsequent calls after the interface is already closed are no-ops.
+   * Once closed, further calls to {@link Interface.write} and `close()` are
+   * no-ops.
+   *
+   * @example
+   * ```ts
+   * import { createInterface } from "readline";
+   *
+   * const lines: string[] = [];
+   * const rl = createInterface();
+   * rl.on("line", (line: string) => lines.push(line));
+   * rl.on("close", () => console.log("total lines:", lines.length));
+   * rl.write("final line without newline");
+   * rl.close(); // emits "line" with "final line without newline", then "close"
+   * ```
    */
   close(): void {
     if (this._closed) return;
@@ -132,8 +176,25 @@ export class Interface extends EventEmitter {
 /**
  * Creates and returns a new readline {@link Interface}.
  *
+ * If `options.input` is supplied, incoming `"data"` chunks are automatically
+ * split into `"line"` events and `"end"` closes the interface. Omit `input`
+ * to push chunks manually with {@link Interface.write}.
+ *
  * @param options - Optional input and output streams for the interface.
  * @returns A newly constructed {@link Interface} instance.
+ *
+ * @example
+ * ```ts
+ * import { createInterface } from "readline";
+ * import { Readable } from "stream";
+ *
+ * const rl = createInterface({ input: Readable.from(["alpha\nbeta\ngamma"]) });
+ * const collected: string[] = [];
+ * rl.on("line", (line: string) => collected.push(line));
+ * rl.on("close", () => {
+ *   // collected === ["alpha", "beta", "gamma"]
+ * });
+ * ```
  */
 export function createInterface(options?: ReadlineOptions): Interface {
   return new Interface(options);
