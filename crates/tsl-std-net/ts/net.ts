@@ -110,7 +110,7 @@ export class Socket extends EventEmitter {
     }
   }
 
-  _attach(id: i32): void {
+  private _attach(id: i32): void {
     this._id = id;
     try {
       const info = _net.tcpConnInfo(id);
@@ -125,7 +125,7 @@ export class Socket extends EventEmitter {
     this._startReadLoop();
   }
 
-  _startReadLoop(): void {
+  private _startReadLoop(): void {
     if (this._reading || this._id < 0) return;
     this._reading = true;
     const pump = (): void => {
@@ -404,7 +404,7 @@ export class Server extends EventEmitter {
     return this;
   }
 
-  _acceptLoop(): void {
+  private _acceptLoop(): void {
     const loop = (): void => {
       if (this._closed || this._id < 0) return;
       _net

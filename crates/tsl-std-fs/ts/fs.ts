@@ -391,7 +391,7 @@ export class FSWatcher extends EventEmitter {
     this._pollLoop();
   }
 
-  async _pollLoop(): Promise<void> {
+  private async _pollLoop(): Promise<void> {
     while (!this._closed && this._id > 0) {
       const pair = await _fs.watchNext(this._id);
       if (pair.length < 2) return;
@@ -455,7 +455,7 @@ export class ReadStream extends Readable {
     this._start(flags);
   }
 
-  async _start(flags: string): Promise<void> {
+  private async _start(flags: string): Promise<void> {
     if (this._started) return;
     this._started = true;
     try {

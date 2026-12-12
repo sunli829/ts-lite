@@ -276,6 +276,7 @@ export class IncomingMessage extends EventEmitter {
     return this;
   }
 
+  /** @internal */
   _deliver(body: Buffer): void {
     this._body = body;
     Promise.resolve(undefined).then(() => {
@@ -428,7 +429,7 @@ export class ServerResponse extends EventEmitter {
     return this;
   }
 
-  _flushHeaders(): void {
+  private _flushHeaders(): void {
     if (this.headersSent) return;
     this.headersSent = true;
     _net.httpRespondHead(
@@ -586,7 +587,7 @@ export class Server extends EventEmitter {
     return this;
   }
 
-  async _serveLoop(): Promise<void> {
+  private async _serveLoop(): Promise<void> {
     while (!this._closed && this._id > 0) {
       try {
         const packed = await _net.httpServerNextRequest(this._id);

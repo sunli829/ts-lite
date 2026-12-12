@@ -162,7 +162,7 @@ export class ChildProcess extends EventEmitter {
     this._awaitExit();
   }
 
-  async _pumpStdout(): Promise<void> {
+  private async _pumpStdout(): Promise<void> {
     try {
       while (true) {
         const bytes = await _proc.childReadStdout(this._id);
@@ -175,7 +175,7 @@ export class ChildProcess extends EventEmitter {
     this._maybeEmitClose();
   }
 
-  async _pumpStderr(): Promise<void> {
+  private async _pumpStderr(): Promise<void> {
     try {
       while (true) {
         const bytes = await _proc.childReadStderr(this._id);
@@ -188,7 +188,7 @@ export class ChildProcess extends EventEmitter {
     this._maybeEmitClose();
   }
 
-  async _awaitExit(): Promise<void> {
+  private async _awaitExit(): Promise<void> {
     try {
       const code = await _proc.childWait(this._id);
       this.exitCode = f64(code);
@@ -200,7 +200,7 @@ export class ChildProcess extends EventEmitter {
     }
   }
 
-  _maybeEmitClose(): void {
+  private _maybeEmitClose(): void {
     if (!this._closedEmitted && this._exited && this._stdoutDone && this._stderrDone) {
       this._closedEmitted = true;
       this.emit("close", this.exitCode, null);

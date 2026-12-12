@@ -144,7 +144,7 @@ export class EventEmitter {
     return this._add(eventName, listener, true, true);
   }
 
-  _add(
+  private _add(
     eventName: string,
     listener: EventListener,
     once: boolean,

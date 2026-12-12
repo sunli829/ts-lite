@@ -175,6 +175,7 @@ export class ServerHttp2Stream extends EventEmitter {
     return this;
   }
 
+  /** @internal */
   _deliver(body: Buffer): void {
     this._body = body;
     Promise.resolve(undefined).then(() => {
@@ -385,7 +386,7 @@ export class Http2Server extends EventEmitter {
     return this;
   }
 
-  async _serveLoop(): Promise<void> {
+  private async _serveLoop(): Promise<void> {
     while (!this._closed && this._id > 0) {
       try {
         const packed = await _net.httpServerNextRequest(this._id);
@@ -563,7 +564,7 @@ export class ClientHttp2Stream extends EventEmitter {
     return this;
   }
 
-  async _dispatch(body: Buffer, cb?: () => void): Promise<void> {
+  private async _dispatch(body: Buffer, cb?: () => void): Promise<void> {
     try {
       const sid = await this._session._ensureConnected();
       const packed = await _net.h2Request(
@@ -660,6 +661,7 @@ export class ClientHttp2Session extends EventEmitter {
       });
   }
 
+  /** @internal */
   async _ensureConnected(): Promise<i32> {
     if (this._id > 0) return this._id;
     const sid = await this._connectPromise;

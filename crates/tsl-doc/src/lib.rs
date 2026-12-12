@@ -266,4 +266,49 @@ export enum Color {
         assert!(mod_html.contains("User name."));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn renames_aliased_exports_and_hides_undocumented_underscore_methods() {
+        let src = r#"
+/** Schedules an interval. */
+function _setInterval(cb: () => void, ms?: number): number {
+  return 0;
+}
+
+export { _setInterval as setInterval };
+
+/** Example stream-like class. */
+export class StreamLike {
+  _internalHelper(): void {}
+
+  /** Subclass hook for custom streams. */
+  _write(chunk: string): void {}
+
+  /** Public method. */
+  write(chunk: string): void {}
+}
+"#;
+        let site = generate_docs(
+            DocConfig::default(),
+            &[ModuleInput {
+                name: "timers".into(),
+                category: ModuleCategory::Stdlib,
+                source: src.into(),
+                source_label: None,
+                include_unexported: false,
+            }],
+        );
+        let m = &site.modules[0];
+        let names: Vec<&str> = m.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["setInterval", "StreamLike"]);
+        assert_eq!(
+            m.items[0].signature,
+            "function setInterval(cb: () => void, ms?: number): number"
+        );
+        assert_eq!(m.items[0].anchor, "setinterval");
+
+        let cls = &m.items[1];
+        let mnames: Vec<&str> = cls.members.iter().map(|mm| mm.name.as_str()).collect();
+        assert_eq!(mnames, vec!["_write", "write"]);
+    }
 }

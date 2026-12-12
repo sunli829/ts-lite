@@ -68,7 +68,7 @@ export class Console {
     this._stderr = stderr !== undefined ? stderr : this._stdout;
   }
 
-  _writeOut(line: string): void {
+  private _writeOut(line: string): void {
     const s = line + "\n";
     if (this._stdout !== null) {
       this._stdout.write(s);
@@ -77,7 +77,7 @@ export class Console {
     }
   }
 
-  _writeErr(line: string): void {
+  private _writeErr(line: string): void {
     const s = line + "\n";
     if (this._stderr !== null) {
       this._stderr.write(s);

@@ -119,7 +119,7 @@ export class Socket extends EventEmitter {
     return this;
   }
 
-  _recvLoop(): void {
+  private _recvLoop(): void {
     const loop = (): void => {
       if (this._closed || this._id < 0) return;
       _net

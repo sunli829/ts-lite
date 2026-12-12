@@ -130,6 +130,7 @@ export class URLSearchParams {
     }
   }
 
+  /** @internal */
   _parse(query: string): void {
     this._pairs = [];
     let s = query;
@@ -151,7 +152,7 @@ export class URLSearchParams {
     }
   }
 
-  _notify(): void {
+  private _notify(): void {
     if (this._onChange !== null) {
       this._onChange();
     }
@@ -493,7 +494,7 @@ export class URL {
     }
   }
 
-  _parseUrl(rawInput: string, base?: string | URL): void {
+  private _parseUrl(rawInput: string, base?: string | URL): void {
     const baseStr =
       base === undefined ? "" : base instanceof URL ? base.href : base;
     const parts = _core.parseUrl(rawInput.trim(), baseStr);
@@ -509,7 +510,7 @@ export class URL {
     this.searchParams._parse(this._search);
   }
 
-  _parseAuthority(authority: string): void {
+  private _parseAuthority(authority: string): void {
     this._username = "";
     this._password = "";
     let hostport = authority;
@@ -551,7 +552,7 @@ export class URL {
     }
   }
 
-  _setPortRaw(p: string): void {
+  private _setPortRaw(p: string): void {
     if (p === "") {
       this._port = "";
       return;
@@ -570,7 +571,7 @@ export class URL {
     this._port = clean === defaultPort(this._protocol) ? "" : clean;
   }
 
-  _resolveRelative(input: string, base: URL): void {
+  private _resolveRelative(input: string, base: URL): void {
     this._protocol = base._protocol;
     this._hasAuthority = base._hasAuthority;
     this._username = base._username;

@@ -215,6 +215,7 @@ export class ReadableStream<T> {
     }
   }
 
+  /** @internal */
   _enqueue(chunk: T): void {
     if (this._closed || this._errored !== null) return;
     if (this._waiters.length > 0) {
@@ -226,6 +227,7 @@ export class ReadableStream<T> {
     }
   }
 
+  /** @internal */
   _close(): void {
     if (this._closed) return;
     this._closed = true;
@@ -236,6 +238,7 @@ export class ReadableStream<T> {
     }
   }
 
+  /** @internal */
   _error(e: Error): void {
     if (this._errored !== null) return;
     this._errored = e;
@@ -246,6 +249,7 @@ export class ReadableStream<T> {
     }
   }
 
+  /** @internal */
   _readNext(): Promise<ReadResult<T>> {
     if (this._queue.length > 0) {
       const v = this._queue.shift()!;
@@ -450,6 +454,7 @@ export class WritableStream<T> {
     this._sink = underlyingSink !== undefined ? underlyingSink : null;
   }
 
+  /** @internal */
   async _write(chunk: T): Promise<void> {
     if (this._closed) {
       throw new TypeError("Cannot write to a closed WritableStream");
@@ -467,6 +472,7 @@ export class WritableStream<T> {
     }
   }
 
+  /** @internal */
   async _close(): Promise<void> {
     if (this._closed) return;
     this._closed = true;

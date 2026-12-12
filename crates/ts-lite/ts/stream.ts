@@ -374,7 +374,7 @@ export class Readable extends Stream {
     return null;
   }
 
-  _drain(): void {
+  private _drain(): void {
     if (!this._flowing || this.destroyed) return;
     if (this._buffer.length === 0 && !this._eof) {
       this._read(16384);

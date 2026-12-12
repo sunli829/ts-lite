@@ -129,6 +129,7 @@ export class TLSSocket extends EventEmitter {
     }
   }
 
+  /** @internal */
   _refreshInfo(): void {
     if (this._id <= 0) return;
     const info = _net.tlsConnInfo(this._id);
@@ -154,13 +155,14 @@ export class TLSSocket extends EventEmitter {
     return this;
   }
 
+  /** @internal */
   _startReading(): void {
     if (this._reading || this._id <= 0) return;
     this._reading = true;
     this._readLoop();
   }
 
-  async _readLoop(): Promise<void> {
+  private async _readLoop(): Promise<void> {
     while (!this.destroyed && this._id > 0) {
       try {
         const bytes = await _net.tlsRead(this._id);
@@ -368,7 +370,7 @@ export class Server extends EventEmitter {
     return this;
   }
 
-  async _acceptLoop(): Promise<void> {
+  private async _acceptLoop(): Promise<void> {
     while (!this._closed && this._id > 0) {
       try {
         const cid = await _net.tlsAccept(this._id);

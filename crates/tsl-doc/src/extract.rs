@@ -1,6 +1,6 @@
 //! TypeScript declaration and TSDoc extractor built on `oxc_parser`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{self as o, Comment};
@@ -44,16 +44,14 @@ pub fn extract_module(input: &ModuleInput, slug: String) -> DocModule {
     let include_unexported = input.include_unexported || !has_exports;
 
     // Collect names exported via `export { a, b as c }` so local declarations
-    // exported by name are also documented.
-    let mut named_exports: HashSet<String> = HashSet::new();
+    // exported by name are documented under their exported name(s).
+    let mut named_exports: HashMap<String, Vec<String>> = HashMap::new();
     for stmt in &ret.program.body {
         if let o::Statement::ExportNamedDeclaration(exp) = stmt {
             for sp in &exp.specifiers {
-                if let o::ModuleExportName::IdentifierName(id) = &sp.local {
-                    named_exports.insert(id.name.to_string());
-                } else if let o::ModuleExportName::IdentifierReference(id) = &sp.local {
-                    named_exports.insert(id.name.to_string());
-                }
+                let local = export_name(&sp.local);
+                let exported = export_name(&sp.exported);
+                named_exports.entry(local).or_default().push(exported);
             }
         }
     }
@@ -181,14 +179,14 @@ impl<'a> Extractor<'a> {
         &mut self,
         stmt: &o::Statement<'_>,
         include_unexported: bool,
-        named_exports: &HashSet<String>,
+        named_exports: &HashMap<String, Vec<String>>,
         items: &mut Vec<DocItem>,
         reexports: &mut Vec<DocReExport>,
     ) {
         match stmt {
             o::Statement::ExportDeclaration(exp) => {
                 let doc = self.doc_before(exp.span.start);
-                self.extract_decl(&exp.declaration, doc, false, items);
+                self.extract_decl(&exp.declaration, doc, false, None, items);
             }
             o::Statement::ExportFromDeclaration(exp) => {
                 let names = exp
@@ -223,24 +221,39 @@ impl<'a> Extractor<'a> {
                 let doc = self.doc_before(exp.span.start);
                 match &exp.declaration {
                     o::ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
-                        self.extract_function(f, doc, true, items);
+                        self.extract_function(f, doc, true, None, items);
                     }
                     o::ExportDefaultDeclarationKind::ClassDeclaration(c) => {
-                        self.extract_class(c, doc, true, items);
+                        self.extract_class(c, doc, true, None, items);
                     }
                     o::ExportDefaultDeclarationKind::TSInterfaceDeclaration(iface) => {
-                        self.extract_interface(iface, doc, true, items);
+                        self.extract_interface(iface, doc, true, None, items);
                     }
                     _ => {}
                 }
             }
             _ => {
                 if let Some(decl) = stmt.as_declaration() {
-                    let is_named_export = !named_exports.is_empty()
-                        && decl_primary_name(decl).is_some_and(|n| named_exports.contains(n));
-                    if include_unexported || is_named_export {
+                    if let Some(aliases) =
+                        decl_primary_name(decl).and_then(|n| named_exports.get(n))
+                    {
                         let doc = self.doc_before(stmt.span().start);
-                        self.extract_decl(decl, doc, false, items);
+                        for exported in aliases {
+                            if exported == "default" {
+                                self.extract_decl(decl, doc.clone(), true, None, items);
+                            } else {
+                                self.extract_decl(
+                                    decl,
+                                    doc.clone(),
+                                    false,
+                                    Some(exported.as_str()),
+                                    items,
+                                );
+                            }
+                        }
+                    } else if include_unexported {
+                        let doc = self.doc_before(stmt.span().start);
+                        self.extract_decl(decl, doc, false, None, items);
                     }
                 }
             }
@@ -252,6 +265,7 @@ impl<'a> Extractor<'a> {
         decl: &o::Declaration<'_>,
         outer_doc: Option<DocComment>,
         is_default: bool,
+        name_override: Option<&str>,
         items: &mut Vec<DocItem>,
     ) {
         let doc = outer_doc.or_else(|| self.doc_before(decl.span().start));
@@ -260,16 +274,18 @@ impl<'a> Extractor<'a> {
         }
         match decl {
             o::Declaration::FunctionDeclaration(f) => {
-                self.extract_function(f, doc, is_default, items);
+                self.extract_function(f, doc, is_default, name_override, items);
             }
             o::Declaration::ClassDeclaration(c) => {
-                self.extract_class(c, doc, is_default, items);
+                self.extract_class(c, doc, is_default, name_override, items);
             }
             o::Declaration::TSInterfaceDeclaration(iface) => {
-                self.extract_interface(iface, doc, is_default, items);
+                self.extract_interface(iface, doc, is_default, name_override, items);
             }
             o::Declaration::TSTypeAliasDeclaration(ta) => {
-                let name = ta.id.name.to_string();
+                let name = name_override
+                    .map(str::to_string)
+                    .unwrap_or_else(|| ta.id.name.to_string());
                 if is_hidden_name(&name) {
                     return;
                 }
@@ -301,7 +317,9 @@ impl<'a> Extractor<'a> {
                 });
             }
             o::Declaration::TSEnumDeclaration(en) => {
-                let name = en.id.name.to_string();
+                let name = name_override
+                    .map(str::to_string)
+                    .unwrap_or_else(|| en.id.name.to_string());
                 if is_hidden_name(&name) {
                     return;
                 }
@@ -356,7 +374,9 @@ impl<'a> Extractor<'a> {
                 });
             }
             o::Declaration::TSNamespaceDeclaration(ns) => {
-                let name = ns.id.name.to_string();
+                let name = name_override
+                    .map(str::to_string)
+                    .unwrap_or_else(|| ns.id.name.to_string());
                 if is_hidden_name(&name) {
                     return;
                 }
@@ -391,7 +411,9 @@ impl<'a> Extractor<'a> {
                     let o::BindingPattern::BindingIdentifier(id) = &declarator.id else {
                         continue;
                     };
-                    let name = id.name.to_string();
+                    let name = name_override
+                        .map(str::to_string)
+                        .unwrap_or_else(|| id.name.to_string());
                     if is_hidden_name(&name) {
                         continue;
                     }
@@ -446,7 +468,7 @@ impl<'a> Extractor<'a> {
         items: &mut Vec<DocItem>,
         reexports: &mut Vec<DocReExport>,
     ) {
-        let empty = HashSet::new();
+        let empty = HashMap::new();
         match body {
             o::TSNamespaceDeclarationBody::TSModuleBlock(block) => {
                 for stmt in &block.body {
@@ -464,12 +486,13 @@ impl<'a> Extractor<'a> {
         f: &o::Function<'_>,
         doc: Option<DocComment>,
         is_default: bool,
+        name_override: Option<&str>,
         items: &mut Vec<DocItem>,
     ) {
-        let name =
-            f.id.as_ref()
-                .map(|id| id.name.to_string())
-                .unwrap_or_else(|| "default".to_string());
+        let name = name_override
+            .map(str::to_string)
+            .or_else(|| f.id.as_ref().map(|id| id.name.to_string()))
+            .unwrap_or_else(|| "default".to_string());
         if is_hidden_name(&name) {
             return;
         }
@@ -513,12 +536,13 @@ impl<'a> Extractor<'a> {
         c: &o::Class<'_>,
         doc: Option<DocComment>,
         is_default: bool,
+        name_override: Option<&str>,
         items: &mut Vec<DocItem>,
     ) {
-        let name =
-            c.id.as_ref()
-                .map(|id| id.name.to_string())
-                .unwrap_or_else(|| "default".to_string());
+        let name = name_override
+            .map(str::to_string)
+            .or_else(|| c.id.as_ref().map(|id| id.name.to_string()))
+            .unwrap_or_else(|| "default".to_string());
         if is_hidden_name(&name) {
             return;
         }
@@ -597,7 +621,7 @@ impl<'a> Extractor<'a> {
                     return;
                 }
                 let mname = self.property_key_name(&m.key);
-                if is_hidden_name(&mname) {
+                if is_hidden_name(&mname) || (mname.starts_with('_') && mdoc.is_none()) {
                     return;
                 }
                 let kind = match m.kind {
@@ -813,9 +837,12 @@ impl<'a> Extractor<'a> {
         iface: &o::TSInterfaceDeclaration<'_>,
         doc: Option<DocComment>,
         is_default: bool,
+        name_override: Option<&str>,
         items: &mut Vec<DocItem>,
     ) {
-        let name = iface.id.name.to_string();
+        let name = name_override
+            .map(str::to_string)
+            .unwrap_or_else(|| iface.id.name.to_string());
         if is_hidden_name(&name) {
             return;
         }
@@ -909,7 +936,7 @@ impl<'a> Extractor<'a> {
             }
             o::TSSignature::TSMethodSignature(m) => {
                 let mname = self.property_key_name(&m.key);
-                if is_hidden_name(&mname) {
+                if is_hidden_name(&mname) || (mname.starts_with('_') && mdoc.is_none()) {
                     return;
                 }
                 let kind = match m.kind {
