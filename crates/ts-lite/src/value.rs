@@ -263,3 +263,77 @@ impl<T: TsValue> Ret for T {
         T::from_raw(raw.expect("non-void function returned a value"))
     }
 }
+
+/// Runtime helpers used by `#[derive(TsValue)]` generated code.
+#[doc(hidden)]
+pub mod __derive {
+    pub use tsl_runtime::Heap;
+    use tsl_runtime::{dict_get, ElemLayout, Raw, Units, PRIM_REF, REF_SIZE, UNDEFINED};
+
+    use super::TsValue;
+    use crate::Type;
+
+    /// TypeScript type of a derived struct (`Record<string, any>`).
+    pub fn struct_ts_type() -> Type {
+        Type::dict(Type::Any)
+    }
+
+    /// Converts a `TsValue` into a boxed `any` raw value suitable for storing
+    /// in a `Record<string, any>` dictionary.
+    pub fn to_any_raw<T: TsValue>(value: T, heap: &mut Heap) -> Raw {
+        let raw = value.to_raw(heap);
+        match T::PRIM {
+            Some(kind) => heap.alloc_prim(kind, raw),
+            None => raw,
+        }
+    }
+
+    /// Converts a boxed `any` raw value (or `UNDEFINED` when absent) back into `T`.
+    pub fn from_any_raw<T: TsValue>(raw: Raw) -> T {
+        match T::PRIM {
+            Some(_) => {
+                if tsl_runtime::is_nullish(raw) {
+                    T::from_raw(0)
+                } else {
+                    // SAFETY: boxed primitive holds its raw payload at offset 8.
+                    let payload = unsafe { *((raw as *const u8).add(8) as *const u64) };
+                    T::from_raw(payload)
+                }
+            }
+            None => T::from_raw(raw),
+        }
+    }
+
+    /// Allocates a `Record<string, any>` dictionary populated with `entries`.
+    pub fn alloc_struct_dict(heap: &mut Heap, entries: &[(&str, Raw)]) -> Raw {
+        let layout = ElemLayout {
+            size: REF_SIZE,
+            is_ref: true,
+            prim: PRIM_REF,
+        };
+        let d = heap.alloc_dict(layout);
+        for &(name, val) in entries {
+            let k = heap.alloc_str(name);
+            // SAFETY: `d` is a freshly allocated dictionary, `k` a live string,
+            // and `val` a valid `any` raw value.
+            unsafe { heap.dict_set(d, k, val) };
+        }
+        d
+    }
+
+    /// Reads field `name` from a `Record<string, any>` dictionary (`UNDEFINED`
+    /// if missing or if `dict` is nullish).
+    pub fn read_struct_field(dict: Raw, name: &str) -> Raw {
+        if tsl_runtime::is_nullish(dict) {
+            return UNDEFINED;
+        }
+        if name.is_ascii() {
+            // SAFETY: `dict` is a live dictionary passed from the VM.
+            unsafe { dict_get(dict, Units::One(name.as_bytes())) }.unwrap_or(UNDEFINED)
+        } else {
+            let utf16: Vec<u16> = name.encode_utf16().collect();
+            // SAFETY: `dict` is a live dictionary passed from the VM.
+            unsafe { dict_get(dict, Units::Two(&utf16)) }.unwrap_or(UNDEFINED)
+        }
+    }
+}

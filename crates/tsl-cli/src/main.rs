@@ -1,16 +1,18 @@
 //! The `tsl` command line tool.
 
+mod config;
 mod doc;
 
 use std::process::ExitCode;
 
-use ts_lite::{CompiledModule, Error, Type, Vm};
+use ts_lite::{generate_rust_bindings, CompiledModule, Error, Type, Vm};
 
 const USAGE: &str = "\
-usage: tsl run [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] [--gc-verify] [--heap-dump] <file.ts|file.tslc> [args...]
-       tsl build [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [-o <out.tslc>] <file.ts>
-       tsl check [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] <file.ts>
-       tsl dts [--no-std] [--ext <module>]... [--ext-dir <dir>]...
+usage: tsl run [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] [--gc-verify] [--heap-dump] [file.ts|file.tslc] [args...]
+       tsl build [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [-o <out.tslc>] [file.ts]
+       tsl check [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] [file.ts]
+       tsl bindgen [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--name <StructName>] [-o <out.rs>] [file.ts]
+       tsl dts [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]...
        tsl doc [--no-std] [--no-prelude] [--exclude <pattern>]... [--title <title>] [--theme <theme>] [--custom-css <file>] [-o <dir>] [file.ts|dir]...";
 
 /// Stack size of the thread that runs programs: natively compiled code
@@ -33,12 +35,38 @@ fn real_main() -> ExitCode {
     if args.first().map(String::as_str) == Some("doc") {
         return doc::run_doc(&args[1..]);
     }
+    let mut config_path: Option<String> = None;
+    while let Some(i) = args.iter().position(|a| a == "--config") {
+        if i + 1 >= args.len() {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        config_path = Some(args.remove(i + 1));
+        args.remove(i);
+    }
+    let project_cfg = match config::load_config(config_path.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(2);
+        }
+    };
     let before = args.len();
     args.retain(|a| a != "--no-jit");
-    let jit = args.len() == before;
+    let cli_no_jit = args.len() != before;
+    let jit = !(cli_no_jit
+        || project_cfg
+            .as_ref()
+            .and_then(|(_, c)| c.no_jit)
+            .unwrap_or(false));
     let before = args.len();
     args.retain(|a| a != "--no-std");
-    let enable_std = args.len() == before;
+    let cli_no_std = args.len() != before;
+    let enable_std = !(cli_no_std
+        || project_cfg
+            .as_ref()
+            .and_then(|(_, c)| c.no_std)
+            .unwrap_or(false));
     let before = args.len();
     args.retain(|a| a != "--jit-report");
     let report = args.len() != before;
@@ -49,11 +77,20 @@ fn real_main() -> ExitCode {
     args.retain(|a| a != "--gc-stw");
     // Stop-the-world collections instead of incremental marking (for
     // comparisons).
-    let stw = args.len() != before;
+    let stw = (args.len() != before)
+        || project_cfg
+            .as_ref()
+            .and_then(|(_, c)| c.gc_stw)
+            .unwrap_or(false);
     STW.store(stw, std::sync::atomic::Ordering::Relaxed);
     let before = args.len();
     args.retain(|a| a != "--gc-verify");
-    GC_VERIFY.store(args.len() != before, std::sync::atomic::Ordering::Relaxed);
+    let gc_verify = (args.len() != before)
+        || project_cfg
+            .as_ref()
+            .and_then(|(_, c)| c.gc_verify)
+            .unwrap_or(false);
+    GC_VERIFY.store(gc_verify, std::sync::atomic::Ordering::Relaxed);
     let before = args.len();
     args.retain(|a| a != "--heap-dump");
     let heap_dump = args.len() != before;
@@ -67,7 +104,27 @@ fn real_main() -> ExitCode {
         args.retain(|a| a != flag);
         *on = args.len() != before;
     }
+    if project_cfg
+        .as_ref()
+        .and_then(|(_, c)| c.deny_dynamic)
+        .unwrap_or(false)
+    {
+        perf.deny = true;
+    }
     let mut decls = Vec::new();
+    let mut exts = Vec::new();
+    let mut ext_dirs = Vec::new();
+    if let Some((ref cfg_file, ref cfg)) = project_cfg {
+        for d in &cfg.decls {
+            decls.push(config::resolve_rel(cfg_file, d));
+        }
+        for e in &cfg.exts {
+            exts.push(config::resolve_rel(cfg_file, e));
+        }
+        for d in &cfg.ext_dirs {
+            ext_dirs.push(config::resolve_rel(cfg_file, d));
+        }
+    }
     while let Some(i) = args.iter().position(|a| a == "--decl") {
         if i + 1 >= args.len() {
             eprintln!("{USAGE}");
@@ -76,7 +133,6 @@ fn real_main() -> ExitCode {
         decls.push(args.remove(i + 1));
         args.remove(i);
     }
-    let mut exts = Vec::new();
     while let Some(i) = args.iter().position(|a| a == "--ext") {
         if i + 1 >= args.len() {
             eprintln!("{USAGE}");
@@ -85,13 +141,21 @@ fn real_main() -> ExitCode {
         exts.push(args.remove(i + 1));
         args.remove(i);
     }
-    let mut ext_dirs = Vec::new();
     while let Some(i) = args.iter().position(|a| a == "--ext-dir") {
         if i + 1 >= args.len() {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
         ext_dirs.push(args.remove(i + 1));
+        args.remove(i);
+    }
+    let mut bindgen_name: Option<String> = None;
+    while let Some(i) = args.iter().position(|a| a == "--name") {
+        if i + 1 >= args.len() {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        bindgen_name = Some(args.remove(i + 1));
         args.remove(i);
     }
     let mut out_path: Option<String> = None;
@@ -115,14 +179,24 @@ fn real_main() -> ExitCode {
             }
         }
     }
-    if args.len() < 2 {
+    if args.is_empty() {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
     let cmd = args[0].as_str();
-    let path = args[1].as_str();
-    let script_args: Vec<String> = args[2..].to_vec();
-    if (cmd == "check" || cmd == "build") && !script_args.is_empty() {
+    let entry_from_cfg = project_cfg
+        .as_ref()
+        .and_then(|(f, c)| c.entry.as_deref().map(|e| config::resolve_rel(f, e)));
+    let (path, script_args) = if args.len() >= 2 {
+        (args[1].clone(), args[2..].to_vec())
+    } else if let Some(entry) = entry_from_cfg {
+        (entry, Vec::new())
+    } else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
+    };
+    let path = path.as_str();
+    if (cmd == "check" || cmd == "build" || cmd == "bindgen") && !script_args.is_empty() {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     }
@@ -165,6 +239,25 @@ fn real_main() -> ExitCode {
                     .into_owned()
             });
             build(path, &source, &dest, jit, enable_std, &exts, &ext_dirs)
+        }
+        "bindgen" => {
+            let source = match std::fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: cannot read `{path}`: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let struct_name = bindgen_name.unwrap_or_else(|| default_struct_name(path));
+            bindgen_cmd(
+                path,
+                &source,
+                &struct_name,
+                out_path.as_deref(),
+                enable_std,
+                &exts,
+                &ext_dirs,
+            )
         }
         "check" => {
             let source = match std::fs::read_to_string(path) {
@@ -248,6 +341,75 @@ struct RunOpts<'a> {
     report: bool,
     time: bool,
     heap_dump: bool,
+}
+
+fn default_struct_name(path: &str) -> String {
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Module");
+    let mut out = String::new();
+    let mut upper = true;
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if upper {
+                out.push(ch.to_ascii_uppercase());
+                upper = false;
+            } else {
+                out.push(ch);
+            }
+        } else {
+            upper = true;
+        }
+    }
+    if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("Mod{out}")
+    } else {
+        out
+    }
+}
+
+fn bindgen_cmd(
+    path: &str,
+    source: &str,
+    struct_name: &str,
+    out_path: Option<&str>,
+    enable_std: bool,
+    exts: &[String],
+    ext_dirs: &[String],
+) -> ExitCode {
+    let mut vm = match new_vm(false, enable_std, exts, ext_dirs, Vec::new()) {
+        Ok(vm) => vm,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let compiled = match vm.compile(path, source) {
+        Ok(c) => c,
+        Err(Error::Compile { rendered, .. }) => {
+            eprint!("{rendered}");
+            return ExitCode::FAILURE;
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let code = generate_rust_bindings(struct_name, &compiled);
+    match out_path {
+        Some(dest) => match std::fs::write(dest, code) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: cannot write `{dest}`: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        None => {
+            print!("{code}");
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 fn build(

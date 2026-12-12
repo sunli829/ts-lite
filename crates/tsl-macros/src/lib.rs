@@ -503,3 +503,79 @@ fn camel_case(s: &str) -> String {
     }
     out
 }
+
+/// Derives `ts_lite::TsValue` for a Rust struct with named fields (design doc
+/// 6.3), mapping fields by `camelCase` name (or `#[ts(rename = "...")]`) to/from
+/// a TypeScript `Record<string, any>` object.
+#[proc_macro_derive(TsValue, attributes(ts))]
+pub fn derive_ts_value(input: TokenStream) -> TokenStream {
+    let item = parse_macro_input!(input as syn::DeriveInput);
+    match expand_derive_ts_value(item) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+fn expand_derive_ts_value(item: syn::DeriveInput) -> syn::Result<Tokens> {
+    let name = &item.ident;
+    let syn::Data::Struct(data) = &item.data else {
+        return Err(syn::Error::new(
+            item.ident.span(),
+            "`#[derive(TsValue)]` only supports structs with named fields",
+        ));
+    };
+    let syn::Fields::Named(fields) = &data.fields else {
+        return Err(syn::Error::new(
+            item.ident.span(),
+            "`#[derive(TsValue)]` only supports structs with named fields",
+        ));
+    };
+    let mut to_entries = Vec::new();
+    let mut from_fields = Vec::new();
+    for f in &fields.named {
+        let ident = f.ident.as_ref().expect("named field");
+        let ty = &f.ty;
+        let mut ts_name = camel_case(&ident.to_string());
+        for attr in &f.attrs {
+            if attr.path().is_ident("ts") {
+                attr.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("rename") {
+                        let lit: syn::LitStr = meta.value()?.parse()?;
+                        ts_name = lit.value();
+                        Ok(())
+                    } else {
+                        Err(meta.error("expected `#[ts(rename = \"...\")]`"))
+                    }
+                })?;
+            }
+        }
+        to_entries.push(quote! {
+            (#ts_name, ::ts_lite::__derive::to_any_raw::<#ty>(self.#ident, heap))
+        });
+        from_fields.push(quote! {
+            #ident: ::ts_lite::__derive::from_any_raw::<#ty>(
+                ::ts_lite::__derive::read_struct_field(raw, #ts_name)
+            )
+        });
+    }
+    Ok(quote! {
+        impl ::ts_lite::TsValue for #name {
+            fn ts_type() -> ::ts_lite::Type {
+                ::ts_lite::__derive::struct_ts_type()
+            }
+
+            fn to_raw(self, heap: &mut ::ts_lite::__derive::Heap) -> ::ts_lite::Raw {
+                let entries = [
+                    #(#to_entries),*
+                ];
+                ::ts_lite::__derive::alloc_struct_dict(heap, &entries)
+            }
+
+            fn from_raw(raw: ::ts_lite::Raw) -> Self {
+                Self {
+                    #(#from_fields),*
+                }
+            }
+        }
+    })
+}

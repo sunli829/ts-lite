@@ -22,30 +22,34 @@ extern crate self as ts_lite;
 
 mod asyncs;
 mod binary;
+mod bindgen;
 mod callback;
 mod class;
 mod host;
 mod native;
+mod send_vm;
 mod std_core;
 mod value;
 
-use std::{collections::HashMap, fmt, marker::PhantomData};
+use std::{collections::HashMap, fmt, marker::PhantomData, sync::Arc};
 
 pub use asyncs::IntoAsyncHostFn;
 pub use binary::CompiledModule;
+pub use bindgen::generate_rust_bindings;
 pub use callback::{GcRef, Root, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
+pub use send_vm::SendVm;
 pub use tsl_abi;
 pub use tsl_diagnostics::{Diagnostic, Diagnostics, Severity, SourceMap};
 use tsl_driver::ExportInfo;
 pub use tsl_hir::Ty as Type;
 use tsl_hir::{HostKind, HostSig};
 use tsl_interp::Machine;
-pub use tsl_interp::{HeapTypeStats, HostCx, HostData, HostFn, Options as VmConfig};
-pub use tsl_macros::{ts_class, ts_constructor, ts_fn, ts_module};
+pub use tsl_interp::{ExecMode, HeapTypeStats, HostCx, HostData, HostFn, Options as VmConfig};
+pub use tsl_macros::{ts_class, ts_constructor, ts_fn, ts_module, TsValue};
 pub use tsl_runtime::{ErrorKind, GcConfig, GcStats, Raw, RuntimeError};
-pub use value::{Args, Ret, TsValue};
+pub use value::{__derive, Args, Ret, TsValue};
 
 /// Errors returned by the embedding API.
 #[derive(Debug)]
@@ -525,6 +529,12 @@ impl Vm {
         self.load_compiled_inner(module.clone(), std::time::Duration::ZERO)
     }
 
+    /// Loads a shared `Arc<CompiledModule>` (for example, compiled once and
+    /// shared across multiple VMs in a thread pool) and runs its top-level code.
+    pub fn load_shared(&mut self, module: &Arc<CompiledModule>) -> Result<()> {
+        self.load_compiled_inner((**module).clone(), std::time::Duration::ZERO)
+    }
+
     /// Decodes a `.tslc` binary produced by [`CompiledModule::to_bytes`] and
     /// runs its top-level code.
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<()> {
@@ -569,11 +579,31 @@ impl Vm {
         self.warnings = module.warnings;
         let hosts = std::mem::take(&mut self.host_fns);
         let jit_start = std::time::Instant::now();
-        let native = if self.config.jit {
-            module
+        let use_jit = match self.config.exec_mode {
+            ExecMode::Interpreter => false,
+            ExecMode::Auto => self.config.jit && jit_available(),
+            ExecMode::Jit => {
+                if !jit_available() {
+                    return Err(Error::State(
+                        "ExecMode::Jit requested, but JIT compilation is unavailable on this platform or build"
+                            .into(),
+                    ));
+                }
+                true
+            }
+        };
+        let native = if use_jit {
+            let compiled = module
                 .mir
                 .as_ref()
-                .and_then(|mir| compile_native(mir, &self.config))
+                .and_then(|mir| compile_native(mir, &self.config));
+            if self.config.exec_mode == ExecMode::Jit && compiled.is_none() {
+                return Err(Error::State(
+                    "ExecMode::Jit requested, but module has no MIR or native compilation failed"
+                        .into(),
+                ));
+            }
+            compiled
         } else {
             None
         };
@@ -712,6 +742,97 @@ impl<A: Args, R: Ret> TypedFunc<A, R> {
         let raw = args.to_raws(machine.heap());
         let out = machine.call(self.func, &raw)?;
         Ok(R::from_raw(out))
+    }
+}
+
+/// Returns whether native JIT compilation is compiled in and permitted by the
+/// host operating system at runtime (W^X executable page probe, design doc 5.4).
+pub fn jit_available() -> bool {
+    #[cfg(not(feature = "jit"))]
+    {
+        false
+    }
+    #[cfg(feature = "jit")]
+    {
+        static PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PROBE.get_or_init(probe_executable_memory)
+    }
+}
+
+#[cfg(feature = "jit")]
+fn probe_executable_memory() -> bool {
+    #[cfg(any(target_os = "ios", target_arch = "wasm32"))]
+    {
+        false
+    }
+    #[cfg(all(windows, not(any(target_os = "ios", target_arch = "wasm32"))))]
+    {
+        const MEM_COMMIT: u32 = 0x1000;
+        const MEM_RESERVE: u32 = 0x2000;
+        const MEM_RELEASE: u32 = 0x8000;
+        const PAGE_READWRITE: u32 = 0x04;
+        const PAGE_EXECUTE_READ: u32 = 0x20;
+        extern "system" {
+            fn VirtualAlloc(addr: *mut u8, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
+            fn VirtualProtect(addr: *mut u8, size: usize, new_protect: u32, old: *mut u32) -> i32;
+            fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
+        }
+        // SAFETY: allocates a private page, toggles RW -> RX (W^X), and immediately frees it.
+        unsafe {
+            let p = VirtualAlloc(
+                std::ptr::null_mut(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            );
+            if p.is_null() {
+                return false;
+            }
+            let mut old = 0u32;
+            let ok = VirtualProtect(p, 4096, PAGE_EXECUTE_READ, &mut old) != 0;
+            let _ = VirtualFree(p, 0, MEM_RELEASE);
+            ok
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "ios", target_arch = "wasm32"))))]
+    {
+        const PROT_READ: i32 = 1;
+        const PROT_WRITE: i32 = 2;
+        const PROT_EXEC: i32 = 4;
+        const MAP_PRIVATE: i32 = 2;
+        #[cfg(target_os = "macos")]
+        const MAP_ANON: i32 = 0x1000;
+        #[cfg(not(target_os = "macos"))]
+        const MAP_ANON: i32 = 0x20;
+        extern "C" {
+            fn mmap(
+                addr: *mut u8,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: isize,
+            ) -> *mut u8;
+            fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+            fn munmap(addr: *mut u8, len: usize) -> i32;
+        }
+        // SAFETY: allocates a private anonymous page, toggles RW -> RX, and unmaps it.
+        unsafe {
+            let p = mmap(
+                std::ptr::null_mut(),
+                4096,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON,
+                -1,
+                0,
+            );
+            if p == usize::MAX as *mut u8 {
+                return false;
+            }
+            let ok = mprotect(p, 4096, PROT_READ | PROT_EXEC) == 0;
+            let _ = munmap(p, 4096);
+            ok
+        }
     }
 }
 

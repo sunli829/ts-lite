@@ -76,6 +76,11 @@ impl CompiledModule {
         &self.warnings
     }
 
+    /// Exported functions of this compiled module.
+    pub fn exports(&self) -> &[ExportInfo] {
+        &self.exports
+    }
+
     /// Serializes this compiled module into compact `.tslc` binary bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut flags = 0u32;

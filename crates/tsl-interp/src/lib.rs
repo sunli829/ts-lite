@@ -253,6 +253,19 @@ struct Frame {
     ret_dst: Reg,
 }
 
+/// Execution mode for running TypeScript code (design doc 5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecMode {
+    /// Use native JIT compilation if enabled at build time and executable
+    /// memory is permitted at runtime; otherwise fall back to the interpreter.
+    #[default]
+    Auto,
+    /// Always run in the register bytecode interpreter.
+    Interpreter,
+    /// Require native JIT compilation (fails if JIT is unavailable).
+    Jit,
+}
+
 /// Machine options.
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -260,6 +273,10 @@ pub struct Options {
     /// Collect at every safepoint that follows an allocation. Slow; used by
     /// tests to expose missing GC roots.
     pub gc_stress: bool,
+    /// Execution mode (`Auto`, `Interpreter`, or `Jit`; design doc 5.4).
+    /// Setting `jit: false` also forces interpreter execution for backwards
+    /// compatibility.
+    pub exec_mode: ExecMode,
     /// Compile functions to native code when possible (requires the `jit`
     /// feature of `ts-lite`; ignored otherwise).
     pub jit: bool,
@@ -302,6 +319,7 @@ impl Default for Options {
         Self {
             gc: GcConfig::default(),
             gc_stress: false,
+            exec_mode: ExecMode::Auto,
             jit: true,
             jit_lazy: true,
             jit_tier_calls: 100,
