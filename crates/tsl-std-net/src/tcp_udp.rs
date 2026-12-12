@@ -17,7 +17,7 @@ use tokio::{
     },
     sync::{Mutex as AsyncMutex, Notify},
 };
-use ts_lite::HostError;
+use tsl_native::HostError;
 use tsl_std_core::tokio_handle;
 
 pub struct TcpConnEntry {

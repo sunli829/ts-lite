@@ -22,7 +22,6 @@ mod asyncs;
 mod callback;
 mod class;
 mod host;
-#[cfg(feature = "native-dylib")]
 mod native;
 mod value;
 
@@ -32,6 +31,7 @@ pub use asyncs::IntoAsyncHostFn;
 pub use callback::{GcRef, Root, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
+pub use tsl_abi;
 pub use tsl_diagnostics::{Diagnostic, Diagnostics, Severity, SourceMap};
 use tsl_driver::ExportInfo;
 pub use tsl_hir::Ty as Type;
@@ -145,11 +145,20 @@ impl Vm {
         ];
         debug_assert_eq!(host_sigs.len(), host_fns.len());
         let host_docs = vec![(Vec::new(), None); host_sigs.len()];
+        let mut data = HostData::new();
+        data.insert(
+            std::any::TypeId::of::<native::NativeData>(),
+            Box::new(native::NativeData::default()),
+        );
+        data.insert(
+            std::any::TypeId::of::<native::VmArgs>(),
+            Box::new(native::VmArgs::default()),
+        );
         Self {
             sources: SourceMap::new(),
             host_sigs,
             host_fns,
-            data: HostData::new(),
+            data,
             modules: Vec::new(),
             host_docs,
             interrupt: Default::default(),
@@ -367,6 +376,25 @@ impl Vm {
         };
         data.get_mut(&std::any::TypeId::of::<T>())
             .and_then(|b| b.downcast_mut())
+    }
+
+    /// Sets the VM's CLI / script argument list (exposed to native extensions
+    /// via `tsl_native::HostCx::vm_args`, e.g. `node:process`'s
+    /// `process.argv`).
+    pub fn set_args(&mut self, args: Vec<String>) {
+        self.set_data(native::VmArgs(args));
+    }
+
+    /// The VM's CLI / script argument list.
+    pub fn args(&self) -> &[String] {
+        let data = match &self.machine {
+            Some(m) => m.data(),
+            None => &self.data,
+        };
+        data.get(&std::any::TypeId::of::<native::VmArgs>())
+            .and_then(|b| b.downcast_ref::<native::VmArgs>())
+            .map(|a| a.0.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Where `console.log` / `console.info` / `console.debug` (`false`) and

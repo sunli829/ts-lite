@@ -12,18 +12,21 @@ tsl-hir.workspace = true
 tsl-interp.workspace = true
 tsl-jit = { workspace = true, optional = true }
 tsl-macros.workspace = true
-tsl-abi = { workspace = true, optional = true }
+tsl-abi.workspace = true
 libloading = { workspace = true, optional = true }
 tsl-mir.workspace = true
 tsl-runtime.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+tsl-native-example = { path = "../tsl-native-example" }
+
 [features]
 default = ["jit", "native-dylib"]
 # Native code generation with Cranelift; without it everything is interpreted.
 jit = ["dep:tsl-jit"]
-# Loading native modules (cdylib) at run time with `Vm::load_native`.
-native-dylib = ["dep:libloading", "dep:tsl-abi"]
+# Loading native extensions (cdylib) at run time with `Vm::load_native`.
+native-dylib = ["dep:libloading"]
 # 32-bit compressed heap references inside a 4 GiB-aligned virtual address cage (M6.4e).
 compressed-ptrs = [
     "tsl-driver/compressed-ptrs",

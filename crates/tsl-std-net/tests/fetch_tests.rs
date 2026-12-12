@@ -6,7 +6,7 @@ fn run_both_modes(src: &str) {
             jit,
             ..VmConfig::default()
         });
-        tsl_std_net::register(&mut vm).unwrap();
+        vm.register_extension(tsl_std_net::entry).unwrap();
         vm.load("fetch_test.ts", src).unwrap_or_else(|e| {
             panic!("failed to compile/load (jit={jit}): {e}");
         });

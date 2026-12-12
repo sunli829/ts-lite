@@ -65,3 +65,87 @@ if (argv[2] === "--exit7") {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tsl_cli_loads_dynamic_extension_via_ext_flag() {
+    let bin = env!("CARGO_BIN_EXE_tsl");
+    let workspace = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = workspace.join("target").join("native-tests");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let status = Command::new(cargo)
+        .args(["build", "-q", "-p", "tsl-native-example", "--target-dir"])
+        .arg(&target)
+        .current_dir(&workspace)
+        .status()
+        .expect("build tsl-native-example");
+    assert!(status.success(), "building tsl-native-example failed");
+    let dll = target.join("debug").join(format!(
+        "{}tsl_native_example{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+
+    let dir = std::env::temp_dir().join(format!("tsl-cli-ext-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let script = dir.join("ext_demo.ts");
+    std::fs::write(
+        &script,
+        r#"
+import { Greeter, vmArgs } from "ext:example";
+
+async function main(): Promise<void> {
+  const g = new Greeter("cli");
+  const out = await g.greetAsync("ext", 2);
+  print(out + ":" + vmArgs()[2]);
+}
+main();
+"#,
+    )
+    .unwrap();
+
+    // 1. `tsl dts --no-std --ext <dll>` emits declarations for the extension.
+    let dts = Command::new(bin)
+        .args(["dts", "--no-std", "--ext"])
+        .arg(&dll)
+        .output()
+        .expect("run tsl dts");
+    assert!(dts.status.success());
+    let dts_out = String::from_utf8_lossy(&dts.stdout);
+    assert!(
+        dts_out.contains("export function asyncShout("),
+        "unexpected dts:\n{dts_out}"
+    );
+
+    // 2. `tsl check --no-std --ext <dll>` type-checks against the embedded TS
+    //    module.
+    let chk = Command::new(bin)
+        .args(["check", "--no-std", "--ext"])
+        .arg(&dll)
+        .arg(&script)
+        .output()
+        .expect("run tsl check --ext");
+    assert!(
+        chk.status.success(),
+        "tsl check --ext failed:\n{}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 3. `tsl run --no-std --ext <dll>` executes both sync & async extension
+    //    calls.
+    let run = Command::new(bin)
+        .args(["run", "--no-std", "--ext"])
+        .arg(&dll)
+        .arg(&script)
+        .arg("ok-arg")
+        .output()
+        .expect("run tsl run --ext");
+    assert!(
+        run.status.success(),
+        "tsl run --ext failed:\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains("cli: EXT!:ok-arg"), "unexpected stdout: {out}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

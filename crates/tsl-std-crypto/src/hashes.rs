@@ -14,7 +14,7 @@ use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 use sha3::{Sha3_224, Sha3_256, Sha3_384, Sha3_512, Shake128, Shake256};
 use sm3::Sm3;
-use ts_lite::HostError;
+use tsl_native::HostError;
 
 /// Exact list of 52 hash algorithm names returned by Node.js v22
 /// `crypto.getHashes()`.

@@ -5,28 +5,25 @@ mod asymmetric;
 mod ciphers;
 mod hashes;
 
-use ts_lite::{ts_module, HostError, HostModule, Result, Vm};
-use tsl_std_core::spawn_blocking;
+use tsl_native::{ts_module, Extension, HostError, HostModule};
+use tsl_std_core::{enter_tokio, spawn_blocking};
 
 use crate::hashes::HashAlg;
 
 pub const CRYPTO_TS: &str = include_str!("../ts/crypto.ts");
 
-/// Registers `node:crypto` (and bare alias `crypto`) on `vm`. Safe to call
-/// multiple times.
-pub fn register(vm: &mut Vm) -> Result<()> {
-    tsl_std_core::register(vm)?;
-    if !vm.has_module("host:tsl_std_crypto") {
-        vm.register_module(host_module())?;
-    }
-    if !vm.has_ts_module("node:crypto") {
-        vm.register_ts_module("node:crypto", CRYPTO_TS)?;
-    }
-    Ok(())
+/// Builds the `tsl-std-crypto` extension (`node:crypto`).
+pub fn extension() -> Extension {
+    Extension::new("tsl-std-crypto")
+        .with(tsl_std_core::extension())
+        .host_module(host_module())
+        .ts_module("node:crypto", CRYPTO_TS)
 }
 
+tsl_native::define_extension!(extension());
+
 pub fn host_module() -> HostModule {
-    host_crypto::module()
+    host_crypto::module().with_poll_guard(enter_tokio)
 }
 
 #[ts_module(name = "host:tsl_std_crypto")]

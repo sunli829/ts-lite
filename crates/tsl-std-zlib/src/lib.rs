@@ -8,27 +8,24 @@ use flate2::{
     write::{DeflateEncoder, GzEncoder, ZlibEncoder},
     Compression,
 };
-use ts_lite::{ts_module, HostError, HostModule, Result, Vm};
-use tsl_std_core::spawn_blocking;
+use tsl_native::{ts_module, Extension, HostError, HostModule};
+use tsl_std_core::{enter_tokio, spawn_blocking};
 
 pub const ZLIB_TS: &str = include_str!("../ts/zlib.ts");
 
-/// Registers `node:zlib` (and bare alias `zlib`) on `vm`. Safe to call
-/// multiple times.
-pub fn register(vm: &mut Vm) -> Result<()> {
-    tsl_std_core::register(vm)?;
-    tsl_std_stream::register(vm)?;
-    if !vm.has_module("host:tsl_std_zlib") {
-        vm.register_module(host_module())?;
-    }
-    if !vm.has_ts_module("node:zlib") {
-        vm.register_ts_module("node:zlib", ZLIB_TS)?;
-    }
-    Ok(())
+/// Builds the `tsl-std-zlib` extension (`node:zlib`).
+pub fn extension() -> Extension {
+    Extension::new("tsl-std-zlib")
+        .with(tsl_std_core::extension())
+        .with(tsl_std_stream::extension())
+        .host_module(host_module())
+        .ts_module("node:zlib", ZLIB_TS)
 }
 
+tsl_native::define_extension!(extension());
+
 pub fn host_module() -> HostModule {
-    host_zlib::module()
+    host_zlib::module().with_poll_guard(enter_tokio)
 }
 
 fn make_level(level: i32) -> Compression {

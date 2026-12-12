@@ -1,7 +1,17 @@
-//! Umbrella crate for the Node.js-compatible `ts-lite` standard library (H1).
+//! Umbrella extension crate for the Node.js-compatible `ts-lite` standard
+//! library (H1).
 //!
-//! Each domain also lives in its own independent crate so embedders can pick
-//! only the host capabilities they want:
+//! Built on the unified `tsl-native` / `tsl-abi` v2 extension architecture
+//! (zero dependency on `ts-lite`):
+//!
+//! - **Static linking (`rlib`)**: `vm.register_extension(tsl_std::entry)?;` (or
+//!   register individual sub-extensions such as
+//!   `vm.register_extension(tsl_std::fs::entry)?;`).
+//! - **Dynamic linking (`cdylib`)**: `vm.load_native("path/to/tsl_std.dll")?;`
+//!   or `tsl run --no-std --ext path/to/tsl_std.dll app.ts`.
+//!
+//! Each domain also lives in its own independent extension crate so embedders
+//! can pick only the host capabilities they want:
 //!
 //! - [`core`] (`tsl-std-core`): `node:buffer`, `node:events`, `node:assert`,
 //!   `node:assert/strict`, `node:url`, `node:querystring`, `node:util`,
@@ -19,9 +29,9 @@
 //!   `node:stream/consumers`, `node:stream/web`, `node:string_decoder`,
 //!   `node:readline`, `node:readline/promises`
 //! - [`net`] (`tsl-std-net`): `node:net`, `node:dgram`, `node:tls`, `node:dns`,
-//!   `node:dns/promises`, `node:http`, `node:https`, `node:http2`
+//!   `node:dns/promises`, `node:http`, `node:https`, `node:http2`, `node:fetch`
 
-use ts_lite::{Result, Vm};
+use tsl_native::Extension;
 pub use tsl_std_core as core;
 pub use tsl_std_crypto as crypto;
 pub use tsl_std_fs as fs;
@@ -32,24 +42,19 @@ pub use tsl_std_process as process;
 pub use tsl_std_stream as stream;
 pub use tsl_std_zlib as zlib;
 
-/// Registers all Node.js-compatible standard library modules on `vm`, using
-/// `std::env::args()` for `process.argv`.
-pub fn register_all(vm: &mut Vm) -> Result<()> {
-    let argv: Vec<String> = std::env::args().collect();
-    register_all_with_args(vm, argv)
+/// Builds the combined `tsl-std` extension containing all standard library
+/// host modules and embedded TypeScript modules.
+pub fn extension() -> Extension {
+    Extension::new("tsl-std")
+        .with(core::extension())
+        .with(path::extension())
+        .with(os::extension())
+        .with(fs::extension())
+        .with(process::extension())
+        .with(crypto::extension())
+        .with(zlib::extension())
+        .with(stream::extension())
+        .with(net::extension())
 }
 
-/// Registers all Node.js-compatible standard library modules on `vm` with an
-/// explicit `process.argv`.
-pub fn register_all_with_args(vm: &mut Vm, argv: Vec<String>) -> Result<()> {
-    core::register(vm)?;
-    path::register(vm)?;
-    os::register(vm)?;
-    fs::register(vm)?;
-    process::register_with_args(vm, argv)?;
-    crypto::register(vm)?;
-    zlib::register(vm)?;
-    stream::register(vm)?;
-    net::register(vm)?;
-    Ok(())
-}
+tsl_native::export_extension!(extension());

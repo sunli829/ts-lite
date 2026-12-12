@@ -6,7 +6,7 @@ fn run_both_modes(src: &str) {
             jit,
             ..VmConfig::default()
         });
-        tsl_std_crypto::register(&mut vm).unwrap();
+        vm.register_extension(tsl_std_crypto::entry).unwrap();
         vm.load("test.ts", src)
             .and_then(|()| vm.block_on_idle())
             .unwrap_or_else(|e| panic!("failed (jit={jit}): {e}"));
@@ -377,7 +377,7 @@ process.stdout.write(JSON.stringify(payload));
     // Verify Node.js artifacts in ts-lite AND produce ts-lite artifacts to
     // verify in Node.js!
     let mut vm = Vm::new();
-    tsl_std_crypto::register(&mut vm).unwrap();
+    vm.register_extension(tsl_std_crypto::entry).unwrap();
     let src = format!(
         r#"
 import {{ sign, verify, privateDecrypt, publicEncrypt, diffieHellman, generateKeyPairPemSync }} from "node:crypto";

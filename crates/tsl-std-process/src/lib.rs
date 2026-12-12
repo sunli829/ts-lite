@@ -19,8 +19,8 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command as TokioCommand},
     sync::Mutex as AsyncMutex,
 };
-use ts_lite::{ts_module, HostCx, HostError, HostModule, Result, Vm};
-use tsl_std_core::tokio_handle;
+use tsl_native::{ts_module, Extension, HostCx, HostError, HostModule};
+use tsl_std_core::{enter_tokio, tokio_handle};
 
 pub const PROCESS_TS: &str = include_str!("../ts/process.ts");
 pub const CHILD_PROCESS_TS: &str = include_str!("../ts/child_process.ts");
@@ -28,52 +28,50 @@ pub const TIMERS_TS: &str = include_str!("../ts/timers.ts");
 pub const TIMERS_PROMISES_TS: &str = include_str!("../ts/timers_promises.ts");
 pub const PERF_HOOKS_TS: &str = include_str!("../ts/perf_hooks.ts");
 
-struct ProcessState {
-    argv: Vec<String>,
+struct ProcessTiming {
     started: Instant,
     time_origin: f64,
 }
 
-/// Registers `node:process`, `node:child_process`, `node:timers`,
-/// `node:timers/promises`, and `node:perf_hooks` (and bare aliases) using the
-/// current process's `std::env::args()`. Safe to call multiple times.
-pub fn register(vm: &mut Vm) -> Result<()> {
-    let argv: Vec<String> = std::env::args().collect();
-    register_with_args(vm, argv)
-}
-
-/// Same as [`register`], but supplies an explicit `process.argv` list.
-pub fn register_with_args(vm: &mut Vm, argv: Vec<String>) -> Result<()> {
-    tsl_std_core::register(vm)?;
-    tsl_std_stream::register(vm)?;
-    let time_origin = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64() * 1000.0)
-        .unwrap_or(0.0);
-    vm.set_data(ProcessState {
-        argv,
-        started: Instant::now(),
-        time_origin,
-    });
-    if !vm.has_module("host:tsl_std_process") {
-        vm.register_module(host_module())?;
-    }
-    for (name, src) in [
-        ("node:process", PROCESS_TS),
-        ("node:child_process", CHILD_PROCESS_TS),
-        ("node:timers", TIMERS_TS),
-        ("node:timers/promises", TIMERS_PROMISES_TS),
-        ("node:perf_hooks", PERF_HOOKS_TS),
-    ] {
-        if !vm.has_ts_module(name) {
-            vm.register_ts_module(name, src)?;
+impl ProcessTiming {
+    fn now() -> Self {
+        let time_origin = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        Self {
+            started: Instant::now(),
+            time_origin,
         }
     }
-    Ok(())
 }
 
+fn process_timing<'a>(cx: &'a mut HostCx<'_>) -> &'a ProcessTiming {
+    // SAFETY: this key is only ever used for `ProcessTiming`.
+    unsafe { cx.get_or_init_data("tsl_std_process::timing", |_| ProcessTiming::now()) }
+}
+
+/// Builds the `tsl-std-process` extension (`node:process`,
+/// `node:child_process`, `node:timers`, `node:timers/promises`,
+/// `node:perf_hooks`).
+pub fn extension() -> Extension {
+    Extension::new("tsl-std-process")
+        .with(tsl_std_core::extension())
+        .with(tsl_std_stream::extension())
+        .host_module(host_module())
+        .ts_modules([
+            ("node:process", PROCESS_TS),
+            ("node:child_process", CHILD_PROCESS_TS),
+            ("node:timers", TIMERS_TS),
+            ("node:timers/promises", TIMERS_PROMISES_TS),
+            ("node:perf_hooks", PERF_HOOKS_TS),
+        ])
+}
+
+tsl_native::define_extension!(extension());
+
 pub fn host_module() -> HostModule {
-    host_process::module()
+    host_process::module().with_poll_guard(enter_tokio)
 }
 
 struct SpawnedChild {
@@ -217,9 +215,12 @@ mod host_process {
 
     #[ts_fn]
     pub fn argv(cx: &mut HostCx<'_>) -> Vec<String> {
-        cx.data::<ProcessState>()
-            .map(|s| s.argv.clone())
-            .unwrap_or_default()
+        let args = cx.vm_args();
+        if args.is_empty() {
+            std::env::args().collect()
+        } else {
+            args
+        }
     }
 
     #[ts_fn]
@@ -327,30 +328,22 @@ mod host_process {
 
     #[ts_fn]
     pub fn hrtime_ns(cx: &mut HostCx<'_>) -> f64 {
-        cx.data::<ProcessState>()
-            .map(|s| s.started.elapsed().as_nanos() as f64)
-            .unwrap_or(0.0)
+        process_timing(cx).started.elapsed().as_nanos() as f64
     }
 
     #[ts_fn]
     pub fn uptime(cx: &mut HostCx<'_>) -> f64 {
-        cx.data::<ProcessState>()
-            .map(|s| s.started.elapsed().as_secs_f64())
-            .unwrap_or(0.0)
+        process_timing(cx).started.elapsed().as_secs_f64()
     }
 
     #[ts_fn]
     pub fn perf_now(cx: &mut HostCx<'_>) -> f64 {
-        cx.data::<ProcessState>()
-            .map(|s| s.started.elapsed().as_secs_f64() * 1000.0)
-            .unwrap_or(0.0)
+        process_timing(cx).started.elapsed().as_secs_f64() * 1000.0
     }
 
     #[ts_fn]
     pub fn time_origin(cx: &mut HostCx<'_>) -> f64 {
-        cx.data::<ProcessState>()
-            .map(|s| s.time_origin)
-            .unwrap_or(0.0)
+        process_timing(cx).time_origin
     }
 
     #[ts_fn]

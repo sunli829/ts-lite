@@ -32,7 +32,7 @@ use rsa::{
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512};
 use signature::hazmat::{PrehashSigner, PrehashVerifier};
-use ts_lite::HostError;
+use tsl_native::HostError;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
 
 use crate::hashes::HashAlg;

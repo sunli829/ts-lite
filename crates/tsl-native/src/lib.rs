@@ -1,11 +1,16 @@
-//! SDK for ts-lite native modules: Rust code built as a `cdylib` and loaded
-//! by a VM at run time (`Vm::load_native`, design doc 6.8). It depends only
-//! on the stable ABI (`tsl-abi`), not on the VM.
+//! SDK for ts-lite native extensions (static `rlib` or dynamic `cdylib`,
+//! design doc 6.8). It depends only on the stable ABI (`tsl-abi`), not on the
+//! VM (`ts-lite`).
+//!
+//! An extension bundles zero or more Rust host modules (`#[ts_module]`) and
+//! zero or more embedded TypeScript wrapper modules (`include_str!`), and can
+//! be linked either statically (`Vm::register_extension(my_ext::entry)`) or
+//! dynamically (`Vm::load_native("my_ext.dll")`).
 //!
 //! ```ignore
-//! use tsl_native::ts_module;
+//! use tsl_native::{ts_module, Extension};
 //!
-//! #[ts_module(name = "native:text", crate = "tsl_native")]
+//! #[ts_module(name = "host:text")]
 //! mod text {
 //!     #[ts_fn]
 //!     pub fn shout(s: &str) -> String {
@@ -13,24 +18,48 @@
 //!     }
 //! }
 //!
-//! tsl_native::export!(text::module());
+//! pub fn extension() -> Extension {
+//!     Extension::new("ext:text")
+//!         .host_module(text::module())
+//!         .ts_module("ext:text", include_str!("../ts/text.ts"))
+//! }
+//!
+//! tsl_native::export_extension!(extension());
 //! ```
 //!
-//! The API mirrors the static one of `ts_lite` (`HostModule`, `HostCx`,
-//! `TsValue`, `HostError`, `TsFunc`); values are converted through the
-//! VM's function table instead of touching VM memory.
+//! The API mirrors `ts_lite` (`HostModule`, `HostCx`, `TsValue`, `HostError`,
+//! `TsFunc`, `async #[ts_fn]`); values are converted through the VM's function
+//! table instead of touching VM memory.
+
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    future::Future,
+    mem::ManuallyDrop,
+    pin::Pin,
+    task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+};
 
 pub use tsl_abi as abi;
-use tsl_abi::{error_kind, TslCx, TslError, TslHostApi, TslRaw, TslStr};
-pub use tsl_macros::{ts_fn, ts_module};
+use tsl_abi::{
+    error_kind, fn_flags, TslAsyncTask, TslCx, TslError, TslExtensionDesc, TslFnDesc, TslHostApi,
+    TslModuleDesc, TslRaw, TslStr, TslTsModuleDesc, TslWaker, TSL_OK, TSL_POLL_PENDING,
+    TSL_POLL_READY,
+};
+pub use tsl_macros::{native_module as ts_module, ts_fn};
 
 /// A raw VM value.
 pub type Raw = TslRaw;
+
+/// An optional wrapper executed around `Future::poll` for async host functions
+/// (for example entering a Tokio runtime handle).
+pub type PollGuard = fn(&mut dyn FnMut());
 
 /// The VM's side of a host function call.
 pub struct HostCx<'a> {
     api: &'a TslHostApi,
     cx: *mut TslCx,
+    poll_guard: Option<PollGuard>,
 }
 
 impl HostCx<'_> {
@@ -65,7 +94,7 @@ impl HostCx<'_> {
                 &mut error,
             )
         };
-        if status == tsl_abi::TSL_OK {
+        if status == TSL_OK {
             return Ok(ret);
         }
         // SAFETY: the VM filled in the error.
@@ -78,6 +107,74 @@ impl HostCx<'_> {
             kind: error.kind,
             message,
         })
+    }
+
+    /// Returns the VM's command-line / script argument list (`Vm::set_args`).
+    pub fn vm_args(&self) -> Vec<String> {
+        // SAFETY: `self.cx` is valid during this call.
+        unsafe {
+            let n = (self.api.vm_args_len)(self.cx);
+            (0..n)
+                .map(|i| (self.api.vm_args_get)(self.cx, i).as_str().to_string())
+                .collect()
+        }
+    }
+
+    /// Retrieves per-VM extension state previously stored under `key`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `key` is only ever stored with values of type
+    /// `T`.
+    pub unsafe fn data_raw<T: 'static>(&self, key: &str) -> Option<&T> {
+        // SAFETY: caller guarantees type consistency for `key`.
+        unsafe {
+            let ptr = (self.api.vm_data_get)(self.cx, TslStr::new(key));
+            if ptr.is_null() {
+                None
+            } else {
+                Some(&*(ptr as *const T))
+            }
+        }
+    }
+
+    /// Stores per-VM extension state under `key`, replacing (and dropping) any
+    /// previous value stored under the same `key`.
+    pub fn set_data<T: 'static>(&mut self, key: &str, value: T) {
+        unsafe extern "C" fn drop_box<T>(ptr: *mut c_void) {
+            if !ptr.is_null() {
+                // SAFETY: allocated with `Box::into_raw` below.
+                unsafe { drop(Box::from_raw(ptr as *mut T)) };
+            }
+        }
+        let ptr = Box::into_raw(Box::new(value)) as *mut c_void;
+        // SAFETY: `self.cx` is valid during this call; `drop_box::<T>` frees
+        // `ptr`.
+        unsafe { (self.api.vm_data_set)(self.cx, TslStr::new(key), ptr, Some(drop_box::<T>)) };
+    }
+
+    /// Retrieves per-VM state stored under `key`, initializing it with `init`
+    /// if absent.
+    ///
+    /// # Safety
+    ///
+    /// `key` must only ever be used with type `T` within the VM.
+    pub unsafe fn get_or_init_data<T: 'static>(
+        &mut self,
+        key: &str,
+        init: impl FnOnce(&Self) -> T,
+    ) -> &T {
+        // SAFETY: caller guarantees type consistency for `key`.
+        unsafe {
+            let ptr = (self.api.vm_data_get)(self.cx, TslStr::new(key));
+            if !ptr.is_null() {
+                return &*(ptr as *const T);
+            }
+            let val = init(self);
+            self.set_data(key, val);
+            let ptr = (self.api.vm_data_get)(self.cx, TslStr::new(key));
+            &*(ptr as *const T)
+        }
     }
 }
 
@@ -400,13 +497,15 @@ struct FnDef {
     ret: String,
     param_names: Vec<String>,
     doc: String,
+    is_async: bool,
     f: RawFn,
 }
 
-/// A native module: functions that TypeScript code imports.
+/// A native host module: functions that TypeScript code imports.
 pub struct HostModule {
     name: String,
     funcs: Vec<FnDef>,
+    poll_guard: Option<PollGuard>,
 }
 
 impl HostModule {
@@ -414,10 +513,23 @@ impl HostModule {
         Self {
             name: name.into(),
             funcs: Vec::new(),
+            poll_guard: None,
         }
     }
 
-    /// Adds a function working on raw values (used by the macros).
+    /// The module's import name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Sets a poll guard wrapped around `Future::poll` for all `async #[ts_fn]`
+    /// functions in this module (for example entering a Tokio runtime handle).
+    pub fn with_poll_guard(mut self, guard: PollGuard) -> Self {
+        self.poll_guard = Some(guard);
+        self
+    }
+
+    /// Adds a synchronous function working on raw values (used by the macros).
     pub fn raw_func(
         mut self,
         name: &str,
@@ -431,6 +543,28 @@ impl HostModule {
             ret,
             param_names: Vec::new(),
             doc: String::new(),
+            is_async: false,
+            f: Box::new(f),
+        });
+        self
+    }
+
+    /// Adds an asynchronous function working on raw values (used by the
+    /// macros).
+    pub fn raw_async_func(
+        mut self,
+        name: &str,
+        params: &[String],
+        ret: String,
+        f: impl Fn(&mut HostCx<'_>, &[Raw]) -> Result<Raw, HostError> + 'static,
+    ) -> Self {
+        self.funcs.push(FnDef {
+            name: name.to_string(),
+            params: params.to_vec(),
+            ret,
+            param_names: Vec::new(),
+            doc: String::new(),
+            is_async: true,
             f: Box::new(f),
         });
         self
@@ -451,6 +585,67 @@ impl HostModule {
     }
 }
 
+/// A ts-lite extension bundling zero or more Rust [`HostModule`]s and zero or
+/// more embedded TypeScript wrapper modules.
+///
+/// Extensions can be composed with [`Extension::with`], linked statically via
+/// [`define_extension!`] + `Vm::register_extension`, or compiled as a `cdylib`
+/// via [`export_extension!`] + `Vm::load_native`.
+pub struct Extension {
+    name: String,
+    modules: Vec<HostModule>,
+    ts_modules: Vec<(String, String)>,
+}
+
+impl Extension {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            modules: Vec::new(),
+            ts_modules: Vec::new(),
+        }
+    }
+
+    /// Adds a Rust host module (ignored if a host module with the same name is
+    /// already present in this extension).
+    pub fn host_module(mut self, module: HostModule) -> Self {
+        if !self.modules.iter().any(|m| m.name == module.name) {
+            self.modules.push(module);
+        }
+        self
+    }
+
+    /// Adds an embedded TypeScript virtual module (ignored if one with the
+    /// same name is already present).
+    pub fn ts_module(mut self, name: impl Into<String>, source: impl Into<String>) -> Self {
+        let name = name.into();
+        if !self.ts_modules.iter().any(|(n, _)| *n == name) {
+            self.ts_modules.push((name, source.into()));
+        }
+        self
+    }
+
+    /// Adds multiple embedded TypeScript virtual modules.
+    pub fn ts_modules<const N: usize>(mut self, mods: [(&str, &str); N]) -> Self {
+        for (name, source) in mods {
+            self = self.ts_module(name, source);
+        }
+        self
+    }
+
+    /// Includes all host modules and embedded TypeScript modules from another
+    /// extension, deduplicating by name.
+    pub fn with(mut self, other: Extension) -> Self {
+        for m in other.modules {
+            self = self.host_module(m);
+        }
+        for (name, source) in other.ts_modules {
+            self = self.ts_module(name, source);
+        }
+        self
+    }
+}
+
 /// Leaks `s` (descriptors live as long as the process).
 fn leak_str(s: String) -> TslStr {
     TslStr::new(Box::leak(s.into_boxed_str()))
@@ -458,7 +653,7 @@ fn leak_str(s: String) -> TslStr {
 
 unsafe extern "C" fn free_message(message: TslStr) {
     if !message.ptr.is_null() {
-        // SAFETY: allocated by `leak_message` with this length.
+        // SAFETY: allocated by `write_error` with this length.
         unsafe {
             drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
                 message.ptr as *mut u8,
@@ -468,59 +663,254 @@ unsafe extern "C" fn free_message(message: TslStr) {
     }
 }
 
+fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    format!(
+        "native function panicked: {}",
+        panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default()
+    )
+}
+
+unsafe fn write_error(error: *mut TslError, err: HostError) {
+    let message = err.message.into_bytes().into_boxed_slice();
+    let len = message.len();
+    let ptr = Box::into_raw(message) as *const u8;
+    // SAFETY: `error` is a valid out-pointer from the VM.
+    unsafe {
+        *error = TslError {
+            kind: err.kind,
+            message: TslStr { ptr, len },
+            free: Some(free_message),
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async task bridge (TslWaker <-> std::task::Waker, TslAsyncTask <-> Future)
+// ---------------------------------------------------------------------------
+
+/// `RawWakerVTable` for a borrowed `*const TslWaker` (stack-allocated by the VM
+/// for the duration of `poll`).
+static BORROWED_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    waker_clone_borrowed,
+    waker_wake_borrowed,
+    waker_wake_by_ref,
+    waker_drop_borrowed,
+);
+
+/// `RawWakerVTable` for an owned `Box<TslWaker>` created by cloning a VM waker.
+static OWNED_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
+    waker_clone_owned,
+    waker_wake_owned,
+    waker_wake_by_ref,
+    waker_drop_owned,
+);
+
+unsafe fn waker_clone_borrowed(ptr: *const ()) -> RawWaker {
+    // SAFETY: `ptr` is a valid `*const TslWaker`.
+    unsafe {
+        let w = &*(ptr as *const TslWaker);
+        let cloned = (w.clone_fn)(w.data);
+        RawWaker::new(
+            Box::into_raw(Box::new(cloned)) as *const (),
+            &OWNED_WAKER_VTABLE,
+        )
+    }
+}
+
+unsafe fn waker_clone_owned(ptr: *const ()) -> RawWaker {
+    // SAFETY: `ptr` is a valid `*const TslWaker` inside an owned
+    // `Box<TslWaker>`.
+    unsafe { waker_clone_borrowed(ptr) }
+}
+
+unsafe fn waker_wake_borrowed(ptr: *const ()) {
+    // SAFETY: borrowed waker is woken by ref, never dropped.
+    unsafe {
+        let w = &*(ptr as *const TslWaker);
+        (w.wake_by_ref_fn)(w.data);
+    }
+}
+
+unsafe fn waker_wake_owned(ptr: *const ()) {
+    // SAFETY: `ptr` was allocated with `Box::into_raw(Box::new(TslWaker))`.
+    unsafe {
+        let w = Box::from_raw(ptr as *mut TslWaker);
+        (w.wake_fn)(w.data);
+    }
+}
+
+unsafe fn waker_wake_by_ref(ptr: *const ()) {
+    // SAFETY: `ptr` is a valid `*const TslWaker`.
+    unsafe {
+        let w = &*(ptr as *const TslWaker);
+        (w.wake_by_ref_fn)(w.data);
+    }
+}
+
+unsafe fn waker_drop_borrowed(_: *const ()) {}
+
+unsafe fn waker_drop_owned(ptr: *const ()) {
+    // SAFETY: `ptr` was allocated with `Box::into_raw(Box::new(TslWaker))`.
+    unsafe {
+        let w = Box::from_raw(ptr as *mut TslWaker);
+        (w.drop_fn)(w.data);
+    }
+}
+
+struct NativeTask<Fut, R> {
+    fut: Option<Pin<Box<Fut>>>,
+    out: Option<Result<R, String>>,
+    poll_guard: Option<PollGuard>,
+}
+
+unsafe extern "C" fn poll_task<Fut, R>(state: *mut c_void, tsl_waker: *const TslWaker) -> i32
+where
+    Fut: Future<Output = R> + 'static,
+    R: HostResult + 'static,
+{
+    // SAFETY: `state` is a live `NativeTask<Fut, R>` and `tsl_waker` is valid
+    // for the duration of this call.
+    unsafe {
+        let task = &mut *(state as *mut NativeTask<Fut, R>);
+        if task.out.is_some() {
+            return TSL_POLL_READY;
+        }
+        let raw = RawWaker::new(tsl_waker as *const (), &BORROWED_WAKER_VTABLE);
+        let waker = ManuallyDrop::new(Waker::from_raw(raw));
+        let mut cx = Context::from_waker(&waker);
+        let guard = task.poll_guard;
+        let fut = task.fut.as_mut().expect("polled after completion");
+        let ready = Cell::new(false);
+        let mut out_slot: Option<Result<R, String>> = None;
+        let mut do_poll = || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fut.as_mut().poll(&mut cx)
+            }));
+            match res {
+                Ok(Poll::Pending) => {}
+                Ok(Poll::Ready(val)) => {
+                    out_slot = Some(Ok(val));
+                    ready.set(true);
+                }
+                Err(panic) => {
+                    out_slot = Some(Err(panic_message(panic)));
+                    ready.set(true);
+                }
+            }
+        };
+        if let Some(g) = guard {
+            g(&mut do_poll);
+        } else {
+            do_poll();
+        }
+        if ready.get() {
+            task.fut = None;
+            task.out = out_slot;
+            TSL_POLL_READY
+        } else {
+            TSL_POLL_PENDING
+        }
+    }
+}
+
+unsafe extern "C" fn finish_task<Fut, R>(
+    state: *mut c_void,
+    api: *const TslHostApi,
+    cx: *mut TslCx,
+    ret: *mut TslRaw,
+    error: *mut TslError,
+) -> i32
+where
+    Fut: Future<Output = R> + 'static,
+    R: HostResult + 'static,
+{
+    // SAFETY: `state` is consumed once by `finish_task`;
+    // `api`/`cx`/`ret`/`error` are valid pointers from the VM.
+    unsafe {
+        let task = Box::from_raw(state as *mut NativeTask<Fut, R>);
+        let mut host_cx = HostCx {
+            api: &*api,
+            cx,
+            poll_guard: task.poll_guard,
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task.out {
+            Some(Ok(val)) => val.into_result(&mut host_cx),
+            Some(Err(msg)) => Err(HostError::msg(msg)),
+            None => Err(HostError::msg("async native task finished without output")),
+        }));
+        match result {
+            Ok(Ok(v)) => {
+                *ret = v;
+                TSL_OK
+            }
+            Ok(Err(e)) => {
+                write_error(error, e);
+                tsl_abi::TSL_ERROR
+            }
+            Err(panic) => {
+                write_error(error, HostError::msg(panic_message(panic)));
+                tsl_abi::TSL_ERROR
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn drop_task<Fut, R>(state: *mut c_void) {
+    if !state.is_null() {
+        // SAFETY: allocated with `Box::into_raw` in `start_async`.
+        unsafe { drop(Box::from_raw(state as *mut NativeTask<Fut, R>)) };
+    }
+}
+
 /// One exported function behind `TslFnDesc::data`.
 struct Callable {
     f: RawFn,
-    n_params: usize,
+    n_args: usize,
+    poll_guard: Option<PollGuard>,
 }
 
 unsafe extern "C" fn call_fn(
-    data: *mut std::ffi::c_void,
+    data: *mut c_void,
     api: *const TslHostApi,
     cx: *mut TslCx,
     args: *const TslRaw,
     ret: *mut TslRaw,
     error: *mut TslError,
 ) -> i32 {
-    // SAFETY: `data` is a `Callable` of this module; the VM passes valid
+    // SAFETY: `data` is a `Callable` of this extension; the VM passes valid
     // pointers for the call.
     unsafe {
         let callable = &*(data as *const Callable);
-        let args = std::slice::from_raw_parts(args, callable.n_params);
-        let mut host_cx = HostCx { api: &*api, cx };
+        let args = std::slice::from_raw_parts(args, callable.n_args);
+        let mut host_cx = HostCx {
+            api: &*api,
+            cx,
+            poll_guard: callable.poll_guard,
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             (callable.f)(&mut host_cx, args)
         }));
         let err = match result {
             Ok(Ok(v)) => {
                 *ret = v;
-                return tsl_abi::TSL_OK;
+                return TSL_OK;
             }
             Ok(Err(e)) => e,
-            Err(panic) => HostError::msg(format!(
-                "native function panicked: {}",
-                panic
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_default()
-            )),
+            Err(panic) => HostError::msg(panic_message(panic)),
         };
-        let message = err.message.into_bytes().into_boxed_slice();
-        let len = message.len();
-        let ptr = Box::into_raw(message) as *const u8;
-        *error = TslError {
-            kind: err.kind,
-            message: TslStr { ptr, len },
-            free: Some(free_message),
-        };
+        write_error(error, err);
         tsl_abi::TSL_ERROR
     }
 }
 
 #[doc(hidden)]
 pub mod __private {
-    //! Used by the macros and `export!`.
+    //! Used by the macros, `define_extension!`, `export_extension!`, and
+    //! `export!`.
 
     use super::*;
 
@@ -589,72 +979,183 @@ pub mod __private {
         r.into_result(cx)
     }
 
-    /// Builds the module description for the VM (see `export!`).
+    pub fn start_async<Fut, R>(
+        cx: &mut HostCx<'_>,
+        fut: Fut,
+        fulfill: Raw,
+        reject: Raw,
+    ) -> Result<Raw, HostError>
+    where
+        Fut: Future<Output = R> + 'static,
+        R: HostResult + 'static,
+    {
+        let state = Box::into_raw(Box::new(NativeTask::<Fut, R> {
+            fut: Some(Box::pin(fut)),
+            out: None,
+            poll_guard: cx.poll_guard,
+        })) as *mut c_void;
+        let task = TslAsyncTask {
+            state,
+            poll: poll_task::<Fut, R>,
+            finish: finish_task::<Fut, R>,
+            drop_fn: drop_task::<Fut, R>,
+        };
+        // SAFETY: `cx.cx` is valid during this call; VM takes ownership of
+        // `task`.
+        let status = unsafe { (cx.api.start_async)(cx.cx, task, fulfill, reject) };
+        if status == TSL_OK {
+            Ok(0)
+        } else {
+            Err(HostError::msg("async host functions are not set up"))
+        }
+    }
+
+    /// Builds (and leaks once per process) the [`TslExtensionDesc`] for `ext`.
+    pub fn build_extension_desc(ext: Extension) -> *const TslExtensionDesc {
+        let modules: Vec<TslModuleDesc> = ext
+            .modules
+            .into_iter()
+            .map(|module| {
+                let poll_guard = module.poll_guard;
+                let funcs: Vec<TslFnDesc> = module
+                    .funcs
+                    .into_iter()
+                    .map(|f| {
+                        let n_params = f.params.len();
+                        let n_args = if f.is_async { n_params + 2 } else { n_params };
+                        let flags = if f.is_async { fn_flags::ASYNC } else { 0 };
+                        let params: Vec<TslStr> = f.params.into_iter().map(leak_str).collect();
+                        let names: Vec<TslStr> = f.param_names.into_iter().map(leak_str).collect();
+                        let callable = Box::new(Callable {
+                            f: f.f,
+                            n_args,
+                            poll_guard,
+                        });
+                        TslFnDesc {
+                            size: std::mem::size_of::<TslFnDesc>() as u32,
+                            flags,
+                            name: leak_str(f.name),
+                            params: Box::leak(params.into_boxed_slice()).as_ptr(),
+                            n_params: n_params as u32,
+                            ret: leak_str(f.ret),
+                            param_names: if names.len() == n_params {
+                                Box::leak(names.into_boxed_slice()).as_ptr()
+                            } else {
+                                std::ptr::null()
+                            },
+                            doc: leak_str(f.doc),
+                            data: Box::into_raw(callable) as *mut c_void,
+                            call: call_fn,
+                        }
+                    })
+                    .collect();
+                let n_funcs = funcs.len() as u32;
+                TslModuleDesc {
+                    size: std::mem::size_of::<TslModuleDesc>() as u32,
+                    name: leak_str(module.name),
+                    funcs: Box::leak(funcs.into_boxed_slice()).as_ptr(),
+                    n_funcs,
+                }
+            })
+            .collect();
+        let n_modules = modules.len() as u32;
+
+        let ts_modules: Vec<TslTsModuleDesc> = ext
+            .ts_modules
+            .into_iter()
+            .map(|(name, source)| TslTsModuleDesc {
+                size: std::mem::size_of::<TslTsModuleDesc>() as u32,
+                name: leak_str(name),
+                source: leak_str(source),
+            })
+            .collect();
+        let n_ts_modules = ts_modules.len() as u32;
+
+        let desc = Box::new(TslExtensionDesc {
+            size: std::mem::size_of::<TslExtensionDesc>() as u32,
+            abi_version: tsl_abi::ABI_VERSION,
+            name: leak_str(ext.name),
+            modules: Box::leak(modules.into_boxed_slice()).as_ptr(),
+            n_modules,
+            ts_modules: Box::leak(ts_modules.into_boxed_slice()).as_ptr(),
+            n_ts_modules,
+        });
+        Box::leak(desc)
+    }
+
+    /// Checks ABI compatibility and returns the cached extension descriptor.
     ///
     /// # Safety
     ///
-    /// `api` must be null or the VM's function table.
-    pub unsafe fn export(
+    /// `api` must be null or a valid [`TslHostApi`] from the VM.
+    pub unsafe fn export_extension_cached(
+        cache: &std::sync::OnceLock<usize>,
         api: *const TslHostApi,
-        module: impl FnOnce() -> HostModule,
-    ) -> *const tsl_abi::TslModuleDesc {
+        build: impl FnOnce() -> Extension,
+    ) -> *const TslExtensionDesc {
         // SAFETY: the VM passes its function table.
         if api.is_null() || unsafe { (*api).abi_version } != tsl_abi::ABI_VERSION {
             return std::ptr::null();
         }
-        let module = module();
-        let funcs: Vec<tsl_abi::TslFnDesc> = module
-            .funcs
-            .into_iter()
-            .map(|f| {
-                let n_params = f.params.len();
-                let params: Vec<TslStr> = f.params.into_iter().map(leak_str).collect();
-                let names: Vec<TslStr> = f.param_names.into_iter().map(leak_str).collect();
-                let callable = Box::new(Callable { f: f.f, n_params });
-                tsl_abi::TslFnDesc {
-                    size: std::mem::size_of::<tsl_abi::TslFnDesc>() as u32,
-                    name: leak_str(f.name),
-                    params: Box::leak(params.into_boxed_slice()).as_ptr(),
-                    n_params: n_params as u32,
-                    ret: leak_str(f.ret),
-                    param_names: if names.len() == n_params {
-                        Box::leak(names.into_boxed_slice()).as_ptr()
-                    } else {
-                        std::ptr::null()
-                    },
-                    doc: leak_str(f.doc),
-                    data: Box::into_raw(callable) as *mut std::ffi::c_void,
-                    call: call_fn,
-                }
-            })
-            .collect();
-        let n_funcs = funcs.len() as u32;
-        let desc = Box::new(tsl_abi::TslModuleDesc {
-            size: std::mem::size_of::<tsl_abi::TslModuleDesc>() as u32,
-            abi_version: tsl_abi::ABI_VERSION,
-            name: leak_str(module.name),
-            funcs: Box::leak(funcs.into_boxed_slice()).as_ptr(),
-            n_funcs,
-        });
-        Box::leak(desc)
+        *cache.get_or_init(|| build_extension_desc(build()) as usize) as *const TslExtensionDesc
     }
 }
 
-/// Exports a module from a `cdylib`: `tsl_native::export!(text::module());`
+/// Defines a statically linkable extension entry point `pub unsafe extern "C"
+/// fn entry(...)` without exporting a `#[no_mangle]` C symbol (safe to
+/// statically link alongside any number of other extensions).
+///
+/// Register on a VM with `vm.register_extension(my_crate::entry)?;`.
 #[macro_export]
-macro_rules! export {
-    ($module:expr) => {
-        /// The entry point the VM looks for.
+macro_rules! define_extension {
+    ($ext:expr) => {
+        /// Static extension entry point for `Vm::register_extension`.
+        ///
+        /// # Safety
+        ///
+        /// Called by the VM with its function table.
+        pub unsafe extern "C" fn entry(
+            api: *const $crate::abi::TslHostApi,
+        ) -> *const $crate::abi::TslExtensionDesc {
+            static DESC: ::std::sync::OnceLock<usize> = ::std::sync::OnceLock::new();
+            // SAFETY: the VM passes its function table.
+            unsafe { $crate::__private::export_extension_cached(&DESC, api, || $ext) }
+        }
+    };
+}
+
+/// Defines BOTH the static entry point `pub unsafe extern "C" fn entry(...)`
+/// (`Vm::register_extension`) AND the `#[no_mangle]` `cdylib` symbol
+/// `tsl_native_module_v2` (`Vm::load_native`).
+#[macro_export]
+macro_rules! export_extension {
+    ($ext:expr) => {
+        $crate::define_extension!($ext);
+
+        /// Dynamic extension entry point for `Vm::load_native`.
         ///
         /// # Safety
         ///
         /// Called by the VM with its function table.
         #[no_mangle]
-        pub unsafe extern "C" fn tsl_native_module_v1(
+        pub unsafe extern "C" fn tsl_native_module_v2(
             api: *const $crate::abi::TslHostApi,
-        ) -> *const $crate::abi::TslModuleDesc {
-            // SAFETY: the VM passes its function table.
-            unsafe { $crate::__private::export(api, || $module) }
+        ) -> *const $crate::abi::TslExtensionDesc {
+            // SAFETY: delegates to the same cached entry point.
+            unsafe { entry(api) }
         }
+    };
+}
+
+/// Shorthand for exporting a single [`HostModule`] as both a static and dynamic
+/// extension: `tsl_native::export!(text::module());`.
+#[macro_export]
+macro_rules! export {
+    ($module:expr) => {
+        $crate::export_extension!({
+            let m: $crate::HostModule = $module;
+            let name = m.name().to_string();
+            $crate::Extension::new(name).host_module(m)
+        });
     };
 }

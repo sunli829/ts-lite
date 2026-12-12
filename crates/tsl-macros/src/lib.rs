@@ -43,6 +43,17 @@ use syn::{
 /// Turns an inline module into a ts-lite host module; see the crate docs.
 #[proc_macro_attribute]
 pub fn ts_module(args: TokenStream, input: TokenStream) -> TokenStream {
+    expand_module_attr(args, input, true)
+}
+
+/// Like [`ts_module`], but targets `tsl_native` by default (re-exported as
+/// `tsl_native::ts_module`).
+#[proc_macro_attribute]
+pub fn native_module(args: TokenStream, input: TokenStream) -> TokenStream {
+    expand_module_attr(args, input, false)
+}
+
+fn expand_module_attr(args: TokenStream, input: TokenStream, default_static: bool) -> TokenStream {
     let (name, krate) = match parse_args(args.into()) {
         Ok((Some(name), krate)) => (name, krate),
         Ok((None, _)) => {
@@ -56,7 +67,7 @@ pub fn ts_module(args: TokenStream, input: TokenStream) -> TokenStream {
         Err(e) => return e.to_compile_error().into(),
     };
     let module = parse_macro_input!(input as ItemMod);
-    match expand_module(name, krate, module) {
+    match expand_module(name, krate, default_static, module) {
         Ok(t) => t.into(),
         Err(e) => e.to_compile_error().into(),
     }
@@ -144,14 +155,20 @@ fn parse_args(args: Tokens) -> syn::Result<(Option<String>, Option<syn::Path>)> 
 fn expand_module(
     name: String,
     krate: Option<syn::Path>,
+    default_static: bool,
     mut module: ItemMod,
 ) -> syn::Result<Tokens> {
-    // The crate providing the host API: `ts_lite` (static linking) or
-    // `tsl_native` (dynamic linking); both offer the same `__private` API.
-    let is_static = krate.is_none();
+    // The crate providing the host API: `ts_lite` (direct VM API) or
+    // `tsl_native` (stable ABI extension SDK); both offer the same `__private`
+    // API.
+    let is_static = match &krate {
+        Some(p) => p.is_ident("ts_lite"),
+        None => default_static,
+    };
     let k = match krate {
         Some(p) => quote! { ::#p },
-        None => quote! { ::ts_lite },
+        None if default_static => quote! { ::ts_lite },
+        None => quote! { ::tsl_native },
     };
     let Some((_, items)) = &mut module.content else {
         return Err(syn::Error::new(
@@ -199,7 +216,7 @@ fn expand_module(
                 ))
             }
         };
-        funcs.push(expand_fn(&k, is_static, f, ts_name)?);
+        funcs.push(expand_fn(&k, f, ts_name)?);
     }
     let doc = format!("The `{name}` host module.");
     items.push(syn::parse2(quote! {
@@ -213,12 +230,7 @@ fn expand_module(
 
 /// `.raw_func(...)` / `.raw_async_func(...)` (and names and docs) for one
 /// function.
-fn expand_fn(
-    k: &Tokens,
-    is_static: bool,
-    f: &ItemFn,
-    ts_name: Option<String>,
-) -> syn::Result<Tokens> {
+fn expand_fn(k: &Tokens, f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tokens> {
     let rust_name = &f.sig.ident;
     let ts_name = ts_name.unwrap_or_else(|| camel_case(&rust_name.to_string()));
     let is_async = f.sig.asyncness.is_some();
@@ -226,12 +238,6 @@ fn expand_fn(
         return Err(syn::Error::new(
             f.sig.span(),
             "`#[ts_fn]` functions cannot be generic",
-        ));
-    }
-    if is_async && !is_static {
-        return Err(syn::Error::new(
-            f.sig.span(),
-            "`async #[ts_fn]` is only supported with static linking",
         ));
     }
     let mut types = Vec::new();

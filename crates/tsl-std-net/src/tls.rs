@@ -22,7 +22,7 @@ use tokio::{
     sync::{Mutex as AsyncMutex, Notify},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
-use ts_lite::HostError;
+use tsl_native::HostError;
 use tsl_std_core::tokio_handle;
 
 use crate::tcp_udp::{addr_info, alloc_id};

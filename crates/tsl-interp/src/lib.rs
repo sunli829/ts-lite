@@ -690,6 +690,11 @@ impl Machine {
     }
 
     /// The values the host makes available to its functions.
+    pub fn data(&self) -> &HostData {
+        &self.data
+    }
+
+    /// The values the host makes available to its functions.
     pub fn data_mut(&mut self) -> &mut HostData {
         &mut self.data
     }

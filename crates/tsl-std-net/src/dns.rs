@@ -11,7 +11,7 @@ use hickory_resolver::{
     TokioAsyncResolver,
 };
 use serde_json::json;
-use ts_lite::HostError;
+use tsl_native::HostError;
 
 pub async fn dns_lookup(hostname: String, family: i32) -> Result<Vec<String>, HostError> {
     let addrs = tokio::net::lookup_host((hostname.as_str(), 0u16))

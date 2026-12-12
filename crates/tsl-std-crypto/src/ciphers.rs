@@ -24,7 +24,7 @@ use cipher::{
 use des::{TdesEde2, TdesEde3};
 use ocb3::Ocb3;
 use sm4::Sm4;
-use ts_lite::HostError;
+use tsl_native::HostError;
 use xts_mode::Xts128;
 
 use crate::aria::{Aria128, Aria192, Aria256};

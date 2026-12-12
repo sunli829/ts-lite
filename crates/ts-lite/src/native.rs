@@ -1,11 +1,70 @@
-//! Loading dynamically linked native modules (design doc 6.8).
+//! Loading static and dynamically linked native extensions (`tsl-abi` v2,
+//! design doc 6.8).
 
-use tsl_abi::{error_kind, TslCx, TslError, TslHostApi, TslModuleDesc, TslRaw, TslStr};
-use tsl_runtime::{array_get, array_len, array_set, ElemLayout, ErrorKind, RuntimeError};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
 
-use crate::{Error, HostCx, HostModule, Result, Vm};
+use tsl_abi::{
+    error_kind, fn_flags, TslAsyncTask, TslCx, TslError, TslExtensionDesc, TslHostApi, TslRaw,
+    TslStr, TslWaker, TSL_ERROR, TSL_OK, TSL_POLL_READY,
+};
+use tsl_runtime::{array_get, array_len, ElemLayout, ErrorKind, Heap, RuntimeError};
 
-/// The VM's function table for native modules.
+use crate::{asyncs, Error, HostCx, HostModule, Result, Vm};
+
+/// Per-VM CLI / script argument list stored in `Vm::data`.
+#[derive(Default)]
+pub(crate) struct VmArgs(pub Vec<String>);
+
+struct NativeSlot {
+    ptr: *mut c_void,
+    drop_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+impl Drop for NativeSlot {
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.drop_fn {
+            // SAFETY: registered with `vm_data_set` for this `ptr`.
+            unsafe { drop_fn(self.ptr) };
+        }
+    }
+}
+
+/// Per-VM key-value store for opaque extension state (keyed by string rather
+/// than `TypeId` so it works safely across `cdylib` boundaries).
+#[derive(Default)]
+pub(crate) struct NativeData(HashMap<String, NativeSlot>);
+
+/// Concrete backing context behind `*mut TslCx`.
+enum AbiCx<'a, 'b> {
+    /// Normal host call (sync call or `start_async`): full `HostCx` available.
+    Host(&'a mut HostCx<'b>),
+    /// Async `finish` phase on the VM thread: heap allocation only.
+    Finish(&'a mut Heap),
+}
+
+impl<'b> AbiCx<'_, 'b> {
+    fn heap(&mut self) -> &mut Heap {
+        match self {
+            AbiCx::Host(cx) => cx.heap(),
+            AbiCx::Finish(heap) => heap,
+        }
+    }
+
+    fn host(&mut self) -> &mut HostCx<'b> {
+        match self {
+            AbiCx::Host(cx) => cx,
+            AbiCx::Finish(_) => panic!("host-only API called during async finish"),
+        }
+    }
+}
+
+/// The VM's function table for native extensions.
 static HOST_API: TslHostApi = TslHostApi {
     size: std::mem::size_of::<TslHostApi>() as u32,
     abi_version: tsl_abi::ABI_VERSION,
@@ -19,27 +78,30 @@ static HOST_API: TslHostApi = TslHostApi {
     box_prim,
     unbox_prim,
     call,
+    start_async: api_start_async,
+    vm_data_get: api_vm_data_get,
+    vm_data_set: api_vm_data_set,
+    vm_args_len: api_vm_args_len,
+    vm_args_get: api_vm_args_get,
 };
 
-/// The host call behind a `TslCx`.
-///
 /// # Safety
 ///
-/// `cx` must be the `HostCx` passed to the native function being run.
-unsafe fn host_cx<'a>(cx: *mut TslCx) -> &'a mut HostCx<'a> {
+/// `cx` must point to a live `AbiCx` created by this module.
+unsafe fn abi_cx<'a>(cx: *mut TslCx) -> &'a mut AbiCx<'a, 'a> {
     // SAFETY: guaranteed by the caller.
-    unsafe { &mut *(cx as *mut HostCx<'a>) }
+    unsafe { &mut *(cx as *mut AbiCx<'a, 'a>) }
 }
 
-// SAFETY (all functions): native modules pass the context of the running
-// call and values of the types the declarations promise.
+// SAFETY (all functions): extensions pass the context of the running call and
+// values of the types the declarations promise.
 
 unsafe extern "C" fn str_get(cx: *mut TslCx, s: TslRaw) -> TslStr {
-    unsafe { TslStr::new(&*host_cx(cx).str_for_call(s)) }
+    unsafe { TslStr::new(&*abi_cx(cx).host().str_for_call(s)) }
 }
 
 unsafe extern "C" fn str_new(cx: *mut TslCx, text: TslStr) -> TslRaw {
-    unsafe { host_cx(cx).heap().alloc_str(text.as_str()) }
+    unsafe { abi_cx(cx).heap().alloc_str(text.as_str()) }
 }
 
 unsafe extern "C" fn api_array_len(_: *mut TslCx, a: TslRaw) -> u32 {
@@ -58,15 +120,19 @@ unsafe extern "C" fn array_new(
     len: u32,
 ) -> TslRaw {
     let layout = ElemLayout {
-        size: size as u8,
+        size: if is_ref != 0 {
+            tsl_runtime::REF_SIZE
+        } else {
+            size as u8
+        },
         is_ref: is_ref != 0,
         prim: prim as u8,
     };
-    unsafe { host_cx(cx).heap().alloc_array(layout, len) }
+    unsafe { abi_cx(cx).heap().alloc_array(layout, len) }
 }
 
-unsafe extern "C" fn api_array_set(_: *mut TslCx, a: TslRaw, i: u32, v: TslRaw) {
-    unsafe { array_set(a, i as i64, v) };
+unsafe extern "C" fn api_array_set(cx: *mut TslCx, a: TslRaw, i: u32, v: TslRaw) {
+    unsafe { abi_cx(cx).heap().array_set_shaded(a, i as i64, v) };
 }
 
 unsafe extern "C" fn array_data(_: *mut TslCx, a: TslRaw) -> *mut u8 {
@@ -80,7 +146,7 @@ unsafe extern "C" fn array_data(_: *mut TslCx, a: TslRaw) -> *mut u8 {
 }
 
 unsafe extern "C" fn box_prim(cx: *mut TslCx, kind: u32, v: TslRaw) -> TslRaw {
-    unsafe { host_cx(cx).heap().alloc_prim(kind as u8, v) }
+    unsafe { abi_cx(cx).heap().alloc_prim(kind as u8, v) }
 }
 
 unsafe extern "C" fn unbox_prim(_: *mut TslCx, v: TslRaw) -> TslRaw {
@@ -98,6 +164,20 @@ unsafe extern "C" fn free_message(message: TslStr) {
     }
 }
 
+unsafe fn take_error(error: TslError) -> RuntimeError {
+    // SAFETY: the extension filled in `error.message` and `error.free`.
+    let message = unsafe { error.message.as_str() }.to_string();
+    if let Some(free) = error.free {
+        // SAFETY: freed once by the extension's own allocator.
+        unsafe { free(error.message) };
+    }
+    match error.kind {
+        error_kind::TYPE_ERROR => RuntimeError::new(ErrorKind::TypeError, message),
+        error_kind::RANGE_ERROR => RuntimeError::range(message),
+        _ => RuntimeError::host(message),
+    }
+}
+
 unsafe extern "C" fn call(
     cx: *mut TslCx,
     func: TslRaw,
@@ -108,10 +188,10 @@ unsafe extern "C" fn call(
 ) -> i32 {
     unsafe {
         let args = std::slice::from_raw_parts(args, n as usize);
-        match host_cx(cx).call(func, args) {
+        match abi_cx(cx).host().call(func, args) {
             Ok(r) => {
                 *ret = r;
-                tsl_abi::TSL_OK
+                TSL_OK
             }
             Err(e) => {
                 let kind = match e.kind {
@@ -129,20 +209,206 @@ unsafe extern "C" fn call(
                     },
                     free: Some(free_message),
                 };
-                tsl_abi::TSL_ERROR
+                TSL_ERROR
             }
         }
     }
 }
 
+// ---------------------------------------------------------------------------
+// Async task bridge (std::task::Waker -> TslWaker, TslAsyncTask -> Future)
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn waker_clone(data: *mut c_void) -> TslWaker {
+    // SAFETY: `data` points to a valid `std::task::Waker` (borrowed or owned).
+    let cloned = unsafe { (*(data as *const Waker)).clone() };
+    TslWaker {
+        data: Box::into_raw(Box::new(cloned)) as *mut c_void,
+        clone_fn: waker_clone,
+        wake_fn: waker_wake_owned,
+        wake_by_ref_fn: waker_wake_by_ref,
+        drop_fn: waker_drop_owned,
+    }
+}
+
+unsafe extern "C" fn waker_wake_owned(data: *mut c_void) {
+    // SAFETY: `data` was allocated by `waker_clone`.
+    let waker = unsafe { Box::from_raw(data as *mut Waker) };
+    waker.wake();
+}
+
+unsafe extern "C" fn waker_wake_by_ref(data: *mut c_void) {
+    // SAFETY: `data` points to a valid `Waker`.
+    let waker = unsafe { &*(data as *const Waker) };
+    waker.wake_by_ref();
+}
+
+unsafe extern "C" fn waker_drop_owned(data: *mut c_void) {
+    // SAFETY: `data` was allocated by `waker_clone`.
+    unsafe { drop(Box::from_raw(data as *mut Waker)) };
+}
+
+unsafe extern "C" fn waker_noop(_: *mut c_void) {}
+
+struct AbiFuture(Option<TslAsyncTask>);
+
+impl Drop for AbiFuture {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            // SAFETY: task was not consumed by `finish`; drop its state now.
+            unsafe { (task.drop_fn)(task.state) };
+        }
+    }
+}
+
+impl Future for AbiFuture {
+    type Output = asyncs::Finish;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(task) = self.0.as_ref() else {
+            panic!("AbiFuture polled after completion");
+        };
+        let borrowed_waker = TslWaker {
+            data: cx.waker() as *const Waker as *mut c_void,
+            clone_fn: waker_clone,
+            wake_fn: waker_wake_by_ref,
+            wake_by_ref_fn: waker_wake_by_ref,
+            drop_fn: waker_noop,
+        };
+        // SAFETY: `task.state` is live and `borrowed_waker` is valid for this
+        // call.
+        let status = unsafe { (task.poll)(task.state, &borrowed_waker) };
+        if status == TSL_POLL_READY {
+            let task = self.0.take().expect("task present");
+            let finish: asyncs::Finish = Box::new(move |heap: &mut Heap| {
+                let mut ret = 0;
+                let mut error = TslError {
+                    kind: 0,
+                    message: TslStr::EMPTY,
+                    free: None,
+                };
+                let mut abi_cx = AbiCx::Finish(heap);
+                // SAFETY: `finish` consumes `task.state` once on the VM thread.
+                let status = unsafe {
+                    (task.finish)(
+                        task.state,
+                        &HOST_API,
+                        &mut abi_cx as *mut AbiCx<'_, '_> as *mut TslCx,
+                        &mut ret,
+                        &mut error,
+                    )
+                };
+                if status == TSL_OK {
+                    Ok(ret)
+                } else {
+                    Err(unsafe { take_error(error) })
+                }
+            });
+            Poll::Ready(finish)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+unsafe extern "C" fn api_start_async(
+    cx: *mut TslCx,
+    task: TslAsyncTask,
+    fulfill: TslRaw,
+    reject: TslRaw,
+) -> i32 {
+    let future = Box::pin(AbiFuture(Some(task)));
+    // SAFETY: `cx` is a valid `AbiCx::Host`.
+    match unsafe { asyncs::start_boxed(abi_cx(cx).host(), future, fulfill, reject) } {
+        Ok(_) => TSL_OK,
+        Err(_) => TSL_ERROR,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-VM extension data & CLI arguments
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn api_vm_data_get(cx: *mut TslCx, key: TslStr) -> *mut c_void {
+    unsafe {
+        let key = key.as_str();
+        abi_cx(cx)
+            .host()
+            .data::<NativeData>()
+            .and_then(|d| d.0.get(key))
+            .map(|s| s.ptr)
+            .unwrap_or(std::ptr::null_mut())
+    }
+}
+
+unsafe extern "C" fn api_vm_data_set(
+    cx: *mut TslCx,
+    key: TslStr,
+    ptr: *mut c_void,
+    drop_fn: Option<unsafe extern "C" fn(*mut c_void)>,
+) {
+    unsafe {
+        let key = key.as_str().to_string();
+        if let Some(d) = abi_cx(cx).host().data::<NativeData>() {
+            d.0.insert(key, NativeSlot { ptr, drop_fn });
+        } else if let Some(drop_fn) = drop_fn {
+            drop_fn(ptr);
+        }
+    }
+}
+
+unsafe extern "C" fn api_vm_args_len(cx: *mut TslCx) -> u32 {
+    unsafe {
+        abi_cx(cx)
+            .host()
+            .data::<VmArgs>()
+            .map(|a| a.0.len() as u32)
+            .unwrap_or(0)
+    }
+}
+
+unsafe extern "C" fn api_vm_args_get(cx: *mut TslCx, index: u32) -> TslStr {
+    unsafe {
+        abi_cx(cx)
+            .host()
+            .data::<VmArgs>()
+            .and_then(|a| a.0.get(index as usize))
+            .map(|s| TslStr::new(s))
+            .unwrap_or(TslStr::EMPTY)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extension registration (static & dynamic)
+// ---------------------------------------------------------------------------
+
 impl Vm {
-    /// Loads a native module (a `cdylib` built with `tsl-native`) and
-    /// registers it like [`Vm::register_module`]; returns its name. Loading
-    /// runs the library's code: only load trusted files. The library stays
-    /// loaded until the process exits.
+    /// Registers a statically linked extension (`tsl-native` / `tsl-abi`) and
+    /// returns its name. Must be called before [`Vm::load`].
+    ///
+    /// Already-registered host modules and virtual TypeScript modules are
+    /// skipped so composable extensions with shared dependencies can be
+    /// registered in any order.
+    pub fn register_extension(&mut self, entry: tsl_abi::EntryFn) -> Result<String> {
+        if self.is_loaded() {
+            return Err(Error::State(
+                "native extensions must be registered before loading a module".into(),
+            ));
+        }
+        // SAFETY: `entry` follows the `tsl-abi` contract.
+        let desc = unsafe { entry(&HOST_API) };
+        self.register_extension_ptr("<static extension>", desc)
+    }
+
+    /// Loads a dynamically linked extension (a `cdylib` built with
+    /// `tsl-native`) and registers its host modules and embedded TypeScript
+    /// modules; returns its name. Loading runs the library's code: only load
+    /// trusted files. The library stays loaded until the process exits.
+    #[cfg(feature = "native-dylib")]
     pub fn load_native(&mut self, path: impl AsRef<std::path::Path>) -> Result<String> {
         let path = path.as_ref();
-        let fail = |what: String| Error::Native(format!("`{}`: {what}", path.display()));
+        let origin = path.display().to_string();
+        let fail = |what: String| Error::Native(format!("`{origin}`: {what}"));
         if self.is_loaded() {
             return Err(Error::State(
                 "native modules must be loaded before loading a module".into(),
@@ -153,18 +419,32 @@ impl Vm {
         let lib = unsafe { libloading::Library::new(path) }.map_err(|e| fail(e.to_string()))?;
         // SAFETY: the symbol has the ABI's entry type.
         let entry: tsl_abi::EntryFn = unsafe {
-            *lib.get::<tsl_abi::EntryFn>(b"tsl_native_module_v1\0")
-                .map_err(|e| fail(format!("not a ts-lite native module ({e})")))?
+            *lib.get::<tsl_abi::EntryFn>(b"tsl_native_module_v2\0")
+                .map_err(|e| fail(format!("not a ts-lite native extension ({e})")))?
         };
         // SAFETY: the entry point takes the function table.
         let desc = unsafe { entry(&HOST_API) };
+        let name = self.register_extension_ptr(&origin, desc)?;
+        // Never unloaded (design doc 6.8).
+        std::mem::forget(lib);
+        Ok(name)
+    }
+
+    fn register_extension_ptr(
+        &mut self,
+        origin: &str,
+        desc: *const TslExtensionDesc,
+    ) -> Result<String> {
+        let fail = |what: String| Error::Native(format!("`{origin}`: {what}"));
         if desc.is_null() {
-            return Err(fail("the module was built for another ABI version".into()));
+            return Err(fail(
+                "the extension was built for another ABI version".into(),
+            ));
         }
-        // SAFETY: a module description that lives until the process exits.
-        let desc: &'static TslModuleDesc = unsafe { &*desc };
+        // SAFETY: an extension description that lives until the process exits.
+        let desc: &'static TslExtensionDesc = unsafe { &*desc };
         if desc.abi_version != tsl_abi::ABI_VERSION
-            || (desc.size as usize) < std::mem::size_of::<TslModuleDesc>()
+            || (desc.size as usize) < std::mem::size_of::<TslExtensionDesc>()
         {
             return Err(fail(format!(
                 "ABI version {} is not supported (expected {})",
@@ -172,99 +452,133 @@ impl Vm {
                 tsl_abi::ABI_VERSION
             )));
         }
-        // SAFETY: as above.
-        let (name, funcs) = unsafe {
+
+        // SAFETY: descriptor slices live until process exit.
+        let (ext_name, modules, ts_modules) = unsafe {
             (
                 desc.name.as_str(),
-                std::slice::from_raw_parts(desc.funcs, desc.n_funcs as usize),
+                if desc.n_modules == 0 {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(desc.modules, desc.n_modules as usize)
+                },
+                if desc.n_ts_modules == 0 {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(desc.ts_modules, desc.n_ts_modules as usize)
+                },
             )
         };
-        // The signatures are declarations: check them with the
-        // declaration-file parser.
-        let mut text = format!("declare module {name:?} {{\n");
-        for f in funcs {
-            // SAFETY: descriptions hold valid strings.
-            let (fname, params, ret) = unsafe {
+
+        for mod_desc in modules {
+            // SAFETY: module descriptor holds valid UTF-8 and function table.
+            let (mod_name, funcs) = unsafe {
                 (
-                    f.name.as_str(),
-                    std::slice::from_raw_parts(f.params, f.n_params as usize),
-                    f.ret.as_str(),
+                    mod_desc.name.as_str(),
+                    if mod_desc.n_funcs == 0 {
+                        &[][..]
+                    } else {
+                        std::slice::from_raw_parts(mod_desc.funcs, mod_desc.n_funcs as usize)
+                    },
                 )
             };
-            let params: Vec<String> = params
-                .iter()
-                .enumerate()
-                .map(|(i, t)| format!("a{i}: {}", unsafe { t.as_str() }))
-                .collect();
-            text += &format!("  export function {fname}({}): {ret};\n", params.join(", "));
-        }
-        text += "}\n";
-        let mut sources = crate::SourceMap::new();
-        let file = sources.add(path.display().to_string(), text);
-        let (sigs, diags) = tsl_driver::host_declarations(&sources, file);
-        if diags.has_errors() || sigs.len() != funcs.len() {
-            return Err(fail(format!(
-                "invalid signatures:\n{}",
-                sources.render_all(&diags)
-            )));
-        }
-        let mut module = HostModule::new(name);
-        for (f, sig) in funcs.iter().zip(sigs) {
-            let data = f.data;
-            let call = f.call;
-            let n = f.n_params as usize;
-            let run = move |cx: &mut HostCx<'_>, args: &[TslRaw]| {
-                debug_assert_eq!(args.len(), n);
-                let mut ret = 0;
-                let mut error = TslError {
-                    kind: 0,
-                    message: TslStr::EMPTY,
-                    free: None,
-                };
-                // SAFETY: the function was described by the module; the
-                // arguments match its declared parameters.
-                let status = unsafe {
-                    call(
-                        data,
-                        &HOST_API,
-                        cx as *mut HostCx<'_> as *mut TslCx,
-                        args.as_ptr(),
-                        &mut ret,
-                        &mut error,
+            if self.has_module(mod_name) {
+                continue;
+            }
+            // Validate signatures using the declaration-file parser.
+            let mut text = format!("declare module {mod_name:?} {{\n");
+            for f in funcs {
+                // SAFETY: descriptions hold valid strings.
+                let (fname, params, ret) = unsafe {
+                    (
+                        f.name.as_str(),
+                        if f.n_params == 0 {
+                            &[][..]
+                        } else {
+                            std::slice::from_raw_parts(f.params, f.n_params as usize)
+                        },
+                        f.ret.as_str(),
                     )
                 };
-                if status == tsl_abi::TSL_OK {
-                    return Ok(ret);
+                let params: Vec<String> = params
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| format!("a{i}: {}", unsafe { t.as_str() }))
+                    .collect();
+                text += &format!("  export function {fname}({}): {ret};\n", params.join(", "));
+            }
+            text += "}\n";
+            let mut sources = crate::SourceMap::new();
+            let file = sources.add(origin.to_string(), text);
+            let (sigs, diags) = tsl_driver::host_declarations(&sources, file);
+            if diags.has_errors() || sigs.len() != funcs.len() {
+                return Err(fail(format!(
+                    "invalid signatures in `{mod_name}`:\n{}",
+                    sources.render_all(&diags)
+                )));
+            }
+            let mut module = HostModule::new(mod_name);
+            for (f, sig) in funcs.iter().zip(sigs) {
+                let data = f.data;
+                let call = f.call;
+                let is_async = (f.flags & fn_flags::ASYNC) != 0;
+                let n_params = f.n_params as usize;
+                let expected_args = if is_async { n_params + 2 } else { n_params };
+                let run = move |cx: &mut HostCx<'_>, args: &[TslRaw]| {
+                    debug_assert_eq!(args.len(), expected_args);
+                    let mut ret = 0;
+                    let mut error = TslError {
+                        kind: 0,
+                        message: TslStr::EMPTY,
+                        free: None,
+                    };
+                    let mut abi_cx = AbiCx::Host(cx);
+                    // SAFETY: the function was described by the extension; the
+                    // arguments match its declared parameters.
+                    let status = unsafe {
+                        call(
+                            data,
+                            &HOST_API,
+                            &mut abi_cx as *mut AbiCx<'_, '_> as *mut TslCx,
+                            args.as_ptr(),
+                            &mut ret,
+                            &mut error,
+                        )
+                    };
+                    if status == TSL_OK {
+                        return Ok(ret);
+                    }
+                    Err(unsafe { take_error(error) })
+                };
+                if is_async {
+                    module = module.raw_async_func(&sig.name, &sig.params, sig.ret, run);
+                } else {
+                    module = module.raw_func(&sig.name, &sig.params, sig.ret, run);
                 }
-                // SAFETY: the module filled in the error.
-                let message = unsafe { error.message.as_str() }.to_string();
-                if let Some(free) = error.free {
-                    // SAFETY: freed once by the module's own function.
-                    unsafe { free(error.message) };
-                }
-                Err(match error.kind {
-                    error_kind::TYPE_ERROR => RuntimeError::new(ErrorKind::TypeError, message),
-                    error_kind::RANGE_ERROR => RuntimeError::range(message),
-                    _ => RuntimeError::host(message),
-                })
-            };
-            module = module.raw_func(&sig.name, &sig.params, sig.ret, run);
-            // SAFETY: descriptions hold valid strings.
-            unsafe {
-                if !f.param_names.is_null() {
-                    let names = std::slice::from_raw_parts(f.param_names, n);
-                    let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-                    module = module.with_param_names(&names);
-                }
-                let doc = f.doc.as_str();
-                if !doc.is_empty() {
-                    module = module.with_doc(doc);
+                // SAFETY: descriptions hold valid strings.
+                unsafe {
+                    if !f.param_names.is_null() && n_params > 0 {
+                        let names = std::slice::from_raw_parts(f.param_names, n_params);
+                        let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                        module = module.with_param_names(&names);
+                    }
+                    let doc = f.doc.as_str();
+                    if !doc.is_empty() {
+                        module = module.with_doc(doc);
+                    }
                 }
             }
+            self.register_module(module)?;
         }
-        self.register_module(module)?;
-        // Never unloaded (design doc 6.8).
-        std::mem::forget(lib);
-        Ok(name.to_string())
+
+        for ts_desc in ts_modules {
+            // SAFETY: TS module descriptor holds valid UTF-8.
+            let (ts_name, ts_source) = unsafe { (ts_desc.name.as_str(), ts_desc.source.as_str()) };
+            if !self.has_ts_module(ts_name) {
+                self.register_ts_module(ts_name, ts_source)?;
+            }
+        }
+
+        Ok(ext_name.to_string())
     }
 }

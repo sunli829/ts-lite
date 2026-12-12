@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-ts-lite.workspace = true
+tsl-native.workspace = true
 tsl-std-core.workspace = true
 sysinfo = "0.33"
+
+[dev-dependencies]
+ts-lite.workspace = true

@@ -25,7 +25,7 @@ use tsl_runtime::{Heap, Raw, RuntimeError};
 use crate::{host::HostResult, Error, HostCx, HostFn, Result, TsValue, Type, Vm};
 
 /// Converts a finished host future's result into a raw value.
-type Finish = Box<dyn FnOnce(&mut Heap) -> std::result::Result<Raw, RuntimeError>>;
+pub(crate) type Finish = Box<dyn FnOnce(&mut Heap) -> std::result::Result<Raw, RuntimeError>>;
 
 /// A started host future and the callbacks settling its promise.
 struct PendingHost {
@@ -73,15 +73,25 @@ pub(crate) fn start<R: HostResult + 'static>(
     fulfill: Raw,
     reject: Raw,
 ) -> std::result::Result<Raw, RuntimeError> {
+    let future = Box::pin(async move {
+        let out = future.await;
+        Box::new(move |heap: &mut Heap| out.into_result(heap)) as Finish
+    });
+    start_boxed(cx, future, fulfill, reject)
+}
+
+/// Starts a type-erased host future whose output produces a [`Finish`] closure.
+pub(crate) fn start_boxed(
+    cx: &mut HostCx<'_>,
+    future: Pin<Box<dyn Future<Output = Finish>>>,
+    fulfill: Raw,
+    reject: Raw,
+) -> std::result::Result<Raw, RuntimeError> {
     let pins = cx.pins();
     let (f, r) = {
         let mut p = pins.lock().expect("pins");
         (p.pin(fulfill), p.pin(reject))
     };
-    let future = Box::pin(async move {
-        let out = future.await;
-        Box::new(move |heap: &mut Heap| out.into_result(heap)) as Finish
-    });
     let Some(queue) = cx.data::<AsyncQueue>() else {
         return Err(RuntimeError::host("async host functions are not set up"));
     };

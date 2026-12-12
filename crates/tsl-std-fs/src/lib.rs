@@ -15,30 +15,25 @@ use std::{
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
-use ts_lite::{ts_module, HostError, HostModule, Result, Vm};
-use tsl_std_core::spawn_blocking;
+use tsl_native::{ts_module, Extension, HostError, HostModule};
+use tsl_std_core::{enter_tokio, spawn_blocking};
 
 pub const FS_TS: &str = include_str!("../ts/fs.ts");
 pub const FS_PROMISES_TS: &str = include_str!("../ts/fs_promises.ts");
 
-/// Registers `node:fs` and `node:fs/promises` (and bare aliases `fs`,
-/// `fs/promises`) on `vm`. Safe to call multiple times.
-pub fn register(vm: &mut Vm) -> Result<()> {
-    tsl_std_core::register(vm)?;
-    tsl_std_stream::register(vm)?;
-    if !vm.has_module("host:tsl_std_fs") {
-        vm.register_module(host_module())?;
-    }
-    for (name, src) in [("node:fs", FS_TS), ("node:fs/promises", FS_PROMISES_TS)] {
-        if !vm.has_ts_module(name) {
-            vm.register_ts_module(name, src)?;
-        }
-    }
-    Ok(())
+/// Builds the `tsl-std-fs` extension (`node:fs` and `node:fs/promises`).
+pub fn extension() -> Extension {
+    Extension::new("tsl-std-fs")
+        .with(tsl_std_core::extension())
+        .with(tsl_std_stream::extension())
+        .host_module(host_module())
+        .ts_modules([("node:fs", FS_TS), ("node:fs/promises", FS_PROMISES_TS)])
 }
 
+tsl_native::define_extension!(extension());
+
 pub fn host_module() -> HostModule {
-    host_fs::module()
+    host_fs::module().with_poll_guard(enter_tokio)
 }
 
 struct FdTable {

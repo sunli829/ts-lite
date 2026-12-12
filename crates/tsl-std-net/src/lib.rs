@@ -12,7 +12,8 @@ mod http_engine;
 mod tcp_udp;
 mod tls;
 
-use ts_lite::{ts_module, HostError, HostModule, Result, Vm};
+use tsl_native::{ts_module, Extension, HostError, HostModule};
+use tsl_std_core::enter_tokio;
 
 pub const NET_TS: &str = include_str!("../ts/net.ts");
 pub const DGRAM_TS: &str = include_str!("../ts/dgram.ts");
@@ -24,35 +25,31 @@ pub const HTTPS_TS: &str = include_str!("../ts/https.ts");
 pub const HTTP2_TS: &str = include_str!("../ts/http2.ts");
 pub const FETCH_TS: &str = include_str!("../ts/fetch.ts");
 
-/// Registers `node:net`, `node:dgram`, `node:tls`, `node:dns`,
-/// `node:dns/promises`, `node:http`, `node:https`, and `node:http2` (and their
-/// bare aliases) on `vm`. Safe to call multiple times.
-pub fn register(vm: &mut Vm) -> Result<()> {
-    tsl_std_core::register(vm)?;
-    tsl_std_stream::register(vm)?;
-    if !vm.has_module("host:tsl_std_net") {
-        vm.register_module(host_module())?;
-    }
-    for (name, src) in [
-        ("node:net", NET_TS),
-        ("node:dgram", DGRAM_TS),
-        ("node:tls", TLS_TS),
-        ("node:dns", DNS_TS),
-        ("node:dns/promises", DNS_PROMISES_TS),
-        ("node:http", HTTP_TS),
-        ("node:https", HTTPS_TS),
-        ("node:http2", HTTP2_TS),
-        ("node:fetch", FETCH_TS),
-    ] {
-        if !vm.has_ts_module(name) {
-            vm.register_ts_module(name, src)?;
-        }
-    }
-    Ok(())
+/// Builds the `tsl-std-net` extension (`node:net`, `node:dgram`, `node:tls`,
+/// `node:dns`, `node:dns/promises`, `node:http`, `node:https`, `node:http2`,
+/// `node:fetch`).
+pub fn extension() -> Extension {
+    Extension::new("tsl-std-net")
+        .with(tsl_std_core::extension())
+        .with(tsl_std_stream::extension())
+        .host_module(host_module())
+        .ts_modules([
+            ("node:net", NET_TS),
+            ("node:dgram", DGRAM_TS),
+            ("node:tls", TLS_TS),
+            ("node:dns", DNS_TS),
+            ("node:dns/promises", DNS_PROMISES_TS),
+            ("node:http", HTTP_TS),
+            ("node:https", HTTPS_TS),
+            ("node:http2", HTTP2_TS),
+            ("node:fetch", FETCH_TS),
+        ])
 }
 
+tsl_native::define_extension!(extension());
+
 pub fn host_module() -> HostModule {
-    host_net::module()
+    host_net::module().with_poll_guard(enter_tokio)
 }
 
 #[ts_module(name = "host:tsl_std_net")]

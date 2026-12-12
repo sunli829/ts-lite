@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-ts-lite.workspace = true
+tsl-native.workspace = true
 tsl-std-core.workspace = true
 
 # CSPRNG & traits
@@ -61,3 +61,6 @@ x25519-dalek = { version = "2", features = ["static_secrets", "getrandom"] }
 pkcs8 = { version = "0.10", features = ["pem", "alloc"] }
 der = { version = "0.7", features = ["pem", "alloc"] }
 signature = "2"
+
+[dev-dependencies]
+ts-lite.workspace = true

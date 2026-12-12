@@ -6,12 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-ts-lite.workspace = true
+tsl-native.workspace = true
 tsl-std-core.workspace = true
 tsl-std-stream = { path = "../tsl-std-stream" }
 tokio = { workspace = true, features = ["fs", "io-util", "sync", "rt-multi-thread", "macros"] }
 notify = "7"
 
 [dev-dependencies]
+ts-lite.workspace = true
 tsl-std-os = { path = "../tsl-std-os" }
 tsl-std-path = { path = "../tsl-std-path" }

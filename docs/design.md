@@ -1109,13 +1109,14 @@ import { blur } from "native:image";
 - **卸载**：模块被加载后，一直保持加载到进程结束，不在 VM 销毁时卸载。卸载 Rust 动态库在线程局部存储析构等方面有已知风险，而常驻的代价很小。
 - **信任边界**：加载原生模块等同于运行任意本地代码。`VmConfig` 默认不允许加载，宿主需显式给出允许的路径或目录。
 
-**当前实现（M3.5）**：
+**当前实现（`tsl-abi` v2 统一扩展体系）**：
 
-- `tsl-abi`（`no_std`、零依赖）：`ABI_VERSION = 1`；入口 `tsl_native_module_v1(api) -> *const TslModuleDesc`；`TslHostApi` 由 VM 提供（字符串读取 / 创建、数组长度 / 读写 / 创建 / 元素缓冲区、原始值装箱拆箱、调用 TS 函数）；`TslFnDesc` 描述每个函数：名字、参数与返回值的 **TS 类型文本**（如 `i32[]`、`number | null`、`(a0: i32) => i32`）、参数名、文档、`data` 指针与 `call` 入口；错误经 `TslError` 返回（种类 + 消息，消息由分配方提供的 `free` 释放）。
-- `tsl-native`（只依赖 `tsl-abi` 与宏）：与 `ts_lite` 同名的 `HostModule`、`HostCx`、`TsValue`、`HostResult`、`HostError`、`TsFunc`，值的转换全部经函数表完成，模块不直接读写 VM 内存；`export!(module())` 生成入口符号；导出时把描述符泄漏为进程生命期；每次调用用 `catch_unwind` 拦住 panic，转为错误。
-- 宏：`#[ts_module(name = "...", crate = "tsl_native")]` 选择后端。生成的胶水只调用后端 crate 的 `__private`（`ty` / `arg` / `str_arg` / `slice_arg` / `ret` 等），`ts_lite` 与 `tsl_native` 提供同样的一组函数，所以同一份模块源码换一个 `crate` 参数即可在静态与动态链接之间切换（可用 `cfg_attr` 按 feature 选择）。动态模块暂不支持宿主类（`#[ts_class]`），留待需要时扩展 ABI。
-- 加载：`Vm::load_native(path)`（`ts-lite` 的 `native-dylib` feature，默认开启，使用 `libloading`；设计中的 `tsl-loader` 并入 `ts-lite`）。校验 ABI 版本与描述符大小；把签名拼成 `declare module` 文本交给声明文件解析器（与 `tsl check --decl` 相同）得到宿主签名，再作为普通宿主模块注册，因此类型检查、调用、错误、`.d.ts` 导出都与静态模块一致。库加载后不再卸载。只有宿主显式调用 `load_native` 才会加载，TS 代码无法触发。
-- 示例：`crates/tsl-native-example`（`cdylib`，只依赖 `tsl-native`）。
+- `tsl-abi`（`no_std`、零依赖）：`ABI_VERSION = 2`；入口 `tsl_native_module_v2(api: *const TslHostApi) -> *const TslExtensionDesc`。`TslExtensionDesc` 支持单扩展聚合任意数量的底层 Rust 宿主模块（`TslModuleDesc`）与内嵌虚拟 TypeScript 封装模块（`TslTsModuleDesc`，随 `include_str!` 编译进二进制）；`TslHostApi` 由 VM 提供（字符串读写、数组长度/读写/创建/零拷贝元素缓冲且自动适配 `compressed-ptrs` 与增量 GC 写屏障 `array_set_shaded`、原始值装箱拆箱、回调 TS 函数、跨 ABI 异步任务调度 `start_async` + `TslWaker`/`TslAsyncTask`、按字符串键隔离的 per-VM 扩展状态 `vm_data_get`/`vm_data_set`、以及 VM 命令行参数 `vm_args_len`/`vm_args_get`）；`TslFnDesc` 通过 `fn_flags::ASYNC` 支持 `async #[ts_fn]`（返回 `Promise<R>`）。
+- `tsl-native`（只依赖 `tsl-abi` 与 `tsl-macros`，不依赖 `ts-lite`/Cranelift/oxc）：提供 `#[ts_module]`（`tsl-macros::native_module`，默认指向 `::tsl_native` 无需手写 `crate = ...`）、`#[ts_fn]`（含 `async #[ts_fn]`）、`HostModule`（含 `with_poll_guard` 用于在跨 DLL 轮询时进入 Tokio 等运行时）、`Extension` 组合器（`.host_module` / `.ts_module` / `.ts_modules` / `.with(dep)` 按名去重）、`HostCx`（`str`/`alloc_str`/`call`/`vm_args`/`set_data`/`get_or_init_data`）、`TsValue`、`HostResult`、`HostError`、`TsFunc`。
+  - `define_extension!(ext)`：导出常规 Rust 符号 `pub unsafe extern "C" fn entry(...)`（带 `OnceLock` 进程级缓存，无 `#[no_mangle]` 符号冲突），供静态链接 `Vm::register_extension(my_ext::entry)` 使用；
+  - `export_extension!(ext)` / `export!(module)`：同时导出 `entry` 与 `#[no_mangle] tsl_native_module_v2`，使 `crate-type = ["rlib", "cdylib"]` 的同一份扩展 crate 既能静态链接，也能编成 `.dll`/`.so`/`.dylib` 动态加载。
+- 加载与 CLI：`Vm::register_extension(entry)`（始终可用，不依赖 `native-dylib` feature）与 `Vm::load_native(path)`（`native-dylib` feature，`libloading`，常驻不卸载）共享同一份 `TslExtensionDesc` 校验与注册逻辑，对同名 host/TS 模块天然幂等跳过以支持可组合依赖；`Vm::set_args` / `Vm::args` 向扩展透传脚本参数；`tsl-cli` 的 `run` / `check` / `dts` 均支持 `--ext <path>`（可重复）动态加载扩展。
+- 示例与标准库验证：`crates/tsl-native-example`（`rlib` + `cdylib`）与全部 10 个 `tsl-std*` 标准库 crate 均已统一构建在 `tsl-native` 之上（库依赖零 `ts-lite`），支持静态（`vm.register_extension(tsl_std::entry)`）和单包动态库（`vm.load_native("tsl_std.dll")` / `tsl run --no-std --ext tsl_std.dll`）双模式。动态模块暂不支持宿主类（`#[ts_class]`），推荐使用底层句柄 + 内嵌强类型 TS 封装类模式。
 
 ts-lite 本身对宿主程序始终以 Rust 库（rlib）的方式静态链接。`tsl-abi` 这一层也为将来提供 C API 或其他语言的绑定打下基础，但不在本阶段范围内。
 
@@ -1513,7 +1514,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 - **`tsl-std-zlib`**（`flate2` + `brotli` + `crc32fast`）：`node:zlib`（gzip/gunzip/deflate/inflate/deflateRaw/inflateRaw/unzip + Brotli 同步/异步与流式 `Transform` 工厂 `createGzip`/`createBrotliCompress` 等，`crc32`，与 Node.js v22.12.0 互操作通过）。
 - **`tsl-std-stream`**：`node:stream` / `node:stream/promises`（`Readable`、`Writable` 含 `highWaterMark`/`drain` 背压与 `_final`、`Duplex`、`Transform`、`PassThrough`、`pipeline`、`finished`）、`node:stream/consumers`（`text`/`json`/`buffer`）、`node:stream/web`（强类型 WHATWG `ReadableStream<T>`/`WritableStream<T>`/`TransformStream<I, O>`）、`node:string_decoder`、`node:readline` / `node:readline/promises`（`question`）。
 - **`tsl-std-net`**（`tokio` + `hyper 1.x` + `rustls` + `h2` + `hickory-resolver`）：`node:net`（异步 TCP `Server`/`Socket`）、`node:dgram`（异步 UDP `Socket`）、`node:tls`（TLS 1.2/1.3 `Server`/`TLSSocket` 与 ALPN 协商）、`node:dns` / `node:dns/promises`（`lookup`/`lookupAll`、`resolve4/6/Mx/Txt/Srv/Cname/Ns/Ptr/Soa/Caa`、`reverse` 强类型记录接口）、`node:http`（Hyper HTTP/1.1 Keep-Alive 与流式 `ChannelBody`）、`node:https`（Hyper + Rustls）、`node:http2`（`h2c` 明文与 `h2` TLS ALPN 服务端及多路复用 `ClientHttp2Session`）、`node:fetch` / `fetch`（强类型 `fetch`、`Headers`、`Request`、`Response`、`AbortController`、`AbortSignal`，支持重定向跟踪与 Tokio `select!` 实时中止取消）。
-- **`tsl-std`**：汇总 crate，提供 `tsl_std::register_all` / `register_all_with_args`，并已集成到 `tsl-cli`。
+- **`tsl-std`**：汇总扩展 crate（`crate-type = ["rlib", "cdylib"]`，仅依赖 `tsl-native` 与各 `tsl-std-*`，不依赖 `ts-lite`），提供静态入口 `tsl_std::entry`（`vm.register_extension(tsl_std::entry)`）与动态库导出 `tsl_native_module_v2`（`vm.load_native("tsl_std.dll")`），并已集成到 `tsl-cli`（支持 `--ext <path>` 动态加载任意扩展）。全部 9 个 `tsl-std-*` 子 crate 亦已统一迁移至 `tsl-native`（各导出 `extension()` 与 `entry`，并通过 `tsl_std_core::enter_tokio` poll guard 保障 `tokio::fs`/`net`/`process` 跨 DLL 正常轮询）。
 
 **类型检查器与前导库架构整理（方法/泛型重载 + HIR 级前导库分派）**：
 - **方法与泛型重载**（`tsl-types/src/overload.rs`）：语法层为 `OverloadSig` 增加 `type_params`、为 `MethodDecl` 增加 `overloads`，放行顶层函数与类实例/静态/虚/`super` 方法的重载，以及泛型和带剩余参数的重载签名；检查器在统一重载模块中按签名顺序试探，支持泛型类型参数推断与实现体单态化，并补齐 `unify_te` 对元组与字典（`Tuple` / `Record`）的泛型统一。`tsl-std-crypto`（`Hash.digest`、`Hmac.digest`、`Sign.sign`、`ECDH.*`）与 `tsl-std-net`（`ServerResponse.writeHead`）已升级为真方法重载，保持零 `any`。

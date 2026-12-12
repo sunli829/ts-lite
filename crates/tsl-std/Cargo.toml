@@ -5,8 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
-ts-lite.workspace = true
+tsl-native.workspace = true
 tsl-std-core.workspace = true
 tsl-std-path = { path = "../tsl-std-path" }
 tsl-std-os = { path = "../tsl-std-os" }
@@ -16,3 +19,6 @@ tsl-std-crypto = { path = "../tsl-std-crypto" }
 tsl-std-zlib = { path = "../tsl-std-zlib" }
 tsl-std-stream = { path = "../tsl-std-stream" }
 tsl-std-net = { path = "../tsl-std-net" }
+
+[dev-dependencies]
+ts-lite.workspace = true

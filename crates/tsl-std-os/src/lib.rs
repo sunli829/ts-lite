@@ -3,22 +3,19 @@
 use std::net::IpAddr;
 
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Networks, RefreshKind, System};
-use ts_lite::{ts_module, HostModule, Result, Vm};
+use tsl_native::{ts_module, Extension, HostModule};
 
 pub const OS_TS: &str = include_str!("../ts/os.ts");
 
-/// Registers `node:os` (and bare alias `os`) on `vm`. Safe to call multiple
-/// times.
-pub fn register(vm: &mut Vm) -> Result<()> {
-    tsl_std_core::register(vm)?;
-    if !vm.has_module("host:tsl_std_os") {
-        vm.register_module(host_module())?;
-    }
-    if !vm.has_ts_module("node:os") {
-        vm.register_ts_module("node:os", OS_TS)?;
-    }
-    Ok(())
+/// Builds the `tsl-std-os` extension (`node:os`).
+pub fn extension() -> Extension {
+    Extension::new("tsl-std-os")
+        .with(tsl_std_core::extension())
+        .host_module(host_module())
+        .ts_module("node:os", OS_TS)
 }
+
+tsl_native::define_extension!(extension());
 
 pub fn host_module() -> HostModule {
     host_os::module()

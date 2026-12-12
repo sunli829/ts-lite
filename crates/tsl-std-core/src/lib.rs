@@ -18,7 +18,7 @@
 use std::sync::OnceLock;
 
 use base64::Engine as _;
-use ts_lite::{ts_module, HostError, HostModule, Result, Vm};
+use tsl_native::{ts_module, Extension, HostError, HostModule};
 
 static SHARED_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -38,6 +38,14 @@ pub fn tokio_handle() -> tokio::runtime::Handle {
             .handle()
             .clone()
     })
+}
+
+/// Enters the shared Tokio runtime for the duration of `poll` so async host
+/// functions using `tokio::fs` / `tokio::net` / `tokio::process` work even
+/// across a `cdylib` boundary where the host's Tokio TLS is separate.
+pub fn enter_tokio(poll: &mut dyn FnMut()) {
+    let _guard = tokio_handle().enter();
+    poll();
 }
 
 /// Runs blocking work on Tokio's managed blocking thread pool
@@ -64,33 +72,29 @@ pub const CONSOLE_TS: &str = include_str!("../ts/console.ts");
 pub const DIAGNOSTICS_CHANNEL_TS: &str = include_str!("../ts/diagnostics_channel.ts");
 pub const ASYNC_HOOKS_TS: &str = include_str!("../ts/async_hooks.ts");
 
-/// Registers all core Node.js-compatible modules (plus bare aliases) on `vm`.
-/// Safe to call multiple times on the same `Vm`.
-pub fn register(vm: &mut Vm) -> Result<()> {
-    if !vm.has_module("host:tsl_std_core") {
-        vm.register_module(host_module())?;
-    }
-    for (name, src) in [
-        ("node:buffer", BUFFER_TS),
-        ("node:events", EVENTS_TS),
-        ("node:util", UTIL_TS),
-        ("node:util/types", UTIL_TYPES_TS),
-        ("node:assert", ASSERT_TS),
-        ("node:assert/strict", ASSERT_STRICT_TS),
-        ("node:url", URL_TS),
-        ("node:querystring", QUERYSTRING_TS),
-        ("node:punycode", PUNYCODE_TS),
-        ("node:constants", CONSTANTS_TS),
-        ("node:console", CONSOLE_TS),
-        ("node:diagnostics_channel", DIAGNOSTICS_CHANNEL_TS),
-        ("node:async_hooks", ASYNC_HOOKS_TS),
-    ] {
-        if !vm.has_ts_module(name) {
-            vm.register_ts_module(name, src)?;
-        }
-    }
-    Ok(())
+/// Builds the `tsl-std-core` extension (`host:tsl_std_core` plus all core
+/// `node:*` virtual TypeScript modules).
+pub fn extension() -> Extension {
+    Extension::new("tsl-std-core")
+        .host_module(host_module())
+        .ts_modules([
+            ("node:buffer", BUFFER_TS),
+            ("node:events", EVENTS_TS),
+            ("node:util", UTIL_TS),
+            ("node:util/types", UTIL_TYPES_TS),
+            ("node:assert", ASSERT_TS),
+            ("node:assert/strict", ASSERT_STRICT_TS),
+            ("node:url", URL_TS),
+            ("node:querystring", QUERYSTRING_TS),
+            ("node:punycode", PUNYCODE_TS),
+            ("node:constants", CONSTANTS_TS),
+            ("node:console", CONSOLE_TS),
+            ("node:diagnostics_channel", DIAGNOSTICS_CHANNEL_TS),
+            ("node:async_hooks", ASYNC_HOOKS_TS),
+        ])
 }
+
+tsl_native::define_extension!(extension());
 
 /// Low-level Rust host module (`host:tsl_std_core`).
 pub fn host_module() -> HostModule {

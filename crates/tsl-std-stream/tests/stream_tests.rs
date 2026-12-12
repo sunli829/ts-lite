@@ -6,7 +6,7 @@ fn run_both_modes(src: &str) {
             jit,
             ..VmConfig::default()
         });
-        tsl_std_stream::register(&mut vm).unwrap();
+        vm.register_extension(tsl_std_stream::entry).unwrap();
         vm.load("test.ts", src)
             .and_then(|()| vm.block_on_idle())
             .unwrap_or_else(|e| panic!("failed (jit={jit}): {e}"));
