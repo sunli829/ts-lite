@@ -21,8 +21,9 @@ fn run_both_modes(src: &str) {
 fn process_timers_perf_and_child_process_parity() {
     run_both_modes(
         r#"
-import process, { argv, pid, cwd, hrtime, hrtimeBigInt, nextTick, ProcessExitError } from "node:process";
-import { execSync, exec } from "node:child_process";
+import process, { argv, pid, cwd, hrtime, hrtimeBigInt, nextTick, memoryUsage, setEnv, getEnv, deleteEnv, ProcessExitError } from "node:process";
+import { execSync, exec, spawn } from "node:child_process";
+import { Buffer } from "node:buffer";
 import timers from "node:timers";
 import timersP from "node:timers/promises";
 import { performance } from "node:perf_hooks";
@@ -34,6 +35,11 @@ assert.ok(pid > 0);
 assert.ok(cwd().length > 0);
 assert.ok(process.platform.length > 0);
 assert.ok(process.arch.length > 0);
+assert.ok(memoryUsage().rss > 0);
+setEnv("TSL_TEST_ENV_VAR", "ok-123");
+assert.strictEqual(getEnv("TSL_TEST_ENV_VAR"), "ok-123");
+deleteEnv("TSL_TEST_ENV_VAR");
+assert.strictEqual(getEnv("TSL_TEST_ENV_VAR"), undefined);
 const h0 = hrtime();
 const h1 = hrtime(h0);
 assert.ok(h1[0] >= 0 && h1[1] >= 0);
@@ -80,6 +86,23 @@ async function testAsync(): Promise<void> {
   assert.ok(intervalCount >= 2);
   const res = await exec("echo async-child-ok");
   assert.ok(res.stdout.includes("async-child-ok"));
+
+  // Streaming async child_process.spawn via tokio::process
+  const childOut = await new Promise<string>((resolve, reject) => {
+    const child = spawn("echo", ["streaming-spawn-ok"], { shell: true });
+    assert.ok(child.pid > 0);
+    let out = "";
+    child.stdout.on("data", (chunk: any) => {
+      out += chunk instanceof Buffer ? chunk.toString("utf8") : String(chunk);
+    });
+    child.on("error", reject);
+    child.on("close", (code: any, _sig: any) => {
+      assert.strictEqual(code, 0);
+      resolve(out);
+    });
+  });
+  assert.ok(childOut.includes("streaming-spawn-ok"));
+
   timers.clearTimeout(timers.setTimeout(() => {
     assert.fail("should be cancelled");
   }, 500));

@@ -8,3 +8,4 @@ license.workspace = true
 [dependencies]
 ts-lite.workspace = true
 tsl-std-core.workspace = true
+sysinfo = "0.33"

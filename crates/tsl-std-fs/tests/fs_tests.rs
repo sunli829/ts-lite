@@ -116,6 +116,62 @@ try {
 
     // ENOENT rejection
     await assert.rejects(() => fsp.readFile(path.join(base, "missing.txt"), "utf8"), /ENOENT/);
+
+    // cpSync recursive + linkSync + utimesSync
+    const cpDir = path.join(base, "copied-a");
+    fs.cpSync(path.join(base, "a"), cpDir, { recursive: true });
+    assert.strictEqual(fs.readTextFileSync(path.join(cpDir, "b", "moved.txt")), "hello");
+    const hardLink = path.join(base, "hard.txt");
+    fs.linkSync(f1, hardLink);
+    assert.strictEqual(fs.readTextFileSync(hardLink), "hello world!");
+    fs.utimesSync(hardLink, 1700000000, 1700000100);
+    assert.ok(Math.abs(fs.statSync(hardLink).mtimeMs - 1700000100000) < 2000);
+
+    // fsp.open -> FileHandle
+    const fh = await fsp.open(path.join(base, "fh.txt"), "w+");
+    await fh.write("handle-data", 0);
+    const fhb = Buffer.alloc(11);
+    const r = await fh.read(fhb, 0, 11, 0);
+    assert.strictEqual(r.bytesRead, 11);
+    assert.strictEqual(fhb.toString("utf8"), "handle-data");
+    await fh.close();
+
+    // createWriteStream & createReadStream
+    const streamFile = path.join(base, "streamed.txt");
+    await new Promise<void>((resolve, reject) => {
+      const ws = fs.createWriteStream(streamFile);
+      ws.on("error", reject);
+      ws.on("finish", () => resolve());
+      ws.write("chunk-1:");
+      ws.end("chunk-2");
+    });
+    const streamedContent = await new Promise<string>((resolve, reject) => {
+      let acc = "";
+      const rs = fs.createReadStream(streamFile, { encoding: "utf8", highWaterMark: 4 });
+      rs.on("error", reject);
+      rs.on("data", (c: any) => { acc += String(c); });
+      rs.on("end", () => resolve(acc));
+    });
+    assert.strictEqual(streamedContent, "chunk-1:chunk-2");
+
+    // fs.watch via notify
+    const watchTarget = path.join(base, "watched.txt");
+    writeFileSync(watchTarget, "v1");
+    let sawEvent = false;
+    const watcher = fs.watch(base, {}, (_ev: string, _fn: string) => {
+      sawEvent = true;
+      watcher.close();
+    });
+    setTimeout(() => {
+      writeFileSync(watchTarget, "v2");
+    }, 30);
+    await new Promise<void>((resolve) => {
+      setTimeout(() => {
+        watcher.close();
+        resolve();
+      }, 250);
+    });
+    assert.strictEqual(sawEvent, true);
   }
 
   testAsync().then(() => {

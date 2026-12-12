@@ -215,10 +215,10 @@ export class Readable extends Stream {
 
   pipe(dest: any): any {
     this.on("data", (chunk: any) => {
-      dest.write(chunk);
+      dest.write(chunk, undefined, undefined);
     });
     this.on("end", () => {
-      dest.end();
+      dest.end(undefined, undefined, undefined);
     });
     this.on("error", (err: any) => {
       dest.emit("error", err);

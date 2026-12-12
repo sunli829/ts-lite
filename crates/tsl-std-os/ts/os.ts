@@ -22,6 +22,45 @@ export interface UserInfo {
   homedir: string;
 }
 
+export interface NetworkInterfaceInfo {
+  address: string;
+  netmask: string;
+  family: string;
+  mac: string;
+  internal: boolean;
+  cidr: string;
+}
+
+export interface OsSignals {
+  SIGHUP: number;
+  SIGINT: number;
+  SIGQUIT: number;
+  SIGILL: number;
+  SIGABRT: number;
+  SIGFPE: number;
+  SIGKILL: number;
+  SIGSEGV: number;
+  SIGPIPE: number;
+  SIGALRM: number;
+  SIGTERM: number;
+}
+
+export interface OsErrno {
+  EACCES: number;
+  EEXIST: number;
+  EINVAL: number;
+  EISDIR: number;
+  ENOENT: number;
+  ENOTDIR: number;
+  ENOTEMPTY: number;
+  EPERM: number;
+}
+
+export interface OsConstants {
+  signals: OsSignals;
+  errno: OsErrno;
+}
+
 export const EOL: string = _os.eol();
 export const devNull: string = _os.devNull();
 
@@ -49,7 +88,7 @@ export function release(): string {
 }
 
 export function version(): string {
-  return `${_os.osType()} ${_os.release()}`;
+  return _os.version();
 }
 
 export function hostname(): string {
@@ -73,12 +112,12 @@ export function availableParallelism(): number {
 }
 
 export function cpus(): CpuInfo[] {
-  const n = f64(_os.cpuCount());
+  const flat = _os.cpusFlat();
   const out: CpuInfo[] = [];
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i + 1 < flat.length; i += 2) {
     out.push({
-      model: "CPU",
-      speed: 2400,
+      model: flat[i],
+      speed: Number(flat[i + 1]),
       times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 },
     });
   }
@@ -98,7 +137,30 @@ export function uptime(): number {
 }
 
 export function loadavg(): number[] {
-  return [0, 0, 0];
+  return _os.loadavg();
+}
+
+export function networkInterfaces(): Record<string, NetworkInterfaceInfo[]> {
+  const flat = _os.networkInterfacesFlat();
+  const out: Record<string, NetworkInterfaceInfo[]> = {};
+  for (let i = 0; i + 6 < flat.length; i += 7) {
+    const name = flat[i];
+    const entry: NetworkInterfaceInfo = {
+      address: flat[i + 1],
+      netmask: flat[i + 2],
+      family: flat[i + 3],
+      mac: flat[i + 4],
+      internal: flat[i + 5] === "1",
+      cidr: flat[i + 6],
+    };
+    const existing = out[name];
+    if (existing !== undefined) {
+      existing.push(entry);
+    } else {
+      out[name] = [entry];
+    }
+  }
+  return out;
 }
 
 export function userInfo(): UserInfo {
@@ -111,7 +173,7 @@ export function userInfo(): UserInfo {
   };
 }
 
-export const constants = {
+export const constants: OsConstants = {
   signals: {
     SIGHUP: 1,
     SIGINT: 2,
@@ -137,25 +199,65 @@ export const constants = {
   },
 };
 
-export default {
-  EOL,
-  devNull,
-  platform,
-  arch,
-  machine,
-  type,
-  release,
-  version,
-  hostname,
-  homedir,
-  tmpdir,
-  endianness,
-  availableParallelism,
-  cpus,
-  totalmem,
-  freemem,
-  uptime,
-  loadavg,
-  userInfo,
-  constants,
-};
+class OsModule {
+  EOL: string = EOL;
+  devNull: string = devNull;
+  constants: OsConstants = constants;
+
+  platform(): string {
+    return platform();
+  }
+  arch(): string {
+    return arch();
+  }
+  machine(): string {
+    return machine();
+  }
+  type(): string {
+    return type();
+  }
+  release(): string {
+    return release();
+  }
+  version(): string {
+    return version();
+  }
+  hostname(): string {
+    return hostname();
+  }
+  homedir(): string {
+    return homedir();
+  }
+  tmpdir(): string {
+    return tmpdir();
+  }
+  endianness(): string {
+    return endianness();
+  }
+  availableParallelism(): number {
+    return availableParallelism();
+  }
+  cpus(): CpuInfo[] {
+    return cpus();
+  }
+  totalmem(): number {
+    return totalmem();
+  }
+  freemem(): number {
+    return freemem();
+  }
+  uptime(): number {
+    return uptime();
+  }
+  loadavg(): number[] {
+    return loadavg();
+  }
+  networkInterfaces(): Record<string, NetworkInterfaceInfo[]> {
+    return networkInterfaces();
+  }
+  userInfo(): UserInfo {
+    return userInfo();
+  }
+}
+
+export default new OsModule();

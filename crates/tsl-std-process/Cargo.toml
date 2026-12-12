@@ -8,3 +8,6 @@ license.workspace = true
 [dependencies]
 ts-lite.workspace = true
 tsl-std-core.workspace = true
+tsl-std-stream = { path = "../tsl-std-stream" }
+tokio = { workspace = true, features = ["process", "io-util", "sync", "rt-multi-thread", "time", "macros"] }
+sysinfo = "0.33"
