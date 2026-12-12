@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
-use tsl_hir::{self as hir, ExprKind, Place, Ty, TyKind};
+use tsl_hir::{self as hir, ExprKind, LocalId, Place, Ty, TyKind};
 use tsl_syntax::ast;
 
 use crate::{
@@ -89,10 +89,19 @@ impl Checker<'_> {
 
     /// Resolves an object type literal.
     pub(crate) fn object_type(&mut self, sigs: &[ast::MemberSig], span: Span) -> Ty {
-        if sigs
-            .iter()
-            .all(|s| matches!(s, ast::MemberSig::Property { .. }))
-        {
+        let needs_iface = sigs.iter().any(|s| match s {
+            ast::MemberSig::Property {
+                name,
+                ty,
+                readonly,
+                optional,
+            } => {
+                (*readonly && self.accessor_names.contains(&name.name))
+                    || (*optional && matches!(ty, ast::TypeExpr::Func { .. }))
+            }
+            _ => true,
+        });
+        if !needs_iface {
             let mut fields = Vec::new();
             for s in sigs {
                 if let ast::MemberSig::Property {
@@ -304,16 +313,18 @@ impl Checker<'_> {
                     } else {
                         t
                     };
-                    if has_ctor {
-                        // Static properties of a constructor interface are
-                        // accessed via getter/setter methods on companion
-                        // classes.
+                    let is_opt_method =
+                        optional && matches!(ty, ast::TypeExpr::Func { .. });
+                    if has_ctor || is_opt_method || self.accessor_names.contains(&name.name) {
+                        // Accessor-backed property (constructor static,
+                        // optional method, or property with a getter/setter
+                        // somewhere in the program): dispatched via `get#`/`set#`.
                         self.accessor_names.insert(name.name.clone());
                         let g = crate::accessor::getter(&name.name);
                         if !members.methods.iter().any(|m| m.0 == g) {
                             members.methods.push((g, Vec::new(), t));
                         }
-                        if !readonly {
+                        if !readonly && !is_opt_method {
                             let s = crate::accessor::setter(&name.name);
                             if !members.methods.iter().any(|m| m.0 == s) {
                                 members.methods.push((s, vec![t], Ty::Void));
@@ -427,13 +438,25 @@ impl Checker<'_> {
     /// The members of an interface-like type.
     pub(crate) fn members_of(&mut self, ty: Ty) -> Option<Members> {
         match ty.kind() {
-            TyKind::Object(fields) => Some(Members {
-                fields: fields.into_iter().map(|(n, t)| (n, t, false)).collect(),
-                methods: Vec::new(),
-                rest_methods: Default::default(),
-                generic: Vec::new(),
-                ctor: None,
-            }),
+            TyKind::Object(fields) => {
+                let mut direct = Vec::new();
+                let mut methods = Vec::new();
+                for (n, t) in fields {
+                    if self.accessor_names.contains(&n) {
+                        methods.push((crate::accessor::getter(&n), Vec::new(), t));
+                        methods.push((crate::accessor::setter(&n), vec![t], Ty::Void));
+                    } else {
+                        direct.push((n, t, false));
+                    }
+                }
+                Some(Members {
+                    fields: direct,
+                    methods,
+                    rest_methods: Default::default(),
+                    generic: Vec::new(),
+                    ctor: None,
+                })
+            }
             TyKind::Interface(uid) => {
                 let _ = uid;
                 let idx = self.ifaces.iter().position(|i| i.ty == ty)?;
@@ -467,29 +490,78 @@ impl Checker<'_> {
             }
         }
         for (name, params, ret) in &members.methods {
-            let Some(m) = self.classes[class].method(name).cloned() else {
-                if name == "#new" {
-                    return Some(
-                        "cannot assign an abstract class to a concrete constructor type".into(),
-                    );
+            if let Some(m) = self.classes[class].method(name).cloned() {
+                let have_params = self.funcs[m.func.0 as usize].params.clone();
+                let have_ret = if self.funcs[m.func.0 as usize].ret.is_none() {
+                    self.ensure_checked(m.func, None);
+                    self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
+                } else {
+                    self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
+                };
+                let ret_ok = if name == "#new" {
+                    self.covariant_ctor_ret(have_ret, *ret)
+                } else {
+                    have_ret == *ret
+                };
+                if &have_params != params || !ret_ok {
+                    return Some(format!("method `{name}` has a different signature"));
                 }
-                return Some(format!("method `{name}` is missing"));
-            };
-            let have_params = self.funcs[m.func.0 as usize].params.clone();
-            let have_ret = if self.funcs[m.func.0 as usize].ret.is_none() {
-                self.ensure_checked(m.func, None);
-                self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
-            } else {
-                self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
-            };
-            let ret_ok = if name == "#new" {
-                self.covariant_ctor_ret(have_ret, *ret)
-            } else {
-                have_ret == *ret
-            };
-            if &have_params != params || !ret_ok {
-                return Some(format!("method `{name}` has a different signature"));
+                continue;
             }
+            if let Some(prop) = name.strip_prefix("get#") {
+                if let Some((_, f)) = self.classes[class].field(prop) {
+                    if f.ty == *ret {
+                        continue;
+                    }
+                    return Some(format!(
+                        "field `{prop}` has type `{}`, but `{ret}` is required",
+                        f.ty
+                    ));
+                }
+                // Optional interface method `f?(...): R`: satisfied by a real
+                // class method `f` with matching signature, or omitted.
+                if ret.is_nullable() {
+                    if let Some((fps, fret)) = ret.non_null().signature() {
+                        if let Some(m) = self.classes[class].method(prop).cloned() {
+                            let have_params = self.funcs[m.func.0 as usize].params.clone();
+                            let have_ret = if self.funcs[m.func.0 as usize].ret.is_none() {
+                                self.ensure_checked(m.func, None);
+                                self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
+                            } else {
+                                self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error)
+                            };
+                            if have_params == fps && have_ret == fret {
+                                continue;
+                            }
+                            return Some(format!("method `{prop}` has a different signature"));
+                        }
+                        continue;
+                    }
+                }
+                return Some(format!("property `{prop}` is missing"));
+            }
+            if let Some(prop) = name.strip_prefix("set#") {
+                if let Some((_, f)) = self.classes[class].field(prop) {
+                    if !f.readonly && params.first().copied() == Some(f.ty) {
+                        continue;
+                    }
+                    if f.readonly {
+                        return Some(format!("field `{prop}` is read-only"));
+                    }
+                    return Some(format!(
+                        "field `{prop}` has type `{}`, but `{}` is required",
+                        f.ty,
+                        params.first().copied().unwrap_or(Ty::Error)
+                    ));
+                }
+                return Some(format!("property `{prop}` is read-only or missing a setter"));
+            }
+            if name == "#new" {
+                return Some(
+                    "cannot assign an abstract class to a concrete constructor type".into(),
+                );
+            }
+            return Some(format!("method `{name}` is missing"));
         }
         for (name, _, _, n) in &members.generic {
             let Some(g) = self.classes[class]
@@ -700,7 +772,12 @@ impl Checker<'_> {
             self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
         }
         let Some(i) = members.methods.iter().position(|m| m.0 == method.name) else {
-            if members.fields.iter().any(|f| f.0 == method.name) {
+            if members.fields.iter().any(|f| f.0 == method.name)
+                || members
+                    .methods
+                    .iter()
+                    .any(|m| m.0 == crate::accessor::getter(&method.name))
+            {
                 let value = self.iface_field_read(obj, method, span)?;
                 return Some(self.call_value(ctx, value, args, span));
             }
@@ -1190,23 +1267,124 @@ impl Checker<'_> {
             }
         }
         if let Some(t) = target.filter(|_| has_accessors) {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                format!(
-                    "getters and setters in an object literal of type `{t}` are not supported; \
-                     use a class, or leave the literal's type to be inferred"
-                ),
+            // Check the object literal as an anonymous class with `get#`/`set#`
+            // methods, using property/method types from `t` as hints, then
+            // coerce to `t`.
+            let members = self.members_of(t).unwrap_or_default();
+            let mut values: Vec<(String, hir::Expr)> = Vec::new();
+            for (name, v) in props {
+                if let Some(p) = name.name.strip_prefix("get#") {
+                    let exp = members
+                        .methods
+                        .iter()
+                        .find(|m| m.0 == name.name)
+                        .map(|m| Ty::func(Vec::new(), m.2))
+                        .or_else(|| {
+                            members
+                                .fields
+                                .iter()
+                                .find(|f| f.0 == p)
+                                .map(|f| Ty::func(Vec::new(), f.1))
+                        });
+                    let e = self.check_expr(ctx, v, exp);
+                    values.push((format!("{}#fn", name.name), e));
+                    continue;
+                }
+                if let Some(p) = name.name.strip_prefix("set#") {
+                    let exp = members
+                        .methods
+                        .iter()
+                        .find(|m| m.0 == name.name)
+                        .and_then(|m| m.1.first().copied())
+                        .or_else(|| members.fields.iter().find(|f| f.0 == p).map(|f| f.1))
+                        .or_else(|| {
+                            let getter = format!("get#{p}#fn");
+                            let (_, ret) = values
+                                .iter()
+                                .find(|(n, _)| *n == getter)?
+                                .1
+                                .ty
+                                .signature()?;
+                            Some(ret)
+                        })
+                        .map(|pt| Ty::func(vec![pt], Ty::Void));
+                    let e = self.check_expr(ctx, v, exp);
+                    values.push((format!("{}#fn", name.name), e));
+                    continue;
+                }
+                let exp_field = members
+                    .fields
+                    .iter()
+                    .find(|f| f.0 == name.name)
+                    .map(|f| f.1)
+                    .or_else(|| {
+                        let g = crate::accessor::getter(&name.name);
+                        members.methods.iter().find(|m| m.0 == g).map(|m| m.2)
+                    });
+                if let Some(fty) = exp_field {
+                    values.push((name.name.clone(), self.check_expr_coerce(ctx, v, fty)));
+                } else if let Some((_, mps, mret)) =
+                    members.methods.iter().find(|m| m.0 == name.name)
+                {
+                    let mty = Ty::func(mps.clone(), *mret);
+                    let e = self.check_expr_coerce(ctx, v, mty);
+                    values.push((format!("{}#fn", name.name), e));
+                } else {
+                    let e = self.check_expr(ctx, v, None);
+                    self.check_storable(&e, v.span);
+                    values.push((name.name.clone(), e));
+                }
+            }
+            if values.iter().any(|(_, e)| e.ty == Ty::Error) {
+                return error_expr(span);
+            }
+            let shape = Ty::object(values.iter().map(|(n, e)| (n.clone(), e.ty)).collect());
+            let order: Vec<String> = values.iter().map(|(n, _)| n.clone()).collect();
+            let class = self.shape_class(shape, &order);
+            let fields = values
+                .into_iter()
+                .map(|(name, e)| {
+                    let (fi, _) = self.classes[class].field(&name).expect("shape field");
+                    (fi as u32, e)
+                })
+                .collect();
+            let obj = mk(
+                ExprKind::ObjectLit {
+                    class: hir::ClassId(class as u32),
+                    fields,
+                },
+                self.classes[class].ty,
                 span,
             );
-            return error_expr(span);
+            return self.coerce(obj, t);
         }
         let (shape, values): (Ty, Vec<(String, hir::Expr)>) = match target {
             Some(t) => {
                 let members = self.members_of(t).unwrap_or_default();
+                // Combine direct fields and accessor-backed properties (`get#x`)
+                // so plain object literals `{ x: 1 }` satisfy accessor-backed
+                // interfaces seamlessly.
+                let mut all_fields: Vec<(String, Ty)> = members
+                    .fields
+                    .iter()
+                    .map(|(n, fty, _)| (n.clone(), *fty))
+                    .collect();
+                for (n, _, ret) in &members.methods {
+                    if let Some(p) = n.strip_prefix("get#") {
+                        if !all_fields.iter().any(|(f, _)| f == p) {
+                            all_fields.push((p.to_string(), *ret));
+                        }
+                    }
+                }
+                let plain_methods: Vec<(String, Vec<Ty>, Ty)> = members
+                    .methods
+                    .iter()
+                    .filter(|(n, _, _)| !n.starts_with("get#") && !n.starts_with("set#"))
+                    .cloned()
+                    .collect();
                 // Methods are stored as function values in hidden fields
                 // `name#fn`; the shape class gets methods calling them.
-                let method_fields: Vec<(String, Ty)> = members
-                    .methods
+                let method_fields: Vec<(String, Ty)> = plain_methods
                     .iter()
                     .map(|(n, p, r)| (format!("{n}#fn"), Ty::func(p.clone(), *r)))
                     .collect();
@@ -1214,8 +1392,8 @@ impl Checker<'_> {
                 for (name, v) in props {
                     let hidden = format!("{}#fn", name.name);
                     let method = method_fields.iter().find(|m| m.0 == hidden).map(|m| m.1);
-                    match members.fields.iter().find(|f| f.0 == name.name) {
-                        Some((_, ty, _)) => {
+                    match all_fields.iter().find(|f| f.0 == name.name) {
+                        Some((_, ty)) => {
                             let ty = *ty;
                             values.push((name.name.clone(), self.check_expr_coerce(ctx, v, ty)));
                         }
@@ -1233,7 +1411,7 @@ impl Checker<'_> {
                         }
                     }
                 }
-                for (name, fty, _) in &members.fields {
+                for (name, fty) in &all_fields {
                     if !props.iter().any(|(n, _)| &n.name == name) {
                         if fty.is_nullable() {
                             // An omitted optional property is `undefined`.
@@ -1254,7 +1432,7 @@ impl Checker<'_> {
                         );
                     }
                 }
-                for (name, _, _) in &members.methods {
+                for (name, _, _) in &plain_methods {
                     if !props.iter().any(|(n, _)| &n.name == name) {
                         self.error(
                             codes::NO_PROPERTY,
@@ -1264,10 +1442,8 @@ impl Checker<'_> {
                     }
                 }
                 let shape = Ty::object(
-                    members
-                        .fields
-                        .iter()
-                        .map(|(n, t, _)| (n.clone(), *t))
+                    all_fields
+                        .into_iter()
                         .chain(method_fields)
                         .collect(),
                 );
@@ -1568,24 +1744,193 @@ impl Checker<'_> {
                     .iter()
                     .filter_map(|(n, tys, _, _)| self.class_generic_instance(class, n, tys))
                     .collect();
-                let c = &self.classes[class];
+                let mut method_funcs = Vec::with_capacity(members.methods.len() + generic.len());
+                for (n, _, ret) in &members.methods {
+                    let func = if let Some(m) = self.classes[class].method(n) {
+                        m.func
+                    } else if let Some(prop) = n.strip_prefix("get#") {
+                        if let Some((fi, f)) = self.classes[class].field(prop) {
+                            let fty = f.ty;
+                            self.make_field_accessor_thunk(class, prop, fi, fty, false)
+                        } else {
+                            self.opt_method_getter_thunk(class, prop, *ret)
+                        }
+                    } else if let Some(prop) = n.strip_prefix("set#") {
+                        let (fi, f) = self.classes[class].field(prop).expect("matched field");
+                        let fty = f.ty;
+                        self.make_field_accessor_thunk(class, prop, fi, fty, true)
+                    } else {
+                        unreachable!("matched method `{n}`")
+                    };
+                    method_funcs.push(func);
+                }
+                method_funcs.extend(generic);
+                let fields_idx: Vec<u32> = members
+                    .fields
+                    .iter()
+                    .map(|(n, _, _)| self.classes[class].field(n).expect("matched").0 as u32)
+                    .collect();
                 itables.push(hir::ITable {
                     class: hir::ClassId(class as u32),
                     iface: hir::IfaceId(k as u32),
-                    fields: members
-                        .fields
-                        .iter()
-                        .map(|(n, _, _)| c.field(n).expect("matched").0 as u32)
-                        .collect(),
-                    methods: members
-                        .methods
-                        .iter()
-                        .map(|(n, _, _)| c.method(n).expect("matched").func)
-                        .chain(generic)
-                        .collect(),
+                    fields: fields_idx,
+                    methods: method_funcs,
                 });
             }
         }
         (ifaces, itables)
+    }
+
+    /// Synthesizes (and caches) a 1-statement getter or setter thunk reading or
+    /// writing plain field `field_idx` of `class`, used when a class with a
+    /// plain field implements an accessor-backed interface property or an
+    /// abstract base property.
+    pub(crate) fn make_field_accessor_thunk(
+        &mut self,
+        class: usize,
+        prop: &str,
+        field_idx: usize,
+        field_ty: Ty,
+        is_setter: bool,
+    ) -> hir::FuncId {
+        let key = (class, prop.to_string(), is_setter);
+        if let Some(&id) = self.field_accessor_thunks.get(&key) {
+            return id;
+        }
+        let class_ty = self.classes[class].ty;
+        let class_id = hir::ClassId(class as u32);
+        let span = Span::default();
+        let this_expr = mk(ExprKind::Load(Place::Local(LocalId(0))), class_ty, span);
+        let place = Place::Field {
+            object: Box::new(this_expr),
+            class: class_id,
+            field: field_idx as u32,
+        };
+        let (name, params, ret, locals, body) = if is_setter {
+            let locals = vec![
+                hir::Local {
+                    name: "this".into(),
+                    ty: class_ty,
+                    boxed: false,
+                },
+                hir::Local {
+                    name: "v".into(),
+                    ty: field_ty,
+                    boxed: false,
+                },
+            ];
+            let assign = mk(
+                ExprKind::Assign {
+                    place,
+                    value: Box::new(mk(ExprKind::Load(Place::Local(LocalId(1))), field_ty, span)),
+                },
+                field_ty,
+                span,
+            );
+            (
+                format!("{}.set#{prop}", self.classes[class].name),
+                vec![field_ty],
+                Ty::Void,
+                locals,
+                vec![hir::Stmt::Expr(assign), hir::Stmt::Return(None)],
+            )
+        } else {
+            let locals = vec![hir::Local {
+                name: "this".into(),
+                ty: class_ty,
+                boxed: false,
+            }];
+            let load = mk(ExprKind::Load(place), field_ty, span);
+            (
+                format!("{}.get#{prop}", self.classes[class].name),
+                Vec::new(),
+                field_ty,
+                locals,
+                vec![hir::Stmt::Return(Some(load))],
+            )
+        };
+        let param_ids: Vec<LocalId> = (0..locals.len() as u32).map(LocalId).collect();
+        let id = hir::FuncId(self.funcs.len() as u32);
+        self.funcs.push(crate::FuncInfo {
+            name: name.clone(),
+            source: crate::FuncSource::Abstract,
+            params,
+            ret: Some(ret),
+            state: crate::CheckState::Done,
+            hir: Some(hir::Function {
+                name,
+                params: param_ids,
+                ret,
+                locals,
+                body,
+                span,
+                captures: None,
+            }),
+            exported: false,
+            this_class: Some(class),
+            class_scope: Some(class),
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+        });
+        self.field_accessor_thunks.insert(key, id);
+        id
+    }
+
+    /// Synthesizes (and caches) a getter thunk for an optional interface method
+    /// `f?(...): R` on `class`: returns a bound closure if `class` implements
+    /// method `f`, or `undefined` if omitted.
+    fn opt_method_getter_thunk(&mut self, class: usize, prop: &str, ret_ty: Ty) -> hir::FuncId {
+        let key = (class, prop.to_string(), ret_ty);
+        if let Some(&id) = self.opt_method_thunks.get(&key) {
+            return id;
+        }
+        let class_ty = self.classes[class].ty;
+        let span = Span::default();
+        let locals = vec![hir::Local {
+            name: "this".into(),
+            ty: class_ty,
+            boxed: false,
+        }];
+        let value = if let Some(m) = self.classes[class].method(prop).cloned() {
+            let fty = ret_ty.non_null();
+            let (ps, r) = fty.signature().expect("optional method function type");
+            let adapter = self.bound_adapter(class, &m, &ps, r, fty, span);
+            let closure = mk(
+                ExprKind::Closure {
+                    func: adapter,
+                    captures: vec![mk(ExprKind::Load(Place::Local(LocalId(0))), class_ty, span)],
+                },
+                fty,
+                span,
+            );
+            self.coerce(closure, ret_ty)
+        } else {
+            mk(ExprKind::Const(hir::Const::Undefined), ret_ty, span)
+        };
+        let name = format!("{}.opt#{prop}", self.classes[class].name);
+        let id = hir::FuncId(self.funcs.len() as u32);
+        self.funcs.push(crate::FuncInfo {
+            name: name.clone(),
+            source: crate::FuncSource::Abstract,
+            params: Vec::new(),
+            ret: Some(ret_ty),
+            state: crate::CheckState::Done,
+            hir: Some(hir::Function {
+                name,
+                params: vec![LocalId(0)],
+                ret: ret_ty,
+                locals,
+                body: vec![hir::Stmt::Return(Some(value))],
+                span,
+                captures: None,
+            }),
+            exported: false,
+            this_class: Some(class),
+            class_scope: Some(class),
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+        });
+        self.opt_method_thunks.insert(key, id);
+        id
     }
 }

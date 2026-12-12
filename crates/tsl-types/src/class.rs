@@ -743,6 +743,51 @@ impl Checker<'_> {
             type_args: self.classes[idx].type_args.clone(),
         });
 
+        // If this class declares a plain field (or parameter property) whose
+        // name matches an inherited abstract property (`get#<name>` /
+        // `set#<name>`), synthesize the concrete overriding getter/setter
+        // thunks so virtual dispatch through the abstract base works.
+        for m in &mut methods {
+            if !m.is_abstract {
+                continue;
+            }
+            if let Some(prop) = m.name.strip_prefix("get#") {
+                if let Some((fi, f)) = fields.iter_mut().enumerate().find(|(_, f)| f.name == prop) {
+                    let ret = self.funcs[m.func.0 as usize].ret.unwrap_or(Ty::Error);
+                    if f.ty == Ty::Error && ret != Ty::Error {
+                        f.ty = ret;
+                    }
+                    if f.ty == ret && ret != Ty::Error {
+                        let fty = f.ty;
+                        let thunk = self.make_field_accessor_thunk(idx, prop, fi, fty, false);
+                        m.func = thunk;
+                        m.is_abstract = false;
+                        m.owner = idx;
+                        vtable[m.slot as usize] = thunk;
+                    }
+                }
+            } else if let Some(prop) = m.name.strip_prefix("set#") {
+                if let Some((fi, f)) = fields.iter_mut().enumerate().find(|(_, f)| f.name == prop) {
+                    let pty = self.funcs[m.func.0 as usize]
+                        .params
+                        .first()
+                        .copied()
+                        .unwrap_or(Ty::Error);
+                    if f.ty == Ty::Error && pty != Ty::Error {
+                        f.ty = pty;
+                    }
+                    if !f.readonly && f.ty == pty && pty != Ty::Error {
+                        let fty = f.ty;
+                        let thunk = self.make_field_accessor_thunk(idx, prop, fi, fty, true);
+                        m.func = thunk;
+                        m.is_abstract = false;
+                        m.owner = idx;
+                        vtable[m.slot as usize] = thunk;
+                    }
+                }
+            }
+        }
+
         if !decl.is_abstract {
             if let Some(m) = methods.iter().find(|m| m.is_abstract) {
                 self.error(

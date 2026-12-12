@@ -137,6 +137,15 @@ impl Checker<'_> {
         }
         let m = self.members_of(ty)?;
         let mut fields: Vec<(String, Ty)> = m.fields.into_iter().map(|(n, t, _)| (n, t)).collect();
+        if m.ctor.is_none() {
+            for (n, _, ret) in &m.methods {
+                if let Some(prop) = n.strip_prefix("get#") {
+                    if !fields.iter().any(|(f, _)| f == prop) {
+                        fields.push((prop.to_string(), *ret));
+                    }
+                }
+            }
+        }
         // Object literals of this type: their properties' source order.
         if let Some(&c) = self.shape_classes.get(&ty) {
             let order = &self.classes[c].fields;
@@ -336,33 +345,39 @@ impl Checker<'_> {
                 tuple_type(fixed)
             }
             ast::TypeExpr::Intersection(parts, span) => {
-                let mut fields: Vec<(String, Ty)> = Vec::new();
+                let mut fields: Vec<(String, Ty, bool)> = Vec::new();
+                let mut methods: Vec<(String, Vec<Ty>, Ty)> = Vec::new();
+                let mut rest_methods: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut generic: Vec<(String, usize, usize, usize)> = Vec::new();
+                let mut ctor: Option<crate::iface::CtorSig> = None;
                 let mut discs = Vec::new();
+                let mut display_parts = Vec::new();
                 for p in parts {
                     let ty = self.resolve_type(p);
                     if ty == Ty::Error {
                         return Ty::Error;
                     }
+                    display_parts.push(ty.to_string());
                     let members = if ty.is_structural() {
                         self.members_of(ty)
                     } else {
                         None
                     };
-                    let Some(m) = members.filter(|m| m.methods.is_empty() && m.generic.is_empty())
-                    else {
+                    let Some(m) = members else {
                         self.error(
                             codes::NOT_IMPLEMENTED,
                             format!(
-                                "intersections are only supported between object types without \
-                                 methods, not `{ty}`"
+                                "intersections are only supported between structural object / \
+                                 interface types, not `{ty}`"
                             ),
                             *span,
                         );
                         return Ty::Error;
                     };
-                    for (n, ft, _) in m.fields {
-                        match fields.iter().find(|f| f.0 == n) {
-                            Some((_, old)) if *old != ft => {
+                    for (n, ft, ro) in m.fields {
+                        match fields.iter_mut().find(|f| f.0 == n) {
+                            Some((_, old, old_ro)) if *old != ft => {
                                 self.error(
                                     codes::TYPE_MISMATCH,
                                     format!(
@@ -372,13 +387,66 @@ impl Checker<'_> {
                                 );
                                 return Ty::Error;
                             }
-                            Some(_) => {}
-                            None => fields.push((n, ft)),
+                            Some((_, _, old_ro)) => *old_ro &= ro,
+                            None => fields.push((n, ft, ro)),
                         }
+                    }
+                    for (n, ps, ret) in m.methods {
+                        match methods.iter().find(|x| x.0 == n) {
+                            Some((_, ops, oret)) if ops != &ps || oret != &ret => {
+                                self.error(
+                                    codes::TYPE_MISMATCH,
+                                    format!(
+                                        "method `{n}` has different signatures in this intersection"
+                                    ),
+                                    *span,
+                                );
+                                return Ty::Error;
+                            }
+                            Some(_) => {}
+                            None => {
+                                if m.rest_methods.contains(&n) {
+                                    rest_methods.insert(n.clone());
+                                }
+                                methods.push((n, ps, ret));
+                            }
+                        }
+                    }
+                    for g in m.generic {
+                        if !generic.iter().any(|x| x.0 == g.0) {
+                            generic.push(g);
+                        }
+                    }
+                    if ctor.is_none() {
+                        ctor = m.ctor;
                     }
                     discs.extend(self.discriminants_of(ty).unwrap_or_default());
                 }
-                let result = Ty::object(fields);
+                let result = if methods.is_empty() && generic.is_empty() && ctor.is_none() {
+                    Ty::object(fields.into_iter().map(|(n, t, _)| (n, t)).collect())
+                } else {
+                    let display = display_parts.join(" & ");
+                    let ty = Ty::new_interface(&display);
+                    self.ifaces.push(crate::iface::IfaceInfo {
+                        name: display,
+                        ty,
+                        sigs: Vec::new(),
+                        extends: Vec::new(),
+                        members: crate::iface::Members {
+                            fields,
+                            methods,
+                            rest_methods,
+                            generic,
+                            ctor,
+                        },
+                        state: crate::class::ResolveState::Done,
+                        type_params: Vec::new(),
+                        type_args: Vec::new(),
+                        template: None,
+                        generic_instances: Vec::new(),
+                    });
+                    ty
+                };
                 for (k, v) in discs {
                     self.discriminant_entry(result, &k, v);
                 }

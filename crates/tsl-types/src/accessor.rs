@@ -338,7 +338,7 @@ impl Checker<'_> {
         )
     }
 
-    fn bound_adapter(
+    pub(crate) fn bound_adapter(
         &mut self,
         class: usize,
         m: &MethodInfo,

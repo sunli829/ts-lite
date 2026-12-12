@@ -1556,8 +1556,66 @@ impl Lowerer {
                         continue;
                     }
                     if p.r#type == o::PropertyDefinitionType::TSAbstractPropertyDefinition {
-                        self.not_implemented("abstract properties", p.span);
-                        ok = false;
+                        let Some(name) = self.property_key(&p.key) else {
+                            ok = false;
+                            continue;
+                        };
+                        let ty = p
+                            .type_annotation
+                            .as_ref()
+                            .and_then(|t| self.type_expr(&t.type_annotation));
+                        let span = self.span(p.span);
+                        let acc = access(p.accessibility);
+                        // Desugar `abstract [readonly] x: T` into abstract
+                        // `get#x(): T` (and `set#x(v: T): void` if mutable).
+                        methods.push(MethodDecl {
+                            name: Ident {
+                                name: format!("get#{}", name.name),
+                                span: name.span,
+                            },
+                            type_params: Vec::new(),
+                            params: Vec::new(),
+                            ret: ty.clone(),
+                            overloads: Vec::new(),
+                            body: None,
+                            is_static: p.r#static,
+                            access: acc,
+                            generator: false,
+                            is_async: false,
+                            span,
+                        });
+                        if !p.readonly {
+                            methods.push(MethodDecl {
+                                name: Ident {
+                                    name: format!("set#{}", name.name),
+                                    span: name.span,
+                                },
+                                type_params: Vec::new(),
+                                params: vec![Param {
+                                    name: Ident {
+                                        name: "#v".into(),
+                                        span: name.span,
+                                    },
+                                    ty,
+                                    optional: false,
+                                    default: None,
+                                    rest: false,
+                                    pattern: None,
+                                    span,
+                                }],
+                                ret: Some(TypeExpr::Named(Ident {
+                                    name: "void".into(),
+                                    span,
+                                })),
+                                overloads: Vec::new(),
+                                body: None,
+                                is_static: p.r#static,
+                                access: acc,
+                                generator: false,
+                                is_async: false,
+                                span,
+                            });
+                        }
                         continue;
                     }
                     if p.declare && p.value.is_some() {
@@ -1608,11 +1666,6 @@ impl Lowerer {
                         continue;
                     }
                     let f = &m.value;
-                    if m.optional {
-                        self.not_implemented("optional methods", m.span);
-                        ok = false;
-                        continue;
-                    }
                     match m.kind {
                         o::MethodDefinitionKind::Constructor => {
                             let Some(params) = self.params_with_properties(&f.params, true) else {
@@ -1792,8 +1845,62 @@ impl Lowerer {
                         continue;
                     }
                     if a.r#type == o::AccessorPropertyType::TSAbstractAccessorProperty {
-                        self.not_implemented("abstract properties", a.span);
-                        ok = false;
+                        let Some(name) = self.property_key(&a.key) else {
+                            ok = false;
+                            continue;
+                        };
+                        let ty = a
+                            .type_annotation
+                            .as_ref()
+                            .and_then(|t| self.type_expr(&t.type_annotation));
+                        let span = self.span(a.span);
+                        let acc = access(a.accessibility);
+                        methods.push(MethodDecl {
+                            name: Ident {
+                                name: format!("get#{}", name.name),
+                                span: name.span,
+                            },
+                            type_params: Vec::new(),
+                            params: Vec::new(),
+                            ret: ty.clone(),
+                            overloads: Vec::new(),
+                            body: None,
+                            is_static: a.r#static,
+                            access: acc,
+                            generator: false,
+                            is_async: false,
+                            span,
+                        });
+                        methods.push(MethodDecl {
+                            name: Ident {
+                                name: format!("set#{}", name.name),
+                                span: name.span,
+                            },
+                            type_params: Vec::new(),
+                            params: vec![Param {
+                                name: Ident {
+                                    name: "#v".into(),
+                                    span: name.span,
+                                },
+                                ty,
+                                optional: false,
+                                default: None,
+                                rest: false,
+                                pattern: None,
+                                span,
+                            }],
+                            ret: Some(TypeExpr::Named(Ident {
+                                name: "void".into(),
+                                span,
+                            })),
+                            overloads: Vec::new(),
+                            body: None,
+                            is_static: a.r#static,
+                            access: acc,
+                            generator: false,
+                            is_async: false,
+                            span,
+                        });
                         continue;
                     }
                     let Some(name) = self.property_key(&a.key) else {

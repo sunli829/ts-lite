@@ -319,10 +319,24 @@ impl Checker<'_> {
                     },
                 };
                 let field_ty = if let Some(c) = self.class_index(owner_ty) {
-                    self.classes[c].field(&property.name)?.1.ty
+                    self.classes[c]
+                        .field(&property.name)
+                        .map(|(_, f)| f.ty)
+                        .or_else(|| {
+                            let g = crate::accessor::getter(&property.name);
+                            let m = self.classes[c].method(&g)?;
+                            self.funcs[m.func.0 as usize].ret
+                        })?
                 } else if owner_ty.is_structural() {
                     let m = self.members_of(owner_ty)?;
-                    m.fields.iter().find(|f| f.0 == property.name)?.1
+                    m.fields
+                        .iter()
+                        .find(|f| f.0 == property.name)
+                        .map(|f| f.1)
+                        .or_else(|| {
+                            let g = crate::accessor::getter(&property.name);
+                            m.methods.iter().find(|x| x.0 == g).map(|x| x.2)
+                        })?
                 } else {
                     return None;
                 };
