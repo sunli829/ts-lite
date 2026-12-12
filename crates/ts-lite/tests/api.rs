@@ -145,6 +145,7 @@ fn garbage_is_collected_and_memory_stays_bounded() {
             min_heap: 256 << 10,
             incremental: true,
             memory_limit: 0,
+            verify: false,
         },
         ..ts_lite::VmConfig::default()
     });

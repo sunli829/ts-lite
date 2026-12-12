@@ -42,7 +42,7 @@ use tsl_driver::ExportInfo;
 pub use tsl_hir::Ty as Type;
 use tsl_hir::{HostKind, HostSig};
 use tsl_interp::Machine;
-pub use tsl_interp::{HostCx, HostData, HostFn, Options as VmConfig};
+pub use tsl_interp::{HeapTypeStats, HostCx, HostData, HostFn, Options as VmConfig};
 pub use tsl_macros::{ts_class, ts_constructor, ts_fn, ts_module};
 pub use tsl_runtime::{ErrorKind, GcConfig, GcStats, Raw, RuntimeError};
 pub use value::{Args, Ret, TsValue};
@@ -196,6 +196,23 @@ impl Vm {
             .as_ref()
             .map(|m| m.gc_stats())
             .unwrap_or_default()
+    }
+
+    /// Walks live heap objects and returns per-type object counts and byte
+    /// footprints sorted by bytes descending (empty before a module is loaded).
+    pub fn heap_dump(&self) -> Vec<HeapTypeStats> {
+        self.machine
+            .as_ref()
+            .map(|m| m.heap_dump())
+            .unwrap_or_default()
+    }
+
+    /// Forces a full stop-the-world major garbage collection (clearing dead
+    /// weak references and ephemerons immediately).
+    pub fn collect_gc(&mut self) {
+        if let Some(m) = self.machine.as_mut() {
+            m.collect_gc();
+        }
     }
 
     /// Registers a Rust function that TypeScript code can call by `name`.

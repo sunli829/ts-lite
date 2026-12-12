@@ -538,6 +538,7 @@ mod tests {
             min_heap: 0,
             incremental: true,
             memory_limit: 0,
+            verify: false,
         });
         let layout = ElemLayout {
             size: crate::REF_SIZE,

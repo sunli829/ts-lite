@@ -6,6 +6,7 @@ fn test_heap() -> (Heap, TypeId, TypeId) {
         min_heap: 0,
         incremental: true,
         memory_limit: 0,
+        verify: false,
     });
     let leaf = heap.register_type(Trace::Leaf);
     // An object with one pointer field after the header.
@@ -112,6 +113,7 @@ fn threshold_follows_gc_percent() {
         min_heap: 1024,
         incremental: true,
         memory_limit: 0,
+        verify: false,
     });
     let leaf = heap.register_type(Trace::Leaf);
     let keep: Vec<_> = (0..100).map(|_| heap.alloc(leaf, 64, 0)).collect();
@@ -174,6 +176,7 @@ fn finalizers_run_for_unreachable_objects_and_on_drop() {
         min_heap: 0,
         incremental: true,
         memory_limit: 0,
+        verify: false,
     });
     let ty = heap.register_finalized_type(Trace::Leaf, record);
     let kept = heap.alloc(ty, 24, 1);
@@ -198,6 +201,7 @@ fn compressed_fields_and_slots_trace_in_cage() {
         min_heap: 0,
         incremental: true,
         memory_limit: 0,
+        verify: false,
     });
     let leaf = heap.register_type(Trace::Leaf);
     // Two 4-byte compressed pointer fields packed into a 16-byte object.
@@ -241,6 +245,7 @@ fn large_slot_array_is_scanned_in_chunks_across_incremental_steps() {
         min_heap: 1 << 20,
         incremental: true,
         memory_limit: 0,
+        verify: false,
     });
     let leaf = heap.register_type(Trace::Leaf);
     let slots_ty = heap.register_type(Trace::Slots { start: 8 });
@@ -295,6 +300,7 @@ fn pacer_scales_budget_and_scavenges_free_pages() {
         min_heap: 256 << 10,
         incremental: true,
         memory_limit: 0,
+        verify: false,
     });
     let leaf = heap.register_type(Trace::Leaf);
     // Pin one small object in the first arena, plus a large object (>= 128 KiB)
@@ -360,6 +366,7 @@ fn sticky_mark_minor_gc_and_remembered_set() {
         min_heap: 4096,
         incremental: true,
         memory_limit: 0,
+        verify: false,
     });
     let leaf = heap.register_type(Trace::Leaf);
     let node = heap.register_type(Trace::Fields(vec![8].into_boxed_slice()));

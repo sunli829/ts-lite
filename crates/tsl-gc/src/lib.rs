@@ -243,6 +243,15 @@ impl Stats {
     }
 }
 
+/// Live object count and byte footprint for one GC [`TypeId`] (from
+/// [`Heap::dump_by_type`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeUsage {
+    pub type_id: TypeId,
+    pub count: u64,
+    pub bytes: usize,
+}
+
 /// Tuning knobs (design doc 4.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
@@ -258,6 +267,10 @@ pub struct Config {
     /// Soft limit of the heap size in bytes (0: none): collections start
     /// earlier as the heap approaches it (design doc 4.6).
     pub memory_limit: usize,
+    /// Verification mode (design doc 4.10): after every minor or incremental
+    /// collection, re-marks from roots into a fresh bitmap and panics if any
+    /// reachable object was missed by write barriers or sticky-mark tracking.
+    pub verify: bool,
 }
 
 impl Default for Config {
@@ -267,6 +280,7 @@ impl Default for Config {
             min_heap: 4 << 20,
             incremental: true,
             memory_limit: 0,
+            verify: false,
         }
     }
 }
@@ -314,6 +328,10 @@ pub struct Heap {
     finalizers: Vec<Option<Finalizer>>,
     /// Live objects of types with finalizers.
     finalizable: Vec<NonNull<ObjHeader>>,
+    /// Live `WeakRef` cells (16B: header + weak target at offset 8).
+    weak_cells: Vec<NonNull<ObjHeader>>,
+    /// Live `WeakMap` ephemeron entries (24B: header + weak key at 8 + value at 16).
+    ephemerons: Vec<NonNull<ObjHeader>>,
     stats: Stats,
     config: Config,
     threshold: usize,
@@ -397,6 +415,8 @@ impl Heap {
             types: Vec::new(),
             finalizers: Vec::new(),
             finalizable: Vec::new(),
+            weak_cells: Vec::new(),
+            ephemerons: Vec::new(),
             stats: Stats::default(),
             config,
             threshold: config.min_heap,
@@ -432,6 +452,87 @@ impl Heap {
             bytes_in_use: self.stats.bytes_in_use - self.unused_run_bytes(),
             ..self.stats
         }
+    }
+
+    /// Walks all currently allocated objects across every active span and
+    /// aggregates live object counts and byte footprints by [`TypeId`].
+    pub fn dump_by_type(&self) -> Vec<TypeUsage> {
+        let mut counts = vec![0u64; self.types.len()];
+        let mut bytes = vec![0usize; self.types.len()];
+        for span in &self.spans {
+            match span.kind {
+                SpanKind::Free => {}
+                SpanKind::Small => {
+                    let run = self.runs[run_index(span.class as usize, span.scan)];
+                    let base = span.base;
+                    let size = span.obj_size as usize;
+                    let words = span.words as usize;
+                    for (w, &bits_init) in span.alloc.iter().enumerate().take(words) {
+                        let mut bits = bits_init;
+                        while bits != 0 {
+                            let bit = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let addr = base + (w * 64 + bit) * size;
+                            if addr >= run.next && addr < run.end {
+                                continue;
+                            }
+                            // SAFETY: allocated slot outside active unused run tail holds an initialized header.
+                            let tid = unsafe { (*(addr as *const ObjHeader)).type_id } as usize;
+                            if tid < counts.len() {
+                                counts[tid] += 1;
+                                bytes[tid] += size;
+                            }
+                        }
+                    }
+                }
+                SpanKind::Large => {
+                    // SAFETY: live large span holds an initialized header at `span.base`.
+                    let tid = unsafe { (*(span.base as *const ObjHeader)).type_id } as usize;
+                    if tid < counts.len() {
+                        counts[tid] += 1;
+                        bytes[tid] += span.n_pages as usize * PAGE_SIZE;
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (i, (&count, &b)) in counts.iter().zip(&bytes).enumerate() {
+            if count > 0 {
+                out.push(TypeUsage {
+                    type_id: TypeId(i as u32),
+                    count,
+                    bytes: b,
+                });
+            }
+        }
+        out.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| b.count.cmp(&a.count)));
+        out
+    }
+
+    /// Allocates a 16-byte weak reference cell (`header` + weak `target` at
+    /// offset 8). `ty` must be registered with [`Trace::Leaf`].
+    pub fn alloc_weak(&mut self, ty: TypeId, target: u64) -> NonNull<ObjHeader> {
+        debug_assert!(matches!(self.types[ty.0 as usize], Trace::Leaf));
+        let obj = self.alloc(ty, HEADER_SIZE + 8, 0);
+        // SAFETY: `obj` has 8 bytes after the header.
+        unsafe { (obj.as_ptr().cast::<u8>().add(HEADER_SIZE) as *mut u64).write(target) };
+        self.weak_cells.push(obj);
+        obj
+    }
+
+    /// Allocates a 24-byte ephemeron entry (`header` + weak `key` at offset 8
+    /// + `value` at offset 16). `ty` must be registered with [`Trace::Leaf`].
+    pub fn alloc_ephemeron(&mut self, ty: TypeId, key: u64, value: u64) -> NonNull<ObjHeader> {
+        debug_assert!(matches!(self.types[ty.0 as usize], Trace::Leaf));
+        let obj = self.alloc(ty, HEADER_SIZE + 16, 0);
+        // SAFETY: `obj` has 16 bytes after the header.
+        unsafe {
+            let body = obj.as_ptr().cast::<u8>().add(HEADER_SIZE);
+            (body as *mut u64).write(key);
+            (body.add(8) as *mut u64).write(value);
+        }
+        self.ephemerons.push(obj);
+        obj
     }
 
     /// Bytes of the runs not allocated yet (counted as in use when the
@@ -926,7 +1027,7 @@ impl Heap {
     /// old-generation live bytes are below `major_threshold`, or starts/steps/
     /// finishes an incremental major collection otherwise.
     /// `roots` must report every live reference.
-    pub fn step(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+    pub fn step(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
         if !self.marking {
             let limit = self.config.memory_limit;
             let need_major = self.old_bytes == 0
@@ -934,7 +1035,7 @@ impl Heap {
                 || (limit > 0 && self.old_bytes >= limit * 3 / 4);
             if !need_major {
                 let start = std::time::Instant::now();
-                self.minor_collect(roots);
+                self.minor_collect(&mut roots);
                 self.record_pause(start.elapsed());
                 return;
             }
@@ -971,7 +1072,7 @@ impl Heap {
             || self.stats.bytes_in_use >= self.threshold.saturating_mul(2)
             || (limit > 0 && self.stats.bytes_in_use >= limit)
         {
-            self.finish_major(roots);
+            self.finish_major(&mut roots);
             self.stats.incremental_collections += 1;
         }
         self.record_pause(start.elapsed());
@@ -980,7 +1081,7 @@ impl Heap {
     /// Sticky-mark minor collection: leaves old-generation `mark` bits intact,
     /// traces only from dirty pages (old->young references) and roots into
     /// unmarked young objects, and queues only `young_spans` for lazy sweeping.
-    fn minor_collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+    fn minor_collect(&mut self, roots: &mut impl FnMut(&mut Marker<'_>)) {
         self.finish_sweep();
         self.runs.fill(Run::default());
         {
@@ -989,6 +1090,11 @@ impl Heap {
             roots(&mut marker);
             marker.drain();
         }
+        self.drain_ephemerons();
+        if self.config.verify {
+            self.verify_reachable(roots);
+        }
+        self.clear_dead_weaks();
         self.finalize_unmarked();
         for s in 0..2 {
             for class in 0..CLASS_SIZES.len() {
@@ -1051,13 +1157,13 @@ impl Heap {
     /// Runs a full stop-the-world major collection (finishing the current
     /// incremental cycle, if any, and sweeping everything). `roots` must
     /// report every live reference by calling [`Marker::mark`].
-    pub fn collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+    pub fn collect(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
         let start = std::time::Instant::now();
         self.finish_sweep();
         if !self.marking {
             self.clear_all_marks();
         }
-        self.finish_major(roots);
+        self.finish_major(&mut roots);
         self.finish_sweep();
         self.record_pause(start.elapsed());
     }
@@ -1077,15 +1183,21 @@ impl Heap {
     /// an incremental cycle is in progress), leaves live `mark` bits sticky for
     /// subsequent minor collections, clears dirty pages, and queues all spans
     /// for lazy sweeping.
-    fn finish_major(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+    fn finish_major(&mut self, roots: &mut impl FnMut(&mut Marker<'_>)) {
         // The unused slots of the runs are freed by the sweep.
         self.runs.fill(Run::default());
+        let was_incremental = self.marking;
         {
             let mut marker = Marker { heap: self };
             roots(&mut marker);
             marker.drain();
         }
+        self.drain_ephemerons();
+        if self.config.verify && was_incremental {
+            self.verify_reachable(roots);
+        }
         self.marking = false;
+        self.clear_dead_weaks();
         self.finalize_unmarked();
         self.clear_dirty_pages();
         // Sweeping is lazy: the spans are swept as the allocator needs
@@ -1179,6 +1291,151 @@ impl Heap {
             self.sweep_span(id);
         }
         self.release_empty_arenas();
+    }
+
+    #[inline]
+    fn is_marked_ptr(&self, obj: NonNull<ObjHeader>) -> bool {
+        let (span_id, index) = self.locate(obj);
+        let span = &self.spans[span_id as usize];
+        span.mark[(index >> 6) as usize] & (1u64 << (index & 63)) != 0
+    }
+
+    #[inline]
+    fn is_marked_raw(&self, raw: u64) -> bool {
+        if raw < MIN_ADDRESS {
+            return false;
+        }
+        // SAFETY: `raw >= MIN_ADDRESS` is a live heap object address.
+        self.is_marked_ptr(unsafe { NonNull::new_unchecked(raw as *mut ObjHeader) })
+    }
+
+    /// Ephemeron fixpoint tracing: for every live ephemeron whose weak `key` is
+    /// marked, marks its `value` and drains the mark stack until convergence.
+    fn drain_ephemerons(&mut self) {
+        if self.ephemerons.is_empty() {
+            return;
+        }
+        loop {
+            let mut progressed = false;
+            let n = self.ephemerons.len();
+            for i in 0..n {
+                let ep = self.ephemerons[i];
+                if !self.is_marked_ptr(ep) {
+                    continue;
+                }
+                // SAFETY: live ephemeron has `key` at +8 and `value` at +16.
+                let (key, val) = unsafe {
+                    let body = ep.as_ptr().cast::<u8>().add(HEADER_SIZE);
+                    (
+                        (body as *const u64).read(),
+                        (body.add(8) as *const u64).read(),
+                    )
+                };
+                if key >= MIN_ADDRESS
+                    && self.is_marked_raw(key)
+                    && val >= MIN_ADDRESS
+                    && !self.is_marked_raw(val)
+                {
+                    Marker { heap: self }.mark(val);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+            Marker { heap: self }.drain();
+        }
+    }
+
+    /// Clears weak references and ephemerons whose target/key is unmarked, and
+    /// drops tracking entries for unreachable weak objects before sweep.
+    fn clear_dead_weaks(&mut self) {
+        let mut i = 0;
+        while i < self.weak_cells.len() {
+            let cell = self.weak_cells[i];
+            if !self.is_marked_ptr(cell) {
+                self.weak_cells.swap_remove(i);
+                continue;
+            }
+            // SAFETY: live weak cell stores `target` at +8.
+            let target_ptr = unsafe { cell.as_ptr().cast::<u8>().add(HEADER_SIZE) as *mut u64 };
+            let target = unsafe { target_ptr.read() };
+            if target >= MIN_ADDRESS && !self.is_marked_raw(target) {
+                unsafe { target_ptr.write(0) };
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        while j < self.ephemerons.len() {
+            let ep = self.ephemerons[j];
+            if !self.is_marked_ptr(ep) {
+                self.ephemerons.swap_remove(j);
+                continue;
+            }
+            // SAFETY: live ephemeron stores `key` at +8 and `value` at +16.
+            let body = unsafe { ep.as_ptr().cast::<u8>().add(HEADER_SIZE) };
+            let key = unsafe { (body as *const u64).read() };
+            if key >= MIN_ADDRESS && !self.is_marked_raw(key) {
+                unsafe {
+                    (body as *mut u64).write(0);
+                    (body.add(8) as *mut u64).write(0);
+                }
+            }
+            j += 1;
+        }
+    }
+
+    /// Verification pass (`Config::verify`): independently performs a full STW
+    /// mark from `roots` and asserts every truly reachable object was already
+    /// marked by the preceding minor/incremental GC.
+    fn verify_reachable(&mut self, roots: &mut impl FnMut(&mut Marker<'_>)) {
+        let saved_marks: Vec<[u64; MAX_SPAN_WORDS]> = self.spans.iter().map(|s| s.mark).collect();
+        let saved_marked_bytes = self.marked_bytes;
+        let saved_old_bytes = self.old_bytes;
+        let saved_marking = self.marking;
+        self.marking = false;
+        self.marked_bytes = 0;
+        for span in &mut self.spans {
+            if span.kind != SpanKind::Free {
+                span.mark = [0; MAX_SPAN_WORDS];
+            }
+        }
+        {
+            let mut marker = Marker { heap: self };
+            roots(&mut marker);
+            marker.drain();
+        }
+        self.drain_ephemerons();
+        let mut missing: Option<(usize, usize, u64)> = None;
+        for (id, span) in self.spans.iter().enumerate() {
+            if span.kind == SpanKind::Free {
+                continue;
+            }
+            for w in 0..(span.words as usize) {
+                let diff = span.mark[w] & !saved_marks[id][w];
+                if diff != 0 {
+                    missing = Some((id, w, diff));
+                    break;
+                }
+            }
+            if missing.is_some() {
+                break;
+            }
+        }
+        for (span, saved) in self.spans.iter_mut().zip(saved_marks) {
+            span.mark = saved;
+        }
+        self.marked_bytes = saved_marked_bytes;
+        self.old_bytes = saved_old_bytes;
+        self.marking = saved_marking;
+        if let Some((span_id, word, diff)) = missing {
+            let slot = word * 64 + diff.trailing_zeros() as usize;
+            let span = &self.spans[span_id];
+            panic!(
+                "gc_verify failed: missed reachable object at span {span_id} slot {slot} (kind={:?}, obj_size={})",
+                span.kind, span.obj_size
+            );
+        }
     }
 
     /// Runs the finalizers of unreachable finalizable objects.

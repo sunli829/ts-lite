@@ -734,6 +734,15 @@ impl Heap {
                     self.set_array_extra(a[0], a[1]);
                     0
                 }
+                I::WeakRefNew => self.alloc_weak_ref(a[0])?,
+                I::WeakRefDeref => Heap::weak_ref_deref(a[0]),
+                I::EphemeronNew => self.alloc_ephemeron(a[0], a[1])?,
+                I::EphemeronKey => Heap::ephemeron_key(a[0]),
+                I::EphemeronVal => Heap::ephemeron_val(a[0]),
+                I::EphemeronSetVal => {
+                    self.ephemeron_set_val(a[0], a[1]);
+                    0
+                }
                 I::DateNow => {
                     let ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)

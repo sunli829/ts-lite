@@ -1045,6 +1045,7 @@ mod tests {
             min_heap: 0,
             incremental: false,
             memory_limit: 0,
+            verify: false,
         })
     }
 

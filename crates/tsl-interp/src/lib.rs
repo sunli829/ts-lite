@@ -27,6 +27,14 @@ pub const MAX_CALL_DEPTH: usize = 100_000;
 /// type ([`HostCx::data`]).
 pub type HostData = std::collections::HashMap<std::any::TypeId, Box<dyn std::any::Any>>;
 
+/// Live object count and byte footprint for one human-readable heap type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeapTypeStats {
+    pub name: String,
+    pub count: u64,
+    pub bytes: usize,
+}
+
 /// Objects pinned by the host (`Root` handles): GC roots until unpinned.
 #[derive(Debug, Default)]
 pub struct Pins {
@@ -711,6 +719,61 @@ impl Machine {
     /// Statistics of the garbage collector.
     pub fn gc_stats(&self) -> tsl_runtime::GcStats {
         self.heap.stats()
+    }
+
+    /// Returns a per-type breakdown of all currently live heap objects, sorted
+    /// by bytes descending (design doc 4.10).
+    pub fn heap_dump(&self) -> Vec<HeapTypeStats> {
+        let mut closure_names: std::collections::HashMap<u32, String> =
+            std::collections::HashMap::new();
+        for (fi, tid) in self.closure_types.iter().enumerate() {
+            if let Some(tid) = tid {
+                closure_names.insert(tid.0, format!("Closure({})", self.prog.funcs[fi].name));
+            }
+        }
+        let n_classes = self.prog.classes.len() as u32;
+        self.heap
+            .dump_by_type()
+            .into_iter()
+            .map(|u| {
+                let name = if let Some(s) = self.heap.builtin_type_name(u.type_id) {
+                    s.to_string()
+                } else if u.type_id.0 >= self.first_class
+                    && u.type_id.0 - self.first_class < n_classes
+                {
+                    let idx = (u.type_id.0 - self.first_class) as usize;
+                    self.prog.classes[idx].name.clone()
+                } else if let Some(c) = closure_names.get(&u.type_id.0) {
+                    c.clone()
+                } else {
+                    format!("Type#{}", u.type_id.0)
+                };
+                HeapTypeStats {
+                    name,
+                    count: u.count,
+                    bytes: u.bytes,
+                }
+            })
+            .collect()
+    }
+
+    /// Runs a full stop-the-world major garbage collection immediately.
+    pub fn collect_gc(&mut self) {
+        let globals = &self.globals;
+        let ptr_globals = &self.ptr_globals;
+        let strings = &self.strings;
+        let pins = self.pins.lock().expect("pins lock");
+        self.heap.collect(|m| {
+            for &g in ptr_globals {
+                m.mark(globals[g as usize]);
+            }
+            for &s in strings {
+                m.mark(s);
+            }
+            for &r in pins.slots.iter() {
+                m.mark(r);
+            }
+        });
     }
 
     pub fn program(&self) -> &Program {

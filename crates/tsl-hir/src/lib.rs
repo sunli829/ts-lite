@@ -638,6 +638,13 @@ pub enum Intrinsic {
     /// setting it: `ArrayExtra(array)`, `ArraySetExtra(array, value)`.
     ArrayExtra,
     ArraySetExtra,
+    /// Weak reference & ephemeron primitives backing `WeakRef`, `WeakMap`, `WeakSet`.
+    WeakRefNew,
+    WeakRefDeref,
+    EphemeronNew,
+    EphemeronKey,
+    EphemeronVal,
+    EphemeronSetVal,
 }
 
 impl Intrinsic {
@@ -675,11 +682,16 @@ impl Intrinsic {
                 | RegexNames
                 | RegexReplace
                 | ArrayExtra
+                | WeakRefNew
+                | WeakRefDeref
+                | EphemeronNew
+                | EphemeronKey
+                | EphemeronVal
         )
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 50] = {
+    pub const ALL: [Intrinsic; 56] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -732,6 +744,12 @@ impl Intrinsic {
             ArrayReserve,
             ArrayExtra,
             ArraySetExtra,
+            WeakRefNew,
+            WeakRefDeref,
+            EphemeronNew,
+            EphemeronKey,
+            EphemeronVal,
+            EphemeronSetVal,
         ]
     };
 }

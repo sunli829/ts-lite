@@ -284,6 +284,7 @@ fn fuzz_differential_interp_vs_jit_and_gc_stress() {
                 min_heap: 4096,
                 incremental: true,
                 memory_limit: 0,
+                verify: false,
             },
             ..VmConfig::default()
         }),

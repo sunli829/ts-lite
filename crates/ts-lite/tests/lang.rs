@@ -109,6 +109,7 @@ fn run_case(path: &Path) -> String {
                     min_heap: 16 << 10,
                     incremental: true,
                     memory_limit: 0,
+                    verify: false,
                 },
                 ..VmConfig::default()
             },

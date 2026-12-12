@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use ts_lite::{CompiledModule, Error, Type, Vm};
 
 const USAGE: &str = "\
-usage: tsl run [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] <file.ts|file.tslc> [args...]
+usage: tsl run [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] [--gc-verify] [--heap-dump] <file.ts|file.tslc> [args...]
        tsl build [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [-o <out.tslc>] <file.ts>
        tsl check [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] <file.ts>
        tsl dts [--no-std] [--ext <module>]... [--ext-dir <dir>]...
@@ -51,6 +51,12 @@ fn real_main() -> ExitCode {
     // comparisons).
     let stw = args.len() != before;
     STW.store(stw, std::sync::atomic::Ordering::Relaxed);
+    let before = args.len();
+    args.retain(|a| a != "--gc-verify");
+    GC_VERIFY.store(args.len() != before, std::sync::atomic::Ordering::Relaxed);
+    let before = args.len();
+    args.retain(|a| a != "--heap-dump");
+    let heap_dump = args.len() != before;
     let mut perf = Perf::default();
     for (flag, on) in [
         ("--deny-dynamic", &mut perf.deny),
@@ -140,6 +146,7 @@ fn real_main() -> ExitCode {
                     script_args,
                     report,
                     time,
+                    heap_dump,
                 },
             )
         }
@@ -177,6 +184,7 @@ fn real_main() -> ExitCode {
 }
 
 static STW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static GC_VERIFY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn register_std_extensions(vm: &mut Vm) -> ts_lite::Result<()> {
     let _ = vm;
@@ -206,6 +214,7 @@ fn new_vm(
 ) -> ts_lite::Result<Vm> {
     let gc = ts_lite::GcConfig {
         incremental: !STW.load(std::sync::atomic::Ordering::Relaxed),
+        verify: GC_VERIFY.load(std::sync::atomic::Ordering::Relaxed),
         ..Default::default()
     };
     let mut vm = Vm::with_config(ts_lite::VmConfig {
@@ -238,6 +247,7 @@ struct RunOpts<'a> {
     script_args: Vec<String>,
     report: bool,
     time: bool,
+    heap_dump: bool,
 }
 
 fn build(
@@ -299,6 +309,7 @@ fn run(path: &str, input: &[u8], opts: RunOpts<'_>) -> ExitCode {
         script_args,
         report,
         time,
+        heap_dump,
     } = opts;
     let exec = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
@@ -360,6 +371,18 @@ fn run(path: &str, input: &[u8], opts: RunOpts<'_>) -> ExitCode {
             interpreted.len(),
             interpreted.join(", ")
         );
+    }
+    if heap_dump {
+        let dump = vm.heap_dump();
+        let total_count: u64 = dump.iter().map(|e| e.count).sum();
+        let total_bytes: usize = dump.iter().map(|e| e.bytes).sum();
+        eprintln!("heap dump ({total_count} objects, {total_bytes} bytes):");
+        for entry in dump {
+            eprintln!(
+                "  {:>8}  {:>10} B  {}",
+                entry.count, entry.bytes, entry.name
+            );
+        }
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,

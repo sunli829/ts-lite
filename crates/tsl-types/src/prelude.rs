@@ -59,6 +59,12 @@ pub(crate) enum IntrinsicFn {
     ToMatchArray,
     ToIndicesArray,
     ArrayReserve,
+    WeakRefNew,
+    WeakRefDeref,
+    EphemeronNew,
+    EphemeronKey,
+    EphemeronVal,
+    EphemeronSetVal,
 }
 
 impl IntrinsicFn {
@@ -78,12 +84,21 @@ impl IntrinsicFn {
             "__toMatchArray" => Some(Self::ToMatchArray),
             "__toIndicesArray" => Some(Self::ToIndicesArray),
             "__arrayReserve" => Some(Self::ArrayReserve),
+            "__weakRefNew" => Some(Self::WeakRefNew),
+            "__weakRefDeref" => Some(Self::WeakRefDeref),
+            "__ephemeronNew" => Some(Self::EphemeronNew),
+            "__ephemeronKey" => Some(Self::EphemeronKey),
+            "__ephemeronVal" => Some(Self::EphemeronVal),
+            "__ephemeronSetVal" => Some(Self::EphemeronSetVal),
             _ => None,
         }
     }
 
     pub(crate) fn accepts_type_args(self) -> bool {
-        matches!(self, Self::JsonParse)
+        matches!(
+            self,
+            Self::JsonParse | Self::WeakRefDeref | Self::EphemeronKey | Self::EphemeronVal
+        )
     }
 }
 
@@ -493,6 +508,102 @@ impl Checker<'_> {
                     ExprKind::Intrinsic {
                         op: Intrinsic::ArrayReserve,
                         args: vec![a, n],
+                    },
+                    Ty::Void,
+                    span,
+                )
+            }
+            IntrinsicFn::WeakRefNew => {
+                let target = self.check_expr(ctx, &args[0], None);
+                let target = if target.ty.is_reference() {
+                    target
+                } else {
+                    self.coerce(target, Ty::Any)
+                };
+                mk(
+                    ExprKind::Intrinsic {
+                        op: Intrinsic::WeakRefNew,
+                        args: vec![target],
+                    },
+                    Ty::Any,
+                    span,
+                )
+            }
+            IntrinsicFn::WeakRefDeref => {
+                let target_ty = self.resolve_type(&type_args[0]);
+                let cell = self.check_expr(ctx, &args[0], None);
+                let ret = Ty::union([target_ty, Ty::Undefined]);
+                mk(
+                    ExprKind::Intrinsic {
+                        op: Intrinsic::WeakRefDeref,
+                        args: vec![cell],
+                    },
+                    ret,
+                    span,
+                )
+            }
+            IntrinsicFn::EphemeronNew => {
+                let key = self.check_expr(ctx, &args[0], None);
+                let key = if key.ty.is_reference() {
+                    key
+                } else {
+                    self.coerce(key, Ty::Any)
+                };
+                let val = self.check_expr(ctx, &args[1], None);
+                let val = if val.ty.is_reference() {
+                    val
+                } else {
+                    let u = Ty::union([val.ty, Ty::Undefined]);
+                    self.coerce(val, u)
+                };
+                mk(
+                    ExprKind::Intrinsic {
+                        op: Intrinsic::EphemeronNew,
+                        args: vec![key, val],
+                    },
+                    Ty::Any,
+                    span,
+                )
+            }
+            IntrinsicFn::EphemeronKey => {
+                let key_ty = self.resolve_type(&type_args[0]);
+                let ep = self.check_expr(ctx, &args[0], None);
+                let ret = Ty::union([key_ty, Ty::Undefined]);
+                mk(
+                    ExprKind::Intrinsic {
+                        op: Intrinsic::EphemeronKey,
+                        args: vec![ep],
+                    },
+                    ret,
+                    span,
+                )
+            }
+            IntrinsicFn::EphemeronVal => {
+                let val_ty = self.resolve_type(&type_args[0]);
+                let ep = self.check_expr(ctx, &args[0], None);
+                let ret = Ty::union([val_ty, Ty::Undefined]);
+                mk(
+                    ExprKind::Intrinsic {
+                        op: Intrinsic::EphemeronVal,
+                        args: vec![ep],
+                    },
+                    ret,
+                    span,
+                )
+            }
+            IntrinsicFn::EphemeronSetVal => {
+                let ep = self.check_expr(ctx, &args[0], None);
+                let val = self.check_expr(ctx, &args[1], None);
+                let val = if val.ty.is_reference() {
+                    val
+                } else {
+                    let u = Ty::union([val.ty, Ty::Undefined]);
+                    self.coerce(val, u)
+                };
+                mk(
+                    ExprKind::Intrinsic {
+                        op: Intrinsic::EphemeronSetVal,
+                        args: vec![ep, val],
                     },
                     Ty::Void,
                     span,

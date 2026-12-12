@@ -120,6 +120,7 @@ fn incremental_marking_keeps_mutated_objects() {
                 min_heap: 32 << 10,
                 incremental,
                 memory_limit: 0,
+                verify: false,
             },
             ..VmConfig::default()
         });
@@ -168,6 +169,7 @@ export function run(): i32 {
                 min_heap: 4 << 20,
                 incremental: true,
                 memory_limit,
+                verify: false,
             },
             ..VmConfig::default()
         });
@@ -283,6 +285,7 @@ export function keepCircle(): number {
             min_heap: 64 << 10,
             incremental: true,
             memory_limit: 0,
+            verify: false,
         },
         ..VmConfig::default()
     });
@@ -304,4 +307,157 @@ export function keepCircle(): number {
         before.bytes_in_use,
         after.bytes_in_use
     );
+}
+
+#[test]
+fn weak_ref_map_and_set_reclaim_dead_targets() {
+    let src = r#"
+class Tag {
+  constructor(public id: i32, public refBack: Tag | null = null) {}
+}
+
+let kept: Tag | null = new Tag(1);
+let ephemeral: Tag | null = new Tag(2);
+const wrKept = new WeakRef(kept);
+const wrEph = new WeakRef(ephemeral);
+
+const wm = new WeakMap<Tag, i32>();
+wm.set(kept, 100);
+wm.set(ephemeral, 200);
+
+// Ephemeron cycle: value holds a strong reference back to the weak key.
+const wmCycle = new WeakMap<Tag, Tag>();
+let cycKey: Tag | null = new Tag(3);
+function makeCycle(): WeakRef<Tag> {
+  const cycVal = new Tag(30, cycKey);
+  wmCycle.set(cycKey!, cycVal);
+  return new WeakRef(cycVal);
+}
+const wrCycVal = makeCycle();
+
+const ws = new WeakSet<Tag>();
+ws.add(kept);
+ws.add(ephemeral);
+
+export function beforeGc(): string {
+  const k = wrKept.deref();
+  const e = wrEph.deref();
+  const cv = wrCycVal.deref();
+  return [
+    k !== undefined ? "" + k.id : "gone",
+    e !== undefined ? "" + e.id : "gone",
+    cv !== undefined ? "" + cv.id : "gone",
+    "" + wm.get(kept!),
+    "" + wm.get(ephemeral!),
+    "" + ws.has(kept!),
+    "" + ws.has(ephemeral!),
+  ].join(",");
+}
+
+export function dropTemps(): void {
+  ephemeral = null;
+  cycKey = null;
+}
+
+export function afterGc(): string {
+  const k = wrKept.deref();
+  const e = wrEph.deref();
+  const cv = wrCycVal.deref();
+  const hasKept = ws.has(kept!);
+  ws.delete(kept!);
+  const hasAfterDel = ws.has(kept!);
+  return [
+    k !== undefined ? "" + k.id : "gone",
+    e !== undefined ? "" + e.id : "gone",
+    cv !== undefined ? "" + cv.id : "gone",
+    "" + wm.get(kept!),
+    "" + hasKept,
+    "" + hasAfterDel,
+  ].join(",");
+}
+
+export function badWeakRef(): string {
+  try {
+    new WeakRef(42);
+    return "no-error";
+  } catch (e) {
+    return e.name;
+  }
+}
+"#;
+    for jit in [false, true] {
+        let mut vm = Vm::with_config(VmConfig {
+            jit,
+            ..VmConfig::default()
+        });
+        vm.load("weak.ts", src).unwrap();
+        let before = vm.get_func::<(), String>("beforeGc").unwrap();
+        let drop_temps = vm.get_func::<(), ()>("dropTemps").unwrap();
+        let after = vm.get_func::<(), String>("afterGc").unwrap();
+        let bad = vm.get_func::<(), String>("badWeakRef").unwrap();
+
+        assert_eq!(
+            before.call(&mut vm, ()).unwrap(),
+            "1,2,30,100,200,true,true"
+        );
+        assert_eq!(bad.call(&mut vm, ()).unwrap(), "TypeError");
+
+        drop_temps.call(&mut vm, ()).unwrap();
+        vm.collect_gc();
+        assert_eq!(
+            after.call(&mut vm, ()).unwrap(),
+            "1,gone,gone,100,true,false"
+        );
+    }
+}
+
+#[test]
+fn gc_verify_and_heap_dump() {
+    let src = r#"
+class Widget {
+  constructor(public id: i32, public child: Widget | null = null) {}
+}
+
+let root: Widget[] = [];
+export function run(): i32 {
+  for (let i: i32 = 0; i < 400; i++) {
+    root.push(new Widget(i, new Widget(i + 1000)));
+  }
+  // Mutate old containers with young objects to exercise generational write barriers.
+  for (let round: i32 = 0; round < 40; round++) {
+    for (let i: i32 = 0; i < 200; i++) {
+      root[i].child = new Widget(round * 1000 + i);
+    }
+    let tmp: Widget[] = [];
+    for (let j: i32 = 0; j < 300; j++) {
+      tmp.push(new Widget(j));
+    }
+  }
+  return root.length;
+}
+"#;
+    for jit in [false, true] {
+        let mut vm = Vm::with_config(VmConfig {
+            jit,
+            gc: ts_lite::GcConfig {
+                gc_percent: 50,
+                min_heap: 16 << 10,
+                incremental: true,
+                memory_limit: 0,
+                verify: true,
+            },
+            ..VmConfig::default()
+        });
+        vm.load("verify.ts", src).unwrap();
+        let run = vm.get_func::<(), i32>("run").unwrap();
+        assert_eq!(run.call(&mut vm, ()).unwrap(), 400);
+
+        vm.collect_gc();
+        let dump = vm.heap_dump();
+        let widgets = dump.iter().find(|e| e.name == "Widget");
+        assert!(
+            widgets.is_some_and(|w| w.count == 800 && w.bytes >= 800 * 16),
+            "expected 800 live Widget instances in heap dump, got {dump:?}"
+        );
+    }
 }

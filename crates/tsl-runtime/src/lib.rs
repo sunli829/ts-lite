@@ -181,7 +181,9 @@ mod strfns;
 pub mod string;
 pub use strfns::{parse_int_raw, Console};
 pub use string::{str_cmp, str_eq, str_len, str_ref, StrBuilder, Units};
-pub use tsl_gc::{Config as GcConfig, Marker, ObjHeader, Stats as GcStats, TypeId as GcTypeId};
+pub use tsl_gc::{
+    Config as GcConfig, Marker, ObjHeader, Stats as GcStats, TypeId as GcTypeId, TypeUsage,
+};
 pub use tsl_hir::Intrinsic;
 
 /// The runtime heap: a garbage-collected heap plus the object types the
@@ -219,6 +221,10 @@ pub struct Heap {
     str_two_ty: tsl_gc::TypeId,
     str_cons_ty: tsl_gc::TypeId,
     str_slice_ty: tsl_gc::TypeId,
+    /// Weak reference cell (16B: header + weak target at +8).
+    weak_ty: tsl_gc::TypeId,
+    /// WeakMap ephemeron entry (24B: header + weak key at +8 + value at +16).
+    ephemeron_ty: tsl_gc::TypeId,
     /// The shared strings of one unit up to 0xFF (indexed by the unit),
     /// then the empty string; always live. Boxed: generated code reads it
     /// at a fixed address ([`Heap::unit_strings_ptr`]).
@@ -305,6 +311,8 @@ impl Heap {
         let str_two_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let str_cons_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 16].into_boxed_slice()));
         let str_slice_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
+        let weak_ty = gc.register_type(tsl_gc::Trace::Leaf);
+        let ephemeron_ty = gc.register_type(tsl_gc::Trace::Leaf);
         assert_eq!(
             [str_one_ty.0, str_two_ty.0, str_cons_ty.0, str_slice_ty.0],
             [
@@ -332,6 +340,8 @@ impl Heap {
             str_two_ty,
             str_cons_ty,
             str_slice_ty,
+            weak_ty,
+            ephemeron_ty,
             single_chars: Box::new([0; 257]),
             scratch: StrBuilder::new(),
         };
@@ -467,7 +477,7 @@ impl Heap {
     }
 
     /// Collects garbage fully; `roots` must mark every live reference.
-    pub fn collect(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+    pub fn collect(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
         let single = &self.single_chars;
         self.gc.collect(|m| {
             single.iter().for_each(|&s| m.mark(s));
@@ -476,7 +486,7 @@ impl Heap {
     }
 
     /// Does some collection work at a safepoint (see [`tsl_gc::Heap::step`]).
-    pub fn step(&mut self, roots: impl FnOnce(&mut Marker<'_>)) {
+    pub fn step(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
         let single = &self.single_chars;
         self.gc.step(|m| {
             single.iter().for_each(|&s| m.mark(s));
@@ -518,6 +528,153 @@ impl Heap {
     pub fn stats(&self) -> GcStats {
         self.gc.stats()
     }
+
+    /// Walks live heap objects and aggregates counts and bytes by [`GcTypeId`].
+    pub fn dump_by_type(&self) -> Vec<TypeUsage> {
+        self.gc.dump_by_type()
+    }
+
+    /// Human-readable name of a runtime-owned GC [`GcTypeId`], if `tid` is one.
+    pub fn builtin_type_name(&self, tid: GcTypeId) -> Option<&'static str> {
+        if tid == self.str_one_ty {
+            Some("String(1B)")
+        } else if tid == self.str_two_ty {
+            Some("String(2B)")
+        } else if tid == self.str_cons_ty {
+            Some("String(cons)")
+        } else if tid == self.str_slice_ty {
+            Some("String(slice)")
+        } else if tid == self.array_ty {
+            Some("Array")
+        } else if tid == self.leaf_buffer_ty {
+            Some("ArrayBuffer(leaf)")
+        } else if tid == self.ref_buffer_ty {
+            Some("ArrayBuffer(ref)")
+        } else if tid == self.leaf_box_ty {
+            Some("Box(leaf)")
+        } else if tid == self.ref_box_ty {
+            Some("Box(ref)")
+        } else if tid == self.prim_tys[0] {
+            Some("Boxed(f64)")
+        } else if tid == self.prim_tys[1] {
+            Some("Boxed(f32)")
+        } else if tid == self.prim_tys[2] {
+            Some("Boxed(i32)")
+        } else if tid == self.prim_tys[3] {
+            Some("Boxed(i64)")
+        } else if tid == self.prim_tys[4] {
+            Some("Boxed(u8)")
+        } else if tid == self.prim_tys[5] {
+            Some("Boxed(bool)")
+        } else if tid == self.host_ty {
+            Some("HostObject")
+        } else if tid == self.dyn_ty {
+            Some("DynObject")
+        } else if tid == self.dict_ty {
+            Some("Dict")
+        } else if tid == self.weak_ty {
+            Some("WeakRef")
+        } else if tid == self.ephemeron_ty {
+            Some("Ephemeron")
+        } else {
+            None
+        }
+    }
+
+    /// Returns whether `raw` is a valid weak target/key (non-null, non-primitive,
+    /// non-string heap object).
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a valid reference value (`UNDEFINED`, `NULL`, or a live object).
+    pub unsafe fn is_weak_target(&self, raw: Raw) -> bool {
+        if raw < tsl_gc::MIN_ADDRESS {
+            return false;
+        }
+        // SAFETY: `raw >= MIN_ADDRESS` is a live object of this heap.
+        !matches!(
+            unsafe { self.kind_of(raw) },
+            ValueKind::Undefined | ValueKind::Null | ValueKind::Str | ValueKind::Prim(_)
+        )
+    }
+
+    /// Allocates a `WeakRef` cell pointing weakly to `target`.
+    ///
+    /// # Safety
+    ///
+    /// `target` must be a valid reference value of this heap.
+    pub unsafe fn alloc_weak_ref(&mut self, target: Raw) -> Result<Raw, RuntimeError> {
+        if !unsafe { self.is_weak_target(target) } {
+            return Err(RuntimeError::new(
+                ErrorKind::TypeError,
+                "Invalid value used as weak target",
+            ));
+        }
+        Ok(self.gc.alloc_weak(self.weak_ty, target).as_ptr() as Raw)
+    }
+
+    /// Reads the current target of a `WeakRef` cell (`UNDEFINED` if collected).
+    ///
+    /// # Safety
+    ///
+    /// `cell` must be a live `WeakRef` cell allocated by [`Self::alloc_weak_ref`].
+    #[inline]
+    pub unsafe fn weak_ref_deref(cell: Raw) -> Raw {
+        // SAFETY: `cell` stores `target` at offset `HEADER_SIZE`.
+        unsafe { ((cell as *const u8).add(tsl_gc::HEADER_SIZE) as *const u64).read() }
+    }
+
+    /// Allocates a `WeakMap` ephemeron entry `(key, value)`.
+    ///
+    /// # Safety
+    ///
+    /// `key` and `value` must be valid reference values of this heap.
+    pub unsafe fn alloc_ephemeron(&mut self, key: Raw, value: Raw) -> Result<Raw, RuntimeError> {
+        if !unsafe { self.is_weak_target(key) } {
+            return Err(RuntimeError::new(
+                ErrorKind::TypeError,
+                "Invalid value used as weak map key",
+            ));
+        }
+        Ok(self
+            .gc
+            .alloc_ephemeron(self.ephemeron_ty, key, value)
+            .as_ptr() as Raw)
+    }
+
+    /// Reads the weak key of an ephemeron (`UNDEFINED` if collected).
+    ///
+    /// # Safety
+    ///
+    /// `ep` must be a live ephemeron allocated by [`Self::alloc_ephemeron`].
+    #[inline]
+    pub unsafe fn ephemeron_key(ep: Raw) -> Raw {
+        // SAFETY: `ep` stores `key` at offset `HEADER_SIZE`.
+        unsafe { ((ep as *const u8).add(tsl_gc::HEADER_SIZE) as *const u64).read() }
+    }
+
+    /// Reads the value of an ephemeron (`UNDEFINED` if its key was collected).
+    ///
+    /// # Safety
+    ///
+    /// `ep` must be a live ephemeron allocated by [`Self::alloc_ephemeron`].
+    #[inline]
+    pub unsafe fn ephemeron_val(ep: Raw) -> Raw {
+        // SAFETY: `ep` stores `value` at offset `HEADER_SIZE + 8`.
+        unsafe { ((ep as *const u8).add(tsl_gc::HEADER_SIZE + 8) as *const u64).read() }
+    }
+
+    /// Updates the value of an ephemeron, applying the GC write barrier.
+    ///
+    /// # Safety
+    ///
+    /// `ep` must be a live ephemeron and `value` a valid reference value.
+    #[inline]
+    pub unsafe fn ephemeron_set_val(&mut self, ep: Raw, value: Raw) {
+        self.gc.shade(value);
+        // SAFETY: `ep` stores `value` at offset `HEADER_SIZE + 8`.
+        unsafe { ((ep as *mut u8).add(tsl_gc::HEADER_SIZE + 8) as *mut u64).write(value) };
+    }
 }
 
 /// The type id stored in an object's header.
@@ -551,6 +708,7 @@ mod tests {
             min_heap: 0,
             incremental: true,
             memory_limit: 0,
+            verify: false,
         });
         let a = heap.alloc_str("héllo");
         let b = heap.alloc_str(String::from("x"));
