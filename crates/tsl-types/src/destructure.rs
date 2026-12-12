@@ -719,7 +719,7 @@ impl Checker<'_> {
                     evals.push(EvalEntry::Named(k.name.clone(), e, k.span));
                 }
                 ast::ObjEntry::Computed(k, v) => {
-                    let ke = self.check_expr_coerce(ctx, k, Ty::Str);
+                    let ke = self.check_dict_key(ctx, k);
                     let ve = self.check_expr(ctx, v, val_ty);
                     if ve.ty != Ty::Error {
                         val_ty = Some(match val_ty {

@@ -62,6 +62,8 @@ struct Writer<'a> {
     prog: &'a Program,
     first_class: u32,
     indent: String,
+    /// Optional property allowlist (`JSON.stringify(v, string[])`).
+    allowlist: Option<Vec<String>>,
     /// Objects being written (to detect cycles).
     stack: Vec<Raw>,
 }
@@ -240,7 +242,19 @@ impl Writer<'_> {
                     }
                     out.push('{');
                     let mut first = true;
-                    for (k, elem, v) in fields {
+                    let ordered: Vec<(String, ElemKind, Raw)> =
+                        if let Some(allowed) = &self.allowlist {
+                            let mut picked = Vec::new();
+                            for ak in allowed {
+                                if let Some(f) = fields.iter().find(|(k, _, _)| k == ak) {
+                                    picked.push(f.clone());
+                                }
+                            }
+                            picked
+                        } else {
+                            fields
+                        };
+                    for (k, elem, v) in ordered {
                         let mark = out.len();
                         if !first {
                             out.push(',');
@@ -905,11 +919,29 @@ pub(crate) unsafe fn program_intrinsic(
                     }
                     _ => String::new(),
                 };
+                let allowlist = a.get(2).and_then(|&raw| {
+                    if heap.kind_of(raw) != ValueKind::Array || array_prim(raw) != PRIM_REF {
+                        return None;
+                    }
+                    let n = array_len(raw) as i64;
+                    let mut list = Vec::new();
+                    for i in 0..n {
+                        let el = array_get(raw, i).unwrap_or(0);
+                        if heap.kind_of(el) == ValueKind::Str {
+                            let s = str_ref(el).into_owned();
+                            if !list.contains(&s) {
+                                list.push(s);
+                            }
+                        }
+                    }
+                    Some(list)
+                });
                 let mut w = Writer {
                     heap: &mut *heap,
                     prog,
                     first_class,
                     indent,
+                    allowlist,
                     stack: Vec::new(),
                 };
                 let mut out = String::new();

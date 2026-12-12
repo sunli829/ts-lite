@@ -1188,7 +1188,7 @@ impl Checker<'_> {
             );
         }
         if let Some(v) = obj.ty.dict_value() {
-            let key = self.check_expr_coerce(ctx, index, Ty::Str);
+            let key = self.check_dict_key(ctx, index);
             return self.dict_get(obj, key, v, span);
         }
         if obj.ty == Ty::Unknown {
@@ -1652,7 +1652,7 @@ impl Checker<'_> {
                     {
                         let dict = self.check_expr(ctx, object, None);
                         let key = match (index, property) {
-                            (Some(i), _) => self.check_expr_coerce(ctx, i, Ty::Str),
+                            (Some(i), _) => self.check_dict_key(ctx, i),
                             (_, Some(p)) => mk(
                                 ExprKind::Const(hir::Const::Str(p.name.clone())),
                                 Ty::Str,
@@ -1914,8 +1914,12 @@ impl Checker<'_> {
         let loose = op != op.strict();
         let op = op.strict();
         if op == ast::BinaryOp::In {
-            let key = self.check_expr_coerce(ctx, lhs, Ty::Str);
             let dict = self.check_expr(ctx, rhs, None);
+            let key = if dict.ty.dict_value().is_some() {
+                self.check_dict_key(ctx, lhs)
+            } else {
+                self.check_expr_coerce(ctx, lhs, Ty::Str)
+            };
             if dict.ty == Ty::Error {
                 return error_expr(span);
             }
@@ -2151,6 +2155,9 @@ impl Checker<'_> {
 
     /// Reports a use of the dynamic layer (design doc 1.2.4).
     pub(crate) fn perf(&mut self, code: &'static str, message: String, span: Span, help: &str) {
+        if self.module.prelude_files.contains(&span.file) {
+            return;
+        }
         let p1 = code.starts_with("TSL-P1");
         let mut d = if p1 {
             Diagnostic::info(code, message)
@@ -2170,6 +2177,26 @@ impl Checker<'_> {
             d = d.with_help(help.to_string());
         }
         self.diags.push(d);
+    }
+
+    /// Checks a dictionary key (`string` or numeric key coerced to `string`).
+    pub(crate) fn check_dict_key(&mut self, ctx: &mut FnCtx, key: &ast::Expr) -> hir::Expr {
+        let k = self.check_expr(ctx, key, None);
+        if k.ty == Ty::Error || k.ty == Ty::Str {
+            return k;
+        }
+        if k.ty.is_numeric() {
+            return self.stringify(ctx, k);
+        }
+        if k.ty.is_union()
+            && k.ty
+                .members()
+                .iter()
+                .all(|m| *m == Ty::Str || m.is_numeric())
+        {
+            return self.stringify(ctx, k);
+        }
+        self.coerce(k, Ty::Str)
     }
 
     /// `dict[key]` as `T | undefined`.
@@ -2633,6 +2660,34 @@ impl Checker<'_> {
         let Some((place, ty)) = self.place(ctx, target) else {
             return error_expr(span);
         };
+        if self.is_bigint(ty) {
+            let mut stmts = Vec::new();
+            let old = mk(ExprKind::Load(place.clone()), ty, span);
+            let old_tmp = self.temp(ctx, old, &mut stmts);
+            let one = self.bigint_literal("1", span);
+            let next = self.bigint_call(
+                if increment { "add" } else { "sub" },
+                vec![old_tmp.clone(), one],
+                span,
+            );
+            let next_tmp = self.temp(ctx, next, &mut stmts);
+            stmts.push(hir::Stmt::Expr(mk(
+                ExprKind::Assign {
+                    place,
+                    value: Box::new(next_tmp.clone()),
+                },
+                ty,
+                span,
+            )));
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(if prefix { next_tmp } else { old_tmp }),
+                },
+                ty,
+                span,
+            );
+        }
         if !ty.is_numeric() && ty != Ty::Error {
             self.error(
                 codes::BAD_OPERANDS,
@@ -2925,7 +2980,7 @@ impl Checker<'_> {
                 if let Some(v) = self.path_of(ctx, object).and_then(|(_, t)| t.dict_value()) {
                     let dict = self.check_expr(ctx, object, None);
                     let key = match (index, property) {
-                        (Some(i), _) => self.check_expr_coerce(ctx, i, Ty::Str),
+                        (Some(i), _) => self.check_dict_key(ctx, i),
                         (_, Some(p)) => mk(
                             ExprKind::Const(hir::Const::Str(p.name.clone())),
                             Ty::Str,
@@ -4180,6 +4235,39 @@ impl Checker<'_> {
                 self.check_expr(ctx, a, None);
             }
             return error_expr(span);
+        };
+        // `new Set(iterable)` and `new Map(iterable)`: materialize non-array
+        // iterables (Set, Map, Generator, string, custom `[Symbol.iterator]()`)
+        // via `[...iterable]` so constructor parameter and type inference work.
+        let spread_args;
+        let args = if matches!(self.classes[c].name.as_str(), "Set" | "Map")
+            && args.len() == 1
+            && !matches!(args[0].kind, ast::ExprKind::Array(_))
+        {
+            let saved = std::mem::take(&mut self.diags);
+            let probed_ty = self.check_expr(ctx, &args[0], None).ty;
+            self.diags = saved;
+            let is_non_array_iterable = probed_ty != Ty::Error
+                && probed_ty != Ty::Undefined
+                && probed_ty.non_null().elem().is_none()
+                && (probed_ty == Ty::Str
+                    || crate::typeops::tuple_elems(probed_ty).is_some()
+                    || self.iter_elem(probed_ty, args[0].span).is_some());
+            if is_non_array_iterable {
+                let s = args[0].span;
+                spread_args = vec![ast::Expr {
+                    kind: ast::ExprKind::Array(vec![ast::Expr {
+                        kind: ast::ExprKind::Spread(Box::new(args[0].clone())),
+                        span: s,
+                    }]),
+                    span: s,
+                }];
+                spread_args.as_slice()
+            } else {
+                args
+            }
+        } else {
+            args
         };
         if !self.classes[c].type_params.is_empty() {
             let tys = if type_args.is_empty() {

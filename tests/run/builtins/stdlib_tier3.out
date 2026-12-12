@@ -1,0 +1,11 @@
+coll:1,2|10,20|a,b,c|1,2,3|9|1,2
+rec:two,three,true,false,true,100,1,20
+json_tojson:{"s":{"pub":"hi","tag":"S7"},"k":"key=k","l":"lit","d":"1970-01-01T00:00:00.000Z","arr":[{"pub":"a","tag":"S1"}]}
+json_allow:{"b":2,"a":1}
+json_repfn:{"keep":20,"nested":{"keep":30},"arr":[10,20,30]}
+json_rev:{"a":101,"sub":{"b":103},"arr":[105,106]}|101|103
+concat:1,2,3,4,5,6|0,7,8,9|3:2|10,20
+bigint:255,0,18446744073709551615,127,-128,-1,0|10,12,11
+re_d:true|3-9,3-6,6-9,3-6|true
+re_y:bb[a:bb]ab@3|bbaXb@4|bbaab@0|XXXbaa
+settled:ok:15,err:fail|HI,boom

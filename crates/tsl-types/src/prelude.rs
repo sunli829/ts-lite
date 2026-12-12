@@ -23,7 +23,9 @@ pub(crate) enum PreludeClass {
     Array,
     Object,
     Symbol,
+    BigInt,
     RegExp,
+    Json,
 }
 
 impl PreludeClass {
@@ -32,7 +34,9 @@ impl PreludeClass {
             Self::Array => "__Array",
             Self::Object => "__Object",
             Self::Symbol => "__symbol",
+            Self::BigInt => "__bigint",
             Self::RegExp => "RegExp",
+            Self::Json => "JSON",
         }
     }
 }
@@ -52,6 +56,7 @@ pub(crate) enum IntrinsicFn {
     RegexReplace,
     ToExecArray,
     ToMatchArray,
+    ToIndicesArray,
 }
 
 impl IntrinsicFn {
@@ -68,6 +73,7 @@ impl IntrinsicFn {
             "__regexReplace" => Some(Self::RegexReplace),
             "__toExecArray" => Some(Self::ToExecArray),
             "__toMatchArray" => Some(Self::ToMatchArray),
+            "__toIndicesArray" => Some(Self::ToIndicesArray),
             _ => None,
         }
     }
@@ -480,7 +486,8 @@ impl Checker<'_> {
             | IntrinsicFn::RegexNames
             | IntrinsicFn::RegexReplace
             | IntrinsicFn::ToExecArray
-            | IntrinsicFn::ToMatchArray => self
+            | IntrinsicFn::ToMatchArray
+            | IntrinsicFn::ToIndicesArray => self
                 .regex_builtin(ctx, which, args, span)
                 .unwrap_or_else(|| error_expr(span)),
         }

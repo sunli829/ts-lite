@@ -882,6 +882,7 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                 }
             }
         }
+        let orig_name = name;
         let name = if callee != args[0] { None } else { name };
         let func = match (name, kind) {
             (Some(n), ValueKind::Object(t))
@@ -891,10 +892,32 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                 match class.methods.iter().find(|m| m.0 == n) {
                     Some((_, slot)) => class.vtable[*slot as usize],
                     None => {
-                        return type_error(
-                            ctx,
-                            format!("`{n}` is not a method of class `{}`", class.name),
-                        )
+                        // Also check closure-valued fields (e.g. object literal methods `n#fn` or function fields `n`).
+                        let fn_field = format!("{n}#fn");
+                        let field_val = class
+                            .fields
+                            .iter()
+                            .find(|(fname, _, elem, _)| {
+                                elem.is_ref() && (fname == n || fname == &fn_field)
+                            })
+                            .map(|(_, off, _, _)| tsl_runtime::read_ref_field(callee, *off as u16));
+                        if let Some(fv) = field_val {
+                            if let ValueKind::Object(ct) = e.heap.kind_of(fv) {
+                                if ct >= e.closure_range.0 && ct < e.closure_range.1 {
+                                    callee = fv;
+                                    aux_of(fv)
+                                } else {
+                                    return type_error(ctx, format!("`{n}` is not a function"));
+                                }
+                            } else {
+                                return type_error(ctx, format!("`{n}` is not a function"));
+                            }
+                        } else {
+                            return type_error(
+                                ctx,
+                                format!("`{n}` is not a method of class `{}`", class.name),
+                            );
+                        }
                     }
                 }
             }
@@ -918,19 +941,24 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
             }
         };
         let sig = &prog.funcs[func as usize].dyn_sig;
-        if sig.params.len() != args.len() {
+        let call_args = if orig_name == Some("toJSON") && sig.params.len() == 1 && args.len() == 2 {
+            &args[..1]
+        } else {
+            args
+        };
+        if sig.params.len() != call_args.len() {
             return type_error(
                 ctx,
                 format!(
                     "`{}` expects {} arguments, got {}",
                     prog.funcs[func as usize].name,
                     sig.params.len() - 1,
-                    args.len() - 1
+                    call_args.len() - 1
                 ),
             );
         }
         let mut all = vec![callee];
-        for (a, p) in args[1..].iter().zip(&sig.params[1..]) {
+        for (a, p) in call_args[1..].iter().zip(&sig.params[1..]) {
             match p {
                 tsl_mir::DynParam::Any => all.push(*a),
                 tsl_mir::DynParam::Cast(i) => {

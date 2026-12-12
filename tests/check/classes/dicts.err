@@ -4,11 +4,11 @@ error[TSL2004]: operator `+` cannot be applied to `i32 | undefined` and `i32 | u
 3 | const n: i32 = d.a + 1;
   |                ^^^^^^^
 
-error[TSL0900]: dictionary keys other than `string` are not implemented yet
+error[TSL0900]: dictionary keys other than `string` or `number` are not implemented yet
  --> dicts.ts:4:10
   |
-4 | const e: Record<number, i32> = {};
-  |          ^^^^^^^^^^^^^^^^^^^
+4 | const e: Record<boolean, i32> = {};
+  |          ^^^^^^^^^^^^^^^^^^^^
 
 error[TSL0900]: `in` on `number[]` is not implemented yet (only dictionaries)
  --> dicts.ts:5:18

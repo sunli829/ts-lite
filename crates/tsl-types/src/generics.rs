@@ -1069,12 +1069,19 @@ impl Checker<'_> {
                 None
             }
             None if name.name == "Record" => match tys.as_slice() {
-                [Ty::Str, v] => Some(Ty::dict(*v)),
+                [k, v]
+                    if *k == Ty::Str
+                        || k.is_numeric()
+                        || (k.is_union()
+                            && k.members().iter().all(|m| *m == Ty::Str || m.is_numeric())) =>
+                {
+                    Some(Ty::dict(*v))
+                }
                 [Ty::Error, _] | [_, Ty::Error] => None,
                 [_, _] => {
                     self.error(
                         codes::NOT_IMPLEMENTED,
-                        "dictionary keys other than `string` are not implemented yet",
+                        "dictionary keys other than `string` or `number` are not implemented yet",
                         span,
                     );
                     None

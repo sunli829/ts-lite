@@ -264,31 +264,45 @@ impl Heap {
         Ok(arr)
     }
 
-    /// `RegexReplace(handle, text, replacement, all)`: replaces the first
-    /// match (every match if `all` is nonzero) with `replacement`, whose
-    /// `$$`, `$&`, `` $` ``, `$'`, `$n` / `$nn` and `$<name>` are
-    /// substituted as in JavaScript.
+    /// `RegexReplace(handle, text, replacement, mode)`: replaces matches with
+    /// `replacement`, whose `$$`, `$&`, `` $` ``, `$'`, `$n` / `$nn` and
+    /// `$<name>` are substituted as in JavaScript.
+    ///
+    /// `mode`:
+    /// - `0`: non-global, non-sticky (first match)
+    /// - `1`: global, non-sticky (all matches)
+    /// - `< 0`: global + sticky (consecutive matches from 0)
+    /// - `>= 2`: single sticky match at `start = (mode - 2) as usize`
     pub(crate) fn regex_replace(
         &mut self,
         handle: f64,
         text: Raw,
         replacement: Raw,
-        all: f64,
+        mode: f64,
     ) -> Result<Raw, RuntimeError> {
         // SAFETY: string arguments of an intrinsic.
         let (t, rep) = unsafe { (to_vec(self.units(text)), to_vec(self.units(replacement))) };
         let re = self.compiled(handle)?;
+        let global = mode == 1.0 || mode < 0.0;
+        let sticky = mode < 0.0 || mode >= 2.0;
         let mut out = StrBuilder::new();
         let mut last = 0;
-        let mut at = 0;
+        let mut at = if mode >= 2.0 {
+            (mode - 2.0) as usize
+        } else {
+            0
+        };
         let mut replaced = false;
         while let Some(groups) = Self::find(re, Units::Two(&t), at, false) {
             let (s, e) = groups[0].expect("the whole match");
+            if sticky && s != at {
+                break;
+            }
             out.push_units(Units::Two(&t[last..s]));
             substitute(&mut out, &t, &groups, &re.names, &rep);
             last = e;
             replaced = true;
-            if all == 0.0 {
+            if !global {
                 break;
             }
             // An empty match advances by one position (a code point with

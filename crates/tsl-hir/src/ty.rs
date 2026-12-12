@@ -42,6 +42,9 @@ pub enum TyKind {
     /// `index` and `input`) or `RegExpMatchArray` (`false`). A subtype of
     /// `(string | undefined)[]`, and the first of the second.
     MatchArray(bool),
+    /// `RegExpIndicesArray` (ES2022 `d` flag): array of `[number, number] | undefined`
+    /// with optional `.groups` kept in the array's extra reference.
+    MatchIndices(Ty),
     /// An instance of a class, identified by a process-wide unique id
     /// (see [`Ty::new_class`]).
     Class(ClassUid),
@@ -274,6 +277,12 @@ impl Ty {
         Ty::union(self.members().into_iter().filter(|t| t.is_nullish()))
     }
 
+    /// `RegExpIndicesArray`: array of `[number, number] | undefined` with
+    /// `.groups` in the array's extra reference.
+    pub fn match_indices(elem: Ty) -> Ty {
+        Ty::intern(TyKind::MatchIndices(elem))
+    }
+
     /// `Record<string, T>`.
     pub fn dict(value: Ty) -> Ty {
         Ty::intern(TyKind::Dict(value))
@@ -332,6 +341,7 @@ impl Ty {
         match self.kind() {
             TyKind::Array(e) => Some(e),
             TyKind::MatchArray(_) => Some(Ty::union([Ty::Str, Ty::Undefined])),
+            TyKind::MatchIndices(e) => Some(e),
             _ => None,
         }
     }
@@ -357,6 +367,7 @@ impl Ty {
                 self.kind(),
                 TyKind::Array(_)
                     | TyKind::MatchArray(_)
+                    | TyKind::MatchIndices(_)
                     | TyKind::Dict(_)
                     | TyKind::Class(_)
                     | TyKind::Interface(_)
@@ -411,6 +422,7 @@ impl fmt::Display for Ty {
             TyKind::Unknown => f.write_str("unknown"),
             TyKind::MatchArray(true) => f.write_str("RegExpExecArray"),
             TyKind::MatchArray(false) => f.write_str("RegExpMatchArray"),
+            TyKind::MatchIndices(_) => f.write_str("RegExpIndicesArray"),
             TyKind::Array(e) => match e.kind() {
                 TyKind::Union(_) | TyKind::Func(..) => write!(f, "({e})[]"),
                 _ => write!(f, "{e}[]"),
@@ -507,6 +519,7 @@ enum SerTy {
     Error,
     Array(Ty),
     MatchArray(bool),
+    MatchIndices(Ty),
     Class(String),
     Interface(String),
     Object(Vec<(String, Ty)>),
@@ -534,6 +547,7 @@ impl serde::Serialize for Ty {
             TyKind::Error => SerTy::Error,
             TyKind::Array(e) => SerTy::Array(e),
             TyKind::MatchArray(exec) => SerTy::MatchArray(exec),
+            TyKind::MatchIndices(e) => SerTy::MatchIndices(e),
             TyKind::Class(uid) => {
                 let name =
                     interner().read().expect("type interner").class_names[uid.0 as usize].clone();
@@ -573,6 +587,7 @@ impl<'de> serde::Deserialize<'de> for Ty {
             SerTy::Error => Ty::Error,
             SerTy::Array(e) => Ty::array(e),
             SerTy::MatchArray(exec) => Ty::match_array(exec),
+            SerTy::MatchIndices(e) => Ty::match_indices(e),
             SerTy::Class(name) => Ty::new_class(&name),
             SerTy::Interface(name) => Ty::new_interface(&name),
             SerTy::Object(fields) => Ty::object(fields),

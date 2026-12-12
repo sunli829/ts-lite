@@ -836,6 +836,10 @@ impl<'a> Checker<'a> {
             // `string | undefined` with `index` / `input` / `groups`.
             "RegExpMatchArray" => Ty::match_array(false),
             "RegExpExecArray" => Ty::match_array(true),
+            "RegExpIndicesArray" => {
+                let pair = crate::typeops::tuple_type(vec![Ty::F64, Ty::F64]);
+                Ty::match_indices(Ty::union([pair, Ty::Undefined]))
+            }
             other => {
                 self.error(
                     codes::UNKNOWN_TYPE,

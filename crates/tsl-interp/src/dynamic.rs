@@ -303,6 +303,18 @@ pub(crate) unsafe fn dyn_get(
             None => 0,
         });
     }
+    if !is_nullish(obj) && unsafe { heap.is_dict(obj) } {
+        // SAFETY: a dictionary object.
+        return Ok(unsafe {
+            match tsl_runtime::dict_get(obj, tsl_runtime::StrBuilder::from(name).units()) {
+                Some(v) => match tsl_runtime::dict_value_prim(obj) {
+                    PRIM_REF => v,
+                    tag => heap.alloc_prim(tag, v),
+                },
+                None => 0,
+            }
+        });
+    }
     let number = |heap: &mut Heap, x: f64| heap.alloc_prim(0, x.to_bits());
     match kind {
         ValueKind::Undefined | ValueKind::Null => Err(RuntimeError::new(

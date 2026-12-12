@@ -300,6 +300,33 @@ class __bigint {
     }
     return out;
   }
+
+  /** `BigInt.asUintN(bits, x)`: wraps `x` to an unsigned `bits`-bit integer. */
+  static asUintN(bits: number, x: __bigint): __bigint {
+    if (bits < 0 || bits > 9007199254740991 || bits % 1 !== 0 || bits - bits !== 0) {
+      throw new RangeError("Invalid value: not convertible to a non-negative integer");
+    }
+    if (bits === 0) {
+      return new __bigint(0, []);
+    }
+    const one = new __bigint(1, [1]);
+    const mod = one.shl(BigInt(bits));
+    return x.bitAnd(mod.sub(one));
+  }
+
+  /** `BigInt.asIntN(bits, x)`: wraps `x` to a signed `bits`-bit integer. */
+  static asIntN(bits: number, x: __bigint): __bigint {
+    const u = __bigint.asUintN(bits, x);
+    if (bits === 0) {
+      return u;
+    }
+    const one = new __bigint(1, [1]);
+    const half = one.shl(BigInt(bits - 1));
+    if (u.cmp(half) >= 0) {
+      return u.sub(one.shl(BigInt(bits)));
+    }
+    return u;
+  }
 }
 
 /** Converts a non-negative `__bigint` to little-endian 24-bit limbs. */

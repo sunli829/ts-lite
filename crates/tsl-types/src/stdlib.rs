@@ -177,8 +177,8 @@ impl Checker<'_> {
         if let Some(e) = self.promise_tuple(ctx, object, property, args, span) {
             return Some(e);
         }
-        // `Symbol.for(key)` and `Symbol.keyFor(sym)` (`__symbol.for` /
-        // `keyFor`).
+        // `Symbol.for(key)` / `Symbol.keyFor(sym)` and `BigInt.asIntN` /
+        // `BigInt.asUintN`.
         if let ast::ExprKind::Ident(id) = &object.kind {
             if id.name == "Symbol"
                 && matches!(self.lookup(ctx, "Symbol"), Some(crate::Binding::Func(_)))
@@ -188,6 +188,33 @@ impl Checker<'_> {
                     ctx,
                     crate::prelude::PreludeClass::Symbol,
                     &property.name,
+                    &[],
+                    args,
+                    span,
+                ));
+            }
+            if id.name == "BigInt"
+                && matches!(self.lookup(ctx, "BigInt"), Some(crate::Binding::Func(_)))
+                && matches!(property.name.as_str(), "asIntN" | "asUintN")
+            {
+                return Some(self.call_prelude_static_ast(
+                    ctx,
+                    crate::prelude::PreludeClass::BigInt,
+                    &property.name,
+                    &[],
+                    args,
+                    span,
+                ));
+            }
+            if id.name == "JSON"
+                && property.name == "parse"
+                && args.len() == 2
+                && matches!(self.lookup(ctx, "JSON"), Some(crate::Binding::Class(_)))
+            {
+                return Some(self.call_prelude_static_ast(
+                    ctx,
+                    crate::prelude::PreludeClass::Json,
+                    "__parseRevived",
                     &[],
                     args,
                     span,
@@ -531,6 +558,9 @@ impl Checker<'_> {
             return Ok(self.stringify(ctx, obj));
         }
         if let Some(elem) = obj.ty.elem() {
+            if name == "concat" {
+                return Ok(self.array_concat(ctx, obj, elem, args, span));
+            }
             // `xs.f(args)` dispatches directly to `class __Array` static
             // methods in HIR (prelude/array.ts); `reduce` without an initial
             // value uses `reduce1`, `sort()` without a comparator uses `sort0`.
@@ -753,26 +783,139 @@ impl Checker<'_> {
         self.intrinsic(op, vec![text], Ty::Void, span)
     }
 
-    /// `__jsonStringify(value, indent)` (the prelude's `JSON.stringify`).
+    /// Whether a value of type `from` can be coerced to `to` without error.
+    fn can_coerce_to(&mut self, from: Ty, to: Ty) -> bool {
+        if from == to || from == Ty::Never || to == Ty::Any || to == Ty::Unknown {
+            return true;
+        }
+        let saved = std::mem::take(&mut self.diags);
+        self.coerce(mk(ExprKind::Const(Const::Null), from, Span::default()), to);
+        let ok = self.diags.is_empty();
+        self.diags = saved;
+        ok
+    }
+
+    /// `arr.concat(...items)` accepting both single `T` elements and `T[]`
+    /// arrays (or `T | T[]` unions) in any mix.
+    fn array_concat(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        elem: Ty,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let arr_ty = Ty::array(elem);
+        let mut stmts = Vec::new();
+        let mut others = Vec::with_capacity(args.len());
+        for a in args {
+            let expected = match &a.kind {
+                ast::ExprKind::Array(_) => Some(arr_ty),
+                _ => None,
+            };
+            let x = self.check_expr(ctx, a, expected);
+            if x.ty == Ty::Error {
+                return error_expr(span);
+            }
+            if self.can_coerce_to(x.ty, arr_ty) {
+                others.push(self.coerce(x, arr_ty));
+            } else if self.can_coerce_to(x.ty, elem) {
+                let v = self.coerce(x, elem);
+                others.push(mk(ExprKind::ArrayLit(vec![v]), arr_ty, a.span));
+            } else if x.ty.is_union()
+                && x.ty
+                    .members()
+                    .iter()
+                    .all(|&m| self.can_coerce_to(m, arr_ty) || self.can_coerce_to(m, elem))
+            {
+                let tmp = self.temp(ctx, x, &mut stmts);
+                let is_arr = mk(
+                    ExprKind::TypeTest {
+                        expr: Box::new(tmp.clone()),
+                        test: hir::TypeTest::Array,
+                    },
+                    Ty::Bool,
+                    a.span,
+                );
+                let then_e = self.narrow_checked(tmp.clone(), arr_ty);
+                let else_e = mk(
+                    ExprKind::ArrayLit(vec![self.narrow_checked(tmp, elem)]),
+                    arr_ty,
+                    a.span,
+                );
+                others.push(mk(
+                    ExprKind::Cond {
+                        cond: Box::new(is_arr),
+                        then: Box::new(then_e),
+                        else_: Box::new(else_e),
+                    },
+                    arr_ty,
+                    a.span,
+                ));
+            } else {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!("expected `{elem}` or `{arr_ty}`, found `{}`", x.ty),
+                    a.span,
+                );
+                return error_expr(span);
+            }
+        }
+        let rest = mk(ExprKind::ArrayLit(others), Ty::array(arr_ty), span);
+        let call = self.call_prelude_static_hir(
+            PreludeClass::Array,
+            "concat",
+            &[elem],
+            vec![obj, rest],
+            span,
+        );
+        if stmts.is_empty() {
+            call
+        } else {
+            let ty = call.ty;
+            mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(call),
+                },
+                ty,
+                span,
+            )
+        }
+    }
+
+    /// `__jsonStringify(value, indent, allowlist?)` (the prelude's `JSON.stringify`).
     pub(crate) fn json_stringify(
         &mut self,
         ctx: &mut FnCtx,
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let [v, indent] = args else {
+        if !(2..=3).contains(&args.len()) {
             self.error(
                 codes::ARG_COUNT,
-                "`__jsonStringify` takes 2 arguments",
+                "`__jsonStringify` takes 2 or 3 arguments",
                 span,
             );
             return error_expr(span);
-        };
-        let v = self.check_expr(ctx, v, None);
+        }
+        let v = self.check_expr(ctx, &args[0], None);
         let v = self.coerce(v, Ty::Any);
-        let indent = self.check_expr(ctx, indent, None);
+        let indent = self.check_expr(ctx, &args[1], None);
         let indent = self.coerce(indent, Ty::Any);
-        self.intrinsic(Intrinsic::JsonStringify, vec![v, indent], Ty::Str, span)
+        let allowlist = match args.get(2) {
+            Some(a) => {
+                let x = self.check_expr(ctx, a, None);
+                self.coerce(x, Ty::Any)
+            }
+            None => mk(ExprKind::Const(Const::Null), Ty::Any, span),
+        };
+        self.intrinsic(
+            Intrinsic::JsonStringify,
+            vec![v, indent, allowlist],
+            Ty::Str,
+            span,
+        )
     }
 
     /// `__jsonParse<T>(text)` (the prelude's `JSON.parse<T>`): parses
@@ -1511,7 +1654,11 @@ impl Checker<'_> {
             return error_expr(span);
         };
         let obj = self.check_expr(ctx, obj_expr, None);
-        let key = self.check_expr_coerce(ctx, key_expr, Ty::Str);
+        let key = if obj.ty.dict_value().is_some() {
+            self.check_dict_key(ctx, key_expr)
+        } else {
+            self.check_expr_coerce(ctx, key_expr, Ty::Str)
+        };
         if obj.ty == Ty::Error || key.ty == Ty::Error {
             return error_expr(span);
         }

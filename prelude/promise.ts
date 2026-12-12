@@ -257,27 +257,35 @@ class Promise<T> {
   /** Fulfills, once all of `ps` have settled, with their outcomes. */
   static allSettled<T>(ps: Promise<T>[]): Promise<PromiseSettledResult<T>[]> {
     const p = new Promise<PromiseSettledResult<T>[]>();
-    const results: PromiseSettledResult<T>[] = [];
+    const slots: (PromiseSettledResult<T> | null)[] = [];
+    for (let i: i32 = 0; i < ps.length; i++) {
+      slots.push(null);
+    }
     let left = ps.length;
-    for (const q of ps) {
-      const r = new PromiseSettledResult<T>();
-      results.push(r);
+    if (left === 0) {
+      p.fulfill([]);
+      return p;
+    }
+    for (let i: i32 = 0; i < ps.length; i++) {
+      const idx = i;
+      const q = ps[i];
       q.onSettled((): void => {
         if (q.state === 2) {
-          r.status = "rejected";
-          r.reason = q.reason;
+          const rej: PromiseRejectedResult = { status: "rejected", reason: q.reason! };
+          slots[idx] = rej;
         } else {
-          r.status = "fulfilled";
-          r.value = q.value;
+          const ok: PromiseFulfilledResult<T> = { status: "fulfilled", value: q.value };
+          slots[idx] = ok;
         }
         left--;
         if (left === 0) {
+          const results: PromiseSettledResult<T>[] = [];
+          for (const r of slots) {
+            results.push(r!);
+          }
           p.fulfill(results);
         }
       });
-    }
-    if (left === 0) {
-      p.fulfill(results);
     }
     return p;
   }
@@ -291,23 +299,29 @@ class Promise<T> {
 function __promise_outcome<T>(p: Promise<T>): Promise<PromiseSettledResult<T>> {
   const out = new Promise<PromiseSettledResult<T>>();
   p.onSettled((): void => {
-    const r = new PromiseSettledResult<T>();
     try {
-      r.value = p.unwrap();
-      r.status = "fulfilled";
+      const v = p.unwrap();
+      const ok: PromiseFulfilledResult<T> = { status: "fulfilled", value: v };
+      out.fulfill(ok);
     } catch (e) {
-      r.status = "rejected";
-      r.reason = e;
+      const rej: PromiseRejectedResult = { status: "rejected", reason: e };
+      out.fulfill(rej);
     }
-    out.fulfill(r);
   });
   return out;
 }
 
-/** An outcome of `Promise.allSettled`: `value` is set when `status` is "fulfilled". */
-class PromiseSettledResult<T> {
-  status: string = "pending";
-  value!: T;
-  reason: Error | null = null;
-  constructor() {}
+/** A fulfilled outcome of `Promise.allSettled`. */
+interface PromiseFulfilledResult<T> {
+  status: "fulfilled";
+  value: T;
 }
+
+/** A rejected outcome of `Promise.allSettled`. */
+interface PromiseRejectedResult {
+  status: "rejected";
+  reason: Error;
+}
+
+/** Discriminated union outcome of `Promise.allSettled`. */
+type PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult;

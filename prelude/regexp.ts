@@ -13,6 +13,7 @@ class __MatchInfo {
     public index: number | undefined,
     public input: string | undefined,
     public groups: Record<string, string | undefined> | undefined,
+    public indices: RegExpIndicesArray | undefined,
   ) {}
 }
 
@@ -145,7 +146,30 @@ class RegExp {
       }
       groups = g;
     }
-    return __toExecArray(parts, new __MatchInfo(r[0], s, groups));
+    let indices: RegExpIndicesArray | undefined = undefined;
+    if (this.hasIndices) {
+      const idxParts: ([number, number] | undefined)[] = [];
+      for (let i = 0; i < r.length; i += 2) {
+        if (r[i] < 0) {
+          idxParts.push(undefined);
+        } else {
+          const span: [number, number] = [r[i], r[i + 1]];
+          idxParts.push(span);
+        }
+      }
+      let idxGroups: Record<string, [number, number] | undefined> | undefined = undefined;
+      if (this.#named) {
+        const ig: Record<string, [number, number] | undefined> = {};
+        for (let i = 0; i < this.#names.length; i++) {
+          if (this.#names[i] !== "") {
+            ig[this.#names[i]] = idxParts[i + 1];
+          }
+        }
+        idxGroups = ig;
+      }
+      indices = __toIndicesArray(idxParts, idxGroups);
+    }
+    return __toExecArray(parts, new __MatchInfo(r[0], s, groups, indices));
   }
 
   toString(): string {
@@ -186,7 +210,7 @@ class RegExp {
     for (const x of all) {
       parts.push(x);
     }
-    return __toMatchArray(parts, new __MatchInfo(undefined, undefined, undefined));
+    return __toMatchArray(parts, new __MatchInfo(undefined, undefined, undefined, undefined));
   }
 
   /** `s.match(this)` for a regular expression known to have the `g` flag: the matched strings. */
@@ -229,6 +253,18 @@ class RegExp {
   __replace(s: string, text: string, all: boolean): string {
     if (all && !this.global) {
       throw new TypeError("replaceAll must be called with a global RegExp");
+    }
+    if (this.sticky) {
+      if (this.global) {
+        this.lastIndex = 0;
+        return __regexReplace(this.#re, s, text, -1);
+      }
+      const start = this.lastIndex;
+      const r = this.#find(s);
+      if (r === null) {
+        return s;
+      }
+      return __regexReplace(this.#re, s, text, start + 2);
     }
     if (this.global) {
       this.lastIndex = 0;

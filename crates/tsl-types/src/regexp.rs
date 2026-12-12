@@ -81,12 +81,13 @@ impl Checker<'_> {
                 from.elem().is_some_and(|el| to == Ty::array(el))
                     || (exec && to == Ty::match_array(false))
             }
+            hir::TyKind::MatchIndices(el) => to == Ty::array(el),
             _ => false,
         }
     }
 
-    /// `m.index` / `m.input` / `m.groups` of a match array (`None` for
-    /// other properties).
+    /// `m.index` / `m.input` / `m.groups` / `m.indices` of a match array, or
+    /// `m.indices.groups` of a `RegExpIndicesArray` (`Err` for other properties).
     pub(crate) fn match_info_read(
         &mut self,
         ctx: &mut FnCtx,
@@ -94,10 +95,29 @@ impl Checker<'_> {
         property: &ast::Ident,
         span: Span,
     ) -> Result<hir::Expr, hir::Expr> {
+        if let hir::TyKind::MatchIndices(_) = obj.ty.kind() {
+            if property.name == "groups" {
+                let pair = crate::typeops::tuple_type(vec![Ty::F64, Ty::F64]);
+                let entry = Ty::union([pair, Ty::Undefined]);
+                let ty = Ty::union([Ty::dict(entry), Ty::Undefined]);
+                return Ok(mk(
+                    ExprKind::Intrinsic {
+                        op: Intrinsic::ArrayExtra,
+                        args: vec![obj],
+                    },
+                    ty,
+                    span,
+                ));
+            }
+            return Err(obj);
+        }
         let hir::TyKind::MatchArray(exec) = obj.ty.kind() else {
             return Err(obj);
         };
-        if !matches!(property.name.as_str(), "index" | "input" | "groups") {
+        if !matches!(
+            property.name.as_str(),
+            "index" | "input" | "groups" | "indices"
+        ) {
             return Err(obj);
         }
         let Some(Binding::Class(c)) = self.module_get("__MatchInfo") else {
@@ -114,7 +134,10 @@ impl Checker<'_> {
         );
         let field = self.field_read(ctx, info, c, property, span);
         // `exec` results always have `index` and `input`.
-        if exec && property.name != "groups" && field.ty.is_nullable() {
+        if exec
+            && !matches!(property.name.as_str(), "groups" | "indices")
+            && field.ty.is_nullable()
+        {
             let ty = field.ty.non_null();
             return Ok(self.narrow_checked(field, ty));
         }
@@ -177,6 +200,40 @@ impl Checker<'_> {
                     span,
                 )));
                 let ty = Ty::match_array(which == IntrinsicFn::ToExecArray);
+                let mut value = a;
+                value.ty = ty;
+                return Some(mk(
+                    ExprKind::Seq {
+                        stmts,
+                        value: Box::new(value),
+                    },
+                    ty,
+                    span,
+                ));
+            }
+            IntrinsicFn::ToIndicesArray => {
+                let pair = crate::typeops::tuple_type(vec![Ty::F64, Ty::F64]);
+                let entry = Ty::union([pair, Ty::Undefined]);
+                let elems = Ty::array(entry);
+                let groups_ty = Ty::union([Ty::dict(entry), Ty::Undefined]);
+                let checked = self.builtin_args(
+                    ctx,
+                    "__toIndicesArray",
+                    &[elems, groups_ty],
+                    2,
+                    args,
+                    span,
+                )?;
+                let [arr, groups]: [hir::Expr; 2] = checked.try_into().ok()?;
+                let mut stmts = Vec::new();
+                let a = self.temp(ctx, arr, &mut stmts);
+                stmts.push(hir::Stmt::Expr(self.intrinsic(
+                    I::ArraySetExtra,
+                    vec![a.clone(), groups],
+                    Ty::F64,
+                    span,
+                )));
+                let ty = Ty::match_indices(entry);
                 let mut value = a;
                 value.ty = ty;
                 return Some(mk(
