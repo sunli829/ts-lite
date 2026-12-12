@@ -607,6 +607,8 @@ pub enum Intrinsic {
     JsonStringify,
     JsonParse,
     AnyKeys,
+    /// `"prop" in obj` on union / `any` values (returns boolean 0/1).
+    AnyHas,
     /// `Date.now()`: milliseconds since the Unix epoch; `performance.now()`:
     /// milliseconds (with a fraction) since the process started (S6).
     DateNow,
@@ -668,7 +670,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 47] = {
+    pub const ALL: [Intrinsic; 48] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -709,6 +711,7 @@ impl Intrinsic {
             JsonStringify,
             JsonParse,
             AnyKeys,
+            AnyHas,
             DateNow,
             PerfNow,
             Inspect,

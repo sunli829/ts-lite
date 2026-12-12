@@ -1686,22 +1686,54 @@ impl Checker<'_> {
         if op == ast::BinaryOp::In {
             let key = self.check_expr_coerce(ctx, lhs, Ty::Str);
             let dict = self.check_expr(ctx, rhs, None);
-            // A literal key on a statically known object: decided now.
-            if let (ast::ExprKind::Str(k), false) = (&lhs.kind, dict.ty.dict_value().is_some()) {
-                let found = if let Some(c) = self.class_index(dict.ty) {
-                    Some(
-                        self.classes[c].field(k).is_some()
-                            || self.classes[c].method(k).is_some()
-                            || self.classes[c].generic_methods.iter().any(|g| &g.name == k),
-                    )
-                } else {
-                    self.members_of(dict.ty).map(|m| {
-                        m.fields.iter().any(|f| &f.0 == k)
-                            || m.methods.iter().any(|f| &f.0 == k)
-                            || m.generic.iter().any(|f| &f.0 == k)
-                    })
-                };
-                if let Some(found) = found {
+            if dict.ty == Ty::Error {
+                return error_expr(span);
+            }
+            if dict.ty.dict_value().is_some() {
+                return mk(
+                    ExprKind::DictHas {
+                        dict: Box::new(dict),
+                        key: Box::new(key),
+                    },
+                    Ty::Bool,
+                    span,
+                );
+            }
+            // A literal key on a statically known object or union of objects.
+            if let ast::ExprKind::Str(k) = &lhs.kind {
+                if dict.ty.is_union() {
+                    let members = dict.ty.members();
+                    let all_always = members
+                        .iter()
+                        .all(|&m| self.type_has_prop(m, k) == crate::narrow::PropPresence::Always);
+                    let all_never = members
+                        .iter()
+                        .all(|&m| self.type_has_prop(m, k) == crate::narrow::PropPresence::Never);
+                    if all_always || all_never {
+                        return mk(
+                            ExprKind::Seq {
+                                stmts: vec![hir::Stmt::Expr(dict)],
+                                value: Box::new(mk(
+                                    ExprKind::Const(hir::Const::Bool(all_always)),
+                                    Ty::Bool,
+                                    span,
+                                )),
+                            },
+                            Ty::Bool,
+                            span,
+                        );
+                    }
+                    let any_obj = self.coerce(dict, Ty::Any);
+                    return self.intrinsic(
+                        tsl_hir::Intrinsic::AnyHas,
+                        vec![any_obj, key],
+                        Ty::Bool,
+                        span,
+                    );
+                }
+                if self.class_index(dict.ty).is_some() || self.members_of(dict.ty).is_some() {
+                    let found =
+                        self.type_has_prop(dict.ty, k) == crate::narrow::PropPresence::Always;
                     return mk(
                         ExprKind::Seq {
                             stmts: vec![hir::Stmt::Expr(dict)],
@@ -1716,27 +1748,18 @@ impl Checker<'_> {
                     );
                 }
             }
-            if dict.ty.dict_value().is_none() {
-                if dict.ty != Ty::Error {
-                    self.error(
-                        codes::NOT_IMPLEMENTED,
-                        format!(
-                            "`in` on `{}` is not implemented yet (only dictionaries)",
-                            dict.ty
-                        ),
-                        rhs.span,
-                    );
-                }
-                return error_expr(span);
+            if dict.ty == Ty::Any {
+                return self.intrinsic(tsl_hir::Intrinsic::AnyHas, vec![dict, key], Ty::Bool, span);
             }
-            return mk(
-                ExprKind::DictHas {
-                    dict: Box::new(dict),
-                    key: Box::new(key),
-                },
-                Ty::Bool,
-                span,
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!(
+                    "`in` on `{}` is not implemented yet (only dictionaries)",
+                    dict.ty
+                ),
+                rhs.span,
             );
+            return error_expr(span);
         }
         let (l, r) = self.check_pair(ctx, lhs, rhs, expected);
         if loose && l.ty.is_nullable() && r.ty.is_nullable() {

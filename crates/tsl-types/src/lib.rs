@@ -338,6 +338,16 @@ struct GlobalInfo {
     maybe_unset: bool,
 }
 
+/// Resolved type predicate (`x is T`, `asserts x is T`, `asserts cond`).
+#[derive(Clone, Debug)]
+pub(crate) struct ResolvedPredicate {
+    /// Index of the parameter being narrowed (`usize::MAX` for `this`).
+    pub param_index: usize,
+    /// `None` for `asserts cond`.
+    pub target: Option<Ty>,
+    pub asserts: bool,
+}
+
 struct Checker<'a> {
     /// Whether the expression being checked is inside a loop (for
     /// performance warnings).
@@ -366,6 +376,11 @@ struct Checker<'a> {
     /// Non-generic functions/methods whose overload signatures contain type
     /// parameters: `(outer_type_env, overload_sigs)`.
     generic_overloads: HashMap<FuncId, overload::GenericOverloads>,
+    /// Type predicates (`x is T` / `asserts x is T` / `asserts cond`) on
+    /// functions and methods.
+    predicates: HashMap<FuncId, ResolvedPredicate>,
+    /// Type predicates on `const` module-level arrow/function values.
+    global_predicates: HashMap<GlobalId, ResolvedPredicate>,
     /// Functions without a return type called recursively while being
     /// checked: their calls have type `never` on the first pass, which
     /// infers the return type from the other `return`s; the body is then
@@ -513,6 +528,8 @@ struct FnCtx {
     /// With an inferred return type: a `return` widened it (see
     /// `inferred_ret`).
     ret_widened: bool,
+    /// Type predicates on `const` local arrow/function values.
+    local_predicates: HashMap<LocalId, ResolvedPredicate>,
 }
 
 impl FnCtx {
@@ -545,6 +562,7 @@ impl FnCtx {
             evolving: Vec::new(),
             evolved: HashMap::new(),
             ret_widened: false,
+            local_predicates: HashMap::new(),
         }
     }
 
@@ -577,6 +595,8 @@ impl<'a> Checker<'a> {
             class_values: HashMap::new(),
             overloads: HashMap::new(),
             generic_overloads: HashMap::new(),
+            predicates: HashMap::new(),
+            global_predicates: HashMap::new(),
             rec_guess: HashSet::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),
@@ -668,6 +688,27 @@ impl<'a> Checker<'a> {
                 return self.ctor_type(ps, r, *rest, *is_abstract);
             }
             ast::TypeExpr::Internal(raw, _) => return Ty::from_raw(*raw),
+            ast::TypeExpr::Predicate(p) => {
+                // Validate the predicate target type if present.
+                if let Some(ty) = &p.ty {
+                    let _ = self.resolve_type(ty);
+                }
+                return if p.asserts { Ty::Void } else { Ty::Bool };
+            }
+            ast::TypeExpr::Infer { name, span, .. } => {
+                if let Some(t) = self.type_param(&name.name) {
+                    return t;
+                }
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!(
+                        "`infer {}` can only appear inside the `extends` clause of a conditional type",
+                        name.name
+                    ),
+                    *span,
+                );
+                return Ty::Error;
+            }
             ast::TypeExpr::Literal(..)
             | ast::TypeExpr::Tuple(..)
             | ast::TypeExpr::Intersection(..)
@@ -858,6 +899,9 @@ impl<'a> Checker<'a> {
                     let params = self.param_list_types(&f.params);
                     let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
                     let id = FuncId(self.funcs.len() as u32);
+                    if let Some(pred) = self.resolve_predicate(&f.params, f.ret.as_ref()) {
+                        self.predicates.insert(id, pred);
+                    }
                     if !f.overloads.is_empty() {
                         if f.overloads.iter().any(|o| !o.type_params.is_empty()) {
                             self.generic_overloads.insert(
@@ -894,11 +938,30 @@ impl<'a> Checker<'a> {
                 | ast::Item::Import(_)
                 | ast::Item::Export(_) => {}
                 ast::Item::Stmt(ast::Stmt {
-                    kind: ast::StmtKind::Let { kind, name, ty, .. },
+                    kind:
+                        ast::StmtKind::Let {
+                            kind,
+                            name,
+                            ty,
+                            init,
+                        },
                     span,
                 }) => {
                     let ty = ty.as_ref().map(|t| self.resolve_type(t));
                     let id = GlobalId(self.globals.len() as u32);
+                    if *kind == ast::LetKind::Const {
+                        if let Some(ast::Expr {
+                            kind: ast::ExprKind::Lambda(lam),
+                            ..
+                        }) = init
+                        {
+                            if let Some(pred) =
+                                self.resolve_predicate(&lam.params, lam.ret.as_ref())
+                            {
+                                self.global_predicates.insert(id, pred);
+                            }
+                        }
+                    }
                     self.let_globals.insert(index, id);
                     self.globals.push(GlobalInfo {
                         name: name.name.clone(),
@@ -2331,6 +2394,13 @@ impl<'a> Checker<'a> {
                         ctx.narrow.insert(narrow::NKey::Local(local), it);
                     }
                 }
+                if *kind == ast::LetKind::Const {
+                    if let ast::ExprKind::Lambda(lam) = &init.kind {
+                        if let Some(pred) = self.resolve_predicate(&lam.params, lam.ret.as_ref()) {
+                            ctx.local_predicates.insert(local, pred);
+                        }
+                    }
+                }
                 self.declare_let(ctx, *kind, name, local);
                 out.push(hir::Stmt::Let { local, init: value });
             }
@@ -2341,8 +2411,17 @@ impl<'a> Checker<'a> {
                 self.super_call(ctx, args, *span, out);
             }
             ast::StmtKind::Expr(e) => {
-                let e = self.check_expr(ctx, e, None);
-                out.push(hir::Stmt::Expr(e));
+                let checked = self.check_expr(ctx, e, None);
+                out.push(hir::Stmt::Expr(checked));
+                if let ast::ExprKind::Call {
+                    callee,
+                    type_args,
+                    args,
+                    ..
+                } = &e.kind
+                {
+                    self.apply_assertion_call(ctx, callee, type_args, args, e.span);
+                }
             }
             ast::StmtKind::Return(value) => self.check_return(ctx, value.as_ref(), stmt.span, out),
             ast::StmtKind::If {

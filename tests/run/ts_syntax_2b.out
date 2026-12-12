@@ -1,0 +1,10 @@
+console.log: str:HI num:42
+console.log: n=42 s=4
+console.log: 15 0 0
+console.log: meow:9 bark:husky
+console.log: OK:100
+console.log: failed-assert
+console.log: 12 25
+console.log: meow:7 bark:corgi
+console.log: 4 6
+console.log: 123 plain dist 77 true head 42 false prop 88 yes 0

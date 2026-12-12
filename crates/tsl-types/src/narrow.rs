@@ -14,6 +14,14 @@ use tsl_syntax::ast;
 
 use crate::{Binding, Checker, FnCtx};
 
+/// Whether a non-union type has a given property or method name (for `in`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PropPresence {
+    Always,
+    Maybe,
+    Never,
+}
+
 /// What can be narrowed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum NKey {
@@ -438,6 +446,91 @@ impl Checker<'_> {
                 let f = ty.without(t);
                 (vec![(key.clone(), t)], vec![(key, f)])
             }
+            // `"prop" in x` narrowing on union types.
+            E::Binary {
+                op: ast::BinaryOp::In,
+                lhs,
+                rhs,
+            } => {
+                let E::Str(prop) = &lhs.kind else {
+                    return (Vec::new(), Vec::new());
+                };
+                let Some((key, ty)) = self.path_of(ctx, rhs) else {
+                    return (Vec::new(), Vec::new());
+                };
+                if !ty.is_union() {
+                    return (Vec::new(), Vec::new());
+                }
+                let members = ty.members();
+                let mut matched = Vec::new();
+                let mut unmatched = Vec::new();
+                for m in members {
+                    match self.type_has_prop(m, prop) {
+                        PropPresence::Always => matched.push(m),
+                        PropPresence::Maybe => {
+                            matched.push(m);
+                            unmatched.push(m);
+                        }
+                        PropPresence::Never => unmatched.push(m),
+                    }
+                }
+                let t = if matched.is_empty() || matched.len() == ty.members().len() {
+                    Vec::new()
+                } else {
+                    vec![(key.clone(), Ty::union(matched))]
+                };
+                let f = if unmatched.is_empty() || unmatched.len() == ty.members().len() {
+                    Vec::new()
+                } else {
+                    vec![(key, Ty::union(unmatched))]
+                };
+                (t, f)
+            }
+            // Custom type predicate call (`isFoo(x)` -> `x is Foo`).
+            E::Call {
+                callee,
+                type_args,
+                args,
+                ..
+            } => {
+                let Some(pred) =
+                    self.resolve_call_predicate(ctx, callee, type_args, args, cond.span)
+                else {
+                    return (Vec::new(), Vec::new());
+                };
+                if pred.asserts {
+                    return (Vec::new(), Vec::new());
+                }
+                let Some(pred_ty) = pred.target else {
+                    return (Vec::new(), Vec::new());
+                };
+                let target_expr = if pred.param_index == usize::MAX {
+                    match &callee.kind {
+                        E::Member { object, .. } => Some(object.as_ref()),
+                        _ => None,
+                    }
+                } else {
+                    args.get(pred.param_index)
+                };
+                let Some(arg) = target_expr else {
+                    return (Vec::new(), Vec::new());
+                };
+                let Some((key, cur_ty)) = self.path_of(ctx, arg) else {
+                    return (Vec::new(), Vec::new());
+                };
+                let t = vec![(key.clone(), pred_ty)];
+                let f = if cur_ty.is_union() {
+                    let rem = cur_ty.without(pred_ty);
+                    if rem != Ty::Never && rem != cur_ty {
+                        vec![(key, rem)]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                (t, f)
+            }
             E::Ident(_) | E::Member { .. } => {
                 // `if (x.done)` / `if (!x.done)` on a boolean-discriminated
                 // union.
@@ -485,6 +578,182 @@ impl Checker<'_> {
                 }
             }
             _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// Whether a single (non-union) type has property or method `prop`.
+    pub(crate) fn type_has_prop(&mut self, ty: Ty, prop: &str) -> PropPresence {
+        if ty == Ty::Any || ty == Ty::Unknown || ty.dict_value().is_some() {
+            return PropPresence::Maybe;
+        }
+        if let Some(c) = self.class_index(ty) {
+            if self.classes[c].field(prop).is_some()
+                || self.classes[c].method(prop).is_some()
+                || self.classes[c]
+                    .generic_methods
+                    .iter()
+                    .any(|g| g.name == prop)
+            {
+                return PropPresence::Always;
+            }
+            return PropPresence::Never;
+        }
+        if let Some(m) = self.members_of(ty) {
+            if m.methods.iter().any(|f| f.0 == prop) || m.generic.iter().any(|f| f.0 == prop) {
+                return PropPresence::Always;
+            }
+            if let Some((_, fty, _)) = m.fields.iter().find(|f| f.0 == prop) {
+                // Optional fields (`x?: T`) still have a slot on struct shapes,
+                // while in narrowing they may be treated as always present on
+                // that member unless nullable.
+                let _ = fty;
+                return PropPresence::Always;
+            }
+            return PropPresence::Never;
+        }
+        PropPresence::Never
+    }
+
+    /// Resolves a `TypeExpr::Predicate` return type against `params`.
+    pub(crate) fn resolve_predicate(
+        &mut self,
+        params: &[ast::Param],
+        ret: Option<&ast::TypeExpr>,
+    ) -> Option<crate::ResolvedPredicate> {
+        let Some(ast::TypeExpr::Predicate(p)) = ret else {
+            return None;
+        };
+        let param_index = if p.param.name == "this" {
+            usize::MAX
+        } else if let Some(idx) = params.iter().position(|q| q.name.name == p.param.name) {
+            idx
+        } else {
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!(
+                    "type predicate parameter `{}` does not match any parameter of this function",
+                    p.param.name
+                ),
+                p.param.span,
+            );
+            return None;
+        };
+        let target = p.ty.as_ref().map(|t| self.resolve_type(t));
+        Some(crate::ResolvedPredicate {
+            param_index,
+            target,
+            asserts: p.asserts,
+        })
+    }
+
+    /// Looks up a resolved type predicate for a call `callee<type_args>(args)`.
+    pub(crate) fn resolve_call_predicate(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: &ast::Expr,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Option<crate::ResolvedPredicate> {
+        match &callee.kind {
+            ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
+                Binding::Func(fid) => {
+                    if !self.funcs[fid.0 as usize].type_params.is_empty() {
+                        let crate::FuncSource::Function(item) = self.funcs[fid.0 as usize].source
+                        else {
+                            return None;
+                        };
+                        let ast::Item::Function(decl) = &self.module.items[item] else {
+                            return None;
+                        };
+                        if !matches!(decl.ret, Some(ast::TypeExpr::Predicate(_))) {
+                            return None;
+                        }
+                        let mut probe = self.probe_diagnostics();
+                        let sig = crate::generics::GenericSig {
+                            name: &decl.name.name,
+                            type_params: &decl.type_params,
+                            params: &decl.params,
+                            ret: decl.ret.as_ref(),
+                            outer: Vec::new(),
+                        };
+                        let inst = self
+                            .infer_call(ctx, &sig, type_args, args, span)
+                            .and_then(|(tys, _)| self.instantiate_fn(fid, tys, span));
+                        self.restore_diagnostics(&mut probe);
+                        return inst.and_then(|f| self.predicates.get(&f).cloned());
+                    }
+                    self.predicates.get(&fid).cloned()
+                }
+                Binding::Local { id, .. } => ctx.local_predicates.get(&id).cloned(),
+                Binding::Global { id, .. } => self.global_predicates.get(&id).cloned(),
+                _ => None,
+            },
+            ast::ExprKind::Member {
+                object,
+                property,
+                optional: false,
+            } => {
+                if let ast::ExprKind::Ident(cls_id) = &object.kind {
+                    if let Some(Binding::Class(c)) = self.lookup(ctx, &cls_id.name) {
+                        if let Some(crate::class::StaticMember::Method { func, .. }) =
+                            self.classes[c].statics.get(&property.name).copied()
+                        {
+                            return self.predicates.get(&func).cloned();
+                        }
+                    }
+                }
+                let mut probe = self.probe_diagnostics();
+                let obj_ty = self.check_expr(ctx, object, None).ty;
+                self.restore_diagnostics(&mut probe);
+                if let Some(c) = self.class_index(obj_ty) {
+                    if let Some(m) = self.classes[c].method(&property.name) {
+                        let func = m.func;
+                        return self.predicates.get(&func).cloned();
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Applies narrowing facts after a statement call to an `asserts` function.
+    pub(crate) fn apply_assertion_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: &ast::Expr,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) {
+        let Some(pred) = self.resolve_call_predicate(ctx, callee, type_args, args, span) else {
+            return;
+        };
+        if !pred.asserts {
+            return;
+        }
+        let target_expr = if pred.param_index == usize::MAX {
+            match &callee.kind {
+                ast::ExprKind::Member { object, .. } => Some(object.as_ref()),
+                _ => None,
+            }
+        } else {
+            args.get(pred.param_index)
+        };
+        let Some(arg) = target_expr else {
+            return;
+        };
+        match pred.target {
+            Some(pred_ty) => {
+                if let Some((key, _)) = self.path_of(ctx, arg) {
+                    self.apply_facts(ctx, &vec![(key, pred_ty)]);
+                }
+            }
+            None => {
+                let (then_facts, _) = self.cond_facts(ctx, arg);
+                self.apply_facts(ctx, &then_facts);
+            }
         }
     }
 

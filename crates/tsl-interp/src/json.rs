@@ -972,6 +972,36 @@ pub(crate) unsafe fn program_intrinsic(
                 }
                 Ok(arr)
             }
+            Intrinsic::AnyHas => {
+                let raw = a[0];
+                let key = str_ref(a[1]);
+                let found = if let ValueKind::Object(t) = heap.kind_of(raw) {
+                    if heap.is_dyn(raw) {
+                        heap.shapes()
+                            .keys(tsl_runtime::dyn_shape(raw))
+                            .iter()
+                            .any(|k| k.as_str() == key.as_ref())
+                    } else if heap.is_dict(raw) {
+                        tsl_runtime::dict_get(raw, heap.units(a[1])).is_some()
+                    } else if t >= first_class && ((t - first_class) as usize) < prog.classes.len()
+                    {
+                        let cls = &prog.classes[(t - first_class) as usize];
+                        let fn_field = format!("{key}#fn");
+                        cls.fields.iter().any(|(name, ..)| {
+                            (!tsl_bytecode::is_hidden_field(name) && name.as_str() == key.as_ref())
+                                || name == &fn_field
+                        }) || cls
+                            .methods
+                            .iter()
+                            .any(|(name, _)| name.as_str() == key.as_ref())
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                Ok(found as u64)
+            }
             _ => return None,
         })
     }

@@ -1878,6 +1878,7 @@ impl Lowerer {
             o::TSType::TSBooleanKeyword(k) => keyword("boolean", k.span),
             o::TSType::TSStringKeyword(k) => keyword("string", k.span),
             o::TSType::TSVoidKeyword(k) => keyword("void", k.span),
+            o::TSType::TSNeverKeyword(k) => keyword("never", k.span),
             o::TSType::TSNullKeyword(k) => keyword("null", k.span),
             o::TSType::TSAnyKeyword(k) => keyword("any", k.span),
             o::TSType::TSUnknownKeyword(k) => keyword("unknown", k.span),
@@ -2044,6 +2045,37 @@ impl Lowerer {
                 else_: Box::new(self.type_expr(&c.false_type)?),
                 span: self.span(c.span),
             }),
+            o::TSType::TSInferType(inf) => {
+                let name = self.ident(
+                    inf.type_parameter.name.name.as_str(),
+                    inf.type_parameter.name.span,
+                );
+                let constraint = match &inf.type_parameter.constraint {
+                    Some(c) => Some(Box::new(self.type_expr(c)?)),
+                    None => None,
+                };
+                Some(TypeExpr::Infer {
+                    name,
+                    constraint,
+                    span: self.span(inf.span),
+                })
+            }
+            o::TSType::TSTypePredicate(p) => {
+                let param = match &p.parameter_name {
+                    o::TSTypePredicateName::Identifier(id) => self.ident(id.name.as_str(), id.span),
+                    o::TSTypePredicateName::This(t) => self.ident("this", t.span),
+                };
+                let ty = match &p.type_annotation {
+                    Some(ann) => Some(self.type_expr(&ann.type_annotation)?),
+                    None => None,
+                };
+                Some(TypeExpr::Predicate(Box::new(TypePredicate {
+                    param,
+                    ty,
+                    asserts: p.asserts,
+                    span: self.span(p.span),
+                })))
+            }
             o::TSType::TSMappedType(m) => {
                 if m.name_type.is_some() {
                     self.not_implemented("key remapping (`as`) in mapped types", m.span);

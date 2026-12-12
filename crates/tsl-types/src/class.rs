@@ -223,6 +223,9 @@ impl Checker<'_> {
                 m.ret.as_ref().map(|t| self.resolve_type(t))
             };
             let func = FuncId(self.funcs.len() as u32);
+            if let Some(pred) = self.resolve_predicate(&m.params, m.ret.as_ref()) {
+                self.predicates.insert(func, pred);
+            }
             if !m.overloads.is_empty() {
                 if m.overloads.iter().any(|o| !o.type_params.is_empty()) {
                     self.generic_overloads.insert(
@@ -609,6 +612,9 @@ impl Checker<'_> {
                 );
             }
             let func = FuncId(self.funcs.len() as u32);
+            if let Some(pred) = self.resolve_predicate(&m.params, m.ret.as_ref()) {
+                self.predicates.insert(func, pred);
+            }
             if !m.overloads.is_empty() {
                 if m.overloads.iter().any(|o| !o.type_params.is_empty()) {
                     self.generic_overloads.insert(
@@ -852,13 +858,17 @@ impl Checker<'_> {
         })?;
         let mut full = class_env;
         full.extend(env);
-        let (params, ret) = self.with_type_env(&full, |this| {
+        let (params, ret, pred) = self.with_type_env(&full, |this| {
             let params = this.param_types(&m.params);
             let ret = m.ret.as_ref().map(|t| this.resolve_type(t));
-            (params, ret)
+            let pred = this.resolve_predicate(&m.params, m.ret.as_ref());
+            (params, ret, pred)
         });
         let is_abstract = m.body.is_none();
         let func = FuncId(self.funcs.len() as u32);
+        if let Some(p) = pred {
+            self.predicates.insert(func, p);
+        }
         self.funcs.push(FuncInfo {
             name: format!(
                 "{}.{}<{}>",

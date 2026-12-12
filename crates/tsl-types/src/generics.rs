@@ -156,12 +156,16 @@ impl Checker<'_> {
             return Some(f);
         }
         let env = self.type_arguments(&decl.type_params, &args, &decl.name.name, span)?;
-        let (params, ret) = self.with_type_env(&env, |this| {
+        let (params, ret, pred) = self.with_type_env(&env, |this| {
             let params: Vec<Ty> = this.param_list_types(&decl.params);
             let ret = decl.ret.as_ref().map(|t| this.resolve_type(t));
-            (params, ret)
+            let pred = this.resolve_predicate(&decl.params, decl.ret.as_ref());
+            (params, ret, pred)
         });
         let id = FuncId(self.funcs.len() as u32);
+        if let Some(p) = pred {
+            self.predicates.insert(id, p);
+        }
         self.funcs.push(FuncInfo {
             name: format!("{}<{}>", decl.name.name, type_list(&args)),
             source: FuncSource::Function(item),
@@ -648,6 +652,30 @@ impl Checker<'_> {
                     self.unify_te(e, el, vars, bindings);
                 }
             }
+            ast::TypeExpr::Union(parts, _) => {
+                // E.g. `T | null | undefined` unified against `number | null |
+                // undefined`: strip concrete union members and unify the
+                // remainder with the type-var part.
+                let mut var_parts = Vec::new();
+                let mut concrete = Vec::new();
+                for p in parts {
+                    if mentions_unbound(p, vars, &HashMap::new()) {
+                        var_parts.push(p);
+                    } else {
+                        concrete.push(self.resolve_type(p));
+                    }
+                }
+                if var_parts.len() == 1 {
+                    let rem: Vec<Ty> = ty
+                        .members()
+                        .into_iter()
+                        .filter(|m| !concrete.contains(m))
+                        .collect();
+                    if !rem.is_empty() {
+                        self.unify_te(var_parts[0], Ty::union(rem), vars, bindings);
+                    }
+                }
+            }
             ast::TypeExpr::Tuple(elems, _) => {
                 if let Some(ts) = crate::typeops::tuple_elems(ty) {
                     if ts.len() == elems.len()
@@ -916,11 +944,11 @@ impl Checker<'_> {
         Some(tys)
     }
 
-    fn probe_diagnostics(&mut self) -> tsl_diagnostics::Diagnostics {
+    pub(crate) fn probe_diagnostics(&mut self) -> tsl_diagnostics::Diagnostics {
         std::mem::take(&mut self.diags)
     }
 
-    fn restore_diagnostics(&mut self, saved: &mut tsl_diagnostics::Diagnostics) {
+    pub(crate) fn restore_diagnostics(&mut self, saved: &mut tsl_diagnostics::Diagnostics) {
         self.diags = std::mem::take(saved);
     }
 
@@ -1150,6 +1178,13 @@ fn mentions_unbound(
             .any(|x| mentions_unbound(x, vars, bindings)),
         ast::TypeExpr::Mapped { keys, value, .. } => {
             mentions_unbound(keys, vars, bindings) || mentions_unbound(value, vars, bindings)
+        }
+        ast::TypeExpr::Infer { constraint, .. } => constraint
+            .as_deref()
+            .is_some_and(|c| mentions_unbound(c, vars, bindings)),
+        ast::TypeExpr::Predicate(p) => {
+            p.ty.as_ref()
+                .is_some_and(|t| mentions_unbound(t, vars, bindings))
         }
     }
 }

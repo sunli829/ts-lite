@@ -378,6 +378,24 @@ pub enum TypeExpr {
         optional: Option<bool>,
         span: Span,
     },
+    /// `infer U` or `infer U extends C` inside a conditional type's `extends`.
+    Infer {
+        name: Ident,
+        constraint: Option<Box<TypeExpr>>,
+        span: Span,
+    },
+    /// `x is T`, `asserts x is T`, or `asserts cond` return type predicate.
+    Predicate(Box<TypePredicate>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypePredicate {
+    /// Parameter name (or `"this"`).
+    pub param: Ident,
+    /// `None` for `asserts cond`.
+    pub ty: Option<TypeExpr>,
+    pub asserts: bool,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -414,7 +432,9 @@ impl TypeExpr {
             | TypeExpr::KeyOf(_, span)
             | TypeExpr::Index { span, .. }
             | TypeExpr::Conditional { span, .. }
-            | TypeExpr::Mapped { span, .. } => *span,
+            | TypeExpr::Mapped { span, .. }
+            | TypeExpr::Infer { span, .. } => *span,
+            TypeExpr::Predicate(p) => p.span,
             TypeExpr::Array(_, span)
             | TypeExpr::Generic { span, .. }
             | TypeExpr::Object(_, span)

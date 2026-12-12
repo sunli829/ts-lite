@@ -448,12 +448,7 @@ impl Checker<'_> {
                     for m in members {
                         let env = vec![(p.clone(), m)];
                         let r = self.with_type_env(&env, |this| {
-                            let e = this.resolve_type(extends);
-                            if this.extends_ty(m, e) {
-                                this.resolve_type(then)
-                            } else {
-                                this.resolve_type(else_)
-                            }
+                            this.eval_conditional_branch(m, extends, then, else_)
                         });
                         if r != Ty::Never {
                             out.push(r);
@@ -465,15 +460,10 @@ impl Checker<'_> {
                         Ty::union(out)
                     };
                 }
-                let e = self.resolve_type(extends);
-                if c == Ty::Error || e == Ty::Error {
+                if c == Ty::Error {
                     return Ty::Error;
                 }
-                if self.extends_ty(c, e) {
-                    self.resolve_type(then)
-                } else {
-                    self.resolve_type(else_)
-                }
+                self.eval_conditional_branch(c, extends, then, else_)
             }
             ast::TypeExpr::Mapped {
                 param,
@@ -554,6 +544,308 @@ impl Checker<'_> {
         for v in values {
             if !entry.contains(&v) {
                 entry.push(v);
+            }
+        }
+    }
+
+    /// Evaluates one branch of `checked extends extends_te ? then : else_`,
+    /// binding any `infer U` variables inside `extends_te`.
+    fn eval_conditional_branch(
+        &mut self,
+        checked: Ty,
+        extends: &ast::TypeExpr,
+        then: &ast::TypeExpr,
+        else_: &ast::TypeExpr,
+    ) -> Ty {
+        let mut infer_decls: Vec<(String, Option<ast::TypeExpr>)> = Vec::new();
+        collect_infer_vars(extends, &mut infer_decls);
+        if infer_decls.is_empty() {
+            let e = self.resolve_type(extends);
+            if e == Ty::Error {
+                return Ty::Error;
+            }
+            return if self.extends_ty(checked, e) {
+                self.resolve_type(then)
+            } else {
+                self.resolve_type(else_)
+            };
+        }
+        let mut bindings: std::collections::HashMap<String, Ty> = std::collections::HashMap::new();
+        let matched = self.match_infer(extends, checked, &mut bindings);
+        if matched && infer_decls.iter().all(|(n, _)| bindings.contains_key(n)) {
+            let env: Vec<(String, Ty)> = infer_decls
+                .iter()
+                .map(|(n, _)| (n.clone(), bindings[n]))
+                .collect();
+            let constraints_ok = self.with_type_env(&env, |this| {
+                for (name, constraint) in &infer_decls {
+                    if let Some(c) = constraint {
+                        let bound = this.resolve_type(c);
+                        if !this.extends_ty(bindings[name], bound) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            if constraints_ok {
+                return self.with_type_env(&env, |this| this.resolve_type(then));
+            }
+        }
+        self.resolve_type(else_)
+    }
+
+    /// Structurally matches `pattern` (containing `TypeExpr::Infer`) against
+    /// concrete type `ty`, populating `bindings`.
+    fn match_infer(
+        &mut self,
+        pattern: &ast::TypeExpr,
+        ty: Ty,
+        bindings: &mut std::collections::HashMap<String, Ty>,
+    ) -> bool {
+        match pattern {
+            ast::TypeExpr::Infer { name, .. } => {
+                match bindings.get(&name.name).copied() {
+                    Some(prev) => {
+                        if prev != ty {
+                            bindings.insert(name.name.clone(), Ty::union([prev, ty]));
+                        }
+                    }
+                    None => {
+                        bindings.insert(name.name.clone(), ty);
+                    }
+                }
+                true
+            }
+            ast::TypeExpr::Array(el, _) => {
+                if let Some(arr_el) = ty.elem() {
+                    self.match_infer(el, arr_el, bindings)
+                } else {
+                    false
+                }
+            }
+            ast::TypeExpr::Tuple(elems, _) => {
+                let Some(ts) = tuple_elems(ty) else {
+                    return false;
+                };
+                // Support `[infer Head, ...infer Tail]` and `[...infer Init,
+                // infer Last]`.
+                let rest_pos = elems
+                    .iter()
+                    .position(|e| matches!(e, ast::TupleElem::Rest(_)));
+                match rest_pos {
+                    None => {
+                        if ts.len() != elems.len() {
+                            return false;
+                        }
+                        for (el, t) in elems.iter().zip(ts) {
+                            let inner_ty = match el {
+                                ast::TupleElem::Optional(_) => t.non_null(),
+                                _ => t,
+                            };
+                            if !self.match_infer(el.ty(), inner_ty, bindings) {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                    Some(rp) => {
+                        let suffix_len = elems.len() - rp - 1;
+                        if ts.len() < rp + suffix_len {
+                            return false;
+                        }
+                        for i in 0..rp {
+                            if !self.match_infer(elems[i].ty(), ts[i], bindings) {
+                                return false;
+                            }
+                        }
+                        let rest_end = ts.len() - suffix_len;
+                        for j in 0..suffix_len {
+                            if !self.match_infer(elems[rp + 1 + j].ty(), ts[rest_end + j], bindings)
+                            {
+                                return false;
+                            }
+                        }
+                        let rest_slice = &ts[rp..rest_end];
+                        let rest_pat = elems[rp].ty();
+                        if matches!(rest_pat, ast::TypeExpr::Infer { .. }) {
+                            if rest_slice.is_empty() {
+                                self.match_infer(rest_pat, Ty::array(Ty::Never), bindings)
+                            } else {
+                                self.match_infer(
+                                    rest_pat,
+                                    tuple_type(rest_slice.to_vec()),
+                                    bindings,
+                                )
+                            }
+                        } else if let ast::TypeExpr::Array(el, _) = rest_pat {
+                            if rest_slice.is_empty() {
+                                true
+                            } else {
+                                let common = rest_slice
+                                    .iter()
+                                    .copied()
+                                    .reduce(common_type)
+                                    .unwrap_or(Ty::Never);
+                                self.match_infer(el, common, bindings)
+                            }
+                        } else {
+                            true
+                        }
+                    }
+                }
+            }
+            ast::TypeExpr::Func {
+                params, rest, ret, ..
+            } => {
+                let Some((ps, r)) = ty.signature() else {
+                    return false;
+                };
+                if !self.match_infer(ret, r, bindings) {
+                    return false;
+                }
+                if *rest && params.len() == 1 {
+                    if let Some(p0) = params.first() {
+                        if matches!(p0, ast::TypeExpr::Array(el, _) if matches!(el.as_ref(), ast::TypeExpr::Named(id) if id.name == "any" || id.name == "unknown"))
+                        {
+                            return true;
+                        }
+                        let p_ty = if ps.is_empty() {
+                            Ty::array(Ty::Never)
+                        } else {
+                            tuple_type(ps)
+                        };
+                        return self.match_infer(p0, p_ty, bindings);
+                    }
+                }
+                if ps.len() < params.len() && !*rest {
+                    return false;
+                }
+                for (p, t) in params.iter().zip(ps) {
+                    if !self.match_infer(p, t, bindings) {
+                        return false;
+                    }
+                }
+                true
+            }
+            ast::TypeExpr::Ctor {
+                params, rest, ret, ..
+            } => {
+                let Some(c) = self.ctor_sig_of(ty) else {
+                    return false;
+                };
+                if !self.match_infer(ret, c.ret, bindings) {
+                    return false;
+                }
+                if *rest && params.len() == 1 {
+                    if let Some(p0) = params.first() {
+                        let p_ty = if c.params.is_empty() {
+                            Ty::array(Ty::Never)
+                        } else {
+                            tuple_type(c.params)
+                        };
+                        return self.match_infer(p0, p_ty, bindings);
+                    }
+                }
+                for (p, t) in params.iter().zip(c.params) {
+                    if !self.match_infer(p, t, bindings) {
+                        return false;
+                    }
+                }
+                true
+            }
+            ast::TypeExpr::Generic { name, args, .. } => {
+                if name.name == "Array" && args.len() == 1 {
+                    return ty
+                        .elem()
+                        .is_some_and(|el| self.match_infer(&args[0], el, bindings));
+                }
+                if name.name == "Record" && args.len() == 2 {
+                    return ty
+                        .dict_value()
+                        .is_some_and(|v| self.match_infer(&args[1], v, bindings));
+                }
+                if let Some(c) = self.class_index(ty) {
+                    let tpl = self.classes[c].template;
+                    let targs = self.classes[c].type_args.clone();
+                    if let Some(t) = tpl {
+                        let base_name = self.classes[t].name.clone();
+                        if base_name == name.name && targs.len() >= args.len() {
+                            return args
+                                .iter()
+                                .zip(targs.iter().map(|(_, t)| *t))
+                                .all(|(pat, actual)| self.match_infer(pat, actual, bindings));
+                        }
+                    }
+                }
+                if let TyKind::Interface(uid) = ty.kind() {
+                    let i = uid.0 as usize;
+                    if i < self.ifaces.len() {
+                        let tpl = self.ifaces[i].template;
+                        let targs = self.ifaces[i].type_args.clone();
+                        if let Some(t) = tpl {
+                            let base_name = self.ifaces[t].name.clone();
+                            if base_name == name.name && targs.len() >= args.len() {
+                                return args
+                                    .iter()
+                                    .zip(targs.iter().map(|(_, t)| *t))
+                                    .all(|(pat, actual)| self.match_infer(pat, actual, bindings));
+                            }
+                        }
+                    }
+                }
+                false
+            }
+            ast::TypeExpr::Object(members, _) => {
+                let Some(fields) = self.fields_of(ty) else {
+                    return false;
+                };
+                for m in members {
+                    match m {
+                        ast::MemberSig::Property { name, ty: pty, .. } => {
+                            let Some((_, actual)) = fields.iter().find(|(n, _)| n == &name.name)
+                            else {
+                                return false;
+                            };
+                            if !self.match_infer(pty, *actual, bindings) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                true
+            }
+            ast::TypeExpr::Union(parts, _) => {
+                // Match against the first union branch that succeeds (e.g.
+                // `T extends (infer U) | null`).
+                let members = ty.members();
+                let mut infer_part = None;
+                let mut concrete_parts = Vec::new();
+                for p in parts {
+                    let mut tmp = Vec::new();
+                    collect_infer_vars(p, &mut tmp);
+                    if !tmp.is_empty() && infer_part.is_none() {
+                        infer_part = Some(p);
+                    } else {
+                        concrete_parts.push(self.resolve_type(p));
+                    }
+                }
+                if let Some(ip) = infer_part {
+                    let remaining: Vec<Ty> = members
+                        .into_iter()
+                        .filter(|m| !concrete_parts.contains(m))
+                        .collect();
+                    if remaining.is_empty() {
+                        return false;
+                    }
+                    return self.match_infer(ip, Ty::union(remaining), bindings);
+                }
+                parts.iter().any(|p| self.match_infer(p, ty, bindings))
+            }
+            _ => {
+                let resolved = self.resolve_type(pattern);
+                resolved != Ty::Error && self.extends_ty(ty, resolved)
             }
         }
     }
@@ -856,5 +1148,83 @@ pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
             ..
         } => [check, extends, then, else_].iter().any(|x| has_typeof(x)),
         ast::TypeExpr::Mapped { keys, value, .. } => has_typeof(keys) || has_typeof(value),
+        ast::TypeExpr::Infer { constraint, .. } => constraint.as_deref().is_some_and(has_typeof),
+        ast::TypeExpr::Predicate(p) => p.ty.as_ref().is_some_and(has_typeof),
+    }
+}
+
+fn collect_infer_vars(te: &ast::TypeExpr, out: &mut Vec<(String, Option<ast::TypeExpr>)>) {
+    match te {
+        ast::TypeExpr::Infer {
+            name, constraint, ..
+        } => {
+            if !out.iter().any(|(n, _)| n == &name.name) {
+                out.push((name.name.clone(), constraint.as_deref().cloned()));
+            }
+        }
+        ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => collect_infer_vars(e, out),
+        ast::TypeExpr::Generic { args, .. }
+        | ast::TypeExpr::Union(args, _)
+        | ast::TypeExpr::Intersection(args, _) => {
+            for a in args {
+                collect_infer_vars(a, out);
+            }
+        }
+        ast::TypeExpr::Tuple(elems, _) => {
+            for e in elems {
+                collect_infer_vars(e.ty(), out);
+            }
+        }
+        ast::TypeExpr::Object(members, _) => {
+            for m in members {
+                match m {
+                    ast::MemberSig::Property { ty, .. } => collect_infer_vars(ty, out),
+                    ast::MemberSig::Method { params, ret, .. }
+                    | ast::MemberSig::Ctor { params, ret, .. } => {
+                        for p in params {
+                            if let Some(t) = &p.ty {
+                                collect_infer_vars(t, out);
+                            }
+                        }
+                        collect_infer_vars(ret, out);
+                    }
+                }
+            }
+        }
+        ast::TypeExpr::Func { params, ret, .. } | ast::TypeExpr::Ctor { params, ret, .. } => {
+            for p in params {
+                collect_infer_vars(p, out);
+            }
+            collect_infer_vars(ret, out);
+        }
+        ast::TypeExpr::Index { object, index, .. } => {
+            collect_infer_vars(object, out);
+            collect_infer_vars(index, out);
+        }
+        ast::TypeExpr::Conditional {
+            check,
+            extends,
+            then,
+            else_,
+            ..
+        } => {
+            collect_infer_vars(check, out);
+            collect_infer_vars(extends, out);
+            collect_infer_vars(then, out);
+            collect_infer_vars(else_, out);
+        }
+        ast::TypeExpr::Mapped { keys, value, .. } => {
+            collect_infer_vars(keys, out);
+            collect_infer_vars(value, out);
+        }
+        ast::TypeExpr::Predicate(p) => {
+            if let Some(t) = &p.ty {
+                collect_infer_vars(t, out);
+            }
+        }
+        ast::TypeExpr::Named(_)
+        | ast::TypeExpr::Literal(..)
+        | ast::TypeExpr::TypeOf(_)
+        | ast::TypeExpr::Internal(..) => {}
     }
 }
