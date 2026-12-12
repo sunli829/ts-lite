@@ -1191,7 +1191,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::AddF64 { d, a, b } => set_f64!(d, f64_!(a) + f64_!(b)),
             Op::Math { d, op, a, b } => set_f64!(d, tsl_mir::eval_math(op, f64_!(a), f64_!(b))),
             Op::Intrinsic { d, op, args, n } => {
-                let mut argv = [0 as Raw; 4];
+                let mut argv = [0 as Raw; 8];
                 for (i, slot) in argv.iter_mut().enumerate().take(n as usize) {
                     *slot = r!(func.arg_pool[args as usize + i]);
                 }

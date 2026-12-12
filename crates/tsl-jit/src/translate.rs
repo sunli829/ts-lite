@@ -9,7 +9,7 @@
 //! does not move objects, so the copies in machine registers stay valid
 //! and nothing is reloaded after a call.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::{
     self,
@@ -113,6 +113,12 @@ struct Ctx<'a, 'b> {
     roots: Option<(ir::StackSlot, Vec<Option<u32>>)>,
     /// The variables live across the instruction being translated.
     live_across: Option<tsl_mir::live::VarSet>,
+    /// Per-block known constants (cleared at every block boundary).
+    known_const: HashMap<mir::Var, Const>,
+    /// Variables holding a freshly allocated `NewObject` with no intervening
+    /// safepoint in the current block (guaranteed non-black; write barriers
+    /// on stores into them can be skipped).
+    fresh_objs: HashSet<mir::Var>,
 }
 
 impl Ctx<'_, '_> {
@@ -150,6 +156,112 @@ impl Ctx<'_, '_> {
 
     fn i32c(&mut self, x: i64) -> Value {
         self.b.ins().iconst(types::I32, x)
+    }
+
+    fn is_nullish_const(&self, v: mir::Var) -> bool {
+        matches!(
+            self.known_const.get(&v),
+            Some(Const::Null | Const::Undefined)
+        )
+    }
+
+    /// Allocates a 16-byte closure box inline from the class-0 allocation run,
+    /// falling back to [`Helper::BoxNew`] when the run is exhausted.
+    fn box_new(&mut self, is_ref: bool) -> Value {
+        let ctx = self.ctx;
+        if !self.h.inline_alloc {
+            let r = self.i32c(is_ref as i64);
+            return self.rt1(Helper::BoxNew, &[ctx, r]);
+        }
+        let off = (tsl_gc::run_index(0, is_ref) * size_of::<tsl_gc::Run>()) as i32;
+        let runs = self
+            .b
+            .ins()
+            .load(types::I64, mem(), ctx, ctx_offset::ALLOC_RUNS);
+        let next = self.b.ins().load(types::I64, mem(), runs, off);
+        let end = self.b.ins().load(types::I64, mem(), runs, off + 8);
+        let bumped = self.b.ins().iadd_imm_s(next, 16);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, bumped, end);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I64);
+        self.b.ins().brif(fits, fast, NO_ARGS, slow, NO_ARGS);
+
+        self.b.switch_to_block(fast);
+        self.b.ins().store(mem(), bumped, runs, off);
+        let base = self
+            .b
+            .ins()
+            .load(types::I32, mem(), ctx, ctx_offset::PRIM_BOX);
+        // `leaf_box_ty` is `PRIM_BOX - 2`, `ref_box_ty` is `PRIM_BOX - 1`.
+        let tid = self.b.ins().iadd_imm_s(base, if is_ref { -1 } else { -2 });
+        let tid = self.b.ins().uextend(types::I64, tid);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        self.b.ins().store(mem(), tid, next, 0);
+        self.b.ins().store(mem(), zero, next, 8);
+        self.b.ins().jump(join, &[BlockArg::Value(next)]);
+
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        let r = self.i32c(is_ref as i64);
+        let o = self.rt1(Helper::BoxNew, &[ctx, r]);
+        self.b.ins().jump(join, &[BlockArg::Value(o)]);
+
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// Boxes a primitive value inline from the 16-byte noscan allocation run,
+    /// falling back to [`Helper::BoxPrim`] when the run is exhausted.
+    fn box_prim(&mut self, kind: PrimKind, raw: Value) -> Value {
+        let ctx = self.ctx;
+        let k_idx = prim_index(kind);
+        if !self.h.inline_alloc {
+            let k = self.i32c(k_idx);
+            return self.rt1(Helper::BoxPrim, &[ctx, k, raw]);
+        }
+        let off = (tsl_gc::run_index(0, false) * size_of::<tsl_gc::Run>()) as i32;
+        let runs = self
+            .b
+            .ins()
+            .load(types::I64, mem(), ctx, ctx_offset::ALLOC_RUNS);
+        let next = self.b.ins().load(types::I64, mem(), runs, off);
+        let end = self.b.ins().load(types::I64, mem(), runs, off + 8);
+        let bumped = self.b.ins().iadd_imm_s(next, 16);
+        let fits = self
+            .b
+            .ins()
+            .icmp(IntCC::UnsignedLessThanOrEqual, bumped, end);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I64);
+        self.b.ins().brif(fits, fast, NO_ARGS, slow, NO_ARGS);
+
+        self.b.switch_to_block(fast);
+        self.b.ins().store(mem(), bumped, runs, off);
+        let base = self
+            .b
+            .ins()
+            .load(types::I32, mem(), ctx, ctx_offset::PRIM_BOX);
+        let tid = self.b.ins().iadd_imm_s(base, k_idx);
+        let tid = self.b.ins().uextend(types::I64, tid);
+        self.b.ins().store(mem(), tid, next, 0);
+        self.b.ins().store(mem(), raw, next, 8);
+        self.b.ins().jump(join, &[BlockArg::Value(next)]);
+
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        let k = self.i32c(k_idx);
+        let o = self.rt1(Helper::BoxPrim, &[ctx, k, raw]);
+        self.b.ins().jump(join, &[BlockArg::Value(o)]);
+
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
     }
 
     /// A new zeroed object of class `class`: bumps the allocation run of
@@ -198,6 +310,7 @@ impl Ctx<'_, '_> {
         }
         self.b.ins().jump(join, &[BlockArg::Value(next)]);
 
+        self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
         let k = self.i32c(class as i64);
         let o = self.rt1(Helper::NewObject, &[ctx, k]);
@@ -263,12 +376,11 @@ impl Ctx<'_, '_> {
             .b
             .ins()
             .load(types::I32, mem(), ctx, ctx_offset::FIRST_CLASS);
-        let n = self
+        let class = self.b.ins().isub(tid, first);
+        let ok = self
             .b
             .ins()
-            .load(types::I32, mem(), ctx, ctx_offset::N_CLASSES);
-        let class = self.b.ins().isub(tid, first);
-        let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, class, n);
+            .icmp_imm_u(IntCC::UnsignedLessThan, class, self.h.n_classes as i64);
         let zero = self.i32c(0);
         let class = self.b.ins().select(ok, class, zero);
         (class, ok)
@@ -287,9 +399,9 @@ impl Ctx<'_, '_> {
         self.b.ins().select(ok, func, none)
     }
 
-    /// Calls function `func` (`u32::MAX`: unknown) through its entry point
-    /// when it is compiled; otherwise calls helper `h`, which compiles it
-    /// lazily or interprets it, and reports errors.
+    /// Calls function `func` (`u32::MAX`: unknown unless `known_valid`) through
+    /// its entry point when it is compiled; otherwise calls helper `h`, which
+    /// compiles it lazily or interprets it, and reports errors.
     fn call_dispatch(
         &mut self,
         func: Value,
@@ -297,18 +409,19 @@ impl Ctx<'_, '_> {
         leading: &[Value],
         args: &[mir::Var],
         dst: Option<mir::Var>,
+        known_valid: bool,
     ) {
         let ctx = self.ctx;
-        let addr = self.raw_array(args);
-        let check = self.b.create_block();
         let fast = self.b.create_block();
         let slow = self.b.create_block();
         let join = self.b.create_block();
         self.b.append_block_param(fast, types::I64);
-        let unknown = self.b.ins().icmp_imm_s(IntCC::Equal, func, -1);
-        self.b.ins().brif(unknown, slow, NO_ARGS, check, NO_ARGS);
-
-        self.b.switch_to_block(check);
+        if !known_valid {
+            let check = self.b.create_block();
+            let unknown = self.b.ins().icmp_imm_s(IntCC::Equal, func, -1);
+            self.b.ins().brif(unknown, slow, NO_ARGS, check, NO_ARGS);
+            self.b.switch_to_block(check);
+        }
         let wide = self.b.ins().uextend(types::I64, func);
         // The callee's own calling convention when the signatures agree
         // (the signature code is 0 while the callee is not compiled).
@@ -353,6 +466,8 @@ impl Ctx<'_, '_> {
                 self.set(d, r);
             }
             self.b.ins().jump(join, NO_ARGS);
+
+            self.b.set_cold_block(entry_path);
             self.b.switch_to_block(entry_path);
         }
         let entries = self
@@ -367,8 +482,10 @@ impl Ctx<'_, '_> {
             .ins()
             .brif(missing, slow, NO_ARGS, fast, &[BlockArg::Value(entry)]);
 
+        self.b.set_cold_block(fast);
         self.b.switch_to_block(fast);
         let entry = self.b.block_params(fast)[0];
+        let addr = self.raw_array(args);
         let mut sig = Signature::new(self.m.isa().default_call_conv());
         sig.params.push(AbiParam::new(types::I64));
         sig.params.push(AbiParam::new(types::I64));
@@ -383,7 +500,9 @@ impl Ctx<'_, '_> {
         }
         self.b.ins().jump(join, NO_ARGS);
 
+        self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
+        let addr = self.raw_array(args);
         let n = self.i32c(args.len() as i64);
         let mut vals = vec![ctx];
         vals.extend_from_slice(leading);
@@ -412,6 +531,7 @@ impl Ctx<'_, '_> {
         let err = self.b.create_block();
         let ok = self.b.create_block();
         self.b.ins().brif(cond, err, NO_ARGS, ok, NO_ARGS);
+        self.b.set_cold_block(err);
         self.b.switch_to_block(err);
         self.fail(code);
         self.b.switch_to_block(ok);
@@ -423,6 +543,7 @@ impl Ctx<'_, '_> {
         let err = self.b.create_block();
         let ok = self.b.create_block();
         self.b.ins().brif(cond, err, NO_ARGS, ok, NO_ARGS);
+        self.b.set_cold_block(err);
         self.b.switch_to_block(err);
         self.rt(h, args);
         self.b.ins().jump(self.err, NO_ARGS);
@@ -443,6 +564,7 @@ impl Ctx<'_, '_> {
         let slow = self.b.create_block();
         let done = self.b.create_block();
         self.b.ins().brif(empty, slow, NO_ARGS, done, NO_ARGS);
+        self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
         self.rt(Helper::Tick, &[ctx]);
         self.check_pending();
@@ -773,6 +895,7 @@ pub(crate) fn function(
     let live = live.filter(|_| roots.is_some());
     let blocks: Vec<ir::Block> = f.blocks.iter().map(|_| b.create_block()).collect();
     let bail = b.create_block();
+    b.set_cold_block(bail);
     let mut c = Ctx {
         b,
         m: module,
@@ -786,6 +909,8 @@ pub(crate) fn function(
         ctx,
         roots,
         live_across: None,
+        known_const: HashMap::new(),
+        fresh_objs: HashSet::new(),
     };
 
     // Stack overflow checks (a leaf's frame and the helpers it may call to
@@ -803,6 +928,8 @@ pub(crate) fn function(
 
     for (bi, block) in f.blocks.iter().enumerate() {
         c.b.switch_to_block(c.blocks[bi]);
+        c.known_const.clear();
+        c.fresh_objs.clear();
         c.err = match block.handler {
             Some((h, v)) => *c
                 .landings
@@ -939,10 +1066,69 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
                 }
             };
             c.set(*dst, x);
+            c.known_const.insert(*dst, *value);
         }
         Inst::Copy { dst, src } => {
             let x = c.get(*src);
             c.set(*dst, x);
+            if let Some(&v) = c.known_const.get(src) {
+                c.known_const.insert(*dst, v);
+            } else {
+                c.known_const.remove(dst);
+            }
+        }
+        Inst::Intrinsic {
+            dst: Some(d),
+            op: mir::Intrinsic::HashStr,
+            args,
+        } => {
+            let s = c.get(args[0]);
+            let h = c.rt1(Helper::HashStr, &[s]);
+            c.set(*d, h);
+        }
+        Inst::Intrinsic {
+            dst: Some(d),
+            op: mir::Intrinsic::HashRef,
+            args,
+        } => {
+            let mut x = c.get_raw(args[0]);
+            let s1 = c.b.ins().ushr_imm_u(x, 30);
+            x = c.b.ins().bxor(x, s1);
+            x = c.b.ins().imul_imm_u(x, 0xbf58_476d_1ce4_e5b9u64 as i64);
+            let s2 = c.b.ins().ushr_imm_u(x, 27);
+            x = c.b.ins().bxor(x, s2);
+            x = c.b.ins().imul_imm_u(x, 0x94d0_49bb_1331_11ebu64 as i64);
+            let s3 = c.b.ins().ushr_imm_u(x, 31);
+            x = c.b.ins().bxor(x, s3);
+            let h = c.b.ins().ireduce(types::I32, x);
+            let h = c.b.ins().band_imm_u(h, 0x7fff_ffff);
+            c.set(*d, h);
+        }
+        Inst::Intrinsic {
+            dst: Some(d),
+            op: mir::Intrinsic::ArrayExtra,
+            args,
+        } => {
+            let a = c.get(args[0]);
+            let v = c.b.ins().load(types::I64, mem(), a, 24);
+            c.set(*d, v);
+        }
+        Inst::Intrinsic {
+            dst,
+            op: mir::Intrinsic::ArraySetExtra,
+            args,
+        } => {
+            let a = c.get(args[0]);
+            let v = c.get_raw(args[1]);
+            if !c.is_nullish_const(args[1]) {
+                c.barrier(v);
+            }
+            c.b.ins().store(mem(), v, a, 24);
+            if let Some(d) = dst {
+                let t = clif_ty(c.ty(*d));
+                let z = zero(&mut c.b, t);
+                c.set(*d, z);
+            }
         }
         Inst::Intrinsic { dst, op, args } => {
             let addr = c.raw_array(args);
@@ -993,7 +1179,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         } => {
             let a = c.get(*lhs);
             let b = c.get(*rhs);
-            let r = binary(c, *op, *ty, a, b);
+            let r = binary(c, *op, *ty, *lhs, *rhs, a, b);
             c.set(*dst, r);
         }
         Inst::Compare {
@@ -1039,7 +1225,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         // (directly in its own calling convention), the runtime until then.
         Inst::Call { dst, func, args } if !c.ids.contains_key(&func.0) => {
             let k = c.i32c(func.0 as i64);
-            c.call_dispatch(k, Helper::Call, &[k], args, *dst);
+            c.call_dispatch(k, Helper::Call, &[k], args, *dst, true);
         }
         Inst::Call { dst, func, args } => {
             let id = c.ids[&func.0];
@@ -1052,7 +1238,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let call = c.b.ins().call(fref, &vals);
             c.stack_map(call, &spilled);
             let result = c.b.inst_results(call).first().copied();
-            c.check_pending();
+            if !c.h.no_fail[func.0 as usize] {
+                c.check_pending();
+            }
             if let (Some(d), Some(r)) = (dst, result) {
                 c.set(*d, r);
             }
@@ -1190,27 +1378,29 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let a = c.get(*array);
             let i = c.get(*index);
             let v = c.get(*value);
+            let need_barrier = elem.is_ref() && !c.is_nullish_const(*value);
             if !*checked {
-                if elem.is_ref() {
+                if need_barrier {
                     c.barrier(v);
                 }
                 let addr = c.elem_addr(a, i, *elem);
                 c.store_elem(*elem, v, addr, BODY);
             } else {
-                let raw = c.get_raw(*value);
                 let oob = c.out_of_bounds(a, i);
                 let fast = c.b.create_block();
                 let slow = c.b.create_block();
                 let join = c.b.create_block();
                 c.b.ins().brif(oob, slow, NO_ARGS, fast, NO_ARGS);
                 c.b.switch_to_block(fast);
-                if elem.is_ref() {
+                if need_barrier {
                     c.barrier(v);
                 }
                 let addr = c.elem_addr(a, i, *elem);
                 c.store_elem(*elem, v, addr, BODY);
                 c.b.ins().jump(join, NO_ARGS);
+                c.b.set_cold_block(slow);
                 c.b.switch_to_block(slow);
+                let raw = c.get_raw(*value);
                 let wide = c.b.ins().sextend(types::I64, i);
                 c.rt(Helper::ArraySetSlow, &[ctx, a, wide, raw]);
                 c.check_pending();
@@ -1228,7 +1418,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             // otherwise the runtime grows the buffer.
             let a = c.get(*array);
             let v = c.get(*value);
-            let raw = c.get_raw(*value);
+            let need_barrier = elem.is_ref() && !c.is_nullish_const(*value);
             let len = c.b.ins().load(types::I32, mem(), a, AUX);
             let cap = c.b.ins().load(types::I32, mem(), a, ARRAY_CAP);
             let room = c.b.ins().icmp(IntCC::UnsignedLessThan, len, cap);
@@ -1238,7 +1428,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let new_len = c.b.append_block_param(join, types::I32);
             c.b.ins().brif(room, fast, NO_ARGS, slow, NO_ARGS);
             c.b.switch_to_block(fast);
-            if elem.is_ref() {
+            if need_barrier {
                 c.barrier(v);
             }
             let addr = c.elem_addr(a, len, *elem);
@@ -1246,7 +1436,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let next = c.b.ins().iadd_imm_u(len, 1);
             c.b.ins().store(mem(), next, a, AUX);
             c.b.ins().jump(join, &[BlockArg::Value(next)]);
+            c.b.set_cold_block(slow);
             c.b.switch_to_block(slow);
+            let raw = c.get_raw(*value);
             let r = c.rt1(Helper::ArrayPush, &[ctx, a, raw]);
             c.b.ins().jump(join, &[BlockArg::Value(r)]);
             c.b.switch_to_block(join);
@@ -1287,7 +1479,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         } => {
             let o = c.get(*object);
             let v = c.get(*value);
-            if elem.is_ref() {
+            if elem.is_ref() && !c.is_nullish_const(*value) && !c.fresh_objs.contains(object) {
                 c.barrier(v);
             }
             c.store_elem(*elem, v, o, *offset as i32);
@@ -1326,8 +1518,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             c.check_pending();
         }
         Inst::BoxNew { dst, is_ref } => {
-            let r = c.i32c(*is_ref as i64);
-            let b = c.rt1(Helper::BoxNew, &[ctx, r]);
+            let b = c.box_new(*is_ref);
             c.set(*dst, b);
         }
         Inst::BoxGet { dst, boxed } | Inst::UnboxPrim { dst, src: boxed } => {
@@ -1338,15 +1529,15 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         Inst::BoxSet { boxed, value } => {
             let b = c.get(*boxed);
             let raw = c.get_raw(*value);
-            if matches!(c.ty(*value), mir::MTy::Ref | mir::MTy::Str) {
+            if matches!(c.ty(*value), mir::MTy::Ref | mir::MTy::Str) && !c.is_nullish_const(*value)
+            {
                 c.barrier(raw);
             }
             c.b.ins().store(mem(), raw, b, BODY);
         }
         Inst::BoxPrim { dst, kind, src } => {
-            let k = c.i32c(prim_index(*kind));
             let raw = c.get_raw(*src);
-            let b = c.rt1(Helper::BoxPrim, &[ctx, k, raw]);
+            let b = c.box_prim(*kind, raw);
             c.set(*dst, b);
         }
         Inst::TypeTest {
@@ -1603,14 +1794,15 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             // vtables[class * vt_stride + slot]
             let obj = c.get_raw(args[0]);
             let (class, ok) = c.class_of(obj);
-            let stride =
-                c.b.ins()
-                    .load(types::I32, mem(), ctx, ctx_offset::VT_STRIDE);
-            let row = c.b.ins().imul(class, stride);
+            let row = if c.h.vt_stride == 1 {
+                class
+            } else {
+                c.b.ins().imul_imm_u(class, c.h.vt_stride as i64)
+            };
             let i = c.b.ins().iadd_imm_s(row, *slot as i64);
             let func = c.table_func(ctx_offset::VTABLES, i, ok);
             let k = c.i32c(*slot as i64);
-            c.call_dispatch(func, Helper::CallVirtual, &[k], args, *dst);
+            c.call_dispatch(func, Helper::CallVirtual, &[k], args, *dst, false);
         }
         Inst::CallIface {
             dst,
@@ -1618,26 +1810,115 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             method,
             args,
         } => {
-            // itables[(class * n_ifaces + iface) * it_stride + method]
-            let obj = c.get_raw(args[0]);
-            let (class, ok) = c.class_of(obj);
-            let n = c.b.ins().load(types::I32, mem(), ctx, ctx_offset::N_IFACES);
-            let row = c.b.ins().imul(class, n);
-            let row = c.b.ins().iadd_imm_s(row, *iface as i64);
-            let stride =
-                c.b.ins()
-                    .load(types::I32, mem(), ctx, ctx_offset::IT_STRIDE);
-            let row = c.b.ins().imul(row, stride);
-            let i = c.b.ins().iadd_imm_s(row, *method as i64);
-            let func = c.table_func(ctx_offset::ITABLES, i, ok);
-            let iv = c.i32c(*iface as i64);
-            let m = c.i32c(*method as i64);
-            c.call_dispatch(func, Helper::CallIface, &[iv, m], args, *dst);
+            let params: Vec<types::Type> = args.iter().map(|a| clif_ty(c.ty(*a))).collect();
+            let ret = dst.map(|d| clif_ty(c.ty(d)));
+            let code = sig_code(&params, ret);
+            let guarded = (code != 0)
+                .then(|| c.h.iface_targets.get(&(*iface, *method)))
+                .flatten()
+                .filter(|targets| {
+                    targets.iter().all(|&(_, fid)| {
+                        c.ids.contains_key(&fid) && c.h.func_sigs[fid as usize] == code
+                    })
+                });
+            if let Some(targets) = guarded {
+                // Polymorphic guarded direct dispatch (1..=4 implementing
+                // classes): compare class id and invoke directly without
+                // itable lookup or indirect call.
+                let obj = c.get_raw(args[0]);
+                let tid = c.b.ins().load(types::I32, mem(), obj, 0);
+                let first =
+                    c.b.ins()
+                        .load(types::I32, mem(), ctx, ctx_offset::FIRST_CLASS);
+                let class = c.b.ins().isub(tid, first);
+                let join = c.b.create_block();
+                if let Some(r) = ret {
+                    c.b.append_block_param(join, r);
+                }
+                let mut vals = vec![ctx];
+                for a in args {
+                    vals.push(c.get(*a));
+                }
+                for &(cls, fid) in targets {
+                    let hit = c.b.create_block();
+                    let next = c.b.create_block();
+                    let matches = c.b.ins().icmp_imm_u(IntCC::Equal, class, cls as i64);
+                    c.b.ins().brif(matches, hit, NO_ARGS, next, NO_ARGS);
+
+                    c.b.switch_to_block(hit);
+                    let id = c.ids[&fid];
+                    let fref = c.m.declare_func_in_func(id, c.b.func);
+                    let spilled = c.spill_roots();
+                    let call = c.b.ins().call(fref, &vals);
+                    c.stack_map(call, &spilled);
+                    let result = c.b.inst_results(call).first().copied();
+                    if !c.h.no_fail[fid as usize] {
+                        c.check_pending();
+                    }
+                    if let Some(r) = result {
+                        c.b.ins().jump(join, &[BlockArg::Value(r)]);
+                    } else {
+                        c.b.ins().jump(join, NO_ARGS);
+                    }
+
+                    c.b.switch_to_block(next);
+                }
+                // Cold fallback: dynamic or unexpected receiver goes through
+                // the runtime helper.
+                c.b.set_cold_block(c.b.current_block().expect("fallback block"));
+                let iv = c.i32c(*iface as i64);
+                let m = c.i32c(*method as i64);
+                let addr = c.raw_array(args);
+                let n = c.i32c(args.len() as i64);
+                let r = c.rt1(Helper::CallIface, &[ctx, iv, m, addr, n]);
+                c.check_pending();
+                if let Some(d) = dst {
+                    let t = c.ty(*d);
+                    let typed = from_raw(&mut c.b, t, r);
+                    c.b.ins().jump(join, &[BlockArg::Value(typed)]);
+                } else {
+                    c.b.ins().jump(join, NO_ARGS);
+                }
+
+                c.b.switch_to_block(join);
+                if let Some(d) = dst {
+                    let v = c.b.block_params(join)[0];
+                    c.set(*d, v);
+                }
+            } else {
+                // itables[(class * n_ifaces + iface) * it_stride + method]
+                let obj = c.get_raw(args[0]);
+                let (class, ok) = c.class_of(obj);
+                let row = if c.h.n_ifaces == 1 {
+                    class
+                } else {
+                    c.b.ins().imul_imm_u(class, c.h.n_ifaces as i64)
+                };
+                let row = if *iface == 0 {
+                    row
+                } else {
+                    c.b.ins().iadd_imm_s(row, *iface as i64)
+                };
+                let row = if c.h.it_stride == 1 {
+                    row
+                } else {
+                    c.b.ins().imul_imm_u(row, c.h.it_stride as i64)
+                };
+                let i = if *method == 0 {
+                    row
+                } else {
+                    c.b.ins().iadd_imm_s(row, *method as i64)
+                };
+                let func = c.table_func(ctx_offset::ITABLES, i, ok);
+                let iv = c.i32c(*iface as i64);
+                let m = c.i32c(*method as i64);
+                c.call_dispatch(func, Helper::CallIface, &[iv, m], args, *dst, false);
+            }
         }
         Inst::CallClosure { dst, args } => {
             let closure = c.get_raw(args[0]);
             let func = c.b.ins().load(types::I32, mem(), closure, AUX);
-            c.call_dispatch(func, Helper::CallClosure, &[], args, *dst);
+            c.call_dispatch(func, Helper::CallClosure, &[], args, *dst, true);
         }
         Inst::NewClosure {
             dst,
@@ -1654,6 +1935,34 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
             let e = c.get(*env);
             let raw = c.b.ins().load(types::I64, mem(), e, (8 + 8 * index) as i32);
             c.set_raw(*dst, raw);
+        }
+    }
+    if !matches!(inst, Inst::Const { .. } | Inst::Copy { .. }) {
+        if let Some(d) = inst.def() {
+            c.known_const.remove(&d);
+        }
+    }
+    match inst {
+        Inst::NewObject { dst, .. } => {
+            // `NewObject` may run a safepoint on its slow path (invalidating
+            // previously fresh objects), after which `*dst` itself is fresh
+            // (white or grey, never black).
+            c.fresh_objs.clear();
+            c.fresh_objs.insert(*dst);
+        }
+        Inst::Copy { dst, src } => {
+            if c.fresh_objs.contains(src) {
+                c.fresh_objs.insert(*dst);
+            } else {
+                c.fresh_objs.remove(dst);
+            }
+        }
+        other => {
+            if may_collect(c.f, other) {
+                c.fresh_objs.clear();
+            } else if let Some(d) = other.def() {
+                c.fresh_objs.remove(&d);
+            }
         }
     }
 }
@@ -1696,12 +2005,31 @@ fn compare(c: &mut Ctx<'_, '_>, op: CmpOp, ty: MTy, a: Value, b: Value) -> Value
     }
 }
 
-fn binary(c: &mut Ctx<'_, '_>, op: BinOp, ty: MTy, a: Value, b: Value) -> Value {
+fn binary(
+    c: &mut Ctx<'_, '_>,
+    op: BinOp,
+    ty: MTy,
+    lhs: mir::Var,
+    rhs: mir::Var,
+    a: Value,
+    b: Value,
+) -> Value {
     let float = matches!(ty, MTy::F64 | MTy::F32);
     let h = c.h;
     match op {
         BinOp::Add if float => c.b.ins().fadd(a, b),
         BinOp::Sub if float => c.b.ins().fsub(a, b),
+        BinOp::Mul if ty == MTy::F64 => {
+            // `2.0 * x` and `x * 2.0` are bit-identical to `x + x` in IEEE-754
+            // binary64 and avoid materializing `2.0` inside tight loops.
+            if matches!(c.known_const.get(&lhs), Some(Const::F64(v)) if *v == 2.0) {
+                c.b.ins().fadd(b, b)
+            } else if matches!(c.known_const.get(&rhs), Some(Const::F64(v)) if *v == 2.0) {
+                c.b.ins().fadd(a, a)
+            } else {
+                c.b.ins().fmul(a, b)
+            }
+        }
         BinOp::Mul if float => c.b.ins().fmul(a, b),
         BinOp::Div if float => c.b.ins().fdiv(a, b),
         BinOp::Rem if ty == MTy::F64 => c.call_helper(h.fmod, &[a, b]),
@@ -1717,6 +2045,20 @@ fn binary(c: &mut Ctx<'_, '_>, op: BinOp, ty: MTy, a: Value, b: Value) -> Value 
         BinOp::Sub => c.b.ins().isub(a, b),
         BinOp::Mul => c.b.ins().imul(a, b),
         BinOp::Div | BinOp::Rem => {
+            let safe_const = matches!(
+                c.known_const.get(&rhs),
+                Some(Const::I32(k)) if *k != 0 && *k != -1
+            ) || matches!(
+                c.known_const.get(&rhs),
+                Some(Const::I64(k)) if *k != 0 && *k != -1
+            );
+            if safe_const {
+                return if op == BinOp::Div {
+                    c.b.ins().sdiv(a, b)
+                } else {
+                    c.b.ins().srem(a, b)
+                };
+            }
             // Division by zero is an error; MIN / -1 wraps (as in the
             // interpreter) instead of trapping.
             let is_zero = c.b.ins().icmp_imm_s(IntCC::Equal, b, 0);
@@ -1831,6 +2173,7 @@ fn float_to_int(c: &mut Ctx<'_, '_>, x: Value, ty: types::Type) -> Value {
         t
     };
     c.b.ins().jump(join, &[BlockArg::Value(t)]);
+    c.b.set_cold_block(slow);
     c.b.switch_to_block(slow);
     let id = if ty == types::I32 {
         h.f64_to_i32
@@ -1915,6 +2258,7 @@ fn helper_may_collect(h: Helper) -> bool {
     !matches!(
         h,
         Helper::StrCmp
+            | Helper::HashStr
             | Helper::StrCodeUnit
             | Helper::Fail
             | Helper::ArrayIndexFail
@@ -1922,6 +2266,52 @@ fn helper_may_collect(h: Helper) -> bool {
             | Helper::Shade
             | Helper::Math
     )
+}
+
+/// Whether `f` is a leaf function that can never set `VmCtx::pending`.
+pub(crate) fn is_no_fail(f: &mir::Function) -> bool {
+    if !is_leaf(f) {
+        return false;
+    }
+    f.blocks.iter().all(|b| {
+        !matches!(b.term, Terminator::Throw(_) | Terminator::Unreachable)
+            && b.insts.iter().all(|i| match i {
+                Inst::Const { .. }
+                | Inst::Copy { .. }
+                | Inst::Unary { .. }
+                | Inst::Math { .. }
+                | Inst::Compare { .. }
+                | Inst::GlobalGet { .. }
+                | Inst::GlobalSet { .. }
+                | Inst::StrLen { .. }
+                | Inst::StrCodeUnit { .. }
+                | Inst::ArrayLen { .. }
+                | Inst::ArrayGet { checked: false, .. }
+                | Inst::ArraySet { checked: false, .. }
+                | Inst::FieldSet { .. }
+                | Inst::BoxGet { .. }
+                | Inst::BoxSet { .. }
+                | Inst::CaptureGet { .. }
+                | Inst::TypeTest {
+                    test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,
+                    ..
+                } => true,
+                Inst::Intrinsic {
+                    op:
+                        mir::Intrinsic::HashStr
+                        | mir::Intrinsic::HashRef
+                        | mir::Intrinsic::ArrayExtra
+                        | mir::Intrinsic::ArraySetExtra,
+                    ..
+                } => true,
+                Inst::FieldGet { elem, .. } => *elem != ElemKind::Ref,
+                Inst::Binary { op, ty, .. } => {
+                    !matches!(op, BinOp::Div | BinOp::Rem) || matches!(ty, MTy::F64 | MTy::F32)
+                }
+                Inst::Convert { dst, .. } => !f.vars[dst.0 as usize].is_ref(),
+                _ => false,
+            })
+    })
 }
 
 /// Whether `f` neither calls nor allocates, so the collector cannot run
@@ -1958,6 +2348,14 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
         | Inst::CheckNonNull { .. }
         | Inst::TypeTest {
             test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,
+            ..
+        } => false,
+        Inst::Intrinsic {
+            op:
+                mir::Intrinsic::HashStr
+                | mir::Intrinsic::HashRef
+                | mir::Intrinsic::ArrayExtra
+                | mir::Intrinsic::ArraySetExtra,
             ..
         } => false,
         Inst::Convert { dst, .. } => f.vars[dst.0 as usize].is_ref(),

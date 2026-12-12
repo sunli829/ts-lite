@@ -166,14 +166,108 @@ impl<'a> Units<'a> {
         (0..=start).rev().find(|&i| self.starts_with_at(pat, i))
     }
 
-    /// FNV-1a over the code units (the same for every representation).
+    /// Fast hash over the code units (identical for every representation).
+    #[inline]
     pub fn hash(&self) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for u in self.iter() {
-            h ^= u as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        match *self {
+            Units::One(b) => hash_bytes(b),
+            Units::Two(w) => hash_units_two(w),
         }
-        h
+    }
+}
+
+const HASH_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+fn hash_bytes(b: &[u8]) -> u64 {
+    let mut h: u64 = (b.len() as u64).wrapping_mul(HASH_K);
+    let mut i = 0;
+    let len = b.len();
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len`.
+        let word = unsafe { (b.as_ptr().add(i) as *const u64).read_unaligned() };
+        h = (h.rotate_left(5) ^ word).wrapping_mul(HASH_K);
+        i += 8;
+    }
+    if i + 4 <= len {
+        // SAFETY: `i + 4 <= len`.
+        let word = unsafe { (b.as_ptr().add(i) as *const u32).read_unaligned() } as u64;
+        h = (h.rotate_left(5) ^ word).wrapping_mul(HASH_K);
+        i += 4;
+    }
+    while i < len {
+        h = (h.rotate_left(5) ^ b[i] as u64).wrapping_mul(HASH_K);
+        i += 1;
+    }
+    h
+}
+
+fn hash_units_two(w: &[u16]) -> u64 {
+    if w.iter().all(|&c| c <= 0xFF) {
+        let mut h: u64 = (w.len() as u64).wrapping_mul(HASH_K);
+        let mut i = 0;
+        let len = w.len();
+        while i + 8 <= len {
+            let bytes = [
+                w[i] as u8,
+                w[i + 1] as u8,
+                w[i + 2] as u8,
+                w[i + 3] as u8,
+                w[i + 4] as u8,
+                w[i + 5] as u8,
+                w[i + 6] as u8,
+                w[i + 7] as u8,
+            ];
+            let word = u64::from_ne_bytes(bytes);
+            h = (h.rotate_left(5) ^ word).wrapping_mul(HASH_K);
+            i += 8;
+        }
+        if i + 4 <= len {
+            let bytes = [w[i] as u8, w[i + 1] as u8, w[i + 2] as u8, w[i + 3] as u8];
+            let word = u32::from_ne_bytes(bytes) as u64;
+            h = (h.rotate_left(5) ^ word).wrapping_mul(HASH_K);
+            i += 4;
+        }
+        while i < len {
+            h = (h.rotate_left(5) ^ w[i] as u64).wrapping_mul(HASH_K);
+            i += 1;
+        }
+        return h;
+    }
+    let mut h: u64 = (w.len() as u64).wrapping_mul(HASH_K) ^ 0x9e37_79b9_7f4a_7c15;
+    for &u in w {
+        h = (h.rotate_left(5) ^ u as u64).wrapping_mul(HASH_K);
+    }
+    h
+}
+
+/// Mixes a 64-bit hash into a non-negative 31-bit hash code (matching `Map`).
+#[inline]
+pub fn hash_mix(mut x: u64) -> u32 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x as u32) & 0x7fff_ffff
+}
+
+/// Hashes a live string directly into a non-negative 31-bit integer without
+/// touching the heap or allocating (fast-paths one-byte sequential strings).
+///
+/// # Safety
+///
+/// `raw` must be a live string.
+#[inline]
+pub unsafe fn hash_str(raw: Raw) -> u32 {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if type_of(raw) == STR_ONE_TY {
+            let len = str_len(raw);
+            let b = std::slice::from_raw_parts((raw as *const u8).add(HDR), len);
+            return hash_mix(hash_bytes(b));
+        }
+        with_units(raw, |u| hash_mix(u.hash()))
     }
 }
 
@@ -427,9 +521,12 @@ pub unsafe fn with_units<R>(raw: Raw, f: impl FnOnce(Units<'_>) -> R) -> R {
 }
 
 impl Heap {
+    #[inline]
     fn alloc_one(&mut self, bytes: &[u8]) -> Raw {
         let len = bytes.len();
-        let obj = self.gc.alloc(self.str_one_ty, HDR + len, len as u32);
+        let obj = self
+            .gc
+            .alloc_leaf_uninit(self.str_one_ty, HDR + len, len as u32);
         // SAFETY: the object has room for `len` bytes after its header.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), obj.as_ptr().cast::<u8>().add(HDR), len);
@@ -439,7 +536,9 @@ impl Heap {
 
     fn alloc_two(&mut self, units: &[u16]) -> Raw {
         let len = units.len();
-        let obj = self.gc.alloc(self.str_two_ty, HDR + 2 * len, len as u32);
+        let obj = self
+            .gc
+            .alloc_leaf_uninit(self.str_two_ty, HDR + 2 * len, len as u32);
         // SAFETY: the object has room for `len` units after its header.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -563,6 +662,10 @@ impl Heap {
             if let ([p], 0) = (parts, kind(0)) {
                 return Ok(*p);
             }
+            // Fast stack-buffer path for small one-byte + integer/bool concats.
+            if let Some(raw) = self.concat_fast_one(parts, kinds) {
+                return Ok(raw);
+            }
             let mut out = std::mem::take(&mut self.scratch);
             out.clear();
             for (i, &p) in parts.iter().enumerate() {
@@ -673,6 +776,83 @@ impl Heap {
     pub fn alloc_built(&mut self, b: &StrBuilder) -> Raw {
         self.alloc_units(b.units())
     }
+
+    /// Fast path for concatenations of one-byte strings and small primitives
+    /// whose total length fits in a 128-byte stack buffer (avoids `StrBuilder`
+    /// and `Vec` overhead).
+    #[inline]
+    unsafe fn concat_fast_one(&mut self, parts: &[Raw], kinds: u64) -> Option<Raw> {
+        let mut buf = [0u8; 128];
+        let mut pos = 0usize;
+        for (i, &p) in parts.iter().enumerate() {
+            let k = if i < 16 { (kinds >> (4 * i)) & 15 } else { 0 };
+            match k {
+                0 => {
+                    // SAFETY: guaranteed by the caller.
+                    if unsafe { type_of(p) } != STR_ONE_TY {
+                        return None;
+                    }
+                    // SAFETY: guaranteed by the caller.
+                    let len = unsafe { str_len(p) };
+                    if pos + len > buf.len() {
+                        return None;
+                    }
+                    // SAFETY: `p` is a one-byte sequential string of `len` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            (p as *const u8).add(HDR),
+                            buf.as_mut_ptr().add(pos),
+                            len,
+                        );
+                    }
+                    pos += len;
+                }
+                1 => {
+                    if pos + 21 > buf.len() {
+                        return None;
+                    }
+                    pos += crate::num::write_i64_buf(&mut buf[pos..], p as u32 as i32 as i64);
+                }
+                2 => {
+                    if pos + 21 > buf.len() {
+                        return None;
+                    }
+                    pos += crate::num::write_i64_buf(&mut buf[pos..], p as i64);
+                }
+                3 => {
+                    let v = f64::from_bits(p);
+                    if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
+                        if pos + 21 > buf.len() {
+                            return None;
+                        }
+                        pos += crate::num::write_i64_buf(&mut buf[pos..], v as i64);
+                    } else {
+                        let mut b = ryu_js::Buffer::new();
+                        let s = b.format(v).as_bytes();
+                        if pos + s.len() > buf.len() {
+                            return None;
+                        }
+                        buf[pos..pos + s.len()].copy_from_slice(s);
+                        pos += s.len();
+                    }
+                }
+                5 => {
+                    let s: &[u8] = if p as u8 != 0 { b"true" } else { b"false" };
+                    if pos + s.len() > buf.len() {
+                        return None;
+                    }
+                    buf[pos..pos + s.len()].copy_from_slice(s);
+                    pos += s.len();
+                }
+                _ => return None,
+            }
+        }
+        Some(match pos {
+            0 => self.single_chars[256],
+            1 => self.single_chars[buf[0] as usize],
+            _ => self.alloc_one(&buf[..pos]),
+        })
+    }
 }
 
 /// Appends `String(x)` of a number or boolean (kinds as in
@@ -695,7 +875,21 @@ fn push_prim(out: &mut Vec<u8>, kind: u64, p: Raw) {
 #[inline]
 pub unsafe fn str_eq(a: Raw, b: Raw) -> bool {
     // SAFETY: guaranteed by the caller.
-    unsafe { a == b || (str_len(a) == str_len(b) && with_both(a, b, |x, y| x.eq_units(&y))) }
+    unsafe {
+        if a == b {
+            return true;
+        }
+        let la = str_len(a);
+        if la != str_len(b) {
+            return false;
+        }
+        if type_of(a) == STR_ONE_TY && type_of(b) == STR_ONE_TY {
+            let sa = std::slice::from_raw_parts((a as *const u8).add(HDR), la);
+            let sb = std::slice::from_raw_parts((b as *const u8).add(HDR), la);
+            return sa == sb;
+        }
+        with_both(a, b, |x, y| x.eq_units(&y))
+    }
 }
 
 /// Compares two strings by code units, as JavaScript's `<`.
@@ -706,7 +900,17 @@ pub unsafe fn str_eq(a: Raw, b: Raw) -> bool {
 #[inline]
 pub unsafe fn str_cmp(a: Raw, b: Raw) -> std::cmp::Ordering {
     // SAFETY: guaranteed by the caller.
-    unsafe { with_both(a, b, |x, y| x.cmp_units(&y)) }
+    unsafe {
+        if a == b {
+            return std::cmp::Ordering::Equal;
+        }
+        if type_of(a) == STR_ONE_TY && type_of(b) == STR_ONE_TY {
+            let sa = std::slice::from_raw_parts((a as *const u8).add(HDR), str_len(a));
+            let sb = std::slice::from_raw_parts((b as *const u8).add(HDR), str_len(b));
+            return sa.cmp(sb);
+        }
+        with_both(a, b, |x, y| x.cmp_units(&y))
+    }
 }
 
 /// Runs `f` on the units of two strings (directly when both are flat).

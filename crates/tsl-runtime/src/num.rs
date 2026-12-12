@@ -7,23 +7,51 @@ pub fn f64_to_string(v: f64) -> String {
     buf.format(v).to_string()
 }
 
-/// Appends the decimal digits of `v`.
-pub fn push_i64(buf: &mut Vec<u8>, v: i64) {
+const DIGITS_2: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Writes the decimal digits of `v` into `dst` (which must have at least 20
+/// bytes) and returns the number of bytes written.
+#[inline]
+pub fn write_i64_buf(dst: &mut [u8], v: i64) -> usize {
     let mut digits = [0u8; 20];
     let mut n = v.unsigned_abs();
     let mut i = digits.len();
-    loop {
+    while n >= 100 {
+        let pair = ((n % 100) as usize) * 2;
+        n /= 100;
+        i -= 2;
+        digits[i] = DIGITS_2[pair];
+        digits[i + 1] = DIGITS_2[pair + 1];
+    }
+    if n >= 10 {
+        let pair = (n as usize) * 2;
+        i -= 2;
+        digits[i] = DIGITS_2[pair];
+        digits[i + 1] = DIGITS_2[pair + 1];
+    } else {
         i -= 1;
-        digits[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+        digits[i] = b'0' + n as u8;
     }
+    let mut out = 0;
     if v < 0 {
-        buf.push(b'-');
+        dst[0] = b'-';
+        out = 1;
     }
-    buf.extend_from_slice(&digits[i..]);
+    let len = digits.len() - i;
+    dst[out..out + len].copy_from_slice(&digits[i..]);
+    out + len
+}
+
+/// Appends the decimal digits of `v`.
+#[inline]
+pub fn push_i64(buf: &mut Vec<u8>, v: i64) {
+    let mut tmp = [0u8; 21];
+    let n = write_i64_buf(&mut tmp, v);
+    buf.extend_from_slice(&tmp[..n]);
 }
 
 /// Appends a `number` formatted as by [`f64_to_string`].

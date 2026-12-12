@@ -29,9 +29,9 @@ fn unreachable_objects_are_freed_and_slots_reused() {
     for _ in 0..1000 {
         heap.alloc(leaf, 24, 0);
     }
-    assert_eq!(heap.stats().bytes_in_use, 1001 * 32);
+    assert_eq!(heap.stats().bytes_in_use, 1001 * 24);
     heap.collect(|m| m.mark(raw(keep)));
-    assert_eq!(heap.stats().bytes_in_use, 32);
+    assert_eq!(heap.stats().bytes_in_use, 24);
     // SAFETY: `keep` survived the collection.
     assert_eq!(unsafe { keep.as_ptr().read() }.aux, 7);
     let arena_bytes = heap.stats().arena_bytes;
@@ -303,8 +303,9 @@ fn pacer_scales_budget_and_scavenges_free_pages() {
     let kept = heap.alloc(leaf, 16, 7);
     let _big = heap.alloc(leaf, 128 << 10, 99);
     heap.collect(|m| m.mark(raw(kept)));
-    // Trigger `release_empty_arenas` + `scavenge_free_pages` on next cycle
-    // start.
+    // First cycle records free pages as idle without immediately scavenging
+    // hot churn pages; a second cycle with those pages still free scavenges them.
+    heap.collect(|m| m.mark(raw(kept)));
     heap.step(|m| m.mark(raw(kept)));
     let scavenged: u32 = heap
         .arenas
@@ -331,5 +332,23 @@ fn pacer_scales_budget_and_scavenges_free_pages() {
     unsafe {
         assert_eq!(kept.as_ptr().read().aux, 7);
         assert_eq!(fresh.as_ptr().read().aux, 42);
+    }
+}
+
+#[test]
+fn span_div_magic_exact_for_all_classes() {
+    for &obj_size in &CLASS_SIZES {
+        let n_pages = (obj_size as usize * 8).div_ceil(PAGE_SIZE).max(1);
+        let n_objs = (n_pages * PAGE_SIZE / obj_size as usize) as u32;
+        let magic = span_div_magic(obj_size);
+        for slot in 0..n_objs {
+            let offset = slot as usize * obj_size as usize;
+            let delta8 = (offset >> 3) as u64;
+            let computed = ((delta8 * magic as u64) >> 24) as u32;
+            assert_eq!(
+                computed, slot,
+                "magic mismatch for obj_size={obj_size}, slot={slot}"
+            );
+        }
     }
 }

@@ -15,6 +15,9 @@
  * @module
  */
 
+/** Reusable `[matchStart, matchEnd]` out-buffer for `__regexExecParts`. */
+const __rxSpan: i32[] = [0, 0];
+
 /** What a match array has besides its elements. */
 class __MatchInfo {
   constructor(
@@ -103,6 +106,14 @@ class RegExp {
   #re: number;
   #names: string[];
   #named: boolean;
+  #global: boolean;
+  #ignoreCase: boolean;
+  #multiline: boolean;
+  #sticky: boolean;
+  #unicode: boolean;
+  #unicodeSets: boolean;
+  #dotAll: boolean;
+  #hasIndices: boolean;
 
   /**
    * Compiles a regular expression from a pattern string or clones an existing
@@ -117,7 +128,16 @@ class RegExp {
     const f = flags !== undefined ? flags : pattern instanceof RegExp ? pattern.flags : "";
     this.#re = __regexCompile(text, f);
     this.source = pattern instanceof RegExp ? pattern.source : __regexSource(text);
-    this.flags = __regexFlags(f);
+    const norm = __regexFlags(f);
+    this.flags = norm;
+    this.#global = norm.includes("g");
+    this.#ignoreCase = norm.includes("i");
+    this.#multiline = norm.includes("m");
+    this.#sticky = norm.includes("y");
+    this.#unicode = norm.includes("u");
+    this.#unicodeSets = norm.includes("v");
+    this.#dotAll = norm.includes("s");
+    this.#hasIndices = norm.includes("d");
     this.#names = __regexNames(this.#re);
     this.#named = this.#names.some((n) => n !== "");
   }
@@ -133,7 +153,7 @@ class RegExp {
    * @returns `true` if matching finds all occurrences and advances {@link lastIndex}.
    */
   get global(): boolean {
-    return this.flags.includes("g");
+    return this.#global;
   }
   /**
    * Whether the case-insensitive (`i`) flag is set.
@@ -141,7 +161,7 @@ class RegExp {
    * @returns `true` if matching ignores letter case.
    */
   get ignoreCase(): boolean {
-    return this.flags.includes("i");
+    return this.#ignoreCase;
   }
   /**
    * Whether the multiline (`m`) flag is set.
@@ -149,7 +169,7 @@ class RegExp {
    * @returns `true` if `^` and `$` match line boundaries in addition to input boundaries.
    */
   get multiline(): boolean {
-    return this.flags.includes("m");
+    return this.#multiline;
   }
   /**
    * Whether the sticky (`y`) flag is set.
@@ -157,7 +177,7 @@ class RegExp {
    * @returns `true` if matching is anchored strictly at {@link lastIndex}.
    */
   get sticky(): boolean {
-    return this.flags.includes("y");
+    return this.#sticky;
   }
   /**
    * Whether the Unicode (`u`) flag is set.
@@ -165,7 +185,7 @@ class RegExp {
    * @returns `true` if Unicode code-point matching semantics are enabled.
    */
   get unicode(): boolean {
-    return this.flags.includes("u");
+    return this.#unicode;
   }
   /**
    * Whether the Unicode sets (`v`) flag is set.
@@ -173,7 +193,7 @@ class RegExp {
    * @returns `true` if extended Unicode character class set operations are enabled.
    */
   get unicodeSets(): boolean {
-    return this.flags.includes("v");
+    return this.#unicodeSets;
   }
   /**
    * Whether the dotAll (`s`) flag is set.
@@ -181,7 +201,7 @@ class RegExp {
    * @returns `true` if `.` matches line terminator characters.
    */
   get dotAll(): boolean {
-    return this.flags.includes("s");
+    return this.#dotAll;
   }
   /**
    * Whether the match indices (`d`) flag is set.
@@ -189,7 +209,7 @@ class RegExp {
    * @returns `true` if {@link exec} populates start/end index spans on the result.
    */
   get hasIndices(): boolean {
-    return this.flags.includes("d");
+    return this.#hasIndices;
   }
 
   /**
@@ -215,6 +235,25 @@ class RegExp {
    * @returns A `RegExpExecArray` containing the full match, capture groups, `index`, `input`, and optional `groups`/`indices`, or `null` if no match was found.
    */
   exec(s: string): RegExpExecArray | null {
+    if (!this.#named && !this.#hasIndices) {
+      const g = this.#global || this.#sticky;
+      const start = g ? this.lastIndex : 0;
+      if (start > s.length) {
+        this.lastIndex = 0;
+        return null;
+      }
+      const parts = __regexExecParts(this.#re, s, start, this.#sticky, __rxSpan);
+      if (parts === null) {
+        if (g) {
+          this.lastIndex = 0;
+        }
+        return null;
+      }
+      if (g) {
+        this.lastIndex = __rxSpan[1];
+      }
+      return __toExecArray(parts, new __MatchInfo(__rxSpan[0], s, undefined, undefined));
+    }
     const r = this.#find(s);
     if (r === null) {
       return null;

@@ -114,6 +114,9 @@ struct Arena {
     /// Bit `i` set: page `i` is free. Page 0 holds the header. Unused for
     /// huge arenas.
     free_pages: u128,
+    /// Bit `i` set: page `i` was already free at the end of the previous GC
+    /// cycle (used to avoid scavenging hot churn pages every cycle).
+    idle_free_pages: u128,
     /// Bit `i` set: free page `i` has already been advised unused to the OS.
     scavenged_pages: u128,
     huge: bool,
@@ -132,35 +135,47 @@ enum SpanKind {
     Large,
 }
 
+/// Maximum bitmap words per span (`PAGE_SIZE / 16 / 64 == 8`, 512 slots).
+const MAX_SPAN_WORDS: usize = 8;
+
+/// Computes the 24-bit fixed-point reciprocal of `obj_size / 8` so slot index
+/// is `((addr - base) >> 3) * magic >> 24` without hardware division.
+#[inline]
+fn span_div_magic(obj_size: u32) -> u32 {
+    debug_assert!(obj_size >= 16 && obj_size.is_multiple_of(8));
+    let s = obj_size >> 3;
+    (1u32 << 24).div_ceil(s)
+}
+
 struct Span {
     kind: SpanKind,
     arena: u32,
     first_page: u32,
     n_pages: u32,
+    /// Start address of the span (`arena.base + first_page * PAGE_SIZE`).
+    base: usize,
     /// Slot size; for large objects the object size.
     obj_size: u32,
+    /// Fixed-point reciprocal for `locate()`, or 0 for large/free spans.
+    div_magic: u32,
     n_objs: u32,
     class: u8,
+    words: u8,
     scan: bool,
-    alloc: Vec<u64>,
-    mark: Vec<u64>,
+    alloc: [u64; MAX_SPAN_WORDS],
+    mark: [u64; MAX_SPAN_WORDS],
     /// Next slot to look at when allocating.
     cursor: u32,
     live: u32,
 }
 
 impl Span {
-    fn base(&self, arenas: &[Arena]) -> *mut u8 {
-        let arena = &arenas[self.arena as usize];
-        // SAFETY: the span lies inside its arena.
-        unsafe {
-            arena
-                .base
-                .as_ptr()
-                .add(self.first_page as usize * PAGE_SIZE)
-        }
+    #[inline(always)]
+    fn base_ptr(&self) -> *mut u8 {
+        self.base as *mut u8
     }
 
+    #[inline(always)]
     fn is_full(&self) -> bool {
         self.live == self.n_objs
     }
@@ -442,6 +457,30 @@ impl Heap {
         }
     }
 
+    /// Allocates an uninitialized leaf (noscan, non-finalized) object of `size`
+    /// bytes with its header initialized. The caller must initialize every byte
+    /// it reads after the header.
+    #[inline]
+    pub fn alloc_leaf_uninit(&mut self, ty: TypeId, size: usize, aux: u32) -> NonNull<ObjHeader> {
+        debug_assert!(size >= HEADER_SIZE);
+        debug_assert!(matches!(self.types[ty.0 as usize], Trace::Leaf));
+        debug_assert!(self.finalizers[ty.0 as usize].is_none());
+        let ptr = match class_of(size) {
+            Some(class) => self.alloc_small(class, false),
+            None => {
+                let (ptr, slot) = self.alloc_large(size, false);
+                self.stats.bytes_in_use += slot;
+                ptr
+            }
+        };
+        // SAFETY: `ptr` points to `slot >= size` writable bytes.
+        unsafe {
+            let header = ptr.as_ptr() as *mut ObjHeader;
+            header.write(ObjHeader { type_id: ty.0, aux });
+            NonNull::new_unchecked(header)
+        }
+    }
+
     fn alloc_small(&mut self, class: usize, scan: bool) -> NonNull<u8> {
         let size = CLASS_SIZES[class] as usize;
         let run = &mut self.runs[run_index(class, scan)];
@@ -482,13 +521,14 @@ impl Heap {
         }
     }
 
-    /// Claims the next consecutive free slots of a span (at most 64).
+    /// Claims the next consecutive free slots of a span (extending across
+    /// adjacent free bitmap words to amortize refill calls).
     fn take_run(&mut self, span_id: u32) -> Option<Run> {
         let span = &mut self.spans[span_id as usize];
         if span.is_full() {
             return None;
         }
-        let words = span.alloc.len();
+        let words = span.words as usize;
         let mut w = (span.cursor / 64) as usize;
         for _ in 0..=words {
             if w >= words {
@@ -499,17 +539,41 @@ impl Heap {
                 let bit = free.trailing_zeros();
                 let index = w as u32 * 64 + bit;
                 if index < span.n_objs {
-                    let count = ((free >> bit).trailing_ones()).min(span.n_objs - index);
+                    let mut count = ((free >> bit).trailing_ones()).min(span.n_objs - index);
                     let mask = if count == 64 {
                         u64::MAX
                     } else {
                         ((1u64 << count) - 1) << bit
                     };
                     span.alloc[w] |= mask;
+                    // Extend into following bitmap words when the run reached
+                    // bit 63 of word `w`.
+                    if bit + count == 64 {
+                        let mut nw = w + 1;
+                        while nw < words && index + count < span.n_objs {
+                            let rem = span.n_objs - (index + count);
+                            let nfree = !span.alloc[nw];
+                            let run_bits = nfree.trailing_ones().min(rem);
+                            if run_bits == 0 {
+                                break;
+                            }
+                            let nmask = if run_bits == 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << run_bits) - 1
+                            };
+                            span.alloc[nw] |= nmask;
+                            count += run_bits;
+                            if run_bits < 64 {
+                                break;
+                            }
+                            nw += 1;
+                        }
+                    }
                     span.live += count;
                     span.cursor = index + count;
                     let size = span.obj_size as usize;
-                    let base = span.base(&self.arenas) as usize;
+                    let base = span.base;
                     self.stats.bytes_in_use += count as usize * size;
                     let next = base + index as usize * size;
                     return Some(Run {
@@ -532,12 +596,15 @@ impl Heap {
             arena: 0,
             first_page: 0,
             n_pages: 0,
+            base: 0,
             obj_size: 0,
+            div_magic: 0,
             n_objs: 0,
             class: 0,
+            words: 0,
             scan: false,
-            alloc: Vec::new(),
-            mark: Vec::new(),
+            alloc: [0; MAX_SPAN_WORDS],
+            mark: [0; MAX_SPAN_WORDS],
             cursor: 0,
             live: 0,
         });
@@ -551,17 +618,23 @@ impl Heap {
         let (arena, first_page) = self.alloc_pages(n_pages);
         let id = self.new_span_slot();
         let words = (n_objs as usize).div_ceil(64);
+        debug_assert!(words <= MAX_SPAN_WORDS);
+        let base =
+            self.arenas[arena as usize].base.as_ptr() as usize + first_page as usize * PAGE_SIZE;
         self.spans[id as usize] = Span {
             kind: SpanKind::Small,
             arena,
             first_page,
             n_pages: n_pages as u32,
+            base,
             obj_size: obj_size as u32,
+            div_magic: span_div_magic(obj_size as u32),
             n_objs,
             class: class as u8,
+            words: words as u8,
             scan,
-            alloc: vec![0; words],
-            mark: vec![0; words],
+            alloc: [0; MAX_SPAN_WORDS],
+            mark: [0; MAX_SPAN_WORDS],
             cursor: 0,
             live: 0,
         };
@@ -577,22 +650,29 @@ impl Heap {
             (self.new_arena(PAGE_SIZE + n_pages * PAGE_SIZE, true), 1)
         };
         let id = self.new_span_slot();
+        let base =
+            self.arenas[arena as usize].base.as_ptr() as usize + first_page as usize * PAGE_SIZE;
+        let mut alloc = [0; MAX_SPAN_WORDS];
+        alloc[0] = 1;
         self.spans[id as usize] = Span {
             kind: SpanKind::Large,
             arena,
             first_page,
             n_pages: n_pages as u32,
+            base,
             obj_size: size as u32,
+            div_magic: 0,
             n_objs: 1,
             class: 0,
+            words: 1,
             scan,
-            alloc: vec![1],
-            mark: vec![0],
+            alloc,
+            mark: [0; MAX_SPAN_WORDS],
             cursor: 0,
             live: 1,
         };
         self.set_page_owner(arena, first_page, n_pages.min(PAGES_PER_ARENA - 1), id);
-        let p = self.spans[id as usize].base(&self.arenas);
+        let p = self.spans[id as usize].base_ptr();
         (NonNull::new(p).expect("arena memory"), n_pages * PAGE_SIZE)
     }
 
@@ -621,6 +701,7 @@ impl Heap {
                     let want = mask << start;
                     if arena.free_pages & want == want {
                         arena.free_pages &= !want;
+                        arena.idle_free_pages &= !want;
                         arena.scavenged_pages &= !want;
                         return (i as u32, start as u32);
                     }
@@ -663,6 +744,7 @@ impl Heap {
             base,
             layout,
             free_pages: if huge { 0 } else { !1u128 },
+            idle_free_pages: 0,
             scavenged_pages: 0,
             huge,
         });
@@ -671,18 +753,22 @@ impl Heap {
         self.arenas.len() as u32 - 1
     }
 
-    /// Finds the span and slot index of an object.
+    /// Finds the span and slot index of an object without division.
+    #[inline(always)]
     fn locate(&self, obj: NonNull<ObjHeader>) -> (u32, u32) {
         let addr = obj.as_ptr() as usize;
         let base = addr & !(ARENA_SIZE - 1);
-        let page = (addr - base) / PAGE_SIZE;
-        // SAFETY: every object lies in an arena whose first page holds a
-        // header. Objects of huge arenas start at page 1.
+        let page = (addr - base) >> 13; // PAGE_SIZE == 8192
+                                        // SAFETY: every object lies in an arena whose first page holds a
+                                        // header. Objects of huge arenas start at page 1.
         let span_id = unsafe { (*(base as *const ArenaHeader)).page_span[page] };
-        let span = &self.spans[span_id as usize];
-        let start = span.base(&self.arenas) as usize;
-        let index = if span.kind == SpanKind::Small {
-            ((addr - start) / span.obj_size as usize) as u32
+        // SAFETY: `span_id` came from a live object's arena page table.
+        let span = unsafe { self.spans.get_unchecked(span_id as usize) };
+        let index = if span.div_magic != 0 {
+            let delta8 = ((addr - span.base) >> 3) as u64;
+            let idx = ((delta8 * span.div_magic as u64) >> 24) as u32;
+            debug_assert_eq!(idx, ((addr - span.base) / span.obj_size as usize) as u32);
+            idx
         } else {
             0
         };
@@ -812,9 +898,12 @@ impl Heap {
         for current in self.current.iter_mut().flatten() {
             *current = NO_SPAN;
         }
-        self.unswept = (0..self.spans.len() as u32)
-            .filter(|&id| self.spans[id as usize].kind != SpanKind::Free)
-            .collect();
+        self.unswept.clear();
+        for (id, span) in self.spans.iter().enumerate() {
+            if span.kind != SpanKind::Free {
+                self.unswept.push(id as u32);
+            }
+        }
         let live = std::mem::take(&mut self.marked_bytes);
         self.stats.bytes_in_use = live;
         self.stats.collections += 1;
@@ -880,10 +969,13 @@ impl Heap {
         match span.kind {
             SpanKind::Free => {}
             SpanKind::Small => {
-                let base = span.base(&self.arenas);
+                let base = span.base_ptr();
                 let size = span.obj_size as usize;
+                let words = span.words as usize;
                 let mut live = 0;
-                for (w, (a, m)) in span.alloc.iter_mut().zip(span.mark.iter_mut()).enumerate() {
+                for w in 0..words {
+                    let a = &mut span.alloc[w];
+                    let m = &mut span.mark[w];
                     if cfg!(debug_assertions) {
                         // Poison freed slots so that use-after-free bugs
                         // fail fast in tests.
@@ -935,7 +1027,7 @@ impl Heap {
             }
         }
         if cfg!(debug_assertions) {
-            let base = span.base(&self.arenas);
+            let base = span.base_ptr();
             let len = (n * PAGE_SIZE).min(if span.kind == SpanKind::Large {
                 span.obj_size as usize
             } else {
@@ -945,8 +1037,10 @@ impl Heap {
             unsafe { std::ptr::write_bytes(base, 0xdd, len) };
         }
         span.kind = SpanKind::Free;
-        span.alloc = Vec::new();
-        span.mark = Vec::new();
+        span.div_magic = 0;
+        span.words = 0;
+        span.alloc = [0; MAX_SPAN_WORDS];
+        span.mark = [0; MAX_SPAN_WORDS];
         let a = &mut self.arenas[arena as usize];
         if a.huge {
             a.free_pages = !1u128;
@@ -1011,14 +1105,15 @@ impl Heap {
     }
 
     /// Advises the OS that large contiguous runs of free pages inside retained
-    /// arenas are currently unused (reduces RSS for long-running services
-    /// without unmapping virtual addresses).
+    /// arenas that remained unused across consecutive GC cycles are idle
+    /// (reduces RSS for long-running services without thrashing hot churn pages).
     fn scavenge_free_pages(&mut self) {
         for arena in &mut self.arenas {
             if arena.huge {
                 continue;
             }
-            let candidates = arena.free_pages & !arena.scavenged_pages;
+            let candidates = arena.free_pages & arena.idle_free_pages & !arena.scavenged_pages;
+            arena.idle_free_pages = arena.free_pages;
             if candidates == 0 {
                 continue;
             }
@@ -1089,6 +1184,7 @@ pub struct Marker<'a> {
 
 impl Marker<'_> {
     /// Marks a raw reference; values below [`MIN_ADDRESS`] are ignored.
+    #[inline(always)]
     pub fn mark(&mut self, raw: u64) {
         if raw >= MIN_ADDRESS {
             // SAFETY: not null.
@@ -1096,19 +1192,26 @@ impl Marker<'_> {
         }
     }
 
+    #[inline(always)]
     fn mark_ptr(&mut self, obj: NonNull<ObjHeader>) {
         let (span_id, index) = self.heap.locate(obj);
-        let span = &mut self.heap.spans[span_id as usize];
-        let (w, b) = ((index / 64) as usize, index % 64);
-        if span.mark[w] & (1 << b) != 0 {
+        // SAFETY: `span_id` and `index` come from `locate` on a live object.
+        let span = unsafe { self.heap.spans.get_unchecked_mut(span_id as usize) };
+        let w = (index >> 6) as usize;
+        let bit = 1u64 << (index & 63);
+        let word = unsafe { span.mark.get_unchecked_mut(w) };
+        if *word & bit != 0 {
             return;
         }
-        span.mark[w] |= 1 << b;
-        self.heap.marked_bytes += match span.kind {
-            SpanKind::Large => span.n_pages as usize * PAGE_SIZE,
-            _ => span.obj_size as usize,
+        *word |= bit;
+        let bytes = if span.kind == SpanKind::Small {
+            span.obj_size as usize
+        } else {
+            span.n_pages as usize * PAGE_SIZE
         };
-        if span.scan {
+        let scan = span.scan;
+        self.heap.marked_bytes += bytes;
+        if scan {
             self.heap.mark_stack.push(obj);
         }
     }
@@ -1187,44 +1290,83 @@ impl Marker<'_> {
         ((end - start_idx) / SLOTS_PER_WORK).max(1)
     }
 
+    #[inline]
     fn scan(&mut self, obj: NonNull<ObjHeader>, chunked: bool) -> usize {
         // SAFETY: `obj` is a live object of this heap.
         let header = unsafe { *obj.as_ptr() };
         let base = obj.as_ptr() as *const u8;
-        match &self.heap.types[header.type_id as usize] {
+        // SAFETY: `type_id` was registered with this heap.
+        match unsafe { self.heap.types.get_unchecked(header.type_id as usize) } {
             Trace::Leaf => 1,
             Trace::Fields(offsets) => {
-                // Use raw pointer + length rather than holding `&[u32]` across
-                // `&mut self` calls to `self.mark` (Stacked Borrows soundness).
-                let ptr = offsets.as_ptr();
-                let len = offsets.len();
-                for i in 0..len {
-                    // SAFETY: `self.heap.types` entries are immutable once
-                    // registered, and `i < len`.
-                    let off = unsafe { ptr.add(i).read() };
-                    // SAFETY: the type says a pointer lives here.
-                    let v = unsafe { (base.add(off as usize) as *const u64).read() };
-                    self.mark(v);
+                // Fast paths for 1- and 2-field objects (boxes, cons, binary tree nodes, arrays).
+                match offsets.len() {
+                    2 => {
+                        let o0 = offsets[0] as usize;
+                        let o1 = offsets[1] as usize;
+                        let v0 = unsafe { (base.add(o0) as *const u64).read() };
+                        let v1 = unsafe { (base.add(o1) as *const u64).read() };
+                        self.mark(v0);
+                        self.mark(v1);
+                        1
+                    }
+                    1 => {
+                        let o0 = offsets[0] as usize;
+                        let v0 = unsafe { (base.add(o0) as *const u64).read() };
+                        self.mark(v0);
+                        1
+                    }
+                    len => {
+                        // Use raw pointer + length rather than holding `&[u32]` across
+                        // `&mut self` calls to `self.mark` (Stacked Borrows soundness).
+                        let ptr = offsets.as_ptr();
+                        for i in 0..len {
+                            // SAFETY: `self.heap.types` entries are immutable once
+                            // registered, and `i < len`.
+                            let off = unsafe { ptr.add(i).read() };
+                            // SAFETY: the type says a pointer lives here.
+                            let v = unsafe { (base.add(off as usize) as *const u64).read() };
+                            self.mark(v);
+                        }
+                        1 + len / SLOTS_PER_WORK
+                    }
                 }
-                1 + len / SLOTS_PER_WORK
             }
             Trace::Slots { .. } | Trace::CompressedSlots { .. } => {
                 self.scan_array_chunk(obj, 0, chunked)
             }
             Trace::CompressedFields(offsets) => {
                 let anchor = base as u64;
-                let ptr = offsets.as_ptr();
-                let len = offsets.len();
-                for i in 0..len {
-                    // SAFETY: `self.heap.types` entries are immutable once
-                    // registered, and `i < len`.
-                    let off = unsafe { ptr.add(i).read() };
-                    // SAFETY: the type says a 32-bit compressed pointer lives
-                    // here.
-                    let c = unsafe { (base.add(off as usize) as *const u32).read() };
-                    self.mark(decompress_ptr(anchor, c));
+                match offsets.len() {
+                    2 => {
+                        let o0 = offsets[0] as usize;
+                        let o1 = offsets[1] as usize;
+                        let c0 = unsafe { (base.add(o0) as *const u32).read() };
+                        let c1 = unsafe { (base.add(o1) as *const u32).read() };
+                        self.mark(decompress_ptr(anchor, c0));
+                        self.mark(decompress_ptr(anchor, c1));
+                        1
+                    }
+                    1 => {
+                        let o0 = offsets[0] as usize;
+                        let c0 = unsafe { (base.add(o0) as *const u32).read() };
+                        self.mark(decompress_ptr(anchor, c0));
+                        1
+                    }
+                    len => {
+                        let ptr = offsets.as_ptr();
+                        for i in 0..len {
+                            // SAFETY: `self.heap.types` entries are immutable once
+                            // registered, and `i < len`.
+                            let off = unsafe { ptr.add(i).read() };
+                            // SAFETY: the type says a 32-bit compressed pointer lives
+                            // here.
+                            let c = unsafe { (base.add(off as usize) as *const u32).read() };
+                            self.mark(decompress_ptr(anchor, c));
+                        }
+                        1 + len / SLOTS_PER_WORK
+                    }
                 }
-                1 + len / SLOTS_PER_WORK
             }
         }
     }

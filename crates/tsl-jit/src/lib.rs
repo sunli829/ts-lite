@@ -59,6 +59,18 @@ pub(crate) struct Helpers {
     pub classes: Vec<(u32, bool)>,
     /// The program's checked cast targets.
     pub casts: Vec<mir::CastTarget>,
+    /// Dispatch table dimensions (compile-time constants of `prog`).
+    pub n_classes: u32,
+    pub vt_stride: u32,
+    pub n_ifaces: u32,
+    pub it_stride: u32,
+    /// Whether function `i` is a leaf function that can never fail (set
+    /// `VmCtx::pending`).
+    pub no_fail: Vec<bool>,
+    /// Signature code of each MIR function (matches [`sig_code`]).
+    pub func_sigs: Vec<u32>,
+    /// For interface methods with 1..=4 implementing classes: `(class, func)`.
+    pub iface_targets: HashMap<(u32, u32), Vec<(u32, u32)>>,
 }
 
 extern "C" fn rt_pow(a: f64, b: f64) -> f64 {
@@ -289,6 +301,50 @@ impl Jit {
                 .declare_function(name, Linkage::Import, &sig)
                 .map_err(|e| JitError(format!("declaring {name}: {e}")))
         };
+        let n_classes = prog.classes.len() as u32;
+        let vt_stride = prog
+            .classes
+            .iter()
+            .map(|c| c.vtable.len())
+            .max()
+            .unwrap_or(0)
+            .max(1) as u32;
+        let n_ifaces = prog.n_ifaces;
+        let it_stride = prog
+            .itables
+            .iter()
+            .map(|t| t.methods.len())
+            .max()
+            .unwrap_or(0)
+            .max(1) as u32;
+        let no_fail: Vec<bool> = prog
+            .funcs
+            .iter()
+            .map(|f| !limits && translate::is_no_fail(f))
+            .collect();
+        let func_sigs: Vec<u32> = prog
+            .funcs
+            .iter()
+            .map(|f| {
+                let params: Vec<types::Type> = f
+                    .params
+                    .iter()
+                    .map(|p| clif_ty(f.vars[p.0 as usize]))
+                    .collect();
+                sig_code(&params, f.ret.map(clif_ty))
+            })
+            .collect();
+        let mut iface_targets: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
+        for t in &prog.itables {
+            for (m, &fid) in t.methods.iter().enumerate() {
+                iface_targets
+                    .entry((t.iface, m as u32))
+                    .or_default()
+                    .push((t.class, fid.0));
+            }
+        }
+        iface_targets.retain(|_, v| !v.is_empty() && v.len() <= 4);
+
         let mut helpers = Helpers {
             pow: helper("tsl_pow", &[types::F64, types::F64], types::F64)?,
             fmod: helper("tsl_fmod", &[types::F64, types::F64], types::F64)?,
@@ -304,6 +360,13 @@ impl Jit {
                 .map(|c| (c.size, !c.ptr_offsets.is_empty()))
                 .collect(),
             casts: prog.casts.clone(),
+            n_classes,
+            vt_stride,
+            n_ifaces,
+            it_stride,
+            no_fail,
+            func_sigs,
+            iface_targets,
         };
         // Generated code calls each helper through a stub that records its
         // frame pointer in `VmCtx::exit_fp`, so that the runtime can find
@@ -320,7 +383,7 @@ impl Jit {
             let id = module
                 .declare_function(h.symbol(), Linkage::Import, &sig)
                 .map_err(|e| JitError(format!("declaring {}: {e}", h.symbol())))?;
-            if matches!(h, Helper::StrCmp | Helper::Math) {
+            if matches!(h, Helper::StrCmp | Helper::HashStr | Helper::Math) {
                 // Helpers without the context: they neither fail nor
                 // allocate.
                 helpers.rt.push(id);
@@ -389,8 +452,16 @@ impl Jit {
                 continue;
             }
             for inst in insts(&self.prog.funcs[i]) {
-                if let Inst::Call { func, .. } = inst {
-                    stack.push(func.0);
+                match inst {
+                    Inst::Call { func, .. } => stack.push(func.0),
+                    Inst::CallIface { iface, method, .. } => {
+                        if let Some(targets) = self.helpers.iface_targets.get(&(*iface, *method)) {
+                            for &(_, fid) in targets {
+                                stack.push(fid);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }

@@ -270,6 +270,8 @@ helpers! {
     StrToF64 = "tsl_str_to_f64"(Ptr) -> F64;
     /// Comparison by code units: -1, 0 or 1. Does not take the context.
     StrCmp = "tsl_str_cmp"(Ptr, Ptr) -> I32;
+    /// Non-negative 31-bit hash of a string. Does not take the context.
+    HashStr = "tsl_hash_str"(Ptr) -> I32;
     /// `s.charCodeAt(index)`: `(ctx, s, index) -> unit or NaN`; never
     /// fails, allocates only to flatten (never collects).
     StrCodeUnit = "tsl_str_code_unit"(Ptr, Ptr, F64) -> F64;

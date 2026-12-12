@@ -123,15 +123,31 @@ fn trim_range(u: Units<'_>, start: bool, end: bool) -> (usize, usize) {
     (a, b)
 }
 
-/// The ASCII text after leading white space, up to the first other unit
-/// (what `parseInt` / `parseFloat` read).
-fn numeric_prefix(u: Units<'_>) -> String {
+/// Runs `f` on the ASCII text after leading white space, up to the first
+/// non-ASCII unit (zero allocation for one-byte strings).
+#[inline]
+fn with_numeric_prefix<R>(u: Units<'_>, f: impl FnOnce(&str) -> R) -> R {
+    if let Units::One(b) = u {
+        let mut a = 0;
+        let len = b.len();
+        while a < len && is_space(b[a] as u16) {
+            a += 1;
+        }
+        let mut end = a;
+        while end < len && b[end] < 0x80 {
+            end += 1;
+        }
+        // SAFETY: all bytes in `b[a..end]` are `< 0x80` (valid UTF-8).
+        return f(unsafe { std::str::from_utf8_unchecked(&b[a..end]) });
+    }
     let (a, b) = trim_range(u, true, false);
-    u.slice(a, b)
+    let s: String = u
+        .slice(a, b)
         .iter()
         .take_while(|&c| c < 0x80)
         .map(|c| c as u8 as char)
-        .collect()
+        .collect();
+    f(&s)
 }
 
 /// `toUpperCase` / `toLowerCase`: full Unicode case mapping; unpaired
@@ -637,8 +653,10 @@ impl Heap {
                     let text = to_fixed(f(a[0]), d as usize);
                     self.alloc_str(text)
                 }
-                I::ParseInt => ret_f(parse_int(&numeric_prefix(self.units(a[0])), f(a[1]))),
-                I::ParseFloat => ret_f(parse_float(&numeric_prefix(self.units(a[0])))),
+                I::ParseInt => ret_f(with_numeric_prefix(self.units(a[0]), |s| {
+                    parse_int(s, f(a[1]))
+                })),
+                I::ParseFloat => ret_f(with_numeric_prefix(self.units(a[0]), parse_float)),
                 I::HashNum => hash_num(f(a[0])),
                 I::HashStr => mix(self.units(a[0]).hash()),
                 I::HashRef => mix(a[0]),
@@ -666,6 +684,9 @@ impl Heap {
                 }
                 I::RegexCompile => ret_f(self.regex_compile(a[0], a[1])?),
                 I::RegexExec => self.regex_exec(f(a[0]), a[1], f(a[2]))?,
+                I::RegexExecParts => {
+                    self.regex_exec_parts(f(a[0]), a[1], f(a[2]), a[3] != 0, a[4])?
+                }
                 I::RegexNames => self.regex_names(f(a[0]))?,
                 I::RegexReplace => self.regex_replace(f(a[0]), a[1], a[2], f(a[3]))?,
                 I::ArrayExtra => self.array_extra(a[0]),

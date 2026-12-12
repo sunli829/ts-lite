@@ -225,10 +225,10 @@ export function count(): i32 {
             "expected compressed-ptrs tree live bytes < 170_000, got {live}"
         );
     } else {
-        // 8191 nodes * 32 B = 262_112 B (+ runtime single-char strings).
+        // 8191 nodes * 24 B = 196_584 B (+ runtime single-char strings).
         assert!(
-            live >= 262_112,
-            "expected uncompressed tree live bytes >= 262_112, got {live}"
+            live >= 196_584,
+            "expected uncompressed tree live bytes >= 196_584, got {live}"
         );
     }
 }

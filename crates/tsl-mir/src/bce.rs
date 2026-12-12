@@ -307,6 +307,18 @@ impl Facts {
                     self.cmps.insert(dst, (op, ty, lhs, rhs));
                 }
             }
+            Inst::ArrayGet {
+                dst, array, index, ..
+            } => {
+                // If `ArrayGet` succeeds, `0 <= index < array.length` is proven
+                // for subsequent accesses unless `dst` overwrites `array` or `index`.
+                self.kill_var(dst);
+                if dst != array && dst != index {
+                    self.non_neg.insert(index);
+                    self.lt_len.insert((index, array));
+                    self.le_len.insert((index, array));
+                }
+            }
             Inst::ArraySet { .. } => {
                 if !assumed_in_bounds_sets.contains(&(bi, ii)) {
                     self.invalidate_lengths();
@@ -699,12 +711,29 @@ mod tests {
     fn keeps_checks_when_loop_mutates_length() {
         let mut f = make_loop_func(true);
         eliminate_in_func(&mut f);
+        // `ArrayPush` invalidates length across loop iterations, so the first
+        // `ArrayGet` must remain checked; the immediately following `ArraySet`
+        // at the same index is dominated by that check.
         assert!(matches!(
             f.blocks[2].insts[0],
             Inst::ArrayGet { checked: true, .. }
         ));
         assert!(matches!(
             f.blocks[2].insts[1],
+            Inst::ArraySet { checked: false, .. }
+        ));
+        // If `ArrayPush` happens between `ArrayGet` and `ArraySet`, the set
+        // must also stay checked.
+        let mut f2 = make_loop_func(true);
+        let push = f2.blocks[2].insts.remove(2);
+        f2.blocks[2].insts.insert(1, push);
+        eliminate_in_func(&mut f2);
+        assert!(matches!(
+            f2.blocks[2].insts[0],
+            Inst::ArrayGet { checked: true, .. }
+        ));
+        assert!(matches!(
+            f2.blocks[2].insts[2],
             Inst::ArraySet { checked: true, .. }
         ));
     }

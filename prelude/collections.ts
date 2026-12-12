@@ -19,24 +19,6 @@ function __sameKey<K>(a: K, b: K): boolean {
   return a === b || (a !== a && b !== b);
 }
 
-class __HashIndex {
-  /** Entry index per slot; -1: empty. Deleted entries keep their slot. */
-  slots: i32[] = [];
-  mask: i32 = -1;
-  constructor() {}
-  reset(capacity: i32): void {
-    let n: i32 = 8;
-    while (n < capacity * 2) {
-      n *= 2;
-    }
-    this.slots = [];
-    for (let i: i32 = 0; i < n; i++) {
-      this.slots.push(-1);
-    }
-    this.mask = n - 1;
-  }
-}
-
 /**
  * An insertion-ordered collection of key-value pairs supporting arbitrary key
  * types compared with SameValueZero equality.
@@ -56,7 +38,9 @@ class Map<K, V> {
   private vs: V[] = [];
   private live: boolean[] = [];
   private count: i32 = 0;
-  private index: __HashIndex = new __HashIndex();
+  /** Entry index per slot; -1: empty, -2: deleted tombstone. */
+  private slots: i32[] = [];
+  private mask: i32 = -1;
   /**
    * Creates a new `Map`, optionally populated from an initial array of
    * `[key, value]` entries.
@@ -64,12 +48,24 @@ class Map<K, V> {
    * @param entries - Optional initial `[key, value]` tuples inserted in order.
    */
   constructor(entries?: [K, V][]) {
-    this.index.reset(8);
+    this.resetSlots(8);
     if (entries !== undefined) {
       for (const e of entries) {
         this.set(e[0], e[1]);
       }
     }
+  }
+  private resetSlots(capacity: i32): void {
+    let n: i32 = 8;
+    while (n < capacity * 2) {
+      n *= 2;
+    }
+    const slots: i32[] = [];
+    for (let i: i32 = 0; i < n; i++) {
+      slots.push(-1);
+    }
+    this.slots = slots;
+    this.mask = n - 1;
   }
   /**
    * The number of key-value entries currently in the map.
@@ -80,44 +76,49 @@ class Map<K, V> {
     return this.count;
   }
   private find(k: K): i32 {
-    const slots = this.index.slots;
-    const mask = this.index.mask;
+    const slots = this.slots;
+    const mask = this.mask;
+    const ks = this.ks;
     let h = __hash(k) & mask;
     while (true) {
       const e = slots[h];
-      if (e < 0) {
+      if (e === -1) {
         return -1;
       }
-      if (this.live[e] && __sameKey(this.ks[e], k)) {
+      if (e >= 0 && __sameKey(ks[e], k)) {
         return e;
       }
       h = (h + 1) & mask;
     }
   }
   private insertSlot(k: K, e: i32): void {
-    const mask = this.index.mask;
+    const slots = this.slots;
+    const mask = this.mask;
     let h = __hash(k) & mask;
-    while (this.index.slots[h] >= 0) {
+    while (slots[h] >= 0) {
       h = (h + 1) & mask;
     }
-    this.index.slots[h] = e;
+    slots[h] = e;
   }
   /** Drops deleted entries and rebuilds the table. */
   private rebuild(): void {
+    const oldKs = this.ks;
+    const oldVs = this.vs;
+    const oldLive = this.live;
     const ks: K[] = [];
     const vs: V[] = [];
     const live: boolean[] = [];
-    for (let i: i32 = 0; i < this.ks.length; i++) {
-      if (this.live[i]) {
-        ks.push(this.ks[i]);
-        vs.push(this.vs[i]);
+    for (let i: i32 = 0; i < oldKs.length; i++) {
+      if (oldLive[i]) {
+        ks.push(oldKs[i]);
+        vs.push(oldVs[i]);
         live.push(true);
       }
     }
     this.ks = ks;
     this.vs = vs;
     this.live = live;
-    this.index.reset(ks.length + 1);
+    this.resetSlots(ks.length + 1);
     for (let i: i32 = 0; i < ks.length; i++) {
       this.insertSlot(ks[i], i);
     }
@@ -130,19 +131,42 @@ class Map<K, V> {
    * @returns This `Map` instance for method chaining.
    */
   set(k: K, v: V): Map<K, V> {
-    const e = this.find(k);
-    if (e >= 0) {
-      this.vs[e] = v;
-      return this;
+    const slots = this.slots;
+    const mask = this.mask;
+    const ks = this.ks;
+    let h = __hash(k) & mask;
+    let firstDel: i32 = -1;
+    while (true) {
+      const e = slots[h];
+      if (e === -1) {
+        break;
+      }
+      if (e >= 0) {
+        if (__sameKey(ks[e], k)) {
+          this.vs[e] = v;
+          return this;
+        }
+      } else if (firstDel < 0) {
+        firstDel = h;
+      }
+      h = (h + 1) & mask;
     }
     // Keep the table at most half full (deleted entries included).
-    if ((this.ks.length + 1) * 2 > this.index.slots.length) {
+    if ((ks.length + 1) * 2 > slots.length) {
       this.rebuild();
+      const idx = this.ks.length;
+      this.ks.push(k);
+      this.vs.push(v);
+      this.live.push(true);
+      this.insertSlot(k, idx);
+      this.count++;
+      return this;
     }
-    this.ks.push(k);
+    const idx = ks.length;
+    ks.push(k);
     this.vs.push(v);
     this.live.push(true);
-    this.insertSlot(k, this.ks.length - 1);
+    slots[firstDel >= 0 ? firstDel : h] = idx;
     this.count++;
     return this;
   }
@@ -173,13 +197,23 @@ class Map<K, V> {
    * @returns `true` if the key existed and was removed; `false` otherwise.
    */
   delete(k: K): boolean {
-    const e = this.find(k);
-    if (e < 0) {
-      return false;
+    const slots = this.slots;
+    const mask = this.mask;
+    const ks = this.ks;
+    let h = __hash(k) & mask;
+    while (true) {
+      const e = slots[h];
+      if (e === -1) {
+        return false;
+      }
+      if (e >= 0 && __sameKey(ks[e], k)) {
+        slots[h] = -2;
+        this.live[e] = false;
+        this.count--;
+        return true;
+      }
+      h = (h + 1) & mask;
     }
-    this.live[e] = false;
-    this.count--;
-    return true;
   }
   /** Removes all entries from the map. */
   clear(): void {
@@ -187,7 +221,7 @@ class Map<K, V> {
     this.vs = [];
     this.live = [];
     this.count = 0;
-    this.index.reset(8);
+    this.resetSlots(8);
   }
   /**
    * Invokes `f` once for each entry in the map in insertion order.

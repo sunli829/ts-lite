@@ -13,11 +13,17 @@
  */
 
 /** Callbacks of settled promises waiting to run (the microtask queue). */
-let __microtasks: (() => void)[] = [];
-let __microtaskNext: i32 = 0;
+let __microtasks: ((() => void) | null)[] = [];
+let __microtaskHead: i32 = 0;
+let __microtaskTail: i32 = 0;
 
 function __queueMicrotask(f: () => void): void {
-  __microtasks.push(f);
+  if (__microtaskTail < __microtasks.length) {
+    __microtasks[__microtaskTail] = f;
+  } else {
+    __microtasks.push(f);
+  }
+  __microtaskTail++;
 }
 
 /**
@@ -26,13 +32,19 @@ function __queueMicrotask(f: () => void): void {
  * `Vm::run_microtasks` after calling into TypeScript.
  */
 export function __runMicrotasks(): void {
-  while (__microtaskNext < __microtasks.length) {
-    const f = __microtasks[__microtaskNext];
-    __microtaskNext++;
+  while (__microtaskHead < __microtaskTail) {
+    const f = __microtasks[__microtaskHead]!;
+    __microtasks[__microtaskHead] = null;
+    __microtaskHead++;
+    if (__microtaskHead === __microtaskTail) {
+      __microtaskHead = 0;
+      __microtaskTail = 0;
+      if (__microtasks.length > 256) {
+        __microtasks = [];
+      }
+    }
     f();
   }
-  __microtasks = [];
-  __microtaskNext = 0;
 }
 
 /**
@@ -58,7 +70,8 @@ class Promise<T> {
   /** The fulfilled value once settled (uninitialized while pending or rejected). */
   value!: T;
   private reason: Error | null = null;
-  private reactions: (() => void)[] = [];
+  private reaction1: (() => void) | null = null;
+  private reactions: (() => void)[] | null = null;
   /**
    * Creates a new `Promise`.
    *
@@ -110,10 +123,18 @@ class Promise<T> {
     this.settle();
   }
   private settle(): void {
-    for (const r of this.reactions) {
-      __queueMicrotask(r);
+    const r1 = this.reaction1;
+    if (r1 !== null) {
+      this.reaction1 = null;
+      __queueMicrotask(r1);
     }
-    this.reactions = [];
+    const rs = this.reactions;
+    if (rs !== null) {
+      this.reactions = null;
+      for (const r of rs) {
+        __queueMicrotask(r);
+      }
+    }
   }
   /**
    * Registers a callback to be queued as a microtask once the promise settles.
@@ -123,7 +144,13 @@ class Promise<T> {
    */
   onSettled(f: () => void): void {
     if (this.state === 0) {
-      this.reactions.push(f);
+      if (this.reaction1 === null) {
+        this.reaction1 = f;
+      } else if (this.reactions === null) {
+        this.reactions = [f];
+      } else {
+        this.reactions.push(f);
+      }
     } else {
       __queueMicrotask(f);
     }

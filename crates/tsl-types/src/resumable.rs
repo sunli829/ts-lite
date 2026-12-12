@@ -79,6 +79,10 @@ pub(crate) struct Glue {
     pub fail: Option<(LocalId, hir::Expr)>,
     /// Generator: `#g`, the parameter of the step function.
     pub gen: Option<LocalId>,
+    /// Async / AsyncGen: `#self`, the step closure itself (mapped to `LocalId(0)`).
+    pub self_local: Option<LocalId>,
+    /// Async: `#p`, the returned promise (for zero-await fast path).
+    pub promise: Option<LocalId>,
     /// Generator: checks emitted right after every `yield` resume for
     /// `gen.return(v)` and `gen.throw(e)`.
     pub gen_resume: Option<GenResume>,
@@ -953,6 +957,8 @@ fn expr_decls(e: &hir::Expr, out: &mut HashSet<LocalId>) {
 enum Home {
     /// A local of the step function.
     Local(LocalId),
+    /// Captured by value (read-only in step; no heap box).
+    Val(u32),
     /// Captured box `index`.
     Box(u32),
     /// The box held by captured box `index` (see [`Place::CaptureCell`]).
@@ -971,6 +977,7 @@ impl Remap {
             Place::Local(l) => {
                 *p = match self.homes[l] {
                     Home::Local(n) => Place::Local(n),
+                    Home::Val(i) => Place::Capture(i),
                     Home::Box(i) => Place::CaptureBox(i),
                     Home::Cell(i) => Place::CaptureCell(i),
                 }
@@ -989,6 +996,7 @@ impl Remap {
             ExprKind::BoxOf(l) => {
                 x.kind = match self.homes[l] {
                     Home::Local(n) => ExprKind::BoxOf(n),
+                    Home::Val(_) => unreachable!("read-only capture cannot be boxed"),
                     Home::Box(i) => ExprKind::CaptureBoxOf(i),
                     Home::Cell(i) => ExprKind::CaptureCellOf(i),
                 }
@@ -1011,6 +1019,7 @@ impl Remap {
         match s {
             Stmt::Let { local, init } => match self.homes[local] {
                 Home::Local(n) => *local = n,
+                Home::Val(_) => unreachable!("read-only capture cannot be declared in step"),
                 Home::Cell(index) => {
                     let init = std::mem::replace(
                         init,
@@ -1047,7 +1056,7 @@ impl Remap {
                 ..
             } => match self.homes[p] {
                 Home::Local(n) => *p = n,
-                Home::Box(_) | Home::Cell(_) => {
+                Home::Val(_) | Home::Box(_) | Home::Cell(_) => {
                     unreachable!("catch parameters are made step locals")
                 }
             },
@@ -1120,6 +1129,198 @@ fn fresh_catch_params_expr(
     }
 }
 
+/// Locals written (or boxed for an inner closure) inside `s`.
+fn writes(s: &Stmt, out: &mut HashSet<LocalId>) {
+    match s {
+        Stmt::Let { local, .. } => {
+            out.insert(*local);
+        }
+        Stmt::Try {
+            catch: Some((Some(p), _)),
+            ..
+        } => {
+            out.insert(*p);
+        }
+        _ => {}
+    }
+    let (stmts, exprs) = crate::hirwalk::stmt_parts(s);
+    for x in exprs {
+        expr_writes(x, out);
+    }
+    for st in stmts {
+        writes(st, out);
+    }
+}
+
+fn expr_writes(e: &hir::Expr, out: &mut HashSet<LocalId>) {
+    for s in crate::hirwalk::seq_stmts(e) {
+        writes(s, out);
+    }
+    for c in crate::hirwalk::children(e) {
+        expr_writes(c, out);
+    }
+    match &e.kind {
+        ExprKind::Assign {
+            place: Place::Local(l),
+            ..
+        }
+        | ExprKind::CompoundAssign {
+            place: Place::Local(l),
+            ..
+        }
+        | ExprKind::Update {
+            place: Place::Local(l),
+            ..
+        }
+        | ExprKind::BoxOf(l) => {
+            out.insert(*l);
+        }
+        _ => {}
+    }
+}
+
+fn stmt_has_finally(s: &Stmt) -> bool {
+    if matches!(
+        s,
+        Stmt::Try {
+            finally: Some(_),
+            ..
+        }
+    ) {
+        return true;
+    }
+    let (stmts, exprs) = crate::hirwalk::stmt_parts(s);
+    stmts.iter().any(|st| stmt_has_finally(st)) || exprs.iter().any(|e| expr_has_finally(e))
+}
+
+fn expr_has_finally(e: &hir::Expr) -> bool {
+    crate::hirwalk::seq_stmts(e).iter().any(stmt_has_finally)
+        || crate::hirwalk::children(e)
+            .into_iter()
+            .any(expr_has_finally)
+}
+
+fn rewrite_sync_returns(
+    stmts: Vec<Stmt>,
+    fulfill: &(Option<LocalId>, hir::Expr),
+    p_local: LocalId,
+    ret_ty: Ty,
+    span: Span,
+) -> Vec<Stmt> {
+    stmts
+        .into_iter()
+        .map(|s| rewrite_sync_return(s, fulfill, p_local, ret_ty, span))
+        .collect()
+}
+
+fn fulfill_and_return(
+    value: Option<hir::Expr>,
+    fulfill: &(Option<LocalId>, hir::Expr),
+    p_local: LocalId,
+    ret_ty: Ty,
+    span: Span,
+) -> Stmt {
+    let mut out = Vec::new();
+    match (fulfill, value) {
+        ((Some(rv), template), Some(v)) => out.push(Stmt::Expr(subst(template.clone(), *rv, &v))),
+        ((None, template), v) => {
+            if let Some(v) = v {
+                out.push(Stmt::Expr(v));
+            }
+            out.push(Stmt::Expr(template.clone()));
+        }
+        ((Some(_), _), None) => {}
+    }
+    out.push(Stmt::Return(Some(load(p_local, ret_ty, span))));
+    Stmt::Block(out)
+}
+
+fn rewrite_sync_return(
+    s: Stmt,
+    fulfill: &(Option<LocalId>, hir::Expr),
+    p_local: LocalId,
+    ret_ty: Ty,
+    span: Span,
+) -> Stmt {
+    match s {
+        Stmt::Return(v) => fulfill_and_return(v, fulfill, p_local, ret_ty, span),
+        Stmt::Block(b) => Stmt::Block(rewrite_sync_returns(b, fulfill, p_local, ret_ty, span)),
+        Stmt::If { cond, then, else_ } => Stmt::If {
+            cond,
+            then: rewrite_sync_returns(then, fulfill, p_local, ret_ty, span),
+            else_: rewrite_sync_returns(else_, fulfill, p_local, ret_ty, span),
+        },
+        Stmt::Loop {
+            label,
+            pre_cond,
+            body,
+            update,
+            post_cond,
+        } => Stmt::Loop {
+            label,
+            pre_cond,
+            body: rewrite_sync_returns(body, fulfill, p_local, ret_ty, span),
+            update,
+            post_cond,
+        },
+        Stmt::Labeled { label, body } => Stmt::Labeled {
+            label,
+            body: rewrite_sync_returns(body, fulfill, p_local, ret_ty, span),
+        },
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+        } => Stmt::Try {
+            body: rewrite_sync_returns(body, fulfill, p_local, ret_ty, span),
+            catch: catch.map(|(p, b)| (p, rewrite_sync_returns(b, fulfill, p_local, ret_ty, span))),
+            finally: finally.map(|b| rewrite_sync_returns(b, fulfill, p_local, ret_ty, span)),
+        },
+        other => other,
+    }
+}
+
+/// Fast path for `async` functions without any `await` or `finally`: fulfills
+/// or rejects `#p` synchronously without allocating boxes or a step closure.
+pub(crate) fn try_lower_sync_async(f: &mut hir::Function, glue: &Glue) -> bool {
+    if glue.mode != Mode::Async {
+        return false;
+    }
+    let (Some(p_local), Some(fulfill), Some((x, fail))) = (glue.promise, &glue.fulfill, &glue.fail)
+    else {
+        return false;
+    };
+    if f.body.iter().any(stmt_suspends) || f.body.iter().any(stmt_has_finally) {
+        return false;
+    }
+    let span = glue.span;
+    let ret = f.ret;
+    let failed = locals_push(&mut f.locals, "#x", glue.error_ty);
+    let body = std::mem::take(&mut f.body);
+    let mut try_body = rewrite_sync_returns(body, fulfill, p_local, ret, span);
+    try_body.push(fulfill_and_return(None, fulfill, p_local, ret, span));
+    let fail_expr = subst(fail.clone(), *x, &load(failed, glue.error_ty, span));
+    let mut outer_body = vec![Stmt::Let {
+        local: p_local,
+        init: crate::zero_value(ret, span),
+    }];
+    outer_body.extend(glue.prologue.iter().cloned());
+    outer_body.push(Stmt::Try {
+        body: try_body,
+        catch: Some((
+            Some(failed),
+            vec![
+                Stmt::Expr(fail_expr),
+                Stmt::Return(Some(load(p_local, ret, span))),
+            ],
+        )),
+        finally: None,
+    });
+    outer_body.push(Stmt::Return(Some(load(p_local, ret, span))));
+    f.body = outer_body;
+    true
+}
+
 /// Splits the checked function `f` into the outer function and the step
 /// closure `step_id` (see the module documentation).
 pub(crate) fn lower(
@@ -1158,8 +1359,10 @@ pub(crate) fn lower(
     // Which locals are used in several states (or by the outer function).
     let mut seen: HashMap<LocalId, usize> = HashMap::new();
     let mut captured: HashSet<LocalId> = f.params.iter().copied().collect();
-    for l in [glue.state, glue.handler, glue.error] {
-        captured.insert(l);
+    captured.insert(glue.state);
+    if uses_try {
+        captured.insert(glue.handler);
+        captured.insert(glue.error);
     }
     let mut outer_uses = HashSet::new();
     for s in glue.prologue.iter().chain(&glue.epilogue) {
@@ -1185,6 +1388,25 @@ pub(crate) fn lower(
     if let Some(g) = glue.gen {
         captured.remove(&g);
     }
+    if let Some(self_local) = glue.self_local {
+        captured.remove(&self_local);
+    }
+    // Parameters that are never used inside the step function do not need to be
+    // captured at all.
+    let mut step_used = HashSet::new();
+    for body in &states {
+        for s in body {
+            uses(s, &mut step_used);
+        }
+    }
+    if let Some((_, ref fail_expr)) = glue.fail {
+        expr_uses(fail_expr, &mut step_used);
+    }
+    for &p in &f.params {
+        if !step_used.contains(&p) && !outer_uses.contains(&p) {
+            captured.remove(&p);
+        }
+    }
     for body in states.iter_mut() {
         for s in body.iter_mut() {
             fresh_catch_params(s, &captured, &mut locals, span);
@@ -1200,6 +1422,9 @@ pub(crate) fn lower(
     }];
     let mut step_params = vec![LocalId(0)];
     let mut homes: HashMap<LocalId, Home> = HashMap::new();
+    if let Some(self_local) = glue.self_local {
+        homes.insert(self_local, Home::Local(LocalId(0)));
+    }
     if let Some(g) = glue.gen {
         step_locals.push(locals[g.0 as usize].clone());
         homes.insert(g, Home::Local(LocalId(1)));
@@ -1215,35 +1440,9 @@ pub(crate) fn lower(
             decls(s, &mut declared);
         }
     }
-    let params: HashSet<LocalId> = f.params.iter().copied().collect();
-    let cells: HashSet<LocalId> = boxes
-        .iter()
-        .copied()
-        .filter(|l| locals[l.0 as usize].boxed && declared.contains(l) && !params.contains(l))
-        .collect();
-    for (i, &l) in boxes.iter().enumerate() {
-        let home = if cells.contains(&l) {
-            Home::Cell(i as u32)
-        } else {
-            Home::Box(i as u32)
-        };
-        homes.insert(l, home);
-    }
-    for (i, l) in locals.iter().enumerate() {
-        let id = LocalId(i as u32);
-        if homes.contains_key(&id) {
-            continue;
-        }
-        step_locals.push(l.clone());
-        homes.insert(id, Home::Local(LocalId(step_locals.len() as u32 - 1)));
-    }
-    let own_captures = f.captures.clone().unwrap_or_default();
-    let remap = Remap {
-        homes,
-        capture_base: boxes.len() as u32,
-    };
 
-    // The dispatch loop.
+    // The dispatch loop (built before deciding read-only captures so `writes`
+    // sees every write in the step function).
     let ret_false = match glue.mode {
         Mode::Gen => Stmt::Return(Some(mk(
             ExprKind::Const(Const::Bool(false)),
@@ -1318,6 +1517,47 @@ pub(crate) fn lower(
             Stmt::Return(None),
         ];
     }
+
+    let mut written = HashSet::new();
+    for s in &body {
+        writes(s, &mut written);
+    }
+
+    let params: HashSet<LocalId> = f.params.iter().copied().collect();
+    let cells: HashSet<LocalId> = boxes
+        .iter()
+        .copied()
+        .filter(|l| locals[l.0 as usize].boxed && declared.contains(l) && !params.contains(l))
+        .collect();
+    let by_value: HashSet<LocalId> = boxes
+        .iter()
+        .copied()
+        .filter(|l| !cells.contains(l) && !written.contains(l) && !locals[l.0 as usize].boxed)
+        .collect();
+    for (i, &l) in boxes.iter().enumerate() {
+        let home = if cells.contains(&l) {
+            Home::Cell(i as u32)
+        } else if by_value.contains(&l) {
+            Home::Val(i as u32)
+        } else {
+            Home::Box(i as u32)
+        };
+        homes.insert(l, home);
+    }
+    for (i, l) in locals.iter().enumerate() {
+        let id = LocalId(i as u32);
+        if homes.contains_key(&id) {
+            continue;
+        }
+        step_locals.push(l.clone());
+        homes.insert(id, Home::Local(LocalId(step_locals.len() as u32 - 1)));
+    }
+    let own_captures = f.captures.clone().unwrap_or_default();
+    let remap = Remap {
+        homes,
+        capture_base: boxes.len() as u32,
+    };
+
     for s in body.iter_mut() {
         remap.stmt(s);
     }
@@ -1327,7 +1567,7 @@ pub(crate) fn lower(
         .iter()
         .map(|l| hir::Capture {
             ty: locals[l.0 as usize].ty,
-            boxed: true,
+            boxed: !by_value.contains(l),
         })
         .collect();
     let mut values: Vec<hir::Expr> = boxes
@@ -1335,6 +1575,8 @@ pub(crate) fn lower(
         .map(|&l| {
             let kind = if cells.contains(&l) {
                 ExprKind::NewCell(l)
+            } else if by_value.contains(&l) {
+                ExprKind::Load(Place::Local(l))
             } else {
                 ExprKind::BoxOf(l)
             };
@@ -1365,7 +1607,9 @@ pub(crate) fn lower(
     // The outer function: boxes for the captured variables, then the glue.
     let mut outer_body = Vec::new();
     for &l in &boxes {
-        locals[l.0 as usize].boxed = true;
+        if !by_value.contains(&l) {
+            locals[l.0 as usize].boxed = true;
+        }
         if params.contains(&l) {
             continue;
         }

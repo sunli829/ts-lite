@@ -164,6 +164,12 @@ impl Checker<'_> {
                 vec![Ty::F64, Ty::Str, Ty::F64],
                 Ty::array(Ty::F64),
             ),
+            IntrinsicFn::RegexExecParts => (
+                "__regexExecParts",
+                I::RegexExecParts,
+                vec![Ty::F64, Ty::Str, Ty::F64, Ty::Bool, Ty::array(Ty::I32)],
+                Ty::union([Ty::array(Ty::union([Ty::Str, Ty::Undefined])), Ty::Null]),
+            ),
             IntrinsicFn::RegexNames => (
                 "__regexNames",
                 I::RegexNames,

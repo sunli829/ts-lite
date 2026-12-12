@@ -624,6 +624,7 @@ pub enum Intrinsic {
     /// replaced text.
     RegexCompile,
     RegexExec,
+    RegexExecParts,
     RegexNames,
     RegexReplace,
     /// The extra reference of an array (`RegExpMatchArray` details) and
@@ -663,6 +664,7 @@ impl Intrinsic {
                 | AnyKeys
                 | Inspect
                 | RegexExec
+                | RegexExecParts
                 | RegexNames
                 | RegexReplace
                 | ArrayExtra
@@ -670,7 +672,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 48] = {
+    pub const ALL: [Intrinsic; 49] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -717,6 +719,7 @@ impl Intrinsic {
             Inspect,
             RegexCompile,
             RegexExec,
+            RegexExecParts,
             RegexNames,
             RegexReplace,
             ArrayExtra,

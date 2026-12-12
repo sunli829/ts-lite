@@ -52,6 +52,7 @@ pub(crate) enum IntrinsicFn {
     PerfNow,
     RegexCompile,
     RegexExec,
+    RegexExecParts,
     RegexNames,
     RegexReplace,
     ToExecArray,
@@ -69,6 +70,7 @@ impl IntrinsicFn {
             "__perfNow" => Some(Self::PerfNow),
             "__regexCompile" => Some(Self::RegexCompile),
             "__regexExec" => Some(Self::RegexExec),
+            "__regexExecParts" => Some(Self::RegexExecParts),
             "__regexNames" => Some(Self::RegexNames),
             "__regexReplace" => Some(Self::RegexReplace),
             "__toExecArray" => Some(Self::ToExecArray),
@@ -483,6 +485,7 @@ impl Checker<'_> {
             }
             IntrinsicFn::RegexCompile
             | IntrinsicFn::RegexExec
+            | IntrinsicFn::RegexExecParts
             | IntrinsicFn::RegexNames
             | IntrinsicFn::RegexReplace
             | IntrinsicFn::ToExecArray

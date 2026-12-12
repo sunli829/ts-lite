@@ -10,8 +10,9 @@ use std::collections::HashMap;
 
 use crate::{
     array::{array_set, ElemLayout, PRIM_REF},
+    regex_fast::{is_ascii_fast, FastRegex, MAX_SLOTS},
     string::{StrBuilder, Units, MAX_LENGTH},
-    Heap, Raw, RuntimeError,
+    Heap, Raw, RuntimeError, NULL, UNDEFINED,
 };
 
 /// The compiled regular expressions of a heap.
@@ -26,6 +27,7 @@ pub(crate) struct Regexes {
 
 struct Compiled {
     re: regress::Regex,
+    fast: Option<FastRegex>,
     /// Matching by code point (`u` / `v`) rather than by code unit.
     unicode: bool,
     /// The name of each capture group (`None` if unnamed), group 1 first.
@@ -128,10 +130,19 @@ impl Heap {
                     "Invalid regular expression: /{source_text}/{flags_text}: {e}"
                 ))
             })?;
+        let unicode = engine_flags.unicode || engine_flags.unicode_sets;
+        let fast = FastRegex::compile(
+            &source_text,
+            engine_flags.icase,
+            engine_flags.multiline,
+            engine_flags.dot_all,
+            unicode,
+        );
         let h = self.regexes.compiled.len() as u32;
         self.regexes.compiled.push(Compiled {
             re,
-            unicode: engine_flags.unicode || engine_flags.unicode_sets,
+            fast,
+            unicode,
             names: group_names(&points),
         });
         self.regexes.index.insert(key, h);
@@ -205,13 +216,37 @@ impl Heap {
         } else {
             start as usize
         };
+        let layout = ElemLayout {
+            size: 8,
+            is_ref: false,
+            prim: 0,
+        };
+        if let Units::One(b) = t {
+            if is_ascii_fast(b) {
+                let re = self.compiled(handle)?;
+                if let Some(ref fast) = re.fast {
+                    let mut slots = [usize::MAX; MAX_SLOTS];
+                    if !fast.find_into(b, start, false, &mut slots) {
+                        return Ok(self.alloc_array(layout, 0));
+                    }
+                    let n = fast.slots;
+                    let arr = self.alloc_array(layout, n as u32);
+                    for (i, &v) in slots[..n].iter().enumerate() {
+                        let f = if v == usize::MAX { -1.0f64 } else { v as f64 };
+                        // SAFETY: `arr` was just allocated with `n` elements.
+                        unsafe { array_set(arr, i as i64, f.to_bits()) };
+                    }
+                    return Ok(arr);
+                }
+            }
+        }
         let ascii = match t {
             Units::One(b) => {
                 let pauses = self.gc.stats().pauses;
                 match self.regexes.ascii {
                     Some((r, n, p, a)) if r == text && n == b.len() && p == pauses => a,
                     _ => {
-                        let a = b.is_ascii();
+                        let a = is_ascii_fast(b);
                         self.regexes.ascii = Some((text, b.len(), pauses, a));
                         a
                     }
@@ -228,15 +263,113 @@ impl Heap {
                 None => [-1.0, -1.0],
             })
             .collect();
-        let layout = ElemLayout {
-            size: 8,
-            is_ref: false,
-            prim: 0,
-        };
         let arr = self.alloc_array(layout, flat.len() as u32);
         for (i, x) in flat.iter().enumerate() {
             // SAFETY: `arr` was just allocated with this many elements.
             unsafe { array_set(arr, i as i64, x.to_bits()) };
+        }
+        Ok(arr)
+    }
+
+    /// `RegexExecParts(handle, text, start, sticky, outSpan)`: fused match
+    /// execution that returns `(string | undefined)[] | null` directly and
+    /// writes `[matchStart, matchEnd]` into `outSpan` (`i32[]`). Returns `NULL`
+    /// with zero GC allocations when there is no match.
+    pub(crate) fn regex_exec_parts(
+        &mut self,
+        handle: f64,
+        text: Raw,
+        start: f64,
+        sticky: bool,
+        out_span: Raw,
+    ) -> Result<Raw, RuntimeError> {
+        // SAFETY: string argument of an intrinsic.
+        let t = unsafe { self.units(text) };
+        let start = if start.is_nan() || start < 0.0 {
+            0
+        } else {
+            start as usize
+        };
+        // Fast zero-alloc ASCII path.
+        if let Units::One(b) = t {
+            if is_ascii_fast(b) {
+                let re = self.compiled(handle)?;
+                if let Some(ref fast) = re.fast {
+                    let mut slots = [usize::MAX; MAX_SLOTS];
+                    if !fast.find_into(b, start, sticky, &mut slots) {
+                        return Ok(NULL);
+                    }
+                    let n_groups = fast.slots / 2;
+                    // SAFETY: `out_span` is a live `i32[]` passed from prelude.
+                    unsafe {
+                        array_set(out_span, 0, slots[0] as u32 as Raw);
+                        array_set(out_span, 1, slots[1] as u32 as Raw);
+                    }
+                    let layout = ElemLayout {
+                        size: 8,
+                        is_ref: true,
+                        prim: PRIM_REF,
+                    };
+                    let arr = self.alloc_array(layout, n_groups as u32);
+                    let total_len = b.len();
+                    let b_ptr = b.as_ptr();
+                    for g in 0..n_groups {
+                        let s = slots[g * 2];
+                        let e = slots[g * 2 + 1];
+                        let val = if s == usize::MAX {
+                            UNDEFINED
+                        } else if s == 0 && e == total_len {
+                            text
+                        } else {
+                            let piece_len = e - s;
+                            if piece_len < crate::string::MIN_SLICE_LENGTH {
+                                // SAFETY: `text` is a live one-byte sequential string and
+                                // `s <= e <= total_len`; no GC runs inside this intrinsic.
+                                let slice =
+                                    unsafe { std::slice::from_raw_parts(b_ptr.add(s), piece_len) };
+                                self.alloc_units(Units::One(slice))
+                            } else {
+                                // SAFETY: `text` is live and `s <= e <= total_len`.
+                                unsafe { self.substring(text, s, e) }
+                            }
+                        };
+                        // SAFETY: `arr` was just allocated with `n_groups` slots.
+                        unsafe { self.array_set_shaded(arr, g as i64, val) };
+                    }
+                    return Ok(arr);
+                }
+            }
+        }
+        // Fallback to `regress`.
+        let ascii = match t {
+            Units::One(b) => is_ascii_fast(b),
+            Units::Two(_) => false,
+        };
+        let Some(groups) = Self::find(self.compiled(handle)?, t, start, ascii) else {
+            return Ok(NULL);
+        };
+        let (ms, me) = groups[0].expect("whole match");
+        if sticky && ms != start {
+            return Ok(NULL);
+        }
+        // SAFETY: `out_span` is a live `i32[]`.
+        unsafe {
+            array_set(out_span, 0, ms as u32 as Raw);
+            array_set(out_span, 1, me as u32 as Raw);
+        }
+        let layout = ElemLayout {
+            size: 8,
+            is_ref: true,
+            prim: PRIM_REF,
+        };
+        let arr = self.alloc_array(layout, groups.len() as u32);
+        for (g, span) in groups.iter().enumerate() {
+            let val = match *span {
+                Some((s, e)) => unsafe { self.substring(text, s, e) },
+                None => UNDEFINED,
+            };
+            // SAFETY: `arr` was just allocated with `groups.len()` slots.
+            unsafe { self.array_set_shaded(arr, g as i64, val) };
         }
         Ok(arr)
     }

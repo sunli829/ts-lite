@@ -79,6 +79,8 @@ struct ArrayObj {
     extra: u64,
 }
 
+const _: () = assert!(std::mem::offset_of!(ArrayObj, extra) == 24);
+
 fn obj(arr: Raw) -> *mut ArrayObj {
     arr as *mut ArrayObj
 }

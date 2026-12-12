@@ -13,6 +13,7 @@ use std::fmt;
 
 mod dict;
 mod dynobj;
+mod regex_fast;
 pub use array::{
     array_get, array_get_unchecked, array_len, array_pop, array_prim, array_set, ElemLayout,
     PRIM_REF,
@@ -297,6 +298,8 @@ impl Heap {
         let prim_tys: [tsl_gc::TypeId; 6] =
             std::array::from_fn(|_| gc.register_type(tsl_gc::Trace::Leaf));
         debug_assert!((0..6).all(|i| prim_tys[i].0 == prim_tys[0].0 + i as u32));
+        assert_eq!(leaf_box_ty.0 + 2, prim_tys[0].0);
+        assert_eq!(ref_box_ty.0 + 1, prim_tys[0].0);
         let host_ty = gc.register_finalized_type(tsl_gc::Trace::Leaf, finalize_host);
         let dyn_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
         let dict_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 16, 24].into_boxed_slice()));

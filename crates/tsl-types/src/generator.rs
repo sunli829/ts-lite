@@ -48,6 +48,8 @@ pub(crate) struct Resumable {
     pub error_ty: Ty,
     /// `#g` (`Generator` or `AsyncGenerator`), if any.
     pub gen: Option<LocalId>,
+    /// `#self` (the step closure of an async function / async generator), if any.
+    pub self_local: Option<LocalId>,
     /// In a generator / async generator: the type of values it yields.
     pub yield_ty: Ty,
     /// In a generator / async generator: the type of values passed to
@@ -246,19 +248,19 @@ impl Checker<'_> {
         let state = self.hidden(ctx, "#s", Ty::I32);
         let handler = self.hidden(ctx, "#h", Ty::I32);
         let error = self.hidden(ctx, "#err", error_ty);
-        let gen = match mode {
+        let (gen, self_local) = match mode {
             Mode::Gen => {
                 ctx.yield_ty = Some(yield_ty);
-                Some(self.hidden(ctx, GEN, gen_ty))
+                (Some(self.hidden(ctx, GEN, gen_ty)), None)
             }
             Mode::Async => {
-                self.hidden(ctx, SELF, Ty::func(Vec::new(), Ty::Void));
-                None
+                let s = self.hidden(ctx, SELF, Ty::func(Vec::new(), Ty::Void));
+                (None, Some(s))
             }
             Mode::AsyncGen => {
                 ctx.yield_ty = Some(yield_ty);
-                self.hidden(ctx, SELF, Ty::func(Vec::new(), Ty::Void));
-                Some(self.hidden(ctx, GEN, gen_ty))
+                let s = self.hidden(ctx, SELF, Ty::func(Vec::new(), Ty::Void));
+                (Some(self.hidden(ctx, GEN, gen_ty)), Some(s))
             }
         };
         ctx.resumable = Some(Resumable {
@@ -268,6 +270,7 @@ impl Checker<'_> {
             error,
             error_ty,
             gen,
+            self_local,
             yield_ty,
             next_ty,
         });
@@ -291,7 +294,8 @@ impl Checker<'_> {
         let t = ast::TypeExpr::Internal(ret_ty.to_raw(), span);
         let mut prologue = Vec::new();
         let mut epilogue = Vec::new();
-        let (mut fulfill, mut fail, mut gen, mut gen_resume) = (None, None, None, None);
+        let (mut fulfill, mut fail, mut gen, mut gen_resume, mut promise_local) =
+            (None, None, None, None, None);
         let before = self.diags.len();
         let (step_ty, step_var) = match r.mode {
             // Top-level `await`: the rest of the module runs when the
@@ -302,24 +306,17 @@ impl Checker<'_> {
                 let start = e(
                     ast::ExprKind::Call {
                         optional: false,
-                        callee: Box::new(name_expr(SELF, span)),
+                        callee: Box::new(name_expr(STEP, span)),
                         type_args: Vec::new(),
                         args: Vec::new(),
                     },
                     span,
                 );
-                self.check_stmts(
-                    ctx,
-                    &[
-                        assign(name_expr(SELF, span), name_expr(STEP, span), span),
-                        expr_stmt(start),
-                    ],
-                    &mut epilogue,
-                );
+                self.check_stmts(ctx, &[expr_stmt(start)], &mut epilogue);
                 (step_ty, step_var)
             }
             Mode::Async => {
-                self.hidden(ctx, PROMISE, ret);
+                promise_local = Some(self.hidden(ctx, PROMISE, ret));
                 let promise = name_expr(PROMISE, span);
                 let new = e(
                     ast::ExprKind::New {
@@ -353,20 +350,13 @@ impl Checker<'_> {
                 let start = e(
                     ast::ExprKind::Call {
                         optional: false,
-                        callee: Box::new(name_expr(SELF, span)),
+                        callee: Box::new(name_expr(STEP, span)),
                         type_args: Vec::new(),
                         args: Vec::new(),
                     },
                     span,
                 );
-                self.check_stmts(
-                    ctx,
-                    &[
-                        assign(name_expr(SELF, span), name_expr(STEP, span), span),
-                        expr_stmt(start),
-                    ],
-                    &mut epilogue,
-                );
+                self.check_stmts(ctx, &[expr_stmt(start)], &mut epilogue);
                 let p = self.check_expr(ctx, &promise, None);
                 epilogue.push(hir::Stmt::Return(Some(p)));
                 (step_ty, step_var)
@@ -547,15 +537,8 @@ impl Checker<'_> {
                 ));
                 let step_ty = Ty::func(Vec::new(), Ty::Void);
                 let step_var = self.hidden(ctx, STEP, step_ty);
-                let init = call(&g_expr, "__init", vec![name_expr(SELF, span)], span);
-                self.check_stmts(
-                    ctx,
-                    &[
-                        assign(name_expr(SELF, span), name_expr(STEP, span), span),
-                        expr_stmt(init),
-                    ],
-                    &mut epilogue,
-                );
+                let init = call(&g_expr, "__init", vec![name_expr(STEP, span)], span);
+                self.check_stmts(ctx, &[expr_stmt(init)], &mut epilogue);
                 let g = self.check_expr(ctx, &g_expr, None);
                 epilogue.push(hir::Stmt::Return(Some(g)));
                 (step_ty, step_var)
@@ -574,6 +557,8 @@ impl Checker<'_> {
             fulfill,
             fail,
             gen,
+            self_local: r.self_local,
+            promise: promise_local,
             gen_resume,
             prologue,
             epilogue,
@@ -582,6 +567,9 @@ impl Checker<'_> {
             dispatch: self.new_label(),
         };
         f.locals = std::mem::take(&mut ctx.locals);
+        if crate::resumable::try_lower_sync_async(&mut f, &glue) {
+            return Some(f);
+        }
         let step_id = FuncId(self.funcs.len() as u32);
         let (outer, step) = crate::resumable::lower(f, &glue, step_id);
         self.funcs.push(FuncInfo {
