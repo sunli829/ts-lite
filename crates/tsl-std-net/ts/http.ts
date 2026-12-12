@@ -1,78 +1,172 @@
+import * as _net from "host:tsl_std_net";
 import { EventEmitter } from "node:events";
 import { Buffer } from "node:buffer";
 import { URL } from "node:url";
-import { Socket, Server as NetServer, AddressInfo, createServer as createNetServer, connect } from "node:net";
+import { AddressInfo } from "node:net";
 
 export const METHODS: string[] = [
+  "ACL",
+  "BIND",
+  "CHECKOUT",
+  "CONNECT",
+  "COPY",
   "DELETE",
   "GET",
   "HEAD",
+  "LINK",
+  "LOCK",
+  "M-SEARCH",
+  "MERGE",
+  "MKACTIVITY",
+  "MKCALENDAR",
+  "MKCOL",
+  "MOVE",
+  "NOTIFY",
   "OPTIONS",
   "PATCH",
   "POST",
+  "PROPFIND",
+  "PROPPATCH",
+  "PURGE",
   "PUT",
+  "REBIND",
+  "REPORT",
+  "SEARCH",
+  "SOURCE",
+  "SUBSCRIBE",
   "TRACE",
+  "UNBIND",
+  "UNLINK",
+  "UNLOCK",
+  "UNSUBSCRIBE",
 ];
 
 export const STATUS_CODES: Record<string, string> = {
   "100": "Continue",
   "101": "Switching Protocols",
+  "102": "Processing",
+  "103": "Early Hints",
   "200": "OK",
   "201": "Created",
   "202": "Accepted",
+  "203": "Non-Authoritative Information",
   "204": "No Content",
+  "205": "Reset Content",
   "206": "Partial Content",
+  "300": "Multiple Choices",
   "301": "Moved Permanently",
   "302": "Found",
+  "303": "See Other",
   "304": "Not Modified",
   "307": "Temporary Redirect",
   "308": "Permanent Redirect",
   "400": "Bad Request",
   "401": "Unauthorized",
+  "402": "Payment Required",
   "403": "Forbidden",
   "404": "Not Found",
   "405": "Method Not Allowed",
+  "406": "Not Acceptable",
   "408": "Request Timeout",
   "409": "Conflict",
+  "410": "Gone",
+  "411": "Length Required",
+  "412": "Precondition Failed",
   "413": "Payload Too Large",
+  "414": "URI Too Long",
   "415": "Unsupported Media Type",
+  "416": "Range Not Satisfiable",
+  "418": "I'm a Teapot",
   "422": "Unprocessable Entity",
+  "426": "Upgrade Required",
   "429": "Too Many Requests",
   "500": "Internal Server Error",
   "501": "Not Implemented",
   "502": "Bad Gateway",
   "503": "Service Unavailable",
   "504": "Gateway Timeout",
+  "505": "HTTP Version Not Supported",
 };
 
-function statusText(code: number): string {
-  const s = STATUS_CODES[String(Math.trunc(code))];
-  return s !== undefined ? s : "OK";
+export function _unpackMetaAndBody(packed: u8[]): { meta: any; body: Buffer } {
+  const metaLen =
+    i32(f64(packed[0])) |
+    (i32(f64(packed[1])) << 8) |
+    (i32(f64(packed[2])) << 16) |
+    (i32(f64(packed[3])) << 24);
+  const metaBytes: u8[] = [];
+  for (let i: i32 = 0; i < metaLen; i++) {
+    metaBytes.push(packed[4 + i]);
+  }
+  const bodyBytes: u8[] = [];
+  for (let i: i32 = 4 + metaLen; i < packed.length; i++) {
+    bodyBytes.push(packed[i]);
+  }
+  const metaText = new Buffer(metaBytes).toString("utf8");
+  return { meta: JSON.parse(metaText), body: new Buffer(bodyBytes) };
 }
 
-function decodeChunked(raw: Buffer): Buffer {
-  const parts: Buffer[] = [];
-  let pos = 0;
-  while (pos < raw.length) {
-    const crlf = raw.indexOf("\r\n", pos);
-    if (crlf === -1) break;
-    const sizeHex = raw.toString("utf8", pos, crlf).split(";")[0].trim();
-    const size = parseInt(sizeHex, 16);
-    if (Number.isNaN(size) || size === 0) break;
-    const start = crlf + 2;
-    parts.push(raw.subarray(start, start + size));
-    pos = start + size + 2;
+export function _headersArrayToRecord(pairs: any): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (pairs === undefined || pairs === null) return out;
+  const n: number = pairs.length;
+  for (let i = 0; i < n; i++) {
+    const pair: any = pairs[i];
+    const k = String(pair[0]).toLowerCase();
+    const v = String(pair[1]);
+    if (out[k] !== undefined) {
+      out[k] = out[k] + ", " + v;
+    } else {
+      out[k] = v;
+    }
   }
-  return Buffer.concat(parts);
+  return out;
 }
+
+export function _pemToString(val: any): string {
+  if (val === undefined || val === null) return "";
+  if (val instanceof Buffer) return val.toString("utf8");
+  return String(val);
+}
+
+export function _recordToHeadersJson(hdrs: Record<string, string>): string {
+  const ks = Object.keys(hdrs);
+  const pairs: string[][] = [];
+  for (let i = 0; i < ks.length; i++) {
+    const v = hdrs[ks[i]];
+    if (v !== undefined) {
+      pairs.push([ks[i], v]);
+    }
+  }
+  return JSON.stringify(pairs);
+}
+
+export class Agent {
+  keepAlive: boolean;
+  maxSockets: number;
+
+  constructor(options?: any) {
+    this.keepAlive = options !== undefined && options !== null && options.keepAlive === true;
+    this.maxSockets =
+      options !== undefined && options !== null && options.maxSockets !== undefined
+        ? Number(options.maxSockets)
+        : 256;
+  }
+
+  destroy(): void {}
+}
+
+export const globalAgent: Agent = new Agent({ keepAlive: true });
 
 export class IncomingMessage extends EventEmitter {
   method: string = "";
   url: string = "";
   httpVersion: string = "1.1";
   headers: Record<string, string> = {};
+  rawHeaders: string[] = [];
   statusCode: number = 0;
   statusMessage: string = "";
+  complete: boolean = false;
   _encoding: string | null = null;
   _body: Buffer = Buffer.alloc(0);
   _delivered: boolean = false;
@@ -92,6 +186,7 @@ export class IncomingMessage extends EventEmitter {
         const chunk: any = enc !== null ? this._body.toString(enc) : this._body;
         this.emit("data", chunk);
       }
+      this.complete = true;
       this.emit("end");
     });
   }
@@ -102,22 +197,29 @@ export class ServerResponse extends EventEmitter {
   statusMessage: string = "";
   headersSent: boolean = false;
   writableEnded: boolean = false;
-  _socket: Socket;
+  _reqId: i32;
   _headers: Record<string, string> = {};
-  _chunks: Buffer[] = [];
 
-  constructor(socket: Socket) {
+  constructor(reqId: i32) {
     super();
-    this._socket = socket;
+    this._reqId = reqId;
   }
 
-  setHeader(name: string, value: string | number): ServerResponse {
+  setHeader(name: string, value: any): ServerResponse {
     this._headers[name.toLowerCase()] = String(value);
     return this;
   }
 
   getHeader(name: string): string | undefined {
     return this._headers[name.toLowerCase()];
+  }
+
+  getHeaderNames(): string[] {
+    return Object.keys(this._headers);
+  }
+
+  getHeaders(): Record<string, string> {
+    return this._headers;
   }
 
   hasHeader(name: string): boolean {
@@ -153,133 +255,88 @@ export class ServerResponse extends EventEmitter {
     return this;
   }
 
-  write(chunk: string | Buffer, encoding?: string): boolean {
-    const buf =
+  _flushHeaders(): void {
+    if (this.headersSent) return;
+    this.headersSent = true;
+    _net.httpRespondHead(
+      this._reqId,
+      i32(this.statusCode),
+      _recordToHeadersJson(this._headers)
+    );
+  }
+
+  write(chunk: any, encoding?: string): boolean {
+    if (this.writableEnded) return false;
+    this._flushHeaders();
+    const bytes =
       chunk instanceof Buffer
-        ? chunk
-        : Buffer.from(chunk, encoding !== undefined ? encoding : "utf8");
-    this._chunks.push(buf);
+        ? chunk._bytes
+        : Buffer.from(String(chunk), encoding !== undefined ? encoding : "utf8")._bytes;
+    _net.httpRespondChunk(this._reqId, bytes);
     return true;
   }
 
-  end(chunk?: string | Buffer, encoding?: string): ServerResponse {
+  end(chunk?: any, encoding?: string, cb?: any): ServerResponse {
     if (this.writableEnded) return this;
-    if (chunk !== undefined) {
-      this.write(chunk, encoding);
+    if (typeof chunk === "function") {
+      cb = chunk;
+      chunk = undefined;
+    } else if (typeof encoding === "function") {
+      cb = encoding;
+      encoding = undefined;
     }
+    this._flushHeaders();
     this.writableEnded = true;
-    const body = Buffer.concat(this._chunks);
-    const reason =
-      this.statusMessage !== "" ? this.statusMessage : statusText(this.statusCode);
-    if (!this.hasHeader("content-length")) {
-      this.setHeader("content-length", body.length);
+    let finalBytes: u8[] = [];
+    if (chunk !== undefined && chunk !== null) {
+      finalBytes =
+        chunk instanceof Buffer
+          ? chunk._bytes
+          : Buffer.from(String(chunk), encoding !== undefined ? encoding : "utf8")._bytes;
     }
-    if (!this.hasHeader("connection")) {
-      this.setHeader("connection", "close");
+    _net.httpRespondEnd(this._reqId, finalBytes);
+    this.emit("finish");
+    if (typeof cb === "function") {
+      cb();
     }
-    let head = `HTTP/1.1 ${this.statusCode} ${reason}\r\n`;
-    const ks = Object.keys(this._headers);
-    for (let i = 0; i < ks.length; i++) {
-      const k = ks[i];
-      head += `${k}: ${this._headers[k]}\r\n`;
-    }
-    head += "\r\n";
-    this.headersSent = true;
-    const payload = Buffer.concat([Buffer.from(head, "utf8"), body]);
-    this._socket.end(payload, () => {
-      this._socket.destroy();
-      this.emit("finish");
-    });
     return this;
   }
 }
 
 export class Server extends EventEmitter {
-  _netServer: NetServer;
+  _id: i32 = -1;
+  _closed: boolean = false;
+  _mode: string;
+  _cert: string;
+  _key: string;
+  listening: boolean = false;
 
-  constructor(requestListener?: (req: IncomingMessage, res: ServerResponse) => void) {
+  constructor(
+    optionsOrListener?: any,
+    maybeListener?: (req: IncomingMessage, res: ServerResponse) => void,
+    mode?: string
+  ) {
     super();
-    if (requestListener !== undefined) {
-      this.on("request", requestListener);
+    this._mode = mode !== undefined ? mode : "http1";
+    this._cert = "";
+    this._key = "";
+    if (typeof optionsOrListener === "function") {
+      this.on("request", optionsOrListener);
+    } else if (optionsOrListener !== undefined && optionsOrListener !== null) {
+      if (optionsOrListener.cert !== undefined) {
+        this._cert = _pemToString(optionsOrListener.cert);
+      }
+      if (optionsOrListener.key !== undefined) {
+        this._key = _pemToString(optionsOrListener.key);
+      }
+      if (maybeListener !== undefined) {
+        this.on("request", maybeListener);
+      }
     }
-    this._netServer = createNetServer((socket: Socket) => {
-      this._handleConnection(socket);
-    });
-    this._netServer.allowHalfOpen = true;
-    this._netServer.on("error", (err: any) => this.emit("error", err));
-    this._netServer.on("close", () => this.emit("close"));
-  }
-
-  _handleConnection(socket: Socket): void {
-    let raw = Buffer.alloc(0);
-    let handled = false;
-
-    const tryParse = (eof: boolean): void => {
-      if (handled) return;
-      const sep = raw.indexOf("\r\n\r\n");
-      if (sep === -1) return;
-      const headText = raw.toString("utf8", 0, sep);
-      const lines = headText.split("\r\n");
-      if (lines.length === 0) return;
-      const reqLine = lines[0].split(" ");
-      const method = reqLine[0] !== undefined ? reqLine[0] : "GET";
-      const url = reqLine[1] !== undefined ? reqLine[1] : "/";
-      const ver =
-        reqLine[2] !== undefined && reqLine[2].startsWith("HTTP/")
-          ? reqLine[2].slice(5)
-          : "1.1";
-      const headers: Record<string, string> = {};
-      for (let i = 1; i < lines.length; i++) {
-        const colon = lines[i].indexOf(":");
-        if (colon > 0) {
-          const k = lines[i].slice(0, colon).trim().toLowerCase();
-          const v = lines[i].slice(colon + 1).trim();
-          headers[k] = v;
-        }
-      }
-      const bodyStart = sep + 4;
-      const clStr = headers["content-length"];
-      const contentLen = clStr !== undefined ? Number(clStr) : 0;
-      const te = headers["transfer-encoding"];
-      const isChunked = te !== undefined && te.toLowerCase().includes("chunked");
-
-      if (!eof) {
-        if (isChunked) {
-          if (raw.indexOf("0\r\n\r\n", bodyStart) === -1) return;
-        } else if (raw.length - bodyStart < contentLen) {
-          return;
-        }
-      }
-
-      handled = true;
-      let body = raw.subarray(bodyStart);
-      if (isChunked) {
-        body = decodeChunked(body);
-      } else if (contentLen > 0 && body.length > contentLen) {
-        body = body.subarray(0, contentLen);
-      }
-
-      const req = new IncomingMessage();
-      req.method = method;
-      req.url = url;
-      req.httpVersion = ver;
-      req.headers = headers;
-      const res = new ServerResponse(socket);
-      this.emit("request", req, res);
-      req._deliver(body);
-    };
-
-    socket.on("data", (chunk: any) => {
-      const b = chunk instanceof Buffer ? chunk : Buffer.from(String(chunk), "utf8");
-      raw = Buffer.concat([raw, b]);
-      tryParse(false);
-    });
-    socket.on("end", () => {
-      tryParse(true);
-    });
   }
 
   listen(port?: number, hostOrCb?: any, maybeCb?: any): Server {
+    const p = port !== undefined ? Math.trunc(port) : 0;
     let host = "127.0.0.1";
     let cb: any = null;
     if (typeof hostOrCb === "string") {
@@ -291,51 +348,122 @@ export class Server extends EventEmitter {
     if (cb !== null) {
       this.once("listening", cb);
     }
-    this._netServer.listen(port, host, () => {
+    this._id = _net.httpServerListen(host, i32(p), this._mode, this._cert, this._key);
+    this.listening = true;
+    this._closed = false;
+    Promise.resolve(undefined).then(() => {
       this.emit("listening");
     });
+    this._serveLoop();
     return this;
   }
 
+  async _serveLoop(): Promise<void> {
+    while (!this._closed && this._id > 0) {
+      try {
+        const packed = await _net.httpServerNextRequest(this._id);
+        if (packed.length === 0) return;
+        const unpacked = _unpackMetaAndBody(packed);
+        const meta: any = unpacked.meta;
+        const req = new IncomingMessage();
+        req.method = String(meta.method);
+        req.url = String(meta.url);
+        req.httpVersion = String(meta.http_version);
+        req.headers = _headersArrayToRecord(meta.headers);
+        const rawHdrs: string[] = [];
+        const hp: any = meta.headers;
+        for (let i = 0; i < hp.length; i++) {
+          rawHdrs.push(String(hp[i][0]));
+          rawHdrs.push(String(hp[i][1]));
+        }
+        req.rawHeaders = rawHdrs;
+        const res = new ServerResponse(i32(Math.trunc(Number(meta.req_id))));
+        this.emit("request", req, res);
+        req._deliver(unpacked.body);
+      } catch (e) {
+        if (!this._closed) {
+          this.emit("error", e);
+        }
+        return;
+      }
+    }
+  }
+
   address(): AddressInfo | null {
-    return this._netServer.address();
+    if (this._id <= 0) return null;
+    const info = _net.httpServerAddr(this._id);
+    return {
+      address: info[0],
+      family: info[1],
+      port: Number(info[2]),
+    };
   }
 
   close(cb?: () => void): Server {
-    this._netServer.close(cb);
+    if (cb !== undefined) {
+      this.once("close", cb);
+    }
+    if (this._closed) return this;
+    this._closed = true;
+    this.listening = false;
+    const id = this._id;
+    this._id = -1;
+    if (id > 0) {
+      _net.httpServerClose(id);
+    }
+    this.emit("close");
     return this;
   }
 }
 
 export interface RequestOptions {
+  protocol?: string;
   hostname?: string;
   host?: string;
   port?: number;
   path?: string;
   method?: string;
   headers?: any;
+  ca?: any;
+  rejectUnauthorized?: boolean;
 }
 
 export class ClientRequest extends EventEmitter {
+  _protocol: string;
   _host: string;
   _port: number;
   _path: string;
   _method: string;
   _headers: Record<string, string> = {};
   _bodyChunks: Buffer[] = [];
+  _ca: string = "";
+  _rejectUnauthorized: boolean = true;
   _ended: boolean = false;
 
-  constructor(options: RequestOptions, cb?: any) {
+  constructor(options: RequestOptions, cb?: any, defaultProtocol?: string) {
     super();
+    this._protocol =
+      options.protocol !== undefined
+        ? options.protocol
+        : defaultProtocol !== undefined
+          ? defaultProtocol
+          : "http:";
     this._host =
       options.hostname !== undefined
         ? options.hostname
         : options.host !== undefined
           ? options.host
           : "127.0.0.1";
-    this._port = options.port !== undefined ? Math.trunc(options.port) : 80;
+    const defaultPort = this._protocol === "https:" ? 443 : 80;
+    this._port = options.port !== undefined ? Math.trunc(options.port) : defaultPort;
     this._path = options.path !== undefined && options.path !== "" ? options.path : "/";
     this._method = options.method !== undefined ? options.method.toUpperCase() : "GET";
+    if (options.ca !== undefined && options.ca !== null) {
+      this._ca = _pemToString(options.ca);
+    }
+    if (options.rejectUnauthorized === false) {
+      this._rejectUnauthorized = false;
+    }
     if (options.headers !== undefined) {
       const hdrs: any = options.headers;
       const ks = Object.keys(hdrs);
@@ -348,110 +476,118 @@ export class ClientRequest extends EventEmitter {
     }
   }
 
-  setHeader(name: string, value: string | number): void {
+  setHeader(name: string, value: any): void {
     this._headers[name.toLowerCase()] = String(value);
   }
 
-  write(chunk: string | Buffer, encoding?: string): boolean {
+  getHeader(name: string): string | undefined {
+    return this._headers[name.toLowerCase()];
+  }
+
+  removeHeader(name: string): void {
+    delete this._headers[name.toLowerCase()];
+  }
+
+  write(chunk: any, encoding?: string): boolean {
     const buf =
       chunk instanceof Buffer
         ? chunk
-        : Buffer.from(chunk, encoding !== undefined ? encoding : "utf8");
+        : Buffer.from(String(chunk), encoding !== undefined ? encoding : "utf8");
     this._bodyChunks.push(buf);
     return true;
   }
 
-  end(chunk?: string | Buffer, encoding?: string): ClientRequest {
+  end(chunk?: any, encoding?: string, cb?: any): ClientRequest {
     if (this._ended) return this;
+    if (typeof chunk === "function") {
+      cb = chunk;
+      chunk = undefined;
+    } else if (typeof encoding === "function") {
+      cb = encoding;
+      encoding = undefined;
+    }
     if (chunk !== undefined) {
       this.write(chunk, encoding);
     }
     this._ended = true;
     const body = Buffer.concat(this._bodyChunks);
-    if (this._headers["host"] === undefined) {
-      this._headers["host"] =
-        this._port === 80 ? this._host : `${this._host}:${this._port}`;
-    }
-    if (this._headers["connection"] === undefined) {
-      this._headers["connection"] = "close";
-    }
-    if (body.length > 0 && this._headers["content-length"] === undefined) {
-      this._headers["content-length"] = String(body.length);
-    }
-    let head = `${this._method} ${this._path} HTTP/1.1\r\n`;
-    const ks = Object.keys(this._headers);
-    for (let i = 0; i < ks.length; i++) {
-      head += `${ks[i]}: ${this._headers[ks[i]]}\r\n`;
-    }
-    head += "\r\n";
+    const scheme = this._protocol === "https:" ? "https" : "http";
+    const url = `${scheme}://${this._host}:${this._port}${this._path}`;
+    const protoHint = scheme === "https" ? "auto" : "http1";
 
-    const sock = connect(this._port, this._host);
-    let raw = Buffer.alloc(0);
-
-    sock.on("connect", () => {
-      sock.end(Buffer.concat([Buffer.from(head, "utf8"), body]));
-    });
-    sock.on("data", (data: any) => {
-      const b = data instanceof Buffer ? data : Buffer.from(String(data), "utf8");
-      raw = Buffer.concat([raw, b]);
-    });
-    sock.on("end", () => {
-      const sep = raw.indexOf("\r\n\r\n");
-      if (sep === -1) {
-        this.emit("error", new Error("Invalid HTTP response"));
-        return;
-      }
-      const headText = raw.toString("utf8", 0, sep);
-      const lines = headText.split("\r\n");
-      const statusLine = lines[0];
-      const sp1 = statusLine.indexOf(" ");
-      const sp2 = sp1 !== -1 ? statusLine.indexOf(" ", sp1 + 1) : -1;
-      const code =
-        sp1 !== -1
-          ? Number(sp2 !== -1 ? statusLine.slice(sp1 + 1, sp2) : statusLine.slice(sp1 + 1))
-          : 200;
-      const msg = sp2 !== -1 ? statusLine.slice(sp2 + 1) : "";
-      const headers: Record<string, string> = {};
-      for (let i = 1; i < lines.length; i++) {
-        const colon = lines[i].indexOf(":");
-        if (colon > 0) {
-          headers[lines[i].slice(0, colon).trim().toLowerCase()] = lines[i]
-            .slice(colon + 1)
-            .trim();
-        }
-      }
-      let respBody = raw.subarray(sep + 4);
-      const te = headers["transfer-encoding"];
-      if (te !== undefined && te.toLowerCase().includes("chunked")) {
-        respBody = decodeChunked(respBody);
-      }
-      const res = new IncomingMessage();
-      res.statusCode = code;
-      res.statusMessage = msg;
-      res.headers = headers;
-      this.emit("response", res);
-      res._deliver(respBody);
-    });
-    sock.on("error", (err: any) => {
-      this.emit("error", err);
-    });
+    _net
+      .httpClientRequest(
+        this._method,
+        url,
+        _recordToHeadersJson(this._headers),
+        body._bytes,
+        protoHint,
+        this._ca,
+        this._rejectUnauthorized
+      )
+      .then((packed: u8[]) => {
+        const unpacked = _unpackMetaAndBody(packed);
+        const meta: any = unpacked.meta;
+        const res = new IncomingMessage();
+        res.statusCode = Number(meta.status);
+        res.statusMessage = String(meta.status_message);
+        res.httpVersion = String(meta.http_version);
+        res.headers = _headersArrayToRecord(meta.headers);
+        this.emit("response", res);
+        res._deliver(unpacked.body);
+        if (typeof cb === "function") cb();
+      })
+      .catch((err: Error) => {
+        this.emit("error", err);
+      });
     return this;
   }
 }
 
-function parseUrlToOptions(url: string | URL): RequestOptions {
-  const u = url instanceof URL ? url : new URL(url);
-  return {
-    hostname: u.hostname,
-    port: u.port !== "" ? Number(u.port) : u.protocol === "https:" ? 443 : 80,
-    path: u.pathname + u.search,
+export function _parseRequestArgs(
+  urlOrOpts: any,
+  optsOrCb: any,
+  maybeCb: any,
+  defaultProtocol: string
+): { opts: RequestOptions; cb: any } {
+  let opts: RequestOptions = { protocol: defaultProtocol };
+  let cb: any = undefined;
+  const applyExtra = (o: any): void => {
+    if (o === undefined || o === null) return;
+    if (typeof o.protocol === "string") opts.protocol = String(o.protocol);
+    if (typeof o.hostname === "string") opts.hostname = String(o.hostname);
+    if (typeof o.host === "string") opts.host = String(o.host);
+    if (typeof o.port === "number") opts.port = Number(o.port);
+    if (typeof o.path === "string") opts.path = String(o.path);
+    if (typeof o.method === "string") opts.method = String(o.method);
+    if (o.headers !== undefined) opts.headers = o.headers;
+    if (o.ca !== undefined) opts.ca = o.ca;
+    if (o.rejectUnauthorized === false) opts.rejectUnauthorized = false;
   };
+  if (typeof urlOrOpts === "string" || urlOrOpts instanceof URL) {
+    const u = urlOrOpts instanceof URL ? urlOrOpts : new URL(urlOrOpts);
+    opts.protocol = u.protocol;
+    opts.hostname = u.hostname;
+    opts.port = u.port !== "" ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+    opts.path = u.pathname + u.search;
+    if (typeof optsOrCb === "function") {
+      cb = optsOrCb;
+    } else {
+      applyExtra(optsOrCb);
+      if (typeof maybeCb === "function") cb = maybeCb;
+    }
+  } else {
+    applyExtra(urlOrOpts);
+    if (typeof optsOrCb === "function") cb = optsOrCb;
+  }
+  return { opts, cb };
 }
 
 export function createServer(
-  requestListener?: (req: IncomingMessage, res: ServerResponse) => void
+  optionsOrListener?: any,
+  maybeListener?: (req: IncomingMessage, res: ServerResponse) => void
 ): Server {
-  return new Server(requestListener);
+  return new Server(optionsOrListener, maybeListener, "http1");
 }
 
 export function request(
@@ -459,38 +595,8 @@ export function request(
   optsOrCb?: any,
   maybeCb?: any
 ): ClientRequest {
-  let opts: RequestOptions = {};
-  let cb: any = undefined;
-  if (typeof urlOrOpts === "string") {
-    opts = parseUrlToOptions(urlOrOpts);
-    if (typeof optsOrCb === "function") {
-      cb = optsOrCb;
-    } else if (optsOrCb !== undefined && optsOrCb !== null) {
-      if (typeof optsOrCb.method === "string") opts.method = String(optsOrCb.method);
-      if (optsOrCb.headers !== undefined) opts.headers = optsOrCb.headers;
-      if (typeof optsOrCb.path === "string") opts.path = String(optsOrCb.path);
-      if (typeof maybeCb === "function") cb = maybeCb;
-    }
-  } else if (urlOrOpts instanceof URL) {
-    opts = parseUrlToOptions(urlOrOpts);
-    if (typeof optsOrCb === "function") {
-      cb = optsOrCb;
-    } else if (optsOrCb !== undefined && optsOrCb !== null) {
-      if (typeof optsOrCb.method === "string") opts.method = String(optsOrCb.method);
-      if (optsOrCb.headers !== undefined) opts.headers = optsOrCb.headers;
-      if (typeof optsOrCb.path === "string") opts.path = String(optsOrCb.path);
-      if (typeof maybeCb === "function") cb = maybeCb;
-    }
-  } else {
-    if (typeof urlOrOpts.hostname === "string") opts.hostname = String(urlOrOpts.hostname);
-    if (typeof urlOrOpts.host === "string") opts.host = String(urlOrOpts.host);
-    if (typeof urlOrOpts.port === "number") opts.port = Number(urlOrOpts.port);
-    if (typeof urlOrOpts.path === "string") opts.path = String(urlOrOpts.path);
-    if (typeof urlOrOpts.method === "string") opts.method = String(urlOrOpts.method);
-    if (urlOrOpts.headers !== undefined) opts.headers = urlOrOpts.headers;
-    if (typeof optsOrCb === "function") cb = optsOrCb;
-  }
-  return new ClientRequest(opts, cb);
+  const parsed = _parseRequestArgs(urlOrOpts, optsOrCb, maybeCb, "http:");
+  return new ClientRequest(parsed.opts, parsed.cb, "http:");
 }
 
 export function get(
@@ -506,13 +612,15 @@ export function get(
 class HttpModule {
   METHODS: string[] = METHODS;
   STATUS_CODES: Record<string, string> = STATUS_CODES;
+  Agent = Agent;
+  globalAgent: Agent = globalAgent;
   IncomingMessage = IncomingMessage;
   ServerResponse = ServerResponse;
   Server = Server;
   ClientRequest = ClientRequest;
 
-  createServer(cb?: (req: IncomingMessage, res: ServerResponse) => void): Server {
-    return createServer(cb);
+  createServer(a?: any, b?: (req: IncomingMessage, res: ServerResponse) => void): Server {
+    return createServer(a, b);
   }
   request(urlOrOpts: any, optsOrCb?: any, maybeCb?: any): ClientRequest {
     return request(urlOrOpts, optsOrCb, maybeCb);

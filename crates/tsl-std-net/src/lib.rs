@@ -1,28 +1,31 @@
-//! Node.js-compatible `node:net`, `node:dgram`, `node:dns`,
-//! `node:dns/promises`, and `node:http` modules for `ts-lite`.
+//! Node.js-compatible networking modules for `ts-lite`:
+//! - `node:net` (Tokio async TCP)
+//! - `node:dgram` (Tokio async UDP)
+//! - `node:tls` (`rustls` + `tokio-rustls`)
+//! - `node:http` (`hyper` 1.x HTTP/1.1 keep-alive & streaming)
+//! - `node:https` (`hyper` 1.x + `rustls`)
+//! - `node:http2` (`hyper` 1.x + `h2` + `rustls` h2c & h2-over-TLS ALPN)
+//! - `node:dns` & `node:dns/promises` (`tokio` + `hickory-resolver`)
 
-use std::{
-    collections::HashMap,
-    io::{Read, Write},
-    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    time::Duration,
-};
+mod dns;
+mod http_engine;
+mod tcp_udp;
+mod tls;
 
-use ts_lite::{HostError, HostModule, Result, Vm};
-use tsl_std_core::spawn_blocking;
+use ts_lite::{ts_module, HostError, HostModule, Result, Vm};
 
 pub const NET_TS: &str = include_str!("../ts/net.ts");
 pub const DGRAM_TS: &str = include_str!("../ts/dgram.ts");
+pub const TLS_TS: &str = include_str!("../ts/tls.ts");
 pub const DNS_TS: &str = include_str!("../ts/dns.ts");
 pub const DNS_PROMISES_TS: &str = include_str!("../ts/dns_promises.ts");
 pub const HTTP_TS: &str = include_str!("../ts/http.ts");
+pub const HTTPS_TS: &str = include_str!("../ts/https.ts");
+pub const HTTP2_TS: &str = include_str!("../ts/http2.ts");
 
-/// Registers `node:net`, `node:dgram`, `node:dns`, `node:dns/promises`, and
-/// `node:http` (and their bare aliases) on `vm`. Safe to call multiple times.
+/// Registers `node:net`, `node:dgram`, `node:tls`, `node:dns`,
+/// `node:dns/promises`, `node:http`, `node:https`, and `node:http2` (and their
+/// bare aliases) on `vm`. Safe to call multiple times.
 pub fn register(vm: &mut Vm) -> Result<()> {
     tsl_std_core::register(vm)?;
     tsl_std_stream::register(vm)?;
@@ -32,9 +35,12 @@ pub fn register(vm: &mut Vm) -> Result<()> {
     for (name, src) in [
         ("node:net", NET_TS),
         ("node:dgram", DGRAM_TS),
+        ("node:tls", TLS_TS),
         ("node:dns", DNS_TS),
         ("node:dns/promises", DNS_PROMISES_TS),
         ("node:http", HTTP_TS),
+        ("node:https", HTTPS_TS),
+        ("node:http2", HTTP2_TS),
     ] {
         if !vm.has_ts_module(name) {
             vm.register_ts_module(name, src)?;
@@ -43,429 +49,297 @@ pub fn register(vm: &mut Vm) -> Result<()> {
     Ok(())
 }
 
-struct TcpConnEntry {
-    reader: Arc<Mutex<TcpStream>>,
-    writer: Arc<Mutex<TcpStream>>,
-    closed: Arc<AtomicBool>,
-    local: SocketAddr,
-    peer: SocketAddr,
-}
-
-struct TcpListenerEntry {
-    listener: Arc<TcpListener>,
-    closed: Arc<AtomicBool>,
-    local: SocketAddr,
-}
-
-struct UdpEntry {
-    socket: Arc<UdpSocket>,
-    closed: Arc<AtomicBool>,
-    local: SocketAddr,
-}
-
-struct NetState {
-    next_id: i32,
-    conns: HashMap<i32, TcpConnEntry>,
-    listeners: HashMap<i32, TcpListenerEntry>,
-    udps: HashMap<i32, UdpEntry>,
-}
-
-impl NetState {
-    fn new() -> Self {
-        Self {
-            next_id: 1,
-            conns: HashMap::new(),
-            listeners: HashMap::new(),
-            udps: HashMap::new(),
-        }
-    }
-
-    fn alloc_id(&mut self) -> i32 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
-    fn insert_stream(&mut self, stream: TcpStream) -> std::io::Result<i32> {
-        let local = stream.local_addr()?;
-        let peer = stream.peer_addr()?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
-        let writer = stream.try_clone()?;
-        let id = self.alloc_id();
-        self.conns.insert(
-            id,
-            TcpConnEntry {
-                reader: Arc::new(Mutex::new(stream)),
-                writer: Arc::new(Mutex::new(writer)),
-                closed: Arc::new(AtomicBool::new(false)),
-                local,
-                peer,
-            },
-        );
-        Ok(id)
-    }
-}
-
-fn addr_info(addr: SocketAddr) -> Vec<String> {
-    let family = if addr.is_ipv4() { "IPv4" } else { "IPv6" };
-    vec![
-        addr.ip().to_string(),
-        family.to_string(),
-        addr.port().to_string(),
-    ]
-}
-
 pub fn host_module() -> HostModule {
-    let state = Arc::new(Mutex::new(NetState::new()));
+    host_net::module()
+}
 
-    let s_listen = state.clone();
-    let s_accept = state.clone();
-    let s_laddr = state.clone();
-    let s_lclose = state.clone();
-    let s_connect = state.clone();
-    let s_read = state.clone();
-    let s_write = state.clone();
-    let s_end = state.clone();
-    let s_close = state.clone();
-    let s_caddr = state.clone();
-    let s_ubind = state.clone();
-    let s_urecv = state.clone();
-    let s_usend = state.clone();
-    let s_uaddr = state.clone();
-    let s_uclose = state;
+#[ts_module(name = "host:tsl_std_net")]
+mod host_net {
+    use super::*;
 
-    HostModule::new("host:tsl_std_net")
-        .func("isIP", |input: String| -> i32 {
-            match input.parse::<IpAddr>() {
-                Ok(IpAddr::V4(_)) => 4,
-                Ok(IpAddr::V6(_)) => 6,
-                Err(_) => 0,
-            }
-        })
-        // ======================== TCP Server ========================
-        .func(
-            "tcpListen",
-            move |host: String, port: i32| -> std::result::Result<i32, HostError> {
-                let bind_host = if host.is_empty() {
-                    "0.0.0.0"
-                } else {
-                    host.as_str()
-                };
-                let addr = format!("{bind_host}:{port}");
-                let listener = TcpListener::bind(&addr)
-                    .map_err(|e| HostError::msg(format!("listen {addr} failed: {e}")))?;
-                listener
-                    .set_nonblocking(true)
-                    .map_err(|e| HostError::msg(format!("set_nonblocking failed: {e}")))?;
-                let local = listener
-                    .local_addr()
-                    .map_err(|e| HostError::msg(format!("local_addr failed: {e}")))?;
-                let mut st = s_listen.lock().unwrap();
-                let id = st.alloc_id();
-                st.listeners.insert(
-                    id,
-                    TcpListenerEntry {
-                        listener: Arc::new(listener),
-                        closed: Arc::new(AtomicBool::new(false)),
-                        local,
-                    },
-                );
-                Ok(id)
-            },
+    // ======================== IP & TCP ========================
+
+    #[ts_fn(name = "isIP")]
+    pub fn is_ip(input: &str) -> i32 {
+        tcp_udp::is_ip(input)
+    }
+
+    #[ts_fn]
+    pub fn tcp_listen(host: &str, port: i32) -> std::result::Result<i32, HostError> {
+        tcp_udp::tcp_listen(host, port)
+    }
+
+    #[ts_fn]
+    pub fn tcp_listener_addr(id: i32) -> std::result::Result<Vec<String>, HostError> {
+        tcp_udp::tcp_listener_addr(id)
+    }
+
+    #[ts_fn]
+    pub async fn tcp_accept(id: i32) -> std::result::Result<i32, HostError> {
+        tcp_udp::tcp_accept(id).await
+    }
+
+    #[ts_fn]
+    pub fn tcp_listener_close(id: i32) {
+        tcp_udp::tcp_listener_close(id);
+    }
+
+    #[ts_fn]
+    pub async fn tcp_connect(host: String, port: i32) -> std::result::Result<i32, HostError> {
+        tcp_udp::tcp_connect(host, port).await
+    }
+
+    #[ts_fn]
+    pub fn tcp_conn_info(id: i32) -> std::result::Result<Vec<String>, HostError> {
+        tcp_udp::tcp_conn_info(id)
+    }
+
+    #[ts_fn]
+    pub async fn tcp_read(id: i32) -> std::result::Result<Vec<u8>, HostError> {
+        tcp_udp::tcp_read(id).await
+    }
+
+    #[ts_fn]
+    pub async fn tcp_write(id: i32, data: Vec<u8>) -> std::result::Result<i32, HostError> {
+        tcp_udp::tcp_write(id, data).await
+    }
+
+    #[ts_fn]
+    pub fn tcp_shutdown_write(id: i32) {
+        tcp_udp::tcp_shutdown_write(id);
+    }
+
+    #[ts_fn]
+    pub fn tcp_close(id: i32) {
+        tcp_udp::tcp_close(id);
+    }
+
+    // ======================== UDP (dgram) ========================
+
+    #[ts_fn]
+    pub fn udp_bind(host: &str, port: i32) -> std::result::Result<i32, HostError> {
+        tcp_udp::udp_bind(host, port)
+    }
+
+    #[ts_fn]
+    pub fn udp_addr(id: i32) -> std::result::Result<Vec<String>, HostError> {
+        tcp_udp::udp_addr(id)
+    }
+
+    #[ts_fn]
+    pub async fn udp_recv(id: i32) -> std::result::Result<Vec<u8>, HostError> {
+        tcp_udp::udp_recv(id).await
+    }
+
+    #[ts_fn]
+    pub async fn udp_send(
+        id: i32,
+        data: Vec<u8>,
+        port: i32,
+        host: String,
+    ) -> std::result::Result<i32, HostError> {
+        tcp_udp::udp_send(id, data, port, host).await
+    }
+
+    #[ts_fn]
+    pub fn udp_close(id: i32) {
+        tcp_udp::udp_close(id);
+    }
+
+    // ======================== TLS ========================
+
+    #[ts_fn]
+    pub fn tls_listen(
+        host: &str,
+        port: i32,
+        cert_pem: &str,
+        key_pem: &str,
+        alpn_csv: &str,
+    ) -> std::result::Result<i32, HostError> {
+        tls::tls_listen(host, port, cert_pem, key_pem, alpn_csv)
+    }
+
+    #[ts_fn]
+    pub fn tls_listener_addr(id: i32) -> std::result::Result<Vec<String>, HostError> {
+        tls::tls_listener_addr(id)
+    }
+
+    #[ts_fn]
+    pub async fn tls_accept(id: i32) -> std::result::Result<i32, HostError> {
+        tls::tls_accept(id).await
+    }
+
+    #[ts_fn]
+    pub fn tls_listener_close(id: i32) {
+        tls::tls_listener_close(id);
+    }
+
+    #[ts_fn]
+    pub async fn tls_connect(
+        host: String,
+        port: i32,
+        servername: String,
+        ca_pem: String,
+        reject_unauthorized: bool,
+        alpn_csv: String,
+    ) -> std::result::Result<i32, HostError> {
+        tls::tls_connect(
+            host,
+            port,
+            servername,
+            ca_pem,
+            reject_unauthorized,
+            alpn_csv,
         )
-        .func(
-            "tcpListenerAddr",
-            move |id: i32| -> std::result::Result<Vec<String>, HostError> {
-                let st = s_laddr.lock().unwrap();
-                let entry = st
-                    .listeners
-                    .get(&id)
-                    .ok_or_else(|| HostError::msg("invalid listener id"))?;
-                Ok(addr_info(entry.local))
-            },
+        .await
+    }
+
+    #[ts_fn]
+    pub fn tls_conn_info(id: i32) -> std::result::Result<Vec<String>, HostError> {
+        tls::tls_conn_info(id)
+    }
+
+    #[ts_fn]
+    pub async fn tls_read(id: i32) -> std::result::Result<Vec<u8>, HostError> {
+        tls::tls_read(id).await
+    }
+
+    #[ts_fn]
+    pub async fn tls_write(id: i32, data: Vec<u8>) -> std::result::Result<i32, HostError> {
+        tls::tls_write(id, data).await
+    }
+
+    #[ts_fn]
+    pub fn tls_shutdown_write(id: i32) {
+        tls::tls_shutdown_write(id);
+    }
+
+    #[ts_fn]
+    pub fn tls_close(id: i32) {
+        tls::tls_close(id);
+    }
+
+    // ======================== Hyper HTTP/1.1, HTTPS, HTTP/2
+    // ========================
+
+    #[ts_fn]
+    pub fn http_server_listen(
+        host: &str,
+        port: i32,
+        mode: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> std::result::Result<i32, HostError> {
+        http_engine::http_server_listen(host, port, mode, cert_pem, key_pem)
+    }
+
+    #[ts_fn]
+    pub fn http_server_addr(id: i32) -> std::result::Result<Vec<String>, HostError> {
+        http_engine::http_server_addr(id)
+    }
+
+    #[ts_fn]
+    pub async fn http_server_next_request(id: i32) -> std::result::Result<Vec<u8>, HostError> {
+        http_engine::http_server_next_request(id).await
+    }
+
+    #[ts_fn]
+    pub fn http_server_close(id: i32) {
+        http_engine::http_server_close(id);
+    }
+
+    #[ts_fn]
+    pub fn http_respond_head(
+        req_id: i32,
+        status: i32,
+        headers_json: &str,
+    ) -> std::result::Result<(), HostError> {
+        http_engine::http_respond_head(req_id, status, headers_json)
+    }
+
+    #[ts_fn]
+    pub fn http_respond_chunk(req_id: i32, chunk: &[u8]) {
+        http_engine::http_respond_chunk(req_id, chunk);
+    }
+
+    #[ts_fn]
+    pub fn http_respond_end(req_id: i32, final_chunk: &[u8]) {
+        http_engine::http_respond_end(req_id, final_chunk);
+    }
+
+    #[ts_fn]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn http_client_request(
+        method: String,
+        url: String,
+        headers_json: String,
+        body: Vec<u8>,
+        protocol: String,
+        ca_pem: String,
+        reject_unauthorized: bool,
+    ) -> std::result::Result<Vec<u8>, HostError> {
+        http_engine::http_client_request(
+            method,
+            url,
+            headers_json,
+            body,
+            protocol,
+            ca_pem,
+            reject_unauthorized,
         )
-        .async_func("tcpAccept", move |id: i32| {
-            let state_arc = s_accept.clone();
-            spawn_blocking(move || -> std::result::Result<i32, HostError> {
-                let (listener, closed) = {
-                    let st = state_arc.lock().unwrap();
-                    let Some(e) = st.listeners.get(&id) else {
-                        return Ok(-1);
-                    };
-                    (e.listener.clone(), e.closed.clone())
-                };
-                loop {
-                    if closed.load(Ordering::Relaxed) {
-                        return Ok(-1);
-                    }
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let _ = stream.set_nonblocking(false);
-                            let mut st = state_arc.lock().unwrap();
-                            let cid = st
-                                .insert_stream(stream)
-                                .map_err(|e| HostError::msg(format!("accept setup failed: {e}")))?;
-                            return Ok(cid);
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => {
-                            if closed.load(Ordering::Relaxed) {
-                                return Ok(-1);
-                            }
-                            return Err(HostError::msg(format!("accept failed: {e}")));
-                        }
-                    }
-                }
-            })
-        })
-        .func("tcpListenerClose", move |id: i32| {
-            let mut st = s_lclose.lock().unwrap();
-            if let Some(entry) = st.listeners.remove(&id) {
-                entry.closed.store(true, Ordering::Relaxed);
-            }
-        })
-        // ======================== TCP Socket ========================
-        .async_func("tcpConnect", move |host: String, port: i32| {
-            let state_arc = s_connect.clone();
-            spawn_blocking(move || -> std::result::Result<i32, HostError> {
-                let h = if host.is_empty() {
-                    "127.0.0.1".to_string()
-                } else {
-                    host
-                };
-                let addr = format!("{h}:{port}");
-                let stream = TcpStream::connect(&addr)
-                    .map_err(|e| HostError::msg(format!("connect ECONNREFUSED {addr}: {e}")))?;
-                let mut st = state_arc.lock().unwrap();
-                st.insert_stream(stream)
-                    .map_err(|e| HostError::msg(format!("connect setup failed: {e}")))
-            })
-        })
-        .func(
-            "tcpConnInfo",
-            move |id: i32| -> std::result::Result<Vec<String>, HostError> {
-                let st = s_caddr.lock().unwrap();
-                let entry = st
-                    .conns
-                    .get(&id)
-                    .ok_or_else(|| HostError::msg("invalid socket id"))?;
-                let mut out = addr_info(entry.local);
-                out.extend(addr_info(entry.peer));
-                Ok(out)
-            },
-        )
-        .async_func("tcpRead", move |id: i32| {
-            let state_arc = s_read.clone();
-            spawn_blocking(move || -> std::result::Result<Vec<u8>, HostError> {
-                let (reader, closed) = {
-                    let st = state_arc.lock().unwrap();
-                    let Some(e) = st.conns.get(&id) else {
-                        return Ok(Vec::new());
-                    };
-                    (e.reader.clone(), e.closed.clone())
-                };
-                let mut buf = vec![0u8; 16384];
-                loop {
-                    if closed.load(Ordering::Relaxed) {
-                        return Ok(Vec::new());
-                    }
-                    let res = {
-                        let mut guard = reader.lock().unwrap();
-                        guard.read(&mut buf)
-                    };
-                    match res {
-                        Ok(0) => return Ok(Vec::new()),
-                        Ok(n) => {
-                            buf.truncate(n);
-                            return Ok(buf);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(e) => {
-                            if closed.load(Ordering::Relaxed) {
-                                return Ok(Vec::new());
-                            }
-                            return Err(HostError::msg(format!("read failed: {e}")));
-                        }
-                    }
-                }
-            })
-        })
-        .async_func("tcpWrite", move |id: i32, data: Vec<u8>| {
-            let state_arc = s_write.clone();
-            spawn_blocking(move || -> std::result::Result<i32, HostError> {
-                let writer = {
-                    let st = state_arc.lock().unwrap();
-                    let entry = st
-                        .conns
-                        .get(&id)
-                        .ok_or_else(|| HostError::msg("socket is closed"))?;
-                    entry.writer.clone()
-                };
-                let mut guard = writer.lock().unwrap();
-                guard
-                    .write_all(&data)
-                    .map_err(|e| HostError::msg(format!("write failed: {e}")))?;
-                let _ = guard.flush();
-                Ok(data.len() as i32)
-            })
-        })
-        .func("tcpShutdownWrite", move |id: i32| {
-            let st = s_end.lock().unwrap();
-            if let Some(entry) = st.conns.get(&id) {
-                let guard = entry.writer.lock().unwrap();
-                let _ = guard.shutdown(Shutdown::Write);
-            }
-        })
-        .func("tcpClose", move |id: i32| {
-            let mut st = s_close.lock().unwrap();
-            if let Some(entry) = st.conns.remove(&id) {
-                entry.closed.store(true, Ordering::Relaxed);
-                if let Ok(guard) = entry.writer.lock() {
-                    let _ = guard.shutdown(Shutdown::Both);
-                }
-            }
-        })
-        // ======================== UDP (dgram) ========================
-        .func(
-            "udpBind",
-            move |host: String, port: i32| -> std::result::Result<i32, HostError> {
-                let addr = format!("{host}:{port}");
-                let sock = UdpSocket::bind(&addr)
-                    .map_err(|e| HostError::msg(format!("bind {addr} failed: {e}")))?;
-                let _ = sock.set_read_timeout(Some(Duration::from_millis(25)));
-                let local = sock
-                    .local_addr()
-                    .map_err(|e| HostError::msg(format!("local_addr failed: {e}")))?;
-                let mut st = s_ubind.lock().unwrap();
-                let id = st.alloc_id();
-                st.udps.insert(
-                    id,
-                    UdpEntry {
-                        socket: Arc::new(sock),
-                        closed: Arc::new(AtomicBool::new(false)),
-                        local,
-                    },
-                );
-                Ok(id)
-            },
-        )
-        .func(
-            "udpAddr",
-            move |id: i32| -> std::result::Result<Vec<String>, HostError> {
-                let st = s_uaddr.lock().unwrap();
-                let entry = st
-                    .udps
-                    .get(&id)
-                    .ok_or_else(|| HostError::msg("invalid udp socket id"))?;
-                Ok(addr_info(entry.local))
-            },
-        )
-        .async_func("udpRecv", move |id: i32| {
-            let state_arc = s_urecv.clone();
-            spawn_blocking(move || -> std::result::Result<Vec<u8>, HostError> {
-                let (sock, closed) = {
-                    let st = state_arc.lock().unwrap();
-                    let Some(e) = st.udps.get(&id) else {
-                        return Ok(Vec::new());
-                    };
-                    (e.socket.clone(), e.closed.clone())
-                };
-                let mut buf = vec![0u8; 65535];
-                loop {
-                    if closed.load(Ordering::Relaxed) {
-                        return Ok(Vec::new());
-                    }
-                    match sock.recv_from(&mut buf) {
-                        Ok((n, peer)) => {
-                            // Pack: header "<ip>|<family>|<port>\n" + raw
-                            // payload bytes
-                            let family = if peer.is_ipv4() { "IPv4" } else { "IPv6" };
-                            let hdr = format!("{}|{}|{}\n", peer.ip(), family, peer.port());
-                            let mut out = Vec::with_capacity(hdr.len() + n);
-                            out.extend_from_slice(hdr.as_bytes());
-                            out.extend_from_slice(&buf[..n]);
-                            return Ok(out);
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(e) => {
-                            if closed.load(Ordering::Relaxed) {
-                                return Ok(Vec::new());
-                            }
-                            return Err(HostError::msg(format!("recv_from failed: {e}")));
-                        }
-                    }
-                }
-            })
-        })
-        .async_func(
-            "udpSend",
-            move |id: i32, data: Vec<u8>, port: i32, host: String| {
-                let state_arc = s_usend.clone();
-                spawn_blocking(move || -> std::result::Result<i32, HostError> {
-                    let sock = {
-                        let st = state_arc.lock().unwrap();
-                        let entry = st
-                            .udps
-                            .get(&id)
-                            .ok_or_else(|| HostError::msg("udp socket not bound"))?;
-                        entry.socket.clone()
-                    };
-                    let target = format!("{host}:{port}");
-                    let n = sock
-                        .send_to(&data, &target)
-                        .map_err(|e| HostError::msg(format!("send_to {target} failed: {e}")))?;
-                    Ok(n as i32)
-                })
-            },
-        )
-        .func("udpClose", move |id: i32| {
-            let mut st = s_uclose.lock().unwrap();
-            if let Some(entry) = st.udps.remove(&id) {
-                entry.closed.store(true, Ordering::Relaxed);
-            }
-        })
-        // ======================== DNS ========================
-        .async_func("dnsLookup", |hostname: String, family: i32| {
-            spawn_blocking(move || -> std::result::Result<Vec<String>, HostError> {
-                let addrs = (hostname.as_str(), 0u16)
-                    .to_socket_addrs()
-                    .map_err(|e| HostError::msg(format!("ENOTFOUND {hostname}: {e}")))?;
-                let mut out = Vec::new();
-                for sa in addrs {
-                    let ip = sa.ip();
-                    let fam = match ip {
-                        IpAddr::V4(_) => 4,
-                        IpAddr::V6(_) => 6,
-                    };
-                    if family != 0 && family != fam {
-                        continue;
-                    }
-                    let ip_str = ip.to_string();
-                    if !out.as_chunks::<2>().0.iter().any(|p| p[0] == ip_str) {
-                        out.push(ip_str);
-                        out.push(fam.to_string());
-                    }
-                }
-                if out.is_empty() {
-                    return Err(HostError::msg(format!("ENOTFOUND {hostname}")));
-                }
-                Ok(out)
-            })
-        })
+        .await
+    }
+
+    #[ts_fn]
+    pub async fn h2_connect(
+        url: String,
+        ca_pem: String,
+        reject_unauthorized: bool,
+    ) -> std::result::Result<i32, HostError> {
+        http_engine::h2_connect(url, ca_pem, reject_unauthorized).await
+    }
+
+    #[ts_fn]
+    pub fn h2_session_alpn(session_id: i32) -> String {
+        http_engine::h2_session_alpn(session_id)
+    }
+
+    #[ts_fn]
+    pub async fn h2_request(
+        session_id: i32,
+        method: String,
+        path: String,
+        headers_json: String,
+        body: Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, HostError> {
+        http_engine::h2_request(session_id, method, path, headers_json, body).await
+    }
+
+    #[ts_fn]
+    pub fn h2_close(session_id: i32) {
+        http_engine::h2_close(session_id);
+    }
+
+    // ======================== DNS ========================
+
+    #[ts_fn]
+    pub async fn dns_lookup(
+        hostname: String,
+        family: i32,
+    ) -> std::result::Result<Vec<String>, HostError> {
+        dns::dns_lookup(hostname, family).await
+    }
+
+    #[ts_fn]
+    pub async fn dns_resolve(
+        hostname: String,
+        rrtype: String,
+    ) -> std::result::Result<String, HostError> {
+        dns::dns_resolve(hostname, rrtype).await
+    }
+
+    #[ts_fn]
+    pub async fn dns_reverse(ip: String) -> std::result::Result<Vec<String>, HostError> {
+        dns::dns_reverse(ip).await
+    }
 }

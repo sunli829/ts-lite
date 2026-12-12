@@ -15,8 +15,8 @@
 //! - [`zlib`] (`tsl-std-zlib`): `node:zlib`
 //! - [`stream`] (`tsl-std-stream`): `node:stream`, `node:stream/promises`,
 //!   `node:string_decoder`, `node:readline`
-//! - [`net`] (`tsl-std-net`): `node:net`, `node:dgram`, `node:dns`,
-//!   `node:dns/promises`, `node:http`
+//! - [`net`] (`tsl-std-net`): `node:net`, `node:dgram`, `node:tls`, `node:dns`,
+//!   `node:dns/promises`, `node:http`, `node:https`, `node:http2`
 
 use ts_lite::{Result, Vm};
 pub use tsl_std_core as core;
