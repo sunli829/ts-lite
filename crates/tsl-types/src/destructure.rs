@@ -206,7 +206,8 @@ impl Checker<'_> {
             ast::Pattern::Target(target) => self.bind(ctx, mode, target, src, out),
             ast::Pattern::Array { elems, rest, span } => {
                 let span = *span;
-                // A tuple: its elements are fields; defaults never apply.
+                // A tuple: its elements are fields; apply `el.default` when the
+                // element may be `undefined` (e.g. optional tuple elements).
                 if let Some(tys) = crate::typeops::tuple_elems(src_ty) {
                     if rest.is_some() || elems.len() > tys.len() {
                         self.error(
@@ -219,7 +220,11 @@ impl Checker<'_> {
                     for (i, el) in elems.iter().enumerate() {
                         let Some(el) = el else { continue };
                         let item = index(src, number(i, span), span);
-                        self.destructure_part(ctx, mode, &el.pattern, &item, out);
+                        let value = match &el.default {
+                            Some(d) => or_default(item, d),
+                            None => item,
+                        };
+                        self.destructure_part(ctx, mode, &el.pattern, &value, out);
                     }
                     return;
                 }

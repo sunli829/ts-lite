@@ -45,6 +45,8 @@ pub(crate) enum OverloadTarget<'a> {
     },
     /// `super.method(...)` (direct call with `this` as receiver).
     Super { this: hir::Expr },
+    /// `new Class(...)` constructor call.
+    New { class: hir::ClassId, ty: Ty },
 }
 
 impl Checker<'_> {
@@ -228,6 +230,17 @@ impl Checker<'_> {
                     }
                 };
                 mk(kind, impl_ret, span)
+            }
+            OverloadTarget::New { class, ty } => {
+                return mk(
+                    ExprKind::New {
+                        class,
+                        ctor: callee,
+                        args: rest,
+                    },
+                    ty,
+                    span,
+                );
             }
         };
         self.convert_overload_ret(call, impl_ret, ov_ret)

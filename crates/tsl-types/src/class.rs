@@ -717,6 +717,12 @@ impl Checker<'_> {
 
         // Constructor function.
         let ctor = FuncId(self.funcs.len() as u32);
+        if let Some(c) = &decl.ctor {
+            if !c.overloads.is_empty() {
+                let ovs = self.resolve_overloads(&c.overloads);
+                self.overloads.insert(ctor, ovs);
+            }
+        }
         self.funcs.push(FuncInfo {
             name: format!("{}.constructor", self.classes[idx].name),
             source: FuncSource::Ctor { class: idx },

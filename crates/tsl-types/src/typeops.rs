@@ -217,11 +217,55 @@ impl Checker<'_> {
                 ast::LitType::Bool(_) => Ty::Bool,
             },
             ast::TypeExpr::Tuple(elems, _) => {
-                let tys: Vec<Ty> = elems.iter().map(|e| self.resolve_type(e)).collect();
-                if tys.contains(&Ty::Error) {
-                    return Ty::Error;
+                let mut fixed: Vec<Ty> = Vec::new();
+                let mut rest_elems: Vec<Ty> = Vec::new();
+                for el in elems {
+                    match el {
+                        ast::TupleElem::Required(e) => {
+                            let ty = self.resolve_type(e);
+                            if ty == Ty::Error {
+                                return Ty::Error;
+                            }
+                            fixed.push(ty);
+                        }
+                        ast::TupleElem::Optional(e) => {
+                            let ty = self.resolve_type(e);
+                            if ty == Ty::Error {
+                                return Ty::Error;
+                            }
+                            fixed.push(Ty::union([ty, Ty::Undefined]));
+                        }
+                        ast::TupleElem::Rest(e) => {
+                            let ty = self.resolve_type(e);
+                            if ty == Ty::Error {
+                                return Ty::Error;
+                            }
+                            if let Some(inner) = tuple_elems(ty) {
+                                fixed.extend(inner);
+                            } else if let Some(arr_elem) = ty.elem() {
+                                rest_elems.push(arr_elem);
+                            } else {
+                                self.error(
+                                    codes::TYPE_MISMATCH,
+                                    format!(
+                                        "a rest element type must be an array or tuple type, found `{ty}`"
+                                    ),
+                                    e.span(),
+                                );
+                                return Ty::Error;
+                            }
+                        }
+                    }
                 }
-                if tys.is_empty() {
+                if !rest_elems.is_empty() {
+                    let common = fixed
+                        .into_iter()
+                        .chain(rest_elems)
+                        .reduce(common_type)
+                        .unwrap_or(Ty::Error);
+                    return Ty::array(common);
+                }
+                if fixed.is_empty() {
                     self.error(
                         codes::NOT_IMPLEMENTED,
                         "empty tuple types are not supported",
@@ -229,7 +273,7 @@ impl Checker<'_> {
                     );
                     return Ty::Error;
                 }
-                tuple_type(tys)
+                tuple_type(fixed)
             }
             ast::TypeExpr::Intersection(parts, span) => {
                 let mut fields: Vec<(String, Ty)> = Vec::new();
@@ -791,8 +835,8 @@ pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
         ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => has_typeof(e),
         ast::TypeExpr::Generic { args, .. }
         | ast::TypeExpr::Union(args, _)
-        | ast::TypeExpr::Tuple(args, _)
         | ast::TypeExpr::Intersection(args, _) => args.iter().any(has_typeof),
+        ast::TypeExpr::Tuple(elems, _) => elems.iter().any(|e| has_typeof(e.ty())),
         ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {
             ast::MemberSig::Property { ty, .. } => has_typeof(ty),
             ast::MemberSig::Method { params, ret, .. }

@@ -1,0 +1,13 @@
+console.log: 42 ok k 7
+console.log: a 9
+console.log: 5 3
+console.log: 10 undefined
+console.log: 5 hi 1 x iife
+console.log: 0 0 5 5 3 4
+console.log: 0 0 0 1 2 3
+console.log: 0 10,20,30
+console.log: only undefined both 99 named undefined
+console.log: only 7 both 99
+console.log: t 2 true a 1 end
+console.log: 4 tag 3
+console.log: async-generic

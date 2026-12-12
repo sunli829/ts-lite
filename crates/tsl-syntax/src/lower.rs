@@ -282,6 +282,11 @@ impl Lowerer {
                     items.push(Item::Class(c));
                 }
             }
+            o::Statement::VariableDeclaration(d) if self.has_generic_fn_binding(d) => {
+                if let Some(f) = self.lower_generic_fn_binding(d, false) {
+                    items.push(Item::Function(f));
+                }
+            }
             o::Statement::FunctionDeclaration(f) => {
                 if let Some(f) = self.function(f, false) {
                     items.push(Item::Function(f));
@@ -455,6 +460,11 @@ impl Lowerer {
                 o::Declaration::TSNamespaceDeclaration(d) => self.namespace(d, items),
                 // Exported variables are ordinary module variables (only
                 // functions and classes are visible to the host).
+                o::Declaration::VariableDeclaration(d) if self.has_generic_fn_binding(d) => {
+                    if let Some(f) = self.lower_generic_fn_binding(d, true) {
+                        items.push(Item::Function(f));
+                    }
+                }
                 o::Declaration::VariableDeclaration(d) => {
                     let mut out = Vec::new();
                     self.var_decl(d, &mut out);
@@ -1298,6 +1308,136 @@ impl Lowerer {
             .then(|| (self.ident(id.name.as_str(), id.span), &**c))
     }
 
+    /// `const name = <T>(...) => ...` or `const name = function<T>(...) { ...
+    /// }`.
+    fn has_generic_fn_binding(&self, d: &o::VariableDeclaration<'_>) -> bool {
+        let [decl] = d.declarations.as_slice() else {
+            return false;
+        };
+        if d.kind != o::VariableDeclarationKind::Const || decl.type_annotation.is_some() {
+            return false;
+        }
+        if !matches!(decl.id, o::BindingPattern::BindingIdentifier(_)) {
+            return false;
+        }
+        match decl.init.as_ref().map(|e| e.without_parentheses()) {
+            Some(o::Expression::ArrowFunctionExpression(a)) => a.type_parameters.is_some(),
+            Some(o::Expression::FunctionExpression(f)) => {
+                f.type_parameters.is_some() && f.this_param.is_none()
+            }
+            _ => false,
+        }
+    }
+
+    fn lower_generic_fn_binding(
+        &mut self,
+        d: &o::VariableDeclaration<'_>,
+        exported: bool,
+    ) -> Option<FnDecl> {
+        let [decl] = d.declarations.as_slice() else {
+            return None;
+        };
+        let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
+            return None;
+        };
+        let name = self.ident(id.name.as_str(), id.span);
+        match decl.init.as_ref()?.without_parentheses() {
+            o::Expression::ArrowFunctionExpression(a) => {
+                self.lower_generic_arrow(name, a, exported)
+            }
+            o::Expression::FunctionExpression(f) => self.lower_generic_fn_expr(name, f, exported),
+            _ => None,
+        }
+    }
+
+    fn lower_generic_arrow(
+        &mut self,
+        name: Ident,
+        a: &o::ArrowFunctionExpression<'_>,
+        exported: bool,
+    ) -> Option<FnDecl> {
+        let type_params = self.type_params(a.type_parameters.as_deref())?;
+        let params = self.params(&a.params)?;
+        let ret = match &a.return_type {
+            Some(t) => Some(self.type_expr(&t.type_annotation)?),
+            None => None,
+        };
+        let ret = self.resumable_ret(ret, false, a.r#async, a.span)?;
+        let body = match &a.body {
+            o::ArrowFunctionBody::FunctionBody(b) => self.function_body(b),
+            other => {
+                let expr = self.expr(other.to_expression())?;
+                let es = expr.span;
+                Block {
+                    stmts: vec![Stmt {
+                        kind: StmtKind::Return(Some(expr)),
+                        span: es,
+                    }],
+                    span: es,
+                }
+            }
+        };
+        Some(FnDecl {
+            name,
+            type_params,
+            params,
+            ret,
+            overloads: Vec::new(),
+            body,
+            exported,
+            generator: false,
+            is_async: a.r#async,
+            span: self.span(a.span),
+        })
+    }
+
+    fn lower_generic_fn_expr(
+        &mut self,
+        name: Ident,
+        f: &o::Function<'_>,
+        exported: bool,
+    ) -> Option<FnDecl> {
+        let type_params = self.type_params(f.type_parameters.as_deref())?;
+        let params = self.params(&f.params)?;
+        let ret = match &f.return_type {
+            Some(t) => Some(self.type_expr(&t.type_annotation)?),
+            None => None,
+        };
+        let ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
+        let Some(body) = &f.body else {
+            self.not_implemented("function expressions without a body", f.span);
+            return None;
+        };
+        Some(FnDecl {
+            name,
+            type_params,
+            params,
+            ret,
+            overloads: Vec::new(),
+            body: self.function_body(body),
+            exported,
+            generator: f.generator,
+            is_async: f.r#async,
+            span: self.span(f.span),
+        })
+    }
+
+    /// Hoists a local generic function / generic arrow function into
+    /// `self.hoisted` and returns a `LocalGenericFn` statement binding it.
+    fn local_generic_fn(&mut self, mut decl: FnDecl) -> StmtKind {
+        self.local_count += 1;
+        let name = decl.name.clone();
+        let qualified = if self.ns.is_empty() {
+            format!("#gfn#{}#{}", self.local_count, name.name)
+        } else {
+            format!("{}.#gfn#{}#{}", self.ns, self.local_count, name.name)
+        };
+        decl.name.name = qualified.clone();
+        decl.exported = false;
+        self.hoisted.push(Item::Function(decl));
+        StmtKind::LocalGenericFn { name, qualified }
+    }
+
     /// A class declared inside a function or block: hoisted to a module
     /// item in this function body's own namespace.
     fn local_class(&mut self, c: &o::Class<'_>, name: Option<Ident>) -> Option<StmtKind> {
@@ -1383,6 +1523,7 @@ impl Lowerer {
         let mut fields = Vec::new();
         let mut methods = Vec::new();
         let mut method_overloads: Vec<(String, bool, OverloadSig)> = Vec::new();
+        let mut ctor_overloads: Vec<OverloadSig> = Vec::new();
         let mut ctor = None;
         let mut static_blocks = Vec::new();
         let mut ok = true;
@@ -1464,13 +1605,33 @@ impl Lowerer {
                                 continue;
                             };
                             let Some(body) = &f.body else {
-                                self.not_implemented("constructor overloads", m.span);
-                                ok = false;
+                                if let Some(p) = params.iter().find(|p| p.param.default.is_some()) {
+                                    self.not_implemented(
+                                        "default parameters in overload signatures",
+                                        p.param.span.into_oxc(),
+                                    );
+                                    ok = false;
+                                    continue;
+                                }
+                                let plain_params: Vec<Param> =
+                                    params.into_iter().map(|p| p.param).collect();
+                                let span = self.span(m.span);
+                                ctor_overloads.push(OverloadSig {
+                                    type_params: Vec::new(),
+                                    params: plain_params,
+                                    ret: TypeExpr::Named(Ident {
+                                        name: "void".into(),
+                                        span,
+                                    }),
+                                    span,
+                                });
                                 continue;
                             };
+                            let overloads = std::mem::take(&mut ctor_overloads);
                             let body = self.function_body(body);
                             ctor = Some(CtorDecl {
                                 params,
+                                overloads,
                                 body,
                                 access: access(m.accessibility),
                                 span: self.span(m.span),
@@ -1656,6 +1817,17 @@ impl Lowerer {
                 }
             }
         }
+        for sig in ctor_overloads {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    "the constructor overload signature has no implementation",
+                )
+                .with_span(sig.span)
+                .with_help("write the constructor with a body right after its overload signatures"),
+            );
+            ok = false;
+        }
         for (mname, _, sig) in method_overloads {
             self.diags.push(
                 Diagnostic::error(
@@ -1771,32 +1943,63 @@ impl Lowerer {
             o::TSType::TSTemplateLiteralType(t) => keyword("string", t.span),
             o::TSType::TSTupleType(t) => {
                 let mut elems = Vec::new();
+                let mut seen_optional = false;
                 for el in &t.element_types {
-                    let ty = match el {
+                    let elem = match el {
                         o::TSTupleElement::TSOptionalType(x) => {
-                            self.not_implemented("optional tuple elements", x.span);
-                            return None;
+                            seen_optional = true;
+                            TupleElem::Optional(self.type_expr(&x.type_annotation)?)
                         }
                         o::TSTupleElement::TSRestType(x) => {
-                            self.not_implemented("rest elements in tuple types", x.span);
-                            return None;
+                            TupleElem::Rest(self.type_expr(&x.type_annotation)?)
                         }
                         o::TSTupleElement::TSNamedTupleMember(m) => {
                             if m.optional {
-                                self.not_implemented("optional tuple elements", m.span);
-                                return None;
-                            }
-                            match m.element_type.as_ts_type() {
-                                Some(t) => self.type_expr(t)?,
-                                None => {
-                                    self.not_implemented("this tuple element", m.span);
+                                seen_optional = true;
+                                match m.element_type.as_ts_type() {
+                                    Some(t) => TupleElem::Optional(self.type_expr(t)?),
+                                    None => {
+                                        self.not_implemented("this tuple element", m.span);
+                                        return None;
+                                    }
+                                }
+                            } else if let o::TSTupleElement::TSRestType(r) = &m.element_type {
+                                TupleElem::Rest(self.type_expr(&r.type_annotation)?)
+                            } else {
+                                if seen_optional {
+                                    self.diags.push(
+                                        Diagnostic::error(
+                                            codes::SYNTAX,
+                                            "a required tuple element cannot follow an optional element",
+                                        )
+                                        .with_span(self.span(m.span)),
+                                    );
                                     return None;
+                                }
+                                match m.element_type.as_ts_type() {
+                                    Some(t) => TupleElem::Required(self.type_expr(t)?),
+                                    None => {
+                                        self.not_implemented("this tuple element", m.span);
+                                        return None;
+                                    }
                                 }
                             }
                         }
-                        other => self.type_expr(other.as_ts_type()?)?,
+                        other => {
+                            if seen_optional {
+                                self.diags.push(
+                                    Diagnostic::error(
+                                        codes::SYNTAX,
+                                        "a required tuple element cannot follow an optional element",
+                                    )
+                                    .with_span(self.span(other.span())),
+                                );
+                                return None;
+                            }
+                            TupleElem::Required(self.type_expr(other.as_ts_type()?)?)
+                        }
                     };
-                    elems.push(ty);
+                    elems.push(elem);
                 }
                 Some(TypeExpr::Tuple(elems, self.span(t.span)))
             }
@@ -1993,6 +2196,11 @@ impl Lowerer {
                         Some(k) => k,
                         None => return,
                     }
+                } else if self.has_generic_fn_binding(d) {
+                    match self.lower_generic_fn_binding(d, false) {
+                        Some(decl) => self.local_generic_fn(decl),
+                        None => return,
+                    }
                 } else {
                     self.var_decl(d, out);
                     return;
@@ -2139,6 +2347,7 @@ impl Lowerer {
                 return;
             }
             o::Statement::FunctionDeclaration(f) => match self.function(f, false) {
+                Some(f) if !f.type_params.is_empty() => self.local_generic_fn(f),
                 Some(f) => StmtKind::Function(f),
                 None => return,
             },
@@ -3208,7 +3417,33 @@ impl Lowerer {
             }
         }
         let type_args = self.type_args(c.type_arguments.as_deref())?;
-        let callee = self.boxed(&c.callee)?;
+        let callee = match c.callee.without_parentheses() {
+            o::Expression::ArrowFunctionExpression(a) if a.type_parameters.is_some() => {
+                self.local_count += 1;
+                let q = format!("#gfn#{}", self.local_count);
+                let id = self.ident(&q, a.span);
+                let decl = self.lower_generic_arrow(id.clone(), a, false)?;
+                self.hoisted.push(Item::Function(decl));
+                Box::new(Expr {
+                    kind: ExprKind::Ident(id),
+                    span: self.span(a.span),
+                })
+            }
+            o::Expression::FunctionExpression(f)
+                if f.type_parameters.is_some() && f.this_param.is_none() =>
+            {
+                self.local_count += 1;
+                let q = format!("#gfn#{}", self.local_count);
+                let id = self.ident(&q, f.span);
+                let decl = self.lower_generic_fn_expr(id.clone(), f, false)?;
+                self.hoisted.push(Item::Function(decl));
+                Box::new(Expr {
+                    kind: ExprKind::Ident(id),
+                    span: self.span(f.span),
+                })
+            }
+            _ => self.boxed(&c.callee)?,
+        };
         let mut args = Vec::new();
         for a in &c.arguments {
             match a {

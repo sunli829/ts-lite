@@ -84,7 +84,9 @@ pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
     let mut declared: HashSet<String> = HashSet::new();
     for s in stmts {
         match &s.kind {
-            ast::StmtKind::Let { name, .. } | ast::StmtKind::LocalClass { name, .. } => {
+            ast::StmtKind::Let { name, .. }
+            | ast::StmtKind::LocalClass { name, .. }
+            | ast::StmtKind::LocalGenericFn { name, .. } => {
                 declared.insert(name.name.clone());
             }
             ast::StmtKind::LetPattern { pattern, .. } => {
@@ -235,6 +237,7 @@ impl Walker {
             }
             // The class's methods are nested functions.
             S::LocalClass { uses, .. } => self.nested.extend(uses.iter().cloned()),
+            S::LocalGenericFn { .. } => {}
             S::Break(_) | S::Continue(_) | S::Empty => {}
         }
     }

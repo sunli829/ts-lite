@@ -287,6 +287,8 @@ pub struct CtorParam {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CtorDecl {
     pub params: Vec<CtorParam>,
+    /// Overload signatures written before the constructor implementation.
+    pub overloads: Vec<OverloadSig>,
     pub body: Block,
     pub access: Access,
     pub span: Span,
@@ -345,8 +347,8 @@ pub enum TypeExpr {
         is_abstract: bool,
         span: Span,
     },
-    /// `[A, B]`
-    Tuple(Vec<TypeExpr>, Span),
+    /// `[A, B?, ...C]`
+    Tuple(Vec<TupleElem>, Span),
     /// `A & B`
     Intersection(Vec<TypeExpr>, Span),
     /// `keyof T`
@@ -376,6 +378,21 @@ pub enum TypeExpr {
         optional: Option<bool>,
         span: Span,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TupleElem {
+    Required(TypeExpr),
+    Optional(TypeExpr),
+    Rest(TypeExpr),
+}
+
+impl TupleElem {
+    pub fn ty(&self) -> &TypeExpr {
+        match self {
+            TupleElem::Required(t) | TupleElem::Optional(t) | TupleElem::Rest(t) => t,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -507,6 +524,13 @@ pub enum StmtKind {
         qualified: String,
         /// The names the class refers to (see `ClassDecl::captures`).
         uses: Vec<String>,
+    },
+    /// A generic function or generic arrow function declared inside a block
+    /// or function: hoisted to a module item named `qualified`, visible here
+    /// as `name`.
+    LocalGenericFn {
+        name: Ident,
+        qualified: String,
     },
     Throw(Expr),
     Try {

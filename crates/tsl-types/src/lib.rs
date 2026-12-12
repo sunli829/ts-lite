@@ -2506,6 +2506,11 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            ast::StmtKind::LocalGenericFn { name, qualified } => {
+                if let Some(b) = self.module_scope.get(qualified).copied() {
+                    self.declare_local(ctx, name, b);
+                }
+            }
             ast::StmtKind::Switch { disc, cases } => {
                 self.check_switch(ctx, disc, cases, labels, stmt.span, out);
             }
@@ -3150,12 +3155,26 @@ impl<'a> Checker<'a> {
             return;
         };
         let parent_ctor = self.classes[parent].ctor;
-        let params = self.funcs[parent_ctor.0 as usize].params.clone();
-        let mut hargs = vec![hir::Expr {
+        let this_expr = hir::Expr {
             kind: hir::ExprKind::Load(hir::Place::Local(LocalId(0))),
             ty: self.classes[parent].ty,
             span,
-        }];
+        };
+        if self.overloads.contains_key(&parent_ctor) {
+            let call = self.overload_call_with(
+                ctx,
+                crate::overload::OverloadTarget::Super { this: this_expr },
+                parent_ctor,
+                "super",
+                args,
+                span,
+            );
+            out.push(hir::Stmt::Expr(call));
+            out.extend(setup);
+            return;
+        }
+        let params = self.funcs[parent_ctor.0 as usize].params.clone();
+        let mut hargs = vec![this_expr];
         hargs.extend(self.check_args(ctx, "super", &params, args, span));
         out.push(hir::Stmt::Expr(hir::Expr {
             kind: hir::ExprKind::Call {

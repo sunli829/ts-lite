@@ -3706,6 +3706,19 @@ impl Checker<'_> {
         let access = self.classes[c].ctor_access;
         self.check_access(ctx, access, c, "constructor", span);
         let ctor = self.classes[c].ctor;
+        if self.overloads.contains_key(&ctor) {
+            return self.overload_call_with(
+                ctx,
+                crate::overload::OverloadTarget::New {
+                    class: hir::ClassId(c as u32),
+                    ty: self.classes[c].ty,
+                },
+                ctor,
+                &class.name,
+                args,
+                span,
+            );
+        }
         let (ctor, args) = self.finish_call(ctx, &class.name, ctor, args, Vec::new(), span);
         mk(
             ExprKind::New {

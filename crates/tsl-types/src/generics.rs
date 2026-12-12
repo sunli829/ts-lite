@@ -276,6 +276,29 @@ impl Checker<'_> {
                 continue;
             }
             let param_te = arg_type_expr(sig.params, i + offset);
+            // An array literal passed to a generic tuple parameter (`swap(["x",
+            // 1])`): probe each element against the tuple's element type
+            // expressions and leave `checked[i] = None` so `finish_call` builds
+            // the concrete tuple.
+            if let (Some(ast::TypeExpr::Tuple(elems, _)), ast::ExprKind::Array(items)) =
+                (param_te, &a.kind)
+            {
+                if items.len() <= elems.len()
+                    && !items
+                        .iter()
+                        .any(|x| matches!(x.kind, ast::ExprKind::Spread(_)))
+                    && elems.iter().all(|e| !matches!(e, ast::TupleElem::Rest(_)))
+                    && mentions_unbound(param_te.unwrap(), &vars, &HashMap::new())
+                {
+                    let mut probe = self.probe_diagnostics();
+                    for (item, el) in items.iter().zip(elems) {
+                        let ty = self.check_expr(ctx, item, None).ty;
+                        self.unify_te(el.ty(), ty, &vars, &mut bindings);
+                    }
+                    self.restore_diagnostics(&mut probe);
+                    continue;
+                }
+            }
             let e = match param_te {
                 // A parameter that does not use the type parameters is
                 // checked against its declared type, as usual.
@@ -627,9 +650,19 @@ impl Checker<'_> {
             }
             ast::TypeExpr::Tuple(elems, _) => {
                 if let Some(ts) = crate::typeops::tuple_elems(ty) {
-                    if ts.len() == elems.len() {
+                    if ts.len() == elems.len()
+                        && elems.iter().all(|e| !matches!(e, ast::TupleElem::Rest(_)))
+                    {
                         for (e, t) in elems.iter().zip(ts) {
-                            self.unify_te(e, t, vars, bindings);
+                            match e {
+                                ast::TupleElem::Required(inner) => {
+                                    self.unify_te(inner, t, vars, bindings);
+                                }
+                                ast::TupleElem::Optional(inner) => {
+                                    self.unify_te(inner, t.non_null(), vars, bindings);
+                                }
+                                ast::TupleElem::Rest(_) => unreachable!(),
+                            }
                         }
                     }
                 }
@@ -808,7 +841,33 @@ impl Checker<'_> {
             .map(|p| p.name.name.clone())
             .collect();
         let mut bindings = HashMap::new();
-        for (a, p) in args.iter().zip(&ctor.params) {
+        // When the constructor has overloads, prefer inferring from the first
+        // overload matching the argument count before falling back to the
+        // implementation parameters.
+        let infer_params: Vec<Option<ast::TypeExpr>> = if !ctor.overloads.is_empty() {
+            ctor.overloads
+                .iter()
+                .find(|o| {
+                    let has_rest = o.params.last().is_some_and(|p| p.rest);
+                    let fixed = if has_rest {
+                        o.params.len().saturating_sub(1)
+                    } else {
+                        o.params.len()
+                    };
+                    let req = o
+                        .params
+                        .iter()
+                        .take(fixed)
+                        .filter(|p| !p.optional && p.default.is_none())
+                        .count();
+                    args.len() >= req && (has_rest || args.len() <= fixed)
+                })
+                .map(|o| o.params.iter().map(|p| p.ty.clone()).collect())
+                .unwrap_or_else(|| ctor.params.iter().map(|p| p.param.ty.clone()).collect())
+        } else {
+            ctor.params.iter().map(|p| p.param.ty.clone()).collect()
+        };
+        for (a, p_ty) in args.iter().zip(&infer_params) {
             if matches!(a.kind, ast::ExprKind::Lambda(_)) {
                 continue;
             }
@@ -816,7 +875,7 @@ impl Checker<'_> {
             let mut probe = self.probe_diagnostics();
             let e = self.check_expr(ctx, a, None);
             self.restore_diagnostics(&mut probe);
-            if let Some(t) = &p.param.ty {
+            if let Some(t) = p_ty {
                 self.unify_te(t, e.ty, &vars, &mut bindings);
             }
         }
@@ -1072,9 +1131,10 @@ fn mentions_unbound(
         ast::TypeExpr::Literal(..) | ast::TypeExpr::TypeOf(_) | ast::TypeExpr::Internal(..) => {
             false
         }
-        ast::TypeExpr::Tuple(xs, _) | ast::TypeExpr::Intersection(xs, _) => {
+        ast::TypeExpr::Intersection(xs, _) => {
             xs.iter().any(|x| mentions_unbound(x, vars, bindings))
         }
+        ast::TypeExpr::Tuple(xs, _) => xs.iter().any(|x| mentions_unbound(x.ty(), vars, bindings)),
         ast::TypeExpr::KeyOf(x, _) => mentions_unbound(x, vars, bindings),
         ast::TypeExpr::Index { object, index, .. } => {
             mentions_unbound(object, vars, bindings) || mentions_unbound(index, vars, bindings)
