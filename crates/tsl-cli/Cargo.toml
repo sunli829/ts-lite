@@ -13,7 +13,30 @@ path = "src/main.rs"
 ts-lite.workspace = true
 tsl-driver.workspace = true
 tsl-hir.workspace = true
-tsl-std = { path = "../tsl-std" }
+tsl-std-path = { path = "../tsl-std-path", optional = true }
+tsl-std-os = { path = "../tsl-std-os", optional = true }
+tsl-std-fs = { path = "../tsl-std-fs", optional = true }
+tsl-std-process = { path = "../tsl-std-process", optional = true }
+tsl-std-crypto = { path = "../tsl-std-crypto", optional = true }
+tsl-std-zlib = { path = "../tsl-std-zlib", optional = true }
+tsl-std-net = { path = "../tsl-std-net", optional = true }
 
 [features]
+default = ["std-all"]
+std-all = [
+    "std-path",
+    "std-os",
+    "std-fs",
+    "std-process",
+    "std-crypto",
+    "std-zlib",
+    "std-net",
+]
+std-path = ["dep:tsl-std-path"]
+std-os = ["dep:tsl-std-os"]
+std-fs = ["dep:tsl-std-fs"]
+std-process = ["dep:tsl-std-process"]
+std-crypto = ["dep:tsl-std-crypto"]
+std-zlib = ["dep:tsl-std-zlib"]
+std-net = ["dep:tsl-std-net"]
 compressed-ptrs = ["ts-lite/compressed-ptrs"]

@@ -18,11 +18,14 @@
 //! assert_eq!(add.call(&mut vm, (1, 2)).unwrap(), 3);
 //! ```
 
+extern crate self as ts_lite;
+
 mod asyncs;
 mod callback;
 mod class;
 mod host;
 mod native;
+mod std_core;
 mod value;
 
 use std::{collections::HashMap, fmt, marker::PhantomData};
@@ -92,6 +95,11 @@ pub struct Vm {
     data: HostData,
     /// Names of the registered host modules.
     modules: Vec<String>,
+    /// Number of built-in host signatures (timers + built-in `std_core`)
+    /// omitted from user-facing `host_declarations()`.
+    builtin_host_count: usize,
+    /// `(extension_name, required_module_name)` pairs validated before load.
+    ext_requires: Vec<(String, String)>,
     /// Parameter names and documentation of each host function.
     host_docs: Vec<(Vec<String>, Option<String>)>,
     interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -154,12 +162,14 @@ impl Vm {
             std::any::TypeId::of::<native::VmArgs>(),
             Box::new(native::VmArgs::default()),
         );
-        Self {
+        let mut vm = Self {
             sources: SourceMap::new(),
             host_sigs,
             host_fns,
             data,
             modules: Vec::new(),
+            builtin_host_count: 0,
+            ext_requires: Vec::new(),
             host_docs,
             interrupt: Default::default(),
             machine: None,
@@ -167,7 +177,10 @@ impl Vm {
             warnings: Diagnostics::new(),
             config,
             timings: LoadTimings::default(),
-        }
+        };
+        std_core::register(&mut vm);
+        vm.builtin_host_count = vm.host_sigs.len();
+        vm
     }
 
     /// Statistics of the garbage collector (all zero before a module is
@@ -332,7 +345,7 @@ impl Vm {
                 doc: doc.as_deref(),
             })
             .collect();
-        declarations(&decls)
+        declarations(&decls, self.builtin_host_count)
     }
 
     /// A handle that stops this VM's execution from any thread (requires
@@ -426,6 +439,7 @@ impl Vm {
                 "this version supports one module per VM".into(),
             ));
         }
+        self.validate_extension_requires()?;
         let file = self.sources.add(name, source);
         let start = std::time::Instant::now();
         let deny = self.config.deny_dynamic;
@@ -672,7 +686,7 @@ struct HostDecl<'a> {
 }
 
 /// Renders host functions as TypeScript declarations.
-fn declarations(decls: &[HostDecl<'_>]) -> String {
+fn declarations(decls: &[HostDecl<'_>], builtins: usize) -> String {
     use std::fmt::Write;
     let mut out = String::from("// Host functions of a ts-lite VM.\n");
     let signature = |out: &mut String, d: &HostDecl<'_>, indent: &str, prefix: &str| {
@@ -730,18 +744,18 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
     };
     let is_fn =
         |d: &&HostDecl<'_>| matches!(d.sig.kind, HostKind::Function | HostKind::AsyncFunction);
-    // The built-in host functions come first (and are not declared).
-    let builtins = tsl_driver::builtin_hosts().len();
-    for d in decls
+    // The built-in host functions and built-in internal modules come first
+    // (and are not declared in user `.d.ts`).
+    let user_decls = &decls[builtins.min(decls.len())..];
+    for d in user_decls
         .iter()
-        .skip(builtins)
         .filter(is_fn)
         .filter(|d| d.sig.module.is_none())
     {
         signature(&mut out, d, "", "declare function ");
     }
     let mut modules: Vec<&str> = Vec::new();
-    for d in decls {
+    for d in user_decls {
         if let Some(m) = d.sig.module.as_deref() {
             if !modules.contains(&m) {
                 modules.push(m);
@@ -750,7 +764,7 @@ fn declarations(decls: &[HostDecl<'_>]) -> String {
     }
     for m in modules {
         let _ = writeln!(out, "\ndeclare module {m:?} {{");
-        for (i, d) in decls.iter().enumerate() {
+        for (i, d) in decls.iter().enumerate().skip(builtins) {
             if d.sig.module.as_deref() != Some(m) {
                 continue;
             }

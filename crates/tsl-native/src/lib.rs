@@ -37,6 +37,10 @@ use std::{
     future::Future,
     mem::ManuallyDrop,
     pin::Pin,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
@@ -585,16 +589,18 @@ impl HostModule {
     }
 }
 
-/// A ts-lite extension bundling zero or more Rust [`HostModule`]s and zero or
-/// more embedded TypeScript wrapper modules.
+/// A ts-lite extension bundling zero or more Rust [`HostModule`]s, zero or
+/// more embedded TypeScript wrapper modules, and optional required module
+/// names.
 ///
 /// Extensions can be composed with [`Extension::with`], linked statically via
 /// [`define_extension!`] + `Vm::register_extension`, or compiled as a `cdylib`
-/// via [`export_extension!`] + `Vm::load_native`.
+/// via [`export_extension!`] + `Vm::load_native` / `Vm::load_native_dir`.
 pub struct Extension {
     name: String,
     modules: Vec<HostModule>,
     ts_modules: Vec<(String, String)>,
+    requires: Vec<String>,
 }
 
 impl Extension {
@@ -603,6 +609,7 @@ impl Extension {
             name: name.into(),
             modules: Vec::new(),
             ts_modules: Vec::new(),
+            requires: Vec::new(),
         }
     }
 
@@ -633,8 +640,26 @@ impl Extension {
         self
     }
 
-    /// Includes all host modules and embedded TypeScript modules from another
-    /// extension, deduplicating by name.
+    /// Declares a host or virtual TS module name that must be registered on
+    /// the VM before scripts run (e.g. `"node:buffer"`).
+    pub fn requires(mut self, module_name: impl Into<String>) -> Self {
+        let name = module_name.into();
+        if !self.requires.contains(&name) {
+            self.requires.push(name);
+        }
+        self
+    }
+
+    /// Declares multiple required host or virtual TS module names.
+    pub fn requires_all<const N: usize>(mut self, names: [&str; N]) -> Self {
+        for name in names {
+            self = self.requires(name);
+        }
+        self
+    }
+
+    /// Includes all host modules, embedded TypeScript modules, and requirements
+    /// from another extension, deduplicating by name.
     pub fn with(mut self, other: Extension) -> Self {
         for m in other.modules {
             self = self.host_module(m);
@@ -642,7 +667,181 @@ impl Extension {
         for (name, source) in other.ts_modules {
             self = self.ts_module(name, source);
         }
+        for req in other.requires {
+            self = self.requires(req);
+        }
         self
+    }
+}
+
+static HOST_API_PTR: AtomicUsize = AtomicUsize::new(0);
+
+fn host_api() -> Option<&'static TslHostApi> {
+    let ptr = HOST_API_PTR.load(Ordering::Acquire) as *const TslHostApi;
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: stored from the VM's static `TslHostApi` table at entry time.
+        Some(unsafe { &*ptr })
+    }
+}
+
+/// Runs a blocking closure on the host VM's managed blocking thread pool
+/// (Tokio `spawn_blocking`) and resolves as a `Future`, without requiring the
+/// extension to bundle its own thread pool or Tokio runtime.
+pub fn spawn_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = T> {
+    struct State<T> {
+        result: Option<Result<T, Box<dyn std::any::Any + Send>>>,
+        waker: Option<Waker>,
+    }
+
+    struct Work<F, T> {
+        f: F,
+        state: Arc<Mutex<State<T>>>,
+    }
+
+    unsafe extern "C" fn run_work<F, T>(ptr: *mut c_void)
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        // SAFETY: allocated with `Box::into_raw` below.
+        let work = unsafe { Box::from_raw(ptr as *mut Work<F, T>) };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work.f));
+        let waker = {
+            let mut g = work.state.lock().expect("spawn_blocking mutex poisoned");
+            g.result = Some(res);
+            g.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    struct BlockingFuture<F, T> {
+        f: Option<F>,
+        state: Arc<Mutex<State<T>>>,
+    }
+
+    impl<F, T> Unpin for BlockingFuture<F, T> {}
+
+    impl<F, T> Future for BlockingFuture<F, T>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        type Output = T;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if let Some(f) = self.f.take() {
+                let mut g = self.state.lock().expect("spawn_blocking mutex poisoned");
+                g.waker = Some(cx.waker().clone());
+                drop(g);
+                let raw = Box::into_raw(Box::new(Work {
+                    f,
+                    state: Arc::clone(&self.state),
+                })) as *mut c_void;
+                if let Some(api) = host_api() {
+                    // SAFETY: `run_work::<F, T>` owns and frees `raw`.
+                    unsafe { (api.spawn_blocking)(run_work::<F, T>, raw) };
+                } else {
+                    let addr = raw as usize;
+                    std::thread::spawn(move || unsafe { run_work::<F, T>(addr as *mut c_void) });
+                }
+                return Poll::Pending;
+            }
+            let mut g = self.state.lock().expect("spawn_blocking mutex poisoned");
+            if let Some(res) = g.result.take() {
+                match res {
+                    Ok(v) => Poll::Ready(v),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            } else {
+                g.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    BlockingFuture {
+        f: Some(f),
+        state: Arc::new(Mutex::new(State {
+            result: None,
+            waker: None,
+        })),
+    }
+}
+
+/// Sleeps asynchronously for `ms` milliseconds using the host VM's timer
+/// (Tokio timer wheel), without requiring the extension to bundle Tokio.
+pub fn sleep_ms(ms: u64) -> impl Future<Output = ()> {
+    struct State {
+        done: bool,
+        waker: Option<Waker>,
+    }
+
+    unsafe extern "C" fn on_timer(ptr: *mut c_void) {
+        // SAFETY: created via `Arc::into_raw` below.
+        let state = unsafe { Arc::from_raw(ptr as *const Mutex<State>) };
+        let waker = {
+            let mut g = state.lock().expect("sleep_ms mutex poisoned");
+            g.done = true;
+            g.waker.take()
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    struct SleepFuture {
+        ms: u64,
+        started: bool,
+        state: Arc<Mutex<State>>,
+    }
+
+    impl Future for SleepFuture {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if !self.started {
+                self.started = true;
+                let mut g = self.state.lock().expect("sleep_ms mutex poisoned");
+                g.waker = Some(cx.waker().clone());
+                drop(g);
+                let raw = Arc::into_raw(Arc::clone(&self.state)) as *mut c_void;
+                if let Some(api) = host_api() {
+                    // SAFETY: `on_timer` consumes one `Arc` refcount from
+                    // `raw`.
+                    unsafe { (api.sleep_ms)(self.ms, on_timer, raw) };
+                } else {
+                    let ms = self.ms;
+                    let addr = raw as usize;
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                        unsafe { on_timer(addr as *mut c_void) };
+                    });
+                }
+                return Poll::Pending;
+            }
+            let mut g = self.state.lock().expect("sleep_ms mutex poisoned");
+            if g.done {
+                Poll::Ready(())
+            } else {
+                g.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+
+    SleepFuture {
+        ms,
+        started: false,
+        state: Arc::new(Mutex::new(State {
+            done: false,
+            waker: None,
+        })),
     }
 }
 
@@ -1071,6 +1270,9 @@ pub mod __private {
             .collect();
         let n_ts_modules = ts_modules.len() as u32;
 
+        let requires: Vec<TslStr> = ext.requires.into_iter().map(leak_str).collect();
+        let n_requires = requires.len() as u32;
+
         let desc = Box::new(TslExtensionDesc {
             size: std::mem::size_of::<TslExtensionDesc>() as u32,
             abi_version: tsl_abi::ABI_VERSION,
@@ -1079,6 +1281,8 @@ pub mod __private {
             n_modules,
             ts_modules: Box::leak(ts_modules.into_boxed_slice()).as_ptr(),
             n_ts_modules,
+            requires: Box::leak(requires.into_boxed_slice()).as_ptr(),
+            n_requires,
         });
         Box::leak(desc)
     }
@@ -1097,6 +1301,7 @@ pub mod __private {
         if api.is_null() || unsafe { (*api).abi_version } != tsl_abi::ABI_VERSION {
             return std::ptr::null();
         }
+        HOST_API_PTR.store(api as usize, Ordering::Release);
         *cache.get_or_init(|| build_extension_desc(build()) as usize) as *const TslExtensionDesc
     }
 }

@@ -160,6 +160,27 @@ fn native_modules_have_declarations() {
 
 #[cfg(feature = "native-dylib")]
 #[test]
+fn dynamic_extension_dir_loads_extensions_and_ignores_unrelated_files() {
+    let dll = example_module();
+    let dir = std::env::temp_dir().join(format!("tsl-native-dir-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(dll, dir.join(dll.file_name().unwrap())).unwrap();
+    // Non-DLL files and subdirectories must be ignored cleanly.
+    std::fs::write(dir.join("README.txt"), "not a plugin").unwrap();
+    std::fs::create_dir_all(dir.join("nested")).unwrap();
+
+    run_extension_suite(|vm| {
+        let loaded = vm.load_native_dir(&dir)?;
+        assert_eq!(loaded, vec!["native:example".to_string()]);
+        Ok(loaded.into_iter().next().unwrap())
+    });
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "native-dylib")]
+#[test]
 fn loading_errors_are_reported() {
     let mut vm = Vm::new();
     match vm.load_native("no-such-module.dll") {

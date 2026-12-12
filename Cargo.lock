@@ -2900,6 +2900,9 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "ts-lite"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "encoding_rs",
+ "idna",
  "libloading",
  "tokio",
  "tsl-abi",
@@ -2912,6 +2915,7 @@ dependencies = [
  "tsl-mir",
  "tsl-native-example",
  "tsl-runtime",
+ "url",
 ]
 
 [[package]]
@@ -2933,7 +2937,13 @@ dependencies = [
  "ts-lite",
  "tsl-driver",
  "tsl-hir",
- "tsl-std",
+ "tsl-std-crypto",
+ "tsl-std-fs",
+ "tsl-std-net",
+ "tsl-std-os",
+ "tsl-std-path",
+ "tsl-std-process",
+ "tsl-std-zlib",
 ]
 
 [[package]]
@@ -3029,36 +3039,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tsl-std"
-version = "0.1.0"
-dependencies = [
- "ts-lite",
- "tsl-native",
- "tsl-std-core",
- "tsl-std-crypto",
- "tsl-std-fs",
- "tsl-std-net",
- "tsl-std-os",
- "tsl-std-path",
- "tsl-std-process",
- "tsl-std-stream",
- "tsl-std-zlib",
-]
-
-[[package]]
-name = "tsl-std-core"
-version = "0.1.0"
-dependencies = [
- "base64",
- "encoding_rs",
- "idna",
- "tokio",
- "ts-lite",
- "tsl-native",
- "url",
-]
-
-[[package]]
 name = "tsl-std-crypto"
 version = "0.1.0"
 dependencies = [
@@ -3105,7 +3085,6 @@ dependencies = [
  "subtle",
  "ts-lite",
  "tsl-native",
- "tsl-std-core",
  "x25519-dalek",
  "xts-mode",
 ]
@@ -3118,10 +3097,8 @@ dependencies = [
  "tokio",
  "ts-lite",
  "tsl-native",
- "tsl-std-core",
  "tsl-std-os",
  "tsl-std-path",
- "tsl-std-stream",
 ]
 
 [[package]]
@@ -3143,8 +3120,6 @@ dependencies = [
  "tokio-rustls",
  "ts-lite",
  "tsl-native",
- "tsl-std-core",
- "tsl-std-stream",
  "webpki-roots 0.26.11",
 ]
 
@@ -3155,7 +3130,6 @@ dependencies = [
  "sysinfo",
  "ts-lite",
  "tsl-native",
- "tsl-std-core",
 ]
 
 [[package]]
@@ -3164,7 +3138,6 @@ version = "0.1.0"
 dependencies = [
  "ts-lite",
  "tsl-native",
- "tsl-std-core",
 ]
 
 [[package]]
@@ -3175,17 +3148,6 @@ dependencies = [
  "tokio",
  "ts-lite",
  "tsl-native",
- "tsl-std-core",
- "tsl-std-stream",
-]
-
-[[package]]
-name = "tsl-std-stream"
-version = "0.1.0"
-dependencies = [
- "ts-lite",
- "tsl-native",
- "tsl-std-core",
 ]
 
 [[package]]
@@ -3197,8 +3159,6 @@ dependencies = [
  "flate2",
  "ts-lite",
  "tsl-native",
- "tsl-std-core",
- "tsl-std-stream",
 ]
 
 [[package]]

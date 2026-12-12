@@ -1,4 +1,5 @@
-//! Core Node.js-compatible standard library modules for `ts-lite`:
+//! Built-in core Node.js-compatible standard library modules for `ts-lite`
+//! (zero Tokio, zero OS/network/filesystem permissions):
 //!
 //! - `node:buffer` (`buffer`) — `Buffer`, `Blob`, `atob`, `btoa`
 //! - `node:events` (`events`)
@@ -14,90 +15,68 @@
 //! - `node:console` (`console`)
 //! - `node:diagnostics_channel` (`diagnostics_channel`)
 //! - `node:async_hooks` (`async_hooks`) — `AsyncLocalStorage`
-
-use std::sync::OnceLock;
+//! - `node:stream`, `node:stream/promises`, `node:stream/consumers`,
+//!   `node:stream/web`, `node:string_decoder`, `node:readline`,
+//!   `node:readline/promises`
 
 use base64::Engine as _;
-use tsl_native::{ts_module, Extension, HostError, HostModule};
 
-static SHARED_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+use crate::{ts_module, HostError, HostModule, Vm};
 
-/// Returns the current Tokio runtime handle if called inside a Tokio context,
-/// otherwise falls back to a lazily-initialized shared multi-threaded Tokio
-/// runtime (e.g. when top-level JS calls an async/IO starter before
-/// `Vm::block_on_idle()` enters its runtime).
-pub fn tokio_handle() -> tokio::runtime::Handle {
-    tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
-        SHARED_RT
-            .get_or_init(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()
-                    .expect("failed to initialize shared tokio runtime")
-            })
-            .handle()
-            .clone()
-    })
+const BUFFER_TS: &str = include_str!("../ts/buffer.ts");
+const EVENTS_TS: &str = include_str!("../ts/events.ts");
+const ASSERT_TS: &str = include_str!("../ts/assert.ts");
+const ASSERT_STRICT_TS: &str = include_str!("../ts/assert_strict.ts");
+const URL_TS: &str = include_str!("../ts/url.ts");
+const QUERYSTRING_TS: &str = include_str!("../ts/querystring.ts");
+const UTIL_TS: &str = include_str!("../ts/util.ts");
+const UTIL_TYPES_TS: &str = include_str!("../ts/util_types.ts");
+const PUNYCODE_TS: &str = include_str!("../ts/punycode.ts");
+const CONSTANTS_TS: &str = include_str!("../ts/constants.ts");
+const CONSOLE_TS: &str = include_str!("../ts/console.ts");
+const DIAGNOSTICS_CHANNEL_TS: &str = include_str!("../ts/diagnostics_channel.ts");
+const ASYNC_HOOKS_TS: &str = include_str!("../ts/async_hooks.ts");
+const STRING_DECODER_TS: &str = include_str!("../ts/string_decoder.ts");
+const STREAM_TS: &str = include_str!("../ts/stream.ts");
+const STREAM_PROMISES_TS: &str = include_str!("../ts/stream_promises.ts");
+const STREAM_CONSUMERS_TS: &str = include_str!("../ts/stream_consumers.ts");
+const STREAM_WEB_TS: &str = include_str!("../ts/stream_web.ts");
+const READLINE_TS: &str = include_str!("../ts/readline.ts");
+const READLINE_PROMISES_TS: &str = include_str!("../ts/readline_promises.ts");
+
+/// Registers built-in `host:tsl_std_core` and all pure-computation `node:*`
+/// virtual TypeScript modules on `vm`.
+pub(crate) fn register(vm: &mut Vm) {
+    vm.register_module(host_module())
+        .expect("register built-in host:tsl_std_core");
+    for (name, src) in [
+        ("node:buffer", BUFFER_TS),
+        ("node:events", EVENTS_TS),
+        ("node:util", UTIL_TS),
+        ("node:util/types", UTIL_TYPES_TS),
+        ("node:assert", ASSERT_TS),
+        ("node:assert/strict", ASSERT_STRICT_TS),
+        ("node:url", URL_TS),
+        ("node:querystring", QUERYSTRING_TS),
+        ("node:punycode", PUNYCODE_TS),
+        ("node:constants", CONSTANTS_TS),
+        ("node:console", CONSOLE_TS),
+        ("node:diagnostics_channel", DIAGNOSTICS_CHANNEL_TS),
+        ("node:async_hooks", ASYNC_HOOKS_TS),
+        ("node:string_decoder", STRING_DECODER_TS),
+        ("node:stream", STREAM_TS),
+        ("node:stream/promises", STREAM_PROMISES_TS),
+        ("node:stream/consumers", STREAM_CONSUMERS_TS),
+        ("node:stream/web", STREAM_WEB_TS),
+        ("node:readline", READLINE_TS),
+        ("node:readline/promises", READLINE_PROMISES_TS),
+    ] {
+        vm.register_ts_module(name, src)
+            .expect("register built-in virtual TS module");
+    }
 }
 
-/// Enters the shared Tokio runtime for the duration of `poll` so async host
-/// functions using `tokio::fs` / `tokio::net` / `tokio::process` work even
-/// across a `cdylib` boundary where the host's Tokio TLS is separate.
-pub fn enter_tokio(poll: &mut dyn FnMut()) {
-    let _guard = tokio_handle().enter();
-    poll();
-}
-
-/// Runs blocking work on Tokio's managed blocking thread pool
-/// (`tokio::task::spawn_blocking`) and resolves as a `Future` without blocking
-/// the VM event loop.
-pub async fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio_handle()
-        .spawn_blocking(f)
-        .await
-        .expect("blocking task panicked")
-}
-
-pub const BUFFER_TS: &str = include_str!("../ts/buffer.ts");
-pub const EVENTS_TS: &str = include_str!("../ts/events.ts");
-pub const ASSERT_TS: &str = include_str!("../ts/assert.ts");
-pub const ASSERT_STRICT_TS: &str = include_str!("../ts/assert_strict.ts");
-pub const URL_TS: &str = include_str!("../ts/url.ts");
-pub const QUERYSTRING_TS: &str = include_str!("../ts/querystring.ts");
-pub const UTIL_TS: &str = include_str!("../ts/util.ts");
-pub const UTIL_TYPES_TS: &str = include_str!("../ts/util_types.ts");
-pub const PUNYCODE_TS: &str = include_str!("../ts/punycode.ts");
-pub const CONSTANTS_TS: &str = include_str!("../ts/constants.ts");
-pub const CONSOLE_TS: &str = include_str!("../ts/console.ts");
-pub const DIAGNOSTICS_CHANNEL_TS: &str = include_str!("../ts/diagnostics_channel.ts");
-pub const ASYNC_HOOKS_TS: &str = include_str!("../ts/async_hooks.ts");
-
-/// Builds the `tsl-std-core` extension (`host:tsl_std_core` plus all core
-/// `node:*` virtual TypeScript modules).
-pub fn extension() -> Extension {
-    Extension::new("tsl-std-core")
-        .host_module(host_module())
-        .ts_modules([
-            ("node:buffer", BUFFER_TS),
-            ("node:events", EVENTS_TS),
-            ("node:util", UTIL_TS),
-            ("node:util/types", UTIL_TYPES_TS),
-            ("node:assert", ASSERT_TS),
-            ("node:assert/strict", ASSERT_STRICT_TS),
-            ("node:url", URL_TS),
-            ("node:querystring", QUERYSTRING_TS),
-            ("node:punycode", PUNYCODE_TS),
-            ("node:constants", CONSTANTS_TS),
-            ("node:console", CONSOLE_TS),
-            ("node:diagnostics_channel", DIAGNOSTICS_CHANNEL_TS),
-            ("node:async_hooks", ASYNC_HOOKS_TS),
-        ])
-}
-
-tsl_native::define_extension!(extension());
-
-/// Low-level Rust host module (`host:tsl_std_core`).
-pub fn host_module() -> HostModule {
+fn host_module() -> HostModule {
     host_core::module()
 }
 

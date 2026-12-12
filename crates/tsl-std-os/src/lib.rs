@@ -10,7 +10,6 @@ pub const OS_TS: &str = include_str!("../ts/os.ts");
 /// Builds the `tsl-std-os` extension (`node:os`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-os")
-        .with(tsl_std_core::extension())
         .host_module(host_module())
         .ts_module("node:os", OS_TS)
 }

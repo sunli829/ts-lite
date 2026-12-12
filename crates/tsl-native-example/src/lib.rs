@@ -1,69 +1,18 @@
 //! An example ts-lite extension: built as both an `rlib` (static linking via
 //! `Vm::register_extension`) and a `cdylib` (dynamic linking via
-//! `Vm::load_native`), depending only on `tsl-native`.
+//! `Vm::load_native` / `Vm::load_native_dir`), depending only on `tsl-native`.
 
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{
-        atomic::{AtomicI32, Ordering},
-        Arc, Mutex,
-    },
-    task::{Context, Poll, Waker},
-    time::Duration,
-};
+use std::sync::atomic::{AtomicI32, Ordering};
 
-use tsl_native::{ts_module, Extension};
+use tsl_native::{sleep_ms, spawn_blocking, ts_module, Extension};
 
 pub const EXAMPLE_TS: &str = include_str!("../ts/example.ts");
-
-/// A minimal cross-thread future with zero external runtime dependencies,
-/// exercising `TslWaker` clone + cross-thread wake across the C ABI boundary.
-struct DelayedValue<T> {
-    state: Arc<Mutex<(Option<T>, Option<Waker>)>>,
-}
-
-impl<T: Send + 'static> DelayedValue<T> {
-    fn spawn(delay_ms: i32, compute: impl FnOnce() -> T + Send + 'static) -> Self {
-        let state: Arc<Mutex<(Option<T>, Option<Waker>)>> = Arc::new(Mutex::new((None, None)));
-        let state_bg = Arc::clone(&state);
-        std::thread::spawn(move || {
-            if delay_ms > 0 {
-                std::thread::sleep(Duration::from_millis(delay_ms as u64));
-            }
-            let val = compute();
-            let waker = {
-                let mut g = state_bg.lock().unwrap();
-                g.0 = Some(val);
-                g.1.take()
-            };
-            if let Some(w) = waker {
-                w.wake();
-            }
-        });
-        Self { state }
-    }
-}
-
-impl<T> Future for DelayedValue<T> {
-    type Output = T;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut g = self.state.lock().unwrap();
-        if let Some(v) = g.0.take() {
-            Poll::Ready(v)
-        } else {
-            g.1 = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    }
-}
 
 #[ts_module(name = "native:example")]
 mod example {
     use tsl_native::{HostCx, HostError, TsFunc};
 
-    use super::{AtomicI32, DelayedValue, Ordering};
+    use super::{sleep_ms, spawn_blocking, AtomicI32, Ordering};
 
     /// Upper-cases `s`.
     #[ts_fn]
@@ -115,16 +64,21 @@ mod example {
         panic!("native panic")
     }
 
-    /// Asynchronously upper-cases `s` on a background thread.
+    /// Asynchronously sleeps via the host timer and upper-cases `s` on the
+    /// host VM's blocking thread pool.
     #[ts_fn]
     pub async fn async_shout(s: String, delay_ms: i32) -> String {
-        DelayedValue::spawn(delay_ms, move || s.to_uppercase() + "!").await
+        if delay_ms > 0 {
+            sleep_ms(delay_ms as u64).await;
+        }
+        spawn_blocking(move || s.to_uppercase() + "!").await
     }
 
-    /// Asynchronously rejects with a `HostError`.
+    /// Asynchronously rejects with a `HostError` from the host blocking pool.
     #[ts_fn]
     pub async fn async_fail(msg: String) -> Result<i32, HostError> {
-        DelayedValue::spawn(1, move || Err(HostError::range_error(msg))).await
+        sleep_ms(1).await;
+        spawn_blocking(move || Err(HostError::range_error(msg))).await
     }
 
     /// Returns the VM's CLI/script arguments.
@@ -145,6 +99,7 @@ mod example {
 
 pub fn extension() -> Extension {
     Extension::new("native:example")
+        .requires("node:buffer")
         .host_module(example::module())
         .ts_module("ext:example", EXAMPLE_TS)
 }

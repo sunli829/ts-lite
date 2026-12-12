@@ -29,7 +29,6 @@ tsl-jit = { path = "crates/tsl-jit" }
 tsl-macros = { path = "crates/tsl-macros" }
 tsl-abi = { path = "crates/tsl-abi" }
 tsl-native = { path = "crates/tsl-native" }
-tsl-std-core = { path = "crates/tsl-std-core" }
 libloading = "0.8"
 ryu-js = "1"
 regress = { version = "0.12", features = ["utf16"] }

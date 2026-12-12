@@ -7,9 +7,7 @@ license.workspace = true
 
 [dependencies]
 tsl-native.workspace = true
-tsl-std-core.workspace = true
-tsl-std-stream = { path = "../tsl-std-stream" }
-tokio = { workspace = true, features = ["fs", "io-util", "sync", "rt-multi-thread", "macros"] }
+tokio = { workspace = true, features = ["fs", "io-util", "sync", "macros"] }
 notify = "7"
 
 [dev-dependencies]

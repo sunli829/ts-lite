@@ -23,9 +23,11 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tsl_native::HostError;
-use tsl_std_core::tokio_handle;
 
-use crate::tcp_udp::{addr_info, alloc_id};
+use crate::{
+    tcp_udp::{addr_info, alloc_id},
+    tokio_handle,
+};
 
 #[allow(deprecated)]
 fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {

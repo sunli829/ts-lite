@@ -18,7 +18,8 @@ use tokio::{
     sync::{Mutex as AsyncMutex, Notify},
 };
 use tsl_native::HostError;
-use tsl_std_core::tokio_handle;
+
+use crate::tokio_handle;
 
 pub struct TcpConnEntry {
     pub reader: Arc<AsyncMutex<OwnedReadHalf>>,

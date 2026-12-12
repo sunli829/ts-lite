@@ -7,8 +7,6 @@ license.workspace = true
 
 [dependencies]
 tsl-native.workspace = true
-tsl-std-core.workspace = true
-tsl-std-stream = { path = "../tsl-std-stream" }
 flate2 = "1"
 brotli = "7"
 crc32fast = "1"

@@ -212,6 +212,15 @@ pub struct TslHostApi {
     pub vm_args_len: unsafe extern "C" fn(cx: *mut TslCx) -> u32,
     /// Argument `index` of the VM's argument list (valid during the call).
     pub vm_args_get: unsafe extern "C" fn(cx: *mut TslCx, index: u32) -> TslStr,
+    /// Runs `work(data)` on the VM's managed blocking thread pool.
+    pub spawn_blocking:
+        unsafe extern "C" fn(work: unsafe extern "C" fn(data: *mut c_void), data: *mut c_void),
+    /// Invokes `on_done(data)` after `ms` milliseconds on the VM's timer.
+    pub sleep_ms: unsafe extern "C" fn(
+        ms: u64,
+        on_done: unsafe extern "C" fn(data: *mut c_void),
+        data: *mut c_void,
+    ),
 }
 
 /// A function exported by a native host module.
@@ -272,7 +281,8 @@ pub struct TslTsModuleDesc {
 /// Top-level descriptor returned by an extension's [`EntryFn`].
 ///
 /// An extension can bundle any number of Rust host modules and virtual
-/// TypeScript wrapper modules.
+/// TypeScript wrapper modules, and declare required module names validated
+/// before running scripts.
 #[repr(C)]
 pub struct TslExtensionDesc {
     pub size: u32,
@@ -284,4 +294,7 @@ pub struct TslExtensionDesc {
     pub n_modules: u32,
     pub ts_modules: *const TslTsModuleDesc,
     pub n_ts_modules: u32,
+    /// Required host or virtual TS module names (e.g. `"node:buffer"`).
+    pub requires: *const TslStr,
+    pub n_requires: u32,
 }

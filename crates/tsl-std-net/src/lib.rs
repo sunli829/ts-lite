@@ -12,8 +12,25 @@ mod http_engine;
 mod tcp_udp;
 mod tls;
 
+use std::sync::OnceLock;
+
 use tsl_native::{ts_module, Extension, HostError, HostModule};
-use tsl_std_core::enter_tokio;
+
+pub(crate) fn tokio_handle() -> tokio::runtime::Handle {
+    static FALLBACK_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
+        FALLBACK_RT
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("failed to initialize net tokio runtime")
+            })
+            .handle()
+            .clone()
+    })
+}
 
 pub const NET_TS: &str = include_str!("../ts/net.ts");
 pub const DGRAM_TS: &str = include_str!("../ts/dgram.ts");
@@ -30,8 +47,7 @@ pub const FETCH_TS: &str = include_str!("../ts/fetch.ts");
 /// `node:fetch`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-net")
-        .with(tsl_std_core::extension())
-        .with(tsl_std_stream::extension())
+        .requires_all(["node:buffer", "node:events", "node:stream", "node:url"])
         .host_module(host_module())
         .ts_modules([
             ("node:net", NET_TS),
@@ -49,7 +65,7 @@ pub fn extension() -> Extension {
 tsl_native::define_extension!(extension());
 
 pub fn host_module() -> HostModule {
-    host_net::module().with_poll_guard(enter_tokio)
+    host_net::module()
 }
 
 #[ts_module(name = "host:tsl_std_net")]

@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 tsl-native.workspace = true
-tsl-std-core.workspace = true
 
 # CSPRNG & traits
 rand_core = { version = "0.6", features = ["getrandom"] }

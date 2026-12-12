@@ -8,16 +8,14 @@ use flate2::{
     write::{DeflateEncoder, GzEncoder, ZlibEncoder},
     Compression,
 };
-use tsl_native::{ts_module, Extension, HostError, HostModule};
-use tsl_std_core::{enter_tokio, spawn_blocking};
+use tsl_native::{spawn_blocking, ts_module, Extension, HostError, HostModule};
 
 pub const ZLIB_TS: &str = include_str!("../ts/zlib.ts");
 
 /// Builds the `tsl-std-zlib` extension (`node:zlib`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-zlib")
-        .with(tsl_std_core::extension())
-        .with(tsl_std_stream::extension())
+        .requires_all(["node:buffer", "node:stream"])
         .host_module(host_module())
         .ts_module("node:zlib", ZLIB_TS)
 }
@@ -25,7 +23,7 @@ pub fn extension() -> Extension {
 tsl_native::define_extension!(extension());
 
 pub fn host_module() -> HostModule {
-    host_zlib::module().with_poll_guard(enter_tokio)
+    host_zlib::module()
 }
 
 fn make_level(level: i32) -> Compression {

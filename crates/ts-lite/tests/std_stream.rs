@@ -6,7 +6,8 @@ fn run_both_modes(src: &str) {
             jit,
             ..VmConfig::default()
         });
-        vm.register_extension(tsl_std_stream::entry).unwrap();
+        // Built-in stream & core modules are pre-registered by
+        // `Vm::with_config`.
         vm.load("test.ts", src)
             .and_then(|()| vm.block_on_idle())
             .unwrap_or_else(|e| panic!("failed (jit={jit}): {e}"));

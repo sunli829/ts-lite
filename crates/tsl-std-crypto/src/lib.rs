@@ -5,8 +5,7 @@ mod asymmetric;
 mod ciphers;
 mod hashes;
 
-use tsl_native::{ts_module, Extension, HostError, HostModule};
-use tsl_std_core::{enter_tokio, spawn_blocking};
+use tsl_native::{spawn_blocking, ts_module, Extension, HostError, HostModule};
 
 use crate::hashes::HashAlg;
 
@@ -15,7 +14,7 @@ pub const CRYPTO_TS: &str = include_str!("../ts/crypto.ts");
 /// Builds the `tsl-std-crypto` extension (`node:crypto`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-crypto")
-        .with(tsl_std_core::extension())
+        .requires("node:buffer")
         .host_module(host_module())
         .ts_module("node:crypto", CRYPTO_TS)
 }
@@ -23,7 +22,7 @@ pub fn extension() -> Extension {
 tsl_native::define_extension!(extension());
 
 pub fn host_module() -> HostModule {
-    host_crypto::module().with_poll_guard(enter_tokio)
+    host_crypto::module()
 }
 
 #[ts_module(name = "host:tsl_std_crypto")]

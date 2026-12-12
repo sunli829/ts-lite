@@ -16,7 +16,12 @@ use std::{
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Notify};
 use tsl_native::{ts_module, Extension, HostError, HostModule};
-use tsl_std_core::{enter_tokio, spawn_blocking};
+
+async fn spawn_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f)
+        .await
+        .expect("blocking task panicked")
+}
 
 pub const FS_TS: &str = include_str!("../ts/fs.ts");
 pub const FS_PROMISES_TS: &str = include_str!("../ts/fs_promises.ts");
@@ -24,8 +29,7 @@ pub const FS_PROMISES_TS: &str = include_str!("../ts/fs_promises.ts");
 /// Builds the `tsl-std-fs` extension (`node:fs` and `node:fs/promises`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-fs")
-        .with(tsl_std_core::extension())
-        .with(tsl_std_stream::extension())
+        .requires_all(["node:buffer", "node:events", "node:stream"])
         .host_module(host_module())
         .ts_modules([("node:fs", FS_TS), ("node:fs/promises", FS_PROMISES_TS)])
 }
@@ -33,7 +37,7 @@ pub fn extension() -> Extension {
 tsl_native::define_extension!(extension());
 
 pub fn host_module() -> HostModule {
-    host_fs::module().with_poll_guard(enter_tokio)
+    host_fs::module()
 }
 
 struct FdTable {

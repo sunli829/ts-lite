@@ -11,7 +11,6 @@ pub const PATH_WIN32_TS: &str = include_str!("../ts/path_win32.ts");
 /// `node:path/win32`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-path")
-        .with(tsl_std_core::extension())
         .host_module(host_module())
         .ts_modules([
             ("node:path", PATH_TS),

@@ -147,5 +147,29 @@ main();
     let out = String::from_utf8_lossy(&run.stdout);
     assert!(out.contains("cli: EXT!:ok-arg"), "unexpected stdout: {out}");
 
+    // 4. `tsl run --no-std --ext-dir <dir>` scans the directory and loads
+    //    extensions while ignoring unrelated files.
+    let ext_dir = dir.join("plugins");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::copy(&dll, ext_dir.join(dll.file_name().unwrap())).unwrap();
+    std::fs::write(ext_dir.join("notes.txt"), "ignored").unwrap();
+    let run_dir = Command::new(bin)
+        .args(["run", "--no-std", "--ext-dir"])
+        .arg(&ext_dir)
+        .arg(&script)
+        .arg("dir-arg")
+        .output()
+        .expect("run tsl run --ext-dir");
+    assert!(
+        run_dir.status.success(),
+        "tsl run --ext-dir failed:\n{}",
+        String::from_utf8_lossy(&run_dir.stderr)
+    );
+    let out_dir = String::from_utf8_lossy(&run_dir.stdout);
+    assert!(
+        out_dir.contains("cli: EXT!:dir-arg"),
+        "unexpected stdout: {out_dir}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

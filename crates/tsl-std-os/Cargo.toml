@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 tsl-native.workspace = true
-tsl-std-core.workspace = true
 sysinfo = "0.33"
 
 [dev-dependencies]

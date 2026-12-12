@@ -7,7 +7,6 @@ license.workspace = true
 
 [dependencies]
 tsl-native.workspace = true
-tsl-std-core.workspace = true
 
 [dev-dependencies]
 ts-lite.workspace = true

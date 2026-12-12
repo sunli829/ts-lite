@@ -30,11 +30,11 @@ use tokio::{
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tsl_native::HostError;
-use tsl_std_core::tokio_handle;
 
 use crate::{
     tcp_udp::{addr_info, alloc_id},
     tls::{build_client_config, build_server_config, parse_server_name},
+    tokio_handle,
 };
 
 /// Streaming Hyper response body fed from JS via `httpRespondChunk` /

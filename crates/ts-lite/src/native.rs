@@ -83,6 +83,8 @@ static HOST_API: TslHostApi = TslHostApi {
     vm_data_set: api_vm_data_set,
     vm_args_len: api_vm_args_len,
     vm_args_get: api_vm_args_get,
+    spawn_blocking: api_spawn_blocking,
+    sleep_ms: api_sleep_ms,
 };
 
 /// # Safety
@@ -378,6 +380,55 @@ unsafe extern "C" fn api_vm_args_get(cx: *mut TslCx, index: u32) -> TslStr {
     }
 }
 
+struct SendPtr(*mut c_void);
+// SAFETY: the caller transfers ownership of `data` across threads for the
+// callback.
+unsafe impl Send for SendPtr {}
+
+unsafe extern "C" fn api_spawn_blocking(
+    work: unsafe extern "C" fn(data: *mut c_void),
+    data: *mut c_void,
+) {
+    let ptr = SendPtr(data);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            let ptr = ptr;
+            // SAFETY: extension provided a Send work callback and its data.
+            unsafe { work(ptr.0) };
+        });
+    } else {
+        std::thread::spawn(move || {
+            let ptr = ptr;
+            // SAFETY: as above.
+            unsafe { work(ptr.0) };
+        });
+    }
+}
+
+unsafe extern "C" fn api_sleep_ms(
+    ms: u64,
+    on_done: unsafe extern "C" fn(data: *mut c_void),
+    data: *mut c_void,
+) {
+    let ptr = SendPtr(data);
+    let dur = std::time::Duration::from_millis(ms);
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let ptr = ptr;
+            tokio::time::sleep(dur).await;
+            // SAFETY: extension provided a Send timer callback and its data.
+            unsafe { on_done(ptr.0) };
+        });
+    } else {
+        std::thread::spawn(move || {
+            let ptr = ptr;
+            std::thread::sleep(dur);
+            // SAFETY: as above.
+            unsafe { on_done(ptr.0) };
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Extension registration (static & dynamic)
 // ---------------------------------------------------------------------------
@@ -430,6 +481,86 @@ impl Vm {
         Ok(name)
     }
 
+    /// Scans `dir` for dynamic native extensions matching the platform shared
+    /// library suffix (`.dll` / `.so` / `.dylib`) in lexicographical order and
+    /// loads all ts-lite extensions found.
+    ///
+    /// Shared libraries in `dir` that do not export `tsl_native_module_v1`
+    /// (e.g. unrelated C dependency libraries) are skipped cleanly. Required
+    /// modules declared via `Extension::requires` are validated after the whole
+    /// directory has been loaded, so load order within `dir` does not matter.
+    #[cfg(feature = "native-dylib")]
+    pub fn load_native_dir(&mut self, dir: impl AsRef<std::path::Path>) -> Result<Vec<String>> {
+        let dir = dir.as_ref();
+        if self.is_loaded() {
+            return Err(Error::State(
+                "native modules must be loaded before loading a module".into(),
+            ));
+        }
+        let entries = std::fs::read_dir(dir).map_err(|e| {
+            Error::Native(format!(
+                "cannot read extension directory `{}`: {e}",
+                dir.display()
+            ))
+        })?;
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                Error::Native(format!(
+                    "cannot read entry in extension directory `{}`: {e}",
+                    dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if fname.ends_with(std::env::consts::DLL_SUFFIX) {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+
+        let mut loaded = Vec::new();
+        for path in paths {
+            let origin = path.display().to_string();
+            // SAFETY: loading a library runs its initializers; the caller
+            // explicitly opted into trusting this directory.
+            let lib = unsafe { libloading::Library::new(&path) }
+                .map_err(|e| Error::Native(format!("`{origin}`: {e}")))?;
+            // SAFETY: probing for the ts-lite entry symbol. Unrelated DLLs
+            // (such as C dependencies) are skipped cleanly.
+            let entry: tsl_abi::EntryFn =
+                match unsafe { lib.get::<tsl_abi::EntryFn>(b"tsl_native_module_v1\0") } {
+                    Ok(sym) => *sym,
+                    Err(_) => continue,
+                };
+            // SAFETY: the entry point takes the VM's function table.
+            let desc = unsafe { entry(&HOST_API) };
+            let name = self.register_extension_ptr(&origin, desc)?;
+            std::mem::forget(lib);
+            loaded.push(name);
+        }
+        self.validate_extension_requires()?;
+        Ok(loaded)
+    }
+
+    /// Verifies that every module declared in `Extension::requires` is
+    /// registered on this VM.
+    pub(crate) fn validate_extension_requires(&self) -> Result<()> {
+        for (ext, req) in &self.ext_requires {
+            if !self.has_module(req) && !self.has_ts_module(req) {
+                return Err(Error::Native(format!(
+                    "extension `{ext}` requires module `{req}`, which is not registered"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn register_extension_ptr(
         &mut self,
         origin: &str,
@@ -454,7 +585,7 @@ impl Vm {
         }
 
         // SAFETY: descriptor slices live until process exit.
-        let (ext_name, modules, ts_modules) = unsafe {
+        let (ext_name, modules, ts_modules, requires) = unsafe {
             (
                 desc.name.as_str(),
                 if desc.n_modules == 0 {
@@ -466,6 +597,11 @@ impl Vm {
                     &[][..]
                 } else {
                     std::slice::from_raw_parts(desc.ts_modules, desc.n_ts_modules as usize)
+                },
+                if desc.n_requires == 0 || desc.requires.is_null() {
+                    &[][..]
+                } else {
+                    std::slice::from_raw_parts(desc.requires, desc.n_requires as usize)
                 },
             )
         };
@@ -576,6 +712,15 @@ impl Vm {
             let (ts_name, ts_source) = unsafe { (ts_desc.name.as_str(), ts_desc.source.as_str()) };
             if !self.has_ts_module(ts_name) {
                 self.register_ts_module(ts_name, ts_source)?;
+            }
+        }
+
+        for req in requires {
+            // SAFETY: required module name is valid UTF-8.
+            let req = unsafe { req.as_str() };
+            if !req.is_empty() {
+                self.ext_requires
+                    .push((ext_name.to_string(), req.to_string()));
             }
         }
 

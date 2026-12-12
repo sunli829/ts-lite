@@ -5,9 +5,9 @@ use std::process::ExitCode;
 use ts_lite::{Error, Type, Vm};
 
 const USAGE: &str = "\
-usage: tsl run [--no-jit] [--no-std] [--ext <module>]... [--jit-report] [--time] [--gc-stw] <file.ts> [args...]
-       tsl check [--no-std] [--ext <module>]... [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] <file.ts>
-       tsl dts [--no-std] [--ext <module>]...";
+usage: tsl run [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] <file.ts> [args...]
+       tsl check [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] <file.ts>
+       tsl dts [--no-std] [--ext <module>]... [--ext-dir <dir>]...";
 
 /// Stack size of the thread that runs programs: natively compiled code
 /// recurses on the machine stack (reserved address space; memory is only
@@ -72,8 +72,17 @@ fn real_main() -> ExitCode {
         exts.push(args.remove(i + 1));
         args.remove(i);
     }
+    let mut ext_dirs = Vec::new();
+    while let Some(i) = args.iter().position(|a| a == "--ext-dir") {
+        if i + 1 >= args.len() {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        ext_dirs.push(args.remove(i + 1));
+        args.remove(i);
+    }
     if args == ["dts"] {
-        match new_vm(false, enable_std, &exts, Vec::new()) {
+        match new_vm(false, enable_std, &exts, &ext_dirs, Vec::new()) {
             Ok(vm) => {
                 print!("{}", vm.host_declarations());
                 return ExitCode::SUCCESS;
@@ -110,12 +119,13 @@ fn real_main() -> ExitCode {
                 jit,
                 enable_std,
                 exts: &exts,
+                ext_dirs: &ext_dirs,
                 script_args,
                 report,
                 time,
             },
         ),
-        "check" => check(path, &source, enable_std, &exts, &decls, perf),
+        "check" => check(path, &source, enable_std, &exts, &ext_dirs, &decls, perf),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -125,7 +135,32 @@ fn real_main() -> ExitCode {
 
 static STW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn new_vm(jit: bool, enable_std: bool, exts: &[String], argv: Vec<String>) -> ts_lite::Result<Vm> {
+fn register_std_extensions(vm: &mut Vm) -> ts_lite::Result<()> {
+    let _ = vm;
+    #[cfg(feature = "std-path")]
+    vm.register_extension(tsl_std_path::entry)?;
+    #[cfg(feature = "std-os")]
+    vm.register_extension(tsl_std_os::entry)?;
+    #[cfg(feature = "std-fs")]
+    vm.register_extension(tsl_std_fs::entry)?;
+    #[cfg(feature = "std-process")]
+    vm.register_extension(tsl_std_process::entry)?;
+    #[cfg(feature = "std-crypto")]
+    vm.register_extension(tsl_std_crypto::entry)?;
+    #[cfg(feature = "std-zlib")]
+    vm.register_extension(tsl_std_zlib::entry)?;
+    #[cfg(feature = "std-net")]
+    vm.register_extension(tsl_std_net::entry)?;
+    Ok(())
+}
+
+fn new_vm(
+    jit: bool,
+    enable_std: bool,
+    exts: &[String],
+    ext_dirs: &[String],
+    argv: Vec<String>,
+) -> ts_lite::Result<Vm> {
     let gc = ts_lite::GcConfig {
         incremental: !STW.load(std::sync::atomic::Ordering::Relaxed),
         ..Default::default()
@@ -141,10 +176,13 @@ fn new_vm(jit: bool, enable_std: bool, exts: &[String], argv: Vec<String>) -> ts
         Ok(0)
     })?;
     if enable_std {
-        vm.register_extension(tsl_std::entry)?;
+        register_std_extensions(&mut vm)?;
     }
     for ext in exts {
         vm.load_native(ext)?;
+    }
+    for dir in ext_dirs {
+        vm.load_native_dir(dir)?;
     }
     Ok(vm)
 }
@@ -153,6 +191,7 @@ struct RunOpts<'a> {
     jit: bool,
     enable_std: bool,
     exts: &'a [String],
+    ext_dirs: &'a [String],
     script_args: Vec<String>,
     report: bool,
     time: bool,
@@ -163,6 +202,7 @@ fn run(path: &str, source: &str, opts: RunOpts<'_>) -> ExitCode {
         jit,
         enable_std,
         exts,
+        ext_dirs,
         script_args,
         report,
         time,
@@ -172,7 +212,7 @@ fn run(path: &str, source: &str, opts: RunOpts<'_>) -> ExitCode {
         .unwrap_or_else(|_| "tsl".to_string());
     let mut argv = vec![exec, path.to_string()];
     argv.extend(script_args);
-    let mut vm = match new_vm(jit, enable_std, exts, argv) {
+    let mut vm = match new_vm(jit, enable_std, exts, ext_dirs, argv) {
         Ok(vm) => vm,
         Err(e) => {
             eprintln!("error: {e}");
@@ -257,6 +297,7 @@ fn check(
     source: &str,
     enable_std: bool,
     exts: &[String],
+    ext_dirs: &[String],
     decls: &[String],
     perf: Perf,
 ) -> ExitCode {
@@ -264,6 +305,7 @@ fn check(
         false,
         enable_std,
         exts,
+        ext_dirs,
         vec!["tsl".to_string(), path.to_string()],
     ) {
         Ok(vm) => vm,

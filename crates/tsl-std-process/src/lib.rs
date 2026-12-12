@@ -20,7 +20,22 @@ use tokio::{
     sync::Mutex as AsyncMutex,
 };
 use tsl_native::{ts_module, Extension, HostCx, HostError, HostModule};
-use tsl_std_core::{enter_tokio, tokio_handle};
+
+fn tokio_handle() -> tokio::runtime::Handle {
+    static FALLBACK_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    tokio::runtime::Handle::try_current().unwrap_or_else(|_| {
+        FALLBACK_RT
+            .get_or_init(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("failed to initialize process tokio runtime")
+            })
+            .handle()
+            .clone()
+    })
+}
 
 pub const PROCESS_TS: &str = include_str!("../ts/process.ts");
 pub const CHILD_PROCESS_TS: &str = include_str!("../ts/child_process.ts");
@@ -56,8 +71,7 @@ fn process_timing<'a>(cx: &'a mut HostCx<'_>) -> &'a ProcessTiming {
 /// `node:perf_hooks`).
 pub fn extension() -> Extension {
     Extension::new("tsl-std-process")
-        .with(tsl_std_core::extension())
-        .with(tsl_std_stream::extension())
+        .requires_all(["node:buffer", "node:events", "node:stream"])
         .host_module(host_module())
         .ts_modules([
             ("node:process", PROCESS_TS),
@@ -71,7 +85,7 @@ pub fn extension() -> Extension {
 tsl_native::define_extension!(extension());
 
 pub fn host_module() -> HostModule {
-    host_process::module().with_poll_guard(enter_tokio)
+    host_process::module()
 }
 
 struct SpawnedChild {
