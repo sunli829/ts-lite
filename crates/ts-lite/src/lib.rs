@@ -264,6 +264,17 @@ impl Vm {
         Ok(())
     }
 
+    /// Lists all registered virtual TypeScript modules (`(name, source)`),
+    /// including built-in `tsl:*` modules and extension TS wrappers.
+    pub fn ts_modules(&self) -> Vec<(&str, &str)> {
+        (0..self.sources.len())
+            .map(|i| {
+                let f = self.sources.file(tsl_diagnostics::FileId(i as u32));
+                (f.name.as_str(), f.text.as_str())
+            })
+            .collect()
+    }
+
     /// Mutable access to the VM's source map (for tools like `tsl check`).
     pub fn sources_mut(&mut self) -> &mut SourceMap {
         &mut self.sources

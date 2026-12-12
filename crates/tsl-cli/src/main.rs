@@ -1,5 +1,7 @@
 //! The `tsl` command line tool.
 
+mod doc;
+
 use std::process::ExitCode;
 
 use ts_lite::{CompiledModule, Error, Type, Vm};
@@ -8,7 +10,8 @@ const USAGE: &str = "\
 usage: tsl run [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] <file.ts|file.tslc> [args...]
        tsl build [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [-o <out.tslc>] <file.ts>
        tsl check [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] <file.ts>
-       tsl dts [--no-std] [--ext <module>]... [--ext-dir <dir>]...";
+       tsl dts [--no-std] [--ext <module>]... [--ext-dir <dir>]...
+       tsl doc [--no-std] [--no-prelude] [--exclude <pattern>]... [--title <title>] [--theme <theme>] [--custom-css <file>] [-o <dir>] [file.ts|dir]...";
 
 /// Stack size of the thread that runs programs: natively compiled code
 /// recurses on the machine stack (reserved address space; memory is only
@@ -27,6 +30,9 @@ fn main() -> ExitCode {
 
 fn real_main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("doc") {
+        return doc::run_doc(&args[1..]);
+    }
     let before = args.len();
     args.retain(|a| a != "--no-jit");
     let jit = args.len() == before;

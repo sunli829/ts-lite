@@ -1187,6 +1187,12 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 | 异步 | `Promise` 组合子（`all`、`race` 等），依赖 async/await 的语言支持 |
 | 可选 | `RegExp`（feature，基于 `regex` crate，语法即 `regex` crate 的语法）、`Date` |
 
+### 8.3 标准库与扩展开发规范（TS 包装层与 API 文档）
+
+- **Rust 仅提供内部原语，对外 API 统一用 TypeScript 封装**：标准库（`tsl:*`）与扩展库中的 Rust 宿主模块（`host:*`）仅负责系统调用、加密、网络、压缩、编解码等底层内部函数；面向用户的类、接口、泛型、方法重载、默认值与错误处理均在对应的 `.ts` 虚拟模块（通过 `include_str!` 编译内嵌进 crate）中包装并导出。
+- **TSDoc / JSDoc 文档规范**：所有面向用户的 `.ts` 文件（包括 `prelude/*.ts`、`crates/ts-lite/ts/*.ts`、`crates/tsl-std-*/ts/*.ts` 以及用户项目）统一采用标准 TypeScript 文档注释语法（`/** ... */` + `@module` / `@param` / `@template` / `@returns` / `@throws` / `@example` / `@deprecated` / `@remarks` / `@default` / `@see`）；内部辅助声明以 `__` 前缀或 `@internal` 标记。
+- **文档生成范围（`tsl doc`）**：`tsl doc` 仅解析 TypeScript 源码与内嵌 `.ts` 虚拟模块，不为 Rust 内部宿主函数生成文档。默认同时生成用户项目与已启用标准库/内建全局 API 的静态 HTML 文档，支持通过 `--no-std` / `--no-prelude` / `--exclude` 按需排除。
+
 ---
 
 ## 9. 错误与诊断

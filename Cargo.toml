@@ -24,6 +24,7 @@ tsl-runtime = { path = "crates/tsl-runtime" }
 tsl-gc = { path = "crates/tsl-gc" }
 tsl-interp = { path = "crates/tsl-interp" }
 tsl-driver = { path = "crates/tsl-driver" }
+tsl-doc = { path = "crates/tsl-doc" }
 ts-lite = { path = "crates/ts-lite" }
 tsl-jit = { path = "crates/tsl-jit" }
 tsl-macros = { path = "crates/tsl-macros" }

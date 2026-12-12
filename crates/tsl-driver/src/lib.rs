@@ -64,6 +64,24 @@ const PRELUDE_DATE_NAME: &str = "<prelude:date>";
 const PRELUDE_REGEXP: &str = include_str!("../../../prelude/regexp.ts");
 const PRELUDE_REGEXP_NAME: &str = "<prelude:regexp>";
 
+/// All built-in prelude TypeScript sources (`(logical_name, source)`), for API
+/// documentation generation (`tsl doc`).
+pub fn prelude_sources() -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::new();
+    for &(name, text) in CORE_PRELUDES {
+        let short = name
+            .strip_prefix("<prelude:")
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(name);
+        out.push((short, text));
+    }
+    out.push(("bigint", PRELUDE_BIGINT));
+    out.push(("symbol", PRELUDE_SYMBOL));
+    out.push(("date", PRELUDE_DATE));
+    out.push(("regexp", PRELUDE_REGEXP));
+    out
+}
+
 /// Whether `text` mentions `RegExp` or may contain a regular expression
 /// literal (a `/` that starts an operand: after `(`, `,`, `=`, `:`, `[`,
 /// `!`, `&`, `|`, `?`, `{`, `}`, `;`, `return` or at the start).

@@ -2938,6 +2938,7 @@ name = "tsl-cli"
 version = "0.1.0"
 dependencies = [
  "ts-lite",
+ "tsl-doc",
  "tsl-driver",
  "tsl-hir",
  "tsl-std-crypto",
@@ -2952,6 +2953,16 @@ dependencies = [
 [[package]]
 name = "tsl-diagnostics"
 version = "0.1.0"
+
+[[package]]
+name = "tsl-doc"
+version = "0.1.0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_parser",
+ "oxc_span",
+]
 
 [[package]]
 name = "tsl-driver"
