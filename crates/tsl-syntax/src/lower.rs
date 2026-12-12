@@ -925,9 +925,20 @@ impl Lowerer {
             });
         }
         if let Some(rest) = &params.rest {
-            let o::BindingPattern::BindingIdentifier(id) = &rest.rest.argument else {
-                self.not_implemented("destructuring rest parameters", rest.span);
-                return None;
+            let (name, pattern) = match &rest.rest.argument {
+                o::BindingPattern::BindingIdentifier(id) => {
+                    if id.name.as_str() == "arguments" {
+                        self.arguments(id.span);
+                    }
+                    (self.ident(id.name.as_str(), id.span), None)
+                }
+                other => {
+                    let pattern = self.binding_pattern(other)?;
+                    (
+                        self.ident(&format!("#rest{}", out.len()), rest.span),
+                        Some(pattern),
+                    )
+                }
             };
             let ty = rest
                 .type_annotation
@@ -935,12 +946,12 @@ impl Lowerer {
                 .and_then(|t| self.type_expr(&t.type_annotation));
             out.push(CtorParam {
                 param: Param {
-                    name: self.ident(id.name.as_str(), id.span),
+                    name,
                     ty,
                     optional: false,
                     default: None,
                     rest: true,
-                    pattern: None,
+                    pattern,
                     span: self.span(rest.span),
                 },
                 property: None,

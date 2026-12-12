@@ -583,22 +583,43 @@ impl Checker<'_> {
             } else {
                 Vec::new()
             };
-            for (p, &ty) in fparams.iter().zip(&param_tys) {
-                let local = ctx.add_local(&p.name.name, ty);
-                params.push(local);
-                self.declare_local(
-                    &mut ctx,
-                    &p.name,
-                    Binding::Local {
-                        id: local,
-                        mutable: true,
-                    },
-                );
+            let mut inner_defaults: Vec<Option<Ty>> = Vec::with_capacity(fparams.len());
+            for (i, (p, &ty)) in fparams.iter().zip(&param_tys).enumerate() {
+                if crate::defaults::has_required_after(fparams, i) && ty != Ty::Error {
+                    inner_defaults.push(Some(ty.without(Ty::Undefined)));
+                    let hidden = ast::Ident {
+                        name: format!("#default{i}"),
+                        span: p.name.span,
+                    };
+                    let local = ctx.add_local(&hidden.name, ty);
+                    params.push(local);
+                    self.declare_local(
+                        &mut ctx,
+                        &hidden,
+                        Binding::Local {
+                            id: local,
+                            mutable: true,
+                        },
+                    );
+                } else {
+                    inner_defaults.push(None);
+                    let local = ctx.add_local(&p.name.name, ty);
+                    params.push(local);
+                    self.declare_local(
+                        &mut ctx,
+                        &p.name,
+                        Binding::Local {
+                            id: local,
+                            mutable: true,
+                        },
+                    );
+                }
             }
             ctx.scopes.push(HashMap::new());
             ctx.var_scope = ctx.scopes.len() - 1;
             self.begin_resumable(&mut ctx, mode, yield_ty, next_ty, declared);
             let mut body = Vec::new();
+            self.param_defaults(&mut ctx, fparams, &inner_defaults, &mut body);
             self.param_patterns(&mut ctx, fparams, &mut body);
             self.check_stmts(&mut ctx, &fbody.stmts, &mut body);
             match self.finish_ret(&ctx, &mut body, &fname.name, fname.span) {

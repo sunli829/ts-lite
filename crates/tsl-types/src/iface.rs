@@ -33,6 +33,8 @@ pub(crate) struct Members {
     pub fields: Vec<(String, Ty, bool)>,
     /// Name, parameter types, return type.
     pub methods: Vec<(String, Vec<Ty>, Ty)>,
+    /// Interface methods whose last parameter is a rest parameter (`...xs: T[]`).
+    pub rest_methods: std::collections::HashSet<String>,
     /// Generic methods: name, the interface declaring it, the index of its
     /// signature there, and its number of type parameters.
     pub generic: Vec<(String, usize, usize, usize)>,
@@ -261,6 +263,9 @@ impl Checker<'_> {
                     }
                     for m in bm.methods {
                         if !members.methods.iter().any(|g| g.0 == m.0) {
+                            if bm.rest_methods.contains(&m.0) {
+                                members.rest_methods.insert(m.0.clone());
+                            }
                             members.methods.push(m);
                         }
                     }
@@ -357,16 +362,16 @@ impl Checker<'_> {
                         continue;
                     }
                     let mut ps = Vec::new();
-                    if let Some(p) = params.iter().find(|p| p.rest || p.default.is_some()) {
-                        self.error(
-                            codes::NOT_IMPLEMENTED,
-                            "rest and default parameters in interface methods are not implemented yet",
-                            p.span,
-                        );
-                    }
+                    let has_rest = params.last().is_some_and(|p| p.rest);
                     for p in &params {
                         match &p.ty {
-                            Some(t) => ps.push(self.resolve_type(t)),
+                            Some(t) => {
+                                let mut ty = self.param_type_of(p, t);
+                                if p.default.is_some() && ty != Ty::Error {
+                                    ty = Ty::union([ty, Ty::Undefined]);
+                                }
+                                ps.push(ty);
+                            }
                             None => {
                                 self.implicit_any(p);
                                 ps.push(Ty::Error);
@@ -381,7 +386,12 @@ impl Checker<'_> {
                     match members.methods.iter_mut().find(|m| m.0 == name.name) {
                         Some(m) if m.1 == ps && m.2 == r => {}
                         Some(_) => self.duplicate_member(&name),
-                        None => members.methods.push((name.name.clone(), ps, r)),
+                        None => {
+                            if has_rest {
+                                members.rest_methods.insert(name.name.clone());
+                            }
+                            members.methods.push((name.name.clone(), ps, r));
+                        }
                     }
                 }
             }
@@ -420,6 +430,7 @@ impl Checker<'_> {
             TyKind::Object(fields) => Some(Members {
                 fields: fields.into_iter().map(|(n, t)| (n, t, false)).collect(),
                 methods: Vec::new(),
+                rest_methods: Default::default(),
                 generic: Vec::new(),
                 ctor: None,
             }),
@@ -701,9 +712,17 @@ impl Checker<'_> {
             return Some(error_expr(span));
         };
         let (_, params, ret) = members.methods[i].clone();
+        let has_rest = members.rest_methods.contains(&method.name);
         let iface = self.iface_id(obj.ty);
         let mut all = vec![obj];
-        all.extend(self.check_args(ctx, &method.name, &params, args, span));
+        if has_rest && !params.is_empty() {
+            let fixed = params.len() - 1;
+            let split = args.len().min(fixed);
+            all.extend(self.check_args(ctx, &method.name, &params[..fixed], &args[..split], span));
+            all.push(self.rest_array(ctx, &args[split..], params[fixed], span));
+        } else {
+            all.extend(self.check_args(ctx, &method.name, &params, args, span));
+        }
         Some(mk(
             ExprKind::CallIface {
                 iface,

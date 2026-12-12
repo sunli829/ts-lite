@@ -675,13 +675,11 @@ impl Checker<'_> {
             return;
         }
         let mut params = Vec::new();
-        if let Some(o) = f.overloads.first() {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                "overload signatures of nested functions are not implemented yet",
-                o.span,
-            );
-        }
+        let overloads = if !f.overloads.is_empty() {
+            Some(self.resolve_overloads(&f.overloads))
+        } else {
+            None
+        };
         let (tys, defaults) = self.closure_param_types(&f.params, None);
         params.extend(tys);
         let rest = f.params.last().is_some_and(|p| p.rest);
@@ -708,6 +706,9 @@ impl Checker<'_> {
             },
         );
         let local = ctx.add_local(&f.name.name, closure.ty);
+        if let Some(sigs) = overloads {
+            ctx.local_overloads.insert(local, sigs);
+        }
         self.declare_local(
             ctx,
             &f.name,
@@ -1279,10 +1280,16 @@ impl Checker<'_> {
             let ty = match &p.ty {
                 Some(t) => {
                     let ty = self.param_type_of(p, t);
-                    if p.rest && ty != Ty::Error && ty.elem().is_none() {
+                    if p.rest
+                        && ty != Ty::Error
+                        && ty.elem().is_none()
+                        && crate::typeops::tuple_elems(ty).is_none()
+                    {
                         self.error(
                             codes::TYPE_MISMATCH,
-                            format!("a rest parameter must have an array type, not `{ty}`"),
+                            format!(
+                                "a rest parameter must have an array or tuple type, not `{ty}`"
+                            ),
                             p.span,
                         );
                     }
@@ -1311,7 +1318,7 @@ impl Checker<'_> {
 
     /// Declares the parameters with default values at the start of a
     /// closure body: `let p: T = #default === undefined ? value : #default`.
-    fn param_defaults(
+    pub(crate) fn param_defaults(
         &mut self,
         ctx: &mut FnCtx,
         params: &[ast::Param],

@@ -117,6 +117,7 @@ impl Checker<'_> {
         let members = Members {
             fields: Vec::new(),
             methods,
+            rest_methods: Default::default(),
             generic: Vec::new(),
             ctor: Some(CtorSig {
                 params,
@@ -243,6 +244,7 @@ impl Checker<'_> {
         self.ifaces[iface_idx].members = Members {
             fields: Vec::new(),
             methods,
+            rest_methods: Default::default(),
             generic: Vec::new(),
             ctor: Some(CtorSig {
                 params: ctor_params,

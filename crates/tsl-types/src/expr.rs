@@ -3472,6 +3472,13 @@ impl Checker<'_> {
             return self.call_value(ctx, value, args, span);
         };
         match self.resolve_name(ctx, &name.name) {
+            Some(Binding::Local { id, .. })
+                if ctx.local_overloads.contains_key(&id) =>
+            {
+                let sigs = ctx.local_overloads[&id].clone();
+                let value = self.ident(ctx, name);
+                self.overload_call_value(ctx, value, sigs, &name.name, args, span)
+            }
             Some(
                 Binding::Local { .. }
                 | Binding::Global { .. }

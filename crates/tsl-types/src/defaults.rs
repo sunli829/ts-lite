@@ -19,6 +19,15 @@ fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
 }
 
+/// Whether parameter `i` has a default value AND is followed by a required
+/// parameter (so callers trigger its default by passing `undefined`).
+pub(crate) fn has_required_after(params: &[ast::Param], i: usize) -> bool {
+    params[i].default.is_some()
+        && params[i + 1..]
+            .iter()
+            .any(|q| q.default.is_none() && !q.optional && !q.rest)
+}
+
 impl Checker<'_> {
     /// The types of a parameter list: declared, or for a parameter without
     /// a type annotation, that of its default value (which may refer to
@@ -36,16 +45,27 @@ impl Checker<'_> {
                             p.span,
                         );
                     }
-                    if p.rest && ty != Ty::Error && ty.elem().is_none() {
+                    if p.rest
+                        && ty != Ty::Error
+                        && ty.elem().is_none()
+                        && crate::typeops::tuple_elems(ty).is_none()
+                    {
                         self.error(
                             codes::TYPE_MISMATCH,
-                            format!("a rest parameter must have an array type, not `{ty}`"),
+                            format!(
+                                "a rest parameter must have an array or tuple type, not `{ty}`"
+                            ),
                             p.span,
                         );
                     }
                     ty
                 }
                 None => self.declared_param_type(p, &params[..i], &tys),
+            };
+            let ty = if has_required_after(params, i) && ty != Ty::Error {
+                Ty::union([ty, Ty::Undefined])
+            } else {
+                ty
             };
             tys.push(ty);
         }
@@ -121,26 +141,10 @@ impl Checker<'_> {
         }
     }
 
-    /// Checks that parameters after one with a default value also have
-    /// one (or are optional or the rest parameter).
-    pub(crate) fn check_param_order(&mut self, params: &[ast::Param]) {
-        let Some(first) = params.iter().position(|p| p.default.is_some()) else {
-            return;
-        };
-        for p in &params[first..] {
-            if p.default.is_none() && !p.optional && !p.rest {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    format!(
-                        "required parameter `{}` after a parameter with a default value is not \
-                         implemented",
-                        p.name.name
-                    ),
-                    p.span,
-                );
-            }
-        }
-    }
+    /// Required parameters after a parameter with a default value are allowed
+    /// (callers pass `undefined` for the defaulted parameter to trigger its
+    /// default, just as in TypeScript).
+    pub(crate) fn check_param_order(&mut self, _params: &[ast::Param]) {}
 
     /// The arguments of a call of `func`, and the function to call: `func`,
     /// or the filler of its omitted arguments. `checked` holds arguments
@@ -246,8 +250,8 @@ impl Checker<'_> {
         if !count_ok {
             let min = decls
                 .iter()
-                .position(|p| p.default.is_some() || p.optional || p.rest)
-                .unwrap_or(params.len());
+                .rposition(|p| p.default.is_none() && !p.optional && !p.rest)
+                .map_or(0, |i| i + 1);
             let expected_min = min.saturating_sub(offset);
             let expected_fixed = fixed.saturating_sub(offset);
             let expected = if rest {
@@ -306,24 +310,38 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         checked.resize_with(tail.len(), || None);
+        // Tuple rest parameter: `function f(...args: [number, string])`.
+        if let Some(elems) = crate::typeops::tuple_elems(array_ty) {
+            if !elems.is_empty() {
+                if let [ast::Expr {
+                    kind: ast::ExprKind::Spread(inner),
+                    ..
+                }] = tail
+                {
+                    return self.check_expr_coerce(ctx, inner, array_ty);
+                }
+                let arr = ast::Expr {
+                    kind: ast::ExprKind::Array(tail.to_vec()),
+                    span,
+                };
+                return self.check_expr_coerce(ctx, &arr, array_ty);
+            }
+        }
         let elem = array_ty.elem().unwrap_or(Ty::Error);
         match tail {
             [ast::Expr {
                 kind: ast::ExprKind::Spread(inner),
                 ..
             }] => self.check_expr_coerce(ctx, inner, array_ty),
+            _ if tail
+                .iter()
+                .any(|a| matches!(a.kind, ast::ExprKind::Spread(_))) =>
+            {
+                self.spread_array(ctx, tail, Some(array_ty), span)
+            }
             _ => {
                 let mut items = Vec::new();
                 for (k, a) in tail.iter().enumerate() {
-                    if let ast::ExprKind::Spread(_) = a.kind {
-                        self.error(
-                            codes::NOT_IMPLEMENTED,
-                            "a spread argument is only implemented as the only argument of a \
-                             rest parameter",
-                            a.span,
-                        );
-                        continue;
-                    }
                     let e = match checked[k].take() {
                         Some(e) => self.coerce(e, elem),
                         None => self.check_expr_coerce(ctx, a, elem),

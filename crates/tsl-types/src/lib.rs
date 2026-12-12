@@ -530,6 +530,8 @@ struct FnCtx {
     ret_widened: bool,
     /// Type predicates on `const` local arrow/function values.
     local_predicates: HashMap<LocalId, ResolvedPredicate>,
+    /// Overload signatures of nested function declarations.
+    local_overloads: HashMap<LocalId, Vec<overload::Overload>>,
 }
 
 impl FnCtx {
@@ -563,6 +565,7 @@ impl FnCtx {
             evolved: HashMap::new(),
             ret_widened: false,
             local_predicates: HashMap::new(),
+            local_overloads: HashMap::new(),
         }
     }
 
@@ -2104,24 +2107,43 @@ impl<'a> Checker<'a> {
             } else {
                 Vec::new()
             };
-            for (p, &ty) in fparams
-                .iter()
-                .zip(&self.funcs[id.0 as usize].params.clone())
-            {
-                let local = ctx.add_local(&p.name.name, ty);
-                params.push(local);
-                self.declare_local(
-                    &mut ctx,
-                    &p.name,
-                    Binding::Local {
-                        id: local,
-                        mutable: true,
-                    },
-                );
+            let func_param_tys = self.funcs[id.0 as usize].params.clone();
+            let mut inner_defaults: Vec<Option<Ty>> = Vec::with_capacity(fparams.len());
+            for (i, (p, &ty)) in fparams.iter().zip(&func_param_tys).enumerate() {
+                if defaults::has_required_after(fparams, i) && ty != Ty::Error {
+                    inner_defaults.push(Some(ty.without(Ty::Undefined)));
+                    let hidden = ast::Ident {
+                        name: format!("#default{i}"),
+                        span: p.name.span,
+                    };
+                    let local = ctx.add_local(&hidden.name, ty);
+                    params.push(local);
+                    self.declare_local(
+                        &mut ctx,
+                        &hidden,
+                        Binding::Local {
+                            id: local,
+                            mutable: true,
+                        },
+                    );
+                } else {
+                    inner_defaults.push(None);
+                    let local = ctx.add_local(&p.name.name, ty);
+                    params.push(local);
+                    self.declare_local(
+                        &mut ctx,
+                        &p.name,
+                        Binding::Local {
+                            id: local,
+                            mutable: true,
+                        },
+                    );
+                }
             }
             let mut body = Vec::new();
             ctx.scopes.push(HashMap::new());
             ctx.var_scope = ctx.scopes.len() - 1;
+            self.param_defaults(&mut ctx, fparams, &inner_defaults, &mut body);
             self.param_patterns(&mut ctx, fparams, &mut body);
             self.check_stmts(&mut ctx, &fbody.stmts, &mut body);
             match self.finish_ret(&ctx, &mut body, &fname.name, fname.span) {

@@ -53,15 +53,23 @@ impl Checker<'_> {
     /// Resolves non-generic overload signatures in the current `type_env`.
     pub(crate) fn resolve_overloads(&mut self, sigs: &[ast::OverloadSig]) -> Vec<Overload> {
         sigs.iter()
-            .map(|o| Overload {
-                params: self.param_list_types(&o.params),
-                has_rest: o.params.last().is_some_and(|p| p.rest),
-                literals: o
-                    .params
-                    .iter()
-                    .map(|p| p.ty.as_ref().and_then(typeops::literal_values))
-                    .collect(),
-                ret: self.resolve_type(&o.ret),
+            .map(|o| {
+                let mut params = self.param_list_types(&o.params);
+                for (p, ty) in o.params.iter().zip(params.iter_mut()) {
+                    if p.default.is_some() && *ty != Ty::Error {
+                        *ty = Ty::union([*ty, Ty::Undefined]);
+                    }
+                }
+                Overload {
+                    params,
+                    has_rest: o.params.last().is_some_and(|p| p.rest),
+                    literals: o
+                        .params
+                        .iter()
+                        .map(|p| p.ty.as_ref().and_then(typeops::literal_values))
+                        .collect(),
+                    ret: self.resolve_type(&o.ret),
+                }
             })
             .collect()
     }
@@ -104,30 +112,50 @@ impl Checker<'_> {
         }
         if has_rest && args.len() > fixed {
             let rest_ty = params[fixed];
-            let elem_ty = rest_ty.elem().unwrap_or(Ty::Error);
             let tail = &args[fixed..];
-            if tail.len() == 1 {
-                if let ast::ExprKind::Spread(inner) = &tail[0].kind {
-                    let e = self.check_expr_coerce(ctx, inner, rest_ty);
-                    let _ = e;
-                } else {
-                    let e = match checked[fixed].take() {
-                        Some(e) => self.coerce(e, elem_ty),
-                        None => self.check_expr_coerce(ctx, &tail[0], elem_ty),
-                    };
-                    checked[fixed] = Some(e);
-                }
-            } else {
-                for (offset, a) in tail.iter().enumerate() {
-                    if matches!(a.kind, ast::ExprKind::Spread(_)) {
+            if let Some(tuple_es) = crate::typeops::tuple_elems(rest_ty) {
+                if !tuple_es.is_empty() {
+                    if tail.len() == 1 {
+                        if let ast::ExprKind::Spread(inner) = &tail[0].kind {
+                            let _ = self.check_expr_coerce(ctx, inner, rest_ty);
+                        } else if tuple_es.len() == 1 {
+                            let e = match checked[fixed].take() {
+                                Some(e) => self.coerce(e, tuple_es[0]),
+                                None => self.check_expr_coerce(ctx, &tail[0], tuple_es[0]),
+                            };
+                            checked[fixed] = Some(e);
+                        } else {
+                            return None;
+                        }
+                    } else if tail.len() == tuple_es.len() {
+                        for (offset, (a, &et)) in tail.iter().zip(&tuple_es).enumerate() {
+                            if matches!(a.kind, ast::ExprKind::Spread(_)) {
+                                return None;
+                            }
+                            let idx = fixed + offset;
+                            let e = match checked[idx].take() {
+                                Some(e) => self.coerce(e, et),
+                                None => self.check_expr_coerce(ctx, a, et),
+                            };
+                            checked[idx] = Some(e);
+                        }
+                    } else {
                         return None;
                     }
-                    let idx = fixed + offset;
-                    let e = match checked[idx].take() {
-                        Some(e) => self.coerce(e, elem_ty),
-                        None => self.check_expr_coerce(ctx, a, elem_ty),
-                    };
-                    checked[idx] = Some(e);
+                }
+            } else {
+                let elem_ty = rest_ty.elem().unwrap_or(Ty::Error);
+                for (offset, a) in tail.iter().enumerate() {
+                    if let ast::ExprKind::Spread(inner) = &a.kind {
+                        let _ = self.check_expr_coerce(ctx, inner, rest_ty);
+                    } else {
+                        let idx = fixed + offset;
+                        let e = match checked[idx].take() {
+                            Some(e) => self.coerce(e, elem_ty),
+                            None => self.check_expr_coerce(ctx, a, elem_ty),
+                        };
+                        checked[idx] = Some(e);
+                    }
                 }
             }
         }
@@ -275,6 +303,61 @@ impl Checker<'_> {
             };
             return self
                 .emit_concrete_overload(ctx, target, id, name, args, checked, sig.ret, span);
+        }
+        for a in args {
+            let mark = self.diags.len();
+            self.check_expr(ctx, a, None);
+            self.diags.truncate(mark);
+        }
+        let list: Vec<String> = sigs
+            .iter()
+            .map(|o| {
+                let ps: Vec<String> = o.params.iter().map(|t| t.to_string()).collect();
+                format!("`{name}({}): {}`", ps.join(", "), o.ret)
+            })
+            .collect();
+        self.diags.push(
+            Diagnostic::error(
+                codes::TYPE_MISMATCH,
+                format!("no overload of `{name}` matches this call"),
+            )
+            .with_span(span)
+            .with_note(format!("the overloads are {}", list.join(", "))),
+        );
+        error_expr(span)
+    }
+
+    /// Calls a nested overloaded function value (`local_overloads`), selecting
+    /// the matching overload signature and narrowing the implementation's return
+    /// type to that signature's return type.
+    pub(crate) fn overload_call_value(
+        &mut self,
+        ctx: &mut FnCtx,
+        callee: hir::Expr,
+        sigs: Vec<Overload>,
+        name: &str,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        for sig in &sigs {
+            let literal_mismatch = args.iter().zip(&sig.literals).any(|(a, lits)| {
+                lits.as_ref()
+                    .is_some_and(|vs| self.const_of(ctx, a).is_some_and(|c| !vs.contains(&c)))
+            });
+            if literal_mismatch {
+                continue;
+            }
+            let mark = self.diags.len();
+            if self
+                .check_overload_args(ctx, &sig.params, sig.has_rest, args, Vec::new())
+                .is_none()
+            {
+                self.diags.truncate(mark);
+                continue;
+            }
+            let call = self.call_value(ctx, callee, args, span);
+            let impl_ret = call.ty;
+            return self.convert_overload_ret(call, impl_ret, sig.ret);
         }
         for a in args {
             let mark = self.diags.len();
