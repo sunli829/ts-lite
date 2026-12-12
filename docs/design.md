@@ -1515,6 +1515,10 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 - **`tsl-std-net`**（`tokio` + `hyper 1.x` + `rustls` + `h2` + `hickory-resolver`）：`node:net`（异步 TCP `Server`/`Socket`）、`node:dgram`（异步 UDP `Socket`）、`node:tls`（TLS 1.2/1.3 `Server`/`TLSSocket` 与 ALPN 协商）、`node:dns` / `node:dns/promises`（`lookup`/`lookupAll`、`resolve4/6/Mx/Txt/Srv/Cname/Ns/Ptr/Soa/Caa`、`reverse` 强类型记录接口）、`node:http`（Hyper HTTP/1.1 Keep-Alive 与流式 `ChannelBody`）、`node:https`（Hyper + Rustls）、`node:http2`（`h2c` 明文与 `h2` TLS ALPN 服务端及多路复用 `ClientHttp2Session`）。
 - **`tsl-std`**：汇总 crate，提供 `tsl_std::register_all` / `register_all_with_args`，并已集成到 `tsl-cli`。
 
+**类型检查器与前导库架构整理（方法/泛型重载 + HIR 级前导库分派）**：
+- **方法与泛型重载**（`tsl-types/src/overload.rs`）：语法层为 `OverloadSig` 增加 `type_params`、为 `MethodDecl` 增加 `overloads`，放行顶层函数与类实例/静态/虚/`super` 方法的重载，以及泛型和带剩余参数的重载签名；检查器在统一重载模块中按签名顺序试探，支持泛型类型参数推断与实现体单态化，并补齐 `unify_te` 对元组与字典（`Tuple` / `Record`）的泛型统一。`tsl-std-crypto`（`Hash.digest`、`Hmac.digest`、`Sign.sign`、`ECDH.*`）与 `tsl-std-net`（`ServerResponse.writeHead`）已升级为真方法重载，保持零 `any`。
+- **前导库类化与 HIR 直接分派**（`tsl-types/src/prelude.rs`）：将原先散落在 `prelude/` 中的自由辅助函数收拢为类静态方法（`class __Array`、`class __Object`、`class __symbol`、`class RegExp`）与重载方法（`Promise.resolve`、`__Object.fromEntries`）；集中枚举原子编译期原语 `IntrinsicFn`、前导类 `PreludeClass` 与前导自由函数 `PreludeFn`，通过 `call_prelude_static_ast` / `call_prelude_static_hir` / `call_prelude_static_with_first` / `call_prelude_method_hir` / `new_prelude_class_hir` 直接在 HIR 层生成调用，消除了 `stdlib.rs` 与 `regexp.rs` 中大量反向拼装 AST 再重查的代码，并使 `Array.from(like, ...)` 自然支持任意 `{ length: number }` 变量而不限于字面量。测试：`tests/run/overloads.ts`（与 Node.js v22 逐字节一致）。
+
 **暂不实现的扩展项**：后台并发标记线程（M6.4c）与磁盘代码缓存（M6.4e 子项）按需求暂不做。
 
 每个阶段的流程不变：实现 → `cargo +nightly fmt --all`、`cargo clippy -q --all-targets -- -D warnings`、`cargo test -q`（诊断与运行测试的期望输出用 `TSL_BLESS=1 cargo test -q -p ts-lite --test lang` 更新，运行测试的输出须先与 tsc 6.0.3 `--strict` + node 对照一致）→ 审计探针与基准（`python benchmarks/run.py`）→ 更新本节阶段表与说明、`ts-differences.md` → 在 `implementation` 工作树提交后快进合并到 `main`。

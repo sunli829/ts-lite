@@ -2,10 +2,11 @@
 //!
 //! Instead of synthesizing `ast::ExprKind::Call` nodes with magic `"__*"`
 //! strings during type checking, built-in operations invoke prelude classes
-//! (`__Array`, `__Object`, `__symbol`) and helpers directly at the HIR level.
+//! (`__Array`, `__Object`, `__symbol`, `RegExp`) and helpers directly at the
+//! HIR level.
 
 use tsl_diagnostics::{codes, Span};
-use tsl_hir::{self as hir, ExprKind, Intrinsic, Ty};
+use tsl_hir::{self as hir, Const, ExprKind, FuncId, Intrinsic, Ty};
 use tsl_syntax::ast;
 
 use crate::{
@@ -14,6 +15,27 @@ use crate::{
     generics::GenericSig,
     Binding, Checker, FnCtx,
 };
+
+/// Built-in prelude classes whose static/instance methods are invoked by the
+/// checker at the HIR level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreludeClass {
+    Array,
+    Object,
+    Symbol,
+    RegExp,
+}
+
+impl PreludeClass {
+    pub(crate) fn symbol(self) -> &'static str {
+        match self {
+            Self::Array => "__Array",
+            Self::Object => "__Object",
+            Self::Symbol => "__symbol",
+            Self::RegExp => "RegExp",
+        }
+    }
+}
 
 /// Atomic compiler intrinsics invoked from prelude code (`__jsonParse`,
 /// `__hash`, `__dateNow`, `__regexCompile`, etc.).
@@ -73,13 +95,116 @@ impl PreludeFn {
 }
 
 impl Checker<'_> {
-    /// Looks up a prelude class by name and ensures it is resolved.
-    pub(crate) fn prelude_class(&mut self, name: &str) -> Option<usize> {
-        let Binding::Class(c) = self.module_scope.get(name).copied()? else {
+    /// Looks up a prelude class and ensures it is resolved.
+    pub(crate) fn prelude_class(&mut self, which: PreludeClass) -> Option<usize> {
+        let Binding::Class(c) = self.module_scope.get(which.symbol()).copied()? else {
             return None;
         };
         self.resolve_class(c);
         Some(c)
+    }
+
+    /// Looks up a non-generic static method `FuncId` on a prelude class.
+    pub(crate) fn prelude_static_func(
+        &mut self,
+        which: PreludeClass,
+        method_name: &str,
+    ) -> Option<FuncId> {
+        let class = self.prelude_class(which)?;
+        match self.classes[class].statics.get(method_name).copied() {
+            Some(StaticMember::Method { func, .. }) => Some(func),
+            _ => None,
+        }
+    }
+
+    /// Constructs a prelude class instance directly in HIR (coercing arguments
+    /// and filling trailing nullable parameters with `undefined`).
+    pub(crate) fn new_prelude_class_hir(
+        &mut self,
+        which: PreludeClass,
+        args: Vec<hir::Expr>,
+        span: Span,
+    ) -> hir::Expr {
+        let Some(class) = self.prelude_class(which) else {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!("prelude class `{}` is not available", which.symbol()),
+                span,
+            );
+            return error_expr(span);
+        };
+        let ctor = self.classes[class].ctor;
+        let params = self.funcs[ctor.0 as usize].params.clone();
+        let mut out: Vec<hir::Expr> = args
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| match params.get(i) {
+                Some(&p) => self.coerce(a, p),
+                None => a,
+            })
+            .collect();
+        for &p in params.iter().skip(out.len()) {
+            out.push(mk(ExprKind::Const(Const::Undefined), p, span));
+        }
+        mk(
+            ExprKind::New {
+                class: hir::ClassId(class as u32),
+                ctor,
+                args: out,
+            },
+            self.classes[class].ty,
+            span,
+        )
+    }
+
+    /// Calls a non-generic instance method on a prelude class directly in HIR.
+    pub(crate) fn call_prelude_method_hir(
+        &mut self,
+        which: PreludeClass,
+        obj: hir::Expr,
+        method_name: &str,
+        args: Vec<hir::Expr>,
+        span: Span,
+    ) -> hir::Expr {
+        let Some(class) = self.prelude_class(which) else {
+            self.error(
+                codes::NOT_IMPLEMENTED,
+                format!("prelude class `{}` is not available", which.symbol()),
+                span,
+            );
+            return error_expr(span);
+        };
+        let Some(m) = self.classes[class].method(method_name).cloned() else {
+            self.error(
+                codes::NO_PROPERTY,
+                format!(
+                    "prelude class `{}` has no method `{method_name}`",
+                    which.symbol()
+                ),
+                span,
+            );
+            return error_expr(span);
+        };
+        let ret = self.method_ret(m.func, span);
+        let params = self.funcs[m.func.0 as usize].params.clone();
+        let mut all = vec![obj];
+        for (i, a) in args.into_iter().enumerate() {
+            all.push(match params.get(i) {
+                Some(&p) => self.coerce(a, p),
+                None => a,
+            });
+        }
+        for &p in params.iter().skip(all.len() - 1) {
+            all.push(mk(ExprKind::Const(Const::Undefined), p, span));
+        }
+        mk(
+            ExprKind::Call {
+                func: m.func,
+                args: all,
+            },
+            ret,
+            span,
+        )
     }
 
     /// Calls a static method on a prelude class with AST arguments (supports
@@ -87,16 +212,16 @@ impl Checker<'_> {
     pub(crate) fn call_prelude_static_ast(
         &mut self,
         ctx: &mut FnCtx,
-        class_name: &str,
+        which: PreludeClass,
         method_name: &str,
         type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let Some(class) = self.prelude_class(class_name) else {
+        let Some(class) = self.prelude_class(which) else {
             self.error(
                 codes::NOT_IMPLEMENTED,
-                format!("prelude class `{class_name}` is not available"),
+                format!("prelude class `{}` is not available", which.symbol()),
                 span,
             );
             return error_expr(span);
@@ -112,16 +237,16 @@ impl Checker<'_> {
     /// arguments and explicit concrete type arguments (zero AST synthesis).
     pub(crate) fn call_prelude_static_hir(
         &mut self,
-        class_name: &str,
+        which: PreludeClass,
         method_name: &str,
         type_args: &[Ty],
         args: Vec<hir::Expr>,
         span: Span,
     ) -> hir::Expr {
-        let Some(class) = self.prelude_class(class_name) else {
+        let Some(class) = self.prelude_class(which) else {
             self.error(
                 codes::NOT_IMPLEMENTED,
-                format!("prelude class `{class_name}` is not available"),
+                format!("prelude class `{}` is not available", which.symbol()),
                 span,
             );
             return error_expr(span);
@@ -143,14 +268,17 @@ impl Checker<'_> {
         } else {
             self.error(
                 codes::NO_PROPERTY,
-                format!("prelude class `{class_name}` has no static method `{method_name}`"),
+                format!(
+                    "prelude class `{}` has no static method `{method_name}`",
+                    which.symbol()
+                ),
                 span,
             );
             return error_expr(span);
         };
         let ret = self.method_ret(func, span);
         let params = self.funcs[func.0 as usize].params.clone();
-        let coerced: Vec<hir::Expr> = args
+        let mut coerced: Vec<hir::Expr> = args
             .into_iter()
             .enumerate()
             .map(|(i, a)| match params.get(i) {
@@ -158,6 +286,9 @@ impl Checker<'_> {
                 None => a,
             })
             .collect();
+        for &p in params.iter().skip(coerced.len()) {
+            coerced.push(mk(ExprKind::Const(Const::Undefined), p, span));
+        }
         mk(
             ExprKind::Call {
                 func,
@@ -177,7 +308,7 @@ impl Checker<'_> {
     pub(crate) fn call_prelude_static_with_first(
         &mut self,
         ctx: &mut FnCtx,
-        class_name: &str,
+        which: PreludeClass,
         method_name: &str,
         display_name: &str,
         first: hir::Expr,
@@ -185,7 +316,7 @@ impl Checker<'_> {
         rest: &[ast::Expr],
         span: Span,
     ) -> Result<hir::Expr, hir::Expr> {
-        let Some(class) = self.prelude_class(class_name) else {
+        let Some(class) = self.prelude_class(which) else {
             return Err(first);
         };
         if let Some(g) = self.classes[class]
@@ -279,7 +410,7 @@ impl Checker<'_> {
         };
         let ret = self.method_ret(func, span);
         let params = self.funcs[func.0 as usize].params.clone();
-        let coerced: Vec<hir::Expr> = args
+        let mut coerced: Vec<hir::Expr> = args
             .into_iter()
             .enumerate()
             .map(|(i, a)| match params.get(i) {
@@ -287,6 +418,9 @@ impl Checker<'_> {
                 None => a,
             })
             .collect();
+        for &p in params.iter().skip(coerced.len()) {
+            coerced.push(mk(ExprKind::Const(Const::Undefined), p, span));
+        }
         mk(
             ExprKind::Call {
                 func,
@@ -346,19 +480,9 @@ impl Checker<'_> {
             | IntrinsicFn::RegexNames
             | IntrinsicFn::RegexReplace
             | IntrinsicFn::ToExecArray
-            | IntrinsicFn::ToMatchArray => {
-                let name = match which {
-                    IntrinsicFn::RegexCompile => "__regexCompile",
-                    IntrinsicFn::RegexExec => "__regexExec",
-                    IntrinsicFn::RegexNames => "__regexNames",
-                    IntrinsicFn::RegexReplace => "__regexReplace",
-                    IntrinsicFn::ToExecArray => "__toExecArray",
-                    IntrinsicFn::ToMatchArray => "__toMatchArray",
-                    _ => unreachable!(),
-                };
-                self.regex_builtin(ctx, name, args, span)
-                    .unwrap_or_else(|| error_expr(span))
-            }
+            | IntrinsicFn::ToMatchArray => self
+                .regex_builtin(ctx, which, args, span)
+                .unwrap_or_else(|| error_expr(span)),
         }
     }
 }

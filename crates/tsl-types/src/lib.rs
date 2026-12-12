@@ -2553,7 +2553,7 @@ impl<'a> Checker<'a> {
                         let elem = t.elem().unwrap();
                         let obj_hir = self.check_expr(ctx, object, None);
                         let keys_hir = self.call_prelude_static_hir(
-                            "__Array",
+                            prelude::PreludeClass::Array,
                             "keys",
                             &[elem],
                             vec![obj_hir],

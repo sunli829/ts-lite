@@ -12,6 +12,7 @@ use tsl_syntax::ast;
 use crate::{
     destructure::{member, name_expr},
     expr::error_expr,
+    prelude::PreludeClass,
     typeops::tuple_type,
     Checker, FnCtx,
 };
@@ -164,7 +165,7 @@ impl Checker<'_> {
             {
                 return Some(self.call_prelude_static_ast(
                     ctx,
-                    "__symbol",
+                    crate::prelude::PreludeClass::Symbol,
                     &property.name,
                     &[],
                     args,
@@ -521,7 +522,7 @@ impl Checker<'_> {
             };
             return self.call_prelude_static_with_first(
                 ctx,
-                "__Array",
+                crate::prelude::PreludeClass::Array,
                 &target,
                 name,
                 obj,
@@ -1127,7 +1128,7 @@ impl Checker<'_> {
                     let src_hir = self.check_expr(ctx, &src, None);
                     let targs: Vec<Ty> = value_ty.into_iter().collect();
                     let call = self.call_prelude_static_hir(
-                        "__Object",
+                        crate::prelude::PreludeClass::Object,
                         helper,
                         &targs,
                         vec![tgt_hir, src_hir],
@@ -1215,7 +1216,14 @@ impl Checker<'_> {
                     let lit = ex(ast::ExprKind::Array(Vec::new()));
                     self.check_expr(ctx, &lit, elem.map(Ty::array))
                 } else {
-                    self.call_prelude_static_ast(ctx, "__Array", "of", type_args, args, span)
+                    self.call_prelude_static_ast(
+                        ctx,
+                        crate::prelude::PreludeClass::Array,
+                        "of",
+                        type_args,
+                        args,
+                        span,
+                    )
                 }
             }
             ("from", [src, rest @ ..]) if rest.len() <= 1 => {
@@ -1239,7 +1247,7 @@ impl Checker<'_> {
                         Some(f) => self
                             .call_prelude_static_with_first(
                                 ctx,
-                                "__Array",
+                                crate::prelude::PreludeClass::Array,
                                 "fromLength",
                                 "Array.from",
                                 src_hir,
@@ -1249,7 +1257,7 @@ impl Checker<'_> {
                             )
                             .unwrap_or_else(|_| error_expr(span)),
                         None => self.call_prelude_static_hir(
-                            "__Array",
+                            crate::prelude::PreludeClass::Array,
                             "fromLengthEmpty",
                             &[],
                             vec![src_hir],
@@ -1324,7 +1332,7 @@ impl Checker<'_> {
                     }
                 };
                 return self.call_prelude_static_hir(
-                    "__Array",
+                    crate::prelude::PreludeClass::Array,
                     "newFilled",
                     &[elem],
                     vec![x, zero],
@@ -1387,7 +1395,7 @@ impl Checker<'_> {
         }
         Some(self.call_prelude_static_ast(
             ctx,
-            "__Array",
+            crate::prelude::PreludeClass::Array,
             "newFilled",
             type_args,
             &[n.clone(), v.clone()],
@@ -1481,7 +1489,6 @@ impl Checker<'_> {
             }
             return error_expr(span);
         };
-        let mut stmts = Vec::new();
         let obj = self.check_expr(ctx, obj_expr, None);
         let key = self.check_expr_coerce(ctx, key_expr, Ty::Str);
         if obj.ty == Ty::Error || key.ty == Ty::Error {
@@ -1498,33 +1505,12 @@ impl Checker<'_> {
             );
         }
         if obj.ty == Ty::Any {
-            let t_obj = self.bind_temp(ctx, obj, &mut stmts);
-            let t_key = self.bind_temp(ctx, key, &mut stmts);
-            let keys_call = ast::Expr {
-                kind: ast::ExprKind::Call {
-                    optional: false,
-                    callee: Box::new(member(&name_expr("Object", span), "keys", span)),
-                    type_args: Vec::new(),
-                    args: vec![t_obj],
-                },
-                span,
-            };
-            let inc = ast::Expr {
-                kind: ast::ExprKind::Call {
-                    optional: false,
-                    callee: Box::new(member(&keys_call, "includes", span)),
-                    type_args: Vec::new(),
-                    args: vec![t_key],
-                },
-                span,
-            };
-            let val = self.check_expr(ctx, &inc, None);
-            return mk(
-                ExprKind::Seq {
-                    stmts,
-                    value: Box::new(val),
-                },
-                Ty::Bool,
+            let keys = self.intrinsic(Intrinsic::AnyKeys, vec![obj], Ty::array(Ty::Str), span);
+            return self.call_prelude_static_hir(
+                PreludeClass::Array,
+                "includes",
+                &[Ty::Str],
+                vec![keys, key],
                 span,
             );
         }
@@ -1542,33 +1528,22 @@ impl Checker<'_> {
             }
             // Dynamic string key on static object: check against compile-time
             // key list.
-            let t_key = self.bind_temp(ctx, key, &mut stmts);
-            stmts.push(hir::Stmt::Expr(obj));
-            let key_lits: Vec<ast::Expr> = fields
+            let key_lits: Vec<hir::Expr> = fields
                 .into_iter()
-                .map(|(n, _)| ast::Expr {
-                    kind: ast::ExprKind::Str(n),
-                    span,
-                })
+                .map(|(n, _)| mk(ExprKind::Const(Const::Str(n)), Ty::Str, span))
                 .collect();
-            let arr = ast::Expr {
-                kind: ast::ExprKind::Array(key_lits),
+            let arr = mk(ExprKind::ArrayLit(key_lits), Ty::array(Ty::Str), span);
+            let inc = self.call_prelude_static_hir(
+                PreludeClass::Array,
+                "includes",
+                &[Ty::Str],
+                vec![arr, key],
                 span,
-            };
-            let inc = ast::Expr {
-                kind: ast::ExprKind::Call {
-                    optional: false,
-                    callee: Box::new(member(&arr, "includes", span)),
-                    type_args: Vec::new(),
-                    args: vec![t_key],
-                },
-                span,
-            };
-            let val = self.check_expr(ctx, &inc, None);
+            );
             return mk(
                 ExprKind::Seq {
-                    stmts,
-                    value: Box::new(val),
+                    stmts: vec![hir::Stmt::Expr(obj)],
+                    value: Box::new(inc),
                 },
                 Ty::Bool,
                 span,
@@ -1590,7 +1565,14 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        self.call_prelude_static_ast(ctx, "__Object", "fromEntries", &[], args, span)
+        self.call_prelude_static_ast(
+            ctx,
+            crate::prelude::PreludeClass::Object,
+            "fromEntries",
+            &[],
+            args,
+            span,
+        )
     }
 
     fn object_static(
@@ -1646,7 +1628,13 @@ impl Checker<'_> {
             return mk(ExprKind::DictKeys(Box::new(x)), Ty::array(Ty::Str), span);
         }
         if let Some(value_ty) = x.ty.dict_value() {
-            return self.call_prelude_static_hir("__Object", name, &[value_ty], vec![x], span);
+            return self.call_prelude_static_hir(
+                crate::prelude::PreludeClass::Object,
+                name,
+                &[value_ty],
+                vec![x],
+                span,
+            );
         }
         // Statically known objects: an array of their properties
         // (`[name, value]` pairs for `entries`).

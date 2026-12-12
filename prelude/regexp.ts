@@ -321,6 +321,92 @@ class RegExp {
     out.push(s.substring(p));
     return out;
   }
+
+  /** Escapes the special characters of `s` for a pattern. */
+  static __escape(s: string): string {
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if ("\\^$.*+?()[]{}|/".includes(c)) {
+        out += "\\";
+      }
+      out += c;
+    }
+    return out;
+  }
+
+  // `s.replace(re, f)` with a callback of 1 to 6 parameters (the checker
+  // picks the one for the callback): the match, then the other arguments
+  // (groups, the position, the text, the named groups) as `any`.
+
+  static __strReplace1(s: string, re: RegExp, all: boolean, f: (m: string) => string): string {
+    return re.__replaceWith(s, (m: string, a: any[]): string => f(m), all);
+  }
+  static __strReplace2(
+    s: string,
+    re: RegExp,
+    all: boolean,
+    f: (m: string, p1: any) => string,
+  ): string {
+    return re.__replaceWith(s, (m: string, a: any[]): string => f(m, __regexArg(a, 0)), all);
+  }
+  static __strReplace3(
+    s: string,
+    re: RegExp,
+    all: boolean,
+    f: (m: string, p1: any, p2: any) => string,
+  ): string {
+    return re.__replaceWith(
+      s,
+      (m: string, a: any[]): string => f(m, __regexArg(a, 0), __regexArg(a, 1)),
+      all,
+    );
+  }
+  static __strReplace4(
+    s: string,
+    re: RegExp,
+    all: boolean,
+    f: (m: string, p1: any, p2: any, p3: any) => string,
+  ): string {
+    return re.__replaceWith(
+      s,
+      (m: string, a: any[]): string => f(m, __regexArg(a, 0), __regexArg(a, 1), __regexArg(a, 2)),
+      all,
+    );
+  }
+  static __strReplace5(
+    s: string,
+    re: RegExp,
+    all: boolean,
+    f: (m: string, p1: any, p2: any, p3: any, p4: any) => string,
+  ): string {
+    return re.__replaceWith(
+      s,
+      (m: string, a: any[]): string =>
+        f(m, __regexArg(a, 0), __regexArg(a, 1), __regexArg(a, 2), __regexArg(a, 3)),
+      all,
+    );
+  }
+  static __strReplace6(
+    s: string,
+    re: RegExp,
+    all: boolean,
+    f: (m: string, p1: any, p2: any, p3: any, p4: any, p5: any) => string,
+  ): string {
+    return re.__replaceWith(
+      s,
+      (m: string, a: any[]): string =>
+        f(
+          m,
+          __regexArg(a, 0),
+          __regexArg(a, 1),
+          __regexArg(a, 2),
+          __regexArg(a, 3),
+          __regexArg(a, 4),
+        ),
+      all,
+    );
+  }
 }
 
 function* __regexMatches(re: RegExp, s: string): Generator<RegExpExecArray> {
@@ -333,70 +419,6 @@ function* __regexMatches(re: RegExp, s: string): Generator<RegExpExecArray> {
     }
     yield found;
   }
-}
-
-/** Escapes the special characters of `s` for a pattern. */
-function __regexEscape(s: string): string {
-  let out = "";
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i];
-    if ("\\^$.*+?()[]{}|/".includes(c)) {
-      out += "\\";
-    }
-    out += c;
-  }
-  return out;
-}
-
-// `s.replace(re, f)` with a callback of 1 to 6 parameters (the checker
-// picks the one for the callback): the match, then the other arguments
-// (groups, the position, the text, the named groups) as `any`.
-
-function __strReplace1(s: string, re: RegExp, all: boolean, f: (m: string) => string): string {
-  return re.__replaceWith(s, (m: string, a: any[]): string => f(m), all);
-}
-function __strReplace2(s: string, re: RegExp, all: boolean, f: (m: string, p1: any) => string): string {
-  return re.__replaceWith(s, (m: string, a: any[]): string => f(m, __regexArg(a, 0)), all);
-}
-function __strReplace3(s: string, re: RegExp, all: boolean, f: (m: string, p1: any, p2: any) => string): string {
-  return re.__replaceWith(s, (m: string, a: any[]): string => f(m, __regexArg(a, 0), __regexArg(a, 1)), all);
-}
-function __strReplace4(
-  s: string,
-  re: RegExp,
-  all: boolean,
-  f: (m: string, p1: any, p2: any, p3: any) => string,
-): string {
-  return re.__replaceWith(
-    s,
-    (m: string, a: any[]): string => f(m, __regexArg(a, 0), __regexArg(a, 1), __regexArg(a, 2)),
-    all,
-  );
-}
-function __strReplace5(
-  s: string,
-  re: RegExp,
-  all: boolean,
-  f: (m: string, p1: any, p2: any, p3: any, p4: any) => string,
-): string {
-  return re.__replaceWith(
-    s,
-    (m: string, a: any[]): string => f(m, __regexArg(a, 0), __regexArg(a, 1), __regexArg(a, 2), __regexArg(a, 3)),
-    all,
-  );
-}
-function __strReplace6(
-  s: string,
-  re: RegExp,
-  all: boolean,
-  f: (m: string, p1: any, p2: any, p3: any, p4: any, p5: any) => string,
-): string {
-  return re.__replaceWith(
-    s,
-    (m: string, a: any[]): string =>
-      f(m, __regexArg(a, 0), __regexArg(a, 1), __regexArg(a, 2), __regexArg(a, 3), __regexArg(a, 4)),
-    all,
-  );
 }
 
 function __regexArg(a: any[], i: number): any {
