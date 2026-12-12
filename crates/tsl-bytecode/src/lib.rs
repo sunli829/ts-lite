@@ -42,6 +42,12 @@ pub enum Op {
         a: Reg,
         b: Reg,
     },
+    /// `d = a.wrapping_add(imm as i32)` (also encodes small `SubI32`).
+    AddI32Imm {
+        d: Reg,
+        a: Reg,
+        imm: i16,
+    },
     SubI32 {
         d: Reg,
         a: Reg,
@@ -169,14 +175,6 @@ pub enum Op {
         d: Reg,
         a: Reg,
         b: Reg,
-    },
-    /// A standard library function of the runtime: `n` raw arguments from
-    /// the pool at `args`; `d` may be `NO_REG`.
-    Intrinsic {
-        d: Reg,
-        op: Intrinsic,
-        args: u32,
-        n: u8,
     },
     /// `d = Math.op(a, b)` on `f64`.
     Math {
@@ -403,15 +401,6 @@ pub enum Op {
         d: Reg,
         s: Reg,
     },
-    /// A new array with `n` elements from the argument pool.
-    ArrNew {
-        d: Reg,
-        size: u8,
-        is_ref: bool,
-        prim: u8,
-        args: u32,
-        n: u16,
-    },
     ArrLen {
         d: Reg,
         a: Reg,
@@ -421,8 +410,23 @@ pub enum Op {
         a: Reg,
         i: Reg,
     },
-    /// Unchecked `a[i]` (proven in bounds by MIR BCE).
-    ArrGetFast {
+    /// Unchecked `a[i]` (proven in bounds by MIR BCE), specialized by element width.
+    ArrGetU8Fast {
+        d: Reg,
+        a: Reg,
+        i: Reg,
+    },
+    ArrGetI32Fast {
+        d: Reg,
+        a: Reg,
+        i: Reg,
+    },
+    ArrGetF64Fast {
+        d: Reg,
+        a: Reg,
+        i: Reg,
+    },
+    ArrGetRefFast {
         d: Reg,
         a: Reg,
         i: Reg,
@@ -432,8 +436,23 @@ pub enum Op {
         i: Reg,
         v: Reg,
     },
-    /// Unchecked `a[i] = v` (proven `0 <= i < a.length` by MIR BCE).
-    ArrSetFast {
+    /// Unchecked `a[i] = v` (proven `0 <= i < a.length` by MIR BCE), specialized by element width.
+    ArrSetU8Fast {
+        a: Reg,
+        i: Reg,
+        v: Reg,
+    },
+    ArrSetI32Fast {
+        a: Reg,
+        i: Reg,
+        v: Reg,
+    },
+    ArrSetF64Fast {
+        a: Reg,
+        i: Reg,
+        v: Reg,
+    },
+    ArrSetRefFast {
         a: Reg,
         i: Reg,
         v: Reg,
@@ -502,35 +521,12 @@ pub enum Op {
         off: u16,
         v: Reg,
     },
-    /// Calls virtual-method `slot` of the receiver (first argument).
+    /// Calls virtual-method `slot` of the receiver (first argument) when
+    /// `slot` and `args` fit in `u16` (wide form lives in [`ExtOp::CallVirt`]).
     CallVirt {
         d: Reg,
-        slot: u32,
-        args: u32,
-    },
-    InstOf {
-        d: Reg,
-        o: Reg,
-        class: u32,
-    },
-    /// Interface field access through the itable of the object's class.
-    IGet {
-        d: Reg,
-        o: Reg,
-        iface: u16,
-        member: u16,
-    },
-    ISet {
-        o: Reg,
-        iface: u16,
-        member: u16,
-        v: Reg,
-    },
-    ICall {
-        d: Reg,
-        iface: u16,
-        method: u16,
-        args: u32,
+        slot: u16,
+        args: u16,
     },
     BoxNew {
         d: Reg,
@@ -567,13 +563,6 @@ pub enum Op {
         idx: u16,
         v: Reg,
     },
-    /// A closure of `func` with `n` captures from the argument pool.
-    NewClo {
-        d: Reg,
-        func: u32,
-        args: u32,
-        n: u16,
-    },
     /// Calls closure `args[0]` (which is also passed as the first
     /// argument).
     CallClo {
@@ -589,11 +578,6 @@ pub enum Op {
         d: Reg,
         s: Reg,
     },
-    TypeTest {
-        d: Reg,
-        s: Reg,
-        test: TypeTest,
-    },
     TypeOf {
         d: Reg,
         s: Reg,
@@ -607,47 +591,10 @@ pub enum Op {
     CheckNonNull {
         s: Reg,
     },
-    /// Converts an `any` value with `Program::casts[t]`.
-    CheckedCast {
-        d: Reg,
-        s: Reg,
-        t: u32,
-    },
-    /// Parses string `s` into `Program::json_types[t]`.
-    JsonParse {
-        d: Reg,
-        s: Reg,
-        t: u32,
-    },
-    /// Property `strings[name]` of an `any` value (inline cache `ic`).
-    DynGet {
-        d: Reg,
-        o: Reg,
-        name: u32,
-        ic: u32,
-    },
-    /// A dynamic object: keys `key_lists[keys]`, values in `n` pool
-    /// registers.
-    DynObject {
-        d: Reg,
-        keys: u32,
-        args: u32,
-        n: u16,
-    },
     /// A thrown value as an error object (see `hir::ExprKind::ToError`).
     ToError {
         d: Reg,
         s: Reg,
-    },
-    /// A dictionary: keys `key_lists[keys]`, values in `n` pool registers.
-    DictNew {
-        d: Reg,
-        size: u8,
-        is_ref: bool,
-        prim: u8,
-        keys: u32,
-        args: u32,
-        n: u16,
     },
     DictGet {
         d: Reg,
@@ -673,33 +620,11 @@ pub enum Op {
         d: Reg,
         o: Reg,
     },
-    /// `delete o.strings[name]`
-    DynDelete {
-        d: Reg,
-        o: Reg,
-        name: u32,
-    },
     /// `+` on `any` values.
     DynAdd {
         d: Reg,
         a: Reg,
         b: Reg,
-    },
-    /// Calls the `any` value in the first of `n` pool registers (or its
-    /// method `strings[name]`, unless `name` is `u32::MAX`) with the
-    /// others.
-    DynCall {
-        d: Reg,
-        args: u32,
-        n: u16,
-        name: u32,
-    },
-    /// `o.strings[name] = v` on an `any` object (inline cache `ic`).
-    DynSet {
-        o: Reg,
-        name: u32,
-        v: Reg,
-        ic: u32,
     },
     /// `o[i]` on `any` values.
     DynIndex {
@@ -713,14 +638,6 @@ pub enum Op {
         i: Reg,
         v: Reg,
     },
-    /// Concatenates `n` registers listed in the argument pool, followed in
-    /// the pool by four entries holding the operand kinds
-    /// ([`tsl_mir::concat_kinds`], low 16 bits first).
-    Concat {
-        d: Reg,
-        args: u32,
-        n: u16,
-    },
 
     GlobalGet {
         d: Reg,
@@ -732,16 +649,16 @@ pub enum Op {
     },
 
     /// Calls `func`; its arguments are listed in the argument pool starting
-    /// at `args` (the callee's parameter count gives their number).
+    /// at `args` (wide form lives in [`ExtOp::Call`]).
     Call {
         d: Reg,
-        func: u32,
-        args: u32,
+        func: u16,
+        args: u16,
     },
-    CallHost {
-        d: Reg,
-        host: u32,
-        args: u32,
+
+    /// Dispatches an out-of-line [`ExtOp`] stored in `Function::ext[idx]`.
+    Ext {
+        idx: u32,
     },
 
     Jmp {
@@ -755,56 +672,99 @@ pub enum Op {
         c: Reg,
         t: u32,
     },
-    /// Fused compare-and-branch instructions (M5.10).
+    /// Fused compare-and-branch instructions using signed 16-bit PC-relative
+    /// offsets (`target = pc.wrapping_add_signed(rel as isize)` after fetch).
     JmpLtI32 {
         a: Reg,
         b: Reg,
-        t: u32,
+        rel: i16,
     },
     JmpLeI32 {
         a: Reg,
         b: Reg,
-        t: u32,
+        rel: i16,
     },
     JmpGeI32 {
         a: Reg,
         b: Reg,
-        t: u32,
+        rel: i16,
     },
     JmpGtI32 {
         a: Reg,
         b: Reg,
-        t: u32,
+        rel: i16,
     },
     JmpEqI32 {
         a: Reg,
         b: Reg,
-        t: u32,
+        rel: i16,
     },
     JmpNeI32 {
         a: Reg,
         b: Reg,
-        t: u32,
+        rel: i16,
     },
     JmpLtF64 {
         a: Reg,
         b: Reg,
-        t: u32,
+        rel: i16,
     },
     JmpNotLtF64 {
         a: Reg,
         b: Reg,
-        t: u32,
+        rel: i16,
     },
     JmpLeF64 {
         a: Reg,
         b: Reg,
-        t: u32,
+        rel: i16,
     },
     JmpNotLeF64 {
         a: Reg,
         b: Reg,
-        t: u32,
+        rel: i16,
+    },
+    /// Fused compare-with-immediate-and-branch instructions.
+    JmpLtI32Imm {
+        a: Reg,
+        imm: i16,
+        rel: i16,
+    },
+    JmpLeI32Imm {
+        a: Reg,
+        imm: i16,
+        rel: i16,
+    },
+    JmpGeI32Imm {
+        a: Reg,
+        imm: i16,
+        rel: i16,
+    },
+    JmpGtI32Imm {
+        a: Reg,
+        imm: i16,
+        rel: i16,
+    },
+    /// Fused loop backedge superinstructions: `i = i.wrapping_add(1); if i < lim { goto pc + rel }`.
+    IncLtJmpI32 {
+        i: Reg,
+        lim: Reg,
+        rel: i16,
+    },
+    IncLeJmpI32 {
+        i: Reg,
+        lim: Reg,
+        rel: i16,
+    },
+    IncLtJmpI32Imm {
+        i: Reg,
+        imm: i16,
+        rel: i16,
+    },
+    IncLeJmpI32Imm {
+        i: Reg,
+        imm: i16,
+        rel: i16,
     },
     Ret {
         s: Reg,
@@ -817,6 +777,130 @@ pub enum Op {
     Unreachable,
 }
 
+const _: () = assert!(std::mem::size_of::<Op>() == 8);
+
+/// Out-of-line extended instructions referenced by [`Op::Ext`] so that every
+/// hot [`Op`] stays strictly 8 bytes for I-cache density.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ExtOp {
+    Intrinsic {
+        d: Reg,
+        op: Intrinsic,
+        args: u32,
+        n: u8,
+    },
+    ArrNew {
+        d: Reg,
+        size: u8,
+        is_ref: bool,
+        prim: u8,
+        args: u32,
+        n: u16,
+    },
+    Call {
+        d: Reg,
+        func: u32,
+        args: u32,
+    },
+    CallVirt {
+        d: Reg,
+        slot: u32,
+        args: u32,
+    },
+    CallHost {
+        d: Reg,
+        host: u32,
+        args: u32,
+    },
+    InstOf {
+        d: Reg,
+        o: Reg,
+        class: u32,
+    },
+    IGet {
+        d: Reg,
+        o: Reg,
+        iface: u16,
+        member: u16,
+    },
+    ISet {
+        o: Reg,
+        iface: u16,
+        member: u16,
+        v: Reg,
+    },
+    ICall {
+        d: Reg,
+        iface: u16,
+        method: u16,
+        args: u32,
+    },
+    NewClo {
+        d: Reg,
+        func: u32,
+        args: u32,
+        n: u16,
+    },
+    TypeTest {
+        d: Reg,
+        s: Reg,
+        test: TypeTest,
+    },
+    CheckedCast {
+        d: Reg,
+        s: Reg,
+        t: u32,
+    },
+    JsonParse {
+        d: Reg,
+        s: Reg,
+        t: u32,
+    },
+    DynGet {
+        d: Reg,
+        o: Reg,
+        name: u32,
+        ic: u32,
+    },
+    DynObject {
+        d: Reg,
+        keys: u32,
+        args: u32,
+        n: u16,
+    },
+    DictNew {
+        d: Reg,
+        size: u8,
+        is_ref: bool,
+        prim: u8,
+        keys: u32,
+        args: u32,
+        n: u16,
+    },
+    DynDelete {
+        d: Reg,
+        o: Reg,
+        name: u32,
+    },
+    DynCall {
+        d: Reg,
+        args: u32,
+        n: u16,
+        name: u32,
+    },
+    DynSet {
+        o: Reg,
+        name: u32,
+        v: Reg,
+        ic: u32,
+    },
+    Concat {
+        d: Reg,
+        args: u32,
+        n: u16,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Function {
     pub name: String,
@@ -824,6 +908,8 @@ pub struct Function {
     pub n_params: u32,
     pub ret: Option<MTy>,
     pub code: Vec<Op>,
+    /// Extended multi-field opcodes referenced by [`Op::Ext`].
+    pub ext: Vec<ExtOp>,
     /// Argument registers of calls, host calls and concatenations.
     pub arg_pool: Vec<Reg>,
     /// Registers that hold heap references: the GC roots of a frame.

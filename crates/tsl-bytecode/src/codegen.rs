@@ -4,7 +4,7 @@ use std::fmt;
 
 use tsl_mir::{self as mir, BinOp, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp};
 
-use crate::{Class, Function, Handler, HostSig, Op, Program, Reg, NO_REG};
+use crate::{Class, ExtOp, Function, Handler, HostSig, Op, Program, Reg, NO_REG};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodegenError(pub String);
@@ -106,46 +106,139 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
     }
     let reg = |v: mir::Var| -> Reg { alloc.map[v.0 as usize] };
     let mut code: Vec<Op> = Vec::new();
+    let mut ext: Vec<ExtOp> = Vec::new();
     let mut arg_pool: Vec<Reg> = Vec::new();
     let mut block_start = vec![0u32; f.blocks.len()];
     let mut block_end = vec![0u32; f.blocks.len()];
     // (instruction index, target block) of jumps to patch.
     let mut fixups: Vec<(usize, usize)> = Vec::new();
 
+    // Relative 16-bit jump offsets are safe whenever the total emitted code
+    // stays well within i16::MAX (32,767 instructions).
+    let est_ops: usize = f.blocks.iter().map(|b| b.insts.len() + 2).sum();
+    let allow_rel_jumps = est_ops <= 30_000;
+
     let pool = |regs: &[mir::Var], arg_pool: &mut Vec<Reg>| -> u32 {
         let start = arg_pool.len() as u32;
         arg_pool.extend(regs.iter().map(|&v| reg(v)));
         start
     };
+    let push_ext = |ext: &mut Vec<ExtOp>, op: ExtOp| -> Op {
+        let idx = ext.len() as u32;
+        ext.push(op);
+        Op::Ext { idx }
+    };
 
     for (bi, block) in f.blocks.iter().enumerate() {
         block_start[bi] = code.len() as u32;
-        // Fuse a trailing `Compare` into `Terminator::Branch` when the
-        // boolean destination is not live out of the block.
-        let fused_cmp = match (block.insts.last(), &block.term) {
-            (
-                Some(Inst::Compare {
-                    dst,
-                    op,
-                    ty: ty @ (MTy::I32 | MTy::F64),
-                    lhs,
-                    rhs,
-                }),
-                Terminator::Branch { cond, .. },
-            ) if cond == dst && !alloc.live.live_out[bi].contains(*dst) => {
-                let is_i32 = *ty == MTy::I32;
-                let supported =
-                    is_i32 || matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge);
-                supported.then_some((*op, *ty, *lhs, *rhs))
+        // Fuse a trailing `Compare` (and optionally a preceding `Const::I32`)
+        // into `Terminator::Branch` when the boolean destination is not live out.
+        let mut fused_cmp = if allow_rel_jumps {
+            match (block.insts.last(), &block.term) {
+                (
+                    Some(Inst::Compare {
+                        dst,
+                        op,
+                        ty: ty @ (MTy::I32 | MTy::F64),
+                        lhs,
+                        rhs,
+                    }),
+                    Terminator::Branch { cond, .. },
+                ) if cond == dst && !alloc.live.live_out[bi].contains(*dst) => {
+                    let is_i32 = *ty == MTy::I32;
+                    let supported =
+                        is_i32 || matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge);
+                    supported.then_some((*op, *ty, *lhs, *rhs))
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
-        let end_inst = if fused_cmp.is_some() {
+        let mut end_inst = if fused_cmp.is_some() {
             block.insts.len() - 1
         } else {
             block.insts.len()
         };
-        for inst in &block.insts[..end_inst] {
+        // Try folding a trailing `Const::I32` immediately before the fused
+        // `I32` comparison into `Jmp{Lt,Le,Ge,Gt}I32Imm`.
+        let mut fused_cmp_imm: Option<(CmpOp, mir::Var, i16)> = None;
+        if let Some((op, MTy::I32, lhs, rhs)) = fused_cmp {
+            if matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge) && end_inst >= 1 {
+                if let Inst::Const {
+                    dst: c,
+                    value: Const::I32(v),
+                } = block.insts[end_inst - 1]
+                {
+                    if let Ok(imm) = i16::try_from(v) {
+                        if !alloc.live.live_out[bi].contains(c) && lhs != rhs {
+                            if rhs == c {
+                                fused_cmp_imm = Some((op, lhs, imm));
+                                fused_cmp = None;
+                                end_inst -= 1;
+                            } else if lhs == c {
+                                let swapped = match op {
+                                    CmpOp::Lt => CmpOp::Gt,
+                                    CmpOp::Le => CmpOp::Ge,
+                                    CmpOp::Gt => CmpOp::Lt,
+                                    CmpOp::Ge => CmpOp::Le,
+                                    _ => unreachable!(),
+                                };
+                                fused_cmp_imm = Some((swapped, rhs, imm));
+                                fused_cmp = None;
+                                end_inst -= 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut ii = 0usize;
+        while ii < end_inst {
+            // Peephole: `c = Const::I32(v); d = Add|Sub(I32, a, c)` -> `AddI32Imm`.
+            if ii + 1 < end_inst {
+                if let (
+                    Inst::Const {
+                        dst: c,
+                        value: Const::I32(v),
+                    },
+                    Inst::Binary {
+                        dst,
+                        op: op @ (BinOp::Add | BinOp::Sub),
+                        ty: MTy::I32,
+                        lhs,
+                        rhs,
+                    },
+                ) = (&block.insts[ii], &block.insts[ii + 1])
+                {
+                    if is_dead_after_inst(block, &alloc.live.live_out[bi], ii + 1, *c) {
+                        let fused = match op {
+                            BinOp::Add if rhs == c && lhs != c => {
+                                i16::try_from(*v).ok().map(|imm| (*lhs, imm))
+                            }
+                            BinOp::Add if lhs == c && rhs != c => {
+                                i16::try_from(*v).ok().map(|imm| (*rhs, imm))
+                            }
+                            BinOp::Sub if rhs == c && lhs != c => v
+                                .checked_neg()
+                                .and_then(|n| i16::try_from(n).ok())
+                                .map(|imm| (*lhs, imm)),
+                            _ => None,
+                        };
+                        if let Some((a_var, imm)) = fused {
+                            code.push(Op::AddI32Imm {
+                                d: reg(*dst),
+                                a: reg(a_var),
+                                imm,
+                            });
+                            ii += 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let inst = &block.insts[ii];
+            ii += 1;
             match inst {
                 Inst::Const { dst, value } => {
                     let d = reg(*dst);
@@ -175,12 +268,15 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                 Inst::Intrinsic { dst, op, args } => {
                     let n = args.len() as u8;
                     let args = pool(args, &mut arg_pool);
-                    code.push(Op::Intrinsic {
-                        d: dst.map(reg).unwrap_or(NO_REG),
-                        op: *op,
-                        args,
-                        n,
-                    });
+                    code.push(push_ext(
+                        &mut ext,
+                        ExtOp::Intrinsic {
+                            d: dst.map(reg).unwrap_or(NO_REG),
+                            op: *op,
+                            args,
+                            n,
+                        },
+                    ));
                 }
                 Inst::Math { dst, op, a, b } => code.push(Op::Math {
                     d: reg(*dst),
@@ -238,11 +334,14 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     for k in 0..4 {
                         arg_pool.push((kinds >> (16 * k)) as Reg);
                     }
-                    code.push(Op::Concat {
-                        d: reg(*dst),
-                        args,
-                        n: parts.len() as u16,
-                    });
+                    code.push(push_ext(
+                        &mut ext,
+                        ExtOp::Concat {
+                            d: reg(*dst),
+                            args,
+                            n: parts.len() as u16,
+                        },
+                    ));
                 }
                 Inst::GlobalGet { dst, global } => code.push(Op::GlobalGet {
                     d: reg(*dst),
@@ -253,12 +352,24 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     s: reg(*src),
                 }),
                 Inst::Call { dst, func, args } => {
+                    let d = dst.map(reg).unwrap_or(NO_REG);
                     let args = pool(args, &mut arg_pool);
-                    code.push(Op::Call {
-                        d: dst.map(reg).unwrap_or(NO_REG),
-                        func: func.0,
-                        args,
-                    });
+                    if let (Ok(func16), Ok(args16)) = (u16::try_from(func.0), u16::try_from(args)) {
+                        code.push(Op::Call {
+                            d,
+                            func: func16,
+                            args: args16,
+                        });
+                    } else {
+                        code.push(push_ext(
+                            &mut ext,
+                            ExtOp::Call {
+                                d,
+                                func: func.0,
+                                args,
+                            },
+                        ));
+                    }
                 }
                 Inst::StrLen { dst, string } => code.push(Op::StrLen {
                     d: reg(*dst),
@@ -292,19 +403,23 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                 }),
                 Inst::ArrayNew { dst, elem, items } => {
                     let args = pool(items, &mut arg_pool);
-                    code.push(Op::ArrNew {
-                        d: reg(*dst),
-                        size: elem.size(),
-                        is_ref: elem.is_ref(),
-                        prim: elem.prim_tag(),
-                        args,
-                        n: u16::try_from(items.len()).map_err(|_| {
-                            CodegenError(format!(
-                                "in `{}`: array literal with more than 65535 elements",
-                                f.name
-                            ))
-                        })?,
-                    });
+                    let n = u16::try_from(items.len()).map_err(|_| {
+                        CodegenError(format!(
+                            "in `{}`: array literal with more than 65535 elements",
+                            f.name
+                        ))
+                    })?;
+                    code.push(push_ext(
+                        &mut ext,
+                        ExtOp::ArrNew {
+                            d: reg(*dst),
+                            size: elem.size(),
+                            is_ref: elem.is_ref(),
+                            prim: elem.prim_tag(),
+                            args,
+                            n,
+                        },
+                    ));
                 }
                 Inst::ArrayLen { dst, array } => code.push(Op::ArrLen {
                     d: reg(*dst),
@@ -314,40 +429,42 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     dst,
                     array,
                     index,
+                    elem,
                     checked,
-                    ..
-                } => code.push(if *checked {
-                    Op::ArrGet {
-                        d: reg(*dst),
-                        a: reg(*array),
-                        i: reg(*index),
-                    }
-                } else {
-                    Op::ArrGetFast {
-                        d: reg(*dst),
-                        a: reg(*array),
-                        i: reg(*index),
-                    }
-                }),
+                } => {
+                    let (d, a, i) = (reg(*dst), reg(*array), reg(*index));
+                    code.push(if *checked {
+                        Op::ArrGet { d, a, i }
+                    } else if elem.is_ref() {
+                        Op::ArrGetRefFast { d, a, i }
+                    } else {
+                        match elem.size() {
+                            1 => Op::ArrGetU8Fast { d, a, i },
+                            4 => Op::ArrGetI32Fast { d, a, i },
+                            _ => Op::ArrGetF64Fast { d, a, i },
+                        }
+                    });
+                }
                 Inst::ArraySet {
                     array,
                     index,
                     value,
+                    elem,
                     checked,
-                    ..
-                } => code.push(if *checked {
-                    Op::ArrSet {
-                        a: reg(*array),
-                        i: reg(*index),
-                        v: reg(*value),
-                    }
-                } else {
-                    Op::ArrSetFast {
-                        a: reg(*array),
-                        i: reg(*index),
-                        v: reg(*value),
-                    }
-                }),
+                } => {
+                    let (a, i, v) = (reg(*array), reg(*index), reg(*value));
+                    code.push(if *checked {
+                        Op::ArrSet { a, i, v }
+                    } else if elem.is_ref() {
+                        Op::ArrSetRefFast { a, i, v }
+                    } else {
+                        match elem.size() {
+                            1 => Op::ArrSetU8Fast { a, i, v },
+                            4 => Op::ArrSetI32Fast { a, i, v },
+                            _ => Op::ArrSetF64Fast { a, i, v },
+                        }
+                    });
+                }
                 Inst::ArrayPush {
                     dst, array, value, ..
                 } => code.push(Op::ArrPush {
@@ -395,12 +512,24 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     });
                 }
                 Inst::CallVirtual { dst, slot, args } => {
+                    let d = dst.map(reg).unwrap_or(NO_REG);
                     let args = pool(args, &mut arg_pool);
-                    code.push(Op::CallVirt {
-                        d: dst.map(reg).unwrap_or(NO_REG),
-                        slot: *slot,
-                        args,
-                    });
+                    if let (Ok(slot16), Ok(args16)) = (u16::try_from(*slot), u16::try_from(args)) {
+                        code.push(Op::CallVirt {
+                            d,
+                            slot: slot16,
+                            args: args16,
+                        });
+                    } else {
+                        code.push(push_ext(
+                            &mut ext,
+                            ExtOp::CallVirt {
+                                d,
+                                slot: *slot,
+                                args,
+                            },
+                        ));
+                    }
                 }
                 Inst::BoxNew { dst, is_ref } => code.push(Op::BoxNew {
                     d: reg(*dst),
@@ -454,13 +583,17 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     captures,
                 } => {
                     let args = pool(captures, &mut arg_pool);
-                    code.push(Op::NewClo {
-                        d: reg(*dst),
-                        func: func.0,
-                        args,
-                        n: u16::try_from(captures.len())
-                            .map_err(|_| CodegenError("too many captured variables".into()))?,
-                    });
+                    let n = u16::try_from(captures.len())
+                        .map_err(|_| CodegenError("too many captured variables".into()))?;
+                    code.push(push_ext(
+                        &mut ext,
+                        ExtOp::NewClo {
+                            d: reg(*dst),
+                            func: func.0,
+                            args,
+                            n,
+                        },
+                    ));
                 }
                 Inst::BoxPrim { dst, kind, src } => code.push(Op::BoxPrim {
                     d: reg(*dst),
@@ -471,11 +604,14 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     d: reg(*dst),
                     s: reg(*src),
                 }),
-                Inst::TypeTest { dst, src, test } => code.push(Op::TypeTest {
-                    d: reg(*dst),
-                    s: reg(*src),
-                    test: *test,
-                }),
+                Inst::TypeTest { dst, src, test } => code.push(push_ext(
+                    &mut ext,
+                    ExtOp::TypeTest {
+                        d: reg(*dst),
+                        s: reg(*src),
+                        test: *test,
+                    },
+                )),
                 Inst::TypeOf { dst, src } => code.push(Op::TypeOf {
                     d: reg(*dst),
                     s: reg(*src),
@@ -492,35 +628,47 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     equal: *equal,
                 }),
                 Inst::CheckNonNull { src } => code.push(Op::CheckNonNull { s: reg(*src) }),
-                Inst::CheckedCast { dst, src, target } => code.push(Op::CheckedCast {
-                    d: reg(*dst),
-                    s: reg(*src),
-                    t: *target,
-                }),
-                Inst::JsonParse { dst, src, ty } => code.push(Op::JsonParse {
-                    d: reg(*dst),
-                    s: reg(*src),
-                    t: *ty,
-                }),
+                Inst::CheckedCast { dst, src, target } => code.push(push_ext(
+                    &mut ext,
+                    ExtOp::CheckedCast {
+                        d: reg(*dst),
+                        s: reg(*src),
+                        t: *target,
+                    },
+                )),
+                Inst::JsonParse { dst, src, ty } => code.push(push_ext(
+                    &mut ext,
+                    ExtOp::JsonParse {
+                        d: reg(*dst),
+                        s: reg(*src),
+                        t: *ty,
+                    },
+                )),
                 Inst::DynGet {
                     dst,
                     object,
                     name,
                     ic,
-                } => code.push(Op::DynGet {
-                    d: reg(*dst),
-                    o: reg(*object),
-                    name: name.0,
-                    ic: *ic,
-                }),
+                } => code.push(push_ext(
+                    &mut ext,
+                    ExtOp::DynGet {
+                        d: reg(*dst),
+                        o: reg(*object),
+                        name: name.0,
+                        ic: *ic,
+                    },
+                )),
                 Inst::DynObject { dst, keys, values } => {
                     let args = pool(values, &mut arg_pool);
-                    code.push(Op::DynObject {
-                        d: reg(*dst),
-                        keys: *keys,
-                        args,
-                        n: values.len() as u16,
-                    });
+                    code.push(push_ext(
+                        &mut ext,
+                        ExtOp::DynObject {
+                            d: reg(*dst),
+                            keys: *keys,
+                            args,
+                            n: values.len() as u16,
+                        },
+                    ));
                 }
                 Inst::DictNew {
                     dst,
@@ -529,15 +677,18 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     values,
                 } => {
                     let args = pool(values, &mut arg_pool);
-                    code.push(Op::DictNew {
-                        d: reg(*dst),
-                        size: elem.size(),
-                        is_ref: elem.is_ref(),
-                        prim: elem.prim_tag(),
-                        keys: *keys,
-                        args,
-                        n: values.len() as u16,
-                    });
+                    code.push(push_ext(
+                        &mut ext,
+                        ExtOp::DictNew {
+                            d: reg(*dst),
+                            size: elem.size(),
+                            is_ref: elem.is_ref(),
+                            prim: elem.prim_tag(),
+                            keys: *keys,
+                            args,
+                            n: values.len() as u16,
+                        },
+                    ));
                 }
                 Inst::DictGet { dst, dict, key } => code.push(Op::DictGet {
                     d: reg(*dst),
@@ -567,11 +718,14 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     d: reg(*dst),
                     o: reg(*dict),
                 }),
-                Inst::DynDelete { dst, object, name } => code.push(Op::DynDelete {
-                    d: reg(*dst),
-                    o: reg(*object),
-                    name: name.0,
-                }),
+                Inst::DynDelete { dst, object, name } => code.push(push_ext(
+                    &mut ext,
+                    ExtOp::DynDelete {
+                        d: reg(*dst),
+                        o: reg(*object),
+                        name: name.0,
+                    },
+                )),
                 Inst::DynCall {
                     dst,
                     callee,
@@ -581,12 +735,15 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     let mut all = vec![*callee];
                     all.extend_from_slice(args);
                     let pooled = pool(&all, &mut arg_pool);
-                    code.push(Op::DynCall {
-                        d: reg(*dst),
-                        args: pooled,
-                        n: all.len() as u16,
-                        name: name.map(|n| n.0).unwrap_or(u32::MAX),
-                    });
+                    code.push(push_ext(
+                        &mut ext,
+                        ExtOp::DynCall {
+                            d: reg(*dst),
+                            args: pooled,
+                            n: all.len() as u16,
+                            name: name.map(|n| n.0).unwrap_or(u32::MAX),
+                        },
+                    ));
                 }
                 Inst::DynIndex { dst, object, index } => code.push(Op::DynIndex {
                     d: reg(*dst),
@@ -607,12 +764,15 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     name,
                     value,
                     ic,
-                } => code.push(Op::DynSet {
-                    o: reg(*object),
-                    name: name.0,
-                    v: reg(*value),
-                    ic: *ic,
-                }),
+                } => code.push(push_ext(
+                    &mut ext,
+                    ExtOp::DynSet {
+                        o: reg(*object),
+                        name: name.0,
+                        v: reg(*value),
+                        ic: *ic,
+                    },
+                )),
                 Inst::DynAdd { dst, lhs, rhs } => code.push(Op::DynAdd {
                     d: reg(*dst),
                     a: reg(*lhs),
@@ -625,33 +785,42 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         args,
                     });
                 }
-                Inst::InstanceOf { dst, object, class } => code.push(Op::InstOf {
-                    d: reg(*dst),
-                    o: reg(*object),
-                    class: *class,
-                }),
+                Inst::InstanceOf { dst, object, class } => code.push(push_ext(
+                    &mut ext,
+                    ExtOp::InstOf {
+                        d: reg(*dst),
+                        o: reg(*object),
+                        class: *class,
+                    },
+                )),
                 Inst::IfaceGet {
                     dst,
                     object,
                     iface,
                     member,
-                } => code.push(Op::IGet {
-                    d: reg(*dst),
-                    o: reg(*object),
-                    iface: *iface as u16,
-                    member: *member as u16,
-                }),
+                } => code.push(push_ext(
+                    &mut ext,
+                    ExtOp::IGet {
+                        d: reg(*dst),
+                        o: reg(*object),
+                        iface: *iface as u16,
+                        member: *member as u16,
+                    },
+                )),
                 Inst::IfaceSet {
                     object,
                     iface,
                     member,
                     value,
-                } => code.push(Op::ISet {
-                    o: reg(*object),
-                    iface: *iface as u16,
-                    member: *member as u16,
-                    v: reg(*value),
-                }),
+                } => code.push(push_ext(
+                    &mut ext,
+                    ExtOp::ISet {
+                        o: reg(*object),
+                        iface: *iface as u16,
+                        member: *member as u16,
+                        v: reg(*value),
+                    },
+                )),
                 Inst::CallIface {
                     dst,
                     iface,
@@ -659,20 +828,26 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     args,
                 } => {
                     let args = pool(args, &mut arg_pool);
-                    code.push(Op::ICall {
-                        d: dst.map(reg).unwrap_or(NO_REG),
-                        iface: *iface as u16,
-                        method: *method as u16,
-                        args,
-                    });
+                    code.push(push_ext(
+                        &mut ext,
+                        ExtOp::ICall {
+                            d: dst.map(reg).unwrap_or(NO_REG),
+                            iface: *iface as u16,
+                            method: *method as u16,
+                            args,
+                        },
+                    ));
                 }
                 Inst::CallHost { dst, host, args } => {
                     let args = pool(args, &mut arg_pool);
-                    code.push(Op::CallHost {
-                        d: dst.map(reg).unwrap_or(NO_REG),
-                        host: *host,
-                        args,
-                    });
+                    code.push(push_ext(
+                        &mut ext,
+                        ExtOp::CallHost {
+                            d: dst.map(reg).unwrap_or(NO_REG),
+                            host: *host,
+                            args,
+                        },
+                    ));
                 }
             }
         }
@@ -685,7 +860,20 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                 }
             }
             Terminator::Branch { cond, then, else_ } => {
-                if let Some((op, ty, lhs, rhs)) = fused_cmp {
+                if let Some((op, a_var, imm)) = fused_cmp_imm {
+                    let a = reg(a_var);
+                    if then.0 as usize == next {
+                        fixups.push((code.len(), else_.0 as usize));
+                        code.push(jmp_cmp_imm(op, a, imm, false));
+                    } else {
+                        fixups.push((code.len(), then.0 as usize));
+                        code.push(jmp_cmp_imm(op, a, imm, true));
+                        if else_.0 as usize != next {
+                            fixups.push((code.len(), else_.0 as usize));
+                            code.push(Op::Jmp { t: 0 });
+                        }
+                    }
+                } else if let Some((op, ty, lhs, rhs)) = fused_cmp {
                     let (a, b) = (reg(lhs), reg(rhs));
                     if then.0 as usize == next {
                         fixups.push((code.len(), else_.0 as usize));
@@ -741,25 +929,46 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
             _ => handlers.push(h),
         }
     }
+    let mut is_target = vec![false; code.len()];
+    for h in &handlers {
+        if (h.start as usize) < is_target.len() {
+            is_target[h.start as usize] = true;
+        }
+        if (h.end as usize) < is_target.len() {
+            is_target[h.end as usize] = true;
+        }
+        if (h.target as usize) < is_target.len() {
+            is_target[h.target as usize] = true;
+        }
+    }
     for (at, block) in fixups {
         let target = block_start[block];
+        if (target as usize) < is_target.len() {
+            is_target[target as usize] = true;
+        }
         match &mut code[at] {
-            Op::Jmp { t }
-            | Op::JmpIf { t, .. }
-            | Op::JmpIfNot { t, .. }
-            | Op::JmpLtI32 { t, .. }
-            | Op::JmpLeI32 { t, .. }
-            | Op::JmpGeI32 { t, .. }
-            | Op::JmpGtI32 { t, .. }
-            | Op::JmpEqI32 { t, .. }
-            | Op::JmpNeI32 { t, .. }
-            | Op::JmpLtF64 { t, .. }
-            | Op::JmpNotLtF64 { t, .. }
-            | Op::JmpLeF64 { t, .. }
-            | Op::JmpNotLeF64 { t, .. } => *t = target,
+            Op::Jmp { t } | Op::JmpIf { t, .. } | Op::JmpIfNot { t, .. } => *t = target,
+            Op::JmpLtI32 { rel, .. }
+            | Op::JmpLeI32 { rel, .. }
+            | Op::JmpGeI32 { rel, .. }
+            | Op::JmpGtI32 { rel, .. }
+            | Op::JmpEqI32 { rel, .. }
+            | Op::JmpNeI32 { rel, .. }
+            | Op::JmpLtF64 { rel, .. }
+            | Op::JmpNotLtF64 { rel, .. }
+            | Op::JmpLeF64 { rel, .. }
+            | Op::JmpNotLeF64 { rel, .. }
+            | Op::JmpLtI32Imm { rel, .. }
+            | Op::JmpLeI32Imm { rel, .. }
+            | Op::JmpGeI32Imm { rel, .. }
+            | Op::JmpGtI32Imm { rel, .. } => {
+                let delta = target as isize - (at as isize + 1);
+                *rel = i16::try_from(delta).expect("relative jump exceeds i16 range");
+            }
             _ => unreachable!("fixup on a non-jump"),
         }
     }
+    fuse_loop_backedges(&mut code, &is_target);
     Ok(Function {
         dyn_sig: f.dyn_sig.clone(),
         name: f.name.clone(),
@@ -767,6 +976,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
         n_params: f.params.len() as u32,
         ret: f.ret,
         code,
+        ext,
         arg_pool,
         ptr_regs: alloc.ptr_regs,
         captures: f.captures.clone(),
@@ -774,31 +984,178 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
     })
 }
 
+/// Returns whether `var` is definitely dead immediately after `block.insts[inst_idx]`.
+fn is_dead_after_inst(
+    block: &mir::Block,
+    live_out: &mir::live::VarSet,
+    inst_idx: usize,
+    var: mir::Var,
+) -> bool {
+    if block.insts[inst_idx].def() == Some(var) {
+        return true;
+    }
+    for inst in &block.insts[inst_idx + 1..] {
+        let mut used = false;
+        inst.uses(|v| {
+            if v == var {
+                used = true;
+            }
+        });
+        if used {
+            return false;
+        }
+        if inst.def() == Some(var) {
+            return true;
+        }
+    }
+    let mut used_in_term = false;
+    block.term.uses(|v| {
+        if v == var {
+            used_in_term = true;
+        }
+    });
+    !used_in_term && !live_out.contains(var)
+}
+
+/// In-place peephole: replaces `AddI32Imm { d: i, a: i, imm: 1 }; Jmp { t: head }`
+/// when `code[head]` is a loop-header `i32` bound check with a single fused
+/// `Inc{Lt,Le}JmpI32{,Imm}` instruction jumping directly to the loop body,
+/// followed by `Jmp { t: exit }` on loop completion.
+fn fuse_loop_backedges(code: &mut [Op], is_target: &[bool]) {
+    let len = code.len();
+    for c in 0..len.saturating_sub(1) {
+        if is_target[c + 1] {
+            continue;
+        }
+        let Op::AddI32Imm { d, a, imm: 1 } = code[c] else {
+            continue;
+        };
+        if d != a {
+            continue;
+        }
+        let Op::Jmp { t } = code[c + 1] else {
+            continue;
+        };
+        let h = t as usize;
+        if h >= c || h + 1 >= len {
+            continue;
+        }
+        let body_pc = h + 1;
+        let Ok(body_rel) = i16::try_from(body_pc as isize - (c as isize + 1)) else {
+            continue;
+        };
+        match code[h] {
+            Op::JmpGeI32 { a: ja, b: jb, rel } if ja == d && jb != d => {
+                let exit_pc = (h + 1).wrapping_add_signed(rel as isize) as u32;
+                code[c] = Op::IncLtJmpI32 {
+                    i: d,
+                    lim: jb,
+                    rel: body_rel,
+                };
+                code[c + 1] = Op::Jmp { t: exit_pc };
+            }
+            Op::JmpGtI32 { a: ja, b: jb, rel } if ja == d && jb != d => {
+                let exit_pc = (h + 1).wrapping_add_signed(rel as isize) as u32;
+                code[c] = Op::IncLeJmpI32 {
+                    i: d,
+                    lim: jb,
+                    rel: body_rel,
+                };
+                code[c + 1] = Op::Jmp { t: exit_pc };
+            }
+            Op::JmpGeI32Imm { a: ja, imm, rel } if ja == d => {
+                let exit_pc = (h + 1).wrapping_add_signed(rel as isize) as u32;
+                code[c] = Op::IncLtJmpI32Imm {
+                    i: d,
+                    imm,
+                    rel: body_rel,
+                };
+                code[c + 1] = Op::Jmp { t: exit_pc };
+            }
+            Op::JmpGtI32Imm { a: ja, imm, rel } if ja == d => {
+                let exit_pc = (h + 1).wrapping_add_signed(rel as isize) as u32;
+                code[c] = Op::IncLeJmpI32Imm {
+                    i: d,
+                    imm,
+                    rel: body_rel,
+                };
+                code[c + 1] = Op::Jmp { t: exit_pc };
+            }
+            Op::JmpLtI32 { a: ja, b: jb, rel } if ja == d && jb != d => {
+                if let Op::Jmp { t: exit_pc } = code[h + 1] {
+                    let target_body = (h + 1).wrapping_add_signed(rel as isize);
+                    if let Ok(brel) = i16::try_from(target_body as isize - (c as isize + 1)) {
+                        if brel < 0 {
+                            code[c] = Op::IncLtJmpI32 {
+                                i: d,
+                                lim: jb,
+                                rel: brel,
+                            };
+                            code[c + 1] = Op::Jmp { t: exit_pc };
+                        }
+                    }
+                }
+            }
+            Op::JmpLeI32 { a: ja, b: jb, rel } if ja == d && jb != d => {
+                if let Op::Jmp { t: exit_pc } = code[h + 1] {
+                    let target_body = (h + 1).wrapping_add_signed(rel as isize);
+                    if let Ok(brel) = i16::try_from(target_body as isize - (c as isize + 1)) {
+                        if brel < 0 {
+                            code[c] = Op::IncLeJmpI32 {
+                                i: d,
+                                lim: jb,
+                                rel: brel,
+                            };
+                            code[c + 1] = Op::Jmp { t: exit_pc };
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn jmp_cmp_imm(op: CmpOp, a: Reg, imm: i16, jump_if_true: bool) -> Op {
+    use CmpOp::*;
+    match (op, jump_if_true) {
+        (Lt, true) => Op::JmpLtI32Imm { a, imm, rel: 0 },
+        (Lt, false) => Op::JmpGeI32Imm { a, imm, rel: 0 },
+        (Le, true) => Op::JmpLeI32Imm { a, imm, rel: 0 },
+        (Le, false) => Op::JmpGtI32Imm { a, imm, rel: 0 },
+        (Gt, true) => Op::JmpGtI32Imm { a, imm, rel: 0 },
+        (Gt, false) => Op::JmpLeI32Imm { a, imm, rel: 0 },
+        (Ge, true) => Op::JmpGeI32Imm { a, imm, rel: 0 },
+        (Ge, false) => Op::JmpLtI32Imm { a, imm, rel: 0 },
+        _ => unreachable!("unsupported immediate compare"),
+    }
+}
+
 fn jmp_cmp(op: CmpOp, ty: MTy, a: Reg, b: Reg, jump_if_true: bool) -> Op {
     use CmpOp::*;
     match (ty, op, jump_if_true) {
-        (MTy::I32, Lt, true) => Op::JmpLtI32 { a, b, t: 0 },
-        (MTy::I32, Lt, false) => Op::JmpGeI32 { a, b, t: 0 },
-        (MTy::I32, Le, true) => Op::JmpLeI32 { a, b, t: 0 },
-        (MTy::I32, Le, false) => Op::JmpGtI32 { a, b, t: 0 },
-        (MTy::I32, Gt, true) => Op::JmpGtI32 { a, b, t: 0 },
-        (MTy::I32, Gt, false) => Op::JmpLeI32 { a, b, t: 0 },
-        (MTy::I32, Ge, true) => Op::JmpGeI32 { a, b, t: 0 },
-        (MTy::I32, Ge, false) => Op::JmpLtI32 { a, b, t: 0 },
-        (MTy::I32, Eq, true) => Op::JmpEqI32 { a, b, t: 0 },
-        (MTy::I32, Eq, false) => Op::JmpNeI32 { a, b, t: 0 },
-        (MTy::I32, Ne, true) => Op::JmpNeI32 { a, b, t: 0 },
-        (MTy::I32, Ne, false) => Op::JmpEqI32 { a, b, t: 0 },
+        (MTy::I32, Lt, true) => Op::JmpLtI32 { a, b, rel: 0 },
+        (MTy::I32, Lt, false) => Op::JmpGeI32 { a, b, rel: 0 },
+        (MTy::I32, Le, true) => Op::JmpLeI32 { a, b, rel: 0 },
+        (MTy::I32, Le, false) => Op::JmpGtI32 { a, b, rel: 0 },
+        (MTy::I32, Gt, true) => Op::JmpGtI32 { a, b, rel: 0 },
+        (MTy::I32, Gt, false) => Op::JmpLeI32 { a, b, rel: 0 },
+        (MTy::I32, Ge, true) => Op::JmpGeI32 { a, b, rel: 0 },
+        (MTy::I32, Ge, false) => Op::JmpLtI32 { a, b, rel: 0 },
+        (MTy::I32, Eq, true) => Op::JmpEqI32 { a, b, rel: 0 },
+        (MTy::I32, Eq, false) => Op::JmpNeI32 { a, b, rel: 0 },
+        (MTy::I32, Ne, true) => Op::JmpNeI32 { a, b, rel: 0 },
+        (MTy::I32, Ne, false) => Op::JmpEqI32 { a, b, rel: 0 },
         // IEEE-754 float: preserve NaN semantics by inverting via
         // `NotLt`/`NotLe`.
-        (MTy::F64, Lt, true) => Op::JmpLtF64 { a, b, t: 0 },
-        (MTy::F64, Lt, false) => Op::JmpNotLtF64 { a, b, t: 0 },
-        (MTy::F64, Le, true) => Op::JmpLeF64 { a, b, t: 0 },
-        (MTy::F64, Le, false) => Op::JmpNotLeF64 { a, b, t: 0 },
-        (MTy::F64, Gt, true) => Op::JmpLtF64 { a: b, b: a, t: 0 },
-        (MTy::F64, Gt, false) => Op::JmpNotLtF64 { a: b, b: a, t: 0 },
-        (MTy::F64, Ge, true) => Op::JmpLeF64 { a: b, b: a, t: 0 },
-        (MTy::F64, Ge, false) => Op::JmpNotLeF64 { a: b, b: a, t: 0 },
+        (MTy::F64, Lt, true) => Op::JmpLtF64 { a, b, rel: 0 },
+        (MTy::F64, Lt, false) => Op::JmpNotLtF64 { a, b, rel: 0 },
+        (MTy::F64, Le, true) => Op::JmpLeF64 { a, b, rel: 0 },
+        (MTy::F64, Le, false) => Op::JmpNotLeF64 { a, b, rel: 0 },
+        (MTy::F64, Gt, true) => Op::JmpLtF64 { a: b, b: a, rel: 0 },
+        (MTy::F64, Gt, false) => Op::JmpNotLtF64 { a: b, b: a, rel: 0 },
+        (MTy::F64, Ge, true) => Op::JmpLeF64 { a: b, b: a, rel: 0 },
+        (MTy::F64, Ge, false) => Op::JmpNotLeF64 { a: b, b: a, rel: 0 },
         _ => unreachable!("unsupported fused compare"),
     }
 }

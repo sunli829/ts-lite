@@ -10,7 +10,9 @@ mod devirt;
 mod escape;
 mod fold;
 mod inline;
+mod int_range;
 pub mod live;
+mod localize;
 mod lower;
 
 pub use bce::{eliminate_bounds_checks, eliminate_bounds_checks_dataflow};
@@ -18,6 +20,8 @@ pub use devirt::devirtualize_interfaces;
 pub use escape::scalar_replace_aggregates;
 pub use fold::fold_constants;
 pub use inline::inline_small_functions;
+pub use int_range::narrow_int_loops;
+pub use localize::localize_dynamic_values;
 pub use lower::lower_program;
 pub use tsl_hir::{eval_math, Intrinsic, MathOp};
 

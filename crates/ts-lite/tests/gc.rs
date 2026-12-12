@@ -461,3 +461,111 @@ export function run(): i32 {
         );
     }
 }
+
+#[test]
+fn dynamic_value_localization_eliminates_loop_boxing() {
+    let src = r#"
+export function sumAny(n: i32): number {
+  let acc: any = 0;
+  for (let i: i32 = 0; i < n; i++) {
+    acc = acc + 1.5;
+  }
+  return acc as number;
+}
+
+export function unionLoop(n: i32): number {
+  let x: number | string = 1;
+  for (let i: i32 = 0; i < n; i++) {
+    if (typeof x === "number") {
+      x = x + 2;
+    }
+  }
+  return typeof x === "number" ? x : -1;
+}
+"#;
+    for jit in [false, true] {
+        let mut vm = Vm::with_config(VmConfig {
+            jit,
+            gc: ts_lite::GcConfig {
+                gc_percent: 100,
+                min_heap: 64 << 10,
+                incremental: true,
+                memory_limit: 0,
+                verify: false,
+            },
+            ..VmConfig::default()
+        });
+        vm.load("localize.ts", src).unwrap();
+        let sum_any = vm.get_func::<(i32,), f64>("sumAny").unwrap();
+        let union_loop = vm.get_func::<(i32,), f64>("unionLoop").unwrap();
+
+        let before = vm.gc_stats();
+        assert_eq!(sum_any.call(&mut vm, (100_000,)).unwrap(), 150_000.0);
+        assert_eq!(union_loop.call(&mut vm, (100_000,)).unwrap(), 200_001.0);
+        let after = vm.gc_stats();
+        assert_eq!(
+            after.collections, before.collections,
+            "localized any/union loops should allocate zero boxed primitives (jit={jit})"
+        );
+        assert!(
+            after.bytes_in_use <= before.bytes_in_use + 4096,
+            "bytes_in_use grew from {} to {} (jit={jit})",
+            before.bytes_in_use,
+            after.bytes_in_use
+        );
+    }
+}
+
+#[test]
+fn int_range_loop_narrowing_preserves_semantics() {
+    let src = r#"
+export function sumArray(n: i32): number {
+  const arr: number[] = [];
+  for (let i = 0; i < n; i++) {
+    arr.push(i * 2 + 1);
+  }
+  let total = 0;
+  for (let i = 0; i < arr.length; i++) {
+    total += arr[i];
+  }
+  return total;
+}
+
+export function reverseAndBreak(): string {
+  const arr: number[] = [10, 20, 30, 40, 50];
+  let rev = 0;
+  for (let i = arr.length - 1; i >= 0; i--) {
+    rev = rev * 100 + arr[i];
+  }
+  let stopAt = 0;
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] === 30) {
+      stopAt = i;
+      break;
+    }
+  }
+  // Large bound exceeding i32::MAX must remain f64 and not overflow.
+  let bigCount = 0;
+  for (let i = 2_147_483_640; i < 2_147_483_660; i += 5) {
+    bigCount += i;
+  }
+  return `${rev}|${stopAt}|${bigCount}`;
+}
+"#;
+    for jit in [false, true] {
+        let mut vm = Vm::with_config(VmConfig {
+            jit,
+            ..VmConfig::default()
+        });
+        vm.load("int_range.ts", src).unwrap();
+        let sum_arr = vm.get_func::<(i32,), f64>("sumArray").unwrap();
+        let rev_break = vm.get_func::<(), String>("reverseAndBreak").unwrap();
+        // Sum of first 1000 odd numbers = 1000^2 = 1_000_000
+        assert_eq!(sum_arr.call(&mut vm, (1000,)).unwrap(), 1_000_000.0);
+        // 2147483640 + 2147483645 + 2147483650 + 2147483655 = 8589934590
+        assert_eq!(
+            rev_break.call(&mut vm, ()).unwrap(),
+            "5040302010|2|8589934590"
+        );
+    }
+}

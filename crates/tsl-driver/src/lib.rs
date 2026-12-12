@@ -515,7 +515,11 @@ pub fn compile(
         tsl_mir::inline_small_functions(&mut mir);
     }
     tsl_mir::scalar_replace_aggregates(&mut mir);
+    tsl_mir::localize_dynamic_values(&mut mir);
     tsl_mir::fold_constants(&mut mir);
+    if tsl_mir::narrow_int_loops(&mut mir) {
+        tsl_mir::fold_constants(&mut mir);
+    }
     tsl_mir::eliminate_bounds_checks(&mut mir);
     let bytecode = match tsl_bytecode::generate(&mir) {
         Ok(b) => b,

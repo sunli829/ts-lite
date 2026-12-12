@@ -122,6 +122,84 @@ pub unsafe fn array_get_unchecked(arr: Raw, i: u32) -> Raw {
     }
 }
 
+/// Reads a 1-byte primitive element (`u8` / `boolean`) without bounds checks.
+///
+/// # Safety
+///
+/// `arr` must be a live 1-byte primitive array and `i < array_len(arr)`.
+#[inline(always)]
+pub unsafe fn array_get_u8_unchecked(arr: Raw, i: u32) -> Raw {
+    unsafe {
+        let buf = (*obj(arr)).buffer as *const u8;
+        *buf.add(HEADER_SIZE + i as usize) as Raw
+    }
+}
+
+/// Reads a 4-byte primitive element (`i32` / `f32`) without bounds checks.
+///
+/// # Safety
+///
+/// `arr` must be a live 4-byte primitive array and `i < array_len(arr)`.
+#[inline(always)]
+pub unsafe fn array_get_u32_unchecked(arr: Raw, i: u32) -> Raw {
+    unsafe {
+        let buf = (*obj(arr)).buffer as *const u8;
+        *(buf.add(HEADER_SIZE + (i as usize) * 4) as *const u32) as Raw
+    }
+}
+
+/// Reads an 8-byte primitive element (`f64` / `i64`) without bounds checks.
+///
+/// # Safety
+///
+/// `arr` must be a live 8-byte primitive array and `i < array_len(arr)`.
+#[inline(always)]
+pub unsafe fn array_get_u64_unchecked(arr: Raw, i: u32) -> Raw {
+    unsafe {
+        let buf = (*obj(arr)).buffer as *const u8;
+        *(buf.add(HEADER_SIZE + (i as usize) * 8) as *const u64)
+    }
+}
+
+/// Writes a 1-byte primitive element (`u8` / `boolean`) without bounds checks or write barrier.
+///
+/// # Safety
+///
+/// `arr` must be a live 1-byte primitive array and `i < array_len(arr)`.
+#[inline(always)]
+pub unsafe fn array_set_u8_unchecked(arr: Raw, i: u32, v: Raw) {
+    unsafe {
+        let buf = (*obj(arr)).buffer as *mut u8;
+        *buf.add(HEADER_SIZE + i as usize) = v as u8;
+    }
+}
+
+/// Writes a 4-byte primitive element (`i32` / `f32`) without bounds checks or write barrier.
+///
+/// # Safety
+///
+/// `arr` must be a live 4-byte primitive array and `i < array_len(arr)`.
+#[inline(always)]
+pub unsafe fn array_set_u32_unchecked(arr: Raw, i: u32, v: Raw) {
+    unsafe {
+        let buf = (*obj(arr)).buffer as *mut u8;
+        *(buf.add(HEADER_SIZE + (i as usize) * 4) as *mut u32) = v as u32;
+    }
+}
+
+/// Writes an 8-byte primitive element (`f64` / `i64`) without bounds checks or write barrier.
+///
+/// # Safety
+///
+/// `arr` must be a live 8-byte primitive array and `i < array_len(arr)`.
+#[inline(always)]
+pub unsafe fn array_set_u64_unchecked(arr: Raw, i: u32, v: Raw) {
+    unsafe {
+        let buf = (*obj(arr)).buffer as *mut u8;
+        *(buf.add(HEADER_SIZE + (i as usize) * 8) as *mut u64) = v;
+    }
+}
+
 /// Reads element `i`, or `None` when out of bounds.
 ///
 /// # Safety
