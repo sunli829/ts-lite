@@ -180,7 +180,13 @@ fn run(path: &str, source: &str, opts: RunOpts<'_>) -> ExitCode {
         }
     };
     // The module, then the event loop (timers, host futures).
-    let result = vm.load(path, source).and_then(|()| vm.block_on_idle());
+    let mut idle = std::time::Duration::ZERO;
+    let result = vm.load(path, source).and_then(|()| {
+        let start = std::time::Instant::now();
+        let r = vm.block_on_idle();
+        idle = start.elapsed();
+        r
+    });
     if time {
         let t = vm.load_timings();
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
@@ -189,7 +195,7 @@ fn run(path: &str, source: &str, opts: RunOpts<'_>) -> ExitCode {
             ms(t.compile),
             ms(t.jit),
             vm.native_functions(),
-            ms(t.init)
+            ms(t.init + idle)
         );
         let g = vm.gc_stats();
         eprintln!(

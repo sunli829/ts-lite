@@ -324,10 +324,25 @@ impl Vm {
         std::future::poll_fn(move |cx| self.poll_pending(cx))
     }
 
+    fn has_pending_host(&mut self) -> bool {
+        let Ok(machine) = self.machine_mut() else {
+            return false;
+        };
+        machine
+            .data_mut()
+            .get_mut(&std::any::TypeId::of::<AsyncQueue>())
+            .and_then(|b| b.downcast_mut::<AsyncQueue>())
+            .is_some_and(|q| !q.pending.is_empty())
+    }
+
     /// Like [`Vm::run_until_idle`], blocking the current thread on a
     /// `tokio` runtime of its own (inside a `tokio` runtime, await
     /// [`Vm::run_until_idle`] instead).
     pub fn block_on_idle(&mut self) -> Result<()> {
+        self.run_microtasks()?;
+        if !self.has_pending_host() {
+            return Ok(());
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::State(
                 "block_on_idle inside a tokio runtime: await run_until_idle instead".into(),

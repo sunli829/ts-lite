@@ -481,13 +481,16 @@ impl Vm {
         );
         machine.set_interrupt_flag(self.interrupt.clone());
         let result = machine.run_init();
+        let micro = match result {
+            Ok(()) => self.run_microtasks(),
+            Err(e) => Err(Error::from(e)),
+        };
         self.timings = LoadTimings {
             compile: compiled_at - start,
             jit: jitted_at - compiled_at,
             init: jitted_at.elapsed(),
         };
-        result?;
-        self.run_microtasks()
+        micro
     }
 
     /// Runs the callbacks of settled promises (and those they queue) until
