@@ -233,3 +233,103 @@ fn compressed_fields_and_slots_trace_in_cage() {
         assert_eq!(b.as_ptr().read().aux, 22);
     }
 }
+
+#[test]
+fn large_slot_array_is_scanned_in_chunks_across_incremental_steps() {
+    let mut heap = Heap::new(Config {
+        gc_percent: 100,
+        min_heap: 1 << 20,
+        incremental: true,
+        memory_limit: 0,
+    });
+    let leaf = heap.register_type(Trace::Leaf);
+    let slots_ty = heap.register_type(Trace::Slots { start: 8 });
+    // 50,000 slots exceeds one incremental step budget (`MARK_BUDGET *
+    // SLOTS_PER_WORK = 32768`), forcing the array to be split across multiple
+    // `step()` calls via `mark_chunks`.
+    let n = 50_000usize;
+    let arr = heap.alloc(slots_ty, 8 + n * 8, n as u32);
+    let mut items = Vec::with_capacity(64);
+    for i in 0..n {
+        let val = if i % 1000 == 0 {
+            let o = heap.alloc(leaf, 16, i as u32);
+            items.push((i, o));
+            raw(o)
+        } else {
+            0
+        };
+        unsafe {
+            (arr.as_ptr().cast::<u8>().add(8 + i * 8) as *mut u64).write(val);
+        }
+    }
+    // Start incremental marking cycle.
+    heap.step(|m| m.mark(raw(arr)));
+    assert!(heap.is_marking());
+    // First marking step should pause mid-array with remaining chunks pending.
+    heap.step(|m| m.mark(raw(arr)));
+    assert!(
+        heap.is_marking() && !heap.mark_chunks.is_empty(),
+        "expected large slot array to yield pending mark_chunks after first step"
+    );
+    // Finish remaining steps cleanly.
+    let mut steps = 0;
+    while heap.is_marking() {
+        heap.step(|m| m.mark(raw(arr)));
+        steps += 1;
+        assert!(steps < 64, "incremental cycle did not terminate");
+    }
+    assert!(steps >= 1);
+    assert!(heap.mark_chunks.is_empty());
+    // Every retained leaf must survive intact.
+    for &(idx, obj) in &items {
+        unsafe {
+            assert_eq!(obj.as_ptr().read().aux, idx as u32);
+        }
+    }
+}
+
+#[test]
+fn pacer_scales_budget_and_scavenges_free_pages() {
+    let mut heap = Heap::new(Config {
+        gc_percent: 100,
+        min_heap: 256 << 10,
+        incremental: true,
+        memory_limit: 0,
+    });
+    let leaf = heap.register_type(Trace::Leaf);
+    // Pin one small object in the first arena, plus a large object (>= 128 KiB)
+    // in the same arena, then drop the large object and collect so the retained
+    // arena has >= 16 contiguous free pages that get scavenged.
+    let kept = heap.alloc(leaf, 16, 7);
+    let _big = heap.alloc(leaf, 128 << 10, 99);
+    heap.collect(|m| m.mark(raw(kept)));
+    // Trigger `release_empty_arenas` + `scavenge_free_pages` on next cycle
+    // start.
+    heap.step(|m| m.mark(raw(kept)));
+    let scavenged: u32 = heap
+        .arenas
+        .iter()
+        .map(|a| a.scavenged_pages.count_ones())
+        .sum();
+    assert!(
+        scavenged >= MIN_SCAVENGE_PAGES as u32,
+        "expected retained arena free pages to be scavenged, got {scavenged}"
+    );
+    // Pacer scales budget smoothly under heavy allocation pressure.
+    let base = heap.pacer_budget();
+    let _burst = heap.alloc(leaf, 256 << 10, 1);
+    let paced = heap.pacer_budget();
+    assert!(
+        paced >= base,
+        "expected pacer budget to increase under allocation burst ({base} -> {paced})"
+    );
+    while heap.is_marking() {
+        heap.step(|m| m.mark(raw(kept)));
+    }
+    // Re-allocating in scavenged pages works cleanly.
+    let fresh = heap.alloc(leaf, 64 << 10, 42);
+    unsafe {
+        assert_eq!(kept.as_ptr().read().aux, 7);
+        assert_eq!(fresh.as_ptr().read().aux, 42);
+    }
+}

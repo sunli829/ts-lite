@@ -114,7 +114,15 @@ struct Arena {
     /// Bit `i` set: page `i` is free. Page 0 holds the header. Unused for
     /// huge arenas.
     free_pages: u128,
+    /// Bit `i` set: free page `i` has already been advised unused to the OS.
+    scavenged_pages: u128,
     huge: bool,
+}
+
+/// A partially-scanned large pointer-slot array (`Slots` / `CompressedSlots`).
+struct ArrayChunk {
+    obj: NonNull<ObjHeader>,
+    next: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,11 +240,26 @@ impl Default for Config {
     }
 }
 
-/// Objects marked per incremental step (one step per allocation slow
+/// Base work units per incremental step (one step per allocation slow
 /// path, which hands out up to 64 objects). Smaller steps cost
 /// throughput (binary_trees: 256 is 7% slower than stop-the-world, 4096
-/// the same); a step of 4096 objects stays far below the pause target.
+/// the same); a step of 4096 units stays far below the pause target.
 const MARK_BUDGET: usize = 4096;
+
+/// Upper cap for dynamically paced incremental steps under bursty allocation,
+/// keeping single-step latency bounded while avoiding emergency `finish()` STW.
+const MAX_MARK_BUDGET: usize = 16384;
+
+/// Maximum pointer slots scanned from a single large reference array in one
+/// chunk before yielding back to the work budget.
+const ARRAY_CHUNK_SLOTS: usize = 1024;
+
+/// Number of array pointer slots counted as 1 mark work unit.
+const SLOTS_PER_WORK: usize = 8;
+
+/// Minimum contiguous free pages (8 * 8 KiB = 64 KiB) in a retained arena to
+/// advise unused to the OS.
+const MIN_SCAVENGE_PAGES: usize = 8;
 
 /// Unswept spans swept at each run refill (besides those swept to find
 /// space), so that sweeping finishes long before the next cycle.
@@ -264,11 +287,18 @@ pub struct Heap {
     config: Config,
     threshold: usize,
     mark_stack: Vec<NonNull<ObjHeader>>,
+    /// Partially-scanned large pointer-slot arrays (chunked incremental
+    /// marking).
+    mark_chunks: Vec<ArrayChunk>,
     /// An incremental marking cycle is in progress: stores of references
     /// into heap objects must call [`Heap::shade`].
     marking: bool,
     /// Bytes of the objects marked in the current cycle.
     marked_bytes: usize,
+    /// Heap `bytes_in_use` when the current incremental cycle started (pacer).
+    mark_start_bytes: usize,
+    /// Heap `bytes_in_use` at the previous incremental step (pacer).
+    mark_last_bytes: usize,
     /// Spans not swept since the last cycle (lazy sweeping): they are
     /// swept when the allocator needs space, a few at each refill, and all
     /// before the next cycle starts.
@@ -332,8 +362,11 @@ impl Heap {
             config,
             threshold: config.min_heap,
             mark_stack: Vec::new(),
+            mark_chunks: Vec::new(),
             marking: false,
             marked_bytes: 0,
+            mark_start_bytes: 0,
+            mark_last_bytes: 0,
             unswept: Vec::new(),
         }
     }
@@ -588,6 +621,7 @@ impl Heap {
                     let want = mask << start;
                     if arena.free_pages & want == want {
                         arena.free_pages &= !want;
+                        arena.scavenged_pages &= !want;
                         return (i as u32, start as u32);
                     }
                     start += 1;
@@ -629,6 +663,7 @@ impl Heap {
             base,
             layout,
             free_pages: if huge { 0 } else { !1u128 },
+            scavenged_pages: 0,
             huge,
         });
         self.stats.arenas = self.arenas.len();
@@ -686,10 +721,14 @@ impl Heap {
             self.finish_sweep();
             self.runs.fill(Run::default());
             self.marking = true;
+            self.mark_start_bytes = self.stats.bytes_in_use;
+            self.mark_last_bytes = self.stats.bytes_in_use;
             let mut marker = Marker { heap: self };
             roots(&mut marker);
         } else {
-            let done = Marker { heap: self }.drain_some(MARK_BUDGET);
+            let budget = self.pacer_budget();
+            self.mark_last_bytes = self.stats.bytes_in_use;
+            let done = Marker { heap: self }.drain_some(budget);
             // Finish when the work is done, or when the program allocates
             // much faster than marking proceeds.
             let limit = self.config.memory_limit;
@@ -702,6 +741,32 @@ impl Heap {
             }
         }
         self.record_pause(start.elapsed());
+    }
+
+    /// Computes the dynamic incremental mark budget for this step based on
+    /// allocation pace and proximity to the collection ceiling.
+    fn pacer_budget(&self) -> usize {
+        let mut goal = self.threshold.saturating_mul(2);
+        if self.config.memory_limit > 0 {
+            goal = goal.min(self.config.memory_limit);
+        }
+        let cur = self.stats.bytes_in_use;
+        let span = goal.saturating_sub(self.mark_start_bytes).max(1);
+        let used = cur.saturating_sub(self.mark_start_bytes);
+        // Smoothly ramp up work as heap approaches the ceiling (1x -> 2x ->
+        // 4x).
+        let base = if used >= span * 3 / 4 {
+            MARK_BUDGET * 4
+        } else if used >= span / 2 {
+            MARK_BUDGET * 2
+        } else {
+            MARK_BUDGET
+        };
+        // Proportional mark assist when a single step jumped by many bytes
+        // (e.g., large object allocations).
+        let delta = cur.saturating_sub(self.mark_last_bytes);
+        let assist = delta / 64;
+        base.saturating_add(assist).min(MAX_MARK_BUDGET)
     }
 
     /// Runs a full stop-the-world collection (finishing the current
@@ -942,8 +1007,75 @@ impl Heap {
             }
         }
         self.stats.arenas = self.arenas.len();
+        self.scavenge_free_pages();
+    }
+
+    /// Advises the OS that large contiguous runs of free pages inside retained
+    /// arenas are currently unused (reduces RSS for long-running services
+    /// without unmapping virtual addresses).
+    fn scavenge_free_pages(&mut self) {
+        for arena in &mut self.arenas {
+            if arena.huge {
+                continue;
+            }
+            let candidates = arena.free_pages & !arena.scavenged_pages;
+            if candidates == 0 {
+                continue;
+            }
+            let mut p = 1usize;
+            while p < PAGES_PER_ARENA {
+                if (candidates >> p) & 1 == 0 {
+                    p += 1;
+                    continue;
+                }
+                let start = p;
+                while p < PAGES_PER_ARENA && ((candidates >> p) & 1 != 0) {
+                    p += 1;
+                }
+                let len = p - start;
+                if len >= MIN_SCAVENGE_PAGES {
+                    // SAFETY: `[start, start + len)` are free pages owned by
+                    // this arena (page 0 is never included).
+                    let ptr = unsafe { arena.base.as_ptr().add(start * PAGE_SIZE) };
+                    advise_unused_pages(ptr, len * PAGE_SIZE);
+                    let mask: u128 = if len == 128 { !0 } else { (1u128 << len) - 1 };
+                    arena.scavenged_pages |= mask << start;
+                }
+            }
+        }
     }
 }
+
+#[cfg(all(unix, not(miri)))]
+fn advise_unused_pages(ptr: *mut u8, len: usize) {
+    const MADV_DONTNEED: i32 = 4;
+    extern "C" {
+        fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    }
+    // SAFETY: `ptr..ptr+len` is a page-aligned range of free pages owned by the
+    // heap.
+    unsafe {
+        let _ = madvise(ptr, len, MADV_DONTNEED);
+    }
+}
+
+#[cfg(all(windows, not(miri)))]
+fn advise_unused_pages(ptr: *mut u8, len: usize) {
+    const MEM_RESET: u32 = 0x0008_0000;
+    const PAGE_READWRITE: u32 = 0x04;
+    extern "system" {
+        fn VirtualAlloc(addr: *mut u8, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
+    }
+    // SAFETY: `ptr..ptr+len` is a page-aligned range of committed free pages
+    // owned by the heap; `MEM_RESET` does not decommit or affect later
+    // `dealloc`.
+    unsafe {
+        let _ = VirtualAlloc(ptr, len, MEM_RESET, PAGE_READWRITE);
+    }
+}
+
+#[cfg(any(miri, not(any(unix, windows))))]
+fn advise_unused_pages(_ptr: *mut u8, _len: usize) {}
 
 /// Values below this are never object addresses (the first page of the
 /// address space is never mapped), so the collector ignores them; the VM
@@ -981,68 +1113,112 @@ impl Marker<'_> {
         }
     }
 
-    /// Scans at most `budget` grey objects; returns whether none is left.
+    /// Scans at most `budget` work units (chunking large pointer-slot arrays
+    /// so no single array stalls a step); returns whether all work is done.
     fn drain_some(&mut self, budget: usize) -> bool {
-        for _ in 0..budget {
+        let mut work = 0usize;
+        while work < budget {
+            if let Some(chunk) = self.heap.mark_chunks.pop() {
+                work += self.scan_array_chunk(chunk.obj, chunk.next, true);
+                continue;
+            }
             let Some(obj) = self.heap.mark_stack.pop() else {
                 return true;
             };
-            self.scan(obj);
+            work += self.scan(obj, true);
         }
-        self.heap.mark_stack.is_empty()
+        self.heap.mark_stack.is_empty() && self.heap.mark_chunks.is_empty()
     }
 
     fn drain(&mut self) {
-        while let Some(obj) = self.heap.mark_stack.pop() {
-            self.scan(obj);
+        loop {
+            if let Some(chunk) = self.heap.mark_chunks.pop() {
+                self.scan_array_chunk(chunk.obj, chunk.next, false);
+            } else if let Some(obj) = self.heap.mark_stack.pop() {
+                self.scan(obj, false);
+            } else {
+                break;
+            }
         }
     }
 
-    fn scan(&mut self, obj: NonNull<ObjHeader>) {
-        {
-            // SAFETY: `obj` is a live object of this heap.
-            let header = unsafe { *obj.as_ptr() };
-            let base = obj.as_ptr() as *const u8;
-            match &self.heap.types[header.type_id as usize] {
-                Trace::Leaf => {}
-                Trace::Fields(offsets) => {
-                    let offsets: *const [u32] = &**offsets;
-                    // SAFETY: the type table is not modified while marking.
-                    for &off in unsafe { &*offsets } {
-                        // SAFETY: the type says a pointer lives here.
-                        let v = unsafe { (base.add(off as usize) as *const u64).read() };
-                        self.mark(v);
-                    }
+    fn scan_array_chunk(
+        &mut self,
+        obj: NonNull<ObjHeader>,
+        start_idx: usize,
+        chunked: bool,
+    ) -> usize {
+        // SAFETY: `obj` is a live object of this heap.
+        let header = unsafe { *obj.as_ptr() };
+        let base = obj.as_ptr() as *const u8;
+        let len = header.aux as usize;
+        if start_idx >= len {
+            return 1;
+        }
+        let end = if chunked {
+            (start_idx + ARRAY_CHUNK_SLOTS).min(len)
+        } else {
+            len
+        };
+        match self.heap.types[header.type_id as usize] {
+            Trace::Slots { start } => {
+                let start = start as usize;
+                for i in start_idx..end {
+                    // SAFETY: the object holds `aux` pointer slots.
+                    let v = unsafe { (base.add(start + i * 8) as *const u64).read() };
+                    self.mark(v);
                 }
-                Trace::Slots { start } => {
-                    let start = *start as usize;
-                    for i in 0..header.aux as usize {
-                        // SAFETY: the object holds `aux` pointer slots.
-                        let v = unsafe { (base.add(start + i * 8) as *const u64).read() };
-                        self.mark(v);
-                    }
+            }
+            Trace::CompressedSlots { start } => {
+                let anchor = base as u64;
+                let start = start as usize;
+                for i in start_idx..end {
+                    // SAFETY: the object holds `aux` 32-bit compressed pointer
+                    // slots.
+                    let c = unsafe { (base.add(start + i * 4) as *const u32).read() };
+                    self.mark(decompress_ptr(anchor, c));
                 }
-                Trace::CompressedFields(offsets) => {
-                    let anchor = base as u64;
-                    let offsets: *const [u32] = &**offsets;
-                    // SAFETY: the type table is not modified while marking.
-                    for &off in unsafe { &*offsets } {
-                        // SAFETY: the type says a 32-bit compressed pointer
-                        // lives here.
-                        let c = unsafe { (base.add(off as usize) as *const u32).read() };
-                        self.mark(decompress_ptr(anchor, c));
-                    }
+            }
+            _ => unreachable!("only slot arrays are chunked"),
+        }
+        if end < len {
+            self.heap.mark_chunks.push(ArrayChunk { obj, next: end });
+        }
+        ((end - start_idx) / SLOTS_PER_WORK).max(1)
+    }
+
+    fn scan(&mut self, obj: NonNull<ObjHeader>, chunked: bool) -> usize {
+        // SAFETY: `obj` is a live object of this heap.
+        let header = unsafe { *obj.as_ptr() };
+        let base = obj.as_ptr() as *const u8;
+        match &self.heap.types[header.type_id as usize] {
+            Trace::Leaf => 1,
+            Trace::Fields(offsets) => {
+                let offsets: *const [u32] = &**offsets;
+                // SAFETY: the type table is not modified while marking.
+                let slice = unsafe { &*offsets };
+                for &off in slice {
+                    // SAFETY: the type says a pointer lives here.
+                    let v = unsafe { (base.add(off as usize) as *const u64).read() };
+                    self.mark(v);
                 }
-                Trace::CompressedSlots { start } => {
-                    let anchor = base as u64;
-                    let start = *start as usize;
-                    for i in 0..header.aux as usize {
-                        // SAFETY: the object holds `aux` 32-bit compressed
-                        // pointer slots.
-                        let c = unsafe { (base.add(start + i * 4) as *const u32).read() };
-                        self.mark(decompress_ptr(anchor, c));
-                    }
+                1 + slice.len() / SLOTS_PER_WORK
+            }
+            Trace::Slots { .. } | Trace::CompressedSlots { .. } => {
+                self.scan_array_chunk(obj, 0, chunked)
+            }
+            Trace::CompressedFields(offsets) => {
+                let anchor = base as u64;
+                let offsets: *const [u32] = &**offsets;
+                // SAFETY: the type table is not modified while marking.
+                let slice = unsafe { &*offsets };
+                for &off in slice {
+                    // SAFETY: the type says a 32-bit compressed pointer
+                    // lives here.
+                    let c = unsafe { (base.add(off as usize) as *const u32).read() };
+                    self.mark(decompress_ptr(anchor, c));
                 }
+                1 + slice.len() / SLOTS_PER_WORK
             }
         }
     }
