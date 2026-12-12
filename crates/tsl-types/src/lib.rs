@@ -3549,7 +3549,7 @@ impl<'a> Checker<'a> {
                         },
                         span,
                     };
-                    let lowered = ast::Stmt {
+                    let mut loop_stmt = ast::Stmt {
                         kind: ast::StmtKind::While {
                             cond: call("advance"),
                             body: Box::new(ast::Stmt {
@@ -3562,7 +3562,32 @@ impl<'a> Checker<'a> {
                         },
                         span,
                     };
-                    ctx.pending_labels = labels;
+                    for label in labels.into_iter().rev() {
+                        loop_stmt = ast::Stmt {
+                            kind: ast::StmtKind::Labeled {
+                                label: ast::Ident { name: label, span },
+                                body: Box::new(loop_stmt),
+                            },
+                            span,
+                        };
+                    }
+                    let lowered = ast::Stmt {
+                        kind: ast::StmtKind::Try {
+                            body: ast::Block {
+                                stmts: vec![loop_stmt],
+                                span,
+                            },
+                            catch: None,
+                            finally: Some(ast::Block {
+                                stmts: vec![ast::Stmt {
+                                    kind: ast::StmtKind::Expr(call("__close")),
+                                    span,
+                                }],
+                                span,
+                            }),
+                        },
+                        span,
+                    };
                     self.check_stmt(ctx, &lowered, out);
                     return;
                 }

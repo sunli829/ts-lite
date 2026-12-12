@@ -75,12 +75,7 @@ impl Checker<'_> {
         } else if textual {
             Ty::Str
         } else {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                "enums mixing numbers and strings are not supported",
-                d.name.span,
-            );
-            Ty::Error
+            Ty::union([Ty::F64, Ty::Str])
         };
         let idx = self.enums.len();
         self.enums.push(EnumInfo {
@@ -171,11 +166,18 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let info = &self.enums[idx];
         match info.members.iter().find(|m| m.0 == property.name) {
-            Some((_, c)) => hir::Expr {
-                kind: ExprKind::Const(c.clone()),
-                ty: info.ty,
-                span,
-            },
+            Some((_, c)) => {
+                let ty = match c {
+                    Const::F64(_) => Ty::F64,
+                    Const::Str(_) => Ty::Str,
+                    _ => info.ty,
+                };
+                hir::Expr {
+                    kind: ExprKind::Const(c.clone()),
+                    ty,
+                    span,
+                }
+            }
             None => {
                 let msg = format!("enum `{}` has no member `{}`", info.name, property.name);
                 self.error(codes::NO_PROPERTY, msg, property.span);
@@ -220,34 +222,121 @@ impl Checker<'_> {
         }
         let info = &self.enums[idx];
         let mut names: Vec<Option<String>> = Vec::new();
-        let mut ok = info.ty == Ty::F64;
+        let mut dense = info.ty == Ty::F64;
+        let mut numeric_pairs: Vec<(f64, String)> = Vec::new();
         for (name, value) in &info.members {
-            match value {
-                Const::F64(v) if v.fract() == 0.0 && *v >= 0.0 && *v < 4096.0 => {
+            if let Const::F64(v) = value {
+                numeric_pairs.push((*v, name.clone()));
+                if v.fract() == 0.0 && *v >= 0.0 && *v < 4096.0 {
                     let v = *v as usize;
                     if names.len() <= v {
                         names.resize(v + 1, None);
                     }
-                    // A later member with the same value wins, as in
-                    // JavaScript.
+                    // A later member with the same value wins, as in JavaScript.
                     names[v] = Some(name.clone());
+                } else {
+                    dense = false;
                 }
-                _ => ok = false,
+            } else {
+                dense = false;
             }
         }
-        if !ok {
+        if numeric_pairs.is_empty() {
             self.error(
                 codes::NOT_IMPLEMENTED,
-                format!(
-                    "the reverse mapping of enum `{}` is not supported; it needs numeric members \
-                     with small non-negative integer values",
-                    id.name
-                ),
+                format!("string enum `{}` has no reverse mapping", id.name),
                 span,
             );
-            // Reported: checked as a string.
             return Some(ast::Expr {
                 kind: ast::ExprKind::Str(String::new()),
+                span,
+            });
+        }
+        if !dense {
+            // Arbitrary numeric values (negative, large, sparse, or
+            // heterogeneous numeric members): evaluate `index` once in an IIFE
+            // matching numeric members in reverse order (later duplicate wins).
+            let k_ident = ast::Ident {
+                name: "#ek".into(),
+                span,
+            };
+            let k_ref = ast::Expr {
+                kind: ast::ExprKind::Ident(k_ident.clone()),
+                span,
+            };
+            let mut body = ast::Expr {
+                kind: ast::ExprKind::Str(String::new()),
+                span,
+            };
+            // Deduplicate keeping the LAST member for each value (JS semantics).
+            let mut dedup: Vec<(f64, String)> = Vec::new();
+            for (v, n) in numeric_pairs {
+                if let Some(pos) = dedup.iter().position(|(x, _)| *x == v) {
+                    dedup[pos].1 = n;
+                } else {
+                    dedup.push((v, n));
+                }
+            }
+            for (v, n) in dedup.into_iter().rev() {
+                body = ast::Expr {
+                    kind: ast::ExprKind::Cond {
+                        cond: Box::new(ast::Expr {
+                            kind: ast::ExprKind::Binary {
+                                op: ast::BinaryOp::Eq,
+                                lhs: Box::new(k_ref.clone()),
+                                rhs: Box::new(ast::Expr {
+                                    kind: ast::ExprKind::Number {
+                                        value: v,
+                                        is_int: false,
+                                    },
+                                    span,
+                                }),
+                            },
+                            span,
+                        }),
+                        then: Box::new(ast::Expr {
+                            kind: ast::ExprKind::Str(n),
+                            span,
+                        }),
+                        else_: Box::new(body),
+                    },
+                    span,
+                };
+            }
+            let lam = ast::Expr {
+                kind: ast::ExprKind::Lambda(Box::new(ast::Lambda {
+                    name: None,
+                    params: vec![ast::Param {
+                        name: k_ident,
+                        ty: Some(ast::TypeExpr::Named(ast::Ident {
+                            name: "number".into(),
+                            span,
+                        })),
+                        optional: false,
+                        default: None,
+                        rest: false,
+                        pattern: None,
+                        span,
+                    }],
+                    ret: Some(ast::TypeExpr::Named(ast::Ident {
+                        name: "string".into(),
+                        span,
+                    })),
+                    body: ast::LambdaBody::Expr(Box::new(body)),
+                    is_arrow: true,
+                    is_async: false,
+                    is_generator: false,
+                    span,
+                })),
+                span,
+            };
+            return Some(ast::Expr {
+                kind: ast::ExprKind::Call {
+                    optional: false,
+                    callee: Box::new(lam),
+                    type_args: Vec::new(),
+                    args: vec![(**index).clone()],
+                },
                 span,
             });
         }

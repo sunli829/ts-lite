@@ -291,7 +291,7 @@ impl Checker<'_> {
         let t = ast::TypeExpr::Internal(ret_ty.to_raw(), span);
         let mut prologue = Vec::new();
         let mut epilogue = Vec::new();
-        let (mut fulfill, mut fail, mut gen) = (None, None, None);
+        let (mut fulfill, mut fail, mut gen, mut gen_resume) = (None, None, None, None);
         let before = self.diags.len();
         let (step_ty, step_var) = match r.mode {
             // Top-level `await`: the rest of the module runs when the
@@ -414,6 +414,101 @@ impl Checker<'_> {
                 );
                 let new = self.check_expr(ctx, &new, None);
                 epilogue.push(hir::Stmt::Return(Some(new)));
+                // Build `gen.return(v)` / `gen.throw(e)` resume checks.
+                let mode_field = member(&g_expr, "mode", span);
+                let is_return = self.check_expr(
+                    ctx,
+                    &e(
+                        ast::ExprKind::Binary {
+                            op: ast::BinaryOp::Eq,
+                            lhs: Box::new(mode_field.clone()),
+                            rhs: Box::new(e(
+                                ast::ExprKind::Number {
+                                    value: 1.0,
+                                    is_int: true,
+                                },
+                                span,
+                            )),
+                        },
+                        span,
+                    ),
+                    None,
+                );
+                let is_throw = self.check_expr(
+                    ctx,
+                    &e(
+                        ast::ExprKind::Binary {
+                            op: ast::BinaryOp::Eq,
+                            lhs: Box::new(mode_field.clone()),
+                            rhs: Box::new(e(
+                                ast::ExprKind::Number {
+                                    value: 2.0,
+                                    is_int: true,
+                                },
+                                span,
+                            )),
+                        },
+                        span,
+                    ),
+                    None,
+                );
+                let is_close = self.check_expr(
+                    ctx,
+                    &e(
+                        ast::ExprKind::Binary {
+                            op: ast::BinaryOp::Eq,
+                            lhs: Box::new(mode_field.clone()),
+                            rhs: Box::new(e(
+                                ast::ExprKind::Number {
+                                    value: 3.0,
+                                    is_int: true,
+                                },
+                                span,
+                            )),
+                        },
+                        span,
+                    ),
+                    None,
+                );
+                let clear_mode_expr = self.check_expr(
+                    ctx,
+                    &e(
+                        ast::ExprKind::Assign {
+                            op: None,
+                            target: Box::new(mode_field),
+                            value: Box::new(e(
+                                ast::ExprKind::Number {
+                                    value: 0.0,
+                                    is_int: true,
+                                },
+                                span,
+                            )),
+                        },
+                        span,
+                    ),
+                    None,
+                );
+                let ret_val = if ty_ret == Ty::Undefined {
+                    None
+                } else {
+                    Some(self.check_expr(ctx, &member(&g_expr, "ret", span), None))
+                };
+                let thrown_val = self.check_expr(
+                    ctx,
+                    &e(
+                        ast::ExprKind::NonNull(Box::new(member(&g_expr, "thrown", span))),
+                        span,
+                    ),
+                    None,
+                );
+                gen_resume = Some(crate::resumable::GenResume {
+                    is_return,
+                    is_close,
+                    is_throw,
+                    clear_mode: hir::Stmt::Expr(clear_mode_expr),
+                    ret_val,
+                    throw_err: hir::Stmt::Throw(thrown_val),
+                });
                 (step_ty, step_var)
             }
             Mode::AsyncGen => {
@@ -479,6 +574,7 @@ impl Checker<'_> {
             fulfill,
             fail,
             gen,
+            gen_resume,
             prologue,
             epilogue,
             step_var,

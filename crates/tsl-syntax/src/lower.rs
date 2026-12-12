@@ -245,12 +245,8 @@ impl Lowerer {
         }
     }
 
-    /// `namespace A.B { ... }`
+    /// `namespace A.B { ... }` / `declare namespace A.B { ... }`
     fn namespace(&mut self, d: &o::TSNamespaceDeclaration<'_>, items: &mut Vec<Item>) {
-        if d.declare {
-            self.not_implemented("`declare namespace`", d.span);
-            return;
-        }
         let saved = self.ns.clone();
         self.ns = if saved.is_empty() {
             d.id.name.to_string()
@@ -263,7 +259,22 @@ impl Lowerer {
         match &d.body {
             o::TSNamespaceDeclarationBody::TSModuleBlock(b) => {
                 for s in &b.body {
-                    self.top_level(s, items);
+                    if d.declare {
+                        // In `declare namespace`, lower type/interface/enum/nested-namespace
+                        // declarations and ignore ambient value-less stubs.
+                        match s {
+                            o::Statement::TSInterfaceDeclaration(_)
+                            | o::Statement::TSTypeAliasDeclaration(_)
+                            | o::Statement::TSEnumDeclaration(_)
+                            | o::Statement::TSNamespaceDeclaration(_)
+                            | o::Statement::ExportNamedDeclaration(_) => {
+                                self.top_level(s, items);
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        self.top_level(s, items);
+                    }
                 }
             }
             o::TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
@@ -1051,10 +1062,6 @@ impl Lowerer {
     }
 
     fn enum_decl(&mut self, d: &o::TSEnumDeclaration<'_>, exported: bool) -> Option<EnumDecl> {
-        if d.declare {
-            self.not_implemented("`declare enum`", d.span);
-            return None;
-        }
         let mut members = Vec::new();
         let mut ok = true;
         for m in &d.body.members {

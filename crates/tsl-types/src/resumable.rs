@@ -50,6 +50,17 @@ pub(crate) enum Mode {
     AsyncGen,
 }
 
+/// Generator resume checks for `gen.return(v)`, `gen.__close()`, and `gen.throw(e)`.
+#[derive(Clone)]
+pub(crate) struct GenResume {
+    pub is_return: hir::Expr,
+    pub is_close: hir::Expr,
+    pub is_throw: hir::Expr,
+    pub clear_mode: Stmt,
+    pub ret_val: Option<hir::Expr>,
+    pub throw_err: Stmt,
+}
+
 /// The code around the state machine, built by the checker.
 pub(crate) struct Glue {
     pub mode: Mode,
@@ -68,6 +79,9 @@ pub(crate) struct Glue {
     pub fail: Option<(LocalId, hir::Expr)>,
     /// Generator: `#g`, the parameter of the step function.
     pub gen: Option<LocalId>,
+    /// Generator: checks emitted right after every `yield` resume for
+    /// `gen.return(v)` and `gen.throw(e)`.
+    pub gen_resume: Option<GenResume>,
     /// Statements of the outer function before the step closure exists.
     pub prologue: Vec<Stmt>,
     /// Statements of the outer function reading `step_var`, which is
@@ -699,6 +713,25 @@ impl Lower<'_> {
                     Mode::Async => unreachable!("yield in async function"),
                 });
                 self.cur = next;
+                if let Some(gr) = self.glue.gen_resume.clone() {
+                    let ret_stmt = self.ret(gr.ret_val);
+                    let close_stmt = self.ret(None);
+                    self.emit(Stmt::If {
+                        cond: gr.is_return,
+                        then: vec![gr.clear_mode.clone(), ret_stmt],
+                        else_: Vec::new(),
+                    });
+                    self.emit(Stmt::If {
+                        cond: gr.is_close,
+                        then: vec![gr.clear_mode.clone(), close_stmt],
+                        else_: Vec::new(),
+                    });
+                    self.emit(Stmt::If {
+                        cond: gr.is_throw,
+                        then: vec![gr.clear_mode, gr.throw_err],
+                        else_: Vec::new(),
+                    });
+                }
                 *resume
             }
             ExprKind::Seq { stmts, value } => {

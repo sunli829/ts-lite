@@ -1,9 +1,3 @@
-error[TSL0900]: enums mixing numbers and strings are not supported
- --> enums.ts:1:6
-  |
-1 | enum E {
-  |      ^
-
 error[TSL3003]: enum member `A` is declared more than once
  --> enums.ts:3:3
   |

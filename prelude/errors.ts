@@ -45,12 +45,16 @@ class Generator<T, TReturn = void, TNext = undefined> {
   ret!: TReturn;
   sent: TNext | undefined = undefined;
   done: boolean = false;
+  mode: i32 = 0;
+  thrown: Error | null = null;
+  private started: boolean = false;
   constructor(private step: (g: Generator<T, TReturn, TNext>) => boolean) {}
   /** Runs to the next value; false once finished. */
   advance(): boolean {
     if (this.done) {
       return false;
     }
+    this.started = true;
     try {
       if (this.step(this)) {
         return true;
@@ -66,11 +70,46 @@ class Generator<T, TReturn = void, TNext = undefined> {
     if (this.done) {
       return { value: this.ret, done: true };
     }
+    this.mode = 0;
     this.sent = v;
     if (this.advance()) {
       return { value: this.value, done: false };
     }
     return { value: this.ret, done: true };
+  }
+  return(v?: TReturn): IteratorResult<T, TReturn> {
+    if (v !== undefined) {
+      this.ret = v;
+    }
+    if (this.done || !this.started) {
+      this.done = true;
+      return { value: this.ret, done: true };
+    }
+    this.mode = 1;
+    if (this.advance()) {
+      return { value: this.value, done: false };
+    }
+    return { value: this.ret, done: true };
+  }
+  throw(e: Error): IteratorResult<T, TReturn> {
+    if (this.done || !this.started) {
+      this.done = true;
+      throw e;
+    }
+    this.mode = 2;
+    this.thrown = e;
+    if (this.advance()) {
+      return { value: this.value, done: false };
+    }
+    return { value: this.ret, done: true };
+  }
+  __close(): void {
+    if (this.done || !this.started) {
+      this.done = true;
+      return;
+    }
+    this.mode = 3;
+    this.advance();
   }
   [Symbol.iterator](): Generator<T, TReturn, TNext> {
     return this;
