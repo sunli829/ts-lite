@@ -369,13 +369,20 @@ pub enum TypeExpr {
         else_: Box<TypeExpr>,
         span: Span,
     },
-    /// `{ [K in Keys]: V }`, with `?` (`Some(true)`), `-?` (`Some(false)`)
-    /// and `readonly` / `-readonly` modifiers.
+    /// `{ [K in Keys as NewKey]: V }`, with `?` (`Some(true)`), `-?`
+    /// (`Some(false)`) and `readonly` / `-readonly` modifiers.
     Mapped {
         param: Ident,
         keys: Box<TypeExpr>,
+        as_name: Option<Box<TypeExpr>>,
         value: Box<TypeExpr>,
         optional: Option<bool>,
+        span: Span,
+    },
+    /// `` `prefix_${T}_suffix` ``
+    TemplateLiteral {
+        quasis: Vec<String>,
+        types: Vec<TypeExpr>,
         span: Span,
     },
     /// `infer U` or `infer U extends C` inside a conditional type's `extends`.
@@ -433,6 +440,7 @@ impl TypeExpr {
             | TypeExpr::Index { span, .. }
             | TypeExpr::Conditional { span, .. }
             | TypeExpr::Mapped { span, .. }
+            | TypeExpr::TemplateLiteral { span, .. }
             | TypeExpr::Infer { span, .. } => *span,
             TypeExpr::Predicate(p) => p.span,
             TypeExpr::Array(_, span)
@@ -744,6 +752,8 @@ pub enum ExprKind {
         expr: Box<Expr>,
         ty: TypeExpr,
     },
+    /// `expr as const`
+    ConstAssert(Box<Expr>),
     /// `await promise`
     Await(Box<Expr>),
     /// `123n`: the value in decimal.

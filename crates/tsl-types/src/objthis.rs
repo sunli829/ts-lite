@@ -188,6 +188,7 @@ fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
         | E::Instantiation { expr: x, .. }
         | E::As { expr: x, .. }
         | E::Satisfies { expr: x, .. }
+        | E::ConstAssert(x)
         | E::Unary { expr: x, .. }
         | E::Update { target: x, .. }
         | E::Member { object: x, .. }

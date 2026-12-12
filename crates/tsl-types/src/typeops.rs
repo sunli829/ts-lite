@@ -9,7 +9,7 @@
 //! discriminated unions. Tuples are object types with fields `"0"`, `"1"`,
 //! ...
 
-use tsl_diagnostics::codes;
+use tsl_diagnostics::{codes, Span};
 use tsl_hir::{Const, Ty, TyKind};
 use tsl_syntax::ast;
 
@@ -39,8 +39,11 @@ pub(crate) fn lit_const(l: &ast::LitType) -> Const {
     }
 }
 
-/// The fields of a tuple type `[A, B]` as an object type.
+/// The fields of a tuple type `[A, B]` as an object type (`[]` is `never[]`).
 pub(crate) fn tuple_type(elems: Vec<Ty>) -> Ty {
+    if elems.is_empty() {
+        return Ty::array(Ty::Never);
+    }
     Ty::object(
         elems
             .into_iter()
@@ -73,8 +76,11 @@ pub(crate) fn tuple_union(ty: Ty) -> Option<Ty> {
 }
 
 /// The element types of a tuple type (an object type whose fields are
-/// exactly `"0"` .. `"n-1"`).
+/// exactly `"0"` .. `"n-1"`, or `never[]` for the empty tuple `[]`).
 pub(crate) fn tuple_elems(ty: Ty) -> Option<Vec<Ty>> {
+    if ty == Ty::array(Ty::Never) {
+        return Some(Vec::new());
+    }
     let TyKind::Object(fields) = ty.kind() else {
         return None;
     };
@@ -144,26 +150,88 @@ impl Checker<'_> {
         Some(fields)
     }
 
-    /// The literal keys named by a key type expression: `"a" | "b"`, or
-    /// `keyof T`.
+    /// The literal keys named by a key type expression: `"a" | "b"`,
+    /// `keyof T`, template literal types, `Exclude`/`Extract`, or conditionals.
     fn key_names(&mut self, te: &ast::TypeExpr) -> Option<Vec<String>> {
         if let ast::TypeExpr::KeyOf(inner, _) = te {
             let t = self.resolve_type(inner);
             return Some(self.fields_of(t)?.into_iter().map(|f| f.0).collect());
         }
         if let ast::TypeExpr::Named(id) = te {
+            if id.name == "never" {
+                return Some(Vec::new());
+            }
             if let Some((_, k)) = self.mapped_keys.iter().rev().find(|(p, _)| *p == id.name) {
                 return Some(vec![k.clone()]);
             }
             // An alias of a literal union.
             if let Some(Binding::Alias(item)) = self.module_get(&id.name) {
                 let module = self.module;
-                if let ast::Item::TypeAlias { ty, .. } = &module.items[item] {
-                    return self.key_names(ty);
+                if let ast::Item::TypeAlias { ty, type_params, .. } = &module.items[item] {
+                    if type_params.is_empty() {
+                        return self.key_names(ty);
+                    }
                 }
             }
         }
+        if let ast::TypeExpr::Union(parts, _) = te {
+            let mut out = Vec::new();
+            for p in parts {
+                for k in self.key_names(p)? {
+                    if !out.contains(&k) {
+                        out.push(k);
+                    }
+                }
+            }
+            return Some(out);
+        }
+        if let ast::TypeExpr::TemplateLiteral { quasis, types, .. } = te {
+            let mut acc = vec![quasis.first().cloned().unwrap_or_default()];
+            for (i, t) in types.iter().enumerate() {
+                let parts = self.key_names(t)?;
+                let tail = quasis.get(i + 1).map(|s| s.as_str()).unwrap_or("");
+                let mut next = Vec::with_capacity(acc.len() * parts.len());
+                for prefix in &acc {
+                    for part in &parts {
+                        next.push(format!("{prefix}{part}{tail}"));
+                    }
+                }
+                acc = next;
+            }
+            return Some(acc);
+        }
+        if let ast::TypeExpr::Conditional {
+            check,
+            extends,
+            then,
+            else_,
+            ..
+        } = te
+        {
+            let matched = if let (Some(c_keys), Some(e_keys)) =
+                (self.key_names(check), self.key_names(extends))
+            {
+                !c_keys.is_empty() && c_keys.iter().all(|k| e_keys.contains(k))
+            } else {
+                let c = self.resolve_type(check);
+                let e = self.resolve_type(extends);
+                c != Ty::Error && e != Ty::Error && self.extends_ty(c, e)
+            };
+            return self.key_names(if matched { then } else { else_ });
+        }
         if let ast::TypeExpr::Generic { name, args, .. } = te {
+            if args.len() == 2 && matches!(name.name.as_str(), "Exclude" | "Extract") {
+                if let (Some(left), Some(right)) =
+                    (self.key_names(&args[0]), self.key_names(&args[1]))
+                {
+                    let keep = name.name == "Extract";
+                    return Some(
+                        left.into_iter()
+                            .filter(|k| right.contains(k) == keep)
+                            .collect(),
+                    );
+                }
+            }
             if args.len() == 1
                 && matches!(
                     name.name.as_str(),
@@ -264,14 +332,6 @@ impl Checker<'_> {
                         .reduce(common_type)
                         .unwrap_or(Ty::Error);
                     return Ty::array(common);
-                }
-                if fixed.is_empty() {
-                    self.error(
-                        codes::NOT_IMPLEMENTED,
-                        "empty tuple types are not supported",
-                        t.span(),
-                    );
-                    return Ty::Error;
                 }
                 tuple_type(fixed)
             }
@@ -385,47 +445,7 @@ impl Checker<'_> {
                 if obj == Ty::Error {
                     return Ty::Error;
                 }
-                if let Some(names) = self.key_names(index) {
-                    let Some(fields) = self.fields_of(obj) else {
-                        self.error(
-                            codes::TYPE_MISMATCH,
-                            format!("`{obj}` has no properties"),
-                            *span,
-                        );
-                        return Ty::Error;
-                    };
-                    let mut tys = Vec::new();
-                    for n in names {
-                        match fields.iter().find(|f| f.0 == n) {
-                            Some((_, t)) => tys.push(*t),
-                            None => {
-                                self.error(
-                                    codes::NO_PROPERTY,
-                                    format!("type `{obj}` has no property `{n}`"),
-                                    *span,
-                                );
-                                return Ty::Error;
-                            }
-                        }
-                    }
-                    return Ty::union(tys);
-                }
-                let idx = self.resolve_type(index);
-                if let (Some(e), true) = (obj.elem(), idx.is_numeric()) {
-                    return e;
-                }
-                if let (Some(elems), true) = (tuple_elems(obj), idx.is_numeric()) {
-                    return Ty::union(elems);
-                }
-                if let (Some(v), Ty::Str) = (obj.dict_value(), idx) {
-                    return v;
-                }
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    format!("indexing type `{obj}` with `{idx}` is not supported"),
-                    *span,
-                );
-                Ty::Error
+                self.resolve_index_type(obj, index, *span)
             }
             ast::TypeExpr::Conditional {
                 check,
@@ -465,9 +485,19 @@ impl Checker<'_> {
                 }
                 self.eval_conditional_branch(c, extends, then, else_)
             }
+            ast::TypeExpr::TemplateLiteral { types, .. } => {
+                for ty in types {
+                    let t = self.resolve_type(ty);
+                    if t == Ty::Error {
+                        return Ty::Error;
+                    }
+                }
+                Ty::Str
+            }
             ast::TypeExpr::Mapped {
                 param,
                 keys,
+                as_name,
                 value,
                 optional,
                 span,
@@ -484,6 +514,27 @@ impl Checker<'_> {
                 for n in names {
                     self.mapped_keys.push((param.name.clone(), n.clone()));
                     let env = vec![(param.name.clone(), Ty::Str)];
+                    let target_keys = if let Some(remap) = as_name {
+                        let res = self.with_type_env(&env, |this| this.key_names(remap));
+                        match res {
+                            Some(ks) => ks,
+                            None => {
+                                self.mapped_keys.pop();
+                                self.error(
+                                    codes::NOT_IMPLEMENTED,
+                                    "remapped key in mapped type must evaluate to literal string key(s) or `never`",
+                                    remap.span(),
+                                );
+                                return Ty::Error;
+                            }
+                        }
+                    } else {
+                        vec![n.clone()]
+                    };
+                    if target_keys.is_empty() {
+                        self.mapped_keys.pop();
+                        continue;
+                    }
                     let t = self.with_type_env(&env, |this| this.resolve_type(value));
                     self.mapped_keys.pop();
                     let t = match optional {
@@ -491,12 +542,121 @@ impl Checker<'_> {
                         Some(false) => t.non_null(),
                         _ => t,
                     };
-                    fields.push((n, t));
+                    for k in target_keys {
+                        fields.push((k, t));
+                    }
                 }
                 Ty::object(fields)
             }
             _ => unreachable!("not a type operator"),
         }
+    }
+
+    /// Resolves `obj[index]`, distributing over union object types and
+    /// supporting numeric indices on arrays/tuples/strings and string keys on
+    /// dictionaries/objects.
+    fn resolve_index_type(&mut self, obj: Ty, index: &ast::TypeExpr, span: Span) -> Ty {
+        if let TyKind::Union(members) = obj.kind() {
+            let mut out = Vec::new();
+            for m in members {
+                let t = self.resolve_index_type(m, index, span);
+                if t == Ty::Error {
+                    return Ty::Error;
+                }
+                if t != Ty::Never {
+                    out.push(t);
+                }
+            }
+            return if out.is_empty() {
+                Ty::Never
+            } else {
+                Ty::union(out)
+            };
+        }
+        if let Some(elems) = tuple_elems(obj) {
+            if let Some(names) = self.key_names(index) {
+                let mut tys = Vec::new();
+                for n in names {
+                    match n.parse::<usize>().ok().and_then(|i| elems.get(i).copied()) {
+                        Some(t) => tys.push(t),
+                        None => {
+                            self.error(
+                                codes::NO_PROPERTY,
+                                format!("type `{obj}` has no property `{n}`"),
+                                span,
+                            );
+                            return Ty::Error;
+                        }
+                    }
+                }
+                return if tys.is_empty() {
+                    Ty::Never
+                } else {
+                    Ty::union(tys)
+                };
+            }
+            let idx = self.resolve_type(index);
+            if idx.is_numeric() {
+                return if elems.is_empty() {
+                    Ty::Never
+                } else {
+                    Ty::union(elems)
+                };
+            }
+        }
+        if let Some(e) = obj.elem() {
+            let idx = self.resolve_type(index);
+            if idx.is_numeric() {
+                return e;
+            }
+        }
+        if obj == Ty::Str {
+            let idx = self.resolve_type(index);
+            if idx.is_numeric() {
+                return Ty::Str;
+            }
+        }
+        if let Some(v) = obj.dict_value() {
+            if self.key_names(index).is_some() || self.resolve_type(index) == Ty::Str {
+                return v;
+            }
+        }
+        if let Some(names) = self.key_names(index) {
+            let Some(fields) = self.fields_of(obj) else {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!("`{obj}` has no properties"),
+                    span,
+                );
+                return Ty::Error;
+            };
+            let mut tys = Vec::new();
+            for n in names {
+                match fields.iter().find(|f| f.0 == n) {
+                    Some((_, t)) => tys.push(*t),
+                    None => {
+                        self.error(
+                            codes::NO_PROPERTY,
+                            format!("type `{obj}` has no property `{n}`"),
+                            span,
+                        );
+                        return Ty::Error;
+                    }
+                }
+            }
+            return if tys.is_empty() {
+                Ty::Never
+            } else {
+                Ty::union(tys)
+            };
+        }
+        let idx = self.resolve_type(index);
+        self.error(
+            codes::NOT_IMPLEMENTED,
+            format!("indexing type `{obj}` with `{idx}` is not supported"),
+            span,
+        );
+        Ty::Error
     }
 
     /// `a extends b` in a conditional type.
@@ -1147,7 +1307,17 @@ pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
             else_,
             ..
         } => [check, extends, then, else_].iter().any(|x| has_typeof(x)),
-        ast::TypeExpr::Mapped { keys, value, .. } => has_typeof(keys) || has_typeof(value),
+        ast::TypeExpr::Mapped {
+            keys,
+            as_name,
+            value,
+            ..
+        } => {
+            has_typeof(keys)
+                || as_name.as_deref().is_some_and(has_typeof)
+                || has_typeof(value)
+        }
+        ast::TypeExpr::TemplateLiteral { types, .. } => types.iter().any(has_typeof),
         ast::TypeExpr::Infer { constraint, .. } => constraint.as_deref().is_some_and(has_typeof),
         ast::TypeExpr::Predicate(p) => p.ty.as_ref().is_some_and(has_typeof),
     }
@@ -1213,9 +1383,22 @@ fn collect_infer_vars(te: &ast::TypeExpr, out: &mut Vec<(String, Option<ast::Typ
             collect_infer_vars(then, out);
             collect_infer_vars(else_, out);
         }
-        ast::TypeExpr::Mapped { keys, value, .. } => {
+        ast::TypeExpr::Mapped {
+            keys,
+            as_name,
+            value,
+            ..
+        } => {
             collect_infer_vars(keys, out);
+            if let Some(a) = as_name {
+                collect_infer_vars(a, out);
+            }
             collect_infer_vars(value, out);
+        }
+        ast::TypeExpr::TemplateLiteral { types, .. } => {
+            for t in types {
+                collect_infer_vars(t, out);
+            }
         }
         ast::TypeExpr::Predicate(p) => {
             if let Some(t) = &p.ty {

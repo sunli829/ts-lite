@@ -151,16 +151,23 @@ impl Checker<'_> {
         let ast::Item::Function(decl) = &module.items[item] else {
             unreachable!()
         };
-        let args = self.with_defaults(&decl.type_params, args, &[]);
+        let decl_ns = self.item_ns(item);
+        let args = self.with_ns(decl_ns.clone(), |this| {
+            this.with_defaults(&decl.type_params, args, &[])
+        });
         if let Some(&f) = self.fn_instances.get(&(template, args.clone())) {
             return Some(f);
         }
-        let env = self.type_arguments(&decl.type_params, &args, &decl.name.name, span)?;
-        let (params, ret, pred) = self.with_type_env(&env, |this| {
-            let params: Vec<Ty> = this.param_list_types(&decl.params);
-            let ret = decl.ret.as_ref().map(|t| this.resolve_type(t));
-            let pred = this.resolve_predicate(&decl.params, decl.ret.as_ref());
-            (params, ret, pred)
+        let env = self.with_ns(decl_ns.clone(), |this| {
+            this.type_arguments(&decl.type_params, &args, &decl.name.name, span)
+        })?;
+        let (params, ret, pred) = self.with_ns(decl_ns, |this| {
+            this.with_type_env(&env, |this| {
+                let params: Vec<Ty> = this.param_list_types(&decl.params);
+                let ret = decl.ret.as_ref().map(|t| this.resolve_type(t));
+                let pred = this.resolve_predicate(&decl.params, decl.ret.as_ref());
+                (params, ret, pred)
+            })
         });
         let id = FuncId(self.funcs.len() as u32);
         if let Some(p) = pred {
@@ -1176,8 +1183,20 @@ fn mentions_unbound(
         } => [check, extends, then, else_]
             .iter()
             .any(|x| mentions_unbound(x, vars, bindings)),
-        ast::TypeExpr::Mapped { keys, value, .. } => {
-            mentions_unbound(keys, vars, bindings) || mentions_unbound(value, vars, bindings)
+        ast::TypeExpr::Mapped {
+            keys,
+            as_name,
+            value,
+            ..
+        } => {
+            mentions_unbound(keys, vars, bindings)
+                || as_name
+                    .as_deref()
+                    .is_some_and(|a| mentions_unbound(a, vars, bindings))
+                || mentions_unbound(value, vars, bindings)
+        }
+        ast::TypeExpr::TemplateLiteral { types, .. } => {
+            types.iter().any(|t| mentions_unbound(t, vars, bindings))
         }
         ast::TypeExpr::Infer { constraint, .. } => constraint
             .as_deref()

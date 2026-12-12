@@ -30,6 +30,7 @@ fn elem_kind(ty: Ty) -> ElemKind {
         Ty::F32 => ElemKind::F32,
         Ty::I64 => ElemKind::I64,
         Ty::F64 => ElemKind::F64,
+        Ty::Never => ElemKind::U8,
         t if t.is_nullable() || t.is_union() => ElemKind::NullableRef,
         t if t.is_reference() => ElemKind::Ref,
         t => panic!("arrays cannot hold {t}"),

@@ -716,7 +716,8 @@ impl<'a> Checker<'a> {
             | ast::TypeExpr::TypeOf(_)
             | ast::TypeExpr::Index { .. }
             | ast::TypeExpr::Conditional { .. }
-            | ast::TypeExpr::Mapped { .. } => return self.resolve_type_op(t),
+            | ast::TypeExpr::Mapped { .. }
+            | ast::TypeExpr::TemplateLiteral { .. } => return self.resolve_type_op(t),
             ast::TypeExpr::Generic { name, args, span } => {
                 if name.name == "Array" && args.len() == 1 {
                     return self.array_type(&args[0]);
@@ -886,13 +887,6 @@ impl<'a> Checker<'a> {
                         type_params: f.type_params.clone(),
                         type_args: Vec::new(),
                     });
-                    if f.exported && self.ns.is_empty() {
-                        self.error(
-                            codes::NOT_IMPLEMENTED,
-                            "exporting a generic function is not implemented yet",
-                            f.name.span,
-                        );
-                    }
                     self.declare_module_name(&f.name, Binding::Func(id));
                 }
                 ast::Item::Function(f) => {

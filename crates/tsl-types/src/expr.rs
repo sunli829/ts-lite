@@ -328,7 +328,9 @@ impl Checker<'_> {
                 e.ty
             ));
         }
-        if crate::typeops::tuple_elems(e.ty).is_some() && target.non_null().elem().is_some() {
+        if crate::typeops::tuple_elems(e.ty).is_some_and(|es| !es.is_empty())
+            && target.non_null().elem().is_some()
+        {
             d = d.with_help(
                 "a tuple is a fixed-length struct, not an array; copy it into one with `[...t]`",
             );
@@ -668,7 +670,12 @@ impl Checker<'_> {
                 let target = self.resolve_type_in(ctx, ty);
                 let x = self.check_expr(ctx, expr, Some(target));
                 if let (Some(_), Some(elems)) = (x.ty.elem(), crate::typeops::tuple_elems(target)) {
-                    return self.array_to_tuple(ctx, x, elems.len(), target, span);
+                    if elems.is_empty() && x.ty == Ty::array(Ty::Never) {
+                        return x;
+                    }
+                    if !elems.is_empty() {
+                        return self.array_to_tuple(ctx, x, elems.len(), target, span);
+                    }
                 }
                 self.as_cast(x, target, span)
             }
@@ -679,6 +686,7 @@ impl Checker<'_> {
                 let _ = self.coerce(x.clone(), target);
                 x
             }
+            ast::ExprKind::ConstAssert(inner) => self.check_const_assert(ctx, inner, expected, span),
             ast::ExprKind::Binary { op, lhs, rhs } => {
                 self.binary(ctx, *op, lhs, rhs, expected, span)
             }
@@ -772,7 +780,9 @@ impl Checker<'_> {
                 self.spread_array(ctx, items, expected, span)
             }
             ast::ExprKind::Array(items)
-                if expected.and_then(crate::typeops::tuple_elems).is_some() =>
+                if expected
+                    .and_then(crate::typeops::tuple_elems)
+                    .is_some_and(|e| !e.is_empty()) =>
             {
                 let props: Vec<(ast::Ident, ast::Expr)> = items
                     .iter()
@@ -2716,6 +2726,70 @@ impl Checker<'_> {
         )
     }
 
+    /// Checks `expr as const`: array literals infer exact tuple types (and
+    /// nested object/array literals propagate `as const` recursively) unless an
+    /// explicit non-empty array type is expected.
+    fn check_const_assert(
+        &mut self,
+        ctx: &mut FnCtx,
+        inner: &ast::Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let expects_array = expected.is_some_and(|t| {
+            let n = t.non_null();
+            n.elem().is_some() && n != Ty::array(Ty::Never)
+        });
+        match &inner.kind {
+            ast::ExprKind::Array(items)
+                if !expects_array
+                    && !items
+                        .iter()
+                        .any(|x| matches!(x.kind, ast::ExprKind::Spread(_))) =>
+            {
+                if items.is_empty() {
+                    return mk(ExprKind::ArrayLit(Vec::new()), Ty::array(Ty::Never), span);
+                }
+                let props: Vec<(ast::Ident, ast::Expr)> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let wrapped = ast::Expr {
+                            kind: ast::ExprKind::ConstAssert(Box::new(x.clone())),
+                            span: x.span,
+                        };
+                        (
+                            ast::Ident {
+                                name: i.to_string(),
+                                span: x.span,
+                            },
+                            wrapped,
+                        )
+                    })
+                    .collect();
+                self.object_literal(ctx, &props, expected, span)
+            }
+            ast::ExprKind::Object(props)
+                if !props.iter().any(|(k, _)| k.name == "...") =>
+            {
+                let wrapped: Vec<(ast::Ident, ast::Expr)> = props
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            ast::Expr {
+                                kind: ast::ExprKind::ConstAssert(Box::new(v.clone())),
+                                span: v.span,
+                            },
+                        )
+                    })
+                    .collect();
+                self.object_literal(ctx, &wrapped, expected, span)
+            }
+            _ => self.check_expr(ctx, inner, expected),
+        }
+    }
+
     fn array_literal(
         &mut self,
         ctx: &mut FnCtx,
@@ -3006,7 +3080,9 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         if let Some(elems) = crate::typeops::tuple_elems(obj.ty) {
-            return self.tuple_method(ctx, obj, elems.len(), method, type_args, args, span);
+            if !elems.is_empty() {
+                return self.tuple_method(ctx, obj, elems.len(), method, type_args, args, span);
+            }
         }
         if let Some(class) = self.class_index(obj.ty) {
             // `p.then(cb)` where `cb` returns a `Promise<V>` unwraps to

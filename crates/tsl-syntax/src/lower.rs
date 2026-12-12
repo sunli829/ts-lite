@@ -959,10 +959,8 @@ impl Lowerer {
         };
         let mut out = Vec::new();
         for p in &decl.params {
-            if p.r#in || p.out || p.r#const {
-                self.not_implemented("modifiers of type parameters", p.span);
-                return None;
-            }
+            // `in`, `out`, `in out` variance annotations and `const` type
+            // parameters are accepted (generics are monomorphized).
             let constraint = match &p.constraint {
                 Some(c) => Some(self.type_expr(c)?),
                 None => None,
@@ -1922,7 +1920,19 @@ impl Lowerer {
                         LitType::Str(s.value.as_str().unwrap_or_default().to_string())
                     }
                     o::TSLiteral::TemplateLiteral(t) => {
-                        return keyword("string", t.span);
+                        let s = t
+                            .quasis
+                            .first()
+                            .map(|q| {
+                                q.value
+                                    .cooked
+                                    .as_ref()
+                                    .and_then(|c| c.as_str())
+                                    .unwrap_or(q.value.raw.as_str())
+                                    .to_string()
+                            })
+                            .unwrap_or_default();
+                        LitType::Str(s)
                     }
                     o::TSLiteral::UnaryExpression(u) => match &u.argument {
                         o::Expression::NumericLiteral(n)
@@ -1940,8 +1950,31 @@ impl Lowerer {
                 };
                 Some(TypeExpr::Literal(lit, span))
             }
-            // Template literal types are strings.
-            o::TSType::TSTemplateLiteralType(t) => keyword("string", t.span),
+            // Template literal types preserve quasis & interpolated types so
+            // mapped-type key remapping / `Pick` / `Omit` can compute literal keys.
+            o::TSType::TSTemplateLiteralType(t) => {
+                let quasis = t
+                    .quasis
+                    .iter()
+                    .map(|q| {
+                        q.value
+                            .cooked
+                            .as_ref()
+                            .and_then(|c| c.as_str())
+                            .unwrap_or(q.value.raw.as_str())
+                            .to_string()
+                    })
+                    .collect();
+                let mut types = Vec::new();
+                for ty in &t.types {
+                    types.push(self.type_expr(ty)?);
+                }
+                Some(TypeExpr::TemplateLiteral {
+                    quasis,
+                    types,
+                    span: self.span(t.span),
+                })
+            }
             o::TSType::TSTupleType(t) => {
                 let mut elems = Vec::new();
                 let mut seen_optional = false;
@@ -2077,10 +2110,10 @@ impl Lowerer {
                 })))
             }
             o::TSType::TSMappedType(m) => {
-                if m.name_type.is_some() {
-                    self.not_implemented("key remapping (`as`) in mapped types", m.span);
-                    return None;
-                }
+                let as_name = match &m.name_type {
+                    Some(n) => Some(Box::new(self.type_expr(n)?)),
+                    None => None,
+                };
                 let Some(value) = &m.type_annotation else {
                     self.not_implemented("mapped types without a value type", m.span);
                     return None;
@@ -2093,6 +2126,7 @@ impl Lowerer {
                 Some(TypeExpr::Mapped {
                     param: self.ident(m.key.name.as_str(), m.key.span),
                     keys: Box::new(self.type_expr(&m.constraint)?),
+                    as_name,
                     value: Box::new(self.type_expr(value)?),
                     optional,
                     span: self.span(m.span),
@@ -3271,12 +3305,12 @@ impl Lowerer {
             }
             o::Expression::NullLiteral(_) => ExprKind::Null,
             o::Expression::TSNonNullExpression(n) => ExprKind::NonNull(self.boxed(&n.expression)?),
-            // `x as const` only narrows literal types, which are not kept.
+            // `x as const` preserves tuple shape on array literals.
             o::Expression::TSAsExpression(a)
                 if matches!(&a.type_annotation, o::TSType::TSTypeReference(r)
                     if matches!(&r.type_name, o::TSTypeName::IdentifierReference(i) if i.name == "const")) =>
             {
-                return self.expr(&a.expression);
+                ExprKind::ConstAssert(self.boxed(&a.expression)?)
             }
             o::Expression::TSAsExpression(a) => ExprKind::As {
                 expr: self.boxed(&a.expression)?,
