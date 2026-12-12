@@ -15,20 +15,3 @@ console.log: a\/b gi true /a\/b/gi
 console.log: 2
 console.log: x[.]y a-b-c
 console.log: true
-
---- differs in mode `jit (eager) + gc_stress`:
-console.log: true (\d+)-(\d+)  false /(\d+)-(\d+)/
-console.log: 12-34 12 34 2 a 12-34 b 3 undefined
-console.log: ab b 0 2
-console.log: a undefined 3 4
-console.log: ab b 5 7
-console.log: 2024 01 undefined
-console.log: [ '1', '22', '333' ] null
-console.log: 0 -1
-console.log: a b c Smith, John
-console.log: AAA 6 8
-console.log: [ 'a', 'b', 'c' ] [ 'a', 'b', 'c' ] [ '' ]
-console.log: a\/b gi true /a\/b/gi
-console.log: 2
-console.log: x[.]y a-b-c
-console.log: true

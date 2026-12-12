@@ -272,6 +272,10 @@ helpers! {
     StrCmp = "tsl_str_cmp"(Ptr, Ptr) -> I32;
     /// Non-negative 31-bit hash of a string. Does not take the context.
     HashStr = "tsl_hash_str"(Ptr) -> I32;
+    /// `parseInt(str, radix)` without allocating. Does not take the context.
+    ParseInt = "tsl_parse_int"(Ptr, F64) -> F64;
+    /// Fused `RegExp.exec` match parts: `(ctx, handle, text, start, sticky, out_span) -> parts | null`.
+    RegexExecParts = "tsl_regex_exec_parts"(Ptr, F64, Ptr, F64, I32, Ptr) -> Ptr;
     /// `s.charCodeAt(index)`: `(ctx, s, index) -> unit or NaN`; never
     /// fails, allocates only to flatten (never collects).
     StrCodeUnit = "tsl_str_code_unit"(Ptr, Ptr, F64) -> F64;

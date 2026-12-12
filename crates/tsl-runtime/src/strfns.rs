@@ -317,6 +317,39 @@ fn to_fixed(x: f64, digits: usize) -> String {
     out
 }
 
+/// Fast `parseInt(raw, radix)` without touching `Heap` or allocating (used
+/// directly by JIT code without an exit stub or safepoint).
+///
+/// # Safety
+///
+/// `raw` must be a live string.
+#[inline]
+pub unsafe fn parse_int_raw(raw: Raw, radix: f64) -> f64 {
+    // Fast path: one-byte sequential string with radix 10 (or 0) starting with ASCII digit.
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        if let Some(Units::One(b)) = crate::string::flat_units(raw) {
+            if (radix == 10.0 || radix == 0.0)
+                && !b.is_empty()
+                && b[0].is_ascii_digit()
+                && (radix == 10.0 || !(b[0] == b'0' && matches!(b.get(1), Some(b'x' | b'X'))))
+            {
+                let mut acc: u64 = 0;
+                let mut i = 0;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    if i == 15 {
+                        return with_numeric_prefix(Units::One(b), |s| parse_int(s, radix));
+                    }
+                    acc = acc * 10 + (b[i] - b'0') as u64;
+                    i += 1;
+                }
+                return acc as f64;
+            }
+        }
+        crate::string::with_units(raw, |u| with_numeric_prefix(u, |s| parse_int(s, radix)))
+    }
+}
+
 fn parse_int(s: &str, radix: f64) -> f64 {
     let (neg, mut s) = match s.as_bytes().first() {
         Some(b'-') => (true, &s[1..]),

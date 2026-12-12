@@ -21,6 +21,7 @@ tsl-types = { path = "crates/tsl-types" }
 tsl-mir = { path = "crates/tsl-mir" }
 tsl-bytecode = { path = "crates/tsl-bytecode" }
 tsl-runtime = { path = "crates/tsl-runtime" }
+tsl-regex = { path = "crates/tsl-regex", default-features = false }
 tsl-gc = { path = "crates/tsl-gc" }
 tsl-interp = { path = "crates/tsl-interp" }
 tsl-driver = { path = "crates/tsl-driver" }
@@ -33,7 +34,6 @@ tsl-native = { path = "crates/tsl-native" }
 libloading = "0.8"
 serde = { version = "1", features = ["derive"] }
 ryu-js = "1"
-regress = { version = "0.12", features = ["utf16"] }
 stacker = "0.1"
 tokio = { version = "1", default-features = false, features = ["rt", "time", "net"] }
 cranelift-codegen = "0.138"

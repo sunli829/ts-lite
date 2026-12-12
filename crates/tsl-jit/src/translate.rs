@@ -1079,6 +1079,34 @@ fn translate_inst(c: &mut Ctx<'_, '_>, inst: &Inst) {
         }
         Inst::Intrinsic {
             dst: Some(d),
+            op: mir::Intrinsic::ParseInt,
+            args,
+        } => {
+            let s = c.get(args[0]);
+            let r = c.get(args[1]);
+            let v = c.rt1(Helper::ParseInt, &[s, r]);
+            c.set(*d, v);
+        }
+        Inst::Intrinsic {
+            dst: Some(d),
+            op: mir::Intrinsic::RegexExecParts,
+            args,
+        } => {
+            let handle = c.get(args[0]);
+            let text = c.get(args[1]);
+            let start = c.get(args[2]);
+            let sticky = c.get(args[3]);
+            let sticky = c.b.ins().uextend(types::I32, sticky);
+            let out_span = c.get(args[4]);
+            let r = c.rt1(
+                Helper::RegexExecParts,
+                &[ctx, handle, text, start, sticky, out_span],
+            );
+            c.check_pending();
+            c.set(*d, r);
+        }
+        Inst::Intrinsic {
+            dst: Some(d),
             op: mir::Intrinsic::HashStr,
             args,
         } => {
@@ -2259,6 +2287,7 @@ fn helper_may_collect(h: Helper) -> bool {
         h,
         Helper::StrCmp
             | Helper::HashStr
+            | Helper::ParseInt
             | Helper::StrCodeUnit
             | Helper::Fail
             | Helper::ArrayIndexFail
@@ -2300,6 +2329,7 @@ pub(crate) fn is_no_fail(f: &mir::Function) -> bool {
                     op:
                         mir::Intrinsic::HashStr
                         | mir::Intrinsic::HashRef
+                        | mir::Intrinsic::ParseInt
                         | mir::Intrinsic::ArrayExtra
                         | mir::Intrinsic::ArraySetExtra,
                     ..
@@ -2354,6 +2384,7 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
             op:
                 mir::Intrinsic::HashStr
                 | mir::Intrinsic::HashRef
+                | mir::Intrinsic::ParseInt
                 | mir::Intrinsic::ArrayExtra
                 | mir::Intrinsic::ArraySetExtra,
             ..

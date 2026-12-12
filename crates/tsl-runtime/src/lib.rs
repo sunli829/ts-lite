@@ -13,7 +13,6 @@ use std::fmt;
 
 mod dict;
 mod dynobj;
-mod regex_fast;
 pub use array::{
     array_get, array_get_unchecked, array_len, array_pop, array_prim, array_set, ElemLayout,
     PRIM_REF,
@@ -180,7 +179,7 @@ impl std::error::Error for RuntimeError {}
 mod regex;
 mod strfns;
 pub mod string;
-pub use strfns::Console;
+pub use strfns::{parse_int_raw, Console};
 pub use string::{str_cmp, str_eq, str_len, str_ref, StrBuilder, Units};
 pub use tsl_gc::{Config as GcConfig, Marker, ObjHeader, Stats as GcStats, TypeId as GcTypeId};
 pub use tsl_hir::Intrinsic;

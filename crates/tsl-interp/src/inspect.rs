@@ -462,10 +462,11 @@ impl<'a> Inspector<'a> {
                 return Vec::new();
             };
             let mut fields = self.class_fields(info, class);
-            if fields
-                .iter()
-                .any(|(n, v)| n == "index" && matches!(v, Val::Ref(0)))
-            {
+            if fields.iter().any(|(n, v)| {
+                n == "index"
+                    && (matches!(v, Val::Ref(0))
+                        || matches!(v, Val::Prim(0, bits) if f64::from_bits(*bits) < 0.0))
+            }) {
                 return Vec::new();
             }
             fields.retain(|(n, v)| !(n == "indices" && matches!(v, Val::Ref(0))));

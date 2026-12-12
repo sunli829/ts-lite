@@ -133,6 +133,39 @@ impl Checker<'_> {
             span,
         );
         let field = self.field_read(ctx, info, c, property, span);
+        // `__MatchInfo.index` is stored unboxed (`-1` when absent in global `match()`).
+        if !exec && property.name == "index" && field.ty == Ty::F64 {
+            let mut stmts = Vec::new();
+            let idx = self.temp(ctx, field, &mut stmts);
+            let cond = mk(
+                ExprKind::Compare {
+                    op: hir::CmpOp::Lt,
+                    lhs: Box::new(idx.clone()),
+                    rhs: Box::new(mk(ExprKind::Const(hir::Const::F64(0.0)), Ty::F64, span)),
+                },
+                Ty::Bool,
+                span,
+            );
+            let ty = Ty::union([Ty::F64, Ty::Undefined]);
+            let undef = mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span);
+            let val = mk(
+                ExprKind::Cond {
+                    cond: Box::new(cond),
+                    then: Box::new(undef),
+                    else_: Box::new(self.coerce(idx, ty)),
+                },
+                ty,
+                span,
+            );
+            return Ok(mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(val),
+                },
+                ty,
+                span,
+            ));
+        }
         // `exec` results always have `index` and `input`.
         if exec && !matches!(property.name.as_str(), "groups" | "indices") && field.ty.is_nullable()
         {

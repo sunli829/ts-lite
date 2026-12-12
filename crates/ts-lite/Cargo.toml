@@ -30,7 +30,7 @@ tsl-native-example = { path = "../tsl-native-example" }
 [features]
 default = ["jit", "native-dylib"]
 # Native code generation with Cranelift; without it everything is interpreted.
-jit = ["dep:tsl-jit"]
+jit = ["dep:tsl-jit", "tsl-runtime/jit"]
 # Loading native extensions (cdylib) at run time with `Vm::load_native`.
 native-dylib = ["dep:libloading"]
 # 32-bit compressed heap references inside a 4 GiB-aligned virtual address cage (M6.4e).

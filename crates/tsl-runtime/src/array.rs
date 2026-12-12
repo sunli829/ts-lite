@@ -138,6 +138,19 @@ pub unsafe fn array_get(arr: Raw, i: i64) -> Option<Raw> {
     }
 }
 
+/// Writes element `i < capacity`, without bounds checking.
+///
+/// # Safety
+///
+/// `arr` must be a live array and `i < capacity`.
+#[inline(always)]
+pub(crate) unsafe fn array_set_unchecked(arr: Raw, i: u32, v: Raw) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        write(slot(arr, i), (*obj(arr)).elem_size, v);
+    }
+}
+
 /// Writes element `i < length`. Returns false when out of bounds.
 ///
 /// # Safety
@@ -253,6 +266,63 @@ impl Heap {
                 a.buffer = buffer;
                 a.cap = len;
                 a.header.aux = len;
+            }
+        }
+        arr
+    }
+
+    /// Allocates a reference array initialized directly from `elems`, avoiding
+    /// redundant zero-initialization of the array object and element buffer.
+    #[inline]
+    pub(crate) fn alloc_ref_array_from_slice(&mut self, elems: &[Raw]) -> Raw {
+        let len = elems.len() as u32;
+        if len == 0 {
+            return self.alloc_array(
+                ElemLayout {
+                    size: crate::REF_SIZE,
+                    is_ref: true,
+                    prim: PRIM_REF,
+                },
+                0,
+            );
+        }
+        // SAFETY: all fields of `ArrayObj` and all `len` buffer slots are
+        // initialized immediately below before any safepoint.
+        let arr =
+            unsafe { self.gc.alloc_scan_uninit(self.array_ty, ARRAY_SIZE, len) }.as_ptr() as Raw;
+        let buf_bytes = HEADER_SIZE + len as usize * crate::REF_SIZE as usize;
+        // SAFETY: all `len` slots of the buffer are written below.
+        let buffer = unsafe {
+            self.gc
+                .alloc_scan_uninit(self.ref_buffer_ty, buf_bytes, len)
+        }
+        .as_ptr() as Raw;
+        // SAFETY: freshly allocated array object and ref buffer.
+        unsafe {
+            let a = &mut *obj(arr);
+            a.buffer = buffer;
+            a.cap = len;
+            a.elem_size = crate::REF_SIZE;
+            a.is_ref = 1;
+            a.prim = PRIM_REF;
+            a.extra = 0;
+
+            let dst = (buffer as *mut u8).add(HEADER_SIZE);
+            #[cfg(feature = "compressed-ptrs")]
+            {
+                let dst = dst as *mut u32;
+                for (i, &v) in elems.iter().enumerate() {
+                    dst.add(i).write(tsl_gc::compress_ptr(v));
+                }
+            }
+            #[cfg(not(feature = "compressed-ptrs"))]
+            {
+                std::ptr::copy_nonoverlapping(elems.as_ptr(), dst as *mut u64, elems.len());
+            }
+        }
+        if self.gc.is_marking() {
+            for &v in elems {
+                self.gc.shade(v);
             }
         }
         arr

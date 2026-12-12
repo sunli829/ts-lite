@@ -18,10 +18,10 @@
 /** Reusable `[matchStart, matchEnd]` out-buffer for `__regexExecParts`. */
 const __rxSpan: i32[] = [0, 0];
 
-/** What a match array has besides its elements. */
+/** What a match array has besides its elements (`index < 0` means absent). */
 class __MatchInfo {
   constructor(
-    public index: number | undefined,
+    public index: number,
     public input: string | undefined,
     public groups: Record<string, string | undefined> | undefined,
     public indices: RegExpIndicesArray | undefined,
@@ -33,6 +33,19 @@ function __regexSource(p: string): string {
   if (p === "") {
     return "(?:)";
   }
+  if (
+    !p.includes("/") &&
+    !p.includes("\n") &&
+    !p.includes("\r") &&
+    !p.includes("\u2028") &&
+    !p.includes("\u2029")
+  ) {
+    return p;
+  }
+  return __regexSourceEscape(p);
+}
+
+function __regexSourceEscape(p: string): string {
   let out = "";
   let inClass = false;
   for (let i = 0; i < p.length; i++) {
@@ -64,13 +77,18 @@ function __regexSource(p: string): string {
 
 /** The flags in the order of `RegExp.prototype.flags`. */
 function __regexFlags(f: string): string {
-  let out = "";
-  const order = "dgimsuvy";
-  for (let i = 0; i < order.length; i++) {
-    if (f.includes(order[i])) {
-      out += order[i];
-    }
+  if (f.length <= 1) {
+    return f;
   }
+  let out = "";
+  if (f.includes("d")) out += "d";
+  if (f.includes("g")) out += "g";
+  if (f.includes("i")) out += "i";
+  if (f.includes("m")) out += "m";
+  if (f.includes("s")) out += "s";
+  if (f.includes("u")) out += "u";
+  if (f.includes("v")) out += "v";
+  if (f.includes("y")) out += "y";
   return out;
 }
 
@@ -106,14 +124,16 @@ class RegExp {
   #re: number;
   #names: string[];
   #named: boolean;
-  #global: boolean;
-  #ignoreCase: boolean;
-  #multiline: boolean;
-  #sticky: boolean;
-  #unicode: boolean;
-  #unicodeSets: boolean;
-  #dotAll: boolean;
-  #hasIndices: boolean;
+  #global: boolean = false;
+  #ignoreCase: boolean = false;
+  #multiline: boolean = false;
+  #sticky: boolean = false;
+  #unicode: boolean = false;
+  #unicodeSets: boolean = false;
+  #dotAll: boolean = false;
+  #hasIndices: boolean = false;
+  #stateful: boolean;
+  #slowExec: boolean;
 
   /**
    * Compiles a regular expression from a pattern string or clones an existing
@@ -130,16 +150,20 @@ class RegExp {
     this.source = pattern instanceof RegExp ? pattern.source : __regexSource(text);
     const norm = __regexFlags(f);
     this.flags = norm;
-    this.#global = norm.includes("g");
-    this.#ignoreCase = norm.includes("i");
-    this.#multiline = norm.includes("m");
-    this.#sticky = norm.includes("y");
-    this.#unicode = norm.includes("u");
-    this.#unicodeSets = norm.includes("v");
-    this.#dotAll = norm.includes("s");
-    this.#hasIndices = norm.includes("d");
+    if (norm !== "") {
+      this.#global = norm.includes("g");
+      this.#ignoreCase = norm.includes("i");
+      this.#multiline = norm.includes("m");
+      this.#sticky = norm.includes("y");
+      this.#unicode = norm.includes("u");
+      this.#unicodeSets = norm.includes("v");
+      this.#dotAll = norm.includes("s");
+      this.#hasIndices = norm.includes("d");
+    }
     this.#names = __regexNames(this.#re);
-    this.#named = this.#names.some((n) => n !== "");
+    this.#named = this.#names.length > 0;
+    this.#stateful = this.#global || this.#sticky;
+    this.#slowExec = this.#named || this.#hasIndices;
   }
 
   /** The pattern as compiled (`source` without the escaping of `/`). */
@@ -235,25 +259,31 @@ class RegExp {
    * @returns A `RegExpExecArray` containing the full match, capture groups, `index`, `input`, and optional `groups`/`indices`, or `null` if no match was found.
    */
   exec(s: string): RegExpExecArray | null {
-    if (!this.#named && !this.#hasIndices) {
-      const g = this.#global || this.#sticky;
-      const start = g ? this.lastIndex : 0;
+    if (this.#slowExec) {
+      return this.#execSlow(s);
+    }
+    let start = 0;
+    if (this.#stateful) {
+      start = this.lastIndex;
       if (start > s.length) {
         this.lastIndex = 0;
         return null;
       }
-      const parts = __regexExecParts(this.#re, s, start, this.#sticky, __rxSpan);
-      if (parts === null) {
-        if (g) {
-          this.lastIndex = 0;
-        }
-        return null;
-      }
-      if (g) {
-        this.lastIndex = __rxSpan[1];
-      }
-      return __toExecArray(parts, new __MatchInfo(__rxSpan[0], s, undefined, undefined));
     }
+    const parts = __regexExecParts(this.#re, s, start, this.#sticky, __rxSpan);
+    if (parts === null) {
+      if (this.#stateful) {
+        this.lastIndex = 0;
+      }
+      return null;
+    }
+    if (this.#stateful) {
+      this.lastIndex = __rxSpan[1];
+    }
+    return __toExecArray(parts, new __MatchInfo(__rxSpan[0], s, undefined, undefined));
+  }
+
+  #execSlow(s: string): RegExpExecArray | null {
     const r = this.#find(s);
     if (r === null) {
       return null;
@@ -266,8 +296,12 @@ class RegExp {
     if (this.#named) {
       const g: Record<string, string | undefined> = {};
       for (let i = 0; i < this.#names.length; i++) {
-        if (this.#names[i] !== "") {
-          g[this.#names[i]] = parts[i + 1];
+        const name = this.#names[i];
+        if (name !== "") {
+          const val = parts[i + 1];
+          if (val !== undefined || g[name] === undefined) {
+            g[name] = val;
+          }
         }
       }
       groups = g;
@@ -287,8 +321,12 @@ class RegExp {
       if (this.#named) {
         const ig: Record<string, [number, number] | undefined> = {};
         for (let i = 0; i < this.#names.length; i++) {
-          if (this.#names[i] !== "") {
-            ig[this.#names[i]] = idxParts[i + 1];
+          const name = this.#names[i];
+          if (name !== "") {
+            const val = idxParts[i + 1];
+            if (val !== undefined || ig[name] === undefined) {
+              ig[name] = val;
+            }
           }
         }
         idxGroups = ig;
@@ -341,7 +379,7 @@ class RegExp {
     for (const x of all) {
       parts.push(x);
     }
-    return __toMatchArray(parts, new __MatchInfo(undefined, undefined, undefined, undefined));
+    return __toMatchArray(parts, new __MatchInfo(-1, undefined, undefined, undefined));
   }
 
   /** `s.match(this)` for a regular expression known to have the `g` flag: the matched strings. */

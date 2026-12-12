@@ -1,5 +1,6 @@
-//! Regular expressions (C6b): the `RegExp` intrinsics, on the `regress`
-//! engine (ECMAScript syntax and semantics, matching UTF-16 code units).
+//! Regular expressions (C6b): the `RegExp` intrinsics, backed by the
+//! self-hosted `tsl-regex` engine (full ECMAScript syntax & semantics,
+//! pure-Rust backtracking VM + optional Cranelift native JIT).
 //!
 //! A compiled expression is identified by a handle (a number) into the
 //! heap's table; equal sources and flags share one. The `RegExp` class of
@@ -8,30 +9,22 @@
 
 use std::collections::HashMap;
 
+use tsl_regex::{is_ascii_fast, Flags, Match, Regex, MAX_FAST_SLOTS};
+
 use crate::{
-    array::{array_set, ElemLayout, PRIM_REF},
-    regex_fast::{is_ascii_fast, FastRegex, MAX_SLOTS},
-    string::{StrBuilder, Units, MAX_LENGTH},
+    array::{array_set, array_set_unchecked, ElemLayout},
+    string::{StrBuilder, Units, MAX_LENGTH, MIN_SLICE_LENGTH},
     Heap, Raw, RuntimeError, NULL, UNDEFINED,
 };
 
 /// The compiled regular expressions of a heap.
 #[derive(Default)]
 pub(crate) struct Regexes {
-    compiled: Vec<Compiled>,
+    compiled: Vec<Regex>,
     index: HashMap<(Vec<u16>, Vec<u16>), u32>,
-    /// The last one-byte string matched: whether it is ASCII (valid while
-    /// the collector has not run, so that the object is the same).
+    /// Cached ASCII check for the last one-byte string matched (valid while
+    /// the collector has not run, so the object address cannot be reused).
     ascii: Option<(Raw, usize, u64, bool)>,
-}
-
-struct Compiled {
-    re: regress::Regex,
-    fast: Option<FastRegex>,
-    /// Matching by code point (`u` / `v`) rather than by code unit.
-    unicode: bool,
-    /// The name of each capture group (`None` if unnamed), group 1 first.
-    names: Vec<Option<String>>,
 }
 
 fn syntax_error(message: String) -> RuntimeError {
@@ -40,7 +33,7 @@ fn syntax_error(message: String) -> RuntimeError {
     e
 }
 
-/// The code points of `u` (unpaired surrogates as they are).
+/// The code points of `u` (unpaired surrogates preserved as-is).
 fn code_points(u: Units<'_>) -> Vec<u32> {
     let mut out = Vec::with_capacity(u.len());
     let mut i = 0;
@@ -54,39 +47,6 @@ fn code_points(u: Units<'_>) -> Vec<u32> {
 
 fn to_vec(u: Units<'_>) -> Vec<u16> {
     u.iter().collect()
-}
-
-/// The capture group names of `pattern`, in order (`None` if unnamed).
-fn group_names(pattern: &[u32]) -> Vec<Option<String>> {
-    let mut names = Vec::new();
-    let mut i = 0;
-    let mut in_class = false;
-    let ch = |i: usize| pattern.get(i).copied().and_then(char::from_u32);
-    while i < pattern.len() {
-        match ch(i) {
-            Some('\\') => i += 1,
-            Some('[') if !in_class => in_class = true,
-            Some(']') if in_class => in_class = false,
-            Some('(') if !in_class => {
-                if ch(i + 1) == Some('?') {
-                    if ch(i + 2) == Some('<') && !matches!(ch(i + 3), Some('=' | '!')) {
-                        let mut name = String::new();
-                        let mut j = i + 3;
-                        while let Some(c) = ch(j).filter(|&c| c != '>') {
-                            name.push(c);
-                            j += 1;
-                        }
-                        names.push(Some(name));
-                    }
-                } else {
-                    names.push(None);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    names
 }
 
 impl Heap {
@@ -115,87 +75,64 @@ impl Heap {
                 "Invalid flags supplied to RegExp constructor '{flags_text}'"
             )));
         }
-        let engine_flags = regress::Flags {
+        let engine_flags = Flags {
             icase: seen.contains('i'),
             multiline: seen.contains('m'),
             dot_all: seen.contains('s'),
             unicode: seen.contains('u'),
             unicode_sets: seen.contains('v'),
-            no_opt: false,
         };
-        let points = code_points(src);
-        let re =
-            regress::Regex::from_unicode(points.iter().copied(), engine_flags).map_err(|e| {
-                syntax_error(format!(
-                    "Invalid regular expression: /{source_text}/{flags_text}: {e}"
-                ))
-            })?;
-        let unicode = engine_flags.unicode || engine_flags.unicode_sets;
-        let fast = FastRegex::compile(
-            &source_text,
-            engine_flags.icase,
-            engine_flags.multiline,
-            engine_flags.dot_all,
-            unicode,
-        );
+        let points = if engine_flags.is_unicode() {
+            code_points(src)
+        } else {
+            // In non-unicode mode, patterns operate on raw UTF-16 code units.
+            src.iter().map(|u| u as u32).collect()
+        };
+        let re = Regex::from_unicode(&points, engine_flags).map_err(|e| {
+            syntax_error(format!(
+                "Invalid regular expression: /{source_text}/{flags_text}: {e}"
+            ))
+        })?;
         let h = self.regexes.compiled.len() as u32;
-        self.regexes.compiled.push(Compiled {
-            re,
-            fast,
-            unicode,
-            names: group_names(&points),
-        });
+        self.regexes.compiled.push(re);
         self.regexes.index.insert(key, h);
         Ok(h as f64)
     }
 
-    fn compiled(&self, handle: f64) -> Result<&Compiled, RuntimeError> {
+    fn compiled(&self, handle: f64) -> Result<&Regex, RuntimeError> {
         self.regexes
             .compiled
             .get(handle as usize)
             .ok_or_else(|| RuntimeError::new(crate::ErrorKind::InternalError, "bad regex handle"))
     }
 
-    /// The first match of `re` in `text` at or after `start`: the start and
-    /// end of the match and of each group (`None` for groups that did not
-    /// participate), in code units.
-    fn find(
-        re: &Compiled,
-        text: Units<'_>,
-        start: usize,
-        ascii: bool,
-    ) -> Option<Vec<Option<(usize, usize)>>> {
+    fn is_one_byte_ascii(&mut self, text: Raw, b: &[u8]) -> bool {
+        let pauses = self.gc.stats().pauses;
+        match self.regexes.ascii {
+            Some((r, n, p, a)) if r == text && n == b.len() && p == pauses => a,
+            _ => {
+                let a = is_ascii_fast(b);
+                self.regexes.ascii = Some((text, b.len(), pauses, a));
+                a
+            }
+        }
+    }
+
+    /// Finds the first match of `re` in `text` at or after `start`.
+    fn find(re: &Regex, text: Units<'_>, start: usize, sticky: bool, ascii: bool) -> Option<Match> {
         if start > text.len() {
             return None;
         }
-        let m = match text {
-            // Two-byte strings are matched in place.
-            Units::Two(t) => Self::find_units(re, t, start)?,
-            // ASCII text: byte positions are code unit positions.
-            Units::One(b) if ascii => {
-                // SAFETY: ASCII bytes are valid UTF-8.
-                let s = unsafe { std::str::from_utf8_unchecked(b) };
-                re.re.find_from(s, start).next()?
+        match text {
+            Units::One(b) if ascii => re.find_ascii(b, start, sticky),
+            Units::One(b) => re.find_latin1(b, start, sticky),
+            Units::Two(t) => {
+                if re.is_unicode() {
+                    re.find_utf16(t, start, sticky)
+                } else {
+                    re.find_ucs2(t, start, sticky)
+                }
             }
-            Units::One(b) => {
-                let t: Vec<u16> = b.iter().map(|&c| c as u16).collect();
-                Self::find_units(re, &t, start)?
-            }
-        };
-        let mut out = vec![Some((m.range.start, m.range.end))];
-        out.extend(
-            m.captures
-                .iter()
-                .map(|c| c.as_ref().map(|r| (r.start, r.end))),
-        );
-        Some(out)
-    }
-
-    fn find_units(re: &Compiled, t: &[u16], start: usize) -> Option<regress::Match> {
-        if re.unicode {
-            re.re.find_from_utf16(t, start).next()
-        } else {
-            re.re.find_from_ucs2(t, start).next()
         }
     }
 
@@ -208,8 +145,7 @@ impl Heap {
         text: Raw,
         start: f64,
     ) -> Result<Raw, RuntimeError> {
-        // SAFETY: a string argument of an intrinsic (no allocation happens
-        // while the units are used).
+        // SAFETY: string argument of an intrinsic (no GC runs while `t` is live).
         let t = unsafe { self.units(text) };
         let start = if start.is_nan() || start < 0.0 {
             0
@@ -224,49 +160,44 @@ impl Heap {
         if let Units::One(b) = t {
             if is_ascii_fast(b) {
                 let re = self.compiled(handle)?;
-                if let Some(ref fast) = re.fast {
-                    let mut slots = [usize::MAX; MAX_SLOTS];
-                    if !fast.find_into(b, start, false, &mut slots) {
+                let n = re.num_slots();
+                if n <= MAX_FAST_SLOTS {
+                    let mut slots = [usize::MAX; MAX_FAST_SLOTS];
+                    if !re.find_into_ascii(b, start, false, &mut slots) {
                         return Ok(self.alloc_array(layout, 0));
                     }
-                    let n = fast.slots;
                     let arr = self.alloc_array(layout, n as u32);
                     for (i, &v) in slots[..n].iter().enumerate() {
                         let f = if v == usize::MAX { -1.0f64 } else { v as f64 };
                         // SAFETY: `arr` was just allocated with `n` elements.
-                        unsafe { array_set(arr, i as i64, f.to_bits()) };
+                        unsafe { array_set_unchecked(arr, i as u32, f.to_bits()) };
                     }
                     return Ok(arr);
                 }
             }
         }
         let ascii = match t {
-            Units::One(b) => {
-                let pauses = self.gc.stats().pauses;
-                match self.regexes.ascii {
-                    Some((r, n, p, a)) if r == text && n == b.len() && p == pauses => a,
-                    _ => {
-                        let a = is_ascii_fast(b);
-                        self.regexes.ascii = Some((text, b.len(), pauses, a));
-                        a
-                    }
-                }
-            }
+            Units::One(b) => self.is_one_byte_ascii(text, b),
             Units::Two(_) => false,
         };
-        let found = Self::find(self.compiled(handle)?, t, start, ascii);
-        let flat: Vec<f64> = found
-            .iter()
-            .flatten()
-            .flat_map(|g| match g {
-                Some((s, e)) => [*s as f64, *e as f64],
-                None => [-1.0, -1.0],
-            })
-            .collect();
-        let arr = self.alloc_array(layout, flat.len() as u32);
-        for (i, x) in flat.iter().enumerate() {
-            // SAFETY: `arr` was just allocated with this many elements.
-            unsafe { array_set(arr, i as i64, x.to_bits()) };
+        let found = Self::find(self.compiled(handle)?, t, start, false, ascii);
+        let Some(m) = found else {
+            return Ok(self.alloc_array(layout, 0));
+        };
+        let n = (m.captures.len() + 1) * 2;
+        let arr = self.alloc_array(layout, n as u32);
+        // SAFETY: `arr` was just allocated with `n` elements.
+        unsafe {
+            array_set_unchecked(arr, 0, (m.range.start as f64).to_bits());
+            array_set_unchecked(arr, 1, (m.range.end as f64).to_bits());
+            for (i, cap) in m.captures.iter().enumerate() {
+                let (s, e) = match cap {
+                    Some(r) => (r.start as f64, r.end as f64),
+                    None => (-1.0, -1.0),
+                };
+                array_set_unchecked(arr, ((i + 1) * 2) as u32, s.to_bits());
+                array_set_unchecked(arr, ((i + 1) * 2 + 1) as u32, e.to_bits());
+            }
         }
         Ok(arr)
     }
@@ -275,7 +206,7 @@ impl Heap {
     /// execution that returns `(string | undefined)[] | null` directly and
     /// writes `[matchStart, matchEnd]` into `outSpan` (`i32[]`). Returns `NULL`
     /// with zero GC allocations when there is no match.
-    pub(crate) fn regex_exec_parts(
+    pub fn regex_exec_parts(
         &mut self,
         handle: f64,
         text: Raw,
@@ -290,39 +221,36 @@ impl Heap {
         } else {
             start as usize
         };
-        // Fast zero-alloc ASCII path.
+
+        // Fast zero-alloc ASCII path (runs JIT when compiled, else pure-Rust VM).
         if let Units::One(b) = t {
             if is_ascii_fast(b) {
                 let re = self.compiled(handle)?;
-                if let Some(ref fast) = re.fast {
-                    let mut slots = [usize::MAX; MAX_SLOTS];
-                    if !fast.find_into(b, start, sticky, &mut slots) {
+                let n_slots = re.num_slots();
+                if n_slots <= MAX_FAST_SLOTS {
+                    let mut slots = [usize::MAX; MAX_FAST_SLOTS];
+                    if !re.find_into_ascii(b, start, sticky, &mut slots) {
                         return Ok(NULL);
                     }
-                    let n_groups = fast.slots / 2;
-                    // SAFETY: `out_span` is a live `i32[]` passed from prelude.
+                    let n_groups = n_slots / 2;
+                    // SAFETY: `out_span` is a live `i32[]` of length 2 passed from prelude.
                     unsafe {
-                        array_set(out_span, 0, slots[0] as u32 as Raw);
-                        array_set(out_span, 1, slots[1] as u32 as Raw);
+                        array_set_unchecked(out_span, 0, slots[0] as u32 as Raw);
+                        array_set_unchecked(out_span, 1, slots[1] as u32 as Raw);
                     }
-                    let layout = ElemLayout {
-                        size: 8,
-                        is_ref: true,
-                        prim: PRIM_REF,
-                    };
-                    let arr = self.alloc_array(layout, n_groups as u32);
                     let total_len = b.len();
                     let b_ptr = b.as_ptr();
+                    let mut vals = [UNDEFINED; MAX_FAST_SLOTS / 2];
                     for g in 0..n_groups {
                         let s = slots[g * 2];
                         let e = slots[g * 2 + 1];
-                        let val = if s == usize::MAX {
+                        vals[g] = if s == usize::MAX {
                             UNDEFINED
                         } else if s == 0 && e == total_len {
                             text
                         } else {
                             let piece_len = e - s;
-                            if piece_len < crate::string::MIN_SLICE_LENGTH {
+                            if piece_len < MIN_SLICE_LENGTH {
                                 // SAFETY: `text` is a live one-byte sequential string and
                                 // `s <= e <= total_len`; no GC runs inside this intrinsic.
                                 let slice =
@@ -333,68 +261,55 @@ impl Heap {
                                 unsafe { self.substring(text, s, e) }
                             }
                         };
-                        // SAFETY: `arr` was just allocated with `n_groups` slots.
-                        unsafe { self.array_set_shaded(arr, g as i64, val) };
                     }
-                    return Ok(arr);
+                    return Ok(self.alloc_ref_array_from_slice(&vals[..n_groups]));
                 }
             }
         }
-        // Fallback to `regress`.
+
+        // General path (Latin-1, UTF-16, UCS-2, or > 15 capture groups).
         let ascii = match t {
             Units::One(b) => is_ascii_fast(b),
             Units::Two(_) => false,
         };
-        let Some(groups) = Self::find(self.compiled(handle)?, t, start, ascii) else {
+        let Some(m) = Self::find(self.compiled(handle)?, t, start, sticky, ascii) else {
             return Ok(NULL);
         };
-        let (ms, me) = groups[0].expect("whole match");
-        if sticky && ms != start {
-            return Ok(NULL);
-        }
         // SAFETY: `out_span` is a live `i32[]`.
         unsafe {
-            array_set(out_span, 0, ms as u32 as Raw);
-            array_set(out_span, 1, me as u32 as Raw);
+            array_set(out_span, 0, m.range.start as u32 as Raw);
+            array_set(out_span, 1, m.range.end as u32 as Raw);
         }
-        let layout = ElemLayout {
-            size: 8,
-            is_ref: true,
-            prim: PRIM_REF,
-        };
-        let arr = self.alloc_array(layout, groups.len() as u32);
-        for (g, span) in groups.iter().enumerate() {
-            let val = match *span {
-                Some((s, e)) => unsafe { self.substring(text, s, e) },
+        let mut vals = Vec::with_capacity(m.captures.len() + 1);
+        // SAFETY: `text` is live and `m.range` is within bounds.
+        vals.push(unsafe { self.substring(text, m.range.start, m.range.end) });
+        for cap in &m.captures {
+            let val = match cap {
+                Some(r) => unsafe { self.substring(text, r.start, r.end) },
                 None => UNDEFINED,
             };
-            // SAFETY: `arr` was just allocated with `groups.len()` slots.
-            unsafe { self.array_set_shaded(arr, g as i64, val) };
+            vals.push(val);
         }
-        Ok(arr)
+        Ok(self.alloc_ref_array_from_slice(&vals))
     }
 
     /// `RegexNames(handle)`: the name of each capture group (`""` if
-    /// unnamed), as a `string[]`, group 1 first.
+    /// unnamed), as a `string[]`, group 1 first; empty array when no group is
+    /// named.
     pub(crate) fn regex_names(&mut self, handle: f64) -> Result<Raw, RuntimeError> {
-        let names: Vec<String> = self
-            .compiled(handle)?
-            .names
+        let group_names = self.compiled(handle)?.group_names();
+        if !group_names.iter().any(Option::is_some) {
+            return Ok(self.alloc_ref_array_from_slice(&[]));
+        }
+        let names: Vec<String> = group_names
             .iter()
             .map(|n| n.clone().unwrap_or_default())
             .collect();
-        let layout = ElemLayout {
-            size: 8,
-            is_ref: true,
-            prim: PRIM_REF,
-        };
-        let arr = self.alloc_array(layout, names.len() as u32);
-        for (i, n) in names.iter().enumerate() {
-            let s = self.alloc_str(n);
-            // SAFETY: `arr` was just allocated with this many elements.
-            unsafe { array_set(arr, i as i64, s) };
+        let mut vals = Vec::with_capacity(names.len());
+        for n in &names {
+            vals.push(self.alloc_str(n));
         }
-        Ok(arr)
+        Ok(self.alloc_ref_array_from_slice(&vals))
     }
 
     /// `RegexReplace(handle, text, replacement, mode)`: replaces matches with
@@ -418,6 +333,8 @@ impl Heap {
         let re = self.compiled(handle)?;
         let global = mode == 1.0 || mode < 0.0;
         let sticky = mode < 0.0 || mode >= 2.0;
+        let unicode = re.is_unicode();
+        let names = re.group_names();
         let mut out = StrBuilder::new();
         let mut last = 0;
         let mut at = if mode >= 2.0 {
@@ -426,22 +343,18 @@ impl Heap {
             0
         };
         let mut replaced = false;
-        while let Some(groups) = Self::find(re, Units::Two(&t), at, false) {
-            let (s, e) = groups[0].expect("the whole match");
-            if sticky && s != at {
-                break;
-            }
+        while let Some(m) = Self::find(re, Units::Two(&t), at, sticky, false) {
+            let (s, e) = (m.range.start, m.range.end);
             out.push_units(Units::Two(&t[last..s]));
-            substitute(&mut out, &t, &groups, &re.names, &rep);
+            substitute(&mut out, &t, &m, names, &rep);
             last = e;
             replaced = true;
             if !global {
                 break;
             }
-            // An empty match advances by one position (a code point with
-            // `u`).
+            // An empty match advances by one position (one code point in `u`/`v` mode).
             at = if e == s {
-                let step = if re.unicode && e + 1 < t.len() && is_pair(t[e], t[e + 1]) {
+                let step = if unicode && e + 1 < t.len() && is_pair(t[e], t[e + 1]) {
                     2
                 } else {
                     1
@@ -467,19 +380,13 @@ fn is_pair(a: u16, b: u16) -> bool {
 }
 
 /// Appends `rep` with its `$` patterns substituted (GetSubstitution).
-fn substitute(
-    out: &mut StrBuilder,
-    t: &[u16],
-    groups: &[Option<(usize, usize)>],
-    names: &[Option<String>],
-    rep: &[u16],
-) {
-    let (s, e) = groups[0].expect("the whole match");
-    let m = groups.len() - 1;
+fn substitute(out: &mut StrBuilder, t: &[u16], m: &Match, names: &[Option<String>], rep: &[u16]) {
+    let (s, e) = (m.range.start, m.range.end);
+    let num_groups = m.captures.len();
     let has_names = names.iter().any(Option::is_some);
     let group = |out: &mut StrBuilder, n: usize| {
-        if let Some(Some((a, b))) = groups.get(n) {
-            out.push_units(Units::Two(&t[*a..*b]));
+        if let Some(Some(r)) = m.captures.get(n - 1) {
+            out.push_units(Units::Two(&t[r.start..r.end]));
         }
     };
     let digit = |i: usize| {
@@ -520,13 +427,13 @@ fn substitute(
                 // Two digits when they name a group, else one.
                 if let Some(d2) = digit(i + 2) {
                     let n = d1 * 10 + d2;
-                    if n >= 1 && n <= m {
+                    if n >= 1 && n <= num_groups {
                         group(out, n);
                         i += 3;
                         continue;
                     }
                 }
-                if d1 >= 1 && d1 <= m {
+                if d1 >= 1 && d1 <= num_groups {
                     group(out, d1);
                 } else {
                     out.push_unit(c);
@@ -539,11 +446,13 @@ fn substitute(
                 match close {
                     Some(k) => {
                         let name = String::from_utf16_lossy(&rep[i + 2..i + 2 + k]);
-                        if let Some(n) = names
-                            .iter()
-                            .position(|x| x.as_deref() == Some(name.as_str()))
-                        {
-                            group(out, n + 1);
+                        // Support ES2025 duplicate named capture groups by picking
+                        // the participating group with this name (if any).
+                        if let Some((idx, _)) = names.iter().enumerate().find(|(idx, x)| {
+                            x.as_deref() == Some(name.as_str())
+                                && m.captures.get(*idx).is_some_and(Option::is_some)
+                        }) {
+                            group(out, idx + 1);
                         }
                         i += 3 + k;
                     }

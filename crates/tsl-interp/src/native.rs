@@ -180,6 +180,26 @@ unsafe extern "C" fn hash_str_h(s: u64) -> u32 {
     unsafe { tsl_runtime::string::hash_str(s) }
 }
 
+unsafe extern "C" fn parse_int_h(s: u64, radix: f64) -> f64 {
+    unsafe { tsl_runtime::parse_int_raw(s, radix) }
+}
+
+unsafe extern "C" fn regex_exec_parts_h(
+    ctx: *mut VmCtx,
+    handle: f64,
+    text: u64,
+    start: f64,
+    sticky: u32,
+    out_span: u64,
+) -> u64 {
+    unsafe {
+        let r = env(ctx)
+            .heap
+            .regex_exec_parts(handle, text, start, sticky != 0, out_span);
+        checked(ctx, r)
+    }
+}
+
 unsafe extern "C" fn str_code_unit(ctx: *mut VmCtx, s: u64, i: f64) -> f64 {
     unsafe { env(ctx).heap.char_code_at(s, i) }
 }
@@ -1222,6 +1242,8 @@ pub fn helper_table() -> HelperTable {
                 Helper::StrToF64 => str_to_f64 as *const u8,
                 Helper::StrCmp => str_cmp_h as *const u8,
                 Helper::HashStr => hash_str_h as *const u8,
+                Helper::ParseInt => parse_int_h as *const u8,
+                Helper::RegexExecParts => regex_exec_parts_h as *const u8,
                 Helper::StrCodeUnit => str_code_unit as *const u8,
                 Helper::StrCharAt => str_char_at as *const u8,
                 Helper::StrCharLen => str_char_len as *const u8,

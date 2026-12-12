@@ -383,7 +383,10 @@ impl Jit {
             let id = module
                 .declare_function(h.symbol(), Linkage::Import, &sig)
                 .map_err(|e| JitError(format!("declaring {}: {e}", h.symbol())))?;
-            if matches!(h, Helper::StrCmp | Helper::HashStr | Helper::Math) {
+            if matches!(
+                h,
+                Helper::StrCmp | Helper::HashStr | Helper::ParseInt | Helper::Math
+            ) {
                 // Helpers without the context: they neither fail nor
                 // allocate.
                 helpers.rt.push(id);

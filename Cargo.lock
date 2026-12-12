@@ -2277,15 +2277,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "regress"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "resolv-conf"
 version = "0.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3046,13 +3037,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tsl-regex"
+version = "0.1.0"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-frontend",
+ "cranelift-jit",
+ "cranelift-module",
+ "cranelift-native",
+]
+
+[[package]]
 name = "tsl-runtime"
 version = "0.1.0"
 dependencies = [
- "regress",
  "ryu-js",
  "tsl-gc",
  "tsl-hir",
+ "tsl-regex",
 ]
 
 [[package]]

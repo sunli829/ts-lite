@@ -481,6 +481,39 @@ impl Heap {
         }
     }
 
+    /// Allocates an uninitialized traced (non-finalized) object of `size` bytes
+    /// with its header initialized.
+    ///
+    /// # Safety
+    ///
+    /// The caller must initialize every traced reference field/slot before the
+    /// next garbage collection safepoint.
+    #[inline]
+    pub unsafe fn alloc_scan_uninit(
+        &mut self,
+        ty: TypeId,
+        size: usize,
+        aux: u32,
+    ) -> NonNull<ObjHeader> {
+        debug_assert!(size >= HEADER_SIZE);
+        debug_assert!(self.finalizers[ty.0 as usize].is_none());
+        let scan = !matches!(self.types[ty.0 as usize], Trace::Leaf);
+        let ptr = match class_of(size) {
+            Some(class) => self.alloc_small(class, scan),
+            None => {
+                let (ptr, slot) = self.alloc_large(size, scan);
+                self.stats.bytes_in_use += slot;
+                ptr
+            }
+        };
+        // SAFETY: `ptr` points to `slot >= size` writable bytes.
+        unsafe {
+            let header = ptr.as_ptr() as *mut ObjHeader;
+            header.write(ObjHeader { type_id: ty.0, aux });
+            NonNull::new_unchecked(header)
+        }
+    }
+
     fn alloc_small(&mut self, class: usize, scan: bool) -> NonNull<u8> {
         let size = CLASS_SIZES[class] as usize;
         let run = &mut self.runs[run_index(class, scan)];
