@@ -1295,6 +1295,42 @@ impl Lowerer {
         Some(out)
     }
 
+    /// Returns the property key name when it is statically known without
+    /// emitting diagnostics; `None` for computed expressions.
+    fn static_property_key(&self, key: &o::PropertyKey<'_>) -> Option<Ident> {
+        match key {
+            o::PropertyKey::StaticIdentifier(id) => Some(self.ident(id.name.as_str(), id.span)),
+            o::PropertyKey::PrivateIdentifier(id) => {
+                Some(self.ident(&format!("#{}", id.name.as_str()), id.span))
+            }
+            o::PropertyKey::StaticMemberExpression(m)
+                if matches!(
+                    m.property.name.as_str(),
+                    "iterator" | "asyncIterator" | "dispose" | "asyncDispose" | "toStringTag"
+                ) && matches!(&m.object, o::Expression::Identifier(i) if i.name == "Symbol") =>
+            {
+                let name = match m.property.name.as_str() {
+                    "iterator" => "@@iterator",
+                    "asyncIterator" => "@@asyncIterator",
+                    "dispose" => "@@dispose",
+                    "asyncDispose" => "@@asyncDispose",
+                    "toStringTag" => "@@toStringTag",
+                    _ => unreachable!(),
+                };
+                Some(self.ident(name, m.span))
+            }
+            o::PropertyKey::StaticStringLiteral(s) | o::PropertyKey::StringLiteral(s) => {
+                s.value.as_str().map(|v| self.ident(v, s.span))
+            }
+            o::PropertyKey::StaticNumericLiteral(n) | o::PropertyKey::NumericLiteral(n)
+                if n.value.fract() == 0.0 && n.value.abs() < 1e21 =>
+            {
+                Some(self.ident(&format!("{}", n.value as i64), n.span))
+            }
+            _ => None,
+        }
+    }
+
     fn property_key(&mut self, key: &o::PropertyKey<'_>) -> Option<Ident> {
         match key {
             o::PropertyKey::StaticIdentifier(id) => Some(self.ident(id.name.as_str(), id.span)),
@@ -2689,133 +2725,228 @@ impl Lowerer {
             }
             o::Statement::ForOfStatement(s) => {
                 let is_await = s.r#await;
-                let o::ForStatementLeft::VariableDeclaration(d) = &s.left else {
-                    self.not_implemented("`for...of` without a declaration", s.span);
-                    return;
-                };
-                let (kind, using_async) = match d.kind {
-                    o::VariableDeclarationKind::Let => (LetKind::Let, None),
-                    o::VariableDeclarationKind::Const => (LetKind::Const, None),
-                    o::VariableDeclarationKind::Using => (LetKind::Const, Some(false)),
-                    o::VariableDeclarationKind::AwaitUsing => (LetKind::Const, Some(true)),
-                    _ => {
-                        self.not_implemented("this `for...of` declaration", d.span);
-                        return;
-                    }
-                };
-                let [decl] = d.declarations.as_slice() else {
-                    self.not_implemented("several declarations in `for...of`", d.span);
-                    return;
-                };
-                if decl.type_annotation.is_some() {
-                    self.not_implemented("a type annotation in `for...of`", decl.span);
-                    return;
-                }
                 let (Some(iterable), Some(body)) = (self.expr(&s.right), self.stmt_boxed(&s.body))
                 else {
                     return;
                 };
-                if let Some(is_async_using) = using_async {
-                    let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
-                        self.not_implemented(
-                            "destructuring in `for (using ... of ...)`",
-                            decl.span,
-                        );
-                        return;
-                    };
-                    let tmp = self.ident("#using_item", decl.span);
-                    let u_stmt = Stmt {
-                        kind: StmtKind::Using {
-                            name: self.ident(id.name.as_str(), id.span),
-                            ty: None,
-                            init: Expr {
-                                kind: ExprKind::Ident(tmp.clone()),
-                                span: self.span(decl.span),
-                            },
-                            is_async: is_async_using,
-                        },
-                        span: self.span(decl.span),
-                    };
-                    let body_span = body.span;
-                    StmtKind::ForOf {
-                        kind: LetKind::Const,
-                        name: tmp,
-                        iterable,
-                        body: Box::new(Stmt {
-                            kind: StmtKind::Block(Block {
-                                stmts: vec![u_stmt, *body],
-                                span: body_span,
-                            }),
-                            span: body_span,
-                        }),
-                        is_await,
-                    }
-                } else {
-                    match &decl.id {
-                        o::BindingPattern::BindingIdentifier(id) => StmtKind::ForOf {
-                            kind,
-                            name: self.ident(id.name.as_str(), id.span),
-                            iterable,
-                            body,
-                            is_await,
-                        },
-                        other => {
-                            // `for (const [k, v] of xs)`: each element is bound
-                            // to an internal name, then destructured.
-                            let Some(pattern) = self.binding_pattern(other) else {
+                match &s.left {
+                    o::ForStatementLeft::VariableDeclaration(d) => {
+                        let (kind, using_async) = match d.kind {
+                            o::VariableDeclarationKind::Let => (LetKind::Let, None),
+                            o::VariableDeclarationKind::Const => (LetKind::Const, None),
+                            o::VariableDeclarationKind::Using => (LetKind::Const, Some(false)),
+                            o::VariableDeclarationKind::AwaitUsing => (LetKind::Const, Some(true)),
+                            _ => {
+                                self.not_implemented("this `for...of` declaration", d.span);
+                                return;
+                            }
+                        };
+                        let [decl] = d.declarations.as_slice() else {
+                            self.not_implemented("several declarations in `for...of`", d.span);
+                            return;
+                        };
+                        if decl.type_annotation.is_some() {
+                            self.not_implemented("a type annotation in `for...of`", decl.span);
+                            return;
+                        }
+                        if let Some(is_async_using) = using_async {
+                            let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
+                                self.not_implemented(
+                                    "destructuring in `for (using ... of ...)`",
+                                    decl.span,
+                                );
                                 return;
                             };
-                            let name = self.ident("#elem", decl.span);
-                            let first = self.destructure_stmt(kind, pattern, &name);
+                            let tmp = self.ident("#using_item", decl.span);
+                            let u_stmt = Stmt {
+                                kind: StmtKind::Using {
+                                    name: self.ident(id.name.as_str(), id.span),
+                                    ty: None,
+                                    init: Expr {
+                                        kind: ExprKind::Ident(tmp.clone()),
+                                        span: self.span(decl.span),
+                                    },
+                                    is_async: is_async_using,
+                                },
+                                span: self.span(decl.span),
+                            };
                             let body_span = body.span;
                             StmtKind::ForOf {
                                 kind: LetKind::Const,
-                                name,
+                                name: tmp,
                                 iterable,
                                 body: Box::new(Stmt {
                                     kind: StmtKind::Block(Block {
-                                        stmts: vec![first, *body],
+                                        stmts: vec![u_stmt, *body],
                                         span: body_span,
                                     }),
                                     span: body_span,
                                 }),
                                 is_await,
                             }
+                        } else {
+                            match &decl.id {
+                                o::BindingPattern::BindingIdentifier(id) => StmtKind::ForOf {
+                                    kind,
+                                    name: self.ident(id.name.as_str(), id.span),
+                                    iterable,
+                                    body,
+                                    is_await,
+                                },
+                                other => {
+                                    let Some(pattern) = self.binding_pattern(other) else {
+                                        return;
+                                    };
+                                    let name = self.ident("#elem", decl.span);
+                                    let first = self.destructure_stmt(kind, pattern, &name);
+                                    let body_span = body.span;
+                                    StmtKind::ForOf {
+                                        kind: LetKind::Const,
+                                        name,
+                                        iterable,
+                                        body: Box::new(Stmt {
+                                            kind: StmtKind::Block(Block {
+                                                stmts: vec![first, *body],
+                                                span: body_span,
+                                            }),
+                                            span: body_span,
+                                        }),
+                                        is_await,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        let Some(target) = other.as_assignment_target() else {
+                            self.not_implemented("this `for...of` target", s.left.span());
+                            return;
+                        };
+                        let Some(pat) = self.assign_target(target) else {
+                            return;
+                        };
+                        let tmp = self.ident("#elem", s.left.span());
+                        let val = Expr {
+                            kind: ExprKind::Ident(tmp.clone()),
+                            span: self.span(s.left.span()),
+                        };
+                        let assign_expr = match pat {
+                            Pattern::Target(t) => Expr {
+                                kind: ExprKind::Assign {
+                                    op: None,
+                                    target: Box::new(t),
+                                    value: Box::new(val),
+                                },
+                                span: self.span(s.left.span()),
+                            },
+                            pattern => Expr {
+                                kind: ExprKind::AssignPattern {
+                                    pattern: Box::new(pattern),
+                                    value: Box::new(val),
+                                },
+                                span: self.span(s.left.span()),
+                            },
+                        };
+                        let first = Stmt {
+                            kind: StmtKind::Expr(assign_expr),
+                            span: self.span(s.left.span()),
+                        };
+                        let body_span = body.span;
+                        StmtKind::ForOf {
+                            kind: LetKind::Const,
+                            name: tmp,
+                            iterable,
+                            body: Box::new(Stmt {
+                                kind: StmtKind::Block(Block {
+                                    stmts: vec![first, *body],
+                                    span: body_span,
+                                }),
+                                span: body_span,
+                            }),
+                            is_await,
                         }
                     }
                 }
             }
             o::Statement::ForInStatement(s) => {
-                let o::ForStatementLeft::VariableDeclaration(d) = &s.left else {
-                    self.not_implemented("`for...in` without a declaration", s.span);
-                    return;
-                };
-                let kind = match d.kind {
-                    o::VariableDeclarationKind::Let => LetKind::Let,
-                    o::VariableDeclarationKind::Const => LetKind::Const,
-                    o::VariableDeclarationKind::Var => LetKind::Var,
-                    _ => {
-                        self.not_implemented("this `for...in` declaration", d.span);
-                        return;
-                    }
-                };
-                let [decl] = d.declarations.as_slice() else {
-                    self.not_implemented("several declarations in `for...in`", d.span);
-                    return;
-                };
-                let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
-                    self.not_implemented("destructuring in `for...in`", decl.span);
-                    return;
-                };
                 let (Some(object), Some(body)) = (self.expr(&s.right), self.stmt_boxed(&s.body))
                 else {
                     return;
                 };
-                StmtKind::ForIn {
-                    kind,
-                    name: self.ident(id.name.as_str(), id.span),
-                    object,
-                    body,
+                match &s.left {
+                    o::ForStatementLeft::VariableDeclaration(d) => {
+                        let kind = match d.kind {
+                            o::VariableDeclarationKind::Let => LetKind::Let,
+                            o::VariableDeclarationKind::Const => LetKind::Const,
+                            o::VariableDeclarationKind::Var => LetKind::Var,
+                            _ => {
+                                self.not_implemented("this `for...in` declaration", d.span);
+                                return;
+                            }
+                        };
+                        let [decl] = d.declarations.as_slice() else {
+                            self.not_implemented("several declarations in `for...in`", d.span);
+                            return;
+                        };
+                        let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
+                            self.not_implemented("destructuring in `for...in`", decl.span);
+                            return;
+                        };
+                        StmtKind::ForIn {
+                            kind,
+                            name: self.ident(id.name.as_str(), id.span),
+                            object,
+                            body,
+                        }
+                    }
+                    other => {
+                        let Some(target) = other.as_assignment_target() else {
+                            self.not_implemented("this `for...in` target", s.left.span());
+                            return;
+                        };
+                        let Some(pat) = self.assign_target(target) else {
+                            return;
+                        };
+                        let tmp = self.ident("#key", s.left.span());
+                        let val = Expr {
+                            kind: ExprKind::Ident(tmp.clone()),
+                            span: self.span(s.left.span()),
+                        };
+                        let assign_expr = match pat {
+                            Pattern::Target(t) => Expr {
+                                kind: ExprKind::Assign {
+                                    op: None,
+                                    target: Box::new(t),
+                                    value: Box::new(val),
+                                },
+                                span: self.span(s.left.span()),
+                            },
+                            pattern => Expr {
+                                kind: ExprKind::AssignPattern {
+                                    pattern: Box::new(pattern),
+                                    value: Box::new(val),
+                                },
+                                span: self.span(s.left.span()),
+                            },
+                        };
+                        let first = Stmt {
+                            kind: StmtKind::Expr(assign_expr),
+                            span: self.span(s.left.span()),
+                        };
+                        let body_span = body.span;
+                        StmtKind::ForIn {
+                            kind: LetKind::Const,
+                            name: tmp,
+                            object,
+                            body: Box::new(Stmt {
+                                kind: StmtKind::Block(Block {
+                                    stmts: vec![first, *body],
+                                    span: body_span,
+                                }),
+                                span: body_span,
+                            }),
+                        }
+                    }
                 }
             }
             other => {
@@ -3179,13 +3310,10 @@ impl Lowerer {
                 }
                 ExprKind::Template { quasis, exprs }
             }
-            // ``tag`a${x}b` `` calls `tag(["a", "b"], x)`; ``String.raw`...` ``
-            // is the template of the raw strings.
+            // ``tag<T>`a${x}b` `` calls `tag<T>(new TemplateStringsArray(cooked, raw), x)`;
+            // ``String.raw`...` `` is the template of the raw strings.
             o::Expression::TaggedTemplateExpression(t) => {
-                if t.type_arguments.is_some() {
-                    self.not_implemented("type arguments of tagged templates", t.span);
-                    return None;
-                }
+                let type_args = self.type_args(t.type_arguments.as_deref())?;
                 let mut exprs = Vec::new();
                 for x in &t.quasi.expressions {
                     exprs.push(self.expr(x)?);
@@ -3208,28 +3336,57 @@ impl Lowerer {
                         .collect();
                     ExprKind::Template { quasis, exprs }
                 } else {
-                    let mut strings = Vec::new();
+                    let mut cooked = Vec::new();
+                    let mut raw = Vec::new();
                     for q in &t.quasi.quasis {
-                        match q.value.cooked.and_then(|c| c.as_str()) {
-                            Some(v) => strings.push(Expr {
-                                kind: ExprKind::Str(v.to_string()),
-                                span: self.span(q.span),
-                            }),
-                            None => {
-                                self.not_implemented("this template string", q.span);
-                                return None;
-                            }
-                        }
+                        let r = q
+                            .value
+                            .raw
+                            .as_str()
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n");
+                        let c = q
+                            .value
+                            .cooked
+                            .and_then(|c| c.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| r.clone());
+                        cooked.push(Expr {
+                            kind: ExprKind::Str(c),
+                            span: self.span(q.span),
+                        });
+                        raw.push(Expr {
+                            kind: ExprKind::Str(r),
+                            span: self.span(q.span),
+                        });
                     }
-                    let mut args = vec![Expr {
-                        kind: ExprKind::Array(strings),
-                        span: self.span(t.quasi.span),
-                    }];
+                    let qspan = self.span(t.quasi.span);
+                    let tsa = Expr {
+                        kind: ExprKind::New {
+                            class: Ident {
+                                name: "TemplateStringsArray".into(),
+                                span: qspan,
+                            },
+                            type_args: Vec::new(),
+                            args: vec![
+                                Expr {
+                                    kind: ExprKind::Array(cooked),
+                                    span: qspan,
+                                },
+                                Expr {
+                                    kind: ExprKind::Array(raw),
+                                    span: qspan,
+                                },
+                            ],
+                        },
+                        span: qspan,
+                    };
+                    let mut args = vec![tsa];
                     args.extend(exprs);
                     ExprKind::Call {
                         optional: false,
                         callee: self.boxed(&t.tag)?,
-                        type_args: Vec::new(),
+                        type_args,
                         args,
                     }
                 }
@@ -3615,64 +3772,131 @@ impl Lowerer {
                 ExprKind::Array(items)
             }
             o::Expression::ObjectExpression(a) => {
-                let mut props = Vec::new();
-                for p in &a.properties {
-                    match p {
-                        o::ObjectPropertyKind::ObjectProperty(p) => {
-                            let name = self.property_key(&p.key)?;
-                            let value = self.expr(&p.value)?;
-                            props.push((name, value));
-                        }
-                        // `m(x) { ... }`: a property holding a function.
-                        o::ObjectPropertyKind::MethodProperty(m) => {
-                            let f = &m.value;
-                            if f.type_parameters.is_some() {
-                                self.not_implemented("generic methods in object literals", m.span);
-                                return None;
-                            }
-                            // Accessors are recorded as `get#x` / `set#x`.
-                            let mut name = self.property_key(&m.key)?;
-                            match m.kind {
-                                o::ObjectMethodKind::Get => {
-                                    name.name = format!("get#{}", name.name)
+                let has_computed = a.properties.iter().any(|p| match p {
+                    o::ObjectPropertyKind::ObjectProperty(p) => {
+                        self.static_property_key(&p.key).is_none()
+                    }
+                    _ => false,
+                });
+                if has_computed {
+                    let mut entries = Vec::new();
+                    for p in &a.properties {
+                        match p {
+                            o::ObjectPropertyKind::ObjectProperty(p) => {
+                                let value = self.expr(&p.value)?;
+                                if self.static_property_key(&p.key).is_none() {
+                                    let Some(ke) = p.key.as_expression() else {
+                                        self.not_implemented("this computed property key", p.key.span());
+                                        return None;
+                                    };
+                                    entries.push(ObjEntry::Computed(self.expr(ke)?, value));
+                                } else {
+                                    let name = self.property_key(&p.key)?;
+                                    entries.push(ObjEntry::Named(name, value));
                                 }
-                                o::ObjectMethodKind::Set => {
-                                    name.name = format!("set#{}", name.name)
+                            }
+                            o::ObjectPropertyKind::MethodProperty(m) => {
+                                let f = &m.value;
+                                if f.type_parameters.is_some() {
+                                    self.not_implemented("generic methods in object literals", m.span);
+                                    return None;
                                 }
-                                o::ObjectMethodKind::Method => {}
-                            }
-                            let params = self.params(&f.params)?;
-                            let mut ret = match &f.return_type {
-                                Some(t) => Some(self.type_expr(&t.type_annotation)?),
-                                None => None,
-                            };
-                            if (f.r#async || f.generator) && ret.is_some() {
-                                ret = self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
-                            }
-                            let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
-                            let lambda = Expr {
-                                kind: ExprKind::Lambda(Box::new(Lambda {
-                                    name: None,
-                                    params,
-                                    ret,
-                                    body,
-                                    is_arrow: false,
-                                    is_async: f.r#async,
-                                    is_generator: f.generator,
+                                let mut name = self.property_key(&m.key)?;
+                                match m.kind {
+                                    o::ObjectMethodKind::Get => name.name = format!("get#{}", name.name),
+                                    o::ObjectMethodKind::Set => name.name = format!("set#{}", name.name),
+                                    o::ObjectMethodKind::Method => {}
+                                }
+                                let params = self.params(&f.params)?;
+                                let mut ret = match &f.return_type {
+                                    Some(t) => Some(self.type_expr(&t.type_annotation)?),
+                                    None => None,
+                                };
+                                if (f.r#async || f.generator) && ret.is_some() {
+                                    ret = self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
+                                }
+                                let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
+                                let lambda = Expr {
+                                    kind: ExprKind::Lambda(Box::new(Lambda {
+                                        name: None,
+                                        params,
+                                        ret,
+                                        body,
+                                        is_arrow: false,
+                                        is_async: f.r#async,
+                                        is_generator: f.generator,
+                                        span: self.span(m.span),
+                                    })),
                                     span: self.span(m.span),
-                                })),
-                                span: self.span(m.span),
-                            };
-                            props.push((name, lambda));
-                        }
-                        // `...value`: recorded under the name `...`.
-                        o::ObjectPropertyKind::SpreadProperty(s) => {
-                            let value = self.expr(&s.argument)?;
-                            props.push((self.ident("...", s.span), value));
+                                };
+                                entries.push(ObjEntry::Named(name, lambda));
+                            }
+                            o::ObjectPropertyKind::SpreadProperty(s) => {
+                                entries.push(ObjEntry::Spread(self.expr(&s.argument)?));
+                            }
                         }
                     }
+                    ExprKind::ObjectComputed(entries)
+                } else {
+                    let mut props = Vec::new();
+                    for p in &a.properties {
+                        match p {
+                            o::ObjectPropertyKind::ObjectProperty(p) => {
+                                let name = self.property_key(&p.key)?;
+                                let value = self.expr(&p.value)?;
+                                props.push((name, value));
+                            }
+                            // `m(x) { ... }`: a property holding a function.
+                            o::ObjectPropertyKind::MethodProperty(m) => {
+                                let f = &m.value;
+                                if f.type_parameters.is_some() {
+                                    self.not_implemented("generic methods in object literals", m.span);
+                                    return None;
+                                }
+                                // Accessors are recorded as `get#x` / `set#x`.
+                                let mut name = self.property_key(&m.key)?;
+                                match m.kind {
+                                    o::ObjectMethodKind::Get => {
+                                        name.name = format!("get#{}", name.name)
+                                    }
+                                    o::ObjectMethodKind::Set => {
+                                        name.name = format!("set#{}", name.name)
+                                    }
+                                    o::ObjectMethodKind::Method => {}
+                                }
+                                let params = self.params(&f.params)?;
+                                let mut ret = match &f.return_type {
+                                    Some(t) => Some(self.type_expr(&t.type_annotation)?),
+                                    None => None,
+                                };
+                                if (f.r#async || f.generator) && ret.is_some() {
+                                    ret = self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
+                                }
+                                let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
+                                let lambda = Expr {
+                                    kind: ExprKind::Lambda(Box::new(Lambda {
+                                        name: None,
+                                        params,
+                                        ret,
+                                        body,
+                                        is_arrow: false,
+                                        is_async: f.r#async,
+                                        is_generator: f.generator,
+                                        span: self.span(m.span),
+                                    })),
+                                    span: self.span(m.span),
+                                };
+                                props.push((name, lambda));
+                            }
+                            // `...value`: recorded under the name `...`.
+                            o::ObjectPropertyKind::SpreadProperty(s) => {
+                                let value = self.expr(&s.argument)?;
+                                props.push((self.ident("...", s.span), value));
+                            }
+                        }
+                    }
+                    ExprKind::Object(props)
                 }
-                ExprKind::Object(props)
             }
             o::Expression::BigIntLiteral(b) => ExprKind::BigInt(b.value.to_string()),
             // `/p/f` is `new RegExp("p", "f")` (a new object each time, as in
@@ -3871,12 +4095,8 @@ impl Lowerer {
         })
     }
 
-    /// `obj.#name`
+    /// `obj.#name` (including optional chaining `obj?.#name`).
     fn private_member(&mut self, m: &o::PrivateFieldExpression<'_>) -> Option<Expr> {
-        if m.optional {
-            self.not_implemented("optional chaining", m.span);
-            return None;
-        }
         Some(Expr {
             kind: ExprKind::Member {
                 object: self.boxed(&m.object)?,

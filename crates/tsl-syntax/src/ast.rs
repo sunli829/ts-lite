@@ -619,6 +619,14 @@ pub struct Expr {
     pub span: Span,
 }
 
+/// An entry in an object literal that contains computed property keys.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObjEntry {
+    Named(Ident, Expr),
+    Computed(Expr, Expr),
+    Spread(Expr),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnaryOp {
     Neg,
@@ -862,6 +870,8 @@ pub enum ExprKind {
     Array(Vec<Expr>),
     /// `{ a: 1, b }`
     Object(Vec<(Ident, Expr)>),
+    /// `{ [keyExpr]: val, a: 1, ...other }` (object literal with computed keys)
+    ObjectComputed(Vec<ObjEntry>),
     This,
     /// `super`, as the callee of `super(...)` or the object of
     /// `super.method(...)`.

@@ -422,3 +422,24 @@ class __Array {
     return out;
   }
 }
+
+class TemplateStringsArray {
+  constructor(readonly __cooked: string[], readonly raw: string[]) {}
+  get length(): i32 {
+    return this.__cooked.length;
+  }
+  join(sep?: string): string {
+    return sep === undefined ? this.__cooked.join() : this.__cooked.join(sep);
+  }
+  slice(start?: number, end?: number): string[] {
+    if (start === undefined) return this.__cooked.slice();
+    if (end === undefined) return this.__cooked.slice(start);
+    return this.__cooked.slice(start, end);
+  }
+  map<U>(fn: (s: string, i: i32) => U): U[] {
+    return this.__cooked.map(fn);
+  }
+  at(i: i32): string | undefined {
+    return this.__cooked.at(i);
+  }
+}

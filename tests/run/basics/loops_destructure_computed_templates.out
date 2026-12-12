@@ -1,0 +1,13 @@
+forof:60:30
+forof-dest:x1;y2;y2
+forin:a,b:b
+tuprest:first|10:true:end
+tupempty:first:end:0
+tupassign:updated:15
+dictrest:1:3:b,d:2:4
+dictspread:1:20:5
+computed:150:150:gold:99
+dyndict:77:1
+cooked=3|raw=a\nb|tail=c\td|val=42
+hi | bye:7
+privopt:21:42|undefined:undefined

@@ -339,6 +339,17 @@ impl Walker {
             }
             E::Array(items) => items.iter().for_each(|x| self.expr(x)),
             E::Object(props) => props.iter().for_each(|(_, x)| self.expr(x)),
+            E::ObjectComputed(entries) => {
+                for entry in entries {
+                    match entry {
+                        ast::ObjEntry::Named(_, v) | ast::ObjEntry::Spread(v) => self.expr(v),
+                        ast::ObjEntry::Computed(k, v) => {
+                            self.expr(k);
+                            self.expr(v);
+                        }
+                    }
+                }
+            }
             E::New { class, args, .. } => {
                 if self.depth > 0 {
                     let head = class.name.split('.').next().unwrap_or(&class.name);

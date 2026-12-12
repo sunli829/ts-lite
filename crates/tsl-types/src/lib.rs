@@ -432,6 +432,8 @@ struct Checker<'a> {
     /// Literal values of properties declared with literal types, by
     /// object type and property (see `typeops`).
     discriminants: HashMap<(Ty, String), Vec<hir::Const>>,
+    /// Compile-time constant values of `const` globals (for computed property keys).
+    const_globals: HashMap<GlobalId, hir::Const>,
     /// The keys being mapped over in mapped types: parameter, key.
     mapped_keys: Vec<(String, String)>,
     /// Imports and export lists / re-exports of TS files, linked once the
@@ -538,6 +540,8 @@ struct FnCtx {
     local_predicates: HashMap<LocalId, ResolvedPredicate>,
     /// Overload signatures of nested function declarations.
     local_overloads: HashMap<LocalId, Vec<overload::Overload>>,
+    /// Compile-time constant values of `const` locals (for computed property keys).
+    const_locals: HashMap<LocalId, hir::Const>,
 }
 
 impl FnCtx {
@@ -572,6 +576,7 @@ impl FnCtx {
             ret_widened: false,
             local_predicates: HashMap::new(),
             local_overloads: HashMap::new(),
+            const_locals: HashMap::new(),
         }
     }
 
@@ -627,6 +632,7 @@ impl<'a> Checker<'a> {
             local_types: Vec::new(),
             class_captures: HashMap::new(),
             discriminants: HashMap::new(),
+            const_globals: HashMap::new(),
             mapped_keys: Vec::new(),
             ts_imports: Vec::new(),
             ts_exports: Vec::new(),
@@ -826,8 +832,6 @@ impl<'a> Checker<'a> {
                     _ => unreachable!(),
                 }
             }
-            // The strings of a tagged template (without `raw`).
-            "TemplateStringsArray" => Ty::array(Ty::Str),
             // Regular expression matches (C6b): arrays of
             // `string | undefined` with `index` / `input` / `groups`.
             "RegExpMatchArray" => Ty::match_array(false),
@@ -1186,6 +1190,27 @@ impl<'a> Checker<'a> {
                             names.insert(p.to_string());
                         }
                         scan_expr(v, names);
+                    }
+                }
+                E::ObjectComputed(entries) => {
+                    for entry in entries {
+                        match entry {
+                            ast::ObjEntry::Named(k, v) => {
+                                if let Some(p) = k
+                                    .name
+                                    .strip_prefix("get#")
+                                    .or_else(|| k.name.strip_prefix("set#"))
+                                {
+                                    names.insert(p.to_string());
+                                }
+                                scan_expr(v, names);
+                            }
+                            ast::ObjEntry::Computed(k, v) => {
+                                scan_expr(k, names);
+                                scan_expr(v, names);
+                            }
+                            ast::ObjEntry::Spread(v) => scan_expr(v, names),
+                        }
                     }
                 }
                 E::Array(xs) | E::Comma(xs) | E::Template { exprs: xs, .. } => {
@@ -2103,8 +2128,21 @@ impl<'a> Checker<'a> {
         let ast::Item::Stmt(stmt) = item else {
             return;
         };
-        if let ast::StmtKind::Let { name, ty, init, .. } = &stmt.kind {
+        if let ast::StmtKind::Let {
+            kind,
+            name,
+            ty,
+            init,
+        } = &stmt.kind
+        {
             let id = self.let_globals[&index];
+            if *kind == ast::LetKind::Const {
+                if let Some(init_e) = init {
+                    if let Some(c) = self.const_of(ctx, init_e) {
+                        self.const_globals.insert(id, c);
+                    }
+                }
+            }
             let mut declared = self.globals[id.0 as usize].ty;
             let evolving = evolve::evolving_decl(stmt).filter(|_| declared.is_none());
             if let Some(at) = evolving {
@@ -2956,6 +2994,9 @@ impl<'a> Checker<'a> {
                     }
                 }
                 if *kind == ast::LetKind::Const {
+                    if let Some(c) = self.const_of(ctx, init) {
+                        ctx.const_locals.insert(local, c);
+                    }
                     if let ast::ExprKind::Lambda(lam) = &init.kind {
                         if let Some(pred) = self.resolve_predicate(&lam.params, lam.ret.as_ref()) {
                             ctx.local_predicates.insert(local, pred);
@@ -3411,6 +3452,7 @@ impl<'a> Checker<'a> {
                     return;
                 }
                 let it = self.check_expr(ctx, iterable, None);
+                let it = self.template_strings_as_array(it);
                 let it = self.tuple_as_array(ctx, it);
                 // A class with `[Symbol.iterator]()`: iterate over what it
                 // returns.

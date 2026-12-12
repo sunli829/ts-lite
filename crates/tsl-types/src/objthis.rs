@@ -204,6 +204,13 @@ fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
         E::Cond { cond, then, else_ } => vec![cond, then, else_],
         E::Index { object, index, .. } => vec![object, index],
         E::Object(props) => props.iter_mut().map(|(_, v)| v).collect(),
+        E::ObjectComputed(entries) => entries
+            .iter_mut()
+            .flat_map(|en| match en {
+                ast::ObjEntry::Named(_, v) | ast::ObjEntry::Spread(v) => vec![v],
+                ast::ObjEntry::Computed(k, v) => vec![k, v],
+            })
+            .collect(),
         E::New { args, .. } => args.iter_mut().collect(),
         _ => Vec::new(),
     }

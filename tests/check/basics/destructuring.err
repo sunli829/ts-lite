@@ -4,12 +4,6 @@ error[TSL2001]: a value of type `number` cannot be destructured as an array
 1 | const [a, b] = 5;
   |       ^^^^^^
 
-error[TSL0900]: the rest of a `Record<string, i32>` value cannot be taken
- --> destructuring.ts:3:7
-  |
-3 | const { ...rest } = d;
-  |       ^^^^^^^^^^^
-
 error[TSL2001]: a value of type `i32` cannot be spread into an array
  --> destructuring.ts:5:14
   |

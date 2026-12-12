@@ -209,10 +209,10 @@ impl Checker<'_> {
                 // A tuple: its elements are fields; apply `el.default` when the
                 // element may be `undefined` (e.g. optional tuple elements).
                 if let Some(tys) = crate::typeops::tuple_elems(src_ty) {
-                    if rest.is_some() || elems.len() > tys.len() {
+                    if elems.len() > tys.len() {
                         self.error(
                             codes::NOT_IMPLEMENTED,
-                            "this tuple pattern is not supported (rest elements, or more elements than the tuple has)",
+                            "tuple pattern has more elements than the tuple",
                             span,
                         );
                         return;
@@ -229,6 +229,25 @@ impl Checker<'_> {
                             None => item,
                         };
                         self.destructure_part(ctx, mode, &el.pattern, &value, out);
+                    }
+                    if let Some(rest) = rest {
+                        let tail_start = elems.len();
+                        let tail_expr = if tail_start == tys.len() {
+                            e(
+                                ast::ExprKind::ConstAssert(Box::new(e(
+                                    ast::ExprKind::Array(Vec::new()),
+                                    span,
+                                ))),
+                                span,
+                            )
+                        } else {
+                            let props: Vec<(ast::Ident, ast::Expr)> = (tail_start..tys.len())
+                                .enumerate()
+                                .map(|(j, i)| (ident(&j.to_string(), span), index(src, number(i, span), span)))
+                                .collect();
+                            e(ast::ExprKind::Object(props), span)
+                        };
+                        self.destructure_part(ctx, mode, rest, &tail_expr, out);
                     }
                     return;
                 }
@@ -344,6 +363,82 @@ impl Checker<'_> {
                     self.destructure_part(ctx, mode, &el.pattern, &value, out);
                 }
                 if let Some(rest) = rest {
+                    if let Some(val_ty) = src_ty.dict_value() {
+                        // `const { a, ...rest } = dict`: copy all remaining keys
+                        // into a fresh dictionary.
+                        self.temps += 1;
+                        let rname = format!("#drest{}", self.temps);
+                        let dict_ty = Ty::dict(val_ty);
+                        let local = ctx.add_local(&rname, dict_ty);
+                        ctx.scopes.last_mut().expect("scope").insert(
+                            rname.clone(),
+                            Binding::Local {
+                                id: local,
+                                mutable: false,
+                            },
+                        );
+                        out.push(hir::Stmt::Let {
+                            local,
+                            init: hir::Expr {
+                                kind: ExprKind::DictNew(Vec::new()),
+                                ty: dict_ty,
+                                span,
+                            },
+                        });
+                        let kname = format!("#dk{}", self.temps);
+                        let raw_val = index(src, name_expr(&kname, span), span);
+                        let copied_val = if val_ty.is_nullable() {
+                            raw_val
+                        } else {
+                            e(ast::ExprKind::NonNull(Box::new(raw_val)), span)
+                        };
+                        let assign = stmt(
+                            ast::StmtKind::Expr(e(
+                                ast::ExprKind::Assign {
+                                    op: None,
+                                    target: Box::new(index(
+                                        &name_expr(&rname, span),
+                                        name_expr(&kname, span),
+                                        span,
+                                    )),
+                                    value: Box::new(copied_val),
+                                },
+                                span,
+                            )),
+                            span,
+                        );
+                        let mut loop_body = assign;
+                        for (k, _) in props {
+                            let ne = e(
+                                ast::ExprKind::Binary {
+                                    op: ast::BinaryOp::Ne,
+                                    lhs: Box::new(name_expr(&kname, span)),
+                                    rhs: Box::new(e(ast::ExprKind::Str(k.name.clone()), span)),
+                                },
+                                span,
+                            );
+                            loop_body = stmt(
+                                ast::StmtKind::If {
+                                    cond: ne,
+                                    then: Box::new(loop_body),
+                                    else_: None,
+                                },
+                                span,
+                            );
+                        }
+                        let loop_stmt = stmt(
+                            ast::StmtKind::ForIn {
+                                kind: ast::LetKind::Const,
+                                name: ident(&kname, span),
+                                object: src.clone(),
+                                body: Box::new(loop_body),
+                            },
+                            span,
+                        );
+                        self.check_stmt(ctx, &loop_stmt, out);
+                        self.destructure_part(ctx, mode, rest, &name_expr(&rname, span), out);
+                        return;
+                    }
                     let Some(fields) = self.static_fields(src_ty) else {
                         self.error(
                             codes::NOT_IMPLEMENTED,
@@ -560,6 +655,200 @@ impl Checker<'_> {
                 }),
             },
             ty: array_ty,
+            span,
+        }
+    }
+
+    /// Builds a `Record<string, V>` dictionary from object entries that
+    /// include a spread of a dictionary or dynamic computed keys.
+    pub(crate) fn build_dict_literal(
+        &mut self,
+        ctx: &mut FnCtx,
+        entries: &[ast::ObjEntry],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let mut val_ty = expected.and_then(|t| t.non_null().dict_value());
+        let mut stmts = Vec::new();
+        // Pre-evaluate spreads and values to determine common value type when
+        // no `Record<string, V>` expected type is given.
+        enum EvalEntry {
+            SpreadDict(ast::Expr),
+            SpreadStatic(ast::Expr, Vec<String>),
+            Named(String, hir::Expr, Span),
+            Computed(hir::Expr, hir::Expr, Span),
+        }
+        let mut evals = Vec::with_capacity(entries.len());
+        for en in entries {
+            match en {
+                ast::ObjEntry::Spread(v) => {
+                    let (src, ty) = self.pattern_temp(ctx, v, None, &mut stmts);
+                    if let Some(dv) = ty.dict_value() {
+                        val_ty = Some(match val_ty {
+                            Some(cur) => crate::typeops::common_type(cur, dv),
+                            None => dv,
+                        });
+                        evals.push(EvalEntry::SpreadDict(src));
+                    } else if let Some(fields) = self.static_fields(ty) {
+                        if let Some(fmap) = self.fields_of(ty) {
+                            for (_, ft) in fmap {
+                                val_ty = Some(match val_ty {
+                                    Some(cur) => crate::typeops::common_type(cur, ft),
+                                    None => ft,
+                                });
+                            }
+                        }
+                        evals.push(EvalEntry::SpreadStatic(src, fields));
+                    } else if ty != Ty::Error {
+                        self.error(
+                            codes::NOT_IMPLEMENTED,
+                            format!("spreading a value of type `{ty}` is not implemented yet"),
+                            v.span,
+                        );
+                        return crate::expr::error_expr(span);
+                    }
+                }
+                ast::ObjEntry::Named(k, v) => {
+                    let e = self.check_expr(ctx, v, val_ty);
+                    if e.ty != Ty::Error {
+                        val_ty = Some(match val_ty {
+                            Some(cur) => crate::typeops::common_type(cur, e.ty),
+                            None => e.ty,
+                        });
+                    }
+                    evals.push(EvalEntry::Named(k.name.clone(), e, k.span));
+                }
+                ast::ObjEntry::Computed(k, v) => {
+                    let ke = self.check_expr_coerce(ctx, k, Ty::Str);
+                    let ve = self.check_expr(ctx, v, val_ty);
+                    if ve.ty != Ty::Error {
+                        val_ty = Some(match val_ty {
+                            Some(cur) => crate::typeops::common_type(cur, ve.ty),
+                            None => ve.ty,
+                        });
+                    }
+                    evals.push(EvalEntry::Computed(ke, ve, v.span));
+                }
+            }
+        }
+        let Some(vty) = val_ty.filter(|t| *t != Ty::Error) else {
+            return crate::expr::error_expr(span);
+        };
+        let dict_ty = Ty::dict(vty);
+        self.temps += 1;
+        let dname = format!("#dict{}", self.temps);
+        let local = ctx.add_local(&dname, dict_ty);
+        ctx.scopes.last_mut().expect("scope").insert(
+            dname.clone(),
+            Binding::Local {
+                id: local,
+                mutable: false,
+            },
+        );
+        stmts.push(hir::Stmt::Let {
+            local,
+            init: hir::Expr {
+                kind: ExprKind::DictNew(Vec::new()),
+                ty: dict_ty,
+                span,
+            },
+        });
+        let dref = || hir::Expr {
+            kind: ExprKind::Load(hir::Place::Local(local)),
+            ty: dict_ty,
+            span,
+        };
+        for ev in evals {
+            match ev {
+                EvalEntry::SpreadDict(src) => {
+                    self.temps += 1;
+                    let kname = format!("#dk{}", self.temps);
+                    let raw_val = index(&src, name_expr(&kname, span), span);
+                    let copied_val = if vty.is_nullable() {
+                        raw_val
+                    } else {
+                        e(ast::ExprKind::NonNull(Box::new(raw_val)), span)
+                    };
+                    let assign = stmt(
+                        ast::StmtKind::Expr(e(
+                            ast::ExprKind::Assign {
+                                op: None,
+                                target: Box::new(index(
+                                    &name_expr(&dname, span),
+                                    name_expr(&kname, span),
+                                    span,
+                                )),
+                                value: Box::new(copied_val),
+                            },
+                            span,
+                        )),
+                        span,
+                    );
+                    let loop_stmt = stmt(
+                        ast::StmtKind::ForIn {
+                            kind: ast::LetKind::Const,
+                            name: ident(&kname, span),
+                            object: src,
+                            body: Box::new(assign),
+                        },
+                        span,
+                    );
+                    self.check_stmt(ctx, &loop_stmt, &mut stmts);
+                }
+                EvalEntry::SpreadStatic(src, fields) => {
+                    for f in fields {
+                        let fv = self.check_expr_coerce(ctx, &member(&src, &f, span), vty);
+                        stmts.push(hir::Stmt::Expr(hir::Expr {
+                            kind: ExprKind::DictSet {
+                                dict: Box::new(dref()),
+                                key: Box::new(hir::Expr {
+                                    kind: ExprKind::Const(hir::Const::Str(f)),
+                                    ty: Ty::Str,
+                                    span,
+                                }),
+                                value: Box::new(fv),
+                            },
+                            ty: vty,
+                            span,
+                        }));
+                    }
+                }
+                EvalEntry::Named(k, ve, sp) => {
+                    let ve = self.coerce(ve, vty);
+                    stmts.push(hir::Stmt::Expr(hir::Expr {
+                        kind: ExprKind::DictSet {
+                            dict: Box::new(dref()),
+                            key: Box::new(hir::Expr {
+                                kind: ExprKind::Const(hir::Const::Str(k)),
+                                ty: Ty::Str,
+                                span: sp,
+                            }),
+                            value: Box::new(ve),
+                        },
+                        ty: vty,
+                        span: sp,
+                    }));
+                }
+                EvalEntry::Computed(ke, ve, sp) => {
+                    let ve = self.coerce(ve, vty);
+                    stmts.push(hir::Stmt::Expr(hir::Expr {
+                        kind: ExprKind::DictSet {
+                            dict: Box::new(dref()),
+                            key: Box::new(ke),
+                            value: Box::new(ve),
+                        },
+                        ty: vty,
+                        span: sp,
+                    }));
+                }
+            }
+        }
+        hir::Expr {
+            kind: ExprKind::Seq {
+                stmts,
+                value: Box::new(dref()),
+            },
+            ty: dict_ty,
             span,
         }
     }

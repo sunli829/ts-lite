@@ -22,7 +22,7 @@ error[TSL2010]: type `[number, string]` has no property `2`
 13 | const bad = t[2];
    |               ^
 
-error[TSL0900]: this tuple pattern is not supported (rest elements, or more elements than the tuple has)
+error[TSL0900]: tuple pattern has more elements than the tuple
   --> type_ops.ts:14:7
    |
 14 | const [p, q, r] = t;

@@ -783,6 +783,17 @@ impl Checker<'_> {
             ast::ExprKind::Str(s) => Some(hir::Const::Str(s.clone())),
             ast::ExprKind::Number { value, .. } => Some(hir::Const::F64(*value)),
             ast::ExprKind::Bool(b) => Some(hir::Const::Bool(*b)),
+            ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
+                Binding::Local {
+                    id: l,
+                    mutable: false,
+                } => ctx.const_locals.get(&l).cloned(),
+                Binding::Global {
+                    id: g,
+                    mutable: false,
+                } => self.const_globals.get(&g).cloned(),
+                _ => None,
+            },
             ast::ExprKind::Member {
                 object,
                 property,
@@ -1312,6 +1323,17 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
             }
             E::Array(items) => items.iter().for_each(|x| expr(x, l, f)),
             E::Object(props) => props.iter().for_each(|(_, x)| expr(x, l, f)),
+            E::ObjectComputed(entries) => {
+                for entry in entries {
+                    match entry {
+                        ast::ObjEntry::Named(_, v) | ast::ObjEntry::Spread(v) => expr(v, l, f),
+                        ast::ObjEntry::Computed(k, v) => {
+                            expr(k, l, f);
+                            expr(v, l, f);
+                        }
+                    }
+                }
+            }
             E::New { args, .. } => args.iter().for_each(|x| expr(x, l, f)),
             E::InstanceOf { expr: x, .. } | E::Spread(x) | E::Instantiation { expr: x, .. } => {
                 expr(x, l, f)

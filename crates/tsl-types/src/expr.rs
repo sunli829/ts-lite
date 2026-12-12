@@ -236,6 +236,11 @@ impl Checker<'_> {
                 span,
             );
         }
+        // `TemplateStringsArray` implicitly coerces to `string[]` (its cooked
+        // strings array) so `function tag(strings: string[], ...)` works.
+        if target == Ty::array(Ty::Str) && self.is_template_strings_array(e.ty) {
+            return self.template_strings_as_array(e);
+        }
         if target.is_dynamic() {
             // Any value becomes `any` / `unknown`; primitives are boxed.
             if e.ty.is_dynamic() || e.ty.is_reference() {
@@ -845,6 +850,29 @@ impl Checker<'_> {
             }
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Object(props) if props.iter().any(|(k, _)| k.name == "...") => {
+                // If expected type is a dictionary or any spread operand is a
+                // dictionary (`Record<string, V>`), build a dictionary literal.
+                let is_dict_target = expected.is_some_and(|t| t.non_null().dict_value().is_some());
+                let has_dict_spread = is_dict_target
+                    || props.iter().any(|(k, v)| {
+                        k.name == "..."
+                            && self
+                                .path_of(ctx, v)
+                                .is_some_and(|(_, t)| t.dict_value().is_some())
+                    });
+                if has_dict_spread {
+                    let entries: Vec<ast::ObjEntry> = props
+                        .iter()
+                        .map(|(k, v)| {
+                            if k.name == "..." {
+                                ast::ObjEntry::Spread(v.clone())
+                            } else {
+                                ast::ObjEntry::Named(k.clone(), v.clone())
+                            }
+                        })
+                        .collect();
+                    return self.build_dict_literal(ctx, &entries, expected, span);
+                }
                 let mut stmts = Vec::new();
                 let Some(plain) = self.expand_object_spread(ctx, props, &mut stmts) else {
                     return error_expr(span);
@@ -859,6 +887,9 @@ impl Checker<'_> {
                     ty,
                     span,
                 )
+            }
+            ast::ExprKind::ObjectComputed(entries) => {
+                self.check_object_computed(ctx, entries, expected, span)
             }
             ast::ExprKind::Object(props) => self.object_literal(ctx, props, expected, span),
             ast::ExprKind::AssignPattern { pattern, value } => {
@@ -1193,6 +1224,121 @@ impl Checker<'_> {
         }
     }
 
+    pub(crate) fn is_template_strings_array(&self, ty: Ty) -> bool {
+        self.class_index(ty)
+            .is_some_and(|c| self.classes[c].name == "TemplateStringsArray")
+    }
+
+    pub(crate) fn template_strings_as_array(&self, e: hir::Expr) -> hir::Expr {
+        if let Some(c) = self.class_index(e.ty) {
+            if self.classes[c].name == "TemplateStringsArray" {
+                if let Some((fi, _)) = self.classes[c].field("__cooked") {
+                    let span = e.span;
+                    return mk(
+                        ExprKind::Load(Place::Field {
+                            object: Box::new(e),
+                            class: hir::ClassId(c as u32),
+                            field: fi as u32,
+                        }),
+                        Ty::array(Ty::Str),
+                        span,
+                    );
+                }
+            }
+        }
+        e
+    }
+
+    /// Resolves a computed property key expression to a compile-time property
+    /// name when possible: `const` string/number, enum member, or `const`
+    /// `symbol` variable (`@@symL#id` / `@@symG#id`).
+    pub(crate) fn static_prop_key(&mut self, ctx: &mut FnCtx, key: &ast::Expr) -> Option<String> {
+        if let Some(c) = self.const_of(ctx, key) {
+            return match c {
+                Const::Str(s) => Some(s),
+                Const::F64(n) if n.fract() == 0.0 && n.abs() < 1e21 => Some((n as i64).to_string()),
+                _ => None,
+            };
+        }
+        if let ast::ExprKind::Ident(id) = &key.kind {
+            let sym_ty = self
+                .module_scope
+                .get("__symbol")
+                .and_then(|b| match *b {
+                    Binding::Class(c) => Some(self.classes[c].ty),
+                    _ => None,
+                });
+            if let Some(sty) = sym_ty {
+                match self.resolve_name(ctx, &id.name) {
+                    Some(Binding::Local {
+                        id: l,
+                        mutable: false,
+                    }) if ctx.locals[l.0 as usize].ty == sty => {
+                        return Some(format!("@@symL#{}", l.0));
+                    }
+                    Some(Binding::Global {
+                        id: g,
+                        mutable: false,
+                    }) if self.globals[g.0 as usize].ty == Some(sty) => {
+                        return Some(format!("@@symG#{}", g.0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        None
+    }
+
+    fn check_object_computed(
+        &mut self,
+        ctx: &mut FnCtx,
+        entries: &[ast::ObjEntry],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let is_dict_target = expected.is_some_and(|t| t.non_null().dict_value().is_some());
+        if !is_dict_target {
+            let mut plain: Vec<(ast::Ident, ast::Expr)> = Vec::new();
+            let mut all_static = true;
+            for en in entries {
+                match en {
+                    ast::ObjEntry::Named(k, v) => plain.push((k.clone(), v.clone())),
+                    ast::ObjEntry::Spread(v) => {
+                        if self
+                            .path_of(ctx, v)
+                            .is_some_and(|(_, t)| t.dict_value().is_some())
+                        {
+                            all_static = false;
+                            break;
+                        }
+                        plain.push((
+                            ast::Ident {
+                                name: "...".into(),
+                                span: v.span,
+                            },
+                            v.clone(),
+                        ));
+                    }
+                    ast::ObjEntry::Computed(k, v) => match self.static_prop_key(ctx, k) {
+                        Some(name) => plain.push((ast::Ident { name, span: k.span }, v.clone())),
+                        None => {
+                            all_static = false;
+                            break;
+                        }
+                    },
+                }
+            }
+            if all_static {
+                let expr = ast::Expr {
+                    kind: ast::ExprKind::Object(plain),
+                    span,
+                };
+                return self.check_expr(ctx, &expr, expected);
+            }
+        }
+        self.build_dict_literal(ctx, entries, expected, span)
+    }
+
     pub(crate) fn index_access(
         &mut self,
         ctx: &mut FnCtx,
@@ -1201,6 +1347,20 @@ impl Checker<'_> {
         object_span: Span,
         span: Span,
     ) -> hir::Expr {
+        if self.is_template_strings_array(obj.ty) {
+            let arr = self.template_strings_as_array(obj);
+            return self.index_access(ctx, arr, index, object_span, span);
+        }
+        // `o[KEY]`, `o[E.A]`, `o[SYM]` on a static object / class / interface.
+        if obj.ty.is_structural() || self.class_index(obj.ty).is_some() {
+            if let Some(name) = self.static_prop_key(ctx, index) {
+                let prop = ast::Ident {
+                    name,
+                    span: index.span,
+                };
+                return self.member_access(ctx, obj, &prop, span);
+            }
+        }
         // `t[0]` on a tuple, or `o[1]` on an object / class / interface with a
         // numeric property name.
         if let ast::ExprKind::Number {
@@ -2503,7 +2663,33 @@ impl Checker<'_> {
             return None;
         }
         if let ast::ExprKind::Index { object, index, .. } = &target.kind {
+            // Tuple index assignment `t[0] = v` and static/enum/symbol computed
+            // key assignment `o[KEY] = v` / `o[SYM] = v`.
+            if let Some(prop_name) = self.static_prop_key(ctx, index) {
+                if let Some((_, obj_ty)) = self.path_of(ctx, object) {
+                    if obj_ty.is_structural() || self.class_index(obj_ty).is_some() {
+                        let prop = ast::Ident {
+                            name: prop_name,
+                            span: index.span,
+                        };
+                        let place = self.member_place(ctx, object, &prop, target.span);
+                        self.forget_field(ctx, &prop.name);
+                        return place;
+                    }
+                }
+            }
             let obj = self.check_expr(ctx, object, None);
+            if obj.ty.is_structural() || self.class_index(obj.ty).is_some() {
+                if let Some(prop_name) = self.static_prop_key(ctx, index) {
+                    let prop = ast::Ident {
+                        name: prop_name,
+                        span: index.span,
+                    };
+                    let place = self.member_place(ctx, object, &prop, target.span);
+                    self.forget_field(ctx, &prop.name);
+                    return place;
+                }
+            }
             let idx = self.check_index(ctx, index);
             return match obj.ty {
                 Ty::Error => None,
