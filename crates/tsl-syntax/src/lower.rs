@@ -1116,6 +1116,46 @@ impl Lowerer {
                         return None;
                     };
                     let ty = self.type_expr(&t.type_annotation)?;
+                    // `f: <T>(x: T) => T` inside an interface or object type is
+                    // lowered to a generic method signature so monomorphized
+                    // interface dispatch handles it natively.
+                    if !p.optional {
+                        if let TypeExpr::Func {
+                            type_params,
+                            params,
+                            rest,
+                            ret,
+                            span: fspan,
+                        } = &ty
+                        {
+                            if !type_params.is_empty() {
+                                let m_params: Vec<Param> = params
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, pt)| Param {
+                                        name: Ident {
+                                            name: format!("p{i}"),
+                                            span: pt.span(),
+                                        },
+                                        ty: Some(pt.clone()),
+                                        optional: false,
+                                        default: None,
+                                        rest: *rest && i + 1 == params.len(),
+                                        pattern: None,
+                                        span: pt.span(),
+                                    })
+                                    .collect();
+                                out.push(MemberSig::Method {
+                                    name,
+                                    type_params: type_params.clone(),
+                                    params: m_params,
+                                    ret: (**ret).clone(),
+                                });
+                                let _ = fspan;
+                                continue;
+                            }
+                        }
+                    }
                     out.push(MemberSig::Property {
                         name,
                         ty,
@@ -1202,6 +1242,7 @@ impl Lowerer {
                         out.push(MemberSig::Property {
                             name,
                             ty: TypeExpr::Func {
+                                type_params: Vec::new(),
                                 params: types,
                                 rest: false,
                                 ret: Box::new(ret),
@@ -1473,13 +1514,14 @@ impl Lowerer {
         let name = decl.name.clone();
         let qualified = format!("{ns}.{}", name.name);
         decl.name.name = qualified.clone();
-        let uses = free_names(c);
+        let (uses, assigns) = free_names(c);
         decl.captures = uses.clone();
         self.hoisted.push(Item::Class(decl));
         Some(StmtKind::LocalClass {
             name,
             qualified,
             uses,
+            assigns,
         })
     }
 
@@ -2181,10 +2223,19 @@ impl Lowerer {
             o::TSType::TSTypeQuery(q) => {
                 let name = q.expr_name.as_ts_type_name().and_then(dotted_type);
                 match name {
-                    Some(n) if q.type_arguments.is_none() => {
-                        Some(TypeExpr::TypeOf(self.ident(&n, q.span)))
+                    Some(n) => {
+                        let args = self.type_args(q.type_arguments.as_deref())?;
+                        if args.is_empty() {
+                            Some(TypeExpr::TypeOf(self.ident(&n, q.span)))
+                        } else {
+                            Some(TypeExpr::TypeOfGeneric {
+                                name: self.ident(&n, q.span),
+                                args,
+                                span: self.span(q.span),
+                            })
+                        }
                     }
-                    _ => {
+                    None => {
                         self.not_implemented("this `typeof` type", q.span);
                         None
                     }
@@ -2308,10 +2359,8 @@ impl Lowerer {
                 })
             }
             o::TSType::TSFunctionType(f) => {
-                if f.type_parameters.is_some() || f.this_param.is_some() {
-                    self.not_implemented("generic function types", f.span);
-                    return None;
-                }
+                let type_params = self.type_params(f.type_parameters.as_deref())?;
+                // `this: Foo` is compile-time-only and erased from runtime params.
                 let params = self.params(&f.params)?;
                 let rest = params.last().is_some_and(|p| p.rest);
                 let mut tys = Vec::new();
@@ -2344,6 +2393,7 @@ impl Lowerer {
                 }
                 let ret = self.type_expr(&f.return_type.type_annotation)?;
                 Some(TypeExpr::Func {
+                    type_params,
                     params: tys,
                     rest,
                     ret: Box::new(ret),
@@ -3456,8 +3506,8 @@ impl Lowerer {
                 }))
             }
             o::Expression::FunctionExpression(f) => {
-                if f.type_parameters.is_some() || f.this_param.is_some() {
-                    self.not_implemented("generic or `this`-typed function expressions", f.span);
+                if f.type_parameters.is_some() {
+                    self.not_implemented("generic function expressions", f.span);
                     return None;
                 }
                 let params = self.params(&f.params)?;
@@ -3487,11 +3537,25 @@ impl Lowerer {
                 }))
             }
             o::Expression::ClassExpression(c) => {
-                self.not_implemented(
-                    "class expressions other than `const X = class { ... }`",
-                    c.span,
-                );
-                return None;
+                self.local_count += 1;
+                let synth_name = match &c.id {
+                    Some(id) => self.ident(id.name.as_str(), id.span),
+                    None => self.ident(&format!("#class{}", self.local_count), c.span),
+                };
+                let StmtKind::LocalClass {
+                    qualified,
+                    uses,
+                    assigns,
+                    ..
+                } = self.local_class(c, Some(synth_name))?
+                else {
+                    unreachable!()
+                };
+                ExprKind::ClassExpr {
+                    qualified,
+                    uses,
+                    assigns,
+                }
             }
             o::Expression::NullLiteral(_) => ExprKind::Null,
             o::Expression::TSNonNullExpression(n) => ExprKind::NonNull(self.boxed(&n.expression)?),
@@ -3879,17 +3943,24 @@ impl IntoOxcSpan for Span {
     }
 }
 
-/// The names a class refers to and does not declare inside itself.
-fn free_names(c: &o::Class<'_>) -> Vec<String> {
+/// The names a class refers to (and assigns to) and does not declare inside itself.
+fn free_names(c: &o::Class<'_>) -> (Vec<String>, Vec<String>) {
     use oxc_ast_visit::Visit;
     #[derive(Default)]
     struct Names {
         refs: Vec<String>,
+        assigns: Vec<String>,
         bound: std::collections::HashSet<String>,
     }
     impl<'a> Visit<'a> for Names {
         fn visit_identifier_reference(&mut self, it: &o::IdentifierReference<'a>) {
             self.refs.push(it.name.to_string());
+        }
+        fn visit_simple_assignment_target(&mut self, it: &o::SimpleAssignmentTarget<'a>) {
+            if let o::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
+                self.assigns.push(id.name.to_string());
+            }
+            oxc_ast_visit::walk::walk_simple_assignment_target(self, it);
         }
         fn visit_binding_identifier(&mut self, it: &o::BindingIdentifier<'a>) {
             self.bound.insert(it.name.to_string());
@@ -3897,12 +3968,19 @@ fn free_names(c: &o::Class<'_>) -> Vec<String> {
     }
     let mut n = Names::default();
     n.visit_class(c);
-    let mut out: Vec<String> = n
+    let mut uses: Vec<String> = n
         .refs
         .into_iter()
         .filter(|r| !n.bound.contains(r))
         .collect();
-    out.sort();
-    out.dedup();
-    out
+    uses.sort();
+    uses.dedup();
+    let mut assigns: Vec<String> = n
+        .assigns
+        .into_iter()
+        .filter(|r| !n.bound.contains(r))
+        .collect();
+    assigns.sort();
+    assigns.dedup();
+    (uses, assigns)
 }

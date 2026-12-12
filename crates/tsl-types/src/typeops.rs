@@ -504,6 +504,37 @@ impl Checker<'_> {
                     Ty::Error
                 }
             },
+            ast::TypeExpr::TypeOfGeneric { name, args, span } => {
+                let tys: Vec<Ty> = args.iter().map(|a| self.resolve_type(a)).collect();
+                match self.module_get(&name.name) {
+                    Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
+                        match self.instantiate_class(c, tys, *span) {
+                            Some(inst) => self.class_typeof(inst, *span),
+                            None => Ty::Error,
+                        }
+                    }
+                    Some(Binding::Func(f)) if !self.funcs[f.0 as usize].type_params.is_empty() => {
+                        match self.instantiate_fn(f, tys, *span) {
+                            Some(inst) => {
+                                if self.funcs[inst.0 as usize].ret.is_none() {
+                                    self.ensure_checked(inst, Some(*span));
+                                }
+                                let info = &self.funcs[inst.0 as usize];
+                                Ty::func(info.params.clone(), info.ret.unwrap_or(Ty::Error))
+                            }
+                            None => Ty::Error,
+                        }
+                    }
+                    _ => {
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            format!("`typeof {}<...>` requires a generic class or function", name.name),
+                            *span,
+                        );
+                        Ty::Error
+                    }
+                }
+            }
             ast::TypeExpr::Index {
                 object,
                 index,
@@ -1350,7 +1381,7 @@ impl Checker<'_> {
 /// Whether type expression `te` contains `typeof x`.
 pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
     match te {
-        ast::TypeExpr::TypeOf(_) => true,
+        ast::TypeExpr::TypeOf(_) | ast::TypeExpr::TypeOfGeneric { .. } => true,
         ast::TypeExpr::Named(_) | ast::TypeExpr::Literal(..) | ast::TypeExpr::Internal(..) => false,
         ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => has_typeof(e),
         ast::TypeExpr::Generic { args, .. }
@@ -1476,6 +1507,7 @@ fn collect_infer_vars(te: &ast::TypeExpr, out: &mut Vec<(String, Option<ast::Typ
         ast::TypeExpr::Named(_)
         | ast::TypeExpr::Literal(..)
         | ast::TypeExpr::TypeOf(_)
+        | ast::TypeExpr::TypeOfGeneric { .. }
         | ast::TypeExpr::Internal(..) => {}
     }
 }

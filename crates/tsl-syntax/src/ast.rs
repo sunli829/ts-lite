@@ -326,9 +326,10 @@ pub enum TypeExpr {
     Object(Vec<MemberSig>, Span),
     /// `A | B`
     Union(Vec<TypeExpr>, Span),
-    /// `(a: A, b: B) => R` (optional parameters have type `T | undefined`;
-    /// with `rest`, the last parameter is a rest parameter).
+    /// `(a: A, b: B) => R` or `<T>(a: T) => R` (optional parameters have type
+    /// `T | undefined`; with `rest`, the last parameter is a rest parameter).
     Func {
+        type_params: Vec<TypeParam>,
         params: Vec<TypeExpr>,
         rest: bool,
         ret: Box<TypeExpr>,
@@ -355,6 +356,12 @@ pub enum TypeExpr {
     KeyOf(Box<TypeExpr>, Span),
     /// `typeof name` (a dotted name).
     TypeOf(Ident),
+    /// `typeof name<A, B>` (TS 4.7 instantiation type query).
+    TypeOfGeneric {
+        name: Ident,
+        args: Vec<TypeExpr>,
+        span: Span,
+    },
     /// `T[K]`
     Index {
         object: Box<TypeExpr>,
@@ -432,7 +439,8 @@ impl TypeExpr {
         match self {
             TypeExpr::Named(id) => id.span,
             TypeExpr::TypeOf(id) => id.span,
-            TypeExpr::Literal(_, span)
+            TypeExpr::TypeOfGeneric { span, .. }
+            | TypeExpr::Literal(_, span)
             | TypeExpr::Internal(_, span)
             | TypeExpr::Tuple(_, span)
             | TypeExpr::Intersection(_, span)
@@ -552,6 +560,8 @@ pub enum StmtKind {
         qualified: String,
         /// The names the class refers to (see `ClassDecl::captures`).
         uses: Vec<String>,
+        /// Outer names assigned inside the class (boxed in the enclosing fn).
+        assigns: Vec<String>,
     },
     /// A generic function or generic arrow function declared inside a block
     /// or function: hoisted to a module item named `qualified`, visible here
@@ -753,6 +763,12 @@ pub enum ExprKind {
     As {
         expr: Box<Expr>,
         ty: TypeExpr,
+    },
+    /// `class [Name] { ... }` in expression position (returns the class value).
+    ClassExpr {
+        qualified: String,
+        uses: Vec<String>,
+        assigns: Vec<String>,
     },
     /// `expr satisfies T`
     Satisfies {

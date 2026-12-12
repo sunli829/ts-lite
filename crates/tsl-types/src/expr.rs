@@ -666,18 +666,48 @@ impl Checker<'_> {
             }
             ast::ExprKind::Instantiation { expr, type_args } => {
                 if let ast::ExprKind::Ident(id) = &expr.kind {
-                    if let Some(Binding::Func(f)) = self.resolve_name(ctx, &id.name) {
-                        if !self.funcs[f.0 as usize].type_params.is_empty() {
+                    match self.resolve_name(ctx, &id.name) {
+                        Some(Binding::Func(f)) if !self.funcs[f.0 as usize].type_params.is_empty() => {
                             return self.generic_value(f, type_args, expected, span);
                         }
+                        Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
+                            let tys: Vec<Ty> =
+                                type_args.iter().map(|t| self.resolve_type_in(ctx, t)).collect();
+                            return match self.instantiate_class(c, tys, span) {
+                                Some(inst) => self.class_as_value(inst, span),
+                                None => error_expr(span),
+                            };
+                        }
+                        _ => {}
                     }
                 }
                 self.error(
                     codes::TYPE_MISMATCH,
-                    "type arguments can only be given to a generic function here",
+                    "type arguments can only be given to a generic function or class here",
                     span,
                 );
                 error_expr(span)
+            }
+            ast::ExprKind::ClassExpr { qualified, .. } => {
+                let Some(Binding::Class(c)) = self.module_scope.get(qualified).copied() else {
+                    return error_expr(span);
+                };
+                self.bind_class_captures(ctx, c);
+                let stmts = self.stage_class_captures_stmts(ctx, c, span);
+                let val = self.class_as_value(c, span);
+                if stmts.is_empty() {
+                    val
+                } else {
+                    let ty = val.ty;
+                    mk(
+                        ExprKind::Seq {
+                            stmts,
+                            value: Box::new(val),
+                        },
+                        ty,
+                        span,
+                    )
+                }
             }
             ast::ExprKind::Unary { op, expr } => self.unary(ctx, *op, expr, expected, span),
             ast::ExprKind::As { expr, ty } => {
@@ -1371,7 +1401,23 @@ impl Checker<'_> {
                 );
                 error_expr(span)
             }
-            Some(Binding::Class(c)) => self.class_as_value(c, span),
+            Some(Binding::Class(c)) => {
+                let stmts = self.stage_class_captures_stmts(ctx, c, span);
+                let val = self.class_as_value(c, span);
+                if stmts.is_empty() {
+                    val
+                } else {
+                    let ty = val.ty;
+                    mk(
+                        ExprKind::Seq {
+                            stmts,
+                            value: Box::new(val),
+                        },
+                        ty,
+                        span,
+                    )
+                }
+            }
             None if self.captured_by_class(ctx, &id.name, span).is_some() => {
                 let e = self
                     .captured_by_class(ctx, &id.name, span)
@@ -2333,6 +2379,93 @@ impl Checker<'_> {
         if let Some(t) = self.ns_rewrite(ctx, target) {
             return self.update(ctx, &t, increment, prefix, span);
         }
+        if let ast::ExprKind::Ident(id) = &target.kind {
+            if self.resolve_name(ctx, &id.name).is_none() {
+                if let Some((get_f, set_f, elem_ty)) = self.captured_by_class_mut(ctx, &id.name) {
+                    if !elem_ty.is_numeric() && elem_ty != Ty::Error {
+                        self.error(
+                            codes::BAD_OPERANDS,
+                            format!("`++`/`--` needs a numeric variable, found `{elem_ty}`"),
+                            target.span,
+                        );
+                        return error_expr(span);
+                    }
+                    let mut stmts = Vec::new();
+                    let get_call = e(
+                        ast::ExprKind::Call {
+                            optional: false,
+                            callee: Box::new(e(
+                                ast::ExprKind::Member {
+                                    object: Box::new(e(ast::ExprKind::This, span)),
+                                    property: ast::Ident {
+                                        name: get_f,
+                                        span,
+                                    },
+                                    optional: false,
+                                },
+                                span,
+                            )),
+                            type_args: Vec::new(),
+                            args: Vec::new(),
+                        },
+                        span,
+                    );
+                    let cur = self.check_expr(ctx, &get_call, None);
+                    let old_ref = self.bind_temp(ctx, cur, &mut stmts);
+                    let one = e(
+                        ast::ExprKind::Number {
+                            value: 1.0,
+                            is_int: true,
+                        },
+                        span,
+                    );
+                    let next_ast = e(
+                        ast::ExprKind::Binary {
+                            op: if increment {
+                                ast::BinaryOp::Add
+                            } else {
+                                ast::BinaryOp::Sub
+                            },
+                            lhs: Box::new(old_ref.clone()),
+                            rhs: Box::new(one),
+                        },
+                        span,
+                    );
+                    let next_hir = self.check_expr_coerce(ctx, &next_ast, elem_ty);
+                    let next_ref = self.bind_temp(ctx, next_hir, &mut stmts);
+                    let set_call = e(
+                        ast::ExprKind::Call {
+                            optional: false,
+                            callee: Box::new(e(
+                                ast::ExprKind::Member {
+                                    object: Box::new(e(ast::ExprKind::This, span)),
+                                    property: ast::Ident {
+                                        name: set_f,
+                                        span,
+                                    },
+                                    optional: false,
+                                },
+                                span,
+                            )),
+                            type_args: Vec::new(),
+                            args: vec![next_ref.clone()],
+                        },
+                        span,
+                    );
+                    let set_hir = self.check_expr(ctx, &set_call, None);
+                    stmts.push(hir::Stmt::Expr(set_hir));
+                    let res = self.check_expr(ctx, if prefix { &next_ref } else { &old_ref }, None);
+                    return mk(
+                        ExprKind::Seq {
+                            stmts,
+                            value: Box::new(res),
+                        },
+                        elem_ty,
+                        span,
+                    );
+                }
+            }
+        }
         let write = Write::Update { increment, prefix };
         if let Some(e) = self.accessor_write(ctx, target, write, span) {
             return e;
@@ -2494,6 +2627,78 @@ impl Checker<'_> {
     ) -> hir::Expr {
         if let Some(t) = self.ns_rewrite(ctx, target) {
             return self.assign(ctx, op, &t, value, span);
+        }
+        // Mutably captured variable inside a local class (`x = v` / `x += v`).
+        if let ast::ExprKind::Ident(id) = &target.kind {
+            if self.resolve_name(ctx, &id.name).is_none() {
+                if let Some((get_f, set_f, elem_ty)) = self.captured_by_class_mut(ctx, &id.name) {
+                    let rhs_ast = match op {
+                        Some(bop) => {
+                            let get_call = e(
+                                ast::ExprKind::Call {
+                                    optional: false,
+                                    callee: Box::new(e(
+                                        ast::ExprKind::Member {
+                                            object: Box::new(e(ast::ExprKind::This, span)),
+                                            property: ast::Ident {
+                                                name: get_f,
+                                                span,
+                                            },
+                                            optional: false,
+                                        },
+                                        span,
+                                    )),
+                                    type_args: Vec::new(),
+                                    args: Vec::new(),
+                                },
+                                span,
+                            );
+                            e(
+                                ast::ExprKind::Binary {
+                                    op: bop,
+                                    lhs: Box::new(get_call),
+                                    rhs: Box::new(value.clone()),
+                                },
+                                span,
+                            )
+                        }
+                        None => value.clone(),
+                    };
+                    let mut stmts = Vec::new();
+                    let v = self.check_expr_coerce(ctx, &rhs_ast, elem_ty);
+                    let v_ref = self.bind_temp(ctx, v, &mut stmts);
+                    let set_call = e(
+                        ast::ExprKind::Call {
+                            optional: false,
+                            callee: Box::new(e(
+                                ast::ExprKind::Member {
+                                    object: Box::new(e(ast::ExprKind::This, span)),
+                                    property: ast::Ident {
+                                        name: set_f,
+                                        span,
+                                    },
+                                    optional: false,
+                                },
+                                span,
+                            )),
+                            type_args: Vec::new(),
+                            args: vec![v_ref.clone()],
+                        },
+                        span,
+                    );
+                    let set_hir = self.check_expr(ctx, &set_call, None);
+                    stmts.push(hir::Stmt::Expr(set_hir));
+                    let res = self.check_expr(ctx, &v_ref, None);
+                    return mk(
+                        ExprKind::Seq {
+                            stmts,
+                            value: Box::new(res),
+                        },
+                        elem_ty,
+                        span,
+                    );
+                }
+            }
         }
         // `b op= v` on a bigint is `b = b op v`.
         if let Some(op) = op {

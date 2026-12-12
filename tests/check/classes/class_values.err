@@ -42,13 +42,13 @@ error[TSL2018]: `number` is not a class constructor
 34 | const bad7 = c instanceof notCtor;
    |                           ^^^^^^^
 
-error[TSL0900]: using generic class `Box` as a value is not supported
+error[TSL0900]: using generic class `Box` as a value requires explicit type arguments (e.g. `Box<T>`)
   --> class_values.ts:37:14
    |
 37 | const bad8 = Box;
    |              ^^^
 
-error[TSL0900]: using generic class `Box` as a value is not supported
+error[TSL0900]: using generic class `Box` as a value requires explicit type arguments (e.g. `Box<T>`)
   --> class_values.ts:38:13
    |
 38 | type Bad9 = typeof Box;

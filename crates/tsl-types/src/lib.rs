@@ -681,8 +681,29 @@ impl<'a> Checker<'a> {
                 return Ty::union(tys);
             }
             ast::TypeExpr::Func {
-                params, ret, rest, ..
+                type_params,
+                params,
+                ret,
+                rest,
+                ..
             } => {
+                if !type_params.is_empty() {
+                    let mut env = Vec::with_capacity(type_params.len());
+                    for tp in type_params {
+                        let bound = tp
+                            .default
+                            .as_ref()
+                            .or(tp.constraint.as_ref())
+                            .map(|t| self.with_type_env(&env, |this| this.resolve_type(t)))
+                            .unwrap_or(Ty::Unknown);
+                        env.push((tp.name.name.clone(), bound));
+                    }
+                    return self.with_type_env(&env, |this| {
+                        let ps = params.iter().map(|p| this.resolve_type(p)).collect();
+                        let r = this.resolve_type(ret);
+                        Ty::func_rest(ps, r, *rest)
+                    });
+                }
                 let ps = params.iter().map(|p| self.resolve_type(p)).collect();
                 let r = self.resolve_type(ret);
                 return Ty::func_rest(ps, r, *rest);
@@ -725,6 +746,7 @@ impl<'a> Checker<'a> {
             | ast::TypeExpr::Intersection(..)
             | ast::TypeExpr::KeyOf(..)
             | ast::TypeExpr::TypeOf(_)
+            | ast::TypeExpr::TypeOfGeneric { .. }
             | ast::TypeExpr::Index { .. }
             | ast::TypeExpr::Conditional { .. }
             | ast::TypeExpr::Mapped { .. }
@@ -1124,6 +1146,7 @@ impl<'a> Checker<'a> {
                 ast::TypeExpr::Named(_)
                 | ast::TypeExpr::Literal(..)
                 | ast::TypeExpr::TypeOf(_)
+                | ast::TypeExpr::TypeOfGeneric { .. }
                 | ast::TypeExpr::Internal(..) => {}
             }
         }
@@ -1225,7 +1248,8 @@ impl<'a> Checker<'a> {
                 | E::Ident(_)
                 | E::This
                 | E::Super
-                | E::Null => {}
+                | E::Null
+                | E::ClassExpr { .. } => {}
             }
         }
         fn scan_class(c: &ast::ClassDecl, names: &mut HashSet<String>) {
@@ -2147,43 +2171,59 @@ impl<'a> Checker<'a> {
         let Some(Binding::Class(idx)) = self.module_scope.get(&c.name.name).copied() else {
             return;
         };
-        for (i, f) in c.fields.iter().enumerate() {
-            self.static_blocks(ctx, idx, c, i..i + 1, body);
-            if !f.is_static {
-                continue;
-            }
-            let Some(class::StaticMember::Field { global, .. }) =
-                self.classes[idx].statics.get(&f.name.name).copied()
-            else {
-                continue;
-            };
-            let Some(init) = &f.init else {
-                self.uninitialized(&f.name);
-                continue;
-            };
-            let declared = self.globals[global.0 as usize].ty;
-            let saved = ctx.class_scope.replace(idx);
-            let value = match declared {
-                Some(t) => self.check_expr_coerce(ctx, init, t),
-                None => {
-                    let e = self.check_expr(ctx, init, None);
-                    self.check_storable(&e, f.name.span);
-                    e
-                }
-            };
-            ctx.class_scope = saved;
-            if declared.is_none() {
-                self.globals[global.0 as usize].ty = Some(value.ty);
-            }
-            if let Some(slot) = ctx.declared_globals.get_mut(global.0 as usize) {
-                *slot = true;
-            }
-            body.push(hir::Stmt::InitGlobal {
-                global,
-                init: value,
-            });
+        if !self.classes[idx].type_params.is_empty() {
+            return;
         }
-        self.static_blocks(ctx, idx, c, c.fields.len()..usize::MAX, body);
+        self.init_statics_for(ctx, idx, c, body);
+    }
+
+    pub(crate) fn init_statics_for(
+        &mut self,
+        ctx: &mut FnCtx,
+        idx: usize,
+        c: &ast::ClassDecl,
+        body: &mut Vec<hir::Stmt>,
+    ) {
+        let env = self.classes[idx].type_args.clone();
+        self.with_type_env(&env, |this| {
+            for (i, f) in c.fields.iter().enumerate() {
+                this.static_blocks(ctx, idx, c, i..i + 1, body);
+                if !f.is_static {
+                    continue;
+                }
+                let Some(class::StaticMember::Field { global, .. }) =
+                    this.classes[idx].statics.get(&f.name.name).copied()
+                else {
+                    continue;
+                };
+                let Some(init) = &f.init else {
+                    this.uninitialized(&f.name);
+                    continue;
+                };
+                let declared = this.globals[global.0 as usize].ty;
+                let saved = ctx.class_scope.replace(idx);
+                let value = match declared {
+                    Some(t) => this.check_expr_coerce(ctx, init, t),
+                    None => {
+                        let e = this.check_expr(ctx, init, None);
+                        this.check_storable(&e, f.name.span);
+                        e
+                    }
+                };
+                ctx.class_scope = saved;
+                if declared.is_none() {
+                    this.globals[global.0 as usize].ty = Some(value.ty);
+                }
+                if let Some(slot) = ctx.declared_globals.get_mut(global.0 as usize) {
+                    *slot = true;
+                }
+                body.push(hir::Stmt::InitGlobal {
+                    global,
+                    init: value,
+                });
+            }
+            this.static_blocks(ctx, idx, c, c.fields.len()..usize::MAX, body);
+        });
     }
 
     /// The `static { ... }` blocks of `c` placed before a field in `at`.

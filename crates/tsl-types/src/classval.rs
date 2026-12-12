@@ -145,10 +145,17 @@ impl Checker<'_> {
     /// Resolves `typeof C` for a class `class`.
     pub(crate) fn class_typeof(&mut self, class: usize, span: Span) -> Ty {
         if !self.classes[class].type_params.is_empty() {
+            let tps = self.classes[class].type_params.clone();
+            if crate::all_defaulted(&tps) {
+                if let Some(inst) = self.instantiate_class(class, Vec::new(), span) {
+                    return self.class_typeof(inst, span);
+                }
+                return Ty::Error;
+            }
             let name = short_class_name(&self.classes[class].name).to_string();
             self.error(
                 codes::NOT_IMPLEMENTED,
-                format!("using generic class `{name}` as a value is not supported"),
+                format!("using generic class `{name}` as a value requires explicit type arguments (e.g. `{name}<T>`)"),
                 span,
             );
             return Ty::Error;
@@ -625,19 +632,17 @@ impl Checker<'_> {
     /// Evaluates class `class` in value position (e.g. `const C = MyClass;`).
     pub(crate) fn class_as_value(&mut self, class: usize, span: Span) -> hir::Expr {
         if !self.classes[class].type_params.is_empty() {
+            let tps = self.classes[class].type_params.clone();
+            if crate::all_defaulted(&tps) {
+                return match self.instantiate_class(class, Vec::new(), span) {
+                    Some(inst) => self.class_as_value(inst, span),
+                    None => error_expr(span),
+                };
+            }
             let name = short_class_name(&self.classes[class].name).to_string();
             self.error(
                 codes::NOT_IMPLEMENTED,
-                format!("using generic class `{name}` as a value is not supported"),
-                span,
-            );
-            return error_expr(span);
-        }
-        if self.class_captures.contains_key(&class) {
-            let name = short_class_name(&self.classes[class].name).to_string();
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                format!("cannot use local class `{name}` that captures outer variables as a value"),
+                format!("using generic class `{name}` as a value requires explicit type arguments (e.g. `{name}<T>`)"),
                 span,
             );
             return error_expr(span);
@@ -861,40 +866,66 @@ impl Checker<'_> {
         )
     }
 
-    /// Prepends singleton initializations (`#cls#c = new #class:C()`) to the
-    /// start of `init` so class values are always ready before any user code.
+    /// Prepends singleton initializations (`#cls#c = new #class:C()`) and
+    /// instantiated generic class static field initializations to the start of
+    /// `init` so class values and generic static fields are always ready before
+    /// any user code.
     pub(crate) fn prepend_class_value_inits(&mut self) {
-        if self.class_values.is_empty() {
-            return;
+        let mut stmts = Vec::new();
+        // Initialize static fields of instantiated generic classes.
+        let generic_insts: Vec<usize> = (0..self.classes.len())
+            .filter(|&i| {
+                self.classes[i].template.is_some()
+                    && !self.classes[i].statics.is_empty()
+                    && self.classes[i].item != usize::MAX
+            })
+            .collect();
+        if !generic_insts.is_empty() {
+            let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
+            for i in generic_insts {
+                let decl = self.class_decl(i).clone();
+                let ns = crate::namespace::ns_of(&self.classes[i].name);
+                self.with_ns(ns, |this| {
+                    this.init_statics_for(&mut ctx, i, &decl, &mut stmts);
+                });
+            }
+            if !ctx.locals.is_empty() {
+                if let Some(init) = &mut self.init {
+                    init.locals.extend(ctx.locals);
+                }
+            }
         }
-        let mut pairs: Vec<(usize, (usize, GlobalId))> =
-            self.class_values.iter().map(|(&c, &v)| (c, v)).collect();
-        pairs.sort_by_key(|(c, _)| *c);
-        let mut stmts = Vec::with_capacity(pairs.len());
-        for (_, (comp, global)) in pairs {
-            let ctor = self.classes[comp].ctor;
-            let ty = self.globals[global.0 as usize].ty.unwrap_or(Ty::Error);
-            let new_obj = mk(
-                ExprKind::New {
-                    class: hir::ClassId(comp as u32),
-                    ctor,
-                    args: Vec::new(),
-                },
-                ty,
-                Span::default(),
-            );
-            stmts.push(hir::Stmt::Expr(mk(
-                ExprKind::Assign {
-                    place: Place::Global(global),
-                    value: Box::new(new_obj),
-                },
-                ty,
-                Span::default(),
-            )));
+        if !self.class_values.is_empty() {
+            let mut pairs: Vec<(usize, (usize, GlobalId))> =
+                self.class_values.iter().map(|(&c, &v)| (c, v)).collect();
+            pairs.sort_by_key(|(c, _)| *c);
+            for (_, (comp, global)) in pairs {
+                let ctor = self.classes[comp].ctor;
+                let ty = self.globals[global.0 as usize].ty.unwrap_or(Ty::Error);
+                let new_obj = mk(
+                    ExprKind::New {
+                        class: hir::ClassId(comp as u32),
+                        ctor,
+                        args: Vec::new(),
+                    },
+                    ty,
+                    Span::default(),
+                );
+                stmts.push(hir::Stmt::Expr(mk(
+                    ExprKind::Assign {
+                        place: Place::Global(global),
+                        value: Box::new(new_obj),
+                    },
+                    ty,
+                    Span::default(),
+                )));
+            }
         }
-        if let Some(init) = &mut self.init {
-            stmts.append(&mut init.body);
-            init.body = stmts;
+        if !stmts.is_empty() {
+            if let Some(init) = &mut self.init {
+                stmts.append(&mut init.body);
+                init.body = stmts;
+            }
         }
     }
 

@@ -242,7 +242,10 @@ impl Walker {
                 }
             }
             // The class's methods are nested functions.
-            S::LocalClass { uses, .. } => self.nested.extend(uses.iter().cloned()),
+            S::LocalClass { uses, assigns, .. } => {
+                self.nested.extend(uses.iter().cloned());
+                self.assigned.extend(assigns.iter().cloned());
+            }
             S::LocalGenericFn { .. } => {}
             S::Break(_) | S::Continue(_) | S::Empty => {}
         }
@@ -376,6 +379,10 @@ impl Walker {
             E::AssignPattern { pattern, value } => {
                 self.expr(value);
                 self.pattern(pattern, true);
+            }
+            E::ClassExpr { uses, assigns, .. } => {
+                self.nested.extend(uses.iter().cloned());
+                self.assigned.extend(assigns.iter().cloned());
             }
             E::Number { .. } | E::Bool(_) | E::Str(_) | E::This | E::Super | E::Null => {}
         }
