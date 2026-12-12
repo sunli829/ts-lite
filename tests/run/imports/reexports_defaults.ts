@@ -1,4 +1,4 @@
-// C7d: export aliases, re-exports, export * [as ns] from, anonymous export default.
+// Export aliases, re-exports, export * [as ns] from, and anonymous export default.
 
 import leafDefault, {
   shadowed as leafShadowed,
@@ -7,19 +7,19 @@ import leafDefault, {
   Shade,
   getLocalShadowed,
   type Duo,
-} from "./modules/c7d_leaf";
-import Greeter from "./modules/c7d_def_class";
-import cfg from "./modules/c7d_def_expr";
-import mul from "./modules/c7d_def_arrow";
+} from "./modules/reexport_leaf";
+import Greeter from "./modules/default_class";
+import cfg from "./modules/default_expr";
+import mul from "./modules/default_arrow";
 import barrelDefault, {
   addHundred,
   leafVal,
   leafNs,
   shadowed as barrelShadowed,
   localHelper,
-} from "./modules/c7d_barrel";
-import * as B from "./modules/c7d_barrel";
-import answer, * as All from "./modules/c7d_reexport_all";
+} from "./modules/reexport_barrel";
+import * as B from "./modules/reexport_barrel";
+import answer, * as All from "./modules/reexport_all";
 
 // 1. Export aliases & local shadowing isolation.
 const duo: Duo = { a: 3, b: 4 };

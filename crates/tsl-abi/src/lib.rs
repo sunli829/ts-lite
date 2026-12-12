@@ -20,10 +20,10 @@
 use core::ffi::c_void;
 
 /// Version of this ABI; the VM refuses extensions built for another version.
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 1;
 
 /// The symbol a dynamically linked extension exports.
-pub const ENTRY_SYMBOL: &str = "tsl_native_module_v2";
+pub const ENTRY_SYMBOL: &str = "tsl_native_module_v1";
 
 /// The extension's entry point: returns its description, which must stay
 /// valid as long as the process runs.

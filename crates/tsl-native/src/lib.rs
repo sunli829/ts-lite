@@ -1126,7 +1126,7 @@ macro_rules! define_extension {
 
 /// Defines BOTH the static entry point `pub unsafe extern "C" fn entry(...)`
 /// (`Vm::register_extension`) AND the `#[no_mangle]` `cdylib` symbol
-/// `tsl_native_module_v2` (`Vm::load_native`).
+/// `tsl_native_module_v1` (`Vm::load_native`).
 #[macro_export]
 macro_rules! export_extension {
     ($ext:expr) => {
@@ -1138,7 +1138,7 @@ macro_rules! export_extension {
         ///
         /// Called by the VM with its function table.
         #[no_mangle]
-        pub unsafe extern "C" fn tsl_native_module_v2(
+        pub unsafe extern "C" fn tsl_native_module_v1(
             api: *const $crate::abi::TslHostApi,
         ) -> *const $crate::abi::TslExtensionDesc {
             // SAFETY: delegates to the same cached entry point.

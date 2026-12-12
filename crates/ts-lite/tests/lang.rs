@@ -1,12 +1,14 @@
 //! Language snapshot tests.
 //!
-//! * `tests/run/*.ts`: the program is run with a `print(s: string)` host
+//! * `tests/run/**/*.ts`: the program is run with a `print(s: string)` host
 //!   function; its output (plus an `uncaught ...` line for a runtime error)
-//!   must equal `*.out`. Every program runs in four modes (interpreter or
-//!   native code, each with and without `gc_stress`, a collection after every
-//!   allocation); all must print the same.
-//! * `tests/check/*.ts`: the program must fail to compile; the rendered
+//!   must equal `*.out`. Every program runs in six modes (interpreter, native
+//!   code, and mixed frames, with incremental GC and `gc_stress`); all must
+//!   print the same.
+//! * `tests/check/**/*.ts`: the program must fail to compile; the rendered
 //!   diagnostics must equal `*.err`.
+//! * Any subdirectory named `modules/` holds helper modules imported by cases
+//!   in its parent directory and is not executed as standalone test cases.
 //!
 //! Set `TSL_BLESS=1` to write the current results as the expected ones.
 
@@ -25,13 +27,27 @@ fn tests_dir(kind: &str) -> PathBuf {
         .join(kind)
 }
 
-fn cases(kind: &str) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = fs::read_dir(tests_dir(kind))
+fn collect_cases(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
         .expect("tests directory")
         .map(|e| e.expect("dir entry").path())
-        .filter(|p| p.extension().is_some_and(|e| e == "ts"))
         .collect();
-    files.sort();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            if path.file_name().is_some_and(|n| n == "modules") {
+                continue;
+            }
+            collect_cases(&path, out);
+        } else if path.extension().is_some_and(|e| e == "ts") {
+            out.push(path);
+        }
+    }
+}
+
+fn cases(kind: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    collect_cases(&tests_dir(kind), &mut files);
     assert!(!files.is_empty(), "no test cases in tests/{kind}");
     files
 }

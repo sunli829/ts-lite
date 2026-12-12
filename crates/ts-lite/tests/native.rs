@@ -1,4 +1,4 @@
-//! Tests of statically and dynamically linked native extensions (`tsl-abi` v2):
+//! Tests of statically and dynamically linked native extensions (`tsl-abi`):
 //! builds the `tsl-native-example` crate as a `cdylib` and tests both
 //! `Vm::register_extension` (static) and `Vm::load_native` (dynamic), including
 //! sync/async host functions, embedded TS wrapper modules, per-VM data, and

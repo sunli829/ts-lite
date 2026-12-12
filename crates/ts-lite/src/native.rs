@@ -1,4 +1,4 @@
-//! Loading static and dynamically linked native extensions (`tsl-abi` v2,
+//! Loading static and dynamically linked native extensions (`tsl-abi`,
 //! design doc 6.8).
 
 use std::{
@@ -419,7 +419,7 @@ impl Vm {
         let lib = unsafe { libloading::Library::new(path) }.map_err(|e| fail(e.to_string()))?;
         // SAFETY: the symbol has the ABI's entry type.
         let entry: tsl_abi::EntryFn = unsafe {
-            *lib.get::<tsl_abi::EntryFn>(b"tsl_native_module_v2\0")
+            *lib.get::<tsl_abi::EntryFn>(b"tsl_native_module_v1\0")
                 .map_err(|e| fail(format!("not a ts-lite native extension ({e})")))?
         };
         // SAFETY: the entry point takes the function table.

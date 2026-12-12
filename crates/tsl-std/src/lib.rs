@@ -1,7 +1,7 @@
 //! Umbrella extension crate for the Node.js-compatible `ts-lite` standard
 //! library (H1).
 //!
-//! Built on the unified `tsl-native` / `tsl-abi` v2 extension architecture
+//! Built on the unified `tsl-native` / `tsl-abi` extension architecture
 //! (zero dependency on `ts-lite`):
 //!
 //! - **Static linking (`rlib`)**: `vm.register_extension(tsl_std::entry)?;` (or
