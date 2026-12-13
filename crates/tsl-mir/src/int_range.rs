@@ -15,7 +15,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
-    live, BinOp, BlockId, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, Terminator, Var,
+    live, BinOp, BlockId, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, SourceLoc,
+    Terminator, Var,
 };
 
 /// Narrows provably `i32`-safe `F64` loop induction variables across `prog`.
@@ -733,12 +734,16 @@ fn narrow_one_loop(f: &mut Function) -> bool {
             f.vars.push(MTy::I32);
 
             // 1. Initialize `i_i32` at the end of `pre`.
+            let pre_loc = f.blocks[pre].term_loc;
             match init_kind {
                 InitKind::Const(c) => f.blocks[pre].insts.push(Inst::Const {
                     dst: i_i32,
                     value: Const::I32(c),
                 }),
                 InitKind::I32Var(v) => f.blocks[pre].insts.push(Inst::Copy { dst: i_i32, src: v }),
+            }
+            if !f.blocks[pre].locs.is_empty() {
+                f.blocks[pre].locs.push(pre_loc);
             }
 
             // 2. Rewrite header compare to `MTy::I32`.
@@ -761,6 +766,7 @@ fn narrow_one_loop(f: &mut Function) -> bool {
                 LimitKind::Const(c) => {
                     let lim_v = Var(f.vars.len() as u32);
                     f.vars.push(MTy::I32);
+                    let cmp_loc = f.blocks[head].loc_at(cmp_idx);
                     f.blocks[head].insts[cmp_idx] = Inst::Compare {
                         dst: cond,
                         op: cmp_op,
@@ -775,14 +781,20 @@ fn narrow_one_loop(f: &mut Function) -> bool {
                             value: Const::I32(c),
                         },
                     );
+                    if f.blocks[head].locs.len() >= cmp_idx {
+                        f.blocks[head].locs.insert(cmp_idx, cmp_loc);
+                    }
                 }
             }
 
             // 3. Rewrite latch increment to `MTy::I32`.
             let step_v = Var(f.vars.len() as u32);
             f.vars.push(MTy::I32);
+            let old_latch_locs = std::mem::take(&mut f.blocks[latch].locs);
             let mut new_latch = Vec::with_capacity(f.blocks[latch].insts.len() + 1);
+            let mut new_latch_locs = Vec::with_capacity(old_latch_locs.len() + 1);
             for (ii, inst) in f.blocks[latch].insts.drain(..).enumerate() {
+                let loc = old_latch_locs.get(ii).copied().unwrap_or(SourceLoc::NONE);
                 if ii == latch_pat.bin_idx {
                     new_latch.push(Inst::Const {
                         dst: step_v,
@@ -800,15 +812,20 @@ fn narrow_one_loop(f: &mut Function) -> bool {
                 } else {
                     new_latch.push(inst);
                 }
+                new_latch_locs.resize(new_latch.len(), loc);
             }
             f.blocks[latch].insts = new_latch;
+            f.blocks[latch].locs = new_latch_locs;
 
             // 4. Rewrite uses of `idx` inside all `loop_blocks`.
             let mut sorted_loop: Vec<usize> = loop_blocks.into_iter().collect();
             sorted_loop.sort_unstable();
             for bi in sorted_loop {
+                let old_locs = std::mem::take(&mut f.blocks[bi].locs);
                 let mut new_insts = Vec::with_capacity(f.blocks[bi].insts.len());
-                for inst in f.blocks[bi].insts.drain(..) {
+                let mut new_locs = Vec::with_capacity(old_locs.len());
+                for (ii, inst) in f.blocks[bi].insts.drain(..).enumerate() {
+                    let loc = old_locs.get(ii).copied().unwrap_or(SourceLoc::NONE);
                     match inst {
                         Inst::ToIndex { dst, src } if src == idx => {
                             new_insts.push(Inst::Copy { dst, src: i_i32 });
@@ -840,6 +857,7 @@ fn narrow_one_loop(f: &mut Function) -> bool {
                             new_insts.push(other);
                         }
                     }
+                    new_locs.resize(new_insts.len(), loc);
                 }
                 let mut term_uses_idx = false;
                 f.blocks[bi].term.uses(|v| {
@@ -855,15 +873,18 @@ fn narrow_one_loop(f: &mut Function) -> bool {
                         op: ConvOp::I32ToF64,
                         src: i_i32,
                     });
+                    new_locs.push(f.blocks[bi].term_loc);
                     replace_var_in_term(&mut f.blocks[bi].term, idx, tmp);
                 }
                 f.blocks[bi].insts = new_insts;
+                f.blocks[bi].locs = new_locs;
             }
 
             // 5. Materialize `idx` on entry to any exit block where `idx` is live.
             let mut sorted_exits: Vec<usize> = live_exits.into_iter().collect();
             sorted_exits.sort_unstable();
             for s in sorted_exits {
+                let first_loc = f.blocks[s].loc_at(0);
                 f.blocks[s].insts.insert(
                     0,
                     Inst::Convert {
@@ -872,6 +893,9 @@ fn narrow_one_loop(f: &mut Function) -> bool {
                         src: i_i32,
                     },
                 );
+                if !f.blocks[s].locs.is_empty() {
+                    f.blocks[s].locs.insert(0, first_loc);
+                }
             }
 
             return true;
@@ -1037,6 +1061,7 @@ mod tests {
             json_types: vec![],
             n_ics: 0,
             key_lists: vec![],
+            source_files: vec![],
         }
     }
 
@@ -1076,6 +1101,8 @@ mod tests {
                     ],
                     term: Terminator::Jump(BlockId(1)),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![
@@ -1102,6 +1129,8 @@ mod tests {
                         else_: BlockId(3),
                     },
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![
@@ -1137,11 +1166,15 @@ mod tests {
                     ],
                     term: Terminator::Jump(BlockId(1)),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![],
                     term: Terminator::Return(Some(Var(1))),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
             ],
             captures: None,
@@ -1149,6 +1182,7 @@ mod tests {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::F64),
             },
+            source: SourceLoc::NONE,
         };
         let mut prog = make_prog(f);
         assert!(narrow_int_loops(&mut prog));
@@ -1195,6 +1229,8 @@ mod tests {
                     ],
                     term: Terminator::Jump(BlockId(1)),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![Inst::Compare {
@@ -1210,6 +1246,8 @@ mod tests {
                         else_: BlockId(3),
                     },
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![
@@ -1227,11 +1265,15 @@ mod tests {
                     ],
                     term: Terminator::Jump(BlockId(1)),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![],
                     term: Terminator::Return(None),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
             ],
             captures: None,
@@ -1239,6 +1281,7 @@ mod tests {
                 params: vec![],
                 ret: DynRet::Void,
             },
+            source: SourceLoc::NONE,
         };
         let mut prog = make_prog(f);
         assert!(!narrow_int_loops(&mut prog));

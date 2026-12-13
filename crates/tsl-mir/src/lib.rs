@@ -22,7 +22,7 @@ pub use fold::fold_constants;
 pub use inline::inline_small_functions;
 pub use int_range::narrow_int_loops;
 pub use localize::localize_dynamic_values;
-pub use lower::lower_program;
+pub use lower::{lower_program, lower_program_with_sources};
 pub use tsl_hir::{eval_math, Intrinsic, MathOp};
 
 /// Machine-level type of a [`Var`].
@@ -749,13 +749,65 @@ pub enum Terminator {
     Unreachable,
 }
 
+/// Source file index (into [`Program::source_files`]) and 1-based line number.
+/// `line == 0` means no source location is available.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct SourceLoc {
+    pub file: u32,
+    pub line: u32,
+}
+
+impl SourceLoc {
+    pub const NONE: Self = Self { file: 0, line: 0 };
+
+    pub fn is_valid(self) -> bool {
+        self.line != 0
+    }
+
+    /// Packs `(file, line)` into a single `u32` (`file < 4095`, `line < 2^20`),
+    /// returning `0` when invalid or out of range.
+    pub fn pack(self) -> u32 {
+        if self.line == 0 || self.file >= 4095 || self.line >= (1 << 20) {
+            return 0;
+        }
+        (self.file << 20) | self.line
+    }
+
+    /// Unpacks a value produced by [`Self::pack`].
+    pub fn unpack(bits: u32) -> Self {
+        let line = bits & ((1 << 20) - 1);
+        if line == 0 {
+            Self::NONE
+        } else {
+            Self {
+                file: bits >> 20,
+                line,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     pub insts: Vec<Inst>,
+    /// Source locations parallel to `insts` (may be empty if omitted).
+    #[serde(default)]
+    pub locs: Vec<SourceLoc>,
     pub term: Terminator,
+    /// Source location of `term`.
+    #[serde(default)]
+    pub term_loc: SourceLoc,
     /// Where an exception raised in this block goes: the handler block
     /// and the variable that receives the error object.
     pub handler: Option<(BlockId, Var)>,
+}
+
+impl Block {
+    pub fn loc_at(&self, i: usize) -> SourceLoc {
+        self.locs.get(i).copied().unwrap_or(SourceLoc::NONE)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -771,6 +823,9 @@ pub struct Function {
     pub captures: Option<Vec<bool>>,
     /// The signature for calls through `any`.
     pub dyn_sig: DynSig,
+    /// Declaration source location (fallback for frames without per-instruction loc).
+    #[serde(default)]
+    pub source: SourceLoc,
 }
 
 /// How objects of `class` implement interface `iface`.
@@ -843,4 +898,7 @@ pub struct Program {
     pub n_ics: u32,
     /// Property names of dynamic object literals.
     pub key_lists: Vec<Vec<StrId>>,
+    /// Source file names indexed by [`SourceLoc::file`].
+    #[serde(default)]
+    pub source_files: Vec<String>,
 }

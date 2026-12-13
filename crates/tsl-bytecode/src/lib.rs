@@ -8,7 +8,7 @@ mod codegen;
 mod regalloc;
 
 pub use codegen::{generate, CodegenError};
-pub use tsl_mir::{ConvOp, ErrorInfo, Intrinsic, MTy, MathOp, PrimKind, TypeTest};
+pub use tsl_mir::{ConvOp, ErrorInfo, Intrinsic, MTy, MathOp, PrimKind, SourceLoc, TypeTest};
 
 /// A register index inside the current frame.
 pub type Reg = u16;
@@ -921,6 +921,26 @@ pub struct Function {
     /// Exception handlers: an error raised by an instruction in
     /// `start..end` continues at `target` with the error in `reg`.
     pub handlers: Vec<Handler>,
+    /// Declaration source location (fallback when no instruction-level entry exists).
+    #[serde(default)]
+    pub source: SourceLoc,
+    /// Run-length encoded `(pc, SourceLoc)` table sorted by `pc`.
+    #[serde(default)]
+    pub line_table: Vec<(u32, SourceLoc)>,
+}
+
+impl Function {
+    /// Source location of bytecode instruction `pc`, falling back to `self.source`.
+    pub fn loc_at(&self, pc: u32) -> SourceLoc {
+        let i = self.line_table.partition_point(|&(p, _)| p <= pc);
+        if let Some(idx) = i.checked_sub(1) {
+            let loc = self.line_table[idx].1;
+            if loc.is_valid() {
+                return loc;
+            }
+        }
+        self.source
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -995,4 +1015,24 @@ pub struct Program {
     pub key_lists: Vec<Vec<u32>>,
     /// Number of inline cache sites.
     pub n_ics: u32,
+    /// Source file names indexed by [`SourceLoc::file`].
+    #[serde(default)]
+    pub source_files: Vec<String>,
+}
+
+impl Program {
+    /// Formats a stack frame as `func (file:line)` when source info is known,
+    /// or `func` otherwise.
+    pub fn format_frame(&self, func: u32, loc: SourceLoc) -> String {
+        let f = &self.funcs[func as usize];
+        let loc = if loc.is_valid() { loc } else { f.source };
+        if loc.is_valid() {
+            if let Some(file) = self.source_files.get(loc.file as usize) {
+                if !file.is_empty() {
+                    return format!("{} ({}:{})", f.name, file, loc.line);
+                }
+            }
+        }
+        f.name.clone()
+    }
 }

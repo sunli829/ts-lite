@@ -18,7 +18,7 @@ use crate::{Error, Result};
 /// Magic header of `.tslc` precompiled binaries.
 pub const MAGIC: &[u8; 4] = b"TSLC";
 /// Current `.tslc` binary format version.
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
 const FLAG_COMPRESSED_PTRS: u32 = 1 << 0;
 const FLAG_HAS_MIR: u32 = 1 << 1;
 const HEADER_LEN: usize = 24;

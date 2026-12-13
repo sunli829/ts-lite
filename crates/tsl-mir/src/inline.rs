@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     BinOp, Block, BlockId, Const, ConvOp, ElemKind, FuncId, Function, Inst, MTy, Program,
-    Terminator, TypeTest, Var,
+    SourceLoc, Terminator, TypeTest, Var,
 };
 
 /// Most instructions of a function body that is inlined.
@@ -70,8 +70,11 @@ fn inline_round(prog: &mut Program) -> bool {
                 continue;
             }
             let insts = std::mem::take(&mut f.blocks[b].insts);
+            let old_locs = std::mem::take(&mut f.blocks[b].locs);
             let mut out = Vec::with_capacity(insts.len());
+            let mut out_locs = Vec::with_capacity(old_locs.len());
             for (i, inst) in insts.iter().enumerate() {
+                let loc = old_locs.get(i).copied().unwrap_or(SourceLoc::NONE);
                 if let Inst::Call { dst, func, args } = inst {
                     if bodies[func.0 as usize].is_some() {
                         // The rest of the function, for the closures known
@@ -91,14 +94,17 @@ fn inline_round(prog: &mut Program) -> bool {
                         let known = Known::of(f, context.into_iter());
                         if let Some(region) = speculate(f, &bodies, &known, *func, *dst, args) {
                             out.extend(region);
+                            out_locs.resize(out.len(), loc);
                             changed = true;
                             continue;
                         }
                     }
                 }
                 out.push(inst.clone());
+                out_locs.push(loc);
             }
             f.blocks[b].insts = out;
+            f.blocks[b].locs = out_locs;
         }
     }
     changed
@@ -718,7 +724,9 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
             if color[bi] == 0 {
                 Block {
                     insts: Vec::new(),
+                    locs: Vec::new(),
                     term: Terminator::Unreachable,
+                    term_loc: SourceLoc::NONE,
                     handler: None,
                 }
             } else {
@@ -772,8 +780,19 @@ fn inline_small_cfg_round(prog: &mut Program) -> bool {
 
             let caller_handler = f.blocks[bi].handler;
             let orig_term = std::mem::replace(&mut f.blocks[bi].term, Terminator::Unreachable);
+            let orig_term_loc = std::mem::replace(&mut f.blocks[bi].term_loc, SourceLoc::NONE);
+            let call_loc = f.blocks[bi].loc_at(ii);
             let tail_insts = f.blocks[bi].insts.split_off(ii + 1);
+            let tail_locs = if f.blocks[bi].locs.len() > ii + 1 {
+                f.blocks[bi].locs.split_off(ii + 1)
+            } else {
+                Vec::new()
+            };
             f.blocks[bi].insts.pop(); // remove the `Inst::Call`
+            let keep = f.blocks[bi].insts.len();
+            if f.blocks[bi].locs.len() > keep {
+                f.blocks[bi].locs.truncate(keep);
+            }
 
             let var_base = f.vars.len() as u32;
             f.vars.extend_from_slice(&body.vars);
@@ -789,8 +808,10 @@ fn inline_small_cfg_round(prog: &mut Program) -> bool {
                     dst: vmap(*p),
                     src: *a,
                 });
+                f.blocks[bi].locs.push(call_loc);
             }
             f.blocks[bi].term = Terminator::Jump(entry_id);
+            f.blocks[bi].term_loc = call_loc;
 
             // Cloned callee blocks with remapped vars/blocks and returns -> jump to cont_id.
             for cb in &body.blocks {
@@ -814,9 +835,12 @@ fn inline_small_cfg_round(prog: &mut Program) -> bool {
                     Terminator::Unreachable => Terminator::Unreachable,
                     Terminator::Throw(_) => unreachable!(),
                 };
+                let locs = vec![call_loc; insts.len()];
                 f.blocks.push(Block {
                     insts,
+                    locs,
                     term,
+                    term_loc: call_loc,
                     handler: caller_handler,
                 });
             }
@@ -825,7 +849,9 @@ fn inline_small_cfg_round(prog: &mut Program) -> bool {
             // callee blocks so returns jump forward, not backward).
             f.blocks.push(Block {
                 insts: tail_insts,
+                locs: tail_locs,
                 term: orig_term,
+                term_loc: orig_term_loc,
                 handler: caller_handler,
             });
             changed = true;
@@ -996,9 +1022,12 @@ fn inline_undef_guard_round(prog: &mut Program) -> bool {
                 continue;
             }
             let insts = std::mem::take(&mut f.blocks[bi].insts);
+            let old_locs = std::mem::take(&mut f.blocks[bi].locs);
             let mut out = Vec::with_capacity(insts.len());
+            let mut out_locs = Vec::with_capacity(old_locs.len());
             let mut undef_vars: HashSet<Var> = HashSet::new();
-            for inst in insts {
+            for (i, inst) in insts.into_iter().enumerate() {
+                let loc = old_locs.get(i).copied().unwrap_or(SourceLoc::NONE);
                 if let Inst::Call {
                     dst,
                     func,
@@ -1011,6 +1040,7 @@ fn inline_undef_guard_round(prog: &mut Program) -> bool {
                             .is_some_and(|a| undef_vars.contains(a))
                         {
                             expand(f, &mut out, &g.body, dst, args);
+                            out_locs.resize(out.len(), loc);
                             if let Some(d) = dst {
                                 undef_vars.remove(&d);
                             }
@@ -1040,8 +1070,10 @@ fn inline_undef_guard_round(prog: &mut Program) -> bool {
                     }
                 }
                 out.push(inst);
+                out_locs.push(loc);
             }
             f.blocks[bi].insts = out;
+            f.blocks[bi].locs = out_locs;
         }
     }
     changed

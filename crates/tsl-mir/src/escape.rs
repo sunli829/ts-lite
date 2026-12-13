@@ -19,7 +19,8 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     devirt::elem_matches_mty,
     live::{self, VarSet},
-    ClassLayout, Const, ConvOp, ElemKind, Function, Inst, MTy, PrimKind, Program, TypeTest, Var,
+    ClassLayout, Const, ConvOp, ElemKind, Function, Inst, MTy, PrimKind, Program, SourceLoc,
+    TypeTest, Var,
 };
 
 /// Maximum fixpoint rounds per function (each round can peel one layer of
@@ -627,8 +628,11 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
     // 7. Rewrite every block in a single pass.
     for (bi, block) in f.blocks.iter_mut().enumerate() {
         let old = std::mem::take(&mut block.insts);
+        let old_locs = std::mem::take(&mut block.locs);
         let mut out = Vec::with_capacity(old.len());
+        let mut out_locs = Vec::with_capacity(old_locs.len());
         for (ii, inst) in old.into_iter().enumerate() {
+            let loc = old_locs.get(ii).copied().unwrap_or(SourceLoc::NONE);
             if let Some(&cid) = alloc_at.get(&(bi, ii)) {
                 if let Some(repl) = &repls[cid] {
                     match repl {
@@ -661,6 +665,7 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
                             }
                         }
                     }
+                    out_locs.resize(out.len(), loc);
                     continue;
                 }
             }
@@ -830,8 +835,10 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
                 }
                 other => out.push(other),
             }
+            out_locs.resize(out.len(), loc);
         }
         block.insts = out;
+        block.locs = out_locs;
     }
 
     true
@@ -969,6 +976,7 @@ mod tests {
             json_types: Vec::new(),
             n_ics: 0,
             key_lists: Vec::new(),
+            source_files: Vec::new(),
         }
     }
 
@@ -1027,12 +1035,15 @@ mod tests {
                 ],
                 term: Terminator::Return(Some(Var(4))),
                 handler: None,
+                locs: Vec::new(),
+                term_loc: SourceLoc::NONE,
             }],
             captures: None,
             dyn_sig: DynSig {
                 params: Vec::new(),
                 ret: DynRet::Void,
             },
+            source: SourceLoc::NONE,
         };
         let mut prog = make_prog(
             f,
@@ -1066,6 +1077,8 @@ mod tests {
                         class: 0,
                     }],
                     term: Terminator::Jump(BlockId(1)),
+                    locs: Vec::new(),
+                    term_loc: SourceLoc::NONE,
                     handler: None,
                 },
                 Block {
@@ -1096,11 +1109,15 @@ mod tests {
                         then: BlockId(1),
                         else_: BlockId(2),
                     },
+                    locs: Vec::new(),
+                    term_loc: SourceLoc::NONE,
                     handler: None,
                 },
                 Block {
                     insts: Vec::new(),
                     term: Terminator::Return(Some(Var(3))),
+                    locs: Vec::new(),
+                    term_loc: SourceLoc::NONE,
                     handler: None,
                 },
             ],
@@ -1109,6 +1126,7 @@ mod tests {
                 params: Vec::new(),
                 ret: DynRet::Void,
             },
+            source: SourceLoc::NONE,
         };
         let mut prog = make_prog(f, vec![empty_class("Pt", vec![(8, ElemKind::F64)])]);
         assert!(!scalar_replace_aggregates(&mut prog));
@@ -1154,12 +1172,15 @@ mod tests {
                 ],
                 term: Terminator::Return(Some(Var(4))),
                 handler: None,
+                locs: Vec::new(),
+                term_loc: SourceLoc::NONE,
             }],
             captures: None,
             dyn_sig: DynSig {
                 params: Vec::new(),
                 ret: DynRet::Void,
             },
+            source: SourceLoc::NONE,
         };
         let mut prog = make_prog(f, Vec::new());
         assert!(scalar_replace_aggregates(&mut prog));

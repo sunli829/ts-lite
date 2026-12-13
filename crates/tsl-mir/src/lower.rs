@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use tsl_diagnostics::{FileId, SourceMap, Span};
 use tsl_hir::{self as hir, ExprKind, LabelId, Place, Ty};
 
 use crate::*;
@@ -151,8 +152,32 @@ enum PlaceRef {
     },
 }
 
+fn span_to_loc(sources: Option<&SourceMap>, span: Span) -> SourceLoc {
+    let Some(sm) = sources else {
+        return SourceLoc::NONE;
+    };
+    if span.start == 0 && span.end == 0 {
+        return SourceLoc::NONE;
+    }
+    let idx = span.file.0 as usize;
+    if idx >= sm.len() {
+        return SourceLoc::NONE;
+    }
+    let (line0, _) = sm.file(span.file).line_col(span.start);
+    SourceLoc {
+        file: span.file.0,
+        line: (line0 + 1) as u32,
+    }
+}
+
 /// Lowers a type-checked program. The program must not contain errors.
 pub fn lower_program(prog: &hir::Program) -> Program {
+    lower_program_with_sources(prog, None)
+}
+
+/// Lowers a type-checked program, resolving spans against `sources` to
+/// populate per-instruction source locations for runtime stack traces.
+pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMap>) -> Program {
     let mut strings = Strings::default();
     let mut classes = layouts(prog);
     for (c, l) in classes.iter_mut().enumerate() {
@@ -165,8 +190,14 @@ pub fn lower_program(prog: &hir::Program) -> Program {
     let funcs = prog
         .funcs
         .iter()
-        .map(|f| FnBuilder::new(prog, &classes, &mut strings, f).build(f))
+        .map(|f| FnBuilder::new(prog, &classes, &mut strings, sources, f).build(f))
         .collect();
+    let source_files = match sources {
+        Some(sm) => (0..sm.len())
+            .map(|i| sm.file(FileId(i as u32)).name.clone())
+            .collect(),
+        None => Vec::new(),
+    };
     let itables = prog
         .itables
         .iter()
@@ -212,6 +243,7 @@ pub fn lower_program(prog: &hir::Program) -> Program {
         json_types: std::mem::take(&mut strings.json_types),
         n_ics: strings.n_ics,
         key_lists: std::mem::take(&mut strings.key_lists),
+        source_files,
         strings: strings.list,
         init: FuncId(prog.init.0),
         hosts: prog
@@ -350,7 +382,9 @@ impl Strings {
 
 struct PartialBlock {
     insts: Vec<Inst>,
+    locs: Vec<SourceLoc>,
     term: Option<Terminator>,
+    term_loc: SourceLoc,
     handler: Option<(BlockId, Var)>,
 }
 
@@ -379,6 +413,9 @@ struct FnBuilder<'a> {
     handlers: Vec<(BlockId, Var)>,
     /// Active `finally` blocks, innermost last.
     finallies: Vec<Finally>,
+    sources: Option<&'a SourceMap>,
+    func_loc: SourceLoc,
+    cur_loc: SourceLoc,
     _prog: &'a hir::Program,
 }
 
@@ -442,8 +479,10 @@ impl<'a> FnBuilder<'a> {
         prog: &'a hir::Program,
         classes: &'a [ClassLayout],
         strings: &'a mut Strings,
+        sources: Option<&'a SourceMap>,
         f: &hir::Function,
     ) -> Self {
+        let func_loc = span_to_loc(sources, f.span);
         let mut b = Self {
             classes,
             strings,
@@ -456,6 +495,9 @@ impl<'a> FnBuilder<'a> {
             jumps: HashMap::new(),
             handlers: Vec::new(),
             finallies: Vec::new(),
+            sources,
+            func_loc,
+            cur_loc: func_loc,
             _prog: prog,
         };
         // Parameters come first so that they are `Var(0)..Var(n)`.
@@ -524,7 +566,9 @@ impl<'a> FnBuilder<'a> {
                 .into_iter()
                 .map(|b| Block {
                     insts: b.insts,
+                    locs: b.locs,
                     term: b.term.unwrap_or(Terminator::Unreachable),
+                    term_loc: b.term_loc,
                     handler: b.handler,
                 })
                 .collect(),
@@ -533,6 +577,19 @@ impl<'a> FnBuilder<'a> {
                     .map(|c| c.boxed || mty(c.ty).is_some_and(|m| m.is_ref()))
                     .collect()
             }),
+            source: self.func_loc,
+        }
+    }
+
+    fn with_span<R>(&mut self, span: Span, f: impl FnOnce(&mut Self) -> R) -> R {
+        let loc = span_to_loc(self.sources, span);
+        if loc.is_valid() {
+            let prev = std::mem::replace(&mut self.cur_loc, loc);
+            let out = f(self);
+            self.cur_loc = prev;
+            out
+        } else {
+            f(self)
         }
     }
 
@@ -544,14 +601,18 @@ impl<'a> FnBuilder<'a> {
     fn new_block(&mut self) -> BlockId {
         self.blocks.push(PartialBlock {
             insts: Vec::new(),
+            locs: Vec::new(),
             term: None,
+            term_loc: SourceLoc::NONE,
             handler: self.handlers.last().copied(),
         });
         BlockId(self.blocks.len() as u32 - 1)
     }
 
     fn emit(&mut self, inst: Inst) {
-        self.blocks[self.cur.0 as usize].insts.push(inst);
+        let b = &mut self.blocks[self.cur.0 as usize];
+        b.insts.push(inst);
+        b.locs.push(self.cur_loc);
     }
 
     /// Ends the current block and continues in a fresh (unreachable) one.
@@ -559,6 +620,7 @@ impl<'a> FnBuilder<'a> {
         let b = &mut self.blocks[self.cur.0 as usize];
         if b.term.is_none() {
             b.term = Some(term);
+            b.term_loc = self.cur_loc;
         }
     }
 
@@ -644,7 +706,7 @@ impl<'a> FnBuilder<'a> {
             }
             hir::Stmt::Throw(e) => {
                 let v = self.expr(e).expect("error value");
-                self.terminate(Terminator::Throw(v));
+                self.with_span(e.span, |this| this.terminate(Terminator::Throw(v)));
                 self.after_jump();
             }
             hir::Stmt::Try {
@@ -857,6 +919,10 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn expr(&mut self, e: &hir::Expr) -> Option<Var> {
+        self.with_span(e.span, |this| this.expr_inner(e))
+    }
+
+    fn expr_inner(&mut self, e: &hir::Expr) -> Option<Var> {
         let ty = mty(e.ty);
         match &e.kind {
             ExprKind::Const(c) => Some(match c {

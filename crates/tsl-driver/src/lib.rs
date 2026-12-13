@@ -495,7 +495,7 @@ pub fn compile(
     if diags.has_errors() {
         return Err(diags);
     }
-    let mut mir = tsl_mir::lower_program(&hir);
+    let mut mir = tsl_mir::lower_program_with_sources(&hir, Some(sources));
     tsl_mir::devirtualize_interfaces(&mut mir);
     tsl_mir::eliminate_bounds_checks_dataflow(&mut mir);
     tsl_mir::inline_small_functions(&mut mir);

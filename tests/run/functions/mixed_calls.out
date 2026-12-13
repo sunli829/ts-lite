@@ -3,18 +3,18 @@ ok 3
 risky finally 5
 AppError 5
 Error: too big
-    at risky
-    at middle
-    at outer
-    at <module>
+    at risky (mixed_calls.ts:18)
+    at middle (mixed_calls.ts:28)
+    at outer (mixed_calls.ts:33)
+    at <module> (mixed_calls.ts:43)
 3,6,9
 13
 Bad.area finally
 Error: no area
-    at Bad.area
-    at total
-    at safeTotal
-    at <module>
+    at Bad.area (mixed_calls.ts:70)
+    at total (mixed_calls.ts:79)
+    at safeTotal (mixed_calls.ts:85)
+    at <module> (mixed_calls.ts:91)
 I am animal
 Parrot.name finally
 I am parrot
@@ -24,13 +24,13 @@ unwinding 1
 unwinding 2
 unwinding 3
 RangeError: integer division by zero
-    at nativeDive
-    at interpDive
-    at nativeDive
-    at interpDive
-    at nativeDive
-    at interpDive
-    at nativeDive
-    at interpDive
-    at dive
-    at <module>
+    at nativeDive (mixed_calls.ts:136)
+    at interpDive (mixed_calls.ts:142)
+    at nativeDive (mixed_calls.ts:138)
+    at interpDive (mixed_calls.ts:142)
+    at nativeDive (mixed_calls.ts:138)
+    at interpDive (mixed_calls.ts:142)
+    at nativeDive (mixed_calls.ts:138)
+    at interpDive (mixed_calls.ts:142)
+    at dive (mixed_calls.ts:149)
+    at <module> (mixed_calls.ts:155)

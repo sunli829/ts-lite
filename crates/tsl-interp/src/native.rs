@@ -674,24 +674,26 @@ unsafe extern "C" fn new_closure(ctx: *mut VmCtx, func: u32, caps: *const u64, n
     }
 }
 
-/// Names of the frames from the innermost native frame on the frame stack
-/// down to the bottom of the call stack.
+/// Formatted frames (`func (file:line)`) from the innermost native frame on
+/// the frame stack down to the bottom of the call stack. When `top_loc != 0`,
+/// it overrides the source location of the innermost walked native frame (used
+/// by `tsl_catch` landing pads).
 ///
 /// # Safety
 ///
 /// As for [`env`].
-unsafe fn chain_names<'p>(ctx: *mut VmCtx, out: &mut Vec<&'p str>) {
+unsafe fn chain_names(ctx: *mut VmCtx, top_loc: u32, out: &mut Vec<String>) {
     unsafe {
-        let fbase = push_native_frames(ctx);
+        let fbase = push_native_frames_with_loc(ctx, top_loc);
         let e = env(ctx);
-        let prog: &'p Program = &*(e.prog as *const Program);
+        let prog: &Program = &*(e.prog as *const Program);
         outer_names(prog, ctx, Some((*ctx).fstack_top), Some(&e.seg), out);
         (*ctx).fstack_top = fbase;
     }
 }
 
-/// Pushes the functions of the innermost native frames onto the frame
-/// stack, outermost first: the frames of the native segment suspended in
+/// Pushes the `(func, loc)` entries of the innermost native frames onto the
+/// frame stack, outermost first: the frames of the native segment suspended in
 /// the current helper call and of the native segments directly below it
 /// (down to the interpreter or the host). Returns the old frame stack top,
 /// to be restored afterwards.
@@ -700,16 +702,29 @@ unsafe fn chain_names<'p>(ctx: *mut VmCtx, out: &mut Vec<&'p str>) {
 ///
 /// As for [`env`].
 pub(crate) unsafe fn push_native_frames(ctx: *mut VmCtx) -> u32 {
+    unsafe { push_native_frames_with_loc(ctx, 0) }
+}
+
+unsafe fn push_native_frames_with_loc(ctx: *mut VmCtx, top_loc: u32) -> u32 {
     unsafe {
         let c = &mut *ctx;
         let top = c.fstack_top;
         if let Some(native) = env(ctx).native.as_ref() {
             let c = &*ctx;
-            let mut funcs = Vec::new();
+            let mut frames = Vec::new();
             let mut exit = c.exit_fp;
             let mut k = c.segs_top as usize;
+            let mut is_top = true;
             loop {
-                native.walk_frames(exit, |f, _, _| funcs.push(f));
+                native.walk_frames(exit, |f, pc, _| {
+                    let loc = if is_top && top_loc != 0 {
+                        top_loc
+                    } else {
+                        native.loc_at(f, pc)
+                    };
+                    is_top = false;
+                    frames.push(tsl_runtime::native::pack_frame(f, loc));
+                });
                 if k == 0 {
                     break;
                 }
@@ -720,9 +735,9 @@ pub(crate) unsafe fn push_native_frames(ctx: *mut VmCtx) -> u32 {
                 }
             }
             let c = &mut *ctx;
-            for f in funcs.into_iter().rev() {
+            for entry in frames.into_iter().rev() {
                 if c.fstack_top < c.fstack_cap {
-                    *c.fstack.add(c.fstack_top as usize) = f;
+                    *c.fstack.add(c.fstack_top as usize) = entry;
                     c.fstack_top += 1;
                 }
             }
@@ -1181,7 +1196,7 @@ unsafe extern "C" fn tick(ctx: *mut VmCtx) {
     }
 }
 
-unsafe extern "C" fn catch(ctx: *mut VmCtx) -> u64 {
+unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
     unsafe {
         let c = &mut *ctx;
         let code = std::mem::take(&mut c.pending);
@@ -1200,11 +1215,15 @@ unsafe extern "C" fn catch(ctx: *mut VmCtx) -> u64 {
         // The frames that returned because of the error, then the rest of
         // the call stack.
         let trace = std::slice::from_raw_parts(c.trace, c.trace_len as usize);
-        let mut names: Vec<&str> = trace
+        let mut names: Vec<String> = trace
             .iter()
-            .map(|f| e.prog.funcs[*f as usize].name.as_str())
+            .map(|&entry| {
+                let (f, packed_loc) = tsl_runtime::native::unpack_frame(entry);
+                e.prog
+                    .format_frame(f, tsl_bytecode::SourceLoc::unpack(packed_loc))
+            })
             .collect();
-        chain_names(ctx, &mut names);
+        chain_names(ctx, loc, &mut names);
         fill_stack(e.heap, info, obj, &names);
         (*ctx).trace_len = 0;
         safepoint(ctx, obj)
@@ -1217,7 +1236,7 @@ unsafe extern "C" fn throw(ctx: *mut VmCtx, obj: u64) {
         let info = e.prog.errors.as_ref().expect("error classes");
         if !has_stack(info, obj) {
             let mut names = Vec::new();
-            chain_names(ctx, &mut names);
+            chain_names(ctx, 0, &mut names);
             fill_stack(e.heap, info, obj, &names);
             safepoint(ctx, obj);
         }

@@ -152,7 +152,7 @@ export function unchecked(s: string): i32 { return parse(s) * 2; }
         match crash.call(&mut vm, ()) {
             Err(Error::Runtime(e)) => {
                 assert!(e.message.contains("`boom` panicked: kaboom"), "{e}");
-                assert_eq!(e.stack, ["crash"]);
+                assert_eq!(e.stack, ["crash (io.ts:21)"]);
             }
             other => panic!("expected an error, got {other:?}"),
         }

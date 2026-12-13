@@ -121,6 +121,8 @@ struct Ctx<'a, 'b> {
     fresh_objs: HashSet<mir::Var>,
     /// Index of the MIR block currently being translated.
     cur_block: usize,
+    /// Packed `SourceLoc` bits for the MIR instruction/terminator being translated.
+    cur_loc: u32,
     /// Loop-invariant array buffer pointers hoisted into preheader variables:
     /// `(block_index, array_var) -> Cranelift Variable holding `arr.buffer``.
     hoisted_buf: HashMap<(usize, mir::Var), Variable>,
@@ -599,7 +601,8 @@ impl Ctx<'_, '_> {
     fn fail(&mut self, code: u32) {
         let c = self.i32c(code as i64);
         self.b.ins().store(mem(), c, self.ctx, ctx_offset::PENDING);
-        self.b.ins().jump(self.err, NO_ARGS);
+        let loc = self.i32c(self.cur_loc as i64);
+        self.b.ins().jump(self.err, &[ir::BlockArg::Value(loc)]);
     }
 
     /// Branches to a fresh block that records `code` when `cond` is set;
@@ -623,7 +626,8 @@ impl Ctx<'_, '_> {
         self.b.set_cold_block(err);
         self.b.switch_to_block(err);
         self.rt(h, args);
-        self.b.ins().jump(self.err, NO_ARGS);
+        let loc = self.i32c(self.cur_loc as i64);
+        self.b.ins().jump(self.err, &[ir::BlockArg::Value(loc)]);
         self.b.switch_to_block(ok);
     }
 
@@ -656,7 +660,12 @@ impl Ctx<'_, '_> {
             .ins()
             .load(types::I32, mem(), self.ctx, ctx_offset::PENDING);
         let ok = self.b.create_block();
-        self.b.ins().brif(p, self.err, NO_ARGS, ok, NO_ARGS);
+        let err_edge = self.b.create_block();
+        self.b.set_cold_block(err_edge);
+        self.b.ins().brif(p, err_edge, NO_ARGS, ok, NO_ARGS);
+        self.b.switch_to_block(err_edge);
+        let loc = self.i32c(self.cur_loc as i64);
+        self.b.ins().jump(self.err, &[ir::BlockArg::Value(loc)]);
         self.b.switch_to_block(ok);
     }
 
@@ -1014,7 +1023,12 @@ pub(crate) fn function(
     let (hoist_at_pre, hoisted_buf) = plan_loop_buf_hoisting(f, &mut b);
     let blocks: Vec<ir::Block> = f.blocks.iter().map(|_| b.create_block()).collect();
     let bail = b.create_block();
+    b.append_block_param(bail, types::I32);
     b.set_cold_block(bail);
+    let func_loc = f.source.pack();
+    if func_loc != 0 {
+        b.set_srcloc(ir::SourceLoc::new(func_loc));
+    }
     let mut c = Ctx {
         b,
         m: module,
@@ -1031,6 +1045,7 @@ pub(crate) fn function(
         known_const: HashMap::new(),
         fresh_objs: HashSet::new(),
         cur_block: 0,
+        cur_loc: func_loc,
         hoisted_buf,
     };
 
@@ -1053,16 +1068,22 @@ pub(crate) fn function(
         c.known_const.clear();
         c.fresh_objs.clear();
         c.err = match block.handler {
-            Some((h, v)) => *c
-                .landings
-                .entry((h.0, v.0))
-                .or_insert_with(|| c.b.create_block()),
+            Some((h, v)) => *c.landings.entry((h.0, v.0)).or_insert_with(|| {
+                let lb = c.b.create_block();
+                c.b.append_block_param(lb, types::I32);
+                lb
+            }),
             None => bail,
         };
         let after = live.as_ref().map(|l| {
             tsl_mir::live::live_after(block, &l.live_out[bi], l.handler_live[bi].as_ref())
         });
         for (i, inst) in block.insts.iter().enumerate() {
+            let loc = block.loc_at(i).pack();
+            c.cur_loc = if loc != 0 { loc } else { func_loc };
+            if c.cur_loc != 0 {
+                c.b.set_srcloc(ir::SourceLoc::new(c.cur_loc));
+            }
             c.live_across = after.as_ref().map(|after| {
                 let mut s = after[i].clone();
                 if let Some(d) = inst.def() {
@@ -1071,6 +1092,11 @@ pub(crate) fn function(
                 s
             });
             translate_inst(&mut c, block, i, inst);
+        }
+        let term_loc = block.term_loc.pack();
+        c.cur_loc = if term_loc != 0 { term_loc } else { func_loc };
+        if c.cur_loc != 0 {
+            c.b.set_srcloc(ir::SourceLoc::new(c.cur_loc));
         }
         c.live_across = live.as_ref().map(|l| l.live_out[bi].clone());
         if let Some(entries) = hoist_at_pre.get(&bi) {
@@ -1111,7 +1137,8 @@ pub(crate) fn function(
             Terminator::Throw(v) => {
                 let x = c.get(*v);
                 c.rt(Helper::Throw, &[ctx, x]);
-                c.b.ins().jump(c.err, NO_ARGS);
+                let loc = c.i32c(c.cur_loc as i64);
+                c.b.ins().jump(c.err, &[ir::BlockArg::Value(loc)]);
             }
         }
     }
@@ -1122,26 +1149,29 @@ pub(crate) fn function(
     c.err = bail;
     for ((handler, var), block) in landings {
         c.b.switch_to_block(block);
+        let loc = c.b.block_params(block)[0];
         // Interrupts are not caught.
         let p = c.b.ins().load(types::I32, mem(), ctx, ctx_offset::PENDING);
         let stop =
             c.b.ins()
                 .icmp_imm_s(IntCC::Equal, p, pending::INTERRUPTED as i64);
         let catch = c.b.create_block();
-        c.b.ins().brif(stop, bail, NO_ARGS, catch, NO_ARGS);
+        c.b.ins()
+            .brif(stop, bail, &[ir::BlockArg::Value(loc)], catch, NO_ARGS);
         c.b.switch_to_block(catch);
         c.live_across = live.as_ref().map(|l| {
             let mut s = l.live_in[handler as usize].clone();
             s.remove(mir::Var(var));
             s
         });
-        let obj = c.rt1(Helper::Catch, &[ctx]);
+        let obj = c.rt1(Helper::Catch, &[ctx, loc]);
         c.set(mir::Var(var), obj);
         c.b.ins().jump(c.blocks[handler as usize], NO_ARGS);
     }
 
-    // Leaving because of an error: record this frame for the stack trace.
+    // Leaving because of an error: record this frame `(func, loc)` for the stack trace.
     c.b.switch_to_block(bail);
+    let bail_loc = c.b.block_params(bail)[0];
     let len =
         c.b.ins()
             .load(types::I32, mem(), ctx, ctx_offset::TRACE_LEN);
@@ -1155,10 +1185,12 @@ pub(crate) fn function(
     c.b.switch_to_block(push);
     let buf = c.b.ins().load(types::I64, mem(), ctx, ctx_offset::TRACE);
     let wide = c.b.ins().uextend(types::I64, len);
-    let off = c.b.ins().imul_imm_u(wide, 4);
+    let off = c.b.ins().imul_imm_u(wide, 8);
     let addr = c.b.ins().iadd(buf, off);
-    let id = c.i32c(index as i64);
-    c.b.ins().store(mem(), id, addr, 0);
+    let loc64 = c.b.ins().uextend(types::I64, bail_loc);
+    let shifted = c.b.ins().ishl_imm_u(loc64, 32);
+    let entry = c.b.ins().bor_imm_u(shifted, index as i64);
+    c.b.ins().store(mem(), entry, addr, 0);
     let next = c.b.ins().iadd_imm_u(len, 1);
     c.b.ins().store(mem(), next, ctx, ctx_offset::TRACE_LEN);
     c.b.ins().jump(done, NO_ARGS);

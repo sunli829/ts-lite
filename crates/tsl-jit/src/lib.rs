@@ -239,9 +239,9 @@ fn has_loop(f: &mir::Function) -> bool {
     false
 }
 
-/// A function defined in a batch: its index, trampoline, code size and
-/// stack maps.
-type Defined = (u32, FuncId, usize, Vec<StackMap>);
+/// A function defined in a batch: its index, trampoline, code size, stack maps
+/// and source location table.
+type Defined = (u32, FuncId, usize, Vec<StackMap>, Vec<(u32, u32)>);
 
 /// The code generator of one program.
 pub struct Jit {
@@ -500,7 +500,7 @@ impl Jit {
             .finalize_definitions()
             .map_err(|e| JitError(format!("finalizing: {e}")))?;
         let mut ready = Vec::with_capacity(trampolines.len());
-        for (f, tid, code_len, stack_maps) in trampolines {
+        for (f, tid, code_len, stack_maps, src_locs) in trampolines {
             let ptr = module.get_finalized_function(tid);
             let func = &self.prog.funcs[f as usize];
             let params: Vec<types::Type> = func
@@ -517,6 +517,7 @@ impl Jit {
                 sig: sig_code(&params, func.ret.map(clif_ty)),
                 code_len,
                 stack_maps,
+                src_locs,
             });
             self.compiled[f as usize] = true;
         }
@@ -576,6 +577,21 @@ impl Jit {
                     })
                     .collect()
             });
+            let base_srcloc = ctx.func.params.base_srcloc();
+            let src_locs = ctx.compiled_code().map_or(Vec::new(), |c| {
+                let mut out: Vec<(u32, u32)> = Vec::new();
+                for s in c.buffer.get_srclocs_sorted() {
+                    let bits = if s.loc.is_abs() {
+                        s.loc.as_abs().bits()
+                    } else {
+                        s.loc.relocate(base_srcloc).bits()
+                    };
+                    if bits != 0 && bits != u32::MAX && out.last().is_none_or(|&(_, p)| p != bits) {
+                        out.push((s.start, bits));
+                    }
+                }
+                out
+            });
             module.clear_context(ctx);
             defined?;
 
@@ -593,7 +609,7 @@ impl Jit {
                 .map_err(|e| JitError(format!("compiling a trampoline: {e:?}")));
             module.clear_context(ctx);
             defined?;
-            trampolines.push((i, tid, code_len, stack_maps));
+            trampolines.push((i, tid, code_len, stack_maps, src_locs));
         }
         Ok(trampolines)
     }

@@ -841,7 +841,13 @@ fn version_counted_loops(f: &mut Function) {
         let mut cur_bb = cand.pre;
         let emit_guard = |f: &mut Function, cur: &mut usize, insts: Vec<Inst>, cond: Var| {
             let next_id = BlockId(f.blocks.len() as u32);
+            let loc = f.blocks[*cur].term_loc;
+            let n = insts.len();
             f.blocks[*cur].insts.extend(insts);
+            if !f.blocks[*cur].locs.is_empty() {
+                let new_len = f.blocks[*cur].locs.len() + n;
+                f.blocks[*cur].locs.resize(new_len, loc);
+            }
             f.blocks[*cur].term = Terminator::Branch {
                 cond,
                 then: next_id,
@@ -849,7 +855,9 @@ fn version_counted_loops(f: &mut Function) {
             };
             f.blocks.push(Block {
                 insts: Vec::new(),
+                locs: Vec::new(),
                 term: Terminator::Jump(head_fast_id),
+                term_loc: loc,
                 handler,
             });
             *cur = next_id.0 as usize;
@@ -1140,6 +1148,8 @@ mod tests {
                         },
                     ],
                     term: Terminator::Jump(BlockId(1)),
+                    locs: Vec::new(),
+                    term_loc: crate::SourceLoc::NONE,
                     handler: None,
                 },
                 Block {
@@ -1155,16 +1165,22 @@ mod tests {
                         then: BlockId(2),
                         else_: BlockId(3),
                     },
+                    locs: Vec::new(),
+                    term_loc: crate::SourceLoc::NONE,
                     handler: None,
                 },
                 Block {
                     insts: body_insts,
                     term: Terminator::Jump(BlockId(1)),
+                    locs: Vec::new(),
+                    term_loc: crate::SourceLoc::NONE,
                     handler: None,
                 },
                 Block {
                     insts: vec![],
                     term: Terminator::Return(Some(Var(6))),
+                    locs: Vec::new(),
+                    term_loc: crate::SourceLoc::NONE,
                     handler: None,
                 },
             ],
@@ -1173,6 +1189,7 @@ mod tests {
                 params: Vec::new(),
                 ret: crate::DynRet::Void,
             },
+            source: crate::SourceLoc::NONE,
         }
     }
 

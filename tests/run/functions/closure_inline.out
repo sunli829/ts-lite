@@ -4,7 +4,7 @@ after: 21
 reassigned: 101 -99
 RangeError: integer division by zero
 RangeError: integer division by zero
-    at <lambda>
-    at <module>
+    at <lambda> (closure_inline.ts:30)
+    at <module> (closure_inline.ts:34)
 pt: 6,2
 nested: 321

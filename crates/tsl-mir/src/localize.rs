@@ -12,8 +12,8 @@
 //! and `CheckNonNull` to direct unboxed primitive instructions.
 
 use crate::{
-    live, BinOp, CastTarget, CmpOp, Const, ConvOp, Function, Inst, MTy, PrimKind, Program, StrId,
-    TypeTest, Var,
+    live, BinOp, CastTarget, CmpOp, Const, ConvOp, Function, Inst, MTy, PrimKind, Program,
+    SourceLoc, StrId, TypeTest, Var,
 };
 
 /// Unboxes local `any` / union variables that provably hold a single
@@ -371,8 +371,11 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
 
     // Pass 4: rewrite instructions touching localized variables.
     for block in &mut f.blocks {
+        let old_locs = std::mem::take(&mut block.locs);
         let mut new_insts = Vec::with_capacity(block.insts.len());
-        for inst in block.insts.drain(..) {
+        let mut new_locs = Vec::with_capacity(old_locs.len());
+        for (ii, inst) in block.insts.drain(..).enumerate() {
+            let loc = old_locs.get(ii).copied().unwrap_or(SourceLoc::NONE);
             match inst {
                 Inst::BoxPrim { dst, src, .. } if loc_kind(dst).is_some() => {
                     new_insts.push(Inst::Copy { dst, src });
@@ -476,8 +479,10 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                 }
                 other => new_insts.push(other),
             }
+            new_locs.resize(new_insts.len(), loc);
         }
         block.insts = new_insts;
+        block.locs = new_locs;
     }
 
     true
@@ -503,6 +508,7 @@ mod tests {
             json_types: vec![],
             n_ics: 0,
             key_lists: vec![],
+            source_files: vec![],
         }
     }
 
@@ -551,6 +557,8 @@ mod tests {
                     ],
                     term: Terminator::Jump(BlockId(1)),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![Inst::Compare {
@@ -566,6 +574,8 @@ mod tests {
                         else_: BlockId(3),
                     },
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![
@@ -601,6 +611,8 @@ mod tests {
                     ],
                     term: Terminator::Jump(BlockId(1)),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![Inst::CheckedCast {
@@ -610,6 +622,8 @@ mod tests {
                     }],
                     term: Terminator::Return(Some(Var(10))),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
             ],
             captures: None,
@@ -617,6 +631,7 @@ mod tests {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::F64),
             },
+            source: SourceLoc::NONE,
         };
         let mut prog = empty_prog(f, vec![CastTarget::Prim(PrimKind::F64)]);
         assert!(localize_dynamic_values(&mut prog));
@@ -655,6 +670,8 @@ mod tests {
                         else_: BlockId(2),
                     },
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![Inst::BoxPrim {
@@ -664,6 +681,8 @@ mod tests {
                     }],
                     term: Terminator::Jump(BlockId(3)),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![Inst::BoxPrim {
@@ -673,6 +692,8 @@ mod tests {
                     }],
                     term: Terminator::Jump(BlockId(3)),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
                 Block {
                     insts: vec![Inst::Convert {
@@ -682,6 +703,8 @@ mod tests {
                     }],
                     term: Terminator::Return(Some(Var(3))),
                     handler: None,
+                    locs: vec![],
+                    term_loc: SourceLoc::NONE,
                 },
             ],
             captures: None,
@@ -689,6 +712,7 @@ mod tests {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::Bool),
             },
+            source: SourceLoc::NONE,
         };
         let mut prog = empty_prog(f, vec![]);
         assert!(!localize_dynamic_values(&mut prog));

@@ -3018,6 +3018,7 @@ name = "tsl-mir"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "tsl-diagnostics",
  "tsl-hir",
 ]
 

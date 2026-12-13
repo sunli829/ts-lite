@@ -77,7 +77,7 @@ fn host_functions_receive_and_return_values() {
     match bad.call(&mut vm, ()) {
         Err(Error::Runtime(e)) => {
             assert_eq!(e.message, "boom");
-            assert_eq!(e.stack, vec!["bad".to_string()]);
+            assert_eq!(e.stack, vec!["bad (host.ts:2)".to_string()]);
         }
         other => panic!("expected a runtime error, got {other:?}"),
     }
@@ -291,7 +291,7 @@ export function trace(): string {
     assert_eq!(jit.6, (30, -10));
     assert_eq!(
         jit.7,
-        "RangeError: integer division by zero\n    at div\n    at trace"
+        "RangeError: integer division by zero\n    at div (jit.ts:5)\n    at trace (jit.ts:12)"
     );
 }
 

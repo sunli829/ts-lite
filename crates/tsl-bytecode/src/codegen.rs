@@ -84,6 +84,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
             .map(|l| l.iter().map(|k| k.0).collect())
             .collect(),
         n_ics: prog.n_ics,
+        source_files: prog.source_files.clone(),
         hosts: prog
             .hosts
             .iter()
@@ -108,6 +109,12 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
     let mut code: Vec<Op> = Vec::new();
     let mut ext: Vec<ExtOp> = Vec::new();
     let mut arg_pool: Vec<Reg> = Vec::new();
+    let mut line_table: Vec<(u32, mir::SourceLoc)> = Vec::new();
+    let mut record_loc = |pc: u32, loc: mir::SourceLoc| {
+        if line_table.last().is_none_or(|&(_, prev)| prev != loc) {
+            line_table.push((pc, loc));
+        }
+    };
     let mut block_start = vec![0u32; f.blocks.len()];
     let mut block_end = vec![0u32; f.blocks.len()];
     // (instruction index, target block) of jumps to patch.
@@ -226,17 +233,21 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                             _ => None,
                         };
                         if let Some((a_var, imm)) = fused {
+                            let pc = code.len() as u32;
                             code.push(Op::AddI32Imm {
                                 d: reg(*dst),
                                 a: reg(a_var),
                                 imm,
                             });
+                            record_loc(pc, block.loc_at(ii + 1));
                             ii += 2;
                             continue;
                         }
                     }
                 }
             }
+            let inst_pc = code.len() as u32;
+            let inst_loc = block.loc_at(ii);
             let inst = &block.insts[ii];
             ii += 1;
             match inst {
@@ -850,8 +861,12 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     ));
                 }
             }
+            if code.len() as u32 > inst_pc {
+                record_loc(inst_pc, inst_loc);
+            }
         }
         let next = bi + 1;
+        let term_pc = code.len() as u32;
         match &block.term {
             Terminator::Jump(t) => {
                 if t.0 as usize != next {
@@ -905,6 +920,9 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
             Terminator::Return(None) => code.push(Op::RetVoid),
             Terminator::Throw(v) => code.push(Op::Throw { s: reg(*v) }),
             Terminator::Unreachable => code.push(Op::Unreachable),
+        }
+        if code.len() as u32 > term_pc {
+            record_loc(term_pc, block.term_loc);
         }
         block_end[bi] = code.len() as u32;
     }
@@ -981,6 +999,8 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
         ptr_regs: alloc.ptr_regs,
         captures: f.captures.clone(),
         handlers,
+        source: f.source,
+        line_table,
     })
 }
 

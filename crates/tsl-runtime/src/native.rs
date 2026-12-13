@@ -2,6 +2,16 @@
 
 use std::cell::{Cell, RefCell};
 
+/// Packs a function index and packed [`SourceLoc`] bits into one `u64` trace/fstack entry.
+pub const fn pack_frame(func: u32, loc: u32) -> u64 {
+    (func as u64) | ((loc as u64) << 32)
+}
+
+/// Unpacks `(func, packed_loc)` from a trace/fstack entry produced by [`pack_frame`].
+pub const fn unpack_frame(entry: u64) -> (u32, u32) {
+    (entry as u32, (entry >> 32) as u32)
+}
+
 /// Shared state passed to native code as its first argument.
 #[repr(C)]
 #[derive(Debug)]
@@ -18,9 +28,9 @@ pub struct VmCtx {
     /// Native code reports a stack overflow when the stack pointer goes
     /// below this address.
     pub stack_limit: usize,
-    /// While an error unwinds, each native frame appends its function
-    /// index here (innermost first), up to `trace_cap` entries.
-    pub trace: *mut u32,
+    /// While an error unwinds, each native frame appends `pack_frame(func, loc)`
+    /// here (innermost first), up to `trace_cap` entries.
+    pub trace: *mut u64,
     pub trace_len: u32,
     pub trace_cap: u32,
     /// The program's string constants.
@@ -28,9 +38,9 @@ pub struct VmCtx {
     /// The runtime state behind the helper functions (owned by the
     /// interpreter).
     pub env: *mut std::ffi::c_void,
-    /// Function indices of the active native frames that may call back
+    /// Packed `(func, loc)` entries of active native frames that may call back
     /// into the interpreter (for stack traces of errors raised there).
-    pub fstack: *mut u32,
+    pub fstack: *mut u64,
     pub fstack_top: u32,
     pub fstack_cap: u32,
     /// How many runs of the interpreter native code has started and that
@@ -343,8 +353,8 @@ helpers! {
     /// `(ctx, func, captures, n) -> closure`
     NewClosure = "tsl_new_closure"(Ptr, I32, Ptr, I32) -> Ptr;
     /// Turns the pending error into an error object for a handler (and
-    /// clears it): `(ctx) -> error object`.
-    Catch = "tsl_catch"(Ptr) -> Ptr;
+    /// clears it): `(ctx, packed_loc) -> error object`.
+    Catch = "tsl_catch"(Ptr, I32) -> Ptr;
     /// Throws an error object: `(ctx, object)`; sets the pending error.
     Throw = "tsl_throw"(Ptr, Ptr) -> Void;
     /// The fuel slice ran out: checks interrupts and limits and refills it;
@@ -433,6 +443,8 @@ pub struct Compiled {
     pub code_len: usize,
     /// Where the function's live references are at each call it makes.
     pub stack_maps: Vec<StackMap>,
+    /// Sorted `(code_offset, packed_source_loc)` entries for stack traces.
+    pub src_locs: Vec<(u32, u32)>,
 }
 
 /// The live references of a frame at one call: when the return address is
@@ -463,6 +475,8 @@ pub struct NativeCode {
     ranges: RefCell<Vec<(usize, usize, u32)>>,
     /// Stack maps of each compiled function, sorted by return offset.
     stack_maps: RefCell<Vec<Vec<StackMap>>>,
+    /// Source location table `(code_offset, packed_loc)` per compiled function.
+    src_locs: RefCell<Vec<Vec<(u32, u32)>>>,
     /// Whether compiling the function was attempted.
     tried: Box<[Cell<bool>]>,
     /// Calls from interpreted code or the host so far, and how many such
@@ -491,6 +505,7 @@ impl NativeCode {
             direct: (0..n).map(|_| Cell::new([0, 0])).collect(),
             ranges: RefCell::new(Vec::new()),
             stack_maps: RefCell::new(vec![Vec::new(); n]),
+            src_locs: RefCell::new(vec![Vec::new(); n]),
             tried: (0..n).map(|_| Cell::new(!lazy)).collect(),
             calls: (0..n).map(|_| Cell::new(0)).collect(),
             tier: tier.into_boxed_slice(),
@@ -505,6 +520,7 @@ impl NativeCode {
             let mut maps = std::mem::take(&mut c.stack_maps);
             maps.sort_by_key(|m| m.ret);
             self.stack_maps.borrow_mut()[c.func as usize] = maps;
+            self.src_locs.borrow_mut()[c.func as usize] = std::mem::take(&mut c.src_locs);
             let i = c.func as usize;
             self.direct[i].set([c.direct as usize, c.sig as usize]);
             let start = c.direct as usize;
@@ -588,6 +604,26 @@ impl NativeCode {
             f(func, pc, next);
             fp = next;
         }
+    }
+
+    /// Packed source location (`(file << 20) | line`, or `0` if none) for a
+    /// frame of `func` suspended at return address `pc`.
+    pub fn loc_at(&self, func: u32, pc: usize) -> u32 {
+        let start = self.direct[func as usize].get()[0];
+        let Some(rel) = pc.checked_sub(start).and_then(|d| d.checked_sub(1)) else {
+            return 0;
+        };
+        let Ok(off) = u32::try_from(rel) else {
+            return 0;
+        };
+        let locs = self.src_locs.borrow();
+        let Some(table) = locs.get(func as usize) else {
+            return 0;
+        };
+        let Some(i) = table.partition_point(|&(s, _)| s <= off).checked_sub(1) else {
+            return 0;
+        };
+        table[i].1
     }
 
     /// Calls `mark` with each live reference of the frame of `func` with

@@ -15,4 +15,4 @@ mixed string big
 arr 4 tags number string object 
 non-null 1
 uncaught TypeError: a null or undefined value was used where a non-null value is required
-    at <module>
+    at <module> (unions.ts:141)
