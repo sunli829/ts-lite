@@ -898,14 +898,26 @@ impl Checker<'_> {
         if let Some(&f) = self.method_instances.get(&(owner, mi, args.clone())) {
             return Some(f);
         }
+        let owner_depth = self.class_inst_depth.get(&owner).copied().unwrap_or(0);
+        let effective_depth = self.inst_depth.max(owner_depth);
+        let prev_depth = std::mem::replace(&mut self.inst_depth, effective_depth);
+        if !self.check_inst_depth(&m.name.name, span) {
+            self.inst_depth = prev_depth;
+            return None;
+        }
         let owner_ns = crate::namespace::ns_of(&self.classes[owner].name);
-        let env = self.with_ns(owner_ns.clone(), |this| {
+        let Some(env) = self.with_ns(owner_ns.clone(), |this| {
             this.with_type_env(&class_env, |this| {
                 this.type_arguments(&m.type_params, &args, &m.name.name, span)
             })
-        })?;
+        }) else {
+            self.inst_depth = prev_depth;
+            return None;
+        };
         let mut full = class_env;
         full.extend(env);
+        let next_depth = effective_depth + 1;
+        self.inst_depth = next_depth;
         let (params, ret, pred) = self.with_ns(owner_ns, |this| {
             this.with_type_env(&full, |this| {
                 let params = this.param_types(&m.params);
@@ -914,8 +926,10 @@ impl Checker<'_> {
                 (params, ret, pred)
             })
         });
+        self.inst_depth = prev_depth;
         let is_abstract = m.body.is_none();
         let func = FuncId(self.funcs.len() as u32);
+        self.func_inst_depth.insert(func, next_depth);
         if let Some(p) = pred {
             self.predicates.insert(func, p);
         }

@@ -407,6 +407,14 @@ struct Checker<'a> {
     inst_sites: HashMap<FuncId, Span>,
     /// The user-code site of the prelude instance being checked.
     site: Option<Span>,
+    /// Current nesting/chain depth of generic monomorphization.
+    inst_depth: u32,
+    /// Instantiation chain depth recorded for each monomorphized function/method.
+    func_inst_depth: HashMap<FuncId, u32>,
+    /// Instantiation chain depth recorded for each monomorphized class.
+    class_inst_depth: HashMap<usize, u32>,
+    /// Active `(item_index, type_args)` generic type aliases being expanded.
+    resolving_generic_aliases: Vec<(usize, Vec<Ty>)>,
     /// The types of the local variables visible where a type annotation
     /// with `typeof x` is being resolved.
     typeof_locals: HashMap<String, Ty>,
@@ -623,6 +631,10 @@ impl<'a> Checker<'a> {
             call_expected: None,
             inst_sites: HashMap::new(),
             site: None,
+            inst_depth: 0,
+            func_inst_depth: HashMap::new(),
+            class_inst_depth: HashMap::new(),
+            resolving_generic_aliases: Vec::new(),
             typeof_locals: HashMap::new(),
             typeof_pending: HashSet::new(),
             fn_instances: HashMap::new(),
@@ -2625,6 +2637,18 @@ impl<'a> Checker<'a> {
         let n_diags = self.diags.len();
         let site = self.inst_sites.get(&id).copied();
         let outer_site = std::mem::replace(&mut self.site, site);
+        let fn_depth = self
+            .func_inst_depth
+            .get(&id)
+            .copied()
+            .or_else(|| {
+                self.funcs[id.0 as usize]
+                    .class_scope
+                    .and_then(|c| self.class_inst_depth.get(&c).copied())
+            })
+            .unwrap_or(0);
+        let next_depth = self.inst_depth.max(fn_depth);
+        let outer_depth = std::mem::replace(&mut self.inst_depth, next_depth);
         let ret_before = self.funcs[id.0 as usize].ret;
         let env = self.funcs[id.0 as usize].type_args.clone();
         let ns = self.func_ns(id);
@@ -2633,6 +2657,7 @@ impl<'a> Checker<'a> {
             this.with_type_env(&env, |this| this.check_function_body(id))
         });
         self.local_types = locals;
+        self.inst_depth = outer_depth;
         self.site = outer_site;
         if let Some(site) = site {
             let name = self.funcs[id.0 as usize].name.clone();

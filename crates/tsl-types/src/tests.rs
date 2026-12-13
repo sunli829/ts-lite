@@ -121,3 +121,48 @@ fn rejects_use_before_declaration_at_top_level() {
         vec![codes::UNINITIALIZED]
     );
 }
+
+#[test]
+fn reports_infinite_generic_instantiation_recursion() {
+    // Polymorphic recursive generic function constructing infinitely growing type arguments.
+    assert!(codes_of(
+        "function f<T>(x: T, n: i32): i32 { if (n <= 0) { return 0; } return f([x], n - 1); }\n\
+         f<i32>(1, 3);"
+    )
+    .contains(&codes::GENERIC_RECURSION));
+
+    // Divergent generic class method signature.
+    assert!(codes_of(
+        "class Box<T> { wrap(): Box<Box<T>> { return new Box<Box<T>>(); } }\n\
+         let b = new Box<i32>();"
+    )
+    .contains(&codes::GENERIC_RECURSION));
+
+    // Divergent generic interface.
+    assert!(codes_of(
+        "interface Rec<T> { next(): Rec<T[]>; }\n\
+         function g(r: Rec<i32>): void {}"
+    )
+    .contains(&codes::GENERIC_RECURSION));
+
+    // Direct circular & divergent generic type aliases.
+    assert!(codes_of("type Loop<T> = Loop<T>;\nlet x: Loop<i32>;")
+        .contains(&codes::GENERIC_RECURSION));
+    assert!(codes_of("type Grow<T> = Grow<T[]>;\nlet x: Grow<i32>;")
+        .contains(&codes::GENERIC_RECURSION));
+
+    // Divergent generic method on a class.
+    assert!(codes_of(
+        "class C { m<T>(x: T, n: i32): i32 { if (n <= 0) { return 0; } return this.m([x], n - 1); } }\n\
+         new C().m<i32>(1, 3);"
+    )
+    .contains(&codes::GENERIC_RECURSION));
+
+    // Finite self-referential generic classes and non-diverging recursive functions still work.
+    ok(
+        "class Node<T> { value: T; next: Node<T> | null; constructor(v: T) { this.value = v; this.next = null; } }\n\
+         let head = new Node<i32>(1);\n\
+         function count<T>(x: T, n: i32): i32 { if (n <= 0) { return 0; } return count(x, n - 1); }\n\
+         count<i32>(1, 5);",
+    );
+}

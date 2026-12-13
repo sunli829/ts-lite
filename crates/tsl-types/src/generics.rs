@@ -135,6 +135,30 @@ impl Checker<'_> {
             || self.structural_mismatch(t, bound) == Some(None)
     }
 
+    /// Maximum generic monomorphization chain/nesting depth before reporting
+    /// infinite generic instantiation recursion (`TSL2023`).
+    pub(crate) const MAX_INST_DEPTH: u32 = 64;
+
+    pub(crate) fn check_inst_depth(&mut self, template_name: &str, span: Span) -> bool {
+        if self.inst_depth >= Self::MAX_INST_DEPTH {
+            self.diags.push(
+                Diagnostic::error(
+                    codes::GENERIC_RECURSION,
+                    format!(
+                        "generic instantiation recursion limit ({}) reached while instantiating `{template_name}`",
+                        Self::MAX_INST_DEPTH
+                    ),
+                )
+                .with_span(span)
+                .with_help(
+                    "ts-lite monomorphizes generics at compile time; avoid recursive generic instantiations that construct infinitely growing type arguments",
+                ),
+            );
+            return false;
+        }
+        true
+    }
+
     // ----- functions -----
 
     /// Instantiates a generic function.
@@ -158,9 +182,14 @@ impl Checker<'_> {
         if let Some(&f) = self.fn_instances.get(&(template, args.clone())) {
             return Some(f);
         }
+        if !self.check_inst_depth(&decl.name.name, span) {
+            return None;
+        }
         let env = self.with_ns(decl_ns.clone(), |this| {
             this.type_arguments(&decl.type_params, &args, &decl.name.name, span)
         })?;
+        let next_depth = self.inst_depth + 1;
+        let prev_depth = std::mem::replace(&mut self.inst_depth, next_depth);
         let (params, ret, pred) = self.with_ns(decl_ns, |this| {
             this.with_type_env(&env, |this| {
                 let params: Vec<Ty> = this.param_list_types(&decl.params);
@@ -169,6 +198,7 @@ impl Checker<'_> {
                 (params, ret, pred)
             })
         });
+        self.inst_depth = prev_depth;
         let id = FuncId(self.funcs.len() as u32);
         if let Some(p) = pred {
             self.predicates.insert(id, p);
@@ -187,6 +217,7 @@ impl Checker<'_> {
             type_args: env,
         });
         self.fn_instances.insert((template, args), id);
+        self.func_inst_depth.insert(id, next_depth);
         self.record_site(id, span);
         Some(id)
     }
@@ -815,6 +846,9 @@ impl Checker<'_> {
         if let Some(&c) = self.class_instances.get(&(template, args.clone())) {
             return Some(c);
         }
+        if !self.check_inst_depth(&decl.name.name, span) {
+            return None;
+        }
         let env = self.type_arguments(&decl.type_params, &args, &decl.name.name, span)?;
         let name = format!("{}<{}>", decl.name.name, type_list(&args));
         let idx = self.classes.len();
@@ -840,9 +874,13 @@ impl Checker<'_> {
             filler_slots: Vec::new(),
         });
         self.class_instances.insert((template, args), idx);
+        let next_depth = self.inst_depth + 1;
+        self.class_inst_depth.insert(idx, next_depth);
+        let prev_depth = std::mem::replace(&mut self.inst_depth, next_depth);
         self.resolve_class(idx);
         self.check_class_initializers(idx);
         self.check_class_implements(idx);
+        self.inst_depth = prev_depth;
         Some(idx)
     }
 
@@ -983,6 +1021,9 @@ impl Checker<'_> {
         if let Some(&t) = self.iface_instances.get(&(template, args.clone())) {
             return Some(t);
         }
+        if !self.check_inst_depth(&base, span) {
+            return None;
+        }
         let env = self.type_arguments(&params, &args, &base, span)?;
         let name = format!("{base}<{}>", type_list(&args));
         let ty = Ty::new_interface(&name);
@@ -1000,7 +1041,10 @@ impl Checker<'_> {
             generic_instances: Vec::new(),
         });
         self.iface_instances.insert((template, args), ty);
+        let next_depth = self.inst_depth + 1;
+        let prev_depth = std::mem::replace(&mut self.inst_depth, next_depth);
         self.resolve_interface(idx);
+        self.inst_depth = prev_depth;
         Some(ty)
     }
 
@@ -1031,8 +1075,25 @@ impl Checker<'_> {
         if let Some(&t) = self.alias_instances.get(&(item, args.clone())) {
             return Some(t);
         }
+        let key = (item, args.clone());
+        if self.resolving_generic_aliases.contains(&key) {
+            self.error(
+                codes::GENERIC_RECURSION,
+                format!("type alias `{}` circularly references itself", name.name),
+                span,
+            );
+            return Some(Ty::Error);
+        }
+        if !self.check_inst_depth(&name.name, span) {
+            return Some(Ty::Error);
+        }
         let env = self.type_arguments(type_params, &args, &name.name, span)?;
+        self.resolving_generic_aliases.push(key);
+        let next_depth = self.inst_depth + 1;
+        let prev_depth = std::mem::replace(&mut self.inst_depth, next_depth);
         let t = self.with_type_env(&env, |this| this.resolve_type(ty));
+        self.inst_depth = prev_depth;
+        self.resolving_generic_aliases.pop();
         self.alias_instances.insert((item, args), t);
         Some(t)
     }

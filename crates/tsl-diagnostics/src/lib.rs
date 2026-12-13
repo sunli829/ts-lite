@@ -389,6 +389,7 @@ pub mod codes {
     pub const UNKNOWN_MODULE: &str = "TSL2020";
     pub const NO_EXPORT: &str = "TSL2021";
     pub const PRIVATE_MODULE: &str = "TSL2022";
+    pub const GENERIC_RECURSION: &str = "TSL2023";
 
     pub const ASSIGN_CONST: &str = "TSL3001";
     pub const INVALID_TARGET: &str = "TSL3002";
