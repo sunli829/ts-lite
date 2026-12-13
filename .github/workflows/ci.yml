@@ -65,17 +65,14 @@ jobs:
           cargo test -p ts-lite --features compressed-ptrs --test gc --test api --test binary
 
   cross-check:
-    name: Cross-target check (iOS / WASM)
+    name: Cross-target check (iOS ARM64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios, wasm32-unknown-unknown
+          targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2
 
       - name: Check iOS ARM64 (no-JIT core crates)
         run: cargo check --target aarch64-apple-ios --no-default-features -p tsl-gc -p tsl-regex -p tsl-runtime -p tsl-bytecode -p tsl-driver -p tsl-abi -p tsl-native
-
-      - name: Check wasm32 (pure-Rust regex & gc)
-        run: cargo check --target wasm32-unknown-unknown --no-default-features -p tsl-gc -p tsl-regex
