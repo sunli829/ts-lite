@@ -575,12 +575,12 @@ fn jit_vs_vm_parity_and_jit_compilation() {
     let log_pat =
         r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})\s+(INFO|WARN|ERROR)\s+user=(\w+)\s+ms=(\d+)$";
     let log_re = compile(log_pat, "");
-    #[cfg(all(feature = "jit", not(target_os = "ios")))]
+    #[cfg(all(feature = "jit", not(any(target_os = "ios", target_arch = "wasm32"))))]
     assert!(
         log_re.is_jit_compiled(),
         "log regex should compile to native JIT"
     );
-    #[cfg(not(all(feature = "jit", not(target_os = "ios"))))]
+    #[cfg(not(all(feature = "jit", not(any(target_os = "ios", target_arch = "wasm32")))))]
     assert!(
         !log_re.is_jit_compiled(),
         "no-JIT build must use pure-Rust VM"

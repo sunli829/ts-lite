@@ -15,7 +15,7 @@
 
 mod ast;
 mod compiler;
-#[cfg(all(feature = "jit", not(target_os = "ios")))]
+#[cfg(all(feature = "jit", not(any(target_os = "ios", target_arch = "wasm32"))))]
 mod jit;
 mod parser;
 mod unicode;
@@ -70,7 +70,7 @@ pub fn is_ascii_fast(bytes: &[u8]) -> bool {
 /// Compiled ECMAScript regular expression.
 pub struct Regex {
     prog: Program,
-    #[cfg(all(feature = "jit", not(target_os = "ios")))]
+    #[cfg(all(feature = "jit", not(any(target_os = "ios", target_arch = "wasm32"))))]
     jit: Option<jit::JitCode>,
 }
 
@@ -99,11 +99,11 @@ impl Regex {
         }
         let parsed = parser::parse(points, flags)?;
         let prog = compiler::compile(parsed, flags);
-        #[cfg(all(feature = "jit", not(target_os = "ios")))]
+        #[cfg(all(feature = "jit", not(any(target_os = "ios", target_arch = "wasm32"))))]
         let jit = jit::JitCode::compile(&prog);
         Ok(Self {
             prog,
-            #[cfg(all(feature = "jit", not(target_os = "ios")))]
+            #[cfg(all(feature = "jit", not(any(target_os = "ios", target_arch = "wasm32"))))]
             jit,
         })
     }
@@ -141,11 +141,11 @@ impl Regex {
     /// True if this regex has a native JIT-compiled ASCII fast path.
     #[inline]
     pub fn is_jit_compiled(&self) -> bool {
-        #[cfg(all(feature = "jit", not(target_os = "ios")))]
+        #[cfg(all(feature = "jit", not(any(target_os = "ios", target_arch = "wasm32"))))]
         {
             self.jit.is_some()
         }
-        #[cfg(not(all(feature = "jit", not(target_os = "ios"))))]
+        #[cfg(not(all(feature = "jit", not(any(target_os = "ios", target_arch = "wasm32")))))]
         {
             false
         }
@@ -166,7 +166,7 @@ impl Regex {
         out_slots: &mut [usize],
     ) -> bool {
         debug_assert!(out_slots.len() >= self.num_slots());
-        #[cfg(all(feature = "jit", not(target_os = "ios")))]
+        #[cfg(all(feature = "jit", not(any(target_os = "ios", target_arch = "wasm32"))))]
         if let Some(ref jit) = self.jit {
             return jit.find_into(text, start, sticky, out_slots);
         }

@@ -1653,16 +1653,66 @@ impl Heap {
     }
 }
 
+/// Shrinks `[start, start + len)` inward to whole OS pages of size `os_page`
+/// (a power of two), so `madvise` / `VirtualAlloc(MEM_RESET)` can never touch
+/// adjacent live GC pages when `os_page > PAGE_SIZE` (e.g., 16 KiB pages on
+/// Apple Silicon or 64 KiB pages on ARM64 Linux).
+#[cfg(any(unix, test))]
+pub(crate) fn align_inner_page_range(
+    start: usize,
+    len: usize,
+    os_page: usize,
+) -> Option<(usize, usize)> {
+    debug_assert!(os_page.is_power_of_two());
+    let end = start.checked_add(len)?;
+    let mask = os_page - 1;
+    let aligned_start = start.checked_add(mask)? & !mask;
+    let aligned_end = end & !mask;
+    if aligned_end > aligned_start {
+        Some((aligned_start, aligned_end - aligned_start))
+    } else {
+        None
+    }
+}
+
 #[cfg(all(unix, not(miri)))]
 fn advise_unused_pages(ptr: *mut u8, len: usize) {
-    const MADV_DONTNEED: i32 = 4;
+    use std::sync::OnceLock;
+
+    #[cfg(target_vendor = "apple")]
+    const MADV_RELEASE: i32 = 5; // MADV_FREE
+    #[cfg(not(target_vendor = "apple"))]
+    const MADV_RELEASE: i32 = 4; // MADV_DONTNEED
+
     extern "C" {
+        fn getpagesize() -> i32;
         fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
     }
-    // SAFETY: `ptr..ptr+len` is a page-aligned range of free pages owned by the
-    // heap.
-    unsafe {
-        let _ = madvise(ptr, len, MADV_DONTNEED);
+
+    static OS_PAGE: OnceLock<usize> = OnceLock::new();
+    let os_page = *OS_PAGE.get_or_init(|| {
+        // SAFETY: `getpagesize` is a thread-safe libc query taking no arguments.
+        let p = unsafe { getpagesize() };
+        if p > 0 && (p as usize).is_power_of_two() {
+            p as usize
+        } else {
+            #[cfg(target_vendor = "apple")]
+            {
+                16384
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                4096
+            }
+        }
+    });
+
+    if let Some((aligned_addr, aligned_len)) = align_inner_page_range(ptr as usize, len, os_page) {
+        // SAFETY: `aligned_addr..aligned_addr+aligned_len` is an OS-page-aligned
+        // subrange of free pages owned by the heap.
+        unsafe {
+            let _ = madvise(aligned_addr as *mut u8, aligned_len, MADV_RELEASE);
+        }
     }
 }
 

@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (workspace, default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy (no-default-features & compressed-ptrs)
+        run: |
+          cargo clippy -p ts-lite --no-default-features --all-targets -- -D warnings
+          cargo clippy -p tsl-regex --no-default-features --all-targets -- -D warnings
+          cargo clippy -p ts-lite --features compressed-ptrs --all-targets -- -D warnings
+          cargo clippy -p ts-lite --no-default-features --features compressed-ptrs --all-targets -- -D warnings
+          cargo clippy -p tsl-cli --no-default-features --all-targets -- -D warnings
+
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Workspace test suite (default features)
+        run: cargo test --workspace
+
+      - name: Pure-interpreter / no-JIT tests (--no-default-features)
+        run: |
+          cargo test -p tsl-regex --no-default-features
+          cargo test -p ts-lite --no-default-features --test lang --test api --test gc --test host --test binary --test native
+
+      - name: Compressed pointers tests (--features compressed-ptrs)
+        run: |
+          cargo test -p tsl-gc --features compressed-ptrs
+          cargo test -p ts-lite --features compressed-ptrs --test gc --test api --test binary
+
+  cross-check:
+    name: Cross-target check (iOS / WASM)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check iOS ARM64 (no-JIT core crates)
+        run: cargo check --target aarch64-apple-ios --no-default-features -p tsl-gc -p tsl-regex -p tsl-runtime -p tsl-bytecode -p tsl-driver -p tsl-abi -p tsl-native
+
+      - name: Check wasm32 (pure-Rust regex & gc)
+        run: cargo check --target wasm32-unknown-unknown --no-default-features -p tsl-gc -p tsl-regex

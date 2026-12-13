@@ -213,12 +213,29 @@ mod os {
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
     const MAP_PRIVATE: i32 = 0x02;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
     const MAP_ANONYMOUS: i32 = 0x1000;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
     const MAP_ANONYMOUS: i32 = 0x20;
     const MAP_FAILED: *mut u8 = usize::MAX as *mut u8;
-    const MADV_DONTNEED: i32 = 4;
+    // On Darwin (macOS/iOS) `MADV_FREE` (5) releases physical backing pages for
+    // anonymous memory; on Linux/Android `MADV_DONTNEED` (4) drops them immediately.
+    #[cfg(target_vendor = "apple")]
+    const MADV_RELEASE: i32 = 5;
+    #[cfg(not(target_vendor = "apple"))]
+    const MADV_RELEASE: i32 = 4;
 
     extern "C" {
         fn mmap(
@@ -274,7 +291,7 @@ mod os {
 
     pub(super) unsafe fn decommit(ptr: *mut u8, bytes: usize) {
         unsafe {
-            madvise(ptr, bytes, MADV_DONTNEED);
+            madvise(ptr, bytes, MADV_RELEASE);
             mprotect(ptr, bytes, PROT_NONE);
         }
     }

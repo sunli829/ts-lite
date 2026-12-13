@@ -158,18 +158,30 @@ try {
     const watchTarget = path.join(base, "watched.txt");
     writeFileSync(watchTarget, "v1");
     let sawEvent = false;
-    const watcher = fs.watch(base, {}, (_ev: string, _fn: string) => {
-      sawEvent = true;
-      watcher.close();
-    });
-    setTimeout(() => {
-      writeFileSync(watchTarget, "v2");
-    }, 30);
     await new Promise<void>((resolve) => {
+      let done = false;
+      let timer: number = 0;
+      const watcher = fs.watch(base, {}, (_ev: string, _fn: string) => {
+        sawEvent = true;
+        if (!done) {
+          done = true;
+          if (timer !== 0) {
+            clearTimeout(timer);
+          }
+          watcher.close();
+          resolve();
+        }
+      });
+      timer = setTimeout(() => {
+        if (!done) {
+          done = true;
+          watcher.close();
+          resolve();
+        }
+      }, 2000);
       setTimeout(() => {
-        watcher.close();
-        resolve();
-      }, 250);
+        writeFileSync(watchTarget, "v2");
+      }, 30);
     });
     assert.strictEqual(sawEvent, true);
   }

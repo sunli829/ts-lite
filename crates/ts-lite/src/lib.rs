@@ -809,11 +809,24 @@ fn probe_executable_memory() -> bool {
         const PROT_WRITE: i32 = 2;
         const PROT_EXEC: i32 = 4;
         const MAP_PRIVATE: i32 = 2;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
         const MAP_ANON: i32 = 0x1000;
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
         const MAP_ANON: i32 = 0x20;
         extern "C" {
+            fn getpagesize() -> i32;
             fn mmap(
                 addr: *mut u8,
                 len: usize,
@@ -825,11 +838,18 @@ fn probe_executable_memory() -> bool {
             fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
             fn munmap(addr: *mut u8, len: usize) -> i32;
         }
-        // SAFETY: allocates a private anonymous page, toggles RW -> RX, and unmaps it.
+        // SAFETY: allocates one OS page of private anonymous memory, toggles
+        // RW -> RX (matching Cranelift's JIT allocation), and unmaps it.
         unsafe {
+            let ps = getpagesize();
+            let page_size = if ps > 0 && (ps as usize).is_power_of_two() {
+                ps as usize
+            } else {
+                4096
+            };
             let p = mmap(
                 std::ptr::null_mut(),
-                4096,
+                page_size,
                 PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANON,
                 -1,
@@ -838,8 +858,8 @@ fn probe_executable_memory() -> bool {
             if p == usize::MAX as *mut u8 {
                 return false;
             }
-            let ok = mprotect(p, 4096, PROT_READ | PROT_EXEC) == 0;
-            let _ = munmap(p, 4096);
+            let ok = mprotect(p, page_size, PROT_READ | PROT_EXEC) == 0;
+            let _ = munmap(p, page_size);
             ok
         }
     }

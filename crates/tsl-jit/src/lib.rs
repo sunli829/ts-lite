@@ -142,15 +142,25 @@ pub(crate) fn sig_code(params: &[types::Type], ret: Option<types::Type>) -> u32 
     c
 }
 
-/// The calling convention between compiled TypeScript functions: System V
-/// on every platform (on Windows it has fewer callee-saved registers than
-/// the platform convention, no XMM ones, and no shadow space). Code called
-/// from Rust (trampolines) and Rust helpers use the platform convention.
-pub(crate) const INTERNAL_CC: CallConv = CallConv::SystemV;
+/// The calling convention between compiled TypeScript functions.
+///
+/// On Windows x86_64 we prefer `SystemV` over `WindowsFastcall` because it has
+/// more argument registers, fewer callee-saved registers (no callee-saved XMM),
+/// and no shadow space. On all other targets (Linux, macOS x86_64/ARM64, etc.)
+/// we use the platform's native calling convention (e.g., `AppleAarch64` on
+/// Apple Silicon, `SystemV` on Linux/macOS x86_64). Code called from Rust
+/// (trampolines) and Rust helpers always use `platform`.
+pub(crate) fn internal_call_conv(platform: CallConv) -> CallConv {
+    if platform == CallConv::WindowsFastcall {
+        CallConv::SystemV
+    } else {
+        platform
+    }
+}
 
-/// The signature of a compiled function ([`INTERNAL_CC`]).
-fn signature(_platform: CallConv, f: &mir::Function) -> Signature {
-    let mut sig = Signature::new(INTERNAL_CC);
+/// The signature of a compiled function ([`internal_call_conv`]).
+fn signature(platform: CallConv, f: &mir::Function) -> Signature {
+    let mut sig = Signature::new(internal_call_conv(platform));
     sig.params.push(AbiParam::new(types::I64));
     for &p in &f.params {
         sig.params

@@ -2,6 +2,7 @@
 
 use ts_lite::{Vm, VmConfig};
 
+#[cfg(feature = "jit")]
 const SRC: &str = r#"
 class Node {
   constructor(

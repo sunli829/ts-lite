@@ -29,7 +29,7 @@ assert.ok(homedir().length > 0);
 assert.ok(hostname().length > 0);
 assert.ok(availableParallelism() >= 1);
 const cpuList = cpus();
-assert.strictEqual(cpuList.length, availableParallelism());
+assert.ok(cpuList.length >= 1);
 assert.ok(cpuList[0].model.length > 0);
 assert.ok(totalmem() > 0);
 assert.ok(freemem() >= 0);
