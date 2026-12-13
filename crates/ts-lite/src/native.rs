@@ -10,12 +10,14 @@ use std::{
 };
 
 use tsl_abi::{
-    error_kind, fn_flags, module_flags, TslAsyncTask, TslCx, TslError, TslExtensionDesc,
+    error_kind, fn_flags, module_flags, TslAsyncTask, TslCx, TslError, TslExtensionDesc, TslFnDesc,
     TslHostApi, TslRaw, TslStr, TslWaker, TSL_ERROR, TSL_OK, TSL_POLL_READY,
 };
 use tsl_runtime::{array_get, array_len, ElemLayout, ErrorKind, Heap, RuntimeError};
 
-use crate::{asyncs, Error, HostCx, HostModule, Result, Vm};
+use crate::{
+    asyncs, class::HostClassDef, host::HostFnDef, Error, HostCx, HostFn, HostModule, Result, Vm,
+};
 
 /// Per-VM CLI / script argument list stored in `Vm::data`.
 #[derive(Default)]
@@ -85,6 +87,8 @@ static HOST_API: TslHostApi = TslHostApi {
     vm_args_get: api_vm_args_get,
     spawn_blocking: api_spawn_blocking,
     sleep_ms: api_sleep_ms,
+    host_obj_new: api_host_obj_new,
+    host_obj_ptr: api_host_obj_ptr,
 };
 
 /// # Safety
@@ -429,6 +433,107 @@ unsafe extern "C" fn api_sleep_ms(
     }
 }
 
+struct NativeHostObj {
+    ptr: *mut c_void,
+    drop_fn: unsafe extern "C" fn(*mut c_void),
+}
+
+impl Drop for NativeHostObj {
+    fn drop(&mut self) {
+        // SAFETY: `drop_fn` was supplied by the extension that allocated `ptr`.
+        unsafe { (self.drop_fn)(self.ptr) };
+    }
+}
+
+unsafe extern "C" fn api_host_obj_new(
+    cx: *mut TslCx,
+    ptr: *mut c_void,
+    drop_fn: unsafe extern "C" fn(*mut c_void),
+) -> TslRaw {
+    // SAFETY: `cx` is a valid `AbiCx`; `NativeHostObj::drop` frees `ptr` via `drop_fn`.
+    unsafe {
+        abi_cx(cx)
+            .heap()
+            .alloc_host(0, Box::new(NativeHostObj { ptr, drop_fn }))
+    }
+}
+
+unsafe extern "C" fn api_host_obj_ptr(_: *mut TslCx, obj: TslRaw) -> *mut c_void {
+    // SAFETY: `obj` is a live host object allocated via `api_host_obj_new`.
+    unsafe {
+        tsl_runtime::host_value(obj)
+            .downcast_mut::<NativeHostObj>()
+            .map(|o| o.ptr)
+            .unwrap_or(std::ptr::null_mut())
+    }
+}
+
+/// Wraps a `TslFnDesc` as a VM [`HostFn`] closure expecting `expected_args`
+/// raw arguments.
+fn wrap_abi_fn(f: &TslFnDesc, expected_args: usize) -> HostFn {
+    let data = f.data;
+    let call = f.call;
+    Box::new(move |cx: &mut HostCx<'_>, args: &[TslRaw]| {
+        debug_assert_eq!(args.len(), expected_args);
+        let mut ret = 0;
+        let mut error = TslError {
+            kind: 0,
+            message: TslStr::EMPTY,
+            free: None,
+        };
+        let mut abi_cx = AbiCx::Host(cx);
+        // SAFETY: the function was described by the extension; the arguments
+        // match its declared parameters.
+        let status = unsafe {
+            call(
+                data,
+                &HOST_API,
+                &mut abi_cx as *mut AbiCx<'_, '_> as *mut TslCx,
+                args.as_ptr(),
+                &mut ret,
+                &mut error,
+            )
+        };
+        if status == TSL_OK {
+            return Ok(ret);
+        }
+        Err(unsafe { take_error(error) })
+    })
+}
+
+unsafe fn fn_param_names_and_doc(f: &TslFnDesc) -> (Vec<String>, Option<String>) {
+    unsafe {
+        let n_params = f.n_params as usize;
+        let param_names = if !f.param_names.is_null() && n_params > 0 {
+            std::slice::from_raw_parts(f.param_names, n_params)
+                .iter()
+                .map(|s| s.as_str().to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let doc = f.doc.as_str();
+        let doc = (!doc.is_empty()).then(|| doc.to_string());
+        (param_names, doc)
+    }
+}
+
+unsafe fn format_abi_params(f: &TslFnDesc) -> String {
+    unsafe {
+        let params = if f.n_params == 0 || f.params.is_null() {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(f.params, f.n_params as usize)
+        };
+        params
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("a{i}: {}", t.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Extension registration (static & dynamic)
 // ---------------------------------------------------------------------------
@@ -612,47 +717,67 @@ impl Vm {
             .collect();
 
         for mod_desc in modules {
-            // SAFETY: module descriptor holds valid UTF-8 and function table.
-            let (mod_name, funcs) = unsafe {
+            // SAFETY: module descriptor holds valid UTF-8 and function/class tables.
+            let (mod_name, funcs, classes) = unsafe {
                 (
                     mod_desc.name.as_str(),
-                    if mod_desc.n_funcs == 0 {
+                    if mod_desc.n_funcs == 0 || mod_desc.funcs.is_null() {
                         &[][..]
                     } else {
                         std::slice::from_raw_parts(mod_desc.funcs, mod_desc.n_funcs as usize)
+                    },
+                    if mod_desc.n_classes == 0 || mod_desc.classes.is_null() {
+                        &[][..]
+                    } else {
+                        std::slice::from_raw_parts(mod_desc.classes, mod_desc.n_classes as usize)
                     },
                 )
             };
             if self.has_module(mod_name) {
                 continue;
             }
-            // Validate signatures using the declaration-file parser.
+            // Validate all class and function signatures using the declaration-file parser.
             let mut text = format!("declare module {mod_name:?} {{\n");
-            for f in funcs {
-                // SAFETY: descriptions hold valid strings.
-                let (fname, params, ret) = unsafe {
+            let mut expected_sigs = funcs.len();
+            for c in classes {
+                expected_sigs += 1;
+                // SAFETY: descriptions hold valid strings and slices.
+                let (cname, ctor, methods) = unsafe {
                     (
-                        f.name.as_str(),
-                        if f.n_params == 0 {
+                        c.name.as_str(),
+                        (!c.ctor.is_null()).then(|| &*c.ctor),
+                        if c.n_methods == 0 || c.methods.is_null() {
                             &[][..]
                         } else {
-                            std::slice::from_raw_parts(f.params, f.n_params as usize)
+                            std::slice::from_raw_parts(c.methods, c.n_methods as usize)
                         },
-                        f.ret.as_str(),
                     )
                 };
-                let params: Vec<String> = params
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| format!("a{i}: {}", unsafe { t.as_str() }))
-                    .collect();
-                text += &format!("  export function {fname}({}): {ret};\n", params.join(", "));
+                text += &format!("  export class {cname} {{\n");
+                if let Some(ctor) = ctor {
+                    expected_sigs += 1;
+                    let params = unsafe { format_abi_params(ctor) };
+                    text += &format!("    constructor({params});\n");
+                }
+                for m in methods {
+                    expected_sigs += 1;
+                    let (mname, params, ret) =
+                        unsafe { (m.name.as_str(), format_abi_params(m), m.ret.as_str()) };
+                    text += &format!("    {mname}({params}): {ret};\n");
+                }
+                text += "  }\n";
+            }
+            for f in funcs {
+                // SAFETY: descriptions hold valid strings.
+                let (fname, params, ret) =
+                    unsafe { (f.name.as_str(), format_abi_params(f), f.ret.as_str()) };
+                text += &format!("  export function {fname}({params}): {ret};\n");
             }
             text += "}\n";
             let mut sources = crate::SourceMap::new();
             let file = sources.add(origin.to_string(), text);
             let (sigs, diags) = tsl_driver::host_declarations(&sources, file);
-            if diags.has_errors() || sigs.len() != funcs.len() {
+            if diags.has_errors() || sigs.len() != expected_sigs {
                 return Err(fail(format!(
                     "invalid signatures in `{mod_name}`:\n{}",
                     sources.render_all(&diags)
@@ -662,54 +787,71 @@ impl Vm {
             if (mod_desc.flags & module_flags::PRIVATE) != 0 {
                 module = module.private_to(ts_names.iter().cloned());
             }
-            for (f, sig) in funcs.iter().zip(sigs) {
-                let data = f.data;
-                let call = f.call;
+            let mut sig_iter = sigs.into_iter();
+            for c in classes {
+                let class_sig = sig_iter.next().expect("class sig");
+                let (ctor_desc, methods_desc) = unsafe {
+                    (
+                        (!c.ctor.is_null()).then(|| &*c.ctor),
+                        if c.n_methods == 0 || c.methods.is_null() {
+                            &[][..]
+                        } else {
+                            std::slice::from_raw_parts(c.methods, c.n_methods as usize)
+                        },
+                    )
+                };
+                let ctor = ctor_desc.map(|cd| {
+                    let sig = sig_iter.next().expect("ctor sig");
+                    let (param_names, doc) = unsafe { fn_param_names_and_doc(cd) };
+                    HostFnDef {
+                        name: "constructor".to_string(),
+                        params: sig.params,
+                        ret: sig.ret,
+                        f: wrap_abi_fn(cd, cd.n_params as usize),
+                        param_names,
+                        doc,
+                        is_async: false,
+                    }
+                });
+                let mut methods = Vec::with_capacity(methods_desc.len());
+                for m in methods_desc {
+                    let sig = sig_iter.next().expect("method sig");
+                    let (param_names, doc) = unsafe { fn_param_names_and_doc(m) };
+                    methods.push(HostFnDef {
+                        name: sig.name,
+                        params: sig.params,
+                        ret: sig.ret,
+                        f: wrap_abi_fn(m, m.n_params as usize + 1),
+                        param_names,
+                        doc,
+                        is_async: false,
+                    });
+                }
+                module = module.raw_class(HostClassDef {
+                    name: class_sig.name,
+                    ty: class_sig.ret,
+                    ctor,
+                    methods,
+                });
+            }
+            for f in funcs {
+                let sig = sig_iter.next().expect("fn sig");
                 let is_async = (f.flags & fn_flags::ASYNC) != 0;
                 let n_params = f.n_params as usize;
                 let expected_args = if is_async { n_params + 2 } else { n_params };
-                let run = move |cx: &mut HostCx<'_>, args: &[TslRaw]| {
-                    debug_assert_eq!(args.len(), expected_args);
-                    let mut ret = 0;
-                    let mut error = TslError {
-                        kind: 0,
-                        message: TslStr::EMPTY,
-                        free: None,
-                    };
-                    let mut abi_cx = AbiCx::Host(cx);
-                    // SAFETY: the function was described by the extension; the
-                    // arguments match its declared parameters.
-                    let status = unsafe {
-                        call(
-                            data,
-                            &HOST_API,
-                            &mut abi_cx as *mut AbiCx<'_, '_> as *mut TslCx,
-                            args.as_ptr(),
-                            &mut ret,
-                            &mut error,
-                        )
-                    };
-                    if status == TSL_OK {
-                        return Ok(ret);
-                    }
-                    Err(unsafe { take_error(error) })
-                };
+                let run = wrap_abi_fn(f, expected_args);
                 if is_async {
                     module = module.raw_async_func(&sig.name, &sig.params, sig.ret, run);
                 } else {
                     module = module.raw_func(&sig.name, &sig.params, sig.ret, run);
                 }
-                // SAFETY: descriptions hold valid strings.
-                unsafe {
-                    if !f.param_names.is_null() && n_params > 0 {
-                        let names = std::slice::from_raw_parts(f.param_names, n_params);
-                        let names: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-                        module = module.with_param_names(&names);
-                    }
-                    let doc = f.doc.as_str();
-                    if !doc.is_empty() {
-                        module = module.with_doc(doc);
-                    }
+                let (param_names, doc) = unsafe { fn_param_names_and_doc(f) };
+                if !param_names.is_empty() {
+                    let refs: Vec<&str> = param_names.iter().map(String::as_str).collect();
+                    module = module.with_param_names(&refs);
+                }
+                if let Some(doc) = doc {
+                    module = module.with_doc(&doc);
                 }
             }
             self.register_module(module)?;

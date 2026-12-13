@@ -160,11 +160,7 @@ fn expand_module(
 ) -> syn::Result<Tokens> {
     // The crate providing the host API: `ts_lite` (direct VM API) or
     // `tsl_native` (stable ABI extension SDK); both offer the same `__private`
-    // API.
-    let is_static = match &krate {
-        Some(p) => p.is_ident("ts_lite"),
-        None => default_static,
-    };
+    // and `HostClass` APIs.
     let k = match krate {
         Some(p) => quote! { ::#p },
         None if default_static => quote! { ::ts_lite },
@@ -176,6 +172,7 @@ fn expand_module(
             "`#[ts_module]` needs an inline module (`mod name { ... }`)",
         ));
     };
+    let mut classes = Vec::new();
     let mut funcs = Vec::new();
     for item in items.iter_mut() {
         if let Item::Impl(imp) = item {
@@ -191,13 +188,7 @@ fn expand_module(
                         "expected `#[ts_class(name = \"Name\")]`",
                     ));
                 };
-                if !is_static {
-                    return Err(syn::Error::new(
-                        attr.span(),
-                        "host classes are only supported with static linking for now",
-                    ));
-                }
-                funcs.push(expand_class(imp, &name)?);
+                classes.push(expand_class(&k, imp, &name)?);
             }
             continue;
         }
@@ -222,7 +213,7 @@ fn expand_module(
     items.push(syn::parse2(quote! {
         #[doc = #doc]
         pub fn module() -> #k::HostModule {
-            #k::HostModule::new(#name) #(#funcs)*
+            #k::HostModule::new(#name) #(#classes)* #(#funcs)*
         }
     })?);
     Ok(quote! { #module })
@@ -358,7 +349,7 @@ fn expand_fn(k: &Tokens, f: &ItemFn, ts_name: Option<String>) -> syn::Result<Tok
 }
 
 /// `.class(...)` for an `impl` block.
-fn expand_class(imp: &mut ItemImpl, name: &str) -> syn::Result<Tokens> {
+fn expand_class(k: &Tokens, imp: &mut ItemImpl, name: &str) -> syn::Result<Tokens> {
     if !imp.generics.params.is_empty() || imp.trait_.is_some() {
         return Err(syn::Error::new(
             imp.span(),
@@ -433,7 +424,7 @@ fn expand_class(imp: &mut ItemImpl, name: &str) -> syn::Result<Tokens> {
         }
     }
     Ok(quote! {
-        .class(::ts_lite::HostClass::<#self_ty>::new(#name) #(#members)*)
+        .class(#k::HostClass::<#self_ty>::new(#name) #(#members)*)
     })
 }
 

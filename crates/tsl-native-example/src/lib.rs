@@ -10,9 +10,68 @@ pub const EXAMPLE_TS: &str = include_str!("../ts/example.ts");
 
 #[ts_module(name = "native:example")]
 mod example {
-    use tsl_native::{HostCx, HostError, TsFunc};
+    use tsl_native::{HostCx, HostError, HostRef, TsFunc};
 
     use super::{sleep_ms, spawn_blocking, AtomicI32, Ordering};
+
+    static DROPPED: AtomicI32 = AtomicI32::new(0);
+
+    pub struct Accumulator {
+        total: i32,
+    }
+
+    impl Drop for Accumulator {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[ts_class(name = "Accumulator")]
+    impl Accumulator {
+        /// Creates an accumulator starting at `initial` (must be non-negative).
+        #[ts_constructor]
+        pub fn new(initial: i32) -> Result<Self, HostError> {
+            if initial < 0 {
+                return Err(HostError::range_error("initial must be non-negative"));
+            }
+            Ok(Self { total: initial })
+        }
+
+        /// Adds `by` to the accumulator and returns the new total.
+        pub fn add(&mut self, by: i32) -> i32 {
+            self.total += by;
+            self.total
+        }
+
+        /// Returns the current total.
+        pub fn value(&self) -> i32 {
+            self.total
+        }
+
+        /// Adds another accumulator's total into this one.
+        pub fn merge(&mut self, other: HostRef<Accumulator>) -> i32 {
+            self.total += other.total;
+            self.total
+        }
+
+        /// Formats the accumulator with `prefix`.
+        pub fn format(&self, prefix: &str) -> String {
+            format!("{prefix}={}", self.total)
+        }
+    }
+
+    /// Returns how many `Accumulator` instances have been dropped in this process.
+    #[ts_fn]
+    pub fn dropped_accumulators() -> i32 {
+        DROPPED.load(Ordering::Relaxed)
+    }
+
+    /// Doubles the value of a borrowed `Accumulator` host object.
+    #[ts_fn]
+    pub fn double_accumulator(mut acc: HostRef<Accumulator>) -> i32 {
+        acc.total *= 2;
+        acc.total
+    }
 
     /// Upper-cases `s`.
     #[ts_fn]

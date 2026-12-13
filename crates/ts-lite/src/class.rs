@@ -168,6 +168,11 @@ impl HostModule {
         self.classes.push(class.def);
         self
     }
+
+    pub(crate) fn raw_class(mut self, class: HostClassDef) -> Self {
+        self.classes.push(class);
+        self
+    }
 }
 
 /// A host object passed to or returned by a host function. It gives access

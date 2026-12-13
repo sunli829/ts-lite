@@ -269,6 +269,8 @@ mod tests {
                     },
                 ],
                 term: Terminator::Return(Some(Var(4))),
+                locs: Vec::new(),
+                term_loc: mir::SourceLoc::NONE,
                 handler: None,
             }],
             captures: None,
@@ -276,6 +278,7 @@ mod tests {
                 params: Vec::new(),
                 ret: mir::DynRet::Void,
             },
+            source: mir::SourceLoc::NONE,
         };
         let a = allocate(&f);
         assert!(a.n_regs < 7, "expected compaction, got {}", a.n_regs);

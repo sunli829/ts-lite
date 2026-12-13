@@ -30,7 +30,18 @@ fn example_module() -> &'static std::path::PathBuf {
 }
 
 const SRC: &str = r#"
-import { shout, mean, brighten, safeDiv, firstLen, sumBy, boom } from "native:example";
+import {
+  Accumulator,
+  doubleAccumulator,
+  droppedAccumulators,
+  shout,
+  mean,
+  brighten,
+  safeDiv,
+  firstLen,
+  sumBy,
+  boom,
+} from "native:example";
 import { Greeter, brightenCopy, asyncFail, vmArgs, bumpCounter } from "ext:example";
 
 export function run(): string {
@@ -56,6 +67,31 @@ export function run(): string {
     safeDiv(7, 2) + " " + err + " " + (n ?? -1) + " " + (none ?? -1) + " " +
     sumBy([1, 2, 3], (x: i32): i32 => x * x) + " " +
     g.greet("world") + " " + args.join("/") + " " + c1 + "," + c2;
+}
+
+export function testHostClass(): string {
+  const beforeDrop = droppedAccumulators();
+  let bad = "";
+  try {
+    new Accumulator(-1);
+  } catch (e) {
+    if (e instanceof RangeError) {
+      bad = e.message;
+    }
+  }
+  const a = new Accumulator(10);
+  const b = new Accumulator(5);
+  a.add(3);
+  a.merge(b);
+  const doubled = doubleAccumulator(a);
+  // Allocate temporary host objects so gc_stress finalizes them via `drop_host_box`.
+  for (let i: i32 = 0; i < 20; i++) {
+    const tmp = new Accumulator(i);
+    tmp.add(1);
+  }
+  const afterDrop = droppedAccumulators();
+  const dropped = afterDrop > beforeDrop;
+  return a.format("sum") + " " + doubled + " " + b.value() + " " + bad + " " + dropped;
 }
 
 let asyncOut = "";
@@ -104,6 +140,11 @@ fn run_extension_suite(register: impl Fn(&mut Vm) -> ts_lite::Result<String>) {
         assert_eq!(
             run.call(&mut vm, ()).unwrap(),
             "HI! 3 11,255 7,255 3 division by zero 3 -1 14 hello: WORLD! tsl/demo.ts 1,2"
+        );
+        let test_class = vm.get_func::<(), String>("testHostClass").unwrap();
+        assert_eq!(
+            test_class.call(&mut vm, ()).unwrap(),
+            "sum=36 36 5 initial must be non-negative true"
         );
         let async_result = vm.get_func::<(), String>("asyncResult").unwrap();
         let out = async_result.call(&mut vm, ()).unwrap();
@@ -154,6 +195,13 @@ fn native_modules_have_declarations() {
     );
     assert!(
         dts.contains("export function asyncShout(s: string, delayMs: i32): Promise<string>;"),
+        "{dts}"
+    );
+    assert!(dts.contains("export class Accumulator {"), "{dts}");
+    assert!(dts.contains("constructor(initial: i32);"), "{dts}");
+    assert!(dts.contains("merge(other: Accumulator): i32;"), "{dts}");
+    assert!(
+        dts.contains("export function doubleAccumulator(acc: Accumulator): i32;"),
         "{dts}"
     );
 }

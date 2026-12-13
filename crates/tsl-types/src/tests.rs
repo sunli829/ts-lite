@@ -146,8 +146,9 @@ fn reports_infinite_generic_instantiation_recursion() {
     .contains(&codes::GENERIC_RECURSION));
 
     // Direct circular & divergent generic type aliases.
-    assert!(codes_of("type Loop<T> = Loop<T>;\nlet x: Loop<i32>;")
-        .contains(&codes::GENERIC_RECURSION));
+    assert!(
+        codes_of("type Loop<T> = Loop<T>;\nlet x: Loop<i32>;").contains(&codes::GENERIC_RECURSION)
+    );
     assert!(codes_of("type Grow<T> = Grow<T[]>;\nlet x: Grow<i32>;")
         .contains(&codes::GENERIC_RECURSION));
 

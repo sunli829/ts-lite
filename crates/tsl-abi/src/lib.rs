@@ -229,6 +229,16 @@ pub struct TslHostApi {
         on_done: unsafe extern "C" fn(data: *mut c_void),
         data: *mut c_void,
     ),
+    /// Allocates a GC-managed host object owning `ptr`, calling `drop_fn(ptr)`
+    /// when the object is collected or the VM is dropped.
+    pub host_obj_new: unsafe extern "C" fn(
+        cx: *mut TslCx,
+        ptr: *mut c_void,
+        drop_fn: unsafe extern "C" fn(*mut c_void),
+    ) -> TslRaw,
+    /// Returns the opaque Rust pointer owned by a host object created via
+    /// [`TslHostApi::host_obj_new`].
+    pub host_obj_ptr: unsafe extern "C" fn(cx: *mut TslCx, obj: TslRaw) -> *mut c_void,
 }
 
 /// A function exported by a native host module.
@@ -265,6 +275,20 @@ pub struct TslFnDesc {
     ) -> i32,
 }
 
+/// A host class exported by a native host module.
+#[repr(C)]
+pub struct TslClassDesc {
+    pub size: u32,
+    /// Class name in TypeScript, e.g. `Account`.
+    pub name: TslStr,
+    /// Optional constructor (`null` if TypeScript cannot call `new Name(...)`).
+    pub ctor: *const TslFnDesc,
+    /// Instance methods (`n_methods` entries); each method's `call` receives
+    /// `this` as `args[0]` followed by its `n_params` arguments.
+    pub methods: *const TslFnDesc,
+    pub n_methods: u32,
+}
+
 /// A native host module's description (one `host:*` / `native:*` namespace).
 #[repr(C)]
 pub struct TslModuleDesc {
@@ -275,6 +299,8 @@ pub struct TslModuleDesc {
     pub name: TslStr,
     pub funcs: *const TslFnDesc,
     pub n_funcs: u32,
+    pub classes: *const TslClassDesc,
+    pub n_classes: u32,
 }
 
 /// A virtual TypeScript module bundled with an extension.
