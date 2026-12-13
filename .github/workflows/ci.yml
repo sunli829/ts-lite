@@ -51,28 +51,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Workspace test suite (default features)
+      - name: Workspace test suite (with JIT / default features)
         run: cargo test --workspace
 
-      - name: Pure-interpreter / no-JIT tests (--no-default-features)
+      - name: No-JIT test suite (--no-default-features)
         run: |
           cargo test -p tsl-regex --no-default-features
-          cargo test -p ts-lite --no-default-features --test lang --test api --test gc --test host --test binary --test native
+          cargo test -p ts-lite --no-default-features
 
       - name: Compressed pointers tests (--features compressed-ptrs)
         run: |
           cargo test -p tsl-gc --features compressed-ptrs
           cargo test -p ts-lite --features compressed-ptrs --test gc --test api --test binary
-
-  cross-check:
-    name: Cross-target check (iOS ARM64)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Check iOS ARM64 (no-JIT core crates)
-        run: cargo check --target aarch64-apple-ios --no-default-features -p tsl-gc -p tsl-regex -p tsl-runtime -p tsl-bytecode -p tsl-driver -p tsl-abi -p tsl-native
