@@ -59,9 +59,20 @@ ts-lite 反其道而行：**把 TypeScript 的类型当作真实的、可信的�
 - **类型如实描述值，约束放在类型系统中**：每个特性都要能用 TypeScript 的类型系统描述，并且静态类型就是运行时可能取到的值的集合。`string` 就是 `string`，不可能是 `undefined`，所以不会出现“判断一个 `string` 是不是 `undefined`”的代码路径。官方声明本身不严密时（例如正则匹配结果 `RegExpMatchArray` 声明为 `Array<string>`，未参与匹配的分组实际却是 `undefined`），ts-lite 采用如实的类型（`Array<string | undefined>`），由类型检查要求使用者处理缺失的情况（`m[1] ?? ""`、`m[1]!`），而不是沿用官方类型再靠运行时检查兜底。
 - 每一处与官方不一致的地方都记录在 `docs/ts-differences.md`。
 
+### 编译器不为具体 API 开口子
+
+编译器（语法层、类型检查、HIR / MIR、解释器与 JIT 后端）只实现**语言本身**，不按名字识别某个标准库或宿主 API（如 `Math.sqrt`、`JSON.parse`、`Object.assign`、`"abc".slice`）来改变它的类型规则、生成专门的代码或改写调用。标准库和宿主 API 与用户写的库处于同等地位。
+
+- **类型由前导库的 TS 声明描述**：标准库 API 的签名一律写在前导库（`crates/tsl-driver/prelude/*.ts`）中，类型检查器对它们与对用户代码一视同仁。能用 TS 实现的就用 TS 实现。
+- **运行时能力走通用的绑定机制**：需要 Rust 实现的 API，由前导库中的声明通过统一的语法绑定到运行时原语（与宿主函数是同一类机制）。编译器只认识“原语”这一通用概念，不认识 API 的名字；原语可以对应一条机器指令（如 `sqrt`、`floor`），由后端按原语而不是按 API 名字生成代码，因此不损失性能。
+- **类型写不出来时补通用能力**：某个 API 的类型用 TS 写不出来（如元组参数、按目标类型解析），要么补**通用的**语言或类型系统能力，使所有代码都能受益；要么不支持，并记入 `ts-differences.md`。不得为这个 API 在编译器里单独处理。
+- **优化只作用于通用机制**：内联、逃逸分析、去虚拟化等对所有代码一视同仁，不针对某个 API 的名字。
+
+现有实现中违反这条原则的地方（截至 2026-12）列在 11.12，作为下一阶段要清除的技术债。
+
 ### 核心与标准库扩展的划界
 
-- **语言层**放在核心（语法层、检查器、HIR / MIR、运行时）：ECMAScript 规范定义的语法与内建对象，例如正则字面量与 `RegExp`、`JSON`、`Map` / `Set`、`Date`、`Promise`。它们可以使用运行时内建运算（`Intrinsic`）与前导库（prelude）。
+- **语言层**放在核心（语法层、检查器、HIR / MIR、运行时）：ECMAScript 规范定义的语法与内建对象，例如正则字面量与 `RegExp`、`JSON`、`Map` / `Set`、`Date`、`Promise`。它们写在前导库（prelude）中，需要运行时能力时通过通用的原语绑定机制使用运行时内建运算（见上一条原则）。
 - **宿主 API** 不进核心：网络、文件系统（fs）、加密（crypto）等不属于 ECMAScript 的能力，各自做成独立的 crate，通过宿主扩展机制（宿主函数 / 宿主模块）注册到 VM。
 
 ---
@@ -1289,7 +1300,7 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 | M6 扩展 | **已完成**（M6.1~M6.3、M6.4a~b、M6.4d~e、分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`、嵌入生态与无 JIT 解释器优化全部完成；仅 M6.4c 后台并发标记线程与磁盘代码缓存按需求暂不做；M6.4e 的指针压缩实现后已移除，见 4.4） | M6.1a~M6.3：生成器跨 `yield` `try/catch`、`async/await`、异步宿主 `Future`、`bigint` 与 `Symbol` 六模式全通；M6.4a~e：增量三色标记 + 动态 pacer + 分片扫描 + 归还 OS 页 + 分代粘滞标记 minor GC + `WeakRef`/`WeakMap`/`WeakSet` ephemeron 回收 + `gc_verify` / `HeapDump` 全部通过 `gc.rs` 与 `fuzz_diff.rs`；嵌入生态：`ExecMode` / `jit_available()`、`SendVm`、`Arc<CompiledModule>` 共享、`#[derive(TsValue)]`、`tsl bindgen`、`tslite.json`、`tsl doc` 与自研 `tsl-regex` 全部通过集成与单元测试；15 项速度基准 JIT 相对 Node.js 几何平均 **0.75x**、相对 Go **0.81x**，6 项峰值内存基准相对 Node.js **0.48x**（6/6 胜出），8 字节紧凑解释器几何平均提速 **1.53x** |
 | M7 语言补全 | **已完成**（M7.1~M7.9，见 11.9） | M7.1a：语言测试 `generic_methods.ts`（推断与显式类型实参、泛型类中的泛型方法链式调用、子类覆盖后经基类引用虚调用、`super` 调用、静态泛型方法、实例化之后才声明的子类的覆盖、带约束的类型参数），六种模式一致；诊断测试 `generic_methods.ts`（泛型方法覆盖非泛型方法、类型实参个数、给非泛型方法传类型实参、违反约束、推断出的返回类型不符）。M7.1b：语言测试 `generics_more.ts`（类、接口、别名、函数的类型参数默认值，默认值引用前面的参数，推断不出时取默认值，可选参数）、`generic_ifaces.ts`（`extends A<T>` 与 `extends A<string>`、`implements Container<T>`、经接口调用泛型方法且两个实现类各自分派、泛型接口的泛型方法）、`generic_statics.ts`（静态字段在各实例间共享、私有静态成员在实例方法中可访问、静态泛型方法）、`generic_values.ts`（按期望的函数类型推断、实例化表达式、作为另一个泛型调用的实参），六种模式一致；诊断测试 `generics_more.ts`（带默认值时类型实参个数、无法推断的泛型函数值、缺少泛型方法的 `implements`、实例化表达式的实参个数）。M7.2：语言测试 `params.ts`（默认值引用前面的参数、按默认值推断参数类型、可选与默认混用、剩余参数的 0 / 1 / 多个实参与展开数组、泛型剩余参数、构造函数与参数属性的默认值、方法默认值引用 `this`、子类覆盖时经基类引用调用使用子类自己的默认值、`super` 调用省略实参、静态方法、`this` 参数），六种模式一致；诊断测试 `params.ts`（默认值之后的必选参数、实参个数、非数组的剩余参数、剩余参数元素类型、展开到非剩余参数、箭头函数的默认参数、无法从默认值推断类型）。M7.3：语言测试 `statements.ts`（`switch` 的贯穿、`default` 在中间、字符串 `case`、`switch` 内的 `return` / `continue` / `break outer`、`for...in` 遍历字典与类实例、`var` 的函数作用域与重复声明、各分支都赋值后使用、逗号与 `void`、`in` 与 `delete`、`!` 字段、模块变量赋值前被读取时抛出 `TypeError`），六种模式一致；诊断测试 `statements.ts`（部分分支未赋值、循环体内赋值、没有类型也没有值的 `let`、`for...in` 数值、循环外的 `break`）。M7.4：语言测试 `destructuring.ts`（数组的默认值、空位与剩余元素，对象的改名、默认值与剩余属性，嵌套模式，交换变量与对象模式赋值，函数 / 箭头函数 / 构造函数参数、`for...of`、`catch` 中的模式，数组与对象展开，`??=` 与 `&&=`），六种模式一致；诊断测试 `destructuring.ts`（解构非数组、字典的剩余属性、展开非数组、不存在的属性、元素类型不符）。M7.5：语言测试 `accessors.ts`（华氏 / 摄氏换算的 getter 与 setter、`+=` 与前后缀 `++` 的调用顺序与结果、子类覆盖 getter 后经基类引用读取、有副作用的接收者只求值一次、静态 getter / setter 与静态块按声明顺序执行、`accessor` 字段、把被覆盖的方法当作值（虚调用）并作为回调传递、静态方法当作值、接口的 `get` / `set` 签名），六种模式一致；诊断测试 `accessors.ts`（给只有 getter 的属性赋值与 `++`、读只有 setter 的属性、accessor 与字段同名、泛型方法当作值、getter 类型不符）。M7.6：语言测试 `enums.ts`（自动编号与显式值、位运算与引用其他成员的常量表达式、字符串枚举、`switch` 中的枚举成员、枚举值作字典键、对象字面量实现接口方法与普通对象方法、带引号的属性名、导出列表与 `export default function`）、`namespaces.ts`（导出的变量、接口、类、函数、枚举、别名，命名空间内未导出的变量与函数，嵌套命名空间与 `A.B` 形式，`new N.C`、`instanceof N.C`、`N.T` 类型，命名空间内的顶层语句按顺序执行）、`local_classes.ts`（函数内互相引用的类与静态方法、两个函数内同名的类、块内类的静态字段、`const X = class` 的顶层与函数内形式），六种模式一致；诊断测试 `enums.ts`、`namespaces.ts`、`local_classes.ts`。另修正 M7.3 的遗漏：带 `default` 的 `switch` 各分支都 `return` 时不再误报缺少返回值。M7.7：语言测试 `type_ops.ts`（接口与对象类型别名组成的可辨识联合经 `===` / `!==` / `switch` 收窄，`default` 分支读取公共字段，类的字面量判别字段，字面量类型变量与 `as const`，返回元组、元组下标与解构，`User["id"]`、`keyof`、`Pick`、`Omit`、`Partial`、交叉类型、映射类型、条件类型、`Record` 字面量键、`typeof` 变量与函数、`ReturnType`），六种模式一致；诊断测试 `type_ops.ts`（`Pick` 不存在的键、交叉类型属性冲突、不存在的索引属性、`typeof` 局部变量、元组越界下标与过长的模式、非字面量键的映射类型、收窄后读取另一成员的字段）。M7.8：语言测试 `imports.ts`（经 `modules/` 下的两个文件：默认导入与具名导入同时使用、`type` 修饰的导入名、命名空间导入的函数与常量、同一文件的改名导入、被导入文件再导入另一文件、导入的类实现导入的接口、导入的枚举，模块按依赖顺序只初始化一次），六种模式一致；诊断测试 `imports.ts`（不存在的导出、没有默认导出、找不到的模块、导入函数的返回类型不符）；命令行从磁盘读取相对路径导入的文件。M7.9：语言测试 `generators.ts`（`for` 中的 `continue`、无限生成器与泛型 `take`、`yield*` 数组与生成器、跨嵌套循环的 `continue outer` / `break outer`、`for...of` 解构、不含 `yield` 的语句保持原样（其中的 `break`）、闭包修改被提升的变量、`next()` 协议与结束后的 `done`、两个生成器互不影响），六种模式一致；诊断测试 `generators.ts`（`yield` 作为表达式、产出值类型不符、`try` 中的 `yield`、重新声明参数、生成器内的函数声明、`yield*` 元素类型不符） |
 
-M0~M7 完成后进入的**标准库**阶段（8.2）也已完成，实现记录见 11.11。目前没有排定新的阶段；暂不做的扩展项见 11.11 末尾，尚未实现的语言特性见 [`ts-differences.md`](ts-differences.md) 第 2 节。
+M0~M7 完成后进入的**标准库**阶段（8.2）也已完成，实现记录见 11.11。下一阶段是清除编译器中针对具体 API 的特殊处理（见第 0 节“编译器不为具体 API 开口子”与 11.12）；暂不做的扩展项见 11.11 末尾，尚未实现的语言特性见 [`ts-differences.md`](ts-differences.md) 第 2 节。
 
 ### 11.3 M0 实现记录
 
@@ -1575,6 +1586,23 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 **暂不实现的扩展项**：后台并发标记线程（M6.4c）、磁盘代码缓存（M6.4e 子项）与 32 位 WASM 目标按需求暂不做。
 
 每个阶段的流程不变：实现 → `cargo +nightly fmt --all`、`cargo clippy -q --all-targets -- -D warnings`、`cargo test -q`（诊断与运行测试的期望输出用 `TSL_BLESS=1 cargo test -q -p ts-lite --test lang` 更新，运行测试的输出须先与 tsc 6.0.3 `--strict` + node 对照一致）→ 审计探针与基准（`python benchmarks/run.py`）→ 更新本节阶段表与说明、`ts-differences.md` → 在 `implementation` 工作树提交后快进合并到 `main`。
+
+
+### 11.12 待清除：编译器中针对具体 API 的特殊处理
+
+按第 0 节“编译器不为具体 API 开口子”，以下现有实现需要改成“前导库 TS 声明 + 通用原语绑定 / 通用类型能力”（截至 2026-12 的清单，主要在 `crates/tsl-types/src/stdlib.rs` 与 `prelude.rs`）：
+
+| 现状 | 改法方向 |
+|------|----------|
+| `Math.f(...)` 在检查器中直接变成 HIR `Math` 节点（`sqrt` / `floor` 等编成单条指令），常量在编译期求值 | 前导库声明 `Math`，函数绑定到运行时原语；单条指令由后端按原语生成 |
+| 字符串方法（`charAt`、`indexOf`、`slice`、`split`、`replace` 等约 25 个）在检查器中按方法名映射到 `Intrinsic`，类型写在编译器里 | 前导库为 `string` 声明方法，绑定到运行时原语 |
+| `Number.isNaN` / `isFinite` / `isInteger` 等、`String` 静态方法、`console.log` 等按名字处理 | 前导库声明 + 原语绑定 |
+| `Object.assign` / `is` / `hasOwn` / `fromEntries` / `values` / `entries`、`Array.from` / `of` / `isArray` 等按名字特殊处理，部分按参数类型生成专门代码 | 前导库声明；需要按类型生成代码的，补通用的类型能力（重载、映射类型、`keyof` 键访问等）或改为运行时按 GC 元数据处理 |
+| `JSON.parse<T>` / `JSON.stringify` 由编译器按目标类型生成代码 | 补通用机制（如运行时按类型元数据解析，或可供任何库使用的类型驱动代码生成能力） |
+| `Promise.all` 等为数组字面量参数单独推断元组类型 | 补通用的可变元组类型推断，前导库按 TS 的声明写签名 |
+| 数组方法：检查器把 `xs.f(args)` 改写为前导库的 `__array_f(xs, args)` | 前导库直接为数组类型声明方法（通用的“为内建类型声明方法”机制） |
+
+完成后，类型检查器中不应再出现按 API 名字匹配的分支。
 
 ## 12. 主要风险与对策
 
