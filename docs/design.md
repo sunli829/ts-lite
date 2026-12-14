@@ -1653,7 +1653,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 2a-3 | 原语绑定：`HostSig` 增加可选的 `prim` 标记，声明该原生函数等价于后端的某个原语（`Inst::Math` / `Inst::Intrinsic`），MIR 降低时直接展开为该指令而非宿主调用；标记写在原生注册处，编译器不看 API 名字；前导库以导入者名 `<prelude>`（`PRELUDE_IMPORTER`）导入私有 `native:*` 模块，导入的名字限定为 `#prelude.<名字>`，用户代码不可见 | 已完成 |
 | 2a-4 | 迁移 `Math`、`Number`、`String()` / `Boolean()`、`console`、`performance.now` 与全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat` 到前导库（见 11.12），删除检查器中对应的分支 | 计划中 |
 | 2a-4a | `Math` 迁移完成（见 11.12）；顺带修复：前导库命名空间算前导库代码、命名空间函数作回调时按少参数适配、带剩余参数的函数作值保留剩余参数。基准：JIT / 解释器下 `sqrt`、`floor`、`sin`、`pow`、`max` 等耗时不变；空程序编译约多 0.5 ms | 已完成 |
-| 2a-4b | 命名空间作为值（`const m = N`、`const m = Math`）：生成由导出成员组成的对象 | 计划中 |
+| 2a-4b | 命名空间作为值（`const m = N`、`const m = Math`）：每次用到时生成由导出的函数、变量、类与嵌套命名空间组成的对象，传给期望对象类型时只含该类型的成员；只含类型的命名空间报错（TS2708） | 已完成 |
 | 2b | 在前导库中为内建类型（`string`、`T[]`）直接声明方法，去掉数组方法的改写 | 计划中 |
 | 2c | 通用类型能力：字面量类型真正检查、约束含元组时推断元组（`T extends readonly unknown[] \| []`）、同态映射类型保持元组 / 数组、元组的变量下标读取、`Awaited`、类型反射（8.4）；迁移 `Object.*`、`JSON`、`Promise` 组合子 | 计划中 |
 | — | 编译期特性（穿插在 2a～2c 之间）：声明合并（interface / enum / namespace 与函数或类）、`ReadonlyArray<T>`、async 生成器返回类型推断、`#x in obj`、嵌套解构默认值、只读属性检查（见下）、`let` 声明的 `unique symbol` 报错 | 计划中 |
