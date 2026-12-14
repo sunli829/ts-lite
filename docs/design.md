@@ -1225,6 +1225,38 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 - **TSDoc / JSDoc 文档规范**：所有面向用户的 `.ts` 文件（包括 `crates/tsl-driver/prelude/*.ts`、`crates/ts-lite/ts/*.ts`、`crates/tsl-std-*/ts/*.ts` 以及用户项目）统一采用标准 TypeScript 文档注释语法（`/** ... */` + `@module` / `@param` / `@template` / `@returns` / `@throws` / `@example` / `@deprecated` / `@remarks` / `@default` / `@see`）；内部辅助声明以 `__` 前缀或 `@internal` 标记。
 - **文档生成范围（`tsl doc`）**：`tsl doc` 仅解析 TypeScript 源码与内嵌 `.ts` 虚拟模块，不为 Rust 内部宿主函数生成文档。内建全局符号合并为一个置顶的特殊 **`Globals`** 模块，主壳采用常驻左侧导航栏 + 右侧 `<iframe>` 内容页（配 URL Hash 路由与 `postMessage` 主题/搜索联动），默认同时生成用户项目、标准库与内建全局 API 文档，支持 `--no-std` / `--no-prelude` / `--exclude`。
 
+
+### 8.4 类型反射（`reflect` 模块，计划中）
+
+按第 0 节“编译器不为具体 API 开口子”，`JSON.parse<T>`、`structuredClone` 这类需要“按类型做事”的 API 不能由编译器特判，而要建立在一项**通用的**语言能力之上：类型反射。TS 没有类型反射（类型在编译后擦除；`reflect-metadata` 只覆盖带装饰器的成员且很浅），所以这是 ts-lite 的显式扩展：放在内置的裸名模块 `reflect` 中（与 `buffer`、`path` 等公开模块的命名一致），不做成全局函数，也不改变任何已有写法的含义。
+
+```ts
+import { typeInfo, getField, setField, construct, type TypeInfo } from "reflect";
+const info = typeInfo<User>();
+```
+
+- **`typeInfo<T>()`**：返回描述 `T` 的值。由于泛型全部单态化，`T` 在编译期总是具体类型，结果是编译期常量；递归类型（如 `Node { next: Node | null }`）用引用表示，不无限展开。
+- **`TypeInfo` 用可辨识联合如实描述**：
+
+  ```ts
+  type TypeInfo =
+    | { kind: "number" | "i32" | "i64" | "u8" | "f32" | "string" | "boolean" | "bigint" | "symbol" }
+    | { kind: "null" } | { kind: "undefined" } | { kind: "any" } | { kind: "unknown" }
+    | { kind: "array"; element: TypeInfo }
+    | { kind: "tuple"; elements: TypeInfo[] }
+    | { kind: "object"; fields: FieldInfo[] }               // 接口、对象类型（结构体）
+    | { kind: "class"; name: string; fields: FieldInfo[] }  // 类实例
+    | { kind: "dict"; key: TypeInfo; value: TypeInfo }      // Record / 索引签名
+    | { kind: "union"; members: TypeInfo[] }
+    | { kind: "function" };
+  interface FieldInfo { name: string; type: TypeInfo; optional: boolean; readonly: boolean }
+  ```
+
+- **读写与构造**：`getField(obj, field)` 返回 `unknown`；`setField(obj, field, value)` 与 `construct<T>(info, values)` 在运行时检查每个值是否符合字段类型，不符抛 `TypeError`（与 `any` 转静态类型的检查型转换是同一套机制），因此结果的静态类型始终如实。这些操作要统一处理结构体、类、字典、联合几种内存表示，由运行时按 GC 记录的类型元数据实现。
+- **标准库改为普通 TS**：`JSON.parse<T>` / `JSON.stringify`、`structuredClone`、`Object.assign`、`Object.groupBy`（字面量键的情况）等，在前导库中基于上述操作用 TS 实现，编译器不再认识它们的名字。`structuredClone` 借此把 `T` 限制为纯数据类型（类实例与函数在 TS 中会被错误地声明为 `T`，见“类型如实描述值”）。
+- **性能靠通用优化**：单态化后 `typeInfo<T>()` 是常量，`switch (info.kind)` 与字段循环可由常量折叠、循环展开消掉，目标是接近现在编译器专门生成的代码。实现时先做原型，用 `JSON.parse<T>` 的基准与 `at $.path` 报错信息把住不退步；折叠效果不够时，补的是通用的编译期求值能力，而不是回到特判。
+- 属于第 2c 步（见 11.12），与字面量类型真正检查、可变元组推断一起实现。
+
 ---
 
 ## 9. 错误与诊断
@@ -1598,7 +1630,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 字符串方法（`charAt`、`indexOf`、`slice`、`split`、`replace` 等约 25 个）在检查器中按方法名映射到 `Intrinsic`，类型写在编译器里 | 前导库为 `string` 声明方法，绑定到运行时原语 |
 | `Number.isNaN` / `isFinite` / `isInteger` 等、`String` 静态方法、`console.log` 等按名字处理 | 前导库声明 + 原语绑定 |
 | `Object.assign` / `is` / `hasOwn` / `fromEntries` / `values` / `entries`、`Array.from` / `of` / `isArray` 等按名字特殊处理，部分按参数类型生成专门代码 | 前导库声明；需要按类型生成代码的，补通用的类型能力（重载、映射类型、`keyof` 键访问等）或改为运行时按 GC 元数据处理 |
-| `JSON.parse<T>` / `JSON.stringify` 由编译器按目标类型生成代码 | 补通用机制（如运行时按类型元数据解析，或可供任何库使用的类型驱动代码生成能力） |
+| `JSON.parse<T>` / `JSON.stringify` 由编译器按目标类型生成代码 | 基于类型反射（8.4，`reflect` 模块）在前导库中用 TS 实现 |
 | `Promise.all` 等为数组字面量参数单独推断元组类型 | 补通用的可变元组类型推断，前导库按 TS 的声明写签名 |
 | 数组方法：检查器把 `xs.f(args)` 改写为前导库的 `__array_f(xs, args)` | 前导库直接为数组类型声明方法（通用的“为内建类型声明方法”机制） |
 
