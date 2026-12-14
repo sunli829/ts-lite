@@ -1,9 +1,11 @@
 //! Data model for extracted TypeScript API documentation.
 
-/// High-level category for grouping modules in the navigation sidebar and landing page.
+/// High-level category for grouping modules in the navigation sidebar and
+/// landing page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ModuleCategory {
-    /// Built-in global declarations (`prelude/*.ts`), merged into one pinned `Globals` module.
+    /// Built-in global declarations (`prelude/*.ts`), merged into one pinned
+    /// `Globals` module.
     Globals,
     /// User project TypeScript files.
     Project,
@@ -88,7 +90,8 @@ pub struct DocConfig {
     pub title: String,
     /// Optional subtitle / description for the landing page.
     pub description: Option<String>,
-    /// Default theme applied on first load (`auto`, `light`, `dark`, `tokyo-night`, `solarized`, `forest`).
+    /// Default theme applied on first load (`auto`, `light`, `dark`,
+    /// `tokyo-night`, `solarized`, `forest`).
     pub default_theme: Theme,
     /// Optional extra CSS appended to `assets/style.css`.
     pub custom_css: Option<String>,
@@ -190,7 +193,8 @@ impl DocKind {
     }
 }
 
-/// A documented declaration (class, interface, function, type alias, enum, namespace, or variable).
+/// A documented declaration (class, interface, function, type alias, enum,
+/// namespace, or variable).
 #[derive(Debug, Clone)]
 pub struct DocItem {
     pub name: String,
@@ -202,7 +206,8 @@ pub struct DocItem {
     pub is_generator: bool,
     pub is_readonly: bool,
     pub is_const_enum: bool,
-    /// Full primary declaration signature (e.g. `class Map<K, V>` or `type Foo<T> = ...`).
+    /// Full primary declaration signature (e.g. `class Map<K, V>` or `type
+    /// Foo<T> = ...`).
     pub signature: String,
     /// Additional overload signatures (for overloaded functions).
     pub overloads: Vec<DocOverload>,
@@ -328,7 +333,8 @@ impl DocComment {
             && self.since.is_none()
     }
 
-    /// Plain-text first sentence/line suitable for search snippets and overview cards.
+    /// Plain-text first sentence/line suitable for search snippets and overview
+    /// cards.
     pub fn brief(&self) -> String {
         let first = self
             .summary

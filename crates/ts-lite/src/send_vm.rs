@@ -24,9 +24,10 @@ pub struct SendVm {
 }
 
 // SAFETY: Every host closure (`register_fn`), host data (`set_data`), and
-// extension (`register_extension`) registered through `SendVm` is `Send + 'static`.
-// `tsl_gc::Heap`, `CompiledModule`, `NativeCode`, and all internal VM tables
-// are owned exclusively by this VM and never shared unsafely across threads.
+// extension (`register_extension`) registered through `SendVm` is `Send +
+// 'static`. `tsl_gc::Heap`, `CompiledModule`, `NativeCode`, and all internal VM
+// tables are owned exclusively by this VM and never shared unsafely across
+// threads.
 unsafe impl Send for SendVm {}
 
 impl Default for SendVm {
@@ -69,7 +70,8 @@ impl SendVm {
         self.inner.register_extension(entry)
     }
 
-    /// Adds a source file that can be imported by relative path during `load`/`compile`.
+    /// Adds a source file that can be imported by relative path during
+    /// `load`/`compile`.
     pub fn add_source(&mut self, name: &str, source: &str) {
         self.inner.add_source(name, source);
     }
@@ -120,7 +122,8 @@ impl SendVm {
         self.inner.run_microtasks()
     }
 
-    /// Drives pending async tasks and microtasks on the current thread until idle.
+    /// Drives pending async tasks and microtasks on the current thread until
+    /// idle.
     pub fn block_on_idle(&mut self) -> Result<()> {
         self.inner.block_on_idle()
     }

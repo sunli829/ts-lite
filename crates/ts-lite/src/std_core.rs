@@ -4,20 +4,19 @@
 //! - `buffer` — `Buffer`, `Blob`, `atob`, `btoa`
 //! - `events`
 //! - `assert`
-//! - `url` — WHATWG `URL` (`url` + `idna`), `URLSearchParams`,
-//!   `domainToASCII`, `domainToUnicode`, `fileURLToPath`, `pathToFileURL`
+//! - `url` — WHATWG `URL` (`url` + `idna`), `URLSearchParams`, `domainToASCII`,
+//!   `domainToUnicode`, `fileURLToPath`, `pathToFileURL`
 //! - `querystring`
-//! - `util` & `util/types` — `format`,
-//!   `inspect`, `isDeepStrictEqual`, `TextEncoder`, `TextDecoder`
-//!   (`encoding_rs`), `parseArgs`, `promisify`, `callbackify`, `types`
+//! - `util` & `util/types` — `format`, `inspect`, `isDeepStrictEqual`,
+//!   `TextEncoder`, `TextDecoder` (`encoding_rs`), `parseArgs`, `promisify`,
+//!   `callbackify`, `types`
 //! - `punycode`
 //! - `constants`
 //! - `console`
 //! - `diagnostics_channel`
 //! - `async_hooks` — `AsyncLocalStorage`
-//! - `stream`, `stream/promises`, `stream/consumers`,
-//!   `stream/web`, `string_decoder`, `readline`,
-//!   `readline/promises`
+//! - `stream`, `stream/promises`, `stream/consumers`, `stream/web`,
+//!   `string_decoder`, `readline`, `readline/promises`
 
 use base64::Engine as _;
 

@@ -5,9 +5,11 @@
 //! UTF-16 (`u`/`v` Unicode code-point) inputs, both forward and backward
 //! (for lookbehind assertions).
 
-use crate::ast::Anchor;
-use crate::compiler::{Code, Op, Program};
-use crate::unicode;
+use crate::{
+    ast::Anchor,
+    compiler::{Code, Op, Program},
+    unicode,
+};
 
 /// Abstract text input supporting forward and reverse code-point traversal.
 pub(crate) trait Input: Copy {
@@ -270,7 +272,8 @@ enum Frame {
         behind: bool,
         trail_len: usize,
     },
-    /// Expand a lazy `RepeatClass` by one more code point (up to `rem` remaining).
+    /// Expand a lazy `RepeatClass` by one more code point (up to `rem`
+    /// remaining).
     LazyClass {
         next_pc: u32,
         class: u32,
@@ -349,8 +352,8 @@ impl<'s> VmState<'s> {
 }
 
 /// Runs `prog` against `input` starting at `start` (`sticky` constrains match
-/// to begin at `start`). Writes capture slots into `out_slots` (`len >= prog.num_slots`)
-/// and returns `true` on match.
+/// to begin at `start`). Writes capture slots into `out_slots` (`len >=
+/// prog.num_slots`) and returns `true` on match.
 pub(crate) fn find_into<I: Input>(
     prog: &Program,
     input: I,
@@ -611,7 +614,8 @@ fn exec_code<I: Input>(
                     pc += 1;
                     true
                 } else {
-                    // Lazy: match `min`, push frame to expand one step at a time on backtrack.
+                    // Lazy: match `min`, push frame to expand one step at a
+                    // time on backtrack.
                     let rem = if max == u32::MAX {
                         u32::MAX
                     } else {
@@ -728,7 +732,8 @@ fn exec_code<I: Input>(
                 }
                 match found {
                     None => {
-                        // Unmatched capture group matches empty string per ECMA-262.
+                        // Unmatched capture group matches empty string per
+                        // ECMA-262.
                         pc += 1;
                         true
                     }
@@ -764,7 +769,8 @@ fn exec_code<I: Input>(
                 // Always record trail inside lookaround so we can cleanly
                 // undo on negative lookaround or failed positive lookaround.
                 let sub_ok = exec_code(prog, sub, input, pos, st, sub_base, true);
-                // Lookaround is atomic in ECMA-262: discard inner choice points.
+                // Lookaround is atomic in ECMA-262: discard inner choice
+                // points.
                 st.frames.truncate(sub_base);
                 if positive {
                     if sub_ok {
@@ -775,7 +781,8 @@ fn exec_code<I: Input>(
                         false
                     }
                 } else {
-                    // Negative lookaround always discards any captures written inside it.
+                    // Negative lookaround always discards any captures written
+                    // inside it.
                     st.rollback(saved_trail);
                     if !sub_ok {
                         let record = always_record || st.frames.len() > base_frame;

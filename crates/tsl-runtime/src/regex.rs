@@ -145,7 +145,8 @@ impl Heap {
         text: Raw,
         start: f64,
     ) -> Result<Raw, RuntimeError> {
-        // SAFETY: string argument of an intrinsic (no GC runs while `t` is live).
+        // SAFETY: string argument of an intrinsic (no GC runs while `t` is
+        // live).
         let t = unsafe { self.units(text) };
         let start = if start.is_nan() || start < 0.0 {
             0
@@ -222,7 +223,8 @@ impl Heap {
             start as usize
         };
 
-        // Fast zero-alloc ASCII path (runs JIT when compiled, else pure-Rust VM).
+        // Fast zero-alloc ASCII path (runs JIT when compiled, else pure-Rust
+        // VM).
         if let Units::One(b) = t {
             if is_ascii_fast(b) {
                 let re = self.compiled(handle)?;
@@ -233,7 +235,8 @@ impl Heap {
                         return Ok(NULL);
                     }
                     let n_groups = n_slots / 2;
-                    // SAFETY: `out_span` is a live `i32[]` of length 2 passed from prelude.
+                    // SAFETY: `out_span` is a live `i32[]` of length 2 passed
+                    // from prelude.
                     unsafe {
                         array_set_unchecked(out_span, 0, slots[0] as u32 as Raw);
                         array_set_unchecked(out_span, 1, slots[1] as u32 as Raw);
@@ -251,13 +254,15 @@ impl Heap {
                         } else {
                             let piece_len = e - s;
                             if piece_len < MIN_SLICE_LENGTH {
-                                // SAFETY: `text` is a live one-byte sequential string and
-                                // `s <= e <= total_len`; no GC runs inside this intrinsic.
+                                // SAFETY: `text` is a live one-byte sequential
+                                // string and `s <= e <= total_len`; no GC runs
+                                // inside this intrinsic.
                                 let slice =
                                     unsafe { std::slice::from_raw_parts(b_ptr.add(s), piece_len) };
                                 self.alloc_units(Units::One(slice))
                             } else {
-                                // SAFETY: `text` is live and `s <= e <= total_len`.
+                                // SAFETY: `text` is live and `s <= e <=
+                                // total_len`.
                                 unsafe { self.substring(text, s, e) }
                             }
                         };
@@ -352,7 +357,8 @@ impl Heap {
             if !global {
                 break;
             }
-            // An empty match advances by one position (one code point in `u`/`v` mode).
+            // An empty match advances by one position (one code point in
+            // `u`/`v` mode).
             at = if e == s {
                 let step = if unicode && e + 1 < t.len() && is_pair(t[e], t[e + 1]) {
                     2
@@ -446,8 +452,9 @@ fn substitute(out: &mut StrBuilder, t: &[u16], m: &Match, names: &[Option<String
                 match close {
                     Some(k) => {
                         let name = String::from_utf16_lossy(&rep[i + 2..i + 2 + k]);
-                        // Support ES2025 duplicate named capture groups by picking
-                        // the participating group with this name (if any).
+                        // Support ES2025 duplicate named capture groups by
+                        // picking the participating group with this name (if
+                        // any).
                         if let Some((idx, _)) = names.iter().enumerate().find(|(idx, x)| {
                             x.as_deref() == Some(name.as_str())
                                 && m.captures.get(*idx).is_some_and(Option::is_some)

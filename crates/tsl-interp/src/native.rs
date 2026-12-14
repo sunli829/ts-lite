@@ -931,7 +931,8 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                 match class.methods.iter().find(|m| m.0 == n) {
                     Some((_, slot)) => class.vtable[*slot as usize],
                     None => {
-                        // Also check closure-valued fields (e.g. object literal methods `n#fn` or function fields `n`).
+                        // Also check closure-valued fields (e.g. object literal
+                        // methods `n#fn` or function fields `n`).
                         let fn_field = format!("{n}#fn");
                         let field_val = class
                             .fields

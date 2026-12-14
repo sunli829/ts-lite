@@ -409,7 +409,8 @@ struct Checker<'a> {
     site: Option<Span>,
     /// Current nesting/chain depth of generic monomorphization.
     inst_depth: u32,
-    /// Instantiation chain depth recorded for each monomorphized function/method.
+    /// Instantiation chain depth recorded for each monomorphized
+    /// function/method.
     func_inst_depth: HashMap<FuncId, u32>,
     /// Instantiation chain depth recorded for each monomorphized class.
     class_inst_depth: HashMap<usize, u32>,
@@ -444,7 +445,8 @@ struct Checker<'a> {
     /// Literal values of properties declared with literal types, by
     /// object type and property (see `typeops`).
     discriminants: HashMap<(Ty, String), Vec<hir::Const>>,
-    /// Compile-time constant values of `const` globals (for computed property keys).
+    /// Compile-time constant values of `const` globals (for computed property
+    /// keys).
     const_globals: HashMap<GlobalId, hir::Const>,
     /// The keys being mapped over in mapped types: parameter, key.
     mapped_keys: Vec<(String, String)>,
@@ -552,7 +554,8 @@ struct FnCtx {
     local_predicates: HashMap<LocalId, ResolvedPredicate>,
     /// Overload signatures of nested function declarations.
     local_overloads: HashMap<LocalId, Vec<overload::Overload>>,
-    /// Compile-time constant values of `const` locals (for computed property keys).
+    /// Compile-time constant values of `const` locals (for computed property
+    /// keys).
     const_locals: HashMap<LocalId, hir::Const>,
 }
 

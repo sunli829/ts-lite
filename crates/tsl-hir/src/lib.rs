@@ -643,7 +643,8 @@ pub enum Intrinsic {
     /// setting it: `ArrayExtra(array)`, `ArraySetExtra(array, value)`.
     ArrayExtra,
     ArraySetExtra,
-    /// Weak reference & ephemeron primitives backing `WeakRef`, `WeakMap`, `WeakSet`.
+    /// Weak reference & ephemeron primitives backing `WeakRef`, `WeakMap`,
+    /// `WeakSet`.
     WeakRefNew,
     WeakRefDeref,
     EphemeronNew,

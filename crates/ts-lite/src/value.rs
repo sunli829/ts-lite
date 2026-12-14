@@ -288,14 +288,16 @@ pub mod __derive {
         }
     }
 
-    /// Converts a boxed `any` raw value (or `UNDEFINED` when absent) back into `T`.
+    /// Converts a boxed `any` raw value (or `UNDEFINED` when absent) back into
+    /// `T`.
     pub fn from_any_raw<T: TsValue>(raw: Raw) -> T {
         match T::PRIM {
             Some(_) => {
                 if tsl_runtime::is_nullish(raw) {
                     T::from_raw(0)
                 } else {
-                    // SAFETY: boxed primitive holds its raw payload at offset 8.
+                    // SAFETY: boxed primitive holds its raw payload at offset
+                    // 8.
                     let payload = unsafe { *((raw as *const u8).add(8) as *const u64) };
                     T::from_raw(payload)
                 }

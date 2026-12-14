@@ -92,7 +92,8 @@ fn anchors_multiline_and_word_boundaries() {
     );
     assert_eq!(exec_strs(r"\Bword\B", "", " word "), None);
 
-    // Unicode + icase word boundary treats ſ (U+017F) and K (U+212A) as word chars.
+    // Unicode + icase word boundary treats ſ (U+017F) and K (U+212A) as word
+    // chars.
     assert_eq!(
         exec_strs(r"\b\w+\b", "iu", " \u{017F}\u{212A} "),
         some_strs(&[Some("\u{017F}\u{212A}")])
@@ -142,7 +143,8 @@ fn quantifiers_greedy_lazy_and_empty_loops() {
     // backtracks into branch `a`, matching `"aaa"`.
     assert_eq!(exec_strs("(?:|a)*", "", "aaa"), some_strs(&[Some("aaa")]));
 
-    // Large bounded quantifier exercises runtime loop counters without bytecode blowup.
+    // Large bounded quantifier exercises runtime loop counters without bytecode
+    // blowup.
     let s50 = "ab".repeat(50);
     let s49 = "ab".repeat(49);
     assert_eq!(
@@ -167,7 +169,8 @@ fn character_classes_and_dotall() {
         some_strs(&[Some("\u{2029}")])
     );
 
-    // Empty class `[]` never matches; `[^]` matches anything including newlines.
+    // Empty class `[]` never matches; `[^]` matches anything including
+    // newlines.
     assert_eq!(exec_strs("[]", "", "a"), None);
     assert_eq!(exec_strs("[^]", "", "\n"), some_strs(&[Some("\n")]));
 
@@ -192,7 +195,8 @@ fn character_classes_and_dotall() {
 
 #[test]
 fn case_folding_legacy_vs_unicode() {
-    // Kelvin sign (U+212A) and long s (U+017F): only fold to ASCII k/s in `iu` mode!
+    // Kelvin sign (U+212A) and long s (U+017F): only fold to ASCII k/s in `iu`
+    // mode!
     assert_eq!(exec_strs("k", "i", "\u{212A}"), None);
     assert_eq!(
         exec_strs("k", "iu", "\u{212A}"),
@@ -289,7 +293,8 @@ fn lookahead_and_lookbehind() {
         some_strs(&[Some("2")])
     );
 
-    // Atomic lookahead (ECMA-262: does NOT backtrack into lookahead after it succeeds).
+    // Atomic lookahead (ECMA-262: does NOT backtrack into lookahead after it
+    // succeeds).
     assert_eq!(exec_strs(r"(?=(a|ab))\1c", "", "abc"), None);
     assert_eq!(
         exec_strs(r"(?=(ab|a))\1c", "", "abc"),
@@ -327,7 +332,8 @@ fn lookahead_and_lookbehind() {
         some_strs(&[Some("x"), Some("123")])
     );
 
-    // Backreference inside lookbehind (in lookbehind, `\1` appears to the LEFT of group 1!).
+    // Backreference inside lookbehind (in lookbehind, `\1` appears to the LEFT
+    // of group 1!).
     assert_eq!(
         exec_strs(r"(?<=\1(\w))!", "", "aa!"),
         some_strs(&[Some("!"), Some("a")])

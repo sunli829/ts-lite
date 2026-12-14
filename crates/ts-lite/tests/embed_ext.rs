@@ -1,7 +1,8 @@
 //! Integration tests for embedding & ecosystem features:
 //! - `ExecMode` (`Auto` / `Interpreter` / `Jit`) & `jit_available()`
 //! - `SendVm` & `Arc<CompiledModule>` multi-threaded sharing
-//! - `#[derive(TsValue)]` struct round-tripping (including nested structs & `#[ts(rename)]`)
+//! - `#[derive(TsValue)]` struct round-tripping (including nested structs &
+//!   `#[ts(rename)]`)
 //! - `generate_rust_bindings` (`tsl bindgen`)
 
 use std::sync::Arc;
@@ -138,8 +139,9 @@ export function compute(x: i32): i32 {
         .unwrap();
     let shared = Arc::new(compiler.compile("pool.ts", src).unwrap());
 
-    // Spawn 4 worker threads, each loading the shared `Arc<CompiledModule>` into
-    // its own `SendVm`, then moving the live `SendVm` back to the main thread.
+    // Spawn 4 worker threads, each loading the shared `Arc<CompiledModule>`
+    // into its own `SendVm`, then moving the live `SendVm` back to the main
+    // thread.
     let handles: Vec<_> = (1..=4i32)
         .map(|tid| {
             let module = Arc::clone(&shared);

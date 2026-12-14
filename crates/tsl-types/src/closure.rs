@@ -523,7 +523,8 @@ impl Checker<'_> {
         ))
     }
 
-    /// Reads a captured variable (applying any local narrowing inside the closure).
+    /// Reads a captured variable (applying any local narrowing inside the
+    /// closure).
     pub(crate) fn read_capture(&mut self, ctx: &FnCtx, index: u32, span: Span) -> hir::Expr {
         let c = &ctx.captures[index as usize];
         let place = if c.boxed {

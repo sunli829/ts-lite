@@ -87,7 +87,8 @@ impl Checker<'_> {
     }
 
     /// `m.index` / `m.input` / `m.groups` / `m.indices` of a match array, or
-    /// `m.indices.groups` of a `RegExpIndicesArray` (`Err` for other properties).
+    /// `m.indices.groups` of a `RegExpIndicesArray` (`Err` for other
+    /// properties).
     pub(crate) fn match_info_read(
         &mut self,
         ctx: &mut FnCtx,
@@ -133,7 +134,8 @@ impl Checker<'_> {
             span,
         );
         let field = self.field_read(ctx, info, c, property, span);
-        // `__MatchInfo.index` is stored unboxed (`-1` when absent in global `match()`).
+        // `__MatchInfo.index` is stored unboxed (`-1` when absent in global
+        // `match()`).
         if !exec && property.name == "index" && field.ty == Ty::F64 {
             let mut stmts = Vec::new();
             let idx = self.temp(ctx, field, &mut stmts);

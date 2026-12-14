@@ -648,8 +648,9 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
         }
     }
 
-    // Verify every variable read in any reachable block is defined along all paths
-    // from entry (so inlining inside a loop can never observe stale values).
+    // Verify every variable read in any reachable block is defined along all
+    // paths from entry (so inlining inside a loop can never observe stale
+    // values).
     let nv = f.vars.len();
     let mut def_in: Vec<Option<Vec<bool>>> = vec![None; nb];
     let mut entry_def = vec![false; nv];
@@ -813,7 +814,8 @@ fn inline_small_cfg_round(prog: &mut Program) -> bool {
             f.blocks[bi].term = Terminator::Jump(entry_id);
             f.blocks[bi].term_loc = call_loc;
 
-            // Cloned callee blocks with remapped vars/blocks and returns -> jump to cont_id.
+            // Cloned callee blocks with remapped vars/blocks and returns ->
+            // jump to cont_id.
             for cb in &body.blocks {
                 let mut insts: Vec<Inst> = cb.insts.iter().map(|i| rename(i, vmap)).collect();
                 let term = match cb.term {
@@ -845,8 +847,8 @@ fn inline_small_cfg_round(prog: &mut Program) -> bool {
                 });
             }
 
-            // Continuation block holds the rest of the caller block (placed after
-            // callee blocks so returns jump forward, not backward).
+            // Continuation block holds the rest of the caller block (placed
+            // after callee blocks so returns jump forward, not backward).
             f.blocks.push(Block {
                 insts: tail_insts,
                 locs: tail_locs,
@@ -855,7 +857,8 @@ fn inline_small_cfg_round(prog: &mut Program) -> bool {
                 handler: caller_handler,
             });
             changed = true;
-            // Re-scan from continuation block (or next block) on subsequent iterations.
+            // Re-scan from continuation block (or next block) on subsequent
+            // iterations.
             bi += 1;
         }
     }
@@ -880,8 +883,8 @@ fn inlinable_undef_guard(f: &Function) -> Option<UndefGuardBody> {
     let Terminator::Branch { cond, then, else_ } = b0.term else {
         return None;
     };
-    // Look for `cond = TypeTest(Undefined, param)` or `!TypeTest(Undefined, param)`
-    // (or `Compare(Eq/Ne, param, Const::Undefined)`) in block 0.
+    // Look for `cond = TypeTest(Undefined, param)` or `!TypeTest(Undefined,
+    // param)` (or `Compare(Eq/Ne, param, Const::Undefined)`) in block 0.
     let mut undef_vars: HashSet<Var> = HashSet::new();
     let mut is_undef_test: HashMap<Var, (usize, bool)> = HashMap::new(); // var -> (param_idx, true_when_undef)
     for inst in &b0.insts {

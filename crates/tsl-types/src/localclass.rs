@@ -295,7 +295,8 @@ impl Checker<'_> {
         while let Some(k) = c {
             for cap in self.class_captures.get(&k).cloned().unwrap_or_default() {
                 if let Some(sg) = cap.set_global {
-                    // Boxed/reassigned variable: stage `() => x` and `(v: T) => { x = v; }`.
+                    // Boxed/reassigned variable: stage `() => x` and `(v: T) =>
+                    // { x = v; }`.
                     let get_ty = self.globals[cap.global.0 as usize].ty.unwrap_or(Ty::Error);
                     let set_ty = self.globals[sg.0 as usize].ty.unwrap_or(Ty::Error);
                     let get_lam = ast::Expr {

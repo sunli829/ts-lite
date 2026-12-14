@@ -884,7 +884,8 @@ impl Checker<'_> {
         }
     }
 
-    /// `__jsonStringify(value, indent, allowlist?)` (the prelude's `JSON.stringify`).
+    /// `__jsonStringify(value, indent, allowlist?)` (the prelude's
+    /// `JSON.stringify`).
     pub(crate) fn json_stringify(
         &mut self,
         ctx: &mut FnCtx,

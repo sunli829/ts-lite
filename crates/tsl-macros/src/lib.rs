@@ -496,8 +496,8 @@ fn camel_case(s: &str) -> String {
 }
 
 /// Derives `ts_lite::TsValue` for a Rust struct with named fields (design doc
-/// 6.3), mapping fields by `camelCase` name (or `#[ts(rename = "...")]`) to/from
-/// a TypeScript `Record<string, any>` object.
+/// 6.3), mapping fields by `camelCase` name (or `#[ts(rename = "...")]`)
+/// to/from a TypeScript `Record<string, any>` object.
 #[proc_macro_derive(TsValue, attributes(ts))]
 pub fn derive_ts_value(input: TokenStream) -> TokenStream {
     let item = parse_macro_input!(input as syn::DeriveInput);

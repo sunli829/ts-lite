@@ -60,7 +60,8 @@ mod example {
         }
     }
 
-    /// Returns how many `Accumulator` instances have been dropped in this process.
+    /// Returns how many `Accumulator` instances have been dropped in this
+    /// process.
     #[ts_fn]
     pub fn dropped_accumulators() -> i32 {
         DROPPED.load(Ordering::Relaxed)

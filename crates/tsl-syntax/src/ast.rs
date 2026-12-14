@@ -19,8 +19,9 @@ pub struct Module {
     pub default_exports: Vec<(String, String)>,
     /// The files of the prelude (set by the driver).
     pub prelude_files: Vec<FileId>,
-    /// Virtual TypeScript modules loaded by the driver: `(internal_ns, logical_name)`.
-    /// Used by the type checker to enforce private native module visibility.
+    /// Virtual TypeScript modules loaded by the driver: `(internal_ns,
+    /// logical_name)`. Used by the type checker to enforce private native
+    /// module visibility.
     pub virtual_modules: Vec<(String, String)>,
 }
 
@@ -586,7 +587,8 @@ pub enum StmtKind {
         ty: Option<TypeExpr>,
         init: Expr,
     },
-    /// `using x = init` or `await using x = init` (TS 5.2 explicit resource management).
+    /// `using x = init` or `await using x = init` (TS 5.2 explicit resource
+    /// management).
     Using {
         name: Ident,
         ty: Option<TypeExpr>,

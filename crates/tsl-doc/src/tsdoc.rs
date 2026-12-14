@@ -15,7 +15,8 @@ pub fn parse_tsdoc(raw: &str) -> DocComment {
         .strip_suffix("*/")
         .unwrap_or(trimmed);
 
-    // Normalize lines: strip leading whitespace + optional single `*` + optional single space.
+    // Normalize lines: strip leading whitespace + optional single `*` +
+    // optional single space.
     let mut lines: Vec<String> = Vec::new();
     for line in inner.lines() {
         let l = line.trim_start();
@@ -235,7 +236,8 @@ pub fn parse_tsdoc(raw: &str) -> DocComment {
                     section = Section::Ignore;
                 }
                 "@public" | "@readonly" | "@override" | "@virtual" | "@sealed" => {
-                    // Recognized modifier tags; do not swallow following paragraphs.
+                    // Recognized modifier tags; do not swallow following
+                    // paragraphs.
                 }
                 _ => {
                     buf.push(line.clone());
@@ -277,7 +279,8 @@ fn strip_leading_brace_type(s: &str) -> &str {
     s
 }
 
-/// Parses `@param {Type}? name - description` or `@param [name=default] description`.
+/// Parses `@param {Type}? name - description` or `@param [name=default]
+/// description`.
 fn parse_param_rest(rest: &str) -> (String, String) {
     let s = strip_leading_brace_type(rest).trim_start();
     if s.is_empty() {
@@ -470,8 +473,9 @@ fn strip_ordered_item(s: &str) -> Option<&str> {
     }
 }
 
-/// Renders an `@example` body: if it already contains a fenced code block, renders
-/// as Markdown; otherwise wraps the whole block in a highlighted TypeScript code block.
+/// Renders an `@example` body: if it already contains a fenced code block,
+/// renders as Markdown; otherwise wraps the whole block in a highlighted
+/// TypeScript code block.
 pub fn render_example(example: &str, links: &HashMap<String, String>) -> String {
     if example.contains("```") {
         render_markdown(example, links)
@@ -484,8 +488,8 @@ pub fn render_example(example: &str, links: &HashMap<String, String>) -> String 
     }
 }
 
-/// Renders inline Markdown: `` `code` ``, `**bold**`, `*italic*`, `[label](url)`,
-/// and `{@link Target | label}`.
+/// Renders inline Markdown: `` `code` ``, `**bold**`, `*italic*`,
+/// `[label](url)`, and `{@link Target | label}`.
 pub fn render_inline(s: &str, links: &HashMap<String, String>) -> String {
     let mut out = String::new();
     let bytes = s.as_bytes();
@@ -502,7 +506,8 @@ pub fn render_inline(s: &str, links: &HashMap<String, String>) -> String {
                 continue;
             }
         }
-        // TSDoc inline link: {@link Target} or {@link Target | label} or {@link Target label}
+        // TSDoc inline link: {@link Target} or {@link Target | label} or {@link
+        // Target label}
         if s[i..].starts_with("{@link ") {
             if let Some(end) = s[i..].find('}') {
                 let body = s[i + 7..i + end].trim();
@@ -656,13 +661,14 @@ const TS_PRIMITIVES: &[&str] = &[
     "symbol", "u8", "unknown", "void",
 ];
 
-/// Lightweight, deterministic TypeScript syntax highlighter producing `<span class="tok-*">`.
+/// Lightweight, deterministic TypeScript syntax highlighter producing `<span
+/// class="tok-*">`.
 pub fn highlight_ts(code: &str) -> String {
     highlight_ts_with_links(code, None)
 }
 
-/// Highlights TypeScript code/signatures and optionally turns known type identifiers
-/// into clickable links using `links`.
+/// Highlights TypeScript code/signatures and optionally turns known type
+/// identifiers into clickable links using `links`.
 pub fn highlight_ts_with_links(code: &str, links: Option<&HashMap<String, String>>) -> String {
     let mut out = String::with_capacity(code.len() * 2);
     let b = code.as_bytes();

@@ -552,12 +552,13 @@ impl Heap {
         }
     }
 
-    /// Returns whether `raw` is a valid weak target/key (non-null, non-primitive,
-    /// non-string heap object).
+    /// Returns whether `raw` is a valid weak target/key (non-null,
+    /// non-primitive, non-string heap object).
     ///
     /// # Safety
     ///
-    /// `raw` must be a valid reference value (`UNDEFINED`, `NULL`, or a live object).
+    /// `raw` must be a valid reference value (`UNDEFINED`, `NULL`, or a live
+    /// object).
     pub unsafe fn is_weak_target(&self, raw: Raw) -> bool {
         if raw < tsl_gc::MIN_ADDRESS {
             return false;
@@ -588,7 +589,8 @@ impl Heap {
     ///
     /// # Safety
     ///
-    /// `cell` must be a live `WeakRef` cell allocated by [`Self::alloc_weak_ref`].
+    /// `cell` must be a live `WeakRef` cell allocated by
+    /// [`Self::alloc_weak_ref`].
     #[inline]
     pub unsafe fn weak_ref_deref(cell: Raw) -> Raw {
         // SAFETY: `cell` stores `target` at offset `HEADER_SIZE`.

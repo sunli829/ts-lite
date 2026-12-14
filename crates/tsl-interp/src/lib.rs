@@ -365,7 +365,8 @@ pub struct Machine {
     ctx: VmCtx,
     /// Packed `(func, loc)` entries of native frames of the last native error.
     trace: Box<[u64; TRACE_CAP]>,
-    /// Packed `(func, loc)` entries of native frames that may call the interpreter.
+    /// Packed `(func, loc)` entries of native frames that may call the
+    /// interpreter.
     fstack: Box<[u64]>,
     /// Suspended native segments (see `VmCtx::segs`).
     segs: Box<[usize]>,
@@ -523,7 +524,8 @@ fn call_native(
 }
 
 /// Appends the formatted frames (`func (file:line)`) below a run (innermost
-/// first): native frames recorded on the frame stack and the interpreter segments.
+/// first): native frames recorded on the frame stack and the interpreter
+/// segments.
 fn outer_names(
     prog: &Program,
     ctx: *const VmCtx,

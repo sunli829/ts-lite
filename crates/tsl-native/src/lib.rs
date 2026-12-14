@@ -530,7 +530,8 @@ fn class_name<T: 'static>() -> String {
 
 unsafe extern "C" fn drop_host_box<T>(ptr: *mut c_void) {
     if !ptr.is_null() {
-        // SAFETY: allocated with `Box::into_raw(Box::new(value))` in `HostClass::constructor`.
+        // SAFETY: allocated with `Box::into_raw(Box::new(value))` in
+        // `HostClass::constructor`.
         unsafe { drop(Box::from_raw(ptr as *mut T)) };
     }
 }
@@ -585,7 +586,8 @@ impl<T: 'static> HostClass<T> {
         self
     }
 
-    /// Adds an instance method; the closure receives `&mut T` as its first parameter.
+    /// Adds an instance method; the closure receives `&mut T` as its first
+    /// parameter.
     pub fn method<M>(mut self, name: &str, f: impl IntoHostMethod<T, M>) -> Self {
         self.last_ctor = false;
         self.def.methods.push(FnDef {
@@ -600,7 +602,8 @@ impl<T: 'static> HostClass<T> {
         self
     }
 
-    /// Names the parameters of the last added constructor or method (for `.d.ts`).
+    /// Names the parameters of the last added constructor or method (for
+    /// `.d.ts`).
     pub fn with_param_names(mut self, names: &[&str]) -> Self {
         if let Some(f) = self.last() {
             f.param_names = names.iter().map(|n| n.to_string()).collect();
@@ -658,7 +661,8 @@ impl<T: 'static> TsValue for HostRef<T> {
     }
 
     fn from_raw(cx: &mut HostCx<'_>, raw: Raw) -> Self {
-        // SAFETY: `raw` is a live host object of class `T` created via `host_obj_new`.
+        // SAFETY: `raw` is a live host object of class `T` created via
+        // `host_obj_new`.
         let ptr = unsafe { (cx.api.host_obj_ptr)(cx.cx, raw) } as *mut T;
         assert!(
             !ptr.is_null(),
@@ -760,7 +764,8 @@ into_host_members!(A, B, C, D);
 into_host_members!(A, B, C, D, E);
 into_host_members!(A, B, C, D, E, G);
 
-/// A native host module: functions and host classes that TypeScript code imports.
+/// A native host module: functions and host classes that TypeScript code
+/// imports.
 pub struct HostModule {
     name: String,
     funcs: Vec<FnDef>,

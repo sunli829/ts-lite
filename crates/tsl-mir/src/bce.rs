@@ -13,7 +13,8 @@ use std::collections::{HashMap, HashSet};
 use crate::{BinOp, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, Terminator, Var};
 
 /// Eliminates provably redundant array bounds checks across `prog` (dataflow
-/// only, without cloning/versioning counted loops — safe to run before inlining).
+/// only, without cloning/versioning counted loops — safe to run before
+/// inlining).
 pub fn eliminate_bounds_checks_dataflow(prog: &mut Program) {
     for f in &mut prog.funcs {
         eliminate_in_func(f, false);
@@ -320,7 +321,8 @@ impl Facts {
                 dst, array, index, ..
             } => {
                 // If `ArrayGet` succeeds, `0 <= index < array.length` is proven
-                // for subsequent accesses unless `dst` overwrites `array` or `index`.
+                // for subsequent accesses unless `dst` overwrites `array` or
+                // `index`.
                 self.kill_var(dst);
                 if dst != array && dst != index {
                     self.non_neg.insert(index);
@@ -585,7 +587,8 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
     }
 
     // Hoist remaining checked array accesses out of simple counted `i32` loops
-    // via preheader bounds-check versioning (fast unchecked loop + checked fallback).
+    // via preheader bounds-check versioning (fast unchecked loop + checked
+    // fallback).
     if version_loops {
         version_counted_loops(f);
     }
@@ -683,7 +686,8 @@ fn version_counted_loops(f: &mut Function) {
             continue;
         }
 
-        // Parse header condition: `cond = Cmp(Le | Lt, I32, idx, limit)` (or reversed).
+        // Parse header condition: `cond = Cmp(Le | Lt, I32, idx, limit)` (or
+        // reversed).
         let Some((idx, limit, inclusive)) = parse_head_cmp(&f.blocks[head].insts, cond) else {
             continue;
         };
@@ -691,7 +695,8 @@ fn version_counted_loops(f: &mut Function) {
             continue;
         }
 
-        // Parse latch increment in `cont`: `idx = idx + step` (step var or positive const).
+        // Parse latch increment in `cont`: `idx = idx + step` (step var or
+        // positive const).
         let Some((step_var, step_const)) = parse_cont_step(&f.blocks[cont].insts, idx) else {
             continue;
         };
@@ -745,7 +750,8 @@ fn version_counted_loops(f: &mut Function) {
         if !body_ok || arrays.is_empty() {
             continue;
         }
-        // Ensure none of the accessed arrays are redefined in `head`, `body`, or `cont`.
+        // Ensure none of the accessed arrays are redefined in `head`, `body`,
+        // or `cont`.
         let array_modified = [head, body, cont].iter().any(|&bi| {
             f.blocks[bi]
                 .insts
@@ -791,7 +797,8 @@ fn version_counted_loops(f: &mut Function) {
         let body_fast_id = BlockId(head_fast_id.0 + 1);
         let cont_fast_id = BlockId(head_fast_id.0 + 2);
 
-        // Clone `head`, `body`, `cont` into fast versions with `checked = false`.
+        // Clone `head`, `body`, `cont` into fast versions with `checked =
+        // false`.
         let mut head_fast = f.blocks[cand.head].clone();
         head_fast.term = Terminator::Branch {
             cond: match head_fast.term {
@@ -885,7 +892,8 @@ fn version_counted_loops(f: &mut Function) {
             c_nn,
         );
 
-        // Guard 2 & 3: `step > 0` and `limit <= i32::MAX - step` (prevents signed overflow on `idx + step`).
+        // Guard 2 & 3: `step > 0` and `limit <= i32::MAX - step` (prevents
+        // signed overflow on `idx + step`).
         if let Some(sv) = cand.step_var {
             let c_pos = new_var(f, MTy::Bool);
             emit_guard(
@@ -951,7 +959,8 @@ fn version_counted_loops(f: &mut Function) {
             );
         }
 
-        // Guard 4: for each array, `limit < arr.length` (if `<=`) or `limit <= arr.length` (if `<`).
+        // Guard 4: for each array, `limit < arr.length` (if `<=`) or `limit <=
+        // arr.length` (if `<`).
         let cmp_op = if cand.inclusive { CmpOp::Lt } else { CmpOp::Le };
         for arr in cand.arrays {
             let v_len = new_var(f, MTy::I32);
@@ -1009,8 +1018,8 @@ fn parse_head_cmp(insts: &[Inst], cond: Var) -> Option<(Var, Var, bool)> {
 }
 
 fn parse_cont_step(insts: &[Inst], idx: Var) -> Option<(Option<Var>, Option<i32>)> {
-    // Match `tmp = Add(I32, idx, step); idx = Copy(tmp)` or `idx = Add(I32, idx, step)`
-    // (with optional `step = Const(I32(k))` where `k > 0`).
+    // Match `tmp = Add(I32, idx, step); idx = Copy(tmp)` or `idx = Add(I32,
+    // idx, step)` (with optional `step = Const(I32(k))` where `k > 0`).
     let mut local_consts: HashMap<Var, i32> = HashMap::new();
     let mut add_dst: Option<Var> = None;
     let mut step_v: Option<Var> = None;

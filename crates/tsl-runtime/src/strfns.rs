@@ -325,8 +325,8 @@ fn to_fixed(x: f64, digits: usize) -> String {
 /// `raw` must be a live string.
 #[inline]
 pub unsafe fn parse_int_raw(raw: Raw, radix: f64) -> f64 {
-    // Fast path: one-byte sequential string with radix 10 (or 0) starting with ASCII digit.
-    // SAFETY: guaranteed by the caller.
+    // Fast path: one-byte sequential string with radix 10 (or 0) starting with
+    // ASCII digit. SAFETY: guaranteed by the caller.
     unsafe {
         if let Some(Units::One(b)) = crate::string::flat_units(raw) {
             if (radix == 10.0 || radix == 0.0)

@@ -45,7 +45,8 @@ export function greet(name: string, opts?: GreetOptions): string {
     )
     .unwrap();
 
-    // 1. Default invocation: includes project + stdlib + unified Globals, never private native:* Rust modules.
+    // 1. Default invocation: includes project + stdlib + unified Globals, never
+    //    private native:* Rust modules.
     let out_full = root.join("out_full");
     let res = Command::new(bin)
         .args(["doc", "-o"])
@@ -85,7 +86,8 @@ export function greet(name: string, opts?: GreetOptions): string {
     assert!(search_js.contains("Buffer"));
     assert!(search_js.contains("Promise"));
 
-    // 2. `--no-std --theme tokyo-night --title "My Project" --exclude internal`: project-only docs.
+    // 2. `--no-std --theme tokyo-night --title "My Project" --exclude
+    //    internal`: project-only docs.
     let out_proj = root.join("out_proj");
     let res2 = Command::new(bin)
         .args([

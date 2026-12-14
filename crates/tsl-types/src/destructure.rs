@@ -369,8 +369,8 @@ impl Checker<'_> {
                 }
                 if let Some(rest) = rest {
                     if let Some(val_ty) = src_ty.dict_value() {
-                        // `const { a, ...rest } = dict`: copy all remaining keys
-                        // into a fresh dictionary.
+                        // `const { a, ...rest } = dict`: copy all remaining
+                        // keys into a fresh dictionary.
                         self.temps += 1;
                         let rname = format!("#drest{}", self.temps);
                         let dict_ty = Ty::dict(val_ty);

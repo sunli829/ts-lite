@@ -50,7 +50,8 @@ pub(crate) enum Mode {
     AsyncGen,
 }
 
-/// Generator resume checks for `gen.return(v)`, `gen.__close()`, and `gen.throw(e)`.
+/// Generator resume checks for `gen.return(v)`, `gen.__close()`, and
+/// `gen.throw(e)`.
 #[derive(Clone)]
 pub(crate) struct GenResume {
     pub is_return: hir::Expr,
@@ -79,7 +80,8 @@ pub(crate) struct Glue {
     pub fail: Option<(LocalId, hir::Expr)>,
     /// Generator: `#g`, the parameter of the step function.
     pub gen: Option<LocalId>,
-    /// Async / AsyncGen: `#self`, the step closure itself (mapped to `LocalId(0)`).
+    /// Async / AsyncGen: `#self`, the step closure itself (mapped to
+    /// `LocalId(0)`).
     pub self_local: Option<LocalId>,
     /// Async: `#p`, the returned promise (for zero-await fast path).
     pub promise: Option<LocalId>,
@@ -959,7 +961,8 @@ enum Home {
     Local(LocalId),
     /// Captured by value (read-only in step; no heap box).
     Val(u32),
-    /// Mutable inline slot in the step closure (only accessed by step; no heap box).
+    /// Mutable inline slot in the step closure (only accessed by step; no heap
+    /// box).
     Slot(u32),
     /// Captured box `index`.
     Box(u32),

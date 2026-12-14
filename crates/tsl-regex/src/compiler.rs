@@ -2,8 +2,10 @@
 //! optimizations (possessive quantifier promotion, literal coalescing,
 //! prefix analysis, and reversed lookbehind subprograms).
 
-use crate::ast::{Anchor, AsciiSet, Ast, CodePointSet, Flags};
-use crate::parser::Parsed;
+use crate::{
+    ast::{Anchor, AsciiSet, Ast, CodePointSet, Flags},
+    parser::Parsed,
+};
 
 /// Compiled character class supporting both O(1) ASCII bitset checks and
 /// binary-searched full Unicode/BMP interval checks.
@@ -81,7 +83,8 @@ pub(crate) enum Op {
     Class(u32),
     /// Match `count` consecutive code points in `classes[class]`.
     FixedClass { class: u32, count: u32 },
-    /// Repeat `classes[class]` between `min` and `max` (`u32::MAX` = unbounded).
+    /// Repeat `classes[class]` between `min` and `max` (`u32::MAX` =
+    /// unbounded).
     RepeatClass {
         class: u32,
         min: u32,
@@ -275,7 +278,8 @@ impl Compiler {
                 } else {
                     let mut i = 0;
                     while i < items.len() {
-                        // Coalesce consecutive exact ASCII characters into one Op::Bytes.
+                        // Coalesce consecutive exact ASCII characters into one
+                        // Op::Bytes.
                         if let Some(b) = exact_ascii_byte(&items[i]) {
                             let mut run = vec![b];
                             let mut j = i + 1;
@@ -332,7 +336,8 @@ impl Compiler {
                     let s0 = g * 2;
                     let s1 = g * 2 + 1;
                     if behind {
-                        // Walking backward: we hit the end of the group first, then the start.
+                        // Walking backward: we hit the end of the group first,
+                        // then the start.
                         ops.push(Op::Save(s1));
                         self.emit(body, true, ops);
                         ops.push(Op::Save(s0));
@@ -440,7 +445,8 @@ impl Compiler {
         let caps = cap_slot_range(body);
         let nullable = can_match_empty(body);
 
-        // Fast path for non-nullable `body+` (1..inf): single copy of body, no loop guard.
+        // Fast path for non-nullable `body+` (1..inf): single copy of body, no
+        // loop guard.
         if min == 1 && max.is_none() && !nullable {
             let body_pc = ops.len() as u32;
             if let Some((start, end)) = caps {
@@ -458,7 +464,8 @@ impl Compiler {
             return;
         }
 
-        // Large bounded repeat: use a runtime loop counter to avoid bytecode blowup.
+        // Large bounded repeat: use a runtime loop counter to avoid bytecode
+        // blowup.
         let extra = max.map(|m| m.saturating_sub(min));
         if min > UNROLL_LIMIT || extra.is_some_and(|e| e > UNROLL_LIMIT) {
             let cnt_id = self.alloc_counter();

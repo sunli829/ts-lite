@@ -48,7 +48,8 @@ pub(crate) struct Resumable {
     pub error_ty: Ty,
     /// `#g` (`Generator` or `AsyncGenerator`), if any.
     pub gen: Option<LocalId>,
-    /// `#self` (the step closure of an async function / async generator), if any.
+    /// `#self` (the step closure of an async function / async generator), if
+    /// any.
     pub self_local: Option<LocalId>,
     /// In a generator / async generator: the type of values it yields.
     pub yield_ty: Ty,

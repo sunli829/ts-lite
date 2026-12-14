@@ -261,8 +261,9 @@ impl Lowerer {
             o::TSNamespaceDeclarationBody::TSModuleBlock(b) => {
                 for s in &b.body {
                     if d.declare {
-                        // In `declare namespace`, lower type/interface/enum/nested-namespace
-                        // declarations and ignore ambient value-less stubs.
+                        // In `declare namespace`, lower
+                        // type/interface/enum/nested-namespace declarations and
+                        // ignore ambient value-less stubs.
                         match s {
                             o::Statement::TSInterfaceDeclaration(_)
                             | o::Statement::TSTypeAliasDeclaration(_)
@@ -2161,7 +2162,8 @@ impl Lowerer {
                 Some(TypeExpr::Literal(lit, span))
             }
             // Template literal types preserve quasis & interpolated types so
-            // mapped-type key remapping / `Pick` / `Omit` can compute literal keys.
+            // mapped-type key remapping / `Pick` / `Omit` can compute literal
+            // keys.
             o::TSType::TSTemplateLiteralType(t) => {
                 let quasis = t
                     .quasis
@@ -2404,7 +2406,8 @@ impl Lowerer {
             }
             o::TSType::TSFunctionType(f) => {
                 let type_params = self.type_params(f.type_parameters.as_deref())?;
-                // `this: Foo` is compile-time-only and erased from runtime params.
+                // `this: Foo` is compile-time-only and erased from runtime
+                // params.
                 let params = self.params(&f.params)?;
                 let rest = params.last().is_some_and(|p| p.rest);
                 let mut tys = Vec::new();
@@ -3318,8 +3321,9 @@ impl Lowerer {
                 }
                 ExprKind::Template { quasis, exprs }
             }
-            // ``tag<T>`a${x}b` `` calls `tag<T>(new TemplateStringsArray(cooked, raw), x)`;
-            // ``String.raw`...` `` is the template of the raw strings.
+            // ``tag<T>`a${x}b` `` calls `tag<T>(new
+            // TemplateStringsArray(cooked, raw), x)`; ``String.raw`...` `` is
+            // the template of the raw strings.
             o::Expression::TaggedTemplateExpression(t) => {
                 let type_args = self.type_args(t.type_arguments.as_deref())?;
                 let mut exprs = Vec::new();
@@ -4186,7 +4190,8 @@ impl IntoOxcSpan for Span {
     }
 }
 
-/// The names a class refers to (and assigns to) and does not declare inside itself.
+/// The names a class refers to (and assigns to) and does not declare inside
+/// itself.
 fn free_names(c: &o::Class<'_>) -> (Vec<String>, Vec<String>) {
     use oxc_ast_visit::Visit;
     #[derive(Default)]

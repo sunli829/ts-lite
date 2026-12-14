@@ -161,7 +161,8 @@ pub unsafe fn array_get_u64_unchecked(arr: Raw, i: u32) -> Raw {
     }
 }
 
-/// Writes a 1-byte primitive element (`u8` / `boolean`) without bounds checks or write barrier.
+/// Writes a 1-byte primitive element (`u8` / `boolean`) without bounds checks
+/// or write barrier.
 ///
 /// # Safety
 ///
@@ -174,7 +175,8 @@ pub unsafe fn array_set_u8_unchecked(arr: Raw, i: u32, v: Raw) {
     }
 }
 
-/// Writes a 4-byte primitive element (`i32` / `f32`) without bounds checks or write barrier.
+/// Writes a 4-byte primitive element (`i32` / `f32`) without bounds checks or
+/// write barrier.
 ///
 /// # Safety
 ///
@@ -187,7 +189,8 @@ pub unsafe fn array_set_u32_unchecked(arr: Raw, i: u32, v: Raw) {
     }
 }
 
-/// Writes an 8-byte primitive element (`f64` / `i64`) without bounds checks or write barrier.
+/// Writes an 8-byte primitive element (`f64` / `i64`) without bounds checks or
+/// write barrier.
 ///
 /// # Safety
 ///

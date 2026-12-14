@@ -54,7 +54,8 @@ pub fn write_html_site(site: &DocSite, out_dir: &Path) -> io::Result<()> {
 
 fn build_symbol_links(site: &DocSite, root_prefix: &str) -> HashMap<String, String> {
     let mut links = HashMap::new();
-    // Insert modules first, then items (preferring Project > Stdlib > Globals on name collision).
+    // Insert modules first, then items (preferring Project > Stdlib > Globals
+    // on name collision).
     for cat in [
         ModuleCategory::Globals,
         ModuleCategory::Stdlib,

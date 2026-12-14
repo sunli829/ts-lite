@@ -1,7 +1,7 @@
 //! Project configuration file (`tslite.json`, design doc M4.5).
 //!
-//! Parsed with a small zero-dependency JSON reader so `tsl-cli` stays lightweight
-//! even when built without optional standard-library features.
+//! Parsed with a small zero-dependency JSON reader so `tsl-cli` stays
+//! lightweight even when built without optional standard-library features.
 
 use std::{
     collections::BTreeMap,
@@ -45,7 +45,8 @@ pub fn load_config(explicit: Option<&str>) -> Result<Option<(PathBuf, ProjectCon
     Ok(Some((path, cfg)))
 }
 
-/// Resolves relative paths from `tslite.json` against the config file's parent directory.
+/// Resolves relative paths from `tslite.json` against the config file's parent
+/// directory.
 pub fn resolve_rel(base_file: &Path, rel: &str) -> String {
     let p = Path::new(rel);
     if p.is_absolute() {

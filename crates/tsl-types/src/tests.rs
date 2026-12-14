@@ -124,7 +124,8 @@ fn rejects_use_before_declaration_at_top_level() {
 
 #[test]
 fn reports_infinite_generic_instantiation_recursion() {
-    // Polymorphic recursive generic function constructing infinitely growing type arguments.
+    // Polymorphic recursive generic function constructing infinitely growing
+    // type arguments.
     assert!(codes_of(
         "function f<T>(x: T, n: i32): i32 { if (n <= 0) { return 0; } return f([x], n - 1); }\n\
          f<i32>(1, 3);"
@@ -159,7 +160,8 @@ fn reports_infinite_generic_instantiation_recursion() {
     )
     .contains(&codes::GENERIC_RECURSION));
 
-    // Finite self-referential generic classes and non-diverging recursive functions still work.
+    // Finite self-referential generic classes and non-diverging recursive
+    // functions still work.
     ok(
         "class Node<T> { value: T; next: Node<T> | null; constructor(v: T) { this.value = v; this.next = null; } }\n\
          let head = new Node<i32>(1);\n\

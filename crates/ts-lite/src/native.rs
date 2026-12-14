@@ -450,7 +450,8 @@ unsafe extern "C" fn api_host_obj_new(
     ptr: *mut c_void,
     drop_fn: unsafe extern "C" fn(*mut c_void),
 ) -> TslRaw {
-    // SAFETY: `cx` is a valid `AbiCx`; `NativeHostObj::drop` frees `ptr` via `drop_fn`.
+    // SAFETY: `cx` is a valid `AbiCx`; `NativeHostObj::drop` frees `ptr` via
+    // `drop_fn`.
     unsafe {
         abi_cx(cx)
             .heap()
@@ -717,7 +718,8 @@ impl Vm {
             .collect();
 
         for mod_desc in modules {
-            // SAFETY: module descriptor holds valid UTF-8 and function/class tables.
+            // SAFETY: module descriptor holds valid UTF-8 and function/class
+            // tables.
             let (mod_name, funcs, classes) = unsafe {
                 (
                     mod_desc.name.as_str(),
@@ -736,7 +738,8 @@ impl Vm {
             if self.has_module(mod_name) {
                 continue;
             }
-            // Validate all class and function signatures using the declaration-file parser.
+            // Validate all class and function signatures using the
+            // declaration-file parser.
             let mut text = format!("declare module {mod_name:?} {{\n");
             let mut expected_sigs = funcs.len();
             for c in classes {

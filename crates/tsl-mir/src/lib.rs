@@ -565,7 +565,8 @@ pub enum Inst {
         env: Var,
         index: u32,
     },
-    /// Stores `value` into mutable capture slot `index` of closure object `env`.
+    /// Stores `value` into mutable capture slot `index` of closure object
+    /// `env`.
     CaptureSet {
         env: Var,
         index: u32,
@@ -816,7 +817,8 @@ pub struct Function {
     pub captures: Option<Vec<bool>>,
     /// The signature for calls through `any`.
     pub dyn_sig: DynSig,
-    /// Declaration source location (fallback for frames without per-instruction loc).
+    /// Declaration source location (fallback for frames without per-instruction
+    /// loc).
     #[serde(default)]
     pub source: SourceLoc,
 }

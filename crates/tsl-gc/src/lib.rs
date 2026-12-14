@@ -301,7 +301,8 @@ pub struct Heap {
     finalizable: Vec<NonNull<ObjHeader>>,
     /// Live `WeakRef` cells (16B: header + weak target at offset 8).
     weak_cells: Vec<NonNull<ObjHeader>>,
-    /// Live `WeakMap` ephemeron entries (24B: header + weak key at 8 + value at 16).
+    /// Live `WeakMap` ephemeron entries (24B: header + weak key at 8 + value at
+    /// 16).
     ephemerons: Vec<NonNull<ObjHeader>>,
     stats: Stats,
     config: Config,
@@ -439,7 +440,8 @@ impl Heap {
                             if addr >= run.next && addr < run.end {
                                 continue;
                             }
-                            // SAFETY: allocated slot outside active unused run tail holds an initialized header.
+                            // SAFETY: allocated slot outside active unused run
+                            // tail holds an initialized header.
                             let tid = unsafe { (*(addr as *const ObjHeader)).type_id } as usize;
                             if tid < counts.len() {
                                 counts[tid] += 1;
@@ -449,7 +451,8 @@ impl Heap {
                     }
                 }
                 SpanKind::Large => {
-                    // SAFETY: live large span holds an initialized header at `span.base`.
+                    // SAFETY: live large span holds an initialized header at
+                    // `span.base`.
                     let tid = unsafe { (*(span.base as *const ObjHeader)).type_id } as usize;
                     if tid < counts.len() {
                         counts[tid] += 1;
@@ -903,8 +906,10 @@ impl Heap {
         let addr = obj.as_ptr() as usize;
         let base = addr & !(ARENA_SIZE - 1);
         let page = (addr - base) >> 13; // PAGE_SIZE == 8192
-                                        // SAFETY: every object lies in an arena whose first page holds a
-                                        // header. Objects of huge arenas start at page 1.
+                                        // SAFETY: every object lies in an arena
+                                        // whose first page holds a
+                                        // header. Objects of huge arenas start
+                                        // at page 1.
         let span_id = unsafe { (*(base as *const ArenaHeader)).page_span[page] };
         // SAFETY: `span_id` came from a live object's arena page table.
         let span = unsafe { self.spans.get_unchecked(span_id as usize) };
@@ -1573,7 +1578,8 @@ impl Heap {
 
     /// Advises the OS that large contiguous runs of free pages inside retained
     /// arenas that remained unused across consecutive GC cycles are idle
-    /// (reduces RSS for long-running services without thrashing hot churn pages).
+    /// (reduces RSS for long-running services without thrashing hot churn
+    /// pages).
     fn scavenge_free_pages(&mut self) {
         for arena in &mut self.arenas {
             if arena.huge {
@@ -1646,7 +1652,8 @@ fn advise_unused_pages(ptr: *mut u8, len: usize) {
 
     static OS_PAGE: OnceLock<usize> = OnceLock::new();
     let os_page = *OS_PAGE.get_or_init(|| {
-        // SAFETY: `getpagesize` is a thread-safe libc query taking no arguments.
+        // SAFETY: `getpagesize` is a thread-safe libc query taking no
+        // arguments.
         let p = unsafe { getpagesize() };
         if p > 0 && (p as usize).is_power_of_two() {
             p as usize
@@ -1663,8 +1670,8 @@ fn advise_unused_pages(ptr: *mut u8, len: usize) {
     });
 
     if let Some((aligned_addr, aligned_len)) = align_inner_page_range(ptr as usize, len, os_page) {
-        // SAFETY: `aligned_addr..aligned_addr+aligned_len` is an OS-page-aligned
-        // subrange of free pages owned by the heap.
+        // SAFETY: `aligned_addr..aligned_addr+aligned_len` is an
+        // OS-page-aligned subrange of free pages owned by the heap.
         unsafe {
             let _ = madvise(aligned_addr as *mut u8, aligned_len, MADV_RELEASE);
         }
@@ -1760,8 +1767,8 @@ impl Marker<'_> {
         let n_arenas = self.heap.arenas.len();
         for ai in 0..n_arenas {
             let header = self.heap.arenas[ai].base.as_ptr() as *mut ArenaHeader;
-            // Fast scan 8 dirty-page bytes per load (16 u64 words per 1 MiB arena).
-            // SAFETY: page 0 of every arena holds `ArenaHeader`.
+            // Fast scan 8 dirty-page bytes per load (16 u64 words per 1 MiB
+            // arena). SAFETY: page 0 of every arena holds `ArenaHeader`.
             let dirty_words = unsafe { (*header).dirty_page.as_ptr() as *const u64 };
             for w in 0..(PAGES_PER_ARENA / 8) {
                 // SAFETY: `w < 16` stays inside `dirty_page: [u8; 128]`.
@@ -1774,8 +1781,8 @@ impl Marker<'_> {
                         continue;
                     }
                     let page = w * 8 + b;
-                    // Re-check because scanning a multi-page span clears all its pages.
-                    // SAFETY: `page < PAGES_PER_ARENA`.
+                    // Re-check because scanning a multi-page span clears all
+                    // its pages. SAFETY: `page < PAGES_PER_ARENA`.
                     if unsafe { (*header).dirty_page[page] } == 0 {
                         continue;
                     }
@@ -1905,7 +1912,8 @@ impl Marker<'_> {
         match unsafe { self.heap.types.get_unchecked(header.type_id as usize) } {
             Trace::Leaf => 1,
             Trace::Fields(offsets) => {
-                // Fast paths for 1- and 2-field objects (boxes, cons, binary tree nodes, arrays).
+                // Fast paths for 1- and 2-field objects (boxes, cons, binary
+                // tree nodes, arrays).
                 match offsets.len() {
                     2 => {
                         let o0 = offsets[0] as usize;
@@ -1923,12 +1931,13 @@ impl Marker<'_> {
                         1
                     }
                     len => {
-                        // Use raw pointer + length rather than holding `&[u32]` across
-                        // `&mut self` calls to `self.mark` (Stacked Borrows soundness).
+                        // Use raw pointer + length rather than holding `&[u32]`
+                        // across `&mut self` calls to `self.mark` (Stacked
+                        // Borrows soundness).
                         let ptr = offsets.as_ptr();
                         for i in 0..len {
-                            // SAFETY: `self.heap.types` entries are immutable once
-                            // registered, and `i < len`.
+                            // SAFETY: `self.heap.types` entries are immutable
+                            // once registered, and `i < len`.
                             let off = unsafe { ptr.add(i).read() };
                             // SAFETY: the type says a pointer lives here.
                             let v = unsafe { (base.add(off as usize) as *const u64).read() };

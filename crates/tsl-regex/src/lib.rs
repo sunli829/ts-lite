@@ -25,9 +25,8 @@ mod vm;
 use std::ops::Range;
 
 pub use ast::Flags;
-pub use parser::Error;
-
 use compiler::Program;
+pub use parser::Error;
 use vm::{AsciiInput, Latin1Input, Ucs2Input, Utf16Input};
 
 /// Maximum number of capture slots (`(num_groups + 1) * 2`) supported by the
@@ -51,7 +50,8 @@ pub fn is_ascii_fast(bytes: &[u8]) -> bool {
     let len = bytes.len();
     let ptr = bytes.as_ptr();
     while i + 8 <= len {
-        // SAFETY: `i + 8 <= len` guarantees 8 readable bytes; unaligned read is valid.
+        // SAFETY: `i + 8 <= len` guarantees 8 readable bytes; unaligned read is
+        // valid.
         let w = unsafe { (ptr.add(i) as *const u64).read_unaligned() };
         if (w & 0x8080_8080_8080_8080) != 0 {
             return false;
@@ -132,7 +132,8 @@ impl Regex {
         self.prog.num_slots as usize
     }
 
-    /// Capture group names in declaration order (`None` if unnamed), group 1 first.
+    /// Capture group names in declaration order (`None` if unnamed), group 1
+    /// first.
     #[inline]
     pub fn group_names(&self) -> &[Option<String>] {
         &self.prog.group_names
@@ -205,7 +206,8 @@ impl Regex {
         }
     }
 
-    /// Finds a match in Latin-1 (`0..=255`) single-byte `text` starting at `start`.
+    /// Finds a match in Latin-1 (`0..=255`) single-byte `text` starting at
+    /// `start`.
     pub fn find_latin1(&self, text: &[u8], start: usize, sticky: bool) -> Option<Match> {
         let n = self.num_slots();
         let mut slots = vec![usize::MAX; n];

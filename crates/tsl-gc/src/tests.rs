@@ -265,7 +265,8 @@ fn pacer_scales_budget_and_scavenges_free_pages() {
     let _big = heap.alloc(leaf, 128 << 10, 99);
     heap.collect(|m| m.mark(raw(kept)));
     // First cycle records free pages as idle without immediately scavenging
-    // hot churn pages; a second cycle with those pages still free scavenges them.
+    // hot churn pages; a second cycle with those pages still free scavenges
+    // them.
     heap.collect(|m| m.mark(raw(kept)));
     heap.step(|m| m.mark(raw(kept)));
     let scavenged: u32 = heap
@@ -331,7 +332,8 @@ fn sticky_mark_minor_gc_and_remembered_set() {
     heap.collect(|m| m.mark(raw(old_root)));
     assert_eq!(heap.stats().bytes_in_use, 16);
 
-    // Allocate a young child + young garbage, attach child to old_root with write_barrier.
+    // Allocate a young child + young garbage, attach child to old_root with
+    // write_barrier.
     let young_child = heap.alloc(leaf, 32, 42);
     set_field(old_root, 8, raw(young_child));
     heap.write_barrier(raw(old_root), raw(young_child));
@@ -349,7 +351,8 @@ fn sticky_mark_minor_gc_and_remembered_set() {
         assert_eq!(young_child.as_ptr().read().aux, 42);
     }
 
-    // Detach young_child and run explicit major collect -> young_child is reclaimed.
+    // Detach young_child and run explicit major collect -> young_child is
+    // reclaimed.
     set_field(old_root, 8, 0);
     heap.collect(|m| m.mark(raw(old_root)));
     assert_eq!(heap.stats().bytes_in_use, 16);
@@ -362,18 +365,21 @@ fn inner_os_page_alignment_preserves_neighbors() {
         crate::align_inner_page_range(0x10_2000, 8192, 4096),
         Some((0x10_2000, 8192))
     );
-    // 16 KiB OS pages (Apple Silicon): a single 8 KiB GC page fits no whole OS page.
+    // 16 KiB OS pages (Apple Silicon): a single 8 KiB GC page fits no whole OS
+    // page.
     assert_eq!(crate::align_inner_page_range(0x10_0000, 8192, 16384), None);
     assert_eq!(crate::align_inner_page_range(0x10_2000, 8192, 16384), None);
-    // 16 KiB OS pages: two 8 KiB GC pages starting at an odd 8 KiB boundary straddle
-    // one boundary and still contain no complete 16 KiB OS page.
+    // 16 KiB OS pages: two 8 KiB GC pages starting at an odd 8 KiB boundary
+    // straddle one boundary and still contain no complete 16 KiB OS page.
     assert_eq!(crate::align_inner_page_range(0x10_2000, 16384, 16384), None);
-    // 16 KiB OS pages: three 8 KiB GC pages from an odd 8 KiB boundary contain [0x10_4000, 0x10_8000).
+    // 16 KiB OS pages: three 8 KiB GC pages from an odd 8 KiB boundary contain
+    // [0x10_4000, 0x10_8000).
     assert_eq!(
         crate::align_inner_page_range(0x10_2000, 24576, 16384),
         Some((0x10_4000, 16384))
     );
-    // 64 KiB OS pages (ARM64 Linux): 128 KiB run starting at +8 KiB yields one inner 64 KiB page.
+    // 64 KiB OS pages (ARM64 Linux): 128 KiB run starting at +8 KiB yields one
+    // inner 64 KiB page.
     assert_eq!(
         crate::align_inner_page_range(0x10_2000, 131072, 65536),
         Some((0x11_0000, 65536))

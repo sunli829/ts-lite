@@ -33,7 +33,8 @@ pub(crate) struct Members {
     pub fields: Vec<(String, Ty, bool)>,
     /// Name, parameter types, return type.
     pub methods: Vec<(String, Vec<Ty>, Ty)>,
-    /// Interface methods whose last parameter is a rest parameter (`...xs: T[]`).
+    /// Interface methods whose last parameter is a rest parameter (`...xs:
+    /// T[]`).
     pub rest_methods: std::collections::HashSet<String>,
     /// Generic methods: name, the interface declaring it, the index of its
     /// signature there, and its number of type parameters.
@@ -317,7 +318,8 @@ impl Checker<'_> {
                     if has_ctor || is_opt_method || self.accessor_names.contains(&name.name) {
                         // Accessor-backed property (constructor static,
                         // optional method, or property with a getter/setter
-                        // somewhere in the program): dispatched via `get#`/`set#`.
+                        // somewhere in the program): dispatched via
+                        // `get#`/`set#`.
                         self.accessor_names.insert(name.name.clone());
                         let g = crate::accessor::getter(&name.name);
                         if !members.methods.iter().any(|m| m.0 == g) {
@@ -1380,9 +1382,9 @@ impl Checker<'_> {
         let (shape, values): (Ty, Vec<(String, hir::Expr)>) = match target {
             Some(t) => {
                 let members = self.members_of(t).unwrap_or_default();
-                // Combine direct fields and accessor-backed properties (`get#x`)
-                // so plain object literals `{ x: 1 }` satisfy accessor-backed
-                // interfaces seamlessly.
+                // Combine direct fields and accessor-backed properties
+                // (`get#x`) so plain object literals `{ x: 1 }` satisfy
+                // accessor-backed interfaces seamlessly.
                 let mut all_fields: Vec<(String, Ty)> = members
                     .fields
                     .iter()

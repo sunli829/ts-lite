@@ -42,8 +42,8 @@ pub enum TyKind {
     /// `index` and `input`) or `RegExpMatchArray` (`false`). A subtype of
     /// `(string | undefined)[]`, and the first of the second.
     MatchArray(bool),
-    /// `RegExpIndicesArray` (ES2022 `d` flag): array of `[number, number] | undefined`
-    /// with optional `.groups` kept in the array's extra reference.
+    /// `RegExpIndicesArray` (ES2022 `d` flag): array of `[number, number] |
+    /// undefined` with optional `.groups` kept in the array's extra reference.
     MatchIndices(Ty),
     /// An instance of a class, identified by a process-wide unique id
     /// (see [`Ty::new_class`]).

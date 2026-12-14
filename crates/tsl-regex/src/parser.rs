@@ -7,10 +7,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{Anchor, Ast, CodePointSet, Flags, MAX_UNICODE};
-use crate::unicode;
+use crate::{
+    ast::{Anchor, Ast, CodePointSet, Flags, MAX_UNICODE},
+    unicode,
+};
 
-/// Syntax error returned when compiling an invalid ECMAScript regular expression.
+/// Syntax error returned when compiling an invalid ECMAScript regular
+/// expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     pub message: String,
@@ -1133,7 +1136,8 @@ impl<'a> Parser<'a> {
         };
         let mut set = CodePointSet::empty();
         let mut strings: Vec<Vec<u32>> = Vec::new();
-        let mut op_mode: Option<u8> = None; // Some(b'-') for --, Some(b'&') for &&
+        let mut op_mode: Option<u8> = None; // Some(b'-') for --, Some(b'&') for
+                                            // &&
         let mut first = true;
 
         while let Some(c) = self.peek() {

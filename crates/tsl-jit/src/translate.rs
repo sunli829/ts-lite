@@ -121,7 +121,8 @@ struct Ctx<'a, 'b> {
     fresh_objs: HashSet<mir::Var>,
     /// Index of the MIR block currently being translated.
     cur_block: usize,
-    /// Packed `SourceLoc` bits for the MIR instruction/terminator being translated.
+    /// Packed `SourceLoc` bits for the MIR instruction/terminator being
+    /// translated.
     cur_loc: u32,
     /// Loop-invariant array buffer pointers hoisted into preheader variables:
     /// `(block_index, array_var) -> Cranelift Variable holding `arr.buffer``.
@@ -1147,7 +1148,8 @@ pub(crate) fn function(
         c.b.ins().jump(c.blocks[handler as usize], NO_ARGS);
     }
 
-    // Leaving because of an error: record this frame `(func, loc)` for the stack trace.
+    // Leaving because of an error: record this frame `(func, loc)` for the
+    // stack trace.
     c.b.switch_to_block(bail);
     let bail_loc = c.b.block_params(bail)[0];
     let len =
@@ -2460,7 +2462,8 @@ fn plan_loop_buf_hoisting(
             continue;
         }
         let loop_blocks = [head, body, cont];
-        // Loop must not contain any instruction that can reallocate an array buffer.
+        // Loop must not contain any instruction that can reallocate an array
+        // buffer.
         let mut safe = true;
         let mut arrays = Vec::new();
         for &bi in &loop_blocks {
@@ -2524,8 +2527,9 @@ fn plan_loop_buf_hoisting(
 }
 
 /// Computes which 8-byte words (`bit k` = `[8 + 8*k .. 16 + 8*k)`) of a freshly
-/// allocated object are completely overwritten by `FieldSet` instructions in the
-/// same block before any read, safepoint, or potentially failing instruction.
+/// allocated object are completely overwritten by `FieldSet` instructions in
+/// the same block before any read, safepoint, or potentially failing
+/// instruction.
 fn new_object_skip_zero(
     c: &Ctx<'_, '_>,
     block: &mir::Block,

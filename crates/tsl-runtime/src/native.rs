@@ -2,12 +2,14 @@
 
 use std::cell::{Cell, RefCell};
 
-/// Packs a function index and packed [`SourceLoc`] bits into one `u64` trace/fstack entry.
+/// Packs a function index and packed [`SourceLoc`] bits into one `u64`
+/// trace/fstack entry.
 pub const fn pack_frame(func: u32, loc: u32) -> u64 {
     (func as u64) | ((loc as u64) << 32)
 }
 
-/// Unpacks `(func, packed_loc)` from a trace/fstack entry produced by [`pack_frame`].
+/// Unpacks `(func, packed_loc)` from a trace/fstack entry produced by
+/// [`pack_frame`].
 pub const fn unpack_frame(entry: u64) -> (u32, u32) {
     (entry as u32, (entry >> 32) as u32)
 }
@@ -28,8 +30,8 @@ pub struct VmCtx {
     /// Native code reports a stack overflow when the stack pointer goes
     /// below this address.
     pub stack_limit: usize,
-    /// While an error unwinds, each native frame appends `pack_frame(func, loc)`
-    /// here (innermost first), up to `trace_cap` entries.
+    /// While an error unwinds, each native frame appends `pack_frame(func,
+    /// loc)` here (innermost first), up to `trace_cap` entries.
     pub trace: *mut u64,
     pub trace_len: u32,
     pub trace_cap: u32,

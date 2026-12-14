@@ -716,7 +716,8 @@ impl Heap {
             let p = raw as *mut u8;
             *(p.add(CONS_FIRST) as *mut Raw) = flat;
             *(p.add(CONS_SECOND) as *mut Raw) = 0;
-            // The cons may already be marked (generational + insertion barrier).
+            // The cons may already be marked (generational + insertion
+            // barrier).
             self.gc.write_barrier(raw, flat);
             flat
         }
@@ -797,7 +798,8 @@ impl Heap {
                     if pos + len > buf.len() {
                         return None;
                     }
-                    // SAFETY: `p` is a one-byte sequential string of `len` bytes.
+                    // SAFETY: `p` is a one-byte sequential string of `len`
+                    // bytes.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
                             (p as *const u8).add(HDR),

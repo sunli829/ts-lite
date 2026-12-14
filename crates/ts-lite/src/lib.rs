@@ -538,7 +538,8 @@ impl Vm {
     }
 
     /// Loads a shared `Arc<CompiledModule>` (for example, compiled once and
-    /// shared across multiple VMs in a thread pool) and runs its top-level code.
+    /// shared across multiple VMs in a thread pool) and runs its top-level
+    /// code.
     pub fn load_shared(&mut self, module: &Arc<CompiledModule>) -> Result<()> {
         self.load_compiled_inner((**module).clone(), std::time::Duration::ZERO)
     }
@@ -747,7 +748,8 @@ impl<A: Args, R: Ret> TypedFunc<A, R> {
 }
 
 /// Returns whether native JIT compilation is compiled in and permitted by the
-/// host operating system at runtime (W^X executable page probe, design doc 5.4).
+/// host operating system at runtime (W^X executable page probe, design doc
+/// 5.4).
 pub fn jit_available() -> bool {
     #[cfg(not(feature = "jit"))]
     {
@@ -778,7 +780,8 @@ fn probe_executable_memory() -> bool {
             fn VirtualProtect(addr: *mut u8, size: usize, new_protect: u32, old: *mut u32) -> i32;
             fn VirtualFree(addr: *mut u8, size: usize, free_type: u32) -> i32;
         }
-        // SAFETY: allocates a private page, toggles RW -> RX (W^X), and immediately frees it.
+        // SAFETY: allocates a private page, toggles RW -> RX (W^X), and
+        // immediately frees it.
         unsafe {
             let p = VirtualAlloc(
                 std::ptr::null_mut(),

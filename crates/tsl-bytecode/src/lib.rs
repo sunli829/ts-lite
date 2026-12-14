@@ -410,7 +410,8 @@ pub enum Op {
         a: Reg,
         i: Reg,
     },
-    /// Unchecked `a[i]` (proven in bounds by MIR BCE), specialized by element width.
+    /// Unchecked `a[i]` (proven in bounds by MIR BCE), specialized by element
+    /// width.
     ArrGetU8Fast {
         d: Reg,
         a: Reg,
@@ -436,7 +437,8 @@ pub enum Op {
         i: Reg,
         v: Reg,
     },
-    /// Unchecked `a[i] = v` (proven `0 <= i < a.length` by MIR BCE), specialized by element width.
+    /// Unchecked `a[i] = v` (proven `0 <= i < a.length` by MIR BCE),
+    /// specialized by element width.
     ArrSetU8Fast {
         a: Reg,
         i: Reg,
@@ -550,13 +552,15 @@ pub enum Op {
         env: Reg,
         idx: u16,
     },
-    /// Stores a non-reference value in mutable capture slot `idx` of closure `env`.
+    /// Stores a non-reference value in mutable capture slot `idx` of closure
+    /// `env`.
     CapSet {
         env: Reg,
         idx: u16,
         v: Reg,
     },
-    /// Stores a reference value in mutable capture slot `idx` of closure `env` (with write barrier).
+    /// Stores a reference value in mutable capture slot `idx` of closure `env`
+    /// (with write barrier).
     CapSetRef {
         env: Reg,
         idx: u16,
@@ -744,7 +748,8 @@ pub enum Op {
         imm: i16,
         rel: i16,
     },
-    /// Fused loop backedge superinstructions: `i = i.wrapping_add(1); if i < lim { goto pc + rel }`.
+    /// Fused loop backedge superinstructions: `i = i.wrapping_add(1); if i <
+    /// lim { goto pc + rel }`.
     IncLtJmpI32 {
         i: Reg,
         lim: Reg,
@@ -920,7 +925,8 @@ pub struct Function {
     /// Exception handlers: an error raised by an instruction in
     /// `start..end` continues at `target` with the error in `reg`.
     pub handlers: Vec<Handler>,
-    /// Declaration source location (fallback when no instruction-level entry exists).
+    /// Declaration source location (fallback when no instruction-level entry
+    /// exists).
     #[serde(default)]
     pub source: SourceLoc,
     /// Run-length encoded `(pc, SourceLoc)` table sorted by `pc`.
@@ -929,7 +935,8 @@ pub struct Function {
 }
 
 impl Function {
-    /// Source location of bytecode instruction `pc`, falling back to `self.source`.
+    /// Source location of bytecode instruction `pc`, falling back to
+    /// `self.source`.
     pub fn loc_at(&self, pc: u32) -> SourceLoc {
         let i = self.line_table.partition_point(|&(p, _)| p <= pc);
         if let Some(idx) = i.checked_sub(1) {

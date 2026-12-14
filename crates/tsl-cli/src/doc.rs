@@ -204,7 +204,8 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
         }
     }
 
-    // 2. Standard library & loaded extensions' TS modules (never Rust host modules)
+    // 2. Standard library & loaded extensions' TS modules (never Rust host
+    //    modules)
     if include_std || !exts.is_empty() || !ext_dirs.is_empty() {
         let vm = match new_vm(false, include_std, &exts, &ext_dirs, Vec::new()) {
             Ok(vm) => vm,
@@ -230,7 +231,8 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
         }
     }
 
-    // 3. Built-in prelude globals (merged into one pinned top-level `Globals` module)
+    // 3. Built-in prelude globals (merged into one pinned top-level `Globals`
+    //    module)
     if include_prelude && !is_excluded("globals", Some("Globals")) {
         for (short, src) in tsl_driver::prelude_sources() {
             if is_excluded(short, None) {

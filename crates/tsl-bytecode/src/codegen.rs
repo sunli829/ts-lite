@@ -139,7 +139,8 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
     for (bi, block) in f.blocks.iter().enumerate() {
         block_start[bi] = code.len() as u32;
         // Fuse a trailing `Compare` (and optionally a preceding `Const::I32`)
-        // into `Terminator::Branch` when the boolean destination is not live out.
+        // into `Terminator::Branch` when the boolean destination is not live
+        // out.
         let mut fused_cmp = if allow_rel_jumps {
             match (block.insts.last(), &block.term) {
                 (
@@ -202,7 +203,8 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
         }
         let mut ii = 0usize;
         while ii < end_inst {
-            // Peephole: `c = Const::I32(v); d = Add|Sub(I32, a, c)` -> `AddI32Imm`.
+            // Peephole: `c = Const::I32(v); d = Add|Sub(I32, a, c)` ->
+            // `AddI32Imm`.
             if ii + 1 < end_inst {
                 if let (
                     Inst::Const {
@@ -1004,7 +1006,8 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
     })
 }
 
-/// Returns whether `var` is definitely dead immediately after `block.insts[inst_idx]`.
+/// Returns whether `var` is definitely dead immediately after
+/// `block.insts[inst_idx]`.
 fn is_dead_after_inst(
     block: &mir::Block,
     live_out: &mir::live::VarSet,
@@ -1037,8 +1040,8 @@ fn is_dead_after_inst(
     !used_in_term && !live_out.contains(var)
 }
 
-/// In-place peephole: replaces `AddI32Imm { d: i, a: i, imm: 1 }; Jmp { t: head }`
-/// when `code[head]` is a loop-header `i32` bound check with a single fused
+/// In-place peephole: replaces `AddI32Imm { d: i, a: i, imm: 1 }; Jmp { t: head
+/// }` when `code[head]` is a loop-header `i32` bound check with a single fused
 /// `Inc{Lt,Le}JmpI32{,Imm}` instruction jumping directly to the loop body,
 /// followed by `Jmp { t: exit }` on loop completion.
 fn fuse_loop_backedges(code: &mut [Op], is_target: &[bool]) {

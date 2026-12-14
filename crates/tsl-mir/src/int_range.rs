@@ -37,7 +37,8 @@ pub fn narrow_int_loops(prog: &mut Program) -> bool {
 
 enum InitKind {
     Const(i32),
-    /// `I32` variable already holding the exact initial value at the end of `pre`.
+    /// `I32` variable already holding the exact initial value at the end of
+    /// `pre`.
     I32Var(Var),
 }
 
@@ -50,7 +51,8 @@ enum LimitKind {
 struct LatchPattern {
     /// Index of the `Binary(Add|Sub)` instruction in `latch`.
     bin_idx: usize,
-    /// Optional index of `Copy { dst: idx, src: tmp }` immediately/later in `latch`.
+    /// Optional index of `Copy { dst: idx, src: tmp }` immediately/later in
+    /// `latch`.
     copy_idx: Option<usize>,
     /// Signed integer step (`+k` or `-k`, non-zero, `|step| <= 1024`).
     step: i32,
@@ -74,7 +76,8 @@ fn compute_preds(f: &Function) -> Vec<Vec<usize>> {
     preds
 }
 
-/// Computes block dominator sets (dense bitsets over `0..n`) for reachable blocks.
+/// Computes block dominator sets (dense bitsets over `0..n`) for reachable
+/// blocks.
 fn compute_dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
     let words = n.div_ceil(64).max(1);
     let mut all_ones = vec![u64::MAX; words];
@@ -562,7 +565,8 @@ fn narrow_one_loop(f: &mut Function) -> bool {
             continue;
         };
 
-        // Try both `(lhs = idx, rhs = limit)` and swapped `(rhs = idx, lhs = limit)`.
+        // Try both `(lhs = idx, rhs = limit)` and swapped `(rhs = idx, lhs =
+        // limit)`.
         let orientations = match raw_op {
             CmpOp::Lt => [
                 (raw_lhs, raw_rhs, false, true),
@@ -614,7 +618,8 @@ fn narrow_one_loop(f: &mut Function) -> bool {
                 continue;
             }
 
-            // Reject if any exception handler reachable from inside the loop reads `idx`.
+            // Reject if any exception handler reachable from inside the loop
+            // reads `idx`.
             let handler_uses_idx = loop_blocks.iter().any(|&bi| {
                 f.blocks[bi]
                     .handler
@@ -880,7 +885,8 @@ fn narrow_one_loop(f: &mut Function) -> bool {
                 f.blocks[bi].locs = new_locs;
             }
 
-            // 5. Materialize `idx` on entry to any exit block where `idx` is live.
+            // 5. Materialize `idx` on entry to any exit block where `idx` is
+            //    live.
             let mut sorted_exits: Vec<usize> = live_exits.into_iter().collect();
             sorted_exits.sort_unstable();
             for s in sorted_exits {
@@ -1209,7 +1215,8 @@ mod tests {
 
     #[test]
     fn skips_overflowing_const_bound() {
-        // for (let i = 0.0; i < 3e9; i += 1.0) {} -> exceeds i32::MAX, must NOT narrow.
+        // for (let i = 0.0; i < 3e9; i += 1.0) {} -> exceeds i32::MAX, must NOT
+        // narrow.
         let f = Function {
             name: "big".into(),
             params: vec![],

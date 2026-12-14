@@ -103,7 +103,8 @@ fn private_native_modules_are_enforced_and_hidden_from_dts() {
         );
     }
 
-    // 3. Private native modules are omitted from public host declarations (`tsl dts`).
+    // 3. Private native modules are omitted from public host declarations (`tsl
+    //    dts`).
     {
         let mut vm = Vm::new();
         vm.register_extension(tsl_std_path::entry).unwrap();
