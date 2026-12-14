@@ -26,6 +26,7 @@ mod objthis;
 mod overload;
 mod prelude;
 mod regexp;
+mod restspec;
 mod resumable;
 mod stdlib;
 mod typeops;
@@ -397,6 +398,12 @@ struct Checker<'a> {
     /// infers the return type from the other `return`s; the body is then
     /// checked again with it.
     rec_guess: HashSet<FuncId>,
+    /// Versions of functions with a rest parameter for a number of
+    /// arguments, by function and number (`None`: not possible; see
+    /// `restspec`).
+    rest_specs: HashMap<(FuncId, usize), Option<FuncId>>,
+    /// The number of rest arguments of such versions.
+    rest_arity: HashMap<FuncId, usize>,
     /// Functions checked while a guess was in use (with their return type
     /// before), to be checked again once it is replaced.
     guess_dependents: Vec<(FuncId, Option<Ty>)>,
@@ -573,6 +580,9 @@ struct FnCtx {
     /// Compile-time constant values of `const` locals (for computed property
     /// keys).
     const_locals: HashMap<LocalId, hir::Const>,
+    /// In a version of a function for a number of rest arguments: the rest
+    /// parameter's name and that number (see `restspec`).
+    rest_spec: Option<(String, usize)>,
 }
 
 impl FnCtx {
@@ -608,6 +618,7 @@ impl FnCtx {
             local_predicates: HashMap::new(),
             local_overloads: HashMap::new(),
             const_locals: HashMap::new(),
+            rest_spec: None,
         }
     }
 
@@ -643,6 +654,8 @@ impl<'a> Checker<'a> {
             predicates: HashMap::new(),
             global_predicates: HashMap::new(),
             rec_guess: HashSet::new(),
+            rest_specs: HashMap::new(),
+            rest_arity: HashMap::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),
             adapters: HashMap::new(),
@@ -2816,8 +2829,36 @@ impl<'a> Checker<'a> {
             };
             let func_param_tys = self.funcs[id.0 as usize].params.clone();
             let mut inner_defaults: Vec<Option<Ty>> = Vec::with_capacity(fparams.len());
-            for (i, (p, &ty)) in fparams.iter().zip(&func_param_tys).enumerate() {
-                if defaults::has_required_after(fparams, i) && ty != Ty::Error {
+            let rest_arity = self.rest_arity.get(&id).copied();
+            // (A version for no rest arguments has no type for the rest
+            // parameter.)
+            let pad = std::iter::repeat_n(&Ty::Error, usize::from(rest_arity == Some(0)));
+            for (i, (p, &ty)) in fparams
+                .iter()
+                .zip(func_param_tys.iter().chain(pad))
+                .enumerate()
+            {
+                if let Some(n) = rest_arity.filter(|_| i + 1 == fparams.len()) {
+                    // One parameter per rest argument (see `restspec`).
+                    inner_defaults.push(None);
+                    for (k, &ty) in func_param_tys[i..i + n].iter().enumerate() {
+                        let hidden = ast::Ident {
+                            name: format!("#rest{k}"),
+                            span: p.name.span,
+                        };
+                        let local = ctx.add_local(&hidden.name, ty);
+                        params.push(local);
+                        self.declare_local(
+                            &mut ctx,
+                            &hidden,
+                            Binding::Local {
+                                id: local,
+                                mutable: false,
+                            },
+                        );
+                    }
+                    ctx.rest_spec = Some((p.name.name.clone(), n));
+                } else if defaults::has_required_after(fparams, i) && ty != Ty::Error {
                     inner_defaults.push(Some(ty.without(Ty::Undefined)));
                     let hidden = ast::Ident {
                         name: format!("#default{i}"),
@@ -3583,6 +3624,16 @@ impl<'a> Checker<'a> {
                         iterable.span,
                     );
                     return;
+                }
+                if let (ast::ExprKind::Ident(x), Some((rest, n))) = (&iterable.kind, &ctx.rest_spec)
+                {
+                    if x.name == *rest {
+                        let n = *n;
+                        let lowered =
+                            self.unroll_rest_loop(n, *kind, name, body, &labels, stmt.span);
+                        self.check_stmt(ctx, &lowered, out);
+                        return;
+                    }
                 }
                 let it = self.check_expr(ctx, iterable, None);
                 let it = self.template_strings_as_array(it);

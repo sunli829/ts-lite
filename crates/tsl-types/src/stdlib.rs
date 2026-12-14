@@ -6,7 +6,7 @@
 //! declaration named `Math` / `Number` takes precedence.
 
 use tsl_diagnostics::{codes, Span};
-use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, MathOp, Ty};
+use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, Ty};
 use tsl_syntax::ast;
 
 use crate::{
@@ -217,77 +217,6 @@ impl Checker<'_> {
             self.check_expr(ctx, a, None);
         }
         Some(error_expr(span))
-    }
-
-    /// The prelude's variadic `Math.min` / `max` / `hypot`, if `id` is one
-    /// of them and `args` has no spread: TEMPORARY (design doc 11.12) until
-    /// rest-parameter call sites are specialized; the call then compiles to
-    /// a chain of two-operand primitives instead of filling an array.
-    pub(crate) fn variadic_math(&self, id: tsl_hir::FuncId, args: &[ast::Expr]) -> Option<MathOp> {
-        if args
-            .iter()
-            .any(|a| matches!(a.kind, ast::ExprKind::Spread(_)))
-        {
-            return None;
-        }
-        [
-            ("Math.min", MathOp::Min),
-            ("Math.max", MathOp::Max),
-            ("Math.hypot", MathOp::Hypot),
-        ]
-        .into_iter()
-        .find(|(n, _)| matches!(self.prelude_get(n), Some(crate::Binding::Func(f)) if f == id))
-        .map(|(_, op)| op)
-    }
-
-    /// `Math.min(a, b, c)` as `min(min(a, b), c)` (see `variadic_math`).
-    pub(crate) fn math_fold(
-        &mut self,
-        ctx: &mut FnCtx,
-        op: MathOp,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        let vals: Vec<hir::Expr> = args
-            .iter()
-            .map(|a| self.check_expr_coerce(ctx, a, Ty::F64))
-            .collect();
-        let mut it = vals.into_iter();
-        let Some(first) = it.next() else {
-            return num(
-                match op {
-                    MathOp::Min => f64::INFINITY,
-                    MathOp::Max => f64::NEG_INFINITY,
-                    _ => 0.0,
-                },
-                span,
-            );
-        };
-        if it.len() == 0 {
-            // hypot(x) is |x|; min(x) / max(x) is x.
-            return if op == MathOp::Hypot {
-                mk(
-                    ExprKind::Math {
-                        op: MathOp::Abs,
-                        args: vec![first],
-                    },
-                    Ty::F64,
-                    span,
-                )
-            } else {
-                first
-            };
-        }
-        it.fold(first, |acc, v| {
-            mk(
-                ExprKind::Math {
-                    op,
-                    args: vec![acc, v],
-                },
-                Ty::F64,
-                span,
-            )
-        })
     }
 
     pub(crate) fn intrinsic(

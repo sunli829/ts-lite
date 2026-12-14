@@ -190,7 +190,9 @@ impl Checker<'_> {
     ) -> (FuncId, Vec<hir::Expr>) {
         let params = self.funcs[func.0 as usize].params.clone();
         let decls = self.param_decls(func);
-        let decls = if decls.len() == params.len() {
+        // (A version for a number of rest arguments has one parameter per
+        // argument; see `restspec`.)
+        let decls = if decls.len() == params.len() && !self.rest_arity.contains_key(&func) {
             decls
         } else {
             Vec::new()

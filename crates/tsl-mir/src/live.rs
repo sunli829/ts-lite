@@ -122,6 +122,76 @@ impl Inst {
         }
     }
 
+    /// The variable this instruction writes, if any, for renaming it.
+    pub fn def_mut(&mut self) -> Option<&mut Var> {
+        use Inst::*;
+        match self {
+            Const { dst, .. }
+            | Copy { dst, .. }
+            | Unary { dst, .. }
+            | Math { dst, .. }
+            | Binary { dst, .. }
+            | Compare { dst, .. }
+            | Convert { dst, .. }
+            | Concat { dst, .. }
+            | GlobalGet { dst, .. }
+            | StrLen { dst, .. }
+            | StrIndex { dst, .. }
+            | StrCodeUnit { dst, .. }
+            | StrCharAt { dst, .. }
+            | StrCharLen { dst, .. }
+            | ToIndex { dst, .. }
+            | ArrayNew { dst, .. }
+            | ArrayLen { dst, .. }
+            | ArrayGet { dst, .. }
+            | ArrayPop { dst, .. }
+            | NewObject { dst, .. }
+            | FieldGet { dst, .. }
+            | InstanceOf { dst, .. }
+            | IfaceGet { dst, .. }
+            | BoxNew { dst, .. }
+            | BoxGet { dst, .. }
+            | CaptureGet { dst, .. }
+            | NewClosure { dst, .. }
+            | BoxPrim { dst, .. }
+            | UnboxPrim { dst, .. }
+            | TypeTest { dst, .. }
+            | TypeOf { dst, .. }
+            | ValueEq { dst, .. }
+            | CheckedCast { dst, .. }
+            | JsonParse { dst, .. }
+            | DynGet { dst, .. }
+            | DynObject { dst, .. }
+            | DictNew { dst, .. }
+            | DictGet { dst, .. }
+            | DictDelete { dst, .. }
+            | DictHas { dst, .. }
+            | DictKeys { dst, .. }
+            | ToError { dst, .. }
+            | DynDelete { dst, .. }
+            | DynAdd { dst, .. }
+            | DynCall { dst, .. }
+            | DynIndex { dst, .. } => Some(dst),
+            Call { dst, .. }
+            | CallHost { dst, .. }
+            | Intrinsic { dst, .. }
+            | ArrayPush { dst, .. }
+            | CallVirtual { dst, .. }
+            | CallIface { dst, .. }
+            | CallClosure { dst, .. } => dst.as_mut(),
+            GlobalSet { .. }
+            | ArraySet { .. }
+            | FieldSet { .. }
+            | IfaceSet { .. }
+            | BoxSet { .. }
+            | CaptureSet { .. }
+            | CheckNonNull { .. }
+            | DictSet { .. }
+            | DynSet { .. }
+            | DynSetIndex { .. } => None,
+        }
+    }
+
     /// Calls `f` with each variable this instruction reads.
     pub fn uses(&self, mut f: impl FnMut(Var)) {
         use Inst::*;
@@ -241,6 +311,126 @@ impl Inst {
             }
         }
     }
+
+    /// Calls `f` with each variable this instruction reads, for renaming it.
+    pub fn uses_mut(&mut self, mut f: impl FnMut(&mut Var)) {
+        use Inst::*;
+        match self {
+            Const { .. } | GlobalGet { .. } | NewObject { .. } | BoxNew { .. } => {}
+            Math { a, b, .. } => {
+                f(a);
+                f(b);
+            }
+            Intrinsic { args, .. } => args.iter_mut().for_each(f),
+            Copy { src, .. }
+            | Unary { src, .. }
+            | Convert { src, .. }
+            | GlobalSet { src, .. }
+            | ToIndex { src, .. }
+            | BoxPrim { src, .. }
+            | UnboxPrim { src, .. }
+            | TypeTest { src, .. }
+            | TypeOf { src, .. }
+            | CheckNonNull { src }
+            | CheckedCast { src, .. }
+            | JsonParse { src, .. }
+            | ToError { src, .. } => f(src),
+            Binary { lhs, rhs, .. }
+            | Compare { lhs, rhs, .. }
+            | ValueEq { lhs, rhs, .. }
+            | DynAdd { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            Concat { parts: vs, .. }
+            | Call { args: vs, .. }
+            | CallHost { args: vs, .. }
+            | ArrayNew { items: vs, .. }
+            | CallVirtual { args: vs, .. }
+            | CallIface { args: vs, .. }
+            | NewClosure { captures: vs, .. }
+            | CallClosure { args: vs, .. }
+            | DynObject { values: vs, .. }
+            | DictNew { values: vs, .. } => vs.iter_mut().for_each(&mut f),
+            StrLen { string, .. } => f(string),
+            StrIndex { string, index, .. }
+            | StrCodeUnit { string, index, .. }
+            | StrCharAt { string, index, .. }
+            | StrCharLen { string, index, .. } => {
+                f(string);
+                f(index);
+            }
+            ArrayLen { array, .. } | ArrayPop { array, .. } => f(array),
+            ArrayGet { array, index, .. } => {
+                f(array);
+                f(index);
+            }
+            ArraySet {
+                array,
+                index,
+                value,
+                ..
+            } => {
+                f(array);
+                f(index);
+                f(value);
+            }
+            ArrayPush { array, value, .. } => {
+                f(array);
+                f(value);
+            }
+            FieldGet { object, .. }
+            | InstanceOf { object, .. }
+            | IfaceGet { object, .. }
+            | DynGet { object, .. }
+            | DynDelete { object, .. } => f(object),
+            FieldSet { object, value, .. }
+            | IfaceSet { object, value, .. }
+            | DynSet { object, value, .. } => {
+                f(object);
+                f(value);
+            }
+            BoxGet { boxed, .. } => f(boxed),
+            BoxSet { boxed, value } => {
+                f(boxed);
+                f(value);
+            }
+            CaptureGet { env, .. } => f(env),
+            CaptureSet { env, value, .. } => {
+                f(env);
+                f(value);
+            }
+            DictGet { dict, key, .. }
+            | DictDelete { dict, key, .. }
+            | DictHas { dict, key, .. } => {
+                f(dict);
+                f(key);
+            }
+            DictSet { dict, key, value } => {
+                f(dict);
+                f(key);
+                f(value);
+            }
+            DictKeys { dict, .. } => f(dict),
+            DynCall { callee, args, .. } => {
+                f(callee);
+                args.iter_mut().for_each(&mut f);
+            }
+            DynIndex { object, index, .. } => {
+                f(object);
+                f(index);
+            }
+            DynSetIndex {
+                object,
+                index,
+                value,
+            } => {
+                f(object);
+                f(index);
+                f(value);
+            }
+        }
+    }
 }
 
 impl Terminator {
@@ -249,6 +439,15 @@ impl Terminator {
         match self {
             Terminator::Branch { cond, .. } => f(*cond),
             Terminator::Return(Some(v)) | Terminator::Throw(v) => f(*v),
+            Terminator::Jump(_) | Terminator::Return(None) | Terminator::Unreachable => {}
+        }
+    }
+
+    /// Calls `f` with each variable the terminator reads, for renaming it.
+    pub fn uses_mut(&mut self, mut f: impl FnMut(&mut Var)) {
+        match self {
+            Terminator::Branch { cond, .. } => f(cond),
+            Terminator::Return(Some(v)) | Terminator::Throw(v) => f(v),
             Terminator::Jump(_) | Terminator::Return(None) | Terminator::Unreachable => {}
         }
     }

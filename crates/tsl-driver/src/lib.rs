@@ -594,6 +594,7 @@ pub fn compile(
         tsl_mir::fold_constants(&mut mir);
     }
     tsl_mir::eliminate_bounds_checks(&mut mir);
+    tsl_mir::propagate_copies(&mut mir);
     let bytecode = match tsl_bytecode::generate(&mir) {
         Ok(b) => b,
         Err(e) => {

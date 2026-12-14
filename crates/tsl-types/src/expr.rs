@@ -1006,6 +1006,9 @@ impl Checker<'_> {
             ast::ExprKind::Member {
                 object, property, ..
             } => {
+                if let Some(n) = Self::rest_length(ctx, object, &property.name) {
+                    return mk(ExprKind::Const(Const::I32(n as i32)), Ty::I32, span);
+                }
                 if let Some(e) = self.std_member(ctx, object, property, span) {
                     return e;
                 }
@@ -3918,10 +3921,6 @@ impl Checker<'_> {
                 let value = self.ident(ctx, name);
                 self.call_value(ctx, value, args, span)
             }
-            Some(Binding::Func(id)) if self.variadic_math(id, args).is_some() => {
-                let op = self.variadic_math(id, args).expect("guarded");
-                self.math_fold(ctx, op, args, span)
-            }
             Some(Binding::Func(id)) if self.overloads.contains_key(&id) => self.overload_call_with(
                 ctx,
                 crate::overload::OverloadTarget::Direct,
@@ -3934,6 +3933,7 @@ impl Checker<'_> {
                 if self.funcs[id.0 as usize].ret.is_none() {
                     self.ensure_checked(id, Some(span));
                 }
+                let id = self.rest_spec_for(id, args).unwrap_or(id);
                 let (func, args) = self.finish_call(ctx, &name.name, id, args, Vec::new(), span);
                 let ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
                 mk(ExprKind::Call { func, args }, ret, span)

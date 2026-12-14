@@ -779,6 +779,13 @@ impl Lowerer {
             .as_ref()
             .and_then(|t| self.type_expr(&t.type_annotation));
         let ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
+        let rest_unrollable = !f.generator
+            && !f.r#async
+            && type_params.is_empty()
+            && overloads.is_empty()
+            && params.last().is_some_and(|p| {
+                p.rest && p.pattern.is_none() && rest_unrollable(&p.name.name, body)
+            });
         let body = self.function_body(body);
         Some(FnDecl {
             name,
@@ -790,6 +797,7 @@ impl Lowerer {
             exported,
             generator: f.generator,
             is_async: f.r#async,
+            rest_unrollable,
             span: self.span(f.span),
         })
     }
@@ -1512,6 +1520,7 @@ impl Lowerer {
             exported,
             generator: false,
             is_async: a.r#async,
+            rest_unrollable: false,
             span: self.span(a.span),
         })
     }
@@ -1543,6 +1552,7 @@ impl Lowerer {
             exported,
             generator: f.generator,
             is_async: f.r#async,
+            rest_unrollable: false,
             span: self.span(f.span),
         })
     }
@@ -4212,6 +4222,87 @@ impl IntoOxcSpan for Span {
     fn into_oxc(self) -> oxc_span::Span {
         oxc_span::Span::new(self.start, self.end)
     }
+}
+
+/// Whether the rest parameter `name` is used in `body` only as `for (... of
+/// name)` (at least once) and `name.length`, at the top function level (not
+/// in a nested function), and is never assigned or shadowed (see
+/// [`FnDecl::rest_unrollable`]).
+fn rest_unrollable(name: &str, body: &o::FunctionBody<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Uses<'n> {
+        name: &'n str,
+        refs: usize,
+        ok: usize,
+        loops: usize,
+        bad: bool,
+        depth: usize,
+    }
+    impl<'a> Visit<'a> for Uses<'_> {
+        fn visit_identifier_reference(&mut self, it: &o::IdentifierReference<'a>) {
+            if it.name == self.name {
+                self.refs += 1;
+                if self.depth > 0 {
+                    self.bad = true;
+                }
+            }
+        }
+        fn visit_binding_identifier(&mut self, it: &o::BindingIdentifier<'a>) {
+            if it.name == self.name {
+                self.bad = true;
+            }
+        }
+        fn visit_simple_assignment_target(&mut self, it: &o::SimpleAssignmentTarget<'a>) {
+            if let o::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = it {
+                if id.name == self.name {
+                    self.bad = true;
+                }
+            }
+            oxc_ast_visit::walk::walk_simple_assignment_target(self, it);
+        }
+        fn visit_for_of_statement(&mut self, it: &o::ForOfStatement<'a>) {
+            if let o::Expression::Identifier(id) = &it.right {
+                if id.name == self.name {
+                    if it.r#await {
+                        self.bad = true;
+                    }
+                    self.ok += 1;
+                    self.loops += 1;
+                }
+            }
+            oxc_ast_visit::walk::walk_for_of_statement(self, it);
+        }
+        fn visit_static_member_expression(&mut self, it: &o::StaticMemberExpression<'a>) {
+            if let o::Expression::Identifier(id) = &it.object {
+                if id.name == self.name && it.property.name == "length" {
+                    self.ok += 1;
+                }
+            }
+            oxc_ast_visit::walk::walk_static_member_expression(self, it);
+        }
+        // Nested functions and arrow functions (the top body is walked
+        // directly).
+        fn visit_function_body(&mut self, it: &o::FunctionBody<'a>) {
+            self.depth += 1;
+            oxc_ast_visit::walk::walk_function_body(self, it);
+            self.depth -= 1;
+        }
+        fn visit_class(&mut self, it: &o::Class<'a>) {
+            self.depth += 1;
+            oxc_ast_visit::walk::walk_class(self, it);
+            self.depth -= 1;
+        }
+    }
+    let mut u = Uses {
+        name,
+        refs: 0,
+        ok: 0,
+        loops: 0,
+        bad: false,
+        depth: 0,
+    };
+    oxc_ast_visit::walk::walk_function_body(&mut u, body);
+    !u.bad && u.loops > 0 && u.refs == u.ok
 }
 
 /// The names a class refers to (and assigns to) and does not declare inside

@@ -164,6 +164,12 @@ pub struct FnDecl {
     pub generator: bool,
     /// `async function`: `ret` is `Promise<T>`.
     pub is_async: bool,
+    /// The last parameter is a rest parameter `...xs` used only as `for
+    /// (... of xs)` (at least once) and `xs.length`, not assigned, shadowed
+    /// or referenced from a nested function: a call with a fixed number of
+    /// arguments may use a version with one parameter per argument and the
+    /// loops unrolled (see `tsl_types` `restspec`).
+    pub rest_unrollable: bool,
     pub span: Span,
 }
 
