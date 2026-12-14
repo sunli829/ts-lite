@@ -1569,7 +1569,18 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 - **嵌入与工具链生态**：新增 `ExecMode::{Auto, Interpreter, Jit}` 与运行时 W^X 探测 `jit_available()`、`SendVm` 与 `Arc<CompiledModule>` 跨线程共享（`load_shared`）、`#[derive(TsValue)]` 结构体派生宏、`tsl bindgen` / `generate_rust_bindings` 反向 Rust 绑定生成，以及零依赖 `tslite.json` 项目配置加载（`--config`）。
 - **无 JIT 解释器与剩余 MIR Pass**：新增 `tsl-mir::localize_dynamic_values`（多定义 `any`/联合局部变量零装箱）与 `tsl-mir::narrow_int_loops`（`number` 归纳循环自动防溢出收窄为 `i32`）；字节码 `Op` 压缩至严格 **8 字节**（`ExtOp` 外置低频指令），引入特化无界检查数组指令、`AddI32Imm` / `Jmp*I32Imm` / `Inc{Lt,Le}JmpI32{,Imm}` 超级指令、无界检查热循环分派与冷路径外提，纯解释器在全部计算基准上几何平均提速 **1.53×**。
 
-**暂不实现的扩展项**：后台并发标记线程（M6.4c）与磁盘代码缓存（M6.4e 子项）按需求暂不做。
+**诊断体验、动态扩展宿主类、文档完善与跨平台 CI 加固（2026-12）**：
+- **TSDoc 与文档完善**：`tsl-doc` 支持别名再导出（`export { _setInterval as setInterval }`）、自动隐藏未写文档的 `_` 前缀内部方法；前导库与全部标准库 `.ts` 文件补齐了详尽的 TSDoc 说明与 650+ 可运行 `@example` 代码块，内部辅助方法标记为 `private` / `/** @internal */`。
+- **泛型无限实例化递归诊断（`TSL2023`）**：`tsl-diagnostics` 与 `tsl-types` 在泛型函数/类/类型别名展开期间追踪实例化深度，遇到无限递归展开（如 `class Box<T> { next: Box<Box<T>> }` 或无限递归泛型函数）立即报清晰的 `TSL2023` 诊断，不再触发栈溢出。
+- **精确运行时异常栈追踪（`file:line`）**：跨解释器（`line_table`）、JIT（Cranelift `srcloc` + 冷路径 `bail(loc)` / `landing(loc)` + `tsl_catch(ctx, loc)`）、混合调用栈与 `.tslc` v3 预编译二进制输出精确的 `func (file:line)` 栈帧；`lang` / `api` / `host` / `binary` 全部 6 种执行模式输出 100% 一致。
+- **动态原生扩展宿主类（`HostClass` / `HostRef<T>`）**：`tsl-abi`、`tsl-native`、`tsl-macros` 与 `ts-lite/src/native.rs` 完整打通动态/静态扩展中的 `#[ts_class]` / `#[ts_constructor]`，由扩展自身分配器管理实例并通过 GC `drop_host_box` 析构（`tsl-native-example` 与 `crates/ts-lite/tests/native.rs` 覆盖静态与 `cdylib` 动态加载）。
+- **跨平台加固与 GitHub Actions CI**：
+  - `tsl-jit` 内部调用约定改为按平台选择（Windows x86_64 保持 `SystemV`，macOS ARM64 使用 `AppleAarch64` 等原生约定）；
+  - `tsl-gc` 修复 16 KiB（Apple Silicon）/ 64 KiB（ARM64 Linux）OS 页下 `advise_unused_pages` 越界风险（`align_inner_page_range` 向内对齐 + `getpagesize()`），并在 Apple 平台统一 `MAP_ANONYMOUS = 0x1000` 与 `MADV_FREE = 5`；
+  - `ts-lite::probe_executable_memory` 改为动态页大小与 Apple/BSD `MAP_ANON`；
+  - 新增 `.github/workflows/ci.yml`：覆盖 `rustfmt` / 全特性组合 `clippy --all-targets -- -D warnings`，以及 `ubuntu-latest` / `macos-latest` / `windows-latest` 三平台上的**有 JIT（默认）**、**无 JIT（`--no-default-features`，含 `tsl-regex` 与全量 `ts-lite`）**和**压缩指针（`--features compressed-ptrs`）**测试（暂不支持 32 位 WASM，CI 不测 iOS/WASM）。
+
+**暂不实现的扩展项**：后台并发标记线程（M6.4c）、磁盘代码缓存（M6.4e 子项）与 32 位 WASM 目标按需求暂不做。
 
 每个阶段的流程不变：实现 → `cargo +nightly fmt --all`、`cargo clippy -q --all-targets -- -D warnings`、`cargo test -q`（诊断与运行测试的期望输出用 `TSL_BLESS=1 cargo test -q -p ts-lite --test lang` 更新，运行测试的输出须先与 tsc 6.0.3 `--strict` + node 对照一致）→ 审计探针与基准（`python benchmarks/run.py`）→ 更新本节阶段表与说明、`ts-differences.md` → 在 `implementation` 工作树提交后快进合并到 `main`。
 
