@@ -15,6 +15,9 @@ pub struct Module {
     /// statement item inside one, its item index and namespace.
     pub namespaces: Vec<String>,
     pub stmt_ns: Vec<(usize, String)>,
+    /// The qualified names of the values a namespace exports (`N.f` for
+    /// `namespace N { export function f() {} }`, nested namespaces too).
+    pub ns_exports: Vec<String>,
     /// `export default name`: namespace (empty at the top level), name.
     pub default_exports: Vec<(String, String)>,
     /// The files of the prelude (set by the driver).

@@ -1,0 +1,5 @@
+error[TSL2003]: namespace `OnlyTypes` has only types and cannot be used as a value
+ --> namespace_value.ts:9:11
+  |
+9 | const t = OnlyTypes;
+  |           ^^^^^^^^^

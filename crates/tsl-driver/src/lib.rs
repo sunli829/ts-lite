@@ -202,6 +202,7 @@ fn parse_with_prelude(
             .extend(m.stmt_ns.into_iter().map(|(k, ns)| (k + offset, ns)));
         merged.items.extend(m.items);
         merged.namespaces.extend(m.namespaces);
+        merged.ns_exports.extend(m.ns_exports);
         merged.default_exports.extend(m.default_exports);
     }
     merged.file = file;

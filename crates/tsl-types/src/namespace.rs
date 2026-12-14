@@ -6,7 +6,8 @@
 //! member access whose object names a namespace (`N.x`, `A.B.f(...)`) is
 //! rewritten into the qualified name before checking.
 
-use tsl_diagnostics::codes;
+use tsl_diagnostics::{codes, Span};
+use tsl_hir as hir;
 use tsl_syntax::ast;
 
 use crate::{Binding, Checker, FnCtx, FuncId, FuncSource};
@@ -255,6 +256,90 @@ impl Checker<'_> {
             }
             ast::Item::Import(_) | ast::Item::Export(_) => String::new(),
         }
+    }
+
+    /// Namespace `i` used as a value (`const m = N`): an object of the
+    /// values it exports, `{ f: N.f, x: N.x, Inner: N.Inner }` (functions,
+    /// variables, classes and nested namespaces; a new object each time).
+    pub(crate) fn namespace_value(
+        &mut self,
+        ctx: &mut FnCtx,
+        i: usize,
+        expected: Option<tsl_hir::Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let ns = self.module.namespaces[i].clone();
+        // As in TypeScript (TS2708), a namespace with only types is no value.
+        if !self.ns_instantiated(&ns) {
+            self.error(
+                codes::UNRESOLVED_NAME,
+                format!("namespace `{ns}` has only types and cannot be used as a value"),
+                span,
+            );
+            return crate::expr::error_expr(span);
+        }
+        let prefix = format!("{ns}.");
+        let members: Vec<String> = self
+            .module
+            .ns_exports
+            .iter()
+            .filter_map(|q| q.strip_prefix(&prefix))
+            .filter(|m| !m.contains('.'))
+            .map(str::to_string)
+            .collect();
+        // Against an expected object type, only the members it has (a
+        // namespace is not a fresh object literal: no excess properties).
+        let wanted: Option<Vec<String>> =
+            expected
+                .and_then(|t| self.members_of(t.non_null()))
+                .map(|ms| {
+                    ms.fields
+                        .iter()
+                        .map(|f| f.0.clone())
+                        .chain(ms.methods.iter().map(|m| m.0.clone()))
+                        .collect()
+                });
+        let mut props = Vec::new();
+        for m in members {
+            if wanted.as_ref().is_some_and(|w| !w.contains(&m)) {
+                continue;
+            }
+            let q = format!("{prefix}{m}");
+            // Enums are not values (see `ident`).
+            if matches!(self.module_get(&q), Some(Binding::Enum(_)) | None) {
+                continue;
+            }
+            let ident = |name: String| ast::Ident { name, span };
+            props.push((
+                ident(m),
+                ast::Expr {
+                    kind: ast::ExprKind::Ident(ident(q)),
+                    span,
+                },
+            ));
+        }
+        let obj = ast::Expr {
+            kind: ast::ExprKind::Object(props),
+            span,
+        };
+        self.check_expr(ctx, &obj, expected)
+    }
+
+    /// Whether namespace `ns` (or a nested one) declares any value.
+    fn ns_instantiated(&self, ns: &str) -> bool {
+        let module = self.module;
+        let inside = |n: &str| n == ns || n.starts_with(&format!("{ns}."));
+        module
+            .items
+            .iter()
+            .enumerate()
+            .any(|(index, item)| match item {
+                ast::Item::Function(_) | ast::Item::Class(_) | ast::Item::Enum(_) => {
+                    inside(&self.item_decl_ns(item))
+                }
+                ast::Item::Stmt(_) => module.stmt_ns.iter().any(|(k, n)| *k == index && inside(n)),
+                _ => false,
+            })
     }
 
     /// The namespace merged with function, class or enum `b`, if any.

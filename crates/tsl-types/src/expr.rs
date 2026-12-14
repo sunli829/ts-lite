@@ -649,6 +649,11 @@ impl Checker<'_> {
                         return self.generic_value(f, &[], expected, span);
                     }
                 }
+                if let Some(Binding::Namespace(i)) = self.resolve_name(ctx, &id.name) {
+                    if !self.module.namespaces[i].starts_with('#') {
+                        return self.namespace_value(ctx, i, expected, span);
+                    }
+                }
                 let x = self.ident(ctx, id);
                 self.fewer_params(ctx, id, x, expected)
             }
@@ -1555,6 +1560,9 @@ impl Checker<'_> {
                     span,
                 );
                 error_expr(span)
+            }
+            Some(Binding::Namespace(i)) if !self.module.namespaces[i].starts_with('#') => {
+                self.namespace_value(ctx, i, None, span)
             }
             Some(Binding::Namespace(_) | Binding::HostNamespace(_)) => {
                 self.error(

@@ -19,6 +19,7 @@ pub(crate) struct Lowerer {
     ns: String,
     namespaces: Vec<String>,
     stmt_ns: Vec<(usize, String)>,
+    ns_exports: Vec<String>,
     /// Classes declared inside functions and blocks, hoisted to module
     /// items in a namespace of their own per function body.
     hoisted: Vec<Item>,
@@ -67,6 +68,7 @@ impl Lowerer {
             ns: String::new(),
             namespaces: Vec::new(),
             stmt_ns: Vec::new(),
+            ns_exports: Vec::new(),
             hoisted: Vec::new(),
             local_ns: None,
             local_count: 0,
@@ -185,6 +187,7 @@ impl Lowerer {
             items,
             namespaces: std::mem::take(&mut self.namespaces),
             stmt_ns: std::mem::take(&mut self.stmt_ns),
+            ns_exports: std::mem::take(&mut self.ns_exports),
             default_exports: std::mem::take(&mut self.default_exports),
             prelude_files: Vec::new(),
             virtual_modules: Vec::new(),
@@ -201,7 +204,15 @@ impl Lowerer {
             }
             _ => false,
         };
+        let exported = matches!(stmt, o::Statement::ExportDeclaration(_));
         if self.ns.is_empty() || nested {
+            if let o::Statement::ExportDeclaration(e) = stmt {
+                if let o::Declaration::TSNamespaceDeclaration(d) = &e.declaration {
+                    if !self.ns.is_empty() {
+                        self.ns_exports.push(format!("{}.{}", self.ns, d.id.name));
+                    }
+                }
+            }
             return;
         }
         // Inside a namespace: qualify the declared names.
@@ -209,14 +220,27 @@ impl Lowerer {
         let q = |n: &mut Ident| n.name = format!("{ns}.{}", n.name);
         for (k, item) in items.iter_mut().enumerate().skip(start) {
             match item {
-                Item::Function(f) => q(&mut f.name),
-                Item::Class(c) => q(&mut c.name),
+                Item::Function(f) => {
+                    q(&mut f.name);
+                    if exported {
+                        self.ns_exports.push(f.name.name.clone());
+                    }
+                }
+                Item::Class(c) => {
+                    q(&mut c.name);
+                    if exported {
+                        self.ns_exports.push(c.name.name.clone());
+                    }
+                }
                 Item::Interface(i) => q(&mut i.name),
                 Item::TypeAlias { name, .. } => q(name),
                 Item::Enum(d) => q(&mut d.name),
                 Item::Stmt(s) => {
                     if let StmtKind::Let { name, .. } = &mut s.kind {
                         q(name);
+                        if exported {
+                            self.ns_exports.push(name.name.clone());
+                        }
                     }
                     self.stmt_ns.push((k, ns.clone()));
                 }
