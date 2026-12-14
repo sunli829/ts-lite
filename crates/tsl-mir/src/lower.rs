@@ -1122,6 +1122,28 @@ impl<'a> FnBuilder<'a> {
                 });
                 dst
             }
+            // A host function bound to a backend primitive is that
+            // primitive (`HostSig::prim`).
+            ExprKind::CallHost { host, args }
+                if self._prog.hosts[host.0 as usize].prim.is_some() =>
+            {
+                let kind = match self._prog.hosts[host.0 as usize].prim.expect("guarded") {
+                    hir::Prim::Math(op) => ExprKind::Math {
+                        op,
+                        args: args.clone(),
+                    },
+                    hir::Prim::Intrinsic(op) => ExprKind::Intrinsic {
+                        op,
+                        args: args.clone(),
+                    },
+                };
+                let prim = hir::Expr {
+                    kind,
+                    ty: e.ty,
+                    span: e.span,
+                };
+                self.expr(&prim)
+            }
             ExprKind::CallHost { host, args } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);

@@ -241,6 +241,7 @@ impl Vm {
             params: params.to_vec(),
             ret,
             allowed_importers: None,
+            prim: None,
         });
         self.host_fns.push(Box::new(f));
         Ok(())
@@ -337,6 +338,7 @@ impl Vm {
                 params: Vec::new(),
                 ret: c.ty,
                 allowed_importers: allowed.clone(),
+                prim: None,
             });
             self.host_fns.push(Box::new(|_, _| {
                 Err(RuntimeError::host("a host class is not a function"))
@@ -355,6 +357,7 @@ impl Vm {
                     params: f.params,
                     ret: f.ret,
                     allowed_importers: allowed.clone(),
+                    prim: None,
                 });
                 self.host_fns.push(f.f);
             }
@@ -372,6 +375,7 @@ impl Vm {
                 params: f.params,
                 ret: f.ret,
                 allowed_importers: allowed.clone(),
+                prim: None,
             });
             self.host_fns.push(f.f);
         }

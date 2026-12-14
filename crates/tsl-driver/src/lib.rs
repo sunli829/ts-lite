@@ -450,6 +450,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         params,
         ret: Ty::Void,
         allowed_importers: None,
+        prim: None,
     };
     vec![
         f(

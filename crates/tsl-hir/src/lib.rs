@@ -110,6 +110,22 @@ pub struct HostSig {
     /// modules bundled in the same extension).
     #[serde(default)]
     pub allowed_importers: Option<Vec<String>>,
+    /// When `Some`, calling this function is the backend primitive `prim`:
+    /// the call compiles to that instruction instead of a host call (design
+    /// doc 11.13, stage 2a-3). The host still implements the function, for
+    /// uses as a value.
+    #[serde(default)]
+    pub prim: Option<Prim>,
+}
+
+/// A backend primitive a host function may be bound to (see
+/// [`HostSig::prim`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum Prim {
+    /// [`ExprKind::Math`]: `number` operands and result.
+    Math(MathOp),
+    /// [`ExprKind::Intrinsic`].
+    Intrinsic(Intrinsic),
 }
 
 /// What a host entry is.

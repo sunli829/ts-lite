@@ -154,6 +154,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                     params: Vec::new(),
                     ret: ty,
                     allowed_importers: None,
+                    prim: None,
                 });
                 if let Some(ps) = &c.ctor {
                     if let Some(ps) = params(ps, &c.module, &classes, &mut diags) {
@@ -164,6 +165,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                             params: ps,
                             ret: ty,
                             allowed_importers: None,
+                            prim: None,
                         });
                     }
                 }
@@ -183,6 +185,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                         params: all,
                         ret,
                         allowed_importers: None,
+                        prim: None,
                     });
                 }
             }
@@ -209,6 +212,7 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                     params: ps,
                     ret,
                     allowed_importers: None,
+                    prim: None,
                 });
             }
         }
@@ -246,6 +250,9 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     diags.dedup();
     (c.finish(), diags)
 }
+
+/// The importer name of the prelude, for `HostSig::allowed_importers`.
+pub const PRELUDE_IMPORTER: &str = "<prelude>";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Binding {
@@ -1477,13 +1484,19 @@ impl<'a> Checker<'a> {
             );
             return;
         };
+        // The prelude imports like an extension's wrapper module, as the
+        // importer `<prelude>`; the names it imports are visible to prelude
+        // code only. (Extension wrapper modules count as prelude files for
+        // diagnostics but have their own namespace.)
+        let from_prelude = d.ns.is_empty() && self.in_prelude(d.source_span);
         if let Some(allowed) = &first_host.allowed_importers {
-            let importer = self
-                .module
-                .virtual_modules
-                .iter()
-                .find(|(ns, _)| ns == &d.ns)
-                .map(|(_, name)| name.as_str());
+            let importer = from_prelude.then_some(PRELUDE_IMPORTER).or_else(|| {
+                self.module
+                    .virtual_modules
+                    .iter()
+                    .find(|(ns, _)| ns == &d.ns)
+                    .map(|(_, name)| name.as_str())
+            });
             if !importer.is_some_and(|m| allowed.iter().any(|a| a == m)) {
                 self.error(
                     codes::PRIVATE_MODULE,
@@ -1496,11 +1509,16 @@ impl<'a> Checker<'a> {
                 return;
             }
         }
+        let ns = if from_prelude {
+            namespace::PRELUDE_NS
+        } else {
+            d.ns.as_str()
+        };
         let qualify = |local: &ast::Ident| ast::Ident {
-            name: if d.ns.is_empty() {
+            name: if ns.is_empty() {
                 local.name.clone()
             } else {
-                format!("{}.{}", d.ns, local.name)
+                format!("{ns}.{}", local.name)
             },
             span: local.span,
         };
