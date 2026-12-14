@@ -1647,11 +1647,22 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 |------|------|------|
 | 0 | 全量 nightly rustfmt 格式化，CI 的格式检查改用 nightly | 已完成 |
 | 1 | 补测试：已支持但未覆盖的特性（二进制 / 八进制字面量与数字分隔符、`**=`、hashbang、`unique symbol` 键、模板字面量类型、`this is T`、`<T>x`、交叉类型、映射类型修饰符）及其诊断 | 已完成 |
-| 2a | 通用原语绑定机制；迁移 `Math`、`Number`、字符串方法、`console`（见 11.12） | 计划中 |
+| 2a-1 | 用户的顶层声明可遮蔽前导库的同名全局（`class Map`、`function isNaN`、`const Math`）：被遮蔽的前导库绑定移到 `#prelude.<名字>`，前导库代码以 `#prelude` 为查找命名空间且看不到用户声明，编译器内部对前导库的引用一律经 `prelude_get` | 已完成 |
+| 2a-2 | 声明合并：namespace 与同名函数 / 类 | 计划中 |
+| 2a-3 | 原语绑定：`HostSig` 增加可选的 `prim` 标记，声明该原生函数等价于后端的某个原语（`Inst::Math` / `Inst::Intrinsic`），MIR 降低时直接展开为该指令而非宿主调用；标记写在原生注册处，编译器不看 API 名字 | 计划中 |
+| 2a-4 | 迁移 `Math`、`Number`、`String()` / `Boolean()`、`console`、`performance.now` 与全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat` 到前导库（见 11.12），删除检查器中对应的分支 | 计划中 |
 | 2b | 在前导库中为内建类型（`string`、`T[]`）直接声明方法，去掉数组方法的改写 | 计划中 |
 | 2c | 通用类型能力：字面量类型真正检查、约束含元组时推断元组（`T extends readonly unknown[] \| []`）、同态映射类型保持元组 / 数组、元组的变量下标读取、`Awaited`、类型反射（8.4）；迁移 `Object.*`、`JSON`、`Promise` 组合子 | 计划中 |
 | — | 编译期特性（穿插在 2a～2c 之间）：声明合并（interface / enum / namespace 与函数或类）、`ReadonlyArray<T>`、async 生成器返回类型推断、`#x in obj`、嵌套解构默认值、只读属性检查（见下）、`let` 声明的 `unique symbol` 报错 | 计划中 |
 | 末 | ES2023+ 标准库：`toSorted` 等、`groupBy`、`Set` 集合运算、`Promise.withResolvers`、`Error` 的 `cause`、`Array.fromAsync`、`isWellFormed`（含字面量中的孤立代理项转义）、`structuredClone`（基于 8.4，限纯数据类型），全部写在前导库 | 计划中 |
+
+`Math` 迁移后按三档实现：
+
+1. **纯 TS**：前导库直接用 TS 写，靠 MIR 内联消除调用开销（`abs`、`sign`；`min` / `max` / `hypot` 等剩余参数调用点特化完成后迁移）。
+2. **原语**：硬件单指令的运算，用带 `prim` 标记的原生函数（`sqrt`、`floor`、`ceil`、`trunc`、`round`、`fround`、`clz32`、`imul`）。Rust 写的原生函数对 JIT 是黑盒，无法内联；`prim` 相当于原生函数的内联：声明其函数体就是某条后端指令（同 LLVM 的 intrinsic）。
+3. **普通原生**：本来就调用 libm 的函数（`sin`、`cos`、`exp`、`log`、`pow`、`atan2` 等）走普通宿主调用；另做通用改进：参数与返回值都是数值的原生函数由 JIT 按 C ABI 直接调用，免去 `Value` 打包。
+
+不用装饰器（`@native function f();`）标记原生实现：TS 不允许装饰器用于函数声明（TS1206），无函数体的声明也会报 TS2391，且装饰器有运行时语义，挪作编译期标记即给标准写法加特殊语义；原生实现一律经 `native:*` 私有模块导入，与标准库扩展同一机制。
 
 阶段 1 中发现的检查漏洞（tsc 报错而 ts-lite 不报）：只读属性只在 `interface` 与类上检查，对象类型字面量 `{ readonly a: T }`、`Readonly<T>` 与映射类型的 `readonly` / `+readonly` 都没有检查；`let x: unique symbol` 没有报错（TS1332）。按“类型如实描述值”，归入上表的编译期特性一并修复。
 
