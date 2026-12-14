@@ -1638,6 +1638,23 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 完成后，类型检查器中不应再出现按 API 名字匹配的分支。
 
+
+### 11.13 对照官方测试补齐（分支 `conformance-gaps`）
+
+以 TypeScript 6.0.3 仓库 `tests/cases/conformance` 的特性分类为参考（不搬运用例，参照着手写），逐类检查 ts-lite 自己的测试是否覆盖，并用 tsc `--strict` 编译后由 node 运行的结果作参照。阶段安排：
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| 0 | 全量 nightly rustfmt 格式化，CI 的格式检查改用 nightly | 已完成 |
+| 1 | 补测试：已支持但未覆盖的特性（二进制 / 八进制字面量与数字分隔符、`**=`、hashbang、`unique symbol` 键、模板字面量类型、`this is T`、`<T>x`、交叉类型、映射类型修饰符）及其诊断 | 已完成 |
+| 2a | 通用原语绑定机制；迁移 `Math`、`Number`、字符串方法、`console`（见 11.12） | 计划中 |
+| 2b | 在前导库中为内建类型（`string`、`T[]`）直接声明方法，去掉数组方法的改写 | 计划中 |
+| 2c | 通用类型能力：字面量类型真正检查、约束含元组时推断元组（`T extends readonly unknown[] \| []`）、同态映射类型保持元组 / 数组、元组的变量下标读取、`Awaited`、类型反射（8.4）；迁移 `Object.*`、`JSON`、`Promise` 组合子 | 计划中 |
+| — | 编译期特性（穿插在 2a～2c 之间）：声明合并（interface / enum / namespace 与函数或类）、`ReadonlyArray<T>`、async 生成器返回类型推断、`#x in obj`、嵌套解构默认值、只读属性检查（见下）、`let` 声明的 `unique symbol` 报错 | 计划中 |
+| 末 | ES2023+ 标准库：`toSorted` 等、`groupBy`、`Set` 集合运算、`Promise.withResolvers`、`Error` 的 `cause`、`Array.fromAsync`、`isWellFormed`（含字面量中的孤立代理项转义）、`structuredClone`（基于 8.4，限纯数据类型），全部写在前导库 | 计划中 |
+
+阶段 1 中发现的检查漏洞（tsc 报错而 ts-lite 不报）：只读属性只在 `interface` 与类上检查，对象类型字面量 `{ readonly a: T }`、`Readonly<T>` 与映射类型的 `readonly` / `+readonly` 都没有检查；`let x: unique symbol` 没有报错（TS1332）。按“类型如实描述值”，归入上表的编译期特性一并修复。
+
 ## 12. 主要风险与对策
 
 | 风险 | 对策 |
