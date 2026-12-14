@@ -1629,7 +1629,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 现状 | 改法方向 |
 |------|----------|
 | ~~`Math.f(...)` 在检查器中直接变成 HIR `Math` 节点~~ | **已完成（2a-4）**：前导库 `prelude/math.ts` 的 `namespace Math`，函数包装私有 `native:math` 的原语（`Prim::Math`）。`Math.min` / `max` / `hypot` 的临时特例（`variadic_math`）已由通用的剩余参数调用点特化取代（2a-5） |
-| 前导库内部的 `__jsonParse` / `__hash` / `__dateNow` / `__regex*` / `__weakRef*` 等按名字映射到 `Intrinsic`（`IntrinsicFn::from_name`） | 改为 `native:*` 私有模块的原语绑定；按参数类型分派的（如 `__hash`）需先有重载声明 |
+| 前导库内部的 `__jsonParse` / `__hash` / `__dateNow` / `__regex*` / `__weakRef*` 等按名字映射到 `Intrinsic`（`IntrinsicFn::from_name`） | 改为 `native:*` 私有模块的原语绑定。**`__dateNow`、`__regex*`（`native:date` / `native:regexp`）与 `__hash`（前导库泛型函数按 `typeof` 分派到 `native:hash`）已完成（2a-7）**；剩余：`__weakRef*` / `__ephemeron*`（泛型返回值）、`__arrayReserve`（任意元素类型的数组参数）、`__toExecArray` 等（改写为匹配数组类型）、`__jsonParse` / `__jsonStringify`（待反射，2c） |
 | 字符串方法（`charAt`、`indexOf`、`slice`、`split`、`replace` 等约 25 个）在检查器中按方法名映射到 `Intrinsic`，类型写在编译器里 | 前导库为 `string` 声明方法，绑定到运行时原语 |
 | ~~`Number.isNaN` / `isFinite` / `isInteger` 等、`String` 静态方法、`console.log` 等按名字处理~~ | **已完成**：`Number`、`Boolean`、全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat`、`performance.now`（2a-4c）；`String()`、`String.raw` / `fromCharCode` / `fromCodePoint`、`console`（2a-6，前导库 `string.ts` / `console.ts`，原语模块 `native:string` / `native:console`） |
 | `Object.assign` / `is` / `hasOwn` / `fromEntries` / `values` / `entries`、`Array.from` / `of` / `isArray` 等按名字特殊处理，部分按参数类型生成专门代码 | 前导库声明；需要按类型生成代码的，补通用的类型能力（重载、映射类型、`keyof` 键访问等）或改为运行时按 GC 元数据处理 |
@@ -1657,6 +1657,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 2a-4c | `Number`（`Number(x)` 即 `f64(x)`，与命名空间合并）、`Boolean`、全局数值函数、`performance.now` 迁入前导库 `number.ts`（`native:number` 原语）。所需通用改进：`typeof` 收窄到无成员时为 `never`、运算符接受 `never` 操作数、常量字符串相等与常量左操作数的 `&&` / `\|\|` 在检查时折叠、泛型函数作回调时按少参数适配。JIT 耗时不变；解释器在这类小调用上慢 10–25%（内联留下的复制，待 MIR 复制传播） | 已完成 |
 | 2a-5 | 剩余参数调用点特化（`tsl-types/src/restspec.rs`）：剩余参数只用于 `for...of` 与 `.length`（语法层 `FnDecl::rest_unrollable`）的顶层函数，以固定个数（不超过 8 个、无展开）的实参调用时改调按实参个数生成的版本：每个实参一个参数，循环逐个展开为带标签的块（`continue` / `break` 改为跳出对应块），`.length` 为常量；该版本类型与原函数相同（实参按元素类型检查，返回类型沿用原函数），检查有错误时退回原函数，不影响类型检查与诊断。删除 `Math.min` / `max` / `hypot` 的临时特例。MIR：常量 F64 取负、`min(Infinity, x)` / `max(-Infinity, x)` 折叠为 `x`；复制传播（`copyprop.rs`：块内前向替换、删除无人读取的复制与常量、`t = op(...); v = t` 合并为 `v = op(...)`）。基准：`Math.max` / `min` 在 JIT 与解释器下与特例时持平 | 已完成 |
 | 2a-6 | `String`、`String.raw` / `fromCharCode` / `fromCodePoint`、`console` 迁入前导库（见 11.12），删除检查器与语法层对它们的按名字处理。运行时识别前导库的 bigint / symbol 类：经 `any` 或联合的 `typeof` 得到 `"bigint"` / `"symbol"`，`console.log` 在任意深度显示 `5n` / `Symbol(k)`（此前与 Node 不同）。`console.log` 的耗时不变（输出为主） | 已完成 |
+| 2a-7 | `__dateNow`、`__regex*`、`__hash` 改为 `native:*` 原语绑定（见 11.12）。所需通用改进：`typeof x === "..."` 能由类型决定时为常量，联合中只有一个成员符合时为类型测试（不再比较运行时标签字符串），bigint / symbol 有自己的静态标签（此前对 `string \| bigint` 收窄出错）；收窄为 `never` 的值不拆箱、在需要具体类型处为占位值、作条件为假，其属性与方法为 `never`（同 TS）；MIR 把常量条件的分支改为跳转并清空不可达块，使这类泛型实例可内联。基准：数值 / 字符串键的 `Map` 持平，联合类型键慢约 10% | 已完成 |
 | 2b | 在前导库中为内建类型（`string`、`T[]`）直接声明方法，去掉数组方法的改写 | 计划中 |
 | 2c | 通用类型能力：字面量类型真正检查、约束含元组时推断元组（`T extends readonly unknown[] \| []`）、同态映射类型保持元组 / 数组、元组的变量下标读取、`Awaited`、类型反射（8.4）；迁移 `Object.*`、`JSON`、`Promise` 组合子 | 计划中 |
 | — | 编译期特性（穿插在 2a～2c 之间）：声明合并（interface / enum / namespace 与函数或类）、`ReadonlyArray<T>`、async 生成器返回类型推断、`#x in obj`、嵌套解构默认值、只读属性检查（见下）、`let` 声明的 `unique symbol` 报错 | 计划中 |
