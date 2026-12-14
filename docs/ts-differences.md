@@ -22,11 +22,10 @@
 | 隐式 `any`（参数、属性未标注类型） | TSL1008 | 写出类型 |
 | 运行时修改原型（`X.prototype.y = ...`、`Object.setPrototypeOf`、`__proto__`） | TSL1010 | 继承、组合，或函数类型的字段 |
 | `with` | （语法错误） | — |
-| 抛出非 `Error` 的值（`throw "x"`） | TSL2001 | `throw new Error("x")` |
 
 ## 2. 尚未实现的特性 🚧
 
-使用时报 `TSL0900`（“尚未实现”）。按路线图会逐步实现；其中标准库部分属于下一阶段。
+使用时报 `TSL0900`（“尚未实现”）。
 
 | 类别 | 尚未实现 |
 |------|----------|
@@ -208,7 +207,7 @@
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
 | 运行时错误 | 各引擎自己的错误类型与消息 | `RangeError` / `TypeError`，消息文本由 ts-lite 定义（如 `integer division by zero`） |
-| `error.stack` 的格式 | 各引擎不同 | `"Name: message"` 后接每行 `    at 函数名`（不含文件与行号） |
+| `error.stack` 的格式 | 各引擎不同 | `"Name: message"` 后接每行 `    at 函数名 (文件名:行号)`（文件名不含目录、没有列号；模块顶层显示为 `<module>`） |
 | 调用栈溢出 | `RangeError: Maximum call stack size exceeded` | `RangeError: maximum call stack size exceeded`。解释执行时上限 100 000 层；JIT 编译的函数按线程剩余的机器栈（留出 128 KiB；`tsl` 命令的线程栈为 256 MiB，嵌入时取决于宿主线程）、存放引用变量的影子栈和记录帧的帧栈（各 65 536 个槽位）判断，原生代码与解释执行的函数交替递归时最多嵌套 10 000 次重入，所以同一个程序的最大递归深度在两种模式下不同。溢出时 `stack` 只保留最内层 64 个原生帧 |
 | 模块顶层在声明前使用 `let` 变量 | 运行时 `ReferenceError`（TDZ） | 编译错误 |
 

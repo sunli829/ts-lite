@@ -193,7 +193,7 @@ export function run(): i32 {
 }
 
 #[test]
-fn binary_tree_footprint_reflects_pointer_size() {
+fn binary_tree_footprint_uses_8_byte_references() {
     let src = r#"
 class Node {
     left: Node | null;

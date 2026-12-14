@@ -9,4 +9,3 @@ license.workspace = true
 tsl-diagnostics.workspace = true
 tsl-hir.workspace = true
 serde.workspace = true
-

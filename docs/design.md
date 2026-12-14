@@ -882,7 +882,7 @@ pub enum ExecMode {
 - 解释器不需要返回值标志：每个函数的字节码带一张异常处理表（代码区间 → 处理块入口 + 接收错误对象的寄存器）。抛出时按出错指令的位置在当前帧查表，没有处理块就弹出一帧、用调用指令的位置在调用者中继续查找；所有帧都没有处理块时，错误返回给宿主。没有异常发生时没有任何额外开销。上面的返回值传播方案用于 JIT 代码（M2.1 起；原生代码中的 `catch` 自 M2.3a 起，见 5.3）。
 - MIR 中每个基本块记录它所在的处理块；`try/catch` 是一个处理区域，`finally` 是外层“捕获一切”的区域：正常结束、`return`、`break`、`continue` 离开时执行 `finally` 的代码（在 MIR 中按出口复制），异常路径执行完后重新抛出。`return` 的值在 `finally` 之前求值。
 - `Error`、`TypeError`、`RangeError` 由随每个模块一起编译的 TS prelude（`prelude/errors.ts`）定义，有 `name`、`message`、`stack` 三个字段；用户类可以继承 `Error`。运行时错误（整数除零、越界、空数组 `pop()`、`!` 遇到 null、调用栈溢出等）和宿主函数返回的错误都会变成对应的错误对象，可以被 `catch` 捕获。第一次抛出时自动填写 `stack`（`"Name: message"` 加调用链）。
-- 只能抛出 `Error` 及其子类的实例；`catch` 变量的类型是 `Error`（可用 `instanceof` 收窄到子类）。抛出其他值（1.2.2 中的 P1 特性）自 M4.4 起支持：运行时包装为 `Error`（见 3.9），因此 `catch` 变量仍是 `Error`。
+- `catch` 变量的类型是 `Error`（可用 `instanceof` 收窄到子类）。抛出非 `Error` 的值（1.2.2 中的 P1 特性）自 M4.4 起支持：运行时包装为 `Error`，`message` 为该值的字符串形式（见 3.9），因此 `catch` 变量仍是 `Error`。
 - 未捕获的错误以 `RuntimeError` 返回给 Rust，其中 `name` 为错误类名（自定义类名也会保留），`stack` 为带源码位置的调用栈帧列表（如 `"divide (runtime_error.ts:3)"`）。字节码保存按 `pc` 游程压缩的 `line_table`（`file:line`），JIT 通过 Cranelift `srcloc` 表与冷路径 `bail(loc)` / `landing(loc)` 参数在零热路径开销下保持解释器、JIT 与混合帧调用栈逐字符一致，并在 `.tslc`（格式 v3）预编译产物中保留。
 
 ### 5.6 async/await（M6.1 已实现）
@@ -1474,7 +1474,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | C7d | 模块收尾：`export { a as b }`（含 `as default`）、`export { ... } from`、`export * from`、`export * as ns from`、匿名 `export default`（函数、类、表达式） | 已完成 |
 | C7e | 类作为值：`typeof 类名`、构造函数类型（`[abstract] new (...) => T`）与构造签名、动态 `new expr(...)` 与 `instanceof expr`、经类值读写静态字段 / 访问器 / 方法、子类静态成员继承、`InstanceType` / `ConstructorParameters` | 已完成 |
 | C7f | 零散兼容：函数体顶层与参数同名的 `let` / `const` 报 `TSL3003`（TS2300）、宿主模块命名空间 / 默认导入与命名空间再导出、`Promise.then` 嵌套 Promise 展平、`bigint` 按位运算与进制 `toString(radix)`、`Symbol.for` / `keyFor`、数字字面量属性读 `o[1]`、数组 `for...in`、`Object.is` / `hasOwn` / `fromEntries`、`Uppercase` 等字符串工具类型 | 已完成 |
-| H1 | 宿主 API 标准库 crate：`tsl-std-core`、`tsl-std-path`、`tsl-std-os`、`tsl-std-fs`、`tsl-std-process`、`tsl-std-crypto`、`tsl-std-zlib`、`tsl-std-stream`、`tsl-std-net` 与汇总 crate `tsl-std`（核心仍只放 ECMAScript 内建） | 已完成 |
+| H1 | 宿主 API 标准库：内置于 `ts-lite` 的 `std_core`（私有 `native:core`），以及按需选配的 `tsl-std-path`、`tsl-std-os`、`tsl-std-fs`、`tsl-std-process`、`tsl-std-crypto`、`tsl-std-zlib`、`tsl-std-net`（最初规划的 `tsl-std-core`、`tsl-std-stream` 与汇总 crate `tsl-std` 均未保留；核心仍只放 ECMAScript 内建） | 已完成 |
 
 **S1**：`Math.f(...)` 在检查器中直接成为 HIR 的 `Math { op, args }`（`Math` / `Number` 被同名声明遮蔽时不处理），经 MIR `Inst::Math` 到字节码 `Op::Math`；`min` / `max` / `hypot` 的多个参数折叠为两两运算，`min()` / `max()` 为 ±Infinity。原生代码中 `sqrt`、`floor`、`ceil`、`trunc`、`abs`、`min`、`max` 是单条指令（Cranelift 的 `fmin` / `fmax` 与 JS 一样传播 NaN、`-0 < +0`），其余调用不带上下文的辅助函数 `tsl_math`；解释器与辅助函数共用 `tsl_hir::eval_math`（`round` 按 JS 向 +∞ 取整并保留 `-0`，`pow(1, NaN)`、`pow(±1, ±Infinity)` 为 NaN，`random` 为线程局部的 xorshift64*）。`Math` 指令不会失败也不分配，可被 MIR 内联、不影响叶函数判定。常量（`Math.PI`、`Number.MAX_SAFE_INTEGER` 等）是编译期常量；`isNaN` / `isFinite` / `Number.isInteger` / `isSafeInteger` 写成对临时变量的比较。测试：`math.ts`（边界情况与 JS 逐项一致，解释器与原生代码相同）、诊断测试 `math.ts`。
 
@@ -1570,7 +1570,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
   - `tsl-jit` 内部调用约定改为按平台选择（Windows x86_64 保持 `SystemV`，macOS ARM64 使用 `AppleAarch64` 等原生约定）；
   - `tsl-gc` 修复 16 KiB（Apple Silicon）/ 64 KiB（ARM64 Linux）OS 页下 `advise_unused_pages` 越界风险（`align_inner_page_range` 向内对齐 + `getpagesize()`），并在 Apple 平台统一 `MAP_ANONYMOUS = 0x1000` 与 `MADV_FREE = 5`；
   - `ts-lite::probe_executable_memory` 改为动态页大小与 Apple/BSD `MAP_ANON`；
-  - 新增 `.github/workflows/ci.yml`：覆盖 `rustfmt` / 全特性组合 `clippy --all-targets -- -D warnings`，以及 `ubuntu-latest` / `macos-latest` / `windows-latest` 三平台上的**有 JIT（默认）**和**无 JIT（`--no-default-features`，含 `tsl-regex` 与全量 `ts-lite`）**测试（暂不支持 32 位 WASM，CI 不测 iOS/WASM）。
+  - 新增 `.github/workflows/ci.yml`：覆盖 `rustfmt` / `clippy --all-targets -- -D warnings`（工作区默认 feature，以及 `ts-lite`、`tsl-regex`、`tsl-cli` 的 `--no-default-features`），以及 `ubuntu-latest` / `macos-latest` / `windows-latest` 三平台上的**有 JIT（默认）**和**无 JIT（`--no-default-features`，含 `tsl-regex` 与全量 `ts-lite`）**测试（暂不支持 32 位 WASM，CI 不测 iOS/WASM）。
 
 **暂不实现的扩展项**：后台并发标记线程（M6.4c）、磁盘代码缓存（M6.4e 子项）与 32 位 WASM 目标按需求暂不做。
 
