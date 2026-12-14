@@ -4017,7 +4017,7 @@ impl Checker<'_> {
         out
     }
 
-    /// Built-in conversion functions: `i32(x)`, `f64(x)`, `String(x)`, ...
+    /// Built-in conversion functions: `i32(x)`, `f64(x)`, ...
     fn builtin_call(
         &mut self,
         ctx: &mut FnCtx,
@@ -4031,7 +4031,6 @@ impl Checker<'_> {
             "u8" => Ty::U8,
             "f32" => Ty::F32,
             "f64" => Ty::F64,
-            "String" => Ty::Str,
             _ => {
                 self.error(
                     codes::UNRESOLVED_NAME,

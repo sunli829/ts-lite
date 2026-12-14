@@ -26,16 +26,14 @@ fn num(x: f64, span: Span) -> hir::Expr {
 }
 
 impl Checker<'_> {
-    /// The built-in object `object` names (`Math`, `Number`), unless a
+    /// The built-in object `object` names (`Object`, `Array`), unless a
     /// declaration shadows it.
     pub(crate) fn builtin_object<'e>(&self, ctx: &FnCtx, object: &'e ast::Expr) -> Option<&'e str> {
         let ast::ExprKind::Ident(id) = &object.kind else {
             return None;
         };
         let name = id.name.as_str();
-        (matches!(name, "String" | "console" | "Object" | "Array")
-            && self.lookup(ctx, name).is_none())
-        .then_some(name)
+        (matches!(name, "Object" | "Array") && self.lookup(ctx, name).is_none()).then_some(name)
     }
 
     /// Whether `e` is `globalThis` (not shadowed).
@@ -140,7 +138,7 @@ impl Checker<'_> {
         Some(error_expr(span))
     }
 
-    /// `String.fromCharCode(x)`, `console.log(x)`, `Object.keys(o)`, ...
+    /// `Object.keys(o)`, `Array.from(xs)`, ...
     pub(crate) fn std_call(
         &mut self,
         ctx: &mut FnCtx,
@@ -200,8 +198,6 @@ impl Checker<'_> {
         let obj = self.builtin_object(ctx, object)?;
         let name = property.name.as_str();
         match obj {
-            "String" => return Some(self.string_static(ctx, name, property, args, span)),
-            "console" => return Some(self.console(ctx, name, property, args, span)),
             "Object" => return Some(self.object_static(ctx, name, property, args, span)),
             "Array" => {
                 return Some(self.array_static(ctx, name, property, type_args, args, span));
@@ -460,87 +456,6 @@ impl Checker<'_> {
             ));
         }
         Ok(e)
-    }
-
-    /// `String.fromCharCode(...)`, `String.fromCodePoint(...)`.
-    fn string_static(
-        &mut self,
-        ctx: &mut FnCtx,
-        name: &str,
-        property: &ast::Ident,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        if !matches!(name, "fromCharCode" | "fromCodePoint") {
-            self.error(
-                codes::NO_PROPERTY,
-                format!("`String` has no function `{name}`"),
-                property.span,
-            );
-            return error_expr(span);
-        }
-        let op = if name == "fromCharCode" {
-            Intrinsic::StrFromCharCode
-        } else {
-            Intrinsic::StrFromCodePoint
-        };
-        let mut parts = Vec::new();
-        for a in args {
-            let x = self.check_expr_coerce(ctx, a, Ty::F64);
-            parts.push(self.intrinsic(op, vec![x], Ty::Str, span));
-        }
-        match parts.len() {
-            0 => mk(ExprKind::Const(Const::Str(String::new())), Ty::Str, span),
-            1 => parts.pop().expect("one part"),
-            _ => mk(ExprKind::Concat(parts), Ty::Str, span),
-        }
-    }
-
-    /// `console.log(a, b, ...)`: the values formatted and joined by spaces.
-    fn console(
-        &mut self,
-        ctx: &mut FnCtx,
-        name: &str,
-        property: &ast::Ident,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        let op = match name {
-            "log" | "info" | "debug" => Intrinsic::ConsoleLog,
-            "error" | "warn" => Intrinsic::ConsoleError,
-            _ => {
-                self.error(
-                    codes::NO_PROPERTY,
-                    format!("`console` has no function `{name}`"),
-                    property.span,
-                );
-                return error_expr(span);
-            }
-        };
-        let mut parts = Vec::new();
-        for (i, a) in args.iter().enumerate() {
-            if i > 0 {
-                parts.push(mk(ExprKind::Const(Const::Str(" ".into())), Ty::Str, span));
-            }
-            let x = self.check_expr(ctx, a, None);
-            if x.ty == Ty::Str || x.ty == Ty::Error {
-                parts.push(x);
-            } else if self.is_bigint(x.ty) {
-                // `5n`
-                parts.push(self.stringify(ctx, x));
-                parts.push(mk(ExprKind::Const(Const::Str("n".into())), Ty::Str, span));
-            } else {
-                // Other values as Node shows them (`util.inspect`).
-                let x = self.coerce(x, Ty::Any);
-                parts.push(self.intrinsic(Intrinsic::Inspect, vec![x], Ty::Str, span));
-            }
-        }
-        let text = match parts.len() {
-            0 => mk(ExprKind::Const(Const::Str(String::new())), Ty::Str, span),
-            1 => parts.pop().expect("one part"),
-            _ => mk(ExprKind::Concat(parts), Ty::Str, span),
-        };
-        self.intrinsic(op, vec![text], Ty::Void, span)
     }
 
     /// Whether a value of type `from` can be coerced to `to` without error.

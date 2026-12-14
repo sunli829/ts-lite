@@ -83,7 +83,7 @@
 | `match` / `search` / `matchAll` 的字符串参数 | 按正则解释 | 相同 |
 | `toUpperCase` / `toLowerCase` | 默认区域的完整大小写映射 | 相同（Unicode 默认映射，含 `ß` → `SS`、词尾 `ς`） |
 | `localeCompare` | 依赖区域设置（ICU 排序） | 按 UTF-16 码元比较 |
-| `console.log(obj)` | Node 的 `util.inspect` 格式 | 相同格式（深度 2、单行 / 换行规则、超过 6 项的数组分列、`Map(n) {...}`、`[Circular *1]`），但函数总是 `[Function (anonymous)]`，类值总是 `[class Name]`（不含 `extends` 与静态属性），错误对象显示 ts-lite 的 `stack`（抛出前为 `Name: message`），`bigint` 只在顶层显示为 `5n`，`symbol` 显示为对象 |
+| `console.log(obj)` | Node 的 `util.inspect` 格式 | 相同格式（深度 2、单行 / 换行规则、超过 6 项的数组分列、`Map(n) {...}`、`[Circular *1]`），但函数总是 `[Function (anonymous)]`，类值总是 `[class Name]`（不含 `extends` 与静态属性），错误对象显示 ts-lite 的 `stack`（抛出前为 `Name: message`） |
 
 ### 3.3 数组
 

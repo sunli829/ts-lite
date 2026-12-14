@@ -29,6 +29,7 @@ const CORE_PRELUDES: &[(&str, &str)] = &[
     ("<prelude:core>", include_str!("../prelude/core.ts")),
     ("<prelude:math>", include_str!("../prelude/math.ts")),
     ("<prelude:number>", include_str!("../prelude/number.ts")),
+    ("<prelude:string>", include_str!("../prelude/string.ts")),
     ("<prelude:promise>", include_str!("../prelude/promise.ts")),
     (
         "<prelude:generator>",
@@ -42,6 +43,7 @@ const CORE_PRELUDES: &[(&str, &str)] = &[
         include_str!("../prelude/collections.ts"),
     ),
     ("<prelude:object>", include_str!("../prelude/object.ts")),
+    ("<prelude:console>", include_str!("../prelude/console.ts")),
 ];
 
 /// Optional prelude modules compiled only into programs that reference them.
@@ -496,13 +498,62 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         number("parseFloat", vec![Ty::Str], tsl_hir::Intrinsic::ParseFloat),
         number("now", Vec::new(), tsl_hir::Intrinsic::PerfNow),
     ]);
+    // `native:string` (`prelude/string.ts`) and `native:console`
+    // (`prelude/console.ts`), likewise.
+    let prim = |module: &str, name: &str, params: Vec<Ty>, ret: Ty, op| HostSig {
+        module: Some(module.into()),
+        kind: tsl_hir::HostKind::Function,
+        name: name.into(),
+        params,
+        ret,
+        allowed_importers: Some(vec![tsl_types::PRELUDE_IMPORTER.into()]),
+        prim: Some(tsl_hir::Prim::Intrinsic(op)),
+    };
+    use tsl_hir::Intrinsic as I;
+    hosts.extend([
+        prim(
+            "native:string",
+            "fromCharCode",
+            vec![Ty::F64],
+            Ty::Str,
+            I::StrFromCharCode,
+        ),
+        prim(
+            "native:string",
+            "fromCodePoint",
+            vec![Ty::F64],
+            Ty::Str,
+            I::StrFromCodePoint,
+        ),
+        prim(
+            "native:console",
+            "log",
+            vec![Ty::Str],
+            Ty::Void,
+            I::ConsoleLog,
+        ),
+        prim(
+            "native:console",
+            "error",
+            vec![Ty::Str],
+            Ty::Void,
+            I::ConsoleError,
+        ),
+        prim(
+            "native:console",
+            "inspect",
+            vec![Ty::Any],
+            Ty::Str,
+            I::Inspect,
+        ),
+    ]);
     hosts
 }
 
-/// The number of built-in host functions bound to primitives at the end
-/// of [`builtin_hosts`] after the `native:math` ones (the VM never calls
-/// them: every call compiles to the primitive).
-pub const NUMBER_PRIM_HOSTS: usize = 3;
+/// The number of built-in host functions bound to intrinsic primitives at
+/// the end of [`builtin_hosts`] after the `native:math` ones (the VM never
+/// calls them: every call compiles to the primitive).
+pub const INTRINSIC_PRIM_HOSTS: usize = 8;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).

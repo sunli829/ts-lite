@@ -170,8 +170,9 @@ impl Vm {
                 Ok(tsl_hir::eval_math(op, a, b).to_bits())
             }));
         }
-        // `native:number`: always compiled to its primitive.
-        for _ in 0..tsl_driver::NUMBER_PRIM_HOSTS {
+        // `native:number`, `native:string`, `native:console`: always
+        // compiled to their primitives.
+        for _ in 0..tsl_driver::INTRINSIC_PRIM_HOSTS {
             host_fns.push(Box::new(|_, _: &[Raw]| {
                 Err(RuntimeError::host(
                     "primitive host function called directly",

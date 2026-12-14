@@ -1,0 +1,11 @@
+console.log: 4.5 null undefined 1,2 10 true
+console.log: Hi 😀 true
+console.log: ab
+console.log: a\nwb\t2 plain
+console.log: x 1 5n -12345678901234567890n 10000000n Symbol(q) { a: [ 1n ] } undefined null
+console.log: 
+console.log: info
+console.log: via value 3
+console.log: 1
+console.log: 2
+console.log: bigint symbol bigint [ 7n, Symbol(k), -3n ]

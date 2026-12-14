@@ -2543,6 +2543,21 @@ fn typeof_tag(
         {
             "function"
         }
+        // The prelude's classes for the `bigint` and `symbol` primitives.
+        ValueKind::Object(t)
+            if t >= first_class
+                && ((t - first_class) as usize) < prog.classes.len()
+                && matches!(
+                    prog.classes[(t - first_class) as usize].name.as_str(),
+                    "__bigint" | "__symbol"
+                ) =>
+        {
+            if prog.classes[(t - first_class) as usize].name == "__bigint" {
+                "bigint"
+            } else {
+                "symbol"
+            }
+        }
         ValueKind::Null | ValueKind::Array | ValueKind::Object(_) => "object",
     }
 }

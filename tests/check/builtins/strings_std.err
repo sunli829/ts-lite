@@ -30,8 +30,8 @@ error[TSL2010]: type `number` has no method `toPrecision`
 5 | const e = (1).toPrecision(2);
   |               ^^^^^^^^^^^
 
-error[TSL2010]: `console` has no function `nope`
- --> strings_std.ts:6:9
+error[TSL2003]: cannot find function `console.nope` in this scope
+ --> strings_std.ts:6:1
   |
 6 | console.nope("x");
-  |         ^^^^
+  | ^^^^^^^^^^^^

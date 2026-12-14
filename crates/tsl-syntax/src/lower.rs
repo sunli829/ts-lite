@@ -3356,85 +3356,65 @@ impl Lowerer {
                 ExprKind::Template { quasis, exprs }
             }
             // ``tag<T>`a${x}b` `` calls `tag<T>(new
-            // TemplateStringsArray(cooked, raw), x)`; ``String.raw`...` `` is
-            // the template of the raw strings.
+            // TemplateStringsArray(cooked, raw), x)`.
             o::Expression::TaggedTemplateExpression(t) => {
                 let type_args = self.type_args(t.type_arguments.as_deref())?;
                 let mut exprs = Vec::new();
                 for x in &t.quasi.expressions {
                     exprs.push(self.expr(x)?);
                 }
-                let string_raw = matches!(&t.tag, o::Expression::StaticMemberExpression(m)
-                    if m.property.name.as_str() == "raw"
-                        && matches!(&m.object, o::Expression::Identifier(i) if i.name.as_str() == "String"));
-                if string_raw {
-                    let quasis = t
-                        .quasi
-                        .quasis
-                        .iter()
-                        .map(|q| {
-                            q.value
-                                .raw
-                                .as_str()
-                                .replace("\r\n", "\n")
-                                .replace('\r', "\n")
-                        })
-                        .collect();
-                    ExprKind::Template { quasis, exprs }
-                } else {
-                    let mut cooked = Vec::new();
-                    let mut raw = Vec::new();
-                    for q in &t.quasi.quasis {
-                        let r = q
-                            .value
-                            .raw
-                            .as_str()
-                            .replace("\r\n", "\n")
-                            .replace('\r', "\n");
-                        let c = q
-                            .value
-                            .cooked
-                            .and_then(|c| c.as_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| r.clone());
-                        cooked.push(Expr {
-                            kind: ExprKind::Str(c),
-                            span: self.span(q.span),
-                        });
-                        raw.push(Expr {
-                            kind: ExprKind::Str(r),
-                            span: self.span(q.span),
-                        });
-                    }
-                    let qspan = self.span(t.quasi.span);
-                    let tsa = Expr {
-                        kind: ExprKind::New {
-                            class: Ident {
-                                name: "TemplateStringsArray".into(),
+                let mut cooked = Vec::new();
+                let mut raw = Vec::new();
+                for q in &t.quasi.quasis {
+                    let r = q
+                        .value
+                        .raw
+                        .as_str()
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
+                    let c = q
+                        .value
+                        .cooked
+                        .and_then(|c| c.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| r.clone());
+                    cooked.push(Expr {
+                        kind: ExprKind::Str(c),
+                        span: self.span(q.span),
+                    });
+                    raw.push(Expr {
+                        kind: ExprKind::Str(r),
+                        span: self.span(q.span),
+                    });
+                }
+                let qspan = self.span(t.quasi.span);
+                let tsa = Expr {
+                    kind: ExprKind::New {
+                        class: Ident {
+                            name: "TemplateStringsArray".into(),
+                            span: qspan,
+                        },
+                        type_args: Vec::new(),
+                        args: vec![
+                            Expr {
+                                kind: ExprKind::Array(cooked),
                                 span: qspan,
                             },
-                            type_args: Vec::new(),
-                            args: vec![
-                                Expr {
-                                    kind: ExprKind::Array(cooked),
-                                    span: qspan,
-                                },
-                                Expr {
-                                    kind: ExprKind::Array(raw),
-                                    span: qspan,
-                                },
-                            ],
-                        },
-                        span: qspan,
-                    };
-                    let mut args = vec![tsa];
-                    args.extend(exprs);
-                    ExprKind::Call {
-                        optional: false,
-                        callee: self.boxed(&t.tag)?,
-                        type_args,
-                        args,
-                    }
+                            Expr {
+                                kind: ExprKind::Array(raw),
+                                span: qspan,
+                            },
+                        ],
+                    },
+                    span: qspan,
+                };
+                let mut args = vec![tsa];
+                args.extend(exprs);
+                ExprKind::Call {
+                    optional: false,
+                    callee: self.boxed(&t.tag)?,
+                    type_args,
+                    args,
                 }
             }
             o::Expression::Identifier(id) => {

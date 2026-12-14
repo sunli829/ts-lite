@@ -46,8 +46,6 @@ fn is_global_name(name: &str) -> bool {
         "undefined"
             | "NaN"
             | "Infinity"
-            | "String"
-            | "console"
             | "JSON"
             | "Object"
             | "Array"

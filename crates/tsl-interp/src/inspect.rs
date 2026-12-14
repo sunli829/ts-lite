@@ -183,6 +183,39 @@ impl<'a> Inspector<'a> {
         out
     }
 
+    /// A `bigint` (an instance of the prelude's `__bigint`: a sign and
+    /// base-10^7 digits, least significant first) as `-123n`.
+    unsafe fn bigint_text(&self, raw: Raw, class: &tsl_bytecode::Class) -> String {
+        let text = |v: Val| match v {
+            Val::Prim(k, r) => prim(k, r),
+            Val::Ref(_) => String::new(),
+        };
+        // SAFETY: as for `class_fields`.
+        let (sign, digits) = unsafe {
+            let sign = self.field_named(raw, class, "sign").map(text);
+            let digits = match self.field_named(raw, class, "digits") {
+                Some(Val::Ref(d)) if d != 0 => self.array_items(d),
+                _ => Vec::new(),
+            };
+            (sign, digits)
+        };
+        let mut out = String::new();
+        if sign.as_deref() == Some("-1") {
+            out.push('-');
+        }
+        let mut it = digits.into_iter().rev().map(text);
+        match it.next() {
+            Some(top) => out.push_str(&top),
+            None => out.push('0'),
+        }
+        for d in it {
+            out.push_str(&"0".repeat(7usize.saturating_sub(d.len())));
+            out.push_str(&d);
+        }
+        out.push('n');
+        out
+    }
+
     unsafe fn field_named(&self, raw: Raw, class: &tsl_bytecode::Class, name: &str) -> Option<Val> {
         // SAFETY: as for `class_fields`.
         unsafe { self.class_fields(raw, class) }
@@ -307,6 +340,20 @@ impl<'a> Inspector<'a> {
                         let name = display_name(&class.name);
                         if self.is_error(class) {
                             return self.error_text(raw, class);
+                        }
+                        // The prelude's classes for the `bigint` and
+                        // `symbol` primitives: `5n`, `Symbol(k)`.
+                        if class.name == "__bigint" {
+                            return self.bigint_text(raw, class);
+                        }
+                        if class.name == "__symbol" {
+                            let desc = match self.field_named(raw, class, "description") {
+                                Some(Val::Ref(r)) if self.heap.kind_of(r) == ValueKind::Str => {
+                                    str_ref(r).into_owned()
+                                }
+                                _ => String::new(),
+                            };
+                            return format!("Symbol({desc})");
                         }
                         if class.name == "RegExp" {
                             let text = |v: Option<Val>| match v {
