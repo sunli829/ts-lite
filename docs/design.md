@@ -1649,7 +1649,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 1 | 补测试：已支持但未覆盖的特性（二进制 / 八进制字面量与数字分隔符、`**=`、hashbang、`unique symbol` 键、模板字面量类型、`this is T`、`<T>x`、交叉类型、映射类型修饰符）及其诊断 | 已完成 |
 | 2a-1 | 用户的顶层声明可遮蔽前导库的同名全局（`class Map`、`function isNaN`、`const Math`）：被遮蔽的前导库绑定移到 `#prelude.<名字>`，前导库代码以 `#prelude` 为查找命名空间且看不到用户声明，编译器内部对前导库的引用一律经 `prelude_get` | 已完成 |
 | 2a-2 | 声明合并：namespace 与同名函数 / 类 / 枚举（含跨模块导入）；命名空间须在函数或类之后（TS2434），成员不得与静态成员、枚举成员同名（TS2300） | 已完成 |
-| 2a-3 | 原语绑定：`HostSig` 增加可选的 `prim` 标记，声明该原生函数等价于后端的某个原语（`Inst::Math` / `Inst::Intrinsic`），MIR 降低时直接展开为该指令而非宿主调用；标记写在原生注册处，编译器不看 API 名字 | 计划中 |
+| 2a-3 | 原语绑定：`HostSig` 增加可选的 `prim` 标记，声明该原生函数等价于后端的某个原语（`Inst::Math` / `Inst::Intrinsic`），MIR 降低时直接展开为该指令而非宿主调用；标记写在原生注册处，编译器不看 API 名字 前导库以导入者名 `<prelude>`（`PRELUDE_IMPORTER`）导入私有 `native:*` 模块，导入的名字限定为 `#prelude.<名字>`，用户代码不可见 | 已完成 |
 | 2a-4 | 迁移 `Math`、`Number`、`String()` / `Boolean()`、`console`、`performance.now` 与全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat` 到前导库（见 11.12），删除检查器中对应的分支 | 计划中 |
 | 2b | 在前导库中为内建类型（`string`、`T[]`）直接声明方法，去掉数组方法的改写 | 计划中 |
 | 2c | 通用类型能力：字面量类型真正检查、约束含元组时推断元组（`T extends readonly unknown[] \| []`）、同态映射类型保持元组 / 数组、元组的变量下标读取、`Awaited`、类型反射（8.4）；迁移 `Object.*`、`JSON`、`Promise` 组合子 | 计划中 |
