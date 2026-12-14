@@ -1631,7 +1631,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | ~~`Math.f(...)` 在检查器中直接变成 HIR `Math` 节点~~ | **已完成（2a-4）**：前导库 `prelude/math.ts` 的 `namespace Math`，函数包装私有 `native:math` 的原语（`Prim::Math`）。剩余的临时特例：直接调用 `Math.min` / `max` / `hypot` 时检查器按前导库函数的身份（不按名字）展开为两操作数原语链（`variadic_math`），待剩余参数调用点特化后删除 |
 | 前导库内部的 `__jsonParse` / `__hash` / `__dateNow` / `__regex*` / `__weakRef*` 等按名字映射到 `Intrinsic`（`IntrinsicFn::from_name`） | 改为 `native:*` 私有模块的原语绑定；按参数类型分派的（如 `__hash`）需先有重载声明 |
 | 字符串方法（`charAt`、`indexOf`、`slice`、`split`、`replace` 等约 25 个）在检查器中按方法名映射到 `Intrinsic`，类型写在编译器里 | 前导库为 `string` 声明方法，绑定到运行时原语 |
-| `Number.isNaN` / `isFinite` / `isInteger` 等、`String` 静态方法、`console.log` 等按名字处理 | 前导库声明 + 原语绑定 |
+| `Number.isNaN` / `isFinite` / `isInteger` 等、`String` 静态方法、`console.log` 等按名字处理 | 前导库声明 + 原语绑定。**`Number`、`Boolean`、全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat`、`performance.now` 已完成（2a-4c）**；`String()` 与 `String.fromCharCode` / `fromCodePoint`（变长参数，待剩余参数调用点特化）、`console` 待迁移 |
 | `Object.assign` / `is` / `hasOwn` / `fromEntries` / `values` / `entries`、`Array.from` / `of` / `isArray` 等按名字特殊处理，部分按参数类型生成专门代码 | 前导库声明；需要按类型生成代码的，补通用的类型能力（重载、映射类型、`keyof` 键访问等）或改为运行时按 GC 元数据处理 |
 | `JSON.parse<T>` / `JSON.stringify` 由编译器按目标类型生成代码 | 基于类型反射（8.4，`reflect` 模块）在前导库中用 TS 实现 |
 | `Promise.all` 等为数组字面量参数单独推断元组类型 | 补通用的可变元组类型推断，前导库按 TS 的声明写签名 |
@@ -1654,6 +1654,8 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 2a-4 | 迁移 `Math`、`Number`、`String()` / `Boolean()`、`console`、`performance.now` 与全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat` 到前导库（见 11.12），删除检查器中对应的分支 | 计划中 |
 | 2a-4a | `Math` 迁移完成（见 11.12）；顺带修复：前导库命名空间算前导库代码、命名空间函数作回调时按少参数适配、带剩余参数的函数作值保留剩余参数。基准：JIT / 解释器下 `sqrt`、`floor`、`sin`、`pow`、`max` 等耗时不变；空程序编译约多 0.5 ms | 已完成 |
 | 2a-4b | 命名空间作为值（`const m = N`、`const m = Math`）：每次用到时生成由导出的函数、变量、类与嵌套命名空间组成的对象，传给期望对象类型时只含该类型的成员；只含类型的命名空间报错（TS2708） | 已完成 |
+| 2a-4c | `Number`（`Number(x)` 即 `f64(x)`，与命名空间合并）、`Boolean`、全局数值函数、`performance.now` 迁入前导库 `number.ts`（`native:number` 原语）。所需通用改进：`typeof` 收窄到无成员时为 `never`、运算符接受 `never` 操作数、常量字符串相等与常量左操作数的 `&&` / `\|\|` 在检查时折叠、泛型函数作回调时按少参数适配。JIT 耗时不变；解释器在这类小调用上慢 10–25%（内联留下的复制，待 MIR 复制传播） | 已完成 |
+| — | MIR 复制传播：消除内联后参数 / 返回值的 `Copy`（通用优化，解释器受益） | 计划中 |
 | 2b | 在前导库中为内建类型（`string`、`T[]`）直接声明方法，去掉数组方法的改写 | 计划中 |
 | 2c | 通用类型能力：字面量类型真正检查、约束含元组时推断元组（`T extends readonly unknown[] \| []`）、同态映射类型保持元组 / 数组、元组的变量下标读取、`Awaited`、类型反射（8.4）；迁移 `Object.*`、`JSON`、`Promise` 组合子 | 计划中 |
 | — | 编译期特性（穿插在 2a～2c 之间）：声明合并（interface / enum / namespace 与函数或类）、`ReadonlyArray<T>`、async 生成器返回类型推断、`#x in obj`、嵌套解构默认值、只读属性检查（见下）、`let` 声明的 `unique symbol` 报错 | 计划中 |
