@@ -170,6 +170,14 @@ impl Vm {
                 Ok(tsl_hir::eval_math(op, a, b).to_bits())
             }));
         }
+        // `native:number`: always compiled to its primitive.
+        for _ in 0..tsl_driver::NUMBER_PRIM_HOSTS {
+            host_fns.push(Box::new(|_, _: &[Raw]| {
+                Err(RuntimeError::host(
+                    "primitive host function called directly",
+                ))
+            }));
+        }
         debug_assert_eq!(host_sigs.len(), host_fns.len());
         let host_docs = vec![(Vec::new(), None); host_sigs.len()];
         let mut data = HostData::new();

@@ -547,8 +547,16 @@ impl Checker<'_> {
             } => match self.ns_path_merged(ctx, object).filter(|(ns, merged)| {
                 // `f.x` on a merged function / class / enum is a namespace
                 // member only if the namespace has `x` (else e.g. a static
-                // member or an enum member).
-                !*merged || self.resolve_export(ns, &property.name).is_some()
+                // member or an enum member); on a function, any `x` but the
+                // function object's own properties (reported as missing
+                // from the namespace).
+                !*merged
+                    || self.resolve_export(ns, &property.name).is_some()
+                    || (matches!(self.module_get(ns), Some(Binding::Func(_)))
+                        && !matches!(
+                            property.name.as_str(),
+                            "name" | "length" | "call" | "apply" | "bind" | "toString"
+                        ))
             }) {
                 Some((ns, _)) => ast::ExprKind::Ident(ast::Ident {
                     name: format!("{ns}.{}", property.name),

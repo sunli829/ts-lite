@@ -86,15 +86,7 @@ impl Checker<'_> {
         self.apply_facts(ctx, if and { &t } else { &f });
         let rhs = self.check_cond(ctx, r);
         ctx.narrow = saved;
-        mk(
-            ExprKind::Logical {
-                and,
-                lhs: Box::new(lhs),
-                rhs: Box::new(rhs),
-            },
-            Ty::Bool,
-            span,
-        )
+        logical_bool(and, lhs, rhs, span)
     }
 
     /// `a && b` / `a || b` as a value: one of the operands, as in
@@ -125,15 +117,7 @@ impl Checker<'_> {
             return error_expr(span);
         }
         if lhs.ty == Ty::Bool && rhs.ty == Ty::Bool {
-            return mk(
-                ExprKind::Logical {
-                    and,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-                Ty::Bool,
-                span,
-            );
+            return logical_bool(and, lhs, rhs, span);
         }
         // The left operand's type when it is the result.
         let kept = if and {
@@ -646,7 +630,9 @@ impl Checker<'_> {
                 // from the expected function type.
                 if let Some(Binding::Func(f)) = self.resolve_name(ctx, &id.name) {
                     if !self.funcs[f.0 as usize].type_params.is_empty() {
-                        return self.generic_value(f, &[], expected, span);
+                        // (adapted when it has fewer parameters, as below)
+                        let x = self.generic_value(f, &[], expected, span);
+                        return self.fewer_params(ctx, id, x, expected);
                     }
                 }
                 if let Some(Binding::Namespace(i)) = self.resolve_name(ctx, &id.name) {
@@ -2018,6 +2004,35 @@ impl Checker<'_> {
             return error_expr(span);
         }
         let (l, r) = self.check_pair(ctx, lhs, rhs, expected);
+        // Equality of two compile-time constant strings (also `typeof x ===
+        // "number"` with `x` of a static type): decided now.
+        if op.is_equality() {
+            if let (Some(a), Some(b)) = (const_str(&l), const_str(&r)) {
+                let result = (a == b) == (op == ast::BinaryOp::Eq);
+                let mut stmts = side_effects(l);
+                stmts.extend(side_effects(r));
+                return seq_const(stmts, hir::Const::Bool(result), Ty::Bool, span);
+            }
+        }
+        // An operand of type `never` (unreachable code, e.g. a value
+        // narrowed away): any operator applies, as in TypeScript.
+        if l.ty == Ty::Never || r.ty == Ty::Never {
+            let (value, ty) = if op.is_comparison() || op.is_equality() {
+                (hir::Const::Bool(false), Ty::Bool)
+            } else if op == ast::BinaryOp::Add && (l.ty == Ty::Str || r.ty == Ty::Str) {
+                (hir::Const::Str(String::new()), Ty::Str)
+            } else {
+                (hir::Const::F64(0.0), Ty::F64)
+            };
+            return mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(l), hir::Stmt::Expr(r)],
+                    value: Box::new(mk(ExprKind::Const(value), ty, span)),
+                },
+                ty,
+                span,
+            );
+        }
         if loose && l.ty.is_nullable() && r.ty.is_nullable() {
             return self.loose_eq(ctx, l, r, op == ast::BinaryOp::Eq, span);
         }
@@ -4010,22 +4025,13 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        if matches!(name.name.as_str(), "parseInt" | "parseFloat") {
-            return self.parse_number(ctx, &name.name, args, span);
-        }
-        // `isNaN(x)` / `isFinite(x)` on a `number`.
-        if let ("isNaN" | "isFinite", [arg]) = (name.name.as_str(), args) {
-            let x = self.check_expr_coerce(ctx, arg, Ty::F64);
-            return self.number_test(ctx, &name.name, x, span);
-        }
         let target = match name.name.as_str() {
             "i32" => Ty::I32,
             "i64" => Ty::I64,
             "u8" => Ty::U8,
             "f32" => Ty::F32,
-            "f64" | "Number" => Ty::F64,
+            "f64" => Ty::F64,
             "String" => Ty::Str,
-            "Boolean" => Ty::Bool,
             _ => {
                 self.error(
                     codes::UNRESOLVED_NAME,
@@ -4103,6 +4109,87 @@ impl Checker<'_> {
                 error_expr(span)
             }
         }
+    }
+}
+
+/// The value of `e` when it is a constant string (possibly after side
+/// effects: `typeof x` of a static type is `Seq { x; "tag" }`).
+fn const_str(e: &hir::Expr) -> Option<&str> {
+    match &e.kind {
+        ExprKind::Const(hir::Const::Str(s)) => Some(s),
+        ExprKind::Seq { value, .. } => const_str(value),
+        _ => None,
+    }
+}
+
+/// The statements that evaluate `e` for its side effects only (none for
+/// constants and variable reads).
+fn side_effects(e: hir::Expr) -> Vec<hir::Stmt> {
+    match e.kind {
+        ExprKind::Const(_) | ExprKind::Load(hir::Place::Local(_)) => Vec::new(),
+        ExprKind::Seq { mut stmts, value } => {
+            stmts.extend(side_effects(*value));
+            stmts
+        }
+        _ => vec![hir::Stmt::Expr(e)],
+    }
+}
+
+/// `stmts` then the constant `value`.
+fn seq_const(stmts: Vec<hir::Stmt>, value: hir::Const, ty: Ty, span: Span) -> hir::Expr {
+    let c = mk(ExprKind::Const(value), ty, span);
+    if stmts.is_empty() {
+        return c;
+    }
+    mk(
+        ExprKind::Seq {
+            stmts,
+            value: Box::new(c),
+        },
+        ty,
+        span,
+    )
+}
+
+/// The boolean constant `e` evaluates to (after side effects), if any.
+fn const_bool(e: &hir::Expr) -> Option<bool> {
+    match &e.kind {
+        ExprKind::Const(hir::Const::Bool(b)) => Some(*b),
+        ExprKind::Seq { value, .. } => const_bool(value),
+        _ => None,
+    }
+}
+
+/// `lhs && rhs` / `lhs || rhs` on booleans; decided now when `lhs` is a
+/// constant (`true && x` is `x`, `false && x` is `false`).
+fn logical_bool(and: bool, lhs: hir::Expr, rhs: hir::Expr, span: Span) -> hir::Expr {
+    match const_bool(&lhs) {
+        Some(b) if b == and => {
+            let stmts = side_effects(lhs);
+            if stmts.is_empty() {
+                rhs
+            } else {
+                let ty = rhs.ty;
+                mk(
+                    ExprKind::Seq {
+                        stmts,
+                        value: Box::new(rhs),
+                    },
+                    ty,
+                    span,
+                )
+            }
+        }
+        Some(b) => seq_const(side_effects(lhs), hir::Const::Bool(b), Ty::Bool, span),
+        None => mk(
+            ExprKind::Logical {
+                and,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            },
+            Ty::Bool,
+            span,
+        ),
     }
 }
 

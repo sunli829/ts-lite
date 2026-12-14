@@ -897,7 +897,10 @@ impl Checker<'_> {
             .filter(|m| self.typeof_tag_of(*m) == tag)
             .collect();
         if matched.is_empty() {
-            return (Vec::new(), Vec::new());
+            // No member has this tag: the value is `never` there (as in
+            // TypeScript; e.g. `typeof x === "number"` in an instance of a
+            // generic function with `x: string`).
+            return (vec![(key, Ty::Never)], Vec::new());
         }
         let t = Ty::union(matched.clone());
         let f = ty.without(t);

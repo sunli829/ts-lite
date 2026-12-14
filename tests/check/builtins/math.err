@@ -22,8 +22,8 @@ error[TSL2001]: expected `string`, found `number`
 4 | const d: string = Math.floor(1.5);
   |                   ^^^^^^^^^^^^^^^
 
-error[TSL2010]: `Number` has no function `parse`
- --> math.ts:5:18
+error[TSL2003]: cannot find function `Number.parse` in this scope
+ --> math.ts:5:11
   |
 5 | const e = Number.parse(1);
-  |                  ^^^^^
+  |           ^^^^^^^^^^^^

@@ -28,6 +28,7 @@ const CORE_PRELUDES: &[(&str, &str)] = &[
     ("<prelude:errors>", include_str!("../prelude/errors.ts")),
     ("<prelude:core>", include_str!("../prelude/core.ts")),
     ("<prelude:math>", include_str!("../prelude/math.ts")),
+    ("<prelude:number>", include_str!("../prelude/number.ts")),
     ("<prelude:promise>", include_str!("../prelude/promise.ts")),
     (
         "<prelude:generator>",
@@ -475,8 +476,33 @@ pub fn builtin_hosts() -> Vec<HostSig> {
             prim: Some(tsl_hir::Prim::Math(op)),
         }
     }));
+    // `native:number`: `parseInt`, `parseFloat` and `performance.now`,
+    // private to the prelude (`prelude/number.ts`).
+    let number = |name: &str, params: Vec<Ty>, op: tsl_hir::Intrinsic| HostSig {
+        module: Some("native:number".into()),
+        kind: tsl_hir::HostKind::Function,
+        name: name.into(),
+        params,
+        ret: Ty::F64,
+        allowed_importers: Some(vec![tsl_types::PRELUDE_IMPORTER.into()]),
+        prim: Some(tsl_hir::Prim::Intrinsic(op)),
+    };
+    hosts.extend([
+        number(
+            "parseInt",
+            vec![Ty::Str, Ty::F64],
+            tsl_hir::Intrinsic::ParseInt,
+        ),
+        number("parseFloat", vec![Ty::Str], tsl_hir::Intrinsic::ParseFloat),
+        number("now", Vec::new(), tsl_hir::Intrinsic::PerfNow),
+    ]);
     hosts
 }
+
+/// The number of built-in host functions bound to primitives at the end
+/// of [`builtin_hosts`] after the `native:math` ones (the VM never calls
+/// them: every call compiles to the primitive).
+pub const NUMBER_PRIM_HOSTS: usize = 3;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).

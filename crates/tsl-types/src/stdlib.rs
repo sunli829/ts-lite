@@ -33,10 +33,8 @@ impl Checker<'_> {
             return None;
         };
         let name = id.name.as_str();
-        (matches!(
-            name,
-            "Number" | "String" | "console" | "Object" | "performance" | "Array"
-        ) && self.lookup(ctx, name).is_none())
+        (matches!(name, "String" | "console" | "Object" | "Array")
+            && self.lookup(ctx, name).is_none())
         .then_some(name)
     }
 
@@ -134,28 +132,15 @@ impl Checker<'_> {
             }
         }
         let obj = self.builtin_object(ctx, object)?;
-        let value = match (obj, property.name.as_str()) {
-            ("Number", "MAX_SAFE_INTEGER") => 9007199254740991.0,
-            ("Number", "MIN_SAFE_INTEGER") => -9007199254740991.0,
-            ("Number", "EPSILON") => f64::EPSILON,
-            ("Number", "MAX_VALUE") => f64::MAX,
-            ("Number", "MIN_VALUE") => 5e-324,
-            ("Number", "POSITIVE_INFINITY") => f64::INFINITY,
-            ("Number", "NEGATIVE_INFINITY") => f64::NEG_INFINITY,
-            ("Number", "NaN") => f64::NAN,
-            _ => {
-                self.error(
-                    codes::NO_PROPERTY,
-                    format!("`{obj}` has no property `{}`", property.name),
-                    property.span,
-                );
-                return Some(error_expr(span));
-            }
-        };
-        Some(num(value, span))
+        self.error(
+            codes::NO_PROPERTY,
+            format!("`{obj}` has no property `{}`", property.name),
+            property.span,
+        );
+        Some(error_expr(span))
     }
 
-    /// `Math.f(args)`, `Number.isInteger(x)`, ...
+    /// `String.fromCharCode(x)`, `console.log(x)`, `Object.keys(o)`, ...
     pub(crate) fn std_call(
         &mut self,
         ctx: &mut FnCtx,
@@ -215,18 +200,11 @@ impl Checker<'_> {
         let obj = self.builtin_object(ctx, object)?;
         let name = property.name.as_str();
         match obj {
-            "Number" if matches!(name, "parseInt" | "parseFloat") => {
-                return Some(self.parse_number(ctx, name, args, span));
-            }
-            "Number" => return Some(self.number_call(ctx, name, property, args, span)),
             "String" => return Some(self.string_static(ctx, name, property, args, span)),
             "console" => return Some(self.console(ctx, name, property, args, span)),
             "Object" => return Some(self.object_static(ctx, name, property, args, span)),
             "Array" => {
                 return Some(self.array_static(ctx, name, property, type_args, args, span));
-            }
-            "performance" if name == "now" && args.is_empty() => {
-                return Some(self.intrinsic(Intrinsic::PerfNow, Vec::new(), Ty::F64, span));
             }
             _ => {}
         }
@@ -310,127 +288,6 @@ impl Checker<'_> {
                 span,
             )
         })
-    }
-
-    fn number_call(
-        &mut self,
-        ctx: &mut FnCtx,
-        name: &str,
-        property: &ast::Ident,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        let [arg] = args else {
-            self.error(
-                codes::ARG_COUNT,
-                format!("`Number.{name}` takes 1 argument"),
-                span,
-            );
-            return error_expr(span);
-        };
-        let x = self.check_expr_coerce(ctx, arg, Ty::F64);
-        match name {
-            "isNaN" | "isFinite" | "isInteger" | "isSafeInteger" => {
-                self.number_test(ctx, name, x, span)
-            }
-            _ => {
-                self.error(
-                    codes::NO_PROPERTY,
-                    format!("`Number` has no function `{name}`"),
-                    property.span,
-                );
-                error_expr(span)
-            }
-        }
-    }
-
-    /// `isNaN(x)`, `isFinite(x)`, `Number.isInteger(x)`, ... on a `number`:
-    /// written with comparisons on a temporary.
-    pub(crate) fn number_test(
-        &mut self,
-        ctx: &mut FnCtx,
-        name: &str,
-        x: hir::Expr,
-        span: Span,
-    ) -> hir::Expr {
-        let local = ctx.add_local("#num", x.ty);
-        let load = || mk(ExprKind::Load(hir::Place::Local(local)), Ty::F64, span);
-        let cmp = |op, a: hir::Expr, b: hir::Expr| {
-            mk(
-                ExprKind::Compare {
-                    op,
-                    lhs: Box::new(a),
-                    rhs: Box::new(b),
-                },
-                Ty::Bool,
-                span,
-            )
-        };
-        let sub = |a: hir::Expr, b: hir::Expr| {
-            mk(
-                ExprKind::Binary {
-                    op: hir::BinOp::Sub,
-                    lhs: Box::new(a),
-                    rhs: Box::new(b),
-                },
-                Ty::F64,
-                span,
-            )
-        };
-        // x - x is 0 exactly for finite x.
-        let finite = cmp(hir::CmpOp::Eq, sub(load(), load()), num(0.0, span));
-        let and = |a: hir::Expr, b: hir::Expr| {
-            mk(
-                ExprKind::Logical {
-                    and: true,
-                    lhs: Box::new(a),
-                    rhs: Box::new(b),
-                },
-                Ty::Bool,
-                span,
-            )
-        };
-        let integer = || {
-            cmp(
-                hir::CmpOp::Eq,
-                mk(
-                    ExprKind::Math {
-                        op: MathOp::Trunc,
-                        args: vec![load()],
-                    },
-                    Ty::F64,
-                    span,
-                ),
-                load(),
-            )
-        };
-        let test = match name {
-            "isNaN" => cmp(hir::CmpOp::Ne, load(), load()),
-            "isFinite" => finite,
-            "isInteger" => and(finite, integer()),
-            _ => {
-                let abs = mk(
-                    ExprKind::Math {
-                        op: MathOp::Abs,
-                        args: vec![load()],
-                    },
-                    Ty::F64,
-                    span,
-                );
-                and(
-                    and(finite, integer()),
-                    cmp(hir::CmpOp::Le, abs, num(9007199254740991.0, span)),
-                )
-            }
-        };
-        mk(
-            ExprKind::Seq {
-                stmts: vec![hir::Stmt::Let { local, init: x }],
-                value: Box::new(test),
-            },
-            Ty::Bool,
-            span,
-        )
     }
 
     pub(crate) fn intrinsic(
@@ -674,33 +531,6 @@ impl Checker<'_> {
             ));
         }
         Ok(e)
-    }
-
-    /// `parseInt(s, radix?)` / `parseFloat(s)`.
-    pub(crate) fn parse_number(
-        &mut self,
-        ctx: &mut FnCtx,
-        name: &str,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        let (op, params): (Intrinsic, &[Ty]) = if name == "parseInt" {
-            (Intrinsic::ParseInt, &[Ty::Str, Ty::F64])
-        } else {
-            (Intrinsic::ParseFloat, &[Ty::Str])
-        };
-        // The argument is converted to a string, as in JavaScript.
-        let Some(first) = args.first() else {
-            self.error(codes::ARG_COUNT, format!("`{name}` takes a string"), span);
-            return error_expr(span);
-        };
-        let x = self.check_expr(ctx, first, None);
-        let x = self.stringify(ctx, x);
-        let Some(mut rest) = self.builtin_args(ctx, name, &params[1..], 0, &args[1..], span) else {
-            return error_expr(span);
-        };
-        rest.insert(0, x);
-        self.intrinsic(op, rest, Ty::F64, span)
     }
 
     /// `String.fromCharCode(...)`, `String.fromCodePoint(...)`.
