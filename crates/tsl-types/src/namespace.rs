@@ -6,6 +6,7 @@
 //! member access whose object names a namespace (`N.x`, `A.B.f(...)`) is
 //! rewritten into the qualified name before checking.
 
+use tsl_diagnostics::codes;
 use tsl_syntax::ast;
 
 use crate::{Binding, Checker, FnCtx, FuncId, FuncSource};
@@ -79,7 +80,11 @@ impl Checker<'_> {
             }
             // Resolve through namespace aliases (`M.Type`, `B.sub.Type`,
             // `new M.Vec()`, or host module namespace `fs.Stats`).
-            match self.module_get(head) {
+            let head_ns = self.module_get(head).and_then(|b| match b {
+                Binding::Namespace(i) => Some(Binding::Namespace(i)),
+                b => self.merged_ns(b).map(Binding::Namespace),
+            });
+            match head_ns.or_else(|| self.module_get(head)) {
                 Some(Binding::Namespace(i)) => {
                     let mut cur = self.module.namespaces[i].clone();
                     let mut parts = tail.split('.').peekable();
@@ -214,13 +219,150 @@ impl Checker<'_> {
         }
     }
 
+    /// The namespace merged with function, class or enum `b`, if any.
+    pub(crate) fn merged_ns(&self, b: Binding) -> Option<usize> {
+        self.ns_merges
+            .iter()
+            .find(|(m, _)| *m == b)
+            .map(|(_, i)| *i)
+    }
+
+    /// Declaration merging: binds `name` to a function, class or enum and
+    /// the namespace of the same name together. Returns whether `binding`
+    /// was merged (and so declared).
+    pub(crate) fn merge_namespace(&mut self, name: &ast::Ident, binding: Binding) -> bool {
+        let Some(Binding::Namespace(i)) = self.module_scope.get(&name.name).copied() else {
+            return false;
+        };
+        // Only the namespace declared with this very name (not a module
+        // namespace import `import * as f from ...`).
+        if self.module.namespaces[i] != name.name
+            || !matches!(
+                binding,
+                Binding::Func(_) | Binding::Class(_) | Binding::Enum(_)
+            )
+        {
+            return false;
+        }
+        // As in TypeScript, a namespace with values must come after the
+        // function or class it is merged with (TS2434).
+        if !matches!(binding, Binding::Enum(_)) {
+            if let Some(first) = self.first_ns_value_span(&name.name) {
+                if first.file == name.span.file && first.start < name.span.start {
+                    self.error(
+                        codes::DUPLICATE,
+                        format!("a namespace merged with `{}` must come after it", name.name),
+                        first,
+                    );
+                }
+            }
+        }
+        self.module_scope.insert(name.name.clone(), binding);
+        self.ns_merges.push((binding, i));
+        // Imports and re-exports linked before the function was declared
+        // refer to the namespace alone.
+        let ns = Binding::Namespace(i);
+        for b in self
+            .module_scope
+            .values_mut()
+            .chain(self.module_exports.values_mut())
+        {
+            if *b == ns {
+                *b = binding;
+            }
+        }
+        true
+    }
+
+    /// A namespace merged with a class or enum may not declare a member
+    /// with the name of a static member / enum member (TS2300).
+    pub(crate) fn check_ns_merge_clashes(&mut self) {
+        let mut clashes = Vec::new();
+        for &(b, i) in &self.ns_merges {
+            let ns = &self.module.namespaces[i];
+            let names: Vec<ast::Ident> = match b {
+                Binding::Class(c) => {
+                    let d = self.class_decl(c);
+                    d.fields
+                        .iter()
+                        .filter(|f| f.is_static)
+                        .map(|f| f.name.clone())
+                        .chain(
+                            d.methods
+                                .iter()
+                                .filter(|m| m.is_static)
+                                .map(|m| m.name.clone()),
+                        )
+                        .collect()
+                }
+                Binding::Enum(e) => {
+                    let name = &self.enums[e].name;
+                    let module = self.module;
+                    module
+                        .items
+                        .iter()
+                        .find_map(|item| match item {
+                            ast::Item::Enum(d) if d.name.name == *name => {
+                                Some(d.members.iter().map(|(m, _)| m.clone()).collect())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            for m in names {
+                if self.module_scope.contains_key(&format!("{ns}.{}", m.name)) {
+                    clashes.push(m);
+                }
+            }
+        }
+        for m in clashes {
+            self.error(
+                codes::DUPLICATE,
+                format!("`{}` is declared more than once", m.name),
+                m.span,
+            );
+        }
+    }
+
+    /// The span of the first value declared directly in namespace `ns`.
+    fn first_ns_value_span(&self, ns: &str) -> Option<tsl_diagnostics::Span> {
+        let module = self.module;
+        module
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| match item {
+                ast::Item::Function(f) => ns_of(&f.name.name) == ns,
+                ast::Item::Class(c) => ns_of(&c.name.name) == ns,
+                ast::Item::Enum(d) => ns_of(&d.name.name) == ns,
+                ast::Item::Stmt(_) => module.stmt_ns.iter().any(|(k, n)| k == index && n == ns),
+                _ => false,
+            })
+            .filter_map(|(_, item)| item_name_span(item))
+            .min_by_key(|s| s.start)
+    }
+
+    /// The qualified name of the namespace `e` refers to, if any; `true`
+    /// when `e` names a function, class or enum merged with it.
+    fn ns_path_merged(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<(String, bool)> {
+        if let ast::ExprKind::Ident(id) = &e.kind {
+            let b = self.lookup(ctx, &id.name)?;
+            if let Some(i) = self.merged_ns(b) {
+                return Some((self.module.namespaces[i].clone(), true));
+            }
+        }
+        self.ns_path(ctx, e).map(|ns| (ns, false))
+    }
+
     /// The qualified name of the namespace `e` refers to, if any.
     fn ns_path(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<String> {
         match &e.kind {
             ast::ExprKind::Ident(id) => match self.lookup(ctx, &id.name)? {
                 Binding::Namespace(i) => Some(self.module.namespaces[i].clone()),
                 Binding::HostNamespace(i) => Some(format!("#host#{i}")),
-                _ => None,
+                b => self.merged_ns(b).map(|i| self.module.namespaces[i].clone()),
             },
             ast::ExprKind::Member {
                 object,
@@ -249,8 +391,13 @@ impl Checker<'_> {
                 object,
                 property,
                 optional,
-            } => match self.ns_path(ctx, object) {
-                Some(ns) => ast::ExprKind::Ident(ast::Ident {
+            } => match self.ns_path_merged(ctx, object).filter(|(ns, merged)| {
+                // `f.x` on a merged function / class / enum is a namespace
+                // member only if the namespace has `x` (else e.g. a static
+                // member or an enum member).
+                !*merged || self.resolve_export(ns, &property.name).is_some()
+            }) {
+                Some((ns, _)) => ast::ExprKind::Ident(ast::Ident {
                     name: format!("{ns}.{}", property.name),
                     span: e.span,
                 }),

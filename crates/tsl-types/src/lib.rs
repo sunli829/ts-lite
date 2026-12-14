@@ -247,7 +247,7 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     (c.finish(), diags)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Binding {
     Local {
         id: LocalId,
@@ -480,6 +480,10 @@ struct Checker<'a> {
     pub(crate) prelude_names: HashSet<String>,
     /// Interfaces declared by the prelude (see `namespace::PRELUDE_NS`).
     pub(crate) prelude_ifaces: HashSet<usize>,
+    /// Functions, classes and enums merged with a namespace of the same
+    /// name (`function f() {}` + `namespace f { ... }`): the namespace's
+    /// index in `Module::namespaces`.
+    pub(crate) ns_merges: Vec<(Binding, usize)>,
     init: Option<hir::Function>,
     next_label: u32,
 }
@@ -674,6 +678,7 @@ impl<'a> Checker<'a> {
             module_scope: HashMap::new(),
             prelude_names: HashSet::new(),
             prelude_ifaces: HashSet::new(),
+            ns_merges: Vec::new(),
             init: None,
             next_label: 0,
         }
@@ -1044,6 +1049,7 @@ impl<'a> Checker<'a> {
         }
         self.ns = String::new();
         self.link_modules(true);
+        self.check_ns_merge_clashes();
         for c in 0..self.classes.len() {
             self.resolve_class(c);
             let ns = self.class_ns(c);
@@ -1914,6 +1920,9 @@ impl<'a> Checker<'a> {
             self.module_scope.get(&name.name),
             Some(Binding::Host(h)) if self.hosts[h.0 as usize].module.is_none()
         );
+        if self.merge_namespace(name, binding) {
+            return;
+        }
         let new_prelude = self.in_prelude(name.span);
         let top_level = !name.name.contains('.') && !name.name.starts_with('#');
         if self.module_scope.contains_key(&name.name) && !shadows_host && top_level {
