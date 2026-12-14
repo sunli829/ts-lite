@@ -186,7 +186,19 @@ impl Checker<'_> {
 
     pub(crate) fn truthy(&mut self, e: hir::Expr) -> hir::Expr {
         match e.ty {
-            Ty::Bool | Ty::Error | Ty::Never => e,
+            Ty::Bool | Ty::Error => e,
+            // (Unreachable code: see `coerce`.)
+            Ty::Never => {
+                let span = e.span;
+                mk(
+                    ExprKind::Seq {
+                        stmts: vec![hir::Stmt::Expr(e)],
+                        value: Box::new(mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span)),
+                    },
+                    Ty::Bool,
+                    span,
+                )
+            }
             t if t.is_numeric() || t == Ty::Str || t.is_reference() => {
                 let span = e.span;
                 mk(ExprKind::Convert(Box::new(e)), Ty::Bool, span)
@@ -204,8 +216,26 @@ impl Checker<'_> {
 
     /// Applies an implicit conversion to `target`, or reports a mismatch.
     pub(crate) fn coerce(&mut self, e: hir::Expr, target: Ty) -> hir::Expr {
-        if e.ty == target || matches!(e.ty, Ty::Error | Ty::Never) || target == Ty::Error {
+        if e.ty == target || e.ty == Ty::Error || target == Ty::Error {
             return e;
+        }
+        // A value of type `never` (in unreachable code, e.g. a parameter of
+        // a generic function narrowed by `typeof` to no member) where a
+        // value of a concrete type is expected: evaluated, then a
+        // placeholder of that type.
+        if e.ty == Ty::Never {
+            if target.is_union() || target.is_dynamic() || target == Ty::Void {
+                return e;
+            }
+            let span = e.span;
+            return mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(e)],
+                    value: Box::new(crate::zero_value(target, span)),
+                },
+                target,
+                span,
+            );
         }
         // A `void` result where `undefined` is expected (e.g.
         // `Promise<void>` holds `undefined`): evaluated, then `undefined`.
@@ -1057,6 +1087,11 @@ impl Checker<'_> {
         property: &ast::Ident,
         span: Span,
     ) -> hir::Expr {
+        // Any property of `never` (unreachable code) is `never`, as in
+        // TypeScript.
+        if obj.ty == Ty::Never {
+            return obj;
+        }
         if obj.ty == Ty::Unknown {
             self.diags.push(
                 Diagnostic::error(
@@ -1898,6 +1933,67 @@ impl Checker<'_> {
         Err((a.ty, b.ty))
     }
 
+    /// `typeof x === tag`: decided from the type of `x` when it can be (no
+    /// member or every member has the tag), a type test when one member of
+    /// a union has it, otherwise a comparison of the run-time tag.
+    fn typeof_test(&mut self, ctx: &mut FnCtx, x: &ast::Expr, tag: &str, span: Span) -> hir::Expr {
+        let x = self.check_expr(ctx, x, None);
+        let constant = |x: hir::Expr, b: bool| {
+            mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(x)],
+                    value: Box::new(mk(ExprKind::Const(Const::Bool(b)), Ty::Bool, span)),
+                },
+                Ty::Bool,
+                span,
+            )
+        };
+        if x.ty.is_union() && !x.ty.is_dynamic() {
+            let members = x.ty.members();
+            let matched: Vec<Ty> = members
+                .iter()
+                .copied()
+                .filter(|&m| self.typeof_tag_of(m) == tag)
+                .collect();
+            if matched.is_empty() {
+                return constant(x, false);
+            }
+            if matched.len() == members.len() {
+                return constant(x, true);
+            }
+            let test = match matched[..] {
+                [Ty::Str] => Some(hir::TypeTest::Str),
+                [Ty::Undefined] => Some(hir::TypeTest::Undefined),
+                [m] if m.is_numeric() || m == Ty::Bool => Some(hir::TypeTest::Prim(m)),
+                _ => None,
+            };
+            if let Some(test) = test {
+                return mk(
+                    ExprKind::TypeTest {
+                        expr: Box::new(x),
+                        test,
+                    },
+                    Ty::Bool,
+                    span,
+                );
+            }
+        }
+        let tag_of = self.type_of(x, span);
+        let lit = mk(ExprKind::Const(Const::Str(tag.into())), Ty::Str, span);
+        if let Some(t) = const_str(&tag_of) {
+            return constant(tag_of.clone(), t == tag);
+        }
+        mk(
+            ExprKind::Compare {
+                op: hir::CmpOp::Eq,
+                lhs: Box::new(tag_of),
+                rhs: Box::new(lit),
+            },
+            Ty::Bool,
+            span,
+        )
+    }
+
     fn binary(
         &mut self,
         ctx: &mut FnCtx,
@@ -1920,6 +2016,38 @@ impl Checker<'_> {
             };
             if let Some((other, lit)) = literal {
                 return self.nullish_compare(ctx, other, lit, op, span);
+            }
+            let typeof_lit = match (&lhs.kind, &rhs.kind) {
+                (
+                    ast::ExprKind::Unary {
+                        op: ast::UnaryOp::TypeOf,
+                        expr,
+                    },
+                    ast::ExprKind::Str(tag),
+                )
+                | (
+                    ast::ExprKind::Str(tag),
+                    ast::ExprKind::Unary {
+                        op: ast::UnaryOp::TypeOf,
+                        expr,
+                    },
+                ) => Some((expr, tag)),
+                _ => None,
+            };
+            if let Some((x, tag)) = typeof_lit {
+                let test = self.typeof_test(ctx, x, tag, span);
+                return if op.strict() == ast::BinaryOp::Eq {
+                    test
+                } else {
+                    mk(
+                        ExprKind::Unary {
+                            op: hir::UnOp::Not,
+                            expr: Box::new(test),
+                        },
+                        Ty::Bool,
+                        span,
+                    )
+                };
             }
         }
         let loose = op != op.strict();
@@ -3565,6 +3693,22 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        // A method of `never` (unreachable code): its arguments are checked,
+        // the result is `never`.
+        if obj.ty == Ty::Never {
+            let stmts = args
+                .iter()
+                .map(|a| hir::Stmt::Expr(self.check_expr(ctx, a, None)))
+                .collect();
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(obj),
+                },
+                Ty::Never,
+                span,
+            );
+        }
         if let Some(elems) = crate::typeops::tuple_elems(obj.ty) {
             if !elems.is_empty() {
                 return self.tuple_method(ctx, obj, elems.len(), method, type_args, args, span);

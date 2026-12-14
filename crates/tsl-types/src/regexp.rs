@@ -177,7 +177,8 @@ impl Checker<'_> {
         Ok(field)
     }
 
-    /// The runtime functions the prelude calls (`None` for other names).
+    /// The match-array conversions the prelude calls (`None` for other
+    /// intrinsics).
     pub(crate) fn regex_builtin(
         &mut self,
         ctx: &mut FnCtx,
@@ -186,37 +187,7 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<hir::Expr> {
         use Intrinsic as I;
-        let (name, op, params, ret) = match which {
-            IntrinsicFn::RegexCompile => (
-                "__regexCompile",
-                I::RegexCompile,
-                vec![Ty::Str, Ty::Str],
-                Ty::F64,
-            ),
-            IntrinsicFn::RegexExec => (
-                "__regexExec",
-                I::RegexExec,
-                vec![Ty::F64, Ty::Str, Ty::F64],
-                Ty::array(Ty::F64),
-            ),
-            IntrinsicFn::RegexExecParts => (
-                "__regexExecParts",
-                I::RegexExecParts,
-                vec![Ty::F64, Ty::Str, Ty::F64, Ty::Bool, Ty::array(Ty::I32)],
-                Ty::union([Ty::array(Ty::union([Ty::Str, Ty::Undefined])), Ty::Null]),
-            ),
-            IntrinsicFn::RegexNames => (
-                "__regexNames",
-                I::RegexNames,
-                vec![Ty::F64],
-                Ty::array(Ty::Str),
-            ),
-            IntrinsicFn::RegexReplace => (
-                "__regexReplace",
-                I::RegexReplace,
-                vec![Ty::F64, Ty::Str, Ty::Str, Ty::F64],
-                Ty::Str,
-            ),
+        match which {
             IntrinsicFn::ToExecArray | IntrinsicFn::ToMatchArray => {
                 let name = if which == IntrinsicFn::ToExecArray {
                     "__toExecArray"
@@ -241,14 +212,14 @@ impl Checker<'_> {
                 let ty = Ty::match_array(which == IntrinsicFn::ToExecArray);
                 let mut value = a;
                 value.ty = ty;
-                return Some(mk(
+                Some(mk(
                     ExprKind::Seq {
                         stmts,
                         value: Box::new(value),
                     },
                     ty,
                     span,
-                ));
+                ))
             }
             IntrinsicFn::ToIndicesArray => {
                 let pair = crate::typeops::tuple_type(vec![Ty::F64, Ty::F64]);
@@ -269,20 +240,17 @@ impl Checker<'_> {
                 let ty = Ty::match_indices(entry);
                 let mut value = a;
                 value.ty = ty;
-                return Some(mk(
+                Some(mk(
                     ExprKind::Seq {
                         stmts,
                         value: Box::new(value),
                     },
                     ty,
                     span,
-                ));
+                ))
             }
-            _ => return None,
-        };
-        let n = params.len();
-        let checked = self.builtin_args(ctx, name, &params, n, args, span)?;
-        Some(self.intrinsic(op, checked, ret, span))
+            _ => None,
+        }
     }
 
     /// `s.match(p)`, `s.matchAll(p)`, `s.search(p)`, `s.replace(p, r)`,

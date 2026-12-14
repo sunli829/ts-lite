@@ -138,7 +138,14 @@ impl Checker<'_> {
         if e.ty.is_dynamic() && !to.is_dynamic() {
             return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
         }
-        if !to.is_union() && !to.is_nullish() && is_boxed_in_union(to) && e.ty.is_union() {
+        // (Narrowed to nothing: the code is unreachable, there is nothing to
+        // unbox; see `coerce` for its uses.)
+        if !to.is_union()
+            && to != Ty::Never
+            && !to.is_nullish()
+            && is_boxed_in_union(to)
+            && e.ty.is_union()
+        {
             return mk(ExprKind::UnboxValue(Box::new(e)), to, span);
         }
         let mut e = e;
@@ -914,6 +921,15 @@ impl Checker<'_> {
     pub(crate) fn typeof_tag_of(&self, t: Ty) -> &'static str {
         if self.is_ctor_type(t) {
             return "function";
+        }
+        // The prelude's classes for the `bigint` and `symbol` primitives.
+        if self.is_bigint(t) {
+            return "bigint";
+        }
+        if matches!(self.prelude_get("__symbol").as_ref(),
+            Some(Binding::Class(c)) if self.classes[*c].ty == t)
+        {
+            return "symbol";
         }
         typeof_tag(t)
     }

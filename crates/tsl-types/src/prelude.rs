@@ -42,19 +42,11 @@ impl PreludeClass {
 }
 
 /// Atomic compiler intrinsics invoked from prelude code (`__jsonParse`,
-/// `__hash`, `__dateNow`, `__regexCompile`, etc.).
+/// `__weakRefNew`, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntrinsicFn {
     JsonParse,
     JsonStringify,
-    Hash,
-    DateNow,
-    PerfNow,
-    RegexCompile,
-    RegexExec,
-    RegexExecParts,
-    RegexNames,
-    RegexReplace,
     ToExecArray,
     ToMatchArray,
     ToIndicesArray,
@@ -72,14 +64,6 @@ impl IntrinsicFn {
         match name {
             "__jsonParse" => Some(Self::JsonParse),
             "__jsonStringify" => Some(Self::JsonStringify),
-            "__hash" => Some(Self::Hash),
-            "__dateNow" => Some(Self::DateNow),
-            "__perfNow" => Some(Self::PerfNow),
-            "__regexCompile" => Some(Self::RegexCompile),
-            "__regexExec" => Some(Self::RegexExec),
-            "__regexExecParts" => Some(Self::RegexExecParts),
-            "__regexNames" => Some(Self::RegexNames),
-            "__regexReplace" => Some(Self::RegexReplace),
             "__toExecArray" => Some(Self::ToExecArray),
             "__toMatchArray" => Some(Self::ToMatchArray),
             "__toIndicesArray" => Some(Self::ToIndicesArray),
@@ -457,7 +441,7 @@ impl Checker<'_> {
     }
 
     /// Centralized dispatch for atomic compiler intrinsics (`__jsonParse`,
-    /// `__hash`, `__dateNow`, `__regex*`, etc.).
+    /// `__weakRef*`, etc.).
     pub(crate) fn dispatch_intrinsic_fn(
         &mut self,
         ctx: &mut FnCtx,
@@ -469,37 +453,6 @@ impl Checker<'_> {
         match which {
             IntrinsicFn::JsonParse => self.json_parse(ctx, type_args, args, span),
             IntrinsicFn::JsonStringify => self.json_stringify(ctx, args, span),
-            IntrinsicFn::Hash => {
-                if let [arg] = args {
-                    let x = self.check_expr(ctx, arg, None);
-                    let (op, x) = match x.ty {
-                        Ty::Str => (Intrinsic::HashStr, x),
-                        t if t.is_numeric() => (Intrinsic::HashNum, self.coerce(x, Ty::F64)),
-                        Ty::Bool => (Intrinsic::HashNum, self.coerce(x, Ty::F64)),
-                        t if t.is_union() || t.is_dynamic() => (Intrinsic::HashValue, x),
-                        _ => (Intrinsic::HashRef, x),
-                    };
-                    mk(ExprKind::Intrinsic { op, args: vec![x] }, Ty::I32, span)
-                } else {
-                    self.error(codes::ARG_COUNT, "`__hash` takes 1 argument", span);
-                    error_expr(span)
-                }
-            }
-            IntrinsicFn::DateNow | IntrinsicFn::PerfNow => {
-                let op = if which == IntrinsicFn::DateNow {
-                    Intrinsic::DateNow
-                } else {
-                    Intrinsic::PerfNow
-                };
-                mk(
-                    ExprKind::Intrinsic {
-                        op,
-                        args: Vec::new(),
-                    },
-                    Ty::F64,
-                    span,
-                )
-            }
             IntrinsicFn::ArrayReserve => {
                 let a = self.check_expr(ctx, &args[0], None);
                 let n = self.check_expr(ctx, &args[1], Some(Ty::F64));
@@ -609,16 +562,10 @@ impl Checker<'_> {
                     span,
                 )
             }
-            IntrinsicFn::RegexCompile
-            | IntrinsicFn::RegexExec
-            | IntrinsicFn::RegexExecParts
-            | IntrinsicFn::RegexNames
-            | IntrinsicFn::RegexReplace
-            | IntrinsicFn::ToExecArray
-            | IntrinsicFn::ToMatchArray
-            | IntrinsicFn::ToIndicesArray => self
-                .regex_builtin(ctx, which, args, span)
-                .unwrap_or_else(|| error_expr(span)),
+            IntrinsicFn::ToExecArray | IntrinsicFn::ToMatchArray | IntrinsicFn::ToIndicesArray => {
+                self.regex_builtin(ctx, which, args, span)
+                    .unwrap_or_else(|| error_expr(span))
+            }
         }
     }
 }

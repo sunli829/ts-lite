@@ -6,6 +6,7 @@
 //! optimization passes will introduce SSA when they need it.
 
 mod bce;
+mod cfg;
 mod copyprop;
 mod devirt;
 mod escape;
@@ -17,6 +18,7 @@ mod localize;
 mod lower;
 
 pub use bce::{eliminate_bounds_checks, eliminate_bounds_checks_dataflow};
+pub use cfg::simplify_branches;
 pub use copyprop::propagate_copies;
 pub use devirt::devirtualize_interfaces;
 pub use escape::scalar_replace_aggregates;

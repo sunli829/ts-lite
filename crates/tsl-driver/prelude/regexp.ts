@@ -27,6 +27,14 @@
  * @module
  */
 
+import {
+  compile as __regexCompile,
+  exec as __regexExec,
+  execParts as __regexExecParts,
+  names as __regexNames,
+  replace as __regexReplace,
+} from "native:regexp";
+
 /** Reusable `[matchStart, matchEnd]` out-buffer for `__regexExecParts`. */
 const __rxSpan: i32[] = [0, 0];
 

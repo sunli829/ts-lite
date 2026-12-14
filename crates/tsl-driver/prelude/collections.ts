@@ -18,6 +18,26 @@
  * @module
  */
 
+import { str as __hashStr, num as __hashNum, value as __hashValue } from "native:hash";
+
+/**
+ * The hash of a key: strings and numbers by value, other values through
+ * their runtime representation (objects by identity). The type tests fold
+ * away for a key type known when the collection is instantiated.
+ */
+function __hash<T>(k: T): i32 {
+  if (typeof k === "string") {
+    return __hashStr(k);
+  }
+  if (typeof k === "number") {
+    return __hashNum(k);
+  }
+  if (typeof k === "boolean") {
+    return __hashNum(k ? 1 : 0);
+  }
+  return __hashValue(k);
+}
+
 function __sameKey<K>(a: K, b: K): boolean {
   return a === b || (a !== a && b !== b);
 }

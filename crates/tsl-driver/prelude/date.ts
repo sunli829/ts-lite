@@ -24,6 +24,8 @@
  * @module
  */
 
+import { now as __dateNow } from "native:date";
+
 const __MS_PER_DAY = 86400000;
 const __DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const __MONTH_NAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

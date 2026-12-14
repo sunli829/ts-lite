@@ -498,8 +498,8 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         number("parseFloat", vec![Ty::Str], tsl_hir::Intrinsic::ParseFloat),
         number("now", Vec::new(), tsl_hir::Intrinsic::PerfNow),
     ]);
-    // `native:string` (`prelude/string.ts`) and `native:console`
-    // (`prelude/console.ts`), likewise.
+    // `native:string`, `native:console`, `native:date` and `native:regexp`
+    // (`prelude/string.ts`, ...), likewise.
     let prim = |module: &str, name: &str, params: Vec<Ty>, ret: Ty, op| HostSig {
         module: Some(module.into()),
         kind: tsl_hir::HostKind::Function,
@@ -546,6 +546,45 @@ pub fn builtin_hosts() -> Vec<HostSig> {
             Ty::Str,
             I::Inspect,
         ),
+        prim("native:date", "now", Vec::new(), Ty::F64, I::DateNow),
+        prim(
+            "native:regexp",
+            "compile",
+            vec![Ty::Str, Ty::Str],
+            Ty::F64,
+            I::RegexCompile,
+        ),
+        prim(
+            "native:regexp",
+            "exec",
+            vec![Ty::F64, Ty::Str, Ty::F64],
+            Ty::array(Ty::F64),
+            I::RegexExec,
+        ),
+        prim(
+            "native:regexp",
+            "execParts",
+            vec![Ty::F64, Ty::Str, Ty::F64, Ty::Bool, Ty::array(Ty::I32)],
+            Ty::union([Ty::array(Ty::union([Ty::Str, Ty::Undefined])), Ty::Null]),
+            I::RegexExecParts,
+        ),
+        prim(
+            "native:regexp",
+            "names",
+            vec![Ty::F64],
+            Ty::array(Ty::Str),
+            I::RegexNames,
+        ),
+        prim(
+            "native:regexp",
+            "replace",
+            vec![Ty::F64, Ty::Str, Ty::Str, Ty::F64],
+            Ty::Str,
+            I::RegexReplace,
+        ),
+        prim("native:hash", "str", vec![Ty::Str], Ty::I32, I::HashStr),
+        prim("native:hash", "num", vec![Ty::F64], Ty::I32, I::HashNum),
+        prim("native:hash", "value", vec![Ty::Any], Ty::I32, I::HashValue),
     ]);
     hosts
 }
@@ -553,7 +592,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
 /// The number of built-in host functions bound to intrinsic primitives at
 /// the end of [`builtin_hosts`] after the `native:math` ones (the VM never
 /// calls them: every call compiles to the primitive).
-pub const INTRINSIC_PRIM_HOSTS: usize = 8;
+pub const INTRINSIC_PRIM_HOSTS: usize = 17;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).
@@ -634,6 +673,7 @@ pub fn compile(
     let mut mir = tsl_mir::lower_program_with_sources(&hir, Some(sources));
     tsl_mir::devirtualize_interfaces(&mut mir);
     tsl_mir::eliminate_bounds_checks_dataflow(&mut mir);
+    tsl_mir::simplify_branches(&mut mir);
     tsl_mir::inline_small_functions(&mut mir);
     if tsl_mir::devirtualize_interfaces(&mut mir) {
         tsl_mir::inline_small_functions(&mut mir);
