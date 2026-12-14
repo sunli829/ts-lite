@@ -475,6 +475,11 @@ struct Checker<'a> {
     /// Maps a top-level `StmtKind::Let` module item index to its `GlobalId`.
     let_globals: HashMap<usize, GlobalId>,
     module_scope: HashMap<String, Binding>,
+    /// Top-level names bound in `module_scope` by prelude declarations
+    /// (user declarations may shadow them; see `declare_module_name`).
+    pub(crate) prelude_names: HashSet<String>,
+    /// Interfaces declared by the prelude (see `namespace::PRELUDE_NS`).
+    pub(crate) prelude_ifaces: HashSet<usize>,
     init: Option<hir::Function>,
     next_label: u32,
 }
@@ -667,6 +672,8 @@ impl<'a> Checker<'a> {
             globals: Vec::new(),
             let_globals: HashMap::new(),
             module_scope: HashMap::new(),
+            prelude_names: HashSet::new(),
+            prelude_ifaces: HashSet::new(),
             init: None,
             next_label: 0,
         }
@@ -800,7 +807,7 @@ impl<'a> Checker<'a> {
             "undefined" => Ty::Undefined,
             "any" => Ty::Any,
             "unknown" => Ty::Unknown,
-            "symbol" => match self.module_scope.get("__symbol") {
+            "symbol" => match self.prelude_get("__symbol").as_ref() {
                 Some(Binding::Class(c)) => self.classes[*c].ty,
                 _ => {
                     self.error(codes::UNKNOWN_TYPE, "`symbol` is not available", id.span);
@@ -809,7 +816,7 @@ impl<'a> Checker<'a> {
             },
             // `bigint` is the prelude's class `__bigint` (see
             // `prelude/bigint.ts`).
-            "bigint" => match self.module_scope.get("__bigint") {
+            "bigint" => match self.prelude_get("__bigint").as_ref() {
                 Some(Binding::Class(c)) => self.classes[*c].ty,
                 _ => {
                     self.error(codes::UNKNOWN_TYPE, "`bigint` is not available", id.span);
@@ -922,7 +929,7 @@ impl<'a> Checker<'a> {
                     self.declare_module_name(name, Binding::Alias(index))
                 }
                 ast::Item::Enum(d) => {
-                    let ns = namespace::ns_of(&d.name.name);
+                    let ns = self.decl_ns(&d.name.name, Some(d.name.span));
                     self.with_ns(ns, |this| this.declare_enum(d))
                 }
                 _ => {}
@@ -1039,7 +1046,7 @@ impl<'a> Checker<'a> {
         self.link_modules(true);
         for c in 0..self.classes.len() {
             self.resolve_class(c);
-            let ns = namespace::ns_of(&self.classes[c].name);
+            let ns = self.class_ns(c);
             self.with_ns(ns, |this| this.resolve_template_statics(c));
         }
         for i in 0..self.ifaces.len() {
@@ -1907,6 +1914,24 @@ impl<'a> Checker<'a> {
             self.module_scope.get(&name.name),
             Some(Binding::Host(h)) if self.hosts[h.0 as usize].module.is_none()
         );
+        let new_prelude = self.in_prelude(name.span);
+        let top_level = !name.name.contains('.') && !name.name.starts_with('#');
+        if self.module_scope.contains_key(&name.name) && !shadows_host && top_level {
+            // User declarations shadow the prelude's: user code sees the
+            // user's, prelude code (and the compiler) the prelude's.
+            let key = format!("{}.{}", namespace::PRELUDE_NS, name.name);
+            let old_prelude = self.prelude_names.contains(&name.name);
+            if !self.module_scope.contains_key(&key) && old_prelude != new_prelude {
+                if new_prelude {
+                    self.module_scope.insert(key, binding);
+                } else {
+                    let old = self.module_scope.insert(name.name.clone(), binding);
+                    self.module_scope.insert(key, old.expect("checked above"));
+                    self.prelude_names.remove(&name.name);
+                }
+                return;
+            }
+        }
         if self.module_scope.contains_key(&name.name) && !shadows_host {
             self.error(
                 codes::DUPLICATE,
@@ -1916,6 +1941,9 @@ impl<'a> Checker<'a> {
             return;
         }
         self.module_scope.insert(name.name.clone(), binding);
+        if new_prelude && top_level {
+            self.prelude_names.insert(name.name.clone());
+        }
     }
 
     /// Checks the module's top-level statements as the init function.
@@ -2263,7 +2291,7 @@ impl<'a> Checker<'a> {
 
     /// Initializes the static fields of a class in the module init code.
     fn init_statics(&mut self, ctx: &mut FnCtx, c: &ast::ClassDecl, body: &mut Vec<hir::Stmt>) {
-        let Some(Binding::Class(idx)) = self.module_scope.get(&c.name.name).copied() else {
+        let Some(Binding::Class(idx)) = self.decl_binding(&c.name) else {
             return;
         };
         self.init_statics_for(ctx, idx, c, body);
@@ -3882,14 +3910,14 @@ impl<'a> Checker<'a> {
 
     /// The built-in `Error` class.
     fn error_class(&self) -> Option<usize> {
-        match self.module_scope.get("Error") {
+        match self.prelude_get("Error").as_ref() {
             Some(Binding::Class(c)) => Some(*c),
             _ => None,
         }
     }
 
     fn error_classes(&self) -> Option<hir::ErrorClasses> {
-        let class = |name: &str| match self.module_scope.get(name) {
+        let class = |name: &str| match self.prelude_get(name).as_ref() {
             Some(Binding::Class(c)) => Some(hir::ClassId(*c as u32)),
             _ => None,
         };

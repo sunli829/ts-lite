@@ -1275,10 +1275,13 @@ impl Checker<'_> {
             };
         }
         if let ast::ExprKind::Ident(id) = &key.kind {
-            let sym_ty = self.module_scope.get("__symbol").and_then(|b| match *b {
-                Binding::Class(c) => Some(self.classes[c].ty),
-                _ => None,
-            });
+            let sym_ty = self
+                .prelude_get("__symbol")
+                .as_ref()
+                .and_then(|b| match *b {
+                    Binding::Class(c) => Some(self.classes[c].ty),
+                    _ => None,
+                });
             if let Some(sty) = sym_ty {
                 match self.resolve_name(ctx, &id.name) {
                     Some(Binding::Local {

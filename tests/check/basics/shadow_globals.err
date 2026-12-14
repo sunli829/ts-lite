@@ -1,0 +1,11 @@
+error[TSL3003]: `Map` is declared more than once
+ --> shadow_globals.ts:5:7
+  |
+5 | class Map {}
+  |       ^^^
+
+error[TSL3003]: `isNaN` is declared more than once
+ --> shadow_globals.ts:7:7
+  |
+7 | const isNaN = 1;
+  |       ^^^^^

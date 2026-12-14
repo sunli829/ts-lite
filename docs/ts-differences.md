@@ -166,6 +166,7 @@
 | 枚举 | 运行时存在枚举对象（数字枚举有反向映射） | 成员是编译期常量，没有枚举对象；枚举类型即 `number` / `string`，字符串枚举也接受普通字符串。数字枚举的反向映射 `E[n]`（C5b 起）读一个按值排列的常量名字数组：没有对应成员的值抛 `TypeError`，超出范围抛 `RangeError`（C6a2 起在任何位置都如此；`E[n]` 的类型是 `string`） |
 | 命名空间 | 运行时是对象；未导出的成员在外部不可见 | 编译期展开为带限定名的声明；未导出的成员在外部也可以通过 `N.x` 访问 |
 | 模块（TS 文件之间的导入） | 只能导入 `export` 的声明 | 被导入文件的所有自身顶层声明都可以导入（不检查 `export`），仅 `import` 引入而未再导出的名字不会泄露；别名导出与再导出（`export { a as b }`、`export ... from`、`export * [as ns] from`）及匿名 `export default` 均受支持 |
+| 顶层声明与标准库全局同名（`class Map`、`function isNaN`、`const Math`） | 模块文件中遮蔽全局；脚本文件（无 `import` / `export`）中报重复声明，或与全局的 `interface` 合并 | 所有文件都按模块处理：用户声明遮蔽标准库的同名全局，标准库内部仍用自己的定义；不能用同名 `interface` 扩充内建类型；同一名字在用户代码中声明两次仍报错 |
 | 对象字面量的属性顺序（`JSON.stringify`、`Object.keys`、`for...in`、`console.log`） | 每个对象按自己创建时的属性顺序 | 按源码顺序，但同一对象类型的所有字面量共用**第一个**字面量的顺序（`{ a, b }` 之后的 `{ b, a }` 也按 `a, b`） |
 | 省略的可选属性（`const o: { a?: number } = {}`） | 对象没有这个属性 | 属性存在，值为 `undefined`：`console.log` 显示 `a: undefined`，`Object.keys` / `for...in` 包括它（`JSON.stringify` 与 JS 相同，省略它） |
 | 函数或块内声明的类 | 每次执行到声明时创建新的类（静态成员各自独立） | 只有一个类：静态成员在模块加载时（在模块开头或所在的顶层语句之前）初始化一次 |
@@ -256,7 +257,7 @@
 - 内建类型 `i32`、`i64`、`u8`、`f32`、`f64`（`number` 即 `f64`），以及转换函数 `i32(x)`、`i64(x)`、`u8(x)`、`f32(x)`、`f64(x)`。
 - 整数字面量按上下文定型（`let i: i32 = 0`、传给 `i64` 参数的 `1`）。
 - `JSON.parse<T>(s)`：按类型 `T` 直接解析成结构体（数值、布尔、字符串、数组、无方法的对象类型与接口、它们与 `null` / `undefined` 的联合、`any`，可以递归）；类型不符抛 `TypeError: JSON.parse: expected ..., got ... at $.path`，缺少必需属性也抛 `TypeError`，未知属性忽略。不写类型参数时由期望类型推断（`const u: U = JSON.parse(s)`），没有期望类型时与 TS 相同，返回 `any`。
-- 每个模块自动包含 prelude 中的 `Error`、`TypeError`、`RangeError`、`SyntaxError`、`ReferenceError`、`EvalError`、`URIError`（不能重新声明同名类）。
+- 每个模块自动包含 prelude 中的 `Error`、`TypeError`、`RangeError`、`SyntaxError`、`ReferenceError`、`EvalError`、`URIError`（可以用同名声明遮蔽，见 3.5）。
 
 ## 5. 工具与环境
 

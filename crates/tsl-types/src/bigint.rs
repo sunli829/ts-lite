@@ -14,7 +14,7 @@ fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
 impl Checker<'_> {
     /// The `bigint` type, when the program uses it.
     pub(crate) fn bigint_ty(&self) -> Option<Ty> {
-        match self.module_scope.get("__bigint") {
+        match self.prelude_get("__bigint").as_ref() {
             Some(Binding::Class(c)) => Some(self.classes[*c].ty),
             _ => None,
         }
@@ -25,7 +25,7 @@ impl Checker<'_> {
     }
 
     fn bigint_method(&mut self, name: &str) -> Option<(FuncId, Ty)> {
-        let Some(Binding::Class(c)) = self.module_scope.get("__bigint").copied() else {
+        let Some(Binding::Class(c)) = self.prelude_get("__bigint") else {
             return None;
         };
         self.resolve_class(c);
@@ -137,7 +137,7 @@ impl Checker<'_> {
 
     /// A bigint literal `123n` (digits in decimal).
     pub(crate) fn bigint_literal(&mut self, digits: &str, span: Span) -> hir::Expr {
-        let Some(Binding::Func(parse)) = self.module_scope.get("__bigintLit").copied() else {
+        let Some(Binding::Func(parse)) = self.prelude_get("__bigintLit") else {
             self.error(codes::UNKNOWN_TYPE, "`bigint` is not available", span);
             return error_expr(span);
         };

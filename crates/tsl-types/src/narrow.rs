@@ -990,7 +990,7 @@ impl Checker<'_> {
 
     /// `typeof e` as a string.
     pub(crate) fn type_of(&mut self, e: hir::Expr, span: Span) -> hir::Expr {
-        let symbol = matches!(self.module_scope.get("__symbol"),
+        let symbol = matches!(self.prelude_get("__symbol").as_ref(),
             Some(Binding::Class(c)) if self.classes[*c].ty == e.ty);
         if self.is_bigint(e.ty) || symbol {
             let tag = if symbol { "symbol" } else { "bigint" };

@@ -313,7 +313,7 @@ impl Checker<'_> {
         let before = self.diags.len();
         let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
         ctx.class_scope = Some(owner);
-        let ns = crate::namespace::ns_of(&self.classes[owner].name);
+        let ns = self.class_ns(owner);
         let mut ty = Ty::Error;
         self.with_ns(ns, |this| {
             this.probe(&mut ctx, None, |this, ctx| {
@@ -885,7 +885,7 @@ impl Checker<'_> {
             let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
             for i in generic_insts {
                 let decl = self.class_decl(i).clone();
-                let ns = crate::namespace::ns_of(&self.classes[i].name);
+                let ns = self.class_ns(i);
                 self.with_ns(ns, |this| {
                     this.init_statics_for(&mut ctx, i, &decl, &mut stmts);
                 });

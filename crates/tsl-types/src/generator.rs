@@ -136,7 +136,7 @@ impl Checker<'_> {
     /// `(TYield, TReturn, TNext)` of a `Generator<...>` instance type.
     pub(crate) fn generator_args(&self, ty: Ty) -> Option<(Ty, Ty, Ty)> {
         let c = self.class_index(ty)?;
-        let Some(Binding::Class(template)) = self.module_scope.get("Generator").copied() else {
+        let Some(Binding::Class(template)) = self.prelude_get("Generator") else {
             return None;
         };
         if self.classes[c].template != Some(template) {
@@ -154,8 +154,7 @@ impl Checker<'_> {
     /// `(TYield, TReturn, TNext)` of an `AsyncGenerator<...>` instance type.
     pub(crate) fn async_generator_args(&self, ty: Ty) -> Option<(Ty, Ty, Ty)> {
         let c = self.class_index(ty)?;
-        let Some(Binding::Class(template)) = self.module_scope.get("AsyncGenerator").copied()
-        else {
+        let Some(Binding::Class(template)) = self.prelude_get("AsyncGenerator") else {
             return None;
         };
         if self.classes[c].template != Some(template) {
@@ -1325,7 +1324,7 @@ impl Checker<'_> {
 
     pub(crate) fn promise_elem(&self, ty: Ty) -> Option<Ty> {
         let c = self.class_index(ty)?;
-        let Some(Binding::Class(template)) = self.module_scope.get("Promise").copied() else {
+        let Some(Binding::Class(template)) = self.prelude_get("Promise") else {
             return None;
         };
         (self.classes[c].template == Some(template))

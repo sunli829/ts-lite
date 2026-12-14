@@ -73,6 +73,9 @@ fn error_expr(span: Span) -> hir::Expr {
 impl Checker<'_> {
     pub(crate) fn declare_interface(&mut self, d: &ast::InterfaceDecl) {
         let idx = self.ifaces.len();
+        if self.in_prelude(d.name.span) {
+            self.prelude_ifaces.insert(idx);
+        }
         self.ifaces.push(IfaceInfo {
             name: d.name.name.clone(),
             ty: Ty::new_interface(&d.name.name),
@@ -179,7 +182,7 @@ impl Checker<'_> {
             }
             return self.needs_type_args(name);
         }
-        let ns = crate::namespace::item_ns_of(&module.items[item]);
+        let ns = self.item_ns(item);
         let t = self.with_ns(ns, |this| this.resolve_type(ty));
         self.resolving_aliases.pop();
         self.aliases.insert(item, t);
@@ -206,7 +209,7 @@ impl Checker<'_> {
             self.record_sig_discriminants(ty, &sigs);
         }
         let env = self.ifaces[idx].type_args.clone();
-        let ns = crate::namespace::ns_of(&self.ifaces[idx].name);
+        let ns = self.iface_ns(idx);
         self.with_ns(ns, |this| {
             this.with_type_env(&env, |this| this.resolve_interface_inner(idx))
         });
@@ -1537,7 +1540,7 @@ impl Checker<'_> {
 
     /// Checks the `implements` clauses of one class.
     pub(crate) fn check_class_implements(&mut self, idx: usize) {
-        let ns = crate::namespace::ns_of(&self.classes[idx].name);
+        let ns = self.class_ns(idx);
         self.with_ns(ns, |this| this.check_class_implements_inner(idx));
     }
 

@@ -63,7 +63,7 @@ pub(crate) enum PatternCall {
 impl Checker<'_> {
     /// The prelude class `RegExp` (when the program uses it).
     pub(crate) fn regexp_class(&self) -> Option<usize> {
-        match self.module_get("RegExp") {
+        match self.prelude_get("RegExp") {
             Some(Binding::Class(c)) if self.classes[c].name == "RegExp" => Some(c),
             _ => None,
         }
@@ -121,7 +121,7 @@ impl Checker<'_> {
         ) {
             return Err(obj);
         }
-        let Some(Binding::Class(c)) = self.module_get("__MatchInfo") else {
+        let Some(Binding::Class(c)) = self.prelude_get("__MatchInfo") else {
             return Err(obj);
         };
         // Every match array the prelude makes has its `__MatchInfo`.
@@ -223,7 +223,7 @@ impl Checker<'_> {
                 } else {
                     "__toMatchArray"
                 };
-                let Some(Binding::Class(c)) = self.module_get("__MatchInfo") else {
+                let Some(Binding::Class(c)) = self.prelude_get("__MatchInfo") else {
                     return None;
                 };
                 let elems = Ty::array(Ty::union([Ty::Str, Ty::Undefined]));

@@ -122,7 +122,7 @@ impl PreludeFn {
 impl Checker<'_> {
     /// Looks up a prelude class and ensures it is resolved.
     pub(crate) fn prelude_class(&mut self, which: PreludeClass) -> Option<usize> {
-        let Binding::Class(c) = self.module_scope.get(which.symbol()).copied()? else {
+        let Binding::Class(c) = self.prelude_get(which.symbol())? else {
             return None;
         };
         self.resolve_class(c);
@@ -417,7 +417,7 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let name = which.symbol();
-        let Some(Binding::Func(id)) = self.module_scope.get(name).copied() else {
+        let Some(Binding::Func(id)) = self.prelude_get(name) else {
             self.error(
                 codes::NOT_IMPLEMENTED,
                 format!("prelude function `{name}` is not available"),

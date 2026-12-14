@@ -323,7 +323,7 @@ impl Checker<'_> {
             return;
         }
         let env = self.classes[idx].type_args.clone();
-        let ns = crate::namespace::ns_of(&self.classes[idx].name);
+        let ns = self.class_ns(idx);
         self.with_ns(ns, |this| {
             this.with_type_env(&env, |this| this.resolve_class_inner(idx))
         });
@@ -905,7 +905,7 @@ impl Checker<'_> {
             self.inst_depth = prev_depth;
             return None;
         }
-        let owner_ns = crate::namespace::ns_of(&self.classes[owner].name);
+        let owner_ns = self.class_ns(owner);
         let Some(env) = self.with_ns(owner_ns.clone(), |this| {
             this.with_type_env(&class_env, |this| {
                 this.type_arguments(&m.type_params, &args, &m.name.name, span)
@@ -1088,7 +1088,7 @@ impl Checker<'_> {
     /// Checks the instance field initializers of one class.
     pub(crate) fn check_class_initializers(&mut self, idx: usize) {
         let env = self.classes[idx].type_args.clone();
-        let ns = crate::namespace::ns_of(&self.classes[idx].name);
+        let ns = self.class_ns(idx);
         self.with_ns(ns, |this| {
             this.with_type_env(&env, |this| this.check_class_initializers_inner(idx))
         });
