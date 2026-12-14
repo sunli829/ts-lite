@@ -1,0 +1,23 @@
+error[TSL2001]: cannot convert `string` to `number` with `as`
+ --> type_features.ts:1:11
+  |
+1 | const s = <number>"text";
+  |           ^^^^^^^^^^^^^^
+
+error[TSL2010]: property `age` is missing in an object of type `{ age: number; name: string }`
+ --> type_features.ts:4:31
+  |
+4 | const partial: Named & Aged = { name: "x" };
+  |                               ^^^^^^^^^^^^^
+
+error[TSL2010]: type `Shape` has no property `w`
+  --> type_features.ts:14:22
+   |
+14 | const w: number = sh.w;
+   |                      ^
+
+error[TSL2001]: expected `number`, found `string`
+  --> type_features.ts:16:7
+   |
+16 | e **= "3";
+   |       ^^^
