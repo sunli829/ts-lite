@@ -18,3 +18,11 @@ print("" + Number.isInteger(5) + " " + Number.isInteger(5.5) + " " + Number.isIn
 print("" + Number.MAX_SAFE_INTEGER + " " + Number.EPSILON + " " + Number.isNaN(0 / 0));
 const n: i32 = 7;
 print("" + Math.max(n, 3.5) + " " + Math.floor(n / 2));
+
+// `Math` functions as values (the prelude's `namespace Math`).
+const sqrt = Math.sqrt;
+print("" + sqrt(81) + " " + [1, 4, 9].map(Math.sqrt).join(",") + " " + [2.5, -2.5].map(Math.round).join(","));
+const big: (...xs: number[]) => number = Math.max;
+print("" + big(1, 7, 3) + " " + big());
+const xs = [4, 8, 1];
+print("" + Math.max(...xs) + " " + Math.min(0, ...xs) + " " + Math.hypot(...[3, 4]));

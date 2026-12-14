@@ -154,13 +154,22 @@ impl Vm {
     }
 
     pub fn with_config(config: VmConfig) -> Self {
-        // The built-in host functions (the timers), in the order of
+        // The built-in host functions (timers, `native:math`), in the order of
         // `tsl_driver::builtin_hosts`.
         let host_sigs = tsl_driver::builtin_hosts();
-        let host_fns: Vec<HostFn> = vec![
+        let mut host_fns: Vec<HostFn> = vec![
             Box::new(asyncs::timer_start),
             Box::new(asyncs::timer_cancel),
         ];
+        // `native:math` (bound to primitives, so only called when the
+        // runtime evaluates one directly).
+        for &op in tsl_hir::MathOp::ALL.iter() {
+            host_fns.push(Box::new(move |_, args: &[Raw]| {
+                let a = args.first().map_or(0.0, |&x| f64::from_bits(x));
+                let b = args.get(1).map_or(a, |&x| f64::from_bits(x));
+                Ok(tsl_hir::eval_math(op, a, b).to_bits())
+            }));
+        }
         debug_assert_eq!(host_sigs.len(), host_fns.len());
         let host_docs = vec![(Vec::new(), None); host_sigs.len()];
         let mut data = HostData::new();

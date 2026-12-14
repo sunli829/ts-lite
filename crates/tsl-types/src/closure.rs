@@ -1042,7 +1042,16 @@ impl Checker<'_> {
             }
             _ => unreachable!(),
         };
-        let fty = Ty::func(params.clone(), ret);
+        // A function with a rest parameter keeps it (its last parameter is
+        // the array of the rest arguments).
+        let rest = match target {
+            Binding::Func(f) => {
+                let decls = self.param_decls(f);
+                decls.len() == params.len() && decls.last().is_some_and(|p| p.rest)
+            }
+            _ => false,
+        };
+        let fty = Ty::func_rest(params.clone(), ret, rest);
         if let Some(&w) = self.adapters.get(&key) {
             return mk(
                 ExprKind::Closure {

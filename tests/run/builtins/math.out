@@ -12,3 +12,6 @@ true false false true
 true false false false
 9007199254740991 2.220446049250313e-16 true
 7 3
+9 1,2,3 3,-2
+7 -Infinity
+8 0 5

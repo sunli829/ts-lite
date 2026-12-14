@@ -46,7 +46,6 @@ fn is_global_name(name: &str) -> bool {
         "undefined"
             | "NaN"
             | "Infinity"
-            | "Math"
             | "Number"
             | "String"
             | "Boolean"

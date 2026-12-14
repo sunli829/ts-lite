@@ -355,7 +355,12 @@ impl Checker<'_> {
                 self.unify_te(p, e.ty, &vars, &mut bindings);
                 // A function with fewer parameters than the callback type
                 // (`xs.map(show)`): adapted once the types are known.
-                if let ast::ExprKind::Ident(id) = &a.kind {
+                // (also a namespace member `N.f`, as its qualified name).
+                let named = match &a.kind {
+                    ast::ExprKind::Member { .. } => self.ns_rewrite(ctx, a),
+                    _ => None,
+                };
+                if let ast::ExprKind::Ident(id) = &named.as_ref().unwrap_or(a).kind {
                     let fewer = |t: Ty, n: usize| t.signature().is_some_and(|(ps, _)| ps.len() < n);
                     if let Some((ps, Some(r))) =
                         self.partial_signature(p, &vars, &bindings, &sig.outer)

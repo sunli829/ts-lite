@@ -925,9 +925,11 @@ impl<'a> Checker<'a> {
         let module = self.module;
         self.pre_scan_accessors(module);
         for (i, ns) in module.namespaces.iter().enumerate() {
+            // A namespace has the span of its first member (so that the
+            // prelude's namespaces count as the prelude's).
             let name = ast::Ident {
                 name: ns.clone(),
-                span: Span::default(),
+                span: self.first_ns_member_span(ns).unwrap_or_default(),
             };
             self.declare_module_name(&name, Binding::Namespace(i));
         }

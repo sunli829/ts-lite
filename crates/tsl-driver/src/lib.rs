@@ -27,6 +27,7 @@ pub struct Compiled {
 const CORE_PRELUDES: &[(&str, &str)] = &[
     ("<prelude:errors>", include_str!("../prelude/errors.ts")),
     ("<prelude:core>", include_str!("../prelude/core.ts")),
+    ("<prelude:math>", include_str!("../prelude/math.ts")),
     ("<prelude:promise>", include_str!("../prelude/promise.ts")),
     (
         "<prelude:generator>",
@@ -452,13 +453,69 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         allowed_importers: None,
         prim: None,
     };
-    vec![
+    let mut hosts = vec![
         f(
             "__timerStart",
             vec![Ty::F64, Ty::F64, Ty::func(vec![Ty::Undefined], Ty::Void)],
         ),
         f("__timerCancel", vec![Ty::F64]),
-    ]
+    ];
+    // `native:math`: the `Math` functions as backend primitives, private
+    // to the prelude (`prelude/math.ts`).
+    hosts.extend(tsl_hir::MathOp::ALL.iter().map(|&op| {
+        let (name, arity) = math_host(op);
+        HostSig {
+            module: Some("native:math".into()),
+            kind: tsl_hir::HostKind::Function,
+            name: name.into(),
+            params: vec![Ty::F64; arity],
+            ret: Ty::F64,
+            allowed_importers: Some(vec![tsl_types::PRELUDE_IMPORTER.into()]),
+            prim: Some(tsl_hir::Prim::Math(op)),
+        }
+    }));
+    hosts
+}
+
+/// The `native:math` name and operand count of `op` (`min`, `max` and
+/// `hypot` take two operands there).
+pub fn math_host(op: tsl_hir::MathOp) -> (&'static str, usize) {
+    use tsl_hir::MathOp::*;
+    match op {
+        Sqrt => ("sqrt", 1),
+        Floor => ("floor", 1),
+        Ceil => ("ceil", 1),
+        Trunc => ("trunc", 1),
+        Abs => ("abs", 1),
+        Round => ("round", 1),
+        Sign => ("sign", 1),
+        Min => ("min", 2),
+        Max => ("max", 2),
+        Sin => ("sin", 1),
+        Cos => ("cos", 1),
+        Tan => ("tan", 1),
+        Asin => ("asin", 1),
+        Acos => ("acos", 1),
+        Atan => ("atan", 1),
+        Atan2 => ("atan2", 2),
+        Sinh => ("sinh", 1),
+        Cosh => ("cosh", 1),
+        Tanh => ("tanh", 1),
+        Asinh => ("asinh", 1),
+        Acosh => ("acosh", 1),
+        Atanh => ("atanh", 1),
+        Exp => ("exp", 1),
+        Expm1 => ("expm1", 1),
+        Log => ("log", 1),
+        Log2 => ("log2", 1),
+        Log10 => ("log10", 1),
+        Log1p => ("log1p", 1),
+        Pow => ("pow", 2),
+        Cbrt => ("cbrt", 1),
+        Hypot => ("hypot", 2),
+        Fround => ("fround", 1),
+        Random => ("random", 0),
+    }
 }
 
 /// Parses and type checks a file without generating code.

@@ -29,6 +29,21 @@ pub(crate) fn ns_of(name: &str) -> String {
 /// prelude's declarations first (see `declare_module_name`).
 pub(crate) const PRELUDE_NS: &str = "#prelude";
 
+/// The lookup namespace of prelude code in namespace `ns`: [`PRELUDE_NS`]
+/// at the top level, `#prelude:N` in namespace `N`. Lookups from it try
+/// `N.x` first, then the prelude's shadowed `#prelude.x`, then `x` (never a
+/// user declaration). Extension wrapper modules (`#mK`, also prelude files
+/// for diagnostics) keep their own namespace.
+fn prelude_scoped(ns: String) -> String {
+    if ns.is_empty() {
+        PRELUDE_NS.to_string()
+    } else if ns.starts_with('#') {
+        ns
+    } else {
+        format!("#prelude:{ns}")
+    }
+}
+
 /// The name span of a declaration item.
 fn item_name_span(item: &ast::Item) -> Option<tsl_diagnostics::Span> {
     match item {
@@ -49,12 +64,17 @@ impl Checker<'_> {
         if let Some((_, b)) = self.local_types.iter().rev().find(|(n, _)| n == name) {
             return Some(*b);
         }
-        let mut ns = self.ns.as_str();
+        let (prelude, mut ns) = self.split_ns();
         while !ns.is_empty() {
             if let Some(b) = self.module_scope.get(&format!("{ns}.{name}")) {
                 return Some(*b);
             }
             ns = ns.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+        }
+        if prelude {
+            if let Some(b) = self.module_scope.get(&format!("{PRELUDE_NS}.{name}")) {
+                return Some(*b);
+            }
         }
         if let Some(rest) = name.strip_prefix("#host#") {
             if let Some((idx_str, member)) = rest.split_once('.') {
@@ -116,10 +136,7 @@ impl Checker<'_> {
         let b = self.module_scope.get(name).copied();
         // Prelude code never sees user declarations (only its own and the
         // host's globals), so built-in names it relies on stay built in.
-        if self.ns == PRELUDE_NS
-            && !self.prelude_names.contains(name)
-            && !matches!(b, Some(Binding::Host(_)))
-        {
+        if prelude && !self.prelude_names.contains(name) && !matches!(b, Some(Binding::Host(_))) {
             return None;
         }
         b
@@ -130,12 +147,28 @@ impl Checker<'_> {
         self.module.prelude_files.contains(&span.file)
     }
 
-    /// The lookup namespace of a declaration named `name` at `span`:
-    /// [`PRELUDE_NS`] for top-level prelude declarations.
+    /// Whether the code being checked is prelude code, and its namespace
+    /// proper (see [`prelude_scoped`]).
+    fn split_ns(&self) -> (bool, &str) {
+        if self.ns == PRELUDE_NS {
+            (true, "")
+        } else if let Some(ns) = self.ns.strip_prefix("#prelude:") {
+            (true, ns)
+        } else {
+            (false, self.ns.as_str())
+        }
+    }
+
+    /// The lookup namespace of a declaration named `name` at `span`
+    /// (prelude declarations are marked, see [`prelude_scoped`]).
     pub(crate) fn decl_ns(&self, name: &str, span: Option<tsl_diagnostics::Span>) -> String {
-        let ns = ns_of(name);
-        if ns.is_empty() && span.is_some_and(|s| self.in_prelude(s)) {
-            PRELUDE_NS.to_string()
+        self.scoped_ns(ns_of(name), span)
+    }
+
+    /// `ns`, marked as prelude code if `span` is in the prelude.
+    fn scoped_ns(&self, ns: String, span: Option<tsl_diagnostics::Span>) -> String {
+        if span.is_some_and(|s| self.in_prelude(s)) {
+            prelude_scoped(ns)
         } else {
             ns
         }
@@ -172,8 +205,8 @@ impl Checker<'_> {
     pub(crate) fn iface_ns(&self, idx: usize) -> String {
         let root = self.ifaces[idx].template.unwrap_or(idx);
         let ns = ns_of(&self.ifaces[idx].name);
-        if ns.is_empty() && self.prelude_ifaces.contains(&root) {
-            PRELUDE_NS.to_string()
+        if self.prelude_ifaces.contains(&root) {
+            prelude_scoped(ns)
         } else {
             ns
         }
@@ -211,10 +244,15 @@ impl Checker<'_> {
             ast::Item::Interface(i) => self.decl_ns(&i.name.name, span),
             ast::Item::TypeAlias { name, .. } => self.decl_ns(&name.name, span),
             ast::Item::Enum(d) => self.decl_ns(&d.name.name, span),
-            ast::Item::Stmt(_) => match module.stmt_ns.iter().find(|(k, _)| *k == index) {
-                Some((_, ns)) => ns.clone(),
-                None => self.decl_ns("", span),
-            },
+            ast::Item::Stmt(_) => {
+                let ns = module
+                    .stmt_ns
+                    .iter()
+                    .find(|(k, _)| *k == index)
+                    .map(|(_, ns)| ns.clone())
+                    .unwrap_or_default();
+                self.scoped_ns(ns, span)
+            }
             ast::Item::Import(_) | ast::Item::Export(_) => String::new(),
         }
     }
@@ -323,6 +361,36 @@ impl Checker<'_> {
                 format!("`{}` is declared more than once", m.name),
                 m.span,
             );
+        }
+    }
+
+    /// The span of the first declaration in namespace `ns` (or a nested
+    /// one).
+    pub(crate) fn first_ns_member_span(&self, ns: &str) -> Option<tsl_diagnostics::Span> {
+        let module = self.module;
+        let inside = |n: &str| n == ns || n.starts_with(&format!("{ns}."));
+        module
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| match item {
+                ast::Item::Stmt(_) => module.stmt_ns.iter().any(|(k, n)| k == index && inside(n)),
+                ast::Item::Import(_) | ast::Item::Export(_) => false,
+                _ => item_name_span(item).is_some() && inside(&self.item_decl_ns(item)),
+            })
+            .filter_map(|(_, item)| item_name_span(item))
+            .min_by_key(|s| (s.file, s.start))
+    }
+
+    /// The namespace part of a declaration item's name.
+    fn item_decl_ns(&self, item: &ast::Item) -> String {
+        match item {
+            ast::Item::Function(f) => ns_of(&f.name.name),
+            ast::Item::Class(c) => ns_of(&c.name.name),
+            ast::Item::Interface(i) => ns_of(&i.name.name),
+            ast::Item::TypeAlias { name, .. } => ns_of(&name.name),
+            ast::Item::Enum(d) => ns_of(&d.name.name),
+            _ => String::new(),
         }
     }
 

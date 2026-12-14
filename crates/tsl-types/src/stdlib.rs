@@ -35,7 +35,7 @@ impl Checker<'_> {
         let name = id.name.as_str();
         (matches!(
             name,
-            "Math" | "Number" | "String" | "console" | "Object" | "performance" | "Array"
+            "Number" | "String" | "console" | "Object" | "performance" | "Array"
         ) && self.lookup(ctx, name).is_none())
         .then_some(name)
     }
@@ -134,16 +134,7 @@ impl Checker<'_> {
             }
         }
         let obj = self.builtin_object(ctx, object)?;
-        use std::f64::consts as c;
         let value = match (obj, property.name.as_str()) {
-            ("Math", "PI") => c::PI,
-            ("Math", "E") => c::E,
-            ("Math", "LN2") => c::LN_2,
-            ("Math", "LN10") => c::LN_10,
-            ("Math", "LOG2E") => c::LOG2_E,
-            ("Math", "LOG10E") => c::LOG10_E,
-            ("Math", "SQRT2") => c::SQRT_2,
-            ("Math", "SQRT1_2") => c::FRAC_1_SQRT_2,
             ("Number", "MAX_SAFE_INTEGER") => 9007199254740991.0,
             ("Number", "MIN_SAFE_INTEGER") => -9007199254740991.0,
             ("Number", "EPSILON") => f64::EPSILON,
@@ -239,76 +230,86 @@ impl Checker<'_> {
             }
             _ => {}
         }
-        let Some((op, arity)) = MathOp::by_name(name) else {
-            self.error(
-                codes::NO_PROPERTY,
-                format!("`Math` has no function `{name}`"),
-                property.span,
-            );
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
-            return Some(error_expr(span));
-        };
+        self.error(
+            codes::NO_PROPERTY,
+            format!("`{obj}` has no function `{name}`"),
+            property.span,
+        );
+        for a in args {
+            self.check_expr(ctx, a, None);
+        }
+        Some(error_expr(span))
+    }
+
+    /// The prelude's variadic `Math.min` / `max` / `hypot`, if `id` is one
+    /// of them and `args` has no spread: TEMPORARY (design doc 11.12) until
+    /// rest-parameter call sites are specialized; the call then compiles to
+    /// a chain of two-operand primitives instead of filling an array.
+    pub(crate) fn variadic_math(&self, id: tsl_hir::FuncId, args: &[ast::Expr]) -> Option<MathOp> {
+        if args
+            .iter()
+            .any(|a| matches!(a.kind, ast::ExprKind::Spread(_)))
+        {
+            return None;
+        }
+        [
+            ("Math.min", MathOp::Min),
+            ("Math.max", MathOp::Max),
+            ("Math.hypot", MathOp::Hypot),
+        ]
+        .into_iter()
+        .find(|(n, _)| matches!(self.prelude_get(n), Some(crate::Binding::Func(f)) if f == id))
+        .map(|(_, op)| op)
+    }
+
+    /// `Math.min(a, b, c)` as `min(min(a, b), c)` (see `variadic_math`).
+    pub(crate) fn math_fold(
+        &mut self,
+        ctx: &mut FnCtx,
+        op: MathOp,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
         let vals: Vec<hir::Expr> = args
             .iter()
             .map(|a| self.check_expr_coerce(ctx, a, Ty::F64))
             .collect();
-        // `min`, `max` and `hypot` take any number of operands.
-        if matches!(op, MathOp::Min | MathOp::Max | MathOp::Hypot) {
-            let mut it = vals.into_iter();
-            let Some(first) = it.next() else {
-                return Some(num(
-                    match op {
-                        MathOp::Min => f64::INFINITY,
-                        MathOp::Max => f64::NEG_INFINITY,
-                        _ => 0.0,
-                    },
-                    span,
-                ));
-            };
-            let one = it.len() == 0;
-            let mut acc = first;
-            if one && op == MathOp::Hypot {
-                // hypot(x) is |x|.
-                return Some(mk(
-                    ExprKind::Math {
-                        op: MathOp::Abs,
-                        args: vec![acc],
-                    },
-                    Ty::F64,
-                    span,
-                ));
-            }
-            if one {
-                // min(x) / max(x) is x (as a number).
-                return Some(acc);
-            }
-            for v in it {
-                acc = mk(
-                    ExprKind::Math {
-                        op,
-                        args: vec![acc, v],
-                    },
-                    Ty::F64,
-                    span,
-                );
-            }
-            return Some(acc);
-        }
-        if vals.len() != arity {
-            self.error(
-                codes::ARG_COUNT,
-                format!(
-                    "`Math.{name}` takes {arity} argument{} but {} were given",
-                    if arity == 1 { "" } else { "s" },
-                    vals.len()
-                ),
+        let mut it = vals.into_iter();
+        let Some(first) = it.next() else {
+            return num(
+                match op {
+                    MathOp::Min => f64::INFINITY,
+                    MathOp::Max => f64::NEG_INFINITY,
+                    _ => 0.0,
+                },
                 span,
             );
-            return Some(error_expr(span));
+        };
+        if it.len() == 0 {
+            // hypot(x) is |x|; min(x) / max(x) is x.
+            return if op == MathOp::Hypot {
+                mk(
+                    ExprKind::Math {
+                        op: MathOp::Abs,
+                        args: vec![first],
+                    },
+                    Ty::F64,
+                    span,
+                )
+            } else {
+                first
+            };
         }
-        Some(mk(ExprKind::Math { op, args: vals }, Ty::F64, span))
+        it.fold(first, |acc, v| {
+            mk(
+                ExprKind::Math {
+                    op,
+                    args: vec![acc, v],
+                },
+                Ty::F64,
+                span,
+            )
+        })
     }
 
     fn number_call(

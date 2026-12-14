@@ -96,3 +96,11 @@ let na: number | null = null;
 na ??= 4;
 const nf: (() => number) | undefined = undefined;
 console.log(na, nf?.());
+
+// A function declaration with a rest parameter used as a value keeps it.
+function countAll(...xs: number[]): number {
+  return xs.length;
+}
+const counter: (...xs: number[]) => number = countAll;
+const counter2 = countAll;
+print(`${counter(1, 2)} ${counter2(1, 2, 3)} ${counter()}`);

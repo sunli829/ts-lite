@@ -3755,77 +3755,6 @@ impl Checker<'_> {
         {
             return self.call(ctx, callee, type_args, args, span);
         }
-        // `Math.max(a, ...xs)`: `Math.max(a, xs.reduce((x, y) => Math.max(x,
-        // y), -Infinity))`.
-        if let ast::ExprKind::Member {
-            object, property, ..
-        } = &callee.kind
-        {
-            let fold = match property.name.as_str() {
-                "max" => Some(f64::NEG_INFINITY),
-                "min" => Some(f64::INFINITY),
-                _ => None,
-            };
-            if let Some(init) = fold.filter(|_| self.builtin_object(ctx, object) == Some("Math")) {
-                let sp = span;
-                let ex = |kind| ast::Expr { kind, span: sp };
-                let id = |n: &str| ast::Ident {
-                    name: n.into(),
-                    span: sp,
-                };
-                let param = |n: &str| ast::Param {
-                    name: id(n),
-                    ty: None,
-                    optional: false,
-                    default: None,
-                    rest: false,
-                    pattern: None,
-                    span: sp,
-                };
-                let new_args: Vec<ast::Expr> = args
-                    .iter()
-                    .map(|a| match &a.kind {
-                        ast::ExprKind::Spread(inner) => {
-                            let pair = ex(ast::ExprKind::Call {
-                                optional: false,
-                                callee: Box::new(callee.clone()),
-                                type_args: Vec::new(),
-                                args: vec![
-                                    crate::destructure::name_expr("#x", sp),
-                                    crate::destructure::name_expr("#y", sp),
-                                ],
-                            });
-                            let lam = ex(ast::ExprKind::Lambda(Box::new(ast::Lambda {
-                                name: None,
-                                params: vec![param("#x"), param("#y")],
-                                ret: None,
-                                body: ast::LambdaBody::Expr(Box::new(pair)),
-                                is_arrow: true,
-                                is_async: false,
-                                is_generator: false,
-                                span: sp,
-                            })));
-                            let start = ex(ast::ExprKind::Number {
-                                value: init,
-                                is_int: false,
-                            });
-                            ex(ast::ExprKind::Call {
-                                optional: false,
-                                callee: Box::new(ex(ast::ExprKind::Member {
-                                    object: inner.clone(),
-                                    property: id("reduce"),
-                                    optional: false,
-                                })),
-                                type_args: Vec::new(),
-                                args: vec![lam, start],
-                            })
-                        }
-                        _ => a.clone(),
-                    })
-                    .collect();
-                return self.call(ctx, callee, type_args, &new_args, span);
-            }
-        }
         let mut stmts = Vec::new();
         let mut new_args = Vec::new();
         for a in args {
@@ -3965,6 +3894,10 @@ impl Checker<'_> {
             ) => {
                 let value = self.ident(ctx, name);
                 self.call_value(ctx, value, args, span)
+            }
+            Some(Binding::Func(id)) if self.variadic_math(id, args).is_some() => {
+                let op = self.variadic_math(id, args).expect("guarded");
+                self.math_fold(ctx, op, args, span)
             }
             Some(Binding::Func(id)) if self.overloads.contains_key(&id) => self.overload_call_with(
                 ctx,
