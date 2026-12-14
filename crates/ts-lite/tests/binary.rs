@@ -169,7 +169,7 @@ fn invalid_or_mismatched_tslc_binaries_are_rejected() {
         Err(Error::Binary(_))
     ));
 
-    // Flipped compressed-ptrs flag fails on load.
+    // Unknown header flag (bit 0, formerly `compressed-ptrs`) fails on load.
     let mut bad_flags = bytes.clone();
     let flags = u32::from_le_bytes(bad_flags[8..12].try_into().unwrap()) ^ 1;
     bad_flags[8..12].copy_from_slice(&flags.to_le_bytes());

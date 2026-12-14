@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Measures Peak RSS memory usage across ts-lite (JIT, interp, compressed-ptrs),
+"""Measures Peak RSS memory usage across ts-lite (JIT, interp),
 Node.js, Go, and Python.
 
 Usage:
     python benchmarks/run_mem.py [name ...] [--runs N] [--targets list] [--no-build]
 
 Targets (comma-separated, default: jit,interp,node,go,python):
-    jit, interp, cptr, node, go, python
+    jit, interp, node, go, python
 
 Each benchmark lives in:
     benchmarks/memory/ts/<name>.ts
@@ -32,7 +32,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent / "memory"
 REPO = ROOT.parent.parent
 EXE = ".exe" if sys.platform == "win32" else ""
-ALL_TARGETS = ["jit", "interp", "cptr", "node", "go", "python"]
+ALL_TARGETS = ["jit", "interp", "node", "go", "python"]
 
 
 if sys.platform == "win32":
@@ -185,27 +185,6 @@ def main():
         )
     tsl = REPO / "target" / "release" / f"tsl{EXE}"
 
-    tsl_cptr = REPO / "target" / "release-cptr" / f"tsl{EXE}"
-    if "cptr" in targets and not no_build:
-        subprocess.run(
-            [
-                "cargo",
-                "build",
-                "-q",
-                "--release",
-                "-p",
-                "tsl-cli",
-                "--features",
-                "compressed-ptrs",
-                "--target-dir",
-                str(REPO / "target" / "cptr"),
-            ],
-            cwd=REPO,
-            check=True,
-        )
-    if "cptr" in targets:
-        tsl_cptr = REPO / "target" / "cptr" / "release" / f"tsl{EXE}"
-
     bin_dir = pathlib.Path(tempfile.mkdtemp(prefix="tsl-mem-bench-"))
 
     versions = []
@@ -236,8 +215,6 @@ def main():
             outputs["interp"], mems["interp"] = measure(
                 [str(tsl), "run", "--no-jit", ts_path], runs
             )
-        if "cptr" in targets:
-            outputs["cptr"], mems["cptr"] = measure([str(tsl_cptr), "run", ts_path], runs)
         if "node" in targets:
             node_path = str(ROOT / "node" / f"{name}.mjs")
             outputs["node"], mems["node"] = measure([node_bin, node_path], runs)
@@ -268,7 +245,6 @@ def main():
     labels = {
         "jit": "ts-lite JIT",
         "interp": "ts-lite interp",
-        "cptr": "ts-lite cptr",
         "node": "Node.js",
         "go": "Go",
         "python": "Python",

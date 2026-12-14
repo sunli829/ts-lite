@@ -118,7 +118,7 @@ pub unsafe fn array_get_unchecked(arr: Raw, i: u32) -> Raw {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let a = &*obj(arr);
-        read_elem(arr, slot(arr, i), a)
+        read_elem(slot(arr, i), a)
     }
 }
 
@@ -212,7 +212,7 @@ pub unsafe fn array_get(arr: Raw, i: i64) -> Option<Raw> {
             return None;
         }
         let a = &*obj(arr);
-        Some(read_elem(arr, slot(arr, i as u32), a))
+        Some(read_elem(slot(arr, i as u32), a))
     }
 }
 
@@ -259,7 +259,7 @@ pub unsafe fn array_pop(arr: Raw) -> Option<Raw> {
         }
         let a = &mut *obj(arr);
         let p = slot(arr, len - 1);
-        let v = read_elem(arr, p, a);
+        let v = read_elem(p, a);
         // Unused slots stay zero so the collector never sees stale
         // references.
         write(p, a.elem_size, 0);
@@ -268,22 +268,13 @@ pub unsafe fn array_pop(arr: Raw) -> Option<Raw> {
     }
 }
 
-/// Reads one element of `arr` at `p`, decompressing references when
-/// `compressed-ptrs` is enabled.
+/// Reads one element at `p`.
 ///
 /// # Safety
 ///
-/// `p` must point to an element of `arr`.
+/// `p` must point to an element of the array described by `a`.
 #[inline(always)]
-unsafe fn read_elem(arr: Raw, p: *const u8, a: &ArrayObj) -> Raw {
-    #[cfg(feature = "compressed-ptrs")]
-    if a.is_ref != 0 {
-        // SAFETY: reference slots are 4-byte aligned 32-bit compressed
-        // pointers.
-        return tsl_gc::decompress_ptr(arr, unsafe { *(p as *const u32) });
-    }
-    #[cfg(not(feature = "compressed-ptrs"))]
-    let _ = arr;
+unsafe fn read_elem(p: *const u8, a: &ArrayObj) -> Raw {
     // SAFETY: guaranteed by the caller.
     unsafe { read(p, a.elem_size) }
 }
@@ -386,17 +377,7 @@ impl Heap {
             a.extra = 0;
 
             let dst = (buffer as *mut u8).add(HEADER_SIZE);
-            #[cfg(feature = "compressed-ptrs")]
-            {
-                let dst = dst as *mut u32;
-                for (i, &v) in elems.iter().enumerate() {
-                    dst.add(i).write(tsl_gc::compress_ptr(v));
-                }
-            }
-            #[cfg(not(feature = "compressed-ptrs"))]
-            {
-                std::ptr::copy_nonoverlapping(elems.as_ptr(), dst as *mut u64, elems.len());
-            }
+            std::ptr::copy_nonoverlapping(elems.as_ptr(), dst as *mut u64, elems.len());
         }
         if self.gc.is_marking() {
             for &v in elems {
@@ -640,14 +621,9 @@ mod tests {
         }
         let _ = popped;
         // Exactly 999 strings (16-byte slots), the array object (32-byte
-        // slot) and its buffer (1024 slots of `REF_SIZE` bytes plus the header:
-        // 5120 B small slot with compressed pointers, or two 8 KiB pages
-        // without) remain besides the shared strings; the garbage is gone.
-        let buf_bytes = if cfg!(feature = "compressed-ptrs") {
-            tsl_gc::CLASS_SIZES[tsl_gc::class_of(HEADER_SIZE + 1024 * 4).unwrap()] as usize
-        } else {
-            2 * 8192
-        };
+        // slot) and its buffer (1024 8-byte slots plus the header: two 8 KiB
+        // pages) remain besides the shared strings; the garbage is gone.
+        let buf_bytes = 2 * 8192;
         assert_eq!(
             heap.stats().bytes_in_use,
             999 * 16 + 32 + buf_bytes + crate::string::SHARED_BYTES

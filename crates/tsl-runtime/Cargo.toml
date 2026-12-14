@@ -13,4 +13,3 @@ tsl-regex = { workspace = true, default-features = false }
 
 [features]
 jit = ["tsl-regex/jit"]
-compressed-ptrs = ["tsl-gc/compressed-ptrs"]

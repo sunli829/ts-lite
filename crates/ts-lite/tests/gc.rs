@@ -221,19 +221,11 @@ export function count(): i32 {
     let count = vm.get_func::<(), i32>("count").unwrap();
     assert_eq!(count.call(&mut vm, ()).unwrap(), 8191);
     let live = vm.gc_stats().bytes_in_use;
-    if cfg!(feature = "compressed-ptrs") {
-        // 8191 nodes * 16 B = 131_056 B (+ runtime single-char strings).
-        assert!(
-            live < 170_000,
-            "expected compressed-ptrs tree live bytes < 170_000, got {live}"
-        );
-    } else {
-        // 8191 nodes * 24 B = 196_584 B (+ runtime single-char strings).
-        assert!(
-            live >= 196_584,
-            "expected uncompressed tree live bytes >= 196_584, got {live}"
-        );
-    }
+    // 8191 nodes * 24 B = 196_584 B (+ runtime single-char strings).
+    assert!(
+        live >= 196_584,
+        "expected tree live bytes >= 196_584, got {live}"
+    );
 }
 
 #[test]

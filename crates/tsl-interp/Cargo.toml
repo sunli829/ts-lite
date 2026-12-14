@@ -11,5 +11,3 @@ tsl-runtime.workspace = true
 tsl-mir.workspace = true
 stacker.workspace = true
 
-[features]
-compressed-ptrs = ["tsl-bytecode/compressed-ptrs", "tsl-runtime/compressed-ptrs", "tsl-mir/compressed-ptrs"]

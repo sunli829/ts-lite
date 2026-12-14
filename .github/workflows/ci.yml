@@ -31,12 +31,10 @@ jobs:
       - name: Clippy (workspace, default features)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Clippy (no-default-features & compressed-ptrs)
+      - name: Clippy (no-default-features)
         run: |
           cargo clippy -p ts-lite --no-default-features --all-targets -- -D warnings
           cargo clippy -p tsl-regex --no-default-features --all-targets -- -D warnings
-          cargo clippy -p ts-lite --features compressed-ptrs --all-targets -- -D warnings
-          cargo clippy -p ts-lite --no-default-features --features compressed-ptrs --all-targets -- -D warnings
           cargo clippy -p tsl-cli --no-default-features --all-targets -- -D warnings
 
   test:
@@ -58,8 +56,3 @@ jobs:
         run: |
           cargo test -p tsl-regex --no-default-features
           cargo test -p ts-lite --no-default-features
-
-      - name: Compressed pointers tests (--features compressed-ptrs)
-        run: |
-          cargo test -p tsl-gc --features compressed-ptrs
-          cargo test -p ts-lite --features compressed-ptrs --test gc --test api --test binary

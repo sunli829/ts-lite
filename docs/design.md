@@ -21,7 +21,7 @@
 ### 本阶段范围
 
 本阶段**只实现语言本身**：编译器（前端、类型检查、MIR、优化）、解释器与 JIT、GC 与运行时、动态层、与 Rust 的交互（静态链接与动态链接两种方式）。
-语言语义直接依赖的少量内建（见 8.1）随语言一起实现；**标准库是下一阶段的计划**（见 8.2）。
+语言语义直接依赖的少量内建（见 8.1）随语言一起实现。上述语言阶段（M0~M7）完成后，标准库阶段（S / C / H 系列，见 8.2 与 11.11）也已完成。
 
 ### 非目标
 
@@ -336,9 +336,9 @@ ts-lite/
 | feature | 默认 | 作用 |
 |---------|------|------|
 | `jit` | 开 | 链接 `tsl-jit` 与 Cranelift；关闭后只有解释器（WASM、iOS） |
-| `native-dylib` | 开 | 链接 `tsl-loader`，允许加载动态原生模块；不支持动态加载的平台关闭 |
-| `concurrent-gc` | 开 | 后台标记线程；关闭后为增量标记（4.5） |
-| `compressed-ptrs` | 关 | 指针压缩（4.4 / M6.4e）：4 GiB 虚拟地址笼内 32 位堆引用 |
+| `native-dylib` | 开 | 链接 `libloading`，允许用 `Vm::load_native` 加载动态原生模块；不支持动态加载的平台关闭 |
+
+GC 只有单线程增量标记一种实现，没有对应的 feature（后台并发标记线程按需求暂不做，见 4.11）；指针压缩曾作为 `compressed-ptrs` feature 实现，后已移除（见 4.4）。
 
 ### 2.2 关键技术选型
 
@@ -415,8 +415,6 @@ ts-lite/
 | 元组 `[A, B]` | 不可逃逸时拆成标量；否则堆上定长结构体 | — |
 | 对象字面量类型 `{x: number}` | 匿名结构体（等价于编译器生成的类） | 8 |
 
-启用指针压缩（4.4）时，表中 8 字节的引用变为 4 字节，接口胖指针变为 8 字节。
-
 ### 3.2 对象布局
 
 ```
@@ -438,7 +436,7 @@ ts-lite/
   - 每个字段都必须有初始化器、是参数属性，或在构造函数顶层以 `this.x = ...` 赋值，否则报 `TSL3005`。构造期间若在赋值前读取引用字段，运行时抛 `TypeError`（引用字段读取会检查是否仍为 0）。
   - 静态字段是模块级全局变量，在模块初始化代码中、按类声明所在的位置初始化；静态方法是普通函数。
   - 支持 `private` / `protected` / `public`（包括 `#name` 私有字段）、`readonly`（只能在本类构造函数中通过 `this` 赋值）、`abstract` 类与方法（不能实例化抽象类；具体类必须实现所有抽象方法）。
-  - 尚未实现：getter/setter、把方法当作值使用、类表达式与嵌套类、泛型类、`implements`（M1.3b）。
+  - M1.3a 时尚未实现、后来补齐的：`implements`（M1.3b）、泛型类（M1.5）、getter/setter 与把方法当作值（M7.5）、类表达式与块内 / 函数内的类（M7.6）。
 
 ### 3.3 联合类型
 
@@ -453,7 +451,7 @@ ts-lite/
 
 **当前实现（M1.6a）**，与上表的差异：
 
-- **所有联合类型的值都是一个引用（8 字节）**：`undefined` 为 0（因此清零的内存——字段、数组槽位、缺失的值——读出来是 `undefined`，与 JS 的缺省值一致），`null` 为常量 8（C3 起；之前两者是同一个值 0）。两者都不是对象地址：GC 忽略小于 `tsl_gc::MIN_ADDRESS`（4096）的值，判断“为 `null` 或 `undefined`”是一次无符号比较 `v <= 8`；引用类型成员原样存放；数值与布尔成员**装箱**成堆上的 16 字节对象（每种基本类型一个 GC 类型）。运行时按对象头的类型号区分成员（null / 字符串 / 数组 / 装箱的基本类型 / 闭包 / 对象）。因此 `T | null`（T 为引用类型）没有任何额外开销；含值类型的联合每次装箱要分配一次（上表的 `{tag, value}` 内联表示留到优化阶段）。可辨识联合与字面量类型尚未实现。
+- **所有联合类型的值都是一个引用（8 字节）**：`undefined` 为 0（因此清零的内存——字段、数组槽位、缺失的值——读出来是 `undefined`，与 JS 的缺省值一致），`null` 为常量 8（C3 起；之前两者是同一个值 0）。两者都不是对象地址：GC 忽略小于 `tsl_gc::MIN_ADDRESS`（4096）的值，判断“为 `null` 或 `undefined`”是一次无符号比较 `v <= 8`；引用类型成员原样存放；数值与布尔成员**装箱**成堆上的 16 字节对象（每种基本类型一个 GC 类型）。运行时按对象头的类型号区分成员（null / 字符串 / 数组 / 装箱的基本类型 / 闭包 / 对象）。因此 `T | null`（T 为引用类型）没有任何额外开销；含值类型的联合每次装箱要分配一次（上表的 `{tag, value}` 内联表示留到优化阶段）。可辨识联合与字面量类型当时尚未实现，后在 M7.7 补齐。
 - **收窄**按控制流进行，作用于局部变量、模块级变量，以及单层的字段路径 `this.f` / `x.f`（`x` 为局部或模块级变量，C4a 起包括模块级变量）：
   - 能识别的条件：`=== null` / `=== undefined`（只去掉对应的一个）、`== null` / `== undefined`（两个都去掉）及其否定、条件中的赋值（`(x = f()) !== undefined`）、`typeof x === "..."`、`x instanceof C`、真值判断（可空的对象类型），以及它们经 `!`、`&&`、`||` 的组合；`?:`、`&&`、`||` 的右侧也按左侧收窄。
   - 分支各自从状态副本开始，结束时合并；不能正常结束的分支（`return`、`break` 等）不参与合并，因此 `if (x === null) return;` 之后 `x` 不为 null。
@@ -483,8 +481,8 @@ TS 的接口是结构化的：任何形状匹配的类都满足接口。采用 *
 - itable 在编译期为“程序中被动态访问的每个接口类型 × 每个按结构满足它的具体类”全部生成，因此接口到接口的转换、类到接口的转换在运行时都不需要任何操作。
 - 兼容性是结构化的：类或接口类型要具备目标的每个属性（类型完全相同）和每个方法（参数与返回类型完全相同）。`implements` 子句在编译期校验，不影响运行时。
 - 声明的接口（`interface`，支持 `extends` 合并成员）与对象类型字面量（`{ x: number }`、类型别名 `type P = {...}`）都按此处理；只有属性的对象类型按“属性名 + 类型”驻留，结构相同即为同一类型。
-- 对象字面量编译为按形状去重的匿名类的实例：有期望类型时按期望类型的属性构造，多余或缺少属性报错；没有期望类型时推断为对象类型。属性值按源码顺序求值。对象字面量还不能提供方法（需要 M1.4 的函数值），也不能赋给类类型（类是名义类型，需用 `new`）。
-- 尚未实现：可选属性（需要联合类型与 `null`）、泛型接口、索引签名。
+- 对象字面量编译为按形状去重的匿名类的实例：有期望类型时按期望类型的属性构造，多余或缺少属性报错；没有期望类型时推断为对象类型。属性值按源码顺序求值。对象字面量当时还不能提供方法（M7.6 起可以，也可实现接口方法），也不能赋给类类型（类是名义类型，需用 `new`）。
+- M1.3b 时尚未实现、后来补齐的：泛型接口（M1.5）、可选属性（M1.6a）、索引签名（M4.3，即字典）。
 
 ### 3.5 泛型
 
@@ -499,7 +497,7 @@ TS 的接口是结构化的：任何形状匹配的类都满足接口。采用 *
 - **泛型函数体只在被实例化时检查**：从未被调用的泛型函数中的错误不会报告。另外，函数体按具体类型检查，因此比 TS 宽松——对 `T` 的操作只要对实际类型合法即可，不要求约束允许；约束 `T extends X` 在实例化时检查（类型实参必须可赋给约束）。
 - 类型实参可以显式写出，也可以从参数推断：先检查非 lambda 参数并与参数类型做结构匹配，再用已推断出的类型检查 lambda 参数（因此 `map(xs, (x) => ...)` 可以从 lambda 的返回值推断 `U`）。`new C(...)` 从构造函数参数推断。推断不出时报错，要求显式写出。
 - 支持：泛型函数、泛型类（包括继承泛型类的实例 `extends Box<T>` / `extends Box<i32>`、实例之间相互引用）、泛型接口、泛型类型别名、类型参数约束。
-- 尚未实现：泛型方法、泛型类的静态成员、泛型接口的 `extends`、把泛型函数当作值、类型参数默认值。
+- M1.5 时尚未实现、后来补齐的：泛型方法（M7.1a）、泛型类的静态成员、泛型接口的 `extends`、把泛型函数当作值、类型参数默认值（M7.1b）。把泛型**方法**当作值仍未实现（见 `ts-differences.md`）。
 
 ### 3.6 闭包
 
@@ -512,12 +510,12 @@ TS 的接口是结构化的：任何形状匹配的类都满足接口。采用 *
 - 函数类型 `(a: A) => R` 是驻留类型，兼容性要求参数与返回类型完全相同。
 - 闭包对象 = 对象头（`aux` 存函数号）+ 每个捕获 8 字节。每个闭包函数在 GC 中注册自己的类型，只有引用类型的捕获和 box 是指针槽位。闭包函数的第 0 个参数是闭包对象本身，捕获通过它读取；调用函数值时从对象头取函数号后直接进入。
 - **哪些变量放进 box** 由语法分析保守决定：在函数中（含嵌套函数）被赋值、且被嵌套函数引用的名字。box 是 16 字节的对象，按值是否为引用分为 scan / noscan 两种；被捕获的参数在函数入口装箱。`let`/`const` 每执行一次声明就创建一个新的 box，因此 `for...of` 的每次迭代有独立的变量。
-- **与 JS 的差异**：C 风格 `for (let i = 0; ...; i++)` 头部的变量如果被闭包捕获，所有迭代共享同一个变量（JS 为每次迭代复制一份）。需要按迭代捕获时，在循环体内用 `const v = i;` 复制一份。
+- C 风格 `for (let i = 0; ...; i++)` 头部的变量：M1.4 时被闭包捕获后所有迭代共享同一个变量；C1 起与 JS 相同，每轮迭代独立绑定。
 - 箭头函数中的 `this` 作为捕获变量处理（词法 `this`）；普通函数表达式中没有 `this`。
-- 函数体内的函数声明等价于 `const name = function name(...) {...}`：不提升（不能在声明之前使用），但可以递归调用自身；递归引用需要写出返回类型。
+- 函数体内的函数声明：M1.4 时等价于 `const name = function name(...) {...}`，不提升；C5a 起与 TS 相同会提升，递归函数的返回类型也可推断。
 - 顶层函数与宿主函数作为值使用时，生成一个转发参数的适配函数（每个函数只生成一个）；不捕获变量的闭包目前仍会分配闭包对象（“无分配”的优化留到 M5）。
 - 参数未标注类型时，从期望的函数类型推断（如 `const f: (x: i32) => i32 = (x) => x * 2`），否则报隐式 `any` 错误。
-- 尚未实现：把方法当作值（`obj.method` 不调用）、对象字面量中的方法简写。
+- M1.4 时尚未实现、后来补齐的：把方法当作值（`obj.method` 不调用，M7.5）、对象字面量中的方法简写（M7.6）。
 
 ### 3.7 字符串
 
@@ -552,7 +550,7 @@ TS 的接口是结构化的：任何形状匹配的类都满足接口。采用 *
 
 1.2.2 中 P2 级别的特性都建立在这一层上。它与静态层之间只有三种 MIR 操作相连：`Box`（静态值→`Value`）、`Unbox`（检查型，`Value`→静态值，失败抛 `TypeError`）和 `CheckedCast`。静态代码的快路径因此不受影响。
 
-**字典（M4.3）**：`Record<string, T>` 与索引签名 `{ [k: string]: T }`（语法层把后者降级为前者）是类型 `Dict(T)`，运行时是哈希表：插入顺序排列的键数组（字符串）与值数组（按 `T` 的表示存储，不装箱）、外加开放寻址（线性探测）的 `i32` 索引数组，与 Python `dict` 相同，遍历顺序即插入顺序；索引超过 2/3 满时压缩条目并重建。操作：`d[k]` / `d.k` 读，类型为 `T | null`（没有该键时为 `null`）；`d[k] = v` / `d.k = v` 写；`delete d[k]`；`k in d`；`Object.keys(d)` 返回 `string[]`；字典字面量 `{ a: 1 }` 在期望类型为字典时创建。键只能是 `string`；`keyof T` 与 `obj[k]` 依赖字面量类型，尚未实现。
+**字典（M4.3）**：`Record<string, T>` 与索引签名 `{ [k: string]: T }`（语法层把后者降级为前者）是类型 `Dict(T)`，运行时是哈希表：插入顺序排列的键数组（字符串）与值数组（按 `T` 的表示存储，不装箱）、外加开放寻址（线性探测）的 `i32` 索引数组，与 Python `dict` 相同，遍历顺序即插入顺序；索引超过 2/3 满时压缩条目并重建。操作：`d[k]` / `d.k` 读，类型为 `T | undefined`（没有该键时为 `undefined`；M4.3 时是 `T | null`，C3 起改为 `undefined`）；`d[k] = v` / `d.k = v` 写；`delete d[k]`；`k in d`；`Object.keys(d)` 返回 `string[]`；字典字面量 `{ a: 1 }` 在期望类型为字典时创建。M4.3 时键只能是 `string`，现在也可以是数值（运行时统一转为字符串键）；`keyof T` 与 `obj[k]` 在 M7.7 实现。
 
 **`as` 与抛出任意值（M4.4）**：`x as T` 先尝试静态转换（相同类型、加宽、上转型、进出联合、结构兼容）；不行时，若源是引用且与目标可能重叠（联合中有该成员、类与其子类、接口 / 对象类型与类或另一结构类型、`unknown` / `any`），生成运行时检查型转换（`CheckedCast`，失败抛 `TypeError`）；否则编译错误（数值之间提示用 `i32(x)` 等转换函数）。`as unknown as T` 因此成立。转换到接口 / 对象类型时，检查对象的类是否有该接口的 itable（检查器登记该接口，使所有结构兼容的类都生成 itable）；动态对象不能转为接口。`<T>x` 同 `as`；`x satisfies T` 只检查、不改变类型。`throw` 非 `Error` 的值时，把值装进 `any` 后在运行时包装（`ToError`）：`Error` 实例原样抛出，其他值变成 `Error`，消息为其字符串形式，因此 `catch` 变量仍是 `Error`。
 
@@ -652,7 +650,7 @@ overflow: *[Value]   ← 超出内联容量后的扩展槽位
 - **字段重排**：编译器按对齐要求从大到小排列字段，减少 padding（例如 `boolean` 和 `i32` 字段会挤在一起）。字段的声明顺序另外记录在元数据里，`Object.keys`、调试器等仍按声明顺序显示。父类字段依然在前，以保证子类对象可以当作父类对象使用。
 - **代价**：虚方法调用要先用 `type_id` 查表再取 vtable，多一次 load。去虚拟化（7.2）会消掉大部分虚调用，因此划算。
 
-**指针压缩（可选 feature，后续阶段）**：参照 V8，把每个 VM 的堆放进一块预留的 4 GB 地址空间，堆内引用存为 32 位偏移。引用类型字段、引用数组的大小减半，指针密集的数据可省 30%~40% 内存；代价是每次读引用多一次加法，单个 VM 的堆不能超过 4 GB。是否启用由 feature 决定，嵌入 API 对两种模式保持一致。
+**指针压缩（已移除）**：曾参照 V8 实现为可选 feature `compressed-ptrs`（M6.4e）：每个 VM 的堆放进一块 4 GiB 对齐的预留地址空间，类字段与引用数组元素存为 32 位偏移。后已移除，原因是每个 VM 都要独占保留 4 GiB 虚拟地址空间（Windows 上为保证对齐实际保留 8 GiB），在 iOS 等虚拟地址空间受限、或设了 `RLIMIT_AS` 的环境中保留会失败（失败时直接 panic），单个 VM 的堆也被限制在 4 GiB 以内；而它省下的只是指针密集数据的内存，同时还让 GC、运行时、JIT 与 `.tslc` 格式多出一套代码路径。现在堆内引用一律为 8 字节。
 
 ### 4.5 并发标记
 
@@ -729,7 +727,7 @@ Go 不分代也能有很好的表现，很大程度上是因为大量短命对�
    - 调试构建中，被回收的对象填充为 `0xdd`，配合 `gc_stress` 暴露漏根。
 2. **v2（M6 增量 + 分代粘滞标记 GC）**：**已完成**。增量三色标记 + 混合写屏障 + 动态 pacer + 超大指针数组分片扫描（`mark_chunks`）+ 按需归还 OS 页（scavenger）；在此基础上引入**非移动式粘滞标记分代 GC**（`ArenaHeader::dirty_page` 页级记忆集 + minor/major 自动决策 + span 快速回收），保留不移动对象对 Rust 互操作的零开销优势，同时大幅降低短命对象密集型负载（如 `binary_trees`）的 GC 耗时；同步实现 `WeakRef`/`WeakMap`/`WeakSet` ephemeron 追踪、`gc_verify` 与 `HeapDump`。
 3. **v3（后台并发标记线程）**：按需求暂不做（单线程增量 + 分代粘滞标记已满足延迟与吞吐目标）。
-4. **v4（可选，指针压缩）**：**已完成（M6.4e，`--features compressed-ptrs`）**。
+4. **v4（可选，指针压缩）**：曾在 M6.4e 实现（`compressed-ptrs` feature），后已移除，原因见 4.4。
 
 ---
 
@@ -884,14 +882,16 @@ pub enum ExecMode {
 - 解释器不需要返回值标志：每个函数的字节码带一张异常处理表（代码区间 → 处理块入口 + 接收错误对象的寄存器）。抛出时按出错指令的位置在当前帧查表，没有处理块就弹出一帧、用调用指令的位置在调用者中继续查找；所有帧都没有处理块时，错误返回给宿主。没有异常发生时没有任何额外开销。上面的返回值传播方案用于 JIT 代码（M2.1 起；原生代码中的 `catch` 自 M2.3a 起，见 5.3）。
 - MIR 中每个基本块记录它所在的处理块；`try/catch` 是一个处理区域，`finally` 是外层“捕获一切”的区域：正常结束、`return`、`break`、`continue` 离开时执行 `finally` 的代码（在 MIR 中按出口复制），异常路径执行完后重新抛出。`return` 的值在 `finally` 之前求值。
 - `Error`、`TypeError`、`RangeError` 由随每个模块一起编译的 TS prelude（`prelude/errors.ts`）定义，有 `name`、`message`、`stack` 三个字段；用户类可以继承 `Error`。运行时错误（整数除零、越界、空数组 `pop()`、`!` 遇到 null、调用栈溢出等）和宿主函数返回的错误都会变成对应的错误对象，可以被 `catch` 捕获。第一次抛出时自动填写 `stack`（`"Name: message"` 加调用链）。
-- 只能抛出 `Error` 及其子类的实例；`catch` 变量的类型是 `Error`（可用 `instanceof` 收窄到子类）。抛出其他值（1.2.2 中的 P1 特性）尚未实现。
+- 只能抛出 `Error` 及其子类的实例；`catch` 变量的类型是 `Error`（可用 `instanceof` 收窄到子类）。抛出其他值（1.2.2 中的 P1 特性）自 M4.4 起支持：运行时包装为 `Error`（见 3.9），因此 `catch` 变量仍是 `Error`。
 - 未捕获的错误以 `RuntimeError` 返回给 Rust，其中 `name` 为错误类名（自定义类名也会保留），`stack` 为带源码位置的调用栈帧列表（如 `"divide (runtime_error.ts:3)"`）。字节码保存按 `pc` 游程压缩的 `line_table`（`file:line`），JIT 通过 Cranelift `srcloc` 表与冷路径 `bail(loc)` / `landing(loc)` 参数在零热路径开销下保持解释器、JIT 与混合帧调用栈逐字符一致，并在 `.tslc`（格式 v3）预编译产物中保留。
 
-### 5.6 async/await（第二阶段）
+### 5.6 async/await（M6.1 已实现）
 
-- `async` 函数在 MIR 层被转换为状态机（与 Rust 的 async 降级同理），帧数据在堆上。
-- `Promise<T>` 是运行时内置类型。
-- VM **不内置事件循环**：宿主实现 `Executor` trait 来驱动；同时提供 `ts_lite::tokio` 适配（feature 控制），使 TS 的 `Promise` 可以直接 `.await` 成 Rust `Future`，反之亦然。
+最初的设计（在 MIR 层转换为状态机、宿主实现 `Executor` trait 驱动、`tokio` 适配由 feature 控制）与实现有以下不同：
+
+- `async` 函数与生成器一样，在类型检查阶段只检查一遍、在 HIR 上改写为状态机（C7b），帧数据在堆上的状态对象中；任意位置的 `await` 都支持。
+- `Promise<T>` 是前导库中的类，微任务队列由 VM 维护（`Vm::run_microtasks`）。
+- VM 不内置事件循环；宿主异步函数返回 Rust `Future`，由 `Vm::run_until_idle`（在宿主的 `tokio` 运行时中 `.await`）或 `Vm::block_on_idle`（自建 `tokio` 运行时阻塞等待）驱动。C6a 起 `tokio`（`rt` + `time`）是 `ts-lite` 的必需依赖，定时器依赖它。
 
 ---
 
@@ -1108,7 +1108,7 @@ Rust 自身的 ABI 不稳定，不同编译器版本编出的 Rust 类型布局�
   ```
 
   `TslHostApi` 是 VM 提供给模块的函数表：分配字符串、读写字段、调用 TS 函数、创建 / 释放根、抛出异常等。`TslModuleDesc` 描述模块：ABI 版本、模块名、导出的函数与类型签名表，以及内嵌的 `.d.ts` 文本。
-- **数据传递**：数值按值传递；字符串为 UTF-8 的 `(ptr, len)`，调用期间借用（ASCII 字符串直接借用堆中的字节，其他字符串转换后由本次宿主调用保存，孤立代理项变为 U+FFFD）；GC 对象一律是不透明句柄，模块永远不直接解引用 GC 内存（因此不受指针压缩、对象布局变化的影响）。
+- **数据传递**：数值按值传递；字符串为 UTF-8 的 `(ptr, len)`，调用期间借用（ASCII 字符串直接借用堆中的字节，其他字符串转换后由本次宿主调用保存，孤立代理项变为 U+FFFD）；GC 对象一律是不透明句柄，模块永远不直接解引用 GC 内存（因此不受对象布局变化的影响）。
 - **内存归属**：模块自己分配的内存由模块自己释放。宿主对象的描述符里带有 `drop` 函数指针，由模块提供，避免两边使用不同分配器。
 - **panic**：宏生成的胶水在边界处用 `catch_unwind` 捕获 panic，转换为错误码，再由 VM 抛出 TS 异常，绝不让 unwind 穿过 `extern "C"` 边界。
 
@@ -1141,7 +1141,7 @@ import { blur } from "native:image";
 
 **当前实现（统一扩展体系）**：
 
-- `tsl-abi`（`no_std`、零依赖）：`ABI_VERSION = 1`；入口 `tsl_native_module_v1(api: *const TslHostApi) -> *const TslExtensionDesc`。`TslExtensionDesc` 支持单扩展聚合任意数量的底层 Rust 宿主模块（`TslModuleDesc`，含导出函数 `TslFnDesc` 与宿主类 `TslClassDesc`）、内嵌虚拟 TypeScript 封装模块（`TslTsModuleDesc`，随 `include_str!` 编译进二进制）及依赖声明（`requires`）；`TslHostApi` 由 VM 提供（字符串读写、数组长度/读写/创建/零拷贝元素缓冲且自动适配 `compressed-ptrs` 与增量 GC 写屏障 `array_set_shaded`、原始值装箱拆箱、GC 托管宿主对象分配与读取 `host_obj_new`/`host_obj_ptr`（在扩展自身分配器中按 GC/VM 生命周期调用 `drop_fn` 析构）、回调 TS 函数、跨 ABI 异步任务调度 `start_async` + `TslWaker`/`TslAsyncTask`、宿主 Tokio 阻塞池 `spawn_blocking` 与定时器 `sleep_ms`、按字符串键隔离的 per-VM 扩展状态 `vm_data_get`/`vm_data_set`、以及 VM 命令行参数 `vm_args_len`/`vm_args_get`）；`TslFnDesc` 通过 `fn_flags::ASYNC` 支持 `async #[ts_fn]`（返回 `Promise<R>`）。
+- `tsl-abi`（`no_std`、零依赖）：`ABI_VERSION = 1`；入口 `tsl_native_module_v1(api: *const TslHostApi) -> *const TslExtensionDesc`。`TslExtensionDesc` 支持单扩展聚合任意数量的底层 Rust 宿主模块（`TslModuleDesc`，含导出函数 `TslFnDesc` 与宿主类 `TslClassDesc`）、内嵌虚拟 TypeScript 封装模块（`TslTsModuleDesc`，随 `include_str!` 编译进二进制）及依赖声明（`requires`）；`TslHostApi` 由 VM 提供（字符串读写、数组长度/读写/创建/零拷贝元素缓冲与增量 GC 写屏障 `array_set_shaded`、原始值装箱拆箱、GC 托管宿主对象分配与读取 `host_obj_new`/`host_obj_ptr`（在扩展自身分配器中按 GC/VM 生命周期调用 `drop_fn` 析构）、回调 TS 函数、跨 ABI 异步任务调度 `start_async` + `TslWaker`/`TslAsyncTask`、宿主 Tokio 阻塞池 `spawn_blocking` 与定时器 `sleep_ms`、按字符串键隔离的 per-VM 扩展状态 `vm_data_get`/`vm_data_set`、以及 VM 命令行参数 `vm_args_len`/`vm_args_get`）；`TslFnDesc` 通过 `fn_flags::ASYNC` 支持 `async #[ts_fn]`（返回 `Promise<R>`）。
 - `tsl-native`（只依赖 `tsl-abi` 与 `tsl-macros`，不依赖 `ts-lite`/Cranelift/oxc/Tokio）：提供 `#[ts_module]`（`tsl-macros::native_module`，默认指向 `::tsl_native` 无需手写 `crate = ...`）、`#[ts_fn]`（含 `async #[ts_fn]`）、`#[ts_class]` / `#[ts_constructor]`、`HostClass<T>` / `HostRef<T>`、`spawn_blocking` / `sleep_ms`（直接复用宿主 Tokio 阻塞池与定时器）、`HostModule`、`Extension` 组合器（`.host_module` / `.public_host_module` / `.ts_module` / `.ts_modules` / `.requires` / `.with(dep)` 按名去重）、`HostCx`（`str`/`alloc_str`/`call`/`vm_args`/`set_data`/`get_or_init_data`）、`TsValue`、`HostResult`、`HostError`、`TsFunc`。
   - `define_extension!(ext)`：导出常规 Rust 符号 `pub unsafe extern "C" fn entry(...)`（带 `OnceLock` 进程级缓存，无 `#[no_mangle]` 符号冲突），供静态链接 `Vm::register_extension(my_ext::entry)` 使用；
   - `export_extension!(ext)` / `export!(module)`：同时导出 `entry` 与 `#[no_mangle] tsl_native_module_v1`，使 `crate-type = ["rlib", "cdylib"]` 的用户扩展既能静态链接，也能编成 `.dll`/`.so`/`.dylib` 动态加载。
@@ -1201,20 +1201,12 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 
 本阶段的语言测试通过测试框架注册的宿主函数 `print` 输出结果，不依赖 `console.log`。这样也顺带验证了与 Rust 的交互。
 
-### 8.2 下一阶段：标准库
+### 8.2 标准库（已完成）
 
-标准库将作为独立的 crate `tsl-std` 提供。它使用与用户代码相同的两种机制：能用 TS 写的用 TS 写，与用户代码一同优化、内联；性能敏感或需要系统能力的用 Rust 写，以静态链接的宿主模块注册（6.8）。初步范围：
+标准库阶段已完成，按“核心与标准库扩展的划界”分两层（各子阶段的实现记录见 11.11）：
 
-| 模块 | 内容 |
-|------|------|
-| 全局 | `Math` 其余函数、`parseInt`/`parseFloat`、`isNaN`、`console.log`（可由宿主重定向） |
-| `String` | `slice`、`substring`、`indexOf`、`split`、`replace`（无正则版本）、`trim`、`startsWith`、`padStart`、`chars`、`charCount` |
-| `Array<T>` | `shift/slice/splice/indexOf/includes/map/filter/reduce/forEach/find/sort/join/at`。高阶函数在 MIR 层内联回调后，与手写循环性能相同 |
-| `Map/Set` | 基于 SwissTable（`hashbrown`），保持插入顺序（迭代结果确定，便于测试与复现） |
-| `Object` | `keys/values/entries/assign`（1.2.2） |
-| `JSON` | `JSON.stringify` / `JSON.parse<T>()`：由编译器按目标类型生成专用的序列化 / 反序列化代码，无反射，类似 Rust serde（C4b 起 `JSON.parse<T>(s)` 按 `T` 直接解析成结构体，见 C4b） |
-| 异步 | `Promise` 组合子（`all`、`race` 等），依赖 async/await 的语言支持 |
-| 可选 | `RegExp`（feature，基于 `regex` crate，语法即 `regex` crate 的语法）、`Date` |
+- **ECMAScript 内建**（随核心提供）：大部分写在 TS 前导库 `crates/tsl-driver/prelude/*.ts` 中，与用户代码一同优化、内联；性能敏感的部分是运行时内建函数。范围包括 `Math` 与 `Number`、字符串与数组方法、`Map` / `Set` / `WeakMap` / `WeakSet` / `WeakRef`、`Object`、`JSON`（`JSON.parse<T>` 按目标类型直接解析）、`Promise` 组合子、`Date`、定时器、`console`，以及基于自研 `tsl-regex` 引擎的正则表达式（ECMAScript 语法，不是 `regex` crate 的语法）。
+- **宿主 API**（H1）：拆成独立的 `tsl-std-*` crate（`path`、`os`、`fs`、`process`、`crypto`、`zlib`、`net` 等），由嵌入方按需依赖并用 `vm.register_extension` 注册。底层是私有的 `native:*` Rust 模块，对外 API 用 TS 封装（8.3）。最初规划的汇总 crate `tsl-std` 已取消。
 
 ### 8.3 标准库与扩展开发规范（TS 包装层与 API 文档）
 
@@ -1269,7 +1261,7 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 | **M3 嵌入 API 与工具**（约 2 个月） | 宏、TypedFunc、宿主对象、声明导出、资源限制；`tsl-abi` 与动态链接的原生模块| 可在实际项目中试用 |
 | **M4 动态层**（约 1.5 个月） | `Value`、`any`、`DynObject` 与隐藏类、IC、检查型转换、`Dict<T>`、性能警告框架与 `--perf-report` | 使用 `any`、`Record` 等常见动态写法的代码可运行 |
 | **M5 优化**（持续） | 内联、去虚拟化、逃逸分析、边界检查消除、整数推断、动态值局部化 | 静态代码达到 Go 的 0.7~1.0x |
-| **M6 扩展** | async/await、并发 GC（4.11 的 v2/v3）、指针压缩、代码缓存、Tiered 编译、`bigint` | GC 暂停 p99 < 200µs |
+| **M6 扩展** | async/await、并发 GC（4.11 的 v2/v3）、指针压缩（实现后已移除，见 4.4）、代码缓存、Tiered 编译、`bigint` | GC 暂停 p99 < 200µs |
 | **M7 语言补全** | 官方 TS 支持而 ts-lite 尚未支持、且不影响运行性能的特性（见 11.9） | 常见 TS 写法都能编译运行 |
 
 建议从 M0 开始就建立“解释器 vs JIT”差异测试与语言快照测试框架，否则后期调试成本会非常高。
@@ -1294,10 +1286,10 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 | M3 嵌入 API 与工具 | **已完成**（M3.1~M3.5，见 11.6；LSP 不做） | M3.1：宿主模块测试 `tests/host.rs` 在解释 / JIT 及各自 `gc_stress` 下运行：所有映射类型双向传递（含 `Option` 的原始类型装箱、`Vec<Option<String>>`）、宿主错误在 TS 中被捕获并保留错误类、未捕获错误与 panic 的调用栈、宿主数据的读写、导入的各种错误、导入函数作为值；`HostModule` 的文档示例。M3.2：宏测试 `tests/macros.rs`（`&str` 借用、`camelCase` 与改名、`Result` 错误、`HostCx` 与宿主数据、`Option` / `Vec`、未导出的函数，在解释与 JIT 的 `gc_stress` 下运行）；生成的声明文本逐字比对；声明经 `tsl_driver::host_declarations` 读回后检查脚本，正确与错误的用法都符合预期；命令行 `tsl dts`、`tsl check --decl` 手工验证。M3.3a：GC 析构单元测试（不可达对象析构一次、堆销毁时析构其余）；宿主类测试 `tests/classes.rs`（构造与方法、构造函数与方法报错、宿主对象作参数与返回值、数组与可空、`===`、`typeof`，在解释与 JIT 的 `gc_stress` 下运行；1 万次临时对象被回收时 `Drop` 执行、VM 销毁时其余对象全部 `Drop`；未知方法、参数类型、当函数调用等检查错误；声明输出）；宏 `#[ts_class]` 测试与其声明逐字比对；`HostClass` 文档示例。M3.3b：回调测试 `tests/callbacks.rs` 在解释、JIT、JIT + `gc_stress`、交替编译 + `gc_stress` 四种配置下运行（嵌套的 `forEach` 重入同一个宿主函数、宿主 `map` 返回回调结果、回调抛出的自定义错误穿过宿主函数被 TS 捕获、TS 注册的回调以 `Root` 存入宿主数据后由 Rust 多次调用且回调中分配内存）；含类的声明读回后检查脚本；`TsFunc` 文档示例。M3.3c：宏测试中 `&mut [u8]` 原地修改、`&[f64]`（含空数组）、`&[bool]`，在解释与 JIT 的 `gc_stress` 下运行。M3.4：限制测试 `tests/limits.rs` 在解释、JIT、交替编译三种模式下运行：燃料耗尽中止死循环且 `try` / `finally` 不能拦截、补充燃料后继续运行并扣减燃料、中止穿过宿主函数与其回调、另一线程经中断句柄中止死循环后 VM 仍可用、堆上限中止无限增长的数组。M3.5：测试 `tests/native.rs` 在测试中用独立的目标目录构建示例 `cdylib` 并加载，在解释与 JIT 的 `gc_stress` 下：`&str`、`&[f64]`、`&mut [u8]` 原地修改、`Result` 错误保留 `RangeError`、`Vec<String>`、`Option`、回调 TS 函数（含 TS 回调抛出的 `TypeError` 穿过动态模块回到 TS）、模块中的 panic 变为宿主错误；动态模块的声明（含函数类型参数）；加载失败与加载时机的错误 |
 | M4 动态层 | **已完成**（见 11.7） | M4.1a：语言测试 `any.ts` 在六种模式下一致（各种值经 `any` 的 `typeof` 收窄、检查型转换成功与失败、`unknown` 收窄、动态读字段与 `length`、读 `null` 属性报错、`+` 的数值与字符串语义、比较、`===`、模板字符串、真值）；诊断测试 `any.ts`（`unknown` 的误用、尚未实现的用法）。M4.1b：`any.ts` 增加经 `any` 的方法调用（参数从 `number` 转为 `i32`、`void` 方法结果为 `null`）、写字段后再读、调用 `any` 中的闭包与把函数作为 `any` 传递，以及六种运行时错误（参数类型、没有该方法、增加属性、字段类型、参数个数、调用非函数），六种模式一致。M4.1c：`any.ts` 增加数组的下标读写（含追加与数值转换）、转为 `number[]` / `string[]` / `any[]` / 类数组（子类元素通过），以及元素种类不符、写引用数组、越界、元素类型不符、对字符串下标五种错误。M4.2：语言测试 `dyn_objects.ts`（读写、增加与删除属性、数组属性、同形状对象经同一缓存点与不同形状对象、函数值属性当方法、作为 `any` 参数的嵌套字面量、循环中反复增删属性并产生垃圾、删除类字段 / 调用不存在的方法 / 调用非函数属性 / 读 `null` 属性四种错误），六种模式一致。M4.3：语言测试 `dicts.ts`（单词计数与插入顺序的 `Object.keys`、点号与下标读写、缺失键为 `null`、`in` 与 `delete`、类实例与布尔值作为值、1000 个条目的增长与删除），六种模式一致；诊断测试 `dicts.ts`。M4.4：语言测试 `casts.ts`（向下转型成功与失败、静态的上转型与加宽、从联合与 `unknown` 转换、`as any` 的对象字面量、`as unknown as T`、转为接口与动态对象转接口失败、`satisfies`、抛出字符串 / 数字 / 非 Error 对象被包装），六种模式一致；诊断测试 `casts.ts`（数值之间用 `as`、不可能重叠的转换、`satisfies` 不满足）。M4.5：测试 `perf.rs`（各类动态用法的警告码与顺序、循环注记、P1 不在 `Vm::warnings()` 中、有类型的代码无警告、`@tsl-allow` 与 `@tsl-allow-file`、`deny_dynamic` 拒绝 P2 但接受字典）；诊断测试 `any.ts` 增加 P2 警告 |
 | M5 优化 | **已完成**（M5.1~M5.10 已完成，见 11.8） | M5.1：全部测试在六种模式下通过（懒编译、交替编译的模式覆盖查表失败走辅助函数的路径）；dispatch 基准 197 → 81 ms（Go 的 7.5 倍 → 3.0 倍），其中接口调用部分 33 → 26 ms、闭包部分 72 → 57 ms。M5.2：`tsl-gc` 单元测试照常通过（run 的字节统计精确）；新测试 `gc.rs`：原生代码中已死的 32 MiB 临时链表在 56 MiB 堆上限下可被回收（去掉槽位清零则超限失败）；binary_trees 3659 → 1650 ms（Go 的 2.7 倍 → 1.2 倍，其中遍历函数的 `!== null` 不再调用辅助函数，单独测得遍历快 3 倍），sieve 151 → 128 ms（1.2 倍）。M5.3：新语言测试 `concat.ts`（`i32` 上下界、`i64`、`u8`、`f32`、布尔、`-0`、`1e21`、`NaN`、无穷、小数、复合赋值 `+=`、模板字符串、超过 16 个操作数、循环中累加），六种模式一致；strings 208 → 45 ms（Go 的 4.1 倍 → 0.9 倍），解释器 283 → 115 ms。M5.4：`dyn_objects.ts` 增加同一缓存点交替遇到类实例、`x` 位于不同槽位的不同形状动态对象、写入命中与未命中、形状迁移后再读、读 `null` 的属性，六种模式一致；500 万次循环读动态对象两个数值属性 132 → 15 ms，经 `any` 读类实例字段 212 → 149 ms（剩余开销是装箱）。M5.5：新语言测试 `gc_roots.ts`（只被原生帧引用的对象跨越追加元素的分配仍存活；被内联的构造函数创建的对象跨越后续分配），六种模式一致，按旧的叶子判定会失败；嵌入 API 测试检查小函数被内联而不单独编译；spectral_norm 62 → 44 ms（1.6 倍 → 1.1 倍），binary_trees 1620 → 1517 ms（1.1 倍）。M5.6：全部测试六种模式一致；dispatch 82 → 76 ms（交替对比同一时段的构建）；sieve 解释器 2090 → 1800 ms。常量折叠只用于解释器：Cranelift 本身会折叠同样的常量，而在 MIR 上折叠后 sieve 的原生代码因寄存器分配把外层计数器的溢出写回放进了内层循环，反而慢约 15%。M5.7：全部测试六种模式一致（含 JIT + `gc_stress`）；懒编译模式的“原生 → 辅助函数 → 原生”嵌套由段栈覆盖（`mixed_calls.ts` 的调用栈）；宿主回调中闭包参数被回收的问题由钉住宿主调用的引用参数解决（`callbacks.rs`）。与 M5.6 交替对比（同一时段）：binary_trees 1550 → 1440 ms，dispatch 的接口部分 25.9 → 24.8 ms、闭包部分 54.7 → 50.9 ms，fib 略快，spectral_norm 约慢 7%（内层循环只多两三条寄存器间移动，被除法延迟主导，属于寄存器分配与布局的偶然差异）；sieve 波动大、无稳定差异。M5.8：新语言测试 `devirt.ts`（只在中间层或最底层覆盖的方法、静态类型为中间类、只有一个实现类与有两个实现类的接口），六种模式一致；新基准 methods（getter、调用 getter 的方法、子类继承未覆盖的方法）73 → 26 ms（Go 25 ms）；binary_trees 1.0 倍。M5.9：新语言测试 `closure_inline.ts`（compose、捕获后被修改的变量（装箱）、被重新赋值的闭包变量、可能失败的闭包保留调用栈帧、分配对象的闭包、三层嵌套捕获），六种模式一致；dispatch 77 → 35 ms（Go 的 2.9 倍 → 1.3 倍），其中闭包部分 50 → 11 ms。M5.10a：全部测试通过；本机当时处于降频状态，成对交替测量的中位数比值：fib 0.98、dispatch 0.92，其余在 ±5% 噪声内。M5.10b：全部测试通过；mandelbrot 内层循环由约 24 条指令降到约 16 条（不再 `setcc` 物化布尔值，条件中算出的 `zr*zr`、`zi*zi` 被循环体复用），但本机降频状态下测不出稳定差异。M5.10：全部测试六种模式一致（含 `bce` 与 `regalloc` 单元测试）；解释器全基准提速 18%~38.5%（methods 3156 → 1941 ms、dispatch 775 → 508 ms、binary_trees 6899 → 4804 ms、spectral_norm 1794 → 1307 ms、sieve 1826 → 1390 ms、mandelbrot 2620 → 2046 ms、fib 676 → 550 ms、strings 122 → 100 ms），JIT 稳定在 Go 的 1.0~1.3 倍 |
-| M6 扩展 | **已完成**（M6.1~M6.3、M6.4a~b、M6.4d~e、分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`、嵌入生态与无 JIT 解释器优化全部完成；仅 M6.4c 后台并发标记线程与磁盘代码缓存按需求暂不做） | M6.1a~M6.3：生成器跨 `yield` `try/catch`、`async/await`、异步宿主 `Future`、`bigint` 与 `Symbol` 六模式全通；M6.4a~e：增量三色标记 + 动态 pacer + 分片扫描 + 归还 OS 页 + 分代粘滞标记 minor GC + 指针压缩（`--features compressed-ptrs`）+ `WeakRef`/`WeakMap`/`WeakSet` ephemeron 回收 + `gc_verify` / `HeapDump` 全部通过 `gc.rs` 与 `fuzz_diff.rs`；嵌入生态：`ExecMode` / `jit_available()`、`SendVm`、`Arc<CompiledModule>` 共享、`#[derive(TsValue)]`、`tsl bindgen`、`tslite.json`、`tsl doc` 与自研 `tsl-regex` 全部通过集成与单元测试；15 项速度基准 JIT 相对 Node.js 几何平均 **0.75x**、相对 Go **0.81x**，6 项峰值内存基准相对 Node.js **0.48x**（6/6 胜出），8 字节紧凑解释器几何平均提速 **1.53x** |
+| M6 扩展 | **已完成**（M6.1~M6.3、M6.4a~b、M6.4d~e、分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`、嵌入生态与无 JIT 解释器优化全部完成；仅 M6.4c 后台并发标记线程与磁盘代码缓存按需求暂不做；M6.4e 的指针压缩实现后已移除，见 4.4） | M6.1a~M6.3：生成器跨 `yield` `try/catch`、`async/await`、异步宿主 `Future`、`bigint` 与 `Symbol` 六模式全通；M6.4a~e：增量三色标记 + 动态 pacer + 分片扫描 + 归还 OS 页 + 分代粘滞标记 minor GC + `WeakRef`/`WeakMap`/`WeakSet` ephemeron 回收 + `gc_verify` / `HeapDump` 全部通过 `gc.rs` 与 `fuzz_diff.rs`；嵌入生态：`ExecMode` / `jit_available()`、`SendVm`、`Arc<CompiledModule>` 共享、`#[derive(TsValue)]`、`tsl bindgen`、`tslite.json`、`tsl doc` 与自研 `tsl-regex` 全部通过集成与单元测试；15 项速度基准 JIT 相对 Node.js 几何平均 **0.75x**、相对 Go **0.81x**，6 项峰值内存基准相对 Node.js **0.48x**（6/6 胜出），8 字节紧凑解释器几何平均提速 **1.53x** |
 | M7 语言补全 | **已完成**（M7.1~M7.9，见 11.9） | M7.1a：语言测试 `generic_methods.ts`（推断与显式类型实参、泛型类中的泛型方法链式调用、子类覆盖后经基类引用虚调用、`super` 调用、静态泛型方法、实例化之后才声明的子类的覆盖、带约束的类型参数），六种模式一致；诊断测试 `generic_methods.ts`（泛型方法覆盖非泛型方法、类型实参个数、给非泛型方法传类型实参、违反约束、推断出的返回类型不符）。M7.1b：语言测试 `generics_more.ts`（类、接口、别名、函数的类型参数默认值，默认值引用前面的参数，推断不出时取默认值，可选参数）、`generic_ifaces.ts`（`extends A<T>` 与 `extends A<string>`、`implements Container<T>`、经接口调用泛型方法且两个实现类各自分派、泛型接口的泛型方法）、`generic_statics.ts`（静态字段在各实例间共享、私有静态成员在实例方法中可访问、静态泛型方法）、`generic_values.ts`（按期望的函数类型推断、实例化表达式、作为另一个泛型调用的实参），六种模式一致；诊断测试 `generics_more.ts`（带默认值时类型实参个数、无法推断的泛型函数值、缺少泛型方法的 `implements`、实例化表达式的实参个数）。M7.2：语言测试 `params.ts`（默认值引用前面的参数、按默认值推断参数类型、可选与默认混用、剩余参数的 0 / 1 / 多个实参与展开数组、泛型剩余参数、构造函数与参数属性的默认值、方法默认值引用 `this`、子类覆盖时经基类引用调用使用子类自己的默认值、`super` 调用省略实参、静态方法、`this` 参数），六种模式一致；诊断测试 `params.ts`（默认值之后的必选参数、实参个数、非数组的剩余参数、剩余参数元素类型、展开到非剩余参数、箭头函数的默认参数、无法从默认值推断类型）。M7.3：语言测试 `statements.ts`（`switch` 的贯穿、`default` 在中间、字符串 `case`、`switch` 内的 `return` / `continue` / `break outer`、`for...in` 遍历字典与类实例、`var` 的函数作用域与重复声明、各分支都赋值后使用、逗号与 `void`、`in` 与 `delete`、`!` 字段、模块变量赋值前被读取时抛出 `TypeError`），六种模式一致；诊断测试 `statements.ts`（部分分支未赋值、循环体内赋值、没有类型也没有值的 `let`、`for...in` 数值、循环外的 `break`）。M7.4：语言测试 `destructuring.ts`（数组的默认值、空位与剩余元素，对象的改名、默认值与剩余属性，嵌套模式，交换变量与对象模式赋值，函数 / 箭头函数 / 构造函数参数、`for...of`、`catch` 中的模式，数组与对象展开，`??=` 与 `&&=`），六种模式一致；诊断测试 `destructuring.ts`（解构非数组、字典的剩余属性、展开非数组、不存在的属性、元素类型不符）。M7.5：语言测试 `accessors.ts`（华氏 / 摄氏换算的 getter 与 setter、`+=` 与前后缀 `++` 的调用顺序与结果、子类覆盖 getter 后经基类引用读取、有副作用的接收者只求值一次、静态 getter / setter 与静态块按声明顺序执行、`accessor` 字段、把被覆盖的方法当作值（虚调用）并作为回调传递、静态方法当作值、接口的 `get` / `set` 签名），六种模式一致；诊断测试 `accessors.ts`（给只有 getter 的属性赋值与 `++`、读只有 setter 的属性、accessor 与字段同名、泛型方法当作值、getter 类型不符）。M7.6：语言测试 `enums.ts`（自动编号与显式值、位运算与引用其他成员的常量表达式、字符串枚举、`switch` 中的枚举成员、枚举值作字典键、对象字面量实现接口方法与普通对象方法、带引号的属性名、导出列表与 `export default function`）、`namespaces.ts`（导出的变量、接口、类、函数、枚举、别名，命名空间内未导出的变量与函数，嵌套命名空间与 `A.B` 形式，`new N.C`、`instanceof N.C`、`N.T` 类型，命名空间内的顶层语句按顺序执行）、`local_classes.ts`（函数内互相引用的类与静态方法、两个函数内同名的类、块内类的静态字段、`const X = class` 的顶层与函数内形式），六种模式一致；诊断测试 `enums.ts`、`namespaces.ts`、`local_classes.ts`。另修正 M7.3 的遗漏：带 `default` 的 `switch` 各分支都 `return` 时不再误报缺少返回值。M7.7：语言测试 `type_ops.ts`（接口与对象类型别名组成的可辨识联合经 `===` / `!==` / `switch` 收窄，`default` 分支读取公共字段，类的字面量判别字段，字面量类型变量与 `as const`，返回元组、元组下标与解构，`User["id"]`、`keyof`、`Pick`、`Omit`、`Partial`、交叉类型、映射类型、条件类型、`Record` 字面量键、`typeof` 变量与函数、`ReturnType`），六种模式一致；诊断测试 `type_ops.ts`（`Pick` 不存在的键、交叉类型属性冲突、不存在的索引属性、`typeof` 局部变量、元组越界下标与过长的模式、非字面量键的映射类型、收窄后读取另一成员的字段）。M7.8：语言测试 `imports.ts`（经 `modules/` 下的两个文件：默认导入与具名导入同时使用、`type` 修饰的导入名、命名空间导入的函数与常量、同一文件的改名导入、被导入文件再导入另一文件、导入的类实现导入的接口、导入的枚举，模块按依赖顺序只初始化一次），六种模式一致；诊断测试 `imports.ts`（不存在的导出、没有默认导出、找不到的模块、导入函数的返回类型不符）；命令行从磁盘读取相对路径导入的文件。M7.9：语言测试 `generators.ts`（`for` 中的 `continue`、无限生成器与泛型 `take`、`yield*` 数组与生成器、跨嵌套循环的 `continue outer` / `break outer`、`for...of` 解构、不含 `yield` 的语句保持原样（其中的 `break`）、闭包修改被提升的变量、`next()` 协议与结束后的 `done`、两个生成器互不影响），六种模式一致；诊断测试 `generators.ts`（`yield` 作为表达式、产出值类型不符、`try` 中的 `yield`、重新声明参数、生成器内的函数声明、`yield*` 元素类型不符） |
 
-M0~M6 完成后，进入下一阶段：**标准库**（8.2）。
+M0~M7 完成后进入的**标准库**阶段（8.2）也已完成，实现记录见 11.11。目前没有排定新的阶段；暂不做的扩展项见 11.11 末尾，尚未实现的语言特性见 [`ts-differences.md`](ts-differences.md) 第 2 节。
 
 ### 11.3 M0 实现记录
 
@@ -1440,7 +1432,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | M6.4b | 惰性清扫、暂停统计（`GcStats` 的暂停次数、最长、分桶与 `pause_quantile_us`，`tsl run --time` 输出）、`memory_limit` 软上限、`tsl run --gc-stw` 对照 | 已完成 |
 | M6.4c | 后台并发标记线程（GC v3） | 暂不做 |
 | M6.4d | 分层编译（`VmConfig::jit_tier_calls`，默认 100） | 已完成 |
-| M6.4e | 指针压缩（`compressed-ptrs` feature）；磁盘代码缓存暂不做 | 已完成（指针压缩） |
+| M6.4e | 指针压缩（`compressed-ptrs` feature）；磁盘代码缓存暂不做 | 指针压缩实现后已移除（见 4.4） |
 
 **async / await（M6.1）**：`async` 函数复用生成器的改写（见 M7.9），两遍检查。第一遍前先把表达式中的 `await` 移出成语句 `const #avN = await p;`（循环条件中的 `await` 改为 `while (true) { ...; if (!cond) break; ... }`；`&&` / `||` / `??` 右侧、`?:` 分支、`do...while` 条件中的 `await` 不支持），于是挂起点只有 `await p;`、`x = await p;`、`const x = await p;`、`return await p;` 四种语句。第二遍的函数体为：`#p = new Promise<T>(); #self = () => { try { 状态机 } catch (e) { #p.fail(e); } }; #self(); return #p;`。`await p` 把 `p` 存入提升的变量、设置下一个状态、`p.onSettled(#self)` 后返回；恢复时 `p.unwrap()` 取值（被拒绝时抛出）。`return v` 为 `#p.fulfill(v)`。跨挂起点的 `try` / `catch`：进入时把捕获状态写入 `#h`，状态机外层的 `try` 把错误交给 `#h` 指向的状态（没有时继续抛出）；跳出 `try` 的 `break` / `continue` 同时恢复 `#h`。`Promise<T>` 与微任务队列写在前导库中（TS 代码）：兑现或拒绝时把回调放入队列，`__runMicrotasks` 依次执行直到队列为空；`Vm::load` 执行完顶层代码后运行一次，宿主调用 TS 之后可以调用 `Vm::run_microtasks`。程序没有用到 `Promise` 时不导出 `__runMicrotasks`，加载时也不运行。`Promise<void>` 按 `Promise<null>` 实例化，`void` 结果在需要 `null` 处求值后为 `null`。（C7b 起改为只检查一遍、在 HIR 上改写，见 C7b。）
 
@@ -1536,7 +1528,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **C7f**（已完成）：零散兼容（C 系列收官）。函数体顶层与参数同名的 `let` / `const`（含普通函数、方法、箭头函数；嵌套块内仍允许遮蔽，`var` 不受影响）在 `declare_local` 中报 `TSL3003`（同 TS2300），并修正闭包体 `var_scope` 设置。宿主模块支持命名空间导入（`import * as M from "host:..."`）、默认导入（`import M from "host:..."`）与命名空间再导出（`export * as M from "host:..."`），在 `Checker` 中以 `Binding::HostNamespace` 表示并经 `namespace.rs` 的 `module_get` / `ns_path` 解析函数调用、宿主类构造与类型标注（为 H1 的 `tsl:*` 兼容打通语法）。`Promise.prototype.then` 当回调返回 `Promise<V>` 时，探测到嵌套 `Promise` 后改调前导库 `Promise.__thenAsync<V>`，自动展平为 `Promise<V>`。`bigint` 在 `prelude/bigint.ts` 中补齐精确无限精度补码按位运算（`&`、`|`、`^`、`~`）与 `toString(radix)`（2~36 进制，非法进制抛 `RangeError`）。`Symbol` 在 `prelude/symbol.ts` 中补齐 `Symbol.for` / `Symbol.keyFor`（全局注册表，驱动层 `uses_symbol` 同步识别）。表达式与标准库：`index_access` 支持对任意类 / 接口 / 对象类型以非负整数字面量读取属性（`o[0]`、`o[1]`）；`for...in` 支持数组（经 `__array_keys` 产出 `"0"`, `"1"`, ...）；`Object` 新增 `Object.is`（SameValue 语义，处理 `NaN` 与 `±0`）、`Object.hasOwn`（字典、静态对象含动态键、`any`）与 `Object.fromEntries`（`[string, V][]` 与 `Map<string, V>`）；类型系统补齐 `Uppercase` / `Lowercase` / `Capitalize` / `Uncapitalize`（含在 `key_names` 中对字符串字面量键做变换，`Record<Uppercase<"a" | "b">, number>` 展开为 `{ A: number; B: number }`）；顺带修正 `new_object` 构造前按需解析类，防止在 `collect` 期间实例化泛型类字段初始化式时读到未解析构造函数。测试：`c7f_compat.ts`（输出与 tsc `--strict` + node 逐字节一致），`host.rs::host_namespace_and_default_imports`，诊断测试 `c7f_compat.ts` 与 `bigint.ts`。
 
-**指针压缩（M6.4e）**：可选 feature `compressed-ptrs`（贯穿 `tsl-gc` / `tsl-runtime` / `tsl-mir` / `tsl-bytecode` / `tsl-driver` / `tsl-interp` / `tsl-jit` / `ts-lite` / `tsl-cli`）。每个 `Heap` 通过 `tsl-gc::cage::Cage` 预留一段 4 GiB 对齐的虚拟地址空间（Windows 使用 `VirtualAlloc(MEM_RESERVE/COMMIT)` + `VirtualFree(MEM_DECOMMIT/RELEASE)`，Unix 使用 `mmap` + `mprotect` + `madvise` + `munmap`，零外部依赖）；槽 0（`[base, base + 1 MiB)`）永久保留，确保哨兵值 `undefined = 0`、`null = 8` 恒小于 `MIN_ADDRESS (4096)`。由于 `cage_base` 4 GiB 对齐，堆内任意对象指针的高 32 位即为 `cage_base`：压缩为 `raw as u32`（零分支），解压由任意同堆对象地址 `anchor` 计算 `if c < 4096 { c } else { (anchor & !0xFFFF_FFFF) | c }`（JIT 内联为 `uload32` + `ushr_imm_u 32` + `ishl_imm_u 32` + `bor` + `select`，无需在 `VmCtx` 中增加字段）。所有用户类实例的引用字段（`Trace::CompressedFields`）与引用数组元素缓冲（`Trace::CompressedSlots`）占用 4 字节而非 8 字节，字节码新增 `Op::FGetRefNull` 区分可空引用字段解压；寄存器、栈槽、全局变量、闭包捕获环境、嵌入 API 与 `tsl-abi` 原生插件接口保持 64 位不变。效果：二叉树 `Node { left, right }` 单节点由 32 B 降至 16 B（省 50%），1000 元素引用数组缓冲由 16384 B 降至 5120 B（省 68.75%）。测试：`tsl-gc::tests::compressed_fields_and_slots_trace_in_cage`、`ts-lite::tests::gc::binary_tree_footprint_reflects_pointer_size`，以及默认与 `--features compressed-ptrs` 两套全量工作区测试均通过。
+**指针压缩（M6.4e，已移除）**：曾实现为可选 feature `compressed-ptrs`（4 GiB 对齐的虚拟地址笼 `tsl-gc::cage::Cage`，`Trace::CompressedFields` / `CompressedSlots`，JIT 内联解压，`.tslc` 头部标志位）。因每个 VM 都要独占保留 4 GiB（Windows 上 8 GiB）虚拟地址空间、受限环境下保留失败即 panic、单 VM 堆上限 4 GiB，后整体移除：删除 `cage.rs` 与压缩的 `Trace` 变体、`compress_ptr` / `decompress_ptr`、各 crate 的 feature 与 CI 中的压缩指针任务、内存基准的 `cptr` 目标；`REF_SIZE` 固定为 8。`.tslc` 格式版本不变（未压缩模式的布局本来就相同），头部标志位 bit 0 不再使用，读到未知标志位时报错。
 
 **H1 宿主 API 标准库**（已完成，含 Rust 生态升级、强类型化与默认私有 `native:*` 隔离）：按 8.2 与 8.3 的分层设计，用“默认私有底层 Rust `#[ts_module(name = "native:*")]` + 上层虚拟 TS 强类型封装模块（统一使用裸模块名）”模式构建了内置核心库与 7 个独立可选 `tsl-std-*` crate，并接入 `tsl` CLI（`tsl run` / `tsl check` 默认注册，支持 `--no-std` 关闭与脚本参数透传）。驱动层 `tsl-driver::Loader` 与 `Vm::register_ts_module` 按裸模块名按需加载虚拟 TS 模块（未导入零开销），同时 `tsl-types` 对 `native:*` 私有底层模块执行编译期访问控制（非所属扩展引入报 `TSL2022`）；所有公开接口尽量以明确的 TS 接口/联合类型替代 `any`。
 
@@ -1549,7 +1541,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 - **`tsl-std-zlib`**（私有 `native:zlib`，`flate2` + `brotli` + `crc32fast`，零 Tokio，复用宿主 `tsl_native::spawn_blocking`）：`zlib`（gzip/deflate/inflate/Brotli 同步/异步与流式 `Transform`、`crc32`）。
 - **`tsl-std-net`**（私有 `native:net`，`tokio` + `hyper 1.x` + `rustls` + `h2` + `hickory-resolver`）：`net`、`dgram`、`tls`、`dns` / `dns/promises`、`http`、`https`、`http2`、`fetch`。
 - **按需静态选配**：已移除汇总包 `tsl-std`；嵌入方直接按需依赖想要的 `tsl-std-*` 并通过 `vm.register_extension(tsl_std_xxx::entry)` 注册，`tsl-cli` 提供 `std-path` / `std-os` / `std-fs` / `std-process` / `std-crypto` / `std-zlib` / `std-net` / `std-all`（默认全开）Cargo features 以及 `--ext` / `--ext-dir` 动态加载用户扩展。
-- **预编译二进制（`.tslc`）**：`ts-lite` 提供 `CompiledModule`、`Vm::compile`、`CompiledModule::{to_bytes, from_bytes, strip_mir, is_tslc}`、`Vm::load_compiled`、`Vm::load_bytes`，以自定义零依赖紧凑二进制编解码器（LEB128 varint + `TSLC` 头 + 格式版本 + `compressed-ptrs` 标志 + 宿主函数签名表 FNV-1a 哈希校验 + 跨进程类型重驻留）序列化寄存器字节码、可选 MIR 与导出签名表；`tsl build [-o out.tslc] [--no-jit] <file.ts>` 可直接生成 `.tslc` 制品，`tsl run` 自动识别 `TSLC` 魔数跳过全部前端解析、类型检查、prelude 编译与 MIR 优化直接加载运行。
+- **预编译二进制（`.tslc`）**：`ts-lite` 提供 `CompiledModule`、`Vm::compile`、`CompiledModule::{to_bytes, from_bytes, strip_mir, is_tslc}`、`Vm::load_compiled`、`Vm::load_bytes`，以自定义零依赖紧凑二进制编解码器（LEB128 varint + `TSLC` 头 + 格式版本 + 标志位 + 宿主函数签名表 FNV-1a 哈希校验 + 跨进程类型重驻留）序列化寄存器字节码、可选 MIR 与导出签名表；`tsl build [-o out.tslc] [--no-jit] <file.ts>` 可直接生成 `.tslc` 制品，`tsl run` 自动识别 `TSLC` 魔数跳过全部前端解析、类型检查、prelude 编译与 MIR 优化直接加载运行。
 
 **类型检查器与前导库架构整理（方法/泛型重载 + HIR 级前导库分派）**：
 - **方法与泛型重载**（`tsl-types/src/overload.rs`）：语法层为 `OverloadSig` 增加 `type_params`、为 `MethodDecl` 增加 `overloads`，放行顶层函数与类实例/静态/虚/`super` 方法的重载，以及泛型和带剩余参数的重载签名；检查器在统一重载模块中按签名顺序试探，支持泛型类型参数推断与实现体单态化，并补齐 `unify_te` 对元组与字典（`Tuple` / `Record`）的泛型统一。`tsl-std-crypto`（`Hash.digest`、`Hmac.digest`、`Sign.sign`、`ECDH.*`）与 `tsl-std-net`（`ServerResponse.writeHead`）已升级为真方法重载，保持零 `any`。
@@ -1558,7 +1550,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 **MIR 逃逸分析、高频 TS 语法补齐与单线程 GC 加固**：
 - **MIR 逃逸分析与标量替换**（`tsl-mir/src/escape.rs` + `devirt.rs`）：精确类去虚拟化识别单定义 `NewObject` 接收者并将 `CallVirtual`/`CallIface`/`IfaceGet`/`IfaceSet` 转为直接调用与字段读写，随后在 `inline_small_functions` 之后迭代执行过程内逃逸分析与标量替换（SRA），消除未逃逸的 `NewObject`（类实例、对象字面量、元组、迭代器结果）、`NewClosure`、`BoxNew` 与 `BoxPrim` 堆分配；结合活跃性分析（`live.rs`）避免循环跨迭代多实例别名冲突，并对 `ElemKind::Ref` 保持确定初始化检查。测试：`tsl-mir` 单元测试、`tests/run/escape_sra.ts`、`gc.rs::escape_analysis_eliminates_non_escaping_allocations`（20 万轮嵌套/工厂/元组对象循环零 GC 触发）。
 - **高频强类型 TS 语法补齐**：泛型箭头函数与泛型函数表达式（顶层、`export`、局部与 IIFE）、构造函数重载（含泛型类与 `super(...)`）、可选/命名/变长展开/剩余元组元素（并修复元组解构默认值求值与收窄）、自定义类型谓词（`x is T` / `this is T`，含泛型与静态/实例方法及 `else` 分支收窄）、断言函数（`asserts x is T` / `asserts cond`）、`"prop" in x` 联合类型运行时检查（`Intrinsic::AnyHas`）与流敏感收窄、条件类型 `infer`（含约束 `infer U extends C`、元组首尾、函数/构造签名、泛型类/接口与对象属性）及 `never` 关键字类型。测试：`tests/run/ts_syntax_2a.ts`、`tests/run/ts_syntax_2b.ts`（均与 Node.js v22 逐字节一致）。
-- **单线程增量 GC 加固与 Fuzz 差异测试**：`tsl-gc` 新增动态 Pacer（按分配速率与距上限比例平滑提升单步预算）、超大指针槽数组分片扫描（`mark_chunks`，单步最多按块扫描防止单个大数组卡顿）、保留 arena 内大片连续空闲页按需归还 OS（`VirtualAlloc(MEM_RESET)` / `madvise(MADV_DONTNEED)`，Miri 下自动跳过），并修正 `Marker::scan` 中跨越 `&mut self` 的 Stacked Borrows 切片别名隐患；新增 `crates/ts-lite/tests/fuzz_diff.rs` 对 64 组随机生成的类型正确 TS 程序做纯解释 / Eager JIT / Tiered JIT / JIT + `gc_stress` 四模式差异校验与大数组增量/STW 压测（默认与 `compressed-ptrs` 均通过）。
+- **单线程增量 GC 加固与 Fuzz 差异测试**：`tsl-gc` 新增动态 Pacer（按分配速率与距上限比例平滑提升单步预算）、超大指针槽数组分片扫描（`mark_chunks`，单步最多按块扫描防止单个大数组卡顿）、保留 arena 内大片连续空闲页按需归还 OS（`VirtualAlloc(MEM_RESET)` / `madvise(MADV_DONTNEED)`，Miri 下自动跳过），并修正 `Marker::scan` 中跨越 `&mut self` 的 Stacked Borrows 切片别名隐患；新增 `crates/ts-lite/tests/fuzz_diff.rs` 对 64 组随机生成的类型正确 TS 程序做纯解释 / Eager JIT / Tiered JIT / JIT + `gc_stress` 四模式差异校验与大数组增量/STW 压测。
 
 **自研正则引擎、文档生成、分代 GC、弱引用/诊断、嵌入生态与无 JIT 解释器加速**：
 - **自研 `tsl-regex` 引擎**：完全替代 `regress`，实现完整 ECMAScript 正则解析器与 NFA/回溯双路径解释执行 VM（零 JIT 依赖，适配 iOS 等无 JIT 环境），支持 `dgimsuvy` 标志、命名分组、前后查找、反向引用、Unicode 属性与 `v` 集合运算；正则基准由慢于 Node 提速至 **0.85x vs Node.js / 0.57x vs Go**。
@@ -1578,7 +1570,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
   - `tsl-jit` 内部调用约定改为按平台选择（Windows x86_64 保持 `SystemV`，macOS ARM64 使用 `AppleAarch64` 等原生约定）；
   - `tsl-gc` 修复 16 KiB（Apple Silicon）/ 64 KiB（ARM64 Linux）OS 页下 `advise_unused_pages` 越界风险（`align_inner_page_range` 向内对齐 + `getpagesize()`），并在 Apple 平台统一 `MAP_ANONYMOUS = 0x1000` 与 `MADV_FREE = 5`；
   - `ts-lite::probe_executable_memory` 改为动态页大小与 Apple/BSD `MAP_ANON`；
-  - 新增 `.github/workflows/ci.yml`：覆盖 `rustfmt` / 全特性组合 `clippy --all-targets -- -D warnings`，以及 `ubuntu-latest` / `macos-latest` / `windows-latest` 三平台上的**有 JIT（默认）**、**无 JIT（`--no-default-features`，含 `tsl-regex` 与全量 `ts-lite`）**和**压缩指针（`--features compressed-ptrs`）**测试（暂不支持 32 位 WASM，CI 不测 iOS/WASM）。
+  - 新增 `.github/workflows/ci.yml`：覆盖 `rustfmt` / 全特性组合 `clippy --all-targets -- -D warnings`，以及 `ubuntu-latest` / `macos-latest` / `windows-latest` 三平台上的**有 JIT（默认）**和**无 JIT（`--no-default-features`，含 `tsl-regex` 与全量 `ts-lite`）**测试（暂不支持 32 位 WASM，CI 不测 iOS/WASM）。
 
 **暂不实现的扩展项**：后台并发标记线程（M6.4c）、磁盘代码缓存（M6.4e 子项）与 32 位 WASM 目标按需求暂不做。
 

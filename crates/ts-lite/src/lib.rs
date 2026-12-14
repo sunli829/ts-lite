@@ -528,7 +528,6 @@ impl Vm {
             warnings: compiled.warnings,
             host_sig_hash: binary::host_sig_hash(&self.host_sigs),
             host_count: self.host_sigs.len() as u32,
-            compressed_ptrs: cfg!(feature = "compressed-ptrs"),
         })
     }
 
@@ -564,13 +563,6 @@ impl Vm {
             ));
         }
         self.validate_extension_requires()?;
-        let vm_compressed = cfg!(feature = "compressed-ptrs");
-        if module.compressed_ptrs != vm_compressed {
-            return Err(Error::Binary(format!(
-                "compiled module was built with compressed-ptrs={}, but this VM has compressed-ptrs={}",
-                module.compressed_ptrs, vm_compressed
-            )));
-        }
         let vm_hosts = self.host_sigs.len() as u32;
         if module.host_count != vm_hosts
             || module.host_sig_hash != binary::host_sig_hash(&self.host_sigs)

@@ -33,48 +33,26 @@ pub const UNDEFINED: Raw = 0;
 pub const NULL: Raw = 8;
 
 /// Byte size of a reference stored in a class field or reference array slot.
-/// 4 bytes when `compressed-ptrs` is enabled (M6.4e), 8 bytes otherwise.
-pub const REF_SIZE: u8 = if cfg!(feature = "compressed-ptrs") {
-    4
-} else {
-    8
-};
+pub const REF_SIZE: u8 = 8;
 
-/// Reads a reference field at byte offset `off` inside a class instance `obj`,
-/// decompressing when `compressed-ptrs` is enabled.
+/// Reads a reference field at byte offset `off` inside a class instance `obj`.
 ///
 /// # Safety
 ///
 /// `obj` must be a live class instance with a reference field at `off`.
 #[inline(always)]
 pub unsafe fn read_ref_field(obj: Raw, off: u16) -> Raw {
-    #[cfg(feature = "compressed-ptrs")]
     // SAFETY: guaranteed by the caller.
-    unsafe {
-        let c = *((obj as *const u8).add(off as usize) as *const u32);
-        tsl_gc::decompress_ptr(obj, c)
-    }
-    #[cfg(not(feature = "compressed-ptrs"))]
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        *((obj as *const u8).add(off as usize) as *const u64)
-    }
+    unsafe { *((obj as *const u8).add(off as usize) as *const u64) }
 }
 
-/// Writes a reference `v` to byte offset `off` inside a class instance `obj`,
-/// compressing when `compressed-ptrs` is enabled.
+/// Writes a reference `v` to byte offset `off` inside a class instance `obj`.
 ///
 /// # Safety
 ///
 /// `obj` must be a live class instance with a reference field at `off`.
 #[inline(always)]
 pub unsafe fn write_ref_field(obj: Raw, off: u16, v: Raw) {
-    #[cfg(feature = "compressed-ptrs")]
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        *((obj as *mut u8).add(off as usize) as *mut u32) = tsl_gc::compress_ptr(v);
-    }
-    #[cfg(not(feature = "compressed-ptrs"))]
     // SAFETY: guaranteed by the caller.
     unsafe {
         *((obj as *mut u8).add(off as usize) as *mut u64) = v;
@@ -290,14 +268,8 @@ impl Heap {
         let str_one_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let array_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 24].into_boxed_slice()));
         let leaf_buffer_ty = gc.register_type(tsl_gc::Trace::Leaf);
-        let ref_buffer_ty = gc.register_type(if cfg!(feature = "compressed-ptrs") {
-            tsl_gc::Trace::CompressedSlots {
-                start: tsl_gc::HEADER_SIZE as u32,
-            }
-        } else {
-            tsl_gc::Trace::Slots {
-                start: tsl_gc::HEADER_SIZE as u32,
-            }
+        let ref_buffer_ty = gc.register_type(tsl_gc::Trace::Slots {
+            start: tsl_gc::HEADER_SIZE as u32,
         });
         let leaf_box_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let ref_box_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
@@ -378,8 +350,6 @@ impl Heap {
     pub fn register_class(&mut self, ptr_offsets: &[u32]) -> tsl_gc::TypeId {
         let trace = if ptr_offsets.is_empty() {
             tsl_gc::Trace::Leaf
-        } else if cfg!(feature = "compressed-ptrs") {
-            tsl_gc::Trace::CompressedFields(ptr_offsets.into())
         } else {
             tsl_gc::Trace::Fields(ptr_offsets.into())
         };

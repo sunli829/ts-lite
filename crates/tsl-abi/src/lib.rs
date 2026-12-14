@@ -170,7 +170,7 @@ pub struct TslHostApi {
     /// A new array of `len` zero elements of `elem_size` bytes (1, 4 or 8;
     /// `is_ref` for references; `prim` is the primitive kind as for
     /// `box_prim`, or 255 for references). When `is_ref != 0`, the VM uses its
-    /// own reference slot size (4 bytes under `compressed-ptrs`, 8 otherwise).
+    /// own reference slot size (8 bytes).
     pub array_new: unsafe extern "C" fn(
         cx: *mut TslCx,
         elem_size: u32,

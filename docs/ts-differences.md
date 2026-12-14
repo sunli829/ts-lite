@@ -2,7 +2,7 @@
 
 本文档集中记录 ts-lite 与官方 TypeScript（编译器 tsc 的类型规则，以及 TS 编译成 JS 后在 JS 引擎中的运行行为）**不一致**的地方。每个实现阶段完成时同步更新（见 `design.md` 11.1）。
 
-- **当前状态**：C7f、M5.10、M6（含分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`、指针压缩）、自研 `tsl-regex`、嵌入与生态（`ExecMode`/`SendVm`/`#[derive(TsValue)]`/`tsl bindgen`/`tslite.json`/`tsl doc`）、H1（裸名标准库 + 默认私有 `native:*`）与 TS 特性 1-3 梯队全部完成后（对照基准：官方 tsc `--strict` 编译后由 node v22.12.0 运行）。
+- **当前状态**：C7f、M5.10、M6（含分代粘滞标记 GC、`WeakRef`/`WeakMap`/`WeakSet`、`gc_verify`/`HeapDump`）、自研 `tsl-regex`、嵌入与生态（`ExecMode`/`SendVm`/`#[derive(TsValue)]`/`tsl bindgen`/`tslite.json`/`tsl doc`）、H1（裸名标准库 + 默认私有 `native:*`）与 TS 特性 1-3 梯队全部完成后（对照基准：官方 tsc `--strict` 编译后由 node v22.12.0 运行）。
 - 设计依据见 `design.md` 第 1 节；本文档只列差异，不重复设计理由。
 - 记号：⛔ 按设计不支持；🚧 计划中、尚未实现；⚠️ 语义与 TS/JS 不同；🔒 比 TS 更严格；🔓 比 TS 更宽松；➕ TS 没有的扩展。
 

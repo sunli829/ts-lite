@@ -22,8 +22,6 @@
 //! decides when collecting is safe (at a safepoint, when every live
 //! pointer is visible to the root callback).
 
-#[cfg(feature = "compressed-ptrs")]
-mod cage;
 mod size_class;
 
 use std::{alloc::Layout, ptr::NonNull};
@@ -60,31 +58,6 @@ pub enum Trace {
     Fields(Box<[u32]>),
     /// `aux` full 64-bit pointer slots starting at byte offset `start`.
     Slots { start: u32 },
-    /// 32-bit compressed pointers (M6.4e) at fixed byte offsets from the object
-    /// start, decompressed relative to the containing object's 4 GiB cage.
-    CompressedFields(Box<[u32]>),
-    /// `aux` 32-bit compressed pointer slots starting at byte offset `start`.
-    CompressedSlots { start: u32 },
-}
-
-/// Compresses a 64-bit heap pointer (or small sentinel `< MIN_ADDRESS`) to its
-/// 32-bit low half inside the 4 GiB-aligned cage.
-#[inline(always)]
-pub fn compress_ptr(raw: u64) -> u32 {
-    raw as u32
-}
-
-/// Decompresses a 32-bit compressed pointer using any live pointer `anchor`
-/// from the same 4 GiB-aligned cage. Small sentinels (`< MIN_ADDRESS`, i.e.
-/// `undefined = 0` and `null = 8`) pass through unchanged.
-#[inline(always)]
-pub fn decompress_ptr(anchor: u64, compressed: u32) -> u64 {
-    let c = compressed as u64;
-    if c < MIN_ADDRESS {
-        c
-    } else {
-        (anchor & !0xFFFF_FFFFu64) | c
-    }
 }
 
 /// Free slots of one size class being allocated by bumping `next` up to
@@ -130,7 +103,7 @@ struct Arena {
     huge: bool,
 }
 
-/// A partially-scanned large pointer-slot array (`Slots` / `CompressedSlots`).
+/// A partially-scanned large pointer-slot array (`Slots`).
 struct ArrayChunk {
     obj: NonNull<ObjHeader>,
     next: usize,
@@ -312,8 +285,6 @@ const SWEEP_PER_REFILL: usize = 2;
 
 /// A garbage-collected heap.
 pub struct Heap {
-    #[cfg(feature = "compressed-ptrs")]
-    cage: cage::Cage,
     arenas: Vec<Arena>,
     spans: Vec<Span>,
     free_span_slots: Vec<u32>,
@@ -387,12 +358,6 @@ impl Drop for Heap {
                 unsafe { f(obj) };
             }
         }
-        #[cfg(feature = "compressed-ptrs")]
-        {
-            // Dropping `self.cage` releases all arenas in a single OS call.
-            self.arenas.clear();
-        }
-        #[cfg(not(feature = "compressed-ptrs"))]
         for arena in self.arenas.drain(..) {
             // SAFETY: allocated in `new_arena` with this layout.
             unsafe { std::alloc::dealloc(arena.base.as_ptr(), arena.layout) };
@@ -404,8 +369,6 @@ impl Heap {
     pub fn new(config: Config) -> Self {
         let n = CLASS_SIZES.len();
         Self {
-            #[cfg(feature = "compressed-ptrs")]
-            cage: cage::Cage::new(),
             arenas: Vec::new(),
             spans: Vec::new(),
             free_span_slots: Vec::new(),
@@ -906,9 +869,6 @@ impl Heap {
     fn new_arena(&mut self, size: usize, huge: bool) -> u32 {
         let size = size.div_ceil(ARENA_SIZE) * ARENA_SIZE;
         let layout = Layout::from_size_align(size, ARENA_SIZE).expect("arena layout");
-        #[cfg(feature = "compressed-ptrs")]
-        let base = self.cage.alloc_arena(size);
-        #[cfg(not(feature = "compressed-ptrs"))]
         let base = {
             // SAFETY: the layout has a non-zero size.
             let raw = unsafe { std::alloc::alloc(layout) };
@@ -1591,14 +1551,9 @@ impl Heap {
             if empty {
                 let arena = self.arenas.swap_remove(i);
                 self.stats.arena_bytes -= arena.layout.size();
-                #[cfg(feature = "compressed-ptrs")]
-                self.cage.dealloc_arena(arena.base, arena.layout.size());
-                #[cfg(not(feature = "compressed-ptrs"))]
                 // SAFETY: allocated in `new_arena` with this layout; no span
                 // refers to it any more.
-                unsafe {
-                    std::alloc::dealloc(arena.base.as_ptr(), arena.layout)
-                };
+                unsafe { std::alloc::dealloc(arena.base.as_ptr(), arena.layout) };
                 // The arena that moved into slot `i` changes index.
                 let moved = self.arenas.len() as u32;
                 if (i as u32) < moved {
@@ -1933,16 +1888,6 @@ impl Marker<'_> {
                     self.mark(v);
                 }
             }
-            Trace::CompressedSlots { start } => {
-                let anchor = base as u64;
-                let start = start as usize;
-                for i in start_idx..end {
-                    // SAFETY: the object holds `aux` 32-bit compressed pointer
-                    // slots.
-                    let c = unsafe { (base.add(start + i * 4) as *const u32).read() };
-                    self.mark(decompress_ptr(anchor, c));
-                }
-            }
             _ => unreachable!("only slot arrays are chunked"),
         }
         if end < len {
@@ -1993,42 +1938,7 @@ impl Marker<'_> {
                     }
                 }
             }
-            Trace::Slots { .. } | Trace::CompressedSlots { .. } => {
-                self.scan_array_chunk(obj, 0, chunked)
-            }
-            Trace::CompressedFields(offsets) => {
-                let anchor = base as u64;
-                match offsets.len() {
-                    2 => {
-                        let o0 = offsets[0] as usize;
-                        let o1 = offsets[1] as usize;
-                        let c0 = unsafe { (base.add(o0) as *const u32).read() };
-                        let c1 = unsafe { (base.add(o1) as *const u32).read() };
-                        self.mark(decompress_ptr(anchor, c0));
-                        self.mark(decompress_ptr(anchor, c1));
-                        1
-                    }
-                    1 => {
-                        let o0 = offsets[0] as usize;
-                        let c0 = unsafe { (base.add(o0) as *const u32).read() };
-                        self.mark(decompress_ptr(anchor, c0));
-                        1
-                    }
-                    len => {
-                        let ptr = offsets.as_ptr();
-                        for i in 0..len {
-                            // SAFETY: `self.heap.types` entries are immutable once
-                            // registered, and `i < len`.
-                            let off = unsafe { ptr.add(i).read() };
-                            // SAFETY: the type says a 32-bit compressed pointer lives
-                            // here.
-                            let c = unsafe { (base.add(off as usize) as *const u32).read() };
-                            self.mark(decompress_ptr(anchor, c));
-                        }
-                        1 + len / SLOTS_PER_WORK
-                    }
-                }
-            }
+            Trace::Slots { .. } => self.scan_array_chunk(obj, 0, chunked),
         }
     }
 }

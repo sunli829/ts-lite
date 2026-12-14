@@ -10,5 +10,3 @@ tsl-diagnostics.workspace = true
 tsl-hir.workspace = true
 serde.workspace = true
 
-[features]
-compressed-ptrs = []

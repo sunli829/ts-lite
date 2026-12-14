@@ -69,14 +69,7 @@ impl ElemKind {
         match self {
             ElemKind::U8 | ElemKind::Bool => 1,
             ElemKind::I32 | ElemKind::F32 => 4,
-            ElemKind::I64 | ElemKind::F64 => 8,
-            ElemKind::Ref | ElemKind::NullableRef => {
-                if cfg!(feature = "compressed-ptrs") {
-                    4
-                } else {
-                    8
-                }
-            }
+            ElemKind::I64 | ElemKind::F64 | ElemKind::Ref | ElemKind::NullableRef => 8,
         }
     }
 

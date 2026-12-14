@@ -2,7 +2,7 @@
 //!
 //! A `.tslc` artifact stores the compiled register bytecode, optional MIR (for
 //! Cranelift JIT), and exported function signatures, prefixed with a compact
-//! header carrying format version, `compressed-ptrs` mode, and a hash of the
+//! header carrying format version, flags, and a hash of the
 //! VM's registered host function signatures. Loading a `.tslc` skips parsing,
 //! type checking, prelude compilation, and MIR optimization completely.
 
@@ -19,8 +19,9 @@ use crate::{Error, Result};
 pub const MAGIC: &[u8; 4] = b"TSLC";
 /// Current `.tslc` binary format version.
 const FORMAT_VERSION: u32 = 3;
-const FLAG_COMPRESSED_PTRS: u32 = 1 << 0;
+// Bit 0 was the removed `compressed-ptrs` mode; it is rejected as unknown.
 const FLAG_HAS_MIR: u32 = 1 << 1;
+const KNOWN_FLAGS: u32 = FLAG_HAS_MIR;
 const HEADER_LEN: usize = 24;
 
 /// A precompiled TypeScript module that can be serialized to `.tslc` bytes and
@@ -33,7 +34,6 @@ pub struct CompiledModule {
     pub(crate) warnings: Diagnostics,
     pub(crate) host_sig_hash: u64,
     pub(crate) host_count: u32,
-    pub(crate) compressed_ptrs: bool,
 }
 
 #[derive(Serialize)]
@@ -84,9 +84,6 @@ impl CompiledModule {
     /// Serializes this compiled module into compact `.tslc` binary bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let mut flags = 0u32;
-        if self.compressed_ptrs {
-            flags |= FLAG_COMPRESSED_PTRS;
-        }
         if self.mir.is_some() {
             flags |= FLAG_HAS_MIR;
         }
@@ -124,7 +121,11 @@ impl CompiledModule {
             )));
         }
         let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        let compressed_ptrs = (flags & FLAG_COMPRESSED_PTRS) != 0;
+        if flags & !KNOWN_FLAGS != 0 {
+            return Err(Error::Binary(format!(
+                "unsupported .tslc header flags {flags:#x}"
+            )));
+        }
         let has_mir = (flags & FLAG_HAS_MIR) != 0;
         let host_sig_hash = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
         let host_count = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
@@ -148,7 +149,6 @@ impl CompiledModule {
             warnings: Diagnostics::new(),
             host_sig_hash,
             host_count,
-            compressed_ptrs,
         })
     }
 }

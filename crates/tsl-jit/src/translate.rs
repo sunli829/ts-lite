@@ -436,12 +436,7 @@ impl Ctx<'_, '_> {
         self.b.switch_to_block(hit);
         let buf = self.b.ins().load(types::I64, mem(), slots, 8);
         let wide = self.b.ins().uextend(types::I64, slot);
-        let shift = if cfg!(feature = "compressed-ptrs") {
-            2
-        } else {
-            3
-        };
-        let byte = self.b.ins().ishl_imm_u(wide, shift);
+        let byte = self.b.ins().ishl_imm_u(wide, 3);
         let at = self.b.ins().iadd(buf, byte);
         (buf, self.b.ins().iadd_imm_s(at, 8))
     }
@@ -794,20 +789,6 @@ impl Ctx<'_, '_> {
             ElemKind::F32 => self.b.ins().load(types::F32, mem(), addr, off),
             ElemKind::F64 => self.b.ins().load(types::F64, mem(), addr, off),
             ElemKind::I64 => self.b.ins().load(types::I64, mem(), addr, off),
-            #[cfg(feature = "compressed-ptrs")]
-            ElemKind::Ref | ElemKind::NullableRef => {
-                let low = self.b.ins().uload32(mem(), addr, off);
-                let is_small = self.b.ins().icmp_imm_u(
-                    IntCC::UnsignedLessThan,
-                    low,
-                    tsl_gc::MIN_ADDRESS as i64,
-                );
-                let hi = self.b.ins().ushr_imm_u(addr, 32);
-                let base = self.b.ins().ishl_imm_u(hi, 32);
-                let full = self.b.ins().bor(base, low);
-                self.b.ins().select(is_small, low, full)
-            }
-            #[cfg(not(feature = "compressed-ptrs"))]
             ElemKind::Ref | ElemKind::NullableRef => {
                 self.b.ins().load(types::I64, mem(), addr, off)
             }
@@ -818,10 +799,6 @@ impl Ctx<'_, '_> {
         match elem {
             ElemKind::U8 => {
                 self.b.ins().istore8(mem(), v, addr, off);
-            }
-            #[cfg(feature = "compressed-ptrs")]
-            ElemKind::Ref | ElemKind::NullableRef => {
-                self.b.ins().istore32(mem(), v, addr, off);
             }
             _ => {
                 self.b.ins().store(mem(), v, addr, off);

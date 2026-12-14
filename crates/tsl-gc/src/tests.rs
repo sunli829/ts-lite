@@ -193,51 +193,6 @@ fn finalizers_run_for_unreachable_objects_and_on_drop() {
     assert_eq!(FINALIZED.with(|f| f.borrow().clone()).last(), Some(&1));
 }
 
-#[cfg(feature = "compressed-ptrs")]
-#[test]
-fn compressed_fields_and_slots_trace_in_cage() {
-    let mut heap = Heap::new(Config {
-        gc_percent: 100,
-        min_heap: 0,
-        incremental: true,
-        memory_limit: 0,
-        verify: false,
-    });
-    let leaf = heap.register_type(Trace::Leaf);
-    // Two 4-byte compressed pointer fields packed into a 16-byte object.
-    let pair = heap.register_type(Trace::CompressedFields(vec![8, 12].into_boxed_slice()));
-    let arr_ty = heap.register_type(Trace::CompressedSlots { start: 8 });
-
-    let a = heap.alloc(leaf, 16, 11);
-    let b = heap.alloc(leaf, 16, 22);
-    let p = heap.alloc(pair, 16, 0);
-    // All objects live in the same 4 GiB-aligned cage, outside slot 0.
-    assert_eq!(raw(a) & !0xFFFF_FFFF, raw(p) & !0xFFFF_FFFF);
-    assert!(compress_ptr(raw(a)) as u64 >= ARENA_SIZE as u64);
-    assert_eq!(decompress_ptr(raw(p), compress_ptr(0)), 0);
-    assert_eq!(decompress_ptr(raw(p), compress_ptr(8)), 8);
-    assert_eq!(decompress_ptr(raw(p), compress_ptr(raw(a))), raw(a));
-
-    unsafe {
-        (p.as_ptr().cast::<u8>().add(8) as *mut u32).write(compress_ptr(raw(a)));
-        (p.as_ptr().cast::<u8>().add(12) as *mut u32).write(compress_ptr(raw(b)));
-    }
-    let arr = heap.alloc(arr_ty, 8 + 2 * 4, 2);
-    unsafe {
-        (arr.as_ptr().cast::<u8>().add(8) as *mut u32).write(compress_ptr(raw(p)));
-        // Sentinel `null` (8) in slot 1.
-        (arr.as_ptr().cast::<u8>().add(12) as *mut u32).write(compress_ptr(8));
-    }
-    // Allocate garbage to ensure collection actually reclaims.
-    let _garbage = heap.alloc(leaf, 64, 99);
-    heap.collect(|m| m.mark(raw(arr)));
-    assert_eq!(heap.stats().bytes_in_use, 16 + 16 + 16 + 16);
-    unsafe {
-        assert_eq!(a.as_ptr().read().aux, 11);
-        assert_eq!(b.as_ptr().read().aux, 22);
-    }
-}
-
 #[test]
 fn large_slot_array_is_scanned_in_chunks_across_incremental_steps() {
     let mut heap = Heap::new(Config {
