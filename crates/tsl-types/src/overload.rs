@@ -383,12 +383,11 @@ impl Checker<'_> {
     }
 
     /// Matches a call against AST overload signatures where one or more
-    /// signatures (or the implementation) may be generic.
+    /// signatures (or the implementation) may be generic: the first of
+    /// `overloads` matching a call with `args` (after a receiver of type
+    /// `first`, checked already, for parameter 0), with its type arguments,
+    /// return type and the checked arguments.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    /// The first of `overloads` matching a call with `args` (after a
-    /// receiver of type `first`, checked already, for parameter 0): its type
-    /// arguments, return type and the checked arguments.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn match_generic_overload(
         &mut self,
         ctx: &mut FnCtx,
