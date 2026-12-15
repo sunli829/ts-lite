@@ -31,6 +31,8 @@ pub(crate) struct Lowerer {
     /// Lowering the body of a prototype method (`FnDecl::proto`): `this`
     /// (also in arrow functions inside) reads its parameter `this`.
     this_param: bool,
+    /// `X.prototype.m = f;` at the top level: `f`, `X`, `m` and the span.
+    proto_aliases: Vec<(String, String, String, oxc_span::Span)>,
 }
 
 /// `a.b.c` (identifiers only) as the dotted name `"a.b.c"`.
@@ -75,6 +77,41 @@ fn proto_assignment<'e, 'a>(
     Some((class.name.as_str(), m.property.name.as_str(), f))
 }
 
+/// `X.prototype.m = f` with identifiers `X`, `m` and `f`.
+fn proto_alias<'e>(e: &'e o::Expression<'_>) -> Option<(&'e str, &'e str, &'e str)> {
+    let o::Expression::AssignmentExpression(a) = e.without_parentheses() else {
+        return None;
+    };
+    if a.operator != o::AssignmentOperator::Assign {
+        return None;
+    }
+    let o::AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+        return None;
+    };
+    let o::Expression::StaticMemberExpression(proto) = &m.object else {
+        return None;
+    };
+    let o::Expression::Identifier(class) = &proto.object else {
+        return None;
+    };
+    if proto.property.name != "prototype" || m.optional || proto.optional {
+        return None;
+    }
+    let o::Expression::Identifier(f) = a.right.without_parentheses() else {
+        return None;
+    };
+    Some((
+        class.name.as_str(),
+        m.property.name.as_str(),
+        f.name.as_str(),
+    ))
+}
+
+/// Whether `f` has a `this` parameter (lowered to `#this`).
+fn has_this(f: &FnDecl) -> bool {
+    f.params.first().is_some_and(|p| p.name.name == "#this")
+}
+
 fn dotted_type(n: &o::TSTypeName<'_>) -> Option<String> {
     match n {
         o::TSTypeName::IdentifierReference(i) => Some(i.name.to_string()),
@@ -109,6 +146,7 @@ impl Lowerer {
             default_exports: Vec::new(),
             overloads: Vec::new(),
             this_param: false,
+            proto_aliases: Vec::new(),
         }
     }
 
@@ -208,6 +246,7 @@ impl Lowerer {
         }
         items.splice(0..0, front);
         self.unimplemented_overloads();
+        self.link_proto_aliases(&mut items);
         let names = std::mem::take(&mut self.export_names);
         for item in &mut items {
             match item {
@@ -366,6 +405,11 @@ impl Lowerer {
                 if let Some(f) = self.function(f, false) {
                     items.push(Item::Function(f));
                 }
+            }
+            o::Statement::ExpressionStatement(e) if proto_alias(&e.expression).is_some() => {
+                let (class, method, f) = proto_alias(&e.expression).expect("alias");
+                let alias = (f.to_string(), class.to_string(), method.to_string(), e.span);
+                self.proto_aliases.push(alias);
             }
             o::Statement::ExpressionStatement(e) if proto_assignment(&e.expression).is_some() => {
                 if let Some(f) = self.proto_method(&e.expression) {
@@ -580,37 +624,93 @@ impl Lowerer {
         }
     }
 
+    /// Marks the functions assigned to prototypes (`X.prototype.m = f;`) as
+    /// methods (`FnDecl::proto`); functions with a `this` parameter must be.
+    fn link_proto_aliases(&mut self, items: &mut [Item]) {
+        for (name, class, method, span) in std::mem::take(&mut self.proto_aliases) {
+            let f = items.iter_mut().find_map(|it| match it {
+                Item::Function(f) if f.name.name == name && has_this(f) && f.proto.is_none() => {
+                    Some(f)
+                }
+                _ => None,
+            });
+            match f {
+                Some(f) => {
+                    f.name.name = format!("{class}#prototype#{method}");
+                    f.proto = Some((class, method));
+                }
+                None => self.prototype(span),
+            }
+        }
+        for it in items.iter() {
+            if let Item::Function(f) = it {
+                if has_this(f) && f.proto.is_none() {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::NOT_IMPLEMENTED,
+                            "a function with a `this` parameter must be a prototype method"
+                                .to_string(),
+                        )
+                        .with_span(f.name.span),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The parameter `this: T` of `f`, as the parameter `#this` (see
+    /// `FnDecl::proto`).
+    fn this_param(&mut self, f: &o::Function<'_>) -> Option<Option<Param>> {
+        let Some(this) = &f.this_param else {
+            return Some(None);
+        };
+        // `this: void`: the function does not use `this`.
+        if this
+            .type_annotation
+            .as_ref()
+            .is_some_and(|t| matches!(t.type_annotation, o::TSType::TSVoidKeyword(_)))
+        {
+            return Some(None);
+        }
+        let Some(ty) = &this.type_annotation else {
+            self.unsupported(
+                codes::IMPLICIT_ANY,
+                "the `this` parameter needs a type",
+                "write its type, e.g. `this: string`",
+                this.span,
+            );
+            return None;
+        };
+        Some(Some(Param {
+            name: self.ident("#this", this.span),
+            ty: Some(self.type_expr(&ty.type_annotation)?),
+            default: None,
+            optional: false,
+            rest: false,
+            pattern: None,
+            span: self.span(this.span),
+        }))
+    }
+
     /// `X.prototype.m = function (this: T, ...) { ... };`: a method of the
     /// built-in type `X` denotes (see `FnDecl::proto`).
     fn proto_method(&mut self, e: &o::Expression<'_>) -> Option<FnDecl> {
         let (class, method, f) = proto_assignment(e)?;
-        let this = f.this_param.as_ref()?;
-        let this_ty = this.type_annotation.as_ref()?;
         let Some(body) = &f.body else { return None };
         if f.generator || f.r#async {
             self.not_implemented("`async` or generator prototype methods", f.span);
             return None;
         }
         let type_params = self.type_params(f.type_parameters.as_deref())?;
-        let this_ty = self.type_expr(&this_ty.type_annotation)?;
-        let mut params = vec![Param {
-            name: self.ident("#this", this.span),
-            ty: Some(this_ty),
-            default: None,
-            optional: false,
-            rest: false,
-            pattern: None,
-            span: self.span(this.span),
-        }];
+        let mut params = vec![self.this_param(f)??];
         params.extend(self.params(&f.params)?);
         let ret = match &f.return_type {
             Some(t) => Some(self.type_expr(&t.type_annotation)?),
             None => None,
         };
-        let rest_unrollable = type_params.is_empty()
-            && params.last().is_some_and(|p| {
-                p.rest && p.pattern.is_none() && rest_unrollable(&p.name.name, body)
-            });
+        let rest_unrollable = params
+            .last()
+            .is_some_and(|p| p.rest && p.pattern.is_none() && rest_unrollable(&p.name.name, body));
         let body = self.body_with_this(body, true);
         Some(FnDecl {
             // Not a dotted name (that would be a namespace member).
@@ -895,7 +995,10 @@ impl Lowerer {
                 self.not_implemented("`async` or generator overload signatures", f.span);
                 return None;
             }
-            let params = self.params(&f.params)?;
+            let mut params = self.params(&f.params)?;
+            if let Some(this) = self.this_param(f)? {
+                params.insert(0, this);
+            }
             if let Some(p) = params.iter().find(|p| p.default.is_some()) {
                 self.not_implemented(
                     "default parameters in overload signatures",
@@ -933,7 +1036,12 @@ impl Lowerer {
             self.not_implemented("overloads of generator functions", f.span);
             return None;
         }
-        let params = self.params(&f.params)?;
+        let mut params = self.params(&f.params)?;
+        let this = self.this_param(f)?;
+        let has_this = this.is_some();
+        if let Some(this) = this {
+            params.insert(0, this);
+        }
         let ret = f
             .return_type
             .as_ref()
@@ -941,12 +1049,10 @@ impl Lowerer {
         let ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
         let rest_unrollable = !f.generator
             && !f.r#async
-            && type_params.is_empty()
-            && overloads.is_empty()
             && params.last().is_some_and(|p| {
                 p.rest && p.pattern.is_none() && rest_unrollable(&p.name.name, body)
             });
-        let body = self.function_body(body);
+        let body = self.body_with_this(body, has_this);
         Some(FnDecl {
             name,
             type_params,
@@ -2842,6 +2948,19 @@ impl Lowerer {
                     "`with` statements are not supported",
                     "`with` is not allowed in strict mode; refer to the object explicitly",
                     w.span,
+                );
+                return;
+            }
+            o::Statement::FunctionDeclaration(f)
+                if f.this_param.as_ref().is_some_and(|t| {
+                    !t.type_annotation
+                        .as_ref()
+                        .is_some_and(|t| matches!(t.type_annotation, o::TSType::TSVoidKeyword(_)))
+                }) =>
+            {
+                self.not_implemented(
+                    "a function with a `this` parameter inside a function",
+                    f.span,
                 );
                 return;
             }

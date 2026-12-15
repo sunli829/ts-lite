@@ -1,7 +1,22 @@
-// Array methods & static helpers (standard library S3).
-// All array operations live on `class __Array` so the checker dispatches
-// `xs.f(args)` and `Array.of/from/new` directly in HIR without polluting the
-// global scope or synthesizing AST calls.
+/**
+ * The methods of arrays, given to `Array.prototype`.
+ *
+ * @remarks
+ * Methods with overloads (`reduce`, `reduceRight`, `sort`) are function
+ * declarations with overload signatures assigned to the prototype; the
+ * implementation tells the forms apart by its rest parameter, whose length
+ * is a constant in the version made for each call. `concat` is built into
+ * the compiler for now (its arguments mix elements and arrays). `class
+ * __Array` holds helpers the compiler calls for `Array.of` / `Array.from` /
+ * `new Array(n)` and `for...in`.
+ *
+ * @example
+ * ```ts
+ * console.log([3, 1, 2].sort().map((x) => x * 2).reduce((a, b) => a + b));
+ * ```
+ *
+ * @module
+ */
 
 /** Array storage. */
 declare module "native:array" {
@@ -29,186 +44,456 @@ function __arrayStringLess<T>(x: T, y: T): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** Calls `callbackfn` for each element. */
+Array.prototype.forEach = function <T>(
+  this: T[],
+  callbackfn: (value: T, index: number, array: T[]) => void,
+): void {
+  for (let i: i32 = 0; i < this.length; i++) {
+    callbackfn(this[i], i, this);
+  }
+};
+
+/** The results of `callbackfn` for each element. */
+Array.prototype.map = function <T, U>(
+  this: T[],
+  callbackfn: (value: T, index: number, array: T[]) => U,
+): U[] {
+  const out: U[] = [];
+  for (let i: i32 = 0; i < this.length; i++) {
+    out.push(callbackfn(this[i], i, this));
+  }
+  return out;
+};
+
+/** The elements for which `predicate` is true. */
+Array.prototype.filter = function <T>(
+  this: T[],
+  predicate: (value: T, index: number, array: T[]) => boolean,
+): T[] {
+  const out: T[] = [];
+  for (let i: i32 = 0; i < this.length; i++) {
+    if (predicate(this[i], i, this)) {
+      out.push(this[i]);
+    }
+  }
+  return out;
+};
+
+/**
+ * The elements combined by `callbackfn` from the first to the last,
+ * starting with `initialValue` (or the first element; `TypeError` when
+ * there is none).
+ */
+function __arrayReduce<T>(
+  this: T[],
+  callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T,
+): T;
+function __arrayReduce<T, U>(
+  this: T[],
+  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
+  initialValue: U,
+): U;
+function __arrayReduce<T, U>(
+  this: T[],
+  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
+  ...initialValue: U[]
+): U {
+  for (const init of initialValue) {
+    let acc = init;
+    for (let i: i32 = 0; i < this.length; i++) {
+      acc = callbackfn(acc, this[i], i, this);
+    }
+    return acc;
+  }
+  if (this.length === 0) {
+    throw new TypeError("Reduce of empty array with no initial value");
+  }
+  // Only with the first signature, where `U` is `T`.
+  let acc = this[0] as unknown as U;
+  for (let i: i32 = 1; i < this.length; i++) {
+    acc = callbackfn(acc, this[i], i, this);
+  }
+  return acc;
+}
+
+Array.prototype.reduce = __arrayReduce;
+
+/** As `reduce`, from the last element to the first. */
+function __arrayReduceRight<T>(
+  this: T[],
+  callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T,
+): T;
+function __arrayReduceRight<T, U>(
+  this: T[],
+  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
+  initialValue: U,
+): U;
+function __arrayReduceRight<T, U>(
+  this: T[],
+  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
+  ...initialValue: U[]
+): U {
+  for (const init of initialValue) {
+    let acc = init;
+    for (let i: i32 = this.length - 1; i >= 0; i--) {
+      acc = callbackfn(acc, this[i], i, this);
+    }
+    return acc;
+  }
+  if (this.length === 0) {
+    throw new TypeError("Reduce of empty array with no initial value");
+  }
+  let acc = this[this.length - 1] as unknown as U;
+  for (let i: i32 = this.length - 2; i >= 0; i--) {
+    acc = callbackfn(acc, this[i], i, this);
+  }
+  return acc;
+}
+
+Array.prototype.reduceRight = __arrayReduceRight;
+
+/** The first element for which `predicate` is true. */
+Array.prototype.find = function <T>(
+  this: T[],
+  predicate: (value: T, index: number, array: T[]) => boolean,
+): T | undefined {
+  for (let i: i32 = 0; i < this.length; i++) {
+    if (predicate(this[i], i, this)) {
+      return this[i];
+    }
+  }
+  return undefined;
+};
+
+/** The index of the first element for which `predicate` is true (`-1`: none). */
+Array.prototype.findIndex = function <T>(
+  this: T[],
+  predicate: (value: T, index: number, array: T[]) => boolean,
+): number {
+  for (let i: i32 = 0; i < this.length; i++) {
+    if (predicate(this[i], i, this)) {
+      return i;
+    }
+  }
+  return -1;
+};
+
+/** The last element for which `predicate` is true. */
+Array.prototype.findLast = function <T>(
+  this: T[],
+  predicate: (value: T, index: number, array: T[]) => boolean,
+): T | undefined {
+  for (let i: i32 = this.length - 1; i >= 0; i--) {
+    if (predicate(this[i], i, this)) {
+      return this[i];
+    }
+  }
+  return undefined;
+};
+
+/** The index of the last element for which `predicate` is true (`-1`: none). */
+Array.prototype.findLastIndex = function <T>(
+  this: T[],
+  predicate: (value: T, index: number, array: T[]) => boolean,
+): number {
+  for (let i: i32 = this.length - 1; i >= 0; i--) {
+    if (predicate(this[i], i, this)) {
+      return i;
+    }
+  }
+  return -1;
+};
+
+/** Whether `predicate` is true for some element. */
+Array.prototype.some = function <T>(
+  this: T[],
+  predicate: (value: T, index: number, array: T[]) => boolean,
+): boolean {
+  for (let i: i32 = 0; i < this.length; i++) {
+    if (predicate(this[i], i, this)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/** Whether `predicate` is true for every element. */
+Array.prototype.every = function <T>(
+  this: T[],
+  predicate: (value: T, index: number, array: T[]) => boolean,
+): boolean {
+  for (let i: i32 = 0; i < this.length; i++) {
+    if (!predicate(this[i], i, this)) {
+      return false;
+    }
+  }
+  return true;
+};
+
+/** The first index of `searchElement` from `fromIndex` (`-1`: none). */
+Array.prototype.indexOf = function <T>(this: T[], searchElement: T, fromIndex: number = 0): number {
+  for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
+    if (this[i] === searchElement) {
+      return i;
+    }
+  }
+  return -1;
+};
+
+/** The last index of `searchElement` at or before `fromIndex` (`-1`: none). */
+Array.prototype.lastIndexOf = function <T>(
+  this: T[],
+  searchElement: T,
+  fromIndex: number = Infinity,
+): number {
+  const n = fromIndex !== fromIndex ? 0 : Math.trunc(fromIndex);
+  const k = n >= 0 ? Math.min(n, this.length - 1) : this.length + n;
+  for (let i: i32 = k < 0 ? -1 : i32(k); i >= 0; i--) {
+    if (this[i] === searchElement) {
+      return i;
+    }
+  }
+  return -1;
+};
+
+/** Whether `searchElement` occurs from `fromIndex` on (`NaN` is found). */
+Array.prototype.includes = function <T>(
+  this: T[],
+  searchElement: T,
+  fromIndex: number = 0,
+): boolean {
+  for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
+    const y = this[i];
+    if (y === searchElement || (y !== y && searchElement !== searchElement)) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/** The elements' strings joined by `separator`. */
+Array.prototype.join = function <T>(this: T[], separator: string = ","): string {
+  let out = "";
+  for (let i: i32 = 0; i < this.length; i++) {
+    if (i > 0) {
+      out += separator;
+    }
+    out += this[i];
+  }
+  return out;
+};
+
+/** The elements' strings joined by commas. */
+Array.prototype.toString = function <T>(this: T[]): string {
+  return this.join(",");
+};
+
+/** The elements from `start` to before `end` (negative: from the end). */
+Array.prototype.slice = function <T>(this: T[], start: number = 0, end: number = Infinity): T[] {
+  const from = __arrayIndex(start, this.length);
+  const to = __arrayIndex(end, this.length);
+  const out: T[] = [];
+  for (let i: i32 = from; i < to; i++) {
+    out.push(this[i]);
+  }
+  return out;
+};
+
+/** Reverses the elements in place. */
+Array.prototype.reverse = function <T>(this: T[]): T[] {
+  let i: i32 = 0;
+  let j: i32 = this.length - 1;
+  while (i < j) {
+    const t = this[i];
+    this[i] = this[j];
+    this[j] = t;
+    i++;
+    j--;
+  }
+  return this;
+};
+
+/** Stable merge sort of `a` in place by `compare`. */
+function __arrayMergeSort<T>(a: T[], compare: (x: T, y: T) => number): T[] {
+  const n = a.length;
+  if (n < 2) {
+    return a;
+  }
+  let src: T[] = a.slice(0, n);
+  let dst: T[] = a.slice(0, n);
+  for (let width: i32 = 1; width < n; width *= 2) {
+    for (let lo: i32 = 0; lo < n; lo += 2 * width) {
+      const mid = lo + width < n ? lo + width : n;
+      const hi = lo + 2 * width < n ? lo + 2 * width : n;
+      let i = lo;
+      let j = mid;
+      let k = lo;
+      while (i < mid && j < hi) {
+        if (compare(src[j], src[i]) < 0) {
+          dst[k] = src[j];
+          j++;
+        } else {
+          dst[k] = src[i];
+          i++;
+        }
+        k++;
+      }
+      while (i < mid) {
+        dst[k] = src[i];
+        i++;
+        k++;
+      }
+      while (j < hi) {
+        dst[k] = src[j];
+        j++;
+        k++;
+      }
+    }
+    const t = src;
+    src = dst;
+    dst = t;
+  }
+  for (let i: i32 = 0; i < n; i++) {
+    a[i] = src[i];
+  }
+  return a;
+}
+
+/**
+ * Sorts the elements in place (stable) by `compareFn`, or by their strings
+ * as in JavaScript.
+ */
+function __arraySort<T>(this: T[], compareFn?: (a: T, b: T) => number): T[];
+function __arraySort<T>(this: T[], ...compareFn: (((a: T, b: T) => number) | undefined)[]): T[] {
+  for (const c of compareFn) {
+    if (c !== undefined) {
+      return __arrayMergeSort(this, c);
+    }
+  }
+  return __arrayMergeSort(this, __arrayStringLess);
+}
+
+Array.prototype.sort = __arraySort;
+
+/** Removes the first element (`undefined` when empty). */
+Array.prototype.shift = function <T>(this: T[]): T | undefined {
+  if (this.length === 0) {
+    return undefined;
+  }
+  const first = this[0];
+  for (let i: i32 = 1; i < this.length; i++) {
+    this[i - 1] = this[i];
+  }
+  this.pop();
+  return first;
+};
+
+/** Inserts `items` at the start; the new length. */
+Array.prototype.unshift = function <T>(this: T[], ...items: T[]): number {
+  const n = items.length;
+  if (n === 0) {
+    return this.length;
+  }
+  const old = this.length;
+  for (let i: i32 = 0; i < n; i++) {
+    this.push(items[0]);
+  }
+  for (let i: i32 = old - 1; i >= 0; i--) {
+    this[i + n] = this[i];
+  }
+  for (let i: i32 = 0; i < n; i++) {
+    this[i] = items[i];
+  }
+  return this.length;
+};
+
+/**
+ * Removes `deleteCount` elements from `start` (all when absent) and
+ * inserts `items` there; the removed elements.
+ */
+Array.prototype.splice = function <T>(
+  this: T[],
+  start: number,
+  deleteCount: number = Infinity,
+  ...items: T[]
+): T[] {
+  const len = this.length;
+  const from = __arrayIndex(start, len);
+  const d = deleteCount !== deleteCount || deleteCount < 0 ? 0 : deleteCount;
+  const count: i32 = d < len - from ? i32(d) : len - from;
+  const removed: T[] = [];
+  for (let i: i32 = 0; i < count; i++) {
+    removed.push(this[from + i]);
+  }
+  const tail: T[] = [];
+  for (let i: i32 = from + count; i < len; i++) {
+    tail.push(this[i]);
+  }
+  while (this.length > from) {
+    this.pop();
+  }
+  for (const x of items) {
+    this.push(x);
+  }
+  for (const x of tail) {
+    this.push(x);
+  }
+  return removed;
+};
+
+/** Sets the elements from `start` to before `end` to `value`. */
+Array.prototype.fill = function <T>(
+  this: T[],
+  value: T,
+  start: number = 0,
+  end: number = Infinity,
+): T[] {
+  const from = __arrayIndex(start, this.length);
+  const to = __arrayIndex(end, this.length);
+  for (let i: i32 = from; i < to; i++) {
+    this[i] = value;
+  }
+  return this;
+};
+
+/** The element at `index` (negative: from the end). */
+Array.prototype.at = function <T>(this: T[], index: number): T | undefined {
+  const i = index < 0 ? Math.trunc(index) + this.length : Math.trunc(index);
+  if (i !== i || i < 0 || i >= this.length) {
+    return index !== index && this.length > 0 ? this[0] : undefined;
+  }
+  return this[i32(i)];
+};
+
+/** The elements of the element arrays (one level). */
+Array.prototype.flat = function <T>(this: T[][]): T[] {
+  const out: T[] = [];
+  for (const xs of this) {
+    for (const x of xs) {
+      out.push(x);
+    }
+  }
+  return out;
+};
+
+/** The elements of the arrays `callbackfn` gives for each element. */
+Array.prototype.flatMap = function <T, U>(
+  this: T[],
+  callbackfn: (value: T, index: number, array: T[]) => U[],
+): U[] {
+  const out: U[] = [];
+  for (let i: i32 = 0; i < this.length; i++) {
+    for (const x of callbackfn(this[i], i, this)) {
+      out.push(x);
+    }
+  }
+  return out;
+};
+
+/** Helpers the compiler calls (not methods of arrays). */
 class __Array {
-  static forEach<T>(a: T[], f: (x: T, i: number, a: T[]) => void): void {
-    for (let i: i32 = 0; i < a.length; i++) {
-      f(a[i], i, a);
-    }
-  }
-
-  static map<T, U>(a: T[], f: (x: T, i: number, a: T[]) => U): U[] {
-    const out: U[] = [];
-    for (let i: i32 = 0; i < a.length; i++) {
-      out.push(f(a[i], i, a));
-    }
-    return out;
-  }
-
-  static filter<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): T[] {
-    const out: T[] = [];
-    for (let i: i32 = 0; i < a.length; i++) {
-      if (f(a[i], i, a)) {
-        out.push(a[i]);
-      }
-    }
-    return out;
-  }
-
-  static reduce<T, U>(a: T[], f: (acc: U, x: T, i: number, a: T[]) => U, init: U): U {
-    let acc = init;
-    for (let i: i32 = 0; i < a.length; i++) {
-      acc = f(acc, a[i], i, a);
-    }
-    return acc;
-  }
-
-  static reduce1<T>(a: T[], f: (acc: T, x: T, i: number, a: T[]) => T): T {
-    if (a.length === 0) {
-      throw new TypeError("Reduce of empty array with no initial value");
-    }
-    let acc = a[0];
-    for (let i: i32 = 1; i < a.length; i++) {
-      acc = f(acc, a[i], i, a);
-    }
-    return acc;
-  }
-
-  static reduceRight<T, U>(
-    a: T[],
-    f: (acc: U, x: T, i: number, a: T[]) => U,
-    init: U,
-  ): U {
-    let acc = init;
-    for (let i: i32 = a.length - 1; i >= 0; i--) {
-      acc = f(acc, a[i], i, a);
-    }
-    return acc;
-  }
-
-  static reduceRight1<T>(a: T[], f: (acc: T, x: T, i: number, a: T[]) => T): T {
-    if (a.length === 0) {
-      throw new TypeError("Reduce of empty array with no initial value");
-    }
-    let acc = a[a.length - 1];
-    for (let i: i32 = a.length - 2; i >= 0; i--) {
-      acc = f(acc, a[i], i, a);
-    }
-    return acc;
-  }
-
-  static find<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): T | undefined {
-    for (let i: i32 = 0; i < a.length; i++) {
-      if (f(a[i], i, a)) {
-        return a[i];
-      }
-    }
-    return undefined;
-  }
-
-  static findIndex<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): number {
-    for (let i: i32 = 0; i < a.length; i++) {
-      if (f(a[i], i, a)) {
-        return i;
-      }
-    }
-    return -1;
-  }
-
-  static findLast<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): T | undefined {
-    for (let i: i32 = a.length - 1; i >= 0; i--) {
-      if (f(a[i], i, a)) {
-        return a[i];
-      }
-    }
-    return undefined;
-  }
-
-  static findLastIndex<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): number {
-    for (let i: i32 = a.length - 1; i >= 0; i--) {
-      if (f(a[i], i, a)) {
-        return i;
-      }
-    }
-    return -1;
-  }
-
-  static some<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): boolean {
-    for (let i: i32 = 0; i < a.length; i++) {
-      if (f(a[i], i, a)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  static every<T>(a: T[], f: (x: T, i: number, a: T[]) => boolean): boolean {
-    for (let i: i32 = 0; i < a.length; i++) {
-      if (!f(a[i], i, a)) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  static indexOf<T>(a: T[], x: T, from?: number): number {
-    for (let i: i32 = __arrayIndex(from ?? 0, a.length); i < a.length; i++) {
-      if (a[i] === x) {
-        return i;
-      }
-    }
-    return -1;
-  }
-
-  static lastIndexOf<T>(a: T[], x: T, from?: number): number {
-    let start: i32 = a.length - 1;
-    if (from !== undefined) {
-      start = from < 0 ? i32(from) + a.length : from >= a.length ? a.length - 1 : i32(from);
-    }
-    for (let i: i32 = start; i >= 0; i--) {
-      if (a[i] === x) {
-        return i;
-      }
-    }
-    return -1;
-  }
-
-  /** SameValueZero: `NaN` is found. */
-  static includes<T>(a: T[], x: T, from?: number): boolean {
-    for (let i: i32 = __arrayIndex(from ?? 0, a.length); i < a.length; i++) {
-      const y = a[i];
-      if (y === x || (y !== y && x !== x)) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  static join<T>(a: T[], sep?: string): string {
-    const s = sep ?? ",";
-    let out = "";
-    for (let i: i32 = 0; i < a.length; i++) {
-      if (i > 0) {
-        out += s;
-      }
-      out += a[i];
-    }
-    return out;
-  }
-
-  static toString<T>(a: T[]): string {
-    return __Array.join(a, ",");
-  }
-
-  static slice<T>(a: T[], start?: number, end?: number): T[] {
-    const from = __arrayIndex(start ?? 0, a.length);
-    const to = end === undefined ? a.length : __arrayIndex(end, a.length);
-    const out: T[] = [];
-    for (let i: i32 = from; i < to; i++) {
-      out.push(a[i]);
-    }
-    return out;
-  }
-
+  /** `arr.concat(...)` with the arguments made arrays. */
   static concat<T>(a: T[], ...others: T[][]): T[] {
     const out: T[] = [];
     for (const x of a) {
@@ -222,164 +507,9 @@ class __Array {
     return out;
   }
 
-  static reverse<T>(a: T[]): T[] {
-    let i: i32 = 0;
-    let j: i32 = a.length - 1;
-    while (i < j) {
-      const t = a[i];
-      a[i] = a[j];
-      a[j] = t;
-      i++;
-      j--;
-    }
-    return a;
-  }
-
-  /** `sort()`: by the elements' strings, as in JavaScript. */
-  static sort0<T>(a: T[]): T[] {
-    return __Array.sort(a, __arrayStringLess);
-  }
-
-  /** Stable merge sort, in place. */
-  static sort<T>(a: T[], c: (x: T, y: T) => number): T[] {
-    const n = a.length;
-    if (n < 2) {
-      return a;
-    }
-    let src: T[] = __Array.slice(a, 0, n);
-    let dst: T[] = __Array.slice(a, 0, n);
-    for (let width: i32 = 1; width < n; width *= 2) {
-      for (let lo: i32 = 0; lo < n; lo += 2 * width) {
-        const mid = lo + width < n ? lo + width : n;
-        const hi = lo + 2 * width < n ? lo + 2 * width : n;
-        let i = lo;
-        let j = mid;
-        let k = lo;
-        while (i < mid && j < hi) {
-          if (c(src[j], src[i]) < 0) {
-            dst[k] = src[j];
-            j++;
-          } else {
-            dst[k] = src[i];
-            i++;
-          }
-          k++;
-        }
-        while (i < mid) {
-          dst[k] = src[i];
-          i++;
-          k++;
-        }
-        while (j < hi) {
-          dst[k] = src[j];
-          j++;
-          k++;
-        }
-      }
-      const t = src;
-      src = dst;
-      dst = t;
-    }
-    for (let i: i32 = 0; i < n; i++) {
-      a[i] = src[i];
-    }
-    return a;
-  }
-
-  /** Removes the first element (`undefined` when empty). */
-  static shift<T>(a: T[]): T | undefined {
-    if (a.length === 0) {
-      return undefined;
-    }
-    const first = a[0];
-    for (let i: i32 = 1; i < a.length; i++) {
-      a[i - 1] = a[i];
-    }
-    a.pop();
-    return first;
-  }
-
-  static unshift<T>(a: T[], ...items: T[]): number {
-    const n = items.length;
-    if (n === 0) {
-      return a.length;
-    }
-    const old = a.length;
-    for (let i: i32 = 0; i < n; i++) {
-      a.push(items[0]);
-    }
-    for (let i: i32 = old - 1; i >= 0; i--) {
-      a[i + n] = a[i];
-    }
-    for (let i: i32 = 0; i < n; i++) {
-      a[i] = items[i];
-    }
-    return a.length;
-  }
-
-  static splice<T>(a: T[], start: number, deleteCount?: number, ...items: T[]): T[] {
-    const len = a.length;
-    const from = __arrayIndex(start, len);
-    let count: i32 = len - from;
-    if (deleteCount !== undefined) {
-      const d = deleteCount !== deleteCount || deleteCount < 0 ? 0 : deleteCount;
-      count = d < count ? i32(d) : count;
-    }
-    const removed: T[] = [];
-    for (let i: i32 = 0; i < count; i++) {
-      removed.push(a[from + i]);
-    }
-    const tail: T[] = [];
-    for (let i: i32 = from + count; i < len; i++) {
-      tail.push(a[i]);
-    }
-    while (a.length > from) {
-      a.pop();
-    }
-    for (const x of items) {
-      a.push(x);
-    }
-    for (const x of tail) {
-      a.push(x);
-    }
-    return removed;
-  }
-
-  static fill<T>(a: T[], value: T, start?: number, end?: number): T[] {
-    const from = __arrayIndex(start ?? 0, a.length);
-    const to = end === undefined ? a.length : __arrayIndex(end, a.length);
-    for (let i: i32 = from; i < to; i++) {
-      a[i] = value;
-    }
-    return a;
-  }
-
-  static at<T>(a: T[], index: number): T | undefined {
-    const i = index < 0 ? index + a.length : index;
-    if (i !== i || i < 0 || i >= a.length) {
-      return undefined;
-    }
-    return a[i32(i)];
-  }
-
-  static flat<T>(a: T[][]): T[] {
-    const out: T[] = [];
-    for (const xs of a) {
-      for (const x of xs) {
-        out.push(x);
-      }
-    }
-    return out;
-  }
-
-  static flatMap<T, U>(a: T[], f: (x: T, i: number, a: T[]) => U[]): U[] {
-    const out: U[] = [];
-    for (let i: i32 = 0; i < a.length; i++) {
-      for (const x of f(a[i], i, a)) {
-        out.push(x);
-      }
-    }
-    return out;
+  /** `Array.prototype.includes` for the compiler's own calls. */
+  static includes<T>(a: T[], x: T): boolean {
+    return a.includes(x);
   }
 
   /** `Array.of<T>(...items)`. */

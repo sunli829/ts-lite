@@ -88,16 +88,50 @@ impl Checker<'_> {
             return Err(obj);
         };
         let name = format!("{class}.prototype.{}", method.name);
-        let (func, checked) = if self.funcs[template.0 as usize].type_params.is_empty() {
-            (template, Vec::new())
-        } else {
-            let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
-                unreachable!("prototype methods are top-level functions")
+        let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
+            unreachable!("prototype methods are top-level functions")
+        };
+        let module = self.module;
+        let ast::Item::Function(decl) = &module.items[item] else {
+            unreachable!()
+        };
+        let generic = !self.funcs[template.0 as usize].type_params.is_empty();
+        let mut overload_ret = None;
+        let (func, checked) = if !decl.overloads.is_empty() {
+            let Some((env, ret, checked)) = self.match_generic_overload(
+                ctx,
+                &name,
+                &decl.overloads,
+                &[],
+                &[],
+                args,
+                span,
+                Some(obj.ty),
+            ) else {
+                return Ok(error_expr(span));
             };
-            let module = self.module;
-            let ast::Item::Function(decl) = &module.items[item] else {
-                unreachable!()
+            overload_ret = Some(ret);
+            let func = if generic {
+                let mut all = vec![Some(obj.clone())];
+                all.extend(checked.iter().cloned());
+                let tys = self.infer_impl_type_args(
+                    &decl.type_params,
+                    &decl.params,
+                    decl.ret.as_ref(),
+                    &[],
+                    &env,
+                    ret,
+                    &all,
+                );
+                match self.instantiate_fn(template, tys, span) {
+                    Some(f) => f,
+                    None => return Ok(error_expr(span)),
+                }
+            } else {
+                template
             };
+            (func, checked)
+        } else if generic {
             let sig = GenericSig {
                 name: &name,
                 type_params: &decl.type_params,
@@ -117,16 +151,30 @@ impl Checker<'_> {
                 return Ok(error_expr(span));
             };
             (func, checked)
+        } else {
+            (template, Vec::new())
         };
+        // A version for this number of rest arguments, if any.
+        let spread = args
+            .iter()
+            .any(|a| matches!(a.kind, ast::ExprKind::Spread(_)));
+        let func = self
+            .rest_spec_n(func, args.len() + 1, spread)
+            .unwrap_or(func);
         let ret = self.method_ret(func, span);
         let (callee, all) = self.finish_call_with_first(ctx, &name, func, obj, args, checked, span);
-        Ok(hir::Expr {
+        let call = hir::Expr {
             kind: ExprKind::Call {
                 func: callee,
                 args: all,
             },
             ty: ret,
             span,
+        };
+        // The type the matching overload signature gives.
+        Ok(match overload_ret {
+            Some(t) if t != ret => self.coerce(call, t),
+            _ => call,
         })
     }
 }

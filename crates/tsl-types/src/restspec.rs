@@ -25,11 +25,26 @@ const MAX_REST_ARGS: usize = 8;
 impl Checker<'_> {
     /// The version of `id` for the arguments `args`, if there can be one.
     pub(crate) fn rest_spec_for(&mut self, id: FuncId, args: &[ast::Expr]) -> Option<FuncId> {
+        let spread = args
+            .iter()
+            .any(|a| matches!(a.kind, ast::ExprKind::Spread(_)));
+        self.rest_spec_n(id, args.len(), spread)
+    }
+
+    /// [`Self::rest_spec_for`] a call with `n_args` arguments (`spread`:
+    /// some is a spread).
+    pub(crate) fn rest_spec_n(
+        &mut self,
+        id: FuncId,
+        n_args: usize,
+        spread: bool,
+    ) -> Option<FuncId> {
         let info = &self.funcs[id.0 as usize];
         let FuncSource::Function(item) = info.source else {
             return None;
         };
-        if !info.type_params.is_empty() || !info.type_args.is_empty() || info.this_class.is_some() {
+        // Generic templates are not called; their instances are.
+        if !info.type_params.is_empty() || info.this_class.is_some() {
             return None;
         }
         let ast::Item::Function(decl) = &self.module.items[item] else {
@@ -42,15 +57,13 @@ impl Checker<'_> {
         if decl.params[..fixed]
             .iter()
             .any(|p| p.optional || p.default.is_some())
-            || args
-                .iter()
-                .any(|a| matches!(a.kind, ast::ExprKind::Spread(_)))
-            || args.len() < fixed
-            || args.len() - fixed > MAX_REST_ARGS
+            || spread
+            || n_args < fixed
+            || n_args - fixed > MAX_REST_ARGS
         {
             return None;
         }
-        let n = args.len() - fixed;
+        let n = n_args - fixed;
         if let Some(&spec) = self.rest_specs.get(&(id, n)) {
             // A version being checked calls itself: use `id`.
             return spec.filter(|s| self.funcs[s.0 as usize].state == CheckState::Done);
@@ -80,7 +93,7 @@ impl Checker<'_> {
             this_class: None,
             class_scope: info.class_scope,
             type_params: Vec::new(),
-            type_args: Vec::new(),
+            type_args: info.type_args.clone(),
         });
         self.rest_arity.insert(spec, n);
         self.rest_specs.insert((id, n), Some(spec));

@@ -385,7 +385,11 @@ impl Checker<'_> {
     /// Matches a call against AST overload signatures where one or more
     /// signatures (or the implementation) may be generic.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
-    fn match_generic_overload(
+    /// The first of `overloads` matching a call with `args` (after a
+    /// receiver of type `first`, checked already, for parameter 0): its type
+    /// arguments, return type and the checked arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn match_generic_overload(
         &mut self,
         ctx: &mut FnCtx,
         name: &str,
@@ -394,6 +398,7 @@ impl Checker<'_> {
         type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
+        first: Option<Ty>,
     ) -> Option<(Vec<(String, Ty)>, Ty, Vec<Option<hir::Expr>>)> {
         let saved_expected = self.call_expected;
         for ov in overloads {
@@ -427,8 +432,11 @@ impl Checker<'_> {
                     ret: Some(&ov.ret),
                     outer: outer.to_vec(),
                 };
-                let Some((ov_tys, checked)) = self.infer_call(ctx, &ov_sig, type_args, args, span)
-                else {
+                let inferred = match first {
+                    Some(t) => self.infer_call_with_first(ctx, &ov_sig, t, type_args, args, span),
+                    None => self.infer_call(ctx, &ov_sig, type_args, args, span),
+                };
+                let Some((ov_tys, checked)) = inferred else {
                     self.diags.truncate(mark);
                     continue;
                 };
@@ -457,6 +465,16 @@ impl Checker<'_> {
                 (ps, ret)
             });
             let ov_has_rest = ov.params.last().is_some_and(|p| p.rest);
+            let ov_params = match first {
+                Some(t) => match ov_params.split_first() {
+                    Some((&p0, rest)) if self.can_coerce_to(t, p0) => rest.to_vec(),
+                    _ => {
+                        self.diags.truncate(mark);
+                        continue;
+                    }
+                },
+                None => ov_params,
+            };
             let Some(checked) =
                 self.check_overload_args(ctx, &ov_params, ov_has_rest, args, pre_checked)
             else {
@@ -493,7 +511,7 @@ impl Checker<'_> {
     /// Computes type arguments for a generic implementation after an overload
     /// signature has matched.
     #[allow(clippy::too_many_arguments)]
-    fn infer_impl_type_args(
+    pub(crate) fn infer_impl_type_args(
         &mut self,
         impl_type_params: &[ast::TypeParam],
         impl_params: &[ast::Param],
@@ -559,7 +577,7 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let GenericOverloads { outer, sigs } = self.generic_overloads[&id].clone();
         let Some((_ov_env, ov_ret, checked)) =
-            self.match_generic_overload(ctx, name, &sigs, &outer, type_args, args, span)
+            self.match_generic_overload(ctx, name, &sigs, &outer, type_args, args, span, None)
         else {
             return error_expr(span);
         };
@@ -590,6 +608,7 @@ impl Checker<'_> {
             type_args,
             args,
             span,
+            None,
         ) else {
             return error_expr(span);
         };
@@ -641,6 +660,7 @@ impl Checker<'_> {
             type_args,
             args,
             span,
+            None,
         ) else {
             return error_expr(span);
         };
@@ -703,6 +723,7 @@ impl Checker<'_> {
             type_args,
             args,
             span,
+            None,
         ) else {
             return error_expr(span);
         };

@@ -292,30 +292,13 @@ impl Checker<'_> {
         };
         let name = method.name.as_str();
         let (n, s) = (Ty::F64, Ty::Str);
+        // `concat` mixes elements and arrays (the other methods are in
+        // `prelude/array.ts`).
         if let Some(elem) = obj.ty.elem() {
             if name == "concat" {
                 return Ok(self.array_concat(ctx, obj, elem, args, span));
             }
-            // `xs.f(args)` dispatches directly to `class __Array` static
-            // methods in HIR (prelude/array.ts); `reduce` without an initial
-            // value uses `reduce1`, `sort()` without a comparator uses `sort0`.
-            let target = match name {
-                "reduce" | "reduceRight" if args.len() == 1 => format!("{name}1"),
-                "sort" if args.is_empty() => "sort0".to_string(),
-                "flat" if elem.elem().is_none() => return Err(obj),
-                "of" | "newFilled" | "fromLength" | "fromLengthEmpty" | "keys" => return Err(obj),
-                _ => name.to_string(),
-            };
-            return self.call_prelude_static_with_first(
-                ctx,
-                crate::prelude::PreludeClass::Array,
-                &target,
-                name,
-                obj,
-                &[],
-                args,
-                span,
-            );
+            return Err(obj);
         }
         if obj.ty != Ty::Str {
             return Err(obj);
@@ -380,7 +363,7 @@ impl Checker<'_> {
     }
 
     /// Whether a value of type `from` can be coerced to `to` without error.
-    fn can_coerce_to(&mut self, from: Ty, to: Ty) -> bool {
+    pub(crate) fn can_coerce_to(&mut self, from: Ty, to: Ty) -> bool {
         if from == to || from == Ty::Never || to == Ty::Any || to == Ty::Unknown {
             return true;
         }
