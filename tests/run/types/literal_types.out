@@ -1,0 +1,7 @@
+console.log: 1 -1 up! DOWN sideways
+console.log: [ 'up', 'down', 'up' ] { dir: 'up', n: 2 } 1 3 up-2
+console.log: [ 3, 4 ] [ 'c', 's' ]
+console.log: value 3 error x
+console.log: true down 10 255
+console.log: up down
+console.log: true false

@@ -1,7 +1,7 @@
 //! Expression checking.
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
-use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Place, Ty, UnOp};
+use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Lit, Place, Ty, UnOp};
 use tsl_syntax::ast;
 
 use crate::{
@@ -30,6 +30,12 @@ fn numeric_literal(e: &ast::Expr) -> Option<(f64, bool)> {
         } => numeric_literal(expr).map(|(v, i)| (-v, i)),
         _ => None,
     }
+}
+
+/// Whether an expected type has literal types (an expression checked for
+/// it keeps its literal type).
+pub(crate) fn wants_literal(expected: Option<Ty>) -> bool {
+    expected.is_some_and(|t| t.members().iter().any(|m| m.is_literal()))
 }
 
 impl Checker<'_> {
@@ -104,7 +110,11 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let (t, f) = self.cond_facts(ctx, l);
+        // (A literal type of the left operand is kept where one is
+        // expected.)
+        self.keep_literals = wants_literal(expected);
         let lhs = self.check_maybe_missing(ctx, l, None);
+        self.keep_literals = false;
         if lhs.ty == Ty::Error {
             return error_expr(span);
         }
@@ -218,6 +228,19 @@ impl Checker<'_> {
     pub(crate) fn coerce(&mut self, e: hir::Expr, target: Ty) -> hir::Expr {
         if e.ty == target || e.ty == Ty::Error || target == Ty::Error {
             return e;
+        }
+        // A literal type is its base (the same representation).
+        if e.ty.lit_within(target) {
+            let mut e = e;
+            e.ty = target;
+            return e;
+        }
+        let mut e = e;
+        if e.ty.is_literal() && !target.is_literal() && !target.is_union() {
+            e.ty = e.ty.repr();
+            if e.ty == target {
+                return e;
+            }
         }
         // A value of type `never` (in unreachable code, e.g. a parameter of
         // a generic function narrowed by `typeof` to no member) where a
@@ -336,7 +359,7 @@ impl Checker<'_> {
             format!("expected `{target}`, found `{}`", e.ty),
         )
         .with_span(e.span);
-        if e.ty.is_numeric() && target.is_numeric() {
+        if e.ty.is_numeric() && target.is_numeric() && !e.ty.is_literal() && !target.is_literal() {
             let conv = match target {
                 Ty::F64 => "f64".to_string(),
                 t => t.name(),
@@ -608,7 +631,27 @@ impl Checker<'_> {
         )
     }
 
+    /// Checks `e`. The result has a literal type only where `expected`
+    /// has one (`let d: "up" | "down" = "up"`) or for the initializer of a
+    /// `const` (`keep_literals`); elsewhere literal types are widened to
+    /// their bases (the same representation).
     pub(crate) fn check_expr(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        expected: Option<Ty>,
+    ) -> hir::Expr {
+        let keep = std::mem::take(&mut self.keep_literals) || wants_literal(expected);
+        let saved = std::mem::replace(&mut self.literal_ctx, keep);
+        let mut x = self.check_expr_inner(ctx, e, expected);
+        self.literal_ctx = saved;
+        if !keep {
+            x.ty = x.ty.widened();
+        }
+        x
+    }
+
+    fn check_expr_inner(
         &mut self,
         ctx: &mut FnCtx,
         e: &ast::Expr,
@@ -640,8 +683,16 @@ impl Checker<'_> {
         match &e.kind {
             ast::ExprKind::Chain(inner) => self.optional_chain(ctx, inner, expected, false),
             ast::ExprKind::Number { .. } => unreachable!("handled above"),
-            ast::ExprKind::Bool(b) => mk(ExprKind::Const(Const::Bool(*b)), Ty::Bool, span),
-            ast::ExprKind::Str(s) => mk(ExprKind::Const(Const::Str(s.clone())), Ty::Str, span),
+            ast::ExprKind::Bool(b) => mk(
+                ExprKind::Const(Const::Bool(*b)),
+                Ty::lit(Lit::Bool(*b)),
+                span,
+            ),
+            ast::ExprKind::Str(s) => mk(
+                ExprKind::Const(Const::Str(s.clone())),
+                Ty::lit(Lit::Str(s.clone())),
+                span,
+            ),
             ast::ExprKind::Template { quasis, exprs } => {
                 let mut parts = Vec::new();
                 for (i, q) in quasis.iter().enumerate() {
@@ -787,18 +838,22 @@ impl Checker<'_> {
                 then,
                 else_,
             } => {
+                // (`const d = c ? "up" : "down"` has type `"up" | "down"`.)
+                let keep = self.literal_ctx;
                 let (t, f) = self.cond_facts(ctx, c);
                 let cond = self.check_cond(ctx, c);
                 let saved = ctx.narrow.clone();
                 self.apply_facts(ctx, &t);
+                self.keep_literals = keep;
                 let then = self.check_expr(ctx, then, expected);
                 ctx.narrow = saved.clone();
                 self.apply_facts(ctx, &f);
                 let hint = if then.ty.is_numeric() {
-                    Some(then.ty)
+                    Some(then.ty.repr())
                 } else {
                     expected
                 };
+                self.keep_literals = keep;
                 let else_ = self.check_expr(ctx, else_, hint);
                 ctx.narrow = saved;
                 let (at, bt) = (then.ty, else_.ty);
@@ -1262,7 +1317,17 @@ impl Checker<'_> {
         expected: Option<Ty>,
     ) -> hir::Expr {
         match &e.kind {
-            ast::ExprKind::Chain(inner) => self.optional_chain(ctx, inner, expected, true),
+            ast::ExprKind::Chain(inner) => {
+                // (As in `check_expr`.)
+                let keep = std::mem::take(&mut self.keep_literals) || wants_literal(expected);
+                let saved = std::mem::replace(&mut self.literal_ctx, keep);
+                let mut x = self.optional_chain(ctx, inner, expected, true);
+                self.literal_ctx = saved;
+                if !keep {
+                    x.ty = x.ty.widened();
+                }
+                x
+            }
             _ => self.check_expr(ctx, e, expected),
         }
     }
@@ -1496,7 +1561,12 @@ impl Checker<'_> {
                 mk(ExprKind::Const(Const::U8(value as u8)), Ty::U8, span)
             }
             Some(Ty::F32) => mk(ExprKind::Const(Const::F32(value as f32)), Ty::F32, span),
-            _ => mk(ExprKind::Const(Const::F64(value)), Ty::F64, span),
+            Some(Ty::F64) => mk(ExprKind::Const(Const::F64(value)), Ty::F64, span),
+            _ => mk(
+                ExprKind::Const(Const::F64(value)),
+                Ty::lit(Lit::num(value)),
+                span,
+            ),
         }
     }
 
@@ -1853,17 +1923,54 @@ impl Checker<'_> {
         a: &ast::Expr,
         b: &ast::Expr,
         expected: Option<Ty>,
+        keep_literals: bool,
     ) -> (hir::Expr, hir::Expr) {
-        let hint = |t: Ty| if t.is_numeric() { Some(t) } else { expected };
+        let hint = |t: Ty| {
+            if t.is_numeric() {
+                Some(t.repr())
+            } else {
+                expected
+            }
+        };
         if numeric_literal(a).is_some() && numeric_literal(b).is_none() {
+            self.keep_literals = keep_literals;
             let rb = self.check_expr(ctx, b, expected);
+            self.keep_literals = keep_literals;
             let ra = self.check_expr(ctx, a, hint(rb.ty));
             (ra, rb)
         } else {
+            self.keep_literals = keep_literals;
             let ra = self.check_expr(ctx, a, expected);
+            self.keep_literals = keep_literals;
             let rb = self.check_expr(ctx, b, hint(ra.ty));
             (ra, rb)
         }
+    }
+
+    /// Reports `a === b` where the literal types of the operands have no
+    /// value in common (`"up" | "down"` and `"left"`): always false.
+    fn no_overlap(&mut self, op: ast::BinaryOp, a: Ty, b: Ty, span: Span) {
+        let lits = |t: Ty| match t.non_null().literals() {
+            Some(l) if t.members().iter().all(|m| m.is_literal() || m.is_nullish()) => Some(l),
+            _ => None,
+        };
+        let (Some((ba, va)), Some((bb, vb))) = (lits(a), lits(b)) else {
+            return;
+        };
+        let nullish = |t: Ty| t.members().iter().any(|m| m.is_nullish());
+        if ba != bb || va.iter().any(|v| vb.contains(v)) || (nullish(a) && nullish(b)) {
+            return;
+        }
+        let always = if op.strict() == ast::BinaryOp::Eq {
+            "false"
+        } else {
+            "true"
+        };
+        self.error(
+            codes::TYPE_MISMATCH,
+            format!("this comparison is always {always}: `{a}` and `{b}` have no value in common"),
+            span,
+        );
     }
 
     /// Brings two operands to a common type using implicit widening.
@@ -1879,6 +1986,21 @@ impl Checker<'_> {
         }
         if a.ty == Ty::Error || b.ty == Ty::Error {
             return Ok((a, b, Ty::Error));
+        }
+        // Literal types: their union when the representations agree
+        // (`"up"` and `"down"`, `10` and `number`), otherwise their bases.
+        let (wa, wb) = (a.ty.widened(), b.ty.widened());
+        if wa != a.ty || wb != b.ty {
+            let (mut a, mut b) = (a, b);
+            if wa == wb {
+                let t = Ty::union([a.ty, b.ty]);
+                a.ty = t;
+                b.ty = t;
+                return Ok((a, b, t));
+            }
+            a.ty = wa;
+            b.ty = wb;
+            return self.unify(a, b);
         }
         if b.ty.is_union() || b.ty.is_nullish() {
             if let Ok(a2) = self.coerce_to_union(a.clone(), b.ty) {
@@ -2134,7 +2256,15 @@ impl Checker<'_> {
             );
             return error_expr(span);
         }
-        let (l, r) = self.check_pair(ctx, lhs, rhs, expected);
+        // (The operands of `===` keep their literal types for the check
+        // that they can be equal.)
+        let keep = op.is_equality();
+        let (mut l, mut r) = self.check_pair(ctx, lhs, rhs, expected, keep);
+        if keep {
+            self.no_overlap(op, l.ty, r.ty, span);
+            l.ty = l.ty.widened();
+            r.ty = r.ty.widened();
+        }
         // Equality of two compile-time constant strings (also `typeof x ===
         // "number"` with `x` of a static type): decided now.
         if op.is_equality() {
@@ -2505,6 +2635,13 @@ impl Checker<'_> {
         }
         if x.ty == Ty::Unknown && has_structural(target) {
             return self.cast_dynamic(x, target);
+        }
+        // Between literal types of one base (`"x" as "up" | "down"`): an
+        // assertion, not checked (as in TypeScript).
+        if x.ty.widened() == target.widened() && !x.ty.is_union() {
+            let mut x = x;
+            x.ty = target;
+            return x;
         }
         let overlaps = x.ty == Ty::Unknown || self.may_overlap(x.ty, target.non_null());
         if x.ty.is_reference() && overlaps && self.castable(target) {

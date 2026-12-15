@@ -7,7 +7,7 @@
 mod ty;
 
 use tsl_diagnostics::Span;
-pub use ty::{ClassUid, Ty, TyKind};
+pub use ty::{ClassUid, Lit, Ty, TyKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FuncId(pub u32);

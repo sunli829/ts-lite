@@ -10,7 +10,7 @@
 //! ...
 
 use tsl_diagnostics::{codes, Span};
-use tsl_hir::{Const, Ty, TyKind};
+use tsl_hir::{Const, Lit, Ty, TyKind};
 use tsl_syntax::ast;
 
 use crate::{Binding, Checker};
@@ -291,11 +291,11 @@ impl Checker<'_> {
     /// Resolves the type forms added in M7.7.
     pub(crate) fn resolve_type_op(&mut self, t: &ast::TypeExpr) -> Ty {
         match t {
-            ast::TypeExpr::Literal(l, _) => match l {
-                ast::LitType::Str(_) => Ty::Str,
-                ast::LitType::Num(_) => Ty::F64,
-                ast::LitType::Bool(_) => Ty::Bool,
-            },
+            ast::TypeExpr::Literal(l, _) => Ty::lit(match l {
+                ast::LitType::Str(s) => Lit::Str(s.clone()),
+                ast::LitType::Num(n) => Lit::num(*n),
+                ast::LitType::Bool(b) => Lit::Bool(*b),
+            }),
             ast::TypeExpr::Tuple(elems, _) => {
                 let mut fixed: Vec<Ty> = Vec::new();
                 let mut rest_elems: Vec<Ty> = Vec::new();
@@ -1161,11 +1161,22 @@ impl Checker<'_> {
                 return None;
             }
             let fields = self.fields_of(m)?;
+            // (Fields of literal types of one base, e.g. the discriminants
+            // `done: true` and `done: false`, are read as their union.)
             common = Some(match common {
                 None => fields,
                 Some(c) => c
                     .into_iter()
-                    .filter(|(n, t)| fields.iter().any(|(n2, t2)| n == n2 && t == t2))
+                    .filter_map(|(n, t)| {
+                        let (_, t2) = fields.iter().find(|(n2, _)| *n2 == n)?;
+                        if t == *t2 {
+                            Some((n, t))
+                        } else if t.widened() == t2.widened() {
+                            Some((n, Ty::union([t, *t2])))
+                        } else {
+                            None
+                        }
+                    })
                     .collect(),
             });
         }

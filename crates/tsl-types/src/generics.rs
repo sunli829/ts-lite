@@ -1139,6 +1139,21 @@ impl Checker<'_> {
                 None
             }
             None if name.name == "Record" => match tys.as_slice() {
+                // Literal keys: an object type with those properties.
+                [k, v] if k.members().iter().all(|m| m.is_literal()) => {
+                    let mut fields: Vec<(String, Ty)> = Vec::new();
+                    for m in k.members() {
+                        for l in m.literals().map(|(_, ls)| ls).unwrap_or_default() {
+                            let key = match l {
+                                hir::Lit::Str(s) => s,
+                                hir::Lit::Num(bits) => f64::from_bits(bits).to_string(),
+                                hir::Lit::Bool(b) => b.to_string(),
+                            };
+                            fields.push((key, *v));
+                        }
+                    }
+                    Some(Ty::object(fields))
+                }
                 [k, v]
                     if *k == Ty::Str
                         || k.is_numeric()

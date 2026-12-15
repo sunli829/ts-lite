@@ -82,6 +82,7 @@ impl Checker<'_> {
             // representation is the same).
             if e.ty.members().iter().all(|m| {
                 members.contains(m)
+                    || members.iter().any(|t| m.lit_within(*t))
                     || (m.is_reference()
                         && !m.is_nullish()
                         && members.iter().any(|t| self.upcasts_to(*m, *t)))
@@ -92,7 +93,10 @@ impl Checker<'_> {
             }
             return Err(e);
         }
-        let exact = members.iter().copied().find(|m| *m == e.ty);
+        let exact = members
+            .iter()
+            .copied()
+            .find(|m| *m == e.ty || e.ty.lit_within(*m));
         let member = match exact {
             Some(m) => Some(m),
             None => members.iter().copied().find(|m| {
@@ -416,6 +420,10 @@ impl Checker<'_> {
                 ) = (&lhs.kind, &rhs.kind)
                 {
                     self.typeof_facts(ctx, expr, s)
+                } else if let Some(f) = self.literal_facts(ctx, lhs, rhs) {
+                    f
+                } else if let Some(f) = self.literal_facts(ctx, rhs, lhs) {
+                    f
                 } else if let Some(f) = self.discriminant_facts(ctx, lhs, rhs) {
                     f
                 } else {
@@ -822,6 +830,39 @@ impl Checker<'_> {
         }
     }
 
+    /// `x === "up"` where `x` has literal types (`"up" | "down"`): the
+    /// facts when equal and when not.
+    pub(crate) fn literal_facts(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        value: &ast::Expr,
+    ) -> Option<(Facts, Facts)> {
+        let lit = match self.const_of(ctx, value)? {
+            hir::Const::Str(s) => hir::Lit::Str(s),
+            hir::Const::F64(x) => hir::Lit::num(x),
+            hir::Const::Bool(b) => hir::Lit::Bool(b),
+            _ => return None,
+        };
+        let (key, ty) = self.path_of(ctx, e)?;
+        let base = lit.base();
+        let members = ty.members();
+        let set = members
+            .iter()
+            .find_map(|m| m.literals().filter(|(b, _)| *b == base))?;
+        let one = Ty::lit(lit.clone());
+        let yes = if set.1.contains(&lit) { one } else { Ty::Never };
+        let rest: Vec<hir::Lit> = set.1.into_iter().filter(|l| *l != lit).collect();
+        let no = Ty::union(members.into_iter().map(|m| {
+            if m.literals().is_some_and(|(b, _)| b == base) {
+                Ty::literal(base, rest.clone())
+            } else {
+                m
+            }
+        }));
+        Some((vec![(key.clone(), yes)], vec![(key, no)]))
+    }
+
     /// `x.kind === "circle"` on a discriminated union `x`: the facts when
     /// equal and when not.
     pub(crate) fn discriminant_facts(
@@ -1064,7 +1105,11 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
+        // (A literal type of the left operand is kept where one is
+        // expected.)
+        self.keep_literals = crate::expr::wants_literal(expected);
         let l = self.check_maybe_missing(ctx, lhs, None);
+        self.keep_literals = false;
         if l.ty == Ty::Error {
             return crate::expr::error_expr(span);
         }
@@ -1164,6 +1209,8 @@ impl Checker<'_> {
         maybe_missing: bool,
     ) -> hir::Expr {
         let Some(depth) = innermost_optional(e) else {
+            // (The end of the chain keeps a literal type as the whole.)
+            self.keep_literals = self.literal_ctx;
             return if maybe_missing {
                 self.check_maybe_missing(ctx, e, expected)
             } else {

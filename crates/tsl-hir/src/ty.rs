@@ -68,11 +68,57 @@ pub enum TyKind {
     Any,
     /// `unknown`: any value; must be narrowed or cast before use.
     Unknown,
+    /// Literal types of one base (`string`, `number` or `boolean`): `"a"`,
+    /// `"a" | "b"`, `1 | 2`, `true`. The values are sorted and distinct;
+    /// values are represented as the base (a set of string literals is a
+    /// string, not a union). `true | false` is `boolean`.
+    Literal(Ty, Vec<Lit>),
     /// A union of two or more distinct non-union types, sorted by handle.
     /// Its values are references: `undefined` is 0 and `null` a small
     /// constant, reference members are stored as they are and value
     /// members (numbers, booleans) are boxed.
     Union(Vec<Ty>),
+}
+
+/// The value of a literal type.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum Lit {
+    Bool(bool),
+    /// The bits of the number (`-0` is `0`).
+    Num(u64),
+    Str(String),
+}
+
+impl Lit {
+    /// The literal of the number `x`.
+    pub fn num(x: f64) -> Lit {
+        Lit::Num(if x == 0.0 {
+            0f64.to_bits()
+        } else {
+            x.to_bits()
+        })
+    }
+
+    /// The base type of literals of this kind.
+    pub fn base(&self) -> Ty {
+        match self {
+            Lit::Bool(_) => Ty::Bool,
+            Lit::Num(_) => Ty::F64,
+            Lit::Str(_) => Ty::Str,
+        }
+    }
+}
+
+impl fmt::Display for Lit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Lit::Bool(b) => write!(f, "{b}"),
+            Lit::Num(bits) => write!(f, "{}", f64::from_bits(*bits)),
+            Lit::Str(s) => write!(f, "{s:?}"),
+        }
+    }
 }
 
 /// Process-wide unique identity of a class declaration.
@@ -212,14 +258,116 @@ impl Ty {
         matches!(self.kind(), TyKind::Func(_, _, true))
     }
 
-    /// The union of `members` (flattened and deduplicated); a single
-    /// member is returned as it is.
+    /// The literal type of `values` (one base); `boolean` for both
+    /// booleans.
+    pub fn literal(base: Ty, mut values: Vec<Lit>) -> Ty {
+        values.sort();
+        values.dedup();
+        if values.is_empty() {
+            return Ty::Never;
+        }
+        if base == Ty::Bool && values.len() == 2 {
+            return Ty::Bool;
+        }
+        Ty::intern(TyKind::Literal(base, values))
+    }
+
+    /// The literal type of one value.
+    pub fn lit(value: Lit) -> Ty {
+        Ty::literal(value.base(), vec![value])
+    }
+
+    /// The base and values of a literal type.
+    pub fn literals(self) -> Option<(Ty, Vec<Lit>)> {
+        match self.kind() {
+            TyKind::Literal(base, values) => Some((base, values)),
+            _ => None,
+        }
+    }
+
+    /// The base of a literal type (its representation), or the type
+    /// itself.
+    pub fn repr(self) -> Ty {
+        match self.kind() {
+            TyKind::Literal(base, _) => base,
+            _ => self,
+        }
+    }
+
+    /// The type with literal types (also in a union) replaced by their
+    /// bases, as for a mutable variable initialized with a value of it.
+    pub fn widened(self) -> Ty {
+        match self.kind() {
+            TyKind::Literal(base, _) => base,
+            TyKind::Union(members) => Ty::union(members.into_iter().map(Ty::widened)),
+            _ => self,
+        }
+    }
+
+    /// Whether this literal type is assignable to `to` without a
+    /// conversion: `to` is its base or a literal type of the same base with
+    /// all of its values.
+    pub fn lit_within(self, to: Ty) -> bool {
+        let Some((base, values)) = self.literals() else {
+            return false;
+        };
+        if to == base {
+            return true;
+        }
+        match to.literals() {
+            Some((b, all)) => b == base && values.iter().all(|v| all.contains(v)),
+            None => false,
+        }
+    }
+
+    /// Whether values of this type are values of `to` with the same
+    /// representation, differing only in literal types (`"a" | null` is
+    /// within `string | null`); for covariant fields.
+    pub fn within(self, to: Ty) -> bool {
+        if self == to {
+            return true;
+        }
+        if self.widened() != to.widened() {
+            return false;
+        }
+        let want = to.members();
+        self.members()
+            .iter()
+            .all(|m| want.contains(m) || want.iter().any(|w| m.lit_within(*w)))
+    }
+
+    /// Whether this is a literal type.
+    pub fn is_literal(self) -> bool {
+        matches!(self.kind(), TyKind::Literal(..))
+    }
+
+    /// The union of `members` (flattened and deduplicated; literal types
+    /// of one base merged, and absorbed by the base); a single member is
+    /// returned as it is.
     pub fn union(members: impl IntoIterator<Item = Ty>) -> Ty {
         let mut flat: Vec<Ty> = Vec::new();
         for m in members {
             match m.kind() {
                 TyKind::Union(inner) => flat.extend(inner),
                 _ => flat.push(m),
+            }
+        }
+        if flat.iter().any(|t| t.is_literal()) {
+            let mut sets: Vec<(Ty, Vec<Lit>)> = Vec::new();
+            flat.retain(|t| match t.literals() {
+                Some((base, values)) => {
+                    match sets.iter_mut().find(|(b, _)| *b == base) {
+                        Some((_, v)) => v.extend(values),
+                        None => sets.push((base, values)),
+                    }
+                    false
+                }
+                None => true,
+            });
+            for (base, values) in sets {
+                if !flat.contains(&base) {
+                    flat.push(Ty::literal(base, values));
+                }
             }
         }
         if flat.contains(&Ty::Error) {
@@ -346,8 +494,9 @@ impl Ty {
         }
     }
 
+    /// Whether this is a numeric type (or numeric literal type).
     pub fn is_numeric(self) -> bool {
-        matches!(self, Ty::F64 | Ty::F32 | Ty::I32 | Ty::I64 | Ty::U8)
+        matches!(self.repr(), Ty::F64 | Ty::F32 | Ty::I32 | Ty::I64 | Ty::U8)
     }
 
     pub fn is_integer(self) -> bool {
@@ -355,12 +504,12 @@ impl Ty {
     }
 
     pub fn is_float(self) -> bool {
-        matches!(self, Ty::F64 | Ty::F32)
+        matches!(self.repr(), Ty::F64 | Ty::F32)
     }
 
     /// Whether values of this type are references to heap objects.
     pub fn is_reference(self) -> bool {
-        self == Ty::Str
+        self.repr() == Ty::Str
             || self.is_nullish()
             || self.is_dynamic()
             || matches!(
@@ -447,6 +596,15 @@ impl fmt::Display for Ty {
             }
             TyKind::Null => f.write_str("null"),
             TyKind::Undefined => f.write_str("undefined"),
+            TyKind::Literal(_, values) => {
+                for (i, v) in values.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(" | ")?;
+                    }
+                    write!(f, "{v}")?;
+                }
+                Ok(())
+            }
             TyKind::Union(mut members) => {
                 // `null` and `undefined` are written last, as in TypeScript.
                 members.sort_by_key(|m| match *m {
@@ -530,6 +688,7 @@ enum SerTy {
     Any,
     Unknown,
     Union(Vec<Ty>),
+    Literal(Ty, Vec<Lit>),
 }
 
 impl serde::Serialize for Ty {
@@ -566,6 +725,7 @@ impl serde::Serialize for Ty {
             TyKind::Any => SerTy::Any,
             TyKind::Unknown => SerTy::Unknown,
             TyKind::Union(members) => SerTy::Union(members),
+            TyKind::Literal(base, values) => SerTy::Literal(base, values),
         };
         ser.serialize(serializer)
     }
@@ -598,6 +758,7 @@ impl<'de> serde::Deserialize<'de> for Ty {
             SerTy::Any => Ty::Any,
             SerTy::Unknown => Ty::Unknown,
             SerTy::Union(members) => Ty::union(members),
+            SerTy::Literal(base, values) => Ty::literal(base, values),
         })
     }
 }

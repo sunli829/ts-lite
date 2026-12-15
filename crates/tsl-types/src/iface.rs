@@ -483,7 +483,7 @@ impl Checker<'_> {
         }
         for (name, ty, _) in &members.fields {
             match self.classes[class].field(name) {
-                Some((_, f)) if f.ty == *ty => {}
+                Some((_, f)) if f.ty.within(*ty) => {}
                 Some((_, f)) => {
                     return Some(format!(
                         "field `{name}` has type `{}`, but `{ty}` is required",
@@ -606,7 +606,7 @@ impl Checker<'_> {
         }
         for (name, ty, _) in &want.fields {
             match have.fields.iter().find(|f| &f.0 == name) {
-                Some(f) if f.1 == *ty => {}
+                Some(f) if f.1.within(*ty) => {}
                 Some(f) => {
                     return Some(format!(
                         "property `{name}` has type `{}`, but `{ty}` is required",

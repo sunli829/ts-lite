@@ -1212,15 +1212,28 @@ impl Checker<'_> {
                 span,
             );
         }
+        // (On the values: their types are widened, `Object.is("x", "y")`
+        // is not an error.)
+        let mut stmts = Vec::new();
+        let ta = self.bind_temp(ctx, a, &mut stmts);
+        let tb = self.bind_temp(ctx, b, &mut stmts);
         let eq = ast::Expr {
             kind: ast::ExprKind::Binary {
                 op: ast::BinaryOp::Eq,
-                lhs: Box::new(a_expr.clone()),
-                rhs: Box::new(b_expr.clone()),
+                lhs: Box::new(ta),
+                rhs: Box::new(tb),
             },
             span,
         };
-        self.check_expr(ctx, &eq, None)
+        let value = self.check_expr(ctx, &eq, None);
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            Ty::Bool,
+            span,
+        )
     }
 
     /// `Object.hasOwn(obj, key)` -> `key in obj` (or

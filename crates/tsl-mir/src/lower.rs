@@ -9,7 +9,7 @@ use crate::*;
 
 /// Machine type of a HIR type; `None` for types without values.
 fn mty(ty: Ty) -> Option<MTy> {
-    match ty {
+    match ty.repr() {
         Ty::F64 => Some(MTy::F64),
         Ty::F32 => Some(MTy::F32),
         Ty::I32 | Ty::U8 => Some(MTy::I32),
@@ -24,7 +24,7 @@ fn mty(ty: Ty) -> Option<MTy> {
 }
 
 fn elem_kind(ty: Ty) -> ElemKind {
-    match ty {
+    match ty.repr() {
         Ty::U8 => ElemKind::U8,
         Ty::Bool => ElemKind::Bool,
         Ty::I32 => ElemKind::I32,
@@ -107,7 +107,7 @@ fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
 }
 
 fn prim_kind(ty: Ty) -> PrimKind {
-    match ty {
+    match ty.repr() {
         Ty::F64 => PrimKind::F64,
         Ty::F32 => PrimKind::F32,
         Ty::I32 => PrimKind::I32,
@@ -273,7 +273,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
 fn json_type(t: &hir::JsonType) -> JsonType {
     match t {
         hir::JsonType::Any => JsonType::Any,
-        hir::JsonType::Value(Ty::Str) => JsonType::Str,
+        hir::JsonType::Value(t) if t.repr() == Ty::Str => JsonType::Str,
         hir::JsonType::Value(t) => JsonType::Prim(prim_kind(*t)),
         hir::JsonType::OrNullish {
             inner,
@@ -300,6 +300,7 @@ fn json_type(t: &hir::JsonType) -> JsonType {
 }
 
 fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
+    let t = t.widened();
     Some(match t {
         Ty::Str => CastTarget::Str,
         Ty::Null => CastTarget::Null,
@@ -460,7 +461,7 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Unary {
                 op: hir::UnOp::Not,
                 expr,
-            } if expr.ty == Ty::Bool => self.branch_on(expr, else_, then),
+            } if expr.ty.repr() == Ty::Bool => self.branch_on(expr, else_, then),
             _ => {
                 let c = self.expr(cond).expect("condition value");
                 self.terminate(Terminator::Branch {
@@ -551,7 +552,7 @@ impl<'a> FnBuilder<'a> {
                 })
                 .collect(),
             ret: match f.ret {
-                t if t.is_numeric() || t == Ty::Bool => DynRet::Prim(prim_kind(t)),
+                t if t.is_numeric() || t.repr() == Ty::Bool => DynRet::Prim(prim_kind(t)),
                 t if !t.is_reference() => DynRet::Void,
                 _ => DynRet::Ref,
             },
@@ -1097,7 +1098,7 @@ impl<'a> FnBuilder<'a> {
                 } else {
                     loaded
                 };
-                let one = match e.ty {
+                let one = match e.ty.repr() {
                     Ty::F64 => self.konst(Const::F64(1.0), m),
                     Ty::F32 => self.konst(Const::F32(1.0), m),
                     Ty::I64 => self.konst(Const::I64(1), m),
@@ -1866,6 +1867,7 @@ impl<'a> FnBuilder<'a> {
             op,
             BinOp::Shl | BinOp::Shr | BinOp::UShr | BinOp::And | BinOp::Or | BinOp::Xor
         );
+        let ty = ty.repr();
         if ty == Ty::F64 && bitwise {
             // JavaScript semantics: operate on the 32-bit integer values.
             let a = self.conv(ConvOp::F64ToI32, MTy::I32, lhs);
@@ -1901,6 +1903,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn unary(&mut self, op: hir::UnOp, ty: Ty, v: Var) -> Var {
+        let ty = ty.repr();
         if ty == Ty::F64 && op == hir::UnOp::BitNot {
             let i = self.conv(ConvOp::F64ToI32, MTy::I32, v);
             let r = self.new_var(MTy::I32);
@@ -1939,7 +1942,7 @@ impl<'a> FnBuilder<'a> {
     /// Converts between HIR types (see `hir::ExprKind::Convert`).
     fn convert(&mut self, from: Ty, to: Ty, v: Var) -> Var {
         use ConvOp::*;
-        let steps: &[(ConvOp, MTy)] = match (from, to) {
+        let steps: &[(ConvOp, MTy)] = match (from.repr(), to.repr()) {
             (a, b) if a == b => return v,
             (Ty::U8, Ty::I32) => return v,
             (Ty::U8 | Ty::I32, Ty::I64) => &[(I32ToI64, MTy::I64)],
@@ -1989,7 +1992,7 @@ impl<'a> FnBuilder<'a> {
 /// string is passed unconverted ([`Inst::Concat`] formats it).
 fn concat_operand(e: &hir::Expr) -> &hir::Expr {
     match &e.kind {
-        ExprKind::Convert(inner) if inner.ty.is_numeric() || inner.ty == Ty::Bool => inner,
+        ExprKind::Convert(inner) if inner.ty.is_numeric() || inner.ty.repr() == Ty::Bool => inner,
         _ => e,
     }
 }

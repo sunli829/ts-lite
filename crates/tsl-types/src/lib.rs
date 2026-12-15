@@ -365,6 +365,13 @@ struct Checker<'a> {
     /// Whether the expression being checked is inside a loop (for
     /// performance warnings).
     in_loop: bool,
+    /// Set for the next `check_expr` (a `const` initializer): its result
+    /// keeps a literal type.
+    pub(crate) keep_literals: bool,
+    /// Whether the expression being checked keeps a literal type (the
+    /// branches of a conditional and the end of an optional chain keep
+    /// theirs).
+    pub(crate) literal_ctx: bool,
     module: &'a ast::Module,
     hosts: Vec<HostSig>,
     diags: Diagnostics,
@@ -644,6 +651,8 @@ impl<'a> Checker<'a> {
     fn new(module: &'a ast::Module, hosts: &[HostSig]) -> Self {
         Self {
             in_loop: false,
+            keep_literals: false,
+            literal_ctx: false,
             module,
             hosts: hosts.to_vec(),
             diags: Diagnostics::new(),
@@ -2351,6 +2360,7 @@ impl<'a> Checker<'a> {
                     e
                 }
                 None => {
+                    self.keep_literals = *kind == ast::LetKind::Const;
                     let e = self.check_expr(ctx, init, None);
                     self.check_storable(&e, ty.as_ref().map(|t| t.span()).unwrap_or(name.span));
                     e
@@ -2557,6 +2567,20 @@ impl<'a> Checker<'a> {
                 .map(|(key, ty)| (key, ty, property.name.clone())),
             _ => None,
         };
+        // `switch (x)` where `x` has literal types (`"up" | "down"`): in
+        // the same way, `x` is narrowed to the values of the cases.
+        let lit_path = match disc_path {
+            Some(_) => None,
+            None => self
+                .path_of(ctx, disc)
+                .filter(|(_, t)| t.members().iter().any(|m| m.is_literal())),
+        };
+        let lit_of = |c: &hir::Const| match c {
+            hir::Const::Str(s) => Some(hir::Lit::Str(s.clone())),
+            hir::Const::F64(x) => Some(hir::Lit::num(*x)),
+            hir::Const::Bool(b) => Some(hir::Lit::Bool(*b)),
+            _ => None,
+        };
         let mut entered: Vec<Option<hir::Const>> = Vec::new();
         // if (#case <= k) { clause k }
         for (k, c) in cases.iter().enumerate() {
@@ -2570,6 +2594,21 @@ impl<'a> Checker<'a> {
                     let v = v.as_ref()?;
                     let t = self.discriminate(*ty, prop, v, true)?;
                     members.push(t);
+                }
+                Some((key.clone(), Ty::union(members)))
+            });
+            let narrowing = narrowing.or_else(|| {
+                let (key, ty) = lit_path.as_ref()?;
+                let mut members = Vec::new();
+                for v in &entered {
+                    let l = lit_of(v.as_ref()?)?;
+                    if ty
+                        .members()
+                        .iter()
+                        .any(|m| Ty::lit(l.clone()).lit_within(*m))
+                    {
+                        members.push(Ty::lit(l));
+                    }
                 }
                 Some((key.clone(), Ty::union(members)))
             });
@@ -2626,32 +2665,49 @@ impl<'a> Checker<'a> {
         // unless a clause leaves it (it throws, for a value that does not
         // have its declared type).
         if entry == n {
-            if let Some((_, ty, prop)) = &disc_path {
-                let tests: Vec<Option<hir::Const>> = cases
-                    .iter()
-                    .map(|c| c.test.as_ref().and_then(|t| self.const_of(ctx, t)))
-                    .collect();
-                let exhaustive = ty.members().iter().all(|m| {
-                    self.discriminants
-                        .get(&(*m, prop.clone()))
-                        .is_some_and(|vs| vs.iter().all(|v| tests.contains(&Some(v.clone()))))
-                });
-                if exhaustive {
-                    let fail = ast::Stmt {
-                        kind: ast::StmtKind::Throw(e(ast::ExprKind::New {
-                            class: ast::Ident {
-                                name: "TypeError".into(),
-                                span,
-                            },
-                            type_args: Vec::new(),
-                            args: vec![e(ast::ExprKind::Str(format!(
-                                "no case of the switch matches `{prop}` (the value does not have its declared type)"
-                            )))],
-                        })),
-                        span,
-                    };
-                    self.check_stmt(ctx, &fail, &mut body);
+            let tests: Vec<Option<hir::Const>> = cases
+                .iter()
+                .map(|c| c.test.as_ref().and_then(|t| self.const_of(ctx, t)))
+                .collect();
+            let exhaustive_on = match (&disc_path, &lit_path) {
+                (Some((_, ty, prop)), _) => {
+                    let exhaustive = ty.members().iter().all(|m| {
+                        self.discriminants
+                            .get(&(*m, prop.clone()))
+                            .is_some_and(|vs| vs.iter().all(|v| tests.contains(&Some(v.clone()))))
+                    });
+                    exhaustive.then(|| {
+                        format!(
+                            "no case of the switch matches `{prop}` (the value does not have its                              declared type)"
+                        )
+                    })
                 }
+                (None, Some((_, ty))) => {
+                    let lits: Vec<hir::Lit> = tests.iter().flatten().filter_map(lit_of).collect();
+                    let exhaustive = ty.members().iter().all(|m| {
+                        m.literals()
+                            .is_some_and(|(_, vs)| vs.iter().all(|v| lits.contains(v)))
+                    });
+                    exhaustive.then(|| {
+                        "no case of the switch matches the value (it does not have its declared                          type)"
+                            .to_string()
+                    })
+                }
+                _ => None,
+            };
+            if let Some(message) = exhaustive_on {
+                let fail = ast::Stmt {
+                    kind: ast::StmtKind::Throw(e(ast::ExprKind::New {
+                        class: ast::Ident {
+                            name: "TypeError".into(),
+                            span,
+                        },
+                        type_args: Vec::new(),
+                        args: vec![e(ast::ExprKind::Str(message))],
+                    })),
+                    span,
+                };
+                self.check_stmt(ctx, &fail, &mut body);
             }
         }
         ctx.scopes.pop();
@@ -3046,16 +3102,17 @@ impl<'a> Checker<'a> {
     pub(crate) fn global_type_on_demand(&mut self, id: GlobalId) -> Option<Ty> {
         let span = self.globals[id.0 as usize].span;
         let module = self.module;
-        let init = module.items.iter().find_map(|i| match i {
+        let (init, kind) = module.items.iter().find_map(|i| match i {
             ast::Item::Stmt(ast::Stmt {
                 kind:
                     ast::StmtKind::Let {
                         init: Some(e),
                         ty: None,
+                        kind,
                         ..
                     },
                 span: s,
-            }) if *s == span => Some(e),
+            }) if *s == span => Some((e, *kind)),
             _ => None,
         })?;
         if !self.typeof_pending.insert(id) {
@@ -3065,6 +3122,7 @@ impl<'a> Checker<'a> {
         let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
         let mut ty = None;
         self.probe(&mut ctx, None, |this, ctx| {
+            this.keep_literals = kind == ast::LetKind::Const;
             ty = Some(this.check_expr(ctx, init, None).ty);
         });
         self.diags.truncate(before);
@@ -3189,6 +3247,9 @@ impl<'a> Checker<'a> {
                         self.coerce(e, t)
                     }
                     None => {
+                        // (Not for temporaries, e.g. of destructuring.)
+                        self.keep_literals =
+                            *kind == ast::LetKind::Const && !name.name.starts_with('#');
                         let e = self.check_expr(ctx, init, None);
                         self.check_storable(&e, name.span);
                         e
