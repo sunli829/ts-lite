@@ -27,7 +27,7 @@
 
 - **不支持 JavaScript**：不接受 `.js` 输入，也不把 TS 编译成 JS 再执行；运行时语义不需要与 JS/Node 保持一致，凡是 JS 语义拖累性能或类型安全的地方，一律按“强类型语言”的方式重新定义（见 1.5）。
 - 不追求运行任意 npm 包，不实现 ECMAScript 语义。
-- 不支持代价会扩散到无关代码、或很少有人使用的动态特性：`eval`、`new Function`、运行时修改原型、`Proxy`、`with` 等（完整列表与替代写法见 1.2.3）。常用的动态写法（如 `any`）支持，但会给出性能警告。
+- 不支持代价会扩散到无关代码、或很少有人使用的动态特性：`eval`、`new Function`、运行时修改原型、`Proxy`、`with` 等（完整列表与替代写法见 1.2.3）。常用的动态写法（如 `any`）支持，但会给出性能警告。**第一版改为不支持任何动态特性（反射除外），`any` 与动态层整体移除，见 11.14。**
 - 不做 Node.js / 浏览器 API 兼容层（宿主需要什么就通过 Rust 注册什么）。
 
 ### 核心思路
@@ -40,6 +40,8 @@ ts-lite 反其道而行：**把 TypeScript 的类型当作真实的、可信的�
 - 同一份类型化 IR 既能翻译成机器码，也能翻译成高效的寄存器字节码。
 
 这本质上是把 TS 当作一门“长得像 TS 的 Go/Swift”来编译。
+
+> 本节以下关于动态层的“按使用付费”设计已由 11.14 取代：第一版移除 `any` 与动态层，类型未知的值只有 `unknown`，经显式收窄使用。
 
 对于类型无法静态确定、但很常用的写法（`any`、动态对象等），ts-lite **按使用付费**：
 
@@ -1666,7 +1668,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 2b-3 | 数组方法迁入前导库（`Array.prototype.m = ...`），删除检查器按名字改写到 `__Array` 静态方法的代码（`__Array` 只留编译器自己调用的 `Array.of` / `from` / `new Array(n)` / `for...in` 辅助）。有重载的方法（`reduce` / `reduceRight` / `sort`）用标准 TS 写法：带重载签名与 `this` 参数的函数声明，再 `Array.prototype.reduce = __arrayReduce;`（语法层把被赋给原型的函数标为原型方法）；实现以剩余参数区分有无初值 / 比较函数，调用点按实参个数特化后为常量，不分配数组。通用改进：顶层函数声明可有带类型的 `this` 参数（只能作原型方法；`this: void` 照旧表示不用 `this`）；重载匹配可带已检查的接收者；剩余参数调用点特化扩展到泛型函数的实例。显式传 NaN 时 `lastIndexOf` / `at` 按规范处理。基准：`reduce`（有无初值）、`indexOf`、`slice`、`filter`、`join` 持平；`map` / `sort` JIT 持平，解释器比上一阶段慢约 3–4% | 已完成 |
 | 2c-1 | 字面量类型真正检查：`TyKind::Literal(base, values)` 表示同一基础类型的一组字面量（`"a" \| "b"` 是一个类型而不是联合，`true \| false` 即 `boolean`，`Ty::union` 合并同基础类型的字面量，基础类型吸收其字面量），表示就是基础类型（MIR 降低时 `repr()`，无运行时开销）。检查器：字面量表达式的类型是字面量类型，`check_expr` 在期望类型含字面量类型、或为 `const` 的初始值（`keep_literals`，含条件表达式的分支与可选链的末端）时保留，否则拓宽为基础类型——拓宽只在这一处，其余代码看到的仍是基础类型；`coerce` 与 `coerce_to_union` 接受字面量到其基础类型或更大的字面量集合（只改类型）；`unify` 合并同表示的字面量类型；`??` / `\|\|` 的左操作数在期望字面量类型时保留。`===` / `switch` 按字面量值收窄（`literal_facts`；`switch (x)` 各子句收窄为能进入它的值，覆盖全部值且无 `default` 时末尾不可达），两侧字面量值不相交的 `===` 报错（同 TS2367）；字面量类型之间的 `as` 是不检查的断言（同 TS）。结构类型的字段对字面量协变（`Ty::within`：`done: false` 满足 `done: boolean` 的 itable），联合的公共字段为各成员字段类型的并（`done: true` / `false` 读作 `boolean`）。`Record<"a" \| "b", V>` 为对象类型（此前为字典）。基准：生成的字节码与上一阶段逐字节相同，JIT 持平；默认构建下解释器的差异（±20%）来自代码生成单元的布局，`codegen-units=1` 构建下持平 | 已完成 |
 | 2c-2 | 元组推断：类型参数的约束含元组类型（`T extends readonly unknown[] \| []`）时，数组字面量实参推断为元组；泛型剩余参数 `...args: T` 推断为实参类型的元组（实例的剩余参数即元组，沿用已有的元组剩余参数）；约束 `unknown[]` 接受任何数组与元组，联合约束取任一成员。同态映射类型对元组本已保持元组（补测试）。元组按运行时下标读取 `t[i]`：依次比较下标读对应元素（类型为元素类型的联合），越界时读元素数组而抛 `RangeError`，与数组一致。只影响新支持的写法，既有代码路径不变 | 已完成 |
-| 2c | 通用类型能力：字面量类型真正检查（2c-1）、元组推断与元组的变量下标读取（2c-2）、`Awaited`、类型反射（8.4）；迁移 `Object.*`、`JSON`、`Promise` 组合子 | 计划中 |
+| 2c | 通用类型能力：字面量类型真正检查（2c-1）、元组推断与元组的变量下标读取（2c-2）、`Awaited`、类型反射（8.4）；迁移 `Object.*`、`JSON`、`Promise` 组合子（改按 11.14 的去动态化与映射表达式进行） | 计划中 |
 | — | 编译期特性（穿插在 2a～2c 之间）：声明合并（interface / enum / namespace 与函数或类）、`ReadonlyArray<T>`、async 生成器返回类型推断、`#x in obj`、嵌套解构默认值、只读属性检查（见下）、`let` 声明的 `unique symbol` 报错 | 计划中 |
 | 末 | ES2023+ 标准库：`toSorted` 等、`groupBy`、`Set` 集合运算、`Promise.withResolvers`、`Error` 的 `cause`、`Array.fromAsync`、`isWellFormed`（含字面量中的孤立代理项转义）、`structuredClone`（基于 8.4，限纯数据类型），全部写在前导库 | 计划中 |
 
@@ -1679,6 +1681,43 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 不用装饰器（`@native function f();`）标记原生实现：TS 不允许装饰器用于函数声明（TS1206），无函数体的声明也会报 TS2391，且装饰器有运行时语义，挪作编译期标记即给标准写法加特殊语义；原生实现一律经 `native:*` 私有模块导入，与标准库扩展同一机制。
 
 阶段 1 中发现的检查漏洞（tsc 报错而 ts-lite 不报）：只读属性只在 `interface` 与类上检查，对象类型字面量 `{ readonly a: T }`、`Readonly<T>` 与映射类型的 `readonly` / `+readonly` 都没有检查；`let x: unique symbol` 没有报错（TS1332）。按“类型如实描述值”，归入上表的编译期特性一并修复。
+
+### 11.14 第一版去动态化（计划）
+
+决定（2026-12-15）：第一版的语法与标准库实现**除反射外不依赖任何动态特性，性能第一**。这取代第 0 节“按使用付费”的动态层，1.2、3.9 与 P2 诊断码在实施时随之改写。
+
+**语言**
+
+- **删除 `any`**：类型注解中写 `any` 报错，提示改用具体类型或 `unknown`；所有悄悄推断出 `any` 的地方（无类型的 `new Array(n)`、推断不出的重载类型参数、`Array.isArray(unknown)` 收窄为 `any[]`、`#hasInstance(x: any)` 等）改为具体类型或 `unknown`。随之删除：HIR 的 `CheckedCast` / `Dyn*` 节点与 `AnyKeys` / `AnyHas`，MIR 的 `DynSig` / `CastTarget`，解释器的动态对象（`tsl-interp/src/dynamic.rs`），诊断码 P2001–P2004、P2006，以及 `--deny-dynamic`。
+- **保留 `unknown`**：异常值、反射得到的值的类型。只能经 `typeof` / `instanceof` / `Array.isArray` 显式收窄后使用，运行时成本只出现在写出来的收窄中。`Ty::is_dynamic` 按 `unknown` 的新含义拆分。
+- **`as` 零指令**：`as` 不生成任何指令，即不改表示、不会失败。允许恒等、类的向上转型、结构对象到接口、引用联合的扩宽、字面量到其基础类型、`as const`、`satisfies`。禁止：向下转型（联合转成员、父类转子类、接口转类、`unknown as T`）改用收窄；数组转元组、对象转更窄的对象；改表示的转换（`i32` → `number`、装箱为 `T | null`、`x as unknown`），这些由赋值或类型注解的隐式扩宽完成；字面量类型之间的不检查断言（`"x" as "up" | "down"`）改为报错。P2005 随之成为错误。
+- **保留非空断言 `x!`**：显式写出的 null 检查。
+- **字段与全局变量的收窄同 tsc**：用户写法不变。tsc 对 `this.x` 的收窄跨函数调用仍成立，并不可靠（`if (this.name !== null) { this.log(); this.name.length }` 在 node 中抛 `TypeError`）；ts-lite 在收窄后的读取处保留一次保底检查，检查到读取之间没有调用、`await`、`yield` 与赋值时由编译器省掉（优化，对用户不可见）。
+- 待定：`throw` 非 `Error` 值（当前经 `any` 包装为 `ToError`）。
+
+**值层面的映射表达式**（新语法，替代 `as`）
+
+`{ [P in keyof x]: e }`，可带 `as` 子句：`{ [K in keyof o as Exclude<K, "x">]: o[K] }`。`e` 中 `x[P]` 的类型为 `T[P]`（`T` 为 `x` 的类型），表达式的类型逐个 `P` 计算，结果即对应的映射类型：`T` 为元组时是元组，为对象时是对象，为数组 `U[]` 时是数组。元组与对象在实例化时逐个键展开（每一位调用对应的泛型实例、按各自布局构造），数组为普通循环；没有运行时检查与复制。同时补齐 `Capitalize` / `Uppercase` 等对字面量的计算（当前只返回 `string`），使改名的 `as` 子句可用。
+
+用处：`Promise.all` / `allSettled`（结果与 tsc 逐位一致，删除 `as`）、`concat`（按每个实参的静态类型展开，替代运行时判断数组）、`Object.keys` / `values` / `entries` / `hasOwn`（替代检查器按名字逐字段生成）、`JSON` 与 `structuredClone` 的大部分。不采用高阶类型参数加泛型 lambda 的 `mapTuple`：TS 标准库的声明不需要高阶类型，而单态化下的多态函数值代价大。
+
+**标准库**
+
+- 删除：`Object.assign` / `Object.keys` / `Object.hasOwn` 对 `any` 的动态回退，不带类型的 `JSON.parse` 与 reviver。不实现：`Function.prototype.bind` / `call` / `apply`（用箭头函数与闭包）、`flat` 的深度参数（只留一层）。`Object.assign` 的静态部分待映射表达式就绪后决定重写或删除（`{...a, ...b}` 可替代）。
+- 反射保留：`JSON.stringify`、`console.*`、`inspect`、`deepEqual` 改写到 `reflect` 模块上，参数为 `unknown`。
+- 前导库与扩展中的 `any`：`json.ts`（约 30 处）、`object.ts`、`collections.ts`（`native:weak`）、`regexp.ts`（替换回调的参数）、`console.ts`、`string.ts`（`String.raw`），以及宿主原语中的 `Ty::Any`（`inspect`、`hash`、`native:weak`、`array.reserve`、`regexp.*Array`），改为泛型或 `unknown`。标准扩展库用得更多：`stream` 36、`assert` 32、`util` 28、`console` 18，`events`、`fs`、`http` / `http2`、`dns`、`fetch`、`child_process` 等也有。
+
+**迁移规模**：测试约 20 个文件（`any` 14 个、`as` 向下转型约 5 个、无类型 `JSON.parse` 约 6 个），Rust 中内嵌的 TS 测试（`net_tests.rs` 最多），基准不受影响。
+
+**阶段**
+
+| 阶段 | 内容 | 状态 |
+|------|------|------|
+| D0 | 提交 `conformance-gaps` 上已完成的组合子迁移与通用能力（泛型类的 `instanceof`、类的联合分派、`never` 值与 `never[]`、`Awaited`），删除 `promise_tuple` | 计划中 |
+| D1 | 删除 `any` 与动态层；拆分 `unknown`；迁移前导库、扩展与测试中的 `any` | 计划中 |
+| D2 | `as` 零指令；字段收窄的保底检查与省略 | 计划中 |
+| D3 | 值层面的映射表达式（含 `as` 子句与字面量计算） | 计划中 |
+| D4 | 用映射表达式改写 `Promise.all` / `allSettled`、`concat`、`Object.*`；`JSON` / `console` 等改写到 `reflect` | 计划中 |
 
 ## 12. 主要风险与对策
 
