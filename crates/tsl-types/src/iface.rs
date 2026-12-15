@@ -509,7 +509,11 @@ impl Checker<'_> {
                 } else {
                     have_ret == *ret
                 };
-                if &have_params != params || !ret_ok {
+                // As in TypeScript, a method may take fewer parameters (the
+                // itable entry drops the rest, see `fewer_params_thunk`).
+                let params_ok = have_params.len() <= params.len()
+                    && have_params[..] == params[..have_params.len()];
+                if !params_ok || !ret_ok {
                     return Some(format!("method `{name}` has a different signature"));
                 }
                 continue;
@@ -1748,9 +1752,14 @@ impl Checker<'_> {
                     .filter_map(|(n, tys, _, _)| self.class_generic_instance(class, n, tys))
                     .collect();
                 let mut method_funcs = Vec::with_capacity(members.methods.len() + generic.len());
-                for (n, _, ret) in &members.methods {
+                for (n, params, ret) in &members.methods {
                     let func = if let Some(m) = self.classes[class].method(n) {
-                        m.func
+                        let f = m.func;
+                        if self.funcs[f.0 as usize].params.len() < params.len() {
+                            self.fewer_params_thunk(class, f, params, *ret)
+                        } else {
+                            f
+                        }
                     } else if let Some(prop) = n.strip_prefix("get#") {
                         if let Some((fi, f)) = self.classes[class].field(prop) {
                             let fty = f.ty;
@@ -1782,6 +1791,76 @@ impl Checker<'_> {
             }
         }
         (ifaces, itables)
+    }
+
+    /// Synthesizes (and caches) the itable entry for class method `method`
+    /// taking fewer parameters than interface parameters `params`: it takes
+    /// them all and calls the method with the leading ones.
+    fn fewer_params_thunk(
+        &mut self,
+        class: usize,
+        method: hir::FuncId,
+        params: &[Ty],
+        ret: Ty,
+    ) -> hir::FuncId {
+        let key = (method, params.len());
+        if let Some(&id) = self.fewer_params_thunks.get(&key) {
+            return id;
+        }
+        let class_ty = self.classes[class].ty;
+        let span = Span::default();
+        let n_used = self.funcs[method.0 as usize].params.len();
+        let mut locals = vec![hir::Local {
+            name: "this".into(),
+            ty: class_ty,
+            boxed: false,
+        }];
+        locals.extend(params.iter().enumerate().map(|(i, &ty)| hir::Local {
+            name: format!("#p{i}"),
+            ty,
+            boxed: false,
+        }));
+        let args: Vec<hir::Expr> = (0..=n_used)
+            .map(|i| {
+                mk(
+                    ExprKind::Load(Place::Local(LocalId(i as u32))),
+                    locals[i].ty,
+                    span,
+                )
+            })
+            .collect();
+        let call = mk(ExprKind::Call { func: method, args }, ret, span);
+        let body = if ret == Ty::Void {
+            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
+        } else {
+            vec![hir::Stmt::Return(Some(call))]
+        };
+        let name = format!("{}#fewer", self.funcs[method.0 as usize].name);
+        let param_ids: Vec<LocalId> = (0..locals.len() as u32).map(LocalId).collect();
+        let id = hir::FuncId(self.funcs.len() as u32);
+        self.funcs.push(crate::FuncInfo {
+            name: name.clone(),
+            source: crate::FuncSource::Abstract,
+            params: params.to_vec(),
+            ret: Some(ret),
+            state: crate::CheckState::Done,
+            hir: Some(hir::Function {
+                name,
+                params: param_ids,
+                ret,
+                locals,
+                body,
+                span,
+                captures: None,
+            }),
+            exported: false,
+            this_class: Some(class),
+            class_scope: Some(class),
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+        });
+        self.fewer_params_thunks.insert(key, id);
+        id
     }
 
     /// Synthesizes (and caches) a 1-statement getter or setter thunk reading or

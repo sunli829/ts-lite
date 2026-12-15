@@ -175,7 +175,7 @@ impl Checker<'_> {
         if let Some(t) = self.async_generator_elem(ty) {
             return Some(t);
         }
-        let c = self.class_index(ty)?;
+        let c = self.resolved_class_index(ty)?;
         let next = self.classes[c].method("next")?.func;
         let ret = self.method_ret(next, span);
         let result = self.promise_elem(ret)?;
@@ -190,41 +190,101 @@ impl Checker<'_> {
     /// array and tuple elements, the characters of a string, the values
     /// of a generator, an object with `[Symbol.iterator]()` or an iterator
     /// with `next()`.
-    /// The element type of an iteration-protocol interface instance: an
-    /// interface whose only member is `[Symbol.iterator]()` (the prelude's
-    /// `Iterable<T>`); arrays, strings, generators and classes with
-    /// `[Symbol.iterator]` satisfy it (as in TypeScript).
-    pub(crate) fn protocol_elem(&mut self, b: Ty, span: Span) -> Option<Ty> {
+    /// The protocol of an iteration-protocol interface instance and its
+    /// element type: an interface whose only member is `[Symbol.iterator]()`
+    /// (the prelude's `Iterable<T>`) or `[Symbol.asyncIterator]()`
+    /// (`AsyncIterable<T>`). Everything iterable with `for...of` (arrays,
+    /// strings, generators, classes and interfaces with the method), or
+    /// with `for await...of`, satisfies it (as in TypeScript).
+    pub(crate) fn protocol_elem(&mut self, b: Ty, span: Span) -> Option<(Protocol, Ty)> {
         if !matches!(b.kind(), tsl_hir::TyKind::Interface(_)) {
             return None;
         }
         let m = self.members_of(b)?;
-        if !m.fields.is_empty() || m.methods.len() != 1 || m.methods[0].0 != "@@iterator" {
+        if !m.fields.is_empty() || m.methods.len() != 1 || !m.methods[0].1.is_empty() {
             return None;
         }
-        if !m.methods[0].1.is_empty() {
-            return None;
-        }
+        let protocol = Protocol::of_method(&m.methods[0].0)?;
         let ret = m.methods[0].2;
-        self.iter_elem(ret, span)
+        let elem = match protocol {
+            Protocol::Sync => self.iter_elem(ret, span),
+            Protocol::Async => self.async_iterator_elem(ret, span),
+        }?;
+        Some((protocol, elem))
+    }
+
+    /// The element type of `ty` under `protocol` (`for...of` or
+    /// `for await...of`), if it follows it.
+    pub(crate) fn protocol_value_elem(
+        &mut self,
+        ty: Ty,
+        protocol: Protocol,
+        span: Span,
+    ) -> Option<Ty> {
+        match protocol {
+            Protocol::Sync => self.iter_elem(ty, span),
+            Protocol::Async => self.async_iterable_elem(ty, span),
+        }
+    }
+
+    /// The type of the values `for await...of` over a value of type `ty`
+    /// gives through `[Symbol.asyncIterator]()` (or of an async generator).
+    fn async_iterable_elem(&mut self, ty: Ty, span: Span) -> Option<Ty> {
+        if let Some(t) = self.async_generator_elem(ty) {
+            return Some(t);
+        }
+        let ret = if let Some(c) = self.resolved_class_index(ty) {
+            let f = self.classes[c].method("@@asyncIterator")?.func;
+            self.method_ret(f, span)
+        } else if matches!(ty.kind(), tsl_hir::TyKind::Interface(_)) {
+            let m = self.members_of(ty)?;
+            m.methods.iter().find(|x| x.0 == "@@asyncIterator")?.2
+        } else {
+            return None;
+        };
+        self.async_iterator_elem(ret, span)
     }
 
     /// For a generic interface template named `name` that is an iteration
-    /// protocol (`interface Iterable<T> { [Symbol.iterator](): G<T> }`):
-    /// true, so `Iterable<infer T>` matches any iterable type.
-    pub(crate) fn is_protocol_template(&self, name: &str) -> bool {
-        self.ifaces.iter().any(|i| {
-            i.name == name
-                && i.template.is_none()
-                && i.type_params.len() == 1
-                && i.extends.is_empty()
-                && matches!(i.sigs.as_slice(), [ast::MemberSig::Method { name: m, params, ret, .. }]
-                    if m.name == "@@iterator"
-                        && params.is_empty()
-                        && matches!(ret, ast::TypeExpr::Generic { args, .. }
-                            if matches!(args.as_slice(), [ast::TypeExpr::Named(a)]
-                                if a.name == i.type_params[0].name.name)))
+    /// protocol (`interface Iterable<T> { [Symbol.iterator](): G<T> }`, or
+    /// the same with `[Symbol.asyncIterator]`): its protocol, so that
+    /// `Iterable<infer T>` matches any iterable type.
+    pub(crate) fn protocol_template(&self, name: &str) -> Option<Protocol> {
+        self.ifaces.iter().find_map(|i| {
+            if i.name != name
+                || i.template.is_some()
+                || i.type_params.len() != 1
+                || !i.extends.is_empty()
+            {
+                return None;
+            }
+            match i.sigs.as_slice() {
+                [ast::MemberSig::Method {
+                    name: m,
+                    params,
+                    ret: ast::TypeExpr::Generic { args, .. },
+                    ..
+                }] if params.is_empty()
+                    && matches!(args.as_slice(), [ast::TypeExpr::Named(a)]
+                        if a.name == i.type_params[0].name.name) =>
+                {
+                    Protocol::of_method(&m.name)
+                }
+                _ => None,
+            }
         })
+    }
+
+    /// Whether values of class or interface type `ty` have method `name`
+    /// (such as `@@iterator`).
+    pub(crate) fn has_method(&mut self, ty: Ty, name: &str) -> bool {
+        if let Some(c) = self.resolved_class_index(ty) {
+            return self.classes[c].method(name).is_some();
+        }
+        matches!(ty.kind(), tsl_hir::TyKind::Interface(_))
+            && self
+                .members_of(ty)
+                .is_some_and(|m| m.methods.iter().any(|x| x.0 == name))
     }
 
     pub(crate) fn iter_elem(&mut self, ty: Ty, span: Span) -> Option<Ty> {
@@ -237,7 +297,22 @@ impl Checker<'_> {
         if let Some(t) = self.generator_elem(ty) {
             return Some(t);
         }
-        let c = self.class_index(ty)?;
+        if matches!(ty.kind(), tsl_hir::TyKind::Interface(_)) {
+            // An interface: by the return types of its `[Symbol.iterator]()`
+            // or `next()`.
+            let m = self.members_of(ty)?;
+            if let Some(it) = m.methods.iter().find(|x| x.0 == "@@iterator") {
+                let ret = it.2;
+                return if ret == ty {
+                    None
+                } else {
+                    self.iter_elem(ret, span)
+                };
+            }
+            let result = m.methods.iter().find(|x| x.0 == "next")?.2;
+            return self.yielded_value(result);
+        }
+        let c = self.resolved_class_index(ty)?;
         if let Some(m) = self.classes[c].method("@@iterator") {
             let ret = self.method_ret(m.func, span);
             if ret == ty {
@@ -247,6 +322,12 @@ impl Checker<'_> {
         }
         let next = self.classes[c].method("next")?.func;
         let result = self.method_ret(next, span);
+        self.yielded_value(result)
+    }
+
+    /// The type of `value` in the not-done members of iterator result type
+    /// `result`.
+    fn yielded_value(&mut self, result: Ty) -> Option<Ty> {
         let yielded = self
             .discriminate(result, "done", &hir::Const::Bool(false), true)
             .unwrap_or(result);
@@ -1464,5 +1545,23 @@ impl Checker<'_> {
         let info = &mut self.funcs[id.0 as usize];
         info.state = CheckState::Done;
         info.hir = Some(f);
+    }
+}
+
+/// An iteration protocol: `for...of` (`[Symbol.iterator]()`) or
+/// `for await...of` (`[Symbol.asyncIterator]()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    Sync,
+    Async,
+}
+
+impl Protocol {
+    fn of_method(name: &str) -> Option<Self> {
+        match name {
+            "@@iterator" => Some(Self::Sync),
+            "@@asyncIterator" => Some(Self::Async),
+            _ => None,
+        }
     }
 }

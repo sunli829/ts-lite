@@ -589,6 +589,17 @@ class Set<T> {
     return this.map.keys();
   }
   /**
+   * Returns a generator yielding `[value, value]` for every element in the
+   * set in insertion order (the same shape as `Map.prototype.entries`).
+   *
+   * @returns Generator of `[value, value]` pairs.
+   */
+  *entries(): Generator<[T, T]> {
+    for (const x of this.map.keys()) {
+      yield [x, x];
+    }
+  }
+  /**
    * Default iterator for `Set`, yielding every element in insertion order.
    *
    * @returns Generator of set elements.
@@ -940,4 +951,51 @@ class WeakSet<T> {
   delete(value: T): boolean {
     return this.map.delete(value);
   }
+}
+
+/**
+ * The reading side of a {@link Map}: what a function that only looks a map
+ * up declares. Every `Map` is a `ReadonlyMap` (structurally).
+ *
+ * @example
+ * ```ts
+ * function total(prices: ReadonlyMap<string, number>): number {
+ *   let sum = 0;
+ *   for (const [, p] of prices) sum += p;
+ *   return sum;
+ * }
+ * console.log(total(new Map([["a", 1], ["b", 2]]))); // 3
+ * ```
+ */
+interface ReadonlyMap<K, V> {
+  readonly size: number;
+  get(key: K): V | undefined;
+  has(key: K): boolean;
+  forEach(f: (value: V, key: K, map: Map<K, V>) => void): void;
+  keys(): Generator<K>;
+  values(): Generator<V>;
+  entries(): Generator<[K, V]>;
+  [Symbol.iterator](): Generator<[K, V]>;
+}
+
+/**
+ * The reading side of a {@link Set}: what a function that only tests
+ * membership declares. Every `Set` is a `ReadonlySet` (structurally).
+ *
+ * @example
+ * ```ts
+ * function allowed(tags: ReadonlySet<string>, t: string): boolean {
+ *   return tags.has(t);
+ * }
+ * console.log(allowed(new Set(["a"]), "a")); // true
+ * ```
+ */
+interface ReadonlySet<T> {
+  readonly size: number;
+  has(value: T): boolean;
+  forEach(f: (value: T, value2: T, set: Set<T>) => void): void;
+  keys(): Generator<T>;
+  values(): Generator<T>;
+  entries(): Generator<[T, T]>;
+  [Symbol.iterator](): Generator<T>;
 }

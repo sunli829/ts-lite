@@ -93,6 +93,87 @@ interface Iterable<T> {
 }
 
 /**
+ * An object that produces values with `next()`: generators, and classes
+ * with a `next()` method returning an {@link IteratorResult}.
+ *
+ * @remarks
+ * A class may declare `next()` without the parameter (as in TypeScript).
+ * The defaults of `TReturn` and `TNext` are those of {@link Generator}
+ * (TypeScript uses `any`, which ts-lite does not have).
+ *
+ * @template T - Type of the produced values.
+ * @template TReturn - Type of the final return value.
+ * @template TNext - Type of the value `next()` accepts.
+ *
+ * @example
+ * ```ts
+ * class Countdown implements Iterator<number> {
+ *   constructor(private n: number) {}
+ *   next(): IteratorResult<number, void> {
+ *     return this.n > 0 ? { value: this.n--, done: false } : { value: undefined, done: true };
+ *   }
+ * }
+ * const it: Iterator<number> = new Countdown(2);
+ * console.log(it.next().value, it.next().value); // 2 1
+ * ```
+ */
+interface Iterator<T, TReturn = void, TNext = undefined> {
+  next(v?: TNext): IteratorResult<T, TReturn>;
+}
+
+/**
+ * An {@link Iterator} that is also {@link Iterable} (returns itself or a
+ * generator from `[Symbol.iterator]()`), such as every generator.
+ *
+ * @template T - Type of the produced values.
+ * @template TReturn - Type of the final return value.
+ * @template TNext - Type of the value `next()` accepts.
+ */
+interface IterableIterator<T, TReturn = void, TNext = undefined> {
+  next(v?: TNext): IteratorResult<T, TReturn>;
+  [Symbol.iterator](): Generator<T, TReturn, TNext>;
+}
+
+/**
+ * Something that can be iterated with `for await...of`: async generators
+ * and classes with `[Symbol.asyncIterator]`.
+ *
+ * @remarks
+ * Use it as a constraint of a generic function, like {@link Iterable}.
+ *
+ * @template T - The element type.
+ */
+interface AsyncIterable<T> {
+  [Symbol.asyncIterator](): AsyncGenerator<T>;
+}
+
+/**
+ * An object that produces values asynchronously with `next()`: async
+ * generators, and classes with a `next()` returning a promise of an
+ * {@link IteratorResult}.
+ *
+ * @template T - Type of the produced values.
+ * @template TReturn - Type of the final return value.
+ * @template TNext - Type of the value `next()` accepts.
+ */
+interface AsyncIterator<T, TReturn = void, TNext = undefined> {
+  next(v?: TNext): Promise<IteratorResult<T, TReturn>>;
+}
+
+/**
+ * An {@link AsyncIterator} that is also {@link AsyncIterable}, such as every
+ * async generator.
+ *
+ * @template T - Type of the produced values.
+ * @template TReturn - Type of the final return value.
+ * @template TNext - Type of the value `next()` accepts.
+ */
+interface AsyncIterableIterator<T, TReturn = void, TNext = undefined> {
+  next(v?: TNext): Promise<IteratorResult<T, TReturn>>;
+  [Symbol.asyncIterator](): AsyncGenerator<T, TReturn, TNext>;
+}
+
+/**
  * A synchronous generator object returned by calling a `function*` generator
  * function.
  *

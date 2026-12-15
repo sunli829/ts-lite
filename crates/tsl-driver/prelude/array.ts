@@ -53,6 +53,27 @@ Array.prototype.forEach = function <T>(
   }
 };
 
+/** A generator of the elements, in order. */
+Array.prototype.values = function* <T>(this: T[]): Generator<T> {
+  for (let i: i32 = 0; i < this.length; i++) {
+    yield this[i];
+  }
+};
+
+/** A generator of the indices, in order. */
+Array.prototype.keys = function* <T>(this: T[]): Generator<number> {
+  for (let i: i32 = 0; i < this.length; i++) {
+    yield i;
+  }
+};
+
+/** A generator of `[index, element]` pairs, in order. */
+Array.prototype.entries = function* <T>(this: T[]): Generator<[number, T]> {
+  for (let i: i32 = 0; i < this.length; i++) {
+    yield [i, this[i]];
+  }
+};
+
 /** The results of `callbackfn` for each element. */
 Array.prototype.map = function <T, U>(
   this: T[],
@@ -596,3 +617,16 @@ namespace Array {
 function __isIterableOf<S>(x: S): x is Extract<S, Iterable<unknown>> {
   return __isIterable(x);
 }
+
+/**
+ * An array that is only read: the same as `readonly T[]`.
+ *
+ * @example
+ * ```ts
+ * function first(xs: ReadonlyArray<number>): number | undefined {
+ *   return xs[0];
+ * }
+ * console.log(first([4, 5])); // 4
+ * ```
+ */
+type ReadonlyArray<T> = readonly T[];

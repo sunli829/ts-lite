@@ -701,10 +701,6 @@ impl Lowerer {
     fn proto_method(&mut self, e: &o::Expression<'_>) -> Option<FnDecl> {
         let (class, method, f) = proto_assignment(e)?;
         let Some(body) = &f.body else { return None };
-        if f.generator || f.r#async {
-            self.not_implemented("`async` or generator prototype methods", f.span);
-            return None;
-        }
         let type_params = self.type_params(f.type_parameters.as_deref())?;
         let mut params = vec![self.this_param(f)??];
         params.extend(self.params(&f.params)?);
@@ -725,8 +721,8 @@ impl Lowerer {
             overloads: Vec::new(),
             body,
             exported: false,
-            generator: false,
-            is_async: false,
+            generator: f.generator,
+            is_async: f.r#async,
             rest_unrollable,
             native: None,
             proto: Some((class.to_string(), method.to_string())),

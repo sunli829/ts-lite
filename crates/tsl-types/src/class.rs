@@ -331,6 +331,18 @@ impl Checker<'_> {
         self.param_list_types(params)
     }
 
+    /// The index of class type `ty` with its members resolved: types are
+    /// evaluated while declarations are collected (a global's annotation
+    /// may test a class declared later), so a class not resolved yet is
+    /// resolved first (one being resolved is used as it is).
+    pub(crate) fn resolved_class_index(&mut self, ty: Ty) -> Option<usize> {
+        let c = self.class_index(ty)?;
+        if self.classes[c].state == ResolveState::Pending {
+            self.resolve_class(c);
+        }
+        Some(c)
+    }
+
     /// Resolves members of a class (and its ancestors first). Generic
     /// templates are skipped; their instances are resolved instead.
     pub(crate) fn resolve_class(&mut self, idx: usize) {

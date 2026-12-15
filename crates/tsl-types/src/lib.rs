@@ -466,6 +466,9 @@ struct Checker<'a> {
     /// Synthesized getter/setter thunks for plain fields implementing
     /// accessor-backed interface properties or abstract properties.
     field_accessor_thunks: HashMap<(usize, String, bool), FuncId>,
+    /// Itable entries for class methods with fewer parameters than the
+    /// interface method, by class method and interface parameter count.
+    fewer_params_thunks: HashMap<(FuncId, usize), FuncId>,
     /// Synthesized getter thunks for optional interface methods implemented
     /// by real class methods or omitted (`undefined`).
     opt_method_thunks: HashMap<(usize, String, Ty), FuncId>,
@@ -715,6 +718,7 @@ impl<'a> Checker<'a> {
             temps: 0,
             accessor_names: HashSet::new(),
             field_accessor_thunks: HashMap::new(),
+            fewer_params_thunks: HashMap::new(),
             opt_method_thunks: HashMap::new(),
             enums: Vec::new(),
             ns: String::new(),
@@ -3717,10 +3721,11 @@ impl<'a> Checker<'a> {
                     if it.ty == Ty::Error {
                         return;
                     }
-                    // A class with `[Symbol.asyncIterator]()` (other than
-                    // `AsyncGenerator`, which is already an async iterator).
-                    if let Some(c) = self.class_index(it.ty) {
-                        if self.classes[c].method("@@asyncIterator").is_some()
+                    // A class or interface with `[Symbol.asyncIterator]()`
+                    // (other than `AsyncGenerator`, which is already an async
+                    // iterator).
+                    {
+                        if self.has_method(it.ty, "@@asyncIterator")
                             && self.async_generator_args(it.ty).is_none()
                         {
                             let tmp = self.bind_temp(ctx, it, out);
@@ -3827,11 +3832,10 @@ impl<'a> Checker<'a> {
                 let it = self.check_expr(ctx, iterable, None);
                 let it = self.template_strings_as_array(it);
                 let it = self.tuple_as_array(ctx, it);
-                // A class with `[Symbol.iterator]()`: iterate over what it
-                // returns.
-                if let Some(c) = self.class_index(it.ty) {
-                    if self.classes[c].method("@@iterator").is_some()
-                        && self.generator_elem(it.ty).is_none()
+                // A class or interface with `[Symbol.iterator]()`: iterate
+                // over what it returns.
+                {
+                    if self.has_method(it.ty, "@@iterator") && self.generator_elem(it.ty).is_none()
                     {
                         let span = stmt.span;
                         let tmp = self.bind_temp(ctx, it, out);

@@ -709,15 +709,15 @@ impl Checker<'_> {
                 return ts.into_iter().all(|t| self.extends_ty(t, be));
             }
         }
-        // Iteration protocols (`Iterable<T>`): anything iterable whose
-        // elements extend `T`.
-        if let Some(be) = self.protocol_elem(b, Span::default()) {
-            if let Some(ae) = self.iter_elem(a, Span::default()) {
+        // Iteration protocols (`Iterable<T>`, `AsyncIterable<T>`): anything
+        // iterable whose elements extend `T`.
+        if let Some((p, be)) = self.protocol_elem(b, Span::default()) {
+            if let Some(ae) = self.protocol_value_elem(a, p, Span::default()) {
                 return self.extends_ty(ae, be);
             }
         }
         if b.is_structural() {
-            if let Some(c) = self.class_index(a) {
+            if let Some(c) = self.resolved_class_index(a) {
                 let m = self.members_of(b).unwrap_or_default();
                 return self.class_mismatch(c, &m).is_none();
             }
@@ -958,8 +958,11 @@ impl Checker<'_> {
                         }
                     }
                 }
-                if args.len() == 1 && self.is_protocol_template(&name.name) {
-                    if let Some(e) = self.iter_elem(ty, Span::default()) {
+                if let Some(p) = (args.len() == 1)
+                    .then(|| self.protocol_template(&name.name))
+                    .flatten()
+                {
+                    if let Some(e) = self.protocol_value_elem(ty, p, Span::default()) {
                         return self.match_infer(&args[0], e, bindings);
                     }
                 }
