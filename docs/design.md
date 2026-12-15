@@ -196,7 +196,7 @@ warning[TSL-P2001]: property access on 'any' uses dynamic lookup
   ```
 
 - **就地放行**：`// @tsl-allow TSL-P2001` 作用于下一行，`// @tsl-allow-file TSL-P2001` 作用于整个文件。放行注释必须写明警告码，防止一行注释把所有警告都压掉。
-- **严格模式**：`--deny-dynamic` 把所有 P2 当作错误，得到“纯静态子集”，适合性能关键的模块。可以按目录配置，例如 `src/core/**` 严格、`scripts/**` 宽松。
+- **严格模式**：（已删除，见 11.14 D2）v1 没有动态层，`--deny-dynamic` 无事可做。
 - **性能报告**：`tsl check --perf-report` 按函数汇总动态用法，并标出位于循环内的动态用法（这些最值得先改）。
 - **运行时统计**（调试构建）：可开启内联缓存统计，列出未命中最多的动态访问点，与编译期报告对照。
 
@@ -212,7 +212,7 @@ warning[TSL-P2001]: property access on 'any' uses dynamic lookup
 | `TSL-P2005` | P2 | 运行时检查的 `as` |
 | `TSL-P2006` | P2 | `any` 上的运算符 |
 
-驱动层统一处理放行注释（`@tsl-allow` 作用于下一行，`@tsl-allow-file` 作用于全文件，都要写明警告码）。`tsl check` 默认显示 P2；`--perf-verbose` 同时显示 P1；`--deny-dynamic` 把 P2 变成错误；`--perf-report` 按顶层函数 / 方法汇总 P1、P2 的数量。嵌入方通过 `VmConfig::deny_dynamic` 开启严格模式，`Vm::warnings()` 取得警告（不含 P1）。`tslite.json` 项目配置与按目录设置严格模式尚未实现（目前只有单文件）；运行时统计推迟到 M5。
+驱动层统一处理放行注释（`@tsl-allow` 作用于下一行，`@tsl-allow-file` 作用于全文件，都要写明警告码）。`tsl check` 默认显示 P2；`--perf-verbose` 同时显示 P1；`--perf-report` 按顶层函数 / 方法汇总 P1、P2 的数量。嵌入方通过 `Vm::warnings()` 取得警告（不含 P1）。`--deny-dynamic` / `VmConfig::deny_dynamic` 已随动态层删除（11.14 D2）。运行时统计推迟到 M5。
 
 ### 1.3 数值类型
 
@@ -1715,8 +1715,8 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 |------|------|------|
 | D0 | `Promise.all` / `race` / `any` / `allSettled` 按 tsc 签名写在前导库（`T extends readonly unknown[] \| []`；`allSettled` 暂为联合元素的数组），`Awaited<T>` 写在前导库；删除 `promise_tuple` 与 `__promise_outcome`。通用能力：泛型类的 `instanceof` 对操作数类型中出现的每个实例化各测一次（无则为 `never`）；类的联合上读成员、调方法按类分派；同态映射类型作用于数组（`T = U[]` 得 `F<U>[]`）；类型注解 `never[]`、`never` 操作数与 `never` 位置（不可达代码，如空元组的实例） | 已完成 |
 | D1 | 删除 `any` 与动态层；拆分 `unknown`；迁移前导库、扩展与测试中的 `any` | 已完成。`any` 报 TSL1011；`Ty::Any` 及 HIR 的 `Dyn*` / `ToError` 节点、MIR 中只由它们产生的指令、P2001–P2004 / P2006 删除；`unknown` 只能收窄后使用（`===` / `!==` 可直接比较），`Array.isArray(unknown)` 不再收窄成 `any[]`；只能抛 `Error` 及其子类。反射收为公开模块 `reflect`（`getField`、`lengthOf`、`fieldNames`、`hasField`、`deepEqual`、`inspect`、`callMethod0`…`4`、`call0`…`6`），删除私有的 `native:reflect`；`callMethod` 的方法名是运行时字符串（MIR `DynCall` 以 `#method` 名从首个实参取方法名）。`deepEqual` 改在 Rust 中实现（`Inspector::deep_equal`）。`JSON.parse<T>` 不再有缺省的 `any`，推断不出 `T` 即 TSL2012，删除 reviver；`JSON.stringify` 的 `toJSON` / 函数 replacer 改在前导库中经 `reflect` 写出。`Object.assign` 从字典或 `unknown` 复制到对象报错。通用能力：期望类型是联合时，箭头函数取其中唯一的函数类型作上下文签名（同 tsc）；`(...args: never[]) => infer R` 匹配任意参数；重载调用中按签名检查过的实参若不能转换为实现的参数类型，按实现的参数类型重新检查（对象字面量直接构造实现参数的形状）。标准库：`fs.readFileSync` / `readdirSync` 与异步版本、`child_process.execSync` / `execFileSync`、`dns.resolve` 改为按选项或记录类型的重载（原先返回 `any`）；`stream/consumers.json<T>`；`http` 的元数据按接口解析。`#[derive(TsValue)]` 的结构体映射为 `Record<string, unknown>`。已知问题：`async` 实现上的重载签名会挂到错误的函数上（另记）；接口联合上类型不同的公共字段不能读（`path.format` 只收 `FormatInputPathObject`，`ParsedPath` 需写 `{ ...parsed }`） |
-| D2 | `as` 零指令；字段收窄的保底检查与省略 | 计划中 |
-| D3 | 值层面的映射表达式（含 `as` 子句与字面量计算） | 计划中 |
+| D2 | `as` 零指令；字段收窄的保底检查与省略 | 已完成。`x as T` / `<T>x` 只改静态类型：上转型、字面量并入联合、结构相符；需要转换或检查的（数值之间、向下转型、从 `unknown`、到更窄的联合成员、数组到元组）一律编译错误，提示改用收窄或显式转换。前导库暂留旧的 `as`（只在前导库文件内，供 `Promise.all` 的数组到元组，D4 删除）。字段 / 全局变量的收窄：自收窄以来没有可能介入的副作用（调用、赋值、`await`、循环等）时直接读，否则保留一次保底检查（`NonNull` / `CheckedCast`）。前导库新增内部原语 `__sameType<U>(x)`（类型相同则原样返回，否则为不可达代码），`reduce` 用它与类型参数缺省 `U = T` 代替 `as unknown as U`。删除 `--deny-dynamic`、`VmConfig::deny_dynamic` 与项目配置中的对应项 |
+| D3 | 值层面的映射表达式（含 `as` 子句与字面量计算） | 已完成。`{ [P in keyof x as N]: e }`：`x` 须为变量；检查时按 `x` 的类型展开——对象按字段、元组按下标（`P` 为下标字面量）逐个检查 `e` 并构造对象 / 元组，数组为 `x.map((_, P) => e)`（不能带 `as`），`[]` 得 `[]`；`as` 子句按映射类型的规则求键（`never` 去掉该键）。解析：oxc 不认识值层面的 `keyof`，对引起语法错误的 `[P in keyof` 把 `keyof` 换成等长的 `void ` 再解析，降级时按记录的位置还原（只在能推进第一个错误时替换，类型层面的映射类型不受影响）。`Capitalize` / `Uppercase` / `Lowercase` / `Uncapitalize` 对字面量的计算原已支持 |
 | D4 | 用映射表达式改写 `Promise.all` / `allSettled`、`concat`、`Object.*`；`JSON` / `console` 等改写到 `reflect` | 计划中 |
 
 ## 12. 主要风险与对策
@@ -1731,7 +1731,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 单态化导致代码膨胀、JIT 编译时间长 | 按表示去重（3.5）；Lazy 编译；磁盘代码缓存 |
 | 动态特性范围大，拖慢核心进度 | 只做 1.2.2 列出的常用特性，按级别分批实现（P0/P1 随核心语言，P2 在 M4）；静态层先稳定 |
 | 动态层影响静态代码的性能 | 两层之间只有 `Box`/`Unbox`/`CheckedCast` 三个连接点；基准套件中有纯静态组，任何回归都会被发现 |
-| 用户不知不觉写出大量动态代码 | 性能警告默认开启；`--perf-report` 标出循环中的动态用法；可按目录设置 `--deny-dynamic` |
+| 用户不知不觉写出大量动态代码 | v1 删除了动态层（11.14），只剩反射模块 `reflect` 与字典 |
 | 动态链接的 ABI 演进导致插件与 VM 版本不兼容 | 描述符以 `size` 开头、只追加字段；入口符号带版本号（`_v1`），大版本变化时新增入口而不是修改旧入口；加载时校验，失败给出明确错误 |
 | Cranelift 代码质量不足以到达 Go 水平 | 关键在 MIR 层优化（内联、逃逸分析、去虚拟化），这些 Cranelift 不做；必要时加可选 LLVM AOT 后端 |
 
