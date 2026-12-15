@@ -66,6 +66,10 @@ pub enum TyKind {
     Dict(Ty),
     /// `unknown`: any value; must be narrowed or cast before use.
     Unknown,
+    /// `object`: any non-primitive value (not `null` / `undefined`); the
+    /// representation of `unknown`, and like it must be narrowed before
+    /// use.
+    AnyObject,
     /// Literal types of one base (`string`, `number` or `boolean`): `"a"`,
     /// `"a" | "b"`, `1 | 2`, `true`. The values are sorted and distinct;
     /// values are represented as the base (a set of string literals is a
@@ -123,7 +127,7 @@ impl fmt::Display for Lit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassUid(pub u32);
 
-const PRIMITIVES: [TyKind; 13] = [
+const PRIMITIVES: [TyKind; 14] = [
     TyKind::F64,
     TyKind::F32,
     TyKind::I32,
@@ -137,6 +141,7 @@ const PRIMITIVES: [TyKind; 13] = [
     TyKind::Null,
     TyKind::Unknown,
     TyKind::Undefined,
+    TyKind::AnyObject,
 ];
 
 struct Interner {
@@ -177,6 +182,7 @@ impl Ty {
     pub const Null: Ty = Ty(10);
     pub const Unknown: Ty = Ty(11);
     pub const Undefined: Ty = Ty(12);
+    pub const AnyObject: Ty = Ty(13);
 
     /// Interns a type.
     pub fn intern(kind: TyKind) -> Ty {
@@ -397,7 +403,7 @@ impl Ty {
 
     /// Whether `null` or `undefined` is a value of this type.
     pub fn is_nullable(self) -> bool {
-        self.is_dynamic() || self.members().iter().any(|t| t.is_nullish())
+        self == Ty::Unknown || self.members().iter().any(|t| t.is_nullish())
     }
 
     /// Whether this is `null` or `undefined`.
@@ -437,10 +443,10 @@ impl Ty {
         }
     }
 
-    /// `unknown`: a boxed value of any type (read through narrowing or
-    /// reflection).
+    /// `unknown` or `object`: a boxed value of any (non-primitive) type
+    /// (read through narrowing or reflection).
     pub fn is_dynamic(self) -> bool {
-        self == Ty::Unknown
+        self == Ty::Unknown || self == Ty::AnyObject
     }
 
     /// The type without `remove`'s members.
@@ -562,6 +568,7 @@ impl fmt::Display for Ty {
             TyKind::Error => f.write_str("{error}"),
             TyKind::Dict(v) => write!(f, "Record<string, {v}>"),
             TyKind::Unknown => f.write_str("unknown"),
+            TyKind::AnyObject => f.write_str("object"),
             TyKind::MatchArray(true) => f.write_str("RegExpExecArray"),
             TyKind::MatchArray(false) => f.write_str("RegExpMatchArray"),
             TyKind::MatchIndices(_) => f.write_str("RegExpIndicesArray"),
@@ -679,6 +686,7 @@ enum SerTy {
     Undefined,
     Dict(Ty),
     Unknown,
+    AnyObject,
     Union(Vec<Ty>),
     Literal(Ty, Vec<Lit>),
 }
@@ -715,6 +723,7 @@ impl serde::Serialize for Ty {
             TyKind::Undefined => SerTy::Undefined,
             TyKind::Dict(v) => SerTy::Dict(v),
             TyKind::Unknown => SerTy::Unknown,
+            TyKind::AnyObject => SerTy::AnyObject,
             TyKind::Union(members) => SerTy::Union(members),
             TyKind::Literal(base, values) => SerTy::Literal(base, values),
         };
@@ -747,6 +756,7 @@ impl<'de> serde::Deserialize<'de> for Ty {
             SerTy::Undefined => Ty::Undefined,
             SerTy::Dict(v) => Ty::intern(TyKind::Dict(v)),
             SerTy::Unknown => Ty::Unknown,
+            SerTy::AnyObject => Ty::AnyObject,
             SerTy::Union(members) => Ty::union(members),
             SerTy::Literal(base, values) => Ty::literal(base, values),
         })

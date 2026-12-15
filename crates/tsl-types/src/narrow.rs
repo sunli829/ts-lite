@@ -80,12 +80,14 @@ impl Checker<'_> {
             // A union is accepted when each of its members is a member of
             // the target, or a reference to a subtype of one (the
             // representation is the same).
+            let to_object = members.contains(&Ty::AnyObject);
             if e.ty.members().iter().all(|m| {
                 members.contains(m)
                     || members.iter().any(|t| m.lit_within(*t))
                     || (m.is_reference()
                         && !m.is_nullish()
                         && members.iter().any(|t| self.upcasts_to(*m, *t)))
+                    || (to_object && self.is_non_primitive(*m))
             }) {
                 let mut e = e;
                 e.ty = target;
@@ -103,6 +105,7 @@ impl Checker<'_> {
                 !m.is_nullish()
                     && (e.ty.widens_to(*m)
                         || self.upcasts_to(e.ty, *m)
+                        || (*m == Ty::AnyObject && self.is_non_primitive(e.ty))
                         || (m.is_structural() && self.structural_mismatch(e.ty, *m) == Some(None)))
             }),
         };
@@ -139,7 +142,7 @@ impl Checker<'_> {
             return e;
         }
         let span = e.span;
-        if e.ty.is_dynamic() && !to.is_dynamic() {
+        if e.ty.is_dynamic() && !to.is_dynamic() && to != Ty::Never {
             return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
         }
         // (Narrowed to nothing: the code is unreachable, there is nothing to
@@ -628,7 +631,7 @@ impl Checker<'_> {
 
     /// Whether a single (non-union) type has property or method `prop`.
     pub(crate) fn type_has_prop(&mut self, ty: Ty, prop: &str) -> PropPresence {
-        if ty == Ty::Unknown || ty.dict_value().is_some() {
+        if ty.is_dynamic() || ty.dict_value().is_some() {
             return PropPresence::Maybe;
         }
         if let Some(c) = self.class_index(ty) {

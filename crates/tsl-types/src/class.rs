@@ -331,6 +331,30 @@ impl Checker<'_> {
         self.param_list_types(params)
     }
 
+    /// Whether every value of `ty` is an object, array or function: a value
+    /// of type `object` (not a primitive, including `bigint` and `symbol`,
+    /// and not `null` / `undefined`).
+    pub(crate) fn is_non_primitive(&mut self, ty: Ty) -> bool {
+        if ty == Ty::Never {
+            return false;
+        }
+        ty.members().into_iter().all(|m| match m.kind() {
+            hir::TyKind::AnyObject
+            | hir::TyKind::Array(_)
+            | hir::TyKind::MatchArray(_)
+            | hir::TyKind::MatchIndices(_)
+            | hir::TyKind::Dict(_)
+            | hir::TyKind::Interface(_)
+            | hir::TyKind::Object(_)
+            | hir::TyKind::Func(..) => true,
+            hir::TyKind::Class(_) => !["__bigint", "__symbol"].into_iter().any(|p| {
+                matches!(self.prelude_get(p).as_ref(),
+                    Some(crate::Binding::Class(c)) if self.classes[*c].ty == m)
+            }),
+            _ => false,
+        })
+    }
+
     /// The index of class type `ty` with its members resolved: types are
     /// evaluated while declarations are collected (a global's annotation
     /// may test a class declared later), so a class not resolved yet is

@@ -575,7 +575,7 @@ class __Array {
 /** What `Array.from` passes to its function: elements, or `undefined`. */
 type __FromElem<S> = S extends Iterable<infer T> ? T : undefined;
 /** The array part of `T` (`unknown` stays `unknown`). */
-type __ArrayPart<T> = unknown extends T ? T : Extract<T, readonly unknown[]>;
+type __ArrayPart<T> = unknown extends T ? T : object extends T ? T : Extract<T, readonly unknown[]>;
 
 /** The static functions of `Array`. */
 namespace Array {

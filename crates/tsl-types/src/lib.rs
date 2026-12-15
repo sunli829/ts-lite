@@ -883,6 +883,7 @@ impl<'a> Checker<'a> {
                 Ty::Unknown
             }
             "unknown" => Ty::Unknown,
+            "object" => Ty::AnyObject,
             "symbol" => match self.prelude_get("__symbol").as_ref() {
                 Some(Binding::Class(c)) => self.classes[*c].ty,
                 _ => {

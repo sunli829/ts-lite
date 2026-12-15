@@ -2409,6 +2409,7 @@ impl Lowerer {
             o::TSType::TSNullKeyword(k) => keyword("null", k.span),
             o::TSType::TSAnyKeyword(k) => keyword("any", k.span),
             o::TSType::TSUnknownKeyword(k) => keyword("unknown", k.span),
+            o::TSType::TSObjectKeyword(k) => keyword("object", k.span),
             o::TSType::TSBigIntKeyword(k) => keyword("bigint", k.span),
             o::TSType::TSSymbolKeyword(k) => keyword("symbol", k.span),
             o::TSType::TSUndefinedKeyword(k) => keyword("undefined", k.span),

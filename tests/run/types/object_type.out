@@ -1,0 +1,8 @@
+console.log: 1 2 1
+console.log: P 2
+console.log: arr true
+console.log: object true
+console.log: function
+console.log: null P other
+console.log: yes no yes
+console.log: 2

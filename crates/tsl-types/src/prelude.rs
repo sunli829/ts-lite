@@ -449,7 +449,7 @@ impl Checker<'_> {
                 if t.elem().is_some() || crate::typeops::tuple_elems(t).is_some() {
                     return known(true, x);
                 }
-                if t.is_union() || t == Ty::Unknown {
+                if t.is_union() || t.is_dynamic() {
                     return hir::Expr {
                         kind: hir::ExprKind::TypeTest {
                             expr: Box::new(x),

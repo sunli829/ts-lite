@@ -278,6 +278,25 @@ impl Checker<'_> {
         if target == Ty::array(Ty::Str) && self.is_template_strings_array(e.ty) {
             return self.template_strings_as_array(e);
         }
+        if target == Ty::AnyObject && e.ty != Ty::AnyObject && !self.is_non_primitive(e.ty) {
+            // `object` takes objects, arrays and functions only.
+            if e.ty != Ty::Error {
+                let help = if e.ty.is_dynamic() {
+                    "narrow the value first, e.g. with `instanceof` or `Array.isArray`"
+                } else {
+                    "primitives, `null` and `undefined` are not objects"
+                };
+                self.diags.push(
+                    Diagnostic::error(
+                        codes::TYPE_MISMATCH,
+                        format!("expected `object`, found `{}`", e.ty),
+                    )
+                    .with_span(e.span)
+                    .with_help(help),
+                );
+            }
+            return error_expr(e.span);
+        }
         if target.is_dynamic() {
             // Any value becomes `any` / `unknown`; primitives are boxed.
             if e.ty.is_dynamic() || e.ty.is_reference() {
@@ -1242,11 +1261,11 @@ impl Checker<'_> {
         if obj.ty == Ty::Never {
             return obj;
         }
-        if obj.ty == Ty::Unknown {
+        if obj.ty.is_dynamic() {
             self.diags.push(
                 Diagnostic::error(
                     codes::NO_PROPERTY,
-                    format!("`{}` cannot be read from `unknown`", property.name),
+                    format!("`{}` cannot be read from `{}`", property.name, obj.ty),
                 )
                 .with_span(property.span)
                 .with_help("narrow the value first, e.g. with `typeof` or `instanceof`"),
@@ -1385,7 +1404,7 @@ impl Checker<'_> {
             }
             return got;
         }
-        if obj.ty == Ty::Unknown {
+        if obj.ty.is_dynamic() {
             self.diags.push(
                 Diagnostic::error(
                     codes::NOT_INDEXABLE,
@@ -2735,7 +2754,7 @@ impl Checker<'_> {
             ));
         } else if from.is_numeric() && target.is_numeric() {
             diag = diag.with_help(format!("convert numbers explicitly, e.g. `{target}(x)`"));
-        } else if from == Ty::Unknown || self.may_overlap(from, target.non_null()) {
+        } else if from.is_dynamic() || self.may_overlap(from, target.non_null()) {
             diag = diag.with_help("narrow the value instead, e.g. with `instanceof` or `typeof`");
         }
         self.diags.push(diag);
@@ -2835,7 +2854,7 @@ impl Checker<'_> {
     ) -> hir::Expr {
         // `===` / `!==` compare `unknown` values by identity / value, as in
         // TypeScript.
-        if (l.ty == Ty::Unknown || r.ty == Ty::Unknown)
+        if (l.ty.is_dynamic() || r.ty.is_dynamic())
             && matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
         {
             let l = self.coerce(l, Ty::Unknown);
@@ -2850,8 +2869,8 @@ impl Checker<'_> {
                 span,
             );
         }
-        if l.ty == Ty::Unknown || r.ty == Ty::Unknown {
-            let u = if l.ty == Ty::Unknown { &l } else { &r };
+        if l.ty.is_dynamic() || r.ty.is_dynamic() {
+            let u = if l.ty.is_dynamic() { &l } else { &r };
             self.diags.push(
                 Diagnostic::error(
                     codes::BAD_OPERANDS,
