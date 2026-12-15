@@ -835,7 +835,6 @@ impl<'a> Checker<'a> {
             }
             ast::TypeExpr::Literal(..)
             | ast::TypeExpr::Tuple(..)
-            | ast::TypeExpr::Intersection(..)
             | ast::TypeExpr::KeyOf(..)
             | ast::TypeExpr::TypeOf(_)
             | ast::TypeExpr::TypeOfGeneric { .. }
@@ -1208,7 +1207,6 @@ impl<'a> Checker<'a> {
                 ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => scan_type(e, names),
                 ast::TypeExpr::Generic { args, .. }
                 | ast::TypeExpr::Union(args, _)
-                | ast::TypeExpr::Intersection(args, _)
                 | ast::TypeExpr::TemplateLiteral { types: args, .. } => {
                     for a in args {
                         scan_type(a, names);

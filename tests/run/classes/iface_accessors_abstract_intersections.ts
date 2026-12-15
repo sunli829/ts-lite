@@ -132,14 +132,15 @@ for (const p of plugins) {
 }
 print("plugins:" + pluginOut.join(" | "));
 
-// 4. Intersection of interfaces containing methods
+// 4. An interface extending interfaces with methods (instead of an
+// intersection)
 interface Reader {
   read(): string;
 }
 interface Writer {
   write(s: string): void;
 }
-type ReadWriter = Reader & Writer;
+interface ReadWriter extends Reader, Writer {}
 
 class BufferRW implements Reader, Writer {
   private data = "";

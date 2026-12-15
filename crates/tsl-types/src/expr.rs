@@ -4272,11 +4272,6 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         if let ast::ExprKind::Ident(name) = &callee.kind {
-            // `Object.assign` (the rest of `Object` is the prelude's
-            // namespace): merges the types of object literal targets.
-            if name.name == "Object.assign" && self.resolve_name(ctx, &name.name).is_none() {
-                return self.object_assign(ctx, args, span);
-            }
             if let Some(Binding::Func(id)) = self.resolve_name(ctx, &name.name) {
                 if self.generic_overloads.contains_key(&id) {
                     return self.concrete_generic_overload_call(

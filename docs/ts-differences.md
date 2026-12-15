@@ -21,6 +21,8 @@
 | `Proxy`、`Reflect`、`Object.defineProperty` | TSL1007 | getter/setter 或显式包装类 |
 | 隐式 `any`（参数、属性未标注类型） | TSL1008 | 写出类型 |
 | 运行时修改原型（`X.prototype.y = ...`、`Object.setPrototypeOf`、`__proto__`；包括给 `String` / `Array` 等内建类型加方法——只有前导库能这样定义内建方法） | TSL1010 | 继承、组合，或函数类型的字段；扩展内建类型写成以该值为参数的普通函数 |
+| 交叉类型 `A & B` | TSL1012 | `interface AB extends A, B {}`，或写出合并后的对象类型（纯静态语言中它只能描述“同时具备两个形状”的值，多重 `extends` 已能表达；描述原地变形结果、品牌类型等用法按设计不支持） |
+| `Object.assign` | （TSL2003，不存在） | 合并：展开 `{ ...a, ...b }`（新对象，类型为合并后的对象类型）；复制到已有对象：逐字段赋值或 `for (const k in src) target[k] = src[k]`（按字段展开，零开销）。对象不会长出新字段，`T & U` 的结果类型无法如实表达 |
 | `with` | （语法错误） | — |
 
 ## 2. 尚未实现的特性 🚧
@@ -108,7 +110,7 @@
 
 `Map` / `Set` / `WeakRef` / `WeakMap` / `WeakSet`（标准库 S4 + GC 弱引用）：`Map`、`Set`、`WeakRef`、`WeakMap`、`WeakSet` 均是前导库中的类，用户代码不能再声明同名的类；`Map` / `Set` 构造函数接受数组及任意可迭代对象（`Set`、`Map`、`Generator`、`string`、自定义 `[Symbol.iterator]()` 等）；迭代期间删除或添加元素的行为与 JS 相同（按条目顺序继续），但遍历中的扩容重建会使正在进行的迭代按新顺序继续。`WeakRef<T>` / `WeakMap<K, V>` / `WeakSet<T>` 由 GC 原生支持（含 ephemeron 不动点追踪，键与值互引不泄露），目标/键仅接受堆引用对象（传入原始类型或 `null`/`undefined` 抛 `TypeError`）。
 
-`JSON` / `Object`（标准库 S5）：`JSON.stringify` 支持 `replacer`（回调 `(key, value) => unknown` 或 `string[]` 白名单）、`space` 缩进以及对象的 `toJSON(key?)` 方法（含 `Date`、`URL`、`Buffer` 与用户类/对象字面量）；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 不支持 `reviver`，按期望类型或类型参数 `JSON.parse<T>(text)` 直接强类型解析；`Object.keys` / `values` / `entries` / `hasOwn` / `is` / `fromEntries` / `freeze` 等写在前导库的 `namespace Object` 中，按实参的静态类型实现：字典逐键，字段静态已知的对象逐字段（`for...in` 展开）；`values` 的元素类型为 `O[keyof O]`（属性类型的联合；TypeScript 对非字典对象为 `any[]`）。`Object.assign`：目标是对象字面量时结果类型为合并后的对象类型（等价于展开）；目标是其他值时结果类型是目标自己的类型（TypeScript 为交叉类型 `T & U`），源的属性必须是目标已声明的属性（静态已知的源在编译期检查，`any` / 字典源在运行时检查，给类实例新增属性抛 `TypeError`）。`Object.freeze` / `seal` / `preventExtensions`（C6a 起）原样返回参数，并不冻结（之后仍可修改）；`Object.create` 等其余函数尚未实现。
+`JSON` / `Object`（标准库 S5）：`JSON.stringify` 支持 `replacer`（回调 `(key, value) => unknown` 或 `string[]` 白名单）、`space` 缩进以及对象的 `toJSON(key?)` 方法（含 `Date`、`URL`、`Buffer` 与用户类/对象字面量）；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 不支持 `reviver`，按期望类型或类型参数 `JSON.parse<T>(text)` 直接强类型解析；`Object.keys` / `values` / `entries` / `hasOwn` / `is` / `fromEntries` / `freeze` 等写在前导库的 `namespace Object` 中，按实参的静态类型实现：字典逐键，字段静态已知的对象逐字段（`for...in` 展开）；`values` 的元素类型为 `O[keyof O]`（属性类型的联合；TypeScript 对非字典对象为 `any[]`）。`Object.freeze` / `seal` / `preventExtensions`（C6a 起）原样返回参数，并不冻结（之后仍可修改）；`Object.create` 等其余函数尚未实现。
 
 `Promise` 组合子与 `Date`（标准库 S6）：`Promise.all` / `race` / `any` / `allSettled` 的签名与 TypeScript 相同（`T extends readonly unknown[] | []`，数组字面量推断为元组，普通值按已兑现处理），`all` 的结果为 `{ -readonly [P in keyof T]: Awaited<T[P]> }`，`race` / `any` 为 `Awaited<T[number]>`；`allSettled` 为 `{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }`（元组逐位，与 tsc 相同；前导库用值层面的映射表达式实现，不用 `as`）。`allSettled` 的结果是标准可辨识联合 `PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult`（支持按 `r.status === "fulfilled"` 收窄）。`Date` 没有时区：本地时间即 UTC（`getHours() === getUTCHours()`，`getTimezoneOffset()` 为 0，`toString()` 总是 `GMT+0000 (Coordinated Universal Time)`）；`Date.parse` 只认 ISO 格式，且不带时区的日期时间按 UTC 解释；不能对 `Date` 做算术或比较（`d2 - d1`），要用 `getTime()`；`Date(...)` 不带 `new` 的调用、`toLocale*String` 均不支持（`JSON.stringify(date)` 已自动调用 `toJSON()`）。
 
@@ -203,7 +205,6 @@
 | `fs.readFileSync` / `readdirSync` / `promises.readFile` / `readdir`、`child_process.execSync` / `execFileSync`、`dns.resolve` 的结果 | 按重载得到 `string` / `Buffer` 等 | 相同（按选项与记录类型的重载）；选项不是字面量、类型只知道是 `EncodingOptions` 等时得到 `string \| Buffer`（异步版本为 `Promise<string> \| Promise<Buffer>`） |
 | `timers/promises` 的 `setTimeout(delay, value?)` / `setImmediate(value?)` | `setTimeout<T = void>(delay?, value?: T): Promise<T>`（不传 `value` 时 `T` 仍可写成任意类型） | 按是否传 `value` 重载：不传为 `Promise<undefined>`，传入为 `Promise<T>`（不能写出值为 `undefined` 却声称是 `T` 的调用） |
 | 经 `reflect` 的 `call*` / `callMethod*` 调用函数 | — | 实参按被调函数的参数类型在运行时转换；参数是对象类型、接口或字典时不能经反射调用（`TypeError`），这类监听器的参数写 `unknown` 并用 `getField` 读取 |
-| `Object.assign` 的来源是字典或 `unknown`、目标是对象 | 复制属性 | 编译错误（需要动态对象，design.md 11.14）；来源是静态对象或字典到字典仍然支持 |
 | `x as T` / `<T>x` | 只在编译期起作用，运行时不检查；可以向下转型 | 同样不生成指令（design.md 11.14），但只允许不改变值的转换：恒等、类的向上转型、对象到接口、字面量到其基础类型或更宽的字面量联合、引用值放入引用的联合。向下转型（联合到成员、父类到子类、`unknown` 到具体类型、`string` 到字面量）是编译错误，改用 `instanceof` / `typeof` 等收窄；改变表示的转换（数值之间、原始值装箱为 `unknown` 或含原始值的联合）也是编译错误，数值用 `i32(x)` 等，其余赋给对应类型的变量 |
 | 收窄后的字段与模块变量 `if (this.x !== null) { f(); this.x.length }` | 收窄跨函数调用仍成立（`f` 把 `this.x` 改为 `null` 时运行时 `TypeError`，类型系统不报） | 收窄规则相同；收窄后的读取保留一次检查，`f` 改了它时抛 `TypeError`。检查与读取之间没有调用、赋值、`await`、`yield` 且不跨循环时省掉检查 |
 | 抛出非 `Error` 的值 | 原样抛出，`catch` 得到原值 | 编译错误：只能抛出 `Error` 及其子类的实例（design.md 11.14） |

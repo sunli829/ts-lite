@@ -21,7 +21,6 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreludeClass {
     Array,
-    Object,
     Symbol,
     BigInt,
     RegExp,
@@ -31,7 +30,6 @@ impl PreludeClass {
     pub(crate) fn symbol(self) -> &'static str {
         match self {
             Self::Array => "__Array",
-            Self::Object => "__Object",
             Self::Symbol => "__symbol",
             Self::BigInt => "__bigint",
             Self::RegExp => "RegExp",

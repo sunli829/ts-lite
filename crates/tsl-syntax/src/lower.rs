@@ -2571,12 +2571,18 @@ impl Lowerer {
                 }
                 Some(TypeExpr::Tuple(elems, self.span(t.span)))
             }
+            // `A & B` is not supported (design doc 11.14): in a static
+            // language it would only describe a value made to have both
+            // shapes; write an interface that extends both instead.
             o::TSType::TSIntersectionType(i) => {
-                let mut tys = Vec::new();
-                for t in &i.types {
-                    tys.push(self.type_expr(t)?);
-                }
-                Some(TypeExpr::Intersection(tys, self.span(i.span)))
+                self.diags.push(
+                    Diagnostic::error(codes::INTERSECTION, "intersection types are not supported")
+                        .with_span(self.span(i.span))
+                        .with_help(
+                            "declare an interface that extends both (`interface AB extends A, B {}`), or write the combined object type",
+                        ),
+                );
+                None
             }
             o::TSType::TSTypeOperatorType(op) => match op.operator {
                 o::TSTypeOperatorOperator::Keyof => Some(TypeExpr::KeyOf(

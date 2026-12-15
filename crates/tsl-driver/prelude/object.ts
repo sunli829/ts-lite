@@ -1,14 +1,4 @@
-// Object helpers (S5, C7f): dictionary values/entries/assign and overloaded
-// `Object.fromEntries`.
-
-class __Object {
-  static assignDict<T>(target: Record<string, T>, src: Record<string, T>): void {
-    for (const k in src) {
-      target[k] = src[k]!;
-    }
-  }
-
-}
+// The `Object` functions (S5, C7f, design doc 11.14 D4).
 
 /**
  * The `Object` functions, written over the static type of their argument:

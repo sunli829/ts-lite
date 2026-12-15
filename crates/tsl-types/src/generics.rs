@@ -1331,9 +1331,6 @@ fn mentions_unbound(
         | ast::TypeExpr::TypeOf(_)
         | ast::TypeExpr::TypeOfGeneric { .. }
         | ast::TypeExpr::Internal(..) => false,
-        ast::TypeExpr::Intersection(xs, _) => {
-            xs.iter().any(|x| mentions_unbound(x, vars, bindings))
-        }
         ast::TypeExpr::Tuple(xs, _) => xs.iter().any(|x| mentions_unbound(x.ty(), vars, bindings)),
         ast::TypeExpr::KeyOf(x, _) => mentions_unbound(x, vars, bindings),
         ast::TypeExpr::Index { object, index, .. } => {

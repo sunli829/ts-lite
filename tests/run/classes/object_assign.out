@@ -1,5 +1,4 @@
-console.log: true 3 7 a
+console.log: 3 7 a
 console.log: 1 y true {"a":1,"b":"y","c":true}
 console.log: {"k":1,"m":2}
 console.log: 4 6
-console.log: {"u":1,"v":2,"w":3}

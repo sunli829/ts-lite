@@ -38,13 +38,19 @@ const len = (<string>hello).length;
 const n = <number>7;
 print(len + " " + n);
 
-// Intersections of object types.
-type Named = { name: string };
-type Aged = { age: number };
-function describe(p: Named & Aged): string {
+// Both shapes: an interface extending both (intersections are not
+// supported, design doc 11.14).
+interface Named {
+  name: string;
+}
+interface Aged {
+  age: number;
+}
+interface Person extends Named, Aged {}
+function describe(p: Person): string {
   return p.name + ":" + p.age;
 }
-const who: Named & Aged = { name: "ann", age: 30 };
+const who: Person = { name: "ann", age: 30 };
 print(describe(who) + " " + describe({ name: "bob", age: 4 }));
 
 // Mapped type modifiers.

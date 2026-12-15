@@ -1,0 +1,7 @@
+error[TSL1012]: intersection types are not supported
+ --> intersection.ts:9:15
+  |
+9 | type Person = Named & Aged;
+  |               ^^^^^^^^^^^^
+  |
+  = help: declare an interface that extends both (`interface AB extends A, B {}`), or write the combined object type

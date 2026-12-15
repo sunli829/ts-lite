@@ -347,114 +347,6 @@ impl Checker<'_> {
                 }
                 tuple_type(fixed)
             }
-            ast::TypeExpr::Intersection(parts, span) => {
-                let mut fields: Vec<(String, Ty, bool)> = Vec::new();
-                let mut methods: Vec<(String, Vec<Ty>, Ty)> = Vec::new();
-                let mut rest_methods: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                let mut generic: Vec<(String, usize, usize, usize)> = Vec::new();
-                let mut ctor: Option<crate::iface::CtorSig> = None;
-                let mut discs = Vec::new();
-                let mut display_parts = Vec::new();
-                for p in parts {
-                    let ty = self.resolve_type(p);
-                    if ty == Ty::Error {
-                        return Ty::Error;
-                    }
-                    display_parts.push(ty.to_string());
-                    let members = if ty.is_structural() {
-                        self.members_of(ty)
-                    } else {
-                        None
-                    };
-                    let Some(m) = members else {
-                        self.error(
-                            codes::NOT_IMPLEMENTED,
-                            format!(
-                                "intersections are only supported between structural object / \
-                                 interface types, not `{ty}`"
-                            ),
-                            *span,
-                        );
-                        return Ty::Error;
-                    };
-                    for (n, ft, ro) in m.fields {
-                        match fields.iter_mut().find(|f| f.0 == n) {
-                            Some((_, old, old_ro)) if *old != ft => {
-                                self.error(
-                                    codes::TYPE_MISMATCH,
-                                    format!(
-                                        "property `{n}` has different types in this intersection"
-                                    ),
-                                    *span,
-                                );
-                                return Ty::Error;
-                            }
-                            Some((_, _, old_ro)) => *old_ro &= ro,
-                            None => fields.push((n, ft, ro)),
-                        }
-                    }
-                    for (n, ps, ret) in m.methods {
-                        match methods.iter().find(|x| x.0 == n) {
-                            Some((_, ops, oret)) if ops != &ps || oret != &ret => {
-                                self.error(
-                                    codes::TYPE_MISMATCH,
-                                    format!(
-                                        "method `{n}` has different signatures in this intersection"
-                                    ),
-                                    *span,
-                                );
-                                return Ty::Error;
-                            }
-                            Some(_) => {}
-                            None => {
-                                if m.rest_methods.contains(&n) {
-                                    rest_methods.insert(n.clone());
-                                }
-                                methods.push((n, ps, ret));
-                            }
-                        }
-                    }
-                    for g in m.generic {
-                        if !generic.iter().any(|x| x.0 == g.0) {
-                            generic.push(g);
-                        }
-                    }
-                    if ctor.is_none() {
-                        ctor = m.ctor;
-                    }
-                    discs.extend(self.discriminants_of(ty).unwrap_or_default());
-                }
-                let result = if methods.is_empty() && generic.is_empty() && ctor.is_none() {
-                    Ty::object(fields.into_iter().map(|(n, t, _)| (n, t)).collect())
-                } else {
-                    let display = display_parts.join(" & ");
-                    let ty = Ty::new_interface(&display);
-                    self.ifaces.push(crate::iface::IfaceInfo {
-                        name: display,
-                        ty,
-                        sigs: Vec::new(),
-                        extends: Vec::new(),
-                        members: crate::iface::Members {
-                            fields,
-                            methods,
-                            rest_methods,
-                            generic,
-                            ctor,
-                        },
-                        state: crate::class::ResolveState::Done,
-                        type_params: Vec::new(),
-                        type_args: Vec::new(),
-                        template: None,
-                        generic_instances: Vec::new(),
-                    });
-                    ty
-                };
-                for (k, v) in discs {
-                    self.discriminant_entry(result, &k, v);
-                }
-                result
-            }
             ast::TypeExpr::KeyOf(inner, _) => {
                 self.resolve_type(inner);
                 Ty::Str
@@ -811,28 +703,6 @@ impl Checker<'_> {
             return matches!(self.structural_mismatch(a, b), Some(None));
         }
         false
-    }
-
-    fn discriminants_of(&self, ty: Ty) -> Option<Vec<(String, Vec<Const>)>> {
-        let v: Vec<(String, Vec<Const>)> = self
-            .discriminants
-            .iter()
-            .filter(|((t, _), _)| *t == ty)
-            .map(|((_, n), v)| (n.clone(), v.clone()))
-            .collect();
-        (!v.is_empty()).then_some(v)
-    }
-
-    fn discriminant_entry(&mut self, ty: Ty, name: &str, values: Vec<Const>) {
-        let entry = self
-            .discriminants
-            .entry((ty, name.to_string()))
-            .or_default();
-        for v in values {
-            if !entry.contains(&v) {
-                entry.push(v);
-            }
-        }
     }
 
     /// Evaluates one branch of `checked extends extends_te ? then : else_`,
@@ -1425,9 +1295,9 @@ pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
         ast::TypeExpr::TypeOf(_) | ast::TypeExpr::TypeOfGeneric { .. } => true,
         ast::TypeExpr::Named(_) | ast::TypeExpr::Literal(..) | ast::TypeExpr::Internal(..) => false,
         ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => has_typeof(e),
-        ast::TypeExpr::Generic { args, .. }
-        | ast::TypeExpr::Union(args, _)
-        | ast::TypeExpr::Intersection(args, _) => args.iter().any(has_typeof),
+        ast::TypeExpr::Generic { args, .. } | ast::TypeExpr::Union(args, _) => {
+            args.iter().any(has_typeof)
+        }
         ast::TypeExpr::Tuple(elems, _) => elems.iter().any(|e| has_typeof(e.ty())),
         ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {
             ast::MemberSig::Property { ty, .. } => has_typeof(ty),
@@ -1469,9 +1339,7 @@ fn collect_infer_vars(te: &ast::TypeExpr, out: &mut Vec<(String, Option<ast::Typ
             }
         }
         ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => collect_infer_vars(e, out),
-        ast::TypeExpr::Generic { args, .. }
-        | ast::TypeExpr::Union(args, _)
-        | ast::TypeExpr::Intersection(args, _) => {
+        ast::TypeExpr::Generic { args, .. } | ast::TypeExpr::Union(args, _) => {
             for a in args {
                 collect_infer_vars(a, out);
             }

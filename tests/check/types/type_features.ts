@@ -1,7 +1,8 @@
 const s = <number>"text";
-type Named = { name: string };
-type Aged = { age: number };
-const partial: Named & Aged = { name: "x" };
+interface Named { name: string }
+interface Aged { age: number }
+interface Person extends Named, Aged {}
+const partial: Person = { name: "x" };
 class Shape {
   isBox(): this is Box {
     return this instanceof Box;

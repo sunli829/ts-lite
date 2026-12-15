@@ -375,8 +375,6 @@ pub enum TypeExpr {
     },
     /// `[A, B?, ...C]`
     Tuple(Vec<TupleElem>, Span),
-    /// `A & B`
-    Intersection(Vec<TypeExpr>, Span),
     /// `keyof T`
     KeyOf(Box<TypeExpr>, Span),
     /// `typeof name` (a dotted name).
@@ -468,7 +466,6 @@ impl TypeExpr {
             | TypeExpr::Literal(_, span)
             | TypeExpr::Internal(_, span)
             | TypeExpr::Tuple(_, span)
-            | TypeExpr::Intersection(_, span)
             | TypeExpr::KeyOf(_, span)
             | TypeExpr::Index { span, .. }
             | TypeExpr::Conditional { span, .. }
