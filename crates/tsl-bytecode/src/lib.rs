@@ -594,11 +594,6 @@ pub enum Op {
     CheckNonNull {
         s: Reg,
     },
-    /// A thrown value as an error object (see `hir::ExprKind::ToError`).
-    ToError {
-        d: Reg,
-        s: Reg,
-    },
     DictGet {
         d: Reg,
         o: Reg,
@@ -623,23 +618,11 @@ pub enum Op {
         d: Reg,
         o: Reg,
     },
-    /// `+` on `any` values.
-    DynAdd {
-        d: Reg,
-        a: Reg,
-        b: Reg,
-    },
     /// `o[i]` on `any` values.
     DynIndex {
         d: Reg,
         o: Reg,
         i: Reg,
-    },
-    /// `o[i] = v` on `any` values.
-    DynSetIndex {
-        o: Reg,
-        i: Reg,
-        v: Reg,
     },
 
     GlobalGet {
@@ -866,12 +849,6 @@ pub enum ExtOp {
         name: u32,
         ic: u32,
     },
-    DynObject {
-        d: Reg,
-        keys: u32,
-        args: u32,
-        n: u16,
-    },
     DictNew {
         d: Reg,
         size: u8,
@@ -881,22 +858,11 @@ pub enum ExtOp {
         args: u32,
         n: u16,
     },
-    DynDelete {
-        d: Reg,
-        o: Reg,
-        name: u32,
-    },
     DynCall {
         d: Reg,
         args: u32,
         n: u16,
         name: u32,
-    },
-    DynSet {
-        o: Reg,
-        name: u32,
-        v: Reg,
-        ic: u32,
     },
     Concat {
         d: Reg,

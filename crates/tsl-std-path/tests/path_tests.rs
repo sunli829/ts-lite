@@ -43,7 +43,7 @@ assert.strictEqual(pParsed.dir, "/home/user/dir");
 assert.strictEqual(pParsed.base, "file.txt");
 assert.strictEqual(pParsed.ext, ".txt");
 assert.strictEqual(pParsed.name, "file");
-assert.strictEqual(posix.format(pParsed), "/home/user/dir/file.txt");
+assert.strictEqual(posix.format({ ...pParsed }), "/home/user/dir/file.txt");
 
 // WIN32
 assert.strictEqual(win32.sep, "\\");

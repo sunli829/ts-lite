@@ -849,7 +849,14 @@ impl<'a> Checker<'a> {
             "never" => Ty::Never,
             "null" => Ty::Null,
             "undefined" => Ty::Undefined,
-            "any" => Ty::Any,
+            "any" => {
+                self.error(
+                    codes::ANY,
+                    "the `any` type is not supported; use a concrete type, or `unknown` and narrow it",
+                    id.span,
+                );
+                Ty::Unknown
+            }
             "unknown" => Ty::Unknown,
             "symbol" => match self.prelude_get("__symbol").as_ref() {
                 Some(Binding::Class(c)) => self.classes[*c].ty,
@@ -1146,7 +1153,7 @@ impl<'a> Checker<'a> {
                 format!("parameter `{}` needs a type annotation", p.name.name),
             )
             .with_span(p.span)
-            .with_help("implicit `any` is not supported; write the type, or `any` explicitly"),
+            .with_help("implicit `any` is not supported; write the type"),
         );
     }
 
@@ -3909,22 +3916,13 @@ impl<'a> Checker<'a> {
                 };
                 if is_error {
                     out.push(hir::Stmt::Throw(x));
-                } else if x.ty == Ty::Void {
-                    self.error(codes::TYPE_MISMATCH, "`void` cannot be thrown", e.span);
                 } else {
-                    // Other values are wrapped in an `Error` (design doc
-                    // 1.2.2, P1).
-                    let span = x.span;
-                    let any = self.coerce(x, Ty::Any);
-                    let err_ty = self
-                        .error_class()
-                        .map(|c| self.classes[c].ty)
-                        .unwrap_or(Ty::Error);
-                    out.push(hir::Stmt::Throw(hir::Expr {
-                        kind: hir::ExprKind::ToError(Box::new(any)),
-                        ty: err_ty,
-                        span,
-                    }));
+                    // Only errors can be thrown (design doc 11.14).
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        format!("only `Error` values can be thrown, not `{}`", x.ty),
+                        e.span,
+                    );
                 }
             }
             ast::StmtKind::Try {
@@ -4277,7 +4275,7 @@ impl<'a> Checker<'a> {
             });
         }
         if open {
-            if ret.members().contains(&Ty::Undefined) {
+            if ret == Ty::Unknown || ret.members().contains(&Ty::Undefined) {
                 let u = hir::Expr {
                     kind: ExprKind::Const(hir::Const::Undefined),
                     ty: Ty::Undefined,

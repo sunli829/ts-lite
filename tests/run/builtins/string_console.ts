@@ -1,6 +1,6 @@
 // `String`, `String.raw` / `fromCharCode` / `fromCodePoint` and `console`
 // from the prelude; `typeof` and printing of bigints and symbols seen
-// through `any` or a union.
+// through `unknown` or a union.
 
 console.log(String(4.5), String(null), String(undefined), String([1, 2]), String(10n), String(true));
 console.log(String.fromCharCode(72, 105), String.fromCodePoint(0x1f600), String.fromCharCode() === "");
@@ -16,7 +16,7 @@ const log = console.log;
 log("via value", 3);
 [1, 2].forEach((x) => console.log(x));
 
-const big: any = 7n;
-const sym: any = Symbol("k");
+const big: unknown = 7n;
+const sym: unknown = Symbol("k");
 const u: string | bigint = Math.random() > 2 ? "a" : -3n;
 console.log(typeof big, typeof sym, typeof u, [big, sym, u]);

@@ -593,9 +593,9 @@ export class ZlibTransform extends Transform {
   }
 
   _transform(
-    chunk: any,
+    chunk: unknown,
     encoding: string,
-    callback: (err?: Error | null, data?: any) => void
+    callback: (err?: Error | null, data?: unknown) => void
   ): void {
     const buf =
       chunk instanceof Buffer
@@ -605,7 +605,7 @@ export class ZlibTransform extends Transform {
     callback(null);
   }
 
-  _flush(callback: (err?: Error | null, data?: any) => void): void {
+  _flush(callback: (err?: Error | null, data?: unknown) => void): void {
     try {
       const combined = Buffer.concat(this._chunks);
       const out = this._op(combined);

@@ -672,18 +672,6 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         ic: *ic,
                     },
                 )),
-                Inst::DynObject { dst, keys, values } => {
-                    let args = pool(values, &mut arg_pool);
-                    code.push(push_ext(
-                        &mut ext,
-                        ExtOp::DynObject {
-                            d: reg(*dst),
-                            keys: *keys,
-                            args,
-                            n: values.len() as u16,
-                        },
-                    ));
-                }
                 Inst::DictNew {
                     dst,
                     elem,
@@ -724,22 +712,10 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     o: reg(*dict),
                     k: reg(*key),
                 }),
-                Inst::ToError { dst, src } => code.push(Op::ToError {
-                    d: reg(*dst),
-                    s: reg(*src),
-                }),
                 Inst::DictKeys { dst, dict } => code.push(Op::DictKeys {
                     d: reg(*dst),
                     o: reg(*dict),
                 }),
-                Inst::DynDelete { dst, object, name } => code.push(push_ext(
-                    &mut ext,
-                    ExtOp::DynDelete {
-                        d: reg(*dst),
-                        o: reg(*object),
-                        name: name.0,
-                    },
-                )),
                 Inst::DynCall {
                     dst,
                     callee,
@@ -763,34 +739,6 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     d: reg(*dst),
                     o: reg(*object),
                     i: reg(*index),
-                }),
-                Inst::DynSetIndex {
-                    object,
-                    index,
-                    value,
-                } => code.push(Op::DynSetIndex {
-                    o: reg(*object),
-                    i: reg(*index),
-                    v: reg(*value),
-                }),
-                Inst::DynSet {
-                    object,
-                    name,
-                    value,
-                    ic,
-                } => code.push(push_ext(
-                    &mut ext,
-                    ExtOp::DynSet {
-                        o: reg(*object),
-                        name: name.0,
-                        v: reg(*value),
-                        ic: *ic,
-                    },
-                )),
-                Inst::DynAdd { dst, lhs, rhs } => code.push(Op::DynAdd {
-                    d: reg(*dst),
-                    a: reg(*lhs),
-                    b: reg(*rhs),
                 }),
                 Inst::CallClosure { dst, args } => {
                     let args = pool(args, &mut arg_pool);

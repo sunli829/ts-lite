@@ -89,11 +89,11 @@ async function testAsync(): Promise<void> {
     const child = spawn("echo", ["streaming-spawn-ok"], { shell: true });
     assert.ok(child.pid > 0);
     let out = "";
-    child.stdout.on("data", (chunk: any) => {
+    child.stdout.on("data", (chunk: unknown) => {
       out += chunk instanceof Buffer ? chunk.toString("utf8") : String(chunk);
     });
     child.on("error", reject);
-    child.on("close", (code: any, _sig: any) => {
+    child.on("close", (code: unknown, _sig: unknown) => {
       assert.strictEqual(code, 0);
       resolve(out);
     });

@@ -150,7 +150,21 @@ export const STATUS_CODES: Record<string, string> = {
 };
 
 /** @internal */
-export function _unpackMetaAndBody(packed: u8[]): { meta: any; body: Buffer } {
+/** @internal The metadata of a request or response from the host (JSON). */
+export interface _HttpMeta {
+  method?: string;
+  url?: string;
+  scheme?: string;
+  authority?: string;
+  http_version?: string;
+  headers?: string[][];
+  req_id?: number;
+  status?: number;
+  status_message?: string;
+}
+
+/** @internal */
+export function _unpackMetaAndBody(packed: u8[]): { meta: _HttpMeta; body: Buffer } {
   const metaLen =
     i32(f64(packed[0])) |
     (i32(f64(packed[1])) << 8) |
@@ -165,18 +179,17 @@ export function _unpackMetaAndBody(packed: u8[]): { meta: any; body: Buffer } {
     bodyBytes.push(packed[i]);
   }
   const metaText = new Buffer(metaBytes).toString("utf8");
-  return { meta: JSON.parse(metaText), body: new Buffer(bodyBytes) };
+  return { meta: JSON.parse<_HttpMeta>(metaText), body: new Buffer(bodyBytes) };
 }
 
 /** @internal */
-export function _headersArrayToRecord(pairs: any): Record<string, string> {
+export function _headersArrayToRecord(pairs: string[][] | undefined): Record<string, string> {
   const out: Record<string, string> = {};
-  if (pairs === undefined || pairs === null) return out;
-  const n: number = pairs.length;
-  for (let i = 0; i < n; i++) {
-    const pair: any = pairs[i];
-    const k = String(pair[0]).toLowerCase();
-    const v = String(pair[1]);
+  if (pairs === undefined) return out;
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    const k = pair[0].toLowerCase();
+    const v = pair[1];
     if (out[k] !== undefined) {
       out[k] = out[k] + ", " + v;
     } else {
@@ -714,20 +727,20 @@ export class Server extends EventEmitter {
         const packed = await _net.httpServerNextRequest(this._id);
         if (packed.length === 0) return;
         const unpacked = _unpackMetaAndBody(packed);
-        const meta: any = unpacked.meta;
+        const meta = unpacked.meta;
         const req = new IncomingMessage();
-        req.method = String(meta.method);
-        req.url = String(meta.url);
-        req.httpVersion = String(meta.http_version);
+        req.method = meta.method ?? "";
+        req.url = meta.url ?? "";
+        req.httpVersion = meta.http_version ?? "";
         req.headers = _headersArrayToRecord(meta.headers);
         const rawHdrs: string[] = [];
-        const hp: any = meta.headers;
+        const hp = meta.headers ?? [];
         for (let i = 0; i < hp.length; i++) {
-          rawHdrs.push(String(hp[i][0]));
-          rawHdrs.push(String(hp[i][1]));
+          rawHdrs.push(hp[i][0]);
+          rawHdrs.push(hp[i][1]);
         }
         req.rawHeaders = rawHdrs;
-        const res = new ServerResponse(i32(Math.trunc(Number(meta.req_id))));
+        const res = new ServerResponse(i32(Math.trunc(meta.req_id ?? 0)));
         this.emit("request", req, res);
         req._deliver(unpacked.body);
       } catch (e) {
@@ -1038,11 +1051,11 @@ export class ClientRequest extends EventEmitter {
       )
       .then((packed: u8[]) => {
         const unpacked = _unpackMetaAndBody(packed);
-        const meta: any = unpacked.meta;
+        const meta = unpacked.meta;
         const res = new IncomingMessage();
-        res.statusCode = Number(meta.status);
-        res.statusMessage = String(meta.status_message);
-        res.httpVersion = String(meta.http_version);
+        res.statusCode = meta.status ?? 0;
+        res.statusMessage = meta.status_message ?? "";
+        res.httpVersion = meta.http_version ?? "";
         res.headers = _headersArrayToRecord(meta.headers);
         this.emit("response", res);
         res._deliver(unpacked.body);

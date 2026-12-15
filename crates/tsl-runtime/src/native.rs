@@ -369,10 +369,6 @@ helpers! {
     /// `(ctx, any value, name string index, cache) -> any`; fails on
     /// `null`.
     DynGet = "tsl_dyn_get"(Ptr, Ptr, I32, I32) -> Ptr;
-    /// `(ctx, key list index, values, n) -> dynamic object`
-    DynObject = "tsl_dyn_object"(Ptr, I32, Ptr, I32) -> Ptr;
-    /// `(ctx, object, name string index) -> bool`
-    DynDelete = "tsl_dyn_delete"(Ptr, Ptr, I32) -> I32;
     /// `(ctx, elem size, elem is ref, elem tag, key list, values, n) ->
     /// dictionary`
     DictNew = "tsl_dict_new"(Ptr, I32, I32, I32, I32, Ptr, I32) -> Ptr;
@@ -386,19 +382,11 @@ helpers! {
     DictHas = "tsl_dict_has"(Ptr, Ptr, Ptr) -> I32;
     /// `(ctx, dict) -> string[]`
     DictKeys = "tsl_dict_keys"(Ptr, Ptr) -> Ptr;
-    /// `(ctx, thrown value) -> error object`
-    ToError = "tsl_to_error"(Ptr, Ptr) -> Ptr;
-    /// `(ctx, a, b) -> any`
-    DynAdd = "tsl_dyn_add"(Ptr, Ptr, Ptr) -> Ptr;
     /// `(ctx, name string index or u32::MAX, args, n) -> any`; `args[0]` is
     /// the callee (or the object of a method call).
     DynCall = "tsl_dyn_call"(Ptr, I32, Ptr, I32) -> Ptr;
-    /// `(ctx, object, name string index, value, cache)`
-    DynSet = "tsl_dyn_set"(Ptr, Ptr, I32, Ptr, I32) -> Void;
     /// `(ctx, object, index) -> any`
     DynIndex = "tsl_dyn_index"(Ptr, Ptr, Ptr) -> Ptr;
-    /// `(ctx, object, index, value)`
-    DynSetIndex = "tsl_dyn_set_index"(Ptr, Ptr, Ptr, Ptr) -> Void;
 }
 
 /// Errors recorded by [`Helper::Fail`].

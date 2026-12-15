@@ -31,16 +31,26 @@ struct Payload {
 #[test]
 fn derive_ts_value_round_trips_structs() {
     let src = r#"
-export function transform(p: Record<string, any>): Record<string, any> {
-  const nested: Record<string, any> = {
-    tagName: (p.nested.tagName as string) + "_ok",
-    score: (p.nested.score as i32) + 5,
+import { getField } from "reflect";
+function str(v: unknown): string {
+  return typeof v === "string" ? v : "";
+}
+function num(v: unknown): number {
+  return typeof v === "number" ? v : 0;
+}
+export function transform(p: Record<string, unknown>): Record<string, unknown> {
+  const inner = p["nested"];
+  const score: i32 = i32(num(getField(inner, "score"))) + 5;
+  const nested: Record<string, unknown> = {
+    tagName: str(getField(inner, "tagName")) + "_ok",
+    score,
   };
+  const nums: i32[] = [10, 20, 30];
   return {
-    xPos: (p.xPos as number) * 2.0,
-    label_text: (p.label_text as string) + "!",
-    active: !(p.active as boolean),
-    nums: [10, 20, 30] as i32[],
+    xPos: num(p["xPos"]) * 2.0,
+    label_text: str(p["label_text"]) + "!",
+    active: p["active"] !== true,
+    nums,
     opt: null,
     nested,
   };

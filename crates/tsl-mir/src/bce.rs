@@ -361,9 +361,6 @@ impl Facts {
                 self.kill_var(dst);
                 self.invalidate_lengths();
             }
-            Inst::DynSetIndex { .. } => {
-                self.invalidate_lengths();
-            }
             _ => {
                 let _ = f;
                 if let Some(d) = inst.def() {

@@ -1,4 +1,4 @@
-// `as`, `satisfies` and throwing values that are not errors.
+// `as` and `satisfies`.
 
 class Animal {
   constructor(public name: string) {}
@@ -35,7 +35,7 @@ const n = i32(3) as number;
 const maybe = "x" as string | null;
 print(a.name + " " + (n + 0.5) + " " + maybe);
 
-// From unions, `any` and `unknown`.
+// From unions and `unknown`.
 function text(): string | i32 {
   return "text";
 }
@@ -48,35 +48,14 @@ try {
 }
 const unk: unknown = new Dog("fido");
 print((unk as Dog).bark() + " " + (unk as Animal).name);
-const any1 = { name: "dyn" } as any;
-print(any1.name);
 const twice = (new Cat("kit") as unknown) as Animal;
 print(twice.name);
 
 // To interfaces (structural): from a class instance, checked at run time
-// (`any` / `unknown` to an interface is a compile-time error).
+// (`unknown` to an interface is a compile-time error).
 const named = (unk as Dog) as Named;
 print(named.name);
 
 // `satisfies` checks without changing the type.
 const conf = { port: 8080, host: "local" } satisfies { port: number; host: string };
 print(conf.host + ":" + conf.port);
-
-// Throwing other values wraps them in an `Error`.
-function fail(kind: i32): void {
-  if (kind == 0) {
-    throw "a string";
-  } else if (kind == 1) {
-    throw 42;
-  } else if (kind == 2) {
-    throw new Dog("thrown dog");
-  }
-  throw new RangeError("a real error");
-}
-for (let k: i32 = 0; k < 4; k++) {
-  try {
-    fail(k);
-  } catch (e) {
-    print(e.name + ": " + e.message);
-  }
-}

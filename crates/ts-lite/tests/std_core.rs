@@ -112,17 +112,17 @@ class Counter extends EventEmitter {
 
 const ee = new Counter();
 const log: string[] = [];
-const l1 = (x: any) => {
+const l1 = (x: unknown) => {
   log.push(`l1:${x}`);
   ee.total += Number(x);
 };
-const l2 = (x: any) => {
+const l2 = (x: unknown) => {
   log.push(`l2:${x}`);
 };
 
 ee.on("add", l1);
 ee.prependListener("add", l2);
-ee.once("add", (x: any) => log.push(`once:${x}`));
+ee.once("add", (x: unknown) => log.push(`once:${x}`));
 
 assert.strictEqual(ee.listenerCount("add"), 3);
 assert.strictEqual(ee.emit("add", 5), true);
@@ -431,7 +431,7 @@ assert.deepStrictEqual(errCap.lines, ["careful\n", "Assertion failed: boom\n"]);
 
 // diagnostics_channel
 const seenEvents: string[] = [];
-const sub = (msg: any, name: string): void => {
+const sub = (msg: unknown, name: string): void => {
   seenEvents.push(`${name}:${String(msg)}`);
 };
 assert.strictEqual(diagnosticsChannel.hasSubscribers("app:req"), false);

@@ -129,24 +129,12 @@ const jToJson = JSON.stringify({
 const jAllow = JSON.stringify({ c: 3, a: 1, b: 2 }, ["b", "a", "b"]);
 const jRepFn = JSON.stringify(
   { keep: 2, drop: 9, nested: { keep: 3, drop: 8 }, arr: [1, 2, 3] },
-  (k: string, v: any): any => {
+  (k: string, v: unknown): unknown => {
     if (k === "drop") {
       return undefined;
     }
     if (typeof v === "number") {
-      return (v as number) * 10;
-    }
-    return v;
-  },
-);
-const revived: any = JSON.parse(
-  '{"a":1,"skip":2,"sub":{"b":3,"skip":4},"arr":[5,6]}',
-  (k: string, v: any): any => {
-    if (k === "skip") {
-      return undefined;
-    }
-    if (typeof v === "number") {
-      return (v as number) + 100;
+      return v * 10;
     }
     return v;
   },
@@ -154,7 +142,6 @@ const revived: any = JSON.parse(
 console.log("json_tojson:" + jToJson);
 console.log("json_allow:" + jAllow);
 console.log("json_repfn:" + jRepFn);
-console.log("json_rev:" + JSON.stringify(revived) + "|" + revived.a + "|" + revived.sub.b);
 
 // 5. Array.prototype.concat with single values mixed with arrays
 const c1 = [1, 2].concat(3, [4, 5], 6);

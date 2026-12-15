@@ -8,12 +8,12 @@
 //! This pass finds local `MTy::Ref` variables whose definitions and uses are
 //! closed under a single [`PrimKind`], changes their type to the unboxed
 //! primitive [`MTy`], and lowers `BoxPrim`, `UnboxPrim`, `CheckedCast`,
-//! `DynAdd`, `ValueEq`, `TypeTest`, `UnionToBool`, `RefToBool`, `UnionToStr`,
+//! `ValueEq`, `TypeTest`, `UnionToBool`, `RefToBool`, `UnionToStr`,
 //! and `CheckNonNull` to direct unboxed primitive instructions.
 
 use crate::{
-    live, BinOp, CastTarget, CmpOp, Const, ConvOp, Function, Inst, MTy, PrimKind, Program,
-    SourceLoc, StrId, TypeTest, Var,
+    live, CastTarget, CmpOp, Const, ConvOp, Function, Inst, MTy, PrimKind, Program, SourceLoc,
+    StrId, TypeTest, Var,
 };
 
 /// Unboxes local `any` / union variables that provably hold a single
@@ -175,10 +175,6 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                 Inst::Copy { .. } => {
                     // Propagated iteratively below.
                 }
-                Inst::DynAdd { dst, .. } => {
-                    // `dyn_add` on two F64 primitives yields a boxed F64.
-                    assign_kind(dst, PrimKind::F64, &mut kind, &mut banned);
-                }
                 Inst::UnboxPrim { dst, src } => {
                     banned[dst.0 as usize] = true;
                     // `src` is checked against `dst`'s MTy during validation.
@@ -281,22 +277,6 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                             progress = true;
                         }
                     }
-                    Inst::DynAdd { dst, lhs, rhs } => {
-                        let all_f64 = !banned[dst.0 as usize]
-                            && !banned[lhs.0 as usize]
-                            && !banned[rhs.0 as usize]
-                            && kind[dst.0 as usize] == Some(PrimKind::F64)
-                            && kind[lhs.0 as usize] == Some(PrimKind::F64)
-                            && kind[rhs.0 as usize] == Some(PrimKind::F64);
-                        if !all_f64 {
-                            for v in [dst, lhs, rhs] {
-                                if !banned[v.0 as usize] {
-                                    banned[v.0 as usize] = true;
-                                    progress = true;
-                                }
-                            }
-                        }
-                    }
                     Inst::UnboxPrim { dst, src } => {
                         if !banned[src.0 as usize] {
                             let Some(sk) = kind[src.0 as usize] else {
@@ -392,15 +372,6 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                         Some(op) => new_insts.push(Inst::Convert { dst, op, src }),
                     }
                 }
-                Inst::DynAdd { dst, lhs, rhs } if loc_kind(dst).is_some() => {
-                    new_insts.push(Inst::Binary {
-                        dst,
-                        op: BinOp::Add,
-                        ty: MTy::F64,
-                        lhs,
-                        rhs,
-                    });
-                }
                 Inst::ValueEq {
                     dst,
                     lhs,
@@ -491,7 +462,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Block, BlockId, DynRet, DynSig, FuncId, Terminator};
+    use crate::{BinOp, Block, BlockId, DynRet, DynSig, FuncId, Terminator};
 
     fn empty_prog(f: Function, casts: Vec<CastTarget>) -> Program {
         Program {
@@ -516,7 +487,7 @@ mod tests {
     #[test]
     fn unboxes_multi_def_any_loop_accumulator() {
         // let sum: any = 0.0;
-        // for (i = 0; i < n; i++) sum = sum + 1.0; // DynAdd
+        // for (i = 0; i < n; i++) sum = box(unbox(sum) + 1.0);
         // return sum as number;
         let f = Function {
             name: "sum_any".into(),
@@ -530,10 +501,11 @@ mod tests {
                 MTy::I32,  // v4: i
                 MTy::Bool, // v5: cond
                 MTy::F64,  // v6: 1.0
-                MTy::Ref,  // v7: boxed 1.0
-                MTy::Ref,  // v8: dyn_add result
+                MTy::F64,  // v7: unboxed sum
+                MTy::Ref,  // v8: boxed sum + 1.0
                 MTy::I32,  // v9: 1
                 MTy::F64,  // v10: unboxed result
+                MTy::F64,  // v11: sum + 1.0
             ],
             blocks: vec![
                 Block {
@@ -584,15 +556,21 @@ mod tests {
                             dst: Var(6),
                             value: Const::F64(1.0),
                         },
-                        Inst::BoxPrim {
+                        Inst::UnboxPrim {
                             dst: Var(7),
-                            kind: PrimKind::F64,
-                            src: Var(6),
+                            src: Var(3),
                         },
-                        Inst::DynAdd {
+                        Inst::Binary {
+                            dst: Var(11),
+                            op: BinOp::Add,
+                            ty: MTy::F64,
+                            lhs: Var(7),
+                            rhs: Var(6),
+                        },
+                        Inst::BoxPrim {
                             dst: Var(8),
-                            lhs: Var(3),
-                            rhs: Var(7),
+                            kind: PrimKind::F64,
+                            src: Var(11),
                         },
                         Inst::Copy {
                             dst: Var(3),
@@ -642,12 +620,12 @@ mod tests {
         let has_dyn = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             matches!(
                 i,
-                Inst::BoxPrim { .. } | Inst::DynAdd { .. } | Inst::CheckedCast { .. }
+                Inst::BoxPrim { .. } | Inst::UnboxPrim { .. } | Inst::CheckedCast { .. }
             )
         });
         assert!(
             !has_dyn,
-            "all boxing / DynAdd / CheckedCast should be eliminated"
+            "all boxing / unboxing / CheckedCast should be eliminated"
         );
     }
 

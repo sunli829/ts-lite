@@ -788,7 +788,7 @@ impl Checker<'_> {
 
     /// `a extends b` in a conditional type.
     pub(crate) fn extends_ty(&mut self, a: Ty, b: Ty) -> bool {
-        if a == b || b == Ty::Any || b == Ty::Unknown || a == Ty::Never || a == Ty::Error {
+        if a == b || b == Ty::Unknown || a == Ty::Never || a == Ty::Error {
             return true;
         }
         if let TyKind::Union(members) = a.kind() {
@@ -993,7 +993,9 @@ impl Checker<'_> {
                 }
                 if *rest && params.len() == 1 {
                     if let Some(p0) = params.first() {
-                        if matches!(p0, ast::TypeExpr::Array(el, _) if matches!(el.as_ref(), ast::TypeExpr::Named(id) if id.name == "any" || id.name == "unknown"))
+                        // `(...args: never[]) => R` matches any parameters
+                        // (parameters are contravariant).
+                        if matches!(p0, ast::TypeExpr::Array(el, _) if matches!(el.as_ref(), ast::TypeExpr::Named(id) if id.name == "never"))
                         {
                             return true;
                         }

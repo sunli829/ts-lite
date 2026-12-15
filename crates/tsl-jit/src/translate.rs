@@ -1842,36 +1842,6 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             c.check_pending();
             c.set(*dst, r);
         }
-        Inst::DynSet {
-            object,
-            name,
-            value,
-            ic,
-        } => {
-            let o = c.get(*object);
-            let v = c.get(*value);
-            let join = c.b.create_block();
-            let slow = c.b.create_block();
-            // An existing property of a dynamic object of the cached shape.
-            let (buf, at) = c.dyn_slot_addr(o, *ic, slow);
-            c.barrier(buf, v);
-            c.store_elem(ElemKind::NullableRef, v, at, 0);
-            c.b.ins().jump(join, NO_ARGS);
-            c.b.switch_to_block(slow);
-            let k = c.i32c(name.0 as i64);
-            let cache = c.i32c(*ic as i64);
-            c.rt(Helper::DynSet, &[ctx, o, k, v, cache]);
-            c.b.ins().jump(join, NO_ARGS);
-            c.b.switch_to_block(join);
-            c.check_pending();
-        }
-        Inst::DynObject { dst, keys, values } => {
-            let addr = c.raw_array(values);
-            let k = c.i32c(*keys as i64);
-            let n = c.i32c(values.len() as i64);
-            let r = c.rt1(Helper::DynObject, &[ctx, k, addr, n]);
-            c.set(*dst, r);
-        }
         Inst::DictNew {
             dst,
             elem,
@@ -1911,46 +1881,15 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let b = c.nonzero(r);
             c.set(*dst, b);
         }
-        Inst::ToError { dst, src } => {
-            let v = c.get(*src);
-            let r = c.rt1(Helper::ToError, &[ctx, v]);
-            c.set(*dst, r);
-        }
         Inst::DictKeys { dst, dict } => {
             let d = c.get(*dict);
             let r = c.rt1(Helper::DictKeys, &[ctx, d]);
             c.set(*dst, r);
         }
-        Inst::DynDelete { dst, object, name } => {
-            let o = c.get(*object);
-            let k = c.i32c(name.0 as i64);
-            let r = c.rt1(Helper::DynDelete, &[ctx, o, k]);
-            c.check_pending();
-            let b = c.nonzero(r);
-            c.set(*dst, b);
-        }
         Inst::DynIndex { dst, object, index } => {
             let o = c.get(*object);
             let i = c.get(*index);
             let r = c.rt1(Helper::DynIndex, &[ctx, o, i]);
-            c.check_pending();
-            c.set(*dst, r);
-        }
-        Inst::DynSetIndex {
-            object,
-            index,
-            value,
-        } => {
-            let o = c.get(*object);
-            let i = c.get(*index);
-            let v = c.get(*value);
-            c.rt(Helper::DynSetIndex, &[ctx, o, i, v]);
-            c.check_pending();
-        }
-        Inst::DynAdd { dst, lhs, rhs } => {
-            let a = c.get(*lhs);
-            let b = c.get(*rhs);
-            let r = c.rt1(Helper::DynAdd, &[ctx, a, b]);
             c.check_pending();
             c.set(*dst, r);
         }

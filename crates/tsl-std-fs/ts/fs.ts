@@ -597,7 +597,7 @@ export class WriteStream extends Writable {
     });
   }
 
-  _write(chunk: any, encoding: string, callback: (err?: Error | null) => void): void {
+  _write(chunk: unknown, encoding: string, callback: (err?: Error | null) => void): void {
     const bytes =
       chunk instanceof Buffer
         ? chunk._bytes
@@ -633,8 +633,8 @@ export class WriteStream extends Writable {
   }
 }
 
-function resolveEncoding(options?: string | EncodingOptions): string | null {
-  if (options === undefined) return null;
+function resolveEncoding(options?: string | EncodingOptions | null): string | null {
+  if (options === undefined || options === null) return null;
   if (typeof options === "string") return options;
   if (options.encoding !== undefined && options.encoding !== null) {
     return options.encoding;
@@ -675,10 +675,13 @@ function timeToSec(t: number | Date): number {
  * const text = readFileSync("readme.md", "utf8");
  * ```
  */
+export function readFileSync(path: string, options?: { encoding?: null } | null): Buffer;
+export function readFileSync(path: string, options: string | { encoding: string }): string;
+export function readFileSync(path: string, options?: string | EncodingOptions | null): string | Buffer;
 export function readFileSync(
   path: string,
-  options?: string | EncodingOptions
-): any {
+  options?: string | EncodingOptions | null
+): string | Buffer {
   const bytes = _fs.readFileSync(path);
   const buf = new Buffer(bytes);
   const enc = resolveEncoding(options);
@@ -951,7 +954,10 @@ export function cpSync(src: string, dest: string, options?: CpOptions): void {
  * }
  * ```
  */
-export function readdirSync(path: string, options?: ReaddirOptions): any {
+export function readdirSync(path: string, options: { withFileTypes: true }): Dirent[];
+export function readdirSync(path: string, options?: { withFileTypes?: false }): string[];
+export function readdirSync(path: string, options?: ReaddirOptions): string[] | Dirent[];
+export function readdirSync(path: string, options?: ReaddirOptions): string[] | Dirent[] {
   const flat = _fs.readdirSync(path);
   if (options !== undefined && options.withFileTypes === true) {
     const out: Dirent[] = [];
@@ -1290,14 +1296,20 @@ export function watch(
 // ======================== Async Promise APIs ========================
 
 /** @internal Backing async helper for {@link FsPromises.readFile}. */
-export async function _readFileAsync(
+export function _readFileAsync(
   path: string,
-  options?: string | EncodingOptions
-): Promise<any> {
-  const bytes = await _fs.readFileAsync(path);
-  const buf = new Buffer(bytes);
+  options?: string | EncodingOptions | null
+): Promise<string> | Promise<Buffer> {
   const enc = resolveEncoding(options);
-  return enc !== null ? buf.toString(enc) : buf;
+  return enc !== null ? _readTextAsync(path, enc) : _readBufferAsync(path);
+}
+
+async function _readBufferAsync(path: string): Promise<Buffer> {
+  return new Buffer(await _fs.readFileAsync(path));
+}
+
+async function _readTextAsync(path: string, enc: string): Promise<string> {
+  return new Buffer(await _fs.readFileAsync(path)).toString(enc);
 }
 
 /** @internal Backing async helper for {@link FsPromises.writeFile}. */
@@ -1373,15 +1385,26 @@ export async function _cpAsync(src: string, dest: string, options?: CpOptions): 
 }
 
 /** @internal Backing async helper for {@link FsPromises.readdir}. */
-export async function _readdirAsync(path: string, options?: ReaddirOptions): Promise<any> {
+export function _readdirAsync(
+  path: string,
+  options?: ReaddirOptions
+): Promise<string[]> | Promise<Dirent[]> {
+  return options !== undefined && options.withFileTypes === true
+    ? _readdirDirentsAsync(path)
+    : _readdirNamesAsync(path);
+}
+
+async function _readdirDirentsAsync(path: string): Promise<Dirent[]> {
   const flat = await _fs.readdirAsync(path);
-  if (options !== undefined && options.withFileTypes === true) {
-    const out: Dirent[] = [];
-    for (let i = 0; i + 1 < flat.length; i += 2) {
-      out.push(new Dirent(flat[i], Number(flat[i + 1])));
-    }
-    return out;
+  const out: Dirent[] = [];
+  for (let i = 0; i + 1 < flat.length; i += 2) {
+    out.push(new Dirent(flat[i], Number(flat[i + 1])));
   }
+  return out;
+}
+
+async function _readdirNamesAsync(path: string): Promise<string[]> {
+  const flat = await _fs.readdirAsync(path);
   const names: string[] = [];
   for (let i = 0; i + 1 < flat.length; i += 2) {
     names.push(flat[i]);
@@ -1469,7 +1492,10 @@ export class FsPromises {
    * const json = await fs.readFile("package.json", "utf8");
    * ```
    */
-  readFile(path: string, options?: string | EncodingOptions): Promise<any> {
+  readFile(path: string, options?: { encoding?: null } | null): Promise<Buffer>;
+  readFile(path: string, options: string | { encoding: string }): Promise<string>;
+  readFile(path: string, options?: string | EncodingOptions | null): Promise<string> | Promise<Buffer>;
+  readFile(path: string, options?: string | EncodingOptions | null): Promise<string> | Promise<Buffer> {
     return _readFileAsync(path, options);
   }
   /**
@@ -1593,7 +1619,10 @@ export class FsPromises {
    * const entries = await fs.readdir("src", { withFileTypes: true });
    * ```
    */
-  readdir(path: string, options?: ReaddirOptions): Promise<any> {
+  readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;
+  readdir(path: string, options?: { withFileTypes?: false }): Promise<string[]>;
+  readdir(path: string, options?: ReaddirOptions): Promise<string[]> | Promise<Dirent[]>;
+  readdir(path: string, options?: ReaddirOptions): Promise<string[]> | Promise<Dirent[]> {
     return _readdirAsync(path, options);
   }
   /**
@@ -1713,7 +1742,10 @@ class FsDefault {
   WriteStream = WriteStream;
   promises: FsPromises = promises;
 
-  readFileSync(path: string, options?: string | EncodingOptions): any {
+  readFileSync(path: string, options?: { encoding?: null } | null): Buffer;
+  readFileSync(path: string, options: string | { encoding: string }): string;
+  readFileSync(path: string, options?: string | EncodingOptions | null): string | Buffer;
+  readFileSync(path: string, options?: string | EncodingOptions | null): string | Buffer {
     return readFileSync(path, options);
   }
   readTextFileSync(path: string, encoding?: string): string {
@@ -1758,7 +1790,10 @@ class FsDefault {
   cpSync(src: string, dest: string, options?: CpOptions): void {
     cpSync(src, dest, options);
   }
-  readdirSync(path: string, options?: ReaddirOptions): any {
+  readdirSync(path: string, options: { withFileTypes: true }): Dirent[];
+  readdirSync(path: string, options?: { withFileTypes?: false }): string[];
+  readdirSync(path: string, options?: ReaddirOptions): string[] | Dirent[];
+  readdirSync(path: string, options?: ReaddirOptions): string[] | Dirent[] {
     return readdirSync(path, options);
   }
   realpathSync(path: string): string {

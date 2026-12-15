@@ -33,17 +33,17 @@ import {
 /** Weak references and ephemerons (`WeakRef`, `WeakMap`, `WeakSet`). */
 declare module "native:weak" {
   /** A weak reference cell to `target` (a `TypeError` for a primitive). */
-  export function newRef(target: any): any;
+  export function newRef(target: unknown): unknown;
   /** The target of a weak reference cell, `undefined` once collected. */
-  export function deref<T>(cell: any): T | undefined;
+  export function deref<T>(cell: unknown): T | undefined;
   /** An ephemeron: `value` is kept while `key` is alive. */
-  export function newEntry<V>(key: any, value: V | undefined): any;
+  export function newEntry<V>(key: unknown, value: V | undefined): unknown;
   /** The key of an ephemeron, `undefined` once collected. */
-  export function entryKey<K>(entry: any): K | undefined;
+  export function entryKey<K>(entry: unknown): K | undefined;
   /** The value of an ephemeron, `undefined` once its key is collected. */
-  export function entryValue<V>(entry: any): V | undefined;
+  export function entryValue<V>(entry: unknown): V | undefined;
   /** Replaces the value of an ephemeron. */
-  export function setEntryValue<V>(entry: any, value: V | undefined): void;
+  export function setEntryValue<V>(entry: unknown, value: V | undefined): void;
 }
 
 import {
@@ -612,7 +612,7 @@ class Set<T> {
  * ```
  */
 class WeakRef<T> {
-  private cell: any;
+  private cell: unknown;
 
   /**
    * Creates a weak reference targeting `target`.
@@ -674,7 +674,7 @@ class WeakRef<T> {
  * ```
  */
 class WeakMap<K, V> {
-  private eps: any[] = [];
+  private eps: unknown[] = [];
   private hashes: i32[] = [];
   private live: boolean[] = [];
   private count: i32 = 0;
@@ -747,7 +747,7 @@ class WeakMap<K, V> {
     const oldEps = this.eps;
     const oldHashes = this.hashes;
     const oldLive = this.live;
-    const eps: any[] = [];
+    const eps: unknown[] = [];
     const hashes: i32[] = [];
     const live: boolean[] = [];
     for (let i: i32 = 0; i < oldEps.length; i++) {

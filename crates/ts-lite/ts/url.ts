@@ -137,11 +137,8 @@ export class URLSearchParams {
         this._pairs.push([String(pair[0]), String(pair[1])]);
       }
     } else {
-      const rec: any = init;
-      const ks = Object.keys(rec);
-      for (let i = 0; i < ks.length; i++) {
-        const k = ks[i];
-        this._pairs.push([k, String(rec[k])]);
+      for (const k in init) {
+        this._pairs.push([k, init[k]!]);
       }
     }
   }

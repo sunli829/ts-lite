@@ -710,7 +710,12 @@ impl Heap {
                     }
                     _ => mix(a[0]),
                 },
-                I::JsonStringify | I::JsonParse | I::AnyKeys | I::AnyHas | I::Inspect => {
+                I::JsonStringify
+                | I::JsonParse
+                | I::AnyKeys
+                | I::AnyHas
+                | I::Inspect
+                | I::ReflectDeepEqual => {
                     return Err(RuntimeError::new(
                         crate::ErrorKind::InternalError,
                         "a program intrinsic reached the heap",
@@ -743,6 +748,9 @@ impl Heap {
                 I::EphemeronSetVal => {
                     self.ephemeron_set_val(a[0], a[1]);
                     0
+                }
+                I::ReflectGet | I::ReflectLength | I::ReflectCall | I::ReflectApply => {
+                    unreachable!("reflection is lowered by MIR")
                 }
                 I::DateNow => {
                     let ms = std::time::SystemTime::now()

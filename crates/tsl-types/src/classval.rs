@@ -113,7 +113,7 @@ impl Checker<'_> {
         if !is_abstract {
             methods.push(("#new".to_string(), params.clone(), ret));
         }
-        methods.push(("#hasInstance".to_string(), vec![Ty::Any], Ty::Bool));
+        methods.push(("#hasInstance".to_string(), vec![Ty::Unknown], Ty::Bool));
         let members = Members {
             fields: Vec::new(),
             methods,
@@ -193,7 +193,7 @@ impl Checker<'_> {
         if !is_abstract {
             methods.push(("#new".to_string(), ctor_params.clone(), class_ty));
         }
-        methods.push(("#hasInstance".to_string(), vec![Ty::Any], Ty::Bool));
+        methods.push(("#hasInstance".to_string(), vec![Ty::Unknown], Ty::Bool));
 
         let mut statics: Vec<(String, StaticMember)> = self.classes[class]
             .statics
@@ -465,7 +465,7 @@ impl Checker<'_> {
             ExprKind::InstanceOf {
                 expr: Box::new(mk(
                     ExprKind::Load(Place::Local(LocalId(1))),
-                    Ty::Any,
+                    Ty::Unknown,
                     Span::default(),
                 )),
                 class: hir::ClassId(class as u32),
@@ -478,7 +478,7 @@ impl Checker<'_> {
             &mut methods,
             &mut vtable,
             "#hasInstance".to_string(),
-            vec![Ty::Any],
+            vec![Ty::Unknown],
             Ty::Bool,
             vec![hir::Stmt::Return(Some(inst_expr))],
         );
@@ -861,7 +861,7 @@ impl Checker<'_> {
             return error_expr(span);
         };
         let iface = self.iface_id(rhs.ty);
-        let lhs_any = self.coerce(lhs, Ty::Any);
+        let lhs_any = self.coerce(lhs, Ty::Unknown);
         mk(
             ExprKind::CallIface {
                 iface,

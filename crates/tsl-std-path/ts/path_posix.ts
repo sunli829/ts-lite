@@ -172,7 +172,7 @@ export function parse(p: string): ParsedPath {
  * // "/home/user/notes.md"
  * ```
  */
-export function format(obj: FormatInputPathObject | ParsedPath): string {
+export function format(obj: FormatInputPathObject): string {
   return posix.format(obj);
 }
 /**

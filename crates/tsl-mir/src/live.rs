@@ -91,15 +91,11 @@ impl Inst {
             | CheckedCast { dst, .. }
             | JsonParse { dst, .. }
             | DynGet { dst, .. }
-            | DynObject { dst, .. }
             | DictNew { dst, .. }
             | DictGet { dst, .. }
             | DictDelete { dst, .. }
             | DictHas { dst, .. }
             | DictKeys { dst, .. }
-            | ToError { dst, .. }
-            | DynDelete { dst, .. }
-            | DynAdd { dst, .. }
             | DynCall { dst, .. }
             | DynIndex { dst, .. } => Some(*dst),
             Call { dst, .. }
@@ -116,9 +112,7 @@ impl Inst {
             | BoxSet { .. }
             | CaptureSet { .. }
             | CheckNonNull { .. }
-            | DictSet { .. }
-            | DynSet { .. }
-            | DynSetIndex { .. } => None,
+            | DictSet { .. } => None,
         }
     }
 
@@ -161,15 +155,11 @@ impl Inst {
             | CheckedCast { dst, .. }
             | JsonParse { dst, .. }
             | DynGet { dst, .. }
-            | DynObject { dst, .. }
             | DictNew { dst, .. }
             | DictGet { dst, .. }
             | DictDelete { dst, .. }
             | DictHas { dst, .. }
             | DictKeys { dst, .. }
-            | ToError { dst, .. }
-            | DynDelete { dst, .. }
-            | DynAdd { dst, .. }
             | DynCall { dst, .. }
             | DynIndex { dst, .. } => Some(dst),
             Call { dst, .. }
@@ -186,9 +176,7 @@ impl Inst {
             | BoxSet { .. }
             | CaptureSet { .. }
             | CheckNonNull { .. }
-            | DictSet { .. }
-            | DynSet { .. }
-            | DynSetIndex { .. } => None,
+            | DictSet { .. } => None,
         }
     }
 
@@ -213,12 +201,8 @@ impl Inst {
             | TypeOf { src, .. }
             | CheckNonNull { src }
             | CheckedCast { src, .. }
-            | JsonParse { src, .. }
-            | ToError { src, .. } => f(*src),
-            Binary { lhs, rhs, .. }
-            | Compare { lhs, rhs, .. }
-            | ValueEq { lhs, rhs, .. }
-            | DynAdd { lhs, rhs, .. } => {
+            | JsonParse { src, .. } => f(*src),
+            Binary { lhs, rhs, .. } | Compare { lhs, rhs, .. } | ValueEq { lhs, rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
             }
@@ -230,7 +214,6 @@ impl Inst {
             | CallIface { args: vs, .. }
             | NewClosure { captures: vs, .. }
             | CallClosure { args: vs, .. }
-            | DynObject { values: vs, .. }
             | DictNew { values: vs, .. } => vs.iter().for_each(|v| f(*v)),
             StrLen { string, .. } => f(*string),
             StrIndex { string, index, .. }
@@ -262,11 +245,8 @@ impl Inst {
             FieldGet { object, .. }
             | InstanceOf { object, .. }
             | IfaceGet { object, .. }
-            | DynGet { object, .. }
-            | DynDelete { object, .. } => f(*object),
-            FieldSet { object, value, .. }
-            | IfaceSet { object, value, .. }
-            | DynSet { object, value, .. } => {
+            | DynGet { object, .. } => f(*object),
+            FieldSet { object, value, .. } | IfaceSet { object, value, .. } => {
                 f(*object);
                 f(*value);
             }
@@ -300,15 +280,6 @@ impl Inst {
                 f(*object);
                 f(*index);
             }
-            DynSetIndex {
-                object,
-                index,
-                value,
-            } => {
-                f(*object);
-                f(*index);
-                f(*value);
-            }
         }
     }
 
@@ -333,12 +304,8 @@ impl Inst {
             | TypeOf { src, .. }
             | CheckNonNull { src }
             | CheckedCast { src, .. }
-            | JsonParse { src, .. }
-            | ToError { src, .. } => f(src),
-            Binary { lhs, rhs, .. }
-            | Compare { lhs, rhs, .. }
-            | ValueEq { lhs, rhs, .. }
-            | DynAdd { lhs, rhs, .. } => {
+            | JsonParse { src, .. } => f(src),
+            Binary { lhs, rhs, .. } | Compare { lhs, rhs, .. } | ValueEq { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);
             }
@@ -350,7 +317,6 @@ impl Inst {
             | CallIface { args: vs, .. }
             | NewClosure { captures: vs, .. }
             | CallClosure { args: vs, .. }
-            | DynObject { values: vs, .. }
             | DictNew { values: vs, .. } => vs.iter_mut().for_each(&mut f),
             StrLen { string, .. } => f(string),
             StrIndex { string, index, .. }
@@ -382,11 +348,8 @@ impl Inst {
             FieldGet { object, .. }
             | InstanceOf { object, .. }
             | IfaceGet { object, .. }
-            | DynGet { object, .. }
-            | DynDelete { object, .. } => f(object),
-            FieldSet { object, value, .. }
-            | IfaceSet { object, value, .. }
-            | DynSet { object, value, .. } => {
+            | DynGet { object, .. } => f(object),
+            FieldSet { object, value, .. } | IfaceSet { object, value, .. } => {
                 f(object);
                 f(value);
             }
@@ -419,15 +382,6 @@ impl Inst {
             DynIndex { object, index, .. } => {
                 f(object);
                 f(index);
-            }
-            DynSetIndex {
-                object,
-                index,
-                value,
-            } => {
-                f(object);
-                f(index);
-                f(value);
             }
         }
     }

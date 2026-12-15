@@ -32,8 +32,8 @@
 | 声明 | 在声明之前使用 `var` 变量（提升）；把枚举本身当作值（数字枚举的反向映射 `E[n]` 除外，任意整数值均支持）；命名空间内的 `import`；非相对路径（包名）的 TS 导入（标准库与已注册扩展虚拟模块除外） |
 | 函数 | 数组（非元组）展开到非剩余参数（TS 同样报错）；不带参数调用 `Number()` / `Boolean()` / `String()`（TS 中分别得到 `0` / `false` / `""`） |
 | 类 | 与其他成员混合的索引签名（只含 `[k: string]: T` / `[k: number]: T` 的接口即字典 `Record<K, T>`）；把泛型方法当作值 |
-| 类型 | `any` 转为函数类型，经 `any` 给类实例新增属性、对非 `any` 对象使用 `delete`、对字符串下标、写引用元素的数组；把未实例化的泛型类模板或捕获外层变量的局部类当作值（泛型类实例化表达式 `Box<number>` 与 `typeof Box<number>`、默认类型参数类值均已支持）；映射类型的非字面量键 |
-| 表达式 | 解构 `any` 的剩余属性、计算属性名的模式（字典的剩余解构与展开已支持）；展开 `any` 到对象字面量；对 `any` 的 `for...in`（数组与字典已支持）；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in` |
+| 类型 | 把未实例化的泛型类模板或捕获外层变量的局部类当作值（泛型类实例化表达式 `Box<number>` 与 `typeof Box<number>`、默认类型参数类值均已支持）；映射类型的非字面量键 |
+| 表达式 | 计算属性名的模式（字典的剩余解构与展开已支持）；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in` |
 | 其他 | `symbol` 动态作为普通静态对象的运行时属性键（编译期 `const sym = Symbol(...)` 键与 `Symbol.iterator` / `asyncIterator` / `dispose` / `asyncDispose` / `toStringTag` 知名符号已支持）；标准库按裸模块名（`path`、`fs`、`crypto` 等）提供，底层私有 `native:*` 模块仅限所属扩展内部引入（外部引入报 `TSL2022`） |
 
 ## 3. 运行时语义差异 ⚠️
@@ -108,7 +108,7 @@
 
 `Map` / `Set` / `WeakRef` / `WeakMap` / `WeakSet`（标准库 S4 + GC 弱引用）：`Map`、`Set`、`WeakRef`、`WeakMap`、`WeakSet` 均是前导库中的类，用户代码不能再声明同名的类；`Map` / `Set` 构造函数接受数组及任意可迭代对象（`Set`、`Map`、`Generator`、`string`、自定义 `[Symbol.iterator]()` 等）；迭代期间删除或添加元素的行为与 JS 相同（按条目顺序继续），但遍历中的扩容重建会使正在进行的迭代按新顺序继续。`WeakRef<T>` / `WeakMap<K, V>` / `WeakSet<T>` 由 GC 原生支持（含 ephemeron 不动点追踪，键与值互引不泄露），目标/键仅接受堆引用对象（传入原始类型或 `null`/`undefined` 抛 `TypeError`）。
 
-`JSON` / `Object`（标准库 S5）：`JSON.stringify` 支持 `replacer`（回调 `(key, value) => any` 或 `string[]` 白名单）、`space` 缩进以及对象的 `toJSON(key?)` 方法（含 `Date`、`URL`、`Buffer` 与用户类/对象字面量）；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 支持 `reviver` 回调（带 `reviver` 时返回 `any`），不带 `reviver` 时可按期望类型或类型参数 `JSON.parse<T>(text)` 直接强类型解析；`Object.values` / `entries` 支持字典与静态已知的对象（C6a 起；结果的元素是属性类型的联合）。`Object.assign`：目标是对象字面量时结果类型为合并后的对象类型（等价于展开）；目标是其他值时结果类型是目标自己的类型（TypeScript 为交叉类型 `T & U`），源的属性必须是目标已声明的属性（静态已知的源在编译期检查，`any` / 字典源在运行时检查，给类实例新增属性抛 `TypeError`）。`Object.freeze` / `seal` / `preventExtensions`（C6a 起）原样返回参数，并不冻结（之后仍可修改）；`Object.create` 等其余函数尚未实现。经 `any` 用字符串下标读写属性（`obj["name"]`、`obj[key] = v`）与 `obj.name` 相同，并支持通过 `any` 读取字典属性。
+`JSON` / `Object`（标准库 S5）：`JSON.stringify` 支持 `replacer`（回调 `(key, value) => unknown` 或 `string[]` 白名单）、`space` 缩进以及对象的 `toJSON(key?)` 方法（含 `Date`、`URL`、`Buffer` 与用户类/对象字面量）；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 不支持 `reviver`，按期望类型或类型参数 `JSON.parse<T>(text)` 直接强类型解析；`Object.values` / `entries` 支持字典与静态已知的对象（C6a 起；结果的元素是属性类型的联合）。`Object.assign`：目标是对象字面量时结果类型为合并后的对象类型（等价于展开）；目标是其他值时结果类型是目标自己的类型（TypeScript 为交叉类型 `T & U`），源的属性必须是目标已声明的属性（静态已知的源在编译期检查，`any` / 字典源在运行时检查，给类实例新增属性抛 `TypeError`）。`Object.freeze` / `seal` / `preventExtensions`（C6a 起）原样返回参数，并不冻结（之后仍可修改）；`Object.create` 等其余函数尚未实现。经 `any` 用字符串下标读写属性（`obj["name"]`、`obj[key] = v`）与 `obj.name` 相同，并支持通过 `any` 读取字典属性。
 
 `Promise` 组合子与 `Date`（标准库 S6）：`Promise.all` / `race` / `any` / `allSettled` 的签名与 TypeScript 相同（`T extends readonly unknown[] | []`，数组字面量推断为元组，普通值按已兑现处理），`all` 的结果为 `{ -readonly [P in keyof T]: Awaited<T[P]> }`，`race` / `any` 为 `Awaited<T[number]>`；`allSettled` 暂时得到数组 `PromiseSettledResult<Awaited<T[number]>>[]`（元组输入的各位结果为元素类型的联合，而非逐位的元组，待值层面的映射表达式，见 design.md 11.14）。`allSettled` 的结果是标准可辨识联合 `PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult`（支持按 `r.status === "fulfilled"` 收窄）。`Date` 没有时区：本地时间即 UTC（`getHours() === getUTCHours()`，`getTimezoneOffset()` 为 0，`toString()` 总是 `GMT+0000 (Coordinated Universal Time)`）；`Date.parse` 只认 ISO 格式，且不带时区的日期时间按 UTC 解释；不能对 `Date` 做算术或比较（`d2 - d1`），要用 `getTime()`；`Date(...)` 不带 `new` 的调用、`toLocale*String` 均不支持（`JSON.stringify(date)` 已自动调用 `toJSON()`）。
 
@@ -185,13 +185,10 @@
 | 对象类型 `{ 0: A; 1: B }` | 与元组不同的普通对象类型 | 元组即以 `0..n-1` 为字段的对象类型，二者是同一类型（诊断中显示为 `[A, B]`） |
 | 闭包的默认参数（`(x, y = 2) => ...`） | — | 行为相同；数值等值类型的默认参数在调用者一侧的类型是 `T \| undefined`，传入时装箱 |
 
-### 3.6a `any`
+### 3.6a `any`、`unknown` 与其他
 
 | 场景 | TS / JS 的行为 | ts-lite 的行为 |
 |------|----------------|----------------|
-| `any` 赋给静态类型的变量 | 不检查，错误留到之后 | 运行时检查，类型不符立即抛 `TypeError`（数值之间按显式转换函数的语义转换） |
-| 对象字面量的表示 | 都是普通对象 | 写在 `any` 位置上的是动态对象（可增删属性），赋给静态类型的是固定布局的结构体（不能增加属性） |
-| `any` 上调用函数值属性 `o.f()` | `this` 为 `o` | 不绑定 `this` |
 | `globalThis`（C6a 起） | 全局对象 | 只能读：`globalThis.x` 即模块中可见的同名全局名字（含 `let` / `const` 与 prelude 的函数、类，TS 中它们不是 `globalThis` 的属性），被局部变量遮蔽时报错；不能赋值或增加属性；`typeof globalThis` 为 `"object"` |
 | 对象字面量方法中的 `this` | 调用时的接收者 | 方法所在的对象（C5b 起）：方法取出后单独调用或赋给别的对象，`this` 仍是原对象 |
 | 对象字面量中的 getter / setter | 对象自身的访问器属性 | 读写照常调用（支持赋给接口 / 对象类型），但它们不出现在 `Object.keys`、`for...in`、`JSON.stringify` 与 `console.log` 中 |
@@ -200,12 +197,18 @@
 | 读字典 `d[k]`（`Record<K, T>`） | 类型为 `T`（缺失时运行时为 `undefined`） | 类型为 `T \| undefined`（相当于开启 `noUncheckedIndexedAccess`）；需要 `?? 默认值` 或先检查 |
 | 字典的键类型 | `string`、`number`、`symbol` | `string`、`number`（含 `i32` 等整数与 `string \| number`，运行时统一转为字符串键） |
 | `in` 运算符 | 任何对象 | 只用于字典 |
+| `any` 类型 | 关闭类型检查 | 不支持（TSL1011，design.md 11.14）：写具体类型，或写 `unknown` 再收窄 |
+| `unknown` 的值 | 可以 `as` 成任何类型，或收窄后使用 | 只能经 `typeof`、`instanceof`、`=== null` / `=== undefined` 等收窄后使用（`===` / `!==` 可直接与其他值比较）；不收窄而读取属性、长度，调用方法与函数，比较或打印，用公开模块 `reflect`（`getField`、`lengthOf`、`fieldNames`、`hasField`、`callMethod0`…`callMethod4`、`call0`…`call6`、`deepEqual`、`inspect`），方法名可以是任意字符串，在运行时查找 |
+| `path.format(parsed)` 传入 `ParsedPath` | 允许 | 参数类型只是 `FormatInputPathObject`：接口联合上类型不同的公共字段不能读，`ParsedPath` 的字段类型又与之不同；写 `path.format({ ...parsed })` |
+| `fs.readFileSync` / `readdirSync` / `promises.readFile` / `readdir`、`child_process.execSync` / `execFileSync`、`dns.resolve` 的结果 | 按重载得到 `string` / `Buffer` 等 | 相同（按选项与记录类型的重载）；选项不是字面量、类型只知道是 `EncodingOptions` 等时得到 `string \| Buffer`（异步版本为 `Promise<string> \| Promise<Buffer>`） |
+| 经 `reflect` 的 `call*` / `callMethod*` 调用函数 | — | 实参按被调函数的参数类型在运行时转换；参数是对象类型、接口或字典时不能经反射调用（`TypeError`），这类监听器的参数写 `unknown` 并用 `getField` 读取 |
+| `Object.assign` 的来源是字典或 `unknown`、目标是对象 | 复制属性 | 编译错误（需要动态对象，design.md 11.14）；来源是静态对象或字典到字典仍然支持 |
 | `x as T` | 只在编译期起作用，运行时不检查 | 静态转换不成立时在运行时检查，类型不符抛 `TypeError`；数值类型之间不能用 `as`（用 `i32(x)` 等） |
-| 抛出非 `Error` 的值 | 原样抛出，`catch` 得到原值 | 包装为 `Error`，`message` 为该值的字符串形式 |
-| `const u: U = JSON.parse(s)`（期望类型为 `U`） | 返回 `any`，不检查 | C7a 起 `JSON.parse` 是前导库中的泛型 `parse<T = any>(text): T`，`T` 由期望类型推断（通用的泛型推断规则），按 `U` 直接解析并检查，不符抛 `TypeError`；没有期望类型时为 `any`，与 TS 相同 |
+| 抛出非 `Error` 的值 | 原样抛出，`catch` 得到原值 | 编译错误：只能抛出 `Error` 及其子类的实例（design.md 11.14） |
+| `const u: U = JSON.parse(s)`（期望类型为 `U`） | 返回 `any`，不检查 | `JSON.parse` 是前导库中的泛型 `parse<T>(text): T`，`T` 由期望类型推断（通用的泛型推断规则），按 `U` 直接解析并检查，不符抛 `TypeError`；推断不出 `T` 时是编译错误（TSL2012），需写出类型实参。`T` 为 `unknown` 时得到的值只能经 `reflect` 模块读取 |
+| `JSON.parse` 的 `reviver` 参数 | 支持 | 不支持（design.md 11.14） |
 | `JSON.parse<T>(s)` | 没有类型参数（返回 `any`） | 见 4.4 |
 | 重载函数的调用结果 | 类型为所选签名的返回类型，运行时不检查 | 实现的返回值按所选签名的返回类型在运行时检查，不符抛 `TypeError` |
-| `any` 转为数组类型 | 不检查 | 检查数组元素：原始元素的种类必须一致（例如 `i32[]` 不能当作 `number[]`），引用元素逐个检查 |
 
 ### 3.7 异常
 
@@ -233,7 +236,7 @@
 | `**` 用于整数类型 | — | 报错（先转成 `number`） |
 | 没有写入的空数组（`const a = [];` 之后没有 `push` 等） | 只在读取它的值时报错（`a.length` 可以） | 总是报错，需写出类型 |
 | 给带默认值的参数显式传 `undefined` | 使用默认值 | 编译错误（参数类型不含 `undefined`），省略该实参即可 |
-| `any` / `unknown` 转为接口或对象类型（C7a 起；含 `U[]`、`U \| null`、元组等含有它们的类型，赋值、传参、`as` 都算） | 允许（`any` 不检查，`unknown` 用 `as`） | 编译错误：动态对象没有固定布局，不复制就无法成为结构体。JSON 用 `JSON.parse<U>(s)` 或写在期望 `U` 的位置；类实例用 `instanceof` 收窄后使用 |
+| `unknown` 转为接口或对象类型（C7a 起；含 `U[]`、`U \| null`、元组等含有它们的类型，赋值、传参、`as` 都算） | 允许（用 `as`） | 编译错误：装箱的值没有固定布局，不复制就无法成为结构体。JSON 用 `JSON.parse<U>(s)` 或写在期望 `U` 的位置；类实例用 `instanceof` 收窄后使用 |
 | 推断不出的类型参数（既不能从实参、也不能从期望类型推断，且没有默认值） | 取约束或 `unknown` | 编译错误，需写出类型实参（单态化需要具体类型） |
 | 把元组当作数组（C7a 起：赋给 `T[]`、传给数组参数，或调用 `push` / `pop` / `shift` / `unshift` / `splice` / `sort` / `reverse` / `fill` / `copyWithin`） | 允许（元组就是数组） | 编译错误：元组是定长结构体；用 `[...t]` 显式复制成数组。不修改元组的方法（`map`、`filter`、`join`、`includes`、`slice`、`reduce` 等）可以直接调用，结果与 JS 相同 |
 
@@ -254,19 +257,19 @@
 - 演变数组（`const a = [];` 之后 `a.push(x)`）：元素类型是整个块中所有写入的类型的公共类型，在写入之前的读取也是这个类型（TS 在每一处取此前写入的类型）；只识别同一块（含嵌套的块）中对该变量的 `push`、`unshift`、`a[i] = x` 与整体赋值，闭包中的写入不算。没有类型也没有初值的 `let x;` 同理：类型是同一块中所有赋给它的值的公共类型，赋值之前读取是编译错误（TS 中为 `undefined`）。
 - 进入循环时，循环中被赋值的路径一律视为未收窄（TS 用更精确的控制流分析）。
 - 循环体内有 `break` 时，不应用“循环条件为假”的收窄。
-- 识别与 `null` / `undefined` 的比较（`===` / `!==` / `==` / `!=`）、`typeof x === "..."`、`instanceof`、`"prop" in x`、自定义类型谓词（`x is T` / `this is T`）、断言函数（`asserts x is T` / `asserts cond`）、可辨识联合的判别字段（`x.kind === "a"`、`switch (x.kind)`）、真值判断及其 `!`、`&&`、`||` 组合；可辨识联合的 `switch` 覆盖所有成员且没有 `default` 时，`switch` 之后不可到达，并在那里抛 `TypeError`（值来自 `any` 等处、不属于任何成员时会到达；TS 直接执行之后的代码）。
+- 识别与 `null` / `undefined` 的比较（`===` / `!==` / `==` / `!=`）、`typeof x === "..."`、`instanceof`、`"prop" in x`、自定义类型谓词（`x is T` / `this is T`）、断言函数（`asserts x is T` / `asserts cond`）、可辨识联合的判别字段（`x.kind === "a"`、`switch (x.kind)`）、真值判断及其 `!`、`&&`、`||` 组合；可辨识联合的 `switch` 覆盖所有成员且没有 `default` 时，`switch` 之后不可到达，并在那里抛 `TypeError`（值不属于任何成员时会到达；TS 直接执行之后的代码）。
 
 ### 4.4 TS 中没有的扩展 ➕
 
 - 内建类型 `i32`、`i64`、`u8`、`f32`、`f64`（`number` 即 `f64`），以及转换函数 `i32(x)`、`i64(x)`、`u8(x)`、`f32(x)`、`f64(x)`。
 - 整数字面量按上下文定型（`let i: i32 = 0`、传给 `i64` 参数的 `1`）。
-- `JSON.parse<T>(s)`：按类型 `T` 直接解析成结构体（数值、布尔、字符串、数组、无方法的对象类型与接口、它们与 `null` / `undefined` 的联合、`any`，可以递归）；类型不符抛 `TypeError: JSON.parse: expected ..., got ... at $.path`，缺少必需属性也抛 `TypeError`，未知属性忽略。不写类型参数时由期望类型推断（`const u: U = JSON.parse(s)`），没有期望类型时与 TS 相同，返回 `any`。
+- `JSON.parse<T>(s)`：按类型 `T` 直接解析成结构体（数值、布尔、字符串、数组、无方法的对象类型与接口、它们与 `null` / `undefined` 的联合、`unknown`（只能经 `reflect` 读取），可以递归）；类型不符抛 `TypeError: JSON.parse: expected ..., got ... at $.path`，缺少必需属性也抛 `TypeError`，未知属性忽略。不写类型参数时由期望类型推断（`const u: U = JSON.parse(s)`），推断不出时是编译错误。
 - 每个模块自动包含 prelude 中的 `Error`、`TypeError`、`RangeError`、`SyntaxError`、`ReferenceError`、`EvalError`、`URIError`（可以用同名声明遮蔽，见 3.5）。
 
 ## 5. 工具与环境
 
 - 不使用 tsc 与 Node.js；类型检查、诊断由 ts-lite 自己完成，错误码为 `TSLxxxx`（不是 tsc 的 `TSxxxx`）。
 - 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），有 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 与 `globalThis`（C6a 起），没有其他宿主全局 API；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行另提供 `print(s: string)`）。
-- 动态用法（`any` 的属性访问、调用、运算与转换，动态对象，运行时检查的 `as`）会报性能警告 `TSL-P2xxx`，字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。`--deny-dynamic` / `VmConfig::deny_dynamic` 下 P2 是错误，合法的 TS 代码会因此被拒绝（`design.md` 1.2.4）。
+- 第一版不提供动态特性（`any`、动态对象、`bind` / `call` / `apply` 等，design.md 11.14），反射用 `reflect` 模块。运行时检查的 `as` 会报性能警告 `TSL-P2005`，字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。
 - 在 VS Code 中编辑时需关闭内置的 TypeScript 检查，否则 `i32` 等扩展类型会被报为错误（`design.md` 1.4）。
-- 标准库（内置核心模块 + 可选 `tsl-std-*` crate）优先采用强类型接口与显式方法重载而非 `any` 动态返回：例如 `crypto` 的 `Hash.digest()` / `Hmac.digest()` / `Sign.sign()` / `ECDH.*` 已通过类方法重载区分无编码（`Buffer`）与带编码（`string`）返回，`generateKeyPairSync`/`generateKeyPair` 固定返回 `{ publicKey: KeyObject; privateKey: KeyObject }`（导出 PEM 使用 `generateKeyPairPemSync` 或 `KeyObject.exportPem`/`exportDer`），`Cipheriv`/`Decipheriv` 的 `update`/`final` 固定返回 `Buffer`；`dns/promises` 的 `lookup` 固定返回 `Promise<LookupAddress>`（查询全部地址用 `lookupAll`），`resolveMx`/`Srv`/`Soa`/`Caa` 返回具名记录接口；`http` 的 `ServerResponse.writeHead` 通过方法重载支持 `(status, headers?)` 与 `(status, statusMessage, headers?)`；`stream/web` 的 `UnderlyingSink` 用 `write`/`writeAsync` 区分同步与异步回调（联合不允许包含 `void`）。
+- 标准库（内置核心模块 + 可选 `tsl-std-*` crate）采用强类型接口与显式方法重载（没有 `any`）：例如 `crypto` 的 `Hash.digest()` / `Hmac.digest()` / `Sign.sign()` / `ECDH.*` 已通过类方法重载区分无编码（`Buffer`）与带编码（`string`）返回，`generateKeyPairSync`/`generateKeyPair` 固定返回 `{ publicKey: KeyObject; privateKey: KeyObject }`（导出 PEM 使用 `generateKeyPairPemSync` 或 `KeyObject.exportPem`/`exportDer`），`Cipheriv`/`Decipheriv` 的 `update`/`final` 固定返回 `Buffer`；`dns/promises` 的 `lookup` 固定返回 `Promise<LookupAddress>`（查询全部地址用 `lookupAll`），`resolveMx`/`Srv`/`Soa`/`Caa` 返回具名记录接口；`http` 的 `ServerResponse.writeHead` 通过方法重载支持 `(status, headers?)` 与 `(status, statusMessage, headers?)`；`stream/web` 的 `UnderlyingSink` 用 `write`/`writeAsync` 区分同步与异步回调（联合不允许包含 `void`）。

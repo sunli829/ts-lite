@@ -2,8 +2,7 @@
  * Built-in {@link JSON} utility for parsing and serializing JSON text.
  *
  * `JSON.parse<T>` parses directly into `T` (inferred from the expected context
- * type when omitted, or `any` otherwise), and also supports an optional
- * `reviver` callback to transform parsed values bottom-up. `JSON.stringify`
+ * type when omitted; the type must be known). `JSON.stringify`
  * supports custom `toJSON(key)` methods, replacer functions or property
  * allow-lists, and indentation formatting.
  *
@@ -23,134 +22,156 @@
  * @module
  */
 
-function __jsonRevive(key: string, val: any, reviver: (k: string, v: any) => any): any {
-  if (val !== null && typeof val === "object") {
-    const raw: any = val;
-    if (Array.isArray(val)) {
-      const out: any[] = [];
-      const n: i32 = raw.length as i32;
-      for (let i: i32 = 0; i < n; i++) {
-        out.push(__jsonRevive("" + i, raw[i], reviver));
-      }
-      return reviver(key, out);
-    }
-    const out: any = __jsonParse<any>("{}");
-    for (const k of Object.keys(raw)) {
-      const next = __jsonRevive(k, raw[k], reviver);
-      if (next !== undefined) {
-        out[k] = next;
-      }
-    }
-    return reviver(key, out);
-  }
-  return reviver(key, val);
+import {
+  getField as __reflectGet,
+  lengthOf as __reflectLength,
+  callMethod1 as __reflectCall1,
+  fieldNames as __reflectKeys,
+  hasField as __reflectHas,
+} from "reflect";
+
+/** The length of an array seen as `unknown`. */
+function __jsonLength(a: unknown): number {
+  const n = __reflectLength(a);
+  return typeof n === "number" ? n : 0;
 }
 
-function __jsonCallToJson(key: string, val: any): any {
-  if (val !== null && typeof val === "object" && !Array.isArray(val) && "toJSON" in val) {
-    const prop = val.toJSON;
-    if (prop === undefined || typeof prop === "function") {
-      return val.toJSON(key);
-    }
+/** Whether `val` is an object (not an array) with a `toJSON` method. */
+function __jsonHasToJson(val: unknown): boolean {
+  if (val === null || typeof val !== "object" || Array.isArray(val)) {
+    return false;
+  }
+  return __reflectHas(val, "toJSON");
+}
+
+/** `val.toJSON(key)` when `val` has such a method, else `val`. */
+function __jsonCallToJson(key: string, val: unknown): unknown {
+  if (__jsonHasToJson(val)) {
+    return __reflectCall1(val, "toJSON", key);
   }
   return val;
 }
 
-/**
- * Copy-on-write walk that invokes `toJSON(key)` methods anywhere in the tree.
- * Returns the original `val` untouched when no `toJSON` is encountered so that
- * tuples, classes, and RegExp preserve their native serialization.
- */
-function __jsonResolveToJson(key: string, val: any, stack: any[]): any {
-  const cur: any = __jsonCallToJson(key, val);
-  if (cur === null || typeof cur !== "object") {
-    return cur;
-  }
+function __jsonCheckCycle(cur: unknown, stack: unknown[]): void {
   for (const s of stack) {
     if (s === cur) {
       throw new TypeError("Converting circular structure to JSON");
     }
   }
-  stack.push(cur);
-  const raw: any = cur;
-  if (Array.isArray(cur)) {
-    const n: i32 = raw.length as i32;
-    let changed = false;
-    const out: any[] = [];
-    for (let i: i32 = 0; i < n; i++) {
-      const orig = raw[i];
-      const next = __jsonResolveToJson("" + i, orig, stack);
-      if (next !== orig) {
-        changed = true;
-      }
-      out.push(next);
-    }
-    stack.pop();
-    if (changed) {
-      return out;
-    }
-    return raw;
-  }
-  const keys = Object.keys(raw);
-  let changed = false;
-  const vals: any[] = [];
-  for (const k of keys) {
-    const orig = raw[k];
-    const next = __jsonResolveToJson(k, orig, stack);
-    if (next !== orig) {
-      changed = true;
-    }
-    vals.push(next);
-  }
-  stack.pop();
-  if (!changed) {
-    return raw;
-  }
-  const out: any = __jsonParse<any>("{}");
-  for (let i: i32 = 0; i < keys.length; i++) {
-    out[keys[i]] = vals[i];
-  }
-  return out;
 }
 
 /**
- * Top-down walk applying `toJSON(key)` and a replacer callback `(key, value) => any`.
+ * Whether some value in the tree has a `toJSON` method (then the slow
+ * writer runs; otherwise the native serializer does everything).
  */
-function __jsonApplyReplacer(
+function __jsonNeedsWriter(val: unknown, stack: unknown[]): boolean {
+  if (val === null || typeof val !== "object") {
+    return false;
+  }
+  if (__jsonHasToJson(val)) {
+    return true;
+  }
+  __jsonCheckCycle(val, stack);
+  stack.push(val);
+  let found = false;
+  if (Array.isArray(val)) {
+    const n = __jsonLength(val);
+    for (let i = 0; i < n && !found; i++) {
+      found = __jsonNeedsWriter(__reflectGet(val, i), stack);
+    }
+  } else {
+    for (const k of __reflectKeys(val)) {
+      if (__jsonNeedsWriter(__reflectGet(val, k), stack)) {
+        found = true;
+        break;
+      }
+    }
+  }
+  stack.pop();
+  return found;
+}
+
+/**
+ * Serializes `val` (the property `key` of its holder) as JSON text, applying
+ * `toJSON(key)` methods and the replacer (ECMAScript `SerializeJSONProperty`);
+ * `undefined` when the value is not serializable (functions, `undefined`).
+ */
+function __jsonWrite(
   key: string,
-  val: any,
-  replacer: (k: string, v: any) => any,
-  stack: any[],
-): any {
-  const cur: any = replacer(key, __jsonCallToJson(key, val));
-  if (cur === null || typeof cur !== "object") {
-    return cur;
+  val: unknown,
+  replacer: ((key: string, value: unknown) => unknown) | null,
+  allow: string[] | null,
+  gap: string,
+  indent: string,
+  stack: unknown[],
+): string | undefined {
+  let cur = __jsonCallToJson(key, val);
+  if (replacer !== null) {
+    cur = replacer(key, cur);
   }
-  for (const s of stack) {
-    if (s === cur) {
-      throw new TypeError("Converting circular structure to JSON");
-    }
+  if (cur === null) {
+    return "null";
   }
+  if (typeof cur === "boolean" || typeof cur === "number" || typeof cur === "string") {
+    return __jsonStringify(cur, undefined, null);
+  }
+  if (typeof cur === "bigint") {
+    throw new TypeError("Do not know how to serialize a BigInt");
+  }
+  if (typeof cur !== "object") {
+    return undefined;
+  }
+  __jsonCheckCycle(cur, stack);
   stack.push(cur);
-  const raw: any = cur;
+  const inner = indent + gap;
+  const parts: string[] = [];
+  let out: string;
   if (Array.isArray(cur)) {
-    const n: i32 = raw.length as i32;
-    const out: any[] = [];
-    for (let i: i32 = 0; i < n; i++) {
-      out.push(__jsonApplyReplacer("" + i, raw[i], replacer, stack));
+    const n = __jsonLength(cur);
+    for (let i = 0; i < n; i++) {
+      const v = __jsonWrite("" + i, __reflectGet(cur, i), replacer, allow, gap, inner, stack);
+      parts.push(v === undefined ? "null" : v);
     }
-    stack.pop();
-    return out;
-  }
-  const out: any = __jsonParse<any>("{}");
-  for (const k of Object.keys(raw)) {
-    const next = __jsonApplyReplacer(k, raw[k], replacer, stack);
-    if (next !== undefined) {
-      out[k] = next;
+    if (parts.length === 0) {
+      out = "[]";
+    } else if (gap === "") {
+      out = "[" + parts.join(",") + "]";
+    } else {
+      out = "[\n" + inner + parts.join(",\n" + inner) + "\n" + indent + "]";
+    }
+  } else {
+    const names = allow !== null ? allow : __reflectKeys(cur);
+    for (const k of names) {
+      if (allow !== null && !__reflectHas(cur, k)) {
+        continue;
+      }
+      const v = __jsonWrite(k, __reflectGet(cur, k), replacer, allow, gap, inner, stack);
+      if (v !== undefined) {
+        parts.push(__jsonStringify(k, undefined, null) + (gap === "" ? ":" : ": ") + v);
+      }
+    }
+    if (parts.length === 0) {
+      out = "{}";
+    } else if (gap === "") {
+      out = "{" + parts.join(",") + "}";
+    } else {
+      out = "{\n" + inner + parts.join(",\n" + inner) + "\n" + indent + "}";
     }
   }
   stack.pop();
   return out;
+}
+
+/** The indentation unit of `JSON.stringify`'s `space` argument. */
+function __jsonGap(space: number | string | undefined): string {
+  if (typeof space === "number") {
+    const n = Math.min(10, Math.floor(space));
+    return n >= 1 ? " ".repeat(n) : "";
+  }
+  if (typeof space === "string") {
+    return space.slice(0, 10);
+  }
+  return "";
 }
 
 /**
@@ -166,13 +187,10 @@ class JSON {
    * or return type), ts-lite parses directly into `T` and validates the JSON
    * structure against it.
    *
-   * An optional second argument `reviver?: (key: string, value: any) => any` is
-   * also supported by the compiler: the parsed tree is walked bottom-up
-   * (innermost properties first, ending with key `""` for the root value). If
-   * the reviver returns `undefined` for an object property, that property is
-   * omitted from the resulting object.
+   * The type argument is required: ts-lite has no `any`, so the result type
+   * must be known. A `reviver` argument is not supported.
    *
-   * @template T - Target type to parse into (defaults to `any`, or inferred from context).
+   * @template T - Target type to parse into (explicit, or inferred from context).
    * @param text - Valid JSON string to parse.
    * @returns The parsed value typed as `T`.
    * @throws {SyntaxError} If `text` is not valid JSON or does not match the expected structure.
@@ -188,24 +206,9 @@ class JSON {
    * console.log(cfg.host, cfg.port);
    * ```
    *
-   * @example
-   * Using a `reviver` callback to transform values and omit properties:
-   * ```ts
-   * const raw = '{"createdAt":"2026-12-10T00:00:00.000Z","secret":"hide","count":2}';
-   * const revived = JSON.parse(raw, (key: string, value: any): any => {
-   *   if (key === "secret") return undefined;
-   *   if (key === "createdAt" && typeof value === "string") return new Date(value);
-   *   return value;
-   * });
-   * console.log(revived.count); // 2
-   * ```
    */
-  static parse<T = any>(text: string): T {
+  static parse<T>(text: string): T {
     return __jsonParse<T>(text);
-  }
-  static __parseRevived(text: string, reviver: (key: string, value: any) => any): any {
-    const raw: any = __jsonParse<any>(text);
-    return __jsonRevive("", raw, reviver);
   }
   /**
    * Converts a value to a JSON string, optionally replacing values or filtering
@@ -229,7 +232,7 @@ class JSON {
    *
    * @template T - Type of the value being serialized.
    * @param value - The value to convert to a JSON string.
-   * @param replacer - Optional function `(key, value) => any` that transforms results, or an array of property names to include.
+   * @param replacer - Optional function `(key, value) => unknown` that transforms results, or an array of property names to include.
    * @param space - Optional number of spaces (or indentation string) used for pretty-printing.
    * @returns JSON-formatted string representation of `value`.
    * @throws {TypeError} If a circular object reference is encountered.
@@ -247,7 +250,7 @@ class JSON {
    * const payload = { amount: 10, internal: true };
    * const text = JSON.stringify(
    *   payload,
-   *   (key: string, val: any): any => {
+   *   (key: string, val: unknown): unknown => {
    *     if (key === "internal") return undefined;
    *     if (typeof val === "number") return val * 100;
    *     return val;
@@ -260,17 +263,18 @@ class JSON {
   // Generic so that an object literal argument keeps its own type.
   static stringify<T>(
     value: T,
-    replacer?: ((key: string, value: any) => any) | string[] | null,
+    replacer?: ((key: string, value: unknown) => unknown) | string[] | null,
     space?: number | string,
   ): string {
+    const allow = Array.isArray(replacer) ? replacer : null;
+    let text: string | undefined;
     if (typeof replacer === "function") {
-      const prepared: any = __jsonApplyReplacer("", value, replacer, []);
-      return __jsonStringify(prepared, space, null);
+      text = __jsonWrite("", value, replacer, null, __jsonGap(space), "", []);
+    } else if (__jsonNeedsWriter(value, [])) {
+      text = __jsonWrite("", value, null, allow, __jsonGap(space), "", []);
+    } else {
+      return __jsonStringify(value, space, allow);
     }
-    const prepared: any = __jsonResolveToJson("", value, []);
-    if (Array.isArray(replacer)) {
-      return __jsonStringify(prepared, space, replacer);
-    }
-    return __jsonStringify(prepared, space, null);
+    return text === undefined ? __jsonStringify(undefined, space, null) : text;
   }
 }

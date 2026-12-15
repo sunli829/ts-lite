@@ -22,7 +22,7 @@ error[TSL0900]: `JSON.parse<Record<string, number>>` is not supported: only numb
   |
   = note: in `JSON.parse<Record<string, number>>` (the standard library)
 
-error[TSL2006]: `parse` takes 0 to 1 type argument but 2 were given
+error[TSL2006]: `parse` takes 1 type argument but 2 were given
  --> json_parse_typed.ts:5:11
   |
 5 | const e = JSON.parse<number, string>("1");

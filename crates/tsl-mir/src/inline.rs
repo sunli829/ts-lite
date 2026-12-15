@@ -482,6 +482,7 @@ fn local(inst: &Inst) -> bool {
                 | Intrinsic::Inspect
                 | Intrinsic::AnyKeys
                 | Intrinsic::AnyHas
+                | Intrinsic::ReflectDeepEqual
         ),
         _ => false,
     }

@@ -4,7 +4,7 @@ error[TSL1008]: parameter `x` needs a type annotation
 1 | const f = (x) => x;
   |            ^
   |
-  = help: implicit `any` is not supported; write the type, or `any` explicitly
+  = help: implicit `any` is not supported; write the type
 
 error[TSL2001]: expected `(number) => number`, found `(string) => number`
  --> closures.ts:2:34

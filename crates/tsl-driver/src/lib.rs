@@ -585,7 +585,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         prim(
             "native:console",
             "inspect",
-            vec![Ty::Any],
+            vec![Ty::Unknown],
             Ty::Str,
             I::Inspect,
         ),
@@ -627,87 +627,143 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         ),
         prim("native:hash", "str", vec![Ty::Str], Ty::I32, I::HashStr),
         prim("native:hash", "num", vec![Ty::F64], Ty::I32, I::HashNum),
-        prim("native:hash", "value", vec![Ty::Any], Ty::I32, I::HashValue),
-        prim("native:hash", "ref", vec![Ty::Any], Ty::I32, I::HashRef),
+        prim(
+            "native:hash",
+            "value",
+            vec![Ty::Unknown],
+            Ty::I32,
+            I::HashValue,
+        ),
+        prim("native:hash", "ref", vec![Ty::Unknown], Ty::I32, I::HashRef),
         // Typed by the prelude's `declare module` (generic).
         prim(
             "native:weak",
             "newRef",
-            vec![Ty::Any],
-            Ty::Any,
+            vec![Ty::Unknown],
+            Ty::Unknown,
             I::WeakRefNew,
         ),
         prim(
             "native:weak",
             "deref",
-            vec![Ty::Any],
-            Ty::Any,
+            vec![Ty::Unknown],
+            Ty::Unknown,
             I::WeakRefDeref,
         ),
         prim(
             "native:weak",
             "newEntry",
-            vec![Ty::Any, Ty::Any],
-            Ty::Any,
+            vec![Ty::Unknown, Ty::Unknown],
+            Ty::Unknown,
             I::EphemeronNew,
         ),
         prim(
             "native:weak",
             "entryKey",
-            vec![Ty::Any],
-            Ty::Any,
+            vec![Ty::Unknown],
+            Ty::Unknown,
             I::EphemeronKey,
         ),
         prim(
             "native:weak",
             "entryValue",
-            vec![Ty::Any],
-            Ty::Any,
+            vec![Ty::Unknown],
+            Ty::Unknown,
             I::EphemeronVal,
         ),
         prim(
             "native:weak",
             "setEntryValue",
-            vec![Ty::Any, Ty::Any],
+            vec![Ty::Unknown, Ty::Unknown],
             Ty::Void,
             I::EphemeronSetVal,
         ),
         prim(
             "native:array",
             "reserve",
-            vec![Ty::Any, Ty::F64],
+            vec![Ty::Unknown, Ty::F64],
             Ty::Void,
             I::ArrayReserve,
         ),
         prim(
             "native:regexp",
             "execArray",
-            vec![Ty::Any, Ty::Any],
-            Ty::Any,
+            vec![Ty::Unknown, Ty::Unknown],
+            Ty::Unknown,
             I::ArraySetExtra,
         ),
         prim(
             "native:regexp",
             "matchArray",
-            vec![Ty::Any, Ty::Any],
-            Ty::Any,
+            vec![Ty::Unknown, Ty::Unknown],
+            Ty::Unknown,
             I::ArraySetExtra,
         ),
         prim(
             "native:regexp",
             "indicesArray",
-            vec![Ty::Any, Ty::Any],
-            Ty::Any,
+            vec![Ty::Unknown, Ty::Unknown],
+            Ty::Unknown,
             I::ArraySetExtra,
         ),
     ]);
+    // `reflect`: reflection on `unknown` values, public (design doc 8.4,
+    // 11.14).
+    let public = |name: &str, params: Vec<Ty>, ret: Ty, op| HostSig {
+        allowed_importers: None,
+        ..prim("reflect", name, params, ret, op)
+    };
+    hosts.extend([
+        public(
+            "getField",
+            vec![Ty::Unknown, Ty::Unknown],
+            Ty::Unknown,
+            I::ReflectGet,
+        ),
+        public("lengthOf", vec![Ty::Unknown], Ty::Unknown, I::ReflectLength),
+        public(
+            "fieldNames",
+            vec![Ty::Unknown],
+            Ty::array(Ty::Str),
+            I::AnyKeys,
+        ),
+        public("hasField", vec![Ty::Unknown, Ty::Str], Ty::Bool, I::AnyHas),
+        public(
+            "deepEqual",
+            vec![Ty::Unknown, Ty::Unknown, Ty::Bool],
+            Ty::Bool,
+            I::ReflectDeepEqual,
+        ),
+        public("inspect", vec![Ty::Unknown], Ty::Str, I::Inspect),
+    ]);
+    // `callMethod0` ... `callMethod4`: calls a method, named by a string,
+    // of a value seen as `unknown`.
+    hosts.extend((0..=4).map(|n| {
+        let mut params = vec![Ty::Unknown, Ty::Str];
+        params.extend(std::iter::repeat_n(Ty::Unknown, n));
+        public(
+            &format!("callMethod{n}"),
+            params,
+            Ty::Unknown,
+            I::ReflectCall,
+        )
+    }));
+    // `call0` ... `call6`: calls a function seen as `unknown`.
+    hosts.extend((0..=6).map(|n| {
+        public(
+            &format!("call{n}"),
+            vec![Ty::Unknown; n + 1],
+            Ty::Unknown,
+            I::ReflectApply,
+        )
+    }));
     hosts
 }
 
 /// The number of built-in host functions bound to intrinsic primitives at
 /// the end of [`builtin_hosts`] after the `native:math` ones (the VM never
 /// calls them: every call compiles to the primitive).
-pub const INTRINSIC_PRIM_HOSTS: usize = 50;
+pub const INTRINSIC_PRIM_HOSTS: usize = 68;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).

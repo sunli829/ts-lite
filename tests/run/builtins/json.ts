@@ -18,12 +18,17 @@ const scores: Record<string, number> = { math: 90, art: 85 };
 print(JSON.stringify(scores) + " " + JSON.stringify({ x: 1, y: [true, false] }));
 print(JSON.stringify([[1], [] as number[]], null, "--"));
 
-const parsed: any = JSON.parse('{"a": 1, "b": [true, null, "s\u00e9"], "c": {"d": -2.5e1}, "a": 3}');
+interface Parsed {
+  a: number;
+  b: unknown[];
+  c: { d: number };
+}
+const parsed: Parsed = JSON.parse('{"a": 1, "b": [true, null, "s\u00e9"], "c": {"d": -2.5e1}, "a": 3}');
 print("" + parsed.a + " " + parsed.b[0] + " " + parsed.b[1] + " " + parsed.b[2] + " " + parsed.c.d + " " + parsed.b.length);
-print(JSON.stringify(parsed) + " " + JSON.stringify(JSON.parse("[]")) + " " + JSON.stringify(JSON.parse(" 42 ")));
+print(JSON.stringify(parsed) + " " + JSON.stringify(JSON.parse<number[]>("[]")) + " " + JSON.stringify(JSON.parse<number>(" 42 ")));
 for (const bad of ["{", "[1,]", "tru", "{\"a\" 1}", "1 2"]) {
   try {
-    JSON.parse(bad);
+    JSON.parse<unknown>(bad);
     print("parsed " + bad);
   } catch (e) {
     print(e.name + ": " + e.message);

@@ -972,6 +972,14 @@ pub(crate) unsafe fn program_intrinsic(
                 let text = crate::inspect::Inspector::new(&mut *heap, prog, first_class).top(a[0]);
                 Ok(heap.alloc_str(text))
             }
+            Intrinsic::ReflectDeepEqual => {
+                let eq = crate::inspect::Inspector::new(&mut *heap, prog, first_class).deep_equal(
+                    a[0],
+                    a[1],
+                    a[2] & 1 != 0,
+                );
+                Ok(eq as u64)
+            }
             Intrinsic::AnyKeys => {
                 let raw = a[0];
                 let mut keys: Vec<String> = Vec::new();

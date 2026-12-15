@@ -21,6 +21,13 @@
  * @module
  */
 import * as _core from "native:core";
+import { getField, lengthOf, deepEqual as _reflectDeepEqual } from "reflect";
+
+/** @internal The length of an array seen as `unknown` (0 for other values). */
+export function _lengthOf(v: unknown): number {
+  const n = lengthOf(v);
+  return typeof n === "number" ? n : 0;
+}
 import { Buffer } from "buffer";
 
 /**
@@ -72,7 +79,7 @@ export function stripVTControlCharacters(str: string): string {
  * inspect(Buffer.from([0xde, 0xad])); // "<Buffer de ad>"
  * ```
  */
-export function inspect(value: any): string {
+export function inspect(value: unknown): string {
   if (value === null) return "null";
   if (value === undefined) return "undefined";
   if (typeof value === "string") {
@@ -102,10 +109,10 @@ export function inspect(value: any): string {
   }
   const isArr = Array.isArray(value);
   if (isArr) {
-    const n: number = value.length;
+    const n = _lengthOf(value);
     const parts: string[] = [];
     for (let i = 0; i < n; i++) {
-      parts.push(inspect(value[i]));
+      parts.push(inspect(getField(value, i)));
     }
     return `[ ${parts.join(", ")} ]`;
   }
@@ -144,7 +151,7 @@ export function inspect(value: any): string {
  * format("payload=%j", { ok: true }, "extra");      // 'payload={"ok":true} extra'
  * ```
  */
-export function format(fmt: any, ...args: any[]): string {
+export function format(fmt: unknown, ...args: unknown[]): string {
   if (typeof fmt !== "string") {
     const parts: string[] = [inspect(fmt)];
     for (let i = 0; i < args.length; i++) {
@@ -213,7 +220,7 @@ export function format(fmt: any, ...args: any[]): string {
 /**
  * @internal Compares two values using ECMAScript SameValue semantics (`NaN === NaN`, `+0 !== -0`).
  */
-export function _sameValue(a: any, b: any): boolean {
+export function _sameValue(a: unknown, b: unknown): boolean {
   if (typeof a === "number" && typeof b === "number") {
     const na: number = a;
     const nb: number = b;
@@ -222,89 +229,13 @@ export function _sameValue(a: any, b: any): boolean {
     return na === nb;
   }
   if (typeof a === "bigint" && typeof b === "bigint") {
-    const ba: bigint = a;
-    const bb: bigint = b;
-    return ba === bb;
+    return _reflectDeepEqual(a, b, true);
   }
   return a === b;
 }
 
-function deepEqualInner(a: any, b: any, strict: boolean, depth: number): boolean {
-  if (strict ? _sameValue(a, b) : a == b) {
-    return true;
-  }
-  if (depth > 64) return false;
-  if (
-    a === null ||
-    b === null ||
-    a === undefined ||
-    b === undefined ||
-    typeof a !== "object" ||
-    typeof b !== "object"
-  ) {
-    return false;
-  }
-  if (a instanceof Buffer || b instanceof Buffer) {
-    if (!(a instanceof Buffer && b instanceof Buffer)) return false;
-    return a.equals(b);
-  }
-  if (a instanceof Date || b instanceof Date) {
-    if (!(a instanceof Date && b instanceof Date)) return false;
-    return Object.is(a.getTime(), b.getTime());
-  }
-  if (a instanceof RegExp || b instanceof RegExp) {
-    if (!(a instanceof RegExp && b instanceof RegExp)) return false;
-    return a.source === b.source && a.flags === b.flags;
-  }
-  const isArrA = Array.isArray(a);
-  const isArrB = Array.isArray(b);
-  if (isArrA || isArrB) {
-    if (!(isArrA && isArrB)) return false;
-    const na: number = a.length;
-    const nb: number = b.length;
-    if (na !== nb) return false;
-    for (let i = 0; i < na; i++) {
-      if (!deepEqualInner(a[i], b[i], strict, depth + 1)) return false;
-    }
-    return true;
-  }
-  if (a instanceof Map || b instanceof Map) {
-    if (!(a instanceof Map && b instanceof Map)) return false;
-    const ma: any = a;
-    const mb: any = b;
-    if (ma.size !== mb.size) return false;
-    let ok = true;
-    ma.forEach((v: any, k: any) => {
-      if (!ok) return;
-      if (!mb.has(k) || !deepEqualInner(v, mb.get(k), strict, depth + 1)) {
-        ok = false;
-      }
-    });
-    return ok;
-  }
-  if (a instanceof Set || b instanceof Set) {
-    if (!(a instanceof Set && b instanceof Set)) return false;
-    const sa: any = a;
-    const sb: any = b;
-    if (sa.size !== sb.size) return false;
-    let ok = true;
-    sa.forEach((v: any) => {
-      if (!ok) return;
-      if (!sb.has(v)) {
-        ok = false;
-      }
-    });
-    return ok;
-  }
-  const ka = Object.keys(a);
-  const kb = Object.keys(b);
-  if (ka.length !== kb.length) return false;
-  for (let i = 0; i < ka.length; i++) {
-    const key = ka[i];
-    if (!Object.hasOwn(b, key)) return false;
-    if (!deepEqualInner(a[key], b[key], strict, depth + 1)) return false;
-  }
-  return true;
+function deepEqualInner(a: unknown, b: unknown, strict: boolean, depth: number): boolean {
+  return _reflectDeepEqual(a, b, strict);
 }
 
 /**
@@ -335,14 +266,14 @@ function deepEqualInner(a: any, b: any, strict: boolean, depth: number): boolean
  * isDeepStrictEqual(+0, -0);                                       // false
  * ```
  */
-export function isDeepStrictEqual(val1: any, val2: any): boolean {
+export function isDeepStrictEqual(val1: unknown, val2: unknown): boolean {
   return deepEqualInner(val1, val2, true, 0);
 }
 
 /**
  * @internal Recursively checks deep loose equality between `val1` and `val2`.
  */
-export function _isDeepEqual(val1: any, val2: any): boolean {
+export function _isDeepEqual(val1: unknown, val2: unknown): boolean {
   return deepEqualInner(val1, val2, false, 0);
 }
 
@@ -478,7 +409,7 @@ export interface ParseArgsConfig {
 /** Parsed command-line options and positional arguments returned by {@link parseArgs}. */
 export interface ParseArgsResult {
   /** Map of parsed option names to their resolved values. */
-  values: Record<string, any>;
+  values: Record<string, unknown>;
   /** Remaining positional arguments in order of appearance. */
   positionals: string[];
 }
@@ -531,7 +462,7 @@ export function parseArgs(config?: ParseArgsConfig): ParseArgsResult {
       : !strict;
 
   const shortToLong: Record<string, string> = {};
-  const values: Record<string, any> = {};
+  const values: Record<string, unknown> = {};
   const optKeys = Object.keys(opts);
   for (let i = 0; i < optKeys.length; i++) {
     const name = optKeys[i];
@@ -575,10 +506,10 @@ export function parseArgs(config?: ParseArgsConfig): ParseArgsResult {
       }
       if (spec.type === "boolean") {
         if (spec.multiple === true) {
-          const cur: any = values[name];
+          const cur: unknown = values[name];
           const arr: boolean[] = [];
           if (Array.isArray(cur)) {
-            for (let k = 0; k < cur.length; k++) arr.push(Boolean(cur[k]));
+            for (let k = 0; k < _lengthOf(cur); k++) arr.push(getField(cur, k) === true);
           }
           arr.push(true);
           values[name] = arr;
@@ -598,10 +529,10 @@ export function parseArgs(config?: ParseArgsConfig): ParseArgsResult {
           throw new TypeError(`Option '--${name}' argument missing`);
         }
         if (spec.multiple === true) {
-          const cur: any = values[name];
+          const cur: unknown = values[name];
           const arr: string[] = [];
           if (Array.isArray(cur)) {
-            for (let k = 0; k < cur.length; k++) arr.push(String(cur[k]));
+            for (let k = 0; k < _lengthOf(cur); k++) arr.push(String(getField(cur, k)));
           }
           arr.push(v);
           values[name] = arr;
@@ -636,10 +567,10 @@ export function parseArgs(config?: ParseArgsConfig): ParseArgsResult {
           throw new TypeError(`Option '-${shortKey}' argument missing`);
         }
         if (spec.multiple === true) {
-          const cur: any = values[longName];
+          const cur: unknown = values[longName];
           const arr: string[] = [];
           if (Array.isArray(cur)) {
-            for (let k = 0; k < cur.length; k++) arr.push(String(cur[k]));
+            for (let k = 0; k < _lengthOf(cur); k++) arr.push(String(getField(cur, k)));
           }
           arr.push(v);
           values[longName] = arr;
@@ -760,7 +691,7 @@ export class UtilTypes {
    * @param v - Value to test.
    * @returns `true` when `v` is an array; otherwise `false`.
    */
-  isArray(v: any): boolean {
+  isArray(v: unknown): boolean {
     return Array.isArray(v);
   }
   /**
@@ -769,7 +700,7 @@ export class UtilTypes {
    * @param v - Value to test.
    * @returns `true` when `v` is a `Date`; otherwise `false`.
    */
-  isDate(v: any): boolean {
+  isDate(v: unknown): boolean {
     return v instanceof Date;
   }
   /**
@@ -778,7 +709,7 @@ export class UtilTypes {
    * @param v - Value to test.
    * @returns `true` when `v` is a `RegExp`; otherwise `false`.
    */
-  isRegExp(v: any): boolean {
+  isRegExp(v: unknown): boolean {
     return v instanceof RegExp;
   }
   /**
@@ -787,7 +718,7 @@ export class UtilTypes {
    * @param v - Value to test.
    * @returns `true` when `v` is a `Map`; otherwise `false`.
    */
-  isMap(v: any): boolean {
+  isMap(v: unknown): boolean {
     return v instanceof Map;
   }
   /**
@@ -796,7 +727,7 @@ export class UtilTypes {
    * @param v - Value to test.
    * @returns `true` when `v` is a `Set`; otherwise `false`.
    */
-  isSet(v: any): boolean {
+  isSet(v: unknown): boolean {
     return v instanceof Set;
   }
   /**
@@ -805,7 +736,7 @@ export class UtilTypes {
    * @param v - Value to test.
    * @returns `true` when `v` is a `Promise`; otherwise `false`.
    */
-  isPromise(v: any): boolean {
+  isPromise(v: unknown): boolean {
     return v instanceof Promise;
   }
   /**
@@ -814,7 +745,7 @@ export class UtilTypes {
    * @param v - Value to test.
    * @returns `true` when `v` is an `Error`; otherwise `false`.
    */
-  isNativeError(v: any): boolean {
+  isNativeError(v: unknown): boolean {
     return v instanceof Error;
   }
   /**
@@ -823,7 +754,7 @@ export class UtilTypes {
    * @param v - Value to test.
    * @returns `true` when `v` is a `Buffer`; otherwise `false`.
    */
-  isBuffer(v: any): boolean {
+  isBuffer(v: unknown): boolean {
     return v instanceof Buffer;
   }
 }
@@ -836,13 +767,13 @@ class UtilModule {
   TextDecoder = TextDecoder;
   types: UtilTypes = types;
 
-  format(fmt: any, ...args: any[]): string {
+  format(fmt: unknown, ...args: unknown[]): string {
     return format(fmt, ...args);
   }
-  inspect(value: any): string {
+  inspect(value: unknown): string {
     return inspect(value);
   }
-  isDeepStrictEqual(a: any, b: any): boolean {
+  isDeepStrictEqual(a: unknown, b: unknown): boolean {
     return isDeepStrictEqual(a, b);
   }
   parseArgs(config?: ParseArgsConfig): ParseArgsResult {

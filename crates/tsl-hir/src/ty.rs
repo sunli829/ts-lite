@@ -64,8 +64,6 @@ pub enum TyKind {
     /// `Record<string, T>` / `{ [k: string]: T }`: a hash table with
     /// string keys (design doc 1.2.2).
     Dict(Ty),
-    /// `any`: any value, checked at run time (design doc 3.9).
-    Any,
     /// `unknown`: any value; must be narrowed or cast before use.
     Unknown,
     /// Literal types of one base (`string`, `number` or `boolean`): `"a"`,
@@ -125,7 +123,7 @@ impl fmt::Display for Lit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassUid(pub u32);
 
-const PRIMITIVES: [TyKind; 14] = [
+const PRIMITIVES: [TyKind; 13] = [
     TyKind::F64,
     TyKind::F32,
     TyKind::I32,
@@ -137,7 +135,6 @@ const PRIMITIVES: [TyKind; 14] = [
     TyKind::Never,
     TyKind::Error,
     TyKind::Null,
-    TyKind::Any,
     TyKind::Unknown,
     TyKind::Undefined,
 ];
@@ -178,9 +175,8 @@ impl Ty {
     pub const Never: Ty = Ty(8);
     pub const Error: Ty = Ty(9);
     pub const Null: Ty = Ty(10);
-    pub const Any: Ty = Ty(11);
-    pub const Unknown: Ty = Ty(12);
-    pub const Undefined: Ty = Ty(13);
+    pub const Unknown: Ty = Ty(11);
+    pub const Undefined: Ty = Ty(12);
 
     /// Interns a type.
     pub fn intern(kind: TyKind) -> Ty {
@@ -373,10 +369,7 @@ impl Ty {
         if flat.contains(&Ty::Error) {
             return Ty::Error;
         }
-        // As in TypeScript, `any` and `unknown` absorb the other members.
-        if flat.contains(&Ty::Any) {
-            return Ty::Any;
-        }
+        // As in TypeScript, `unknown` absorbs the other members.
         if flat.contains(&Ty::Unknown) {
             return Ty::Unknown;
         }
@@ -444,9 +437,10 @@ impl Ty {
         }
     }
 
-    /// `any` or `unknown`.
+    /// `unknown`: a boxed value of any type (read through narrowing or
+    /// reflection).
     pub fn is_dynamic(self) -> bool {
-        self == Ty::Any || self == Ty::Unknown
+        self == Ty::Unknown
     }
 
     /// The type without `remove`'s members.
@@ -566,7 +560,6 @@ impl fmt::Display for Ty {
             TyKind::Void => f.write_str("void"),
             TyKind::Never => f.write_str("never"),
             TyKind::Error => f.write_str("{error}"),
-            TyKind::Any => f.write_str("any"),
             TyKind::Dict(v) => write!(f, "Record<string, {v}>"),
             TyKind::Unknown => f.write_str("unknown"),
             TyKind::MatchArray(true) => f.write_str("RegExpExecArray"),
@@ -685,7 +678,6 @@ enum SerTy {
     Null,
     Undefined,
     Dict(Ty),
-    Any,
     Unknown,
     Union(Vec<Ty>),
     Literal(Ty, Vec<Lit>),
@@ -722,7 +714,6 @@ impl serde::Serialize for Ty {
             TyKind::Null => SerTy::Null,
             TyKind::Undefined => SerTy::Undefined,
             TyKind::Dict(v) => SerTy::Dict(v),
-            TyKind::Any => SerTy::Any,
             TyKind::Unknown => SerTy::Unknown,
             TyKind::Union(members) => SerTy::Union(members),
             TyKind::Literal(base, values) => SerTy::Literal(base, values),
@@ -755,7 +746,6 @@ impl<'de> serde::Deserialize<'de> for Ty {
             SerTy::Null => Ty::Null,
             SerTy::Undefined => Ty::Undefined,
             SerTy::Dict(v) => Ty::intern(TyKind::Dict(v)),
-            SerTy::Any => Ty::Any,
             SerTy::Unknown => Ty::Unknown,
             SerTy::Union(members) => Ty::union(members),
             SerTy::Literal(base, values) => Ty::literal(base, values),

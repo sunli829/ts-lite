@@ -185,12 +185,12 @@ function posixParse(p: string): ParsedPath {
   return { root, dir, base, ext, name };
 }
 
-function formatCommon(obj: any, sep: string, win: boolean): string {
-  const oDir = typeof obj.dir === "string" ? String(obj.dir) : "";
-  const oRoot = typeof obj.root === "string" ? String(obj.root) : "";
-  const oExt = typeof obj.ext === "string" ? String(obj.ext) : "";
-  const oBase = typeof obj.base === "string" ? String(obj.base) : "";
-  const oName = typeof obj.name === "string" ? String(obj.name) : "";
+function formatCommon(obj: FormatInputPathObject, sep: string, win: boolean): string {
+  const oDir = obj.dir ?? "";
+  const oRoot = obj.root ?? "";
+  const oExt = obj.ext ?? "";
+  const oBase = obj.base ?? "";
+  const oName = obj.name ?? "";
   const dir = oDir !== "" ? oDir : oRoot;
   const ext = oExt.length > 0 && oExt[0] !== "." ? "." + oExt : oExt;
   const base = oBase !== "" ? oBase : oName + ext;
@@ -201,7 +201,7 @@ function formatCommon(obj: any, sep: string, win: boolean): string {
   return dir + sep + base;
 }
 
-function posixFormat(obj: FormatInputPathObject | ParsedPath): string {
+function posixFormat(obj: FormatInputPathObject): string {
   return formatCommon(obj, "/", false);
 }
 
@@ -367,7 +367,7 @@ function win32Parse(p: string): ParsedPath {
   return { root: dev, dir: dir === "." && !p.startsWith(".") ? "" : dir, base, ext, name };
 }
 
-function win32Format(obj: FormatInputPathObject | ParsedPath): string {
+function win32Format(obj: FormatInputPathObject): string {
   return formatCommon(obj, "\\", true);
 }
 
@@ -539,7 +539,7 @@ export class PlatformPath {
    * @param obj - Component object describing the path.
    * @returns Formatted path string.
    */
-  format(obj: FormatInputPathObject | ParsedPath): string {
+  format(obj: FormatInputPathObject): string {
     return this._win ? win32Format(obj) : posixFormat(obj);
   }
 
@@ -752,7 +752,7 @@ export function parse(p: string): ParsedPath {
  * // "/home/user/report.md" (POSIX) or "/home/user\\report.md" (Windows)
  * ```
  */
-export function format(obj: FormatInputPathObject | ParsedPath): string {
+export function format(obj: FormatInputPathObject): string {
   return current.format(obj);
 }
 

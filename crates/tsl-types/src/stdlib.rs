@@ -355,7 +355,7 @@ impl Checker<'_> {
 
     /// Whether a value of type `from` can be coerced to `to` without error.
     pub(crate) fn can_coerce_to(&mut self, from: Ty, to: Ty) -> bool {
-        if from == to || from == Ty::Never || to == Ty::Any || to == Ty::Unknown {
+        if from == to || from == Ty::Never || to == Ty::Unknown {
             return true;
         }
         let saved = std::mem::take(&mut self.diags);
@@ -471,15 +471,15 @@ impl Checker<'_> {
             return error_expr(span);
         }
         let v = self.check_expr(ctx, &args[0], None);
-        let v = self.coerce(v, Ty::Any);
+        let v = self.coerce(v, Ty::Unknown);
         let indent = self.check_expr(ctx, &args[1], None);
-        let indent = self.coerce(indent, Ty::Any);
+        let indent = self.coerce(indent, Ty::Unknown);
         let allowlist = match args.get(2) {
             Some(a) => {
                 let x = self.check_expr(ctx, a, None);
-                self.coerce(x, Ty::Any)
+                self.coerce(x, Ty::Unknown)
             }
-            None => mk(ExprKind::Const(Const::Null), Ty::Any, span),
+            None => mk(ExprKind::Const(Const::Null), Ty::Unknown, span),
         };
         self.intrinsic(
             Intrinsic::JsonStringify,
@@ -675,8 +675,7 @@ impl Checker<'_> {
                     // type; other objects through `any`.
                     let (helper, value_ty) = match (ty.dict_value(), sty.dict_value()) {
                         (Some(t), Some(_)) => ("assignDict", Some(t)),
-                        (Some(t), None) if sty.is_dynamic() => ("assignToDict", Some(t)),
-                        (Some(_), None) => {
+                        (Some(_), None) if !sty.is_dynamic() => {
                             // A statically known object into a dictionary.
                             let fields = self.fields_of(sty).unwrap_or_default();
                             for (f, _) in &fields {
@@ -704,8 +703,17 @@ impl Checker<'_> {
                             }
                             continue;
                         }
-                        (None, Some(t)) => ("assignFromDict", Some(t)),
-                        (None, None) => ("assign", None),
+                        _ => {
+                            // Copying a dictionary into an object, or reading
+                            // an `unknown` value, needs the dynamic layer,
+                            // which v1 drops (see the differences document).
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                format!("`Object.assign` cannot copy the properties of `{sty}` into `{ty}`"),
+                                s.span,
+                            );
+                            continue;
+                        }
                     };
                     let tgt_hir = self.check_expr(ctx, &tgt, None);
                     let src_hir = self.check_expr(ctx, &src, None);
@@ -781,7 +789,7 @@ impl Checker<'_> {
                     let x = if t.is_union() {
                         x
                     } else {
-                        self.coerce(x, Ty::Any)
+                        self.coerce(x, Ty::Unknown)
                     };
                     return mk(
                         ExprKind::TypeTest {
@@ -887,9 +895,20 @@ impl Checker<'_> {
         let ex = |kind| ast::Expr { kind, span };
         let elem = match type_args.first() {
             Some(t) => self.resolve_type(t),
-            None => expected
-                .and_then(|t| t.non_null().elem())
-                .unwrap_or(Ty::Any),
+            None => match expected.and_then(|t| t.non_null().elem()) {
+                Some(t) => t,
+                None => {
+                    self.error(
+                        codes::CANNOT_INFER,
+                        "cannot infer the element type of `new Array`",
+                        span,
+                    );
+                    for a in args {
+                        self.check_expr(ctx, a, None);
+                    }
+                    return error_expr(span);
+                }
+            },
         };
         if elem == Ty::Error {
             return error_expr(span);
@@ -901,7 +920,7 @@ impl Checker<'_> {
                 let zero = match elem {
                     t if t.is_numeric() => self.literal(0.0, true, Some(t), span),
                     Ty::Bool => mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span),
-                    Ty::Any => mk(ExprKind::Const(Const::Undefined), Ty::Any, span),
+                    Ty::Unknown => mk(ExprKind::Const(Const::Undefined), Ty::Unknown, span),
                     t => {
                         self.diags.push(
                             tsl_diagnostics::Diagnostic::error(
@@ -1101,16 +1120,6 @@ impl Checker<'_> {
                     key: Box::new(key),
                 },
                 Ty::Bool,
-                span,
-            );
-        }
-        if obj.ty == Ty::Any {
-            let keys = self.intrinsic(Intrinsic::AnyKeys, vec![obj], Ty::array(Ty::Str), span);
-            return self.call_prelude_static_hir(
-                PreludeClass::Array,
-                "includes",
-                &[Ty::Str],
-                vec![keys, key],
                 span,
             );
         }
@@ -1322,7 +1331,7 @@ impl Checker<'_> {
                 )
             }
             None => {
-                let x = self.coerce(x, Ty::Any);
+                let x = self.coerce(x, Ty::Unknown);
                 self.intrinsic(Intrinsic::AnyKeys, vec![x], Ty::array(Ty::Str), span)
             }
         }

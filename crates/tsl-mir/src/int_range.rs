@@ -933,16 +933,14 @@ fn replace_var_in_inst(inst: &mut Inst, from: Var, to: Var) {
         | Inst::TypeOf { src, .. }
         | Inst::CheckNonNull { src }
         | Inst::CheckedCast { src, .. }
-        | Inst::JsonParse { src, .. }
-        | Inst::ToError { src, .. } => rep(src),
+        | Inst::JsonParse { src, .. } => rep(src),
         Inst::Math { a, b, .. } => {
             rep(a);
             rep(b);
         }
         Inst::Binary { lhs, rhs, .. }
         | Inst::Compare { lhs, rhs, .. }
-        | Inst::ValueEq { lhs, rhs, .. }
-        | Inst::DynAdd { lhs, rhs, .. } => {
+        | Inst::ValueEq { lhs, rhs, .. } => {
             rep(lhs);
             rep(rhs);
         }
@@ -984,11 +982,8 @@ fn replace_var_in_inst(inst: &mut Inst, from: Var, to: Var) {
         Inst::FieldGet { object, .. }
         | Inst::InstanceOf { object, .. }
         | Inst::IfaceGet { object, .. }
-        | Inst::DynGet { object, .. }
-        | Inst::DynDelete { object, .. } => rep(object),
-        Inst::FieldSet { object, value, .. }
-        | Inst::IfaceSet { object, value, .. }
-        | Inst::DynSet { object, value, .. } => {
+        | Inst::DynGet { object, .. } => rep(object),
+        Inst::FieldSet { object, value, .. } | Inst::IfaceSet { object, value, .. } => {
             rep(object);
             rep(value);
         }
@@ -1003,7 +998,7 @@ fn replace_var_in_inst(inst: &mut Inst, from: Var, to: Var) {
             rep(value);
         }
         Inst::NewClosure { captures, .. } => captures.iter_mut().for_each(rep),
-        Inst::DynObject { values, .. } | Inst::DictNew { values, .. } => {
+        Inst::DictNew { values, .. } => {
             values.iter_mut().for_each(rep);
         }
         Inst::DictGet { dict, key, .. }
@@ -1025,15 +1020,6 @@ fn replace_var_in_inst(inst: &mut Inst, from: Var, to: Var) {
         Inst::DynIndex { object, index, .. } => {
             rep(object);
             rep(index);
-        }
-        Inst::DynSetIndex {
-            object,
-            index,
-            value,
-        } => {
-            rep(object);
-            rep(index);
-            rep(value);
         }
     }
 }

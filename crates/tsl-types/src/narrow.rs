@@ -476,8 +476,10 @@ impl Checker<'_> {
                 let Some((key, ty)) = self.path_of(ctx, &args[0]) else {
                     return (Vec::new(), Vec::new());
                 };
-                if ty.is_dynamic() || ty == Ty::Unknown {
-                    return (vec![(key, Ty::array(Ty::Any))], Vec::new());
+                // An `unknown` value stays `unknown`: its elements may have
+                // any representation, so they are read by reflection.
+                if ty == Ty::Unknown {
+                    return (Vec::new(), Vec::new());
                 }
                 let matched: Vec<Ty> = ty
                     .members()
@@ -628,7 +630,7 @@ impl Checker<'_> {
 
     /// Whether a single (non-union) type has property or method `prop`.
     pub(crate) fn type_has_prop(&mut self, ty: Ty, prop: &str) -> PropPresence {
-        if ty == Ty::Any || ty == Ty::Unknown || ty.dict_value().is_some() {
+        if ty == Ty::Unknown || ty.dict_value().is_some() {
             return PropPresence::Maybe;
         }
         if let Some(c) = self.class_index(ty) {

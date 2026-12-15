@@ -160,6 +160,10 @@ pub enum DynRet {
     Ref,
 }
 
+/// The `name` of an `Inst::DynCall` whose method name is its first
+/// argument, a string known only at run time (`reflect.callMethod`).
+pub const DYN_METHOD_NAME: &str = "#method";
+
 /// A function's signature for calls through `any`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DynSig {
@@ -643,13 +647,6 @@ pub enum Inst {
         name: StrId,
         ic: u32,
     },
-    /// A dynamic object with properties `Program::key_lists[keys]`
-    /// (`any` values).
-    DynObject {
-        dst: Var,
-        keys: u32,
-        values: Vec<Var>,
-    },
     /// A dictionary with values of `elem` and entries
     /// `key_lists[keys]` -> `values`.
     DictNew {
@@ -686,23 +683,6 @@ pub enum Inst {
         dst: Var,
         dict: Var,
     },
-    /// See `hir::ExprKind::ToError`.
-    ToError {
-        dst: Var,
-        src: Var,
-    },
-    /// `delete object.name` (a boolean).
-    DynDelete {
-        dst: Var,
-        object: Var,
-        name: StrId,
-    },
-    /// `+` on `any` values.
-    DynAdd {
-        dst: Var,
-        lhs: Var,
-        rhs: Var,
-    },
     /// Calls `callee` (an `any` value), or its method `name`; `any`
     /// arguments and result.
     DynCall {
@@ -711,24 +691,11 @@ pub enum Inst {
         name: Option<StrId>,
         args: Vec<Var>,
     },
-    /// `object.name = value` on an `any` object.
-    DynSet {
-        object: Var,
-        name: StrId,
-        value: Var,
-        ic: u32,
-    },
     /// `object[index]` on `any` values.
     DynIndex {
         dst: Var,
         object: Var,
         index: Var,
-    },
-    /// `object[index] = value` on `any` values.
-    DynSetIndex {
-        object: Var,
-        index: Var,
-        value: Var,
     },
 }
 
@@ -942,9 +909,9 @@ pub struct Program {
     pub casts: Vec<CastTarget>,
     /// Types of `JsonParse`.
     pub json_types: Vec<JsonType>,
-    /// Number of inline cache sites (`DynGet` / `DynSet`).
+    /// Number of inline cache sites (`DynGet`).
     pub n_ics: u32,
-    /// Property names of dynamic object literals.
+    /// Key lists of dictionary literals (`DictNew`).
     pub key_lists: Vec<Vec<StrId>>,
     /// Source file names indexed by [`SourceLoc::file`].
     #[serde(default)]

@@ -26,6 +26,7 @@
  */
 
 import { EventEmitter } from "events";
+import { call0, call1 } from "reflect";
 import { Buffer } from "buffer";
 
 /**
@@ -40,7 +41,7 @@ export interface WritableOptions {
   /** Buffer threshold in bytes/items before {@link Writable.write} signals backpressure (`false`). Defaults to `16384`. */
   highWaterMark?: number;
   /** Custom implementation of {@link Writable._write} called for each written chunk. */
-  write?: (chunk: any, encoding: string, cb: (err?: Error | null) => void) => void;
+  write?: (chunk: unknown, encoding: string, cb: (err?: Error | null) => void) => void;
   /** Custom implementation of {@link Writable._final} called before the `"finish"` event is emitted. */
   final?: (cb: (err?: Error | null) => void) => void;
 }
@@ -79,7 +80,7 @@ export class Writable extends Stream {
   writableNeedDrain: boolean = false;
   /** Whether {@link Writable.destroy} has been called on this stream. */
   destroyed: boolean = false;
-  _writeFn: ((chunk: any, encoding: string, cb: (err?: Error | null) => void) => void) | null;
+  _writeFn: ((chunk: unknown, encoding: string, cb: (err?: Error | null) => void) => void) | null;
   _finalFn: ((cb: (err?: Error | null) => void) => void) | null;
 
   /**
@@ -133,14 +134,14 @@ export class Writable extends Stream {
    *
    * class UpperSink extends Writable {
    *   output: string[] = [];
-   *   _write(chunk: any, _enc: string, cb: (err?: Error | null) => void): void {
+   *   _write(chunk: unknown, _enc: string, cb: (err?: Error | null) => void): void {
    *     this.output.push(String(chunk).toUpperCase());
    *     cb(null);
    *   }
    * }
    * ```
    */
-  _write(chunk: any, encoding: string, callback: (err?: Error | null) => void): void {
+  _write(chunk: unknown, encoding: string, callback: (err?: Error | null) => void): void {
     if (this._writeFn !== null) {
       this._writeFn(chunk, encoding, callback);
     } else {
@@ -164,7 +165,7 @@ export class Writable extends Stream {
    *
    * class FooterSink extends Writable {
    *   lines: string[] = [];
-   *   _write(chunk: any, _enc: string, cb: (err?: Error | null) => void): void {
+   *   _write(chunk: unknown, _enc: string, cb: (err?: Error | null) => void): void {
    *     this.lines.push(String(chunk));
    *     cb(null);
    *   }
@@ -216,14 +217,14 @@ export class Writable extends Stream {
    * // ok === false because 5 >= highWaterMark (4)
    * ```
    */
-  write(chunk: any, encodingOrCb?: any, maybeCb?: any): boolean {
+  write(chunk: unknown, encodingOrCb?: unknown, maybeCb?: unknown): boolean {
     if (this.writableEnded || this.destroyed) {
       const err = new Error("write after end");
       this.emit("error", err);
       return false;
     }
     let encoding = "utf8";
-    let cb: any = null;
+    let cb: unknown = null;
     if (typeof encodingOrCb === "string") {
       encoding = encodingOrCb;
       if (typeof maybeCb === "function") cb = maybeCb;
@@ -251,7 +252,7 @@ export class Writable extends Stream {
           this.emit("drain");
         });
       }
-      if (cb !== null) cb(err);
+      if (cb !== null) call1(cb, err);
     });
     return belowHwm;
   }
@@ -284,8 +285,8 @@ export class Writable extends Stream {
    * });
    * ```
    */
-  end(chunkOrCb?: any, encodingOrCb?: any, maybeCb?: any): Writable {
-    let cb: any = null;
+  end(chunkOrCb?: unknown, encodingOrCb?: unknown, maybeCb?: unknown): Writable {
+    let cb: unknown = null;
     if (typeof chunkOrCb === "function") {
       cb = chunkOrCb;
     } else if (chunkOrCb !== undefined) {
@@ -294,7 +295,7 @@ export class Writable extends Stream {
       else if (typeof maybeCb === "function") cb = maybeCb;
     }
     if (this.writableEnded) {
-      if (cb !== null) cb();
+      if (cb !== null) call0(cb);
       return this;
     }
     this.writableEnded = true;
@@ -305,7 +306,7 @@ export class Writable extends Stream {
       this.writableFinished = true;
       this.writable = false;
       this.emit("finish");
-      if (cb !== null) cb();
+      if (cb !== null) call0(cb);
     };
     this._final(finish);
     return this;
@@ -363,7 +364,7 @@ export class Readable extends Stream {
   readableEnded: boolean = false;
   /** Whether {@link Readable.destroy} has been called on this stream. */
   destroyed: boolean = false;
-  _buffer: any[] = [];
+  _buffer: unknown[] = [];
   _eof: boolean = false;
   _flowing: boolean = false;
   _encoding: string | null = null;
@@ -416,7 +417,7 @@ export class Readable extends Stream {
    * const second = rs.read(); // "two"
    * ```
    */
-  static from(iterable: any[]): Readable {
+  static from(iterable: unknown[]): Readable {
     const r = new Readable();
     for (let i = 0; i < iterable.length; i++) {
       r._buffer.push(iterable[i]);
@@ -500,7 +501,7 @@ export class Readable extends Stream {
    * rs.push(null); // signal EOF
    * ```
    */
-  push(chunk: any): boolean {
+  push(chunk: unknown): boolean {
     if (chunk === null) {
       this._eof = true;
       if (this._flowing) {
@@ -508,7 +509,7 @@ export class Readable extends Stream {
       }
       return false;
     }
-    let val: any = chunk;
+    let val: unknown = chunk;
     if (this._encoding !== null && val instanceof Buffer) {
       val = val.toString(this._encoding);
     }
@@ -537,19 +538,19 @@ export class Readable extends Stream {
    *
    * const rs = Readable.from(["a", "b"]);
    * const items: string[] = [];
-   * let chunk: any;
+   * let chunk: unknown;
    * while ((chunk = rs.read()) !== null) {
    *   items.push(chunk);
    * }
    * // items === ["a", "b"]
    * ```
    */
-  read(): any {
+  read(): unknown {
     if (this._buffer.length === 0 && !this._eof) {
       this._read(16384);
     }
     if (this._buffer.length > 0) {
-      const item: any = this._buffer.shift();
+      const item: unknown = this._buffer.shift();
       if (this._buffer.length === 0 && this._eof && !this.readableEnded) {
         this.readableEnded = true;
         this.readable = false;
@@ -571,7 +572,7 @@ export class Readable extends Stream {
       this._read(16384);
     }
     while (this._flowing && this._buffer.length > 0 && !this.destroyed) {
-      const item: any = this._buffer.shift();
+      const item: unknown = this._buffer.shift();
       this.emit("data", item);
     }
     if (this._flowing && this._buffer.length === 0 && this._eof && !this.readableEnded) {
@@ -665,7 +666,7 @@ export class Readable extends Stream {
    * rs.on("end", () => console.log(chunks.join(" ")));
    * ```
    */
-  on(eventName: string, listener: any): Readable {
+  on(eventName: string, listener: unknown): Readable {
     super.on(eventName, listener);
     if (eventName === "data") {
       this.resume();
@@ -699,14 +700,14 @@ export class Readable extends Stream {
    * src.pipe(exclaim).pipe(dst);
    * ```
    */
-  pipe(dest: any): any {
-    this.on("data", (chunk: any) => {
+  pipe<T extends Writable | Transform>(dest: T): T {
+    this.on("data", (chunk: unknown) => {
       dest.write(chunk, undefined, undefined);
     });
     this.on("end", () => {
       dest.end(undefined, undefined, undefined);
     });
-    this.on("error", (err: any) => {
+    this.on("error", (err: Error) => {
       dest.emit("error", err);
     });
     return dest;
@@ -757,8 +758,8 @@ export class Transform extends Readable {
   writableEnded: boolean = false;
   /** Whether the writable side has emitted `"finish"`. */
   writableFinished: boolean = false;
-  _transformFn: ((chunk: any, encoding: string, cb: (err?: Error | null, data?: any) => void) => void) | null;
-  _flushFn: ((cb: (err?: Error | null, data?: any) => void) => void) | null;
+  _transformFn: ((chunk: unknown, encoding: string, cb: (err?: Error | null, data?: unknown) => void) => void) | null;
+  _flushFn: ((cb: (err?: Error | null, data?: unknown) => void) => void) | null;
 
   /**
    * Creates a new {@link Transform} stream.
@@ -786,8 +787,8 @@ export class Transform extends Readable {
    * ```
    */
   constructor(options?: {
-    transform?: (chunk: any, encoding: string, cb: (err?: Error | null, data?: any) => void) => void;
-    flush?: (cb: (err?: Error | null, data?: any) => void) => void;
+    transform?: (chunk: unknown, encoding: string, cb: (err?: Error | null, data?: unknown) => void) => void;
+    flush?: (cb: (err?: Error | null, data?: unknown) => void) => void;
   }) {
     super();
     this._transformFn =
@@ -818,9 +819,9 @@ export class Transform extends Readable {
    *
    * class SplitWords extends Transform {
    *   _transform(
-   *     chunk: any,
+   *     chunk: unknown,
    *     _enc: string,
-   *     cb: (err?: Error | null, data?: any) => void
+   *     cb: (err?: Error | null, data?: unknown) => void
    *   ): void {
    *     for (const word of String(chunk).split(" ")) {
    *       this.push(word);
@@ -831,9 +832,9 @@ export class Transform extends Readable {
    * ```
    */
   _transform(
-    chunk: any,
+    chunk: unknown,
     encoding: string,
-    callback: (err?: Error | null, data?: any) => void
+    callback: (err?: Error | null, data?: unknown) => void
   ): void {
     if (this._transformFn !== null) {
       this._transformFn(chunk, encoding, callback);
@@ -858,19 +859,19 @@ export class Transform extends Readable {
    *
    * class LineBuffer extends Transform {
    *   pending = "";
-   *   _transform(chunk: any, _enc: string, cb: (err?: Error | null, data?: any) => void): void {
+   *   _transform(chunk: unknown, _enc: string, cb: (err?: Error | null, data?: unknown) => void): void {
    *     const parts = (this.pending + String(chunk)).split("\n");
    *     this.pending = parts.pop()!;
    *     for (const line of parts) this.push(line);
    *     cb(null);
    *   }
-   *   _flush(cb: (err?: Error | null, data?: any) => void): void {
+   *   _flush(cb: (err?: Error | null, data?: unknown) => void): void {
    *     cb(null, this.pending.length > 0 ? this.pending : undefined);
    *   }
    * }
    * ```
    */
-  _flush(callback: (err?: Error | null, data?: any) => void): void {
+  _flush(callback: (err?: Error | null, data?: unknown) => void): void {
     if (this._flushFn !== null) {
       this._flushFn(callback);
     } else {
@@ -905,26 +906,26 @@ export class Transform extends Readable {
    * const out = t.read(); // "HELLO"
    * ```
    */
-  write(chunk: any, encodingOrCb?: any, maybeCb?: any): boolean {
+  write(chunk: unknown, encodingOrCb?: unknown, maybeCb?: unknown): boolean {
     if (this.writableEnded || this.destroyed) {
       this.emit("error", new Error("write after end"));
       return false;
     }
     let encoding = "utf8";
-    let cb: any = null;
+    let cb: unknown = null;
     if (typeof encodingOrCb === "string") {
       encoding = encodingOrCb;
       if (typeof maybeCb === "function") cb = maybeCb;
     } else if (typeof encodingOrCb === "function") {
       cb = encodingOrCb;
     }
-    this._transform(chunk, encoding, (err?: Error | null, data?: any) => {
+    this._transform(chunk, encoding, (err?: Error | null, data?: unknown) => {
       if (err !== undefined && err !== null) {
         this.emit("error", err);
       } else if (data !== undefined) {
         this.push(data);
       }
-      if (cb !== null) cb(err);
+      if (cb !== null) call1(cb, err);
     });
     return true;
   }
@@ -953,8 +954,8 @@ export class Transform extends Readable {
    * t.end("b", () => console.log("transform finished"));
    * ```
    */
-  end(chunkOrCb?: any, encodingOrCb?: any, maybeCb?: any): Transform {
-    let cb: any = null;
+  end(chunkOrCb?: unknown, encodingOrCb?: unknown, maybeCb?: unknown): Transform {
+    let cb: unknown = null;
     if (typeof chunkOrCb === "function") {
       cb = chunkOrCb;
     } else if (chunkOrCb !== undefined) {
@@ -963,11 +964,11 @@ export class Transform extends Readable {
       else if (typeof maybeCb === "function") cb = maybeCb;
     }
     if (this.writableEnded) {
-      if (cb !== null) cb();
+      if (cb !== null) call0(cb);
       return this;
     }
     this.writableEnded = true;
-    this._flush((err?: Error | null, data?: any) => {
+    this._flush((err?: Error | null, data?: unknown) => {
       if (err !== undefined && err !== null) {
         this.emit("error", err);
       } else if (data !== undefined) {
@@ -977,7 +978,7 @@ export class Transform extends Readable {
       this.writableFinished = true;
       this.writable = false;
       this.emit("finish");
-      if (cb !== null) cb();
+      if (cb !== null) call0(cb);
     });
     return this;
   }
@@ -1050,7 +1051,7 @@ export class Duplex extends Transform {}
  * });
  * ```
  */
-export function finished(stream: any, callback: (err?: Error | null) => void): void {
+export function finished(stream: Stream, callback: (err?: Error | null) => void): void {
   let done = false;
   const finish = (err?: Error | null) => {
     if (done) return;
@@ -1060,9 +1061,7 @@ export function finished(stream: any, callback: (err?: Error | null) => void): v
   stream.once("finish", () => finish(null));
   stream.once("end", () => finish(null));
   stream.once("close", () => finish(null));
-  stream.once("error", (err: any) =>
-    finish(err instanceof Error ? err : new Error(String(err)))
-  );
+  stream.once("error", (err: Error) => finish(err));
 }
 
 /**
@@ -1094,22 +1093,35 @@ export function finished(stream: any, callback: (err?: Error | null) => void): v
  * });
  * ```
  */
-export function pipeline(...streamsAndCb: any[]): void {
+export function pipeline(...streamsAndCb: (Stream | ((err?: Error | null) => void))[]): void {
   if (streamsAndCb.length < 2) {
     throw new TypeError("pipeline requires at least two streams");
   }
   const last = streamsAndCb[streamsAndCb.length - 1];
-  const hasCb = typeof last === "function";
-  const count = hasCb ? streamsAndCb.length - 1 : streamsAndCb.length;
-  let cb: any = null;
-  if (hasCb) cb = last;
-
-  let cur: any = streamsAndCb[0];
+  let cb: ((err?: Error | null) => void) | null = null;
+  let count = streamsAndCb.length;
+  if (!(last instanceof Stream)) {
+    cb = last;
+    count--;
+  }
+  const first = streamsAndCb[0];
+  if (!(first instanceof Stream)) {
+    throw new TypeError("pipeline: the first argument must be a stream");
+  }
+  let cur: Stream = first;
   for (let i = 1; i < count; i++) {
-    cur = cur.pipe(streamsAndCb[i]);
+    const next = streamsAndCb[i];
+    if (cur instanceof Readable && next instanceof Writable) {
+      cur = cur.pipe(next);
+    } else if (cur instanceof Readable && next instanceof Transform) {
+      cur = cur.pipe(next);
+    } else {
+      throw new TypeError("pipeline: cannot pipe into this argument");
+    }
   }
   if (cb !== null) {
-    finished(cur, (err?: Error | null) => cb(err));
+    const done = cb;
+    finished(cur, (err?: Error | null) => done(err));
   }
 }
 

@@ -1,3 +1,9 @@
+error[TSL1011]: the `any` type is not supported; use a concrete type, or `unknown` and narrow it
+ --> any.ts:2:27
+  |
+2 | function f(u: unknown, a: any): void {
+  |                           ^^^
+
 error[TSL2001]: a value of type `unknown` cannot be used as `number`
  --> any.ts:3:21
   |
@@ -22,19 +28,14 @@ error[TSL2010]: `length` cannot be read from `unknown`
   |
   = help: narrow the value first, e.g. with `typeof` or `instanceof`
 
-warning[TSL-P2002]: a call through `any` checks and converts its arguments at run time
- --> any.ts:6:3
+error[TSL1011]: the `any` type is not supported; use a concrete type, or `unknown` and narrow it
+ --> any.ts:6:13
   |
-6 |   a.go();
-  |   ^^^^^^
-  |
-  = note: cost: P2, about 5-20x slower than typed code
-  = help: give the callee a type
+6 |   const xs: any[] = [];
+  |             ^^^
 
-warning[TSL-P2003]: converting `any` to `number[]` is checked at run time
- --> any.ts:7:24
-  |
-7 |   const xs: number[] = a;
-  |                        ^
-  |
-  = note: cost: P2, about 5-20x slower than typed code
+error[TSL1011]: the `any` type is not supported; use a concrete type, or `unknown` and narrow it
+  --> any.ts:11:22
+   |
+11 | type T = Map<string, any>;
+   |                      ^^^

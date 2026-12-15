@@ -17,8 +17,8 @@ console.log(typeof v === "boolean", typeof v === "object", "number" === typeof v
 const u: string | bigint = Math.random() > 2 ? "a" : -3n;
 if (typeof u === "bigint") console.log("big", u);
 else console.log("str", u);
-const big: any = 7n;
-const sym: any = Symbol("k");
+const big: unknown = 7n;
+const sym: unknown = Symbol("k");
 console.log(typeof big, typeof sym, typeof u);
 
 const keys = new Map<number | boolean | string, number>();

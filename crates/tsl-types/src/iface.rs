@@ -352,9 +352,11 @@ impl Checker<'_> {
                         members.methods.push(("#new".to_string(), ps, r));
                     }
                     if !members.methods.iter().any(|m| m.0 == "#hasInstance") {
-                        members
-                            .methods
-                            .push(("#hasInstance".to_string(), vec![Ty::Any], Ty::Bool));
+                        members.methods.push((
+                            "#hasInstance".to_string(),
+                            vec![Ty::Unknown],
+                            Ty::Bool,
+                        ));
                     }
                 }
                 ast::MemberSig::Method {
@@ -1036,8 +1038,7 @@ impl Checker<'_> {
         // object (see `objthis`).
         let uses_this = props
             .iter()
-            .any(|(_, v)| matches!(&v.kind, ast::ExprKind::Lambda(l) if !l.is_arrow))
-            && expected != Some(Ty::Any);
+            .any(|(_, v)| matches!(&v.kind, ast::ExprKind::Lambda(l) if !l.is_arrow));
         if uses_this {
             self.temps += 1;
             let name = format!("#self{}", self.temps);
@@ -1216,23 +1217,6 @@ impl Checker<'_> {
                 out.push((k.name.clone(), x));
             }
             return mk(ExprKind::DictNew(out), expected.expect("dictionary"), span);
-        }
-        if expected == Some(Ty::Any) {
-            // A dynamic object (design doc 3.9).
-            self.perf(
-                codes::PERF_DYN_OBJECT,
-                "an object literal in an `any` context is a dynamic object".into(),
-                span,
-                "declare an interface for the object",
-            );
-            let mut out: Vec<(String, hir::Expr)> = Vec::new();
-            for (k, v) in props {
-                let x = self.check_expr(ctx, v, None);
-                let x = self.coerce(x, Ty::Any);
-                out.retain(|(name, _)| *name != k.name);
-                out.push((k.name.clone(), x));
-            }
-            return mk(ExprKind::DynObject(out), Ty::Any, span);
         }
         let target = match expected {
             Some(Ty::Error) => {

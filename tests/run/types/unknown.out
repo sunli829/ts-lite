@@ -1,0 +1,19 @@
+number 2.5
+number 8
+string of 3
+yes
+null
+undefined
+point a
+point3 true
+other object
+function
+true true false true
+3 p3 undefined
+x,y,label,z true false
+3 2 5
+5 7
+42
+true false true
+Point3 { x: 3, y: 4, label: 'p3', z: true }
+TypeError

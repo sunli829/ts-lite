@@ -990,6 +990,70 @@ impl<'a> FnBuilder<'a> {
                 });
                 Some(dst)
             }
+            // Reflection on `unknown` values: the runtime's type-directed
+            // lookups.
+            ExprKind::Intrinsic {
+                op: hir::Intrinsic::ReflectGet,
+                args,
+            } => {
+                let vs = self.operands(&[&args[0], &args[1]]);
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DynIndex {
+                    dst,
+                    object: vs[0],
+                    index: vs[1],
+                });
+                Some(dst)
+            }
+            ExprKind::Intrinsic {
+                op: hir::Intrinsic::ReflectLength,
+                args,
+            } => {
+                let object = self.expr(&args[0]).expect("reflected value");
+                let name = self.strings.intern("length");
+                let dst = self.new_var(MTy::Ref);
+                let ic = self.strings.n_ics;
+                self.strings.n_ics += 1;
+                self.emit(Inst::DynGet {
+                    dst,
+                    object,
+                    name,
+                    ic,
+                });
+                Some(dst)
+            }
+            ExprKind::Intrinsic {
+                op: hir::Intrinsic::ReflectApply,
+                args,
+            } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let vs = self.operands(&refs);
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DynCall {
+                    dst,
+                    callee: vs[0],
+                    name: None,
+                    args: vs[1..].to_vec(),
+                });
+                Some(dst)
+            }
+            // `ReflectCall(o, name, args...)`: calls method `name` of `o`.
+            ExprKind::Intrinsic {
+                op: hir::Intrinsic::ReflectCall,
+                args,
+            } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let vs = self.operands(&refs);
+                let name = Some(self.strings.intern(crate::DYN_METHOD_NAME));
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DynCall {
+                    dst,
+                    callee: vs[0],
+                    name,
+                    args: vs[1..].to_vec(),
+                });
+                Some(dst)
+            }
             ExprKind::Intrinsic { op, args } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);
@@ -1336,30 +1400,6 @@ impl<'a> FnBuilder<'a> {
                 self.emit(Inst::CheckedCast { dst, src, target });
                 Some(dst)
             }
-            ExprKind::DynGet { object, name } => {
-                let object = self.expr(object).expect("any value");
-                let name = self.strings.intern(name);
-                let dst = self.new_var(MTy::Ref);
-                let ic = self.strings.n_ics;
-                self.strings.n_ics += 1;
-                self.emit(Inst::DynGet {
-                    dst,
-                    object,
-                    name,
-                    ic,
-                });
-                Some(dst)
-            }
-            ExprKind::DynObject(props) => {
-                let refs: Vec<&hir::Expr> = props.iter().map(|(_, v)| v).collect();
-                let values = self.operands(&refs);
-                let list: Vec<StrId> = props.iter().map(|(k, _)| self.strings.intern(k)).collect();
-                self.strings.key_lists.push(list);
-                let keys = self.strings.key_lists.len() as u32 - 1;
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::DynObject { dst, keys, values });
-                Some(dst)
-            }
             ExprKind::DictNew(entries) => {
                 let refs: Vec<&hir::Expr> = entries.iter().map(|(_, v)| v).collect();
                 let values = self.operands(&refs);
@@ -1407,84 +1447,10 @@ impl<'a> FnBuilder<'a> {
                 self.emit(Inst::DictHas { dst, dict, key });
                 Some(dst)
             }
-            ExprKind::ToError(inner) => {
-                let src = self.expr(inner).expect("thrown value");
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::ToError { dst, src });
-                Some(dst)
-            }
             ExprKind::DictKeys(dict) => {
                 let dict = self.expr(dict).expect("dictionary");
                 let dst = self.new_var(MTy::Ref);
                 self.emit(Inst::DictKeys { dst, dict });
-                Some(dst)
-            }
-            ExprKind::DynDelete { object, name } => {
-                let object = self.expr(object).expect("any value");
-                let name = self.strings.intern(name);
-                let dst = self.new_var(MTy::Bool);
-                self.emit(Inst::DynDelete { dst, object, name });
-                Some(dst)
-            }
-            ExprKind::DynCall { callee, name, args } => {
-                let callee = self.expr(callee).expect("any value");
-                let refs: Vec<&hir::Expr> = args.iter().collect();
-                let args = self.operands(&refs);
-                let name = name.as_ref().map(|n| self.strings.intern(n));
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::DynCall {
-                    dst,
-                    callee,
-                    name,
-                    args,
-                });
-                Some(dst)
-            }
-            ExprKind::DynSet {
-                object,
-                name,
-                value,
-            } => {
-                let object = self.expr(object).expect("any value");
-                let value = self.expr(value).expect("any value");
-                let name = self.strings.intern(name);
-                let ic = self.strings.n_ics;
-                self.strings.n_ics += 1;
-                self.emit(Inst::DynSet {
-                    object,
-                    name,
-                    value,
-                    ic,
-                });
-                Some(value)
-            }
-            ExprKind::DynIndex { object, index } => {
-                let object = self.expr(object).expect("any value");
-                let index = self.expr(index).expect("any value");
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::DynIndex { dst, object, index });
-                Some(dst)
-            }
-            ExprKind::DynSetIndex {
-                object,
-                index,
-                value,
-            } => {
-                let object = self.expr(object).expect("any value");
-                let index = self.expr(index).expect("any value");
-                let value = self.expr(value).expect("any value");
-                self.emit(Inst::DynSetIndex {
-                    object,
-                    index,
-                    value,
-                });
-                Some(value)
-            }
-            ExprKind::DynAdd(l, r) => {
-                let lhs = self.expr(l).expect("any value");
-                let rhs = self.expr(r).expect("any value");
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::DynAdd { dst, lhs, rhs });
                 Some(dst)
             }
             ExprKind::UnboxValue(inner) => {
@@ -2035,21 +2001,13 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::NewCell(_) => false,
         ExprKind::CellLet { .. } => true,
         ExprKind::Closure { captures, .. } => captures.iter().any(has_side_effects),
-        ExprKind::CheckedCast(_) | ExprKind::JsonParse { .. } | ExprKind::DynGet { .. } => true,
-        ExprKind::DynAdd(..)
-        | ExprKind::DynCall { .. }
-        | ExprKind::DynSet { .. }
-        | ExprKind::DynIndex { .. }
-        | ExprKind::DynSetIndex { .. }
-        | ExprKind::DynObject(_)
-        | ExprKind::DynDelete { .. }
-        | ExprKind::DictNew(_)
+        ExprKind::CheckedCast(_) | ExprKind::JsonParse { .. } => true,
+        ExprKind::DictNew(_)
         | ExprKind::DictGet { .. }
         | ExprKind::DictSet { .. }
         | ExprKind::DictDelete { .. }
         | ExprKind::DictHas { .. }
-        | ExprKind::DictKeys(_)
-        | ExprKind::ToError(_) => true,
+        | ExprKind::DictKeys(_) => true,
         ExprKind::BoxValue(e)
         | ExprKind::UnboxValue(e)
         | ExprKind::TypeOf(e)

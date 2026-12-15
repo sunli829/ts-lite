@@ -191,6 +191,45 @@ impl Checker<'_> {
         self.narrow_checked(call, ov_ret)
     }
 
+    /// Arguments checked against the selected overload signature that do not
+    /// convert to the implementation's parameter type (as an object literal
+    /// typed by the signature, `{ encoding: string }`, does not convert to
+    /// `EncodingOptions`) are checked again from the source against the
+    /// implementation's parameter (as in TypeScript, the implementation only
+    /// has to be compatible with its overloads). Lambdas keep the signature's
+    /// contextual types.
+    fn recheck_for_impl(
+        &mut self,
+        id: FuncId,
+        args: &[ast::Expr],
+        mut checked: Vec<Option<hir::Expr>>,
+    ) -> Vec<Option<hir::Expr>> {
+        let params = self.funcs[id.0 as usize].params.clone();
+        if checked.len() != args.len() || args.len() > params.len() {
+            return checked;
+        }
+        for (i, a) in args.iter().enumerate() {
+            if matches!(a.kind, ast::ExprKind::Lambda(_) | ast::ExprKind::Spread(_)) {
+                continue;
+            }
+            let Some(e) = &checked[i] else {
+                continue;
+            };
+            let mark = self.diags.len();
+            let _ = self.coerce(e.clone(), params[i]);
+            let failed = self
+                .diags
+                .iter()
+                .skip(mark)
+                .any(|d| d.severity == Severity::Error);
+            self.diags.truncate(mark);
+            if failed {
+                checked[i] = None;
+            }
+        }
+        checked
+    }
+
     /// Emits a call to concrete implementation `id` with `target` and converts
     /// its result to `ov_ret`.
     #[allow(clippy::too_many_arguments)]
@@ -208,6 +247,7 @@ impl Checker<'_> {
         if self.funcs[id.0 as usize].ret.is_none() {
             self.ensure_checked(id, Some(span));
         }
+        let checked = self.recheck_for_impl(id, args, checked);
         let (callee, rest) = self.finish_call(ctx, name, id, args, checked, span);
         let impl_ret = self.funcs[id.0 as usize].ret.unwrap_or(Ty::Error);
         let call = match target {
@@ -553,7 +593,7 @@ impl Checker<'_> {
             } else if let Some(d) = &p.default {
                 self.with_type_env(&env, |this| this.resolve_type(d))
             } else {
-                Ty::Any
+                Ty::Unknown
             };
             env.push((p.name.name.clone(), t));
             out.push(t);

@@ -892,6 +892,22 @@ unsafe extern "C" fn dyn_get(ctx: *mut VmCtx, obj: u64, name: u32, ic: u32) -> u
 /// As for [`env`]; the arguments are `any` values.
 pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64]) -> u64 {
     unsafe {
+        // `reflect.callMethod(o, name, ...)`: the method name is the
+        // second argument, a string (`tsl_mir::DYN_METHOD_NAME`).
+        if name == Some(tsl_mir::DYN_METHOD_NAME) {
+            if args.len() < 2 || env(ctx).heap.kind_of(args[1]) != ValueKind::Str {
+                raise(
+                    ctx,
+                    RuntimeError::new(ErrorKind::TypeError, "a method name must be a string"),
+                );
+                return 0;
+            }
+            let method = tsl_runtime::str_ref(args[1]).into_owned();
+            let mut rest = Vec::with_capacity(args.len() - 1);
+            rest.push(args[0]);
+            rest.extend_from_slice(&args[2..]);
+            return dyn_call(ctx, Some(&method), &rest);
+        }
         let e = env(ctx);
         let prog: &Program = e.prog;
         let callee = args[0];
@@ -1021,7 +1037,7 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                     return type_error(
                         ctx,
                         format!(
-                            "`{}` cannot be called through `any` (parameter type)",
+                            "`{}` cannot be called by reflection (parameter type)",
                             prog.funcs[func as usize].name
                         ),
                     )
@@ -1047,33 +1063,6 @@ unsafe extern "C" fn dyn_call_h(ctx: *mut VmCtx, name: u32, args: *const u64, n:
         let prog: &Program = env(ctx).prog;
         let name = (name != u32::MAX).then(|| prog.strings[name as usize].as_str());
         dyn_call(ctx, name, args)
-    }
-}
-
-unsafe extern "C" fn dyn_set(ctx: *mut VmCtx, obj: u64, name: u32, v: u64, ic: u32) {
-    unsafe {
-        let e = env(ctx);
-        let name = &e.prog.strings[name as usize];
-        match crate::dynamic::dyn_set(e.heap, e.prog, e.first_class, obj, name, v, ic) {
-            Ok(()) => {
-                safepoint(ctx, 0);
-            }
-            Err(err) => raise(ctx, err),
-        }
-    }
-}
-
-unsafe extern "C" fn dyn_object(ctx: *mut VmCtx, keys: u32, values: *const u64, n: u32) -> u64 {
-    unsafe {
-        let e = env(ctx);
-        let prog: &Program = e.prog;
-        let keys: Vec<&str> = prog.key_lists[keys as usize]
-            .iter()
-            .map(|k| prog.strings[*k as usize].as_str())
-            .collect();
-        let values = std::slice::from_raw_parts(values, n as usize);
-        let obj = crate::dynamic::dyn_new(e.heap, &keys, values);
-        safepoint(ctx, obj)
     }
 }
 
@@ -1132,31 +1121,6 @@ unsafe extern "C" fn dict_keys(ctx: *mut VmCtx, d: u64) -> u64 {
     }
 }
 
-unsafe extern "C" fn to_error(ctx: *mut VmCtx, v: u64) -> u64 {
-    unsafe {
-        let e = env(ctx);
-        let r = crate::dynamic::to_error(e.heap, e.prog, e.class_types, e.first_class, v);
-        safepoint(ctx, r)
-    }
-}
-
-unsafe extern "C" fn dyn_delete(ctx: *mut VmCtx, obj: u64, name: u32) -> u32 {
-    unsafe {
-        let e = env(ctx);
-        let name = &e.prog.strings[name as usize];
-        match crate::dynamic::dyn_delete(e.heap, obj, name) {
-            Ok(r) => {
-                safepoint(ctx, 0);
-                r as u32
-            }
-            Err(err) => {
-                raise(ctx, err);
-                0
-            }
-        }
-    }
-}
-
 unsafe extern "C" fn dyn_index(ctx: *mut VmCtx, obj: u64, i: u64) -> u64 {
     unsafe {
         let e = env(ctx);
@@ -1167,25 +1131,6 @@ unsafe extern "C" fn dyn_index(ctx: *mut VmCtx, obj: u64, i: u64) -> u64 {
                 0
             }
         }
-    }
-}
-
-unsafe extern "C" fn dyn_set_index(ctx: *mut VmCtx, obj: u64, i: u64, v: u64) {
-    unsafe {
-        let e = env(ctx);
-        match crate::dynamic::dyn_set_index(e.heap, e.prog, e.first_class, obj, i, v) {
-            Ok(()) => {
-                safepoint(ctx, 0);
-            }
-            Err(err) => raise(ctx, err),
-        }
-    }
-}
-
-unsafe extern "C" fn dyn_add(ctx: *mut VmCtx, a: u64, b: u64) -> u64 {
-    unsafe {
-        let r = crate::dynamic::dyn_add(env(ctx).heap, a, b);
-        checked(ctx, r)
     }
 }
 
@@ -1299,20 +1244,14 @@ pub fn helper_table() -> HelperTable {
                 Helper::CheckedCast => checked_cast as *const u8,
                 Helper::JsonParse => json_parse as *const u8,
                 Helper::DynGet => dyn_get as *const u8,
-                Helper::DynAdd => dyn_add as *const u8,
                 Helper::DynCall => dyn_call_h as *const u8,
-                Helper::DynSet => dyn_set as *const u8,
-                Helper::DynObject => dyn_object as *const u8,
-                Helper::DynDelete => dyn_delete as *const u8,
                 Helper::DictNew => dict_new as *const u8,
                 Helper::DictGet => dict_get_h as *const u8,
                 Helper::DictSet => dict_set_h as *const u8,
                 Helper::DictDelete => dict_delete_h as *const u8,
                 Helper::DictHas => dict_has as *const u8,
                 Helper::DictKeys => dict_keys as *const u8,
-                Helper::ToError => to_error as *const u8,
                 Helper::DynIndex => dyn_index as *const u8,
-                Helper::DynSetIndex => dyn_set_index as *const u8,
             })
             .collect(),
     )

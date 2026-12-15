@@ -16,6 +16,7 @@
  * @module
  */
 import { inspect, isDeepStrictEqual, _isDeepEqual, _sameValue } from "util";
+import { getField, fieldNames, call1 } from "reflect";
 
 /**
  * Error thrown when an assertion fails.
@@ -40,9 +41,9 @@ import { inspect, isDeepStrictEqual, _isDeepEqual, _sameValue } from "util";
  */
 export class AssertionError extends Error {
   /** The actual value evaluated by the failed assertion. */
-  actual: any;
+  actual: unknown;
   /** The expected value compared against by the failed assertion. */
-  expected: any;
+  expected: unknown;
   /** Name or symbol of the assertion operator (e.g. `"strictEqual"`, `"=="`). */
   operator: string;
   /** `true` if the error message was auto-generated rather than caller-supplied. */
@@ -57,8 +58,8 @@ export class AssertionError extends Error {
    */
   constructor(options: {
     message?: string;
-    actual?: any;
-    expected?: any;
+    actual?: unknown;
+    expected?: unknown;
     operator?: string;
   }) {
     const op = options.operator !== undefined ? options.operator : "==";
@@ -77,8 +78,8 @@ export class AssertionError extends Error {
 }
 
 function throwAssertion(
-  actual: any,
-  expected: any,
+  actual: unknown,
+  expected: unknown,
   operator: string,
   message?: string | Error
 ): void {
@@ -112,7 +113,7 @@ function throwAssertion(
  * // ok(0, "must be non-zero"); // throws AssertionError
  * ```
  */
-export function ok(value: any, message?: string | Error): void {
+export function ok(value: unknown, message?: string | Error): void {
   if (!value) {
     throwAssertion(
       value,
@@ -147,8 +148,8 @@ export function ok(value: any, message?: string | Error): void {
  * ```
  */
 export function strictEqual(
-  actual: any,
-  expected: any,
+  actual: unknown,
+  expected: unknown,
   message?: string | Error
 ): void {
   if (!_sameValue(actual, expected)) {
@@ -175,8 +176,8 @@ export function strictEqual(
  * ```
  */
 export function notStrictEqual(
-  actual: any,
-  expected: any,
+  actual: unknown,
+  expected: unknown,
   message?: string | Error
 ): void {
   if (_sameValue(actual, expected)) {
@@ -203,8 +204,8 @@ export function notStrictEqual(
  * ```
  */
 export function equal(
-  actual: any,
-  expected: any,
+  actual: unknown,
+  expected: unknown,
   message?: string | Error
 ): void {
   if (actual != expected) {
@@ -229,8 +230,8 @@ export function equal(
  * ```
  */
 export function notEqual(
-  actual: any,
-  expected: any,
+  actual: unknown,
+  expected: unknown,
   message?: string | Error
 ): void {
   if (actual == expected) {
@@ -258,8 +259,8 @@ export function notEqual(
  * ```
  */
 export function deepStrictEqual(
-  actual: any,
-  expected: any,
+  actual: unknown,
+  expected: unknown,
   message?: string | Error
 ): void {
   if (!isDeepStrictEqual(actual, expected)) {
@@ -286,8 +287,8 @@ export function deepStrictEqual(
  * ```
  */
 export function notDeepStrictEqual(
-  actual: any,
-  expected: any,
+  actual: unknown,
+  expected: unknown,
   message?: string | Error
 ): void {
   if (isDeepStrictEqual(actual, expected)) {
@@ -313,8 +314,8 @@ export function notDeepStrictEqual(
  * ```
  */
 export function deepEqual(
-  actual: any,
-  expected: any,
+  actual: unknown,
+  expected: unknown,
   message?: string | Error
 ): void {
   if (!_isDeepEqual(actual, expected)) {
@@ -337,8 +338,8 @@ export function deepEqual(
  * ```
  */
 export function notDeepEqual(
-  actual: any,
-  expected: any,
+  actual: unknown,
+  expected: unknown,
   message?: string | Error
 ): void {
   if (_isDeepEqual(actual, expected)) {
@@ -346,7 +347,7 @@ export function notDeepEqual(
   }
 }
 
-function matchesExpectedError(err: any, expected: any): boolean {
+function matchesExpectedError(err: unknown, expected: unknown): boolean {
   if (expected === undefined) return true;
   if (expected instanceof RegExp) {
     const text =
@@ -355,7 +356,7 @@ function matchesExpectedError(err: any, expected: any): boolean {
   }
   if (typeof expected === "function") {
     if (err instanceof Error) {
-      const ctorName: any = expected.name;
+      const ctorName = getField(expected, "name");
       if (
         typeof ctorName === "string" &&
         (err.name === ctorName || ctorName === "Error")
@@ -364,17 +365,17 @@ function matchesExpectedError(err: any, expected: any): boolean {
       }
     }
     try {
-      return expected(err) === true;
+      return call1(expected, err) === true;
     } catch {
       return false;
     }
   }
   if (typeof expected === "object" && expected !== null) {
-    const keys = Object.keys(expected);
+    const keys = fieldNames(expected);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      const want = expected[k];
-      const got = err[k];
+      const want = getField(expected, k);
+      const got = getField(err, k);
       if (want instanceof RegExp) {
         if (typeof got !== "string" || !want.test(got)) return false;
       } else if (!Object.is(got, want)) {
@@ -416,11 +417,11 @@ function matchesExpectedError(err: any, expected: any): boolean {
  */
 export function throws(
   fn: () => void,
-  expected?: any,
+  expected?: unknown,
   message?: string | Error
 ): void {
   let threw = false;
-  let caught: any = undefined;
+  let caught: unknown = undefined;
   try {
     fn();
   } catch (e) {
@@ -509,14 +510,14 @@ export function doesNotThrow(fn: () => void, message?: string | Error): void {
  * ```
  */
 export async function rejects(
-  asyncFn: any,
-  expected?: any,
+  asyncFn: (() => Promise<unknown>) | Promise<unknown>,
+  expected?: unknown,
   message?: string | Error
 ): Promise<void> {
   let threw = false;
-  let caught: any = undefined;
+  let caught: unknown = undefined;
   try {
-    const p = typeof asyncFn === "function" ? asyncFn() : asyncFn;
+    const p = asyncFn instanceof Promise ? asyncFn : asyncFn();
     await p;
   } catch (e) {
     threw = true;
@@ -563,11 +564,11 @@ export async function rejects(
  * ```
  */
 export async function doesNotReject(
-  asyncFn: any,
+  asyncFn: (() => Promise<unknown>) | Promise<unknown>,
   message?: string | Error
 ): Promise<void> {
   try {
-    const p = typeof asyncFn === "function" ? asyncFn() : asyncFn;
+    const p = asyncFn instanceof Promise ? asyncFn : asyncFn();
     await p;
   } catch (e) {
     throwAssertion(
@@ -690,7 +691,7 @@ export function fail(message?: string | Error): void {
  * // ifError(new Error("boom")); // rethrows Error("boom")
  * ```
  */
-export function ifError(value: any): void {
+export function ifError(value: unknown): void {
   if (value !== null && value !== undefined) {
     if (value instanceof Error) {
       throw value;

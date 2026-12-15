@@ -53,7 +53,7 @@ fn dead_references_in_native_frames_are_not_roots() {
 
 /// Stores new objects into old ones in every way the write barrier must
 /// see (fields, arrays, boxes of captured variables, dictionaries,
-/// interface fields, `any` objects) while garbage keeps the collector
+/// interface fields, object-typed fields) while garbage keeps the collector
 /// busy.
 const MUTATE: &str = r#"
 class Node {
@@ -74,7 +74,7 @@ export function run(): i32 {
   const keep = (n: Node): void => {
     kept = n;
   };
-  const dyn: any = { last: null };
+  const dyn: { last: Node | null } = { last: null };
   for (let round: i32 = 0; round < 3000; round++) {
     const h = holders[round % 64];
     const prev = h.node;
@@ -107,7 +107,7 @@ export function run(): i32 {
     sum = (sum + p.value) | 0;
     p = p.next;
   }
-  return sum + (dyn.last as Node).value;
+  return sum + dyn.last!.value;
 }
 "#;
 
@@ -456,14 +456,16 @@ export function run(): i32 {
 }
 
 #[test]
-fn dynamic_value_localization_eliminates_loop_boxing() {
+fn boxed_value_localization_eliminates_loop_boxing() {
     let src = r#"
 export function sumAny(n: i32): number {
-  let acc: any = 0;
+  let acc: unknown = 0;
   for (let i: i32 = 0; i < n; i++) {
-    acc = acc + 1.5;
+    if (typeof acc === "number") {
+      acc = acc + 1.5;
+    }
   }
-  return acc as number;
+  return typeof acc === "number" ? acc : -1;
 }
 
 export function unionLoop(n: i32): number {
@@ -498,7 +500,7 @@ export function unionLoop(n: i32): number {
         let after = vm.gc_stats();
         assert_eq!(
             after.collections, before.collections,
-            "localized any/union loops should allocate zero boxed primitives (jit={jit})"
+            "localized unknown/union loops should allocate zero boxed primitives (jit={jit})"
         );
         assert!(
             after.bytes_in_use <= before.bytes_in_use + 4096,

@@ -1586,15 +1586,6 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     Err(e) => fail!(e),
                 }
             }
-            Op::DynSetIndex { o, i, v } => {
-                // SAFETY: as above.
-                match unsafe {
-                    dynamic::dyn_set_index(heap, prog, first_class, r!(o), r!(i), r!(v))
-                } {
-                    Ok(()) => safepoint!(),
-                    Err(e) => fail!(e),
-                }
-            }
             // SAFETY (dictionary ops): the type checker guarantees a live
             // dictionary and a string key.
             Op::DictGet { d, o, k } => {
@@ -1614,25 +1605,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let key = unsafe { heap.units(r!(k)) };
                 set_bool!(d, unsafe { tsl_runtime::dict_get(r!(o), key) }.is_some());
             }
-            Op::ToError { d, s } => {
-                // SAFETY: the thrown value is 0 or a live object.
-                let err = unsafe { dynamic::to_error(heap, prog, class_types, first_class, r!(s)) };
-                set!(d, err);
-                safepoint!();
-            }
             Op::DictKeys { d, o } => {
                 let ks = unsafe { heap.dict_keys(r!(o)) };
                 set!(d, ks);
                 safepoint!();
             }
-            // SAFETY: as above.
-            Op::DynAdd { d, a, b } => match unsafe { dynamic::dyn_add(heap, r!(a), r!(b)) } {
-                Ok(v) => {
-                    set!(d, v);
-                    safepoint!();
-                }
-                Err(e) => fail!(e),
-            },
             Op::CheckNonNull { s } => {
                 if is_nullish(r!(s)) {
                     fail!(RuntimeError::nullish());
@@ -1883,36 +1860,6 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         Err(e) => fail!(e),
                     }
                 }
-                ExtOp::DynSet { o, name, v, ic } => {
-                    // SAFETY: `any` registers hold 0 or live objects.
-                    let r = unsafe {
-                        dynamic::dyn_set(
-                            heap,
-                            prog,
-                            first_class,
-                            r!(o),
-                            &prog.strings[name as usize],
-                            r!(v),
-                            ic,
-                        )
-                    };
-                    match r {
-                        Ok(()) => safepoint!(),
-                        Err(e) => fail!(e),
-                    }
-                }
-                ExtOp::DynObject { d, keys, args, n } => {
-                    let keys: Vec<&str> = prog.key_lists[keys as usize]
-                        .iter()
-                        .map(|k| prog.strings[*k as usize].as_str())
-                        .collect();
-                    let values: Vec<Raw> = (0..n as usize)
-                        .map(|i| r!(func.arg_pool[args as usize + i]))
-                        .collect();
-                    let obj = dynamic::dyn_new(heap, &keys, &values);
-                    set!(d, obj);
-                    safepoint!();
-                }
                 ExtOp::DictNew {
                     d,
                     size,
@@ -1933,17 +1880,6 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     let dict = dynamic::dict_new(heap, layout, &keys, &values);
                     set!(d, dict);
                     safepoint!();
-                }
-                ExtOp::DynDelete { d, o, name } => {
-                    // SAFETY: as above.
-                    match unsafe { dynamic::dyn_delete(heap, r!(o), &prog.strings[name as usize]) }
-                    {
-                        Ok(b) => {
-                            set_bool!(d, b);
-                            safepoint!();
-                        }
-                        Err(e) => fail!(e),
-                    }
                 }
                 ExtOp::DynCall { d, args, n, name } => {
                     let argv: Vec<Raw> = (0..n as usize)

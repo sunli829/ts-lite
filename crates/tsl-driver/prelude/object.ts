@@ -34,29 +34,10 @@ class __Object {
     }
     return out;
   }
-
-  /** `Object.assign` from an `any` value or a dictionary: copies at run time. */
-  static assign(target: any, src: any): void {
-    for (const k of Object.keys(src)) {
-      target[k] = src[k];
-    }
-  }
-
   static assignDict<T>(target: Record<string, T>, src: Record<string, T>): void {
     for (const k in src) {
       target[k] = src[k]!;
     }
   }
 
-  static assignToDict<T>(target: Record<string, T>, src: any): void {
-    for (const k of Object.keys(src)) {
-      target[k] = src[k] as T;
-    }
-  }
-
-  static assignFromDict<T>(target: any, src: Record<string, T>): void {
-    for (const k in src) {
-      target[k] = src[k]!;
-    }
-  }
 }

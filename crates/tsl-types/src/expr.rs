@@ -862,6 +862,18 @@ impl Checker<'_> {
                     Err(e) if at.is_value() && bt.is_value() => {
                         // Different types: the result is their union.
                         let u = Ty::union([at, bt]);
+                        if u == Ty::Unknown {
+                            let (a, b) = (self.coerce(then, u), self.coerce(else_, u));
+                            return mk(
+                                ExprKind::Cond {
+                                    cond: Box::new(cond),
+                                    then: Box::new(a),
+                                    else_: Box::new(b),
+                                },
+                                u,
+                                span,
+                            );
+                        }
                         match (
                             self.coerce_to_union(then, u),
                             self.coerce_to_union(else_, u),
@@ -1201,22 +1213,6 @@ impl Checker<'_> {
             );
             return error_expr(span);
         }
-        if obj.ty == Ty::Any {
-            self.perf(
-                codes::PERF_DYN_ACCESS,
-                format!("reading `{}` from `any` uses dynamic lookup", property.name),
-                span,
-                "give the value a type, e.g. an interface",
-            );
-            return mk(
-                ExprKind::DynGet {
-                    object: Box::new(obj),
-                    name: property.name.clone(),
-                },
-                Ty::Any,
-                span,
-            );
-        }
         if let Some(v) = obj.ty.dict_value() {
             let key = mk(
                 ExprKind::Const(hir::Const::Str(property.name.clone())),
@@ -1324,18 +1320,6 @@ impl Checker<'_> {
         index: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
-        if obj.ty == Ty::Any {
-            let i = self.check_expr(ctx, index, None);
-            let i = self.coerce(i, Ty::Any);
-            return mk(
-                ExprKind::DynIndex {
-                    object: Box::new(obj),
-                    index: Box::new(i),
-                },
-                Ty::Any,
-                span,
-            );
-        }
         if let Some(v) = obj.ty.dict_value() {
             let key = self.check_dict_key(ctx, index);
             return self.dict_get(obj, key, v, span);
@@ -1899,16 +1883,6 @@ impl Checker<'_> {
                 } = &expr.kind
                 {
                     let obj = self.check_expr(ctx, object, None);
-                    if obj.ty == Ty::Any {
-                        return mk(
-                            ExprKind::DynDelete {
-                                object: Box::new(obj),
-                                name: property.name.clone(),
-                            },
-                            Ty::Bool,
-                            span,
-                        );
-                    }
                     if obj.ty == Ty::Error {
                         return error_expr(span);
                     }
@@ -1945,7 +1919,7 @@ impl Checker<'_> {
                 self.diags.push(
                     Diagnostic::error(
                         codes::NOT_IMPLEMENTED,
-                        "`delete` is only supported on properties of `any` objects for now",
+                        "`delete` is only supported on dictionary entries and optional properties",
                     )
                     .with_span(span)
                     .with_help("for an optional property, assign `undefined` instead"),
@@ -2324,7 +2298,7 @@ impl Checker<'_> {
                             span,
                         );
                     }
-                    let any_obj = self.coerce(dict, Ty::Any);
+                    let any_obj = self.coerce(dict, Ty::Unknown);
                     return self.intrinsic(
                         tsl_hir::Intrinsic::AnyHas,
                         vec![any_obj, key],
@@ -2348,9 +2322,6 @@ impl Checker<'_> {
                         span,
                     );
                 }
-            }
-            if dict.ty == Ty::Any {
-                return self.intrinsic(tsl_hir::Intrinsic::AnyHas, vec![dict, key], Ty::Bool, span);
             }
             self.error(
                 codes::NOT_IMPLEMENTED,
@@ -2508,7 +2479,8 @@ impl Checker<'_> {
         )
     }
 
-    /// Converts an `any` value to a static type with a run-time check.
+    /// Converts an `unknown` value to a static type (an error: it must be
+    /// narrowed).
     pub(crate) fn cast_dynamic(&mut self, e: hir::Expr, target: Ty) -> hir::Expr {
         if has_structural(target) {
             // A dynamic object has no fixed layout: it cannot become an
@@ -2525,36 +2497,15 @@ impl Checker<'_> {
             );
             return error_expr(e.span);
         }
-        if e.ty == Ty::Unknown {
-            self.diags.push(
-                Diagnostic::error(
-                    codes::TYPE_MISMATCH,
-                    format!("a value of type `unknown` cannot be used as `{target}`"),
-                )
-                .with_span(e.span)
-                .with_help("narrow it first, e.g. with `typeof` or `instanceof`"),
-            );
-            return error_expr(e.span);
-        }
-        if !self.castable(target) {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                format!("converting `any` to `{target}` is not implemented yet"),
-                e.span,
-            );
-            return error_expr(e.span);
-        }
-        if target.is_structural() || target.non_null().is_structural() {
-            self.iface_id(target.non_null());
-        }
-        self.perf(
-            codes::PERF_FROM_ANY,
-            format!("converting `any` to `{target}` is checked at run time"),
-            e.span,
-            "",
+        self.diags.push(
+            Diagnostic::error(
+                codes::TYPE_MISMATCH,
+                format!("a value of type `unknown` cannot be used as `{target}`"),
+            )
+            .with_span(e.span)
+            .with_help("narrow it first, e.g. with `typeof` or `instanceof`"),
         );
-        let span = e.span;
-        mk(ExprKind::CheckedCast(Box::new(e)), target, span)
+        error_expr(e.span)
     }
 
     /// Reports a use of the dynamic layer (design doc 1.2.4).
@@ -2627,39 +2578,21 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let mut out = Vec::new();
+        let _ = method;
         for a in args {
-            let x = self.check_expr(ctx, a, None);
-            out.push(self.coerce(x, Ty::Any));
+            self.check_expr(ctx, a, None);
         }
-        if callee.ty == Ty::Any {
-            self.perf(
-                codes::PERF_DYN_CALL,
-                "a call through `any` checks and converts its arguments at run time".into(),
-                span,
-                "give the callee a type",
-            );
-        }
-        if callee.ty == Ty::Unknown {
+        if callee.ty != Ty::Error {
             self.diags.push(
                 Diagnostic::error(
                     codes::NOT_CALLABLE,
-                    "a value of type `unknown` cannot be called",
+                    format!("a value of type `{}` cannot be called", callee.ty),
                 )
                 .with_span(callee.span)
                 .with_help("narrow the value first, e.g. with `instanceof`"),
             );
-            return error_expr(span);
         }
-        mk(
-            ExprKind::DynCall {
-                callee: Box::new(callee),
-                name: method.map(|m| m.name.clone()),
-                args: out,
-            },
-            Ty::Any,
-            span,
-        )
+        error_expr(span)
     }
 
     /// `array as [A, B]`: a new tuple of the array's first elements (an
@@ -2744,7 +2677,7 @@ impl Checker<'_> {
         if x.ty == target {
             return x;
         }
-        if target.is_dynamic() || x.ty == Ty::Any {
+        if target.is_dynamic() {
             return self.coerce(x, target);
         }
         if x.ty != Ty::Unknown {
@@ -2847,7 +2780,7 @@ impl Checker<'_> {
         let b = self.temp(ctx, r, &mut stmts);
         let a_nullish = self.null_compare(a.clone(), hir::TypeTest::Nullish, true, span);
         let b_nullish = self.null_compare(b.clone(), hir::TypeTest::Nullish, equal, span);
-        let (a, b) = (self.coerce(a, Ty::Any), self.coerce(b, Ty::Any));
+        let (a, b) = (self.coerce(a, Ty::Unknown), self.coerce(b, Ty::Unknown));
         let strict = mk(
             ExprKind::ValueEq {
                 lhs: Box::new(a),
@@ -2883,6 +2816,23 @@ impl Checker<'_> {
         r: hir::Expr,
         span: Span,
     ) -> hir::Expr {
+        // `===` / `!==` compare `unknown` values by identity / value, as in
+        // TypeScript.
+        if (l.ty == Ty::Unknown || r.ty == Ty::Unknown)
+            && matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
+        {
+            let l = self.coerce(l, Ty::Unknown);
+            let r = self.coerce(r, Ty::Unknown);
+            return mk(
+                ExprKind::ValueEq {
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                    equal: op == ast::BinaryOp::Eq,
+                },
+                Ty::Bool,
+                span,
+            );
+        }
         if l.ty == Ty::Unknown || r.ty == Ty::Unknown {
             let u = if l.ty == Ty::Unknown { &l } else { &r };
             self.diags.push(
@@ -2895,72 +2845,7 @@ impl Checker<'_> {
             );
             return error_expr(span);
         }
-        self.perf(
-            codes::PERF_DYN_OP,
-            format!(
-                "operator `{}` on `any` is resolved at run time",
-                op.as_str()
-            ),
-            span,
-            "",
-        );
-        match op {
-            ast::BinaryOp::Eq | ast::BinaryOp::Ne => {
-                let l = self.coerce(l, Ty::Any);
-                let r = self.coerce(r, Ty::Any);
-                mk(
-                    ExprKind::ValueEq {
-                        lhs: Box::new(l),
-                        rhs: Box::new(r),
-                        equal: op == ast::BinaryOp::Eq,
-                    },
-                    Ty::Bool,
-                    span,
-                )
-            }
-            ast::BinaryOp::Add => {
-                let l = self.coerce(l, Ty::Any);
-                let r = self.coerce(r, Ty::Any);
-                mk(ExprKind::DynAdd(Box::new(l), Box::new(r)), Ty::Any, span)
-            }
-            _ if op.is_comparison() => {
-                let target = if l.ty == Ty::Str || r.ty == Ty::Str {
-                    Ty::Str
-                } else {
-                    Ty::F64
-                };
-                let l = self.coerce(l, target);
-                let r = self.coerce(r, target);
-                let op = match op {
-                    ast::BinaryOp::Lt => CmpOp::Lt,
-                    ast::BinaryOp::Le => CmpOp::Le,
-                    ast::BinaryOp::Gt => CmpOp::Gt,
-                    _ => CmpOp::Ge,
-                };
-                mk(
-                    ExprKind::Compare {
-                        op,
-                        lhs: Box::new(l),
-                        rhs: Box::new(r),
-                    },
-                    Ty::Bool,
-                    span,
-                )
-            }
-            _ => {
-                let l = self.coerce(l, Ty::F64);
-                let r = self.coerce(r, Ty::F64);
-                mk(
-                    ExprKind::Binary {
-                        op: bin_op(op),
-                        lhs: Box::new(l),
-                        rhs: Box::new(r),
-                    },
-                    Ty::F64,
-                    span,
-                )
-            }
-        }
+        unreachable!("dynamic_binary without an `unknown` operand")
     }
 
     fn bad_operands(&mut self, op: ast::BinaryOp, a: Ty, b: Ty, span: Span) {
@@ -3417,56 +3302,21 @@ impl Checker<'_> {
                 }
             }
         }
-        // `a[i] = value` on an `any` object.
-        if let ast::ExprKind::Index { object, index, .. } = &target.kind {
-            if self.path_of(ctx, object).is_some_and(|(_, t)| t == Ty::Any) && op.is_none() {
-                let obj = self.check_expr(ctx, object, None);
-                let i = self.check_expr(ctx, index, None);
-                let i = self.coerce(i, Ty::Any);
-                let v = self.check_expr(ctx, value, None);
-                let v = self.coerce(v, Ty::Any);
-                return mk(
-                    ExprKind::DynSetIndex {
-                        object: Box::new(obj),
-                        index: Box::new(i),
-                        value: Box::new(v),
-                    },
-                    Ty::Any,
-                    span,
-                );
-            }
-        }
-        // `a.name = value` on an `any` object.
+        // `a.name = value` on an `unknown` value.
         if let ast::ExprKind::Member {
             object,
-            property,
             optional: false,
+            ..
         } = &target.kind
         {
             if self
                 .path_of(ctx, object)
                 .is_some_and(|(_, t)| t.is_dynamic())
             {
-                let obj = self.check_expr(ctx, object, None);
-                if obj.ty == Ty::Any && op.is_none() {
-                    let v = self.check_expr(ctx, value, None);
-                    let v = self.coerce(v, Ty::Any);
-                    return mk(
-                        ExprKind::DynSet {
-                            object: Box::new(obj),
-                            name: property.name.clone(),
-                            value: Box::new(v),
-                        },
-                        Ty::Any,
-                        span,
-                    );
-                }
+                self.check_expr(ctx, object, None);
                 self.error(
-                    codes::NOT_IMPLEMENTED,
-                    format!(
-                        "this assignment to a property of `{}` is not implemented yet",
-                        obj.ty
-                    ),
+                    codes::NO_PROPERTY,
+                    "a property of `unknown` cannot be assigned; narrow the value first",
                     span,
                 );
                 return error_expr(span);

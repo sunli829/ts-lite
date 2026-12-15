@@ -544,6 +544,270 @@ impl<'a> Inspector<'a> {
         }
     }
 
+    /// Deep equality of two values (`util.isDeepStrictEqual` and
+    /// `assert.deepStrictEqual` with `strict`, the loose forms without),
+    /// by reflection over the runtime layout (design doc 11.14): primitives
+    /// by value (`strict`: SameValue; loose: `null == undefined`), arrays and
+    /// tuples element by element, `Map` / `Set` by entries, `RegExp` by
+    /// source and flags, other objects by their own fields.
+    ///
+    /// # Safety
+    ///
+    /// The values must be 0 or live objects of the heap.
+    pub(crate) unsafe fn deep_equal(&mut self, a: Raw, b: Raw, strict: bool) -> bool {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.deep_eq(Val::Ref(a), Val::Ref(b), strict, 0) }
+    }
+
+    /// A primitive's value: whether it is a boolean, and its value as `f64`;
+    /// `None` for references.
+    unsafe fn scalar(&self, v: Val) -> Option<(bool, f64)> {
+        let (k, raw) = match v {
+            Val::Prim(k, r) => (k, r),
+            // SAFETY: values read from live objects are 0 or live.
+            Val::Ref(r) => match unsafe { self.heap.kind_of(r) } {
+                ValueKind::Prim(k) => (k, unsafe { field::<u64>(r, 8) }),
+                _ => return None,
+            },
+        };
+        let n = match k {
+            0 => f64::from_bits(raw),
+            1 => f32::from_bits(raw as u32) as f64,
+            2 => raw as u32 as i32 as f64,
+            3 => raw as i64 as f64,
+            4 => (raw as u8) as f64,
+            _ => return Some((true, (raw & 1) as f64)),
+        };
+        Some((false, n))
+    }
+
+    unsafe fn text_of(&mut self, raw: Raw) -> String {
+        // SAFETY: `raw` is a live string.
+        unsafe { self.heap.units(raw).to_string_lossy() }
+    }
+
+    /// The elements of an array or tuple; `None` for other values.
+    unsafe fn seq_items(&self, raw: Raw, kind: ValueKind) -> Option<Vec<Val>> {
+        // SAFETY: `raw` is a live object of kind `kind`.
+        unsafe {
+            match kind {
+                ValueKind::Array => Some(self.array_items(raw)),
+                ValueKind::Object(t) => {
+                    let class = self.class_of(t)?;
+                    if class.name.starts_with('[') {
+                        Some(
+                            self.class_fields(raw, class)
+                                .into_iter()
+                                .map(|(_, v)| v)
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// The class name (empty for dynamic objects and dictionaries) and own
+    /// properties of an object.
+    unsafe fn obj_props(&mut self, raw: Raw, t: u32) -> Option<(String, Vec<(String, Val)>)> {
+        // SAFETY: `raw` is a live object of type `t`.
+        unsafe {
+            if self.heap.is_dyn(raw) {
+                let shape = tsl_runtime::dyn_shape(raw);
+                let slots = tsl_runtime::dyn_slots(raw);
+                let keys: Vec<String> = self.heap.shapes().keys(shape).to_vec();
+                let props = keys
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, k)| (k, Val::Ref(array_get(slots, i as i64).unwrap_or(0))))
+                    .collect();
+                return Some((String::new(), props));
+            }
+            if self.heap.is_dict(raw) {
+                let keys = self.heap.dict_keys(raw);
+                let vp = tsl_runtime::dict_value_prim(raw);
+                let mut props = Vec::new();
+                for i in 0..array_len(keys) as i64 {
+                    let k = array_get(keys, i).unwrap_or(0);
+                    let v = dict_get(raw, self.heap.units(k)).unwrap_or(0);
+                    let v = if vp == PRIM_REF {
+                        Val::Ref(v)
+                    } else {
+                        Val::Prim(vp, v)
+                    };
+                    props.push((str_ref(k).into_owned(), v));
+                }
+                return Some((String::new(), props));
+            }
+            let class = self.class_of(t)?;
+            Some((class.name.clone(), self.class_fields(raw, class)))
+        }
+    }
+
+    unsafe fn deep_eq(&mut self, a: Val, b: Val, strict: bool, depth: usize) -> bool {
+        // SAFETY: values read from live objects are 0 or live.
+        unsafe {
+            match (self.scalar(a), self.scalar(b)) {
+                (Some((ba, x)), Some((bb, y))) => {
+                    if ba != bb {
+                        return false;
+                    }
+                    if x.is_nan() && y.is_nan() {
+                        return strict;
+                    }
+                    if strict && x == 0.0 && y == 0.0 {
+                        return x.is_sign_negative() == y.is_sign_negative();
+                    }
+                    return x == y;
+                }
+                (Some(_), None) | (None, Some(_)) => return false,
+                (None, None) => {}
+            }
+            let (Val::Ref(ra), Val::Ref(rb)) = (a, b) else {
+                return false;
+            };
+            if ra == rb {
+                return true;
+            }
+            let (ka, kb) = (self.heap.kind_of(ra), self.heap.kind_of(rb));
+            match (ka, kb) {
+                (
+                    ValueKind::Null | ValueKind::Undefined,
+                    ValueKind::Null | ValueKind::Undefined,
+                ) => {
+                    return !strict || ka == kb;
+                }
+                (ValueKind::Str, ValueKind::Str) => return self.text_of(ra) == self.text_of(rb),
+                _ => {}
+            }
+            if depth > 64 {
+                return false;
+            }
+            match (self.seq_items(ra, ka), self.seq_items(rb, kb)) {
+                (Some(xs), Some(ys)) => {
+                    if xs.len() != ys.len() {
+                        return false;
+                    }
+                    for (x, y) in xs.into_iter().zip(ys) {
+                        if !self.deep_eq(x, y, strict, depth + 1) {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+                (Some(_), None) | (None, Some(_)) => return false,
+                (None, None) => {}
+            }
+            let (ValueKind::Object(ta), ValueKind::Object(tb)) = (ka, kb) else {
+                return false;
+            };
+            let (Some((na, pa)), Some((nb, pb))) = (self.obj_props(ra, ta), self.obj_props(rb, tb))
+            else {
+                return false;
+            };
+            let kind_of = |n: &str| {
+                if n.starts_with("Map<") {
+                    "Map"
+                } else if n.starts_with("Set<") {
+                    "Set"
+                } else if n == "RegExp" {
+                    "RegExp"
+                } else {
+                    ""
+                }
+            };
+            let (sa, sb) = (kind_of(&na), kind_of(&nb));
+            if sa != sb {
+                return false;
+            }
+            let field = |p: &[(String, Val)], name: &str| {
+                p.iter().find(|(n, _)| n == name).map(|(_, v)| *v)
+            };
+            match sa {
+                "RegExp" => {
+                    for f in ["source", "flags"] {
+                        match (field(&pa, f), field(&pb, f)) {
+                            (Some(x), Some(y)) if self.deep_eq(x, y, true, depth + 1) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+                "Map" | "Set" => {
+                    let (ea, eb) = if sa == "Set" {
+                        let m = |p: &[(String, Val)]| match field(p, "map") {
+                            Some(Val::Ref(m)) => m,
+                            _ => 0,
+                        };
+                        (self.map_entries(m(&pa)), self.map_entries(m(&pb)))
+                    } else {
+                        (self.map_entries(ra), self.map_entries(rb))
+                    };
+                    if ea.len() != eb.len() {
+                        return false;
+                    }
+                    for (k, v) in ea {
+                        let mut found = false;
+                        for (k2, v2) in &eb {
+                            if self.same_key(k, *k2)
+                                && (sa == "Set" || self.deep_eq(v, *v2, strict, depth + 1))
+                            {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if !found {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                _ => {
+                    if pa.len() != pb.len() {
+                        return false;
+                    }
+                    for (n, v) in pa {
+                        match field(&pb, &n) {
+                            Some(w) if self.deep_eq(v, w, strict, depth + 1) => {}
+                            _ => return false,
+                        }
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    /// Whether two `Map` keys / `Set` members are the same (SameValueZero:
+    /// primitives and strings by value, objects by identity).
+    unsafe fn same_key(&mut self, a: Val, b: Val) -> bool {
+        // SAFETY: values read from live objects are 0 or live.
+        unsafe {
+            match (self.scalar(a), self.scalar(b)) {
+                (Some((ba, x)), Some((bb, y))) => {
+                    ba == bb && (x == y || (x.is_nan() && y.is_nan()))
+                }
+                (None, None) => {
+                    let (Val::Ref(ra), Val::Ref(rb)) = (a, b) else {
+                        return false;
+                    };
+                    if ra == rb {
+                        return true;
+                    }
+                    let (ka, kb) = (self.heap.kind_of(ra), self.heap.kind_of(rb));
+                    match (ka, kb) {
+                        (ValueKind::Str, ValueKind::Str) => self.text_of(ra) == self.text_of(rb),
+                        _ => ka == kb && matches!(ka, ValueKind::Null | ValueKind::Undefined),
+                    }
+                }
+                _ => false,
+            }
+        }
+    }
+
     /// An error: its stack (or `Name: message` before it is thrown).
     unsafe fn error_text(&self, raw: Raw, class: &tsl_bytecode::Class) -> String {
         // SAFETY: `raw` is a live instance of `class`.

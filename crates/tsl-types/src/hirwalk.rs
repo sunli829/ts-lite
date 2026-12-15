@@ -42,8 +42,7 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         E::Binary { lhs, rhs, .. }
         | E::Compare { lhs, rhs, .. }
         | E::Logical { lhs, rhs, .. }
-        | E::ValueEq { lhs, rhs, .. }
-        | E::DynAdd(lhs, rhs) => vec![&mut **lhs, &mut **rhs],
+        | E::ValueEq { lhs, rhs, .. } => vec![&mut **lhs, &mut **rhs],
         E::Unary { expr: x, .. }
         | E::Convert(x)
         | E::StrLen(x)
@@ -54,9 +53,6 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         | E::UnboxValue(x)
         | E::CheckedCast(x)
         | E::JsonParse { text: x, .. }
-        | E::DynGet { object: x, .. }
-        | E::DynDelete { object: x, .. }
-        | E::ToError(x)
         | E::DictKeys(x)
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
@@ -86,23 +82,16 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
             v.extend(values.iter_mut());
             v
         }
-        E::CallClosure { callee, args } | E::DynCall { callee, args, .. } => {
+        E::CallClosure { callee, args } => {
             let mut v = vec![&mut **callee];
             v.extend(args.iter_mut());
             v
         }
-        E::DynSet { object, value, .. } => vec![&mut **object, &mut **value],
-        E::DynObject(fields) | E::DictNew(fields) => fields.iter_mut().map(|f| &mut f.1).collect(),
+        E::DictNew(fields) => fields.iter_mut().map(|f| &mut f.1).collect(),
         E::DictGet { dict, key } | E::DictDelete { dict, key } | E::DictHas { dict, key } => {
             vec![&mut **dict, &mut **key]
         }
         E::DictSet { dict, key, value } => vec![&mut **dict, &mut **key, &mut **value],
-        E::DynIndex { object, index } => vec![&mut **object, &mut **index],
-        E::DynSetIndex {
-            object,
-            index,
-            value,
-        } => vec![&mut **object, &mut **index, &mut **value],
         E::Seq { value, .. } => vec![&mut **value],
         E::CellLet { value, .. } => vec![&mut **value],
         E::ObjectLit { fields, .. } => fields.iter_mut().map(|f| &mut f.1).collect(),
@@ -137,8 +126,7 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         E::Binary { lhs, rhs, .. }
         | E::Compare { lhs, rhs, .. }
         | E::Logical { lhs, rhs, .. }
-        | E::ValueEq { lhs, rhs, .. }
-        | E::DynAdd(lhs, rhs) => vec![&**lhs, &**rhs],
+        | E::ValueEq { lhs, rhs, .. } => vec![&**lhs, &**rhs],
         E::Unary { expr: x, .. }
         | E::Convert(x)
         | E::StrLen(x)
@@ -149,9 +137,6 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         | E::UnboxValue(x)
         | E::CheckedCast(x)
         | E::JsonParse { text: x, .. }
-        | E::DynGet { object: x, .. }
-        | E::DynDelete { object: x, .. }
-        | E::ToError(x)
         | E::DictKeys(x)
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
@@ -181,23 +166,16 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
             v.extend(values.iter());
             v
         }
-        E::CallClosure { callee, args } | E::DynCall { callee, args, .. } => {
+        E::CallClosure { callee, args } => {
             let mut v = vec![&**callee];
             v.extend(args.iter());
             v
         }
-        E::DynSet { object, value, .. } => vec![&**object, &**value],
-        E::DynObject(fields) | E::DictNew(fields) => fields.iter().map(|f| &f.1).collect(),
+        E::DictNew(fields) => fields.iter().map(|f| &f.1).collect(),
         E::DictGet { dict, key } | E::DictDelete { dict, key } | E::DictHas { dict, key } => {
             vec![&**dict, &**key]
         }
         E::DictSet { dict, key, value } => vec![&**dict, &**key, &**value],
-        E::DynIndex { object, index } => vec![&**object, &**index],
-        E::DynSetIndex {
-            object,
-            index,
-            value,
-        } => vec![&**object, &**index, &**value],
         E::Seq { value, .. } => vec![&**value],
         E::CellLet { value, .. } => vec![&**value],
         E::ObjectLit { fields, .. } => fields.iter().map(|f| &f.1).collect(),

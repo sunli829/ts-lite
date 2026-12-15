@@ -142,7 +142,7 @@ console.log(d1 instanceof ctors[0], c1 instanceof ctors[1]);
 // 8. Identity, `typeof`, `console.log`, `JSON.stringify`.
 console.log(Dog === Dog, DogCtor === Dog, registry.get("dog") === Dog);
 console.log(typeof Dog, typeof DogCtor, typeof Animal);
-const anyDog: any = Dog;
+const anyDog: unknown = Dog;
 console.log(typeof anyDog);
 function maybeKind(x: typeof Dog | string): string {
   if (typeof x === "function") {

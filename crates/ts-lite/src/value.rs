@@ -273,13 +273,13 @@ pub mod __derive {
     use super::TsValue;
     use crate::Type;
 
-    /// TypeScript type of a derived struct (`Record<string, any>`).
+    /// TypeScript type of a derived struct (`Record<string, unknown>`).
     pub fn struct_ts_type() -> Type {
-        Type::dict(Type::Any)
+        Type::dict(Type::Unknown)
     }
 
-    /// Converts a `TsValue` into a boxed `any` raw value suitable for storing
-    /// in a `Record<string, any>` dictionary.
+    /// Converts a `TsValue` into a boxed `unknown` raw value suitable for
+    /// storing in a `Record<string, unknown>` dictionary.
     pub fn to_any_raw<T: TsValue>(value: T, heap: &mut Heap) -> Raw {
         let raw = value.to_raw(heap);
         match T::PRIM {
@@ -288,8 +288,8 @@ pub mod __derive {
         }
     }
 
-    /// Converts a boxed `any` raw value (or `UNDEFINED` when absent) back into
-    /// `T`.
+    /// Converts a boxed `unknown` raw value (or `UNDEFINED` when absent) back
+    /// into `T`.
     pub fn from_any_raw<T: TsValue>(raw: Raw) -> T {
         match T::PRIM {
             Some(_) => {
@@ -306,7 +306,8 @@ pub mod __derive {
         }
     }
 
-    /// Allocates a `Record<string, any>` dictionary populated with `entries`.
+    /// Allocates a `Record<string, unknown>` dictionary populated with
+    /// `entries`.
     pub fn alloc_struct_dict(heap: &mut Heap, entries: &[(&str, Raw)]) -> Raw {
         let layout = ElemLayout {
             size: REF_SIZE,
@@ -317,14 +318,14 @@ pub mod __derive {
         for &(name, val) in entries {
             let k = heap.alloc_str(name);
             // SAFETY: `d` is a freshly allocated dictionary, `k` a live string,
-            // and `val` a valid `any` raw value.
+            // and `val` a valid `unknown` raw value.
             unsafe { heap.dict_set(d, k, val) };
         }
         d
     }
 
-    /// Reads field `name` from a `Record<string, any>` dictionary (`UNDEFINED`
-    /// if missing or if `dict` is nullish).
+    /// Reads field `name` from a `Record<string, unknown>` dictionary
+    /// (`UNDEFINED` if missing or if `dict` is nullish).
     pub fn read_struct_field(dict: Raw, name: &str) -> Raw {
         if tsl_runtime::is_nullish(dict) {
             return UNDEFINED;

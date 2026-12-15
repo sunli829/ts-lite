@@ -22,13 +22,13 @@ import {
 } from "native:console";
 
 /** `value` as `console.log` shows it. */
-function __console_text(value: any): string {
+function __console_text(value: unknown): string {
   return typeof value === "string" ? value : __console_inspect(value);
 }
 
 namespace console {
   /** Prints `data` to standard output. */
-  export function log(...data: any[]): void {
+  export function log(...data: unknown[]): void {
     let s = "";
     let sep = "";
     for (const x of data) {
@@ -39,7 +39,7 @@ namespace console {
   }
 
   /** Prints `data` to standard output (the same as `log`). */
-  export function info(...data: any[]): void {
+  export function info(...data: unknown[]): void {
     let s = "";
     let sep = "";
     for (const x of data) {
@@ -50,7 +50,7 @@ namespace console {
   }
 
   /** Prints `data` to standard output (the same as `log`). */
-  export function debug(...data: any[]): void {
+  export function debug(...data: unknown[]): void {
     let s = "";
     let sep = "";
     for (const x of data) {
@@ -61,7 +61,7 @@ namespace console {
   }
 
   /** Prints `data` to standard error. */
-  export function error(...data: any[]): void {
+  export function error(...data: unknown[]): void {
     let s = "";
     let sep = "";
     for (const x of data) {
@@ -72,7 +72,7 @@ namespace console {
   }
 
   /** Prints `data` to standard error (the same as `error`). */
-  export function warn(...data: any[]): void {
+  export function warn(...data: unknown[]): void {
     let s = "";
     let sep = "";
     for (const x of data) {

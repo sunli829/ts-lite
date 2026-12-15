@@ -34,7 +34,7 @@ const s = new Set<number>([1, 2, 2]);
 print(`${s.size}`);
 print(Array.from({ length: 3 }, (_, i) => i * 2).join(","));
 try {
-  JSON.parse("{");
+  JSON.parse<{ a: number }>("{");
 } catch (err) {
   print(`${err instanceof SyntaxError}`);
 }

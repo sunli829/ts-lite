@@ -29,7 +29,7 @@ import { types } from "util";
  * isArray("abc");     // false
  * ```
  */
-export function isArray(v: any): boolean {
+export function isArray(v: unknown): boolean {
   return types.isArray(v);
 }
 /**
@@ -47,7 +47,7 @@ export function isArray(v: any): boolean {
  * isDate(Date.now());          // false
  * ```
  */
-export function isDate(v: any): boolean {
+export function isDate(v: unknown): boolean {
   return types.isDate(v);
 }
 /**
@@ -64,7 +64,7 @@ export function isDate(v: any): boolean {
  * isRegExp("^foo");  // false
  * ```
  */
-export function isRegExp(v: any): boolean {
+export function isRegExp(v: unknown): boolean {
   return types.isRegExp(v);
 }
 /**
@@ -81,7 +81,7 @@ export function isRegExp(v: any): boolean {
  * isMap({});        // false
  * ```
  */
-export function isMap(v: any): boolean {
+export function isMap(v: unknown): boolean {
   return types.isMap(v);
 }
 /**
@@ -98,7 +98,7 @@ export function isMap(v: any): boolean {
  * isSet([1, 2]);          // false
  * ```
  */
-export function isSet(v: any): boolean {
+export function isSet(v: unknown): boolean {
   return types.isSet(v);
 }
 /**
@@ -117,7 +117,7 @@ export function isSet(v: any): boolean {
  * isPromise({ then() {} });      // false
  * ```
  */
-export function isPromise(v: any): boolean {
+export function isPromise(v: unknown): boolean {
   return types.isPromise(v);
 }
 /**
@@ -136,7 +136,7 @@ export function isPromise(v: any): boolean {
  * isNativeError({ message: "not err" }); // false
  * ```
  */
-export function isNativeError(v: any): boolean {
+export function isNativeError(v: unknown): boolean {
   return types.isNativeError(v);
 }
 /**
@@ -154,7 +154,7 @@ export function isNativeError(v: any): boolean {
  * isBuffer("hello");              // false
  * ```
  */
-export function isBuffer(v: any): boolean {
+export function isBuffer(v: unknown): boolean {
   return types.isBuffer(v);
 }
 

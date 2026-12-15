@@ -73,7 +73,7 @@ const srv = http.createServer((req: IncomingMessage, res: ServerResponse) => {
   }
   let body = "";
   req.setEncoding("utf8");
-  req.on("data", (chunk: any) => {
+  req.on("data", (chunk: unknown) => {
     body += String(chunk);
   });
   req.on("end", () => {

@@ -64,17 +64,6 @@ impl Shapes {
         id
     }
 
-    /// The shape of `from`'s properties without `key` (in the same order).
-    pub fn without(&mut self, from: u32, key: &str) -> u32 {
-        let keys: Vec<String> = self.list[from as usize]
-            .keys
-            .iter()
-            .filter(|k| *k != key)
-            .cloned()
-            .collect();
-        keys.iter().fold(0, |s, k| self.add(s, k))
-    }
-
     /// The slot of `key` in `shape`.
     pub fn slot(&self, shape: u32, key: &str) -> Option<u32> {
         self.list[shape as usize].index.get(key).copied()
@@ -140,18 +129,4 @@ pub unsafe fn dyn_shape(obj: Raw) -> u32 {
 pub unsafe fn dyn_slots(obj: Raw) -> Raw {
     // SAFETY: guaranteed by the caller.
     unsafe { *((obj as *const u8).add(8) as *const u64) }
-}
-
-/// Sets the shape and slots of a dynamic object.
-///
-/// # Safety
-///
-/// `obj` must be a live dynamic object and `slots` an array of references
-/// matching `shape`.
-pub unsafe fn set_dyn(obj: Raw, shape: u32, slots: Raw) {
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        (*(obj as *mut tsl_gc::ObjHeader)).aux = shape;
-        *((obj as *mut u8).add(8) as *mut u64) = slots;
-    }
 }

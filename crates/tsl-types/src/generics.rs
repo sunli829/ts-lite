@@ -133,9 +133,7 @@ impl Checker<'_> {
         if bound.is_union() && !t.is_union() {
             return bound.members().into_iter().any(|b| self.satisfies(t, b));
         }
-        if bound
-            .elem()
-            .is_some_and(|e| e == Ty::Unknown || e == Ty::Any)
+        if bound.elem().is_some_and(|e| e == Ty::Unknown)
             && (t.elem().is_some() || crate::typeops::tuple_elems(t).is_some())
         {
             return true;

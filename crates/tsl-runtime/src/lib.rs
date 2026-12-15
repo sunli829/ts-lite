@@ -19,7 +19,7 @@ pub use array::{
     array_set_u64_unchecked, array_set_u8_unchecked, ElemLayout, PRIM_REF,
 };
 pub use dict::{dict_delete, dict_get, dict_value_prim};
-pub use dynobj::{dyn_shape, dyn_slots, set_dyn, Shapes};
+pub use dynobj::{dyn_shape, dyn_slots, Shapes};
 
 /// A raw 64-bit register value. Its meaning depends on the static type.
 pub type Raw = u64;
@@ -482,18 +482,6 @@ impl Heap {
     #[inline(always)]
     pub fn write_barrier(&mut self, container: Raw, val: Raw) {
         self.gc.write_barrier(container, val);
-    }
-
-    /// Sets the shape and slots of a dynamic object, with the write
-    /// barrier.
-    ///
-    /// # Safety
-    ///
-    /// As for [`set_dyn`].
-    pub unsafe fn set_dyn_shaded(&mut self, obj: Raw, shape: u32, slots: Raw) {
-        self.gc.write_barrier(obj, slots);
-        // SAFETY: guaranteed by the caller.
-        unsafe { set_dyn(obj, shape, slots) }
     }
 
     pub fn stats(&self) -> GcStats {

@@ -13,7 +13,7 @@ console.log(n);
 for (const bad of ['{"id": "7", "items": [], "note": null, "paid": true}', '{"id": 1, "items": [{"name": 3, "price": 1}], "note": null, "paid": true}', '{"id": 1, "items": [], "paid": true}', '{"id": 1,', '[1]']) {
   try { JSON.parse<Order>(bad); } catch (e) { console.log((e as Error).name + ": " + (e as Error).message); }
 }
-const a = JSON.parse<any>(`{"q": 1}`);
+const a = JSON.parse<{ q: number }>(`{"q": 1}`);
 console.log(a.q);
 
 interface Tree { v: number; kids: Tree[]; next?: Tree }

@@ -575,8 +575,19 @@ impl Checker<'_> {
         lam: &ast::Lambda,
         expected: Option<Ty>,
     ) -> hir::Expr {
-        // `F | null` (an optional parameter) types the lambda as `F`.
-        match expected.and_then(|t| t.non_null().signature()) {
+        // `F | null` (an optional parameter) types the lambda as `F`; so does
+        // any union with exactly one function member (as in tsc, the
+        // contextual signature comes from the function members).
+        let sig = expected.and_then(|t| {
+            t.non_null().signature().or_else(|| {
+                let mut sigs = t.members().into_iter().filter_map(Ty::signature);
+                match (sigs.next(), sigs.next()) {
+                    (Some(s), None) => Some(s),
+                    _ => None,
+                }
+            })
+        });
+        match sig {
             Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), Some(r)),
             None => self.check_lambda_with(ctx, lam, None, None),
         }

@@ -57,7 +57,7 @@ namespace String {
    * The raw text of a template literal with `substitutions` in its gaps
    * (used as a tag: ``String.raw`C:\dir\${name}` ``).
    */
-  export function raw(template: TemplateStringsArray, ...substitutions: any[]): string {
+  export function raw(template: TemplateStringsArray, ...substitutions: unknown[]): string {
     const parts = template.raw;
     let s = "";
     for (let i = 0; i < parts.length; i++) {

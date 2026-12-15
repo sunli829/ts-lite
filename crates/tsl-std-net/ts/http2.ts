@@ -69,7 +69,7 @@ export interface Http2StreamOptions {
 }
 
 /** Listener invoked by {@link Http2Server} when a new client stream arrives. */
-export type Http2StreamListener = (stream: ServerHttp2Stream, headers: any) => void;
+export type Http2StreamListener = (stream: ServerHttp2Stream, headers: unknown) => void;
 /** Listener invoked by {@link ClientHttp2Session} once the HTTP/2 connection is established. */
 export type Http2ConnectListener = (session: ClientHttp2Session) => void;
 
@@ -484,18 +484,17 @@ export class Http2Server extends EventEmitter {
         const packed = await _net.httpServerNextRequest(this._id);
         if (packed.length === 0) return;
         const unpacked = _unpackMetaAndBody(packed);
-        const meta: any = unpacked.meta;
+        const meta = unpacked.meta;
         const rec = _headersArrayToRecord(meta.headers);
-        const headers: any = {};
-        const rks = Object.keys(rec);
-        for (let i = 0; i < rks.length; i++) {
-          headers[rks[i]] = rec[rks[i]];
+        const headers: Record<string, string | number> = {};
+        for (const k in rec) {
+          headers[k] = rec[k]!;
         }
-        headers[":method"] = String(meta.method);
-        headers[":path"] = String(meta.url);
-        headers[":scheme"] = String(meta.scheme);
-        headers[":authority"] = String(meta.authority);
-        const stream = new ServerHttp2Stream(i32(Math.trunc(Number(meta.req_id))));
+        headers[":method"] = meta.method ?? "";
+        headers[":path"] = meta.url ?? "";
+        headers[":scheme"] = meta.scheme ?? "";
+        headers[":authority"] = meta.authority ?? "";
+        const stream = new ServerHttp2Stream(i32(Math.trunc(meta.req_id ?? 0)));
         this.emit("stream", stream, headers);
         stream._deliver(unpacked.body);
       } catch (e) {
@@ -762,14 +761,13 @@ export class ClientHttp2Stream extends EventEmitter {
         body._bytes
       );
       const unpacked = _unpackMetaAndBody(packed);
-      const meta: any = unpacked.meta;
+      const meta = unpacked.meta;
       const rec = _headersArrayToRecord(meta.headers);
-      const respHeaders: any = {};
-      const rks = Object.keys(rec);
-      for (let i = 0; i < rks.length; i++) {
-        respHeaders[rks[i]] = rec[rks[i]];
+      const respHeaders: Record<string, string | number> = {};
+      for (const k in rec) {
+        respHeaders[k] = rec[k]!;
       }
-      respHeaders[":status"] = Number(meta.status);
+      respHeaders[":status"] = meta.status ?? 0;
       this.emit("response", respHeaders);
       if (unpacked.body.length > 0) {
         const enc = this._encoding;

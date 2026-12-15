@@ -366,6 +366,8 @@ pub mod codes {
     pub const REFLECTION: &str = "TSL1007";
     pub const IMPLICIT_ANY: &str = "TSL1008";
     pub const PROTOTYPE: &str = "TSL1010";
+    /// The `any` type (not supported: design doc 11.14).
+    pub const ANY: &str = "TSL1011";
 
     pub const TYPE_MISMATCH: &str = "TSL2001";
     pub const UNKNOWN_TYPE: &str = "TSL2002";
@@ -400,16 +402,6 @@ pub mod codes {
     // Performance warnings (design doc 1.2.4).
     /// A dictionary access (P1).
     pub const PERF_DICT: &str = "TSL-P1001";
-    /// A property read or write on `any`.
-    pub const PERF_DYN_ACCESS: &str = "TSL-P2001";
-    /// A call or method call through `any`.
-    pub const PERF_DYN_CALL: &str = "TSL-P2002";
-    /// An `any` value converted to a static type.
-    pub const PERF_FROM_ANY: &str = "TSL-P2003";
-    /// An object literal that becomes a dynamic object.
-    pub const PERF_DYN_OBJECT: &str = "TSL-P2004";
     /// An `as` checked at run time.
     pub const PERF_CHECKED_AS: &str = "TSL-P2005";
-    /// An operator on `any`.
-    pub const PERF_DYN_OP: &str = "TSL-P2006";
 }

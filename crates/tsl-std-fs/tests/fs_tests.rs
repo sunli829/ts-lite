@@ -115,7 +115,9 @@ try {
     assert.strictEqual(existsSync(af), false);
 
     // ENOENT rejection
-    await assert.rejects(() => fsp.readFile(path.join(base, "missing.txt"), "utf8"), /ENOENT/);
+    await assert.rejects(async () => {
+      await fsp.readFile(path.join(base, "missing.txt"), "utf8");
+    }, /ENOENT/);
 
     // cpSync recursive + linkSync + utimesSync
     const cpDir = path.join(base, "copied-a");
@@ -149,7 +151,7 @@ try {
       let acc = "";
       const rs = fs.createReadStream(streamFile, { encoding: "utf8", highWaterMark: 4 });
       rs.on("error", reject);
-      rs.on("data", (c: any) => { acc += String(c); });
+      rs.on("data", (c: unknown) => { acc += String(c); });
       rs.on("end", () => resolve(acc));
     });
     assert.strictEqual(streamedContent, "chunk-1:chunk-2");

@@ -778,7 +778,7 @@ export class Request {
    * console.log(payload.count); // 3
    * ```
    */
-  json<T = any>(): Promise<T> {
+  json<T = unknown>(): Promise<T> {
     return this.text().then((s) => JSON.parse<T>(s));
   }
 
@@ -987,7 +987,7 @@ export class Response {
    * console.log(user.id, user.name);
    * ```
    */
-  json<T = any>(): Promise<T> {
+  json<T = unknown>(): Promise<T> {
     return this.text().then((s) => JSON.parse<T>(s));
   }
 

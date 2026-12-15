@@ -72,7 +72,16 @@ export { constants, Stats, Dirent, FileHandle };
  * const raw = await readFile("image.png");
  * ```
  */
-export function readFile(path: string, options?: string | EncodingOptions): Promise<any> {
+export function readFile(path: string, options?: { encoding?: null } | null): Promise<Buffer>;
+export function readFile(path: string, options: string | { encoding: string }): Promise<string>;
+export function readFile(
+  path: string,
+  options?: string | EncodingOptions | null
+): Promise<string> | Promise<Buffer>;
+export function readFile(
+  path: string,
+  options?: string | EncodingOptions | null
+): Promise<string> | Promise<Buffer> {
   return _readFileAsync(path, options);
 }
 /**
@@ -281,7 +290,10 @@ export function cp(src: string, dest: string, options?: CpOptions): Promise<void
  * }
  * ```
  */
-export function readdir(path: string, options?: ReaddirOptions): Promise<any> {
+export function readdir(path: string, options: { withFileTypes: true }): Promise<Dirent[]>;
+export function readdir(path: string, options?: { withFileTypes?: false }): Promise<string[]>;
+export function readdir(path: string, options?: ReaddirOptions): Promise<string[]> | Promise<Dirent[]>;
+export function readdir(path: string, options?: ReaddirOptions): Promise<string[]> | Promise<Dirent[]> {
   return _readdirAsync(path, options);
 }
 /**

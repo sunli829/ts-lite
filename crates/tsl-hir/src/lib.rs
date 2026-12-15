@@ -668,6 +668,21 @@ pub enum Intrinsic {
     EphemeronKey,
     EphemeronVal,
     EphemeronSetVal,
+    /// Reflection on `unknown` values (the `reflect` module; design doc
+    /// 8.4, 11.14). Lowered by MIR to the runtime's type-directed lookups,
+    /// never reaching a backend as intrinsics: `ReflectGet(o, key)` a
+    /// property or array element (`undefined` if absent),
+    /// `ReflectLength(a)` an array's length, `ReflectCall(o, name,
+    /// args...)` calls method `name` (a string) of `o`.
+    ReflectGet,
+    ReflectLength,
+    ReflectCall,
+    /// `ReflectDeepEqual(a, b, strict)`: deep equality by reflection over
+    /// the runtime layout (`util.isDeepStrictEqual`).
+    ReflectDeepEqual,
+    /// `ReflectApply(f, args...)`: calls the function `f` with the
+    /// arguments (any number).
+    ReflectApply,
 }
 
 impl Intrinsic {
@@ -714,7 +729,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 56] = {
+    pub const ALL: [Intrinsic; 61] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -773,6 +788,11 @@ impl Intrinsic {
             EphemeronKey,
             EphemeronVal,
             EphemeronSetVal,
+            ReflectGet,
+            ReflectLength,
+            ReflectCall,
+            ReflectDeepEqual,
+            ReflectApply,
         ]
     };
 }
@@ -977,39 +997,6 @@ pub enum ExprKind {
         text: Box<Expr>,
         into: JsonType,
     },
-    /// `object.name` on an `any` value (`null` when there is no such
-    /// property).
-    DynGet {
-        object: Box<Expr>,
-        name: String,
-    },
-    /// `+` on `any` values: numeric addition or string concatenation.
-    DynAdd(Box<Expr>, Box<Expr>),
-    /// Calls an `any` value (`name: None`) or its method `name`; the
-    /// arguments are `any`, the result is `any`.
-    DynCall {
-        callee: Box<Expr>,
-        name: Option<String>,
-        args: Vec<Expr>,
-    },
-    /// `object.name = value` on an `any` object; the value is `any`.
-    DynSet {
-        object: Box<Expr>,
-        name: String,
-        value: Box<Expr>,
-    },
-    /// An object literal in an `any` context: a dynamic object whose
-    /// properties can be added and deleted.
-    DynObject(Vec<(String, Expr)>),
-    /// `delete object.name` on an `any` object (`true`).
-    DynDelete {
-        object: Box<Expr>,
-        name: String,
-    },
-    /// The thrown value as an error object: an `Error` instance as it is,
-    /// any other value (an `any` value) wrapped in an `Error` whose message
-    /// is its string form.
-    ToError(Box<Expr>),
     /// A dictionary with these entries (values of the value type).
     DictNew(Vec<(String, Expr)>),
     /// `dict[key]`: the value, or `null` when there is no such key (the
@@ -1036,17 +1023,6 @@ pub enum ExprKind {
     },
     /// `Object.keys(dict)`: the keys in insertion order.
     DictKeys(Box<Expr>),
-    /// `object[index]` on `any` values (the result is `any`).
-    DynIndex {
-        object: Box<Expr>,
-        index: Box<Expr>,
-    },
-    /// `object[index] = value` on `any` values.
-    DynSetIndex {
-        object: Box<Expr>,
-        index: Box<Expr>,
-        value: Box<Expr>,
-    },
     /// Tests the runtime type of a union value.
     TypeTest {
         expr: Box<Expr>,

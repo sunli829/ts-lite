@@ -16,6 +16,7 @@
  * @module
  */
 import * as _core from "native:core";
+import { getField, lengthOf } from "reflect";
 
 /** Maximum allowed size in bytes of a single `Buffer` instance (`2^31 - 1`). */
 export const kMaxLength: number = 2147483647;
@@ -250,12 +251,12 @@ export class Buffer {
     if (value instanceof Buffer) {
       return Buffer.fromBytes(value._bytes);
     }
-    const raw: any = value;
     const out: u8[] = [];
-    const n: number = raw.length;
+    const len = lengthOf(value);
+    const n = typeof len === "number" ? len : 0;
     for (let i = 0; i < n; i++) {
-      const item: number = raw[i];
-      out.push(u8(Math.trunc(item) & 0xff));
+      const item = getField(value, i);
+      out.push(u8(Math.trunc(typeof item === "number" ? item : 0) & 0xff));
     }
     return new Buffer(out);
   }
@@ -376,7 +377,7 @@ export class Buffer {
    * Buffer.isBuffer("hi");              // false
    * ```
    */
-  static isBuffer(obj: any): boolean {
+  static isBuffer(obj: unknown): boolean {
     return obj instanceof Buffer;
   }
 
