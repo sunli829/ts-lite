@@ -128,7 +128,20 @@ impl Checker<'_> {
 
     /// Whether a type argument satisfies a constraint.
     fn satisfies(&mut self, t: Ty, bound: Ty) -> bool {
+        // (`T extends readonly unknown[] | []`: any member; `unknown[]`
+        // takes every array and tuple.)
+        if bound.is_union() && !t.is_union() {
+            return bound.members().into_iter().any(|b| self.satisfies(t, b));
+        }
+        if bound
+            .elem()
+            .is_some_and(|e| e == Ty::Unknown || e == Ty::Any)
+            && (t.elem().is_some() || crate::typeops::tuple_elems(t).is_some())
+        {
+            return true;
+        }
         t == bound
+            || t.within(bound)
             || bound == Ty::Error
             || t.widens_to(bound)
             || self.upcasts_to(t, bound)
@@ -291,6 +304,35 @@ impl Checker<'_> {
             0
         };
         let mut checked: Vec<Option<hir::Expr>> = vec![None; args.len()];
+        // A rest parameter whose type is a type parameter (`...args: T`
+        // with `T extends unknown[]`): a tuple of the arguments' types, as in
+        // TypeScript; `finish_call` builds it.
+        let mut rest_tuple_from = usize::MAX;
+        if let Some(ast::TypeExpr::Named(id)) = sig
+            .params
+            .last()
+            .filter(|p| p.rest)
+            .and_then(|p| p.ty.as_ref())
+        {
+            let start = (sig.params.len() - 1).saturating_sub(offset);
+            let tail = args.get(start..).unwrap_or(&[]);
+            if vars.contains(&id.name)
+                && !tail
+                    .iter()
+                    .any(|x| matches!(x.kind, ast::ExprKind::Spread(_)))
+            {
+                let mut probe = self.probe_diagnostics();
+                let elems: Vec<Ty> = tail
+                    .iter()
+                    .map(|a| self.check_expr(ctx, a, None).ty)
+                    .collect();
+                self.restore_diagnostics(&mut probe);
+                if !elems.contains(&Ty::Error) {
+                    bindings.insert(id.name.clone(), crate::typeops::tuple_type(elems));
+                    rest_tuple_from = start;
+                }
+            }
+        }
         // Lambdas and generic functions passed as values are checked after
         // the other arguments, with the parameter types inferred so far.
         let deferred = |this: &mut Self, ctx: &mut FnCtx, a: &ast::Expr| match &a.kind {
@@ -302,7 +344,7 @@ impl Checker<'_> {
             _ => false,
         };
         for (i, a) in args.iter().enumerate() {
-            if deferred(self, ctx, a) {
+            if i >= rest_tuple_from || deferred(self, ctx, a) {
                 continue;
             }
             if let ast::ExprKind::Spread(inner) = &a.kind {
@@ -322,6 +364,34 @@ impl Checker<'_> {
                 continue;
             }
             let param_te = arg_type_expr(sig.params, i + offset);
+            // An array literal for a type parameter whose constraint has a
+            // tuple type (`T extends readonly unknown[] | []`): a tuple of
+            // the elements' types, as in TypeScript; `finish_call` builds it.
+            if let (Some(ast::TypeExpr::Named(id)), ast::ExprKind::Array(items)) =
+                (param_te, &a.kind)
+            {
+                let tuple_bound = sig.type_params.iter().any(|p| {
+                    p.name.name == id.name
+                        && !bindings.contains_key(&id.name)
+                        && p.constraint.as_ref().is_some_and(has_tuple)
+                });
+                if tuple_bound
+                    && !items
+                        .iter()
+                        .any(|x| matches!(x.kind, ast::ExprKind::Spread(_)))
+                {
+                    let mut probe = self.probe_diagnostics();
+                    let elems: Vec<Ty> = items
+                        .iter()
+                        .map(|item| self.check_expr(ctx, item, None).ty)
+                        .collect();
+                    self.restore_diagnostics(&mut probe);
+                    if !elems.contains(&Ty::Error) {
+                        bindings.insert(id.name.clone(), crate::typeops::tuple_type(elems));
+                        continue;
+                    }
+                }
+            }
             // An array literal passed to a generic tuple parameter (`swap(["x",
             // 1])`): probe each element against the tuple's element type
             // expressions and leave `checked[i] = None` so `finish_call` builds
@@ -378,7 +448,7 @@ impl Checker<'_> {
             checked[i] = Some(e);
         }
         for (i, a) in args.iter().enumerate() {
-            if !deferred(self, ctx, a) {
+            if i >= rest_tuple_from || !deferred(self, ctx, a) {
                 continue;
             }
             let expected = arg_type_expr(sig.params, i + offset)
@@ -1298,5 +1368,16 @@ fn mentions_unbound(
             p.ty.as_ref()
                 .is_some_and(|t| mentions_unbound(t, vars, bindings))
         }
+    }
+}
+
+/// Whether a constraint has a tuple type (at the top or as a member of a
+/// union): a type parameter with it is inferred as a tuple from an array
+/// literal.
+fn has_tuple(te: &ast::TypeExpr) -> bool {
+    match te {
+        ast::TypeExpr::Tuple(..) => true,
+        ast::TypeExpr::Union(members, _) => members.iter().any(has_tuple),
+        _ => false,
     }
 }

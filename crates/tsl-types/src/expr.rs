@@ -1491,6 +1491,61 @@ impl Checker<'_> {
                 return self.member_access(ctx, obj, &name, span);
             }
         }
+        // `t[i]` on a tuple with an index known only at run time: the
+        // element at `i` (a union of the element types), a `RangeError`
+        // out of bounds as for arrays.
+        if let Some(elems) = crate::typeops::tuple_elems(obj.ty).filter(|e| !e.is_empty()) {
+            let idx = self.check_index(ctx, index);
+            if idx.ty == Ty::Error {
+                return error_expr(span);
+            }
+            let mut stmts = Vec::new();
+            let t = self.bind_temp(ctx, obj, &mut stmts);
+            let i = self.bind_temp(ctx, idx, &mut stmts);
+            let ex = |kind| ast::Expr { kind, span };
+            let num = |k: usize| {
+                ex(ast::ExprKind::Number {
+                    value: k as f64,
+                    is_int: true,
+                })
+            };
+            let elem = |k: usize| {
+                ex(ast::ExprKind::Index {
+                    object: Box::new(t.clone()),
+                    index: Box::new(num(k)),
+                    optional: false,
+                })
+            };
+            // (Out of bounds: indexing an array of the elements throws.)
+            let mut chain = ex(ast::ExprKind::Index {
+                object: Box::new(ex(ast::ExprKind::Array(
+                    (0..elems.len()).map(elem).collect(),
+                ))),
+                index: Box::new(i.clone()),
+                optional: false,
+            });
+            for k in (0..elems.len()).rev() {
+                chain = ex(ast::ExprKind::Cond {
+                    cond: Box::new(ex(ast::ExprKind::Binary {
+                        op: ast::BinaryOp::Eq,
+                        lhs: Box::new(i.clone()),
+                        rhs: Box::new(num(k)),
+                    })),
+                    then: Box::new(elem(k)),
+                    else_: Box::new(chain),
+                });
+            }
+            let value = self.check_expr(ctx, &chain, None);
+            let ty = value.ty;
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(value),
+                },
+                ty,
+                span,
+            );
+        }
         {
             {
                 let idx = self.check_index(ctx, index);
