@@ -244,6 +244,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
         n_ics: strings.n_ics,
         key_lists: std::mem::take(&mut strings.key_lists),
         source_files,
+        inline_locs: Vec::new(),
         strings: strings.list,
         init: FuncId(prog.init.0),
         hosts: prog

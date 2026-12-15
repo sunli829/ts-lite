@@ -510,10 +510,9 @@ fn call_native(
             let trace = unsafe { std::slice::from_raw_parts(c.trace, c.trace_len as usize) };
             err.stack = trace
                 .iter()
-                .map(|&entry| {
+                .flat_map(|&entry| {
                     let (f, loc) = tsl_runtime::native::unpack_frame(entry);
-                    env.prog
-                        .format_frame(f, tsl_bytecode::SourceLoc::unpack(loc))
+                    env.prog.frames(f, tsl_bytecode::SourceLoc::unpack(loc))
                 })
                 .collect();
             Err(Unwind::Error(err))
@@ -539,15 +538,15 @@ fn outer_names(
         let fstack = unsafe { std::slice::from_raw_parts((*ctx).fstack, end as usize) };
         for &entry in fstack[s.fbase as usize..].iter().rev() {
             let (f, loc) = tsl_runtime::native::unpack_frame(entry);
-            out.push(prog.format_frame(f, tsl_bytecode::SourceLoc::unpack(loc)));
+            prog.push_frames(f, tsl_bytecode::SourceLoc::unpack(loc), out);
         }
         if let Some((c, _, pc)) = s.cur {
             let loc = prog.funcs[c as usize].loc_at(pc.saturating_sub(1) as u32);
-            out.push(prog.format_frame(c, loc));
+            prog.push_frames(c, loc, out);
         }
         for f in s.frames.iter().rev() {
             let loc = prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32);
-            out.push(prog.format_frame(f.func, loc));
+            prog.push_frames(f.func, loc, out);
         }
         at = s.entered_at;
         seg = s.parent;
@@ -1090,12 +1089,12 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         ($exc:expr) => {{
             let exc: Raw = $exc;
             if let Some(info) = prog.errors.as_ref().filter(|i| !has_stack(i, exc)) {
-                let mut names = vec![prog.format_frame(
+                let mut names = prog.frames(
                     cur,
                     prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32),
-                )];
-                names.extend(frames.iter().rev().map(|f| {
-                    prog.format_frame(
+                );
+                names.extend(frames.iter().rev().flat_map(|f| {
+                    prog.frames(
                         f.func,
                         prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
                     )
@@ -1137,15 +1136,13 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 _ => {
                     // Without error classes, and for interrupts (which
                     // handlers do not catch): back to the host.
-                    err.stack.push(prog.format_frame(
+                    prog.push_frames(
                         cur,
-                        prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32),
-                    ));
+                        prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32), &mut err.stack);
                     for f in frames.iter().rev() {
-                        err.stack.push(prog.format_frame(
+                        prog.push_frames(
                             f.func,
-                            prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
-                        ));
+                            prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32), &mut err.stack);
                     }
                     outer_names(prog, ctx, entered_at, outer, &mut err.stack);
                     return Err(Unwind::Error(err));
@@ -2330,12 +2327,12 @@ fn invoke_native_slow(
         Err(Unwind::Error(err)) => {
             let Some(info) = prog.errors.as_ref().filter(|_| !err.is_interrupt()) else {
                 let mut err = err;
-                let mut names = vec![prog.format_frame(
+                let mut names = prog.frames(
                     cur,
                     prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32),
-                )];
-                names.extend(frames.iter().rev().map(|f| {
-                    prog.format_frame(
+                );
+                names.extend(frames.iter().rev().flat_map(|f| {
+                    prog.frames(
                         f.func,
                         prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
                     )
@@ -2346,12 +2343,13 @@ fn invoke_native_slow(
             };
             let exc = make_error(heap, prog, class_types, info, &err);
             let mut names: Vec<String> = err.stack;
-            names.push(prog.format_frame(
+            prog.push_frames(
                 cur,
                 prog.funcs[cur as usize].loc_at(pc.saturating_sub(1) as u32),
-            ));
-            names.extend(frames.iter().rev().map(|f| {
-                prog.format_frame(
+                &mut names,
+            );
+            names.extend(frames.iter().rev().flat_map(|f| {
+                prog.frames(
                     f.func,
                     prog.funcs[f.func as usize].loc_at(f.pc.saturating_sub(1) as u32),
                 )

@@ -977,6 +977,7 @@ mod tests {
             n_ics: 0,
             key_lists: Vec::new(),
             source_files: Vec::new(),
+            inline_locs: Vec::new(),
         }
     }
 

@@ -1218,10 +1218,10 @@ unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
         let trace = std::slice::from_raw_parts(c.trace, c.trace_len as usize);
         let mut names: Vec<String> = trace
             .iter()
-            .map(|&entry| {
+            .flat_map(|&entry| {
                 let (f, packed_loc) = tsl_runtime::native::unpack_frame(entry);
                 e.prog
-                    .format_frame(f, tsl_bytecode::SourceLoc::unpack(packed_loc))
+                    .frames(f, tsl_bytecode::SourceLoc::unpack(packed_loc))
             })
             .collect();
         chain_names(ctx, loc, &mut names);

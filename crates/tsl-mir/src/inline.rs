@@ -1,21 +1,22 @@
 //! Inlining of small functions and calls of known closures (M5.5, M5.9).
 //!
-//! An inlined body must leave behind only code that cannot fail and does
-//! not call anything (it may allocate): an error raised in an inlined body
-//! would lose its stack frame. Bodies are inlined speculatively: a body
-//! that calls other functions or closures is expanded at the call site,
-//! the closures it calls are resolved where they are known there (a
-//! closure created in the same function, or captured by one), and the
-//! calls that became direct are inlined in turn; if any call or failing
-//! instruction remains, the expansion is undone. GC roots are computed by
+//! An inlined body must leave behind only code that does not call anything
+//! (it may fail and allocate). Its instructions get inlined locations
+//! ([`SourceLoc::inlined`]) recording the inlined function and the call, so
+//! an error raised there shows the same frames as without inlining. Bodies
+//! are inlined speculatively: a body that calls other functions or closures
+//! is expanded at the call site, the closures it calls are resolved where
+//! they are known there (a closure created in the same function, or
+//! captured by one), and the calls that became direct are inlined in turn;
+//! if any call remains, the expansion is undone. GC roots are computed by
 //! the code generators from the final code, so allocations in inlined
 //! bodies need no special care.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    BinOp, Block, BlockId, Const, ConvOp, ElemKind, FuncId, Function, Inst, MTy, Program,
-    SourceLoc, Terminator, TypeTest, Var,
+    Block, BlockId, Const, FuncId, Function, InlineLoc, Inst, Intrinsic, MTy, Program, SourceLoc,
+    Terminator, TypeTest, Var,
 };
 
 /// Most instructions of a function body that is inlined.
@@ -27,11 +28,45 @@ const MAX_EXPANSIONS: usize = 16;
 
 /// A function body that may be inlined.
 struct Body {
+    func: FuncId,
     /// Types of the callee's variables.
     vars: Vec<MTy>,
     params: Vec<Var>,
     insts: Vec<Inst>,
+    /// The locations of `insts` in the callee.
+    locs: Vec<SourceLoc>,
     ret: Option<Var>,
+}
+
+/// The origins of inlined locations ([`Program::inline_locs`]), each once.
+struct Origins {
+    locs: Vec<InlineLoc>,
+    index: HashMap<InlineLoc, usize>,
+}
+
+impl Origins {
+    fn new(locs: Vec<InlineLoc>) -> Self {
+        let index = locs.iter().enumerate().map(|(i, &l)| (l, i)).collect();
+        Self { locs, index }
+    }
+
+    /// The location of `loc` in `func`, inlined at `call`.
+    fn at(&mut self, func: FuncId, loc: SourceLoc, call: SourceLoc) -> SourceLoc {
+        let origin = InlineLoc { func, loc, call };
+        let i = match self.index.get(&origin) {
+            Some(&i) => i,
+            None => {
+                let i = self.locs.len();
+                self.locs.push(origin);
+                self.index.insert(origin, i);
+                i
+            }
+        };
+        match SourceLoc::inlined(i) {
+            SourceLoc::NONE => call,
+            l => l,
+        }
+    }
 }
 
 /// Inlines calls of small functions and known closures into their callers,
@@ -39,23 +74,30 @@ struct Body {
 /// enough to be inlined itself (a few rounds at most).
 pub fn inline_small_functions(prog: &mut Program) {
     specialize_closure_args(prog);
+    let mut origins = Origins::new(std::mem::take(&mut prog.inline_locs));
     for _ in 0..4 {
         let resolved = prog
             .funcs
             .iter_mut()
             .fold(false, |c, f| resolve_function(f) | c);
-        let inlined_seq = inline_round(prog);
-        let inlined_const_undef = inline_undef_guard_round(prog);
-        let inlined_cfg = inline_small_cfg_round(prog);
+        let inlined_seq = inline_round(prog, &mut origins);
+        let inlined_const_undef = inline_undef_guard_round(prog, &mut origins);
+        let inlined_cfg = inline_small_cfg_round(prog, &mut origins);
         if !inlined_seq && !inlined_const_undef && !inlined_cfg && !resolved {
             break;
         }
     }
+    prog.inline_locs = origins.locs;
 }
 
 /// One round of inlining; returns whether any call was inlined.
-fn inline_round(prog: &mut Program) -> bool {
-    let bodies: Vec<Option<Body>> = prog.funcs.iter().map(inlinable).collect();
+fn inline_round(prog: &mut Program, origins: &mut Origins) -> bool {
+    let bodies: Vec<Option<Body>> = prog
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| inlinable(FuncId(i as u32), f))
+        .collect();
     if bodies.iter().all(Option::is_none) {
         return false;
     }
@@ -92,9 +134,11 @@ fn inline_round(prog: &mut Program) -> bool {
                             )
                             .collect();
                         let known = Known::of(f, context.into_iter());
-                        if let Some(region) = speculate(f, &bodies, &known, *func, *dst, args) {
+                        let call = (*func, *dst, args.as_slice(), loc);
+                        if let Some((region, locs)) = speculate(f, &bodies, &known, call, origins) {
                             out.extend(region);
-                            out_locs.resize(out.len(), loc);
+                            out_locs.resize(out.len() - locs.len(), loc);
+                            out_locs.extend(locs);
                             changed = true;
                             continue;
                         }
@@ -216,17 +260,20 @@ fn resolve_function(f: &mut Function) -> bool {
 /// closures resolved and the calls that became direct expanded in turn.
 /// Returns the expansion if what remains can neither fail nor call;
 /// otherwise undoes it (`f`'s new variables) and returns `None`.
+/// Expands the call `dst = func(args)` at `loc`: the instructions and their
+/// locations, if no call remains.
 fn speculate(
     f: &mut Function,
     bodies: &[Option<Body>],
     caller: &Known,
-    func: FuncId,
-    dst: Option<Var>,
-    args: &[Var],
-) -> Option<Vec<Inst>> {
+    (func, dst, args, loc): (FuncId, Option<Var>, &[Var], SourceLoc),
+    origins: &mut Origins,
+) -> Option<(Vec<Inst>, Vec<SourceLoc>)> {
     let mark = f.vars.len();
     let mut region = Vec::new();
-    expand(f, &mut region, bodies[func.0 as usize].as_ref()?, dst, args);
+    let mut locs = Vec::new();
+    let body = bodies[func.0 as usize].as_ref()?;
+    expand(f, (&mut region, &mut locs), body, dst, args, loc, origins);
     let mut expansions = 1;
     for _ in 0..2 * MAX_EXPANSIONS {
         // Closures known from the caller and from the expansion (the
@@ -243,7 +290,8 @@ fn speculate(
         known.scan(region.iter());
         let mut progress = false;
         let mut next = Vec::with_capacity(region.len());
-        for inst in region {
+        let mut next_locs = Vec::with_capacity(region.len());
+        for (inst, loc) in region.into_iter().zip(locs) {
             let inst = match known.resolve(&inst) {
                 Some(r) => {
                     progress = true;
@@ -256,29 +304,42 @@ fn speculate(
                     if expansions < MAX_EXPANSIONS && bodies[func.0 as usize].is_some() =>
                 {
                     let body = bodies[func.0 as usize].as_ref().expect("body");
-                    expand(f, &mut next, body, dst, &args);
+                    let out = (&mut next, &mut next_locs);
+                    expand(f, out, body, dst, &args, loc, origins);
                     expansions += 1;
                     progress = true;
                 }
-                other => next.push(other),
+                other => {
+                    next.push(other);
+                    next_locs.push(loc);
+                }
             }
         }
         region = next;
+        locs = next_locs;
         if !progress || region.len() > MAX_REGION {
             break;
         }
     }
-    if region.len() <= MAX_REGION && region.iter().all(|i| settled(f, i, &region)) {
-        Some(region)
+    if region.len() <= MAX_REGION && region.iter().all(local) {
+        Some((region, locs))
     } else {
         f.vars.truncate(mark);
         None
     }
 }
 
-/// Appends a copy of `body` for the call `dst = callee(args)` to `out`,
-/// with fresh variables of `f`.
-fn expand(f: &mut Function, out: &mut Vec<Inst>, body: &Body, dst: Option<Var>, args: &[Var]) {
+/// Appends a copy of `body` for the call `dst = callee(args)` at `call` to
+/// `out` (instructions and locations), with fresh variables of `f`.
+fn expand(
+    f: &mut Function,
+    (out, out_locs): (&mut Vec<Inst>, &mut Vec<SourceLoc>),
+    body: &Body,
+    dst: Option<Var>,
+    args: &[Var],
+    call: SourceLoc,
+    origins: &mut Origins,
+) {
     let base = f.vars.len() as u32;
     f.vars.extend_from_slice(&body.vars);
     let map = |v: Var| Var(base + v.0);
@@ -287,140 +348,38 @@ fn expand(f: &mut Function, out: &mut Vec<Inst>, body: &Body, dst: Option<Var>, 
             dst: map(*p),
             src: *a,
         });
+        out_locs.push(call);
     }
-    for inst in &body.insts {
+    for (inst, &loc) in body.insts.iter().zip(&body.locs) {
         out.push(rename(inst, map));
+        out_locs.push(origins.at(body.func, loc, call));
     }
     if let (Some(d), Some(r)) = (dst, body.ret) {
         out.push(Inst::Copy {
             dst: d,
             src: map(r),
         });
+        out_locs.push(call);
     }
 }
 
-/// `inst` (one accepted by [`candidate`]) with its variables renamed.
+/// `inst` with its variables renamed.
 fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
     let mut i = inst.clone();
-    match &mut i {
-        Inst::Const { dst, .. } | Inst::GlobalGet { dst, .. } | Inst::NewObject { dst, .. } => {
-            *dst = m(*dst)
-        }
-        Inst::Copy { dst, src }
-        | Inst::Unary { dst, src, .. }
-        | Inst::Convert { dst, src, .. }
-        | Inst::TypeTest { dst, src, .. } => {
-            *dst = m(*dst);
-            *src = m(*src);
-        }
-        Inst::Binary { dst, lhs, rhs, .. } | Inst::Compare { dst, lhs, rhs, .. } => {
-            *dst = m(*dst);
-            *lhs = m(*lhs);
-            *rhs = m(*rhs);
-        }
-        Inst::Math { dst, a, b, .. } => {
-            *dst = m(*dst);
-            *a = m(*a);
-            *b = m(*b);
-        }
-        Inst::GlobalSet { src, .. } => *src = m(*src),
-        Inst::StrLen { dst, string } => {
-            *dst = m(*dst);
-            *string = m(*string);
-        }
-        Inst::StrCodeUnit { dst, string, index } => {
-            *dst = m(*dst);
-            *string = m(*string);
-            *index = m(*index);
-        }
-        Inst::ArrayLen { dst, array } => {
-            *dst = m(*dst);
-            *array = m(*array);
-        }
-        Inst::ArrayNew { dst, items, .. } => {
-            *dst = m(*dst);
-            for item in items {
-                *item = m(*item);
-            }
-        }
-        Inst::ArrayGet {
-            dst, array, index, ..
-        } => {
-            *dst = m(*dst);
-            *array = m(*array);
-            *index = m(*index);
-        }
-        Inst::ArraySet {
-            array,
-            index,
-            value,
-            ..
-        } => {
-            *array = m(*array);
-            *index = m(*index);
-            *value = m(*value);
-        }
-        Inst::ArrayPush {
-            dst, array, value, ..
-        } => {
-            if let Some(d) = dst {
-                *d = m(*d);
-            }
-            *array = m(*array);
-            *value = m(*value);
-        }
-        Inst::BoxNew { dst, .. } => *dst = m(*dst),
-        Inst::BoxGet { dst, boxed } => {
-            *dst = m(*dst);
-            *boxed = m(*boxed);
-        }
-        Inst::BoxSet { boxed, value } => {
-            *boxed = m(*boxed);
-            *value = m(*value);
-        }
-        Inst::FieldGet { dst, object, .. } => {
-            *dst = m(*dst);
-            *object = m(*object);
-        }
-        Inst::FieldSet { object, value, .. } => {
-            *object = m(*object);
-            *value = m(*value);
-        }
-        Inst::CaptureGet { dst, env, .. } => {
-            *dst = m(*dst);
-            *env = m(*env);
-        }
-        Inst::CaptureSet { env, value, .. } => {
-            *env = m(*env);
-            *value = m(*value);
-        }
-        Inst::NewClosure { dst, captures, .. } => {
-            *dst = m(*dst);
-            for c in captures {
-                *c = m(*c);
-            }
-        }
-        Inst::Call { dst, args, .. }
-        | Inst::CallClosure { dst, args }
-        | Inst::Intrinsic { dst, args, .. } => {
-            if let Some(d) = dst {
-                *d = m(*d);
-            }
-            for a in args {
-                *a = m(*a);
-            }
-        }
-        other => unreachable!("not inlinable: {other:?}"),
+    if let Some(d) = i.def_mut() {
+        *d = m(*d);
     }
+    i.uses_mut(|v| *v = m(*v));
     i
 }
 
 /// The body of `f` if calls of it may be inlined: straight-line code of
 /// [`candidate`] instructions that reads no variable before assigning it
 /// (inlined variables are not reset to zero).
-fn inlinable(f: &Function) -> Option<Body> {
+fn inlinable(func: FuncId, f: &Function) -> Option<Body> {
     // Follow jumps from the entry block to a return.
     let mut insts = Vec::new();
+    let mut locs = Vec::new();
     let mut b = 0usize;
     let mut seen = vec![false; f.blocks.len()];
     let ret = loop {
@@ -433,6 +392,7 @@ fn inlinable(f: &Function) -> Option<Body> {
             return None;
         }
         insts.extend(block.insts.iter().cloned());
+        locs.extend((0..block.insts.len()).map(|i| block.loc_at(i)));
         if insts.len() > MAX_INLINE {
             return None;
         }
@@ -447,7 +407,7 @@ fn inlinable(f: &Function) -> Option<Body> {
         defined[p.0 as usize] = true;
     }
     for inst in &insts {
-        if !candidate(f, inst, &insts) {
+        if !candidate(inst) {
             return None;
         }
         let mut ok = true;
@@ -463,90 +423,68 @@ fn inlinable(f: &Function) -> Option<Body> {
         return None;
     }
     Some(Body {
+        func,
         vars: f.vars.clone(),
         params: f.params.clone(),
         insts,
+        locs,
         ret,
     })
 }
 
-/// Whether `inst` may appear in an inlined body: it cannot fail, or it is
+/// Whether `inst` may appear in an inlined body: it calls nothing, or it is
 /// a call that speculative inlining may remove.
-fn candidate(f: &Function, inst: &Inst, body: &[Inst]) -> bool {
-    safe(f, inst, body) || matches!(inst, Inst::Call { .. } | Inst::CallClosure { .. })
+fn candidate(inst: &Inst) -> bool {
+    local(inst) || matches!(inst, Inst::Call { .. } | Inst::CallClosure { .. })
 }
 
-/// Whether `inst` may remain in an expansion: it neither fails nor calls.
-fn settled(f: &Function, inst: &Inst, region: &[Inst]) -> bool {
-    safe(f, inst, region)
-}
-
-/// Whether `inst` can neither fail nor call (it may allocate).
-fn safe(f: &Function, inst: &Inst, body: &[Inst]) -> bool {
+/// Whether `inst` cannot call code of the program or of the host (it may
+/// fail and allocate).
+fn local(inst: &Inst) -> bool {
     match inst {
         Inst::Const { .. }
         | Inst::Copy { .. }
         | Inst::Unary { .. }
         | Inst::Math { .. }
+        | Inst::Binary { .. }
         | Inst::Compare { .. }
+        | Inst::Convert { .. }
         | Inst::GlobalGet { .. }
         | Inst::GlobalSet { .. }
         | Inst::StrLen { .. }
+        | Inst::StrIndex { .. }
         | Inst::StrCodeUnit { .. }
+        | Inst::StrCharAt { .. }
+        | Inst::StrCharLen { .. }
+        | Inst::ToIndex { .. }
         | Inst::ArrayLen { .. }
         | Inst::ArrayNew { .. }
         | Inst::ArrayPush { .. }
-        | Inst::ArrayGet { checked: false, .. }
-        | Inst::ArraySet { checked: false, .. }
+        | Inst::ArrayGet { .. }
+        | Inst::ArraySet { .. }
+        | Inst::ArrayPop { .. }
         | Inst::BoxNew { .. }
         | Inst::BoxGet { .. }
         | Inst::BoxSet { .. }
+        | Inst::FieldGet { .. }
         | Inst::FieldSet { .. }
         | Inst::CaptureGet { .. }
         | Inst::NewClosure { .. }
         | Inst::NewObject { .. }
-        | Inst::TypeTest {
-            test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,
-            ..
-        } => true,
-        // Integer division by zero fails; by a non-zero constant it cannot.
-        Inst::Binary { op, ty, rhs, .. } => {
-            !matches!(op, BinOp::Div | BinOp::Rem)
-                || matches!(ty, MTy::F64 | MTy::F32)
-                || nonzero_constant(f, *rhs, body)
-        }
-        Inst::Convert { dst, op, .. } => {
-            !f.vars[dst.0 as usize].is_ref() && *op != ConvOp::StrToF64
-        }
-        // Reading a reference field fails when it is not initialized yet.
-        Inst::FieldGet { elem, .. } => *elem != ElemKind::Ref,
-        Inst::Intrinsic { op, .. } => !op.can_fail(),
+        | Inst::UnboxPrim { .. }
+        | Inst::CheckNonNull { .. }
+        | Inst::TypeTest { .. } => true,
+        // Converting to text or from JSON may call `toString` / `toJSON`.
+        Inst::Intrinsic { op, .. } => !matches!(
+            op,
+            Intrinsic::JsonParse
+                | Intrinsic::JsonStringify
+                | Intrinsic::Inspect
+                | Intrinsic::AnyKeys
+                | Intrinsic::AnyHas
+        ),
         _ => false,
     }
-}
-
-/// Whether `v` is only ever set to non-zero integer constants in `body`.
-fn nonzero_constant(f: &Function, v: Var, body: &[Inst]) -> bool {
-    if f.params.contains(&v) {
-        return false;
-    }
-    let mut any = false;
-    for inst in body {
-        if inst.def() == Some(v) {
-            match inst {
-                Inst::Const {
-                    value: Const::I32(c),
-                    ..
-                } if *c != 0 => any = true,
-                Inst::Const {
-                    value: Const::I64(c),
-                    ..
-                } if *c != 0 => any = true,
-                _ => return false,
-            }
-        }
-    }
-    any
 }
 
 /// Maximum blocks and instructions for acyclic multi-block function inlining.
@@ -556,14 +494,15 @@ const MAX_CFG_INSTS: usize = 32;
 const MAX_CALLER_BLOCKS: usize = 256;
 
 struct CfgBody {
+    func: FuncId,
     vars: Vec<MTy>,
     params: Vec<Var>,
     blocks: Vec<Block>,
 }
 
-/// Computes which functions in `prog` can never fail (throw / bounds / div0 /
-/// null-check / unknown call) by a simple fixpoint over direct calls.
-fn compute_no_fail(prog: &Program) -> Vec<bool> {
+/// Computes which functions in `prog` call nothing but such functions and
+/// cannot throw, by a simple fixpoint over direct calls.
+fn compute_leaves(prog: &Program) -> Vec<bool> {
     let n = prog.funcs.len();
     let mut no_fail = vec![true; n];
     loop {
@@ -580,7 +519,7 @@ fn compute_no_fail(prog: &Program) -> Vec<bool> {
                     )
                     && b.insts.iter().all(|inst| match inst {
                         Inst::Call { func, .. } => no_fail[func.0 as usize],
-                        _ => safe(f, inst, &b.insts),
+                        _ => local(inst),
                     })
             });
             if !ok {
@@ -596,8 +535,9 @@ fn compute_no_fail(prog: &Program) -> Vec<bool> {
 }
 
 /// Returns `Some(CfgBody)` if `f` is a small acyclic multi-block function
-/// (`2..=MAX_CFG_BLOCKS`, `<= MAX_CFG_INSTS`) that cannot fail, has no
-/// exception handlers, and defines every local before any read on all paths.
+/// (`2..=MAX_CFG_BLOCKS`, `<= MAX_CFG_INSTS`) that calls only functions of
+/// [`compute_leaves`], does not throw, has no exception handlers, and
+/// defines every local before any read on all paths.
 fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
     let nb = f.blocks.len();
     if !(2..=MAX_CFG_BLOCKS).contains(&nb) {
@@ -643,7 +583,7 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
         for inst in &b.insts {
             let ok = match inst {
                 Inst::Call { func, .. } => func.0 as usize != fi && no_fail[func.0 as usize],
-                _ => safe(f, inst, &b.insts),
+                _ => local(inst),
             };
             if !ok {
                 return None;
@@ -739,6 +679,7 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
         })
         .collect();
     Some(CfgBody {
+        func: FuncId(fi as u32),
         vars: f.vars.clone(),
         params: f.params.clone(),
         blocks,
@@ -746,8 +687,8 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
 }
 
 /// Inlines direct calls to small acyclic non-failing multi-block functions.
-fn inline_small_cfg_round(prog: &mut Program) -> bool {
-    let no_fail = compute_no_fail(prog);
+fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
+    let no_fail = compute_leaves(prog);
     let bodies: Vec<Option<CfgBody>> = prog
         .funcs
         .iter()
@@ -821,6 +762,9 @@ fn inline_small_cfg_round(prog: &mut Program) -> bool {
             // jump to cont_id.
             for cb in &body.blocks {
                 let mut insts: Vec<Inst> = cb.insts.iter().map(|i| rename(i, vmap)).collect();
+                let mut locs: Vec<SourceLoc> = (0..insts.len())
+                    .map(|i| origins.at(body.func, cb.loc_at(i), call_loc))
+                    .collect();
                 let term = match cb.term {
                     Terminator::Jump(t) => Terminator::Jump(BlockId(blk_base + t.0)),
                     Terminator::Branch { cond, then, else_ } => Terminator::Branch {
@@ -834,18 +778,19 @@ fn inline_small_cfg_round(prog: &mut Program) -> bool {
                                 dst: d,
                                 src: vmap(r),
                             });
+                            locs.push(call_loc);
                         }
                         Terminator::Jump(cont_id)
                     }
                     Terminator::Unreachable => Terminator::Unreachable,
                     Terminator::Throw(_) => unreachable!(),
                 };
-                let locs = vec![call_loc; insts.len()];
+                let term_loc = origins.at(body.func, cb.term_loc, call_loc);
                 f.blocks.push(Block {
                     insts,
                     locs,
                     term,
-                    term_loc: call_loc,
+                    term_loc,
                     handler: caller_handler,
                 });
             }
@@ -875,7 +820,7 @@ struct UndefGuardBody {
     body: Body,
 }
 
-fn inlinable_undef_guard(f: &Function) -> Option<UndefGuardBody> {
+fn inlinable_undef_guard(func: FuncId, f: &Function) -> Option<UndefGuardBody> {
     if f.blocks.len() < 2 || f.blocks.len() > 8 {
         return None;
     }
@@ -891,7 +836,7 @@ fn inlinable_undef_guard(f: &Function) -> Option<UndefGuardBody> {
     let mut undef_vars: HashSet<Var> = HashSet::new();
     let mut is_undef_test: HashMap<Var, (usize, bool)> = HashMap::new(); // var -> (param_idx, true_when_undef)
     for inst in &b0.insts {
-        if !safe(f, inst, &b0.insts) {
+        if !local(inst) {
             return None;
         }
         match *inst {
@@ -952,6 +897,7 @@ fn inlinable_undef_guard(f: &Function) -> Option<UndefGuardBody> {
 
     // Follow straight-line blocks from `taken` to a `Return`.
     let mut insts = b0.insts.clone();
+    let mut locs: Vec<SourceLoc> = (0..b0.insts.len()).map(|i| b0.loc_at(i)).collect();
     let mut cur = taken.0 as usize;
     let mut seen = vec![false; f.blocks.len()];
     seen[0] = true;
@@ -965,11 +911,12 @@ fn inlinable_undef_guard(f: &Function) -> Option<UndefGuardBody> {
             return None;
         }
         for inst in &blk.insts {
-            if !safe(f, inst, &blk.insts) {
+            if !local(inst) {
                 return None;
             }
         }
         insts.extend(blk.insts.iter().cloned());
+        locs.extend((0..blk.insts.len()).map(|i| blk.loc_at(i)));
         if insts.len() > MAX_INLINE {
             return None;
         }
@@ -999,9 +946,11 @@ fn inlinable_undef_guard(f: &Function) -> Option<UndefGuardBody> {
     Some(UndefGuardBody {
         param_idx,
         body: Body {
+            func,
             vars: f.vars.clone(),
             params: f.params.clone(),
             insts,
+            locs,
             ret,
         },
     })
@@ -1009,9 +958,13 @@ fn inlinable_undef_guard(f: &Function) -> Option<UndefGuardBody> {
 
 /// Specializes calls passing a known `Const::Undefined` to a callee whose entry
 /// branches on that parameter and returns via a safe straight-line path.
-fn inline_undef_guard_round(prog: &mut Program) -> bool {
-    let guards: Vec<Option<UndefGuardBody>> =
-        prog.funcs.iter().map(inlinable_undef_guard).collect();
+fn inline_undef_guard_round(prog: &mut Program, origins: &mut Origins) -> bool {
+    let guards: Vec<Option<UndefGuardBody>> = prog
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| inlinable_undef_guard(FuncId(i as u32), f))
+        .collect();
     if guards.iter().all(Option::is_none) {
         return false;
     }
@@ -1045,8 +998,8 @@ fn inline_undef_guard_round(prog: &mut Program) -> bool {
                             .get(g.param_idx)
                             .is_some_and(|a| undef_vars.contains(a))
                         {
-                            expand(f, &mut out, &g.body, dst, args);
-                            out_locs.resize(out.len(), loc);
+                            let o = (&mut out, &mut out_locs);
+                            expand(f, o, &g.body, dst, args, loc, origins);
                             if let Some(d) = dst {
                                 undef_vars.remove(&d);
                             }

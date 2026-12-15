@@ -85,6 +85,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
             .collect(),
         n_ics: prog.n_ics,
         source_files: prog.source_files.clone(),
+        inline_locs: prog.inline_locs.clone(),
         hosts: prog
             .hosts
             .iter()

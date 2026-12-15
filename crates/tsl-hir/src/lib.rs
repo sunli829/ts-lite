@@ -713,41 +713,6 @@ impl Intrinsic {
         )
     }
 
-    /// Whether the function may raise an error (others may only allocate),
-    /// given arguments of the types it takes.
-    pub fn can_fail(self) -> bool {
-        use Intrinsic::*;
-        !matches!(
-            self,
-            StrCharAt
-                | StrCharCodeAt
-                | StrCodePointAt
-                | StrAt
-                | StrIndexOf
-                | StrLastIndexOf
-                | StrIncludes
-                | StrStartsWith
-                | StrEndsWith
-                | StrSlice
-                | StrSubstring
-                | StrUpper
-                | StrLower
-                | StrTrim
-                | StrTrimStart
-                | StrTrimEnd
-                | StrCompare
-                | StrFromCharCode
-                | ParseInt
-                | ParseFloat
-                | HashNum
-                | HashStr
-                | HashRef
-                | HashValue
-                | DateNow
-                | PerfNow
-        )
-    }
-
     /// All functions, indexed by `op as usize`.
     pub const ALL: [Intrinsic; 56] = {
         use Intrinsic::*;

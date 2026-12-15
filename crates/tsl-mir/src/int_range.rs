@@ -1068,6 +1068,7 @@ mod tests {
             n_ics: 0,
             key_lists: vec![],
             source_files: vec![],
+            inline_locs: vec![],
         }
     }
 

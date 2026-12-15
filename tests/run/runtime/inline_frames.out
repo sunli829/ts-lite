@@ -1,0 +1,11 @@
+console.log: RangeError: index 5 is out of range for an array of length 1
+    at at (inline_frames.ts:3)
+    at outer (inline_frames.ts:6)
+    at <module> (inline_frames.ts:15)
+console.log:     at rep (inline_frames.ts:9)
+    at <module> (inline_frames.ts:20)
+console.log: RangeError: index 9 is out of range for an array of length 1
+    at at (inline_frames.ts:3)
+    at pick (inline_frames.ts:12)
+    at <module> (inline_frames.ts:26)
+console.log: abab --x

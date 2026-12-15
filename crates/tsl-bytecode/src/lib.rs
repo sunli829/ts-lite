@@ -1024,11 +1024,30 @@ pub struct Program {
     /// Source file names indexed by [`SourceLoc::file`].
     #[serde(default)]
     pub source_files: Vec<String>,
+    /// The origins of inlined locations ([`SourceLoc::inlined`]).
+    #[serde(default)]
+    pub inline_locs: Vec<tsl_mir::InlineLoc>,
 }
 
 impl Program {
+    /// Appends the frames of function `func` at `loc`, innermost first: one
+    /// per function inlined there, then `func` itself (see
+    /// [`Self::format_frame`]).
+    pub fn push_frames(&self, func: u32, loc: SourceLoc, out: &mut Vec<String>) {
+        tsl_mir::expand_frames(&self.inline_locs, func, loc, &mut |f, l| {
+            out.push(self.format_frame(f, l))
+        });
+    }
+
+    /// The frames of function `func` at `loc` ([`Self::push_frames`]).
+    pub fn frames(&self, func: u32, loc: SourceLoc) -> Vec<String> {
+        let mut out = Vec::new();
+        self.push_frames(func, loc, &mut out);
+        out
+    }
+
     /// Formats a stack frame as `func (file:line)` when source info is known,
-    /// or `func` otherwise.
+    /// or `func` otherwise (one frame: `loc` is not inlined).
     pub fn format_frame(&self, func: u32, loc: SourceLoc) -> String {
         let f = &self.funcs[func as usize];
         let loc = if loc.is_valid() { loc } else { f.source };
