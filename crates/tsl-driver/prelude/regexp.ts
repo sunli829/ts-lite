@@ -27,7 +27,23 @@
  * @module
  */
 
+/** Match results: arrays with their details in the array's extra reference. */
+declare module "native:regexp" {
+  /** `parts` as an `exec` result with `info`'s `index`, `input`, ... */
+  export function execArray(parts: (string | undefined)[], info: __MatchInfo): RegExpExecArray;
+  /** `parts` as a `match` result with `info`'s details. */
+  export function matchArray(parts: (string | undefined)[], info: __MatchInfo): RegExpMatchArray;
+  /** `parts` as the `indices` of a match, with the groups' indices. */
+  export function indicesArray(
+    parts: ([number, number] | undefined)[],
+    groups: Record<string, [number, number] | undefined> | undefined,
+  ): RegExpIndicesArray;
+}
+
 import {
+  execArray as __toExecArray,
+  matchArray as __toMatchArray,
+  indicesArray as __toIndicesArray,
   compile as __regexCompile,
   exec as __regexExec,
   execParts as __regexExecParts,

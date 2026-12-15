@@ -656,7 +656,8 @@ pub enum Intrinsic {
     /// `ArrayReserve(array, capacity)`.
     ArrayReserve,
     /// The extra reference of an array (`RegExpMatchArray` details) and
-    /// setting it: `ArrayExtra(array)`, `ArraySetExtra(array, value)`.
+    /// setting it: `ArrayExtra(array)`, `ArraySetExtra(array, value)` (the
+    /// result is the array).
     ArrayExtra,
     ArraySetExtra,
     /// Weak reference & ephemeron primitives backing `WeakRef`, `WeakMap`,

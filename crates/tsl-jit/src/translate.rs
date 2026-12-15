@@ -1294,9 +1294,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             }
             c.b.ins().store(mem(), v, a, 24);
             if let Some(d) = dst {
-                let t = clif_ty(c.ty(*d));
-                let z = zero(&mut c.b, t);
-                c.set(*d, z);
+                c.set(*d, a);
             }
         }
         Inst::Intrinsic { dst, op, args } => {

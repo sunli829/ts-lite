@@ -732,7 +732,7 @@ impl Heap {
                 I::ArrayExtra => self.array_extra(a[0]),
                 I::ArraySetExtra => {
                     self.set_array_extra(a[0], a[1]);
-                    0
+                    a[0]
                 }
                 I::WeakRefNew => self.alloc_weak_ref(a[0])?,
                 I::WeakRefDeref => Heap::weak_ref_deref(a[0]),

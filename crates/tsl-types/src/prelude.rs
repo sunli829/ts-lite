@@ -41,15 +41,13 @@ impl PreludeClass {
     }
 }
 
-/// Atomic compiler intrinsics invoked from prelude code (`__jsonParse`,
-/// `__toExecArray`, etc.).
+/// Compiler intrinsics invoked from prelude code: `__jsonParse` and
+/// `__jsonStringify` (code generated for the target type; to be replaced by
+/// type reflection, design doc 11.12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntrinsicFn {
     JsonParse,
     JsonStringify,
-    ToExecArray,
-    ToMatchArray,
-    ToIndicesArray,
 }
 
 impl IntrinsicFn {
@@ -57,9 +55,6 @@ impl IntrinsicFn {
         match name {
             "__jsonParse" => Some(Self::JsonParse),
             "__jsonStringify" => Some(Self::JsonStringify),
-            "__toExecArray" => Some(Self::ToExecArray),
-            "__toMatchArray" => Some(Self::ToMatchArray),
-            "__toIndicesArray" => Some(Self::ToIndicesArray),
             _ => None,
         }
     }
@@ -493,10 +488,6 @@ impl Checker<'_> {
         match which {
             IntrinsicFn::JsonParse => self.json_parse(ctx, type_args, args, span),
             IntrinsicFn::JsonStringify => self.json_stringify(ctx, args, span),
-            IntrinsicFn::ToExecArray | IntrinsicFn::ToMatchArray | IntrinsicFn::ToIndicesArray => {
-                self.regex_builtin(ctx, which, args, span)
-                    .unwrap_or_else(|| error_expr(span))
-            }
         }
     }
 }

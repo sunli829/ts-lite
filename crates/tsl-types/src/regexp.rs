@@ -17,11 +17,7 @@ use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, Ty};
 use tsl_syntax::ast;
 
-use crate::{
-    expr::error_expr,
-    prelude::{IntrinsicFn, PreludeClass},
-    Binding, Checker, FnCtx,
-};
+use crate::{expr::error_expr, prelude::PreludeClass, Binding, Checker, FnCtx};
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
@@ -175,82 +171,6 @@ impl Checker<'_> {
             return Ok(self.narrow_checked(field, ty));
         }
         Ok(field)
-    }
-
-    /// The match-array conversions the prelude calls (`None` for other
-    /// intrinsics).
-    pub(crate) fn regex_builtin(
-        &mut self,
-        ctx: &mut FnCtx,
-        which: IntrinsicFn,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> Option<hir::Expr> {
-        use Intrinsic as I;
-        match which {
-            IntrinsicFn::ToExecArray | IntrinsicFn::ToMatchArray => {
-                let name = if which == IntrinsicFn::ToExecArray {
-                    "__toExecArray"
-                } else {
-                    "__toMatchArray"
-                };
-                let Some(Binding::Class(c)) = self.prelude_get("__MatchInfo") else {
-                    return None;
-                };
-                let elems = Ty::array(Ty::union([Ty::Str, Ty::Undefined]));
-                let info = self.classes[c].ty;
-                let checked = self.builtin_args(ctx, name, &[elems, info], 2, args, span)?;
-                let [arr, info]: [hir::Expr; 2] = checked.try_into().ok()?;
-                let mut stmts = Vec::new();
-                let a = self.temp(ctx, arr, &mut stmts);
-                stmts.push(hir::Stmt::Expr(self.intrinsic(
-                    I::ArraySetExtra,
-                    vec![a.clone(), info],
-                    Ty::F64,
-                    span,
-                )));
-                let ty = Ty::match_array(which == IntrinsicFn::ToExecArray);
-                let mut value = a;
-                value.ty = ty;
-                Some(mk(
-                    ExprKind::Seq {
-                        stmts,
-                        value: Box::new(value),
-                    },
-                    ty,
-                    span,
-                ))
-            }
-            IntrinsicFn::ToIndicesArray => {
-                let pair = crate::typeops::tuple_type(vec![Ty::F64, Ty::F64]);
-                let entry = Ty::union([pair, Ty::Undefined]);
-                let elems = Ty::array(entry);
-                let groups_ty = Ty::union([Ty::dict(entry), Ty::Undefined]);
-                let checked =
-                    self.builtin_args(ctx, "__toIndicesArray", &[elems, groups_ty], 2, args, span)?;
-                let [arr, groups]: [hir::Expr; 2] = checked.try_into().ok()?;
-                let mut stmts = Vec::new();
-                let a = self.temp(ctx, arr, &mut stmts);
-                stmts.push(hir::Stmt::Expr(self.intrinsic(
-                    I::ArraySetExtra,
-                    vec![a.clone(), groups],
-                    Ty::F64,
-                    span,
-                )));
-                let ty = Ty::match_indices(entry);
-                let mut value = a;
-                value.ty = ty;
-                Some(mk(
-                    ExprKind::Seq {
-                        stmts,
-                        value: Box::new(value),
-                    },
-                    ty,
-                    span,
-                ))
-            }
-            _ => None,
-        }
     }
 
     /// `s.match(p)`, `s.matchAll(p)`, `s.search(p)`, `s.replace(p, r)`,
