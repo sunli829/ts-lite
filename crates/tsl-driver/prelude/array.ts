@@ -5,8 +5,7 @@
  * Methods with overloads (`reduce`, `reduceRight`, `sort`) are function
  * declarations with overload signatures assigned to the prototype; the
  * implementation tells the forms apart by its rest parameter, whose length
- * is a constant in the version made for each call. `concat` is built into
- * the compiler for now (its arguments mix elements and arrays). `class
+ * is a constant in the version made for each call. `class
  * __Array` holds helpers the compiler calls for `Array.of` / `Array.from` /
  * `new Array(n)` and `for...in`.
  *
@@ -289,6 +288,32 @@ Array.prototype.toString = function <T>(this: T[]): string {
   return this.join(",");
 };
 
+/**
+ * A new array: the elements, then each item's elements if it is an array,
+ * or the item itself (decided by each item's static type: the rest
+ * parameter is a tuple, expanded per position).
+ */
+Array.prototype.concat = function <T, U extends readonly unknown[] | []>(
+  this: T[],
+  ...items: U
+): T[] {
+  const out = this.slice();
+  const _ = { [P in keyof items]: __concatAdd(out, items[P]) };
+  return out;
+};
+
+/** Appends `v` to `out`: its elements if it is an array, else itself. */
+function __concatAdd<T, V>(out: T[], v: V): i32 {
+  if (Array.isArray(v)) {
+    for (const x of v) {
+      out.push(x);
+    }
+  } else {
+    out.push(v);
+  }
+  return 0;
+}
+
 /** The elements from `start` to before `end` (negative: from the end). */
 Array.prototype.slice = function <T>(this: T[], start: number = 0, end: number = Infinity): T[] {
   const from = __arrayIndex(start, this.length);
@@ -493,20 +518,6 @@ Array.prototype.flatMap = function <T, U>(
 
 /** Helpers the compiler calls (not methods of arrays). */
 class __Array {
-  /** `arr.concat(...)` with the arguments made arrays. */
-  static concat<T>(a: T[], ...others: T[][]): T[] {
-    const out: T[] = [];
-    for (const x of a) {
-      out.push(x);
-    }
-    for (const o of others) {
-      for (const x of o) {
-        out.push(x);
-      }
-    }
-    return out;
-  }
-
   /** `Array.prototype.includes` for the compiler's own calls. */
   static includes<T>(a: T[], x: T): boolean {
     return a.includes(x);

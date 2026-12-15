@@ -33,7 +33,7 @@
 | 函数 | 数组（非元组）展开到非剩余参数（TS 同样报错）；不带参数调用 `Number()` / `Boolean()` / `String()`（TS 中分别得到 `0` / `false` / `""`） |
 | 类 | 与其他成员混合的索引签名（只含 `[k: string]: T` / `[k: number]: T` 的接口即字典 `Record<K, T>`）；把泛型方法当作值 |
 | 类型 | 把未实例化的泛型类模板或捕获外层变量的局部类当作值（泛型类实例化表达式 `Box<number>` 与 `typeof Box<number>`、默认类型参数类值均已支持）；映射类型的非字面量键 |
-| 表达式 | 计算属性名的模式（字典的剩余解构与展开已支持）；对非可空属性的 `delete`；键不是字面量、对象不是字典时的 `in` |
+| 表达式 | 计算属性名的模式（字典的剩余解构与展开已支持）；对非可空属性的 `delete`；键不是字面量、对象是对象联合时的 `in` |
 | 其他 | `symbol` 动态作为普通静态对象的运行时属性键（编译期 `const sym = Symbol(...)` 键与 `Symbol.iterator` / `asyncIterator` / `dispose` / `asyncDispose` / `toStringTag` 知名符号已支持）；标准库按裸模块名（`path`、`fs`、`crypto` 等）提供，底层私有 `native:*` 模块仅限所属扩展内部引入（外部引入报 `TSL2022`） |
 
 ## 3. 运行时语义差异 ⚠️
@@ -103,14 +103,14 @@
 |------|-----------|----------------|
 | 回调参数比回调类型少 | 任何函数值都允许 | 箭头函数、函数表达式、具名函数与 `const` 函数可以（后两者由编译器包一层适配闭包）；其他表达式（如 `cond ? f : g`）不行 |
 | `join` 中的 `null` / `undefined` 元素 | 空字符串 | `"null"` / `"undefined"` |
-| `concat` 的参数 | 数组或单个值 | 相同（支持混合传入单个 `T`、数组 `T[]` 以及 `T \| T[]` 联合） |
+| `concat` 的参数 | 数组或单个值 | 相同（支持混合传入单个 `T`、数组 `T[]` 以及 `T \| T[]` 联合）；前导库按每个实参的静态类型展开（剩余参数推断为元组），只有 `T \| T[]` 联合的实参在运行时判断是否数组 |
 | `sort()` 不带比较函数时的对象元素 | 按 `toString()` 结果 | 编译错误（对象不能转成字符串），需传比较函数 |
 
 `Map` / `Set` / `WeakRef` / `WeakMap` / `WeakSet`（标准库 S4 + GC 弱引用）：`Map`、`Set`、`WeakRef`、`WeakMap`、`WeakSet` 均是前导库中的类，用户代码不能再声明同名的类；`Map` / `Set` 构造函数接受数组及任意可迭代对象（`Set`、`Map`、`Generator`、`string`、自定义 `[Symbol.iterator]()` 等）；迭代期间删除或添加元素的行为与 JS 相同（按条目顺序继续），但遍历中的扩容重建会使正在进行的迭代按新顺序继续。`WeakRef<T>` / `WeakMap<K, V>` / `WeakSet<T>` 由 GC 原生支持（含 ephemeron 不动点追踪，键与值互引不泄露），目标/键仅接受堆引用对象（传入原始类型或 `null`/`undefined` 抛 `TypeError`）。
 
-`JSON` / `Object`（标准库 S5）：`JSON.stringify` 支持 `replacer`（回调 `(key, value) => unknown` 或 `string[]` 白名单）、`space` 缩进以及对象的 `toJSON(key?)` 方法（含 `Date`、`URL`、`Buffer` 与用户类/对象字面量）；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 不支持 `reviver`，按期望类型或类型参数 `JSON.parse<T>(text)` 直接强类型解析；`Object.values` / `entries` 支持字典与静态已知的对象（C6a 起；结果的元素是属性类型的联合）。`Object.assign`：目标是对象字面量时结果类型为合并后的对象类型（等价于展开）；目标是其他值时结果类型是目标自己的类型（TypeScript 为交叉类型 `T & U`），源的属性必须是目标已声明的属性（静态已知的源在编译期检查，`any` / 字典源在运行时检查，给类实例新增属性抛 `TypeError`）。`Object.freeze` / `seal` / `preventExtensions`（C6a 起）原样返回参数，并不冻结（之后仍可修改）；`Object.create` 等其余函数尚未实现。经 `any` 用字符串下标读写属性（`obj["name"]`、`obj[key] = v`）与 `obj.name` 相同，并支持通过 `any` 读取字典属性。
+`JSON` / `Object`（标准库 S5）：`JSON.stringify` 支持 `replacer`（回调 `(key, value) => unknown` 或 `string[]` 白名单）、`space` 缩进以及对象的 `toJSON(key?)` 方法（含 `Date`、`URL`、`Buffer` 与用户类/对象字面量）；类实例的属性顺序是 ts-lite 的字段顺序（参数属性在前，见 3.5）；`JSON.stringify(函数)` 得到字符串 `"undefined"` 而不是 `undefined`；`JSON.parse` 不支持 `reviver`，按期望类型或类型参数 `JSON.parse<T>(text)` 直接强类型解析；`Object.keys` / `values` / `entries` / `hasOwn` / `is` / `fromEntries` / `freeze` 等写在前导库的 `namespace Object` 中，按实参的静态类型实现：字典逐键，字段静态已知的对象逐字段（`for...in` 展开）；`values` 的元素类型为 `O[keyof O]`（属性类型的联合；TypeScript 对非字典对象为 `any[]`）。`Object.assign`：目标是对象字面量时结果类型为合并后的对象类型（等价于展开）；目标是其他值时结果类型是目标自己的类型（TypeScript 为交叉类型 `T & U`），源的属性必须是目标已声明的属性（静态已知的源在编译期检查，`any` / 字典源在运行时检查，给类实例新增属性抛 `TypeError`）。`Object.freeze` / `seal` / `preventExtensions`（C6a 起）原样返回参数，并不冻结（之后仍可修改）；`Object.create` 等其余函数尚未实现。
 
-`Promise` 组合子与 `Date`（标准库 S6）：`Promise.all` / `race` / `any` / `allSettled` 的签名与 TypeScript 相同（`T extends readonly unknown[] | []`，数组字面量推断为元组，普通值按已兑现处理），`all` 的结果为 `{ -readonly [P in keyof T]: Awaited<T[P]> }`，`race` / `any` 为 `Awaited<T[number]>`；`allSettled` 暂时得到数组 `PromiseSettledResult<Awaited<T[number]>>[]`（元组输入的各位结果为元素类型的联合，而非逐位的元组，待值层面的映射表达式，见 design.md 11.14）。`allSettled` 的结果是标准可辨识联合 `PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult`（支持按 `r.status === "fulfilled"` 收窄）。`Date` 没有时区：本地时间即 UTC（`getHours() === getUTCHours()`，`getTimezoneOffset()` 为 0，`toString()` 总是 `GMT+0000 (Coordinated Universal Time)`）；`Date.parse` 只认 ISO 格式，且不带时区的日期时间按 UTC 解释；不能对 `Date` 做算术或比较（`d2 - d1`），要用 `getTime()`；`Date(...)` 不带 `new` 的调用、`toLocale*String` 均不支持（`JSON.stringify(date)` 已自动调用 `toJSON()`）。
+`Promise` 组合子与 `Date`（标准库 S6）：`Promise.all` / `race` / `any` / `allSettled` 的签名与 TypeScript 相同（`T extends readonly unknown[] | []`，数组字面量推断为元组，普通值按已兑现处理），`all` 的结果为 `{ -readonly [P in keyof T]: Awaited<T[P]> }`，`race` / `any` 为 `Awaited<T[number]>`；`allSettled` 为 `{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }`（元组逐位，与 tsc 相同；前导库用值层面的映射表达式实现，不用 `as`）。`allSettled` 的结果是标准可辨识联合 `PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult`（支持按 `r.status === "fulfilled"` 收窄）。`Date` 没有时区：本地时间即 UTC（`getHours() === getUTCHours()`，`getTimezoneOffset()` 为 0，`toString()` 总是 `GMT+0000 (Coordinated Universal Time)`）；`Date.parse` 只认 ISO 格式，且不带时区的日期时间按 UTC 解释；不能对 `Date` 做算术或比较（`d2 - d1`），要用 `getTime()`；`Date(...)` 不带 `new` 的调用、`toLocale*String` 均不支持（`JSON.stringify(date)` 已自动调用 `toJSON()`）。
 
 ### 3.4 `null` / `undefined`、比较与真值
 
@@ -196,11 +196,12 @@
 | 标签模板 ``tag`...` `` | 字符串数组按调用点缓存且冻结，带 `raw` | 每次调用新建 `TemplateStringsArray`（带 `raw: string[]`，可隐式赋给 `string[]`，支持类型参数 ``tag<T>`...` ``）；``String.raw`...` `` 直接作为标签也支持 |
 | 读字典 `d[k]`（`Record<K, T>`） | 类型为 `T`（缺失时运行时为 `undefined`） | 类型为 `T \| undefined`（相当于开启 `noUncheckedIndexedAccess`）；需要 `?? 默认值` 或先检查 |
 | 字典的键类型 | `string`、`number`、`symbol` | `string`、`number`（含 `i32` 等整数与 `string \| number`，运行时统一转为字符串键） |
-| `in` 运算符 | 任何对象 | 只用于字典 |
+| `in` 运算符 | 任何对象 | 字典按键查找；字段静态已知的对象（类实例、对象类型、接口）按字段名比较（字面量键在编译期得出结果）；对象的联合只支持字面量键 |
 | `any` 类型 | 关闭类型检查 | 不支持（TSL1011，design.md 11.14）：写具体类型，或写 `unknown` 再收窄 |
 | `unknown` 的值 | 可以 `as` 成任何类型，或收窄后使用 | 只能经 `typeof`、`instanceof`、`=== null` / `=== undefined` 等收窄后使用（`===` / `!==` 可直接与其他值比较）；不收窄而读取属性、长度，调用方法与函数，比较或打印，用公开模块 `reflect`（`getField`、`lengthOf`、`fieldNames`、`hasField`、`callMethod0`…`callMethod4`、`call0`…`call6`、`deepEqual`、`inspect`），方法名可以是任意字符串，在运行时查找 |
 | `path.format(parsed)` 传入 `ParsedPath` | 允许 | 参数类型只是 `FormatInputPathObject`：接口联合上类型不同的公共字段不能读，`ParsedPath` 的字段类型又与之不同；写 `path.format({ ...parsed })` |
 | `fs.readFileSync` / `readdirSync` / `promises.readFile` / `readdir`、`child_process.execSync` / `execFileSync`、`dns.resolve` 的结果 | 按重载得到 `string` / `Buffer` 等 | 相同（按选项与记录类型的重载）；选项不是字面量、类型只知道是 `EncodingOptions` 等时得到 `string \| Buffer`（异步版本为 `Promise<string> \| Promise<Buffer>`） |
+| `timers/promises` 的 `setTimeout(delay, value?)` / `setImmediate(value?)` | `setTimeout<T = void>(delay?, value?: T): Promise<T>`（不传 `value` 时 `T` 仍可写成任意类型） | 按是否传 `value` 重载：不传为 `Promise<undefined>`，传入为 `Promise<T>`（不能写出值为 `undefined` 却声称是 `T` 的调用） |
 | 经 `reflect` 的 `call*` / `callMethod*` 调用函数 | — | 实参按被调函数的参数类型在运行时转换；参数是对象类型、接口或字典时不能经反射调用（`TypeError`），这类监听器的参数写 `unknown` 并用 `getField` 读取 |
 | `Object.assign` 的来源是字典或 `unknown`、目标是对象 | 复制属性 | 编译错误（需要动态对象，design.md 11.14）；来源是静态对象或字典到字典仍然支持 |
 | `x as T` / `<T>x` | 只在编译期起作用，运行时不检查；可以向下转型 | 同样不生成指令（design.md 11.14），但只允许不改变值的转换：恒等、类的向上转型、对象到接口、字面量到其基础类型或更宽的字面量联合、引用值放入引用的联合。向下转型（联合到成员、父类到子类、`unknown` 到具体类型、`string` 到字面量）是编译错误，改用 `instanceof` / `typeof` 等收窄；改变表示的转换（数值之间、原始值装箱为 `unknown` 或含原始值的联合）也是编译错误，数值用 `i32(x)` 等，其余赋给对应类型的变量 |
@@ -259,6 +260,10 @@
 - 进入循环时，循环中被赋值的路径一律视为未收窄（TS 用更精确的控制流分析）。
 - 循环体内有 `break` 时，不应用“循环条件为假”的收窄。
 - 识别与 `null` / `undefined` 的比较（`===` / `!==` / `==` / `!=`）、`typeof x === "..."`、`instanceof`、`"prop" in x`、自定义类型谓词（`x is T` / `this is T`）、断言函数（`asserts x is T` / `asserts cond`）、可辨识联合的判别字段（`x.kind === "a"`、`switch (x.kind)`）、真值判断及其 `!`、`&&`、`||` 组合；可辨识联合的 `switch` 覆盖所有成员且没有 `default` 时，`switch` 之后不可到达，并在那里抛 `TypeError`（值不属于任何成员时会到达；TS 直接执行之后的代码）。
+- `Array.isArray(x)` 在 `x` 的类型中没有数组成员时，为真的分支里 `x` 为 `never`（TS 为 `T & any[]`）；`instanceof` 同理（泛型实例中原始类型的值 `instanceof C` 为 `false`，而非报错，同 tsc 对类型参数的处理）。`for...of` 遍历 `never` 不执行循环体。
+- `for (const k in d)` 遍历字典变量 `d` 时，循环体中的 `d[k]` 为值类型 `V`（同 tsc；若循环中删除了该键，读取时抛 `TypeError`）。
+- `for (const k in o)` 遍历字段静态已知的对象变量（循环体中没有 `break` / `continue`）时，循环体按字段逐个展开，`k` 为字段名的字面量类型，`o[k]` 是字段访问（tsc 中 `k` 为 `Extract<keyof O, string>`，`o[k]` 为 `O[Extract<keyof O, string>]`）。
+- 剩余参数推断为元组时，实参 `[]` 推断为 `never[]`（同 tsc）。
 
 ### 4.4 TS 中没有的扩展 ➕
 

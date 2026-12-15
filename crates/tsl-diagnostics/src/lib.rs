@@ -402,6 +402,4 @@ pub mod codes {
     // Performance warnings (design doc 1.2.4).
     /// A dictionary access (P1).
     pub const PERF_DICT: &str = "TSL-P1001";
-    /// An `as` checked at run time.
-    pub const PERF_CHECKED_AS: &str = "TSL-P2005";
 }

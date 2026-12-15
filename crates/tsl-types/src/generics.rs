@@ -322,7 +322,11 @@ impl Checker<'_> {
                 let mut probe = self.probe_diagnostics();
                 let elems: Vec<Ty> = tail
                     .iter()
-                    .map(|a| self.check_expr(ctx, a, None).ty)
+                    .map(|a| match &a.kind {
+                        // `[]` is `never[]`, as in TypeScript.
+                        ast::ExprKind::Array(items) if items.is_empty() => Ty::array(Ty::Never),
+                        _ => self.check_expr(ctx, a, None).ty,
+                    })
                     .collect();
                 self.restore_diagnostics(&mut probe);
                 if !elems.contains(&Ty::Error) {

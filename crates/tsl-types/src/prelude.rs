@@ -25,7 +25,6 @@ pub(crate) enum PreludeClass {
     Symbol,
     BigInt,
     RegExp,
-    Json,
 }
 
 impl PreludeClass {
@@ -36,18 +35,16 @@ impl PreludeClass {
             Self::Symbol => "__symbol",
             Self::BigInt => "__bigint",
             Self::RegExp => "RegExp",
-            Self::Json => "JSON",
         }
     }
 }
 
-/// Compiler intrinsics invoked from prelude code: `__jsonParse` and
-/// `__jsonStringify` (code generated for the target type; to be replaced by
-/// type reflection, design doc 11.12).
+/// Compiler intrinsics invoked from prelude code: `__jsonParse` (code
+/// generated for the target type; to be replaced by type reflection, design
+/// doc 11.12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntrinsicFn {
     JsonParse,
-    JsonStringify,
     /// `__sameType<U>(x)`: `x` itself when its type is `U` in this
     /// instance of a generic body; otherwise the branch is unreachable by
     /// construction and throws (decided at compile time, no run-time check).
@@ -58,7 +55,6 @@ impl IntrinsicFn {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
             "__jsonParse" => Some(Self::JsonParse),
-            "__jsonStringify" => Some(Self::JsonStringify),
             "__sameType" => Some(Self::SameType),
             _ => None,
         }
@@ -490,7 +486,6 @@ impl Checker<'_> {
     ) -> hir::Expr {
         match which {
             IntrinsicFn::JsonParse => self.json_parse(ctx, type_args, args, span),
-            IntrinsicFn::JsonStringify => self.json_stringify(ctx, args, span),
             IntrinsicFn::SameType => self.same_type(ctx, type_args, args, span),
         }
     }

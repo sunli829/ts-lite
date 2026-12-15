@@ -29,6 +29,7 @@ import {
   fieldNames as __reflectKeys,
   hasField as __reflectHas,
 } from "reflect";
+import { stringify as __jsonStringify } from "native:json";
 
 /** The length of an array seen as `unknown`. */
 function __jsonLength(a: unknown): number {

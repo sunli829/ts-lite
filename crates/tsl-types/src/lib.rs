@@ -542,6 +542,9 @@ struct FnCtx {
     labels: Vec<Label>,
     /// Labels written just before the next loop, e.g. `outer: for (...)`.
     pending_labels: Vec<String>,
+    /// `for (const k in d)` over a dictionary local `d`: `(d, "k")`, so
+    /// `d[k]` in the body is the value type (as in tsc), not `| undefined`.
+    dict_keys: Vec<(hir::Place, String)>,
     /// True while checking module-level statements of the init function.
     is_init: bool,
     /// Globals whose declaration has been checked (for use-before-declare).
@@ -618,6 +621,7 @@ impl FnCtx {
             ret,
             labels: Vec::new(),
             pending_labels: Vec::new(),
+            dict_keys: Vec::new(),
             is_init,
             declared_globals: vec![false; n_globals],
             this_class: None,
@@ -3534,10 +3538,6 @@ impl<'a> Checker<'a> {
                 self.diags = saved;
                 let span = object.span;
                 let e = |kind| ast::Expr { kind, span };
-                let ident = |n: &str| ast::Ident {
-                    name: n.to_string(),
-                    span,
-                };
                 let keys: Option<Vec<String>> = if t.dict_value().is_some() || t == Ty::Error {
                     None
                 } else if let Some(c) = self.class_index(t) {
@@ -3554,6 +3554,34 @@ impl<'a> Checker<'a> {
                     self.fields_of(t)
                         .map(|fs| fs.into_iter().map(|f| f.0).collect())
                 };
+                // `for (const k in o)` over an object variable with known
+                // fields: the body once per field, with `k` a literal key,
+                // so `o[k]` is a field access (as `O[Extract<keyof O,
+                // string>]` in tsc).
+                if let (Some(keys), ast::LetKind::Const, ast::ExprKind::Ident(_)) =
+                    (&keys, kind, &object.kind)
+                {
+                    if labels.is_empty() && !contains_jump(body) {
+                        let mut stmts = Vec::new();
+                        for k in keys {
+                            ctx.scopes.push(HashMap::new());
+                            let bind = ast::Stmt {
+                                kind: ast::StmtKind::Let {
+                                    kind: ast::LetKind::Const,
+                                    name: name.clone(),
+                                    ty: None,
+                                    init: Some(e(ast::ExprKind::Str(k.clone()))),
+                                },
+                                span: name.span,
+                            };
+                            self.check_stmt(ctx, &bind, &mut stmts);
+                            self.check_stmt(ctx, body, &mut stmts);
+                            ctx.scopes.pop();
+                        }
+                        out.push(hir::Stmt::Block(stmts));
+                        return;
+                    }
+                }
                 let iterable = match keys {
                     Some(keys) => e(ast::ExprKind::Comma(vec![
                         object.clone(),
@@ -3573,16 +3601,15 @@ impl<'a> Checker<'a> {
                         );
                         self.bind_temp(ctx, keys_hir, out)
                     }
-                    None if t.dict_value().is_some() => e(ast::ExprKind::Call {
-                        optional: false,
-                        callee: Box::new(e(ast::ExprKind::Member {
-                            object: Box::new(e(ast::ExprKind::Ident(ident("Object")))),
-                            property: ident("keys"),
-                            optional: false,
-                        })),
-                        type_args: Vec::new(),
-                        args: vec![object.clone()],
-                    }),
+                    None if t.dict_value().is_some() => {
+                        let obj_hir = self.check_expr(ctx, object, None);
+                        let keys_hir = crate::expr::mk(
+                            ExprKind::DictKeys(Box::new(obj_hir)),
+                            Ty::array(Ty::Str),
+                            span,
+                        );
+                        self.bind_temp(ctx, keys_hir, out)
+                    }
                     None => {
                         if t != Ty::Error {
                             self.error(
@@ -3594,6 +3621,17 @@ impl<'a> Checker<'a> {
                         return;
                     }
                 };
+                let dict_local = match (&object.kind, t.dict_value()) {
+                    (ast::ExprKind::Ident(id), Some(_)) => match self.lookup(ctx, &id.name) {
+                        Some(Binding::Local { id, .. }) => Some(hir::Place::Local(id)),
+                        Some(Binding::Global { id, .. }) => Some(hir::Place::Global(id)),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(d) = &dict_local {
+                    ctx.dict_keys.push((d.clone(), name.name.clone()));
+                }
                 ctx.pending_labels = labels;
                 let desugared = ast::Stmt {
                     kind: ast::StmtKind::ForOf {
@@ -3606,6 +3644,9 @@ impl<'a> Checker<'a> {
                     span: stmt.span,
                 };
                 self.check_stmt(ctx, &desugared, out);
+                if dict_local.is_some() {
+                    ctx.dict_keys.pop();
+                }
             }
             ast::StmtKind::Break(label) => match self.find_label(ctx, label.as_ref(), false) {
                 Some(id) => out.push(hir::Stmt::Break(id)),
@@ -3919,6 +3960,24 @@ impl<'a> Checker<'a> {
                     self.check_stmt(ctx, &lowered, out);
                     return;
                 }
+                // `never` (unreachable code): no elements.
+                let it = if it.ty == Ty::Never {
+                    let span = it.span;
+                    crate::expr::mk(
+                        ExprKind::Seq {
+                            stmts: vec![hir::Stmt::Expr(it)],
+                            value: Box::new(crate::expr::mk(
+                                ExprKind::ArrayLit(Vec::new()),
+                                Ty::array(Ty::Never),
+                                span,
+                            )),
+                        },
+                        Ty::array(Ty::Never),
+                        span,
+                    )
+                } else {
+                    it
+                };
                 let elem_ty = match it.ty {
                     Ty::Error => Ty::Error,
                     Ty::Str => Ty::Str,
@@ -4568,6 +4627,40 @@ fn breaks_to(stmts: &[hir::Stmt], label: LabelId) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether a statement contains a `break` or `continue` (conservatively, at
+/// any depth, also in nested loops).
+fn contains_jump(s: &ast::Stmt) -> bool {
+    use ast::StmtKind as S;
+    match &s.kind {
+        S::Break(_) | S::Continue(_) => true,
+        S::Block(b) => b.stmts.iter().any(contains_jump),
+        S::If { then, else_, .. } => {
+            contains_jump(then) || else_.as_deref().is_some_and(contains_jump)
+        }
+        S::While { body, .. }
+        | S::DoWhile { body, .. }
+        | S::For { body, .. }
+        | S::ForOf { body, .. }
+        | S::ForIn { body, .. }
+        | S::Labeled { body, .. } => contains_jump(body),
+        S::Switch { cases, .. } => cases.iter().any(|c| c.body.iter().any(contains_jump)),
+        S::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            body.stmts.iter().any(contains_jump)
+                || catch
+                    .as_ref()
+                    .is_some_and(|c| c.body.stmts.iter().any(contains_jump))
+                || finally
+                    .as_ref()
+                    .is_some_and(|b| b.stmts.iter().any(contains_jump))
+        }
+        _ => false,
+    }
+}
 
 /// Whether a loop body contains a `break` (conservatively, at any depth).
 fn contains_break(s: &ast::Stmt) -> bool {

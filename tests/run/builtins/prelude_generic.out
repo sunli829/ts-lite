@@ -1,0 +1,20 @@
+console.log: x,y a,b a,b,c
+console.log: 1,2 1,x,true
+console.log: a 1
+console.log: b x
+console.log: c true
+console.log: a 2
+console.log: b 3
+console.log: true false true
+console.log: true true false
+console.log: true false true true
+console.log: 42
+console.log: 3
+console.log: 1,2,3,4,5 2
+console.log: 1,2,6,7
+console.log: x|y|z
+console.log: 2 1
+console.log: 2
+console.log: no
+console.log: 2 fulfilled
+console.log: 0

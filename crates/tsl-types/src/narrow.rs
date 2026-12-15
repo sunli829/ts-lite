@@ -507,8 +507,10 @@ impl Checker<'_> {
                     .into_iter()
                     .filter(|m| m.elem().is_some() || crate::typeops::tuple_elems(*m).is_some())
                     .collect();
+                // Nothing that can be an array: the true branch is
+                // unreachable (`never`), as for `instanceof`.
                 if matched.is_empty() {
-                    return (Vec::new(), Vec::new());
+                    return (vec![(key, Ty::Never)], Vec::new());
                 }
                 let t = Ty::union(matched);
                 let f = ty.without(t);

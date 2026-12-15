@@ -507,11 +507,7 @@ class Promise<T> {
     const out = new Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }>();
     let left = values.length;
     const done = (): void => {
-      const results: Awaited<T[number]>[] = [];
-      for (const v of values) {
-        results.push(Promise.awaitedValue(v));
-      }
-      out.fulfill(results as { -readonly [P in keyof T]: Awaited<T[P]> });
+      out.fulfill({ [P in keyof values]: Promise.awaitedValue(values[P]) });
     };
     if (left === 0) {
       done();
@@ -680,43 +676,37 @@ class Promise<T> {
    */
   static allSettled<T extends readonly unknown[] | []>(
     values: T,
-  ): Promise<PromiseSettledResult<Awaited<T[number]>>[]> {
-    const out = new Promise<PromiseSettledResult<Awaited<T[number]>>[]>();
-    const slots: (PromiseSettledResult<Awaited<T[number]>> | null)[] = [];
+  ): Promise<{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }> {
+    const out = new Promise<{ -readonly [P in keyof T]: PromiseSettledResult<Awaited<T[P]>> }>();
     let left = values.length;
-    for (let i: i32 = 0; i < left; i++) {
-      slots.push(null);
-    }
+    const done = (): void => {
+      out.fulfill({ [P in keyof values]: Promise.settledResult(values[P]) });
+    };
     if (left === 0) {
-      out.fulfill([]);
+      done();
       return out;
     }
-    let idx: i32 = 0;
     for (const v of values) {
-      const at = idx;
-      idx++;
-      Promise.whenSettled(v, (reason: Error | undefined): void => {
-        if (reason !== undefined) {
-          const rej: PromiseRejectedResult = { status: "rejected", reason: reason };
-          slots[at] = rej;
-        } else {
-          const ok: PromiseFulfilledResult<Awaited<T[number]>> = {
-            status: "fulfilled",
-            value: Promise.awaitedValue(v),
-          };
-          slots[at] = ok;
-        }
+      Promise.whenSettled(v, (_reason: Error | undefined): void => {
         left--;
         if (left === 0) {
-          const results: PromiseSettledResult<Awaited<T[number]>>[] = [];
-          for (const r of slots) {
-            results.push(r!);
-          }
-          out.fulfill(results);
+          done();
         }
       });
     }
     return out;
+  }
+  /** The outcome of `v` once it has settled. */
+  private static settledResult<V>(v: V): PromiseSettledResult<Awaited<V>> {
+    if (v instanceof Promise && v.state === 2) {
+      const rej: PromiseRejectedResult = { status: "rejected", reason: v.reason! };
+      return rej;
+    }
+    const ok: PromiseFulfilledResult<Awaited<V>> = {
+      status: "fulfilled",
+      value: Promise.awaitedValue(v),
+    };
+    return ok;
   }
 }
 

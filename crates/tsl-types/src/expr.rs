@@ -809,9 +809,6 @@ impl Checker<'_> {
                     if elems.is_empty() && x.ty == Ty::array(Ty::Never) {
                         return x;
                     }
-                    if !elems.is_empty() && self.module.prelude_files.contains(&span.file) {
-                        return self.array_to_tuple(ctx, x, elems.len(), target, span);
-                    }
                     if !elems.is_empty() {
                         self.diags.push(
                             Diagnostic::error(
@@ -1106,6 +1103,22 @@ impl Checker<'_> {
                 if x.ty == Ty::Never {
                     return mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span);
                 }
+                // In a generic instance (`v: V` with `V = string`), as tsc
+                // allows on a type parameter: never an instance.
+                if (!x.ty.is_reference() || x.ty == Ty::Str) && !self.type_env.is_empty() {
+                    return mk(
+                        ExprKind::Seq {
+                            stmts: vec![hir::Stmt::Expr(x)],
+                            value: Box::new(mk(
+                                ExprKind::Const(Const::Bool(false)),
+                                Ty::Bool,
+                                span,
+                            )),
+                        },
+                        Ty::Bool,
+                        span,
+                    );
+                }
                 if !x.ty.is_reference() || x.ty == Ty::Str {
                     self.error(
                         codes::TYPE_MISMATCH,
@@ -1343,8 +1356,29 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         if let Some(v) = obj.ty.dict_value() {
+            // `d[k]` with `k` the key of `for (const k in d)`: present
+            // (unless deleted meanwhile, then a `TypeError` as for `!`).
+            let iter_key = match (&obj.kind, &index.kind) {
+                (ExprKind::Load(place), ast::ExprKind::Ident(k)) => {
+                    ctx.dict_keys.iter().any(|(dp, kn)| {
+                        *kn == k.name
+                            && match (dp, place) {
+                                (hir::Place::Local(a), hir::Place::Local(b)) => a == b,
+                                (hir::Place::Global(a), hir::Place::Global(b)) => a == b,
+                                _ => false,
+                            }
+                    })
+                }
+                _ => false,
+            };
             let key = self.check_dict_key(ctx, index);
-            return self.dict_get(obj, key, v, span);
+            let got = self.dict_get(obj, key, v, span);
+            if iter_key {
+                let ty = got.ty;
+                let checked = mk(ExprKind::NonNull(Box::new(got)), ty, span);
+                return self.narrow_expr(checked, v);
+            }
+            return got;
         }
         if obj.ty == Ty::Unknown {
             self.diags.push(
@@ -2346,6 +2380,42 @@ impl Checker<'_> {
                     );
                 }
             }
+            // A key computed at run time on an object with known fields:
+            // compared with each field name.
+            if !dict.ty.is_union() && key.ty == Ty::Str {
+                if let Some(fields) = self.static_fields(dict.ty) {
+                    let mut stmts = vec![hir::Stmt::Expr(dict)];
+                    let k = self.bind_temp(ctx, key, &mut stmts);
+                    let ex = |kind| ast::Expr { kind, span };
+                    let test = fields
+                        .into_iter()
+                        .filter(|f| !crate::hidden_field(f))
+                        .map(|f| {
+                            ex(ast::ExprKind::Binary {
+                                op: ast::BinaryOp::Eq,
+                                lhs: Box::new(k.clone()),
+                                rhs: Box::new(ex(ast::ExprKind::Str(f))),
+                            })
+                        })
+                        .reduce(|a, b| {
+                            ex(ast::ExprKind::Logical {
+                                op: ast::LogicalOp::Or,
+                                lhs: Box::new(a),
+                                rhs: Box::new(b),
+                            })
+                        })
+                        .unwrap_or_else(|| ex(ast::ExprKind::Bool(false)));
+                    let value = self.check_expr(ctx, &test, None);
+                    return mk(
+                        ExprKind::Seq {
+                            stmts,
+                            value: Box::new(value),
+                        },
+                        Ty::Bool,
+                        span,
+                    );
+                }
+            }
             self.error(
                 codes::NOT_IMPLEMENTED,
                 format!(
@@ -2624,132 +2694,6 @@ impl Checker<'_> {
         ctx.self_name.as_ref().and_then(|(_, t)| *t)
     }
 
-    /// `x as target` (design doc 1.2.2): a static conversion when one
-    /// exists, otherwise a run-time checked cast of a reference.
-    /// `array as [A, B]`: a new tuple of the array's first elements (an
-    /// array that is too short is a `RangeError`, as for any read out of
-    /// bounds).
-    fn array_to_tuple(
-        &mut self,
-        ctx: &mut FnCtx,
-        x: hir::Expr,
-        n: usize,
-        target: Ty,
-        span: Span,
-    ) -> hir::Expr {
-        self.temps += 1;
-        let name = format!("#array{}", self.temps);
-        let local = ctx.add_local(&name, x.ty);
-        let stmts = vec![hir::Stmt::Let { local, init: x }];
-        ctx.scopes.last_mut().expect("scope").insert(
-            name.clone(),
-            Binding::Local {
-                id: local,
-                mutable: false,
-            },
-        );
-        let reader = crate::destructure::name_expr(&name, span);
-        // Each element asserted to its field type: checked at run time when
-        // the array's elements are a union (`(number | string)[] as
-        // [number, string]`).
-        let fields = crate::typeops::tuple_elems(target).unwrap_or_default();
-        let items = (0..n)
-            .map(|i| {
-                let read = ast::Expr {
-                    kind: ast::ExprKind::Index {
-                        object: Box::new(reader.clone()),
-                        index: Box::new(crate::destructure::number(i, span)),
-                        optional: false,
-                    },
-                    span,
-                };
-                match fields.get(i) {
-                    Some(t) => ast::Expr {
-                        kind: ast::ExprKind::As {
-                            expr: Box::new(read),
-                            ty: ast::TypeExpr::Internal(t.to_raw(), span),
-                        },
-                        span,
-                    },
-                    None => read,
-                }
-            })
-            .collect();
-        let lit = ast::Expr {
-            kind: ast::ExprKind::Array(items),
-            span,
-        };
-        let value = self.check_expr_coerce(ctx, &lit, target);
-        if value.ty == Ty::Error {
-            return value;
-        }
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(value),
-            },
-            target,
-            span,
-        )
-    }
-
-    /// The `as` of the dynamic era, kept for prelude code only until the
-    /// mapped expression replaces it (design doc 11.14, D4).
-    fn legacy_as_cast(&mut self, x: hir::Expr, target: Ty, span: Span) -> hir::Expr {
-        if x.ty == Ty::Error || target == Ty::Error {
-            return error_expr(span);
-        }
-        if x.ty == target {
-            return x;
-        }
-        if target.is_dynamic() {
-            return self.coerce(x, target);
-        }
-        if x.ty != Ty::Unknown {
-            let mark = self.diags.len();
-            let y = self.coerce(x.clone(), target);
-            if self.diags.len() == mark {
-                return y;
-            }
-            self.diags.truncate(mark);
-        }
-        if x.ty == Ty::Unknown && has_structural(target) {
-            return self.cast_dynamic(x, target);
-        }
-        // Between literal types of one base (`"x" as "up" | "down"`): an
-        // assertion, not checked (as in TypeScript).
-        if x.ty.widened() == target.widened() && !x.ty.is_union() {
-            let mut x = x;
-            x.ty = target;
-            return x;
-        }
-        let overlaps = x.ty == Ty::Unknown || self.may_overlap(x.ty, target.non_null());
-        if x.ty.is_reference() && overlaps && self.castable(target) {
-            if target.is_structural() {
-                self.iface_id(target);
-            }
-            self.perf(
-                codes::PERF_CHECKED_AS,
-                format!("`as {target}` is checked at run time"),
-                span,
-                "",
-            );
-            let mut d = mk(ExprKind::CheckedCast(Box::new(x)), target, span);
-            d.span = span;
-            return d;
-        }
-        let mut diag = Diagnostic::error(
-            codes::TYPE_MISMATCH,
-            format!("cannot convert `{}` to `{target}` with `as`", x.ty),
-        )
-        .with_span(span);
-        if x.ty.is_numeric() && target.is_numeric() {
-            diag = diag.with_help(format!("convert numbers explicitly, e.g. `{target}(x)`"));
-        }
-        self.diags.push(diag);
-        error_expr(span)
-    }
-
     /// `x as T` emits no instructions (design doc 11.14): it is accepted only
     /// when the implicit conversion to `T` keeps the value as it is
     /// (identity, a literal to its base, a class upcast, an object to an
@@ -2761,9 +2705,6 @@ impl Checker<'_> {
         }
         if x.ty == target {
             return x;
-        }
-        if self.module.prelude_files.contains(&span.file) {
-            return self.legacy_as_cast(x, target, span);
         }
         let from = x.ty;
         let mark = self.diags.len();
@@ -4331,6 +4272,11 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         if let ast::ExprKind::Ident(name) = &callee.kind {
+            // `Object.assign` (the rest of `Object` is the prelude's
+            // namespace): merges the types of object literal targets.
+            if name.name == "Object.assign" && self.resolve_name(ctx, &name.name).is_none() {
+                return self.object_assign(ctx, args, span);
+            }
             if let Some(Binding::Func(id)) = self.resolve_name(ctx, &name.name) {
                 if self.generic_overloads.contains_key(&id) {
                     return self.concrete_generic_overload_call(

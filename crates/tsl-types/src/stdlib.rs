@@ -9,7 +9,7 @@ use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, Ty};
 use tsl_syntax::ast;
 
-use crate::{destructure::member, expr::error_expr, prelude::PreludeClass, Checker, FnCtx};
+use crate::{destructure::member, expr::error_expr, Checker, FnCtx};
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
@@ -171,25 +171,14 @@ impl Checker<'_> {
                     span,
                 ));
             }
-            if id.name == "JSON"
-                && property.name == "parse"
-                && args.len() == 2
-                && matches!(self.lookup(ctx, "JSON"), Some(crate::Binding::Class(_)))
-            {
-                return Some(self.call_prelude_static_ast(
-                    ctx,
-                    crate::prelude::PreludeClass::Json,
-                    "__parseRevived",
-                    &[],
-                    args,
-                    span,
-                ));
-            }
         }
         let obj = self.builtin_object(ctx, object)?;
         let name = property.name.as_str();
         match obj {
-            "Object" => return Some(self.object_static(ctx, name, property, args, span)),
+            // The other `Object` functions are the prelude's `namespace
+            // Object`; `assign` merges the types of object literals.
+            "Object" if name == "assign" => return Some(self.object_assign(ctx, args, span)),
+            "Object" => return None,
             "Array" => {
                 return Some(self.array_static(ctx, name, property, type_args, args, span));
             }
@@ -283,12 +272,8 @@ impl Checker<'_> {
         };
         let name = method.name.as_str();
         let (n, s) = (Ty::F64, Ty::Str);
-        // `concat` mixes elements and arrays (the other methods are in
-        // `prelude/array.ts`).
-        if let Some(elem) = obj.ty.elem() {
-            if name == "concat" {
-                return Ok(self.array_concat(ctx, obj, elem, args, span));
-            }
+        // Array methods are in `prelude/array.ts`.
+        if obj.ty.elem().is_some() {
             return Err(obj);
         }
         if obj.ty != Ty::Str {
@@ -363,130 +348,6 @@ impl Checker<'_> {
         let ok = self.diags.is_empty();
         self.diags = saved;
         ok
-    }
-
-    /// `arr.concat(...items)` accepting both single `T` elements and `T[]`
-    /// arrays (or `T | T[]` unions) in any mix.
-    fn array_concat(
-        &mut self,
-        ctx: &mut FnCtx,
-        obj: hir::Expr,
-        elem: Ty,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        let arr_ty = Ty::array(elem);
-        let mut stmts = Vec::new();
-        let mut others = Vec::with_capacity(args.len());
-        for a in args {
-            let expected = match &a.kind {
-                ast::ExprKind::Array(_) => Some(arr_ty),
-                _ => None,
-            };
-            let x = self.check_expr(ctx, a, expected);
-            if x.ty == Ty::Error {
-                return error_expr(span);
-            }
-            if self.can_coerce_to(x.ty, arr_ty) {
-                others.push(self.coerce(x, arr_ty));
-            } else if self.can_coerce_to(x.ty, elem) {
-                let v = self.coerce(x, elem);
-                others.push(mk(ExprKind::ArrayLit(vec![v]), arr_ty, a.span));
-            } else if x.ty.is_union()
-                && x.ty
-                    .members()
-                    .iter()
-                    .all(|&m| self.can_coerce_to(m, arr_ty) || self.can_coerce_to(m, elem))
-            {
-                let tmp = self.temp(ctx, x, &mut stmts);
-                let is_arr = mk(
-                    ExprKind::TypeTest {
-                        expr: Box::new(tmp.clone()),
-                        test: hir::TypeTest::Array,
-                    },
-                    Ty::Bool,
-                    a.span,
-                );
-                let then_e = self.narrow_checked(tmp.clone(), arr_ty);
-                let else_e = mk(
-                    ExprKind::ArrayLit(vec![self.narrow_checked(tmp, elem)]),
-                    arr_ty,
-                    a.span,
-                );
-                others.push(mk(
-                    ExprKind::Cond {
-                        cond: Box::new(is_arr),
-                        then: Box::new(then_e),
-                        else_: Box::new(else_e),
-                    },
-                    arr_ty,
-                    a.span,
-                ));
-            } else {
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    format!("expected `{elem}` or `{arr_ty}`, found `{}`", x.ty),
-                    a.span,
-                );
-                return error_expr(span);
-            }
-        }
-        let rest = mk(ExprKind::ArrayLit(others), Ty::array(arr_ty), span);
-        let call = self.call_prelude_static_hir(
-            PreludeClass::Array,
-            "concat",
-            &[elem],
-            vec![obj, rest],
-            span,
-        );
-        if stmts.is_empty() {
-            call
-        } else {
-            let ty = call.ty;
-            mk(
-                ExprKind::Seq {
-                    stmts,
-                    value: Box::new(call),
-                },
-                ty,
-                span,
-            )
-        }
-    }
-
-    /// `__jsonStringify(value, indent, allowlist?)` (the prelude's
-    /// `JSON.stringify`).
-    pub(crate) fn json_stringify(
-        &mut self,
-        ctx: &mut FnCtx,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        if !(2..=3).contains(&args.len()) {
-            self.error(
-                codes::ARG_COUNT,
-                "`__jsonStringify` takes 2 or 3 arguments",
-                span,
-            );
-            return error_expr(span);
-        }
-        let v = self.check_expr(ctx, &args[0], None);
-        let v = self.coerce(v, Ty::Unknown);
-        let indent = self.check_expr(ctx, &args[1], None);
-        let indent = self.coerce(indent, Ty::Unknown);
-        let allowlist = match args.get(2) {
-            Some(a) => {
-                let x = self.check_expr(ctx, a, None);
-                self.coerce(x, Ty::Unknown)
-            }
-            None => mk(ExprKind::Const(Const::Null), Ty::Unknown, span),
-        };
-        self.intrinsic(
-            Intrinsic::JsonStringify,
-            vec![v, indent, allowlist],
-            Ty::Str,
-            span,
-        )
     }
 
     /// `__jsonParse<T>(text)` (the prelude's `JSON.parse<T>`): parses
@@ -611,7 +472,12 @@ impl Checker<'_> {
     /// the object literal with the sources spread into it; otherwise the
     /// sources' fields assigned to the target one by one (statically known
     /// sources) or at run time (`any` and dictionaries).
-    fn object_assign(&mut self, ctx: &mut FnCtx, args: &[ast::Expr], span: Span) -> hir::Expr {
+    pub(crate) fn object_assign(
+        &mut self,
+        ctx: &mut FnCtx,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
         let Some((target, sources)) = args.split_first() else {
             self.error(
                 codes::ARG_COUNT,
@@ -1003,338 +869,6 @@ impl Checker<'_> {
             &[n.clone(), v.clone()],
             e.span,
         ))
-    }
-
-    /// `Object.is(a, b)`: SameValue equality (`NaN` equals `NaN`, `+0` !==
-    /// `-0`).
-    fn object_is(&mut self, ctx: &mut FnCtx, args: &[ast::Expr], span: Span) -> hir::Expr {
-        let [a_expr, b_expr] = args else {
-            self.error(codes::ARG_COUNT, "`Object.is` takes 2 arguments", span);
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
-            return error_expr(span);
-        };
-        let a = self.check_expr(ctx, a_expr, None);
-        let b = self.check_expr(ctx, b_expr, None);
-        if a.ty == Ty::Error || b.ty == Ty::Error {
-            return error_expr(span);
-        }
-        if a.ty.is_numeric() && b.ty.is_numeric() {
-            let mut stmts = Vec::new();
-            let a = self.coerce(a, Ty::F64);
-            let b = self.coerce(b, Ty::F64);
-            let ta = self.bind_temp(ctx, a, &mut stmts);
-            let tb = self.bind_temp(ctx, b, &mut stmts);
-            let ex = |kind| ast::Expr { kind, span };
-            let bin = |op, lhs, rhs| {
-                ex(ast::ExprKind::Binary {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                })
-            };
-            let zero = ex(ast::ExprKind::Number {
-                value: 0.0,
-                is_int: false,
-            });
-            let one = ex(ast::ExprKind::Number {
-                value: 1.0,
-                is_int: false,
-            });
-            // `a === b ? (a !== 0 || 1 / a === 1 / b) : (a !== a && b !== b)`
-            let cond = ex(ast::ExprKind::Cond {
-                cond: Box::new(bin(ast::BinaryOp::Eq, ta.clone(), tb.clone())),
-                then: Box::new(ex(ast::ExprKind::Logical {
-                    op: ast::LogicalOp::Or,
-                    lhs: Box::new(bin(ast::BinaryOp::Ne, ta.clone(), zero)),
-                    rhs: Box::new(bin(
-                        ast::BinaryOp::Eq,
-                        bin(ast::BinaryOp::Div, one.clone(), ta.clone()),
-                        bin(ast::BinaryOp::Div, one, tb.clone()),
-                    )),
-                })),
-                else_: Box::new(ex(ast::ExprKind::Logical {
-                    op: ast::LogicalOp::And,
-                    lhs: Box::new(bin(ast::BinaryOp::Ne, ta.clone(), ta)),
-                    rhs: Box::new(bin(ast::BinaryOp::Ne, tb.clone(), tb)),
-                })),
-            });
-            let value = self.check_expr(ctx, &cond, None);
-            return mk(
-                ExprKind::Seq {
-                    stmts,
-                    value: Box::new(value),
-                },
-                Ty::Bool,
-                span,
-            );
-        }
-        // (On the values: their types are widened, `Object.is("x", "y")`
-        // is not an error.)
-        let mut stmts = Vec::new();
-        let ta = self.bind_temp(ctx, a, &mut stmts);
-        let tb = self.bind_temp(ctx, b, &mut stmts);
-        let eq = ast::Expr {
-            kind: ast::ExprKind::Binary {
-                op: ast::BinaryOp::Eq,
-                lhs: Box::new(ta),
-                rhs: Box::new(tb),
-            },
-            span,
-        };
-        let value = self.check_expr(ctx, &eq, None);
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(value),
-            },
-            Ty::Bool,
-            span,
-        )
-    }
-
-    /// `Object.hasOwn(obj, key)` -> `key in obj` (or
-    /// `Object.keys(obj).includes(key)` for `any`).
-    fn object_has_own(&mut self, ctx: &mut FnCtx, args: &[ast::Expr], span: Span) -> hir::Expr {
-        let [obj_expr, key_expr] = args else {
-            self.error(codes::ARG_COUNT, "`Object.hasOwn` takes 2 arguments", span);
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
-            return error_expr(span);
-        };
-        let obj = self.check_expr(ctx, obj_expr, None);
-        let key = if obj.ty.dict_value().is_some() {
-            self.check_dict_key(ctx, key_expr)
-        } else {
-            self.check_expr_coerce(ctx, key_expr, Ty::Str)
-        };
-        if obj.ty == Ty::Error || key.ty == Ty::Error {
-            return error_expr(span);
-        }
-        if obj.ty.dict_value().is_some() {
-            return mk(
-                ExprKind::DictHas {
-                    dict: Box::new(obj),
-                    key: Box::new(key),
-                },
-                Ty::Bool,
-                span,
-            );
-        }
-        if let Some(fields) = self.fields_of(obj.ty) {
-            if let ast::ExprKind::Str(k) = &key_expr.kind {
-                let found = fields.iter().any(|(n, _)| n == k);
-                return mk(
-                    ExprKind::Seq {
-                        stmts: vec![hir::Stmt::Expr(obj)],
-                        value: Box::new(mk(ExprKind::Const(Const::Bool(found)), Ty::Bool, span)),
-                    },
-                    Ty::Bool,
-                    span,
-                );
-            }
-            // Dynamic string key on static object: check against compile-time
-            // key list.
-            let key_lits: Vec<hir::Expr> = fields
-                .into_iter()
-                .map(|(n, _)| mk(ExprKind::Const(Const::Str(n)), Ty::Str, span))
-                .collect();
-            let arr = mk(ExprKind::ArrayLit(key_lits), Ty::array(Ty::Str), span);
-            let inc = self.call_prelude_static_hir(
-                PreludeClass::Array,
-                "includes",
-                &[Ty::Str],
-                vec![arr, key],
-                span,
-            );
-            return mk(
-                ExprKind::Seq {
-                    stmts: vec![hir::Stmt::Expr(obj)],
-                    value: Box::new(inc),
-                },
-                Ty::Bool,
-                span,
-            );
-        }
-        self.error(
-            codes::TYPE_MISMATCH,
-            format!("`Object.hasOwn` cannot inspect `{}`", obj.ty),
-            obj_expr.span,
-        );
-        error_expr(span)
-    }
-
-    /// `Object.fromEntries(entries)` -> `Record<string, V>` (overloaded on
-    /// `class __Object` for `[string, V][]` and `Map<string, V>`).
-    fn object_from_entries(
-        &mut self,
-        ctx: &mut FnCtx,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        self.call_prelude_static_ast(
-            ctx,
-            crate::prelude::PreludeClass::Object,
-            "fromEntries",
-            &[],
-            args,
-            span,
-        )
-    }
-
-    fn object_static(
-        &mut self,
-        ctx: &mut FnCtx,
-        name: &str,
-        property: &ast::Ident,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        if name == "assign" {
-            return self.object_assign(ctx, args, span);
-        }
-        if name == "is" {
-            return self.object_is(ctx, args, span);
-        }
-        if name == "hasOwn" {
-            return self.object_has_own(ctx, args, span);
-        }
-        if name == "fromEntries" {
-            return self.object_from_entries(ctx, args, span);
-        }
-        // `Object.freeze(x)` / `Object.isFrozen(x)`: objects are not
-        // frozen (see the differences document).
-        if let ("freeze" | "seal" | "preventExtensions", [arg]) = (name, args) {
-            return self.check_expr(ctx, arg, None);
-        }
-        if !matches!(name, "keys" | "values" | "entries") {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                format!("`Object.{name}` is not supported yet"),
-                property.span,
-            );
-            for a in args {
-                self.check_expr(ctx, a, None);
-            }
-            return error_expr(span);
-        }
-        let [arg] = args else {
-            self.error(
-                codes::ARG_COUNT,
-                format!("`Object.{name}` takes 1 argument"),
-                span,
-            );
-            return error_expr(span);
-        };
-        let x = self.check_expr(ctx, arg, None);
-        if x.ty == Ty::Error {
-            return error_expr(span);
-        }
-        // Dictionaries: prelude functions.
-        if name == "keys" && x.ty.dict_value().is_some() {
-            return mk(ExprKind::DictKeys(Box::new(x)), Ty::array(Ty::Str), span);
-        }
-        if let Some(value_ty) = x.ty.dict_value() {
-            return self.call_prelude_static_hir(
-                crate::prelude::PreludeClass::Object,
-                name,
-                &[value_ty],
-                vec![x],
-                span,
-            );
-        }
-        // Statically known objects: an array of their properties
-        // (`[name, value]` pairs for `entries`).
-        if name != "keys" && !x.ty.is_dynamic() {
-            if let Some(fields) = self.fields_of(x.ty) {
-                let fields: Vec<(String, Ty)> = fields
-                    .into_iter()
-                    .filter(|(n, _)| !crate::hidden_field(n))
-                    .collect();
-                let mut stmts = Vec::new();
-                let recv = self.bind_temp(ctx, x, &mut stmts);
-                let value_ty = if fields.is_empty() {
-                    Ty::Never
-                } else {
-                    fields
-                        .iter()
-                        .map(|f| f.1)
-                        .reduce(crate::typeops::common_type)
-                        .expect("fields")
-                };
-                let ex = |kind| ast::Expr { kind, span };
-                let items: Vec<ast::Expr> = fields
-                    .iter()
-                    .map(|(n, _)| {
-                        let v = member(&recv, n, span);
-                        if name == "values" {
-                            v
-                        } else {
-                            ex(ast::ExprKind::Array(vec![
-                                ex(ast::ExprKind::Str(n.clone())),
-                                v,
-                            ]))
-                        }
-                    })
-                    .collect();
-                let elem = if name == "values" {
-                    value_ty
-                } else {
-                    crate::typeops::tuple_type(vec![Ty::Str, value_ty])
-                };
-                let value =
-                    self.check_expr(ctx, &ex(ast::ExprKind::Array(items)), Some(Ty::array(elem)));
-                let ty = value.ty;
-                return mk(
-                    ExprKind::Seq {
-                        stmts,
-                        value: Box::new(value),
-                    },
-                    ty,
-                    span,
-                );
-            }
-        }
-        if name != "keys" {
-            self.error(
-                codes::NOT_IMPLEMENTED,
-                format!(
-                    "`Object.{name}` is only supported on dictionaries (`Record<string, T>`), not `{}`",
-                    x.ty
-                ),
-                span,
-            );
-            return error_expr(span);
-        }
-        // Statically known objects: their field names.
-        let fields = if x.ty.is_dynamic() {
-            None
-        } else {
-            self.fields_of(x.ty)
-        };
-        match fields {
-            Some(fields) => {
-                let names: Vec<hir::Expr> = fields
-                    .into_iter()
-                    .filter(|(n, _)| !crate::hidden_field(n))
-                    .map(|(n, _)| mk(ExprKind::Const(Const::Str(n)), Ty::Str, span))
-                    .collect();
-                mk(
-                    ExprKind::Seq {
-                        stmts: vec![hir::Stmt::Expr(x)],
-                        value: Box::new(mk(ExprKind::ArrayLit(names), Ty::array(Ty::Str), span)),
-                    },
-                    Ty::array(Ty::Str),
-                    span,
-                )
-            }
-            None => {
-                let x = self.coerce(x, Ty::Unknown);
-                self.intrinsic(Intrinsic::AnyKeys, vec![x], Ty::array(Ty::Str), span)
-            }
-        }
     }
 }
 

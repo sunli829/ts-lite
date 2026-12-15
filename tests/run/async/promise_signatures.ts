@@ -36,9 +36,9 @@ async function main(): Promise<void> {
   const anyOk = await Promise.any([Promise.reject<number>(new Error("x")), Promise.resolve("ok")]);
   console.log(anyOk);
   const settled = await Promise.allSettled([Promise.resolve(1), Promise.reject<string>(new Error("no"))]);
-  for (const r of settled) {
-    console.log(r.status === "fulfilled" ? "ok " + String(r.value) : "err " + r.reason.message);
-  }
+  const [s0, s1] = settled;
+  console.log(s0.status === "fulfilled" ? "ok " + String(s0.value) : "err " + s0.reason.message);
+  console.log(s1.status === "fulfilled" ? "ok " + s1.value : "err " + s1.reason.message);
   try {
     await Promise.all([Promise.resolve(1), Promise.reject<string>(new Error("boom"))]);
   } catch (e) {
