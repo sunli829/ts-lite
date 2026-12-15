@@ -130,7 +130,6 @@ ts-lite 是 TypeScript 的子集。对于会让布局在编译期无法确定的
 |------|----------|------|
 | `var`、`namespace`、`declare global`、getter/setter | 语法层面消解 | P0 |
 | 条件类型、映射类型、模板字面量类型 | 泛型全部单态化，类型检查器把它们求值成具体类型后擦除 | P0 |
-| 交叉类型构造值（`{...a, ...b}` 得到 `A & B`） | 生成合并后的匿名结构体 | P0 |
 | 可选属性上的 `delete obj.x` | 等价于置空 | P0 |
 | 字面量路径的动态 `import()` | 编译期解析，运行时延迟加载 | P0 |
 | `keyof T` 与 `obj[k]`（`k: keyof T`） | `k` 编译为小整数枚举，`obj[k]` 编译为按字段的跳转表 | P1 |
@@ -138,7 +137,7 @@ ts-lite 是 TypeScript 的子集。对于会让布局在编译期无法确定的
 | `bigint` | 堆上任意精度整数（小值内联） | P1 |
 | 抛出非 `Error` 值 | 装箱为通用 `Value`；`catch (e)` 的 `e` 本来就是 `unknown` | P1 |
 | `this` 参数、`call`/`apply`/`bind` | `this` 作为隐式首参；`bind` 生成闭包 | P1 |
-| `Object.keys/values/entries/assign`（随标准库实现，见 8.2） | 类实例使用编译期生成的字段元数据（P1）；动态对象按形状遍历（P2） | P1 / P2 |
+| `Object.keys/values/entries`（随标准库实现，见 8.2） | 类实例使用编译期生成的字段元数据（P1）；动态对象按形状遍历（P2） | P1 / P2 |
 | **显式的 `any`** | 通用 `Value` 表示，一切操作走动态运行时（见 3.9）；赋给静态类型变量时插入检查型转换 | P2 |
 | 不安全转换 `x as unknown as T` | 变为运行时检查转换：目标是类时比较 `TypeDesc`；目标是接口/对象类型时做结构检查并生成 itable；失败抛 `TypeError` | P2 |
 | 动态对象上增删属性 | 赋给 `any` 的对象字面量是动态对象，可以增删属性（隐藏类迁移，`delete` 后转为字典模式） | P2 |
@@ -156,6 +155,8 @@ ts-lite 是 TypeScript 的子集。对于会让布局在编译期无法确定的
 | 装饰器 | 嵌入场景很少使用；改变形状的装饰器会让类布局不确定 | 显式调用包装函数（如有需求，后续可考虑支持不改形状的方法装饰器） |
 | `arguments` | 现代 TS 已用剩余参数取代 | `...args: T[]` |
 | 稀疏数组（越过 `length` 写入、不可空元素类型的 `new Array(n)`） | 每次读取都要检查空洞 | `new Array(n).fill(x)`、`Array.from({ length: n }, f)`；稀疏数据用 `Map<number, T>` |
+| 交叉类型 `A & B`（TSL1012） | 值的形状必须是一个确定的布局，交叉类型只是“同时满足多个类型”的约束，没有对应的值表示 | `interface AB extends A, B {}`，或写出合并后的对象类型；合并值用展开 `{ ...a, ...b }` |
+| `Object.assign` | 结果类型是交叉类型，且原地修改目标的形状 | 展开 `{ ...a, ...b }`，或逐字段赋值 / `for...in` |
 | 以 `symbol` 为键的属性 | 很少使用（内置的 `Symbol.iterator` 等由编译器直接识别，仍然支持） | 字符串键或 `Map` |
 | 隐式 `any`（函数参数未标注类型） | 会在不知不觉中产生大量动态代码 | 标注类型；确实需要动态值时显式写 `any` |
 | `with` | 严格模式下本来就不合法 | — |
@@ -1635,7 +1636,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | ~~前导库内部的 `__jsonParse` / `__hash` / `__dateNow` / `__regex*` / `__weakRef*` 等按名字映射到 `Intrinsic`（`IntrinsicFn::from_name`）~~ | **基本完成**：`__dateNow`、`__regex*`、`__hash`（2a-7），`__weakRef*` / `__ephemeron*`、`__arrayReserve`、`__toExecArray` / `__toMatchArray` / `__toIndicesArray`（2a-8，前导库用 `declare module "native:*"` 写出泛型签名）均改为 `native:*` 原语绑定。剩余 `__jsonParse` / `__jsonStringify`（按目标类型生成代码，待反射，2c） |
 | ~~字符串方法（`charAt`、`indexOf`、`slice`、`split`、`replace` 等约 25 个）在检查器中按方法名映射到 `Intrinsic`，类型写在编译器里~~ | **基本完成（2b-1）**：前导库 `string.ts` 以 `String.prototype.m = function (this: string, ...) { ... }` 定义，绑定 `native:string` 原语；数字的 `toString` / `toFixed` / `valueOf`、布尔的 `toString` / `valueOf` 同样（`number.ts`）。剩余接受正则的 `match` / `matchAll` / `search` / `replace` / `replaceAll` / `split`（`string_pattern_call`，待重载 / 联合参数在前导库中表达） |
 | ~~`Number.isNaN` / `isFinite` / `isInteger` 等、`String` 静态方法、`console.log` 等按名字处理~~ | **已完成**：`Number`、`Boolean`、全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat`、`performance.now`（2a-4c）；`String()`、`String.raw` / `fromCharCode` / `fromCodePoint`、`console`（2a-6，前导库 `string.ts` / `console.ts`，原语模块 `native:string` / `native:console`） |
-| `Object.assign`、`Array.from` / `of` / `isArray` 按名字特殊处理（`Object.keys` / `values` / `entries` / `hasOwn` / `is` / `fromEntries` / `freeze` 等已在 11.14 D4 移到前导库的 `namespace Object`） | 前导库声明；`Object.assign` 对对象字面量目标的合并类型需要交叉类型的值表示，或改为提示用展开 `{ ...a, ...b }` |
+| ~~`Object.assign`、`Array.from` / `of` / `isArray` 按名字特殊处理~~ | **已完成（11.14 D4 之后）**：`Object.assign` 与交叉类型一并删除（用展开代替）；`Array.of` / `isArray` / `from` 写在前导库的 `namespace Array`，`isArray` 是类型谓词 `x is __ArrayPart<T>`，`from` 接受 `Iterable<T>` 或 `{ length }`；删除检查器中的 `builtin_object` / `array_static` |
 | `JSON.parse<T>` 由编译器按目标类型生成代码（`JSON.stringify` 已改为 `native:json` 原语加 `reflect`，11.14 D4） | 基于类型反射（8.4，`reflect` 模块）在前导库中用 TS 实现 |
 | ~~`Promise.all` 等为数组字面量参数单独推断元组类型~~ | **已完成（11.14 D0 / D4）**：前导库按 TS 的声明写签名，结果用映射表达式构造 |
 | ~~数组方法：检查器把 `xs.f(args)` 改写为前导库的 `__array_f(xs, args)`~~ | **基本完成（2b-3）**：前导库 `array.ts` 以 `Array.prototype.m = function <T>(this: T[], ...)` 定义；`concat` 也已移入前导库（11.14 D4，剩余参数元组加映射表达式） |
@@ -1703,7 +1704,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **标准库**
 
-- 删除：`Object.assign` / `Object.keys` / `Object.hasOwn` 对 `any` 的动态回退，不带类型的 `JSON.parse` 与 reviver。不实现：`Function.prototype.bind` / `call` / `apply`（用箭头函数与闭包）、`flat` 的深度参数（只留一层）。`Object.assign` 的静态部分待映射表达式就绪后决定重写或删除（`{...a, ...b}` 可替代）。
+- 删除：`Object.assign` / `Object.keys` / `Object.hasOwn` 对 `any` 的动态回退，不带类型的 `JSON.parse` 与 reviver。不实现：`Function.prototype.bind` / `call` / `apply`（用箭头函数与闭包）、`flat` 的深度参数（只留一层）。`Object.assign` 已删除（`{...a, ...b}` 代替）。
 - 反射保留：`JSON.stringify`、`console.*`、`inspect`、`deepEqual` 改写到 `reflect` 模块上，参数为 `unknown`。
 - 前导库与扩展中的 `any`：`json.ts`（约 30 处）、`object.ts`、`collections.ts`（`native:weak`）、`regexp.ts`（替换回调的参数）、`console.ts`、`string.ts`（`String.raw`），以及宿主原语中的 `Ty::Any`（`inspect`、`hash`、`native:weak`、`array.reserve`、`regexp.*Array`），改为泛型或 `unknown`。标准扩展库用得更多：`stream` 36、`assert` 32、`util` 28、`console` 18，`events`、`fs`、`http` / `http2`、`dns`、`fetch`、`child_process` 等也有。
 
@@ -1717,7 +1718,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | D1 | 删除 `any` 与动态层；拆分 `unknown`；迁移前导库、扩展与测试中的 `any` | 已完成。`any` 报 TSL1011；`Ty::Any` 及 HIR 的 `Dyn*` / `ToError` 节点、MIR 中只由它们产生的指令、P2001–P2004 / P2006 删除；`unknown` 只能收窄后使用（`===` / `!==` 可直接比较），`Array.isArray(unknown)` 不再收窄成 `any[]`；只能抛 `Error` 及其子类。反射收为公开模块 `reflect`（`getField`、`lengthOf`、`fieldNames`、`hasField`、`deepEqual`、`inspect`、`callMethod0`…`4`、`call0`…`6`），删除私有的 `native:reflect`；`callMethod` 的方法名是运行时字符串（MIR `DynCall` 以 `#method` 名从首个实参取方法名）。`deepEqual` 改在 Rust 中实现（`Inspector::deep_equal`）。`JSON.parse<T>` 不再有缺省的 `any`，推断不出 `T` 即 TSL2012，删除 reviver；`JSON.stringify` 的 `toJSON` / 函数 replacer 改在前导库中经 `reflect` 写出。`Object.assign` 从字典或 `unknown` 复制到对象报错。通用能力：期望类型是联合时，箭头函数取其中唯一的函数类型作上下文签名（同 tsc）；`(...args: never[]) => infer R` 匹配任意参数；重载调用中按签名检查过的实参若不能转换为实现的参数类型，按实现的参数类型重新检查（对象字面量直接构造实现参数的形状）。标准库：`fs.readFileSync` / `readdirSync` 与异步版本、`child_process.execSync` / `execFileSync`、`dns.resolve` 改为按选项或记录类型的重载（原先返回 `any`）；`stream/consumers.json<T>`；`http` 的元数据按接口解析。`#[derive(TsValue)]` 的结构体映射为 `Record<string, unknown>`。已知问题：`async` 实现上的重载签名会挂到错误的函数上（另记）；接口联合上类型不同的公共字段不能读（`path.format` 只收 `FormatInputPathObject`，`ParsedPath` 需写 `{ ...parsed }`） |
 | D2 | `as` 零指令；字段收窄的保底检查与省略 | 已完成。`x as T` / `<T>x` 只改静态类型：上转型、字面量并入联合、结构相符；需要转换或检查的（数值之间、向下转型、从 `unknown`、到更窄的联合成员、数组到元组）一律编译错误，提示改用收窄或显式转换。前导库暂留旧的 `as`（只在前导库文件内，供 `Promise.all` 的数组到元组，D4 删除）。字段 / 全局变量的收窄：自收窄以来没有可能介入的副作用（调用、赋值、`await`、循环等）时直接读，否则保留一次保底检查（`NonNull` / `CheckedCast`）。前导库新增内部原语 `__sameType<U>(x)`（类型相同则原样返回，否则为不可达代码），`reduce` 用它与类型参数缺省 `U = T` 代替 `as unknown as U`。删除 `--deny-dynamic`、`VmConfig::deny_dynamic` 与项目配置中的对应项 |
 | D3 | 值层面的映射表达式（含 `as` 子句与字面量计算） | 已完成。`{ [P in keyof x as N]: e }`：`x` 须为变量；检查时按 `x` 的类型展开——对象按字段、元组按下标（`P` 为下标字面量）逐个检查 `e` 并构造对象 / 元组，数组为 `x.map((_, P) => e)`（不能带 `as`），`[]` 得 `[]`；`as` 子句按映射类型的规则求键（`never` 去掉该键）。解析：oxc 不认识值层面的 `keyof`，对引起语法错误的 `[P in keyof` 把 `keyof` 换成等长的 `void ` 再解析，降级时按记录的位置还原（只在能推进第一个错误时替换，类型层面的映射类型不受影响）。`Capitalize` / `Uppercase` / `Lowercase` / `Uncapitalize` 对字面量的计算原已支持 |
-| D4 | 用映射表达式改写 `Promise.all` / `allSettled`、`concat`、`Object.*`；`JSON` / `console` 等改写到 `reflect` | 已完成。`Promise.all` / `allSettled` 用映射表达式写出，结果与 tsc 逐位一致（`allSettled` 也是元组）；删除前导库中旧的 `as` 与数组到元组的转换、P2005。`concat` 写在前导库：剩余参数推断为元组，映射表达式按每个实参的静态类型展开（`__concatAdd`），只有 `T \| T[]` 联合的实参在运行时判断；删除检查器中的 `array_concat`。`Object.keys` / `values` / `entries` / `hasOwn` / `is` / `fromEntries` / `freeze` / `seal` / `preventExtensions` 写在前导库的 `namespace Object`；删除检查器中的 `object_static` 等。`JSON.stringify` 的原生部分改为 `native:json` 原语绑定（删除按名字映射的 `__jsonStringify`），其余仍经 `reflect` 写在前导库；`console` 原已是 `unknown` 参数加原语。删除 `JSON.parse` 两个参数时转到 reviver 的残留分支。通用能力：`for (const k in o)` 遍历字段静态已知的对象变量时按字段展开（`o[k]` 为字段访问）；遍历字典变量时 `d[k]` 为值类型；运行时键的 `k in o` 用于字段静态已知的对象；`Array.isArray` 对没有数组成员的类型在真分支收窄为 `never`，`for...of` 遍历 `never` 为空循环；泛型实例中原始类型的 `instanceof` 为 `false`；剩余参数元组推断中 `[]` 为 `never[]`。`timers/promises` 的 `setTimeout` / `setImmediate` 改为按是否传值重载（原先用 `as`）。剩余：`Object.assign` 仍由检查器处理（对象字面量目标的结果类型为合并后的类型，无法在前导库中表达），`JSON.parse<T>` 仍按目标类型生成代码，`Array.from` / `of` / `isArray` 仍按名字处理（见 11.12） |
+| D4 | 用映射表达式改写 `Promise.all` / `allSettled`、`concat`、`Object.*`；`JSON` / `console` 等改写到 `reflect` | 已完成。`Promise.all` / `allSettled` 用映射表达式写出，结果与 tsc 逐位一致（`allSettled` 也是元组）；删除前导库中旧的 `as` 与数组到元组的转换、P2005。`concat` 写在前导库：剩余参数推断为元组，映射表达式按每个实参的静态类型展开（`__concatAdd`），只有 `T \| T[]` 联合的实参在运行时判断；删除检查器中的 `array_concat`。`Object.keys` / `values` / `entries` / `hasOwn` / `is` / `fromEntries` / `freeze` / `seal` / `preventExtensions` 写在前导库的 `namespace Object`；删除检查器中的 `object_static` 等。`JSON.stringify` 的原生部分改为 `native:json` 原语绑定（删除按名字映射的 `__jsonStringify`），其余仍经 `reflect` 写在前导库；`console` 原已是 `unknown` 参数加原语。删除 `JSON.parse` 两个参数时转到 reviver 的残留分支。通用能力：`for (const k in o)` 遍历字段静态已知的对象变量时按字段展开（`o[k]` 为字段访问）；遍历字典变量时 `d[k]` 为值类型；运行时键的 `k in o` 用于字段静态已知的对象；`Array.isArray` 对没有数组成员的类型在真分支收窄为 `never`，`for...of` 遍历 `never` 为空循环；泛型实例中原始类型的 `instanceof` 为 `false`；剩余参数元组推断中 `[]` 为 `never[]`。`timers/promises` 的 `setTimeout` / `setImmediate` 改为按是否传值重载（原先用 `as`）。剩余：`JSON.parse<T>` 仍按目标类型生成代码（见 11.12）。后续：删除交叉类型 `A & B`（TSL1012，提示用接口多继承）与 `Object.assign`；`Array.of` / `isArray` / `from` 移入前导库，新增 `Iterable<T>`（只含 `[Symbol.iterator]()` 的接口按迭代协议匹配：数组、字符串、元组、生成器与实现了该方法的类都满足，`S extends Iterable<infer T>` 可推断元素类型）；类型谓词在整个类型都通过时假分支收窄为 `never`；命名空间函数作类型谓词 |
 
 ## 12. 主要风险与对策
 
