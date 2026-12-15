@@ -1062,7 +1062,12 @@ impl Checker<'_> {
                 type_args,
                 args,
             } => {
-                if class.name == "Array" && self.lookup(ctx, "Array").is_none() {
+                if class.name == "Array"
+                    && matches!(
+                        self.lookup(ctx, "Array"),
+                        None | Some(Binding::Namespace(_))
+                    )
+                {
                     return self.new_array(ctx, type_args, args, expected, span);
                 }
                 let new = self.new_object(ctx, class, type_args, args, span);
@@ -3625,23 +3630,6 @@ impl Checker<'_> {
         if let ast::ExprKind::Ident(id) = &object.kind {
             if let Some(Binding::Class(c)) = self.lookup(ctx, &id.name) {
                 return self.static_call(ctx, c, method, type_args, args, span);
-            }
-            if id.name == "Object" && self.lookup(ctx, "Object").is_none() && method.name == "keys"
-            {
-                if let [arg] = args {
-                    let d = self.check_expr(ctx, arg, None);
-                    if d.ty.dict_value().is_some() {
-                        return mk(ExprKind::DictKeys(Box::new(d)), Ty::array(Ty::Str), span);
-                    }
-                    if d.ty != Ty::Error {
-                        self.error(
-                            codes::NOT_IMPLEMENTED,
-                            format!("`Object.keys` of `{}` is not implemented yet", d.ty),
-                            arg.span,
-                        );
-                    }
-                    return error_expr(span);
-                }
             }
         }
         let obj = self.check_expr(ctx, object, None);

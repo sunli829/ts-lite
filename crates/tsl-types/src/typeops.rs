@@ -695,6 +695,27 @@ impl Checker<'_> {
         if let (Some(x), Some(y)) = (self.class_index(a), self.class_index(b)) {
             return self.is_subclass(x, y);
         }
+        // A literal extends its base type.
+        if a != a.widened() && a.widened() == b {
+            return true;
+        }
+        // Arrays and tuples by their elements (`number[] extends readonly
+        // unknown[]`).
+        if let Some(be) = b.elem() {
+            if let Some(ae) = a.elem() {
+                return self.extends_ty(ae, be);
+            }
+            if let Some(ts) = tuple_elems(a) {
+                return ts.into_iter().all(|t| self.extends_ty(t, be));
+            }
+        }
+        // Iteration protocols (`Iterable<T>`): anything iterable whose
+        // elements extend `T`.
+        if let Some(be) = self.protocol_elem(b, Span::default()) {
+            if let Some(ae) = self.iter_elem(a, Span::default()) {
+                return self.extends_ty(ae, be);
+            }
+        }
         if b.is_structural() {
             if let Some(c) = self.class_index(a) {
                 let m = self.members_of(b).unwrap_or_default();
@@ -935,6 +956,11 @@ impl Checker<'_> {
                                 .zip(targs.iter().map(|(_, t)| *t))
                                 .all(|(pat, actual)| self.match_infer(pat, actual, bindings));
                         }
+                    }
+                }
+                if args.len() == 1 && self.is_protocol_template(&name.name) {
+                    if let Some(e) = self.iter_elem(ty, Span::default()) {
+                        return self.match_infer(&args[0], e, bindings);
                     }
                 }
                 if let TyKind::Interface(uid) = ty.kind() {

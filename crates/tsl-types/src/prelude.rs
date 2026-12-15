@@ -12,7 +12,6 @@ use tsl_syntax::ast;
 use crate::{
     class::StaticMember,
     expr::{error_expr, mk},
-    generics::GenericSig,
     Binding, CheckState, Checker, FnCtx, RetMode,
 };
 
@@ -47,6 +46,13 @@ pub(crate) enum IntrinsicFn {
     /// instance of a generic body; otherwise the branch is unreachable by
     /// construction and throws (decided at compile time, no run-time check).
     SameType,
+    /// `__isArray(x)`: whether `x` is an array or tuple; a constant when
+    /// the type of `x` decides it, a run-time test on unions and `unknown`.
+    IsArray,
+    /// `__isIterable(x)`: whether the type of `x` is iterable (a
+    /// compile-time constant: arrays, strings, generators, classes with
+    /// `[Symbol.iterator]`).
+    IsIterable,
 }
 
 impl IntrinsicFn {
@@ -54,6 +60,8 @@ impl IntrinsicFn {
         match name {
             "__jsonParse" => Some(Self::JsonParse),
             "__sameType" => Some(Self::SameType),
+            "__isArray" => Some(Self::IsArray),
+            "__isIterable" => Some(Self::IsIterable),
             _ => None,
         }
     }
@@ -340,89 +348,6 @@ impl Checker<'_> {
         )
     }
 
-    /// Calls a static method on a prelude class where parameter 0 has already
-    /// been checked to `first` (e.g., an array receiver `xs: T[]` or array-like
-    /// `{ length: number }`) and `rest` are the remaining AST arguments.
-    ///
-    /// Returns `Err(first)` when the prelude class has no such static method.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn call_prelude_static_with_first(
-        &mut self,
-        ctx: &mut FnCtx,
-        which: PreludeClass,
-        method_name: &str,
-        display_name: &str,
-        first: hir::Expr,
-        type_args: &[ast::TypeExpr],
-        rest: &[ast::Expr],
-        span: Span,
-    ) -> Result<hir::Expr, hir::Expr> {
-        let Some(class) = self.prelude_class(which) else {
-            return Err(first);
-        };
-        if let Some(g) = self.classes[class]
-            .generic_methods
-            .iter()
-            .find(|g| g.name == method_name && g.is_static)
-            .cloned()
-        {
-            let decl = self.class_decl(g.owner).clone();
-            let m = &decl.methods[g.mi];
-            let sig = GenericSig {
-                name: display_name,
-                type_params: &m.type_params,
-                params: &m.params,
-                ret: m.ret.as_ref(),
-                outer: self.classes[g.owner].type_args.clone(),
-            };
-            let Some((tys, checked_rest)) =
-                self.infer_call_with_first(ctx, &sig, first.ty, type_args, rest, span)
-            else {
-                return Ok(error_expr(span));
-            };
-            if tys.contains(&Ty::Error) {
-                return Ok(error_expr(span));
-            }
-            let Some(func) = self.instantiate_method(g.owner, g.mi, tys, span) else {
-                return Ok(error_expr(span));
-            };
-            let ret = self.method_ret(func, span);
-            let (callee, all) = self.finish_call_with_first(
-                ctx,
-                display_name,
-                func,
-                first,
-                rest,
-                checked_rest,
-                span,
-            );
-            return Ok(mk(
-                ExprKind::Call {
-                    func: callee,
-                    args: all,
-                },
-                ret,
-                span,
-            ));
-        }
-        if let Some(StaticMember::Method { func, .. }) =
-            self.classes[class].statics.get(method_name).copied()
-        {
-            let ret = self.method_ret(func, span);
-            let (callee, all) =
-                self.finish_call_with_first(ctx, display_name, func, first, rest, Vec::new(), span);
-            return Ok(mk(
-                ExprKind::Call {
-                    func: callee,
-                    args: all,
-                },
-                ret,
-                span,
-            ));
-        }
-        Err(first)
-    }
-
     /// Calls a top-level internal prelude function with already-checked HIR
     /// arguments and explicit concrete type arguments (zero AST synthesis).
     pub(crate) fn call_prelude_fn_hir(
@@ -485,6 +410,47 @@ impl Checker<'_> {
         match which {
             IntrinsicFn::JsonParse => self.json_parse(ctx, type_args, args, span),
             IntrinsicFn::SameType => self.same_type(ctx, type_args, args, span),
+            IntrinsicFn::IsArray | IntrinsicFn::IsIterable => {
+                let [arg] = args else {
+                    self.error(codes::ARG_COUNT, "this intrinsic takes 1 argument", span);
+                    return crate::expr::error_expr(span);
+                };
+                let x = self.check_expr(ctx, arg, None);
+                if x.ty == Ty::Error {
+                    return crate::expr::error_expr(span);
+                }
+                let t = x.ty;
+                let known = |v: bool, x: hir::Expr| hir::Expr {
+                    kind: hir::ExprKind::Seq {
+                        stmts: vec![hir::Stmt::Expr(x)],
+                        value: Box::new(hir::Expr {
+                            kind: hir::ExprKind::Const(hir::Const::Bool(v)),
+                            ty: Ty::Bool,
+                            span,
+                        }),
+                    },
+                    ty: Ty::Bool,
+                    span,
+                };
+                if which == IntrinsicFn::IsIterable {
+                    let it = self.iter_elem(t, span).is_some();
+                    return known(it, x);
+                }
+                if t.elem().is_some() || crate::typeops::tuple_elems(t).is_some() {
+                    return known(true, x);
+                }
+                if t.is_union() || t == Ty::Unknown {
+                    return hir::Expr {
+                        kind: hir::ExprKind::TypeTest {
+                            expr: Box::new(x),
+                            test: hir::TypeTest::Array,
+                        },
+                        ty: Ty::Bool,
+                        span,
+                    };
+                }
+                known(false, x)
+            }
         }
     }
 

@@ -138,6 +138,11 @@ impl Checker<'_> {
         {
             return true;
         }
+        if let Some(be) = self.protocol_elem(bound, Span::default()) {
+            if let Some(te) = self.iter_elem(t, Span::default()) {
+                return self.extends_ty(te, be);
+            }
+        }
         t == bound
             || t.within(bound)
             || bound == Ty::Error

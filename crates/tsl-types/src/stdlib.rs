@@ -9,7 +9,7 @@ use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, Ty};
 use tsl_syntax::ast;
 
-use crate::{destructure::member, expr::error_expr, Checker, FnCtx};
+use crate::{expr::error_expr, Checker, FnCtx};
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
@@ -20,16 +20,6 @@ fn num(x: f64, span: Span) -> hir::Expr {
 }
 
 impl Checker<'_> {
-    /// The built-in object `object` names (`Object`, `Array`), unless a
-    /// declaration shadows it.
-    pub(crate) fn builtin_object<'e>(&self, ctx: &FnCtx, object: &'e ast::Expr) -> Option<&'e str> {
-        let ast::ExprKind::Ident(id) = &object.kind else {
-            return None;
-        };
-        let name = id.name.as_str();
-        (matches!(name, "Object" | "Array") && self.lookup(ctx, name).is_none()).then_some(name)
-    }
-
     /// Whether `e` is `globalThis` (not shadowed).
     pub(crate) fn is_global_this(&self, ctx: &FnCtx, e: &ast::Expr) -> bool {
         matches!(&e.kind, ast::ExprKind::Ident(id) if id.name == "globalThis")
@@ -123,13 +113,7 @@ impl Checker<'_> {
                 }
             }
         }
-        let obj = self.builtin_object(ctx, object)?;
-        self.error(
-            codes::NO_PROPERTY,
-            format!("`{obj}` has no property `{}`", property.name),
-            property.span,
-        );
-        Some(error_expr(span))
+        None
     }
 
     /// `Object.keys(o)`, `Array.from(xs)`, ...
@@ -138,7 +122,7 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         object: &ast::Expr,
         property: &ast::Ident,
-        type_args: &[ast::TypeExpr],
+        _type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> Option<hir::Expr> {
@@ -172,25 +156,7 @@ impl Checker<'_> {
                 ));
             }
         }
-        let obj = self.builtin_object(ctx, object)?;
-        let name = property.name.as_str();
-        match obj {
-            // `Object` is the prelude's `namespace Object`.
-            "Object" => return None,
-            "Array" => {
-                return Some(self.array_static(ctx, name, property, type_args, args, span));
-            }
-            _ => {}
-        }
-        self.error(
-            codes::NO_PROPERTY,
-            format!("`{obj}` has no function `{name}`"),
-            property.span,
-        );
-        for a in args {
-            self.check_expr(ctx, a, None);
-        }
-        Some(error_expr(span))
+        None
     }
 
     pub(crate) fn intrinsic(
@@ -466,133 +432,6 @@ impl Checker<'_> {
         }
     }
 
-    /// `Array.isArray(x)`, `Array.of(...)`, `Array.from(...)`.
-    fn array_static(
-        &mut self,
-        ctx: &mut FnCtx,
-        name: &str,
-        property: &ast::Ident,
-        type_args: &[ast::TypeExpr],
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        let ex = |kind| ast::Expr { kind, span };
-        let elem = type_args.first().map(|t| self.resolve_type(t));
-        match (name, args) {
-            ("isArray", [arg]) => {
-                let x = self.check_expr(ctx, arg, None);
-                let t = x.ty;
-                if t == Ty::Error {
-                    return error_expr(span);
-                }
-                let known = |v: bool, x: hir::Expr| {
-                    mk(
-                        ExprKind::Seq {
-                            stmts: vec![hir::Stmt::Expr(x)],
-                            value: Box::new(mk(ExprKind::Const(Const::Bool(v)), Ty::Bool, span)),
-                        },
-                        Ty::Bool,
-                        span,
-                    )
-                };
-                if t.elem().is_some() || crate::typeops::tuple_elems(t).is_some() {
-                    return known(true, x);
-                }
-                if t.is_union() || t.is_dynamic() || t == Ty::Unknown {
-                    let x = if t.is_union() {
-                        x
-                    } else {
-                        self.coerce(x, Ty::Unknown)
-                    };
-                    return mk(
-                        ExprKind::TypeTest {
-                            expr: Box::new(x),
-                            test: hir::TypeTest::Array,
-                        },
-                        Ty::Bool,
-                        span,
-                    );
-                }
-                known(false, x)
-            }
-            ("of", _) => {
-                if args.is_empty() {
-                    let lit = ex(ast::ExprKind::Array(Vec::new()));
-                    self.check_expr(ctx, &lit, elem.map(Ty::array))
-                } else {
-                    self.call_prelude_static_ast(
-                        ctx,
-                        crate::prelude::PreludeClass::Array,
-                        "of",
-                        type_args,
-                        args,
-                        span,
-                    )
-                }
-            }
-            ("from", [src, rest @ ..]) if rest.len() <= 1 => {
-                // Check whether `src` is an array-like `{ length: number }`
-                // (works for both object literals and variables, not only
-                // `{ length: n }` literals).
-                let saved = std::mem::take(&mut self.diags);
-                let probed_ty = self.check_expr(ctx, src, None).ty;
-                self.diags = saved;
-                let is_array_like = probed_ty != Ty::Error
-                    && probed_ty != Ty::Str
-                    && probed_ty.elem().is_none()
-                    && crate::typeops::tuple_elems(probed_ty).is_none()
-                    && self.iter_elem(probed_ty, src.span).is_none()
-                    && self
-                        .fields_of(probed_ty)
-                        .is_some_and(|fs| fs.iter().any(|(k, t)| k == "length" && t.is_numeric()));
-                if is_array_like {
-                    let src_hir = self.check_expr(ctx, src, None);
-                    return match rest.first() {
-                        Some(f) => self
-                            .call_prelude_static_with_first(
-                                ctx,
-                                crate::prelude::PreludeClass::Array,
-                                "fromLength",
-                                "Array.from",
-                                src_hir,
-                                type_args,
-                                std::slice::from_ref(f),
-                                span,
-                            )
-                            .unwrap_or_else(|_| error_expr(span)),
-                        None => self.call_prelude_static_hir(
-                            crate::prelude::PreludeClass::Array,
-                            "fromLengthEmpty",
-                            &[],
-                            vec![src_hir],
-                            span,
-                        ),
-                    };
-                }
-                // Anything iterable: `[...src]`, then `.map(f)`.
-                let spread = ex(ast::ExprKind::Array(vec![ex(ast::ExprKind::Spread(
-                    Box::new(src.clone()),
-                ))]));
-                let e = match rest.first() {
-                    Some(f) => method_call(spread, "map", vec![f.clone()], span),
-                    None => spread,
-                };
-                self.check_expr(ctx, &e, elem.map(Ty::array))
-            }
-            _ => {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    format!("`Array.{name}` with these arguments is not supported"),
-                    property.span,
-                );
-                for a in args {
-                    self.check_expr(ctx, a, None);
-                }
-                error_expr(span)
-            }
-        }
-    }
-
     /// `new Array<T>(...)`: with one numeric argument, `n` elements (zero,
     /// `false`, or `undefined` for `any`; ts-lite has no holes); otherwise
     /// an array of the arguments. `new Array(n).fill(v)` is rewritten
@@ -705,7 +544,13 @@ impl Checker<'_> {
         let [n] = new_args.as_slice() else {
             return None;
         };
-        if property.name != "fill" || class.name != "Array" || self.lookup(ctx, "Array").is_some() {
+        if property.name != "fill"
+            || class.name != "Array"
+            || !matches!(
+                self.lookup(ctx, "Array"),
+                None | Some(crate::Binding::Namespace(_))
+            )
+        {
             return None;
         }
         Some(self.call_prelude_static_ast(
@@ -716,17 +561,5 @@ impl Checker<'_> {
             &[n.clone(), v.clone()],
             e.span,
         ))
-    }
-}
-
-fn method_call(object: ast::Expr, name: &str, args: Vec<ast::Expr>, span: Span) -> ast::Expr {
-    ast::Expr {
-        kind: ast::ExprKind::Call {
-            optional: false,
-            callee: Box::new(member(&object, name, span)),
-            type_args: Vec::new(),
-            args,
-        },
-        span,
     }
 }

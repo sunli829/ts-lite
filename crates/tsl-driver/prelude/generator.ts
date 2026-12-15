@@ -77,6 +77,22 @@ type IteratorResult<T, TReturn = undefined> =
   | IteratorReturnResult<TReturn>;
 
 /**
+ * Something that can be iterated with `for...of` / spread: arrays, strings,
+ * tuples, `Map`, `Set`, generators and classes with `[Symbol.iterator]`.
+ *
+ * @remarks
+ * Use it as a constraint of a generic function (`<I extends Iterable<T>>`):
+ * each call is compiled for the actual iterable type, without a run-time
+ * interface. `I extends Iterable<infer T> ? T : never` gives the element
+ * type.
+ *
+ * @template T - The element type.
+ */
+interface Iterable<T> {
+  [Symbol.iterator](): Generator<T>;
+}
+
+/**
  * A synchronous generator object returned by calling a `function*` generator
  * function.
  *

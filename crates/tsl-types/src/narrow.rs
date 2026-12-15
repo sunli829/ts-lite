@@ -487,35 +487,6 @@ impl Checker<'_> {
                 let f = ty.without(Ty::union(matched));
                 (vec![(key.clone(), t)], vec![(key, f)])
             }
-            // `Array.isArray(x)`.
-            E::Call { callee, args, .. }
-                if args.len() == 1
-                    && matches!(&callee.kind, E::Member { object, property, optional: false }
-                        if property.name == "isArray"
-                            && self.builtin_object(ctx, object) == Some("Array")) =>
-            {
-                let Some((key, ty)) = self.path_of(ctx, &args[0]) else {
-                    return (Vec::new(), Vec::new());
-                };
-                // An `unknown` value stays `unknown`: its elements may have
-                // any representation, so they are read by reflection.
-                if ty == Ty::Unknown {
-                    return (Vec::new(), Vec::new());
-                }
-                let matched: Vec<Ty> = ty
-                    .members()
-                    .into_iter()
-                    .filter(|m| m.elem().is_some() || crate::typeops::tuple_elems(*m).is_some())
-                    .collect();
-                // Nothing that can be an array: the true branch is
-                // unreachable (`never`), as for `instanceof`.
-                if matched.is_empty() {
-                    return (vec![(key, Ty::Never)], Vec::new());
-                }
-                let t = Ty::union(matched);
-                let f = ty.without(t);
-                (vec![(key.clone(), t)], vec![(key, f)])
-            }
             // `"prop" in x` narrowing on union types.
             E::Binary {
                 op: ast::BinaryOp::In,
@@ -596,6 +567,10 @@ impl Checker<'_> {
                     } else {
                         Vec::new()
                     }
+                } else if pred_ty == cur_ty && cur_ty != Ty::Unknown {
+                    // The whole type passes the test (in a generic
+                    // instance): the false branch is unreachable.
+                    vec![(key, Ty::Never)]
                 } else {
                     Vec::new()
                 };
@@ -764,6 +739,20 @@ impl Checker<'_> {
                 property,
                 optional: false,
             } => {
+                // A function of a namespace (`Array.isArray`).
+                if let ast::ExprKind::Ident(ns) = &object.kind {
+                    let dotted = format!("{}.{}", ns.name, property.name);
+                    if let Some(Binding::Func(_)) = self.resolve_name(ctx, &dotted) {
+                        let e = ast::Expr {
+                            kind: ast::ExprKind::Ident(ast::Ident {
+                                name: dotted,
+                                span: callee.span,
+                            }),
+                            span: callee.span,
+                        };
+                        return self.resolve_call_predicate(ctx, &e, type_args, args, span);
+                    }
+                }
                 if let ast::ExprKind::Ident(cls_id) = &object.kind {
                     if let Some(Binding::Class(c)) = self.lookup(ctx, &cls_id.name) {
                         if let Some(crate::class::StaticMember::Method { func, .. }) =

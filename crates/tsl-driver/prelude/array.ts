@@ -523,11 +523,6 @@ class __Array {
     return a.includes(x);
   }
 
-  /** `Array.of<T>(...items)`. */
-  static of<T>(...items: T[]): T[] {
-    return items;
-  }
-
   /** `new Array<T>(n)` / `new Array<T>(n).fill(zero)`, every element `zero`. */
   static newFilled<T>(n: number, zero: T): T[] {
     if (!(n >= 0 && n <= 4294967295 && n === Math.trunc(n))) {
@@ -538,34 +533,6 @@ class __Array {
       __arrayReserve(out, n);
       for (let i = 0; i < n; i++) {
         out.push(zero);
-      }
-    }
-    return out;
-  }
-
-  /** `Array.from(arrayLike, f)` for any `{ length: number }` value. */
-  static fromLength<T>(src: { length: number }, f: (v: undefined, i: number) => T): T[] {
-    const n = src.length;
-    const len = n > 0 ? Math.min(Math.floor(n), 4294967295) : 0;
-    const out: T[] = [];
-    if (len > 0) {
-      __arrayReserve(out, len);
-      for (let i = 0; i < len; i++) {
-        out.push(f(undefined, i));
-      }
-    }
-    return out;
-  }
-
-  /** `Array.from(arrayLike)` without a mapper. */
-  static fromLengthEmpty(src: { length: number }): undefined[] {
-    const n = src.length;
-    const len = n > 0 ? Math.min(Math.floor(n), 4294967295) : 0;
-    const out: undefined[] = [];
-    if (len > 0) {
-      __arrayReserve(out, len);
-      for (let i = 0; i < len; i++) {
-        out.push(undefined);
       }
     }
     return out;
@@ -582,4 +549,50 @@ class __Array {
     }
     return out;
   }
+}
+
+/** What `Array.from` passes to its function: elements, or `undefined`. */
+type __FromElem<S> = S extends Iterable<infer T> ? T : undefined;
+/** The array part of `T` (`unknown` stays `unknown`). */
+type __ArrayPart<T> = unknown extends T ? T : Extract<T, readonly unknown[]>;
+
+/** The static functions of `Array`. */
+namespace Array {
+  /** An array of the arguments. */
+  export function of<T>(...items: T[]): T[] {
+    return items;
+  }
+
+  /** Whether `x` is an array (narrows `x` to the array members of its type). */
+  export function isArray<T>(x: T): x is __ArrayPart<T> {
+    return __isArray(x);
+  }
+
+  /**
+   * A new array of the elements of an iterable (array, string, `Map`,
+   * `Set`, generator...), or of `length` values for an array-like
+   * `{ length: n }`, each passed through `f` if given.
+   */
+  export function from<S, U = __FromElem<S>>(src: S, f?: (v: __FromElem<S>, i: number) => U): U[] {
+    const out: U[] = [];
+    if (__isIterableOf(src)) {
+      let i = 0;
+      for (const x of src) {
+        out.push(f !== undefined ? f(x, i) : __sameType<U>(x));
+        i++;
+      }
+    } else {
+      const n = src.length;
+      for (let i = 0; i < n; i++) {
+        const u = __sameType<__FromElem<S>>(undefined);
+        out.push(f !== undefined ? f(u, i) : __sameType<U>(u));
+      }
+    }
+    return out;
+  }
+}
+
+/** Whether the type of `x` is iterable (decided at compile time). */
+function __isIterableOf<S>(x: S): x is Extract<S, Iterable<unknown>> {
+  return __isIterable(x);
 }

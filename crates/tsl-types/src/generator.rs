@@ -190,6 +190,43 @@ impl Checker<'_> {
     /// array and tuple elements, the characters of a string, the values
     /// of a generator, an object with `[Symbol.iterator]()` or an iterator
     /// with `next()`.
+    /// The element type of an iteration-protocol interface instance: an
+    /// interface whose only member is `[Symbol.iterator]()` (the prelude's
+    /// `Iterable<T>`); arrays, strings, generators and classes with
+    /// `[Symbol.iterator]` satisfy it (as in TypeScript).
+    pub(crate) fn protocol_elem(&mut self, b: Ty, span: Span) -> Option<Ty> {
+        if !matches!(b.kind(), tsl_hir::TyKind::Interface(_)) {
+            return None;
+        }
+        let m = self.members_of(b)?;
+        if !m.fields.is_empty() || m.methods.len() != 1 || m.methods[0].0 != "@@iterator" {
+            return None;
+        }
+        if !m.methods[0].1.is_empty() {
+            return None;
+        }
+        let ret = m.methods[0].2;
+        self.iter_elem(ret, span)
+    }
+
+    /// For a generic interface template named `name` that is an iteration
+    /// protocol (`interface Iterable<T> { [Symbol.iterator](): G<T> }`):
+    /// true, so `Iterable<infer T>` matches any iterable type.
+    pub(crate) fn is_protocol_template(&self, name: &str) -> bool {
+        self.ifaces.iter().any(|i| {
+            i.name == name
+                && i.template.is_none()
+                && i.type_params.len() == 1
+                && i.extends.is_empty()
+                && matches!(i.sigs.as_slice(), [ast::MemberSig::Method { name: m, params, ret, .. }]
+                    if m.name == "@@iterator"
+                        && params.is_empty()
+                        && matches!(ret, ast::TypeExpr::Generic { args, .. }
+                            if matches!(args.as_slice(), [ast::TypeExpr::Named(a)]
+                                if a.name == i.type_params[0].name.name)))
+        })
+    }
+
     pub(crate) fn iter_elem(&mut self, ty: Ty, span: Span) -> Option<Ty> {
         if let Some(t) = ty.elem().or_else(|| crate::typeops::tuple_union(ty)) {
             return Some(t);

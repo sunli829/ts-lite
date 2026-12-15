@@ -1,0 +1,6 @@
+console.log: 10,21,32 a|b|c 0,1,4 k 4,5
+console.log: 7,8 0
+console.log: 2
+console.log: true false true
+console.log: 1,2
+console.log: 6 9 3
