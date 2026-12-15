@@ -128,6 +128,10 @@ impl Checker<'_> {
 
     /// Whether a type argument satisfies a constraint.
     fn satisfies(&mut self, t: Ty, bound: Ty) -> bool {
+        // `T extends object`: objects, arrays and functions.
+        if bound == Ty::AnyObject {
+            return t == Ty::AnyObject || self.is_non_primitive(t);
+        }
         // (`T extends readonly unknown[] | []`: any member; `unknown[]`
         // takes every array and tuple.)
         if bound.is_union() && !t.is_union() {
@@ -761,6 +765,16 @@ impl Checker<'_> {
     ) {
         if ty == Ty::Error {
             return;
+        }
+        // `NoInfer<T>` (the built-in one): no candidates from here.
+        if let ast::TypeExpr::Generic { name, args, .. } = te {
+            if name.name == "NoInfer"
+                && args.len() == 1
+                && self.module_get(&name.name).is_none()
+                && self.type_param(&name.name).is_none()
+            {
+                return;
+            }
         }
         match te {
             ast::TypeExpr::Named(id) if vars.contains(&id.name) => {

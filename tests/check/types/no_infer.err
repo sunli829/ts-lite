@@ -1,0 +1,13 @@
+error[TSL2001]: expected `string`, found `number`
+ --> no_infer.ts:2:9
+  |
+2 | eq("a", 1);
+  |         ^
+
+error[TSL2012]: cannot infer the type argument `T` of `only`
+ --> no_infer.ts:4:1
+  |
+4 | only(1);
+  | ^^^^^^^
+  |
+  = help: write the type arguments explicitly: `only<...>(...)`

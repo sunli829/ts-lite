@@ -683,6 +683,9 @@ impl Checker<'_> {
         if a == b || b == Ty::Unknown || a == Ty::Never || a == Ty::Error {
             return true;
         }
+        if b == Ty::AnyObject {
+            return self.is_non_primitive(a);
+        }
         if let TyKind::Union(members) = a.kind() {
             return members.into_iter().all(|m| self.extends_ty(m, b));
         }
@@ -1227,6 +1230,13 @@ impl Checker<'_> {
                         Ty::Error
                     }
                 }
+            }
+            // `NoInfer<T>` is `T`; inference skips it (see `unify_te`).
+            "NoInfer" => {
+                if let Some(e) = one(self) {
+                    return Some(e);
+                }
+                self.resolve_type(&args[0])
             }
             "Uppercase" | "Lowercase" | "Capitalize" | "Uncapitalize" => {
                 if let Some(e) = one(self) {
