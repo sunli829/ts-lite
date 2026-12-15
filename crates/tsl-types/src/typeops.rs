@@ -607,6 +607,28 @@ impl Checker<'_> {
                 optional,
                 span,
             } => {
+                // Homomorphic over an array (`{ [P in keyof T]: F<T[P]> }` with
+                // `T = U[]`): an array of `F<U>`, as in TypeScript (`[]`
+                // stays `[]`).
+                if let (ast::TypeExpr::KeyOf(inner, _), None) = (&**keys, as_name) {
+                    let t = self.resolve_type(inner);
+                    if t == Ty::array(Ty::Never) || t == Ty::Error {
+                        return t;
+                    }
+                    if t.elem().is_some() {
+                        let env = vec![(param.name.clone(), Ty::F64)];
+                        let v = self.with_type_env(&env, |this| this.resolve_type(value));
+                        if v == Ty::Error {
+                            return Ty::Error;
+                        }
+                        let v = match optional {
+                            Some(true) => Ty::union([v, Ty::Undefined]),
+                            Some(false) => v.non_null(),
+                            _ => v,
+                        };
+                        return Ty::array(v);
+                    }
+                }
                 let Some(names) = self.key_names(keys) else {
                     self.error(
                         codes::NOT_IMPLEMENTED,

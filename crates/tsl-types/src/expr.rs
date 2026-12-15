@@ -1067,6 +1067,11 @@ impl Checker<'_> {
                 if x.ty == Ty::Error {
                     return error_expr(span);
                 }
+                // `never` (unreachable code, e.g. an instantiation over an
+                // empty tuple) is assignable to anything, as in TypeScript.
+                if x.ty == Ty::Never {
+                    return mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span);
+                }
                 if !x.ty.is_reference() || x.ty == Ty::Str {
                     self.error(
                         codes::TYPE_MISMATCH,
@@ -1074,6 +1079,44 @@ impl Checker<'_> {
                         expr.span,
                     );
                     return error_expr(span);
+                }
+                // A generic class: a test for each of its instantiations
+                // among the members of the operand's type (`v instanceof
+                // Promise` on `Promise<number> | string`).
+                if !self.classes[target].type_params.is_empty() && !x.ty.is_dynamic() {
+                    let classes: Vec<usize> =
+                        x.ty.members()
+                            .into_iter()
+                            .filter_map(|m| self.class_index(m))
+                            .filter(|&k| k != target && self.is_instance_of(k, target))
+                            .collect();
+                    let mut stmts = Vec::new();
+                    let v = self.temp(ctx, x, &mut stmts);
+                    let mut test: Option<hir::Expr> = None;
+                    for k in classes {
+                        let t = mk(
+                            ExprKind::InstanceOf {
+                                expr: Box::new(v.clone()),
+                                class: hir::ClassId(k as u32),
+                            },
+                            Ty::Bool,
+                            span,
+                        );
+                        test = Some(match test {
+                            None => t,
+                            Some(prev) => logical_bool(false, prev, t, span),
+                        });
+                    }
+                    let value = test
+                        .unwrap_or_else(|| mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span));
+                    return mk(
+                        ExprKind::Seq {
+                            stmts,
+                            value: Box::new(value),
+                        },
+                        Ty::Bool,
+                        span,
+                    );
                 }
                 mk(
                     ExprKind::InstanceOf {
@@ -1241,6 +1284,14 @@ impl Checker<'_> {
                     }
                 }
                 let obj = match self.match_info_read(ctx, obj, property, span) {
+                    Ok(e) => return e,
+                    Err(obj) => obj,
+                };
+                // A property of every class in a union (with different
+                // types): read from the object's class.
+                let obj = match self.union_class_dispatch(ctx, obj, span, |this, ctx, member| {
+                    this.member_access(ctx, member, property, span)
+                }) {
                     Ok(e) => return e,
                     Err(obj) => obj,
                 };
@@ -2634,14 +2685,30 @@ impl Checker<'_> {
             },
         );
         let reader = crate::destructure::name_expr(&name, span);
+        // Each element asserted to its field type: checked at run time when
+        // the array's elements are a union (`(number | string)[] as
+        // [number, string]`).
+        let fields = crate::typeops::tuple_elems(target).unwrap_or_default();
         let items = (0..n)
-            .map(|i| ast::Expr {
-                kind: ast::ExprKind::Index {
-                    object: Box::new(reader.clone()),
-                    index: Box::new(crate::destructure::number(i, span)),
-                    optional: false,
-                },
-                span,
+            .map(|i| {
+                let read = ast::Expr {
+                    kind: ast::ExprKind::Index {
+                        object: Box::new(reader.clone()),
+                        index: Box::new(crate::destructure::number(i, span)),
+                        optional: false,
+                    },
+                    span,
+                };
+                match fields.get(i) {
+                    Some(t) => ast::Expr {
+                        kind: ast::ExprKind::As {
+                            expr: Box::new(read),
+                            ty: ast::TypeExpr::Internal(t.to_raw(), span),
+                        },
+                        span,
+                    },
+                    None => read,
+                }
             })
             .collect();
         let lit = ast::Expr {
@@ -4084,6 +4151,68 @@ impl Checker<'_> {
             Ok(e) => return e,
             Err(obj) => obj,
         };
+        // A method of every class in a union: called on the object's
+        // class. Arguments are evaluated once, before the dispatch (lambdas,
+        // literals and names are checked again in each branch, for their
+        // contextual types).
+        if obj.ty.is_union()
+            && obj
+                .ty
+                .members()
+                .iter()
+                .all(|m| self.class_index(*m).is_some())
+        {
+            let mut stmts = Vec::new();
+            let mut probe = self.probe_diagnostics();
+            let shared: Vec<ast::Expr> = args
+                .iter()
+                .map(|a| match &a.kind {
+                    ast::ExprKind::Lambda(_)
+                    | ast::ExprKind::Ident(_)
+                    | ast::ExprKind::Number { .. }
+                    | ast::ExprKind::Str(_)
+                    | ast::ExprKind::Bool(_)
+                    | ast::ExprKind::Null => a.clone(),
+                    _ => {
+                        let x = self.check_expr(ctx, a, None);
+                        self.bind_temp(ctx, x, &mut stmts)
+                    }
+                })
+                .collect();
+            let failed = self.diags.has_errors();
+            self.restore_diagnostics(&mut probe);
+            if !failed {
+                let r = self.union_class_dispatch(ctx, obj, span, |this, ctx, member| {
+                    this.method_call_on(ctx, member, method, type_args, &shared, span)
+                });
+                match r {
+                    Ok(value) => {
+                        let ty = value.ty;
+                        return mk(
+                            ExprKind::Seq {
+                                stmts,
+                                value: Box::new(value),
+                            },
+                            ty,
+                            span,
+                        );
+                    }
+                    Err(o) => return self.no_method(ctx, o, method, args, span),
+                }
+            }
+        }
+        self.no_method(ctx, obj, method, args, span)
+    }
+
+    /// Reports a call of a method `obj` does not have.
+    fn no_method(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
         let mut d = Diagnostic::error(
             codes::NO_PROPERTY,
             format!("type `{}` has no method `{}`", obj.ty, method.name),
@@ -4097,6 +4226,106 @@ impl Checker<'_> {
             self.check_expr(ctx, a, None);
         }
         error_expr(span)
+    }
+
+    /// `obj.x` / `obj.m(...)` on a union of classes that all have the
+    /// member: a test of the object's class for each member (`instanceof`),
+    /// each branch reading the member of that class (`access`); the result
+    /// is the union of the branches' types. `Err(obj)` when `obj` is not
+    /// such a union or a member does not have it.
+    pub(crate) fn union_class_dispatch(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        span: Span,
+        mut access: impl FnMut(&mut Self, &mut FnCtx, hir::Expr) -> hir::Expr,
+    ) -> Result<hir::Expr, hir::Expr> {
+        let members = obj.ty.members();
+        if members.len() < 2 {
+            return Err(obj);
+        }
+        let Some(classes) = members
+            .iter()
+            .map(|m| self.class_index(*m))
+            .collect::<Option<Vec<usize>>>()
+        else {
+            return Err(obj);
+        };
+        let mut stmts = Vec::new();
+        let mut probe = self.probe_diagnostics();
+        let u = self.temp(ctx, obj.clone(), &mut stmts);
+        let branches: Vec<hir::Expr> = members
+            .iter()
+            .map(|m| {
+                let narrowed = self.narrow_expr(u.clone(), *m);
+                access(self, ctx, narrowed)
+            })
+            .collect();
+        let failed = self.diags.has_errors() || branches.iter().any(|b| b.ty == Ty::Error);
+        let mut branch_diags = self.probe_diagnostics();
+        self.restore_diagnostics(&mut probe);
+        if failed {
+            return Err(obj);
+        }
+        self.diags.extend(std::mem::take(&mut branch_diags));
+        let void = branches.iter().all(|b| b.ty == Ty::Void);
+        let ty = if void {
+            Ty::Void
+        } else {
+            Ty::union(branches.iter().map(|b| b.ty))
+        };
+        let test = |k: usize| {
+            mk(
+                ExprKind::InstanceOf {
+                    expr: Box::new(u.clone()),
+                    class: hir::ClassId(k as u32),
+                },
+                Ty::Bool,
+                span,
+            )
+        };
+        let mut items: Vec<(usize, hir::Expr)> = classes.into_iter().zip(branches).collect();
+        let (_, last) = items.pop().expect("two members");
+        if void {
+            let mut acc = vec![hir::Stmt::Expr(last)];
+            for (k, b) in items.into_iter().rev() {
+                acc = vec![hir::Stmt::If {
+                    cond: test(k),
+                    then: vec![hir::Stmt::Expr(b)],
+                    else_: acc,
+                }];
+            }
+            stmts.extend(acc);
+            return Ok(mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(mk(ExprKind::Const(Const::Undefined), Ty::Void, span)),
+                },
+                Ty::Void,
+                span,
+            ));
+        }
+        let mut acc = self.coerce(last, ty);
+        for (k, b) in items.into_iter().rev() {
+            let b = self.coerce(b, ty);
+            acc = mk(
+                ExprKind::Cond {
+                    cond: Box::new(test(k)),
+                    then: Box::new(b),
+                    else_: Box::new(acc),
+                },
+                ty,
+                span,
+            );
+        }
+        Ok(mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(acc),
+            },
+            ty,
+            span,
+        ))
     }
 
     /// A call with spread arguments: `Math.max(...xs)` / `Math.min(...xs)`

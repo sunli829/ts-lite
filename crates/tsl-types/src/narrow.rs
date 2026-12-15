@@ -446,9 +446,19 @@ impl Checker<'_> {
                 let matched: Vec<Ty> = ty
                     .members()
                     .into_iter()
-                    .filter(|m| self.class_index(*m).is_some_and(|k| self.is_subclass(k, c)))
+                    .filter(|m| {
+                        self.class_index(*m)
+                            .is_some_and(|k| self.is_instance_of(k, c))
+                    })
                     .collect();
-                let t = if matched.is_empty() {
+                // (No instantiation of a generic class among the members:
+                // never, as in TypeScript.)
+                let t = if matched.is_empty()
+                    && !self.classes[c].type_params.is_empty()
+                    && !ty.is_dynamic()
+                {
+                    Ty::Never
+                } else if matched.is_empty() {
                     class_ty
                 } else {
                     Ty::union(matched.clone())

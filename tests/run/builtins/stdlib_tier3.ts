@@ -20,7 +20,7 @@ async function testSettled(): Promise<void> {
   ]);
   const t0 = tup[0];
   const t1 = tup[1];
-  const s0 = t0.status === "fulfilled" ? t0.value.toUpperCase() : t0.reason.message;
+  const s0 = t0.status === "fulfilled" ? String(t0.value).toUpperCase() : t0.reason.message;
   const s1 = t1.status === "rejected" ? t1.reason.message : "" + t1.value;
   console.log("settled:" + out.join(",") + "|" + s0 + "," + s1);
 }

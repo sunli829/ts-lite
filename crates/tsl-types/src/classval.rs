@@ -829,6 +829,13 @@ impl Checker<'_> {
         if lhs.ty == Ty::Error || rhs.ty == Ty::Error {
             return error_expr(span);
         }
+        if lhs.ty == Ty::Never {
+            return hir::Expr {
+                kind: hir::ExprKind::Const(hir::Const::Bool(false)),
+                ty: Ty::Bool,
+                span,
+            };
+        }
         if !lhs.ty.is_reference() || lhs.ty == Ty::Str {
             self.error(
                 codes::TYPE_MISMATCH,

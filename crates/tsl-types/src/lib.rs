@@ -923,7 +923,8 @@ impl<'a> Checker<'a> {
 
     fn array_type(&mut self, elem: &ast::TypeExpr) -> Ty {
         let e = self.resolve_type(elem);
-        if !e.is_value() {
+        // `never[]` is the empty array (and the empty tuple).
+        if !e.is_value() && e != Ty::Never {
             self.error(
                 codes::TYPE_MISMATCH,
                 format!("arrays cannot hold `{e}` values"),

@@ -69,14 +69,12 @@ impl IntrinsicFn {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreludeFn {
     ToNumber,
-    PromiseOutcome,
 }
 
 impl PreludeFn {
     pub(crate) fn symbol(self) -> &'static str {
         match self {
             Self::ToNumber => "__toNumber",
-            Self::PromiseOutcome => "__promise_outcome",
         }
     }
 }

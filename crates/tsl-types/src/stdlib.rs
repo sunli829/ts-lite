@@ -9,13 +9,7 @@ use tsl_diagnostics::{codes, Span};
 use tsl_hir::{self as hir, Const, ExprKind, Intrinsic, Ty};
 use tsl_syntax::ast;
 
-use crate::{
-    destructure::{member, name_expr},
-    expr::error_expr,
-    prelude::PreludeClass,
-    typeops::tuple_type,
-    Checker, FnCtx,
-};
+use crate::{destructure::member, expr::error_expr, prelude::PreludeClass, Checker, FnCtx};
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
     hir::Expr { kind, ty, span }
@@ -148,9 +142,6 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Option<hir::Expr> {
-        if let Some(e) = self.promise_tuple(ctx, object, property, args, span) {
-            return Some(e);
-        }
         // `Symbol.for(key)` / `Symbol.keyFor(sym)` and `BigInt.asIntN` /
         // `BigInt.asUintN`.
         if let ast::ExprKind::Ident(id) = &object.kind {
@@ -614,158 +605,6 @@ impl Checker<'_> {
                 "only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) can be parsed into".into(),
             ),
         }
-    }
-
-    /// `Object.keys` / `values` / `entries`.
-    /// `Promise.all` / `allSettled` / `race` / `any` on an array literal
-    /// whose elements have different types, or are not all promises (as
-    /// in TypeScript, `Promise.all([p, q])` is a tuple `[A, B]`):
-    ///
-    /// - non-promise elements become `Promise.resolve(x)`;
-    /// - `all`: `Promise.all([#q0.__settled(), ..]).then((_) => [#q0.value,
-    ///   ..])`;
-    /// - `allSettled`: the same over `__promise_outcome(#qi)`;
-    /// - `race` / `any`: each promise mapped to `Promise<A | B>` first.
-    fn promise_tuple(
-        &mut self,
-        ctx: &mut FnCtx,
-        object: &ast::Expr,
-        property: &ast::Ident,
-        args: &[ast::Expr],
-        span: Span,
-    ) -> Option<hir::Expr> {
-        let ast::ExprKind::Ident(id) = &object.kind else {
-            return None;
-        };
-        let name = property.name.as_str();
-        if id.name != "Promise" || !matches!(name, "all" | "allSettled" | "race" | "any") {
-            return None;
-        }
-        let [arg] = args else {
-            return None;
-        };
-        let ast::ExprKind::Array(elems) = &arg.kind else {
-            return None;
-        };
-        if elems.is_empty()
-            || elems
-                .iter()
-                .any(|e| matches!(e.kind, ast::ExprKind::Spread(_)))
-        {
-            return None;
-        }
-        // Already rewritten: promises in temporaries, all of one type.
-        let temp =
-            |e: &ast::Expr| matches!(&e.kind, ast::ExprKind::Ident(i) if i.name.starts_with('#'));
-        if elems.iter().all(temp) {
-            return None;
-        }
-        let mut stmts = Vec::new();
-        let mut promises = Vec::new();
-        let mut tys = Vec::new();
-        for e in elems {
-            let x = self.check_expr(ctx, e, None);
-            if x.ty == Ty::Error {
-                return Some(error_expr(span));
-            }
-            let espan = e.span;
-            let p = match self.promise_elem(x.ty) {
-                Some(t) => {
-                    tys.push(t);
-                    self.bind_temp(ctx, x, &mut stmts)
-                }
-                None => {
-                    tys.push(x.ty);
-                    let v = self.bind_temp(ctx, x, &mut stmts);
-                    let call = method_call(name_expr("Promise", espan), "resolve", vec![v], espan);
-                    let p = self.check_expr(ctx, &call, None);
-                    self.bind_temp(ctx, p, &mut stmts)
-                }
-            };
-            promises.push(p);
-        }
-        let same = tys.iter().all(|t| *t == tys[0]);
-        let array = |items: Vec<ast::Expr>| ast::Expr {
-            kind: ast::ExprKind::Array(items),
-            span,
-        };
-        let combined = if same {
-            // One element type: the array form.
-            method_call(
-                name_expr("Promise", span),
-                name,
-                vec![array(promises)],
-                span,
-            )
-        } else if matches!(name, "race" | "any") {
-            let u = Ty::union(tys.iter().copied());
-            let widened = promises
-                .into_iter()
-                .map(|p| {
-                    let lam = identity_lambda(u, span);
-                    method_call(p, "then", vec![lam], span)
-                })
-                .collect();
-            method_call(name_expr("Promise", span), name, vec![array(widened)], span)
-        } else {
-            let mut sources = promises;
-            if name == "allSettled" {
-                let mut outcomes = Vec::new();
-                for p in sources {
-                    let ph = self.check_expr(ctx, &p, None);
-                    let elem = self.promise_elem(ph.ty).unwrap_or(Ty::Error);
-                    let x = self.call_prelude_fn_hir(
-                        crate::prelude::PreludeFn::PromiseOutcome,
-                        &[elem],
-                        vec![ph],
-                        span,
-                    );
-                    outcomes.push(self.bind_temp(ctx, x, &mut stmts));
-                }
-                sources = outcomes;
-            }
-            // The element types of the result.
-            let mut result = Vec::new();
-            for p in &sources {
-                let x = self.check_expr(ctx, p, None);
-                result.push(self.promise_elem(x.ty).unwrap_or(Ty::Error));
-            }
-            let settled = sources
-                .iter()
-                .map(|p| method_call(p.clone(), "__settled", Vec::new(), span))
-                .collect();
-            let values = sources.iter().map(|p| member(p, "value", span)).collect();
-            let lam = ast::Expr {
-                kind: ast::ExprKind::Lambda(Box::new(ast::Lambda {
-                    name: None,
-                    params: vec![param("#settled", span)],
-                    ret: Some(ast::TypeExpr::Internal(tuple_type(result).to_raw(), span)),
-                    body: ast::LambdaBody::Expr(Box::new(array(values))),
-                    is_arrow: true,
-                    is_async: false,
-                    is_generator: false,
-                    span,
-                })),
-                span,
-            };
-            let joined = method_call(
-                name_expr("Promise", span),
-                "all",
-                vec![array(settled)],
-                span,
-            );
-            method_call(joined, "then", vec![lam], span)
-        };
-        let value = self.check_expr(ctx, &combined, None);
-        let ty = value.ty;
-        Some(mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(value),
-            },
-            ty,
-            span,
-        ))
     }
 
     /// `Object.assign(target, ...sources)`: with an object literal target,
@@ -1498,38 +1337,6 @@ fn method_call(object: ast::Expr, name: &str, args: Vec<ast::Expr>, span: Span) 
             type_args: Vec::new(),
             args,
         },
-        span,
-    }
-}
-
-fn param(name: &str, span: Span) -> ast::Param {
-    ast::Param {
-        name: ast::Ident {
-            name: name.into(),
-            span,
-        },
-        ty: None,
-        optional: false,
-        default: None,
-        rest: false,
-        pattern: None,
-        span,
-    }
-}
-
-/// `(v) => v` returning `ty`.
-fn identity_lambda(ty: Ty, span: Span) -> ast::Expr {
-    ast::Expr {
-        kind: ast::ExprKind::Lambda(Box::new(ast::Lambda {
-            name: None,
-            params: vec![param("#v", span)],
-            ret: Some(ast::TypeExpr::Internal(ty.to_raw(), span)),
-            body: ast::LambdaBody::Expr(Box::new(name_expr("#v", span))),
-            is_arrow: true,
-            is_async: false,
-            is_generator: false,
-            span,
-        })),
         span,
     }
 }

@@ -294,6 +294,21 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether objects of `class` are instances of `of` at run time: a
+    /// subclass of it or, for a generic class `of`, of one of its
+    /// instantiations (`Promise<number>` is an instance of `Promise`).
+    pub(crate) fn is_instance_of(&self, mut class: usize, of: usize) -> bool {
+        loop {
+            if class == of || self.classes[class].template == Some(of) {
+                return true;
+            }
+            match self.classes[class].parent {
+                Some(p) => class = p,
+                None => return false,
+            }
+        }
+    }
+
     pub(crate) fn is_subclass(&self, mut class: usize, of: usize) -> bool {
         loop {
             if class == of {

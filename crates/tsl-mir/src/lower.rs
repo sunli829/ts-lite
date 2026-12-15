@@ -907,7 +907,18 @@ impl<'a> FnBuilder<'a> {
     fn operands(&mut self, exprs: &[&hir::Expr]) -> Vec<Var> {
         let mut out = Vec::with_capacity(exprs.len());
         for (i, e) in exprs.iter().enumerate() {
-            let v = self.expr(e).expect("operand value");
+            let v = match self.expr(e) {
+                Some(v) => v,
+                // A `never` operand (a call that does not return): the rest
+                // is unreachable; the operand is a placeholder, as for a
+                // `never` local.
+                None if e.ty == Ty::Never => {
+                    self.terminate(Terminator::Unreachable);
+                    self.after_jump();
+                    self.konst(Const::I32(0), MTy::I32)
+                }
+                None => panic!("operand value"),
+            };
             let reads_local = matches!(e.kind, ExprKind::Load(Place::Local(_)));
             if reads_local && exprs[i + 1..].iter().any(|x| has_side_effects(x)) {
                 let copy = self.new_var(self.vars[v.0 as usize]);
@@ -943,6 +954,16 @@ impl<'a> FnBuilder<'a> {
             }),
             ExprKind::Load(Place::Local(l)) if !self.boxed[l.0 as usize] => {
                 Some(self.locals[l.0 as usize])
+            }
+            // A `never` place (an element of `never[]`, the empty tuple):
+            // the code is unreachable.
+            ExprKind::Load(_) | ExprKind::Assign { .. } if mty(e.ty).is_none() => {
+                if let ExprKind::Assign { value, .. } = &e.kind {
+                    self.expr(value);
+                }
+                self.terminate(Terminator::Unreachable);
+                self.after_jump();
+                None
             }
             ExprKind::Load(place) => {
                 let p = self.place_ref(place, e.ty);

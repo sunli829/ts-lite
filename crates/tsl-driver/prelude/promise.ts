@@ -474,19 +474,21 @@ class Promise<T> {
   }
   /**
    * Returns a promise that fulfills with an array of all fulfilled values in
-   * input order once every promise in `ps` fulfills, or rejects immediately
+   * input order once every promise in `values` fulfills, or rejects immediately
    * with the first rejection reason.
    *
    * @remarks
-   * - Results are always ordered to match `ps`, regardless of which promises
+   * - Results are always ordered to match `values`, regardless of which promises
    *   finish first.
    * - Fail-fast: as soon as any input promise rejects, the returned promise
    *   rejects with that error and subsequent settlements are ignored.
    * - Passing an empty array `[]` fulfills immediately with `[]`.
    *
-   * @template T - Fulfillment type of the input promises.
-   * @param ps - Array of promises to await.
-   * @returns A promise resolving to an array of all fulfilled values.
+   * @template T - Type of the input: an array, or a tuple (array literals
+   *   are inferred as tuples), of promises and other values.
+   * @param values - Promises (and other values, taken as fulfilled) to await.
+   * @returns A promise resolving to the fulfilled values in input order: an
+   *   array, or a tuple of the elements' awaited types.
    *
    * @example
    * Awaiting multiple concurrent operations:
@@ -499,23 +501,25 @@ class Promise<T> {
    * console.log(values); // [1, 2, 3]
    * ```
    */
-  static all<T>(ps: Promise<T>[]): Promise<T[]> {
-    const p = new Promise<T[]>();
-    let left = ps.length;
+  static all<T extends readonly unknown[] | []>(
+    values: T,
+  ): Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }> {
+    const out = new Promise<{ -readonly [P in keyof T]: Awaited<T[P]> }>();
+    let left = values.length;
     const done = (): void => {
-      const values: T[] = [];
-      for (const q of ps) {
-        values.push(q.value);
+      const results: Awaited<T[number]>[] = [];
+      for (const v of values) {
+        results.push(Promise.awaitedValue(v));
       }
-      p.fulfill(values);
+      out.fulfill(results as { -readonly [P in keyof T]: Awaited<T[P]> });
     };
     if (left === 0) {
       done();
     }
-    for (const q of ps) {
-      q.onSettled((): void => {
-        if (q.state === 2) {
-          p.fail(q.reason!);
+    for (const v of values) {
+      Promise.whenSettled(v, (reason: Error | undefined): void => {
+        if (reason !== undefined) {
+          out.fail(reason);
           return;
         }
         left--;
@@ -524,18 +528,19 @@ class Promise<T> {
         }
       });
     }
-    return p;
+    return out;
   }
   /**
    * Returns a promise that settles (fulfills or rejects) with the outcome of
-   * the first promise in `ps` to settle.
+   * the first promise in `values` to settle.
    *
    * @remarks
-   * Both fulfillments and rejections can win the race. If `ps` is empty, the
+   * Both fulfillments and rejections can win the race. If `values` is empty, the
    * returned promise remains pending forever.
    *
-   * @template T - Fulfillment type of the input promises.
-   * @param ps - Array of promises to race.
+   * @template T - Type of the input: an array or tuple of promises and
+   *   other values.
+   * @param values - Promises (and other values, taken as fulfilled) to race.
    * @returns A promise adopting the settlement of the first settled input promise.
    *
    * @example
@@ -546,31 +551,32 @@ class Promise<T> {
    * console.log(await Promise.race([fast, slow])); // "fast"
    * ```
    */
-  static race<T>(ps: Promise<T>[]): Promise<T> {
-    const p = new Promise<T>();
-    for (const q of ps) {
-      q.onSettled((): void => {
-        if (q.state === 2) {
-          p.fail(q.reason!);
+  static race<T extends readonly unknown[] | []>(values: T): Promise<Awaited<T[number]>> {
+    const out = new Promise<Awaited<T[number]>>();
+    for (const v of values) {
+      Promise.whenSettled(v, (reason: Error | undefined): void => {
+        if (reason !== undefined) {
+          out.fail(reason);
         } else {
-          p.fulfill(q.value);
+          out.fulfill(Promise.awaitedValue(v));
         }
       });
     }
-    return p;
+    return out;
   }
   /**
-   * Returns a promise that fulfills as soon as any promise in `ps` fulfills,
+   * Returns a promise that fulfills as soon as any promise in `values` fulfills,
    * or rejects with an {@link AggregateError} containing all rejection reasons
-   * (in input order) if every promise rejects or `ps` is empty.
+   * (in input order) if every promise rejects or `values` is empty.
    *
    * @remarks
    * Unlike {@link Promise.race}, rejections are ignored as long as at least one
-   * input promise fulfills. If `ps` is empty, the returned promise rejects
+   * input promise fulfills. If `values` is empty, the returned promise rejects
    * immediately with an {@link AggregateError} whose `errors` array is empty.
    *
-   * @template T - Fulfillment type of the input promises.
-   * @param ps - Array of promises to await.
+   * @template T - Type of the input: an array or tuple of promises and
+   *   other values.
+   * @param values - Promises (and other values, taken as fulfilled) to await.
    * @returns A promise resolving to the first fulfilled value.
    *
    * @example
@@ -583,35 +589,63 @@ class Promise<T> {
    * console.log(winner); // "mirror-2 ok"
    * ```
    */
-  static any<T>(ps: Promise<T>[]): Promise<T> {
-    const p = new Promise<T>();
-    let left = ps.length;
+  static any<T extends readonly unknown[] | []>(values: T): Promise<Awaited<T[number]>> {
+    const out = new Promise<Awaited<T[number]>>();
+    const errors: (Error | undefined)[] = [];
+    let left = values.length;
     const done = (): void => {
-      const errors: Error[] = [];
-      for (const q of ps) {
-        errors.push(q.reason!);
+      const all: Error[] = [];
+      for (const e of errors) {
+        all.push(e!);
       }
-      p.fail(new AggregateError(errors, "All promises were rejected"));
+      out.fail(new AggregateError(all, "All promises were rejected"));
     };
     if (left === 0) {
       done();
     }
-    for (const q of ps) {
-      q.onSettled((): void => {
-        if (q.state !== 2) {
-          p.fulfill(q.value);
+    for (let i: i32 = 0; i < values.length; i++) {
+      errors.push(undefined);
+      const v = values[i];
+      const idx = i;
+      Promise.whenSettled(v, (reason: Error | undefined): void => {
+        if (reason === undefined) {
+          out.fulfill(Promise.awaitedValue(v));
           return;
         }
+        errors[idx] = reason;
         left--;
         if (left === 0) {
           done();
         }
       });
     }
-    return p;
+    return out;
   }
   /**
-   * Returns a promise that always fulfills once every promise in `ps` has
+   * Calls `f` once `v` settles, with its rejection reason (or `undefined`).
+   * A value that is not a promise settles in a microtask, as
+   * `Promise.resolve(v)` does.
+   */
+  private static whenSettled<V>(v: V, f: (reason: Error | undefined) => void): void {
+    if (v instanceof Promise) {
+      v.onSettled((): void => {
+        f(v.state === 2 ? v.reason : undefined);
+      });
+    } else {
+      Promise.resolve(v).onSettled((): void => {
+        f(undefined);
+      });
+    }
+  }
+  /** The value of `v` once it has fulfilled: its value if it is a promise. */
+  private static awaitedValue<V>(v: V): Awaited<V> {
+    if (v instanceof Promise) {
+      return v.value;
+    }
+    return v;
+  }
+  /**
+   * Returns a promise that always fulfills once every promise in `values` has
    * settled, resolving to an array of {@link PromiseSettledResult} objects in
    * input order describing each promise's outcome.
    *
@@ -620,9 +654,13 @@ class Promise<T> {
    * with a `value` property, or `status: "rejected"` with a `reason` error.
    * Passing an empty array `[]` fulfills immediately with `[]`.
    *
-   * @template T - Fulfillment type of the input promises.
-   * @param ps - Array of promises to observe.
-   * @returns A promise resolving to the settled result of every input promise.
+   * Unlike TypeScript, a tuple input gives an array whose results have the
+   * union of the element types, not a tuple of per-position results.
+   *
+   * @template T - Type of the input: an array or tuple of promises and
+   *   other values.
+   * @param values - Promises (and other values, taken as fulfilled) to observe.
+   * @returns A promise resolving to the settled result of every input.
    *
    * @example
    * Collecting both successes and failures without short-circuiting:
@@ -640,60 +678,46 @@ class Promise<T> {
    * }
    * ```
    */
-  static allSettled<T>(ps: Promise<T>[]): Promise<PromiseSettledResult<T>[]> {
-    const p = new Promise<PromiseSettledResult<T>[]>();
-    const slots: (PromiseSettledResult<T> | null)[] = [];
-    for (let i: i32 = 0; i < ps.length; i++) {
+  static allSettled<T extends readonly unknown[] | []>(
+    values: T,
+  ): Promise<PromiseSettledResult<Awaited<T[number]>>[]> {
+    const out = new Promise<PromiseSettledResult<Awaited<T[number]>>[]>();
+    const slots: (PromiseSettledResult<Awaited<T[number]>> | null)[] = [];
+    let left = values.length;
+    for (let i: i32 = 0; i < left; i++) {
       slots.push(null);
     }
-    let left = ps.length;
     if (left === 0) {
-      p.fulfill([]);
-      return p;
+      out.fulfill([]);
+      return out;
     }
-    for (let i: i32 = 0; i < ps.length; i++) {
-      const idx = i;
-      const q = ps[i];
-      q.onSettled((): void => {
-        if (q.state === 2) {
-          const rej: PromiseRejectedResult = { status: "rejected", reason: q.reason! };
-          slots[idx] = rej;
+    let idx: i32 = 0;
+    for (const v of values) {
+      const at = idx;
+      idx++;
+      Promise.whenSettled(v, (reason: Error | undefined): void => {
+        if (reason !== undefined) {
+          const rej: PromiseRejectedResult = { status: "rejected", reason: reason };
+          slots[at] = rej;
         } else {
-          const ok: PromiseFulfilledResult<T> = { status: "fulfilled", value: q.value };
-          slots[idx] = ok;
+          const ok: PromiseFulfilledResult<Awaited<T[number]>> = {
+            status: "fulfilled",
+            value: Promise.awaitedValue(v),
+          };
+          slots[at] = ok;
         }
         left--;
         if (left === 0) {
-          const results: PromiseSettledResult<T>[] = [];
+          const results: PromiseSettledResult<Awaited<T[number]>>[] = [];
           for (const r of slots) {
             results.push(r!);
           }
-          p.fulfill(results);
+          out.fulfill(results);
         }
       });
     }
-    return p;
+    return out;
   }
-}
-
-/**
- * Fulfills with the outcome of `p` once it settles (`allSettled` on tuples).
- * A function rather than a method: a method would instantiate
- * `Promise<PromiseSettledResult<T>>` for every `Promise<T>`, without end.
- */
-function __promise_outcome<T>(p: Promise<T>): Promise<PromiseSettledResult<T>> {
-  const out = new Promise<PromiseSettledResult<T>>();
-  p.onSettled((): void => {
-    try {
-      const v = p.unwrap();
-      const ok: PromiseFulfilledResult<T> = { status: "fulfilled", value: v };
-      out.fulfill(ok);
-    } catch (e) {
-      const rej: PromiseRejectedResult = { status: "rejected", reason: e };
-      out.fulfill(rej);
-    }
-  });
-  return out;
 }
 
 /**
@@ -725,3 +749,20 @@ interface PromiseRejectedResult {
  * @template T - Type of the fulfilled value.
  */
 type PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult;
+
+/**
+ * The type a value of type `T` has after `await`: the fulfillment type of a
+ * promise, recursively (`Awaited<Promise<Promise<number>>>` is `number`);
+ * other types unchanged.
+ *
+ * @remarks
+ * Only promises are awaited in ts-lite, so this matches `Promise<infer U>`
+ * rather than any object with a `then` method.
+ *
+ * @template T - The type to unwrap.
+ */
+type Awaited<T> = T extends null | undefined
+  ? T
+  : T extends Promise<infer U>
+    ? Awaited<U>
+    : T;

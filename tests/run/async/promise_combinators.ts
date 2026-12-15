@@ -17,6 +17,6 @@ async function main(): Promise<void> {
   }
   const s = await Promise.allSettled([delay(1, false), delay(2, true)]);
   for (const r of s) console.log(r.status, r.status === "fulfilled" ? r.value : r.reason!.message);
-  console.log((await Promise.all<number>([])).length);
+  console.log((await Promise.all([])).length);
 }
 main();
