@@ -488,8 +488,9 @@ impl Heap {
     }
 
     /// Runs a standard library function. Numbers are passed and returned
-    /// as `f64` bits, booleans as 0 / 1, absent optional
-    /// arguments as NaN (numbers) or 0 (strings).
+    /// as `f64` bits, booleans as 0 / 1, an absent optional string as 0
+    /// (`undefined`). Numbers are always given (the prelude's methods pass
+    /// the defaults) except `split`'s limit (NaN when absent).
     ///
     /// # Safety
     ///
@@ -551,19 +552,19 @@ impl Heap {
                 }
                 I::StrEndsWith => {
                     let (t, pat) = (self.units(a[0]), self.units(a[1]));
-                    let end = opt(f(a[2]), t.len(), t.len(), false);
+                    let end = clamp_index(f(a[2]), t.len(), false);
                     (pat.len() <= end && t.starts_with_at(&pat, end - pat.len())) as Raw
                 }
                 I::StrSlice => {
                     let len = crate::str_len(a[0]);
                     let start = clamp_index(f(a[1]), len, true);
-                    let end = opt(f(a[2]), len, len, true);
+                    let end = clamp_index(f(a[2]), len, true);
                     self.substring(a[0], start, end.max(start))
                 }
                 I::StrSubstring => {
                     let len = crate::str_len(a[0]);
                     let x = clamp_index(f(a[1]), len, false);
-                    let y = opt(f(a[2]), len, len, false);
+                    let y = clamp_index(f(a[2]), len, false);
                     self.substring(a[0], x.min(y), x.max(y))
                 }
                 I::StrUpper | I::StrLower => {
@@ -666,7 +667,7 @@ impl Heap {
                 }
                 I::NumToString => {
                     let r = f(a[1]);
-                    let radix = if r.is_nan() { 10 } else { num::f64_to_i32(r) };
+                    let radix = num::f64_to_i32(r);
                     if !(2..=36).contains(&radix) {
                         return Err(RuntimeError::range(
                             "toString() radix argument must be between 2 and 36",

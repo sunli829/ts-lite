@@ -498,6 +498,14 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         number("parseFloat", vec![Ty::Str], tsl_hir::Intrinsic::ParseFloat),
         number("now", Vec::new(), tsl_hir::Intrinsic::PerfNow),
     ]);
+    let number_text = |name: &str, op: tsl_hir::Intrinsic| HostSig {
+        ret: Ty::Str,
+        ..number(name, vec![Ty::F64, Ty::F64], op)
+    };
+    hosts.extend([
+        number_text("toString", tsl_hir::Intrinsic::NumToString),
+        number_text("toFixed", tsl_hir::Intrinsic::NumToFixed),
+    ]);
     // `native:string`, `native:console`, `native:date` and `native:regexp`
     // (`prelude/string.ts`, ...), likewise.
     let prim = |module: &str, name: &str, params: Vec<Ty>, ret: Ty, op| HostSig {
@@ -510,6 +518,41 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         prim: Some(tsl_hir::Prim::Intrinsic(op)),
     };
     use tsl_hir::Intrinsic as I;
+    // The methods of strings (`prelude/string.ts`): the receiver first.
+    let (n, st) = (Ty::F64, Ty::Str);
+    let string_ops: [(&str, &[Ty], Ty, I); 19] = [
+        ("charAt", &[n], st, I::StrCharAt),
+        ("charCodeAt", &[n], n, I::StrCharCodeAt),
+        ("codePointAt", &[n], n, I::StrCodePointAt),
+        ("at", &[n], Ty::union([st, Ty::Undefined]), I::StrAt),
+        ("indexOf", &[st, n], n, I::StrIndexOf),
+        ("lastIndexOf", &[st, n], n, I::StrLastIndexOf),
+        ("includes", &[st, n], Ty::Bool, I::StrIncludes),
+        ("startsWith", &[st, n], Ty::Bool, I::StrStartsWith),
+        ("endsWith", &[st, n], Ty::Bool, I::StrEndsWith),
+        ("slice", &[n, n], st, I::StrSlice),
+        ("substring", &[n, n], st, I::StrSubstring),
+        ("toUpperCase", &[], st, I::StrUpper),
+        ("toLowerCase", &[], st, I::StrLower),
+        ("trim", &[], st, I::StrTrim),
+        ("trimStart", &[], st, I::StrTrimStart),
+        ("trimEnd", &[], st, I::StrTrimEnd),
+        ("padStart", &[n, st], st, I::StrPadStart),
+        ("padEnd", &[n, st], st, I::StrPadEnd),
+        ("repeat", &[n], st, I::StrRepeat),
+    ];
+    hosts.extend(string_ops.into_iter().map(|(name, params, ret, op)| {
+        let mut all = vec![st];
+        all.extend_from_slice(params);
+        prim("native:string", name, all, ret, op)
+    }));
+    hosts.push(prim(
+        "native:string",
+        "compare",
+        vec![st, st],
+        n,
+        I::StrCompare,
+    ));
     hosts.extend([
         prim(
             "native:string",
@@ -664,7 +707,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
 /// The number of built-in host functions bound to intrinsic primitives at
 /// the end of [`builtin_hosts`] after the `native:math` ones (the VM never
 /// calls them: every call compiles to the primitive).
-pub const INTRINSIC_PRIM_HOSTS: usize = 28;
+pub const INTRINSIC_PRIM_HOSTS: usize = 50;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).

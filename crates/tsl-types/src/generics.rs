@@ -204,7 +204,11 @@ impl Checker<'_> {
             self.predicates.insert(id, p);
         }
         self.funcs.push(FuncInfo {
-            name: format!("{}<{}>", decl.name.name, type_list(&args)),
+            name: format!(
+                "{}<{}>",
+                self.funcs[template.0 as usize].name,
+                type_list(&args)
+            ),
             source: FuncSource::Function(item),
             params,
             ret,

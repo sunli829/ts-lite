@@ -225,42 +225,6 @@ impl Checker<'_> {
         mk(ExprKind::Intrinsic { op, args }, ty, span)
     }
 
-    /// A `number` that is NaN only when there is no value, as
-    /// `number | undefined`: `(#x = e, #x === #x ? #x : undefined)`.
-    fn nan_to_undefined(&mut self, ctx: &mut FnCtx, e: hir::Expr) -> hir::Expr {
-        let span = e.span;
-        let ty = Ty::union([Ty::F64, Ty::Undefined]);
-        let mut stmts = Vec::new();
-        let x = self.temp(ctx, e, &mut stmts);
-        let present = mk(
-            ExprKind::Compare {
-                op: hir::CmpOp::Eq,
-                lhs: Box::new(x.clone()),
-                rhs: Box::new(x.clone()),
-            },
-            Ty::Bool,
-            span,
-        );
-        let value = self.coerce(x, ty);
-        let cond = mk(
-            ExprKind::Cond {
-                cond: Box::new(present),
-                then: Box::new(value),
-                else_: Box::new(mk(ExprKind::Const(Const::Undefined), ty, span)),
-            },
-            ty,
-            span,
-        );
-        mk(
-            ExprKind::Seq {
-                stmts,
-                value: Box::new(cond),
-            },
-            ty,
-            span,
-        )
-    }
-
     /// An absent optional `number` argument (NaN) or string argument
     /// (`undefined`).
     fn absent(ty: Ty, span: Span) -> hir::Expr {
@@ -322,24 +286,12 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Result<hir::Expr, hir::Expr> {
+        let obj = match self.proto_call(ctx, obj, method, args, span) {
+            Ok(e) => return Ok(e),
+            Err(obj) => obj,
+        };
         let name = method.name.as_str();
         let (n, s) = (Ty::F64, Ty::Str);
-        if obj.ty.is_numeric() {
-            let (op, params): (Intrinsic, &[Ty]) = match name {
-                "toString" => (Intrinsic::NumToString, &[n]),
-                "toFixed" => (Intrinsic::NumToFixed, &[n]),
-                _ => return Err(obj),
-            };
-            let Some(mut rest) = self.builtin_args(ctx, name, params, 0, args, span) else {
-                return Ok(error_expr(span));
-            };
-            let x = self.coerce(obj, Ty::F64);
-            rest.insert(0, x);
-            return Ok(self.intrinsic(op, rest, Ty::Str, span));
-        }
-        if obj.ty == Ty::Bool && name == "toString" && args.is_empty() {
-            return Ok(self.stringify(ctx, obj));
-        }
         if let Some(elem) = obj.ty.elem() {
             if name == "concat" {
                 return Ok(self.array_concat(ctx, obj, elem, args, span));
@@ -400,40 +352,12 @@ impl Checker<'_> {
             }
         }
         use Intrinsic as I;
-        let optional_str = Ty::union([Ty::Str, Ty::Undefined]);
+        // The methods taking regular expressions (the others are in
+        // `prelude/string.ts`).
         let (op, params, required, ret): (Intrinsic, &[Ty], usize, Ty) = match name {
-            "toString" | "valueOf" if args.is_empty() => return Ok(obj),
-            "concat" => {
-                let mut parts = vec![obj];
-                for a in args {
-                    let x = self.check_expr(ctx, a, None);
-                    parts.push(self.stringify(ctx, x));
-                }
-                return Ok(mk(ExprKind::Concat(parts), Ty::Str, span));
-            }
-            "charAt" => (I::StrCharAt, &[n], 0, s),
-            "charCodeAt" => (I::StrCharCodeAt, &[n], 0, n),
-            "codePointAt" => (I::StrCodePointAt, &[n], 1, n),
-            "at" => (I::StrAt, &[n], 1, optional_str),
-            "indexOf" => (I::StrIndexOf, &[s, n], 1, n),
-            "lastIndexOf" => (I::StrLastIndexOf, &[s, n], 1, n),
-            "includes" => (I::StrIncludes, &[s, n], 1, Ty::Bool),
-            "startsWith" => (I::StrStartsWith, &[s, n], 1, Ty::Bool),
-            "endsWith" => (I::StrEndsWith, &[s, n], 1, Ty::Bool),
-            "slice" => (I::StrSlice, &[n, n], 0, s),
-            "substring" => (I::StrSubstring, &[n, n], 1, s),
-            "toUpperCase" | "toLocaleUpperCase" => (I::StrUpper, &[], 0, s),
-            "toLowerCase" | "toLocaleLowerCase" => (I::StrLower, &[], 0, s),
-            "trim" => (I::StrTrim, &[], 0, s),
-            "trimStart" | "trimLeft" => (I::StrTrimStart, &[], 0, s),
-            "trimEnd" | "trimRight" => (I::StrTrimEnd, &[], 0, s),
-            "padStart" => (I::StrPadStart, &[n, s], 1, s),
-            "padEnd" => (I::StrPadEnd, &[n, s], 1, s),
-            "repeat" => (I::StrRepeat, &[n], 1, s),
             "split" => (I::StrSplit, &[s, n], 0, Ty::array(Ty::Str)),
             "replace" => (I::StrReplace, &[s, s], 2, s),
             "replaceAll" => (I::StrReplaceAll, &[s, s], 2, s),
-            "localeCompare" => (I::StrCompare, &[s], 1, n),
             _ => return Err(obj),
         };
         let Some(mut rest) = self.builtin_args(ctx, name, params, required, args, span) else {
@@ -441,9 +365,6 @@ impl Checker<'_> {
         };
         rest.insert(0, obj);
         let e = self.intrinsic(op, rest, ret, span);
-        if op == I::StrCodePointAt {
-            return Ok(self.nan_to_undefined(ctx, e));
-        }
         if !pre.is_empty() {
             let ty = e.ty;
             return Ok(mk(

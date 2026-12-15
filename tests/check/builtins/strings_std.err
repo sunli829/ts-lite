@@ -1,4 +1,4 @@
-error[TSL2006]: `slice` takes 0 to 2 arguments but 3 were given
+error[TSL2006]: `String.prototype.slice` takes 0 to 2 arguments but 3 were given
  --> strings_std.ts:1:11
   |
 1 | const a = "abc".slice(1, 2, 3);

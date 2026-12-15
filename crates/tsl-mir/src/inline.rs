@@ -400,7 +400,9 @@ fn rename(inst: &Inst, m: impl Fn(Var) -> Var) -> Inst {
                 *c = m(*c);
             }
         }
-        Inst::Call { dst, args, .. } | Inst::CallClosure { dst, args } => {
+        Inst::Call { dst, args, .. }
+        | Inst::CallClosure { dst, args }
+        | Inst::Intrinsic { dst, args, .. } => {
             if let Some(d) = dst {
                 *d = m(*d);
             }
@@ -518,6 +520,7 @@ fn safe(f: &Function, inst: &Inst, body: &[Inst]) -> bool {
         }
         // Reading a reference field fails when it is not initialized yet.
         Inst::FieldGet { elem, .. } => *elem != ElemKind::Ref,
+        Inst::Intrinsic { op, .. } => !op.can_fail(),
         _ => false,
     }
 }

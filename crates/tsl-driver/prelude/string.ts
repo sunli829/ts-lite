@@ -8,9 +8,15 @@
  * `fromCharCode` / `fromCodePoint` build a string from UTF-16
  * code units / code points (native primitives, `native:string`).
  *
+ * The methods of strings are given to `String.prototype` (indices and
+ * lengths count UTF-16 code units). `match`, `matchAll`, `search`,
+ * `replace`, `replaceAll` and `split` are built into the compiler for now
+ * (they take regular expressions).
+ *
  * @example
  * ```ts
  * console.log(String(4.5), String.fromCharCode(72, 105), String.fromCodePoint(0x1f600));
+ * console.log("abc".at(-1), " x ".trim().padStart(3, "-"), "a,b".indexOf(","));
  * ```
  *
  * @module
@@ -19,6 +25,26 @@
 import {
   fromCharCode as __string_fromCharCode,
   fromCodePoint as __string_fromCodePoint,
+  charAt as __string_charAt,
+  charCodeAt as __string_charCodeAt,
+  codePointAt as __string_codePointAt,
+  at as __string_at,
+  indexOf as __string_indexOf,
+  lastIndexOf as __string_lastIndexOf,
+  includes as __string_includes,
+  startsWith as __string_startsWith,
+  endsWith as __string_endsWith,
+  slice as __string_slice,
+  substring as __string_substring,
+  toUpperCase as __string_toUpperCase,
+  toLowerCase as __string_toLowerCase,
+  trim as __string_trim,
+  trimStart as __string_trimStart,
+  trimEnd as __string_trimEnd,
+  padStart as __string_padStart,
+  padEnd as __string_padEnd,
+  repeat as __string_repeat,
+  compare as __string_compare,
 } from "native:string";
 
 /** `value` converted to a string. */
@@ -61,3 +87,174 @@ namespace String {
     return s;
   }
 }
+
+/** The UTF-16 code unit at `pos` as a string (`""` out of range). */
+String.prototype.charAt = function (this: string, pos: number): string {
+  return __string_charAt(this, pos);
+};
+
+/** The UTF-16 code unit at `index` (`NaN` out of range). */
+String.prototype.charCodeAt = function (this: string, index: number): number {
+  return __string_charCodeAt(this, index);
+};
+
+/** The code point starting at `pos` (`undefined` out of range). */
+String.prototype.codePointAt = function (this: string, pos: number): number | undefined {
+  const c = __string_codePointAt(this, pos);
+  return c === c ? c : undefined;
+};
+
+/** The UTF-16 code unit at `index` (negative: from the end) as a string. */
+String.prototype.at = function (this: string, index: number): string | undefined {
+  return __string_at(this, index);
+};
+
+/** The first index of `searchString` from `position` (`-1`: none). */
+String.prototype.indexOf = function (
+  this: string,
+  searchString: string,
+  position: number = 0,
+): number {
+  return __string_indexOf(this, searchString, position);
+};
+
+/** The last index of `searchString` at or before `position` (`-1`: none). */
+String.prototype.lastIndexOf = function (
+  this: string,
+  searchString: string,
+  position: number = Infinity,
+): number {
+  return __string_lastIndexOf(this, searchString, position);
+};
+
+/** Whether `searchString` occurs at or after `position`. */
+String.prototype.includes = function (
+  this: string,
+  searchString: string,
+  position: number = 0,
+): boolean {
+  return __string_includes(this, searchString, position);
+};
+
+/** Whether `searchString` occurs at `position`. */
+String.prototype.startsWith = function (
+  this: string,
+  searchString: string,
+  position: number = 0,
+): boolean {
+  return __string_startsWith(this, searchString, position);
+};
+
+/** Whether `searchString` ends at `endPosition`. */
+String.prototype.endsWith = function (
+  this: string,
+  searchString: string,
+  endPosition: number = Infinity,
+): boolean {
+  return __string_endsWith(this, searchString, endPosition);
+};
+
+/** The part from `start` to before `end` (negative: from the end). */
+String.prototype.slice = function (this: string, start: number = 0, end: number = Infinity): string {
+  return __string_slice(this, start, end);
+};
+
+/** The part between `start` and `end` (either order, clamped to the string). */
+String.prototype.substring = function (this: string, start: number, end: number = Infinity): string {
+  return __string_substring(this, start, end);
+};
+
+/** The string in upper case. */
+String.prototype.toUpperCase = function (this: string): string {
+  return __string_toUpperCase(this);
+};
+
+/** The string in lower case. */
+String.prototype.toLowerCase = function (this: string): string {
+  return __string_toLowerCase(this);
+};
+
+/** The string in upper case (as `toUpperCase`; no locales). */
+String.prototype.toLocaleUpperCase = function (this: string): string {
+  return __string_toUpperCase(this);
+};
+
+/** The string in lower case (as `toLowerCase`; no locales). */
+String.prototype.toLocaleLowerCase = function (this: string): string {
+  return __string_toLowerCase(this);
+};
+
+/** The string without leading and trailing white space. */
+String.prototype.trim = function (this: string): string {
+  return __string_trim(this);
+};
+
+/** The string without leading white space. */
+String.prototype.trimStart = function (this: string): string {
+  return __string_trimStart(this);
+};
+
+/** The string without trailing white space. */
+String.prototype.trimEnd = function (this: string): string {
+  return __string_trimEnd(this);
+};
+
+/** The string without leading white space (as `trimStart`). */
+String.prototype.trimLeft = function (this: string): string {
+  return __string_trimStart(this);
+};
+
+/** The string without trailing white space (as `trimEnd`). */
+String.prototype.trimRight = function (this: string): string {
+  return __string_trimEnd(this);
+};
+
+/** The string padded at the start with `fillString` to `maxLength`. */
+String.prototype.padStart = function (
+  this: string,
+  maxLength: number,
+  fillString: string = " ",
+): string {
+  return __string_padStart(this, maxLength, fillString);
+};
+
+/** The string padded at the end with `fillString` to `maxLength`. */
+String.prototype.padEnd = function (
+  this: string,
+  maxLength: number,
+  fillString: string = " ",
+): string {
+  return __string_padEnd(this, maxLength, fillString);
+};
+
+/** The string `count` times (`RangeError` for a negative or infinite count). */
+String.prototype.repeat = function (this: string, count: number): string {
+  return __string_repeat(this, count);
+};
+
+/** The string followed by `strings`. */
+String.prototype.concat = function (this: string, ...strings: string[]): string {
+  let s = this;
+  for (const x of strings) {
+    s += x;
+  }
+  return s;
+};
+
+/**
+ * Negative, zero or positive as the string sorts before, with or after
+ * `that` (by UTF-16 code units; no locales).
+ */
+String.prototype.localeCompare = function (this: string, that: string): number {
+  return __string_compare(this, that);
+};
+
+/** The string itself. */
+String.prototype.toString = function (this: string): string {
+  return this;
+};
+
+/** The string itself. */
+String.prototype.valueOf = function (this: string): string {
+  return this;
+};

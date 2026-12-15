@@ -19,6 +19,8 @@ import {
   parseInt as __number_parseInt,
   parseFloat as __number_parseFloat,
   now as __number_now,
+  toString as __number_toString,
+  toFixed as __number_toFixed,
 } from "native:number";
 
 /** `value` converted to a `number` (`NaN` when it is not numeric). */
@@ -115,3 +117,28 @@ namespace performance {
     return __number_now();
   }
 }
+
+/** The number in base `radix` (2 to 36; `RangeError` otherwise). */
+Number.prototype.toString = function (this: number, radix: number = 10): string {
+  return __number_toString(this, radix);
+};
+
+/** The number with `fractionDigits` digits after the point (0 to 100). */
+Number.prototype.toFixed = function (this: number, fractionDigits: number = 0): string {
+  return __number_toFixed(this, fractionDigits);
+};
+
+/** The number itself. */
+Number.prototype.valueOf = function (this: number): number {
+  return this;
+};
+
+/** `"true"` or `"false"`. */
+Boolean.prototype.toString = function (this: boolean): string {
+  return this ? "true" : "false";
+};
+
+/** The boolean itself. */
+Boolean.prototype.valueOf = function (this: boolean): boolean {
+  return this;
+};

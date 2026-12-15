@@ -28,6 +28,9 @@ pub(crate) struct Lowerer {
     default_exports: Vec<(String, String)>,
     /// Overload signatures waiting for their implementation, by name.
     overloads: Vec<(String, OverloadSig)>,
+    /// Lowering the body of a prototype method (`FnDecl::proto`): `this`
+    /// (also in arrow functions inside) reads its parameter `this`.
+    this_param: bool,
 }
 
 /// `a.b.c` (identifiers only) as the dotted name `"a.b.c"`.
@@ -39,6 +42,37 @@ fn dotted(e: &o::Expression<'_>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// `X.prototype.m = function (this: T, ...) { ... }` with identifiers `X`
+/// and `m` (the checker accepts it only in the prelude; other prototype
+/// assignments are rejected as modifying a prototype).
+fn proto_assignment<'e, 'a>(
+    e: &'e o::Expression<'a>,
+) -> Option<(&'e str, &'e str, &'e o::Function<'a>)> {
+    let o::Expression::AssignmentExpression(a) = e.without_parentheses() else {
+        return None;
+    };
+    if a.operator != o::AssignmentOperator::Assign {
+        return None;
+    }
+    let o::AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+        return None;
+    };
+    let o::Expression::StaticMemberExpression(proto) = &m.object else {
+        return None;
+    };
+    let o::Expression::Identifier(class) = &proto.object else {
+        return None;
+    };
+    if proto.property.name != "prototype" || m.optional || proto.optional {
+        return None;
+    }
+    let o::Expression::FunctionExpression(f) = a.right.without_parentheses() else {
+        return None;
+    };
+    f.this_param.as_ref()?.type_annotation.as_ref()?;
+    Some((class.name.as_str(), m.property.name.as_str(), f))
 }
 
 fn dotted_type(n: &o::TSTypeName<'_>) -> Option<String> {
@@ -74,6 +108,7 @@ impl Lowerer {
             local_count: 0,
             default_exports: Vec::new(),
             overloads: Vec::new(),
+            this_param: false,
         }
     }
 
@@ -332,6 +367,11 @@ impl Lowerer {
                     items.push(Item::Function(f));
                 }
             }
+            o::Statement::ExpressionStatement(e) if proto_assignment(&e.expression).is_some() => {
+                if let Some(f) = self.proto_method(&e.expression) {
+                    items.push(Item::Function(f));
+                }
+            }
             // `export { a, b as c }`
             o::Statement::ExportNamedDeclaration(e) => {
                 let mut names = Vec::new();
@@ -540,6 +580,56 @@ impl Lowerer {
         }
     }
 
+    /// `X.prototype.m = function (this: T, ...) { ... };`: a method of the
+    /// built-in type `X` denotes (see `FnDecl::proto`).
+    fn proto_method(&mut self, e: &o::Expression<'_>) -> Option<FnDecl> {
+        let (class, method, f) = proto_assignment(e)?;
+        let this = f.this_param.as_ref()?;
+        let this_ty = this.type_annotation.as_ref()?;
+        let Some(body) = &f.body else { return None };
+        if f.generator || f.r#async {
+            self.not_implemented("`async` or generator prototype methods", f.span);
+            return None;
+        }
+        let type_params = self.type_params(f.type_parameters.as_deref())?;
+        let this_ty = self.type_expr(&this_ty.type_annotation)?;
+        let mut params = vec![Param {
+            name: self.ident("#this", this.span),
+            ty: Some(this_ty),
+            default: None,
+            optional: false,
+            rest: false,
+            pattern: None,
+            span: self.span(this.span),
+        }];
+        params.extend(self.params(&f.params)?);
+        let ret = match &f.return_type {
+            Some(t) => Some(self.type_expr(&t.type_annotation)?),
+            None => None,
+        };
+        let rest_unrollable = type_params.is_empty()
+            && params.last().is_some_and(|p| {
+                p.rest && p.pattern.is_none() && rest_unrollable(&p.name.name, body)
+            });
+        let body = self.body_with_this(body, true);
+        Some(FnDecl {
+            // Not a dotted name (that would be a namespace member).
+            name: self.ident(&format!("{class}#prototype#{method}"), e.span()),
+            type_params,
+            params,
+            ret,
+            overloads: Vec::new(),
+            body,
+            exported: false,
+            generator: false,
+            is_async: false,
+            rest_unrollable,
+            native: None,
+            proto: Some((class.to_string(), method.to_string())),
+            span: self.span(f.span),
+        })
+    }
+
     /// `declare module "native:m" { export function f(...): T; }`: the
     /// types of a native module's functions (see `FnDecl::native`).
     fn native_module(&mut self, m: &o::TSExternalModuleDeclaration<'_>, items: &mut Vec<Item>) {
@@ -601,6 +691,7 @@ impl Lowerer {
                 is_async: false,
                 rest_unrollable: false,
                 native: Some((module.to_string(), id.name.to_string())),
+                proto: None,
                 span,
             }));
         }
@@ -868,6 +959,7 @@ impl Lowerer {
             is_async: f.r#async,
             rest_unrollable,
             native: None,
+            proto: None,
             span: self.span(f.span),
         })
     }
@@ -1592,6 +1684,7 @@ impl Lowerer {
             is_async: a.r#async,
             rest_unrollable: false,
             native: None,
+            proto: None,
             span: self.span(a.span),
         })
     }
@@ -1625,6 +1718,7 @@ impl Lowerer {
             is_async: f.r#async,
             rest_unrollable: false,
             native: None,
+            proto: None,
             span: self.span(f.span),
         })
     }
@@ -2173,12 +2267,24 @@ impl Lowerer {
         })
     }
 
+    /// The body of a function with its own `this` (not an arrow function).
     fn function_body(&mut self, body: &o::FunctionBody<'_>) -> Block {
+        self.body_with_this(body, false)
+    }
+
+    /// The body of an arrow function (the `this` of the enclosing code).
+    fn arrow_body(&mut self, body: &o::FunctionBody<'_>) -> Block {
+        self.body_with_this(body, self.this_param)
+    }
+
+    fn body_with_this(&mut self, body: &o::FunctionBody<'_>, this_param: bool) -> Block {
         let mut stmts = Vec::new();
         let saved = self.local_ns.take();
+        let saved_this = std::mem::replace(&mut self.this_param, this_param);
         for s in &body.statements {
             self.stmt_into(s, &mut stmts);
         }
+        self.this_param = saved_this;
         self.local_ns = saved;
         Block {
             stmts,
@@ -3725,6 +3831,9 @@ impl Lowerer {
                     }
                 }
             }
+            o::Expression::ThisExpression(t) if self.this_param => {
+                ExprKind::Ident(self.ident("#this", t.span))
+            }
             o::Expression::ThisExpression(_) => ExprKind::This,
             o::Expression::Super(_) => ExprKind::Super,
             o::Expression::PrivateFieldExpression(m) => return self.private_member(m),
@@ -3744,9 +3853,7 @@ impl Lowerer {
                 }
                 let params = self.params(&a.params)?;
                 let body = match &a.body {
-                    o::ArrowFunctionBody::FunctionBody(b) => {
-                        LambdaBody::Block(self.function_body(b))
-                    }
+                    o::ArrowFunctionBody::FunctionBody(b) => LambdaBody::Block(self.arrow_body(b)),
                     other => LambdaBody::Expr(Box::new(self.expr(other.to_expression())?)),
                 };
                 ExprKind::Lambda(Box::new(Lambda {

@@ -20,7 +20,7 @@
 | 装饰器 | TSL1006 | 显式调用包装函数 |
 | `Proxy`、`Reflect`、`Object.defineProperty` | TSL1007 | getter/setter 或显式包装类 |
 | 隐式 `any`（参数、属性未标注类型） | TSL1008 | 写出类型 |
-| 运行时修改原型（`X.prototype.y = ...`、`Object.setPrototypeOf`、`__proto__`） | TSL1010 | 继承、组合，或函数类型的字段 |
+| 运行时修改原型（`X.prototype.y = ...`、`Object.setPrototypeOf`、`__proto__`；包括给 `String` / `Array` 等内建类型加方法——只有前导库能这样定义内建方法） | TSL1010 | 继承、组合，或函数类型的字段；扩展内建类型写成以该值为参数的普通函数 |
 | `with` | （语法错误） | — |
 
 ## 2. 尚未实现的特性 🚧

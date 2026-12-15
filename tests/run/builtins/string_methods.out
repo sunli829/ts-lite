@@ -1,0 +1,9 @@
+console.log: e 101 101 undefined d undefined
+console.log: 4 8 8 4 8
+console.log: true true true true false
+console.log: World Worl  llo,  lo, World 
+console.log: HELLO, WORLD hello, world a| a |  a|
+console.log: 005 5   ababab Hello, World!? -1
+console.log: Hello, World Hello, World [ 'Hello', 'World' ] HeLlo, World HeLLo, WorLd
+console.log: 255 ff 3.14 3 1.5 true false
+console.log: RangeError ok

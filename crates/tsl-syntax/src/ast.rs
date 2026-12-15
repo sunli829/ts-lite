@@ -176,6 +176,12 @@ pub struct FnDecl {
     /// primitive, with the types written here. The function is named
     /// `native:m#f`.
     pub native: Option<(String, String)>,
+    /// A method given to a built-in type by `X.prototype.m = function (this:
+    /// T, ...) { ... };` at the top level: `X` and `m`. Parameter 0 is the
+    /// receiver, named `#this` (`this` in the body reads it); calls
+    /// `x.m(...)` on a value of the type `X` denotes call this function,
+    /// named `X#prototype#m`.
+    pub proto: Option<(String, String)>,
     pub span: Span,
 }
 

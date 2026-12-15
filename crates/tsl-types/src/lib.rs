@@ -25,6 +25,7 @@ mod narrow;
 mod objthis;
 mod overload;
 mod prelude;
+mod proto;
 mod regexp;
 mod restspec;
 mod resumable;
@@ -408,6 +409,9 @@ struct Checker<'a> {
     /// (`FnDecl::native`): the qualified local name and the declaration's
     /// item, bound once the functions are declared.
     native_imports: Vec<(ast::Ident, usize)>,
+    /// Methods added to built-in prototypes (`FnDecl::proto`), by
+    /// constructor name and method name.
+    proto_methods: HashMap<(String, String), FuncId>,
     /// Functions checked while a guess was in use (with their return type
     /// before), to be checked again once it is replaced.
     guess_dependents: Vec<(FuncId, Option<Ty>)>,
@@ -661,6 +665,7 @@ impl<'a> Checker<'a> {
             rest_specs: HashMap::new(),
             rest_arity: HashMap::new(),
             native_imports: Vec::new(),
+            proto_methods: HashMap::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),
             adapters: HashMap::new(),
@@ -987,7 +992,11 @@ impl<'a> Checker<'a> {
                         type_params: f.type_params.clone(),
                         type_args: Vec::new(),
                     });
-                    self.declare_module_name(&f.name, Binding::Func(id));
+                    if f.proto.is_some() {
+                        self.declare_proto(f, id);
+                    } else {
+                        self.declare_module_name(&f.name, Binding::Func(id));
+                    }
                 }
                 ast::Item::Function(f) => {
                     let params = self.param_list_types(&f.params);
@@ -1023,7 +1032,11 @@ impl<'a> Checker<'a> {
                         type_params: Vec::new(),
                         type_args: Vec::new(),
                     });
-                    self.declare_module_name(&f.name, Binding::Func(id));
+                    if f.proto.is_some() {
+                        self.declare_proto(f, id);
+                    } else {
+                        self.declare_module_name(&f.name, Binding::Func(id));
+                    }
                 }
                 ast::Item::Class(_)
                 | ast::Item::Interface(_)
