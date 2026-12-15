@@ -1713,7 +1713,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 | 阶段 | 内容 | 状态 |
 |------|------|------|
-| D0 | 提交 `conformance-gaps` 上已完成的组合子迁移与通用能力（泛型类的 `instanceof`、类的联合分派、`never` 值与 `never[]`、`Awaited`），删除 `promise_tuple` | 计划中 |
+| D0 | `Promise.all` / `race` / `any` / `allSettled` 按 tsc 签名写在前导库（`T extends readonly unknown[] \| []`；`allSettled` 暂为联合元素的数组），`Awaited<T>` 写在前导库；删除 `promise_tuple` 与 `__promise_outcome`。通用能力：泛型类的 `instanceof` 对操作数类型中出现的每个实例化各测一次（无则为 `never`）；类的联合上读成员、调方法按类分派；同态映射类型作用于数组（`T = U[]` 得 `F<U>[]`）；类型注解 `never[]`、`never` 操作数与 `never` 位置（不可达代码，如空元组的实例） | 已完成 |
 | D1 | 删除 `any` 与动态层；拆分 `unknown`；迁移前导库、扩展与测试中的 `any` | 计划中 |
 | D2 | `as` 零指令；字段收窄的保底检查与省略 | 计划中 |
 | D3 | 值层面的映射表达式（含 `as` 子句与字面量计算） | 计划中 |
