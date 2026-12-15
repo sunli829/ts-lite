@@ -339,7 +339,7 @@ impl<'a> Inspector<'a> {
                     } else if let Some(class) = self.class_of(t) {
                         let name = display_name(&class.name);
                         if self.is_error(class) {
-                            return self.error_text(raw, class);
+                            return self.error_text(raw, class, recurse);
                         }
                         // The prelude's classes for the `bigint` and
                         // `symbol` primitives: `5n`, `Symbol(k)`.
@@ -808,8 +808,29 @@ impl<'a> Inspector<'a> {
         }
     }
 
-    /// An error: its stack (or `Name: message` before it is thrown).
-    unsafe fn error_text(&self, raw: Raw, class: &tsl_bytecode::Class) -> String {
+    /// An error: its stack (or `Name: message` before it is thrown), then
+    /// its `cause` when it has one (`{ [cause]: ... }`, as node prints it).
+    unsafe fn error_text(
+        &mut self,
+        raw: Raw,
+        class: &tsl_bytecode::Class,
+        recurse: usize,
+    ) -> String {
+        // SAFETY: `raw` is a live instance of `class`.
+        unsafe {
+            let text = self.error_head(raw, class);
+            let cause = match self.field_named(raw, class, "cause") {
+                Some(Val::Ref(c)) if self.heap.kind_of(c) == ValueKind::Undefined => None,
+                other => other,
+            };
+            let Some(cause) = cause else { return text };
+            let inner = self.value(cause, recurse + 1).replace('\n', "\n  ");
+            format!("{text} {{\n  [cause]: {inner}\n}}")
+        }
+    }
+
+    /// The stack of an error, or `Name: message` before it is thrown.
+    unsafe fn error_head(&self, raw: Raw, class: &tsl_bytecode::Class) -> String {
         // SAFETY: `raw` is a live instance of `class`.
         unsafe {
             let text = |name: &str| match self.field_named(raw, class, name) {

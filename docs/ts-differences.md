@@ -150,6 +150,7 @@
 | 拒绝异步宿主函数 | — | TS 收到 `Error`，`message` 为宿主错误的消息 |
 | 顶层 `await`（C7b 起） | 只在 ES 模块中允许；被拒绝时进程以未处理的拒绝结束 | 任何文件的顶层都允许（`tsl` 的文件都按模块处理）；之后的顶层代码在微任务中继续，被拒绝时错误从微任务中抛出，程序以 `uncaught` 错误结束 |
 | `Promise` 的方法 | 只有 `then` / `catch` / `finally` 与静态方法 | 另有 `fulfill` / `fail`（直接兑现、拒绝）、`onSettled`、`isSettled`、`unwrap` |
+| `Promise.withResolvers<T>()`（ES2024） | `reject(reason?: any)` | `reject` 只收 `Error`（与执行器的 `reject` 相同），`resolve` 只收 `T`（不收 `PromiseLike<T>`） |
 
 ### 3.4d bigint 与 symbol
 
@@ -219,6 +220,7 @@
 |------|-----------|----------------|
 | 运行时错误 | 各引擎自己的错误类型与消息 | `RangeError` / `TypeError`，消息文本由 ts-lite 定义（如 `integer division by zero`） |
 | `error.stack` 的格式 | 各引擎不同 | `"Name: message"` 后接每行 `    at 函数名 (文件名:行号)`（文件名不含目录、没有列号；模块顶层显示为 `<module>`） |
+| `new Error(msg, { cause })`（ES2022） | 只有传了 `cause` 才有该属性 | `cause` 字段总在，未传时为 `undefined`；`console.log` 打印为 `Error: msg {` / `  [cause]: …` / `}`（同 node，未抛出的错误没有调用栈） |
 | 调用栈溢出 | `RangeError: Maximum call stack size exceeded` | `RangeError: maximum call stack size exceeded`。解释执行时上限 100 000 层；JIT 编译的函数按线程剩余的机器栈（留出 128 KiB；`tsl` 命令的线程栈为 256 MiB，嵌入时取决于宿主线程）、存放引用变量的影子栈和记录帧的帧栈（各 65 536 个槽位）判断，原生代码与解释执行的函数交替递归时最多嵌套 10 000 次重入，所以同一个程序的最大递归深度在两种模式下不同。溢出时 `stack` 只保留最内层 64 个原生帧 |
 | 模块顶层在声明前使用 `let` 变量 | 运行时 `ReferenceError`（TDZ） | 编译错误 |
 
@@ -267,6 +269,8 @@
 - 剩余参数推断为元组时，实参 `[]` 推断为 `never[]`（同 tsc）。
 
 - `Iterable<T>`：前导库接口 `{ [Symbol.iterator](): Generator<T> }`（TS 返回 `Iterator<T>`）；数组、字符串、元组、`Map` / `Set`、生成器与带 `[Symbol.iterator]` 的类都满足它（作泛型约束、`extends` 与 `infer`）。只能作泛型约束（`<I extends Iterable<T>>`，按实际类型单态化），不能作普通参数类型（数组、字符串不是接口值）。条件类型中数组按元素判断（`number[] extends readonly unknown[]` 为真）。
+- `ReadonlyArray<T>` 是 `readonly T[]` 的别名（TS 中是接口）。`ReadonlyMap<K, V>` / `ReadonlySet<T>` 是前导库接口，`Map` / `Set` 按结构满足；迭代方法返回 `Generator`（TS 为 `MapIterator` 等），`forEach` 回调的第三个参数是 `Map` / `Set`（TS 为 `ReadonlyMap` / `ReadonlySet`：接口方法须与类的方法签名一致）。接口值可以 `for...of`、展开与 `Array.from`（经 `[Symbol.iterator]()` 或 `next()`）。`Set` 补上 `entries()`。
+- `Iterator<T, TReturn, TNext>` / `IterableIterator` / `AsyncIterator` / `AsyncIterableIterator` / `AsyncIterable<T>` 是前导库接口；`TReturn` / `TNext` 的缺省值与 `Generator` 相同（`void` / `undefined`，TS 为 `any`），`[Symbol.iterator]()` / `[Symbol.asyncIterator]()` 返回 `Generator` / `AsyncGenerator`（TS 为 `Iterator` 等）。`AsyncIterable<T>` 与 `Iterable<T>` 一样按迭代协议匹配（作约束、`extends` 与 `infer`）。数组的 `keys()` / `values()` / `entries()` 返回 `Generator`（TS 为 `ArrayIterator`）。类方法的参数可以比所实现接口的方法少（与 TS 相同，如 `next(): IteratorResult<T>` 实现 `Iterator<T>`）。
 - `Array.from` / `of` / `isArray` 写在前导库中：`from(src, f?)` 接受任意可迭代值或类数组 `{ length: n }`（后者传给 `f` 的值为 `undefined`）；结果的元素类型由 `f` 或源的元素类型决定（类数组且无 `f` 时为 `undefined[]`，TS 为 `unknown[]`）。
 
 ### 4.4 TS 中没有的扩展 ➕

@@ -460,6 +460,28 @@ class Promise<T> {
     p.fail(reason);
     return p;
   }
+  /**
+   * Creates a pending promise together with the functions that settle it,
+   * for settling it from outside an executor (ES2024).
+   *
+   * @typeParam T - Type of the fulfilled value.
+   * @returns The promise and its `resolve` / `reject` functions.
+   *
+   * @example
+   * ```ts
+   * const { promise, resolve } = Promise.withResolvers<number>();
+   * setTimeout(() => resolve(42), 10);
+   * console.log(await promise); // 42
+   * ```
+   */
+  static withResolvers<T>(): PromiseWithResolvers<T> {
+    const p = new Promise<T>();
+    return {
+      promise: p,
+      resolve: (value: T): void => p.fulfill(value),
+      reject: (reason: Error): void => p.fail(reason),
+    };
+  }
   /** Fulfills with `null` when this promise fulfills; rejects like it (tuple combinators). */
   __settled(): Promise<null> {
     const p = new Promise<null>();
@@ -756,3 +778,18 @@ type Awaited<T> = T extends null | undefined
   : T extends Promise<infer U>
     ? Awaited<U>
     : T;
+
+/**
+ * A promise with the functions that settle it, from
+ * {@link Promise.withResolvers}.
+ *
+ * @template T - Type of the fulfilled value.
+ */
+interface PromiseWithResolvers<T> {
+  /** The pending promise. */
+  promise: Promise<T>;
+  /** Fulfills `promise` with `value` (no effect once settled). */
+  resolve: (value: T) => void;
+  /** Rejects `promise` with `reason` (no effect once settled). */
+  reject: (reason: Error) => void;
+}
