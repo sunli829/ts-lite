@@ -19,7 +19,7 @@ use crate::{
     array_index_error, call_host_fn, collect, field, fill_stack, has_stack, instance_of, itable,
     make_error, native_stack_limit, no_itable, outer_names, run, set_field, union_to_str,
     union_truthy, value_eq, HostCx, HostData, HostFn, Outer, State, Unwind, MAX_REENTRIES,
-    RED_ZONE, STACK_SEGMENT,
+    RED_ZONE, RUN_FRAME, STACK_SEGMENT,
 };
 
 /// The interpreter state reachable from native code.
@@ -399,7 +399,7 @@ unsafe extern "C" fn intrinsic(ctx: *mut VmCtx, op: u32, args: *const u64, n: u3
         };
         match result {
             // Only a reference result is a root at the safepoint.
-            Ok(v) if op.returns_ref() => safepoint(ctx, v),
+            Ok(v) if crate::json::returns_ref(op, e.prog, args) => safepoint(ctx, v),
             Ok(v) => {
                 safepoint(ctx, 0);
                 v
@@ -591,7 +591,7 @@ pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u6
         // Each nested run uses the machine stack; continue on a new stack
         // segment when little is left, and let native code called from the
         // run use the segment it runs on.
-        let result = stacker::maybe_grow(RED_ZONE * 2, STACK_SEGMENT, || {
+        let result = stacker::maybe_grow(RED_ZONE * 2 + RUN_FRAME, STACK_SEGMENT, || {
             let c = &mut *ctx;
             let saved_limit = c.stack_limit;
             c.stack_limit = native_stack_limit();
@@ -842,23 +842,6 @@ unsafe extern "C" fn checked_cast(ctx: *mut VmCtx, v: u64, t: u32) -> u64 {
             Ok(r) => {
                 let is_ref = !matches!(target, tsl_mir::CastTarget::Prim(_));
                 safepoint(ctx, if is_ref { r } else { 0 });
-                r
-            }
-            Err(err) => {
-                raise(ctx, err);
-                0
-            }
-        }
-    }
-}
-
-unsafe extern "C" fn json_parse(ctx: *mut VmCtx, s: u64, t: u32) -> u64 {
-    unsafe {
-        let e = env(ctx);
-        let ty = &e.prog.json_types[t as usize];
-        match crate::json::parse_into(e.heap, e.prog, e.first_class, s, ty) {
-            Ok(r) => {
-                safepoint(ctx, if ty.is_ref() { r } else { 0 });
                 r
             }
             Err(err) => {
@@ -1242,7 +1225,6 @@ pub fn helper_table() -> HelperTable {
                 Helper::Throw => throw as *const u8,
                 Helper::Tick => tick as *const u8,
                 Helper::CheckedCast => checked_cast as *const u8,
-                Helper::JsonParse => json_parse as *const u8,
                 Helper::DynGet => dyn_get as *const u8,
                 Helper::DynCall => dyn_call_h as *const u8,
                 Helper::DictNew => dict_new as *const u8,

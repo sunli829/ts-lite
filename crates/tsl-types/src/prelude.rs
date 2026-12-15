@@ -36,12 +36,9 @@ impl PreludeClass {
     }
 }
 
-/// Compiler intrinsics invoked from prelude code: `__jsonParse` (code
-/// generated for the target type; to be replaced by type reflection, design
-/// doc 11.12).
+/// Compiler intrinsics invoked from prelude code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntrinsicFn {
-    JsonParse,
     /// `__sameType<U>(x)`: `x` itself when its type is `U` in this
     /// instance of a generic body; otherwise the branch is unreachable by
     /// construction and throws (decided at compile time, no run-time check).
@@ -58,7 +55,6 @@ pub(crate) enum IntrinsicFn {
 impl IntrinsicFn {
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         match name {
-            "__jsonParse" => Some(Self::JsonParse),
             "__sameType" => Some(Self::SameType),
             "__isArray" => Some(Self::IsArray),
             "__isIterable" => Some(Self::IsIterable),
@@ -67,7 +63,7 @@ impl IntrinsicFn {
     }
 
     pub(crate) fn accepts_type_args(self) -> bool {
-        matches!(self, Self::JsonParse | Self::SameType)
+        matches!(self, Self::SameType)
     }
 }
 
@@ -117,6 +113,21 @@ impl Checker<'_> {
         let value = match prim {
             Some(hir::Prim::Intrinsic(op)) => mk(ExprKind::Intrinsic { op, args }, ret, span),
             Some(hir::Prim::Math(op)) => mk(ExprKind::Math { op, args }, ret, span),
+            Some(hir::Prim::TypeOf) => match self.funcs[id.0 as usize].type_args.as_slice() {
+                [(_, t)] => {
+                    let t = *t;
+                    let desc = self.type_desc(t);
+                    mk(ExprKind::Const(hir::Const::I32(desc as i32)), Ty::I32, span)
+                }
+                _ => {
+                    self.error(
+                        codes::ARG_COUNT,
+                        format!("`{name}` takes 1 type argument"),
+                        f.name.span,
+                    );
+                    error_expr(span)
+                }
+            },
             None => {
                 self.error(
                     codes::NO_EXPORT,
@@ -397,8 +408,8 @@ impl Checker<'_> {
         )
     }
 
-    /// Centralized dispatch for atomic compiler intrinsics (`__jsonParse`,
-    /// `__toExecArray`, etc.).
+    /// Centralized dispatch for atomic compiler intrinsics (`__sameType`,
+    /// `__isArray`, `__isIterable`).
     pub(crate) fn dispatch_intrinsic_fn(
         &mut self,
         ctx: &mut FnCtx,
@@ -408,7 +419,6 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         match which {
-            IntrinsicFn::JsonParse => self.json_parse(ctx, type_args, args, span),
             IntrinsicFn::SameType => self.same_type(ctx, type_args, args, span),
             IntrinsicFn::IsArray | IntrinsicFn::IsIterable => {
                 let [arg] = args else {

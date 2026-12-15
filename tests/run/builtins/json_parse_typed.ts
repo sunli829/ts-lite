@@ -22,3 +22,13 @@ let src = '{"v": 1, "kids": [{"v": 2, "kids": []}, {"v": 3, "kids": [{"v": 4, "k
 let total = 0;
 for (let i = 0; i < 50; i++) total += sum(JSON.parse<Tree>(src));
 console.log(total);
+
+// Types that values cannot be parsed into: a `TypeError` when called.
+interface WithMethod { f(): void }
+interface HasFn { cb: () => void }
+try { JSON.parse<WithMethod>("{}"); } catch (e) { if (e instanceof Error) console.log(e.name + ": " + e.message); }
+try { JSON.parse<string | number>("1"); } catch (e) { if (e instanceof Error) console.log(e.name + ": " + e.message); }
+try { JSON.parse<Record<string, number>>("{}"); } catch (e) { if (e instanceof Error) console.log(e.name + ": " + e.message); }
+try { JSON.parse<HasFn[]>("[]"); } catch (e) { if (e instanceof Error) console.log(e.name + ": " + e.message); }
+// Primitives straight from the parser.
+console.log(JSON.parse<number>("2.5") * 2, JSON.parse<i32>("7") + 1, JSON.parse<boolean>("false"));

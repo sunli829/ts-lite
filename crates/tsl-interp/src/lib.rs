@@ -434,6 +434,12 @@ const NATIVE_STACK_BUDGET: usize = 512 << 10;
 /// below the lowest point native code may reach.
 pub(crate) const RED_ZONE: usize = 128 << 10;
 
+/// Stack a nested interpreter run may use itself before the native code it
+/// calls checks the limit (the frame of `run` is large in unoptimized
+/// builds; without this, native code entered from a run that started with
+/// little stack left found itself below the limit at once).
+pub(crate) const RUN_FRAME: usize = 256 << 10;
+
 /// Size of the stack segments allocated when native code calls the
 /// interpreter with little stack left.
 pub(crate) const STACK_SEGMENT: usize = 4 << 20;
@@ -1797,25 +1803,6 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         }
                     };
                     set_bool!(d, ok);
-                }
-                ExtOp::JsonParse { d, s, t } => {
-                    // SAFETY: `s` holds a live string.
-                    let r = unsafe {
-                        json::parse_into(
-                            heap,
-                            prog,
-                            first_class,
-                            r!(s),
-                            &prog.json_types[t as usize],
-                        )
-                    };
-                    match r {
-                        Ok(v) => {
-                            set!(d, v);
-                            safepoint!();
-                        }
-                        Err(e) => fail!(e),
-                    }
                 }
                 ExtOp::CheckedCast { d, s, t } => {
                     // SAFETY: `any` registers hold 0 or live objects.

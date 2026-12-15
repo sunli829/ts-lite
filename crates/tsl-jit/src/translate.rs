@@ -1764,13 +1764,6 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let r = c.b.ins().icmp_imm_s(cc, r, 0);
             c.set(*dst, r);
         }
-        Inst::JsonParse { dst, src, ty } => {
-            let v = c.get(*src);
-            let k = c.i32c(*ty as i64);
-            let r = c.rt1(Helper::JsonParse, &[ctx, v, k]);
-            c.check_pending();
-            c.set_raw(*dst, r);
-        }
         Inst::CheckedCast { dst, src, target } => {
             let v = c.get(*src);
             let join = c.b.create_block();

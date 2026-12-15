@@ -52,7 +52,6 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         | E::BoxValue(x)
         | E::UnboxValue(x)
         | E::CheckedCast(x)
-        | E::JsonParse { text: x, .. }
         | E::DictKeys(x)
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
@@ -136,7 +135,6 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         | E::BoxValue(x)
         | E::UnboxValue(x)
         | E::CheckedCast(x)
-        | E::JsonParse { text: x, .. }
         | E::DictKeys(x)
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)

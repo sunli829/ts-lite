@@ -932,8 +932,7 @@ fn replace_var_in_inst(inst: &mut Inst, from: Var, to: Var) {
         | Inst::TypeTest { src, .. }
         | Inst::TypeOf { src, .. }
         | Inst::CheckNonNull { src }
-        | Inst::CheckedCast { src, .. }
-        | Inst::JsonParse { src, .. } => rep(src),
+        | Inst::CheckedCast { src, .. } => rep(src),
         Inst::Math { a, b, .. } => {
             rep(a);
             rep(b);
@@ -1050,7 +1049,7 @@ mod tests {
             init: FuncId(0),
             hosts: vec![],
             casts: vec![],
-            json_types: vec![],
+            types: vec![],
             n_ics: 0,
             key_lists: vec![],
             source_files: vec![],

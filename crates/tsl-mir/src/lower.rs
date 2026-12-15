@@ -240,7 +240,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             .map(|g| mty(g.ty).unwrap_or(MTy::I32))
             .collect(),
         casts: std::mem::take(&mut strings.casts),
-        json_types: std::mem::take(&mut strings.json_types),
+        types: prog.types.iter().map(type_desc).collect(),
         n_ics: strings.n_ics,
         key_lists: std::mem::take(&mut strings.key_lists),
         source_files,
@@ -269,36 +269,37 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
     }
 }
 
-/// The checked conversion from `any` to `t`, if supported.
-fn json_type(t: &hir::JsonType) -> JsonType {
+/// The runtime form of a type description.
+fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
     match t {
-        hir::JsonType::Any => JsonType::Any,
-        hir::JsonType::Value(t) if t.repr() == Ty::Str => JsonType::Str,
-        hir::JsonType::Value(t) => JsonType::Prim(prim_kind(*t)),
-        hir::JsonType::OrNullish {
+        hir::TypeDesc::Unknown => TypeDesc::Unknown,
+        hir::TypeDesc::Value(t) if t.repr() == Ty::Str => TypeDesc::Str,
+        hir::TypeDesc::Value(t) => TypeDesc::Prim(prim_kind(*t)),
+        &hir::TypeDesc::OrNullish {
             inner,
             null,
             undefined,
-        } => JsonType::OrNullish {
-            inner: Box::new(json_type(inner)),
-            null: *null,
-            undefined: *undefined,
+        } => TypeDesc::OrNullish {
+            inner,
+            null,
+            undefined,
         },
-        hir::JsonType::Array { elem, elem_ty } => JsonType::Array {
-            elem: Box::new(json_type(elem)),
-            kind: elem_kind(*elem_ty),
+        &hir::TypeDesc::Array { elem, elem_ty } => TypeDesc::Array {
+            elem,
+            kind: elem_kind(elem_ty),
         },
-        hir::JsonType::Object { class, fields } => JsonType::Object {
+        hir::TypeDesc::Object { class, fields } => TypeDesc::Object {
             class: class.0,
-            fields: fields
-                .iter()
-                .map(|(n, t)| (n.clone(), json_type(t)))
-                .collect(),
+            fields: fields.clone(),
         },
-        hir::JsonType::Enclosing(n) => JsonType::Enclosing(*n),
+        hir::TypeDesc::Other { name, why } => TypeDesc::Other {
+            name: name.clone(),
+            why: why.clone(),
+        },
     }
 }
 
+/// The checked conversion from `any` to `t`, if supported.
 fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
     let t = t.widened();
     Some(match t {
@@ -362,8 +363,6 @@ struct Strings {
     index: HashMap<String, u32>,
     /// Targets of checked casts (shared by all functions too).
     casts: Vec<CastTarget>,
-    /// Types of `JSON.parse<T>`.
-    json_types: Vec<JsonType>,
     /// Inline cache sites allocated so far.
     n_ics: u32,
     /// Property names of dynamic object literals.
@@ -1223,6 +1222,11 @@ impl<'a> FnBuilder<'a> {
                         op,
                         args: args.clone(),
                     },
+                    // Only bound through declared generic functions, whose
+                    // bodies the checker replaces with the constant.
+                    hir::Prim::TypeOf => {
+                        unreachable!("type reflection outside a declared function")
+                    }
                 };
                 let prim = hir::Expr {
                     kind,
@@ -1382,14 +1386,6 @@ impl<'a> FnBuilder<'a> {
                     kind: prim_kind(inner.ty),
                     src,
                 });
-                Some(dst)
-            }
-            ExprKind::JsonParse { text, into } => {
-                let src = self.expr(text).expect("string");
-                self.strings.json_types.push(json_type(into));
-                let ty = self.strings.json_types.len() as u32 - 1;
-                let dst = self.new_var(mty(e.ty).expect("parsed value"));
-                self.emit(Inst::JsonParse { dst, src, ty });
                 Some(dst)
             }
             ExprKind::CheckedCast(inner) => {
@@ -2001,7 +1997,7 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::NewCell(_) => false,
         ExprKind::CellLet { .. } => true,
         ExprKind::Closure { captures, .. } => captures.iter().any(has_side_effects),
-        ExprKind::CheckedCast(_) | ExprKind::JsonParse { .. } => true,
+        ExprKind::CheckedCast(_) => true,
         ExprKind::DictNew(_)
         | ExprKind::DictGet { .. }
         | ExprKind::DictSet { .. }

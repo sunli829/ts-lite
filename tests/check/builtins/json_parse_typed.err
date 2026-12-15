@@ -1,29 +1,5 @@
-error[TSL0900]: `JSON.parse<M>` is not supported: `M` has method `f`
- --> json_parse_typed.ts:2:11
-  |
-2 | const a = JSON.parse<M>("{}");
-  |           ^^^^^^^^^^^^^^^^^^^
-  |
-  = note: in `JSON.parse<M>` (the standard library)
-
-error[TSL0900]: `JSON.parse<number | string>` is not supported: only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) can be parsed into
- --> json_parse_typed.ts:3:11
-  |
-3 | const c = JSON.parse<string | number>("1");
-  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  |
-  = note: in `JSON.parse<number | string>` (the standard library)
-
-error[TSL0900]: `JSON.parse<Record<string, number>>` is not supported: only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) can be parsed into
- --> json_parse_typed.ts:4:11
-  |
-4 | const d = JSON.parse<Record<string, number>>("{}");
-  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  |
-  = note: in `JSON.parse<Record<string, number>>` (the standard library)
-
 error[TSL2006]: `parse` takes 1 type argument but 2 were given
- --> json_parse_typed.ts:5:11
+ --> json_parse_typed.ts:1:11
   |
-5 | const e = JSON.parse<number, string>("1");
+1 | const e = JSON.parse<number, string>("1");
   |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

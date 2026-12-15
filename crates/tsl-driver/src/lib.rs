@@ -587,6 +587,25 @@ pub fn builtin_hosts() -> Vec<HostSig> {
             Ty::Str,
             I::JsonStringify,
         ),
+        prim(
+            "native:json",
+            "parse",
+            vec![Ty::Str, Ty::I32],
+            Ty::Unknown,
+            I::JsonParse,
+        ),
+        // Type reflection: `typeOf<T>()` is the index of the description
+        // of `T` in the program's type table (`hir::Prim::TypeOf`).
+        HostSig {
+            prim: Some(tsl_hir::Prim::TypeOf),
+            ..prim(
+                "native:reflect",
+                "typeOf",
+                Vec::new(),
+                Ty::I32,
+                I::JsonParse,
+            )
+        },
         prim("native:date", "now", Vec::new(), Ty::F64, I::DateNow),
         prim(
             "native:regexp",
@@ -761,7 +780,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
 /// The number of built-in host functions bound to intrinsic primitives at
 /// the end of [`builtin_hosts`] after the `native:math` ones (the VM never
 /// calls them: every call compiles to the primitive).
-pub const INTRINSIC_PRIM_HOSTS: usize = 69;
+pub const INTRINSIC_PRIM_HOSTS: usize = 71;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).

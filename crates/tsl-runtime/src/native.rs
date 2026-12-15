@@ -364,8 +364,6 @@ helpers! {
     Tick = "tsl_tick"(Ptr) -> Void;
     /// `(ctx, any value, cast index) -> raw`; fails with a `TypeError`.
     CheckedCast = "tsl_checked_cast"(Ptr, Ptr, I32) -> Ptr;
-    /// `(ctx, string, json type index) -> raw`; `JSON.parse<T>`.
-    JsonParse = "tsl_json_parse"(Ptr, Ptr, I32) -> Ptr;
     /// `(ctx, any value, name string index, cache) -> any`; fails on
     /// `null`.
     DynGet = "tsl_dyn_get"(Ptr, Ptr, I32, I32) -> Ptr;

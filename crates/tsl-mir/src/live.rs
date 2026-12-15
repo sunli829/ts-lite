@@ -89,7 +89,6 @@ impl Inst {
             | TypeOf { dst, .. }
             | ValueEq { dst, .. }
             | CheckedCast { dst, .. }
-            | JsonParse { dst, .. }
             | DynGet { dst, .. }
             | DictNew { dst, .. }
             | DictGet { dst, .. }
@@ -153,7 +152,6 @@ impl Inst {
             | TypeOf { dst, .. }
             | ValueEq { dst, .. }
             | CheckedCast { dst, .. }
-            | JsonParse { dst, .. }
             | DynGet { dst, .. }
             | DictNew { dst, .. }
             | DictGet { dst, .. }
@@ -200,8 +198,7 @@ impl Inst {
             | TypeTest { src, .. }
             | TypeOf { src, .. }
             | CheckNonNull { src }
-            | CheckedCast { src, .. }
-            | JsonParse { src, .. } => f(*src),
+            | CheckedCast { src, .. } => f(*src),
             Binary { lhs, rhs, .. } | Compare { lhs, rhs, .. } | ValueEq { lhs, rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
@@ -303,8 +300,7 @@ impl Inst {
             | TypeTest { src, .. }
             | TypeOf { src, .. }
             | CheckNonNull { src }
-            | CheckedCast { src, .. }
-            | JsonParse { src, .. } => f(src),
+            | CheckedCast { src, .. } => f(src),
             Binary { lhs, rhs, .. } | Compare { lhs, rhs, .. } | ValueEq { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);

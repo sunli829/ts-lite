@@ -51,29 +51,32 @@ pub struct ITable {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassId(pub u32);
 
-/// The type `JSON.parse<T>` parses into.
+/// A static type described for the runtime library ([`Program::types`]):
+/// the result of the type-reflection primitive ([`Prim::TypeOf`]), read by
+/// functions such as `JSON.parse<T>`. Children are indices into
+/// [`Program::types`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum JsonType {
-    /// Any JSON value, as `any`.
-    Any,
+pub enum TypeDesc {
+    /// `unknown`.
+    Unknown,
     /// A number type, `boolean` or `string`.
     Value(Ty),
     /// `inner`, or `null` / `undefined` where allowed (a union value).
     OrNullish {
-        inner: Box<JsonType>,
+        inner: u32,
         null: bool,
         undefined: bool,
     },
     /// An array with elements of type `elem_ty`.
-    Array { elem: Box<JsonType>, elem_ty: Ty },
-    /// An object of the (anonymous) class `class`, with these properties.
+    Array { elem: u32, elem_ty: Ty },
+    /// An object type or interface without methods: objects of the
+    /// (anonymous) class `class`, with these properties.
     Object {
         class: ClassId,
-        fields: Vec<(String, JsonType)>,
+        fields: Vec<(String, u32)>,
     },
-    /// The `n`th enclosing `Object` (0: the innermost), for recursive
-    /// types.
-    Enclosing(u32),
+    /// Another type (not described yet): its name, and why.
+    Other { name: String, why: String },
 }
 
 /// A class. Fields and virtual-method slots of the parent come first, so
@@ -126,6 +129,10 @@ pub enum Prim {
     Math(MathOp),
     /// [`ExprKind::Intrinsic`].
     Intrinsic(Intrinsic),
+    /// Type reflection: a declared generic function `f<T>(): i32` whose
+    /// result is the index of the description of `T` in
+    /// [`Program::types`] (a constant of each instance).
+    TypeOf,
 }
 
 /// What a host entry is.
@@ -163,6 +170,8 @@ pub struct Program {
     pub exports: Vec<Export>,
     pub hosts: Vec<HostSig>,
     pub errors: Option<ErrorClasses>,
+    /// Static types described for the runtime library (see [`TypeDesc`]).
+    pub types: Vec<TypeDesc>,
 }
 
 impl Program {
@@ -627,9 +636,12 @@ pub enum Intrinsic {
     HashStr,
     HashRef,
     HashValue,
-    /// `JSON.stringify(value: any, indent: any)`, `JSON.parse(text)` (an
-    /// `any`) and `Object.keys` of an `any` value (S5).
+    /// `JSON.stringify(value, indent, allowlist)` (`native:json`).
     JsonStringify,
+    /// `parse<T>(text, type)` (`native:json`): `text` parsed straight
+    /// into a value of type `Program::types[type]`, checked as it is
+    /// parsed; fails with a `SyntaxError` or `TypeError`. The result is a
+    /// reference unless the type is a primitive.
     JsonParse,
     AnyKeys,
     /// `"prop" in obj` on union / `any` values (returns boolean 0/1).
@@ -688,6 +700,7 @@ pub enum Intrinsic {
 impl Intrinsic {
     /// Whether the result is a reference (a string or an array; `null`
     /// for `at` out of range), which the caller must keep as a GC root.
+    /// `JsonParse` depends on its type argument (see `TypeDesc::is_ref`).
     pub fn returns_ref(self) -> bool {
         use Intrinsic::*;
         matches!(
@@ -712,7 +725,6 @@ impl Intrinsic {
                 | NumToString
                 | NumToFixed
                 | JsonStringify
-                | JsonParse
                 | AnyKeys
                 | Inspect
                 | RegexExec
@@ -990,13 +1002,6 @@ pub enum ExprKind {
     /// time (numbers convert between numeric types); fails with a
     /// `TypeError`.
     CheckedCast(Box<Expr>),
-    /// `JSON.parse<T>(text)`: the text parsed straight into a value of the
-    /// expression's type, checked as it is parsed; fails with a
-    /// `SyntaxError` or `TypeError`.
-    JsonParse {
-        text: Box<Expr>,
-        into: JsonType,
-    },
     /// A dictionary with these entries (values of the value type).
     DictNew(Vec<(String, Expr)>),
     /// `dict[key]`: the value, or `null` when there is no such key (the

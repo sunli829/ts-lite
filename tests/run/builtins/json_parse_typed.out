@@ -11,3 +11,8 @@ console.log: SyntaxError: Unexpected end of JSON input
 console.log: TypeError: JSON.parse: expected an object, got an array at $
 console.log: 1
 console.log: 750
+console.log: TypeError: JSON.parse: cannot parse into `WithMethod`: `WithMethod` has method `f`
+console.log: TypeError: JSON.parse: cannot parse into `number | string`: only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) are described
+console.log: TypeError: JSON.parse: cannot parse into `Record<string, number>`: only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) are described
+console.log: TypeError: JSON.parse: cannot parse into `() => void`: only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) are described
+console.log: 5 8 false

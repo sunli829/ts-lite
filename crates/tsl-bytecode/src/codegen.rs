@@ -77,7 +77,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         globals: prog.globals.clone(),
         init: prog.init.0,
         casts: prog.casts.clone(),
-        json_types: prog.json_types.clone(),
+        types: prog.types.clone(),
         key_lists: prog
             .key_lists
             .iter()
@@ -648,14 +648,6 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         d: reg(*dst),
                         s: reg(*src),
                         t: *target,
-                    },
-                )),
-                Inst::JsonParse { dst, src, ty } => code.push(push_ext(
-                    &mut ext,
-                    ExtOp::JsonParse {
-                        d: reg(*dst),
-                        s: reg(*src),
-                        t: *ty,
                     },
                 )),
                 Inst::DynGet {

@@ -973,7 +973,7 @@ mod tests {
             init: FuncId(0),
             hosts: Vec::new(),
             casts: Vec::new(),
-            json_types: Vec::new(),
+            types: Vec::new(),
             n_ics: 0,
             key_lists: Vec::new(),
             source_files: Vec::new(),

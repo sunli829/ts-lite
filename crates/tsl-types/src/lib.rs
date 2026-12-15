@@ -386,6 +386,10 @@ struct Checker<'a> {
     used_ifaces: Vec<Ty>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
+    /// Static types described for the runtime library
+    /// (`hir::Program::types`), and their indices by type.
+    types: Vec<hir::TypeDesc>,
+    type_descs: HashMap<Ty, u32>,
     /// Interned constructor type interfaces (`[abstract] new (...) => R`).
     ctor_ifaces: HashMap<(Vec<Ty>, Ty, bool, bool), Ty>,
     /// `typeof C` structural interfaces, by class index.
@@ -679,6 +683,8 @@ impl<'a> Checker<'a> {
             resolving_aliases: Vec::new(),
             used_ifaces: Vec::new(),
             shape_classes: HashMap::new(),
+            types: Vec::new(),
+            type_descs: HashMap::new(),
             ctor_ifaces: HashMap::new(),
             class_typeofs: HashMap::new(),
             class_values: HashMap::new(),
@@ -4550,6 +4556,7 @@ impl<'a> Checker<'a> {
             init,
             exports,
             errors: self.error_classes(),
+            types: std::mem::take(&mut self.types),
             hosts: self.hosts,
         }
     }

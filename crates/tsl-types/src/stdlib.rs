@@ -314,122 +314,86 @@ impl Checker<'_> {
         ok
     }
 
-    /// `__jsonParse<T>(text)` (the prelude's `JSON.parse<T>`): parses
-    /// straight into `T`.
-    pub(crate) fn json_parse(
-        &mut self,
-        ctx: &mut FnCtx,
-        type_args: &[ast::TypeExpr],
-        args: &[ast::Expr],
-        span: Span,
-    ) -> hir::Expr {
-        let Some(args) = self.builtin_args(ctx, "JSON.parse", &[Ty::Str], 1, args, span) else {
-            return error_expr(span);
-        };
-        let [t] = type_args else {
-            self.error(
-                codes::ARG_COUNT,
-                "`__jsonParse` takes 1 type argument",
-                span,
-            );
-            return error_expr(span);
-        };
-        let ty = self.resolve_type(t);
-        if ty == Ty::Error {
-            return error_expr(span);
+    /// The index of the description of `ty` in `hir::Program::types`
+    /// (the type-reflection primitive, `hir::Prim::TypeOf`), added on
+    /// first use. Types the runtime library cannot build values of are
+    /// described as `Other` with the reason.
+    pub(crate) fn type_desc(&mut self, ty: Ty) -> u32 {
+        if let Some(&i) = self.type_descs.get(&ty) {
+            return i;
         }
-        let Some(into) = self.json_type(ty, &mut Vec::new(), span) else {
-            return error_expr(span);
+        // Reserved first, so recursive types refer back to it.
+        let id = self.types.len() as u32;
+        self.types.push(hir::TypeDesc::Unknown);
+        self.type_descs.insert(ty, id);
+        let other = |why: String| hir::TypeDesc::Other {
+            name: ty.to_string(),
+            why,
         };
-        let text = args.into_iter().next().expect("one argument");
-        mk(
-            ExprKind::JsonParse {
-                text: Box::new(text),
-                into,
-            },
-            ty,
-            span,
-        )
-    }
-
-    /// What `JSON.parse<T>` parses into for type `ty` (`None` after an
-    /// error): primitives, strings, arrays, object types and interfaces
-    /// without methods, those with `null` / `undefined`, and `any`.
-    /// `outer` holds the object types being built (for recursive types).
-    fn json_type(&mut self, ty: Ty, outer: &mut Vec<Ty>, span: Span) -> Option<hir::JsonType> {
-        let unsupported = |this: &mut Self, why: String| {
-            this.error(
-                codes::NOT_IMPLEMENTED,
-                format!("`JSON.parse<{ty}>` is not supported: {why}"),
-                span,
-            );
-            None
-        };
-        if ty.is_dynamic() {
-            return Some(hir::JsonType::Any);
-        }
-        if ty.is_nullable() {
+        let desc = if ty == Ty::Unknown {
+            hir::TypeDesc::Unknown
+        } else if ty.is_nullable() {
             let inner = ty.non_null();
             if inner == Ty::Never {
-                return unsupported(self, "no non-null type".into());
+                other("no non-null type".into())
+            } else {
+                let members = ty.members();
+                hir::TypeDesc::OrNullish {
+                    inner: self.type_desc(inner),
+                    null: members.contains(&Ty::Null),
+                    undefined: members.contains(&Ty::Undefined),
+                }
             }
-            let members = ty.members();
-            let inner = self.json_type(inner, outer, span)?;
-            return Some(hir::JsonType::OrNullish {
-                inner: Box::new(inner),
-                null: members.contains(&Ty::Null),
-                undefined: members.contains(&Ty::Undefined),
-            });
-        }
-        match ty.kind() {
-            hir::TyKind::F64
-            | hir::TyKind::F32
-            | hir::TyKind::I32
-            | hir::TyKind::I64
-            | hir::TyKind::U8
-            | hir::TyKind::Bool
-            | hir::TyKind::Str => Some(hir::JsonType::Value(ty)),
-            hir::TyKind::Array(elem) => {
-                let e = self.json_type(elem, outer, span)?;
-                Some(hir::JsonType::Array {
-                    elem: Box::new(e),
+        } else {
+            match ty.kind() {
+                hir::TyKind::F64
+                | hir::TyKind::F32
+                | hir::TyKind::I32
+                | hir::TyKind::I64
+                | hir::TyKind::U8
+                | hir::TyKind::Bool
+                | hir::TyKind::Str => hir::TypeDesc::Value(ty),
+                hir::TyKind::Array(elem) => hir::TypeDesc::Array {
+                    elem: self.type_desc(elem),
                     elem_ty: elem,
-                })
+                },
+                hir::TyKind::Object(_) | hir::TyKind::Interface(_) => {
+                    match self.members_of(ty) {
+                        None => other("its members are not known".into()),
+                        Some(members) => {
+                            if let Some((m, ..)) = members.methods.first() {
+                                other(format!("`{ty}` has method `{m}`"))
+                            } else {
+                                let fields = members
+                                    .fields
+                                    .iter()
+                                    .map(|(name, fty, _)| (name.clone(), self.type_desc(*fty)))
+                                    .collect();
+                                let shape = Ty::object(
+                                    members
+                                        .fields
+                                        .iter()
+                                        .map(|(n, t, _)| (n.clone(), *t))
+                                        .collect(),
+                                );
+                                let order: Vec<String> =
+                                    members.fields.iter().map(|f| f.0.clone()).collect();
+                                let class = self.shape_class(shape, &order);
+                                hir::TypeDesc::Object {
+                                    class: hir::ClassId(class as u32),
+                                    fields,
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => other(
+                    "only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) are described".into(),
+                ),
             }
-            hir::TyKind::Object(_) | hir::TyKind::Interface(_) => {
-                if let Some(i) = outer.iter().position(|t| *t == ty) {
-                    return Some(hir::JsonType::Enclosing((outer.len() - 1 - i) as u32));
-                }
-                let members = self.members_of(ty)?;
-                if let Some((m, ..)) = members.methods.first() {
-                    return unsupported(self, format!("`{ty}` has method `{m}`"));
-                }
-                outer.push(ty);
-                let mut fields = Vec::new();
-                for (name, fty, _) in &members.fields {
-                    let f = self.json_type(*fty, outer, span);
-                    fields.push((name.clone(), f?));
-                }
-                outer.pop();
-                let shape = Ty::object(
-                    members
-                        .fields
-                        .iter()
-                        .map(|(n, t, _)| (n.clone(), *t))
-                        .collect(),
-                );
-                let order: Vec<String> = members.fields.iter().map(|f| f.0.clone()).collect();
-                let class = self.shape_class(shape, &order);
-                Some(hir::JsonType::Object {
-                    class: hir::ClassId(class as u32),
-                    fields,
-                })
-            }
-            _ => unsupported(
-                self,
-                "only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) can be parsed into".into(),
-            ),
-        }
+        };
+        self.types[id as usize] = desc;
+        id
     }
 
     /// `new Array<T>(...)`: with one numeric argument, `n` elements (zero,

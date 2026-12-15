@@ -838,11 +838,6 @@ pub enum ExtOp {
         s: Reg,
         t: u32,
     },
-    JsonParse {
-        d: Reg,
-        s: Reg,
-        t: u32,
-    },
     DynGet {
         d: Reg,
         o: Reg,
@@ -981,8 +976,8 @@ pub struct Program {
     pub hosts: Vec<HostSig>,
     /// Targets of `CheckedCast`.
     pub casts: Vec<tsl_mir::CastTarget>,
-    /// Types of `JsonParse`.
-    pub json_types: Vec<tsl_mir::JsonType>,
+    /// Static types described for the runtime library.
+    pub types: Vec<tsl_mir::TypeDesc>,
     /// Property names of dynamic object literals (string indices).
     pub key_lists: Vec<Vec<u32>>,
     /// Number of inline cache sites.

@@ -476,7 +476,7 @@ mod tests {
             init: FuncId(0),
             hosts: vec![],
             casts,
-            json_types: vec![],
+            types: vec![],
             n_ics: 0,
             key_lists: vec![],
             source_files: vec![],

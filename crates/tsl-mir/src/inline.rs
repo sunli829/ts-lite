@@ -477,8 +477,7 @@ fn local(inst: &Inst) -> bool {
         // Converting to text or from JSON may call `toString` / `toJSON`.
         Inst::Intrinsic { op, .. } => !matches!(
             op,
-            Intrinsic::JsonParse
-                | Intrinsic::JsonStringify
+            Intrinsic::JsonStringify
                 | Intrinsic::Inspect
                 | Intrinsic::AnyKeys
                 | Intrinsic::AnyHas

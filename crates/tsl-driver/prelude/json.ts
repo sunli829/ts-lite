@@ -29,7 +29,18 @@ import {
   fieldNames as __reflectKeys,
   hasField as __reflectHas,
 } from "reflect";
-import { stringify as __jsonStringify } from "native:json";
+declare module "native:json" {
+  /** Parses `text` into a value of the type described by `type` (from
+   * `typeOf<T>()`): a `SyntaxError` for invalid JSON, a `TypeError` for a
+   * value of another type or a type that cannot be parsed into. */
+  export function parse<T>(text: string, type: i32): T;
+}
+declare module "native:reflect" {
+  /** The index of the description of `T` in the program's type table. */
+  export function typeOf<T>(): i32;
+}
+import { stringify as __jsonStringify, parse as __jsonParse } from "native:json";
+import { typeOf as __typeOf } from "native:reflect";
 
 /** The length of an array seen as `unknown`. */
 function __jsonLength(a: unknown): number {
@@ -209,7 +220,7 @@ class JSON {
    *
    */
   static parse<T>(text: string): T {
-    return __jsonParse<T>(text);
+    return __jsonParse<T>(text, __typeOf<T>());
   }
   /**
    * Converts a value to a JSON string, optionally replacing values or filtering

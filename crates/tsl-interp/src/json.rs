@@ -3,7 +3,7 @@
 //! metadata (field names and kinds).
 
 use tsl_bytecode::Program;
-use tsl_mir::{ElemKind, JsonType, PrimKind};
+use tsl_mir::{ElemKind, PrimKind, TypeDesc};
 use tsl_runtime::{
     array_get, array_len, array_prim, dict_get, num, str_ref, ErrorKind, Heap, Intrinsic, Raw,
     RuntimeError, StrBuilder, Units, ValueKind, NULL, PRIM_REF,
@@ -573,22 +573,52 @@ fn token_kind(c: Option<char>) -> &'static str {
     }
 }
 
-fn json_type_name(ty: &JsonType) -> String {
+fn type_name(types: &[TypeDesc], ty: &TypeDesc) -> String {
     match ty {
-        JsonType::Any => "any value".into(),
-        JsonType::Prim(PrimKind::Bool) => "a boolean".into(),
-        JsonType::Prim(_) => "a number".into(),
-        JsonType::Str => "a string".into(),
-        JsonType::OrNullish { inner, null, .. } => {
-            let inner = json_type_name(inner);
+        TypeDesc::Unknown => "any value".into(),
+        TypeDesc::Prim(PrimKind::Bool) => "a boolean".into(),
+        TypeDesc::Prim(_) => "a number".into(),
+        TypeDesc::Str => "a string".into(),
+        TypeDesc::OrNullish { inner, null, .. } => {
+            let inner = type_name(types, &types[*inner as usize]);
             if *null {
                 format!("{inner} or null")
             } else {
                 inner
             }
         }
-        JsonType::Array { .. } => "an array".into(),
-        JsonType::Object { .. } | JsonType::Enclosing(_) => "an object".into(),
+        TypeDesc::Array { .. } => "an array".into(),
+        TypeDesc::Object { .. } => "an object".into(),
+        TypeDesc::Other { name, .. } => format!("`{name}`"),
+    }
+}
+
+/// The first type reachable from `types[t]` that values cannot be parsed
+/// into (`TypeDesc::Other`): its name and why.
+fn unparsable(types: &[TypeDesc], t: u32) -> Option<(&str, &str)> {
+    let mut seen = vec![false; types.len()];
+    let mut stack = vec![t];
+    while let Some(t) = stack.pop() {
+        if std::mem::replace(&mut seen[t as usize], true) {
+            continue;
+        }
+        match &types[t as usize] {
+            TypeDesc::Other { name, why } => return Some((name, why)),
+            TypeDesc::OrNullish { inner, .. } => stack.push(*inner),
+            TypeDesc::Array { elem, .. } => stack.push(*elem),
+            TypeDesc::Object { fields, .. } => stack.extend(fields.iter().map(|f| f.1)),
+            TypeDesc::Unknown | TypeDesc::Prim(_) | TypeDesc::Str => {}
+        }
+    }
+    None
+}
+
+/// Whether the result of intrinsic `op` with arguments `a` is a
+/// reference (a GC root at the safepoint after it).
+pub(crate) fn returns_ref(op: Intrinsic, prog: &Program, a: &[Raw]) -> bool {
+    match op {
+        Intrinsic::JsonParse => prog.types[a[1] as u32 as usize].is_ref(),
+        _ => op.returns_ref(),
     }
 }
 
@@ -597,8 +627,6 @@ fn json_type_name(ty: &JsonType) -> String {
 struct TypedParser<'a, 'h, 'p> {
     p: Parser<'a, 'h>,
     prog: &'p Program,
-    /// The object types being parsed, innermost last.
-    objects: Vec<&'p JsonType>,
     first_class: u32,
     /// After a type error, the property path to the value, innermost
     /// first (built as the error propagates).
@@ -608,12 +636,15 @@ struct TypedParser<'a, 'h, 'p> {
 }
 
 impl<'p> TypedParser<'_, '_, 'p> {
-    fn mismatch<T>(&mut self, ty: &JsonType) -> Result<T, RuntimeError> {
+    fn mismatch<T>(&mut self, ty: &TypeDesc) -> Result<T, RuntimeError> {
         let found = token_kind(self.p.peek());
         if found == "invalid JSON" {
             return self.p.fail();
         }
-        Err(self.type_error(format!("expected {}, got {found}", json_type_name(ty))))
+        Err(self.type_error(format!(
+            "expected {}, got {found}",
+            type_name(&self.prog.types, ty)
+        )))
     }
 
     fn type_error(&mut self, what: String) -> RuntimeError {
@@ -635,17 +666,14 @@ impl<'p> TypedParser<'_, '_, 'p> {
     /// # Safety
     ///
     /// Class indices in `ty` must be classes of the program.
-    unsafe fn value(&mut self, ty: &'p JsonType) -> Result<Raw, RuntimeError> {
-        if let JsonType::Enclosing(n) = ty {
-            let t = self.objects[self.objects.len() - 1 - *n as usize];
-            // SAFETY: guaranteed by the caller.
-            return unsafe { self.value(t) };
-        }
+    unsafe fn value(&mut self, t: u32) -> Result<Raw, RuntimeError> {
+        let ty: &'p TypeDesc = &self.prog.types[t as usize];
         self.p.ws();
         let c = self.p.peek();
         match ty {
-            JsonType::Any => self.p.value(),
-            JsonType::Prim(PrimKind::Bool) => {
+            TypeDesc::Unknown => self.p.value(),
+            TypeDesc::Other { .. } => unreachable!("checked before parsing"),
+            TypeDesc::Prim(PrimKind::Bool) => {
                 if c == Some('t') && self.p.rest_starts_with("true") {
                     self.p.i += 4;
                     Ok(1)
@@ -656,7 +684,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     self.mismatch(ty)
                 }
             }
-            JsonType::Prim(k) => {
+            TypeDesc::Prim(k) => {
                 if matches!(c, Some('-' | '0'..='9')) {
                     let x = self.p.number()?;
                     Ok(crate::dynamic::from_f64(prim_tag(*k), x))
@@ -664,7 +692,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     self.mismatch(ty)
                 }
             }
-            JsonType::Str => {
+            TypeDesc::Str => {
                 if c == Some('"') {
                     let s = self.p.string()?;
                     Ok(self.p.heap.alloc_built(&s))
@@ -672,20 +700,20 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     self.mismatch(ty)
                 }
             }
-            JsonType::OrNullish { inner, null, .. } => {
+            TypeDesc::OrNullish { inner, null, .. } => {
                 if *null && c == Some('n') && self.p.rest_starts_with("null") {
                     self.p.i += 4;
                     return Ok(NULL);
                 }
                 // SAFETY: guaranteed by the caller.
-                let v = unsafe { self.value(inner)? };
-                Ok(match &**inner {
+                let v = unsafe { self.value(*inner)? };
+                Ok(match &self.prog.types[*inner as usize] {
                     // Primitives in unions are boxed.
-                    JsonType::Prim(k) => self.p.heap.alloc_prim(prim_tag(*k), v),
+                    TypeDesc::Prim(k) => self.p.heap.alloc_prim(prim_tag(*k), v),
                     _ => v,
                 })
             }
-            JsonType::Array { elem, kind } => {
+            TypeDesc::Array { elem, kind } => {
                 if c != Some('[') {
                     return self.mismatch(ty);
                 }
@@ -697,7 +725,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 } else {
                     loop {
                         // SAFETY: guaranteed by the caller.
-                        let v = unsafe { self.value(elem) };
+                        let v = unsafe { self.value(*elem) };
                         let n = items.len();
                         items.push(v.map_err(|e| self.at(e, || format!("[{n}]")))?);
                         self.p.ws();
@@ -723,13 +751,11 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 }
                 Ok(arr)
             }
-            JsonType::Enclosing(_) => unreachable!("resolved above"),
-            JsonType::Object { class, fields } => {
+            TypeDesc::Object { class, fields } => {
                 if c != Some('{') {
                     return self.mismatch(ty);
                 }
                 self.p.i += 1;
-                self.objects.push(ty);
                 let meta = &self.prog.classes[*class as usize];
                 let obj = self
                     .p
@@ -750,7 +776,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                             Some(f) => {
                                 let (name, fty) = &fields[f];
                                 // SAFETY: guaranteed by the caller.
-                                let v = unsafe { self.value(fty) };
+                                let v = unsafe { self.value(*fty) };
                                 let v = v.map_err(|e| self.at(e, || format!(".{name}")))?;
                                 // The shape class has the properties in the
                                 // same order.
@@ -788,8 +814,8 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 }
                 for (f, (name, fty)) in fields.iter().enumerate() {
                     let optional = matches!(
-                        fty,
-                        JsonType::OrNullish {
+                        self.prog.types[*fty as usize],
+                        TypeDesc::OrNullish {
                             undefined: true,
                             ..
                         }
@@ -803,7 +829,6 @@ impl<'p> TypedParser<'_, '_, 'p> {
                         return Err(self.type_error(format!("missing property '{name}'")));
                     }
                 }
-                self.objects.pop();
                 Ok(obj)
             }
         }
@@ -842,21 +867,29 @@ unsafe fn write_field(obj: Raw, off: u32, kind: ElemKind, v: Raw) {
     }
 }
 
-/// `JSON.parse<T>(s)`: parses `s` into the representation of `ty`;
-/// `SyntaxError` for invalid JSON, `TypeError` for a value that does not
-/// have the type.
+/// `JSON.parse<T>(s)`: parses `s` into the representation of
+/// `prog.types[ty]`; `SyntaxError` for invalid JSON, `TypeError` for a
+/// value that does not have the type or a type that values cannot be
+/// parsed into.
 ///
 /// # Safety
 ///
-/// `s` must be a live string; class indices in `ty` must be classes of
-/// `prog`, whose GC type ids start at `first_class`.
+/// `s` must be a live string; `ty` an index into `prog.types`, whose
+/// class indices are classes of `prog` with GC type ids from
+/// `first_class`.
 pub(crate) unsafe fn parse_into(
     heap: &mut Heap,
     prog: &Program,
     first_class: u32,
     s: Raw,
-    ty: &JsonType,
+    ty: u32,
 ) -> Result<Raw, RuntimeError> {
+    if let Some((name, why)) = unparsable(&prog.types, ty) {
+        return Err(RuntimeError::new(
+            ErrorKind::TypeError,
+            format!("JSON.parse: cannot parse into `{name}`: {why}"),
+        ));
+    }
     let mut t = TypedParser {
         p: Parser {
             s: heap.units(s),
@@ -864,7 +897,6 @@ pub(crate) unsafe fn parse_into(
             heap,
         },
         prog,
-        objects: Vec::new(),
         first_class,
         path: Vec::new(),
         type_failed: false,
@@ -952,22 +984,7 @@ pub(crate) unsafe fn program_intrinsic(
                     Err(e) => Err(e),
                 }
             }
-            Intrinsic::JsonParse => {
-                let mut p = Parser {
-                    s: heap.units(a[0]),
-                    i: 0,
-                    heap: &mut *heap,
-                };
-                let v = p.value();
-                v.and_then(|v| {
-                    p.ws();
-                    if p.i < p.s.len() {
-                        p.fail()
-                    } else {
-                        Ok(v)
-                    }
-                })
-            }
+            Intrinsic::JsonParse => parse_into(heap, prog, first_class, a[0], a[1] as u32),
             Intrinsic::Inspect => {
                 let text = crate::inspect::Inspector::new(&mut *heap, prog, first_class).top(a[0]);
                 Ok(heap.alloc_str(text))
