@@ -159,6 +159,7 @@
 | `bigint` 的性能 | 引擎内置 | 前导库中的 TS 实现（10^7 进制），大数除法较慢 |
 | 联合类型中的 `bigint` 比较 | 按值 | `bigint \| null` 等联合中的 `===` 按引用比较（两边都是 `bigint` 时按值） |
 | `"" + sym` | 抛 `TypeError` | 编译错误；用 `sym.toString()` |
+| `bigint` 值的方法 | 只有 `toString` / `toLocaleString` / `valueOf` | 另有实现运算符的 `add`、`sub`、`cmp`、`eq`、`inc` 等（前导库用 `@operator` 声明，不对用户开放该装饰器） |
 
 ### 3.5 类与对象
 

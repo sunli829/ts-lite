@@ -869,6 +869,7 @@ impl Checker<'_> {
             generic_methods: Vec::new(),
             generic_slots: Vec::new(),
             filler_slots: Vec::new(),
+            operators: Vec::new(),
         });
         self.shape_classes.insert(shape, idx);
         let methods: Vec<(usize, String, Ty)> = self.classes[idx]

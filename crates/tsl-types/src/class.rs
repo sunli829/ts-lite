@@ -87,6 +87,8 @@ pub(crate) struct ClassInfo {
     /// giving some of the arguments, by method name and number of given
     /// arguments (see `defaults`).
     pub filler_slots: Vec<(String, usize, u32)>,
+    /// The operators it implements, own and inherited (see `operator`).
+    pub operators: Vec<crate::operator::ClassOp>,
 }
 
 /// A generic method of a class.
@@ -149,6 +151,7 @@ impl Checker<'_> {
             generic_methods: Vec::new(),
             generic_slots: Vec::new(),
             filler_slots: Vec::new(),
+            operators: Vec::new(),
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
         let ty = self.classes[idx].ty;
@@ -851,7 +854,9 @@ impl Checker<'_> {
                 );
             }
         }
+        let operators = self.class_operators(idx, &decl, &methods);
         let c = &mut self.classes[idx];
+        c.operators = operators;
         c.fields = fields;
         c.methods = methods;
         c.vtable = vtable;

@@ -1976,6 +1976,7 @@ impl Lowerer {
                             generator: false,
                             is_async: false,
                             span,
+                            decorators: Vec::new(),
                         });
                         if !p.readonly {
                             methods.push(MethodDecl {
@@ -2007,6 +2008,7 @@ impl Lowerer {
                                 generator: false,
                                 is_async: false,
                                 span,
+                                decorators: Vec::new(),
                             });
                         }
                         continue;
@@ -2048,15 +2050,26 @@ impl Lowerer {
                     });
                 }
                 o::ClassElement::MethodDefinition(m) => {
+                    // Decorators of plain methods are kept for the checker
+                    // (the prelude's `@operator`); others are not supported.
                     if let Some(d) = m.decorators.first() {
-                        self.unsupported(
-                            codes::DECORATOR,
-                            "decorators are not supported",
-                            "call a wrapper function explicitly instead",
-                            d.span,
-                        );
-                        ok = false;
-                        continue;
+                        if m.kind != o::MethodDefinitionKind::Method {
+                            self.unsupported(
+                                codes::DECORATOR,
+                                "decorators are not supported",
+                                "call a wrapper function explicitly instead",
+                                d.span,
+                            );
+                            ok = false;
+                            continue;
+                        }
+                    }
+                    let mut decorators = Vec::new();
+                    for d in &m.decorators {
+                        match self.expr(&d.expression) {
+                            Some(e) => decorators.push(e),
+                            None => ok = false,
+                        }
                     }
                     let f = &m.value;
                     match m.kind {
@@ -2209,6 +2222,7 @@ impl Lowerer {
                                 access: access(m.accessibility),
                                 generator: f.generator,
                                 is_async: f.r#async,
+                                decorators,
                                 span: self.span(m.span),
                             });
                         }
@@ -2263,6 +2277,7 @@ impl Lowerer {
                             generator: false,
                             is_async: false,
                             span,
+                            decorators: Vec::new(),
                         });
                         methods.push(MethodDecl {
                             name: Ident {
@@ -2293,6 +2308,7 @@ impl Lowerer {
                             generator: false,
                             is_async: false,
                             span,
+                            decorators: Vec::new(),
                         });
                         continue;
                     }

@@ -24,6 +24,7 @@ mod mapped;
 mod namespace;
 mod narrow;
 mod objthis;
+mod operator;
 mod overload;
 mod prelude;
 mod proto;

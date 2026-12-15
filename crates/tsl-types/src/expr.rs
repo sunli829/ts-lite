@@ -1379,6 +1379,10 @@ impl Checker<'_> {
         index: &ast::Expr,
         span: Span,
     ) -> hir::Expr {
+        let obj = match self.index_op_read(ctx, obj, index, span) {
+            Ok(e) => return e,
+            Err(obj) => obj,
+        };
         if let Some(v) = obj.ty.dict_value() {
             // `d[k]` with `k` the key of `for (const k in d)`: present
             // (unless deleted meanwhile, then a `TypeError` as for `!`).
@@ -2035,14 +2039,11 @@ impl Checker<'_> {
             }
             ast::UnaryOp::Neg | ast::UnaryOp::BitNot => {
                 let x = self.check_expr(ctx, expr, expected.filter(|t| t.is_numeric()));
-                if self.is_bigint(x.ty) {
-                    let method = if op == ast::UnaryOp::Neg {
-                        "neg"
-                    } else {
-                        "bitNot"
-                    };
-                    return self.bigint_call(method, vec![x], span);
-                }
+                let sym = if op == ast::UnaryOp::Neg { "-" } else { "~" };
+                let x = match self.operator_unary(sym, x, span) {
+                    Ok(e) => return e,
+                    Err(x) => x,
+                };
                 let ok = match op {
                     ast::UnaryOp::Neg => x.ty.is_numeric() && x.ty != Ty::U8,
                     _ => x.ty.is_integer() || x.ty == Ty::F64,
@@ -2495,7 +2496,7 @@ impl Checker<'_> {
         let (l, r) = if l.ty == Ty::Str || r.ty == Ty::Str {
             (l, r)
         } else {
-            match self.bigint_binary(op, l, r, span) {
+            match self.operator_binary(op, l, r, span) {
                 Ok(e) => return e,
                 Err(pair) => pair,
             }
@@ -2884,7 +2885,7 @@ impl Checker<'_> {
         unreachable!("dynamic_binary without an `unknown` operand")
     }
 
-    fn bad_operands(&mut self, op: ast::BinaryOp, a: Ty, b: Ty, span: Span) {
+    pub(crate) fn bad_operands(&mut self, op: ast::BinaryOp, a: Ty, b: Ty, span: Span) {
         let mut d = Diagnostic::error(
             codes::BAD_OPERANDS,
             format!(
@@ -2996,39 +2997,17 @@ impl Checker<'_> {
             }
         }
         let write = Write::Update { increment, prefix };
+        if let Some(e) = self.index_op_write(ctx, target, write, span) {
+            return e;
+        }
         if let Some(e) = self.accessor_write(ctx, target, write, span) {
             return e;
         }
         let Some((place, ty)) = self.place(ctx, target) else {
             return error_expr(span);
         };
-        if self.is_bigint(ty) {
-            let mut stmts = Vec::new();
-            let old = mk(ExprKind::Load(place.clone()), ty, span);
-            let old_tmp = self.temp(ctx, old, &mut stmts);
-            let one = self.bigint_literal("1", span);
-            let next = self.bigint_call(
-                if increment { "add" } else { "sub" },
-                vec![old_tmp.clone(), one],
-                span,
-            );
-            let next_tmp = self.temp(ctx, next, &mut stmts);
-            stmts.push(hir::Stmt::Expr(mk(
-                ExprKind::Assign {
-                    place,
-                    value: Box::new(next_tmp.clone()),
-                },
-                ty,
-                span,
-            )));
-            return mk(
-                ExprKind::Seq {
-                    stmts,
-                    value: Box::new(if prefix { next_tmp } else { old_tmp }),
-                },
-                ty,
-                span,
-            );
+        if !ty.is_numeric() && ty != Ty::Error {
+            return self.operator_update(ctx, place, ty, increment, prefix, target.span, span);
         }
         if !ty.is_numeric() && ty != Ty::Error {
             self.error(
@@ -3277,22 +3256,8 @@ impl Checker<'_> {
                 }
             }
         }
-        // `b op= v` on a bigint is `b = b op v`.
-        if let Some(op) = op {
-            if self
-                .path_of(ctx, target)
-                .is_some_and(|(_, t)| self.is_bigint(t))
-            {
-                let combined = ast::Expr {
-                    kind: ast::ExprKind::Binary {
-                        op,
-                        lhs: Box::new(target.clone()),
-                        rhs: Box::new(value.clone()),
-                    },
-                    span,
-                };
-                return self.assign(ctx, None, target, &combined, span);
-            }
+        if let Some(e) = self.index_op_write(ctx, target, Write::Assign(op, value), span) {
+            return e;
         }
         if let Some(e) = self.accessor_write(ctx, target, Write::Assign(op, value), span) {
             return e;
@@ -3391,6 +3356,10 @@ impl Checker<'_> {
         if ty == Ty::Error {
             self.check_expr(ctx, value, None);
             return error_expr(span);
+        }
+        // `b op= v` with `b` of a class implementing `op`.
+        if crate::operator::binary_key(op).is_some_and(|k| self.class_op(ty, k, 1).is_some()) {
+            return self.operator_compound(ctx, place, ty, op, value, span);
         }
         let (op, value) = if op == ast::BinaryOp::Add && ty == Ty::Str {
             let v = self.check_expr(ctx, value, None);

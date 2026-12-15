@@ -14,7 +14,7 @@ use tsl_syntax::ast;
 
 use crate::{
     class::MethodInfo,
-    destructure::{e, ident, member, name_expr, number},
+    destructure::{e, ident, member, name_expr},
     expr::error_expr,
     Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource,
 };
@@ -264,21 +264,11 @@ impl Checker<'_> {
             Write::Assign(Some(op), v) => (binary(op, read, v.clone()), None),
             Write::Update { increment, prefix } => {
                 let current = self.check_expr(ctx, &read, None);
-                if !current.ty.is_numeric() && current.ty != Ty::Error {
-                    self.error(
-                        codes::BAD_OPERANDS,
-                        format!("`++`/`--` needs a numeric variable, found `{}`", current.ty),
-                        span,
-                    );
-                    return error_expr(span);
-                }
+                let ty = current.ty;
                 let old = self.bind_temp(ctx, current, &mut stmts);
-                let op = if increment {
-                    ast::BinaryOp::Add
-                } else {
-                    ast::BinaryOp::Sub
+                let Some(new) = self.step_expr(&old, ty, increment, span) else {
+                    return error_expr(span);
                 };
-                let new = binary(op, old.clone(), number(1, span));
                 (new, (!prefix).then_some(old))
             }
         };

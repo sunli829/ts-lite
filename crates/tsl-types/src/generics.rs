@@ -972,6 +972,7 @@ impl Checker<'_> {
             generic_methods: Vec::new(),
             generic_slots: Vec::new(),
             filler_slots: Vec::new(),
+            operators: Vec::new(),
         });
         self.class_instances.insert((template, args), idx);
         let next_depth = self.inst_depth + 1;

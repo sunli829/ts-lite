@@ -1,0 +1,5 @@
+error[TSL1006]: decorators are not supported
+ --> method_decorators.ts:5:4
+  |
+5 |   @operator("+")
+  |    ^^^^^^^^^^^^^

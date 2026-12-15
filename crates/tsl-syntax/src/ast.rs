@@ -298,6 +298,9 @@ pub struct MethodDecl {
     pub generator: bool,
     /// `async m()`: `ret` is `Promise<T>`.
     pub is_async: bool,
+    /// The decorator expressions (`@d(...)`), in source order. Only the
+    /// prelude's `@operator(...)` is accepted (checked by the checker).
+    pub decorators: Vec<Expr>,
     pub span: Span,
 }
 

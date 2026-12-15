@@ -133,6 +133,11 @@ pub enum Prim {
     /// result is the index of the description of `T` in
     /// [`Program::types`] (a constant of each instance).
     TypeOf,
+    /// Operator overloading: `operator(op: string): void`, used only as a
+    /// method decorator (`@operator("+")`) in the prelude and extension
+    /// modules; the checker binds the operator to the decorated method.
+    /// Never called.
+    Operator,
 }
 
 /// What a host entry is.

@@ -1,9 +1,9 @@
 //! `bigint` (M6.3): values of the prelude's class `__bigint`
-//! (`prelude/bigint.ts`); operators become calls of its methods.
+//! (`prelude/bigint.ts`), whose methods implement the operators (see
+//! `operator`).
 
 use tsl_diagnostics::{codes, Span};
-use tsl_hir::{self as hir, CmpOp, ExprKind, FuncId, Ty};
-use tsl_syntax::ast;
+use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
 
 use crate::{expr::error_expr, Binding, Checker};
 
@@ -45,94 +45,6 @@ impl Checker<'_> {
             Some((func, ret)) => mk(ExprKind::Call { func, args }, ret, span),
             None => error_expr(span),
         }
-    }
-
-    /// `a op b` with a bigint operand; the operands back when neither is
-    /// a bigint.
-    #[allow(clippy::result_large_err)]
-    pub(crate) fn bigint_binary(
-        &mut self,
-        op: ast::BinaryOp,
-        l: hir::Expr,
-        r: hir::Expr,
-        span: Span,
-    ) -> Result<hir::Expr, (hir::Expr, hir::Expr)> {
-        let (lb, rb) = (self.is_bigint(l.ty), self.is_bigint(r.ty));
-        if !lb && !rb {
-            return Err((l, r));
-        }
-        if !(lb && rb) {
-            if l.ty != Ty::Error && r.ty != Ty::Error {
-                self.error(
-                    codes::BAD_OPERANDS,
-                    format!(
-                        "cannot mix `bigint` and `{}`; convert with `BigInt(...)` or `Number(...)`",
-                        if lb { r.ty } else { l.ty }
-                    ),
-                    span,
-                );
-            }
-            return Ok(error_expr(span));
-        }
-        use ast::BinaryOp as B;
-        let method = match op {
-            B::Add => "add",
-            B::Sub => "sub",
-            B::Mul => "mul",
-            B::Div => "div",
-            B::Rem => "mod",
-            B::Exp => "pow",
-            B::Shl => "shl",
-            B::Shr => "shr",
-            B::BitAnd => "bitAnd",
-            B::BitOr => "bitOr",
-            B::BitXor => "bitXor",
-            B::Eq | B::Ne => {
-                let eq = self.bigint_call("eq", vec![l, r], span);
-                return Ok(if op == B::Eq {
-                    eq
-                } else {
-                    mk(
-                        ExprKind::Unary {
-                            op: hir::UnOp::Not,
-                            expr: Box::new(eq),
-                        },
-                        Ty::Bool,
-                        span,
-                    )
-                });
-            }
-            B::Lt | B::Le | B::Gt | B::Ge => {
-                let c = self.bigint_call("cmp", vec![l, r], span);
-                let cmp = match op {
-                    B::Lt => CmpOp::Lt,
-                    B::Le => CmpOp::Le,
-                    B::Gt => CmpOp::Gt,
-                    _ => CmpOp::Ge,
-                };
-                return Ok(mk(
-                    ExprKind::Compare {
-                        op: cmp,
-                        lhs: Box::new(c),
-                        rhs: Box::new(mk(ExprKind::Const(hir::Const::I32(0)), Ty::I32, span)),
-                    },
-                    Ty::Bool,
-                    span,
-                ));
-            }
-            _ => {
-                self.error(
-                    codes::NOT_IMPLEMENTED,
-                    format!(
-                        "operator `{}` on `bigint` is not supported yet",
-                        op.as_str()
-                    ),
-                    span,
-                );
-                return Ok(error_expr(span));
-            }
-        };
-        Ok(self.bigint_call(method, vec![l, r], span))
     }
 
     /// A bigint literal `123n` (digits in decimal).

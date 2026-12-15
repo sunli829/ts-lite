@@ -1224,8 +1224,8 @@ impl<'a> FnBuilder<'a> {
                     },
                     // Only bound through declared generic functions, whose
                     // bodies the checker replaces with the constant.
-                    hir::Prim::TypeOf => {
-                        unreachable!("type reflection outside a declared function")
+                    hir::Prim::TypeOf | hir::Prim::Operator => {
+                        unreachable!("type reflection or operator outside a declared function")
                     }
                 };
                 let prim = hir::Expr {

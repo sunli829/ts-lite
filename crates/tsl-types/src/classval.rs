@@ -616,6 +616,7 @@ impl Checker<'_> {
             generic_methods: Vec::new(),
             generic_slots: Vec::new(),
             filler_slots: Vec::new(),
+            operators: Vec::new(),
         });
 
         let global = GlobalId(self.globals.len() as u32);

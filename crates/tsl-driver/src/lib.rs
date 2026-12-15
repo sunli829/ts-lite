@@ -606,6 +606,18 @@ pub fn builtin_hosts() -> Vec<HostSig> {
                 I::JsonParse,
             )
         },
+        // Operator overloading: `@operator("+")` on a method binds the
+        // operator to it (`hir::Prim::Operator`; never called).
+        HostSig {
+            prim: Some(tsl_hir::Prim::Operator),
+            ..prim(
+                "native:operator",
+                "operator",
+                vec![Ty::Str],
+                Ty::Void,
+                I::JsonParse,
+            )
+        },
         prim("native:date", "now", Vec::new(), Ty::F64, I::DateNow),
         prim(
             "native:regexp",
@@ -780,7 +792,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
 /// The number of built-in host functions bound to intrinsic primitives at
 /// the end of [`builtin_hosts`] after the `native:math` ones (the VM never
 /// calls them: every call compiles to the primitive).
-pub const INTRINSIC_PRIM_HOSTS: usize = 71;
+pub const INTRINSIC_PRIM_HOSTS: usize = 72;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).

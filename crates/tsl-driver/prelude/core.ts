@@ -19,6 +19,16 @@
  * @module
  */
 
+declare module "native:operator" {
+  /**
+   * Operator overloading (prelude only): `@operator("+")` on an instance
+   * method makes `a + b` call it for instances of its class (see the
+   * checker's `operator` module for the operators and their methods).
+   */
+  export function operator(op: string): void;
+}
+import { operator as __operator } from "native:operator";
+
 /** `Number(x)` of a value whose kind is known only at run time. */
 function __toNumber(x: unknown): number {
   if (typeof x === "number") {

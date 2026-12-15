@@ -3,8 +3,9 @@
  * conversion function.
  *
  * The compiler maps the `bigint` primitive type, integer literals (`123n`),
- * arithmetic/bitwise operators, `toString(radix?)`, `BigInt.asUintN`, and
- * `BigInt.asIntN` to the runtime implementation in this module.
+ * `toString(radix?)`, `BigInt.asUintN`, and `BigInt.asIntN` to the runtime
+ * implementation in this module; its methods implement the operators
+ * (`@__operator(...)`).
  *
  * @remarks
  * Unlike `number` (IEEE-754 double-precision float, exact only up to
@@ -178,9 +179,11 @@ class __bigint {
     this.digits = __biTrim(digits);
     this.sign = this.digits.length === 0 ? 0 : sign;
   }
+  @__operator("-")
   neg(): __bigint {
     return new __bigint(-this.sign, this.digits);
   }
+  @__operator("+")
   add(o: __bigint): __bigint {
     if (this.sign === 0) {
       return o;
@@ -199,13 +202,16 @@ class __bigint {
       ? new __bigint(this.sign, __biSubMag(this.digits, o.digits))
       : new __bigint(o.sign, __biSubMag(o.digits, this.digits));
   }
+  @__operator("-")
   sub(o: __bigint): __bigint {
     return this.add(o.neg());
   }
+  @__operator("*")
   mul(o: __bigint): __bigint {
     return new __bigint(this.sign * o.sign, __biMulMag(this.digits, o.digits));
   }
   /** Truncating division, as in JavaScript. */
+  @__operator("/")
   div(o: __bigint): __bigint {
     if (o.sign === 0) {
       throw new RangeError("Division by zero");
@@ -214,6 +220,7 @@ class __bigint {
     return new __bigint(this.sign * o.sign, qr[0]);
   }
   /** The remainder takes the sign of the dividend. */
+  @__operator("%")
   mod(o: __bigint): __bigint {
     if (o.sign === 0) {
       throw new RangeError("Division by zero");
@@ -221,6 +228,7 @@ class __bigint {
     const qr = __biDivMod(this.digits, o.digits);
     return new __bigint(this.sign, qr[1]);
   }
+  @__operator("**")
   pow(o: __bigint): __bigint {
     if (o.sign < 0) {
       throw new RangeError("Exponent must be non-negative");
@@ -239,6 +247,7 @@ class __bigint {
     }
     return result;
   }
+  @__operator("<<")
   shl(o: __bigint): __bigint {
     if (o.sign < 0) {
       return this.shr(o.neg());
@@ -246,6 +255,7 @@ class __bigint {
     return this.mul(new __bigint(1, [2]).pow(o));
   }
   /** Shifting right rounds toward negative infinity. */
+  @__operator(">>")
   shr(o: __bigint): __bigint {
     if (o.sign < 0) {
       return this.shl(o.neg());
@@ -258,6 +268,7 @@ class __bigint {
     }
     return q;
   }
+  @__operator("<=>")
   cmp(o: __bigint): i32 {
     if (this.sign !== o.sign) {
       return this.sign < o.sign ? -1 : 1;
@@ -265,20 +276,33 @@ class __bigint {
     const c = __biCmpMag(this.digits, o.digits);
     return this.sign < 0 ? -c : c;
   }
+  @__operator("==")
   eq(o: __bigint): boolean {
     return this.cmp(o) === 0;
   }
+  @__operator("~")
   bitNot(): __bigint {
     return this.add(new __bigint(1, [1])).neg();
   }
+  @__operator("&")
   bitAnd(o: __bigint): __bigint {
     return __biBitOp(this, o, 0);
   }
+  @__operator("|")
   bitOr(o: __bigint): __bigint {
     return __biBitOp(this, o, 1);
   }
+  @__operator("^")
   bitXor(o: __bigint): __bigint {
     return __biBitOp(this, o, 2);
+  }
+  @__operator("++")
+  inc(): __bigint {
+    return this.add(new __bigint(1, [1]));
+  }
+  @__operator("--")
+  dec(): __bigint {
+    return this.sub(new __bigint(1, [1]));
   }
   toNumber(): number {
     let x = 0;

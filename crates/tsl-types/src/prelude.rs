@@ -113,6 +113,11 @@ impl Checker<'_> {
         let value = match prim {
             Some(hir::Prim::Intrinsic(op)) => mk(ExprKind::Intrinsic { op, args }, ret, span),
             Some(hir::Prim::Math(op)) => mk(ExprKind::Math { op, args }, ret, span),
+            // Only meaningful as a method decorator (see `operator`); a
+            // call does nothing.
+            Some(hir::Prim::Operator) => {
+                mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span)
+            }
             Some(hir::Prim::TypeOf) => match self.funcs[id.0 as usize].type_args.as_slice() {
                 [(_, t)] => {
                     let t = *t;
