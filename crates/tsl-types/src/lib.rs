@@ -404,6 +404,10 @@ struct Checker<'a> {
     rest_specs: HashMap<(FuncId, usize), Option<FuncId>>,
     /// The number of rest arguments of such versions.
     rest_arity: HashMap<FuncId, usize>,
+    /// Imports of functions of native modules the prelude declares
+    /// (`FnDecl::native`): the qualified local name and the declaration's
+    /// item, bound once the functions are declared.
+    native_imports: Vec<(ast::Ident, usize)>,
     /// Functions checked while a guess was in use (with their return type
     /// before), to be checked again once it is replaced.
     guess_dependents: Vec<(FuncId, Option<Ty>)>,
@@ -656,6 +660,7 @@ impl<'a> Checker<'a> {
             rec_guess: HashSet::new(),
             rest_specs: HashMap::new(),
             rest_arity: HashMap::new(),
+            native_imports: Vec::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),
             adapters: HashMap::new(),
@@ -1070,6 +1075,14 @@ impl<'a> Checker<'a> {
             }
         }
         self.ns = String::new();
+        for (q, item) in std::mem::take(&mut self.native_imports) {
+            let id = self
+                .funcs
+                .iter()
+                .position(|f| matches!(f.source, FuncSource::Function(i) if i == item))
+                .expect("declared native function");
+            self.declare_module_name(&q, Binding::Func(FuncId(id as u32)));
+        }
         self.link_modules(true);
         self.check_ns_merge_clashes();
         for c in 0..self.classes.len() {
@@ -1564,6 +1577,18 @@ impl<'a> Checker<'a> {
             self.declare_module_name(&q, binding);
         }
         for n in &d.names {
+            // A function whose types the prelude declares.
+            let declared = self.module.items.iter().position(|it| {
+                matches!(it, ast::Item::Function(f) if f.native.as_ref().is_some_and(|(m, x)| {
+                    *m == d.source && *x == n.imported.name
+                }))
+            });
+            if let Some(item) = declared.filter(|_| from_prelude) {
+                let q = qualify(&n.local);
+                self.imported_locals.insert(q.name.clone());
+                self.native_imports.push((q, item));
+                continue;
+            }
             let found = self
                 .hosts
                 .iter()
@@ -2769,6 +2794,14 @@ impl<'a> Checker<'a> {
             return;
         }
         let module = self.module;
+        if let FuncSource::Function(i) = self.funcs[id.0 as usize].source {
+            if let ast::Item::Function(f) = &module.items[i] {
+                if f.native.is_some() {
+                    self.native_body(id, f);
+                    return;
+                }
+            }
+        }
         let info = &self.funcs[id.0 as usize];
         let (this_class, class_scope) = (info.this_class, info.class_scope);
         let (fparams, fret, fbody, fname, fspan) = match info.source {

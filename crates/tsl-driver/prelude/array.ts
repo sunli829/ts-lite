@@ -3,6 +3,14 @@
 // `xs.f(args)` and `Array.of/from/new` directly in HIR without polluting the
 // global scope or synthesizing AST calls.
 
+/** Array storage. */
+declare module "native:array" {
+  /** Makes room for `capacity` elements in `array` without changing it. */
+  export function reserve<T>(array: T[], capacity: number): void;
+}
+
+import { reserve as __arrayReserve } from "native:array";
+
 /** A relative index (negative: from the end), clamped to `0..=len`. */
 function __arrayIndex(x: number, len: i32): i32 {
   if (x !== x) {

@@ -6,14 +6,14 @@
 //! HIR level.
 
 use tsl_diagnostics::{codes, Span};
-use tsl_hir::{self as hir, Const, ExprKind, FuncId, Intrinsic, Ty};
+use tsl_hir::{self as hir, Const, ExprKind, FuncId, Ty};
 use tsl_syntax::ast;
 
 use crate::{
     class::StaticMember,
     expr::{error_expr, mk},
     generics::GenericSig,
-    Binding, Checker, FnCtx,
+    Binding, CheckState, Checker, FnCtx, RetMode,
 };
 
 /// Built-in prelude classes whose static/instance methods are invoked by the
@@ -42,7 +42,7 @@ impl PreludeClass {
 }
 
 /// Atomic compiler intrinsics invoked from prelude code (`__jsonParse`,
-/// `__weakRefNew`, etc.).
+/// `__toExecArray`, etc.).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntrinsicFn {
     JsonParse,
@@ -50,13 +50,6 @@ pub(crate) enum IntrinsicFn {
     ToExecArray,
     ToMatchArray,
     ToIndicesArray,
-    ArrayReserve,
-    WeakRefNew,
-    WeakRefDeref,
-    EphemeronNew,
-    EphemeronKey,
-    EphemeronVal,
-    EphemeronSetVal,
 }
 
 impl IntrinsicFn {
@@ -67,22 +60,12 @@ impl IntrinsicFn {
             "__toExecArray" => Some(Self::ToExecArray),
             "__toMatchArray" => Some(Self::ToMatchArray),
             "__toIndicesArray" => Some(Self::ToIndicesArray),
-            "__arrayReserve" => Some(Self::ArrayReserve),
-            "__weakRefNew" => Some(Self::WeakRefNew),
-            "__weakRefDeref" => Some(Self::WeakRefDeref),
-            "__ephemeronNew" => Some(Self::EphemeronNew),
-            "__ephemeronKey" => Some(Self::EphemeronKey),
-            "__ephemeronVal" => Some(Self::EphemeronVal),
-            "__ephemeronSetVal" => Some(Self::EphemeronSetVal),
             _ => None,
         }
     }
 
     pub(crate) fn accepts_type_args(self) -> bool {
-        matches!(
-            self,
-            Self::JsonParse | Self::WeakRefDeref | Self::EphemeronKey | Self::EphemeronVal
-        )
+        matches!(self, Self::JsonParse)
     }
 }
 
@@ -104,6 +87,63 @@ impl PreludeFn {
 }
 
 impl Checker<'_> {
+    /// The body of a function of a native module the prelude declares
+    /// (`FnDecl::native`): the module's primitive applied to the
+    /// parameters, with the declared types (of this instance, when generic).
+    pub(crate) fn native_body(&mut self, id: FuncId, f: &ast::FnDecl) {
+        let (module, name) = f.native.as_ref().expect("a native function");
+        let span = f.span;
+        let prim = self
+            .hosts
+            .iter()
+            .find(|h| h.module.as_deref() == Some(module.as_str()) && h.name == *name)
+            .and_then(|h| h.prim);
+        let info = &self.funcs[id.0 as usize];
+        let tys = info.params.clone();
+        let ret = info.ret.unwrap_or(Ty::Error);
+        let display_name = info.name.clone();
+        let mut ctx = self.method_ctx(None, None, RetMode::Known(ret));
+        let params: Vec<hir::LocalId> = f
+            .params
+            .iter()
+            .zip(&tys)
+            .map(|(p, &t)| ctx.add_local(&p.name.name, t))
+            .collect();
+        let args: Vec<hir::Expr> = params
+            .iter()
+            .zip(&tys)
+            .map(|(&l, &t)| mk(ExprKind::Load(hir::Place::Local(l)), t, span))
+            .collect();
+        let value = match prim {
+            Some(hir::Prim::Intrinsic(op)) => mk(ExprKind::Intrinsic { op, args }, ret, span),
+            Some(hir::Prim::Math(op)) => mk(ExprKind::Math { op, args }, ret, span),
+            None => {
+                self.error(
+                    codes::NO_EXPORT,
+                    format!("module `{module}` has no primitive `{name}`"),
+                    f.name.span,
+                );
+                error_expr(span)
+            }
+        };
+        let body = if ret == Ty::Void {
+            vec![hir::Stmt::Expr(value)]
+        } else {
+            vec![hir::Stmt::Return(Some(value))]
+        };
+        let info = &mut self.funcs[id.0 as usize];
+        info.state = CheckState::Done;
+        info.hir = Some(hir::Function {
+            name: display_name,
+            params,
+            ret,
+            locals: ctx.locals,
+            body,
+            span,
+            captures: None,
+        });
+    }
+
     /// Looks up a prelude class and ensures it is resolved.
     pub(crate) fn prelude_class(&mut self, which: PreludeClass) -> Option<usize> {
         let Binding::Class(c) = self.prelude_get(which.symbol())? else {
@@ -441,7 +481,7 @@ impl Checker<'_> {
     }
 
     /// Centralized dispatch for atomic compiler intrinsics (`__jsonParse`,
-    /// `__weakRef*`, etc.).
+    /// `__toExecArray`, etc.).
     pub(crate) fn dispatch_intrinsic_fn(
         &mut self,
         ctx: &mut FnCtx,
@@ -453,115 +493,6 @@ impl Checker<'_> {
         match which {
             IntrinsicFn::JsonParse => self.json_parse(ctx, type_args, args, span),
             IntrinsicFn::JsonStringify => self.json_stringify(ctx, args, span),
-            IntrinsicFn::ArrayReserve => {
-                let a = self.check_expr(ctx, &args[0], None);
-                let n = self.check_expr(ctx, &args[1], Some(Ty::F64));
-                let n = self.coerce(n, Ty::F64);
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::ArrayReserve,
-                        args: vec![a, n],
-                    },
-                    Ty::Void,
-                    span,
-                )
-            }
-            IntrinsicFn::WeakRefNew => {
-                let target = self.check_expr(ctx, &args[0], None);
-                let target = if target.ty.is_reference() {
-                    target
-                } else {
-                    self.coerce(target, Ty::Any)
-                };
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::WeakRefNew,
-                        args: vec![target],
-                    },
-                    Ty::Any,
-                    span,
-                )
-            }
-            IntrinsicFn::WeakRefDeref => {
-                let target_ty = self.resolve_type(&type_args[0]);
-                let cell = self.check_expr(ctx, &args[0], None);
-                let ret = Ty::union([target_ty, Ty::Undefined]);
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::WeakRefDeref,
-                        args: vec![cell],
-                    },
-                    ret,
-                    span,
-                )
-            }
-            IntrinsicFn::EphemeronNew => {
-                let key = self.check_expr(ctx, &args[0], None);
-                let key = if key.ty.is_reference() {
-                    key
-                } else {
-                    self.coerce(key, Ty::Any)
-                };
-                let val = self.check_expr(ctx, &args[1], None);
-                let val = if val.ty.is_reference() {
-                    val
-                } else {
-                    let u = Ty::union([val.ty, Ty::Undefined]);
-                    self.coerce(val, u)
-                };
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::EphemeronNew,
-                        args: vec![key, val],
-                    },
-                    Ty::Any,
-                    span,
-                )
-            }
-            IntrinsicFn::EphemeronKey => {
-                let key_ty = self.resolve_type(&type_args[0]);
-                let ep = self.check_expr(ctx, &args[0], None);
-                let ret = Ty::union([key_ty, Ty::Undefined]);
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::EphemeronKey,
-                        args: vec![ep],
-                    },
-                    ret,
-                    span,
-                )
-            }
-            IntrinsicFn::EphemeronVal => {
-                let val_ty = self.resolve_type(&type_args[0]);
-                let ep = self.check_expr(ctx, &args[0], None);
-                let ret = Ty::union([val_ty, Ty::Undefined]);
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::EphemeronVal,
-                        args: vec![ep],
-                    },
-                    ret,
-                    span,
-                )
-            }
-            IntrinsicFn::EphemeronSetVal => {
-                let ep = self.check_expr(ctx, &args[0], None);
-                let val = self.check_expr(ctx, &args[1], None);
-                let val = if val.ty.is_reference() {
-                    val
-                } else {
-                    let u = Ty::union([val.ty, Ty::Undefined]);
-                    self.coerce(val, u)
-                };
-                mk(
-                    ExprKind::Intrinsic {
-                        op: Intrinsic::EphemeronSetVal,
-                        args: vec![ep, val],
-                    },
-                    Ty::Void,
-                    span,
-                )
-            }
             IntrinsicFn::ToExecArray | IntrinsicFn::ToMatchArray | IntrinsicFn::ToIndicesArray => {
                 self.regex_builtin(ctx, which, args, span)
                     .unwrap_or_else(|| error_expr(span))

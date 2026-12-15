@@ -18,11 +18,46 @@
  * @module
  */
 
-import { str as __hashStr, num as __hashNum, value as __hashValue } from "native:hash";
+declare module "native:hash" {
+  /** The identity hash of an object (not `null` or `undefined`). */
+  export function ref<T>(value: T): i32;
+}
+
+import {
+  str as __hashStr,
+  num as __hashNum,
+  value as __hashValue,
+  ref as __hashRef,
+} from "native:hash";
+
+/** Weak references and ephemerons (`WeakRef`, `WeakMap`, `WeakSet`). */
+declare module "native:weak" {
+  /** A weak reference cell to `target` (a `TypeError` for a primitive). */
+  export function newRef(target: any): any;
+  /** The target of a weak reference cell, `undefined` once collected. */
+  export function deref<T>(cell: any): T | undefined;
+  /** An ephemeron: `value` is kept while `key` is alive. */
+  export function newEntry<V>(key: any, value: V | undefined): any;
+  /** The key of an ephemeron, `undefined` once collected. */
+  export function entryKey<K>(entry: any): K | undefined;
+  /** The value of an ephemeron, `undefined` once its key is collected. */
+  export function entryValue<V>(entry: any): V | undefined;
+  /** Replaces the value of an ephemeron. */
+  export function setEntryValue<V>(entry: any, value: V | undefined): void;
+}
+
+import {
+  newRef as __weakRefNew,
+  deref as __weakRefDeref,
+  newEntry as __ephemeronNew,
+  entryKey as __ephemeronKey,
+  entryValue as __ephemeronVal,
+  setEntryValue as __ephemeronSetVal,
+} from "native:weak";
 
 /**
- * The hash of a key: strings and numbers by value, other values through
- * their runtime representation (objects by identity). The type tests fold
+ * The hash of a key: strings and numbers by value, objects by identity,
+ * other values through their runtime representation. The type tests fold
  * away for a key type known when the collection is instantiated.
  */
 function __hash<T>(k: T): i32 {
@@ -34,6 +69,9 @@ function __hash<T>(k: T): i32 {
   }
   if (typeof k === "boolean") {
     return __hashNum(k ? 1 : 0);
+  }
+  if ((typeof k === "object" || typeof k === "function") && k !== null) {
+    return __hashRef(k);
   }
   return __hashValue(k);
 }

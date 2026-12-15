@@ -170,6 +170,12 @@ pub struct FnDecl {
     /// arguments may use a version with one parameter per argument and the
     /// loops unrolled (see `tsl_types` `restspec`).
     pub rest_unrollable: bool,
+    /// A function of a native module declared in the prelude (`declare
+    /// module "native:m" { export function f<T>(x: T): T; }`): the module
+    /// and the exported name. It has no body; calls are the module's
+    /// primitive, with the types written here. The function is named
+    /// `native:m#f`.
+    pub native: Option<(String, String)>,
     pub span: Span,
 }
 

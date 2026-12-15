@@ -313,6 +313,9 @@ impl Lowerer {
     fn top_level_inner(&mut self, stmt: &o::Statement<'_>, items: &mut Vec<Item>) {
         match stmt {
             o::Statement::TSNamespaceDeclaration(d) => self.namespace(d, items),
+            o::Statement::TSExternalModuleDeclaration(m) if m.declare => {
+                self.native_module(m, items)
+            }
             o::Statement::VariableDeclaration(d) if self.class_binding(d).is_some() => {
                 let (name, c) = self.class_binding(d).expect("class binding");
                 if let Some(c) = self.class_named(c, false, Some(name)) {
@@ -534,6 +537,72 @@ impl Lowerer {
                 self.stmt_into(stmt, &mut out);
                 items.extend(out.into_iter().map(Item::Stmt));
             }
+        }
+    }
+
+    /// `declare module "native:m" { export function f(...): T; }`: the
+    /// types of a native module's functions (see `FnDecl::native`).
+    fn native_module(&mut self, m: &o::TSExternalModuleDeclaration<'_>, items: &mut Vec<Item>) {
+        let Some(module) = m.id.value.as_str().filter(|n| n.starts_with("native:")) else {
+            self.not_implemented("ambient modules other than `native:*`", m.span);
+            return;
+        };
+        let Some(body) = &m.body else { return };
+        for s in &body.body {
+            let f = match s {
+                o::Statement::ExportDeclaration(e) => match &e.declaration {
+                    o::Declaration::FunctionDeclaration(f) if f.body.is_none() => f,
+                    _ => {
+                        self.not_implemented("a declaration other than a function", s.span());
+                        continue;
+                    }
+                },
+                _ => {
+                    self.not_implemented("a declaration other than an exported function", s.span());
+                    continue;
+                }
+            };
+            let Some(id) = &f.id else { continue };
+            let Some(type_params) = self.type_params(f.type_parameters.as_deref()) else {
+                continue;
+            };
+            let Some(params) = self.params(&f.params) else {
+                continue;
+            };
+            let Some(ret) = f
+                .return_type
+                .as_ref()
+                .and_then(|t| self.type_expr(&t.type_annotation))
+            else {
+                self.unsupported(
+                    codes::IMPLICIT_ANY,
+                    "a native function needs a return type",
+                    "write the return type, e.g. `: void`",
+                    f.span,
+                );
+                continue;
+            };
+            let span = self.span(f.span);
+            items.push(Item::Function(FnDecl {
+                name: Ident {
+                    name: format!("{module}#{}", id.name),
+                    span: self.span(id.span),
+                },
+                type_params,
+                params,
+                ret: Some(ret),
+                overloads: Vec::new(),
+                body: Block {
+                    stmts: Vec::new(),
+                    span,
+                },
+                exported: false,
+                generator: false,
+                is_async: false,
+                rest_unrollable: false,
+                native: Some((module.to_string(), id.name.to_string())),
+                span,
+            }));
         }
     }
 
@@ -798,6 +867,7 @@ impl Lowerer {
             generator: f.generator,
             is_async: f.r#async,
             rest_unrollable,
+            native: None,
             span: self.span(f.span),
         })
     }
@@ -1521,6 +1591,7 @@ impl Lowerer {
             generator: false,
             is_async: a.r#async,
             rest_unrollable: false,
+            native: None,
             span: self.span(a.span),
         })
     }
@@ -1553,6 +1624,7 @@ impl Lowerer {
             generator: f.generator,
             is_async: f.r#async,
             rest_unrollable: false,
+            native: None,
             span: self.span(f.span),
         })
     }

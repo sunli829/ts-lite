@@ -585,6 +585,57 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         prim("native:hash", "str", vec![Ty::Str], Ty::I32, I::HashStr),
         prim("native:hash", "num", vec![Ty::F64], Ty::I32, I::HashNum),
         prim("native:hash", "value", vec![Ty::Any], Ty::I32, I::HashValue),
+        prim("native:hash", "ref", vec![Ty::Any], Ty::I32, I::HashRef),
+        // Typed by the prelude's `declare module` (generic).
+        prim(
+            "native:weak",
+            "newRef",
+            vec![Ty::Any],
+            Ty::Any,
+            I::WeakRefNew,
+        ),
+        prim(
+            "native:weak",
+            "deref",
+            vec![Ty::Any],
+            Ty::Any,
+            I::WeakRefDeref,
+        ),
+        prim(
+            "native:weak",
+            "newEntry",
+            vec![Ty::Any, Ty::Any],
+            Ty::Any,
+            I::EphemeronNew,
+        ),
+        prim(
+            "native:weak",
+            "entryKey",
+            vec![Ty::Any],
+            Ty::Any,
+            I::EphemeronKey,
+        ),
+        prim(
+            "native:weak",
+            "entryValue",
+            vec![Ty::Any],
+            Ty::Any,
+            I::EphemeronVal,
+        ),
+        prim(
+            "native:weak",
+            "setEntryValue",
+            vec![Ty::Any, Ty::Any],
+            Ty::Void,
+            I::EphemeronSetVal,
+        ),
+        prim(
+            "native:array",
+            "reserve",
+            vec![Ty::Any, Ty::F64],
+            Ty::Void,
+            I::ArrayReserve,
+        ),
     ]);
     hosts
 }
@@ -592,7 +643,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
 /// The number of built-in host functions bound to intrinsic primitives at
 /// the end of [`builtin_hosts`] after the `native:math` ones (the VM never
 /// calls them: every call compiles to the primitive).
-pub const INTRINSIC_PRIM_HOSTS: usize = 17;
+pub const INTRINSIC_PRIM_HOSTS: usize = 25;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).
