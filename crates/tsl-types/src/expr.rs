@@ -1,6 +1,6 @@
 //! Expression checking.
 
-use tsl_diagnostics::{codes, Diagnostic, Span};
+use tsl_diagnostics::{codes, Diagnostic, Severity, Span};
 use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Lit, Place, Ty, UnOp};
 use tsl_syntax::ast;
 
@@ -644,6 +644,9 @@ impl Checker<'_> {
         let keep = std::mem::take(&mut self.keep_literals) || wants_literal(expected);
         let saved = std::mem::replace(&mut self.literal_ctx, keep);
         let mut x = self.check_expr_inner(ctx, e, expected);
+        if crate::hirwalk::expr_has_effect(&x) {
+            ctx.effects += 1;
+        }
         self.literal_ctx = saved;
         if !keep {
             x.ty = x.ty.widened();
@@ -806,8 +809,21 @@ impl Checker<'_> {
                     if elems.is_empty() && x.ty == Ty::array(Ty::Never) {
                         return x;
                     }
-                    if !elems.is_empty() {
+                    if !elems.is_empty() && self.module.prelude_files.contains(&span.file) {
                         return self.array_to_tuple(ctx, x, elems.len(), target, span);
+                    }
+                    if !elems.is_empty() {
+                        self.diags.push(
+                            Diagnostic::error(
+                                codes::TYPE_MISMATCH,
+                                format!("cannot convert `{}` to `{target}` with `as`", x.ty),
+                            )
+                            .with_span(span)
+                            .with_help(
+                                "an array is not a tuple; build the tuple from its elements, e.g. `[a[0], a[1]]`",
+                            ),
+                        );
+                        return error_expr(span);
                     }
                 }
                 self.as_cast(x, target, span)
@@ -1160,7 +1176,7 @@ impl Checker<'_> {
                 // A narrowed field path (`x.f` after `x.f !== null`).
                 if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, ast_expr) {
                     if let Some(t) = self.narrowed(ctx, &key) {
-                        return self.narrow_checked(e, t);
+                        return self.narrow_path_read(ctx, &key, e, t);
                     }
                 }
                 e
@@ -1709,8 +1725,9 @@ impl Checker<'_> {
                         if self.globals[global.0 as usize].maybe_unset {
                             e = mk(ExprKind::NonNull(Box::new(e)), ty, span);
                         }
-                        match self.narrowed(ctx, &NKey::Global(global)) {
-                            Some(t) => self.narrow_checked(e, t),
+                        let key = NKey::Global(global);
+                        match self.narrowed(ctx, &key) {
+                            Some(t) => self.narrow_path_read(ctx, &key, e, t),
                             None => e,
                         }
                     }
@@ -2595,6 +2612,14 @@ impl Checker<'_> {
         error_expr(span)
     }
 
+    /// The type of the closure being checked, referred to by its own name.
+    fn self_type(&self, ctx: &mut FnCtx) -> Option<Ty> {
+        ctx.self_used = true;
+        ctx.self_name.as_ref().and_then(|(_, t)| *t)
+    }
+
+    /// `x as target` (design doc 1.2.2): a static conversion when one
+    /// exists, otherwise a run-time checked cast of a reference.
     /// `array as [A, B]`: a new tuple of the array's first elements (an
     /// array that is too short is a `RangeError`, as for any read out of
     /// bounds).
@@ -2662,15 +2687,9 @@ impl Checker<'_> {
         )
     }
 
-    /// The type of the closure being checked, referred to by its own name.
-    fn self_type(&self, ctx: &mut FnCtx) -> Option<Ty> {
-        ctx.self_used = true;
-        ctx.self_name.as_ref().and_then(|(_, t)| *t)
-    }
-
-    /// `x as target` (design doc 1.2.2): a static conversion when one
-    /// exists, otherwise a run-time checked cast of a reference.
-    fn as_cast(&mut self, x: hir::Expr, target: Ty, span: Span) -> hir::Expr {
+    /// The `as` of the dynamic era, kept for prelude code only until the
+    /// mapped expression replaces it (design doc 11.14, D4).
+    fn legacy_as_cast(&mut self, x: hir::Expr, target: Ty, span: Span) -> hir::Expr {
         if x.ty == Ty::Error || target == Ty::Error {
             return error_expr(span);
         }
@@ -2720,6 +2739,52 @@ impl Checker<'_> {
         .with_span(span);
         if x.ty.is_numeric() && target.is_numeric() {
             diag = diag.with_help(format!("convert numbers explicitly, e.g. `{target}(x)`"));
+        }
+        self.diags.push(diag);
+        error_expr(span)
+    }
+
+    /// `x as T` emits no instructions (design doc 11.14): it is accepted only
+    /// when the implicit conversion to `T` keeps the value as it is
+    /// (identity, a literal to its base, a class upcast, an object to an
+    /// interface, a reference into a union of references). Downcasts are
+    /// written as narrowing; conversions as calls (`i32(x)`).
+    fn as_cast(&mut self, x: hir::Expr, target: Ty, span: Span) -> hir::Expr {
+        if x.ty == Ty::Error || target == Ty::Error {
+            return error_expr(span);
+        }
+        if x.ty == target {
+            return x;
+        }
+        if self.module.prelude_files.contains(&span.file) {
+            return self.legacy_as_cast(x, target, span);
+        }
+        let from = x.ty;
+        let mark = self.diags.len();
+        let y = self.coerce(x.clone(), target);
+        let converted = self
+            .diags
+            .iter()
+            .skip(mark)
+            .any(|d| d.severity == Severity::Error);
+        self.diags.truncate(mark);
+        if !converted && same_value(&x, &y) {
+            return y;
+        }
+        let mut diag = Diagnostic::error(
+            codes::TYPE_MISMATCH,
+            format!("cannot convert `{from}` to `{target}` with `as`"),
+        )
+        .with_span(span)
+        .with_note("`as` only changes the static type; it never checks or converts the value");
+        if !converted {
+            diag = diag.with_help(format!(
+                "the conversion changes the value's representation; write it out instead of `as`                  (e.g. `{target}(x)` for numbers), or assign to a `{target}` variable"
+            ));
+        } else if from.is_numeric() && target.is_numeric() {
+            diag = diag.with_help(format!("convert numbers explicitly, e.g. `{target}(x)`"));
+        } else if from == Ty::Unknown || self.may_overlap(from, target.non_null()) {
+            diag = diag.with_help("narrow the value instead, e.g. with `instanceof` or `typeof`");
         }
         self.diags.push(diag);
         error_expr(span)
@@ -5528,4 +5593,17 @@ fn has_structural(t: Ty) -> bool {
         return t.members().into_iter().any(has_structural);
     }
     t.is_structural() || t.elem().is_some_and(has_structural)
+}
+
+/// Whether `converted` is `original` with only its static type changed (no
+/// conversion node; empty `Seq` wrappers only keep a type).
+fn same_value(original: &hir::Expr, converted: &hir::Expr) -> bool {
+    fn strip(e: &hir::Expr) -> &hir::Expr {
+        match &e.kind {
+            ExprKind::Seq { stmts, value } if stmts.is_empty() => strip(value),
+            _ => e,
+        }
+    }
+    let (a, b) = (strip(original), strip(converted));
+    std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind) && a.span == b.span
 }

@@ -3,6 +3,8 @@ error[TSL2001]: cannot convert `string` to `number` with `as`
   |
 1 | const s = <number>"text";
   |           ^^^^^^^^^^^^^^
+  |
+  = note: `as` only changes the static type; it never checks or converts the value
 
 error[TSL2010]: property `age` is missing in an object of type `{ age: number; name: string }`
  --> type_features.ts:4:31

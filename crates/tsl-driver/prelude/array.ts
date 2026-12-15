@@ -94,7 +94,7 @@ function __arrayReduce<T, U>(
   callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
   initialValue: U,
 ): U;
-function __arrayReduce<T, U>(
+function __arrayReduce<T, U = T>(
   this: T[],
   callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
   ...initialValue: U[]
@@ -110,7 +110,7 @@ function __arrayReduce<T, U>(
     throw new TypeError("Reduce of empty array with no initial value");
   }
   // Only with the first signature, where `U` is `T`.
-  let acc = this[0] as unknown as U;
+  let acc = __sameType<U>(this[0]);
   for (let i: i32 = 1; i < this.length; i++) {
     acc = callbackfn(acc, this[i], i, this);
   }
@@ -129,7 +129,7 @@ function __arrayReduceRight<T, U>(
   callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
   initialValue: U,
 ): U;
-function __arrayReduceRight<T, U>(
+function __arrayReduceRight<T, U = T>(
   this: T[],
   callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
   ...initialValue: U[]
@@ -144,7 +144,7 @@ function __arrayReduceRight<T, U>(
   if (this.length === 0) {
     throw new TypeError("Reduce of empty array with no initial value");
   }
-  let acc = this[this.length - 1] as unknown as U;
+  let acc = __sameType<U>(this[this.length - 1]);
   for (let i: i32 = this.length - 2; i >= 0; i--) {
     acc = callbackfn(acc, this[i], i, this);
   }

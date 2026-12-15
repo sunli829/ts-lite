@@ -304,9 +304,6 @@ pub struct Options {
     /// Allow stopping execution from another thread
     /// (`Vm::interrupt_handle`).
     pub interruptible: bool,
-    /// Reject programs that use the dynamic layer: P2 performance
-    /// warnings become errors (design doc 1.2.4).
-    pub deny_dynamic: bool,
 }
 
 impl Options {
@@ -326,7 +323,6 @@ impl Default for Options {
             jit_lazy: true,
             jit_tier_calls: 100,
             jit_select: None,
-            deny_dynamic: false,
             fuel: None,
             max_heap: None,
             interruptible: false,

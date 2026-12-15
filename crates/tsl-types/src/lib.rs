@@ -569,6 +569,15 @@ struct FnCtx {
     self_used: bool,
     /// Narrowed types of paths at the current point (see `narrow`).
     narrow: HashMap<narrow::NKey, Ty>,
+    /// Counts the code checked so far that may run other code or write
+    /// state (calls, assignments, `await`, `yield`, and entering loops and
+    /// `try`); see `fresh`.
+    effects: u64,
+    /// For narrowed fields and module variables: the value of `effects`
+    /// when the narrowing test was made. While it is unchanged, nothing can
+    /// have changed the path, and narrowed reads need no check (design doc
+    /// 11.14).
+    fresh: HashMap<narrow::NKey, u64>,
     /// The scope `var` declarations go to (the function body's).
     var_scope: usize,
     /// Locals declared with `var` (a second declaration assigns).
@@ -622,6 +631,8 @@ impl FnCtx {
             self_name: None,
             self_used: false,
             narrow: HashMap::new(),
+            effects: 0,
+            fresh: HashMap::new(),
             var_scope: 0,
             var_locals: HashSet::new(),
             yield_ty: None,
@@ -3170,6 +3181,19 @@ impl<'a> Checker<'a> {
         out: &mut Vec<hir::Stmt>,
     ) {
         let labels = std::mem::take(&mut ctx.pending_labels);
+        // A loop body may run after code later in the loop; a `catch` or
+        // `finally` after any part of the `try`.
+        if matches!(
+            stmt.kind,
+            ast::StmtKind::While { .. }
+                | ast::StmtKind::DoWhile { .. }
+                | ast::StmtKind::For { .. }
+                | ast::StmtKind::ForOf { .. }
+                | ast::StmtKind::ForIn { .. }
+                | ast::StmtKind::Try { .. }
+        ) {
+            ctx.effects += 1;
+        }
         match &stmt.kind {
             ast::StmtKind::Let {
                 kind,

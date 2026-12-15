@@ -48,6 +48,10 @@ impl PreludeClass {
 pub(crate) enum IntrinsicFn {
     JsonParse,
     JsonStringify,
+    /// `__sameType<U>(x)`: `x` itself when its type is `U` in this
+    /// instance of a generic body; otherwise the branch is unreachable by
+    /// construction and throws (decided at compile time, no run-time check).
+    SameType,
 }
 
 impl IntrinsicFn {
@@ -55,12 +59,13 @@ impl IntrinsicFn {
         match name {
             "__jsonParse" => Some(Self::JsonParse),
             "__jsonStringify" => Some(Self::JsonStringify),
+            "__sameType" => Some(Self::SameType),
             _ => None,
         }
     }
 
     pub(crate) fn accepts_type_args(self) -> bool {
-        matches!(self, Self::JsonParse)
+        matches!(self, Self::JsonParse | Self::SameType)
     }
 }
 
@@ -486,6 +491,54 @@ impl Checker<'_> {
         match which {
             IntrinsicFn::JsonParse => self.json_parse(ctx, type_args, args, span),
             IntrinsicFn::JsonStringify => self.json_stringify(ctx, args, span),
+            IntrinsicFn::SameType => self.same_type(ctx, type_args, args, span),
+        }
+    }
+
+    /// `__sameType<U>(x)` (see [`IntrinsicFn::SameType`]).
+    fn same_type(
+        &mut self,
+        ctx: &mut FnCtx,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let ([t], [arg]) = (type_args, args) else {
+            self.error(
+                codes::ARG_COUNT,
+                "`__sameType` takes 1 type argument and 1 argument",
+                span,
+            );
+            return crate::expr::error_expr(span);
+        };
+        let target = self.resolve_type_in(ctx, t);
+        let x = self.check_expr(ctx, arg, None);
+        if x.ty == target || x.ty == Ty::Error || target == Ty::Error {
+            let mut x = x;
+            x.ty = target;
+            return x;
+        }
+        let e = |kind| ast::Expr { kind, span };
+        let fail = ast::Stmt {
+            kind: ast::StmtKind::Throw(e(ast::ExprKind::New {
+                class: ast::Ident {
+                    name: "TypeError".into(),
+                    span,
+                },
+                type_args: Vec::new(),
+                args: vec![e(ast::ExprKind::Str("unreachable: types differ".into()))],
+            })),
+            span,
+        };
+        let mut stmts = vec![hir::Stmt::Expr(x)];
+        self.check_stmt(ctx, &fail, &mut stmts);
+        hir::Expr {
+            kind: hir::ExprKind::Seq {
+                stmts,
+                value: Box::new(crate::zero_value(target, span)),
+            },
+            ty: target,
+            span,
         }
     }
 }

@@ -1,9 +1,6 @@
+rex x up rex
 rex barks
-TypeError: cannot convert an object to `Dog`
-rex 3.5 x
+tom is not a dog
 text!
-TypeError: cannot convert a string to `i32`
 fido barks fido
-kit
-fido
 local:8080

@@ -170,3 +170,59 @@ fn reports_infinite_generic_instantiation_recursion() {
          count<i32>(1, 5);",
     );
 }
+
+/// The number of null checks (`NonNull`) in function `name`.
+fn null_checks(p: &hir::Program, name: &str) -> usize {
+    let f = p
+        .funcs
+        .iter()
+        .find(|f| f.name == name || f.name.ends_with(&format!(".{name}")))
+        .unwrap_or_else(|| panic!("no function {name}"));
+    let mut body = f.body.clone();
+    let mut n = 0;
+    for s in &mut body {
+        crate::hirwalk::visit_stmt_mut(s, &mut |e| {
+            if matches!(e.kind, hir::ExprKind::NonNull(_)) {
+                n += 1;
+            }
+        });
+    }
+    n
+}
+
+#[test]
+fn narrowed_field_reads_are_checked_only_after_effects() {
+    let p = ok("class P {
+  name: string | null = null;
+  clear(): void { this.name = null; }
+  fast(): i32 {
+    if (this.name !== null) { return this.name.length + this.name.length; }
+    return 0;
+  }
+  slow(): i32 {
+    if (this.name !== null) { this.clear(); return this.name.length; }
+    return 0;
+  }
+  looped(): i32 {
+    let n: i32 = 0;
+    if (this.name !== null) {
+      for (let i: i32 = 0; i < 2; i++) { n += this.name.length; }
+    }
+    return n;
+  }
+}
+let g: string | null = null;
+function useG(): i32 {
+  if (g !== null) { return g.length; }
+  return 0;
+}
+function useGAfterCall(): i32 {
+  if (g !== null) { useG(); return g.length; }
+  return 0;
+}");
+    assert_eq!(null_checks(&p, "fast"), 0);
+    assert_eq!(null_checks(&p, "slow"), 1);
+    assert_eq!(null_checks(&p, "looped"), 1);
+    assert_eq!(null_checks(&p, "useG"), 0);
+    assert_eq!(null_checks(&p, "useGAfterCall"), 1);
+}

@@ -33,9 +33,9 @@ for (const s of shapes) {
 }
 
 // `<T>x` assertions behave like `as`.
-const u: unknown = "hello";
-const len = (<string>u).length;
-const n = <number>(<unknown>7);
+const hello = "hello";
+const len = (<string>hello).length;
+const n = <number>7;
 print(len + " " + n);
 
 // Intersections of object types.

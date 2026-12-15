@@ -517,13 +517,9 @@ impl Vm {
         }
         self.validate_extension_requires()?;
         let file = self.sources.add(name, source);
-        let deny = self.config.deny_dynamic;
         // P1 notes are only shown by `tsl check --perf-verbose`.
         let prepare = |diags: &mut Diagnostics| {
             diags.retain(|d| !(d.is_perf() && d.severity == Severity::Info));
-            if deny {
-                tsl_driver::deny_dynamic(diags);
-            }
         };
         let compiled = match tsl_driver::compile(&mut self.sources, file, &self.host_sigs) {
             Ok(mut c) => {

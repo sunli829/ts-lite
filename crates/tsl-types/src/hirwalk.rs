@@ -302,6 +302,37 @@ pub(crate) fn expr_suspends(e: &hir::Expr) -> bool {
         || children(e).into_iter().any(expr_suspends)
 }
 
+/// Whether `e` may run other code or write state: a call, an assignment, a
+/// mutation of an array or dictionary, an intrinsic, `await` or `yield`
+/// (see `FnCtx::fresh`).
+pub(crate) fn expr_has_effect(e: &hir::Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Assign { .. }
+            | ExprKind::CompoundAssign { .. }
+            | ExprKind::Update { .. }
+            | ExprKind::Call { .. }
+            | ExprKind::CallHost { .. }
+            | ExprKind::New { .. }
+            | ExprKind::CallVirtual { .. }
+            | ExprKind::CallIface { .. }
+            | ExprKind::CallClosure { .. }
+            | ExprKind::Intrinsic { .. }
+            | ExprKind::DictSet { .. }
+            | ExprKind::DictDelete { .. }
+            | ExprKind::ArrayPush { .. }
+            | ExprKind::ArrayPop { .. }
+            | ExprKind::Await { .. }
+            | ExprKind::Yield { .. }
+    ) || seq_stmts(e).iter().any(stmt_has_effect)
+        || children(e).into_iter().any(expr_has_effect)
+}
+
+fn stmt_has_effect(s: &hir::Stmt) -> bool {
+    let (stmts, exprs) = stmt_parts(s);
+    stmts.into_iter().any(stmt_has_effect) || exprs.into_iter().any(expr_has_effect)
+}
+
 /// Whether `s` contains an `await` or `yield` (in this function).
 pub(crate) fn stmt_suspends(s: &hir::Stmt) -> bool {
     let (stmts, exprs) = stmt_parts(s);

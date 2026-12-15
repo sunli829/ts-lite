@@ -365,15 +365,6 @@ pub fn apply_allows(sources: &SourceMap, diags: &mut Diagnostics) {
     });
 }
 
-/// Turns P2 performance warnings into errors (`--deny-dynamic`).
-pub fn deny_dynamic(diags: &mut Diagnostics) {
-    for d in diags.iter_mut() {
-        if d.code.starts_with("TSL-P2") {
-            d.severity = tsl_diagnostics::Severity::Error;
-        }
-    }
-}
-
 /// A summary of the performance warnings in `file`, grouped by the
 /// top-level function or method they are in (`tsl check --perf-report`).
 pub fn perf_report(sources: &SourceMap, file: FileId, diags: &Diagnostics) -> String {

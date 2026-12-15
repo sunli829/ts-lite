@@ -207,7 +207,28 @@ impl Checker<'_> {
 
     pub(crate) fn apply_facts(&self, ctx: &mut FnCtx, facts: &Facts) {
         for (k, t) in facts {
+            if matches!(k, NKey::Field(..) | NKey::Global(_)) {
+                ctx.fresh.insert(k.clone(), ctx.effects);
+            }
             ctx.narrow.insert(k.clone(), *t);
+        }
+    }
+
+    /// A read of path `key` narrowed to `to`: checked at run time (a call
+    /// may have changed the field or module variable since the test),
+    /// unless nothing that could change it was checked since (see
+    /// `FnCtx::fresh`).
+    pub(crate) fn narrow_path_read(
+        &mut self,
+        ctx: &FnCtx,
+        key: &NKey,
+        e: hir::Expr,
+        to: Ty,
+    ) -> hir::Expr {
+        if ctx.fresh.get(key) == Some(&ctx.effects) {
+            self.narrow_expr(e, to)
+        } else {
+            self.narrow_checked(e, to)
         }
     }
 

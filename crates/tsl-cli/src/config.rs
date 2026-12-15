@@ -11,7 +11,6 @@ use std::{
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProjectConfig {
     pub entry: Option<String>,
-    pub deny_dynamic: Option<bool>,
     pub no_jit: Option<bool>,
     pub no_std: Option<bool>,
     pub exts: Vec<String>,
@@ -67,7 +66,6 @@ pub fn parse_config(src: &str) -> Result<ProjectConfig, String> {
     for (k, v) in map {
         match k.as_str() {
             "entry" => cfg.entry = Some(expect_str(v, "entry")?),
-            "denyDynamic" => cfg.deny_dynamic = Some(expect_bool(v, "denyDynamic")?),
             "noJit" => cfg.no_jit = Some(expect_bool(v, "noJit")?),
             "noStd" => cfg.no_std = Some(expect_bool(v, "noStd")?),
             "exts" => cfg.exts = expect_str_array(v, "exts")?,
@@ -297,7 +295,6 @@ mod tests {
             r#"{
               // project settings
               "entry": "src/main.ts",
-              "denyDynamic": true,
               "noJit": false,
               "exts": ["ext/foo.dll"],
               "extDirs": ["ext"],
@@ -306,7 +303,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.entry.as_deref(), Some("src/main.ts"));
-        assert_eq!(cfg.deny_dynamic, Some(true));
         assert_eq!(cfg.no_jit, Some(false));
         assert_eq!(cfg.exts, ["ext/foo.dll"]);
         assert_eq!(cfg.ext_dirs, ["ext"]);

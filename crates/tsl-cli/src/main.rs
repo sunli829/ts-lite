@@ -10,7 +10,7 @@ use ts_lite::{generate_rust_bindings, CompiledModule, Error, Type, Vm};
 const USAGE: &str = "\
 usage: tsl run [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] [--gc-verify] [--heap-dump] [file.ts|file.tslc] [args...]
        tsl build [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [-o <out.tslc>] [file.ts]
-       tsl check [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--deny-dynamic] [--perf-report] [--perf-verbose] [file.ts]
+       tsl check [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--perf-report] [--perf-verbose] [file.ts]
        tsl bindgen [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--name <StructName>] [-o <out.rs>] [file.ts]
        tsl dts [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]...
        tsl doc [--no-std] [--no-prelude] [--exclude <pattern>]... [--title <title>] [--theme <theme>] [--custom-css <file>] [-o <dir>] [file.ts|dir]...";
@@ -96,20 +96,12 @@ fn real_main() -> ExitCode {
     let heap_dump = args.len() != before;
     let mut perf = Perf::default();
     for (flag, on) in [
-        ("--deny-dynamic", &mut perf.deny),
         ("--perf-report", &mut perf.report),
         ("--perf-verbose", &mut perf.verbose),
     ] {
         let before = args.len();
         args.retain(|a| a != flag);
         *on = args.len() != before;
-    }
-    if project_cfg
-        .as_ref()
-        .and_then(|(_, c)| c.deny_dynamic)
-        .unwrap_or(false)
-    {
-        perf.deny = true;
     }
     let mut decls = Vec::new();
     let mut exts = Vec::new();
@@ -574,7 +566,6 @@ fn run(path: &str, input: &[u8], opts: RunOpts<'_>) -> ExitCode {
 #[derive(Default, Clone, Copy)]
 struct Perf {
     /// Treat P2 warnings as errors.
-    deny: bool,
     /// Print a summary per function.
     report: bool,
     /// Also show P1 notes.
@@ -630,9 +621,6 @@ fn check(
     }
     if !perf.verbose {
         diags.retain(|d| !(d.is_perf() && d.severity == ts_lite::Severity::Info));
-    }
-    if perf.deny {
-        tsl_driver::deny_dynamic(&mut diags);
     }
     if !diags.is_empty() {
         eprint!("{}", sources.render_all(&diags));

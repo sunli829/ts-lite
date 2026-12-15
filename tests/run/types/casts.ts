@@ -1,4 +1,6 @@
-// `as` and `satisfies`.
+// `as` only changes the static type (design doc 11.14): upcasts, literals
+// to their base, references into unions, objects to interfaces. Downcasts
+// are written as narrowing.
 
 class Animal {
   constructor(public name: string) {}
@@ -21,40 +23,32 @@ function pick(i: i32): Animal {
   return new Cat("tom");
 }
 
-// Downcasts are checked at run time; upcasts and widenings are static.
-const d = pick(0) as Dog;
-print(d.bark());
-try {
-  const c = pick(1) as Dog;
-  print(c.bark());
-} catch (e) {
-  print(e.name + ": " + e.message);
-}
+// Upcasts and widenings.
+const d = new Dog("rex");
 const a = d as Animal;
-const n = i32(3) as number;
 const maybe = "x" as string | null;
-print(a.name + " " + (n + 0.5) + " " + maybe);
+const lit = "up" as string;
+const named = d as Named;
+print(a.name + " " + maybe + " " + lit + " " + named.name);
 
-// From unions and `unknown`.
+// Downcasts: narrowing instead of `as`.
+for (let i: i32 = 0; i < 2; i++) {
+  const p = pick(i);
+  if (p instanceof Dog) {
+    print(p.bark());
+  } else {
+    print(p.name + " is not a dog");
+  }
+}
 function text(): string | i32 {
   return "text";
 }
 const u = text();
-print((u as string) + "!");
-try {
-  print("" + ((u as i32) + 1));
-} catch (e) {
-  print(e.name + ": " + e.message);
-}
+print(typeof u === "string" ? u + "!" : "" + (u + 1));
 const unk: unknown = new Dog("fido");
-print((unk as Dog).bark() + " " + (unk as Animal).name);
-const twice = (new Cat("kit") as unknown) as Animal;
-print(twice.name);
-
-// To interfaces (structural): from a class instance, checked at run time
-// (`unknown` to an interface is a compile-time error).
-const named = (unk as Dog) as Named;
-print(named.name);
+if (unk instanceof Dog) {
+  print(unk.bark() + " " + unk.name);
+}
 
 // `satisfies` checks without changing the type.
 const conf = { port: 8080, host: "local" } satisfies { port: number; host: string };
