@@ -1232,7 +1232,7 @@ Cranelift 自身还会做 GVN、寄存器分配、指令选择等底层优化。
 - **文档生成范围（`tsl doc`）**：`tsl doc` 仅解析 TypeScript 源码与内嵌 `.ts` 虚拟模块，不为 Rust 内部宿主函数生成文档。内建全局符号合并为一个置顶的特殊 **`Globals`** 模块，主壳采用常驻左侧导航栏 + 右侧 `<iframe>` 内容页（配 URL Hash 路由与 `postMessage` 主题/搜索联动），默认同时生成用户项目、标准库与内建全局 API 文档，支持 `--no-std` / `--no-prelude` / `--exclude`。
 
 
-### 8.4 类型反射（`reflect` 模块，计划中）
+### 8.4 类型反射（`reflect` 模块，部分完成）
 
 按第 0 节“编译器不为具体 API 开口子”，`JSON.parse<T>`、`structuredClone` 这类需要“按类型做事”的 API 不能由编译器特判，而要建立在一项**通用的**语言能力之上：类型反射。TS 没有类型反射（类型在编译后擦除；`reflect-metadata` 只覆盖带装饰器的成员且很浅），所以这是 ts-lite 的显式扩展：放在内置的裸名模块 `reflect` 中（与 `buffer`、`path` 等公开模块的命名一致），不做成全局函数，也不改变任何已有写法的含义。
 
@@ -1262,6 +1262,7 @@ const info = typeInfo<User>();
 - **标准库改为普通 TS**：`JSON.parse<T>` / `JSON.stringify`、`structuredClone`、`Object.assign`、`Object.groupBy`（字面量键的情况）等，在前导库中基于上述操作用 TS 实现，编译器不再认识它们的名字。`structuredClone` 借此把 `T` 限制为纯数据类型（类实例与函数在 TS 中会被错误地声明为 `T`，见“类型如实描述值”）。
 - **性能靠通用优化**：单态化后 `typeInfo<T>()` 是常量，`switch (info.kind)` 与字段循环可由常量折叠、循环展开消掉，目标是接近现在编译器专门生成的代码。实现时先做原型，用 `JSON.parse<T>` 的基准与 `at $.path` 报错信息把住不退步；折叠效果不够时，补的是通用的编译期求值能力，而不是回到特判。
 - 属于第 2c 步（见 11.12），与字面量类型真正检查、可变元组推断一起实现。
+- **现状**：运行时类型表（`Program::types`）与原语 `typeOf<T>()` 已实现，`JSON.parse<T>` 已改为读这张表（见 11.12）；`typeOf` 暂时只在前导库内部（`native:reflect`）可用。公开的 `typeInfo<T>()`、`setField`、`construct` 待做：届时 `typeInfo` 读同一张表，不另设元数据。
 
 ---
 
@@ -1633,11 +1634,11 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 现状 | 改法方向 |
 |------|----------|
 | ~~`Math.f(...)` 在检查器中直接变成 HIR `Math` 节点~~ | **已完成（2a-4）**：前导库 `prelude/math.ts` 的 `namespace Math`，函数包装私有 `native:math` 的原语（`Prim::Math`）。`Math.min` / `max` / `hypot` 的临时特例（`variadic_math`）已由通用的剩余参数调用点特化取代（2a-5） |
-| ~~前导库内部的 `__jsonParse` / `__hash` / `__dateNow` / `__regex*` / `__weakRef*` 等按名字映射到 `Intrinsic`（`IntrinsicFn::from_name`）~~ | **基本完成**：`__dateNow`、`__regex*`、`__hash`（2a-7），`__weakRef*` / `__ephemeron*`、`__arrayReserve`、`__toExecArray` / `__toMatchArray` / `__toIndicesArray`（2a-8，前导库用 `declare module "native:*"` 写出泛型签名）均改为 `native:*` 原语绑定。剩余 `__jsonParse` / `__jsonStringify`（按目标类型生成代码，待反射，2c） |
+| ~~前导库内部的 `__jsonParse` / `__hash` / `__dateNow` / `__regex*` / `__weakRef*` 等按名字映射到 `Intrinsic`（`IntrinsicFn::from_name`）~~ | **基本完成**：`__dateNow`、`__regex*`、`__hash`（2a-7），`__weakRef*` / `__ephemeron*`、`__arrayReserve`、`__toExecArray` / `__toMatchArray` / `__toIndicesArray`（2a-8，前导库用 `declare module "native:*"` 写出泛型签名）均改为 `native:*` 原语绑定。`__jsonStringify` 已改为 `native:json` 原语（11.14 D4），`__jsonParse` 已删除（见下面 `JSON.parse<T>` 一行） |
 | ~~字符串方法（`charAt`、`indexOf`、`slice`、`split`、`replace` 等约 25 个）在检查器中按方法名映射到 `Intrinsic`，类型写在编译器里~~ | **基本完成（2b-1）**：前导库 `string.ts` 以 `String.prototype.m = function (this: string, ...) { ... }` 定义，绑定 `native:string` 原语；数字的 `toString` / `toFixed` / `valueOf`、布尔的 `toString` / `valueOf` 同样（`number.ts`）。剩余接受正则的 `match` / `matchAll` / `search` / `replace` / `replaceAll` / `split`（`string_pattern_call`，待重载 / 联合参数在前导库中表达） |
 | ~~`Number.isNaN` / `isFinite` / `isInteger` 等、`String` 静态方法、`console.log` 等按名字处理~~ | **已完成**：`Number`、`Boolean`、全局 `isNaN` / `isFinite` / `parseInt` / `parseFloat`、`performance.now`（2a-4c）；`String()`、`String.raw` / `fromCharCode` / `fromCodePoint`、`console`（2a-6，前导库 `string.ts` / `console.ts`，原语模块 `native:string` / `native:console`） |
 | ~~`Object.assign`、`Array.from` / `of` / `isArray` 按名字特殊处理~~ | **已完成（11.14 D4 之后）**：`Object.assign` 与交叉类型一并删除（用展开代替）；`Array.of` / `isArray` / `from` 写在前导库的 `namespace Array`，`isArray` 是类型谓词 `x is __ArrayPart<T>`，`from` 接受 `Iterable<T>` 或 `{ length }`；删除检查器中的 `builtin_object` / `array_static` |
-| `JSON.parse<T>` 由编译器按目标类型生成代码（`JSON.stringify` 已改为 `native:json` 原语加 `reflect`，11.14 D4） | 基于类型反射（8.4，`reflect` 模块）在前导库中用 TS 实现 |
+| ~~`JSON.parse<T>` 由编译器按目标类型生成代码~~ | **已完成（11.14 D4 之后）**：编译产物带一张运行时类型表（`Program::types`，`TypeDesc`：原始类型、字符串、可空、数组、对象（指向形状类，字段为表中下标，递归类型自然成环）、`unknown`，其余为 `Other` 并附原因）。通用原语 `typeOf<T>()`（`hir::Prim::TypeOf`，前导库在 `native:reflect` 中声明）在每个实例中是 `T` 在表中的下标常量。前导库 `JSON.parse<T>(text)` 写作 `parse<T>(text, typeOf<T>())`，`parse` 是 `native:json` 的普通内建原语，解析与报错在运行时库中按类型表完成，解释器与 JIT 走同一条通用内建调用路径。删除 `hir::JsonType`、HIR `JsonParse` 节点、MIR `Inst::JsonParse`、字节码 `ExtOp::JsonParse`、JIT `Helper::JsonParse` 与检查器中的 `json_parse` / `__jsonParse`。不能解析的目标类型改为调用时抛 `TypeError`（原为编译错误，同 Go 的 `json.Unmarshal`） |
 | ~~`Promise.all` 等为数组字面量参数单独推断元组类型~~ | **已完成（11.14 D0 / D4）**：前导库按 TS 的声明写签名，结果用映射表达式构造 |
 | ~~数组方法：检查器把 `xs.f(args)` 改写为前导库的 `__array_f(xs, args)`~~ | **基本完成（2b-3）**：前导库 `array.ts` 以 `Array.prototype.m = function <T>(this: T[], ...)` 定义；`concat` 也已移入前导库（11.14 D4，剩余参数元组加映射表达式） |
 
