@@ -1433,6 +1433,10 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
                     }
                 }
             }
+            E::Mapped { source, value, .. } => {
+                expr(source, l, f);
+                expr(value, l, f);
+            }
             E::New { args, .. } => args.iter().for_each(|x| expr(x, l, f)),
             E::InstanceOf { expr: x, .. } | E::Spread(x) | E::Instantiation { expr: x, .. } => {
                 expr(x, l, f)

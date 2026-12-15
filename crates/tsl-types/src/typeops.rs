@@ -161,7 +161,7 @@ impl Checker<'_> {
 
     /// The literal keys named by a key type expression: `"a" | "b"`,
     /// `keyof T`, template literal types, `Exclude`/`Extract`, or conditionals.
-    fn key_names(&mut self, te: &ast::TypeExpr) -> Option<Vec<String>> {
+    pub(crate) fn key_names(&mut self, te: &ast::TypeExpr) -> Option<Vec<String>> {
         if let ast::TypeExpr::KeyOf(inner, _) = te {
             let t = self.resolve_type(inner);
             return Some(self.fields_of(t)?.into_iter().map(|f| f.0).collect());

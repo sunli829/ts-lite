@@ -1009,6 +1009,12 @@ impl Checker<'_> {
             ast::ExprKind::ObjectComputed(entries) => {
                 self.check_object_computed(ctx, entries, expected, span)
             }
+            ast::ExprKind::Mapped {
+                param,
+                source,
+                as_name,
+                value,
+            } => self.check_mapped(ctx, param, source, as_name.as_ref(), value, expected, span),
             ast::ExprKind::Object(props) => self.object_literal(ctx, props, expected, span),
             ast::ExprKind::AssignPattern { pattern, value } => {
                 self.check_assign_pattern(ctx, pattern, value, span)

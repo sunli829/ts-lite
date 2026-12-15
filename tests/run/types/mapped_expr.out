@@ -1,0 +1,9 @@
+console.log: 1 2 a
+console.log: 1 true
+console.log: 3 q
+console.log: 0
+console.log: 2,4,6
+console.log: 2 3
+console.log: 1 2 a
+console.log: 1 a
+console.log: 2 1

@@ -33,6 +33,9 @@ pub(crate) struct Lowerer {
     this_param: bool,
     /// `X.prototype.m = f;` at the top level: `f`, `X`, `m` and the span.
     proto_aliases: Vec<(String, String, String, oxc_span::Span)>,
+    /// Offsets of the `void` that stands for `keyof` in a value-level
+    /// mapped expression (see `mapped_rewrites`).
+    pub(crate) mapped_keyof: Vec<u32>,
 }
 
 /// `a.b.c` (identifiers only) as the dotted name `"a.b.c"`.
@@ -147,6 +150,7 @@ impl Lowerer {
             overloads: Vec::new(),
             this_param: false,
             proto_aliases: Vec::new(),
+            mapped_keyof: Vec::new(),
         }
     }
 
@@ -4095,6 +4099,22 @@ impl Lowerer {
                 }
                 ExprKind::Array(items)
             }
+            o::Expression::ObjectExpression(a) if self.mapped_key(a).is_some() => {
+                let (p, param, source, as_name) = self.mapped_key(a)?;
+                let param = self.ident(&param.name, param.span);
+                let source = Box::new(self.expr(source)?);
+                let as_name = match as_name {
+                    Some(t) => Some(self.type_expr(t)?),
+                    None => None,
+                };
+                let value = Box::new(self.expr(&p.value)?);
+                ExprKind::Mapped {
+                    param,
+                    source,
+                    as_name,
+                    value,
+                }
+            }
             o::Expression::ObjectExpression(a) => {
                 let has_computed = a.properties.iter().any(|p| match p {
                     o::ObjectPropertyKind::ObjectProperty(p) => {
@@ -4361,6 +4381,51 @@ impl Lowerer {
             property: self.ident(m.property.name.as_str(), m.property.span),
             optional: m.optional,
         })
+    }
+
+    /// The parts of `{ [P in keyof x as N]: e }`: the property, `P`, `x`
+    /// and `N` (see `mapped_rewrites`).
+    #[allow(clippy::type_complexity)]
+    fn mapped_key<'a, 'b>(
+        &self,
+        a: &'b o::ObjectExpression<'a>,
+    ) -> Option<(
+        &'b o::ObjectProperty<'a>,
+        &'b o::IdentifierReference<'a>,
+        &'b o::Expression<'a>,
+        Option<&'b o::TSType<'a>>,
+    )> {
+        if self.mapped_keyof.is_empty() || a.properties.len() != 1 {
+            return None;
+        }
+        let o::ObjectPropertyKind::ObjectProperty(p) = &a.properties[0] else {
+            return None;
+        };
+        let key = p.key.as_expression()?;
+        let (bin, as_name) = match key {
+            o::Expression::TSAsExpression(t) => (&t.expression, Some(&t.type_annotation)),
+            other => (other, None),
+        };
+        let o::Expression::BinaryExpression(b) = bin else {
+            return None;
+        };
+        if b.operator != o::BinaryOperator::In {
+            return None;
+        }
+        let o::Expression::Identifier(param) = &b.left else {
+            return None;
+        };
+        let (right, as_name) = match (&b.right, as_name) {
+            (o::Expression::TSAsExpression(t), None) => (&t.expression, Some(&t.type_annotation)),
+            (r, n) => (r, n),
+        };
+        let o::Expression::UnaryExpression(u) = right else {
+            return None;
+        };
+        if u.operator != o::UnaryOperator::Void || !self.mapped_keyof.contains(&u.span.start) {
+            return None;
+        }
+        Some((p, param, &u.argument, as_name))
     }
 
     fn computed_member(&mut self, m: &o::ComputedMemberExpression<'_>) -> Option<Expr> {

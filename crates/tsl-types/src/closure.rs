@@ -350,6 +350,10 @@ impl Walker {
                     }
                 }
             }
+            E::Mapped { source, value, .. } => {
+                self.expr(source);
+                self.expr(value);
+            }
             E::New { class, args, .. } => {
                 if self.depth > 0 {
                     let head = class.name.split('.').next().unwrap_or(&class.name);

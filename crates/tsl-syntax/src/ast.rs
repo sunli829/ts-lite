@@ -898,6 +898,13 @@ pub enum ExprKind {
     Object(Vec<(Ident, Expr)>),
     /// `{ [keyExpr]: val, a: 1, ...other }` (object literal with computed keys)
     ObjectComputed(Vec<ObjEntry>),
+    /// `{ [P in keyof x as N]: e }`: a value-level mapped expression.
+    Mapped {
+        param: Ident,
+        source: Box<Expr>,
+        as_name: Option<TypeExpr>,
+        value: Box<Expr>,
+    },
     This,
     /// `super`, as the callee of `super(...)` or the object of
     /// `super.method(...)`.

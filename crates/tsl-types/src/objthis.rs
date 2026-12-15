@@ -211,6 +211,7 @@ fn children_mut(e: &mut ast::Expr) -> Vec<&mut ast::Expr> {
                 ast::ObjEntry::Computed(k, v) => vec![k, v],
             })
             .collect(),
+        E::Mapped { source, value, .. } => vec![&mut **source, &mut **value],
         E::New { args, .. } => args.iter_mut().collect(),
         _ => Vec::new(),
     }

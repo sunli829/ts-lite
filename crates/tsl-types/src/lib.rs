@@ -20,6 +20,7 @@ mod generics;
 mod hirwalk;
 mod iface;
 mod localclass;
+mod mapped;
 mod namespace;
 mod narrow;
 mod objthis;
@@ -1324,6 +1325,10 @@ impl<'a> Checker<'a> {
                             ast::ObjEntry::Spread(v) => scan_expr(v, names),
                         }
                     }
+                }
+                E::Mapped { source, value, .. } => {
+                    scan_expr(source, names);
+                    scan_expr(value, names);
                 }
                 E::Array(xs) | E::Comma(xs) | E::Template { exprs: xs, .. } => {
                     xs.iter().for_each(|x| scan_expr(x, names));
