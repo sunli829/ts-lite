@@ -1428,7 +1428,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 let value = r!(v);
                 if !unsafe { heap.array_set_shaded(arr, index, value) } {
                     if index == unsafe { array_len(arr) } as i64 {
-                        unsafe { heap.array_push(arr, value) };
+                        if let Err(e) = unsafe { heap.array_push(arr, value) } {
+                            fail!(e);
+                        }
                         safepoint!();
                     } else {
                         fail!(array_index_error(arr, index));
@@ -1475,7 +1477,10 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 unsafe { heap.array_set_unchecked_shaded(r!(a), i32_!(i) as u32, r!(v)) };
             }
             Op::ArrPush { d, a, v } => {
-                let len = unsafe { heap.array_push(r!(a), r!(v)) };
+                let len = match unsafe { heap.array_push(r!(a), r!(v)) } {
+                    Ok(len) => len,
+                    Err(e) => fail!(e),
+                };
                 if d != NO_REG {
                     set_i32!(d, len as i32);
                 }

@@ -9,6 +9,7 @@ mod bce;
 mod cfg;
 mod copyprop;
 mod devirt;
+pub mod effects;
 mod escape;
 mod fold;
 mod inline;
@@ -253,6 +254,24 @@ pub enum TypeTest {
     Object,
     /// Has an itable for interface `.0` (see `tsl_hir::TypeTest::Iface`).
     Iface(u32),
+}
+
+impl TypeTest {
+    /// The result of the test on a boxed primitive of kind `kind`.
+    pub fn on_prim(self, kind: PrimKind) -> bool {
+        match self {
+            TypeTest::Prim(k) => k == kind,
+            TypeTest::Null
+            | TypeTest::Undefined
+            | TypeTest::Nullish
+            | TypeTest::Str
+            | TypeTest::Array
+            | TypeTest::Function
+            | TypeTest::Class(_)
+            | TypeTest::Object
+            | TypeTest::Iface(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -984,3 +1003,9 @@ pub struct Program {
     #[serde(default)]
     pub inline_locs: Vec<InlineLoc>,
 }
+
+/// Fingerprint of the MIR definitions (with those of `tsl_hir` they use),
+/// stored by precompiled binaries: changes whenever this file does.
+pub const SCHEMA_HASH: u64 = fnv1a(include_str!("lib.rs"), tsl_hir::SCHEMA_HASH);
+
+pub use tsl_hir::fnv1a;

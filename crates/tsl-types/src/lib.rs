@@ -3206,6 +3206,9 @@ impl<'a> Checker<'a> {
                 return Some(*b);
             }
         }
+        if self.is_class_capture(ctx, name) {
+            return None;
+        }
         self.module_get(name)
     }
 

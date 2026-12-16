@@ -275,7 +275,8 @@ impl Facts {
                 lhs,
                 rhs,
             } => {
-                // Arrays have length well below `2^29`, so adding two
+                // Array lengths are at most `2^30`
+                // (`tsl_runtime::MAX_ARRAY_LENGTH`), so adding two
                 // non-negative values each `< arr.len` (or `<= 1024`) cannot
                 // overflow `i32::MAX`.
                 let safe_nn = self.bounded_non_neg_i32(lhs) && self.bounded_non_neg_i32(rhs);

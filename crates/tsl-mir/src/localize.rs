@@ -13,7 +13,7 @@
 
 use crate::{
     live, CastTarget, CmpOp, Const, ConvOp, Function, Inst, MTy, PrimKind, Program, SourceLoc,
-    StrId, TypeTest, Var,
+    StrId, Var,
 };
 
 /// Unboxes local `any` / union variables that provably hold a single
@@ -55,21 +55,6 @@ fn prim_mty(kind: PrimKind) -> MTy {
         PrimKind::I32 | PrimKind::U8 => MTy::I32,
         PrimKind::I64 => MTy::I64,
         PrimKind::Bool => MTy::Bool,
-    }
-}
-
-fn fold_typetest(kind: PrimKind, test: TypeTest) -> bool {
-    match test {
-        TypeTest::Prim(k) => k == kind,
-        TypeTest::Null
-        | TypeTest::Undefined
-        | TypeTest::Nullish
-        | TypeTest::Str
-        | TypeTest::Array
-        | TypeTest::Function
-        | TypeTest::Class(_)
-        | TypeTest::Object
-        | TypeTest::Iface(_) => false,
     }
 }
 
@@ -392,7 +377,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                     let k = loc_kind(src).unwrap();
                     new_insts.push(Inst::Const {
                         dst,
-                        value: Const::Bool(fold_typetest(k, test)),
+                        value: Const::Bool(test.on_prim(k)),
                     });
                 }
                 Inst::TypeOf { dst, src } if loc_kind(src).is_some() => {

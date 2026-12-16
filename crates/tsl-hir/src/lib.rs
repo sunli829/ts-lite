@@ -1151,3 +1151,20 @@ pub enum ExprKind {
         resume: Box<Expr>,
     },
 }
+
+/// FNV-1a 64-bit hash of `s`, at compile time (fingerprints of the
+/// serialized program formats, see [`SCHEMA_HASH`]).
+pub const fn fnv1a(s: &str, mut h: u64) -> u64 {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        h ^= b[i] as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    h
+}
+
+/// Fingerprint of this crate's definitions that compiled programs store
+/// (`Intrinsic` and friends): changes whenever this file does.
+pub const SCHEMA_HASH: u64 = fnv1a(include_str!("lib.rs"), 0xcbf2_9ce4_8422_2325);

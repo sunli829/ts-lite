@@ -1100,3 +1100,8 @@ impl Program {
         f.name.clone()
     }
 }
+
+/// Fingerprint of the bytecode and MIR definitions, stored by precompiled
+/// binaries so that one built by another version is rejected rather than
+/// misread: changes whenever this file or `tsl_mir`'s does.
+pub const SCHEMA_HASH: u64 = tsl_mir::fnv1a(include_str!("lib.rs"), tsl_mir::SCHEMA_HASH);

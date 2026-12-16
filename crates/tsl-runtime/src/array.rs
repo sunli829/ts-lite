@@ -106,6 +106,16 @@ pub unsafe fn set_array_type(arr: Raw, tid: u32) {
     }
 }
 
+/// The greatest length of an array (JavaScript allows `2^32 - 1`): with
+/// it, the sum of two lengths or indices is an `i32` (bounds-check
+/// elimination relies on this).
+pub const MAX_ARRAY_LENGTH: u32 = 1 << 30;
+
+/// The error for a length beyond [`MAX_ARRAY_LENGTH`].
+fn invalid_length() -> RuntimeError {
+    RuntimeError::new(ErrorKind::RangeError, "Invalid array length")
+}
+
 /// Length of an array.
 ///
 /// # Safety
@@ -475,10 +485,7 @@ impl Heap {
                 ));
             }
             if !(len >= 0.0 && len <= u32::MAX as f64 && len.fract() == 0.0) {
-                return Err(RuntimeError::new(
-                    ErrorKind::RangeError,
-                    "Invalid array length",
-                ));
+                return Err(invalid_length());
             }
             let len = len as u32;
             if len > array_len(target) {
@@ -515,6 +522,7 @@ impl Heap {
                     },
                 )
             };
+            let min_cap = min_cap.min(MAX_ARRAY_LENGTH);
             if min_cap <= cap {
                 return;
             }
@@ -601,7 +609,7 @@ impl Heap {
     /// # Safety
     ///
     /// `arr` must be a live array of this heap.
-    pub unsafe fn array_push(&mut self, arr: Raw, v: Raw) -> u32 {
+    pub unsafe fn array_push(&mut self, arr: Raw, v: Raw) -> Result<u32, RuntimeError> {
         // SAFETY: guaranteed by the caller.
         unsafe {
             let (len, cap, layout) = {
@@ -617,7 +625,12 @@ impl Heap {
                 )
             };
             if len == cap {
-                let new_cap = (cap.saturating_mul(2)).max(4);
+                if len >= MAX_ARRAY_LENGTH {
+                    return Err(invalid_length());
+                }
+                // (Capacity never exceeds the maximum length, so code that
+                // stores in place while `len < cap` stays within it.)
+                let new_cap = cap.saturating_mul(2).clamp(4, MAX_ARRAY_LENGTH);
                 let buffer = self.alloc_buffer_grow(layout, new_cap);
                 let a = &mut *obj(arr);
                 if a.buffer != 0 {
@@ -637,7 +650,7 @@ impl Heap {
             }
             write(slot(arr, len), layout.size, v);
             (*obj(arr)).header.aux = len + 1;
-            len + 1
+            Ok(len + 1)
         }
     }
 }
@@ -661,7 +674,10 @@ mod tests {
             assert_eq!(array_len(arr), 2);
             assert_eq!(array_get(arr, 1), Some(0));
             for i in 0..100u32 {
-                assert_eq!(heap.array_push(arr, (i as i32 - 50) as u32 as Raw), i + 3);
+                assert_eq!(
+                    heap.array_push(arr, (i as i32 - 50) as u32 as Raw),
+                    Ok(i + 3)
+                );
             }
             assert!(array_set(arr, 0, 7));
             assert!(!array_set(arr, 102, 1));
@@ -692,7 +708,7 @@ mod tests {
         for i in 0..1000 {
             let s = heap.alloc_str(format!("s{i}"));
             // SAFETY: `arr` is alive.
-            unsafe { heap.array_push(arr, s) };
+            unsafe { heap.array_push(arr, s) }.unwrap();
             heap.alloc_str("garbage");
         }
         // SAFETY: as above.

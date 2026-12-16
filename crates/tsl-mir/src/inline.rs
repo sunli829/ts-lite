@@ -15,8 +15,8 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    Block, BlockId, Const, FuncId, Function, InlineLoc, Inst, Intrinsic, MTy, Program, SourceLoc,
-    Terminator, TypeTest, Var,
+    Block, BlockId, Const, FuncId, Function, InlineLoc, Inst, MTy, Program, SourceLoc, Terminator,
+    TypeTest, Var,
 };
 
 /// Most instructions of a function body that is inlined.
@@ -258,12 +258,11 @@ fn resolve_function(f: &mut Function) -> bool {
     changed
 }
 
-/// Expands the call `dst = func(args)` in `f`: the body, with the known
-/// closures resolved and the calls that became direct expanded in turn.
-/// Returns the expansion if what remains can neither fail nor call;
-/// otherwise undoes it (`f`'s new variables) and returns `None`.
-/// Expands the call `dst = func(args)` at `loc`: the instructions and their
-/// locations, if no call remains.
+/// Expands the call `dst = func(args)` at `loc` in `f`: the body, with the
+/// known closures resolved and the calls that became direct expanded in
+/// turn. Returns the instructions and their locations if no call remains
+/// (they may fail); otherwise undoes it (`f`'s new variables) and returns
+/// `None`.
 fn speculate(
     f: &mut Function,
     bodies: &[Option<Body>],
@@ -358,10 +357,7 @@ fn expand(
     copy_non_null(f, base, &body.non_null);
     let map = |v: Var| Var(base + v.0);
     for (p, a) in body.params.iter().zip(args) {
-        out.push(Inst::Copy {
-            dst: map(*p),
-            src: *a,
-        });
+        out.push(param_copy(f, map(*p), *a));
         out_locs.push(call);
     }
     for (inst, &loc) in body.insts.iter().zip(&body.locs) {
@@ -374,6 +370,21 @@ fn expand(
             src: map(r),
         });
         out_locs.push(call);
+    }
+}
+
+/// Passes the argument `src` to the inlined parameter `dst`. A `never`
+/// parameter (an instance such as `String<never>`, called only from dead
+/// code) holds an `i32` placeholder whatever the argument's type, as the
+/// lowering gives it.
+fn param_copy(f: &Function, dst: Var, src: Var) -> Inst {
+    if f.vars[dst.0 as usize] == MTy::I32 && f.vars[src.0 as usize] != MTy::I32 {
+        Inst::Const {
+            dst,
+            value: Const::I32(0),
+        }
+    } else {
+        Inst::Copy { dst, src }
     }
 }
 
@@ -455,56 +466,21 @@ fn candidate(inst: &Inst) -> bool {
 
 /// Whether `inst` cannot call code of the program or of the host (it may
 /// fail and allocate).
-pub(crate) fn local(inst: &Inst) -> bool {
-    match inst {
-        Inst::Const { .. }
-        | Inst::Copy { .. }
-        | Inst::Unary { .. }
-        | Inst::Math { .. }
-        | Inst::Binary { .. }
-        | Inst::Compare { .. }
-        | Inst::Convert { .. }
-        | Inst::GlobalGet { .. }
-        | Inst::GlobalSet { .. }
-        | Inst::StrLen { .. }
-        | Inst::StrIndex { .. }
-        | Inst::StrCodeUnit { .. }
-        | Inst::StrCharAt { .. }
-        | Inst::StrCharLen { .. }
-        | Inst::ToIndex { .. }
-        | Inst::ArrayLen { .. }
-        | Inst::ArrayNew { .. }
-        | Inst::ArrayTag { .. }
-        | Inst::ArrayPush { .. }
-        | Inst::ArrayGet { .. }
-        | Inst::ArraySet { .. }
-        | Inst::ArrayPop { .. }
-        | Inst::BoxNew { .. }
-        | Inst::BoxGet { .. }
-        | Inst::BoxSet { .. }
-        | Inst::FieldGet { .. }
-        | Inst::FieldSet { .. }
-        | Inst::CaptureGet { .. }
-        | Inst::NewClosure { .. }
-        | Inst::NewObject { .. }
-        | Inst::BoxPrim { .. }
-        | Inst::UnboxPrim { .. }
-        | Inst::ValueEq { .. }
-        | Inst::TypeOf { .. }
-        | Inst::InstanceOf { .. }
-        | Inst::CheckNonNull { .. }
-        | Inst::TypeTest { .. } => true,
-        // Converting to text or from JSON may call `toString` / `toJSON`.
-        Inst::Intrinsic { op, .. } => !matches!(
-            op,
-            Intrinsic::JsonStringify
-                | Intrinsic::Inspect
-                | Intrinsic::AnyKeys
-                | Intrinsic::AnyHas
-                | Intrinsic::ReflectDeepEqual
-        ),
-        _ => false,
-    }
+fn local(inst: &Inst) -> bool {
+    !inst.may_call()
+        && !matches!(
+            inst,
+            Inst::CaptureSet { .. }
+                | Inst::DictNew { .. }
+                | Inst::DictGet { .. }
+                | Inst::DictSet { .. }
+                | Inst::DictDelete { .. }
+                | Inst::DictHas { .. }
+                | Inst::DictKeys { .. }
+                | Inst::CheckedCast { .. }
+                | Inst::IfaceGet { .. }
+                | Inst::IfaceSet { .. }
+        )
 }
 
 /// Maximum blocks and instructions for acyclic multi-block function inlining
@@ -556,8 +532,8 @@ pub(crate) fn cold_blocks(f: &Function) -> Vec<bool> {
     }
 }
 
-/// Computes which functions in `prog` call nothing but such functions and
-/// cannot throw, by a simple fixpoint over direct calls.
+/// Computes which functions in `prog` call nothing but such functions
+/// (their instructions may fail), by a simple fixpoint over direct calls.
 fn compute_leaves(prog: &Program) -> Vec<bool> {
     let n = prog.funcs.len();
     let mut no_fail = vec![true; n];
@@ -592,8 +568,9 @@ fn compute_leaves(prog: &Program) -> Vec<bool> {
 
 /// Returns `Some(CfgBody)` if `f` is a small acyclic multi-block function
 /// (`2..=MAX_CFG_BLOCKS`, `<= MAX_CFG_INSTS`) that calls only functions of
-/// [`compute_leaves`], does not throw, has no exception handlers, and
-/// defines every local before any read on all paths.
+/// [`compute_leaves`] on its hot paths (cold blocks, from which every path
+/// throws, may call anything), has no exception handlers, and defines every
+/// local before any read on all paths.
 fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
     let nb = f.blocks.len();
     // (Unreachable blocks do not count, but bound the work.)
@@ -851,10 +828,8 @@ fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
 
             // Parameter copies in caller block, then jump to callee entry.
             for (p, a) in body.params.iter().zip(&args) {
-                f.blocks[bi].insts.push(Inst::Copy {
-                    dst: vmap(*p),
-                    src: *a,
-                });
+                let copy = param_copy(f, vmap(*p), *a);
+                f.blocks[bi].insts.push(copy);
                 f.blocks[bi].locs.push(call_loc);
             }
             f.blocks[bi].term = Terminator::Jump(entry_id);

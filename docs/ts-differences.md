@@ -97,6 +97,7 @@
 | 写在 `length` 之后 | 产生空洞 | 抛 `RangeError`（没有稀疏数组） |
 | 给 `length` 赋值（`xs.length = n`，含经接口） | 变小截断；变大产生空洞 | 变小截断（相同）；变大抛 `RangeError`（没有稀疏数组）；非法长度 `RangeError: Invalid array length`（相同）。经接口给字符串的 `length` 赋值抛 `TypeError`（同严格模式） |
 | 下标是非整数的 `number` | 读到 `undefined` | 抛 `RangeError` |
+| 最大长度 | 2^32 - 1 | 2^30；超出（`push`、写在 `length` 处、给 `length` 赋值等）抛 `RangeError: Invalid array length` |
 | `==` 比较 | 按引用 | 按引用（相同） |
 | `new Array<T>(n)`（C6a 起） | `n` 个空洞（读到 `undefined`） | 数值 / 布尔元素填零值（`0` / `false`）；其他元素类型编译错误（`TSL0900`），用 `new Array<T>(n).fill(v)`（直接填 `v`）或 `Array.from({ length: n }, f)` |
 
@@ -108,6 +109,8 @@
 | `join` 中的 `null` / `undefined` 元素 | 空字符串 | `"null"` / `"undefined"` |
 | `concat` 的参数 | 数组或单个值 | 相同（支持混合传入单个 `T`、数组 `T[]` 以及 `T \| T[]` 联合）；前导库按每个实参的静态类型展开（剩余参数推断为元组），只有 `T \| T[]` 联合的实参在运行时判断是否数组 |
 | `sort()` 不带比较函数时的对象元素 | 按 `toString()` 结果 | 编译错误（对象不能转成字符串），需传比较函数 |
+
+回调中修改数组时与 JS 相同：`forEach` / `map` / `filter` / `find` / `some` / `every` / `reduce` 等只访问开始时 `length` 以内、此刻仍存在的下标（回调中 `push` 的元素不访问，截短后提前结束）；`at` / `slice` / `fill` 等的相对下标先截断小数（`at(-0.5)` 为第 0 个）。
 
 `Map` / `Set` / `WeakRef` / `WeakMap` / `WeakSet`（标准库 S4 + GC 弱引用）：`Map`、`Set`、`WeakRef`、`WeakMap`、`WeakSet` 均是前导库中的类，用户代码不能再声明同名的类；`Map` / `Set` 构造函数接受数组及任意可迭代对象（`Set`、`Map`、`Generator`、`string`、自定义 `[Symbol.iterator]()` 等）；迭代期间删除或添加元素的行为与 JS 相同（按条目顺序继续），但遍历中的扩容重建会使正在进行的迭代按新顺序继续。`WeakRef<T>` / `WeakMap<K, V>` / `WeakSet<T>` 由 GC 原生支持（含 ephemeron 不动点追踪，键与值互引不泄露），目标/键仅接受堆引用对象（传入原始类型或 `null`/`undefined` 抛 `TypeError`）。
 

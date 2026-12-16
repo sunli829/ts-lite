@@ -553,6 +553,13 @@ impl Jit {
             let f = &self.prog.funcs[i as usize];
             let id = self.ids[i as usize];
             ctx.func.signature = signature(self.call_conv, f);
+            if std::env::var_os("TSL_MIR_DUMP").is_some() {
+                eprintln!(
+                    "; MIR {}
+{f:#?}",
+                    f.name
+                );
+            }
             translate::function(module, &mut ctx.func, fctx, i, f, ids, &self.helpers);
             if std::env::var_os("TSL_JIT_DUMP").is_some() {
                 eprintln!(

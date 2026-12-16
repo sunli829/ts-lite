@@ -146,8 +146,12 @@ impl Heap {
                 Err(slot) => {
                     let (keys, values, index) = parts(d);
                     let e = array_len(keys);
-                    self.array_push(keys, key);
-                    self.array_push(values, value);
+                    // (A dictionary cannot reach `MAX_ARRAY_LENGTH`
+                    // entries: its index would exhaust memory first.)
+                    let pushed = self
+                        .array_push(keys, key)
+                        .and(self.array_push(values, value));
+                    debug_assert!(pushed.is_ok(), "dictionary size");
                     array_set(index, slot as i64, e as Raw);
                     let count = crate::aux_of(d) + 1;
                     (*(d as *mut tsl_gc::ObjHeader)).aux = count;

@@ -287,7 +287,10 @@ unsafe extern "C" fn array_set_slow(ctx: *mut VmCtx, arr: u64, index: i64, v: u6
             return;
         }
         if index == array_len(arr) as i64 {
-            env(ctx).heap.array_push(arr, v);
+            if let Err(e) = env(ctx).heap.array_push(arr, v) {
+                raise(ctx, e);
+                return;
+            }
             safepoint(ctx, 0);
         } else {
             raise(ctx, array_index_error(arr, index));
@@ -297,7 +300,13 @@ unsafe extern "C" fn array_set_slow(ctx: *mut VmCtx, arr: u64, index: i64, v: u6
 
 unsafe extern "C" fn array_push(ctx: *mut VmCtx, arr: u64, v: u64) -> u32 {
     unsafe {
-        let len = env(ctx).heap.array_push(arr, v);
+        let len = match env(ctx).heap.array_push(arr, v) {
+            Ok(len) => len,
+            Err(e) => {
+                raise(ctx, e);
+                return 0;
+            }
+        };
         safepoint(ctx, 0);
         len
     }

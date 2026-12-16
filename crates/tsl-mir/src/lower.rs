@@ -774,7 +774,7 @@ impl<'a> FnBuilder<'a> {
                             value: v,
                         });
                     } else {
-                        self.emit(Inst::Copy { dst, src: v });
+                        self.copy_to_local(dst, v);
                     }
                 }
             }
@@ -1910,9 +1910,23 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// Assigns `v` to the local variable `dst`. A `never` local (narrowed to
+    /// an impossible type, assigned only in dead code) holds an `i32`
+    /// placeholder whatever the value's machine type.
+    fn copy_to_local(&mut self, dst: Var, v: Var) {
+        if self.vars[dst.0 as usize] == MTy::I32 && self.vars[v.0 as usize] != MTy::I32 {
+            self.emit(Inst::Const {
+                dst,
+                value: Const::I32(0),
+            });
+        } else {
+            self.emit(Inst::Copy { dst, src: v });
+        }
+    }
+
     fn store(&mut self, p: &PlaceRef, v: Var) {
         match *p {
-            PlaceRef::Local(dst) => self.emit(Inst::Copy { dst, src: v }),
+            PlaceRef::Local(dst) => self.copy_to_local(dst, v),
             PlaceRef::Global(global, _) => self.emit(Inst::GlobalSet { global, src: v }),
             PlaceRef::Elem {
                 array, index, elem, ..

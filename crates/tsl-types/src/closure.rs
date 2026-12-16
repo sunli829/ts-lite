@@ -423,6 +423,10 @@ impl Checker<'_> {
                 return Some(Binding::Captured(i));
             }
         }
+        // A variable a local class captures: read from its hidden field.
+        if self.is_class_capture(ctx, name) {
+            return None;
+        }
         self.module_get(name)
     }
 

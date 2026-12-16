@@ -2763,45 +2763,7 @@ fn may_collect_inst(
 }
 
 fn is_no_fail_inst(f: &mir::Function, inst: &Inst) -> bool {
-    match inst {
-        Inst::Const { .. }
-        | Inst::Copy { .. }
-        | Inst::Unary { .. }
-        | Inst::Math { .. }
-        | Inst::Compare { .. }
-        | Inst::GlobalGet { .. }
-        | Inst::GlobalSet { .. }
-        | Inst::StrLen { .. }
-        | Inst::StrCodeUnit { .. }
-        | Inst::ArrayLen { .. }
-        | Inst::ArrayTag { .. }
-        | Inst::ArrayGet { checked: false, .. }
-        | Inst::ArraySet { checked: false, .. }
-        | Inst::FieldSet { .. }
-        | Inst::BoxGet { .. }
-        | Inst::BoxSet { .. }
-        | Inst::CaptureGet { .. }
-        | Inst::CaptureSet { .. }
-        | Inst::TypeTest {
-            test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,
-            ..
-        } => true,
-        Inst::Intrinsic {
-            op:
-                mir::Intrinsic::HashStr
-                | mir::Intrinsic::HashRef
-                | mir::Intrinsic::ParseInt
-                | mir::Intrinsic::ArrayExtra
-                | mir::Intrinsic::ArraySetExtra,
-            ..
-        } => true,
-        Inst::FieldGet { elem, .. } => *elem != ElemKind::Ref,
-        Inst::Binary { op, ty, .. } => {
-            !matches!(op, BinOp::Div | BinOp::Rem) || matches!(ty, MTy::F64 | MTy::F32)
-        }
-        Inst::Convert { dst, .. } => !f.vars[dst.0 as usize].is_ref(),
-        _ => false,
-    }
+    !inst.effects(f).may_fail
 }
 
 /// Whether the collector may run during a call of helper `h` (it may
@@ -2823,50 +2785,11 @@ fn helper_may_collect(h: Helper) -> bool {
 
 /// Whether `f` is a leaf function that can never set `VmCtx::pending`.
 pub(crate) fn is_no_fail(f: &mir::Function) -> bool {
-    if !is_leaf(f) {
-        return false;
-    }
-    f.blocks.iter().all(|b| {
-        !matches!(b.term, Terminator::Throw(_) | Terminator::Unreachable)
-            && b.insts.iter().all(|i| match i {
-                Inst::Const { .. }
-                | Inst::Copy { .. }
-                | Inst::Unary { .. }
-                | Inst::Math { .. }
-                | Inst::Compare { .. }
-                | Inst::GlobalGet { .. }
-                | Inst::GlobalSet { .. }
-                | Inst::StrLen { .. }
-                | Inst::StrCodeUnit { .. }
-                | Inst::ArrayLen { .. }
-                | Inst::ArrayGet { checked: false, .. }
-                | Inst::ArraySet { checked: false, .. }
-                | Inst::FieldSet { .. }
-                | Inst::BoxGet { .. }
-                | Inst::BoxSet { .. }
-                | Inst::CaptureGet { .. }
-                | Inst::CaptureSet { .. }
-                | Inst::TypeTest {
-                    test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,
-                    ..
-                } => true,
-                Inst::Intrinsic {
-                    op:
-                        mir::Intrinsic::HashStr
-                        | mir::Intrinsic::HashRef
-                        | mir::Intrinsic::ParseInt
-                        | mir::Intrinsic::ArrayExtra
-                        | mir::Intrinsic::ArraySetExtra,
-                    ..
-                } => true,
-                Inst::FieldGet { elem, .. } => *elem != ElemKind::Ref,
-                Inst::Binary { op, ty, .. } => {
-                    !matches!(op, BinOp::Div | BinOp::Rem) || matches!(ty, MTy::F64 | MTy::F32)
-                }
-                Inst::Convert { dst, .. } => !f.vars[dst.0 as usize].is_ref(),
-                _ => false,
-            })
-    })
+    is_leaf(f)
+        && f.blocks.iter().all(|b| {
+            !matches!(b.term, Terminator::Throw(_) | Terminator::Unreachable)
+                && b.insts.iter().all(|i| is_no_fail_inst(f, i))
+        })
 }
 
 /// Whether `f` neither calls nor allocates, so the collector cannot run
@@ -2881,7 +2804,7 @@ fn is_leaf(f: &mir::Function) -> bool {
     })
 }
 
-/// Whether `op` is a byte memory primitive (inlined; never collects).
+/// Whether `op` is a byte memory read or write (translated inline).
 fn is_bytes_op(op: mir::Intrinsic) -> bool {
     use mir::Intrinsic as I;
     matches!(
@@ -2906,50 +2829,8 @@ fn is_bytes_op(op: mir::Intrinsic) -> bool {
 
 /// Whether the collector may run during `inst` (it calls or allocates).
 fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
-    match inst {
-        Inst::Const { .. }
-        | Inst::Copy { .. }
-        | Inst::Unary { .. }
-        | Inst::Math { .. }
-        | Inst::Binary { .. }
-        | Inst::Compare { .. }
-        | Inst::GlobalGet { .. }
-        | Inst::GlobalSet { .. }
-        | Inst::StrLen { .. }
-        | Inst::StrCodeUnit { .. }
-        | Inst::ArrayLen { .. }
-        | Inst::ArrayTag { .. }
-        | Inst::ArrayGet { .. }
-        | Inst::ArraySet { checked: false, .. }
-        | Inst::FieldGet { .. }
-        | Inst::FieldSet { .. }
-        | Inst::BoxGet { .. }
-        | Inst::BoxSet { .. }
-        | Inst::CaptureGet { .. }
-        | Inst::CaptureSet { .. }
-        | Inst::CheckNonNull { .. }
-        | Inst::TypeTest {
-            test: TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish,
-            ..
-        } => false,
-        Inst::Intrinsic {
-            op:
-                mir::Intrinsic::HashStr
-                | mir::Intrinsic::HashRef
-                | mir::Intrinsic::ParseInt
-                | mir::Intrinsic::ArrayExtra
-                | mir::Intrinsic::ArraySetExtra,
-            ..
-        } => false,
-        Inst::Intrinsic { op, .. } if is_bytes_op(*op) => false,
-        Inst::Intrinsic {
-            op: mir::Intrinsic::BytesElemIndex | mir::Intrinsic::BytesElemSlot,
-            ..
-        } => false,
-        Inst::Convert { dst, .. } => f.vars[dst.0 as usize].is_ref(),
-        // Includes `ArraySet`, which appends (and allocates) at the end.
-        _ => true,
-    }
+    let e = inst.effects(f);
+    e.calls || e.allocates
 }
 
 /// The body of the stub through which generated code calls runtime helper

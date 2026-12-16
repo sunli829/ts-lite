@@ -18,11 +18,11 @@ use crate::{Error, Result};
 /// Magic header of `.tslc` precompiled binaries.
 pub const MAGIC: &[u8; 4] = b"TSLC";
 /// Current `.tslc` binary format version.
-const FORMAT_VERSION: u32 = 8;
+const FORMAT_VERSION: u32 = 9;
 // Bit 0 was the removed `compressed-ptrs` mode; it is rejected as unknown.
 const FLAG_HAS_MIR: u32 = 1 << 1;
 const KNOWN_FLAGS: u32 = FLAG_HAS_MIR;
-const HEADER_LEN: usize = 24;
+const HEADER_LEN: usize = 32;
 
 /// A precompiled TypeScript module that can be serialized to `.tslc` bytes and
 /// loaded into a [`crate::Vm`] without re-running the frontend compiler.
@@ -93,6 +93,7 @@ impl CompiledModule {
         out.extend_from_slice(&flags.to_le_bytes());
         out.extend_from_slice(&self.host_sig_hash.to_le_bytes());
         out.extend_from_slice(&self.host_count.to_le_bytes());
+        out.extend_from_slice(&tsl_bytecode::SCHEMA_HASH.to_le_bytes());
         debug_assert_eq!(out.len(), HEADER_LEN);
 
         let payload = Payload {
@@ -107,7 +108,12 @@ impl CompiledModule {
         Ok(enc.out)
     }
 
-    /// Deserializes a `.tslc` binary produced by [`CompiledModule::to_bytes`].
+    /// Deserializes a `.tslc` binary produced by [`CompiledModule::to_bytes`]
+    /// of the same build of ts-lite (checked by a fingerprint of the
+    /// program formats).
+    ///
+    /// The contents are not verified: load only binaries from a trusted
+    /// source (a crafted one can make the interpreter or the JIT misbehave).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < HEADER_LEN || &bytes[..4] != MAGIC {
             return Err(Error::Binary(
@@ -129,6 +135,12 @@ impl CompiledModule {
         let has_mir = (flags & FLAG_HAS_MIR) != 0;
         let host_sig_hash = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
         let host_count = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        let schema = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
+        if schema != tsl_bytecode::SCHEMA_HASH {
+            return Err(Error::Binary(
+                "the .tslc binary was built by another version of ts-lite; rebuild it".into(),
+            ));
+        }
 
         let mut dec = BinDecoder::new(&bytes[HEADER_LEN..]);
         let payload = PayloadOwned::deserialize(&mut dec)

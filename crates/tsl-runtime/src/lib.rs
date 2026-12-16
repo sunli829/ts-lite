@@ -18,7 +18,7 @@ pub use array::{
     array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
     array_get_unchecked, array_len, array_pop, array_prim, array_set, array_set_u32_unchecked,
     array_set_u64_unchecked, array_set_u8_unchecked, set_array_type, ElemLayout, ARRAY_TY,
-    PRIM_REF,
+    MAX_ARRAY_LENGTH, PRIM_REF,
 };
 pub use dict::{dict_delete, dict_get, dict_value_prim};
 pub use dynobj::{dyn_shape, dyn_slots, Shapes};

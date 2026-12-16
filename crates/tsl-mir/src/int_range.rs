@@ -911,126 +911,22 @@ fn narrow_one_loop(f: &mut Function) -> bool {
     false
 }
 
+/// Replaces the uses of `from` in `inst` with `to`.
 fn replace_var_in_inst(inst: &mut Inst, from: Var, to: Var) {
-    let rep = |v: &mut Var| {
+    inst.uses_mut(|v| {
         if *v == from {
             *v = to;
         }
-    };
-    match inst {
-        Inst::Const { .. }
-        | Inst::GlobalGet { .. }
-        | Inst::NewObject { .. }
-        | Inst::BoxNew { .. } => {}
-        Inst::Copy { src, .. }
-        | Inst::Unary { src, .. }
-        | Inst::Convert { src, .. }
-        | Inst::GlobalSet { src, .. }
-        | Inst::ToIndex { src, .. }
-        | Inst::BoxPrim { src, .. }
-        | Inst::UnboxPrim { src, .. }
-        | Inst::TypeTest { src, .. }
-        | Inst::TypeOf { src, .. }
-        | Inst::CheckNonNull { src }
-        | Inst::ArrayTag { array: src, .. }
-        | Inst::CheckedCast { src, .. } => rep(src),
-        Inst::Math { a, b, .. } => {
-            rep(a);
-            rep(b);
-        }
-        Inst::Binary { lhs, rhs, .. }
-        | Inst::Compare { lhs, rhs, .. }
-        | Inst::ValueEq { lhs, rhs, .. } => {
-            rep(lhs);
-            rep(rhs);
-        }
-        Inst::Concat { parts, .. } => parts.iter_mut().for_each(rep),
-        Inst::Call { args, .. }
-        | Inst::CallHost { args, .. }
-        | Inst::Intrinsic { args, .. }
-        | Inst::CallVirtual { args, .. }
-        | Inst::CallIface { args, .. }
-        | Inst::CallClosure { args, .. } => args.iter_mut().for_each(rep),
-        Inst::StrLen { string, .. } => rep(string),
-        Inst::StrIndex { string, index, .. }
-        | Inst::StrCodeUnit { string, index, .. }
-        | Inst::StrCharAt { string, index, .. }
-        | Inst::StrCharLen { string, index, .. } => {
-            rep(string);
-            rep(index);
-        }
-        Inst::ArrayNew { items, .. } => items.iter_mut().for_each(rep),
-        Inst::ArrayLen { array, .. } | Inst::ArrayPop { array, .. } => rep(array),
-        Inst::ArrayGet { array, index, .. } => {
-            rep(array);
-            rep(index);
-        }
-        Inst::ArraySet {
-            array,
-            index,
-            value,
-            ..
-        } => {
-            rep(array);
-            rep(index);
-            rep(value);
-        }
-        Inst::ArrayPush { array, value, .. } => {
-            rep(array);
-            rep(value);
-        }
-        Inst::FieldGet { object, .. }
-        | Inst::InstanceOf { object, .. }
-        | Inst::IfaceGet { object, .. }
-        | Inst::DynGet { object, .. } => rep(object),
-        Inst::FieldSet { object, value, .. } | Inst::IfaceSet { object, value, .. } => {
-            rep(object);
-            rep(value);
-        }
-        Inst::BoxGet { boxed, .. } => rep(boxed),
-        Inst::BoxSet { boxed, value } => {
-            rep(boxed);
-            rep(value);
-        }
-        Inst::CaptureGet { env, .. } => rep(env),
-        Inst::CaptureSet { env, value, .. } => {
-            rep(env);
-            rep(value);
-        }
-        Inst::NewClosure { captures, .. } => captures.iter_mut().for_each(rep),
-        Inst::DictNew { values, .. } => {
-            values.iter_mut().for_each(rep);
-        }
-        Inst::DictGet { dict, key, .. }
-        | Inst::DictDelete { dict, key, .. }
-        | Inst::DictHas { dict, key, .. } => {
-            rep(dict);
-            rep(key);
-        }
-        Inst::DictSet { dict, key, value } => {
-            rep(dict);
-            rep(key);
-            rep(value);
-        }
-        Inst::DictKeys { dict, .. } => rep(dict),
-        Inst::DynCall { callee, args, .. } => {
-            rep(callee);
-            args.iter_mut().for_each(rep);
-        }
-        Inst::DynIndex { object, index, .. } => {
-            rep(object);
-            rep(index);
-        }
-    }
+    });
 }
 
+/// Replaces the uses of `from` in `term` with `to`.
 fn replace_var_in_term(term: &mut Terminator, from: Var, to: Var) {
-    match term {
-        Terminator::Branch { cond, .. } if *cond == from => *cond = to,
-        Terminator::Return(Some(v)) if *v == from => *v = to,
-        Terminator::Throw(v) if *v == from => *v = to,
-        _ => {}
-    }
+    term.uses_mut(|v| {
+        if *v == from {
+            *v = to;
+        }
+    });
 }
 
 #[cfg(test)]

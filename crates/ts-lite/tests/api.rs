@@ -438,3 +438,13 @@ export default function (x: i32): i32 { return x * 2; }
     assert_eq!(triple.call(&mut vm, (6,)).unwrap(), 18);
     assert_eq!(def.call(&mut vm, (9,)).unwrap(), 18);
 }
+
+#[test]
+fn typed_funcs_belong_to_their_vm_and_module() {
+    let mut a = vm();
+    let mut b = vm();
+    let add = a.get_func::<(i32, i32), i32>("add").unwrap();
+    assert_eq!(add.call(&mut a, (1, 2)).unwrap(), 3);
+    // Another VM, even with the same module, is rejected.
+    assert!(matches!(add.call(&mut b, (1, 2)), Err(Error::State(_))));
+}

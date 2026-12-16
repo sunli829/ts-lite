@@ -20,7 +20,7 @@ use std::collections::HashSet;
 
 use crate::{
     int_range::{compute_dominators, compute_preds, dominates},
-    BinOp, Function, Inst, Intrinsic, Program, Terminator, Var,
+    BinOp, Function, Inst, Program, Terminator, Var,
 };
 
 /// Moves loop-invariant instructions to loop preheaders; whether anything
@@ -137,7 +137,7 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
                 }
                 _ => {}
             }
-            calls |= !calls_nothing(inst);
+            calls |= !calls_nothing(f, inst);
             if let Some(d) = inst.def() {
                 in_loop.insert(d);
             }
@@ -162,8 +162,13 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
                             matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
                         }
                         Inst::GlobalGet { global, .. } => !calls && !global_sets.contains(global),
+                        // (Not a reference field read before it is
+                        // initialized, which throws.)
                         Inst::FieldGet { object, offset, .. } => {
-                            !calls && !field_sets.contains(offset) && f.is_non_null(*object)
+                            !calls
+                                && !field_sets.contains(offset)
+                                && f.is_non_null(*object)
+                                && !inst.effects(f).may_fail
                         }
                         _ => false,
                     };
@@ -197,63 +202,9 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
 }
 
 /// Whether `inst` runs no code of the program or host and changes no
-/// object fields or module variables other than through `FieldSet` /
-/// `GlobalSet`.
-fn calls_nothing(inst: &Inst) -> bool {
-    use Intrinsic as I;
-    match inst {
-        Inst::Const { .. }
-        | Inst::Copy { .. }
-        | Inst::Unary { .. }
-        | Inst::Math { .. }
-        | Inst::Binary { .. }
-        | Inst::Compare { .. }
-        | Inst::Convert { .. }
-        | Inst::GlobalGet { .. }
-        | Inst::GlobalSet { .. }
-        | Inst::StrLen { .. }
-        | Inst::StrIndex { .. }
-        | Inst::StrCodeUnit { .. }
-        | Inst::StrCharAt { .. }
-        | Inst::StrCharLen { .. }
-        | Inst::ToIndex { .. }
-        | Inst::ArrayLen { .. }
-        | Inst::ArrayNew { .. }
-        | Inst::ArrayTag { .. }
-        | Inst::ArrayPush { .. }
-        | Inst::ArrayGet { .. }
-        | Inst::ArraySet { .. }
-        | Inst::ArrayPop { .. }
-        | Inst::BoxNew { .. }
-        | Inst::BoxGet { .. }
-        | Inst::BoxSet { .. }
-        | Inst::FieldGet { .. }
-        | Inst::FieldSet { .. }
-        | Inst::CaptureGet { .. }
-        | Inst::NewObject { .. }
-        | Inst::UnboxPrim { .. }
-        | Inst::CheckNonNull { .. }
-        | Inst::TypeTest { .. } => true,
-        Inst::Intrinsic { op, .. } => matches!(
-            op,
-            I::BytesGetI8
-                | I::BytesGetU8
-                | I::BytesGetI16
-                | I::BytesGetU16
-                | I::BytesGetI32
-                | I::BytesGetU32
-                | I::BytesGetF32
-                | I::BytesGetF64
-                | I::BytesGetI64
-                | I::BytesSet8
-                | I::BytesSet16
-                | I::BytesSet32
-                | I::BytesSetF32
-                | I::BytesSetF64
-                | I::BytesSetI64
-                | I::BytesElemIndex
-                | I::BytesElemSlot
-        ),
-        _ => false,
-    }
+/// object fields other than through `FieldSet` (module variables change
+/// only through `GlobalSet`).
+fn calls_nothing(f: &Function, inst: &Inst) -> bool {
+    let e = inst.effects(f);
+    !e.calls && !e.writes_fields
 }

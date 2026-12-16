@@ -353,9 +353,7 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
                             AllocKind::Object { class } => {
                                 fold_object_typetest(classes, class, *test).is_some()
                             }
-                            AllocKind::BoxPrim { kind, .. } => {
-                                fold_boxprim_typetest(kind, *test).is_some()
-                            }
+                            AllocKind::BoxPrim { .. } => true,
                             _ => false,
                         };
                         if !ok {
@@ -743,9 +741,7 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
                         Replacement::Object { class, .. } => {
                             fold_object_typetest(classes, *class, test).unwrap()
                         }
-                        Replacement::BoxPrim { kind, .. } => {
-                            fold_boxprim_typetest(*kind, test).unwrap()
-                        }
+                        Replacement::BoxPrim { kind, .. } => test.on_prim(*kind),
                         _ => unreachable!(),
                     };
                     out.push(Inst::Const {
@@ -933,21 +929,6 @@ fn fold_object_typetest(classes: &[ClassLayout], class: u32, test: TypeTest) -> 
         TypeTest::Object => (!is_class_val).then_some(true),
         TypeTest::Function => (!is_class_val).then_some(false),
         TypeTest::Iface(_) => None,
-    }
-}
-
-fn fold_boxprim_typetest(kind: PrimKind, test: TypeTest) -> Option<bool> {
-    match test {
-        TypeTest::Prim(k) => Some(k == kind),
-        TypeTest::Null
-        | TypeTest::Undefined
-        | TypeTest::Nullish
-        | TypeTest::Str
-        | TypeTest::Array
-        | TypeTest::Function
-        | TypeTest::Class(_)
-        | TypeTest::Object
-        | TypeTest::Iface(_) => Some(false),
     }
 }
 

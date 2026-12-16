@@ -36,6 +36,9 @@ pub(crate) struct Lowerer {
     /// Offsets of the `void` that stands for `keyof` in a value-level
     /// mapped expression (see `mapped_rewrites`).
     pub(crate) mapped_keyof: Vec<u32>,
+    /// The variables of enclosing functions each local class uses, by the
+    /// class's start offset (see `local_class_captures`).
+    class_captures: std::collections::HashMap<u32, Vec<String>>,
 }
 
 /// `a.b.c` (identifiers only) as the dotted name `"a.b.c"`.
@@ -155,6 +158,7 @@ impl Lowerer {
             this_param: false,
             proto_aliases: Vec::new(),
             mapped_keyof: Vec::new(),
+            class_captures: std::collections::HashMap::new(),
         }
     }
 
@@ -212,6 +216,7 @@ impl Lowerer {
     }
 
     pub(crate) fn module(&mut self, program: &o::Program<'_>) -> Module {
+        self.class_captures = local_class_captures(program);
         let mut items = Vec::new();
         // Classes hoisted out of function declarations go first (the
         // functions may be called from anywhere); those of other statements
@@ -1870,7 +1875,11 @@ impl Lowerer {
         let qualified = format!("{ns}.{}", name.name);
         decl.name.name = qualified.clone();
         let (uses, assigns) = free_names(c);
-        decl.captures = uses.clone();
+        decl.captures = self
+            .class_captures
+            .get(&c.span.start)
+            .cloned()
+            .unwrap_or_default();
         self.hoisted.push(Item::Class(decl));
         Some(StmtKind::LocalClass {
             name,
@@ -4672,6 +4681,93 @@ fn rest_unrollable(name: &str, body: &o::FunctionBody<'_>) -> bool {
     };
     oxc_ast_visit::walk::walk_function_body(&mut u, body);
     !u.bad && u.loops > 0 && u.refs == u.ok
+}
+
+/// For each class declared inside a function (or a block), by its start
+/// offset: the names it uses that are variables of an enclosing function or
+/// block (not of the module), which it captures (`ClassDecl::captures`).
+/// Scopes are approximated by function: a name declared anywhere in an
+/// enclosing function counts (the checker binds only those visible at the
+/// class declaration).
+fn local_class_captures(program: &o::Program<'_>) -> std::collections::HashMap<u32, Vec<String>> {
+    use std::collections::{HashMap, HashSet};
+
+    use oxc_ast_visit::Visit;
+    struct Scopes {
+        /// Names declared in each enclosing function; the first entry holds
+        /// those declared in blocks at the top level.
+        stack: Vec<HashSet<String>>,
+        /// Nesting depth of blocks at the top level.
+        top_blocks: usize,
+        out: HashMap<u32, Vec<String>>,
+    }
+    impl Scopes {
+        fn in_function(&mut self, f: impl FnOnce(&mut Self)) {
+            self.stack.push(HashSet::new());
+            let saved = std::mem::replace(&mut self.top_blocks, 1);
+            f(self);
+            self.top_blocks = saved;
+            self.stack.pop();
+        }
+    }
+    impl<'a> Visit<'a> for Scopes {
+        fn visit_binding_identifier(&mut self, it: &o::BindingIdentifier<'a>) {
+            if self.top_blocks > 0 {
+                self.stack
+                    .last_mut()
+                    .expect("scope")
+                    .insert(it.name.to_string());
+            }
+        }
+        fn visit_block_statement(&mut self, it: &o::BlockStatement<'a>) {
+            self.top_blocks += 1;
+            oxc_ast_visit::walk::walk_block_statement(self, it);
+            self.top_blocks -= 1;
+        }
+        fn visit_function(&mut self, it: &o::Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
+            if let Some(id) = &it.id {
+                self.visit_binding_identifier(id);
+            }
+            self.in_function(|this| {
+                this.visit_formal_parameters(&it.params);
+                if let Some(body) = &it.body {
+                    this.visit_function_body(body);
+                }
+            });
+            let _ = flags;
+        }
+        fn visit_arrow_function_expression(&mut self, it: &o::ArrowFunctionExpression<'a>) {
+            self.in_function(|this| {
+                this.visit_formal_parameters(&it.params);
+                this.visit_arrow_function_body(&it.body);
+            });
+        }
+        fn visit_class(&mut self, it: &o::Class<'a>) {
+            if let Some(id) = &it.id {
+                self.visit_binding_identifier(id);
+            }
+            if self.top_blocks > 0 {
+                let (uses, _) = free_names(it);
+                let captures = uses
+                    .into_iter()
+                    .filter(|n| self.stack.iter().any(|s| s.contains(n)))
+                    .collect();
+                self.out.insert(it.span.start, captures);
+            }
+            // Its members are functions of their own.
+            self.in_function(|this| {
+                this.top_blocks = 0;
+                oxc_ast_visit::walk::walk_class(this, it);
+            });
+        }
+    }
+    let mut s = Scopes {
+        stack: vec![HashSet::new()],
+        top_blocks: 0,
+        out: HashMap::new(),
+    };
+    s.visit_program(program);
+    s.out
 }
 
 /// The names a class refers to (and assigns to) and does not declare inside

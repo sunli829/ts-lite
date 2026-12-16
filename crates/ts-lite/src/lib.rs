@@ -114,6 +114,9 @@ pub struct Vm {
     host_docs: Vec<(Vec<String>, Option<String>)>,
     interrupt: std::sync::Arc<std::sync::atomic::AtomicBool>,
     machine: Option<Machine>,
+    /// Identifies the loaded module (unique in the process), so that a
+    /// [`TypedFunc`] is only called on the module it was looked up in.
+    module_id: u64,
     exports: HashMap<String, ExportInfo>,
     warnings: Diagnostics,
     config: VmConfig,
@@ -201,6 +204,7 @@ impl Vm {
             host_docs,
             interrupt: Default::default(),
             machine: None,
+            module_id: 0,
             exports: HashMap::new(),
             warnings: Diagnostics::new(),
             config,
@@ -563,7 +567,8 @@ impl Vm {
     }
 
     /// Decodes a `.tslc` binary produced by [`CompiledModule::to_bytes`] and
-    /// runs its top-level code.
+    /// runs its top-level code. Only for binaries from a trusted source (see
+    /// [`CompiledModule::from_bytes`]).
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         let start = std::time::Instant::now();
         let module = CompiledModule::from_bytes(bytes)?;
@@ -628,6 +633,8 @@ impl Vm {
             None
         };
         let jitted_at = std::time::Instant::now();
+        static NEXT_MODULE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.module_id = NEXT_MODULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let machine = self.machine.insert(Machine::with_native(
             module.bytecode,
             hosts,
@@ -726,6 +733,7 @@ impl Vm {
         }
         Ok(TypedFunc {
             func: info.func,
+            module_id: self.module_id,
             _marker: PhantomData,
         })
     }
@@ -734,6 +742,7 @@ impl Vm {
 /// A handle to an exported TypeScript function with a checked signature.
 pub struct TypedFunc<A, R> {
     func: u32,
+    module_id: u64,
     _marker: PhantomData<fn(A) -> R>,
 }
 
@@ -754,7 +763,14 @@ impl Vm {
 }
 
 impl<A: Args, R: Ret> TypedFunc<A, R> {
+    /// Calls the function in `vm`, which must be the VM (and module) it was
+    /// looked up in (otherwise `Error::State`).
     pub fn call(&self, vm: &mut Vm, args: A) -> Result<R> {
+        if vm.module_id != self.module_id {
+            return Err(Error::State(
+                "the function belongs to another VM or module".into(),
+            ));
+        }
         let machine = vm
             .machine
             .as_mut()

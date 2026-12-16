@@ -25,16 +25,20 @@ declare module "native:array" {
 
 import { reserve as __arrayReserve } from "native:array";
 
-/** A relative index (negative: from the end), clamped to `0..=len`. */
+/**
+ * A relative index (truncated; negative: from the end), clamped to
+ * `0..=len` (`NaN` is 0).
+ */
 function __arrayIndex(x: number, len: i32): i32 {
-  if (x !== x) {
+  let n = Math.trunc(x);
+  if (n !== n) {
     return 0;
   }
-  if (x < 0) {
-    x = x + len;
-    return x < 0 ? 0 : i32(x);
+  if (n < 0) {
+    n = n + len;
+    return n < 0 ? 0 : i32(n);
   }
-  return x > len ? len : i32(x);
+  return n > len ? len : i32(n);
 }
 
 function __arrayStringLess<T>(x: T, y: T): number {
@@ -43,12 +47,19 @@ function __arrayStringLess<T>(x: T, y: T): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/*
+ * The methods taking a callback visit the elements present when they start
+ * (a callback's `push` does not extend the walk) and stop at the end of an
+ * array the callback shortens, as JavaScript skips the missing elements.
+ */
+
 /** Calls `callbackfn` for each element. */
 Array.prototype.forEach = function <T>(
   this: readonly T[],
   callbackfn: (value: T, index: number, array: readonly T[]) => void,
 ): void {
-  for (let i: i32 = 0; i < this.length; i++) {
+  const len = this.length;
+  for (let i: i32 = 0; i < len && i < this.length; i++) {
     callbackfn(this[i], i, this);
   }
 };
@@ -90,7 +101,8 @@ Array.prototype.map = function <T, U>(
   callbackfn: (value: T, index: number, array: readonly T[]) => U,
 ): U[] {
   const out: U[] = [];
-  for (let i: i32 = 0; i < this.length; i++) {
+  const len = this.length;
+  for (let i: i32 = 0; i < len && i < this.length; i++) {
     out.push(callbackfn(this[i], i, this));
   }
   return out;
@@ -102,7 +114,8 @@ Array.prototype.filter = function <T>(
   predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): T[] {
   const out: T[] = [];
-  for (let i: i32 = 0; i < this.length; i++) {
+  const len = this.length;
+  for (let i: i32 = 0; i < len && i < this.length; i++) {
     if (predicate(this[i], i, this)) {
       out.push(this[i]);
     }
@@ -131,7 +144,8 @@ function __arrayReduce<T, U = T>(
 ): U {
   for (const init of initialValue) {
     let acc = init;
-    for (let i: i32 = 0; i < this.length; i++) {
+    const len = this.length;
+    for (let i: i32 = 0; i < len && i < this.length; i++) {
       acc = callbackfn(acc, this[i], i, this);
     }
     return acc;
@@ -141,7 +155,8 @@ function __arrayReduce<T, U = T>(
   }
   // Only with the first signature, where `U` is `T`.
   let acc = __sameType<U>(this[0]);
-  for (let i: i32 = 1; i < this.length; i++) {
+  const len = this.length;
+  for (let i: i32 = 1; i < len && i < this.length; i++) {
     acc = callbackfn(acc, this[i], i, this);
   }
   return acc;
@@ -167,6 +182,9 @@ function __arrayReduceRight<T, U = T>(
   for (const init of initialValue) {
     let acc = init;
     for (let i: i32 = this.length - 1; i >= 0; i--) {
+      if (i >= this.length) {
+        continue;
+      }
       acc = callbackfn(acc, this[i], i, this);
     }
     return acc;
@@ -176,6 +194,9 @@ function __arrayReduceRight<T, U = T>(
   }
   let acc = __sameType<U>(this[this.length - 1]);
   for (let i: i32 = this.length - 2; i >= 0; i--) {
+    if (i >= this.length) {
+      continue;
+    }
     acc = callbackfn(acc, this[i], i, this);
   }
   return acc;
@@ -188,7 +209,8 @@ Array.prototype.find = function <T>(
   this: readonly T[],
   predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): T | undefined {
-  for (let i: i32 = 0; i < this.length; i++) {
+  const len = this.length;
+  for (let i: i32 = 0; i < len && i < this.length; i++) {
     if (predicate(this[i], i, this)) {
       return this[i];
     }
@@ -201,7 +223,8 @@ Array.prototype.findIndex = function <T>(
   this: readonly T[],
   predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): number {
-  for (let i: i32 = 0; i < this.length; i++) {
+  const len = this.length;
+  for (let i: i32 = 0; i < len && i < this.length; i++) {
     if (predicate(this[i], i, this)) {
       return i;
     }
@@ -215,6 +238,9 @@ Array.prototype.findLast = function <T>(
   predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): T | undefined {
   for (let i: i32 = this.length - 1; i >= 0; i--) {
+    if (i >= this.length) {
+      continue;
+    }
     if (predicate(this[i], i, this)) {
       return this[i];
     }
@@ -228,6 +254,9 @@ Array.prototype.findLastIndex = function <T>(
   predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): number {
   for (let i: i32 = this.length - 1; i >= 0; i--) {
+    if (i >= this.length) {
+      continue;
+    }
     if (predicate(this[i], i, this)) {
       return i;
     }
@@ -240,7 +269,8 @@ Array.prototype.some = function <T>(
   this: readonly T[],
   predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): boolean {
-  for (let i: i32 = 0; i < this.length; i++) {
+  const len = this.length;
+  for (let i: i32 = 0; i < len && i < this.length; i++) {
     if (predicate(this[i], i, this)) {
       return true;
     }
@@ -253,7 +283,8 @@ Array.prototype.every = function <T>(
   this: readonly T[],
   predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): boolean {
-  for (let i: i32 = 0; i < this.length; i++) {
+  const len = this.length;
+  for (let i: i32 = 0; i < len && i < this.length; i++) {
     if (!predicate(this[i], i, this)) {
       return false;
     }
@@ -519,9 +550,10 @@ Array.prototype.fill = function <T>(
 
 /** The element at `index` (negative: from the end). */
 Array.prototype.at = function <T>(this: readonly T[], index: number): T | undefined {
-  const i = index < 0 ? Math.trunc(index) + this.length : Math.trunc(index);
-  if (i !== i || i < 0 || i >= this.length) {
-    return index !== index && this.length > 0 ? this[0] : undefined;
+  const n = index !== index ? 0 : Math.trunc(index);
+  const i = n < 0 ? n + this.length : n;
+  if (i < 0 || i >= this.length) {
+    return undefined;
   }
   return this[i32(i)];
 };

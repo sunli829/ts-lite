@@ -83,18 +83,7 @@ function __toIndex(x: number | undefined, message: string): i32 {
 
 /** A relative index (negative: from the end), clamped to `0..=len`. */
 function __relIndex(x: number | undefined, len: i32, absent: i32): i32 {
-  if (x === undefined) {
-    return absent;
-  }
-  let n = Math.trunc(x);
-  if (n !== n) {
-    return 0;
-  }
-  if (n < 0) {
-    n = n + len;
-    return n < 0 ? 0 : i32(n);
-  }
-  return n > len ? len : i32(n);
+  return x === undefined ? absent : __arrayIndex(x, len);
 }
 
 /** `count` zero bytes. */
