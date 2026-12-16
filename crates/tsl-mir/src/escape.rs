@@ -986,6 +986,7 @@ mod tests {
         // Loop allocating a Point { x: f64, y: f64 } every iteration and adding
         // x + y.
         let f = Function {
+            non_null: Vec::new(),
             name: "f".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),
@@ -1067,6 +1068,7 @@ mod tests {
         // bb1/bb2 `cur` is copied into multi-def `prev`, so `cur` must NOT be
         // scalar-replaced.
         let f = Function {
+            non_null: Vec::new(),
             name: "f".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),
@@ -1136,6 +1138,7 @@ mod tests {
     #[test]
     fn eliminates_closure_then_captured_box_in_fixpoint() {
         let f = Function {
+            non_null: Vec::new(),
             name: "f".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),

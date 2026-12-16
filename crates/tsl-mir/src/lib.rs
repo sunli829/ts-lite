@@ -13,18 +13,20 @@ mod escape;
 mod fold;
 mod inline;
 mod int_range;
+mod licm;
 pub mod live;
 mod localize;
 mod lower;
 
 pub use bce::{eliminate_bounds_checks, eliminate_bounds_checks_dataflow};
-pub use cfg::simplify_branches;
+pub use cfg::{merge_blocks, simplify_branches};
 pub use copyprop::propagate_copies;
 pub use devirt::devirtualize_interfaces;
 pub use escape::scalar_replace_aggregates;
 pub use fold::fold_constants;
 pub use inline::inline_small_functions;
 pub use int_range::narrow_int_loops;
+pub use licm::hoist_loop_invariants;
 pub use localize::localize_dynamic_values;
 pub use lower::{lower_program, lower_program_with_sources};
 pub use tsl_hir::{eval_math, Intrinsic, MathOp};
@@ -839,6 +841,27 @@ pub struct Function {
     /// loc).
     #[serde(default)]
     pub source: SourceLoc,
+    /// Which variables never hold `null` / `undefined` (from their source
+    /// types; `this`, and parameters and locals of non-nullable reference
+    /// types). Shorter than `vars` when the rest are not known to be.
+    #[serde(default)]
+    pub non_null: Vec<bool>,
+}
+
+impl Function {
+    /// Whether variable `v` is known never to hold `null` / `undefined`.
+    pub fn is_non_null(&self, v: Var) -> bool {
+        self.non_null.get(v.0 as usize).copied().unwrap_or(false)
+    }
+
+    /// Records that variable `v` never holds `null` / `undefined`.
+    pub fn set_non_null(&mut self, v: Var) {
+        let i = v.0 as usize;
+        if self.non_null.len() <= i {
+            self.non_null.resize(i + 1, false);
+        }
+        self.non_null[i] = true;
+    }
 }
 
 /// How objects of `class` implement interface `iface`.

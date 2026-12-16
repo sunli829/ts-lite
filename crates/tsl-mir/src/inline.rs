@@ -31,6 +31,8 @@ struct Body {
     func: FuncId,
     /// Types of the callee's variables.
     vars: Vec<MTy>,
+    /// See [`Function::non_null`].
+    non_null: Vec<bool>,
     params: Vec<Var>,
     insts: Vec<Inst>,
     /// The locations of `insts` in the callee.
@@ -325,7 +327,18 @@ fn speculate(
         Some((region, locs))
     } else {
         f.vars.truncate(mark);
+        f.non_null.truncate(mark);
         None
+    }
+}
+
+/// Marks the copies (from variable `base` on) of the callee variables in
+/// `non_null` as never `null`.
+fn copy_non_null(f: &mut Function, base: u32, non_null: &[bool]) {
+    for (i, &n) in non_null.iter().enumerate() {
+        if n {
+            f.set_non_null(Var(base + i as u32));
+        }
     }
 }
 
@@ -342,6 +355,7 @@ fn expand(
 ) {
     let base = f.vars.len() as u32;
     f.vars.extend_from_slice(&body.vars);
+    copy_non_null(f, base, &body.non_null);
     let map = |v: Var| Var(base + v.0);
     for (p, a) in body.params.iter().zip(args) {
         out.push(Inst::Copy {
@@ -425,6 +439,7 @@ fn inlinable(func: FuncId, f: &Function) -> Option<Body> {
     Some(Body {
         func,
         vars: f.vars.clone(),
+        non_null: f.non_null.clone(),
         params: f.params.clone(),
         insts,
         locs,
@@ -440,7 +455,7 @@ fn candidate(inst: &Inst) -> bool {
 
 /// Whether `inst` cannot call code of the program or of the host (it may
 /// fail and allocate).
-fn local(inst: &Inst) -> bool {
+pub(crate) fn local(inst: &Inst) -> bool {
     match inst {
         Inst::Const { .. }
         | Inst::Copy { .. }
@@ -496,6 +511,7 @@ const MAX_CALLER_BLOCKS: usize = 256;
 struct CfgBody {
     func: FuncId,
     vars: Vec<MTy>,
+    non_null: Vec<bool>,
     params: Vec<Var>,
     blocks: Vec<Block>,
 }
@@ -681,6 +697,7 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
     Some(CfgBody {
         func: FuncId(fi as u32),
         vars: f.vars.clone(),
+        non_null: f.non_null.clone(),
         params: f.params.clone(),
         blocks,
     })
@@ -741,6 +758,7 @@ fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
 
             let var_base = f.vars.len() as u32;
             f.vars.extend_from_slice(&body.vars);
+            copy_non_null(f, var_base, &body.non_null);
             let vmap = |v: Var| Var(var_base + v.0);
 
             let entry_id = BlockId(f.blocks.len() as u32);
@@ -948,6 +966,7 @@ fn inlinable_undef_guard(func: FuncId, f: &Function) -> Option<UndefGuardBody> {
         body: Body {
             func,
             vars: f.vars.clone(),
+            non_null: f.non_null.clone(),
             params: f.params.clone(),
             insts,
             locs,

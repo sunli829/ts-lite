@@ -1,0 +1,5 @@
+console.log: caught
+console.log: ok 0, err 1 boom, ok 2
+console.log: 130
+console.log: 42
+console.log: 4

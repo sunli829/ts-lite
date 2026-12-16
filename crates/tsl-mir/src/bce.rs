@@ -1133,6 +1133,7 @@ mod tests {
             },
         ]);
         Function {
+            non_null: Vec::new(),
             name: "test".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),

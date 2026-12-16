@@ -35,7 +35,8 @@ pub fn elem_index(index: f64, len: i32) -> Result<i32, RuntimeError> {
 /// # Safety
 ///
 /// `a[0]` must be a live `u8[]`; the other arguments as the function takes.
-pub(crate) unsafe fn bytes_op(op: Intrinsic, a: &[Raw]) -> Result<Raw, RuntimeError> {
+#[inline]
+pub unsafe fn bytes_op(op: Intrinsic, a: &[Raw]) -> Result<Raw, RuntimeError> {
     use Intrinsic as I;
     let n = width(op);
     let offset = a[1] as u32 as i32;

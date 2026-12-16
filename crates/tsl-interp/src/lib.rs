@@ -1443,6 +1443,33 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::ArrSetF64Fast { a, i, v } => {
                 unsafe { array_set_u64_unchecked(r!(a), i32_!(i) as u32, r!(v)) };
             }
+            Op::BytesGet { d, b, o, kind } => {
+                let (op, little) = tsl_bytecode::bytes_op(kind);
+                let args = [r!(b), r!(o), little as Raw];
+                // SAFETY: the checker gives the arguments their types.
+                match unsafe { tsl_runtime::bytes::bytes_op(op, &args) } {
+                    Ok(v) => set!(d, v),
+                    Err(e) => fail!(e),
+                }
+            }
+            Op::BytesSet { b, o, v, kind } => {
+                let (op, little) = tsl_bytecode::bytes_op(kind);
+                let args = [r!(b), r!(o), r!(v), little as Raw];
+                // SAFETY: as above.
+                if let Err(e) = unsafe { tsl_runtime::bytes::bytes_op(op, &args) } {
+                    fail!(e);
+                }
+            }
+            Op::ElemIndex { d, i, len } => {
+                match tsl_runtime::bytes::elem_index(f64::from_bits(r!(i) as u64), i32_!(len)) {
+                    Ok(k) => set_i32!(d, k),
+                    Err(e) => fail!(e),
+                }
+            }
+            Op::ElemSlot { d, i, len } => {
+                let k = tsl_runtime::bytes::elem_index(f64::from_bits(r!(i) as u64), i32_!(len));
+                set_i32!(d, k.unwrap_or(-1));
+            }
             Op::ArrSetRefFast { a, i, v } => {
                 unsafe { heap.array_set_unchecked_shaded(r!(a), i32_!(i) as u32, r!(v)) };
             }

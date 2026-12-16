@@ -762,9 +762,75 @@ pub enum Op {
         s: Reg,
     },
     Unreachable,
+    /// A `native:bytes` load (`BytesGet*`, see [`bytes_kind`]) from the
+    /// `u8[]` in `b` at byte offset `o`; a `RangeError` out of bounds.
+    BytesGet {
+        d: Reg,
+        b: Reg,
+        o: Reg,
+        kind: u8,
+    },
+    /// A `native:bytes` store (`BytesSet*`) of `v` into the `u8[]` in `b`
+    /// at byte offset `o`.
+    BytesSet {
+        b: Reg,
+        o: Reg,
+        v: Reg,
+        kind: u8,
+    },
+    /// `BytesElemIndex`: the `f64` index `i` as an element index below the
+    /// `i32` `len` (a `RangeError` otherwise).
+    ElemIndex {
+        d: Reg,
+        i: Reg,
+        len: Reg,
+    },
+    /// `BytesElemSlot`: as [`Op::ElemIndex`], -1 instead of the error.
+    ElemSlot {
+        d: Reg,
+        i: Reg,
+        len: Reg,
+    },
 }
 
 const _: () = assert!(std::mem::size_of::<Op>() == 8);
+
+/// The loads and stores of [`Op::BytesGet`] / [`Op::BytesSet`], by kind.
+const BYTES_OPS: [Intrinsic; 15] = [
+    Intrinsic::BytesGetI8,
+    Intrinsic::BytesGetU8,
+    Intrinsic::BytesGetI16,
+    Intrinsic::BytesGetU16,
+    Intrinsic::BytesGetI32,
+    Intrinsic::BytesGetU32,
+    Intrinsic::BytesGetF32,
+    Intrinsic::BytesGetF64,
+    Intrinsic::BytesGetI64,
+    Intrinsic::BytesSet8,
+    Intrinsic::BytesSet16,
+    Intrinsic::BytesSet32,
+    Intrinsic::BytesSetF32,
+    Intrinsic::BytesSetF64,
+    Intrinsic::BytesSetI64,
+];
+
+/// Bit of a bytes kind: little endian.
+const BYTES_LITTLE: u8 = 0x80;
+
+/// The `kind` of [`Op::BytesGet`] / [`Op::BytesSet`] for load or store `op`
+/// with the given byte order (`None` for other intrinsics).
+pub fn bytes_kind(op: Intrinsic, little: bool) -> Option<u8> {
+    let i = BYTES_OPS.iter().position(|&o| o == op)? as u8;
+    Some(if little { i | BYTES_LITTLE } else { i })
+}
+
+/// The load or store and the byte order (little endian?) of a bytes `kind`.
+pub fn bytes_op(kind: u8) -> (Intrinsic, bool) {
+    (
+        BYTES_OPS[(kind & !BYTES_LITTLE) as usize],
+        kind & BYTES_LITTLE != 0,
+    )
+}
 
 /// Out-of-line extended instructions referenced by [`Op::Ext`] so that every
 /// hot [`Op`] stays strictly 8 bytes for I-cache density.

@@ -234,6 +234,7 @@ mod tests {
             MTy::Ref, // 6
         ];
         let f = mir::Function {
+            non_null: Vec::new(),
             name: "f".into(),
             params: vec![Var(0)],
             ret: Some(MTy::I32),

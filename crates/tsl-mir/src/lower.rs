@@ -404,6 +404,8 @@ struct FnBuilder<'a> {
     blocks: Vec<PartialBlock>,
     cur: BlockId,
     locals: Vec<Var>,
+    /// See [`Function::non_null`].
+    non_null: Vec<bool>,
     /// Which locals live in a box (`locals[i]` is then the box).
     boxed: Vec<bool>,
     /// Boxed parameters: (value variable, box variable).
@@ -491,6 +493,7 @@ impl<'a> FnBuilder<'a> {
             blocks: Vec::new(),
             cur: BlockId(0),
             locals: Vec::new(),
+            non_null: Vec::new(),
             boxed: f.locals.iter().map(|l| l.boxed).collect(),
             boxed_params: Vec::new(),
             jumps: HashMap::new(),
@@ -521,6 +524,20 @@ impl<'a> FnBuilder<'a> {
             } else {
                 let v = b.new_var(value_ty);
                 b.locals.push(v);
+            }
+            // (The checker sees that locals are assigned before they are
+            // read, and that values have their types.)
+            if !l.boxed
+                && l.ty.is_reference()
+                && !l.ty.is_nullable()
+                && !l.ty.is_dynamic()
+                && !l.ty.is_nullish()
+            {
+                let v = b.locals[i];
+                if b.non_null.len() <= v.0 as usize {
+                    b.non_null.resize(v.0 as usize + 1, false);
+                }
+                b.non_null[v.0 as usize] = true;
             }
         }
         b.cur = b.new_block();
@@ -579,6 +596,7 @@ impl<'a> FnBuilder<'a> {
                     .collect()
             }),
             source: self.func_loc,
+            non_null: self.non_null,
         }
     }
 

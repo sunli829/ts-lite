@@ -948,11 +948,13 @@ pub fn compile(
     tsl_mir::scalar_replace_aggregates(&mut mir);
     tsl_mir::localize_dynamic_values(&mut mir);
     tsl_mir::fold_constants(&mut mir);
+    tsl_mir::hoist_loop_invariants(&mut mir);
     if tsl_mir::narrow_int_loops(&mut mir) {
         tsl_mir::fold_constants(&mut mir);
     }
     tsl_mir::eliminate_bounds_checks(&mut mir);
     tsl_mir::propagate_copies(&mut mir);
+    tsl_mir::merge_blocks(&mut mir);
     let bytecode = match tsl_bytecode::generate(&mir) {
         Ok(b) => b,
         Err(e) => {

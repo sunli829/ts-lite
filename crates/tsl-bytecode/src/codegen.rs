@@ -1,6 +1,6 @@
 //! MIR to bytecode.
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use tsl_mir::{self as mir, BinOp, CmpOp, Const, ElemKind, Inst, MTy, Terminator, UnOp};
 
@@ -107,6 +107,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
         )));
     }
     let reg = |v: mir::Var| -> Reg { alloc.map[v.0 as usize] };
+    let const_bools = single_const_bools(f);
     let mut code: Vec<Op> = Vec::new();
     let mut ext: Vec<ExtOp> = Vec::new();
     let mut arg_pool: Vec<Reg> = Vec::new();
@@ -278,6 +279,36 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     if d != s {
                         code.push(Op::Mov { d, s });
                     }
+                }
+                Inst::Intrinsic { dst, op, args }
+                    if (dst.is_some() || is_bytes_store(*op))
+                        && bytes_inst(*op, args, &const_bools).is_some() =>
+                {
+                    let kind = bytes_inst(*op, args, &const_bools).expect("checked");
+                    code.push(match (op, dst) {
+                        (mir::Intrinsic::BytesElemIndex, Some(d)) => Op::ElemIndex {
+                            d: reg(*d),
+                            i: reg(args[0]),
+                            len: reg(args[1]),
+                        },
+                        (mir::Intrinsic::BytesElemSlot, Some(d)) => Op::ElemSlot {
+                            d: reg(*d),
+                            i: reg(args[0]),
+                            len: reg(args[1]),
+                        },
+                        (op, Some(d)) if !is_bytes_store(*op) => Op::BytesGet {
+                            d: reg(*d),
+                            b: reg(args[0]),
+                            o: reg(args[1]),
+                            kind,
+                        },
+                        _ => Op::BytesSet {
+                            b: reg(args[0]),
+                            o: reg(args[1]),
+                            v: reg(args[2]),
+                            kind,
+                        },
+                    });
                 }
                 Inst::Intrinsic { dst, op, args } => {
                     let n = args.len() as u8;
@@ -1121,6 +1152,62 @@ fn jmp_cmp(op: CmpOp, ty: MTy, a: Reg, b: Reg, jump_if_true: bool) -> Op {
         (MTy::F64, Ge, true) => Op::JmpLeF64 { a: b, b: a, rel: 0 },
         (MTy::F64, Ge, false) => Op::JmpNotLeF64 { a: b, b: a, rel: 0 },
         _ => unreachable!("unsupported fused compare"),
+    }
+}
+
+/// Whether `op` is a `native:bytes` store.
+fn is_bytes_store(op: mir::Intrinsic) -> bool {
+    use mir::Intrinsic as I;
+    matches!(
+        op,
+        I::BytesSet8
+            | I::BytesSet16
+            | I::BytesSet32
+            | I::BytesSetF32
+            | I::BytesSetF64
+            | I::BytesSetI64
+    )
+}
+
+/// The variables of `f` defined once, by a boolean constant.
+fn single_const_bools(f: &mir::Function) -> HashMap<mir::Var, bool> {
+    let mut defs: HashMap<mir::Var, Option<bool>> = HashMap::new();
+    for p in &f.params {
+        defs.insert(*p, None);
+    }
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let Some(d) = inst.def() {
+                let value = match inst {
+                    Inst::Const {
+                        value: Const::Bool(v),
+                        ..
+                    } => Some(*v),
+                    _ => None,
+                };
+                defs.entry(d).and_modify(|e| *e = None).or_insert(value);
+            }
+        }
+    }
+    defs.into_iter()
+        .filter_map(|(v, c)| c.map(|c| (v, c)))
+        .collect()
+}
+
+/// The bytes kind of a `native:bytes` intrinsic with its own instruction
+/// (a load or store whose byte order is a constant, or an index check;
+/// 0 for the latter), or `None`.
+fn bytes_inst(
+    op: mir::Intrinsic,
+    args: &[mir::Var],
+    bools: &HashMap<mir::Var, bool>,
+) -> Option<u8> {
+    match op {
+        mir::Intrinsic::BytesElemIndex | mir::Intrinsic::BytesElemSlot => Some(0),
+        _ => {
+            let little = *bools.get(args.last()?)?;
+            crate::bytes_kind(op, little)
+        }
     }
 }
 

@@ -58,7 +58,7 @@ struct LatchPattern {
     step: i32,
 }
 
-fn compute_preds(f: &Function) -> Vec<Vec<usize>> {
+pub(crate) fn compute_preds(f: &Function) -> Vec<Vec<usize>> {
     let n = f.blocks.len();
     let mut preds = vec![Vec::new(); n];
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -78,7 +78,7 @@ fn compute_preds(f: &Function) -> Vec<Vec<usize>> {
 
 /// Computes block dominator sets (dense bitsets over `0..n`) for reachable
 /// blocks.
-fn compute_dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
+pub(crate) fn compute_dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
     let words = n.div_ceil(64).max(1);
     let mut all_ones = vec![u64::MAX; words];
     let rem = n % 64;
@@ -117,7 +117,7 @@ fn compute_dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
     dom
 }
 
-fn dominates(dom: &[Vec<u64>], a: usize, b: usize) -> bool {
+pub(crate) fn dominates(dom: &[Vec<u64>], a: usize, b: usize) -> bool {
     (dom[b][a / 64] >> (a % 64)) & 1 != 0
 }
 
@@ -1065,6 +1065,7 @@ mod tests {
         //   return s;
         // }
         let f = Function {
+            non_null: Vec::new(),
             name: "sum".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),
@@ -1204,6 +1205,7 @@ mod tests {
         // for (let i = 0.0; i < 3e9; i += 1.0) {} -> exceeds i32::MAX, must NOT
         // narrow.
         let f = Function {
+            non_null: Vec::new(),
             name: "big".into(),
             params: vec![],
             ret: None,

@@ -490,6 +490,7 @@ mod tests {
         // for (i = 0; i < n; i++) sum = box(unbox(sum) + 1.0);
         // return sum as number;
         let f = Function {
+            non_null: Vec::new(),
             name: "sum_any".into(),
             params: vec![Var(0)],
             ret: Some(MTy::F64),
@@ -633,6 +634,7 @@ mod tests {
     fn preserves_mixed_kind_union() {
         // v1 receives both BoxPrim(F64) and BoxPrim(Bool) -> must NOT localize.
         let f = Function {
+            non_null: Vec::new(),
             name: "mixed".into(),
             params: vec![Var(0)],
             ret: Some(MTy::Bool),

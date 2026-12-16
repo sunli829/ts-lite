@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use crate::{Const, Function, Inst, Program, Terminator, Var};
+use crate::{BlockId, Const, Function, Inst, Program, Terminator, Var};
 
 /// Simplifies the branches of every function.
 pub fn simplify_branches(prog: &mut Program) {
@@ -68,6 +68,90 @@ fn empty_unreachable(f: &mut Function) {
             block.locs.clear();
             block.term = Terminator::Unreachable;
             block.handler = None;
+        }
+    }
+}
+
+/// Removes jump chains: jumps to empty blocks that only jump on are
+/// retargeted, and a block whose single predecessor jumps to it is merged
+/// into that predecessor. Inlining multi-block callees leaves such chains;
+/// the interpreter pays a dispatch for each jump.
+pub fn merge_blocks(prog: &mut Program) {
+    for f in &mut prog.funcs {
+        thread_jumps(f);
+        merge_straight(f);
+    }
+}
+
+/// The block an edge to `b` can go to directly, skipping empty blocks
+/// that only jump on (the entry block is kept).
+fn jump_target(f: &Function, mut b: usize) -> usize {
+    for _ in 0..f.blocks.len() {
+        let block = &f.blocks[b];
+        match block.term {
+            Terminator::Jump(c) if b != 0 && block.insts.is_empty() && c.0 as usize != b => {
+                b = c.0 as usize;
+            }
+            _ => break,
+        }
+    }
+    b
+}
+
+fn thread_jumps(f: &mut Function) {
+    for i in 0..f.blocks.len() {
+        let term = match f.blocks[i].term {
+            Terminator::Jump(b) => Terminator::Jump(BlockId(jump_target(f, b.0 as usize) as u32)),
+            Terminator::Branch { cond, then, else_ } => Terminator::Branch {
+                cond,
+                then: BlockId(jump_target(f, then.0 as usize) as u32),
+                else_: BlockId(jump_target(f, else_.0 as usize) as u32),
+            },
+            _ => continue,
+        };
+        f.blocks[i].term = term;
+    }
+}
+
+fn merge_straight(f: &mut Function) {
+    let n = f.blocks.len();
+    // Predecessor counts; handler targets count as many (never merged).
+    let mut preds = vec![0usize; n];
+    for block in &f.blocks {
+        for s in block.term.successors() {
+            preds[s] += 1;
+        }
+        if let Some((h, _)) = block.handler {
+            preds[h.0 as usize] += 2;
+        }
+    }
+    for a in 0..n {
+        while let Terminator::Jump(b) = f.blocks[a].term {
+            let b = b.0 as usize;
+            if b == a || b == 0 || preds[b] != 1 || f.blocks[a].handler != f.blocks[b].handler {
+                break;
+            }
+            let taken = std::mem::replace(
+                &mut f.blocks[b],
+                crate::Block {
+                    insts: Vec::new(),
+                    locs: Vec::new(),
+                    term: Terminator::Unreachable,
+                    term_loc: crate::SourceLoc::NONE,
+                    handler: None,
+                },
+            );
+            preds[b] = 0;
+            let block = &mut f.blocks[a];
+            if !taken.locs.is_empty() || !block.locs.is_empty() {
+                block.locs.resize(block.insts.len(), crate::SourceLoc::NONE);
+                let mut locs = taken.locs;
+                locs.resize(taken.insts.len(), crate::SourceLoc::NONE);
+                block.locs.extend(locs);
+            }
+            block.insts.extend(taken.insts);
+            block.term = taken.term;
+            block.term_loc = taken.term_loc;
         }
     }
 }
