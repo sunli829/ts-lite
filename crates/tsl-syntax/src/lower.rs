@@ -3726,10 +3726,7 @@ impl Lowerer {
                 let qspan = self.span(t.quasi.span);
                 let tsa = Expr {
                     kind: ExprKind::New {
-                        class: Ident {
-                            name: "TemplateStringsArray".into(),
-                            span: qspan,
-                        },
+                        class: Ident::prelude("TemplateStringsArray", qspan),
                         type_args: Vec::new(),
                         args: vec![
                             Expr {

@@ -938,12 +938,12 @@ impl Checker<'_> {
                 true
             }
             ast::TypeExpr::Generic { name, args, .. } => {
-                if name.name == "Array" && args.len() == 1 {
+                if self.is_builtin_type(name, "Array") && args.len() == 1 {
                     return ty
                         .elem()
                         .is_some_and(|el| self.match_infer(&args[0], el, bindings));
                 }
-                if name.name == "Record" && args.len() == 2 {
+                if self.is_builtin_type(name, "Record") && args.len() == 2 {
                     return ty
                         .dict_value()
                         .is_some_and(|v| self.match_infer(&args[1], v, bindings));
@@ -1112,6 +1112,15 @@ impl Checker<'_> {
 
     /// Built-in generic types; `None` when `name` is not one of them (or is
     /// shadowed by a declaration).
+    /// Whether `name` is the builtin type `builtin`, i.e. it is spelled so
+    /// and no declaration in scope (a module binding or a type parameter)
+    /// shadows it.
+    pub(crate) fn is_builtin_type(&self, name: &ast::Ident, builtin: &str) -> bool {
+        name.name == builtin
+            && self.module_get(&name.name).is_none()
+            && self.type_param(&name.name).is_none()
+    }
+
     pub(crate) fn builtin_generic(
         &mut self,
         name: &ast::Ident,

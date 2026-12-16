@@ -28,6 +28,7 @@ use crate::{
     closure,
     destructure::{e, ident, member, name_expr},
     expr::error_expr,
+    namespace::prelude_ident,
     resumable::Glue,
     Binding, CheckState, Checker, FnCtx, FuncSource, RetMode,
 };
@@ -438,7 +439,7 @@ impl Checker<'_> {
                 let promise = name_expr(PROMISE, span);
                 let new = e(
                     ast::ExprKind::New {
-                        class: ident("Promise", span),
+                        class: prelude_ident("Promise", span),
                         type_args: vec![t],
                         args: Vec::new(),
                     },
@@ -510,7 +511,7 @@ impl Checker<'_> {
                 let step_var = self.hidden(ctx, STEP, step_ty);
                 let new = e(
                     ast::ExprKind::New {
-                        class: ident("Generator", span),
+                        class: prelude_ident("Generator", span),
                         type_args: vec![
                             ast::TypeExpr::Internal(ty_yield.to_raw(), span),
                             ast::TypeExpr::Internal(ty_ret.to_raw(), span),
@@ -624,7 +625,7 @@ impl Checker<'_> {
                 let g_expr = name_expr(GEN, span);
                 let new = e(
                     ast::ExprKind::New {
-                        class: ident("AsyncGenerator", span),
+                        class: prelude_ident("AsyncGenerator", span),
                         type_args: vec![
                             ast::TypeExpr::Internal(ty_yield.to_raw(), span),
                             ast::TypeExpr::Internal(ty_ret.to_raw(), span),
@@ -915,7 +916,7 @@ impl Checker<'_> {
             );
             let err = e(
                 ast::ExprKind::New {
-                    class: ident("TypeError", span),
+                    class: prelude_ident("TypeError", span),
                     type_args: Vec::new(),
                     args: vec![e(
                         ast::ExprKind::Str("generator.next() requires a value".into()),
@@ -1429,7 +1430,7 @@ impl Checker<'_> {
     /// The type `Promise<elem>`.
     pub(crate) fn promise_of(&mut self, elem: Ty, span: Span) -> Ty {
         self.resolve_type(&ast::TypeExpr::Generic {
-            name: ident("Promise", span),
+            name: prelude_ident("Promise", span),
             args: vec![ast::TypeExpr::Internal(elem.to_raw(), span)],
             span,
         })
@@ -1466,7 +1467,7 @@ impl Checker<'_> {
         let mut stmts = Vec::new();
         let promise = e(
             ast::ExprKind::New {
-                class: ident("Promise", span),
+                class: prelude_ident("Promise", span),
                 type_args: vec![t.clone()],
                 args: Vec::new(),
             },
@@ -1504,7 +1505,7 @@ impl Checker<'_> {
         let fulfill = callback(t, call(&p, "fulfill", vec![name_expr("#v", span)], span));
         let error = e(
             ast::ExprKind::New {
-                class: ident("Error", span),
+                class: prelude_ident("Error", span),
                 type_args: Vec::new(),
                 args: vec![name_expr("#v", span)],
             },

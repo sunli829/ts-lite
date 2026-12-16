@@ -284,9 +284,9 @@ class Promise<T> {
    * returned promise rejects with the thrown error. Returning another `Promise`
    * from `f` flattens the chain automatically.
    *
-   * @template U - Type returned by the fulfillment handler.
+   * @template R - Type returned by the fulfillment handler.
    * @param f - Callback invoked with the fulfilled value.
-   * @returns A new `Promise<U>` reflecting the outcome of `f`.
+   * @returns A new promise of the awaited value of `f`.
    *
    * @example
    * Chaining synchronous and asynchronous transformations:
@@ -297,42 +297,34 @@ class Promise<T> {
    * console.log(result); // 30
    * ```
    */
-  then<U>(f: (value: T) => U): Promise<U> {
-    const p = new Promise<U>();
+  then<R>(f: (value: T) => R): Promise<Awaited<R>> {
+    const p = new Promise<Awaited<R>>();
     this.onSettled((): void => {
       if (this.state === 2) {
         p.fail(this.reason!);
         return;
       }
       try {
-        p.fulfill(f(this.value));
+        Promise.settle(p, f(this.value));
       } catch (e) {
         p.fail(e);
       }
     });
     return p;
   }
-  __thenAsync<U>(f: (value: T) => Promise<U>): Promise<U> {
-    const p = new Promise<U>();
-    this.onSettled((): void => {
-      if (this.state === 2) {
-        p.fail(this.reason!);
-        return;
-      }
-      try {
-        const inner = f(this.value);
-        inner.onSettled((): void => {
-          if (inner.state === 2) {
-            p.fail(inner.reason!);
-          } else {
-            p.fulfill(inner.value);
-          }
-        });
-      } catch (e) {
-        p.fail(e);
-      }
-    });
-    return p;
+  /** Settles `p` with `v`: once `v` settles if it is a promise. */
+  private static settle<V>(p: Promise<V>, v: V | Promise<V>): void {
+    if (v instanceof Promise) {
+      v.onSettled((): void => {
+        if (v.state === 2) {
+          p.fail(v.reason!);
+        } else {
+          p.fulfill(v.value);
+        }
+      });
+    } else {
+      p.fulfill(v);
+    }
   }
   /**
    * Attaches a rejection handler and returns a new promise that recovers with

@@ -500,10 +500,7 @@ impl Checker<'_> {
         let e = |kind| ast::Expr { kind, span };
         let fail = ast::Stmt {
             kind: ast::StmtKind::Throw(e(ast::ExprKind::New {
-                class: ast::Ident {
-                    name: "TypeError".into(),
-                    span,
-                },
+                class: crate::namespace::prelude_ident("TypeError", span),
                 type_args: Vec::new(),
                 args: vec![e(ast::ExprKind::Str("unreachable: types differ".into()))],
             })),

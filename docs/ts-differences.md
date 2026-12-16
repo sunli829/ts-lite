@@ -154,6 +154,7 @@
 | 拒绝异步宿主函数 | — | TS 收到 `Error`，`message` 为宿主错误的消息 |
 | 顶层 `await`（C7b 起） | 只在 ES 模块中允许；被拒绝时进程以未处理的拒绝结束 | 任何文件的顶层都允许（`tsl` 的文件都按模块处理）；之后的顶层代码在微任务中继续，被拒绝时错误从微任务中抛出，程序以 `uncaught` 错误结束 |
 | `Promise` 的方法 | 只有 `then` / `catch` / `finally` 与静态方法 | 另有 `fulfill` / `fail`（直接兑现、拒绝）、`onSettled`、`isSettled`、`unwrap` |
+| `then` 的签名 | `then<TResult1, TResult2>(onfulfilled?, onrejected?)` | 只有成功回调：`then<R>(f: (value: T) => R): Promise<Awaited<R>>`（回调返回 promise 时自动展开，按声明的 `Awaited` 类型；拒绝用 `catch`） |
 | `Promise.withResolvers<T>()`（ES2024） | `reject(reason?: any)` | `reject` 只收 `Error`（与执行器的 `reject` 相同），`resolve` 只收 `T`（不收 `PromiseLike<T>`） |
 
 ### 3.4d bigint 与 symbol
@@ -220,7 +221,7 @@
 | 对象字面量方法中的 `this` | 调用时的接收者 | 方法所在的对象（C5b 起）：方法取出后单独调用或赋给别的对象，`this` 仍是原对象 |
 | 对象字面量中的 getter / setter | 对象自身的访问器属性 | 读写照常调用（支持赋给接口 / 对象类型），但它们不出现在 `Object.keys`、`for...in`、`JSON.stringify` 与 `console.log` 中 |
 | 函数内的类使用外层变量 | 闭包，共享变量 | 相同（不可变变量按值捕获，被重新赋值的外层变量通过共享堆单元读写） |
-| 标签模板 ``tag`...` `` | 字符串数组按调用点缓存且冻结，带 `raw` | 每次调用新建 `TemplateStringsArray`（带 `raw: string[]`，可隐式赋给 `string[]`，支持类型参数 ``tag<T>`...` ``）；``String.raw`...` `` 直接作为标签也支持 |
+| 标签模板 ``tag`...` `` | 字符串数组按调用点缓存且冻结，带 `raw` | 每次调用新建 `TemplateStringsArray`（带 `raw: string[]`，可隐式赋给 `string[]` / `readonly string[]`，支持类型参数 ``tag<T>`...` ``）；``String.raw`...` `` 直接作为标签也支持 |
 | 读字典 `d[k]`（`Record<K, T>`） | 类型为 `T`（缺失时运行时为 `undefined`） | 类型为 `T \| undefined`（相当于开启 `noUncheckedIndexedAccess`）；需要 `?? 默认值` 或先检查 |
 | 字典的键类型 | `string`、`number`、`symbol` | `string`、`number`（含 `i32` 等整数与 `string \| number`，运行时统一转为字符串键） |
 | `in` 运算符 | 任何对象 | 字典按键查找；字段静态已知的对象（类实例、对象类型、接口）按字段名比较（字面量键在编译期得出结果）；对象的联合只支持字面量键 |

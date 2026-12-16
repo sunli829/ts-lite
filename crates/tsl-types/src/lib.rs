@@ -923,7 +923,7 @@ impl<'a> Checker<'a> {
             | ast::TypeExpr::Mapped { .. }
             | ast::TypeExpr::TemplateLiteral { .. } => return self.resolve_type_op(t),
             ast::TypeExpr::Generic { name, args, span } => {
-                if name.name == "Array" && args.len() == 1 {
+                if self.is_builtin_type(name, "Array") && args.len() == 1 {
                     return self.array_type(&args[0]);
                 }
                 if let Some(t) = self.builtin_generic(name, args) {
@@ -2807,10 +2807,7 @@ impl<'a> Checker<'a> {
             if let Some(message) = exhaustive_on {
                 let fail = ast::Stmt {
                     kind: ast::StmtKind::Throw(e(ast::ExprKind::New {
-                        class: ast::Ident {
-                            name: "TypeError".into(),
-                            span,
-                        },
+                        class: crate::namespace::prelude_ident("TypeError", span),
                         type_args: Vec::new(),
                         args: vec![e(ast::ExprKind::Str(message))],
                     })),

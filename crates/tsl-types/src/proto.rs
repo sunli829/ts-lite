@@ -76,7 +76,7 @@ impl Checker<'_> {
             .map(|p| p.name.name.clone())
             .collect();
         let mut bindings = std::collections::HashMap::new();
-        let this = crate::generics::arg_type_expr(&decl.params, 0)?;
+        let this = self.arg_type_expr(&decl.params, 0)?;
         let ns = self.item_ns(item);
         self.with_ns(ns, |c| c.unify_te(this, recv, &vars, &mut bindings));
         let tys = decl

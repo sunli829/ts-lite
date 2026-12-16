@@ -30,6 +30,14 @@ pub(crate) fn ns_of(name: &str) -> String {
 /// prelude's declarations first (see `declare_module_name`).
 pub(crate) const PRELUDE_NS: &str = "#prelude";
 
+use tsl_syntax::ast::PRELUDE_REF;
+
+/// An identifier for the prelude's top-level declaration `name`, for code
+/// the compiler synthesizes (user code may shadow `name`).
+pub(crate) fn prelude_ident(name: &str, span: tsl_diagnostics::Span) -> ast::Ident {
+    ast::Ident::prelude(name, span)
+}
+
 /// The lookup namespace of prelude code in namespace `ns`: [`PRELUDE_NS`]
 /// at the top level, `#prelude:N` in namespace `N`. Lookups from it try
 /// `N.x` first, then the prelude's shadowed `#prelude.x`, then `x` (never a
@@ -62,6 +70,10 @@ impl Checker<'_> {
     /// Looks `name` up in the module scope, from the current namespace
     /// outwards.
     pub(crate) fn module_get(&self, name: &str) -> Option<Binding> {
+        // The compiler's own references to the prelude (`prelude_ident`).
+        if let Some(rest) = name.strip_prefix(PRELUDE_REF) {
+            return self.prelude_get(rest);
+        }
         if let Some((_, b)) = self.local_types.iter().rev().find(|(n, _)| n == name) {
             return Some(*b);
         }

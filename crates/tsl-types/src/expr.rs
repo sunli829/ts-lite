@@ -261,10 +261,11 @@ impl Checker<'_> {
             );
         }
         // A `void` result where `undefined` is expected (e.g.
-        // `Promise<void>` holds `undefined`): evaluated, then `undefined`.
-        if e.ty == Ty::Void && target == Ty::Undefined {
+        // `Promise<void>` holds `undefined`, so `T | Promise<T>` of it is
+        // `undefined | Promise<undefined>`): evaluated, then `undefined`.
+        if e.ty == Ty::Void && target.members().contains(&Ty::Undefined) {
             let span = e.span;
-            return mk(
+            let undef = mk(
                 ExprKind::Seq {
                     stmts: vec![hir::Stmt::Expr(e)],
                     value: Box::new(mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span)),
@@ -272,11 +273,20 @@ impl Checker<'_> {
                 Ty::Undefined,
                 span,
             );
+            return if target == Ty::Undefined {
+                undef
+            } else {
+                self.coerce(undef, target)
+            };
         }
-        // `TemplateStringsArray` implicitly coerces to `string[]` (its cooked
-        // strings array) so `function tag(strings: string[], ...)` works.
-        if target == Ty::array(Ty::Str) && self.is_template_strings_array(e.ty) {
-            return self.template_strings_as_array(e);
+        // `TemplateStringsArray` implicitly coerces to `string[]` and
+        // `readonly string[]` (its cooked strings array) so
+        // `function tag(strings: readonly string[], ...)` works.
+        if (target == Ty::array(Ty::Str) || target == Ty::readonly_array(Ty::Str))
+            && self.is_template_strings_array(e.ty)
+        {
+            let arr = self.template_strings_as_array(e);
+            return self.coerce(arr, target);
         }
         if target == Ty::AnyObject && e.ty != Ty::AnyObject && !self.is_non_primitive(e.ty) {
             // `object` takes objects, arrays and functions only.
@@ -1575,29 +1585,35 @@ impl Checker<'_> {
         }
     }
 
+    /// Whether `ty` is the prelude's `TemplateStringsArray` (by identity: a
+    /// user class of that name is not).
     pub(crate) fn is_template_strings_array(&self, ty: Ty) -> bool {
-        self.class_index(ty)
-            .is_some_and(|c| self.classes[c].name == "TemplateStringsArray")
+        matches!(
+            (self.class_index(ty), self.prelude_get("TemplateStringsArray")),
+            (Some(c), Some(Binding::Class(p))) if c == p
+        )
     }
 
     pub(crate) fn template_strings_as_array(&self, e: hir::Expr) -> hir::Expr {
-        if let Some(c) = self.class_index(e.ty) {
-            if self.classes[c].name == "TemplateStringsArray" {
-                if let Some((fi, _)) = self.classes[c].field("__cooked") {
-                    let span = e.span;
-                    return mk(
-                        ExprKind::Load(Place::Field {
-                            object: Box::new(e),
-                            class: hir::ClassId(c as u32),
-                            field: fi as u32,
-                        }),
-                        Ty::array(Ty::Str),
-                        span,
-                    );
-                }
-            }
-        }
-        e
+        let Some(c) = self
+            .class_index(e.ty)
+            .filter(|_| self.is_template_strings_array(e.ty))
+        else {
+            return e;
+        };
+        let Some((fi, _)) = self.classes[c].field("__cooked") else {
+            return e;
+        };
+        let span = e.span;
+        mk(
+            ExprKind::Load(Place::Field {
+                object: Box::new(e),
+                class: hir::ClassId(c as u32),
+                field: fi as u32,
+            }),
+            Ty::array(Ty::Str),
+            span,
+        )
     }
 
     /// Resolves a computed property key expression to a compile-time property
@@ -3965,50 +3981,6 @@ impl Checker<'_> {
             }
         }
         if let Some(class) = self.class_index(obj.ty) {
-            // `p.then(cb)` where `cb` returns a `Promise<V>` unwraps to
-            // `Promise<V>` via `Promise.__thenAsync<V>(cb)`.
-            if method.name == "then"
-                && args.len() == 1
-                && type_args.is_empty()
-                && self.promise_elem(obj.ty).is_some()
-            {
-                if let Some(async_g) = self.classes[class]
-                    .generic_methods
-                    .iter()
-                    .find(|g| g.name == "__thenAsync" && !g.is_static)
-                    .cloned()
-                {
-                    if let Some(then_g) = self.classes[class]
-                        .generic_methods
-                        .iter()
-                        .find(|g| g.name == "then" && !g.is_static)
-                        .cloned()
-                    {
-                        let saved_expected = self.call_expected.take();
-                        let mut inner_ty = None;
-                        self.probe(ctx, Some(span), |this, ctx| {
-                            let res = this.generic_method_call(
-                                ctx,
-                                obj.clone(),
-                                class,
-                                then_g.clone(),
-                                &[],
-                                args,
-                                span,
-                            );
-                            if let Some(u) = this.promise_elem(res.ty) {
-                                inner_ty = this.promise_elem(u);
-                            }
-                        });
-                        self.call_expected = saved_expected;
-                        if let Some(v) = inner_ty {
-                            let ta = vec![ast::TypeExpr::Internal(v.to_raw(), span)];
-                            return self
-                                .generic_method_call(ctx, obj, class, async_g, &ta, args, span);
-                        }
-                    }
-                }
-            }
             if let Some(g) = self.classes[class]
                 .generic_methods
                 .iter()
@@ -4067,7 +4039,7 @@ impl Checker<'_> {
             return error_expr(span);
         }
         if let Some(class) = self.class_index(obj.ty) {
-            if self.classes[class].name == "TemplateStringsArray"
+            if self.is_template_strings_array(obj.ty)
                 && self.classes[class].method(&method.name).is_none()
                 && !is_array_mutator(&method.name)
             {

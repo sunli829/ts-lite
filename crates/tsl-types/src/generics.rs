@@ -303,7 +303,7 @@ impl Checker<'_> {
         let mut bindings = HashMap::new();
         let vars: HashSet<String> = param_names.iter().cloned().collect();
         let offset = if let Some(ft) = first_ty {
-            if let Some(p0) = arg_type_expr(sig.params, 0) {
+            if let Some(p0) = self.arg_type_expr(sig.params, 0) {
                 self.unify_te(p0, ft, &vars, &mut bindings);
             }
             1
@@ -371,7 +371,7 @@ impl Checker<'_> {
                 }
                 continue;
             }
-            let param_te = arg_type_expr(sig.params, i + offset);
+            let param_te = self.arg_type_expr(sig.params, i + offset);
             // An array literal for a type parameter whose constraint has a
             // tuple type (`T extends readonly unknown[] | []`): a tuple of
             // the elements' types, as in TypeScript; `finish_call` builds it.
@@ -474,7 +474,7 @@ impl Checker<'_> {
                     with_context.entry(k.clone()).or_insert(v);
                 }
             }
-            let param_te = arg_type_expr(sig.params, i + offset);
+            let param_te = self.arg_type_expr(sig.params, i + offset);
             let plain =
                 param_te.and_then(|t| self.partial_signature(t, &vars, &bindings, &sig.outer));
             let in_context =
@@ -506,7 +506,7 @@ impl Checker<'_> {
                     self.check_expr(ctx, a, t)
                 }
             };
-            if let Some(p) = arg_type_expr(sig.params, i + offset) {
+            if let Some(p) = self.arg_type_expr(sig.params, i + offset) {
                 self.unify_te(p, e.ty, &vars, &mut bindings);
             }
             checked[i] = Some(e);
@@ -864,14 +864,14 @@ impl Checker<'_> {
                 }
             }
             ast::TypeExpr::Generic { name, args, .. }
-                if name.name == "Array" && args.len() == 1 =>
+                if self.is_builtin_type(name, "Array") && args.len() == 1 =>
             {
                 if let Some(el) = ty.elem() {
                     self.unify_te(&args[0], el, vars, bindings);
                 }
             }
             ast::TypeExpr::Generic { name, args, .. }
-                if name.name == "Record" && args.len() == 2 =>
+                if self.is_builtin_type(name, "Record") && args.len() == 2 =>
             {
                 if let Some(val) = ty.dict_value() {
                     self.unify_te(&args[1], val, vars, bindings);
@@ -960,19 +960,7 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<usize> {
         let decl = self.class_decl(template).clone();
-        let mut args = self.with_defaults(&decl.type_params, args, &[]);
-        // `Promise<void>`, `Generator<T, void>` and `AsyncGenerator<T, void>`
-        // hold `undefined` (fields and parameters cannot be `void`).
-        if matches!(
-            decl.name.name.as_str(),
-            "Promise" | "Generator" | "AsyncGenerator" | "__AsyncGenReq"
-        ) {
-            for a in &mut args {
-                if *a == Ty::Void {
-                    *a = Ty::Undefined;
-                }
-            }
-        }
+        let args = void_as_undefined(self.with_defaults(&decl.type_params, args, &[]));
         if let Some(&c) = self.class_instances.get(&(template, args.clone())) {
             return Some(c);
         }
@@ -1139,18 +1127,8 @@ impl Checker<'_> {
         span: Span,
     ) -> Option<Ty> {
         let params = self.ifaces[template].type_params.clone();
-        let mut args = self.with_defaults(&params, args, &[]);
+        let args = void_as_undefined(self.with_defaults(&params, args, &[]));
         let base = self.ifaces[template].name.clone();
-        if matches!(
-            base.as_str(),
-            "IteratorYieldResult" | "IteratorReturnResult"
-        ) {
-            for a in &mut args {
-                if *a == Ty::Void {
-                    *a = Ty::Undefined;
-                }
-            }
-        }
         if let Some(&t) = self.iface_instances.get(&(template, args.clone())) {
             return Some(t);
         }
@@ -1262,7 +1240,7 @@ impl Checker<'_> {
                 self.not_generic(name, span);
                 None
             }
-            None if name.name == "Record" => match tys.as_slice() {
+            None if self.is_builtin_type(name, "Record") => match tys.as_slice() {
                 // Literal keys: an object type with those properties.
                 [k, v] if k.members().iter().all(|m| m.is_literal()) => {
                     let mut fields: Vec<(String, Ty)> = Vec::new();
@@ -1337,18 +1315,24 @@ impl Checker<'_> {
 /// The declared type of argument `i` of a call: that of parameter `i`, or
 /// for the arguments of a rest parameter, its element type (a spread
 /// argument has the rest parameter's own type).
-pub(crate) fn arg_type_expr(params: &[ast::Param], i: usize) -> Option<&ast::TypeExpr> {
-    match params.last() {
-        Some(last) if last.rest && i + 1 >= params.len() => match last.ty.as_ref()? {
-            ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => Some(e),
-            ast::TypeExpr::Generic { name, args, .. }
-                if name.name == "Array" && args.len() == 1 =>
-            {
-                Some(&args[0])
-            }
-            other => Some(other),
-        },
-        _ => params.get(i).and_then(|p| p.ty.as_ref()),
+impl Checker<'_> {
+    pub(crate) fn arg_type_expr<'p>(
+        &self,
+        params: &'p [ast::Param],
+        i: usize,
+    ) -> Option<&'p ast::TypeExpr> {
+        match params.last() {
+            Some(last) if last.rest && i + 1 >= params.len() => match last.ty.as_ref()? {
+                ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => Some(e),
+                ast::TypeExpr::Generic { name, args, .. }
+                    if self.is_builtin_type(name, "Array") && args.len() == 1 =>
+                {
+                    Some(&args[0])
+                }
+                other => Some(other),
+            },
+            _ => params.get(i).and_then(|p| p.ty.as_ref()),
+        }
     }
 }
 
@@ -1433,4 +1417,16 @@ fn has_tuple(te: &ast::TypeExpr) -> bool {
         ast::TypeExpr::Union(members, _) => members.iter().any(has_tuple),
         _ => false,
     }
+}
+
+/// Type arguments of a class or interface instance: `void` is stored as
+/// `undefined` (`Promise<void>`, `Box<void>`: fields and parameters hold
+/// values, and the only value of `void` is `undefined`).
+fn void_as_undefined(mut args: Vec<Ty>) -> Vec<Ty> {
+    for a in &mut args {
+        if *a == Ty::Void {
+            *a = Ty::Undefined;
+        }
+    }
+    args
 }

@@ -142,10 +142,25 @@ pub struct ExportName {
     pub exported: Ident,
 }
 
+/// The prefix of a name in synthesized code that refers to a top-level
+/// prelude declaration whatever user code declares (see [`Ident::prelude`]).
+pub const PRELUDE_REF: &str = "#prelude.";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ident {
     pub name: String,
     pub span: Span,
+}
+
+impl Ident {
+    /// An identifier for the prelude's top-level declaration `name`, for
+    /// code the compiler synthesizes (user code may shadow `name`).
+    pub fn prelude(name: &str, span: Span) -> Ident {
+        Ident {
+            name: format!("{PRELUDE_REF}{name}"),
+            span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
