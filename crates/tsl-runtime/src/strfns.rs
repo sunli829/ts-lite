@@ -749,6 +749,21 @@ impl Heap {
                     self.ephemeron_set_val(a[0], a[1]);
                     0
                 }
+                I::BytesGetI8
+                | I::BytesGetU8
+                | I::BytesGetI16
+                | I::BytesGetU16
+                | I::BytesGetI32
+                | I::BytesGetU32
+                | I::BytesGetF32
+                | I::BytesGetF64
+                | I::BytesGetI64
+                | I::BytesSet8
+                | I::BytesSet16
+                | I::BytesSet32
+                | I::BytesSetF32
+                | I::BytesSetF64
+                | I::BytesSetI64 => crate::bytes::bytes_op(op, a)?,
                 I::ReflectGet | I::ReflectLength | I::ReflectCall | I::ReflectApply => {
                     unreachable!("reflection is lowered by MIR")
                 }

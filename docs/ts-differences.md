@@ -161,6 +161,16 @@
 | `"" + sym` | 抛 `TypeError` | 编译错误；用 `sym.toString()` |
 | `bigint` 值的方法 | 只有 `toString` / `toLocaleString` / `valueOf` | 另有实现运算符的 `add`、`sub`、`cmp`、`eq`、`inc` 等（前导库用 `@operator` 声明，不对用户开放该装饰器） |
 
+### 3.4e 二进制数据（`ArrayBuffer`、`DataView`、类型化数组）
+
+| 场景 | JS / TS 的行为 | ts-lite 的行为 |
+|------|----------------|----------------|
+| 可变长度的 `ArrayBuffer`（`resize`、`maxByteLength`）、`transfer`、`detached`、`SharedArrayBuffer` / `Atomics` | 支持 | 不支持（编译错误） |
+| `ArrayBuffer` 的最大长度 | 由引擎决定（V8 约 2^53 - 1 内的可分配值） | 2^31 - 1 字节，更大为 `RangeError: Invalid array buffer length` |
+| `ArrayBufferView` | 只是接口类型 | 前导库视图基类的类型别名（不能作值使用，与 TS 相同） |
+| `ArrayBuffer` 的成员 | 只有标准成员 | 另有内部字段 `__bytes`（视图共享的字节数组） |
+| `DataView` 的 `getFloat16` / `setFloat16`（ES2025）、`getBigInt64` 等 | 支持 | `Float16` 不支持；`BigInt64` 系列待 D6-3c |
+
 ### 3.5 类与对象
 
 | 场景 | JS / TS 的行为 | ts-lite 的行为 |

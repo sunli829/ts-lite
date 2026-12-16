@@ -700,6 +700,28 @@ pub enum Intrinsic {
     /// `ReflectApply(f, args...)`: calls the function `f` with the
     /// arguments (any number).
     ReflectApply,
+    /// Byte memory (`native:bytes`, backing `ArrayBuffer` and its views):
+    /// `BytesGetX(bytes, offset, littleEndian)` reads the value of type `X`
+    /// stored at byte `offset` of the `u8[]` `bytes` (`I8` .. `I32` as
+    /// `i32`, `U32`, `F32` and `F64` as `number`, `I64` as `i64`);
+    /// `BytesSetN(bytes, offset, value, littleEndian)` stores the low `N`
+    /// bits of an `i32` (`8` .. `32`), a `number` (`F32`, `F64`) or an `i64`.
+    /// A range outside `bytes` is a `RangeError`.
+    BytesGetI8,
+    BytesGetU8,
+    BytesGetI16,
+    BytesGetU16,
+    BytesGetI32,
+    BytesGetU32,
+    BytesGetF32,
+    BytesGetF64,
+    BytesGetI64,
+    BytesSet8,
+    BytesSet16,
+    BytesSet32,
+    BytesSetF32,
+    BytesSetF64,
+    BytesSetI64,
 }
 
 impl Intrinsic {
@@ -746,7 +768,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 61] = {
+    pub const ALL: [Intrinsic; 76] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -810,6 +832,21 @@ impl Intrinsic {
             ReflectCall,
             ReflectDeepEqual,
             ReflectApply,
+            BytesGetI8,
+            BytesGetU8,
+            BytesGetI16,
+            BytesGetU16,
+            BytesGetI32,
+            BytesGetU32,
+            BytesGetF32,
+            BytesGetF64,
+            BytesGetI64,
+            BytesSet8,
+            BytesSet16,
+            BytesSet32,
+            BytesSetF32,
+            BytesSetF64,
+            BytesSetI64,
         ]
     };
 }

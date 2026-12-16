@@ -6,6 +6,7 @@
 //! section 4) replaces it in a later stage.
 
 mod array;
+pub mod bytes;
 pub mod native;
 pub mod num;
 

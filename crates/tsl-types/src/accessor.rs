@@ -154,6 +154,11 @@ impl Checker<'_> {
         // a temporary.
         let ty = match self.path_of(ctx, object) {
             Some((_, t)) => t,
+            // `this` (kept as is: a constructor assigns its readonly
+            // fields through it).
+            None if matches!(object.kind, ast::ExprKind::This) => {
+                self.check_expr(ctx, object, None).ty
+            }
             None => {
                 let obj = self.check_expr(ctx, object, None);
                 if obj.ty == Ty::Error {

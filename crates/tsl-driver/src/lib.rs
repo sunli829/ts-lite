@@ -55,6 +55,8 @@ const PRELUDE_DATE: &str = include_str!("../prelude/date.ts");
 const PRELUDE_DATE_NAME: &str = "<prelude:date>";
 const PRELUDE_REGEXP: &str = include_str!("../prelude/regexp.ts");
 const PRELUDE_REGEXP_NAME: &str = "<prelude:regexp>";
+const PRELUDE_ARRAYBUFFER: &str = include_str!("../prelude/arraybuffer.ts");
+const PRELUDE_ARRAYBUFFER_NAME: &str = "<prelude:arraybuffer>";
 
 /// All built-in prelude TypeScript sources (`(logical_name, source)`), for API
 /// documentation generation (`tsl doc`).
@@ -71,6 +73,7 @@ pub fn prelude_sources() -> Vec<(&'static str, &'static str)> {
     out.push(("symbol", PRELUDE_SYMBOL));
     out.push(("date", PRELUDE_DATE));
     out.push(("regexp", PRELUDE_REGEXP));
+    out.push(("arraybuffer", PRELUDE_ARRAYBUFFER));
     out
 }
 
@@ -117,6 +120,27 @@ fn uses_symbol(text: &str) -> bool {
         || text.contains("Disposable")
         || text.contains("AsyncDisposable")
         || text.contains("using ")
+}
+
+/// Whether `text` mentions binary data: `ArrayBuffer`, `DataView` or a
+/// typed array.
+fn uses_binary(text: &str) -> bool {
+    [
+        "ArrayBuffer",
+        "DataView",
+        "Int8Array",
+        "Uint8Array",
+        "Uint8ClampedArray",
+    ]
+    .iter()
+    .chain(&["Int16Array", "Uint16Array", "Int32Array", "Uint32Array"])
+    .chain(&[
+        "Float32Array",
+        "Float64Array",
+        "BigInt64Array",
+        "BigUint64Array",
+    ])
+    .any(|w| text.contains(w))
 }
 
 /// Whether `text` mentions `bigint`, `BigInt` or a bigint literal (`12n`).
@@ -177,7 +201,7 @@ fn parse_with_prelude(
     for &(name, text) in CORE_PRELUDES {
         load_prelude(sources, name, text);
     }
-    let optional: [OptionalPrelude; 4] = [
+    let optional: [OptionalPrelude; 5] = [
         (uses_bigint, PRELUDE_BIGINT_NAME, PRELUDE_BIGINT),
         (uses_symbol, PRELUDE_SYMBOL_NAME, PRELUDE_SYMBOL),
         (
@@ -186,6 +210,7 @@ fn parse_with_prelude(
             PRELUDE_DATE,
         ),
         (uses_regexp, PRELUDE_REGEXP_NAME, PRELUDE_REGEXP),
+        (uses_binary, PRELUDE_ARRAYBUFFER_NAME, PRELUDE_ARRAYBUFFER),
     ];
     for (used, name, text) in optional {
         if loader.files.iter().any(|f| used(&sources.file(*f).text)) {
@@ -736,6 +761,41 @@ pub fn builtin_hosts() -> Vec<HostSig> {
             I::ArraySetExtra,
         ),
     ]);
+    // `native:bytes`: typed loads and stores in a `u8[]` (`prelude/
+    // arraybuffer.ts`), private to the prelude.
+    let (u, b, i32_, f64_, i64_) = (Ty::Unknown, Ty::Bool, Ty::I32, Ty::F64, Ty::I64);
+    let bytes_ops: [(&str, Vec<Ty>, Ty, I); 15] = [
+        ("getInt8", vec![u, i32_, b], i32_, I::BytesGetI8),
+        ("getUint8", vec![u, i32_, b], i32_, I::BytesGetU8),
+        ("getInt16", vec![u, i32_, b], i32_, I::BytesGetI16),
+        ("getUint16", vec![u, i32_, b], i32_, I::BytesGetU16),
+        ("getInt32", vec![u, i32_, b], i32_, I::BytesGetI32),
+        ("getUint32", vec![u, i32_, b], f64_, I::BytesGetU32),
+        ("getFloat32", vec![u, i32_, b], f64_, I::BytesGetF32),
+        ("getFloat64", vec![u, i32_, b], f64_, I::BytesGetF64),
+        ("getInt64", vec![u, i32_, b], i64_, I::BytesGetI64),
+        ("set8", vec![u, i32_, i32_, b], Ty::Void, I::BytesSet8),
+        ("set16", vec![u, i32_, i32_, b], Ty::Void, I::BytesSet16),
+        ("set32", vec![u, i32_, i32_, b], Ty::Void, I::BytesSet32),
+        (
+            "setFloat32",
+            vec![u, i32_, f64_, b],
+            Ty::Void,
+            I::BytesSetF32,
+        ),
+        (
+            "setFloat64",
+            vec![u, i32_, f64_, b],
+            Ty::Void,
+            I::BytesSetF64,
+        ),
+        ("setInt64", vec![u, i32_, i64_, b], Ty::Void, I::BytesSetI64),
+    ];
+    hosts.extend(
+        bytes_ops
+            .into_iter()
+            .map(|(name, params, ret, op)| prim("native:bytes", name, params, ret, op)),
+    );
     // `reflect`: reflection on `unknown` values, public (design doc 8.4,
     // 11.14).
     let public = |name: &str, params: Vec<Ty>, ret: Ty, op| HostSig {
@@ -792,7 +852,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
 /// The number of built-in host functions bound to intrinsic primitives at
 /// the end of [`builtin_hosts`] after the `native:math` ones (the VM never
 /// calls them: every call compiles to the primitive).
-pub const INTRINSIC_PRIM_HOSTS: usize = 72;
+pub const INTRINSIC_PRIM_HOSTS: usize = 87;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).

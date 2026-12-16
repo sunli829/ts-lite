@@ -926,6 +926,93 @@ impl Ctx<'_, '_> {
 
     /// Whether `index` (an `I32`) is outside `0..length` of a string or
     /// array.
+    /// A `Bytes*` intrinsic inline: a bounds check (the runtime reports a
+    /// range outside the array), then an unaligned load or store of the
+    /// value, byte-swapped when big endian.
+    fn bytes_op(
+        &mut self,
+        ctx: Value,
+        op: mir::Intrinsic,
+        args: &[mir::Var],
+        dst: Option<mir::Var>,
+    ) {
+        use mir::Intrinsic as I;
+        let n = tsl_runtime::bytes::width(op);
+        let a = self.get(args[0]);
+        let off = self.get(args[1]);
+        let len = self.b.ins().load(types::I32, mem(), a, AUX);
+        let off64 = self.b.ins().uextend(types::I64, off);
+        let end = self.b.ins().iadd_imm_u(off64, n as i64);
+        let len64 = self.b.ins().uextend(types::I64, len);
+        let oob = self.b.ins().icmp(IntCC::UnsignedGreaterThan, end, len64);
+        let wide = self.b.ins().sextend(types::I64, off);
+        self.fail_call(oob, Helper::ArrayIndexFail, &[ctx, a, wide]);
+        let buf = self.b.ins().load(types::I64, mem(), a, BODY);
+        let addr = self.b.ins().iadd(buf, off64);
+        let fl = MemFlagsData::new().with_notrap();
+        let int_ty = match n {
+            1 => types::I8,
+            2 => types::I16,
+            4 => types::I32,
+            _ => types::I64,
+        };
+        let is_get = matches!(
+            op,
+            I::BytesGetI8
+                | I::BytesGetU8
+                | I::BytesGetI16
+                | I::BytesGetU16
+                | I::BytesGetI32
+                | I::BytesGetU32
+                | I::BytesGetF32
+                | I::BytesGetF64
+                | I::BytesGetI64
+        );
+        let le_var = if is_get { args[2] } else { args[3] };
+        let le = self.get(le_var);
+        if is_get {
+            let raw = self.b.ins().load(int_ty, fl, addr, BODY);
+            let x = if n == 1 {
+                raw
+            } else {
+                let swapped = self.b.ins().bswap(raw);
+                self.b.ins().select(le, raw, swapped)
+            };
+            let v = match op {
+                I::BytesGetI8 | I::BytesGetI16 => self.b.ins().sextend(types::I32, x),
+                I::BytesGetU8 | I::BytesGetU16 => self.b.ins().uextend(types::I32, x),
+                I::BytesGetI32 | I::BytesGetI64 => x,
+                I::BytesGetU32 => self.b.ins().fcvt_from_uint(types::F64, x),
+                I::BytesGetF32 => {
+                    let f = self.b.ins().bitcast(types::F32, MemFlagsData::new(), x);
+                    self.b.ins().fpromote(types::F64, f)
+                }
+                _ => self.b.ins().bitcast(types::F64, MemFlagsData::new(), x),
+            };
+            if let Some(d) = dst {
+                self.set(d, v);
+            }
+        } else {
+            let v = self.get(args[2]);
+            let x = match op {
+                I::BytesSet8 | I::BytesSet16 => self.b.ins().ireduce(int_ty, v),
+                I::BytesSetF32 => {
+                    let f = self.b.ins().fdemote(types::F32, v);
+                    self.b.ins().bitcast(types::I32, MemFlagsData::new(), f)
+                }
+                I::BytesSetF64 => self.b.ins().bitcast(types::I64, MemFlagsData::new(), v),
+                _ => v,
+            };
+            let x = if n == 1 {
+                x
+            } else {
+                let swapped = self.b.ins().bswap(x);
+                self.b.ins().select(le, x, swapped)
+            };
+            self.b.ins().store(fl, x, addr, BODY);
+        }
+    }
+
     fn out_of_bounds(&mut self, obj: Value, index: Value) -> Value {
         let len = self.b.ins().load(types::I32, mem(), obj, AUX);
         self.b
@@ -1296,6 +1383,9 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             if let Some(d) = dst {
                 c.set(*d, a);
             }
+        }
+        Inst::Intrinsic { dst, op, args } if is_bytes_op(*op) => {
+            c.bytes_op(ctx, *op, args, *dst);
         }
         Inst::Intrinsic { dst, op, args } => {
             let addr = c.raw_array(args);
@@ -2732,6 +2822,29 @@ fn is_leaf(f: &mir::Function) -> bool {
     })
 }
 
+/// Whether `op` is a byte memory primitive (inlined; never collects).
+fn is_bytes_op(op: mir::Intrinsic) -> bool {
+    use mir::Intrinsic as I;
+    matches!(
+        op,
+        I::BytesGetI8
+            | I::BytesGetU8
+            | I::BytesGetI16
+            | I::BytesGetU16
+            | I::BytesGetI32
+            | I::BytesGetU32
+            | I::BytesGetF32
+            | I::BytesGetF64
+            | I::BytesGetI64
+            | I::BytesSet8
+            | I::BytesSet16
+            | I::BytesSet32
+            | I::BytesSetF32
+            | I::BytesSetF64
+            | I::BytesSetI64
+    )
+}
+
 /// Whether the collector may run during `inst` (it calls or allocates).
 fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
     match inst {
@@ -2768,6 +2881,7 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
                 | mir::Intrinsic::ArraySetExtra,
             ..
         } => false,
+        Inst::Intrinsic { op, .. } if is_bytes_op(*op) => false,
         Inst::Convert { dst, .. } => f.vars[dst.0 as usize].is_ref(),
         // Includes `ArraySet`, which appends (and allocates) at the end.
         _ => true,
