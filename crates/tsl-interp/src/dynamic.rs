@@ -157,8 +157,10 @@ pub(crate) unsafe fn checked_cast(
             }
         }
         CastTarget::Iface(i, _)
-            if matches!(kind, ValueKind::Object(_))
-                && crate::itable(prog, v, first_class, *i as u16).is_some() =>
+            if matches!(
+                kind,
+                ValueKind::Object(_) | ValueKind::Str | ValueKind::Array
+            ) && crate::itable(prog, heap, v, first_class, *i as u16).is_some() =>
         {
             Ok(v)
         }

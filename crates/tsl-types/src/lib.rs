@@ -435,8 +435,10 @@ struct Checker<'a> {
     /// interface: the type, the interface and where that happened first
     /// (see `Checker::builtin_mismatch`).
     builtin_impls: Vec<(Ty, Ty, Span)>,
-    /// The (interface, built-in type) conflicts reported.
-    builtin_conflicts: HashSet<(Ty, Ty)>,
+    /// Arrays used as arrays of other element types (`Dog[]` as `readonly
+    /// Animal[]`): the value keeps its own runtime type, which needs the
+    /// itables of the type it is used as.
+    array_upcasts: Vec<(Ty, Ty)>,
     /// Functions checked while a guess was in use (with their return type
     /// before), to be checked again once it is replaced.
     guess_dependents: Vec<(FuncId, Option<Ty>)>,
@@ -479,6 +481,9 @@ struct Checker<'a> {
     /// Synthesized getter/setter thunks for plain fields implementing
     /// accessor-backed interface properties or abstract properties.
     field_accessor_thunks: HashMap<(usize, String, bool), FuncId>,
+    /// The `length` accessors of built-in values used as interface values,
+    /// by type and whether it is the setter (`proto::length_thunk`).
+    length_thunks: HashMap<(Ty, bool), FuncId>,
     /// Itable entries for class methods with fewer parameters than the
     /// interface method, by class method and interface parameter count.
     fewer_params_thunks: HashMap<(FuncId, usize), FuncId>,
@@ -717,7 +722,7 @@ impl<'a> Checker<'a> {
             native_imports: Vec::new(),
             proto_methods: HashMap::new(),
             builtin_impls: Vec::new(),
-            builtin_conflicts: HashSet::new(),
+            array_upcasts: Vec::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),
             adapters: HashMap::new(),
@@ -736,6 +741,7 @@ impl<'a> Checker<'a> {
             temps: 0,
             accessor_names: HashSet::new(),
             field_accessor_thunks: HashMap::new(),
+            length_thunks: HashMap::new(),
             fewer_params_thunks: HashMap::new(),
             override_thunks: Vec::new(),
             opt_method_thunks: HashMap::new(),

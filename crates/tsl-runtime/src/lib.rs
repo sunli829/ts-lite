@@ -17,7 +17,8 @@ mod dynobj;
 pub use array::{
     array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
     array_get_unchecked, array_len, array_pop, array_prim, array_set, array_set_u32_unchecked,
-    array_set_u64_unchecked, array_set_u8_unchecked, ElemLayout, ARRAY_TY, PRIM_REF,
+    array_set_u64_unchecked, array_set_u8_unchecked, set_array_type, ElemLayout, ARRAY_TY,
+    PRIM_REF,
 };
 pub use dict::{dict_delete, dict_get, dict_value_prim};
 pub use dynobj::{dyn_shape, dyn_slots, Shapes};
@@ -205,6 +206,9 @@ pub struct Heap {
     weak_ty: tsl_gc::TypeId,
     /// WeakMap ephemeron entry (24B: header + weak key at +8 + value at +16).
     ephemeron_ty: tsl_gc::TypeId,
+    /// The type ids of the program's array types (see
+    /// [`Heap::register_array_types`]); other arrays have `array_ty`.
+    array_types: std::ops::Range<u32>,
     /// The shared strings of one unit up to 0xFF (indexed by the unit),
     /// then the empty string; always live. Boxed: generated code reads it
     /// at a fixed address ([`Heap::unit_strings_ptr`]).
@@ -317,6 +321,7 @@ impl Heap {
             str_slice_ty,
             weak_ty,
             ephemeron_ty,
+            array_types: 0..0,
             single_chars: Box::new([0; 257]),
             scratch: StrBuilder::new(),
         };
@@ -356,6 +361,41 @@ impl Heap {
             tsl_gc::Trace::Fields(ptr_offsets.into())
         };
         self.gc.register_type(trace)
+    }
+
+    /// Registers `n` array types, traced as arrays: an array of one has
+    /// that type id instead of the generic one (see [`set_array_type`]).
+    /// Returns the first.
+    pub fn register_array_types(&mut self, n: u32) -> u32 {
+        let ids: Vec<u32> = (0..n)
+            .map(|_| {
+                self.gc
+                    .register_type(tsl_gc::Trace::Fields(vec![8, 24].into_boxed_slice()))
+                    .0
+            })
+            .collect();
+        let first = ids.first().copied().unwrap_or(0);
+        debug_assert!(ids.iter().enumerate().all(|(i, &t)| t == first + i as u32));
+        self.array_types = first..first + n;
+        first
+    }
+
+    /// The type id of array type `i` (see [`Heap::register_array_types`]).
+    pub fn array_type_id(&self, i: u32) -> u32 {
+        debug_assert!(i < self.array_types.len() as u32);
+        self.array_types.start + i
+    }
+
+    /// The index among [`Heap::register_array_types`] of type id `t`.
+    pub fn array_type_index(&self, t: u32) -> Option<u32> {
+        self.array_types
+            .contains(&t)
+            .then(|| t - self.array_types.start)
+    }
+
+    /// Whether `t` is the type id of an array.
+    pub fn is_array_type(&self, t: u32) -> bool {
+        t == self.array_ty.0 || self.array_types.contains(&t)
     }
 
     /// Registers the object type of a closure capture environment whose 64-bit
@@ -435,7 +475,7 @@ impl Heap {
         let t = unsafe { type_id_of(raw) };
         if string::is_str_type(t) {
             ValueKind::Str
-        } else if t == self.array_ty.0 {
+        } else if self.is_array_type(t) {
             ValueKind::Array
         } else if let Some(i) = self.prim_tys.iter().position(|p| p.0 == t) {
             ValueKind::Prim(i as u8)
@@ -505,7 +545,7 @@ impl Heap {
             Some("String(cons)")
         } else if tid == self.str_slice_ty {
             Some("String(slice)")
-        } else if tid == self.array_ty {
+        } else if self.is_array_type(tid.0) {
             Some("Array")
         } else if tid == self.leaf_buffer_ty {
             Some("ArrayBuffer(leaf)")

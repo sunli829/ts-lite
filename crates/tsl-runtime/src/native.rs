@@ -306,9 +306,12 @@ helpers! {
     StrIndex = "tsl_str_index"(Ptr, Ptr, F64) -> Ptr;
     /// Records the error for an invalid array index (`ToIndex`).
     IndexFail = "tsl_index_fail"(Ptr, F64) -> Void;
-    /// `(ctx, elem size, elem is ref, elem tag, items: *const u64, n) ->
-    /// array`
-    ArrayNew = "tsl_array_new"(Ptr, I32, I32, I32, Ptr, I32) -> Ptr;
+    /// `(ctx, elem size, elem is ref, elem tag, items: *const u64, n,
+    /// array type) -> array`
+    ArrayNew = "tsl_array_new"(Ptr, I32, I32, I32, Ptr, I32, I32) -> Ptr;
+    /// Gives an array a type unless it has one: `(ctx, array, array type)`
+    /// (`tsl_mir::Inst::ArrayTag`).
+    ArrayTag = "tsl_array_tag"(Ptr, Ptr, I32) -> Void;
     /// Records an out-of-range error: `(ctx, array, index)`.
     ArrayIndexFail = "tsl_array_index_fail"(Ptr, Ptr, Ptr) -> Void;
     /// A write outside `0..length`: appends at `length`, fails otherwise.

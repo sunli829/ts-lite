@@ -842,6 +842,7 @@ pub enum ExtOp {
         args: u32,
         n: u8,
     },
+    /// A new array of array type `ty` ([`Program::array_types`]).
     ArrNew {
         d: Reg,
         size: u8,
@@ -849,6 +850,13 @@ pub enum ExtOp {
         prim: u8,
         args: u32,
         n: u16,
+        ty: u32,
+    },
+    /// Gives array `a` array type `ty` unless it has one
+    /// (`tsl_mir::Inst::ArrayTag`).
+    ArrTag {
+        a: Reg,
+        ty: u32,
     },
     Call {
         d: Reg,
@@ -1034,6 +1042,10 @@ pub struct Program {
     /// `itable_index[class * n_ifaces + iface]`: index into `itables`, or
     /// `u32::MAX` when the class does not implement the interface.
     pub itable_index: Vec<u32>,
+    /// The names of the array types, each with a type id of its own (see
+    /// `tsl_mir::Program::array_types`).
+    #[serde(default)]
+    pub array_types: Vec<String>,
     /// 64-bit constants as raw bits.
     pub consts: Vec<u64>,
     pub strings: Vec<String>,

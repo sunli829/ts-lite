@@ -737,6 +737,10 @@ pub enum Intrinsic {
     BytesSetI64,
     BytesElemIndex,
     BytesElemSlot,
+    /// `SetLength(target, length)`: assigns the `length` of an array or a
+    /// string (`Heap::set_length`: shortens an array; a `RangeError` for a
+    /// greater or invalid length, a `TypeError` for a string).
+    SetLength,
 }
 
 impl Intrinsic {
@@ -783,7 +787,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 78] = {
+    pub const ALL: [Intrinsic; 79] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -864,6 +868,7 @@ impl Intrinsic {
             BytesSetI64,
             BytesElemIndex,
             BytesElemSlot,
+            SetLength,
         ]
     };
 }

@@ -27,7 +27,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         .collect::<Result<_, _>>()?;
     let n_ifaces = prog.n_ifaces;
     // Rows of the classes, then of the built-in types.
-    let rows = prog.classes.len() + mir::BUILTIN_ROWS as usize;
+    let rows = prog.classes.len() + mir::BUILTIN_ROWS as usize + prog.array_types.len();
     let mut itable_index = vec![u32::MAX; rows * n_ifaces as usize];
     let mut itables = Vec::new();
     for t in &prog.itables {
@@ -55,6 +55,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         n_ifaces,
         itables,
         itable_index,
+        array_types: prog.array_types.iter().map(|t| t.name.clone()).collect(),
         classes: prog
             .classes
             .iter()
@@ -448,7 +449,12 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     d: reg(*dst),
                     s: reg(*src),
                 }),
-                Inst::ArrayNew { dst, elem, items } => {
+                Inst::ArrayNew {
+                    dst,
+                    elem,
+                    items,
+                    ty,
+                } => {
                     let args = pool(items, &mut arg_pool);
                     let n = u16::try_from(items.len()).map_err(|_| {
                         CodegenError(format!(
@@ -465,9 +471,17 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                             prim: elem.prim_tag(),
                             args,
                             n,
+                            ty: *ty,
                         },
                     ));
                 }
+                Inst::ArrayTag { array, ty } => code.push(push_ext(
+                    &mut ext,
+                    ExtOp::ArrTag {
+                        a: reg(*array),
+                        ty: *ty,
+                    },
+                )),
                 Inst::ArrayLen { dst, array } => code.push(Op::ArrLen {
                     d: reg(*dst),
                     a: reg(*array),

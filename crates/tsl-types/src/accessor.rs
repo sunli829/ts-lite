@@ -196,6 +196,13 @@ impl Checker<'_> {
                 ));
             }
         };
+        // `length` of a string (read-only) or an array (shortens it).
+        if property.name == "length" && crate::proto::is_builtin_impl(ty) {
+            let set_param = (ty != Ty::Str && !ty.is_readonly_array()).then_some(Ty::F64);
+            let obj = self.check_expr(ctx, object, None);
+            let recv = self.bind_temp(ctx, obj, &mut stmts);
+            return Some(self.write_accessor(ctx, recv, property, set_param, write, stmts, span));
+        }
         if let Some(members) = self.members_of(ty) {
             let gname = getter(&property.name);
             let sname = setter(&property.name);
@@ -279,16 +286,33 @@ impl Checker<'_> {
         };
         let value = self.check_expr_coerce(ctx, &new, param);
         let value = self.bind_temp(ctx, value, &mut stmts);
-        let call = e(
-            ast::ExprKind::Call {
-                optional: false,
-                callee: Box::new(member(&recv, &setter(&property.name), property.span)),
-                type_args: Vec::new(),
-                args: vec![value.clone()],
-            },
-            span,
-        );
-        let call = self.check_expr(ctx, &call, None);
+        let builtin = property.name == "length"
+            && self
+                .path_of(ctx, &recv)
+                .is_some_and(|(_, t)| crate::proto::is_builtin_impl(t));
+        let call = if builtin {
+            let target = self.check_expr(ctx, &recv, None);
+            let v = self.check_expr(ctx, &value, None);
+            mk(
+                ExprKind::Intrinsic {
+                    op: hir::Intrinsic::SetLength,
+                    args: vec![target, v],
+                },
+                Ty::Void,
+                span,
+            )
+        } else {
+            let call = e(
+                ast::ExprKind::Call {
+                    optional: false,
+                    callee: Box::new(member(&recv, &setter(&property.name), property.span)),
+                    type_args: Vec::new(),
+                    args: vec![value.clone()],
+                },
+                span,
+            );
+            self.check_expr(ctx, &call, None)
+        };
         stmts.push(hir::Stmt::Expr(call));
         let result = self.check_expr(ctx, &old.unwrap_or(value), None);
         let ty = result.ty;

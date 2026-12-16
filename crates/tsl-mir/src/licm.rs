@@ -219,6 +219,7 @@ fn calls_nothing(inst: &Inst) -> bool {
         | Inst::ToIndex { .. }
         | Inst::ArrayLen { .. }
         | Inst::ArrayNew { .. }
+        | Inst::ArrayTag { .. }
         | Inst::ArrayPush { .. }
         | Inst::ArrayGet { .. }
         | Inst::ArraySet { .. }

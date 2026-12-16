@@ -932,6 +932,7 @@ fn replace_var_in_inst(inst: &mut Inst, from: Var, to: Var) {
         | Inst::TypeTest { src, .. }
         | Inst::TypeOf { src, .. }
         | Inst::CheckNonNull { src }
+        | Inst::ArrayTag { array: src, .. }
         | Inst::CheckedCast { src, .. } => rep(src),
         Inst::Math { a, b, .. } => {
             rep(a);
@@ -1044,6 +1045,7 @@ mod tests {
             classes: vec![],
             n_ifaces: 0,
             itables: vec![],
+            array_types: Vec::new(),
             globals: vec![],
             strings: vec![],
             init: FuncId(0),

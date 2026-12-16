@@ -471,6 +471,7 @@ mod tests {
             classes: vec![],
             n_ifaces: 0,
             itables: vec![],
+            array_types: Vec::new(),
             globals: vec![],
             strings: vec![],
             init: FuncId(0),

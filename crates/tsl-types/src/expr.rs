@@ -354,6 +354,7 @@ impl Checker<'_> {
                 if crate::proto::is_builtin_impl(m) {
                     self.note_builtin_impl(m, target, e.span);
                 }
+                self.note_array_upcast(m, target);
             }
             let mut e = e;
             e.ty = target;
@@ -369,6 +370,7 @@ impl Checker<'_> {
         }
         if self.upcasts_to(e.ty, target) {
             // A subclass reference is a valid base class reference.
+            self.note_array_upcast(e.ty, target);
             let mut e = e;
             e.ty = target;
             return e;

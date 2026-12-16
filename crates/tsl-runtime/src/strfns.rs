@@ -735,6 +735,10 @@ impl Heap {
                     }
                     0
                 }
+                I::SetLength => {
+                    self.set_length(a[0], f(a[1]))?;
+                    0
+                }
                 I::ArrayExtra => self.array_extra(a[0]),
                 I::ArraySetExtra => {
                     self.set_array_extra(a[0], a[1]);

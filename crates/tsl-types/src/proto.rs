@@ -38,22 +38,6 @@ pub(crate) fn is_builtin_impl(ty: Ty) -> bool {
     ty == Ty::Str || (ty.elem().is_some() && !ty.is_union())
 }
 
-/// Which built-in values have the same representation, so that an
-/// interface implemented by both would get one itable for both (see
-/// `tsl_mir::BUILTIN_ROWS`).
-pub(crate) fn builtin_row_key(ty: Ty) -> u8 {
-    match ty.elem().map(|e| e.repr()) {
-        None => 0,
-        Some(Ty::U8 | Ty::Never) => 1,
-        Some(Ty::Bool) => 2,
-        Some(Ty::I32) => 3,
-        Some(Ty::F32) => 4,
-        Some(Ty::I64) => 5,
-        Some(Ty::F64) => 6,
-        Some(_) => 7,
-    }
-}
-
 impl Checker<'_> {
     /// The prototype method `name` of built-in values of type `recv`
     /// (strings and arrays), instantiated for `recv`: what implements
@@ -62,6 +46,11 @@ impl Checker<'_> {
     pub(crate) fn proto_method_for(&mut self, recv: Ty, name: &str) -> Option<FuncId> {
         if !is_builtin_impl(recv) {
             return None;
+        }
+        match name {
+            "get#length" => return Some(self.length_thunk(recv, false)),
+            "set#length" => return Some(self.length_thunk(recv, true)),
+            _ => {}
         }
         let class = proto_class(recv)?;
         let template = *self
@@ -96,6 +85,83 @@ impl Checker<'_> {
             .map(|p| bindings.get(&p.name.name).copied())
             .collect::<Option<Vec<_>>>()?;
         self.instantiate_fn(template, tys, Span::default())
+    }
+
+    /// The accessor of property `length` of built-in values of type `recv`
+    /// (a string or an array) for interface values: the getter gives the
+    /// length as a `number`; the setter assigns it (`Intrinsic::SetLength`:
+    /// shortens an array, throws for a string).
+    fn length_thunk(&mut self, recv: Ty, setter: bool) -> FuncId {
+        if let Some(&id) = self.length_thunks.get(&(recv, setter)) {
+            return id;
+        }
+        let span = Span::default();
+        let mk = |kind, ty| hir::Expr { kind, ty, span };
+        let this = mk(ExprKind::Load(hir::Place::Local(hir::LocalId(0))), recv);
+        let mut locals = vec![hir::Local {
+            name: "this".into(),
+            ty: recv,
+            boxed: false,
+        }];
+        let (params, ret, body) = if setter {
+            locals.push(hir::Local {
+                name: "v".into(),
+                ty: Ty::F64,
+                boxed: false,
+            });
+            let v = mk(ExprKind::Load(hir::Place::Local(hir::LocalId(1))), Ty::F64);
+            let set = mk(
+                ExprKind::Intrinsic {
+                    op: hir::Intrinsic::SetLength,
+                    args: vec![this, v],
+                },
+                Ty::Void,
+            );
+            (
+                vec![Ty::F64],
+                Ty::Void,
+                vec![hir::Stmt::Expr(set), hir::Stmt::Return(None)],
+            )
+        } else {
+            let len = if recv == Ty::Str {
+                ExprKind::StrLen(Box::new(this))
+            } else {
+                ExprKind::ArrayLen(Box::new(this))
+            };
+            let len = mk(ExprKind::Convert(Box::new(mk(len, Ty::I32))), Ty::F64);
+            (Vec::new(), Ty::F64, vec![hir::Stmt::Return(Some(len))])
+        };
+        let name = format!(
+            "{}.prototype.{}#length",
+            proto_class(recv).unwrap_or("Array"),
+            if setter { "set" } else { "get" }
+        );
+        let id = FuncId(self.funcs.len() as u32);
+        let mut all = vec![recv];
+        all.extend(params.iter().copied());
+        self.funcs.push(crate::FuncInfo {
+            name: name.clone(),
+            source: FuncSource::Abstract,
+            params: all,
+            ret: Some(ret),
+            state: crate::CheckState::Done,
+            hir: Some(hir::Function {
+                name,
+                params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+                ret,
+                locals,
+                body,
+                span,
+                captures: None,
+            }),
+            exported: false,
+            this_class: None,
+            class_scope: None,
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+        });
+        self.length_thunks.insert((recv, setter), id);
+        id
     }
 
     /// Records the prototype method `f` declared as `id`.

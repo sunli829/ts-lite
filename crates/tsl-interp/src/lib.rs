@@ -609,6 +609,7 @@ impl Machine {
             .iter()
             .enumerate()
             .all(|(i, t)| t.0 == first_class + i as u32));
+        heap.register_array_types(prog.array_types.len() as u32);
         let closure_type_ids: Box<[u32]> = closure_types
             .iter()
             .map(|t| t.map_or(0, |id| id.0))
@@ -1679,15 +1680,23 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     prim,
                     args,
                     n,
+                    ty,
                 } => {
                     let arr = heap.alloc_array(ElemLayout { size, is_ref, prim }, n as u32);
-                    for k in 0..n as usize {
-                        let v = r!(func.arg_pool[args as usize + k]);
-                        // SAFETY: `arr` was just allocated with `n` elements.
-                        unsafe { array_set(arr, k as i64, v) };
+                    // SAFETY: `arr` was just allocated with `n` elements.
+                    unsafe {
+                        tsl_runtime::set_array_type(arr, heap.array_type_id(ty));
+                        for k in 0..n as usize {
+                            let v = r!(func.arg_pool[args as usize + k]);
+                            array_set(arr, k as i64, v);
+                        }
                     }
                     set!(d, arr);
                     safepoint!();
+                }
+                ExtOp::ArrTag { a, ty } => {
+                    // SAFETY: array registers hold live arrays.
+                    unsafe { tsl_runtime::set_array_type(r!(a), heap.array_type_id(ty)) };
                 }
                 ExtOp::Call {
                     d,
@@ -1732,7 +1741,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     member,
                 } => {
                     let obj = r!(o);
-                    let Some(t) = itable(prog, obj, first_class, iface) else {
+                    let Some(t) = itable(prog, heap, obj, first_class, iface) else {
                         fail!(no_itable());
                     };
                     let (off, size, check_init, is_ref) = t.fields[member as usize];
@@ -1763,7 +1772,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     v,
                 } => {
                     let obj = r!(o);
-                    let Some(t) = itable(prog, obj, first_class, iface) else {
+                    let Some(t) = itable(prog, heap, obj, first_class, iface) else {
                         fail!(no_itable());
                     };
                     let (off, size, _, is_ref) = t.fields[member as usize];
@@ -1789,7 +1798,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     args,
                 } => {
                     let receiver = r!(func.arg_pool[args as usize]);
-                    let Some(t) = itable(prog, receiver, first_class, iface) else {
+                    let Some(t) = itable(prog, heap, receiver, first_class, iface) else {
                         fail!(no_itable());
                     };
                     let callee = t.methods[method as usize];
@@ -2687,12 +2696,20 @@ unsafe fn union_truthy(heap: &Heap, v: Raw) -> bool {
 
 /// The itable of the object's class (or built-in type: strings and arrays)
 /// for interface `iface`.
-fn itable(prog: &Program, obj: Raw, first_class: u32, iface: u16) -> Option<&tsl_bytecode::ITable> {
+fn itable<'p>(
+    prog: &'p Program,
+    heap: &Heap,
+    obj: Raw,
+    first_class: u32,
+    iface: u16,
+) -> Option<&'p tsl_bytecode::ITable> {
     // SAFETY: interface registers hold live objects.
     let tid = unsafe { type_id_of(obj) };
     let n_classes = prog.classes.len() as u32;
+    let array_type = heap.array_type_index(tid);
     let row = match tid.checked_sub(first_class) {
         Some(class) if class < n_classes => class,
+        _ if array_type.is_some() => n_classes + tsl_mir::BUILTIN_ROWS + array_type.unwrap_or(0),
         Some(_) => return None,
         None if tsl_runtime::string::is_str_type(tid) => n_classes + tsl_mir::STR_ROW,
         // SAFETY: as above.
@@ -2701,9 +2718,20 @@ fn itable(prog: &Program, obj: Raw, first_class: u32, iface: u16) -> Option<&tsl
         }
         None => return None,
     };
-    let i = *prog
-        .itable_index
-        .get((row * prog.n_ifaces + iface as u32) as usize)?;
+    let lookup = |row: u32| {
+        prog.itable_index
+            .get((row * prog.n_ifaces + iface as u32) as usize)
+            .copied()
+            .filter(|&i| i != u32::MAX)
+    };
+    // An array without a row of its own type (used as another array type
+    // the checker did not see, e.g. through `any`): the row of its element
+    // representation, if all such arrays implement the interface alike.
+    let i = lookup(row).or_else(|| {
+        array_type?;
+        // SAFETY: as above.
+        lookup(n_classes + tsl_mir::array_row(unsafe { tsl_runtime::array_prim(obj) }))
+    })?;
     prog.itables.get(i as usize)
 }
 

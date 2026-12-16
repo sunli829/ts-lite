@@ -1,23 +1,27 @@
-error[TSL2001]: expected `HasLength`, found `number[]`
- --> builtin_ifaces.ts:6:22
+error[TSL2001]: expected `HasSize`, found `number[]`
+ --> builtin_ifaces.ts:6:20
   |
-6 | const h: HasLength = [1, 2, 3];
-  |                      ^^^^^^^^^
+6 | const h: HasSize = [1, 2, 3];
+  |                    ^^^^^^^^^
   |
-  = note: property `length` of `number[]` cannot be read through an interface
-
-error[TSL2001]: expected `HasLength`, found `string`
- --> builtin_ifaces.ts:7:22
-  |
-7 | const s: HasLength = "abc";
-  |                      ^^^^^
-  |
-  = note: property `length` of `string` cannot be read through an interface
+  = note: property `size` is missing
 
 error[TSL2001]: expected `Joinable`, found `number[]`
-  --> builtin_ifaces.ts:12:21
+  --> builtin_ifaces.ts:11:21
    |
-12 | const j: Joinable = [1];
+11 | const j: Joinable = [1];
    |                     ^^^
    |
    = note: method `join` has a different signature
+
+error[TSL3002]: cannot assign to a property of `string`
+  --> builtin_ifaces.ts:14:1
+   |
+14 | s.length = 1;
+   | ^^^^^^^^
+
+error[TSL3001]: cannot assign to `length` because it is read-only
+  --> builtin_ifaces.ts:16:3
+   |
+16 | r.length = 1;
+   |   ^^^^^^

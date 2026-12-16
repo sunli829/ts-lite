@@ -471,10 +471,20 @@ pub enum Inst {
         dst: Var,
         src: Var,
     },
+    /// A new array of type `ty` (an index into [`Program::array_types`])
+    /// holding `items`.
     ArrayNew {
         dst: Var,
         elem: ElemKind,
         items: Vec<Var>,
+        ty: u32,
+    },
+    /// Gives `array`, made by the runtime or the host, its type `ty` (an
+    /// index into [`Program::array_types`]) unless it has one: arrays know
+    /// their exact type (for interface calls), as objects know their class.
+    ArrayTag {
+        array: Var,
+        ty: u32,
     },
     ArrayLen {
         dst: Var,
@@ -865,9 +875,18 @@ impl Function {
     }
 }
 
-/// Rows of the itable index after those of the classes: the built-in types
-/// whose values may be interface values (strings, and arrays by element
-/// representation; see [`builtin_row`]).
+/// An array type of the program.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ArrayType {
+    /// The type, for messages (`number[]`).
+    pub name: String,
+    pub elem: ElemKind,
+}
+
+/// Rows of the itable index after those of the classes, before one row per
+/// array type ([`Program::array_types`]): strings, and arrays without a type
+/// (made by the runtime or the host, see [`Inst::ArrayTag`]) by element
+/// representation ([`array_row`]).
 pub const BUILTIN_ROWS: u32 = 8;
 
 /// The row of strings among [`BUILTIN_ROWS`].
@@ -882,8 +901,8 @@ pub fn array_row(prim: u8) -> u32 {
 /// How objects of `class` implement interface `iface`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ITable {
-    /// A class, or `classes.len() + row` for a built-in type (see
-    /// [`BUILTIN_ROWS`]).
+    /// A class, or `classes.len() + row` for a built-in type: one of the
+    /// [`BUILTIN_ROWS`], or `BUILTIN_ROWS + i` for array type `i`.
     pub class: u32,
     pub iface: u32,
     /// Offset and representation of each interface field in the class.
@@ -939,6 +958,10 @@ pub struct Program {
     pub classes: Vec<ClassLayout>,
     pub n_ifaces: u32,
     pub itables: Vec<ITable>,
+    /// The array types of the program (each array knows its type, see
+    /// [`Inst::ArrayNew`]).
+    #[serde(default)]
+    pub array_types: Vec<ArrayType>,
     pub globals: Vec<MTy>,
     pub strings: Vec<String>,
     pub init: FuncId,

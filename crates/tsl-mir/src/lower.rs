@@ -23,6 +23,47 @@ fn mty(ty: Ty) -> Option<MTy> {
     }
 }
 
+/// Adds to `itables` the rows of arrays without a type (made by the runtime
+/// or the host and not yet given one, see [`Inst::ArrayTag`]): for each
+/// interface and element representation, the implementation of the array
+/// types of that representation when they all share it.
+fn untyped_array_rows(
+    mut itables: Vec<ITable>,
+    n_classes: u32,
+    array_types: &[crate::ArrayType],
+) -> Vec<ITable> {
+    let first = n_classes + crate::BUILTIN_ROWS;
+    let mut rows: HashMap<(u32, u32), Option<usize>> = HashMap::new();
+    for (i, t) in itables.iter().enumerate() {
+        let Some(k) = t.class.checked_sub(first) else {
+            continue;
+        };
+        let row = crate::array_row(array_types[k as usize].elem.prim_tag());
+        rows.entry((t.iface, row))
+            .and_modify(|e| {
+                if e.is_some_and(|j| itables[j].methods != t.methods) {
+                    *e = None;
+                }
+            })
+            .or_insert(Some(i));
+    }
+    let mut extra: Vec<ITable> = rows
+        .into_iter()
+        .filter_map(|((iface, row), i)| {
+            let t = &itables[i?];
+            Some(ITable {
+                class: n_classes + row,
+                iface,
+                fields: Vec::new(),
+                methods: t.methods.clone(),
+            })
+        })
+        .collect();
+    extra.sort_by_key(|t| (t.iface, t.class));
+    itables.extend(extra);
+    itables
+}
+
 fn elem_kind(ty: Ty) -> ElemKind {
     match ty.repr() {
         Ty::U8 => ElemKind::U8,
@@ -216,7 +257,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             hir::Implementor::Builtin(ty) => ITable {
                 class: classes.len() as u32
                     + match ty.elem() {
-                        Some(e) => crate::array_row(elem_kind(e).prim_tag()),
+                        Some(_) => crate::BUILTIN_ROWS + strings.array_type(ty),
                         None => crate::STR_ROW,
                     },
                 iface: t.iface.0,
@@ -225,6 +266,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             },
         })
         .collect();
+    let itables = untyped_array_rows(itables, classes.len() as u32, &strings.array_types);
     let errors = prog.errors.and_then(|e| {
         let base = &prog.classes[e.error.0 as usize];
         let offset = |name: &str| {
@@ -247,6 +289,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
         classes,
         n_ifaces: prog.ifaces.len() as u32,
         itables,
+        array_types: std::mem::take(&mut strings.array_types),
         globals: prog
             .globals
             .iter()
@@ -380,9 +423,33 @@ struct Strings {
     n_ics: u32,
     /// Property names of dynamic object literals.
     key_lists: Vec<Vec<StrId>>,
+    /// See [`Program::array_types`], by element type.
+    array_types: Vec<crate::ArrayType>,
+    array_index: HashMap<Ty, u32>,
 }
 
 impl Strings {
+    /// The index of array type `arr` in [`Program::array_types`] (a
+    /// `readonly` array has the type of the array it views).
+    fn array_type(&mut self, arr: Ty) -> u32 {
+        let elem = arr.elem().expect("array type");
+        if let Some(&i) = self.array_index.get(&elem) {
+            return i;
+        }
+        let i = self.array_types.len() as u32;
+        let name = if elem.is_union() {
+            format!("({elem})[]")
+        } else {
+            format!("{elem}[]")
+        };
+        self.array_types.push(crate::ArrayType {
+            name,
+            elem: elem_kind(elem),
+        });
+        self.array_index.insert(elem, i);
+        i
+    }
+
     fn intern(&mut self, s: &str) -> StrId {
         if let Some(&i) = self.index.get(s) {
             return StrId(i);
@@ -962,7 +1029,25 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn expr(&mut self, e: &hir::Expr) -> Option<Var> {
-        self.with_span(e.span, |this| this.expr_inner(e))
+        let v = self.with_span(e.span, |this| this.expr_inner(e))?;
+        // Arrays the runtime or the host made get their type where the
+        // program receives them.
+        if e.ty.elem().is_some()
+            && !e.ty.is_union()
+            && matches!(
+                e.kind,
+                ExprKind::Intrinsic { .. }
+                    | ExprKind::CallHost { .. }
+                    | ExprKind::CheckedCast(_)
+                    | ExprKind::DictGet { .. }
+                    | ExprKind::DictKeys(_)
+                    | ExprKind::Await { .. }
+            )
+        {
+            let ty = self.strings.array_type(e.ty);
+            self.with_span(e.span, |this| this.emit(Inst::ArrayTag { array: v, ty }));
+        }
+        Some(v)
     }
 
     fn expr_inner(&mut self, e: &hir::Expr) -> Option<Var> {
@@ -1325,7 +1410,13 @@ impl<'a> FnBuilder<'a> {
                 let items = self.operands(&refs);
                 let dst = self.new_var(MTy::Ref);
                 let elem = elem_kind(e.ty.elem().expect("array type"));
-                self.emit(Inst::ArrayNew { dst, elem, items });
+                let ty = self.strings.array_type(e.ty);
+                self.emit(Inst::ArrayNew {
+                    dst,
+                    elem,
+                    items,
+                    ty,
+                });
                 Some(dst)
             }
             ExprKind::ArrayLen(a) => {

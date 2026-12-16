@@ -975,6 +975,7 @@ mod tests {
             classes,
             n_ifaces: 0,
             itables: Vec::new(),
+            array_types: Vec::new(),
             globals: Vec::new(),
             strings: Vec::new(),
             init: FuncId(0),

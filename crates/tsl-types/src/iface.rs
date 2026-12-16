@@ -692,12 +692,10 @@ impl Checker<'_> {
             return Some(Some(format!("generic method `{name}` is missing")));
         }
         for (name, params, ret) in &members.methods {
-            if let Some(prop) = name.strip_prefix("get#").or(name.strip_prefix("set#")) {
-                return Some(Some(format!(
-                    "property `{prop}` of `{from}` cannot be read through an interface"
-                )));
-            }
             let Some(f) = self.proto_method_for(from, name) else {
+                if let Some(prop) = name.strip_prefix("get#").or(name.strip_prefix("set#")) {
+                    return Some(Some(format!("property `{prop}` is missing")));
+                }
                 return Some(Some(format!("method `{name}` is missing")));
             };
             if self.funcs[f.0 as usize].ret.is_none() {
@@ -725,6 +723,39 @@ impl Checker<'_> {
         }
     }
 
+    /// Records that arrays of type `from` are used as arrays of type `to`
+    /// (and so their elements, when arrays, likewise).
+    pub(crate) fn note_array_upcast(&mut self, from: Ty, to: Ty) {
+        let (Some(fe), Some(te)) = (from.elem(), to.elem()) else {
+            return;
+        };
+        if fe == te || self.array_upcasts.contains(&(from, to)) {
+            return;
+        }
+        self.array_upcasts.push((from, to));
+        self.note_array_upcast(fe, te);
+    }
+
+    /// The array types whose values may be used as arrays of type `ty`
+    /// (see `note_array_upcast`), `ty` first.
+    fn array_subtypes(&self, ty: Ty) -> Vec<Ty> {
+        let mut out = vec![ty];
+        let mut i = 0;
+        while i < out.len() {
+            let elem = out[i].elem();
+            for &(from, to) in &self.array_upcasts {
+                if elem.is_some()
+                    && to.elem() == elem
+                    && !out.iter().any(|t| t.elem() == from.elem())
+                {
+                    out.push(from);
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
     /// The interfaces values of built-in types may be values of, with the
     /// type and where it became one: those they were converted to, and
     /// those such an interface converts to.
@@ -744,46 +775,18 @@ impl Checker<'_> {
     /// Instantiates the prototype methods that implement the interfaces
     /// used dynamically for the built-in types converted to interfaces;
     /// returns whether any new function was created (to be checked).
-    /// Reports built-in types of the same representation implementing an
-    /// interface differently (the runtime could not tell them apart).
     pub(crate) fn instantiate_builtin_impls(&mut self) -> bool {
         let before = self.funcs.len();
         for ty in self.used_ifaces.clone() {
             let Some(members) = self.members_of(ty) else {
                 continue;
             };
-            let mut rows: HashMap<u8, (Ty, Vec<hir::FuncId>)> = HashMap::new();
-            for (from, span) in self.builtin_uses(ty) {
+            for (from, _) in self.builtin_uses(ty) {
                 if self.builtin_mismatch(from, &members) != Some(None) {
                     continue;
                 }
-                let methods: Vec<hir::FuncId> = members
-                    .methods
-                    .iter()
-                    .map(|(n, _, _)| self.proto_method_for(from, n).expect("matched method"))
-                    .collect();
-                match rows.get(&crate::proto::builtin_row_key(from)) {
-                    Some((_, m)) if *m == methods => {}
-                    Some(&(other, _)) => {
-                        if self.builtin_conflicts.insert((ty, from)) {
-                            self.diags.push(
-                                Diagnostic::error(
-                                    codes::NOT_IMPLEMENTED,
-                                    format!(
-                                        "`{other}` and `{from}` cannot both be used as `{ty}`"
-                                    ),
-                                )
-                                .with_span(span)
-                                .with_note(
-                                    "values of both types are stored alike, so a call through the interface \
-                                     could not tell which implementation to run",
-                                ),
-                            );
-                        }
-                    }
-                    None => {
-                        rows.insert(crate::proto::builtin_row_key(from), (from, methods));
-                    }
+                for (n, _, _) in &members.methods {
+                    self.proto_method_for(from, n).expect("matched method");
                 }
             }
         }
@@ -1915,9 +1918,9 @@ impl Checker<'_> {
                     methods: method_funcs,
                 });
             }
-            // Built-in values: one itable per representation (the runtime
-            // tells strings and arrays by element representation apart).
-            let mut rows: HashMap<u8, (Ty, Vec<hir::FuncId>)> = HashMap::new();
+            // Built-in values: one itable per type (readonly arrays share
+            // the itable of their mutable type, see `tsl_mir::ArrayType`).
+            let mut seen: Vec<Option<Ty>> = Vec::new();
             for (from, _) in self.builtin_uses(*ty) {
                 if self.builtin_mismatch(from, &members) != Some(None) {
                     continue;
@@ -1927,19 +1930,18 @@ impl Checker<'_> {
                     .iter()
                     .map(|(n, _, _)| self.proto_method_for(from, n).expect("matched method"))
                     .collect();
-                match rows.get(&crate::proto::builtin_row_key(from)) {
-                    // (A different implementation was reported by
-                    // `instantiate_builtin_impls`.)
-                    Some(_) => {}
-                    None => {
-                        rows.insert(crate::proto::builtin_row_key(from), (from, methods.clone()));
-                        itables.push(hir::ITable {
-                            class: hir::Implementor::Builtin(from),
-                            iface: hir::IfaceId(k as u32),
-                            fields: Vec::new(),
-                            methods,
-                        });
+                // Arrays used as arrays of `from` run its implementation.
+                for t in self.array_subtypes(from) {
+                    if seen.contains(&t.elem()) {
+                        continue;
                     }
+                    seen.push(t.elem());
+                    itables.push(hir::ITable {
+                        class: hir::Implementor::Builtin(t),
+                        iface: hir::IfaceId(k as u32),
+                        fields: Vec::new(),
+                        methods: methods.clone(),
+                    });
                 }
             }
         }

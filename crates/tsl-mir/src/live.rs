@@ -111,6 +111,7 @@ impl Inst {
             | BoxSet { .. }
             | CaptureSet { .. }
             | CheckNonNull { .. }
+            | ArrayTag { .. }
             | DictSet { .. } => None,
         }
     }
@@ -174,6 +175,7 @@ impl Inst {
             | BoxSet { .. }
             | CaptureSet { .. }
             | CheckNonNull { .. }
+            | ArrayTag { .. }
             | DictSet { .. } => None,
         }
     }
@@ -198,6 +200,7 @@ impl Inst {
             | TypeTest { src, .. }
             | TypeOf { src, .. }
             | CheckNonNull { src }
+            | ArrayTag { array: src, .. }
             | CheckedCast { src, .. } => f(*src),
             Binary { lhs, rhs, .. } | Compare { lhs, rhs, .. } | ValueEq { lhs, rhs, .. } => {
                 f(*lhs);
@@ -300,6 +303,7 @@ impl Inst {
             | TypeTest { src, .. }
             | TypeOf { src, .. }
             | CheckNonNull { src }
+            | ArrayTag { array: src, .. }
             | CheckedCast { src, .. } => f(src),
             Binary { lhs, rhs, .. } | Compare { lhs, rhs, .. } | ValueEq { lhs, rhs, .. } => {
                 f(lhs);

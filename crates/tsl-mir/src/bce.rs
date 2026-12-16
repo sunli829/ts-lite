@@ -734,6 +734,7 @@ fn version_counted_loops(f: &mut Function) {
                 | Inst::Compare { .. }
                 | Inst::Convert { .. }
                 | Inst::ArrayLen { .. }
+                | Inst::ArrayTag { .. }
                 | Inst::ArrayGet { .. }
                 | Inst::ArraySet { checked: false, .. }
                 | Inst::FieldGet { .. }

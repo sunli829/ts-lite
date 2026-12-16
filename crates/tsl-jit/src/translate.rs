@@ -1641,14 +1641,25 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let r = c.b.ins().fcvt_to_sint(types::I32, x);
             c.set(*dst, r);
         }
-        Inst::ArrayNew { dst, elem, items } => {
+        Inst::ArrayNew {
+            dst,
+            elem,
+            items,
+            ty,
+        } => {
             let addr = c.raw_array(items);
             let size = c.i32c(elem.size() as i64);
             let is_ref = c.i32c(elem.is_ref() as i64);
             let prim = c.i32c(elem.prim_tag() as i64);
             let n = c.i32c(items.len() as i64);
-            let a = c.rt1(Helper::ArrayNew, &[ctx, size, is_ref, prim, addr, n]);
+            let ty = c.i32c(*ty as i64);
+            let a = c.rt1(Helper::ArrayNew, &[ctx, size, is_ref, prim, addr, n, ty]);
             c.set(*dst, a);
+        }
+        Inst::ArrayTag { array, ty } => {
+            let a = c.get(*array);
+            let ty = c.i32c(*ty as i64);
+            c.rt(Helper::ArrayTag, &[ctx, a, ty]);
         }
         Inst::ArrayLen { dst, array } => {
             let a = c.get(*array);
@@ -2762,6 +2773,7 @@ fn is_no_fail_inst(f: &mir::Function, inst: &Inst) -> bool {
         | Inst::StrLen { .. }
         | Inst::StrCodeUnit { .. }
         | Inst::ArrayLen { .. }
+        | Inst::ArrayTag { .. }
         | Inst::ArrayGet { checked: false, .. }
         | Inst::ArraySet { checked: false, .. }
         | Inst::FieldSet { .. }
@@ -2905,6 +2917,7 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
         | Inst::StrLen { .. }
         | Inst::StrCodeUnit { .. }
         | Inst::ArrayLen { .. }
+        | Inst::ArrayTag { .. }
         | Inst::ArrayGet { .. }
         | Inst::ArraySet { checked: false, .. }
         | Inst::FieldGet { .. }

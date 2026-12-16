@@ -249,6 +249,7 @@ unsafe extern "C" fn array_new(
     prim: u32,
     items: *const u64,
     n: u32,
+    ty: u32,
 ) -> u64 {
     unsafe {
         let layout = ElemLayout {
@@ -256,7 +257,9 @@ unsafe extern "C" fn array_new(
             is_ref: is_ref != 0,
             prim: prim as u8,
         };
-        let arr = env(ctx).heap.alloc_array(layout, n);
+        let heap = &mut env(ctx).heap;
+        let arr = heap.alloc_array(layout, n);
+        tsl_runtime::set_array_type(arr, heap.array_type_id(ty));
         for (k, &v) in std::slice::from_raw_parts(items, n as usize)
             .iter()
             .enumerate()
@@ -264,6 +267,13 @@ unsafe extern "C" fn array_new(
             array_set(arr, k as i64, v);
         }
         safepoint(ctx, arr)
+    }
+}
+
+unsafe extern "C" fn array_tag(ctx: *mut VmCtx, arr: u64, ty: u32) {
+    unsafe {
+        let heap = &env(ctx).heap;
+        tsl_runtime::set_array_type(arr, heap.array_type_id(ty));
     }
 }
 
@@ -342,7 +352,7 @@ unsafe extern "C" fn instance_of_h(ctx: *mut VmCtx, obj: u64, class: u32) -> u32
 unsafe extern "C" fn iface_get(ctx: *mut VmCtx, obj: u64, iface: u32, member: u32) -> u64 {
     unsafe {
         let e = env(ctx);
-        let Some(t) = itable(e.prog, obj, e.first_class, iface as u16) else {
+        let Some(t) = itable(e.prog, e.heap, obj, e.first_class, iface as u16) else {
             raise(ctx, no_itable());
             return 0;
         };
@@ -366,7 +376,7 @@ unsafe extern "C" fn iface_get(ctx: *mut VmCtx, obj: u64, iface: u32, member: u3
 unsafe extern "C" fn iface_set(ctx: *mut VmCtx, obj: u64, iface: u32, member: u32, v: u64) {
     unsafe {
         let e = env(ctx);
-        let Some(t) = itable(e.prog, obj, e.first_class, iface as u16) else {
+        let Some(t) = itable(e.prog, e.heap, obj, e.first_class, iface as u16) else {
             raise(ctx, no_itable());
             return;
         };
@@ -643,7 +653,7 @@ unsafe extern "C" fn call_iface(
     unsafe {
         let e = env(ctx);
         let args = std::slice::from_raw_parts(args, n as usize);
-        let Some(t) = itable(e.prog, args[0], e.first_class, iface as u16) else {
+        let Some(t) = itable(e.prog, e.heap, args[0], e.first_class, iface as u16) else {
             raise(ctx, no_itable());
             return 0;
         };
@@ -1198,6 +1208,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::StrIndex => str_index as *const u8,
                 Helper::IndexFail => index_fail as *const u8,
                 Helper::ArrayNew => array_new as *const u8,
+                Helper::ArrayTag => array_tag as *const u8,
                 Helper::ArrayIndexFail => array_index_fail as *const u8,
                 Helper::ArraySetSlow => array_set_slow as *const u8,
                 Helper::ArrayPush => array_push as *const u8,

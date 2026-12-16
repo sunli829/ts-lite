@@ -22,11 +22,11 @@ error[TSL2001]: `sort` would change `readonly number[]`, which is only read
   |
   = help: copy it into an array first: `[...a].sort(...)`
 
-error[TSL3002]: cannot assign to a property of `readonly number[]`
- --> readonly_arrays.ts:7:1
+error[TSL3001]: cannot assign to `length` because it is read-only
+ --> readonly_arrays.ts:7:4
   |
 7 | ro.length = 0;
-  | ^^^^^^^^^
+  |    ^^^^^^
 
 error[TSL2001]: expected `number[]`, found `readonly number[]`
  --> readonly_arrays.ts:8:21

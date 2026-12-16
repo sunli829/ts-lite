@@ -22,7 +22,7 @@
 
 use tsl_gc::{ObjHeader, HEADER_SIZE};
 
-use crate::{Heap, Raw};
+use crate::{ErrorKind, Heap, Raw, RuntimeError};
 
 pub(crate) const ARRAY_SIZE: usize = 32;
 
@@ -85,8 +85,26 @@ fn obj(arr: Raw) -> *mut ArrayObj {
     arr as *mut ArrayObj
 }
 
-/// The GC type id of arrays.
+/// The GC type id of arrays without a type of their own (made by the
+/// runtime or the host; see [`crate::Heap::register_array_types`]).
 pub const ARRAY_TY: u32 = 1;
+
+/// Gives array `arr` type id `tid` (one of
+/// [`crate::Heap::register_array_types`]) unless it has one.
+///
+/// # Safety
+///
+/// `arr` must be a live array.
+pub unsafe fn set_array_type(arr: Raw, tid: u32) {
+    // SAFETY: guaranteed by the caller; all array type ids are traced
+    // alike.
+    unsafe {
+        let a = &mut *obj(arr);
+        if a.header.type_id == ARRAY_TY {
+            a.header.type_id = tid;
+        }
+    }
+}
 
 /// Length of an array.
 ///
@@ -274,6 +292,24 @@ pub unsafe fn array_pop(arr: Raw) -> Option<Raw> {
     }
 }
 
+/// Shortens the array to `len` elements (`len` at most its length).
+///
+/// # Safety
+///
+/// `arr` must be a live array of a [`Heap`] and `len <= array_len(arr)`.
+pub unsafe fn array_truncate(arr: Raw, len: u32) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let old = array_len(arr);
+        let elem_size = (*obj(arr)).elem_size;
+        for i in len..old {
+            // Unused slots stay zero (see `array_pop`).
+            write(slot(arr, i), elem_size, 0);
+        }
+        (*obj(arr)).header.aux = len;
+    }
+}
+
 /// Reads one element at `p`.
 ///
 /// # Safety
@@ -414,6 +450,48 @@ impl Heap {
             self.gc
                 .alloc_leaf_uninit(self.leaf_buffer_ty, bytes, cap)
                 .as_ptr() as Raw
+        }
+    }
+
+    /// Assigns `len` to the `length` of `target` (an interface value: an
+    /// array or a string). An array is shortened; it has no holes, so a
+    /// greater length is a `RangeError`, as is one that is not a valid
+    /// array length. A string's length is read-only (`TypeError`, as in
+    /// strict mode).
+    ///
+    /// # Safety
+    ///
+    /// `target` must be a live array or string of this heap.
+    pub unsafe fn set_length(&mut self, target: Raw, len: f64) -> Result<(), RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            if self.kind_of(target) == crate::ValueKind::Str {
+                return Err(RuntimeError::new(
+                    ErrorKind::TypeError,
+                    format!(
+                        "Cannot assign to read only property 'length' of string '{}'",
+                        crate::str_ref(target)
+                    ),
+                ));
+            }
+            if !(len >= 0.0 && len <= u32::MAX as f64 && len.fract() == 0.0) {
+                return Err(RuntimeError::new(
+                    ErrorKind::RangeError,
+                    "Invalid array length",
+                ));
+            }
+            let len = len as u32;
+            if len > array_len(target) {
+                return Err(RuntimeError::new(
+                    ErrorKind::RangeError,
+                    format!(
+                        "Cannot grow an array of length {} to {len} (arrays have no holes)",
+                        array_len(target)
+                    ),
+                ));
+            }
+            array_truncate(target, len);
+            Ok(())
         }
     }
 
