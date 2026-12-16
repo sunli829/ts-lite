@@ -20,7 +20,7 @@
 /** Array storage. */
 declare module "native:array" {
   /** Makes room for `capacity` elements in `array` without changing it. */
-  export function reserve<T>(array: T[], capacity: number): void;
+  export function reserve<T>(array: readonly T[], capacity: number): void;
 }
 
 import { reserve as __arrayReserve } from "native:array";
@@ -45,8 +45,8 @@ function __arrayStringLess<T>(x: T, y: T): number {
 
 /** Calls `callbackfn` for each element. */
 Array.prototype.forEach = function <T>(
-  this: T[],
-  callbackfn: (value: T, index: number, array: T[]) => void,
+  this: readonly T[],
+  callbackfn: (value: T, index: number, array: readonly T[]) => void,
 ): void {
   for (let i: i32 = 0; i < this.length; i++) {
     callbackfn(this[i], i, this);
@@ -54,21 +54,21 @@ Array.prototype.forEach = function <T>(
 };
 
 /** A generator of the elements, in order. */
-Array.prototype.values = function* <T>(this: T[]): Generator<T> {
+Array.prototype.values = function* <T>(this: readonly T[]): Generator<T> {
   for (let i: i32 = 0; i < this.length; i++) {
     yield this[i];
   }
 };
 
 /** A generator of the indices, in order. */
-Array.prototype.keys = function* <T>(this: T[]): Generator<number> {
+Array.prototype.keys = function* <T>(this: readonly T[]): Generator<number> {
   for (let i: i32 = 0; i < this.length; i++) {
     yield i;
   }
 };
 
 /** A generator of `[index, element]` pairs, in order. */
-Array.prototype.entries = function* <T>(this: T[]): Generator<[number, T]> {
+Array.prototype.entries = function* <T>(this: readonly T[]): Generator<[number, T]> {
   for (let i: i32 = 0; i < this.length; i++) {
     yield [i, this[i]];
   }
@@ -76,8 +76,8 @@ Array.prototype.entries = function* <T>(this: T[]): Generator<[number, T]> {
 
 /** The results of `callbackfn` for each element. */
 Array.prototype.map = function <T, U>(
-  this: T[],
-  callbackfn: (value: T, index: number, array: T[]) => U,
+  this: readonly T[],
+  callbackfn: (value: T, index: number, array: readonly T[]) => U,
 ): U[] {
   const out: U[] = [];
   for (let i: i32 = 0; i < this.length; i++) {
@@ -88,8 +88,8 @@ Array.prototype.map = function <T, U>(
 
 /** The elements for which `predicate` is true. */
 Array.prototype.filter = function <T>(
-  this: T[],
-  predicate: (value: T, index: number, array: T[]) => boolean,
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): T[] {
   const out: T[] = [];
   for (let i: i32 = 0; i < this.length; i++) {
@@ -106,17 +106,17 @@ Array.prototype.filter = function <T>(
  * there is none).
  */
 function __arrayReduce<T>(
-  this: T[],
-  callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T,
+  this: readonly T[],
+  callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T,
 ): T;
 function __arrayReduce<T, U>(
-  this: T[],
-  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
+  this: readonly T[],
+  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: readonly T[]) => U,
   initialValue: U,
 ): U;
 function __arrayReduce<T, U = T>(
-  this: T[],
-  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
+  this: readonly T[],
+  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: readonly T[]) => U,
   ...initialValue: U[]
 ): U {
   for (const init of initialValue) {
@@ -141,17 +141,17 @@ Array.prototype.reduce = __arrayReduce;
 
 /** As `reduce`, from the last element to the first. */
 function __arrayReduceRight<T>(
-  this: T[],
-  callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: T[]) => T,
+  this: readonly T[],
+  callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T,
 ): T;
 function __arrayReduceRight<T, U>(
-  this: T[],
-  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
+  this: readonly T[],
+  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: readonly T[]) => U,
   initialValue: U,
 ): U;
 function __arrayReduceRight<T, U = T>(
-  this: T[],
-  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: T[]) => U,
+  this: readonly T[],
+  callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: readonly T[]) => U,
   ...initialValue: U[]
 ): U {
   for (const init of initialValue) {
@@ -175,8 +175,8 @@ Array.prototype.reduceRight = __arrayReduceRight;
 
 /** The first element for which `predicate` is true. */
 Array.prototype.find = function <T>(
-  this: T[],
-  predicate: (value: T, index: number, array: T[]) => boolean,
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): T | undefined {
   for (let i: i32 = 0; i < this.length; i++) {
     if (predicate(this[i], i, this)) {
@@ -188,8 +188,8 @@ Array.prototype.find = function <T>(
 
 /** The index of the first element for which `predicate` is true (`-1`: none). */
 Array.prototype.findIndex = function <T>(
-  this: T[],
-  predicate: (value: T, index: number, array: T[]) => boolean,
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): number {
   for (let i: i32 = 0; i < this.length; i++) {
     if (predicate(this[i], i, this)) {
@@ -201,8 +201,8 @@ Array.prototype.findIndex = function <T>(
 
 /** The last element for which `predicate` is true. */
 Array.prototype.findLast = function <T>(
-  this: T[],
-  predicate: (value: T, index: number, array: T[]) => boolean,
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): T | undefined {
   for (let i: i32 = this.length - 1; i >= 0; i--) {
     if (predicate(this[i], i, this)) {
@@ -214,8 +214,8 @@ Array.prototype.findLast = function <T>(
 
 /** The index of the last element for which `predicate` is true (`-1`: none). */
 Array.prototype.findLastIndex = function <T>(
-  this: T[],
-  predicate: (value: T, index: number, array: T[]) => boolean,
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): number {
   for (let i: i32 = this.length - 1; i >= 0; i--) {
     if (predicate(this[i], i, this)) {
@@ -227,8 +227,8 @@ Array.prototype.findLastIndex = function <T>(
 
 /** Whether `predicate` is true for some element. */
 Array.prototype.some = function <T>(
-  this: T[],
-  predicate: (value: T, index: number, array: T[]) => boolean,
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): boolean {
   for (let i: i32 = 0; i < this.length; i++) {
     if (predicate(this[i], i, this)) {
@@ -240,8 +240,8 @@ Array.prototype.some = function <T>(
 
 /** Whether `predicate` is true for every element. */
 Array.prototype.every = function <T>(
-  this: T[],
-  predicate: (value: T, index: number, array: T[]) => boolean,
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => boolean,
 ): boolean {
   for (let i: i32 = 0; i < this.length; i++) {
     if (!predicate(this[i], i, this)) {
@@ -252,7 +252,7 @@ Array.prototype.every = function <T>(
 };
 
 /** The first index of `searchElement` from `fromIndex` (`-1`: none). */
-Array.prototype.indexOf = function <T>(this: T[], searchElement: T, fromIndex: number = 0): number {
+Array.prototype.indexOf = function <T>(this: readonly T[], searchElement: T, fromIndex: number = 0): number {
   for (let i: i32 = __arrayIndex(fromIndex, this.length); i < this.length; i++) {
     if (this[i] === searchElement) {
       return i;
@@ -263,7 +263,7 @@ Array.prototype.indexOf = function <T>(this: T[], searchElement: T, fromIndex: n
 
 /** The last index of `searchElement` at or before `fromIndex` (`-1`: none). */
 Array.prototype.lastIndexOf = function <T>(
-  this: T[],
+  this: readonly T[],
   searchElement: T,
   fromIndex: number = Infinity,
 ): number {
@@ -279,7 +279,7 @@ Array.prototype.lastIndexOf = function <T>(
 
 /** Whether `searchElement` occurs from `fromIndex` on (`NaN` is found). */
 Array.prototype.includes = function <T>(
-  this: T[],
+  this: readonly T[],
   searchElement: T,
   fromIndex: number = 0,
 ): boolean {
@@ -293,7 +293,7 @@ Array.prototype.includes = function <T>(
 };
 
 /** The elements' strings joined by `separator`. */
-Array.prototype.join = function <T>(this: T[], separator: string = ","): string {
+Array.prototype.join = function <T>(this: readonly T[], separator: string = ","): string {
   let out = "";
   for (let i: i32 = 0; i < this.length; i++) {
     if (i > 0) {
@@ -305,7 +305,7 @@ Array.prototype.join = function <T>(this: T[], separator: string = ","): string 
 };
 
 /** The elements' strings joined by commas. */
-Array.prototype.toString = function <T>(this: T[]): string {
+Array.prototype.toString = function <T>(this: readonly T[]): string {
   return this.join(",");
 };
 
@@ -315,7 +315,7 @@ Array.prototype.toString = function <T>(this: T[]): string {
  * parameter is a tuple, expanded per position).
  */
 Array.prototype.concat = function <T, U extends readonly unknown[] | []>(
-  this: T[],
+  this: readonly T[],
   ...items: U
 ): T[] {
   const out = this.slice();
@@ -336,7 +336,7 @@ function __concatAdd<T, V>(out: T[], v: V): i32 {
 }
 
 /** The elements from `start` to before `end` (negative: from the end). */
-Array.prototype.slice = function <T>(this: T[], start: number = 0, end: number = Infinity): T[] {
+Array.prototype.slice = function <T>(this: readonly T[], start: number = 0, end: number = Infinity): T[] {
   const from = __arrayIndex(start, this.length);
   const to = __arrayIndex(end, this.length);
   const out: T[] = [];
@@ -504,7 +504,7 @@ Array.prototype.fill = function <T>(
 };
 
 /** The element at `index` (negative: from the end). */
-Array.prototype.at = function <T>(this: T[], index: number): T | undefined {
+Array.prototype.at = function <T>(this: readonly T[], index: number): T | undefined {
   const i = index < 0 ? Math.trunc(index) + this.length : Math.trunc(index);
   if (i !== i || i < 0 || i >= this.length) {
     return index !== index && this.length > 0 ? this[0] : undefined;
@@ -513,7 +513,7 @@ Array.prototype.at = function <T>(this: T[], index: number): T | undefined {
 };
 
 /** The elements of the element arrays (one level). */
-Array.prototype.flat = function <T>(this: T[][]): T[] {
+Array.prototype.flat = function <T>(this: readonly (readonly T[])[]): T[] {
   const out: T[] = [];
   for (const xs of this) {
     for (const x of xs) {
@@ -525,8 +525,8 @@ Array.prototype.flat = function <T>(this: T[][]): T[] {
 
 /** The elements of the arrays `callbackfn` gives for each element. */
 Array.prototype.flatMap = function <T, U>(
-  this: T[],
-  callbackfn: (value: T, index: number, array: T[]) => U[],
+  this: readonly T[],
+  callbackfn: (value: T, index: number, array: readonly T[]) => U[],
 ): U[] {
   const out: U[] = [];
   for (let i: i32 = 0; i < this.length; i++) {

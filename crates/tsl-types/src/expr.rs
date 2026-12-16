@@ -407,6 +407,15 @@ impl Checker<'_> {
                 "a tuple is a fixed-length struct, not an array; copy it into one with `[...t]`",
             );
         }
+        if let (Some(fe), Some(te)) = (e.ty.elem(), target.elem()) {
+            if e.ty.is_readonly_array() && !target.is_readonly_array() {
+                d = d.with_help("a `readonly` array cannot be changed; copy it with `[...a]`");
+            } else if fe != te && self.same_repr_subtype(fe, te) {
+                d = d.with_help(format!(
+                    "an array of `{te}` could be given other `{te}` values; take a `readonly {te}[]` if it is only read"
+                ));
+            }
+        }
         self.diags.push(d);
         error_expr(e.span)
     }
@@ -3080,6 +3089,17 @@ impl Checker<'_> {
             let idx = self.check_index(ctx, index);
             return match obj.ty {
                 Ty::Error => None,
+                t if t.is_readonly_array() => {
+                    self.diags.push(
+                        Diagnostic::error(
+                            codes::INVALID_TARGET,
+                            format!("the elements of `{t}` are only read"),
+                        )
+                        .with_span(target.span)
+                        .with_help("copy it into an array first: `const b = [...a];`"),
+                    );
+                    None
+                }
                 t if t.elem().is_some() => Some((
                     Place::Elem {
                         array: Box::new(obj),
@@ -3811,8 +3831,10 @@ impl Checker<'_> {
         }
         let obj = self.check_expr(ctx, object, None);
         Some(match obj.ty.elem() {
-            Some(elem) => Ok(mk(ExprKind::ArrayPop(Box::new(obj)), elem, e.span)),
-            None => Err(self.method_call_on(ctx, obj, property, &[], &[], e.span)),
+            Some(elem) if !obj.ty.is_readonly_array() => {
+                Ok(mk(ExprKind::ArrayPop(Box::new(obj)), elem, e.span))
+            }
+            _ => Err(self.method_call_on(ctx, obj, property, &[], &[], e.span)),
         })
     }
 
@@ -3992,6 +4014,21 @@ impl Checker<'_> {
         if obj.ty.is_structural() {
             if let Some(e) = self.iface_call(ctx, obj, method, type_args, args, span) {
                 return e;
+            }
+            return error_expr(span);
+        }
+        if obj.ty.is_readonly_array() && is_array_mutator(&method.name) {
+            let (name, ty) = (&method.name, obj.ty);
+            self.diags.push(
+                Diagnostic::error(
+                    codes::TYPE_MISMATCH,
+                    format!("`{name}` would change `{ty}`, which is only read"),
+                )
+                .with_span(method.span)
+                .with_help(format!("copy it into an array first: `[...a].{name}(...)`")),
+            );
+            for a in args {
+                self.check_expr(ctx, a, None);
             }
             return error_expr(span);
         }
@@ -4655,10 +4692,37 @@ impl Checker<'_> {
         if Self::match_array_upcast(from, to) {
             return true;
         }
+        // An array as a `readonly` array of the same elements, or of
+        // supertypes with the same representation (only reading makes
+        // this covariance sound).
+        if let hir::TyKind::ReadonlyArray(te) = to.kind() {
+            if let Some(fe) = from.elem() {
+                return from != to && self.same_repr_subtype(fe, te);
+            }
+        }
         match (self.class_index(from), self.class_index(to)) {
             (Some(a), Some(b)) => a != b && self.is_subclass(a, b),
             _ => false,
         }
+    }
+
+    /// Whether every value of `from` is a value of `to` with the same
+    /// representation: the same type, a literal of it, or references to
+    /// subtypes of references (unions of references included).
+    pub(crate) fn same_repr_subtype(&self, from: Ty, to: Ty) -> bool {
+        if from == to || from.lit_within(to) {
+            return true;
+        }
+        let to_members = to.members();
+        if !to_members.iter().all(|t| t.is_reference()) {
+            return false;
+        }
+        from.members().iter().all(|&m| {
+            m.is_reference()
+                && to_members
+                    .iter()
+                    .any(|&t| t == m || m.lit_within(t) || self.upcasts_to(m, t))
+        })
     }
 
     fn class_by_name(&mut self, name: &ast::Ident) -> Option<usize> {
@@ -5567,4 +5631,20 @@ fn same_value(original: &hir::Expr, converted: &hir::Expr) -> bool {
     }
     let (a, b) = (strip(original), strip(converted));
     std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind) && a.span == b.span
+}
+
+/// Whether array method `name` changes the array.
+pub(crate) fn is_array_mutator(name: &str) -> bool {
+    matches!(
+        name,
+        "push"
+            | "pop"
+            | "shift"
+            | "unshift"
+            | "splice"
+            | "sort"
+            | "reverse"
+            | "fill"
+            | "copyWithin"
+    )
 }

@@ -12,7 +12,7 @@ error[TSL2010]: type `number[]` has no method `nope`
   |
   = note: only the language built-ins are available; the standard library is planned for the next stage
 
-error[TSL2001]: expected `(number, number, number[]) => boolean`, found `(number, number, number[]) => {error}`
+error[TSL2001]: expected `(number, number, readonly number[]) => boolean`, found `(number, number, readonly number[]) => {error}`
  --> arrays_std.ts:4:21
   |
 4 | const c = xs.filter((x) => x);

@@ -344,6 +344,8 @@ pub enum TypeExpr {
     Named(Ident),
     /// `T[]`
     Array(Box<TypeExpr>, Span),
+    /// `readonly T[]` (the element type)
+    ReadonlyArray(Box<TypeExpr>, Span),
     /// `Name<A, B>`
     Generic {
         name: Ident,
@@ -477,6 +479,7 @@ impl TypeExpr {
             | TypeExpr::Infer { span, .. } => *span,
             TypeExpr::Predicate(p) => p.span,
             TypeExpr::Array(_, span)
+            | TypeExpr::ReadonlyArray(_, span)
             | TypeExpr::Generic { span, .. }
             | TypeExpr::Object(_, span)
             | TypeExpr::Func { span, .. }

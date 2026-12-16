@@ -785,7 +785,7 @@ impl Checker<'_> {
                     *b = Ty::union([*b, ty]);
                 }
             }
-            ast::TypeExpr::Array(e, _) => {
+            ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => {
                 if let Some(el) = ty.elem() {
                     self.unify_te(e, el, vars, bindings);
                 }
@@ -1308,7 +1308,7 @@ impl Checker<'_> {
 fn arg_type_expr(params: &[ast::Param], i: usize) -> Option<&ast::TypeExpr> {
     match params.last() {
         Some(last) if last.rest && i + 1 >= params.len() => match last.ty.as_ref()? {
-            ast::TypeExpr::Array(e, _) => Some(e),
+            ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => Some(e),
             ast::TypeExpr::Generic { name, args, .. }
                 if name.name == "Array" && args.len() == 1 =>
             {
@@ -1328,7 +1328,9 @@ fn mentions_unbound(
 ) -> bool {
     match te {
         ast::TypeExpr::Named(id) => vars.contains(&id.name) && !bindings.contains_key(&id.name),
-        ast::TypeExpr::Array(e, _) => mentions_unbound(e, vars, bindings),
+        ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => {
+            mentions_unbound(e, vars, bindings)
+        }
         ast::TypeExpr::Generic { args, .. } | ast::TypeExpr::Union(args, _) => {
             args.iter().any(|a| mentions_unbound(a, vars, bindings))
         }

@@ -35,6 +35,9 @@ pub enum TyKind {
     Error,
     /// `T[]`
     Array(Ty),
+    /// `readonly T[]`: an array that is only read (the same values as
+    /// `T[]`, which is assignable to it); covariant in references.
+    ReadonlyArray(Ty),
     /// The result of a regular expression match (C6b): an array of
     /// `string | undefined` (groups that did not participate are
     /// `undefined`) with `index`, `input` and `groups` kept in the array's
@@ -201,6 +204,16 @@ impl Ty {
 
     pub fn array(elem: Ty) -> Ty {
         Ty::intern(TyKind::Array(elem))
+    }
+
+    /// `readonly elem[]`.
+    pub fn readonly_array(elem: Ty) -> Ty {
+        Ty::intern(TyKind::ReadonlyArray(elem))
+    }
+
+    /// Whether this is a `readonly T[]`.
+    pub fn is_readonly_array(self) -> bool {
+        matches!(self.kind(), TyKind::ReadonlyArray(_))
     }
 
     /// `RegExpExecArray` (`exec`) or `RegExpMatchArray`.
@@ -487,7 +500,7 @@ impl Ty {
     /// The element type of an array type.
     pub fn elem(self) -> Option<Ty> {
         match self.kind() {
-            TyKind::Array(e) => Some(e),
+            TyKind::Array(e) | TyKind::ReadonlyArray(e) => Some(e),
             TyKind::MatchArray(_) => Some(Ty::union([Ty::Str, Ty::Undefined])),
             TyKind::MatchIndices(e) => Some(e),
             _ => None,
@@ -515,6 +528,7 @@ impl Ty {
             || matches!(
                 self.kind(),
                 TyKind::Array(_)
+                    | TyKind::ReadonlyArray(_)
                     | TyKind::MatchArray(_)
                     | TyKind::MatchIndices(_)
                     | TyKind::Dict(_)
@@ -575,6 +589,10 @@ impl fmt::Display for Ty {
             TyKind::Array(e) => match e.kind() {
                 TyKind::Union(_) | TyKind::Func(..) => write!(f, "({e})[]"),
                 _ => write!(f, "{e}[]"),
+            },
+            TyKind::ReadonlyArray(e) => match e.kind() {
+                TyKind::Union(_) | TyKind::Func(..) => write!(f, "readonly ({e})[]"),
+                _ => write!(f, "readonly {e}[]"),
             },
             TyKind::Class(c) | TyKind::Interface(c) => {
                 let name =
@@ -704,7 +722,8 @@ impl serde::Serialize for Ty {
             TyKind::Void => SerTy::Void,
             TyKind::Never => SerTy::Never,
             TyKind::Error => SerTy::Error,
-            TyKind::Array(e) => SerTy::Array(e),
+            // (Only read or not makes no difference at run time.)
+            TyKind::Array(e) | TyKind::ReadonlyArray(e) => SerTy::Array(e),
             TyKind::MatchArray(exec) => SerTy::MatchArray(exec),
             TyKind::MatchIndices(e) => SerTy::MatchIndices(e),
             TyKind::Class(uid) => {

@@ -798,7 +798,7 @@ impl Checker<'_> {
                 }
                 true
             }
-            ast::TypeExpr::Array(el, _) => {
+            ast::TypeExpr::Array(el, _) | ast::TypeExpr::ReadonlyArray(el, _) => {
                 if let Some(arr_el) = ty.elem() {
                     self.match_infer(el, arr_el, bindings)
                 } else {
@@ -1333,7 +1333,9 @@ pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
     match te {
         ast::TypeExpr::TypeOf(_) | ast::TypeExpr::TypeOfGeneric { .. } => true,
         ast::TypeExpr::Named(_) | ast::TypeExpr::Literal(..) | ast::TypeExpr::Internal(..) => false,
-        ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => has_typeof(e),
+        ast::TypeExpr::Array(e, _)
+        | ast::TypeExpr::ReadonlyArray(e, _)
+        | ast::TypeExpr::KeyOf(e, _) => has_typeof(e),
         ast::TypeExpr::Generic { args, .. } | ast::TypeExpr::Union(args, _) => {
             args.iter().any(has_typeof)
         }
@@ -1377,7 +1379,9 @@ fn collect_infer_vars(te: &ast::TypeExpr, out: &mut Vec<(String, Option<ast::Typ
                 out.push((name.name.clone(), constraint.as_deref().cloned()));
             }
         }
-        ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => collect_infer_vars(e, out),
+        ast::TypeExpr::Array(e, _)
+        | ast::TypeExpr::ReadonlyArray(e, _)
+        | ast::TypeExpr::KeyOf(e, _) => collect_infer_vars(e, out),
         ast::TypeExpr::Generic { args, .. } | ast::TypeExpr::Union(args, _) => {
             for a in args {
                 collect_infer_vars(a, out);

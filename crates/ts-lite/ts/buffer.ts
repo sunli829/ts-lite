@@ -384,7 +384,7 @@ export class Buffer extends Uint8Array {
    * Buffer.concat([a, b], 5).toString(); // "Hello"
    * ```
    */
-  static concat<T extends Uint8Array>(list: readonly T[], totalLength?: number): Buffer {
+  static concat(list: readonly Uint8Array[], totalLength?: number): Buffer {
     let total = 0;
     if (totalLength !== undefined) {
       total = Math.trunc(totalLength);

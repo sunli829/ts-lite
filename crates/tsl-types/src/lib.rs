@@ -82,6 +82,9 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
                 }
             },
             ast::TypeExpr::Array(e, _) => Ty::array(resolve(e, module, classes, diags)?),
+            ast::TypeExpr::ReadonlyArray(e, _) => {
+                Ty::readonly_array(resolve(e, module, classes, diags)?)
+            }
             ast::TypeExpr::Func {
                 params, ret, rest, ..
             } => {
@@ -775,6 +778,12 @@ impl<'a> Checker<'a> {
                 id
             }
             ast::TypeExpr::Array(elem, _) => return self.array_type(elem),
+            ast::TypeExpr::ReadonlyArray(elem, _) => {
+                return match self.array_type(elem).elem() {
+                    Some(e) => Ty::readonly_array(e),
+                    None => Ty::Error,
+                };
+            }
             ast::TypeExpr::Object(members, span) => return self.object_type(members, *span),
             ast::TypeExpr::Union(members, span) => {
                 let tys: Vec<Ty> = members.iter().map(|m| self.resolve_type(m)).collect();
@@ -1221,7 +1230,9 @@ impl<'a> Checker<'a> {
         fn scan_type(te: &ast::TypeExpr, names: &mut HashSet<String>) {
             match te {
                 ast::TypeExpr::Object(sigs, _) => scan_sigs(sigs, names),
-                ast::TypeExpr::Array(e, _) | ast::TypeExpr::KeyOf(e, _) => scan_type(e, names),
+                ast::TypeExpr::Array(e, _)
+                | ast::TypeExpr::ReadonlyArray(e, _)
+                | ast::TypeExpr::KeyOf(e, _) => scan_type(e, names),
                 ast::TypeExpr::Generic { args, .. }
                 | ast::TypeExpr::Union(args, _)
                 | ast::TypeExpr::TemplateLiteral { types: args, .. } => {

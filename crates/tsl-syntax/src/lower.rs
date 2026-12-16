@@ -2602,8 +2602,11 @@ impl Lowerer {
                     Box::new(self.type_expr(&op.type_annotation)?),
                     self.span(op.span),
                 )),
-                // `readonly T[]` is `T[]`.
-                o::TSTypeOperatorOperator::Readonly => self.type_expr(&op.type_annotation),
+                // `readonly T[]`; `readonly [A, B]` is the tuple.
+                o::TSTypeOperatorOperator::Readonly => match self.type_expr(&op.type_annotation)? {
+                    TypeExpr::Array(e, _) => Some(TypeExpr::ReadonlyArray(e, self.span(op.span))),
+                    t => Some(t),
+                },
                 // `unique symbol` is `symbol`.
                 o::TSTypeOperatorOperator::Unique => self.type_expr(&op.type_annotation),
             },
