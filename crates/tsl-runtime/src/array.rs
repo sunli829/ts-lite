@@ -85,6 +85,9 @@ fn obj(arr: Raw) -> *mut ArrayObj {
     arr as *mut ArrayObj
 }
 
+/// The GC type id of arrays.
+pub const ARRAY_TY: u32 = 1;
+
 /// Length of an array.
 ///
 /// # Safety

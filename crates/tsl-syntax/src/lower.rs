@@ -61,23 +61,42 @@ fn proto_assignment<'e, 'a>(
     if a.operator != o::AssignmentOperator::Assign {
         return None;
     }
-    let o::AssignmentTarget::StaticMemberExpression(m) = &a.left else {
+    let (class, method) = proto_target(&a.left)?;
+    let o::Expression::FunctionExpression(f) = a.right.without_parentheses() else {
         return None;
     };
-    let o::Expression::StaticMemberExpression(proto) = &m.object else {
+    f.this_param.as_ref()?.type_annotation.as_ref()?;
+    Some((class, method, f))
+}
+
+/// `X.prototype.m` or `X.prototype[Symbol.iterator]` (method `@@iterator`)
+/// with identifier `X`: `X` and the method name.
+fn proto_target<'e>(target: &'e o::AssignmentTarget<'_>) -> Option<(&'e str, &'e str)> {
+    let (object, method, optional) = match target {
+        o::AssignmentTarget::StaticMemberExpression(m) => {
+            (&m.object, m.property.name.as_str(), m.optional)
+        }
+        o::AssignmentTarget::ComputedMemberExpression(m) => match &m.expression {
+            o::Expression::StaticMemberExpression(k)
+                if k.property.name == "iterator"
+                    && matches!(&k.object, o::Expression::Identifier(i) if i.name == "Symbol") =>
+            {
+                (&m.object, "@@iterator", m.optional)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let o::Expression::StaticMemberExpression(proto) = object else {
         return None;
     };
     let o::Expression::Identifier(class) = &proto.object else {
         return None;
     };
-    if proto.property.name != "prototype" || m.optional || proto.optional {
+    if proto.property.name != "prototype" || optional || proto.optional {
         return None;
     }
-    let o::Expression::FunctionExpression(f) = a.right.without_parentheses() else {
-        return None;
-    };
-    f.this_param.as_ref()?.type_annotation.as_ref()?;
-    Some((class.name.as_str(), m.property.name.as_str(), f))
+    Some((class.name.as_str(), method))
 }
 
 /// `X.prototype.m = f` with identifiers `X`, `m` and `f`.
@@ -88,26 +107,11 @@ fn proto_alias<'e>(e: &'e o::Expression<'_>) -> Option<(&'e str, &'e str, &'e st
     if a.operator != o::AssignmentOperator::Assign {
         return None;
     }
-    let o::AssignmentTarget::StaticMemberExpression(m) = &a.left else {
-        return None;
-    };
-    let o::Expression::StaticMemberExpression(proto) = &m.object else {
-        return None;
-    };
-    let o::Expression::Identifier(class) = &proto.object else {
-        return None;
-    };
-    if proto.property.name != "prototype" || m.optional || proto.optional {
-        return None;
-    }
+    let (class, method) = proto_target(&a.left)?;
     let o::Expression::Identifier(f) = a.right.without_parentheses() else {
         return None;
     };
-    Some((
-        class.name.as_str(),
-        m.property.name.as_str(),
-        f.name.as_str(),
-    ))
+    Some((class, method, f.name.as_str()))
 }
 
 /// Whether `f` has a `this` parameter (lowered to `#this`).

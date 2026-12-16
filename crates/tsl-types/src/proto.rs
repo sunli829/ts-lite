@@ -31,7 +31,73 @@ fn proto_class(ty: Ty) -> Option<&'static str> {
     }
 }
 
+/// Whether values of type `ty` are built-in values that may be interface
+/// values, their methods being those of their prototype: strings and
+/// arrays.
+pub(crate) fn is_builtin_impl(ty: Ty) -> bool {
+    ty == Ty::Str || (ty.elem().is_some() && !ty.is_union())
+}
+
+/// Which built-in values have the same representation, so that an
+/// interface implemented by both would get one itable for both (see
+/// `tsl_mir::BUILTIN_ROWS`).
+pub(crate) fn builtin_row_key(ty: Ty) -> u8 {
+    match ty.elem().map(|e| e.repr()) {
+        None => 0,
+        Some(Ty::U8 | Ty::Never) => 1,
+        Some(Ty::Bool) => 2,
+        Some(Ty::I32) => 3,
+        Some(Ty::F32) => 4,
+        Some(Ty::I64) => 5,
+        Some(Ty::F64) => 6,
+        Some(_) => 7,
+    }
+}
+
 impl Checker<'_> {
+    /// The prototype method `name` of built-in values of type `recv`
+    /// (strings and arrays), instantiated for `recv`: what implements
+    /// interface method `name` for such values. Overloaded methods are not
+    /// considered.
+    pub(crate) fn proto_method_for(&mut self, recv: Ty, name: &str) -> Option<FuncId> {
+        if !is_builtin_impl(recv) {
+            return None;
+        }
+        let class = proto_class(recv)?;
+        let template = *self
+            .proto_methods
+            .get(&(class.to_string(), name.to_string()))?;
+        if self.funcs[template.0 as usize].type_params.is_empty() {
+            return Some(template);
+        }
+        let FuncSource::Function(item) = self.funcs[template.0 as usize].source else {
+            return None;
+        };
+        let module = self.module;
+        let ast::Item::Function(decl) = &module.items[item] else {
+            return None;
+        };
+        if !decl.overloads.is_empty() {
+            return None;
+        }
+        // The type arguments from the receiver (parameter `this`).
+        let vars: std::collections::HashSet<String> = decl
+            .type_params
+            .iter()
+            .map(|p| p.name.name.clone())
+            .collect();
+        let mut bindings = std::collections::HashMap::new();
+        let this = crate::generics::arg_type_expr(&decl.params, 0)?;
+        let ns = self.item_ns(item);
+        self.with_ns(ns, |c| c.unify_te(this, recv, &vars, &mut bindings));
+        let tys = decl
+            .type_params
+            .iter()
+            .map(|p| bindings.get(&p.name.name).copied())
+            .collect::<Option<Vec<_>>>()?;
+        self.instantiate_fn(template, tys, Span::default())
+    }
+
     /// Records the prototype method `f` declared as `id`.
     pub(crate) fn declare_proto(&mut self, f: &ast::FnDecl, id: FuncId) {
         let Some((class, method)) = &f.proto else {

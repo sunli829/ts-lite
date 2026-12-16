@@ -865,9 +865,25 @@ impl Function {
     }
 }
 
+/// Rows of the itable index after those of the classes: the built-in types
+/// whose values may be interface values (strings, and arrays by element
+/// representation; see [`builtin_row`]).
+pub const BUILTIN_ROWS: u32 = 8;
+
+/// The row of strings among [`BUILTIN_ROWS`].
+pub const STR_ROW: u32 = 0;
+
+/// The row among [`BUILTIN_ROWS`] of arrays whose elements have
+/// representation tag `prim` ([`ElemKind::prim_tag`]).
+pub fn array_row(prim: u8) -> u32 {
+    1 + if prim == 255 { 6 } else { prim.min(5) as u32 }
+}
+
 /// How objects of `class` implement interface `iface`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ITable {
+    /// A class, or `classes.len() + row` for a built-in type (see
+    /// [`BUILTIN_ROWS`]).
     pub class: u32,
     pub iface: u32,
     /// Offset and representation of each interface field in the class.

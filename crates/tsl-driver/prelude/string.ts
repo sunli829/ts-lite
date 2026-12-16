@@ -258,3 +258,13 @@ String.prototype.toString = function (this: string): string {
 String.prototype.valueOf = function (this: string): string {
   return this;
 };
+
+/**
+ * A generator of the code points, as strings: what makes a string an
+ * `Iterable<string>` (`for...of` over a string does not call it).
+ */
+String.prototype[Symbol.iterator] = function* (this: string): Generator<string> {
+  for (const c of this) {
+    yield c;
+  }
+};

@@ -17,7 +17,7 @@ mod dynobj;
 pub use array::{
     array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
     array_get_unchecked, array_len, array_pop, array_prim, array_set, array_set_u32_unchecked,
-    array_set_u64_unchecked, array_set_u8_unchecked, ElemLayout, PRIM_REF,
+    array_set_u64_unchecked, array_set_u8_unchecked, ElemLayout, ARRAY_TY, PRIM_REF,
 };
 pub use dict::{dict_delete, dict_get, dict_value_prim};
 pub use dynobj::{dyn_shape, dyn_slots, Shapes};
@@ -268,6 +268,7 @@ impl Heap {
         let mut gc = tsl_gc::Heap::new(config);
         let str_one_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let array_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8, 24].into_boxed_slice()));
+        assert_eq!(array_ty.0, array::ARRAY_TY);
         let leaf_buffer_ty = gc.register_type(tsl_gc::Trace::Leaf);
         let ref_buffer_ty = gc.register_type(tsl_gc::Trace::Slots {
             start: tsl_gc::HEADER_SIZE as u32,

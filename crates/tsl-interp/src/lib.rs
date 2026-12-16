@@ -2685,13 +2685,25 @@ unsafe fn union_truthy(heap: &Heap, v: Raw) -> bool {
     }
 }
 
-/// The itable of the object's class for interface `iface`.
+/// The itable of the object's class (or built-in type: strings and arrays)
+/// for interface `iface`.
 fn itable(prog: &Program, obj: Raw, first_class: u32, iface: u16) -> Option<&tsl_bytecode::ITable> {
     // SAFETY: interface registers hold live objects.
-    let class = unsafe { type_id_of(obj) }.checked_sub(first_class)?;
+    let tid = unsafe { type_id_of(obj) };
+    let n_classes = prog.classes.len() as u32;
+    let row = match tid.checked_sub(first_class) {
+        Some(class) if class < n_classes => class,
+        Some(_) => return None,
+        None if tsl_runtime::string::is_str_type(tid) => n_classes + tsl_mir::STR_ROW,
+        // SAFETY: as above.
+        None if tid == tsl_runtime::ARRAY_TY => {
+            n_classes + tsl_mir::array_row(unsafe { tsl_runtime::array_prim(obj) })
+        }
+        None => return None,
+    };
     let i = *prog
         .itable_index
-        .get((class * prog.n_ifaces + iface as u32) as usize)?;
+        .get((row * prog.n_ifaces + iface as u32) as usize)?;
     prog.itables.get(i as usize)
 }
 

@@ -26,7 +26,9 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         .map(|f| gen_function(f, &mut consts))
         .collect::<Result<_, _>>()?;
     let n_ifaces = prog.n_ifaces;
-    let mut itable_index = vec![u32::MAX; prog.classes.len() * n_ifaces as usize];
+    // Rows of the classes, then of the built-in types.
+    let rows = prog.classes.len() + mir::BUILTIN_ROWS as usize;
+    let mut itable_index = vec![u32::MAX; rows * n_ifaces as usize];
     let mut itables = Vec::new();
     for t in &prog.itables {
         itable_index[(t.class * n_ifaces + t.iface) as usize] = itables.len() as u32;

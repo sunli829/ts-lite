@@ -351,7 +351,13 @@ impl Jit {
             })
             .collect();
         let mut iface_targets: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
-        for t in &prog.itables {
+        // (Built-in types have no class id to compare: they take the
+        // runtime lookup.)
+        for t in prog
+            .itables
+            .iter()
+            .filter(|t| (t.class as usize) < prog.classes.len())
+        {
             for (m, &fid) in t.methods.iter().enumerate() {
                 iface_targets
                     .entry((t.iface, m as u32))

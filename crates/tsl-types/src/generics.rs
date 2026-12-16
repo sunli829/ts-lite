@@ -1305,7 +1305,7 @@ impl Checker<'_> {
 /// The declared type of argument `i` of a call: that of parameter `i`, or
 /// for the arguments of a rest parameter, its element type (a spread
 /// argument has the rest parameter's own type).
-fn arg_type_expr(params: &[ast::Param], i: usize) -> Option<&ast::TypeExpr> {
+pub(crate) fn arg_type_expr(params: &[ast::Param], i: usize) -> Option<&ast::TypeExpr> {
     match params.last() {
         Some(last) if last.rest && i + 1 >= params.len() => match last.ty.as_ref()? {
             ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => Some(e),

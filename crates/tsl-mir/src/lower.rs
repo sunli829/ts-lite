@@ -202,15 +202,27 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
     let itables = prog
         .itables
         .iter()
-        .map(|t| ITable {
-            class: t.class.0,
-            iface: t.iface.0,
-            fields: t
-                .fields
-                .iter()
-                .map(|&f| classes[t.class.0 as usize].fields[f as usize])
-                .collect(),
-            methods: t.methods.iter().map(|f| FuncId(f.0)).collect(),
+        .map(|t| match t.class {
+            hir::Implementor::Class(class) => ITable {
+                class: class.0,
+                iface: t.iface.0,
+                fields: t
+                    .fields
+                    .iter()
+                    .map(|&f| classes[class.0 as usize].fields[f as usize])
+                    .collect(),
+                methods: t.methods.iter().map(|f| FuncId(f.0)).collect(),
+            },
+            hir::Implementor::Builtin(ty) => ITable {
+                class: classes.len() as u32
+                    + match ty.elem() {
+                        Some(e) => crate::array_row(elem_kind(e).prim_tag()),
+                        None => crate::STR_ROW,
+                    },
+                iface: t.iface.0,
+                fields: Vec::new(),
+                methods: t.methods.iter().map(|f| FuncId(f.0)).collect(),
+            },
         })
         .collect();
     let errors = prog.errors.and_then(|e| {
@@ -1946,6 +1958,9 @@ impl<'a> FnBuilder<'a> {
         use ConvOp::*;
         let steps: &[(ConvOp, MTy)] = match (from.repr(), to.repr()) {
             (a, b) if a == b => return v,
+            // A string or an array as an interface value: the same
+            // reference.
+            (a, b) if (a == Ty::Str || a.elem().is_some()) && b.is_structural() => return v,
             (Ty::U8, Ty::I32) => return v,
             (Ty::U8 | Ty::I32, Ty::I64) => &[(I32ToI64, MTy::I64)],
             (Ty::U8 | Ty::I32, Ty::F64) => &[(I32ToF64, MTy::F64)],

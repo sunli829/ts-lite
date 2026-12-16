@@ -662,7 +662,132 @@ impl Checker<'_> {
         if let Some(have) = self.members_of(from) {
             return Some(self.members_mismatch(&have, &want));
         }
+        if let Some(mismatch) = self.builtin_mismatch(from, &want) {
+            return Some(mismatch);
+        }
         Some(Some(format!("`{from}` is not an object type")))
+    }
+
+    /// Why a value of built-in type `from` (a string or an array, see
+    /// [`crate::proto::is_builtin_impl`]) does not match `members`, if it
+    /// does not (`None` when `from` is no such type). Its methods are the
+    /// functions given to its prototype; it has no fields.
+    pub(crate) fn builtin_mismatch(
+        &mut self,
+        from: Ty,
+        members: &Members,
+    ) -> Option<Option<String>> {
+        if !crate::proto::is_builtin_impl(from) {
+            return None;
+        }
+        if members.ctor.is_some() {
+            return Some(Some(format!("`{from}` is not a constructor")));
+        }
+        if let Some((name, _, _)) = members.fields.first() {
+            return Some(Some(format!(
+                "property `{name}` of `{from}` cannot be read through an interface"
+            )));
+        }
+        if let Some((name, ..)) = members.generic.first() {
+            return Some(Some(format!("generic method `{name}` is missing")));
+        }
+        for (name, params, ret) in &members.methods {
+            if let Some(prop) = name.strip_prefix("get#").or(name.strip_prefix("set#")) {
+                return Some(Some(format!(
+                    "property `{prop}` of `{from}` cannot be read through an interface"
+                )));
+            }
+            let Some(f) = self.proto_method_for(from, name) else {
+                return Some(Some(format!("method `{name}` is missing")));
+            };
+            if self.funcs[f.0 as usize].ret.is_none() {
+                self.ensure_checked(f, None);
+            }
+            let have_ret = self.funcs[f.0 as usize].ret.unwrap_or(Ty::Error);
+            // The first parameter is `this`.
+            let have = &self.funcs[f.0 as usize].params;
+            if have.len() != params.len() + 1 || have[1..] != params[..] || have_ret != *ret {
+                return Some(Some(format!("method `{name}` has a different signature")));
+            }
+        }
+        Some(None)
+    }
+
+    /// Records that values of built-in type `from` became values of
+    /// interface `iface` at `span`.
+    pub(crate) fn note_builtin_impl(&mut self, from: Ty, iface: Ty, span: Span) {
+        if !self
+            .builtin_impls
+            .iter()
+            .any(|&(t, i, _)| t == from && i == iface)
+        {
+            self.builtin_impls.push((from, iface, span));
+        }
+    }
+
+    /// The interfaces values of built-in types may be values of, with the
+    /// type and where it became one: those they were converted to, and
+    /// those such an interface converts to.
+    fn builtin_uses(&mut self, iface: Ty) -> Vec<(Ty, Span)> {
+        let mut out: Vec<(Ty, Span)> = Vec::new();
+        for (from, i, span) in self.builtin_impls.clone() {
+            if out.iter().any(|(t, _)| *t == from) {
+                continue;
+            }
+            if i == iface || self.structural_mismatch(i, iface) == Some(None) {
+                out.push((from, span));
+            }
+        }
+        out
+    }
+
+    /// Instantiates the prototype methods that implement the interfaces
+    /// used dynamically for the built-in types converted to interfaces;
+    /// returns whether any new function was created (to be checked).
+    /// Reports built-in types of the same representation implementing an
+    /// interface differently (the runtime could not tell them apart).
+    pub(crate) fn instantiate_builtin_impls(&mut self) -> bool {
+        let before = self.funcs.len();
+        for ty in self.used_ifaces.clone() {
+            let Some(members) = self.members_of(ty) else {
+                continue;
+            };
+            let mut rows: HashMap<u8, (Ty, Vec<hir::FuncId>)> = HashMap::new();
+            for (from, span) in self.builtin_uses(ty) {
+                if self.builtin_mismatch(from, &members) != Some(None) {
+                    continue;
+                }
+                let methods: Vec<hir::FuncId> = members
+                    .methods
+                    .iter()
+                    .map(|(n, _, _)| self.proto_method_for(from, n).expect("matched method"))
+                    .collect();
+                match rows.get(&crate::proto::builtin_row_key(from)) {
+                    Some((_, m)) if *m == methods => {}
+                    Some(&(other, _)) => {
+                        if self.builtin_conflicts.insert((ty, from)) {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    codes::NOT_IMPLEMENTED,
+                                    format!(
+                                        "`{other}` and `{from}` cannot both be used as `{ty}`"
+                                    ),
+                                )
+                                .with_span(span)
+                                .with_note(
+                                    "values of both types are stored alike, so a call through the interface \
+                                     could not tell which implementation to run",
+                                ),
+                            );
+                        }
+                    }
+                    None => {
+                        rows.insert(crate::proto::builtin_row_key(from), (from, methods));
+                    }
+                }
+            }
+        }
+        self.funcs.len() > before
     }
 
     /// Registers an interface-like type that is accessed dynamically.
@@ -1784,11 +1909,38 @@ impl Checker<'_> {
                     .map(|(n, _, _)| self.classes[class].field(n).expect("matched").0 as u32)
                     .collect();
                 itables.push(hir::ITable {
-                    class: hir::ClassId(class as u32),
+                    class: hir::Implementor::Class(hir::ClassId(class as u32)),
                     iface: hir::IfaceId(k as u32),
                     fields: fields_idx,
                     methods: method_funcs,
                 });
+            }
+            // Built-in values: one itable per representation (the runtime
+            // tells strings and arrays by element representation apart).
+            let mut rows: HashMap<u8, (Ty, Vec<hir::FuncId>)> = HashMap::new();
+            for (from, _) in self.builtin_uses(*ty) {
+                if self.builtin_mismatch(from, &members) != Some(None) {
+                    continue;
+                }
+                let methods: Vec<hir::FuncId> = members
+                    .methods
+                    .iter()
+                    .map(|(n, _, _)| self.proto_method_for(from, n).expect("matched method"))
+                    .collect();
+                match rows.get(&crate::proto::builtin_row_key(from)) {
+                    // (A different implementation was reported by
+                    // `instantiate_builtin_impls`.)
+                    Some(_) => {}
+                    None => {
+                        rows.insert(crate::proto::builtin_row_key(from), (from, methods.clone()));
+                        itables.push(hir::ITable {
+                            class: hir::Implementor::Builtin(from),
+                            iface: hir::IfaceId(k as u32),
+                            fields: Vec::new(),
+                            methods,
+                        });
+                    }
+                }
             }
         }
         (ifaces, itables)

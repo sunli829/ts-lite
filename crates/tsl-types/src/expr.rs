@@ -339,11 +339,22 @@ impl Checker<'_> {
         }
         if e.ty.is_union()
             && e.ty.members().iter().all(|m| {
-                m.is_reference() && !m.is_nullish() && (*m == target || self.upcasts_to(*m, target))
+                m.is_reference()
+                    && !m.is_nullish()
+                    && (*m == target
+                        || self.upcasts_to(*m, target)
+                        || (target.is_structural()
+                            && self.structural_mismatch(*m, target) == Some(None)))
             })
         {
-            // References to subclasses of `target` (in a union, references
-            // are not boxed: the representation is the same).
+            // References to subclasses of `target`, or values of an
+            // interface `target` (in a union, references are not boxed: the
+            // representation is the same).
+            for m in e.ty.members() {
+                if crate::proto::is_builtin_impl(m) {
+                    self.note_builtin_impl(m, target, e.span);
+                }
+            }
             let mut e = e;
             e.ty = target;
             return e;
@@ -366,7 +377,15 @@ impl Checker<'_> {
             match mismatch {
                 None => {
                     // Object references are used as they are; member access
-                    // goes through itables.
+                    // goes through itables (built-in values get theirs when
+                    // converted).
+                    if crate::proto::is_builtin_impl(e.ty) {
+                        self.note_builtin_impl(e.ty, target, e.span);
+                        // (Kept as an expression of its own type: array
+                        // literals are built from it.)
+                        let span = e.span;
+                        return mk(ExprKind::Convert(Box::new(e)), target, span);
+                    }
                     let mut e = e;
                     e.ty = target;
                     return e;
@@ -2545,7 +2564,10 @@ impl Checker<'_> {
         if ty == Ty::Error {
             return error_expr(span);
         }
-        if ty.is_union() && matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne) {
+        // (Interface values that may be strings compare those by content.)
+        if matches!(op, ast::BinaryOp::Eq | ast::BinaryOp::Ne)
+            && (ty.is_union() || self.holds_strings(ty))
+        {
             return mk(
                 ExprKind::ValueEq {
                     lhs: Box::new(l),

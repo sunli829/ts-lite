@@ -60,6 +60,16 @@ Array.prototype.values = function* <T>(this: readonly T[]): Generator<T> {
   }
 };
 
+/**
+ * A generator of the elements, in order: what makes an array an
+ * `Iterable<T>` (`for...of` over an array does not call it).
+ */
+Array.prototype[Symbol.iterator] = function* <T>(this: readonly T[]): Generator<T> {
+  for (let i: i32 = 0; i < this.length; i++) {
+    yield this[i];
+  }
+};
+
 /** A generator of the indices, in order. */
 Array.prototype.keys = function* <T>(this: readonly T[]): Generator<number> {
   for (let i: i32 = 0; i < this.length; i++) {

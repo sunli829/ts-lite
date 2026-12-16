@@ -37,14 +37,23 @@ pub struct Iface {
     pub methods: Vec<String>,
 }
 
-/// How objects of `class` implement `iface`: the class field index of
+/// How values of `class` implement `iface`: the class field index of
 /// each interface field and the implementation of each method.
 #[derive(Debug, Clone)]
 pub struct ITable {
-    pub class: ClassId,
+    pub class: Implementor,
     pub iface: IfaceId,
     pub fields: Vec<u32>,
     pub methods: Vec<FuncId>,
+}
+
+/// The type of the values an [`ITable`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Implementor {
+    Class(ClassId),
+    /// A built-in type (`string` or an array type) whose methods are
+    /// functions given to its prototype; it has no fields.
+    Builtin(Ty),
 }
 
 /// Index of a class in [`Program::classes`].

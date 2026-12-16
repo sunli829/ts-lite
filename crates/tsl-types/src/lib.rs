@@ -241,7 +241,9 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
             c.ensure_checked(FuncId(i as u32), None);
             i += 1;
         }
-        if !c.instantiate_iface_generics() {
+        let generics = c.instantiate_iface_generics();
+        let builtins = c.instantiate_builtin_impls();
+        if !generics && !builtins {
             break;
         }
     }
@@ -429,6 +431,12 @@ struct Checker<'a> {
     /// Methods added to built-in prototypes (`FnDecl::proto`), by
     /// constructor name and method name.
     proto_methods: HashMap<(String, String), FuncId>,
+    /// Built-in types (strings, arrays) whose values were converted to an
+    /// interface: the type, the interface and where that happened first
+    /// (see `Checker::builtin_mismatch`).
+    builtin_impls: Vec<(Ty, Ty, Span)>,
+    /// The (interface, built-in type) conflicts reported.
+    builtin_conflicts: HashSet<(Ty, Ty)>,
     /// Functions checked while a guess was in use (with their return type
     /// before), to be checked again once it is replaced.
     guess_dependents: Vec<(FuncId, Option<Ty>)>,
@@ -708,6 +716,8 @@ impl<'a> Checker<'a> {
             rest_arity: HashMap::new(),
             native_imports: Vec::new(),
             proto_methods: HashMap::new(),
+            builtin_impls: Vec::new(),
+            builtin_conflicts: HashSet::new(),
             guess_dependents: Vec::new(),
             outer: Vec::new(),
             adapters: HashMap::new(),

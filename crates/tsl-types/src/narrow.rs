@@ -966,6 +966,10 @@ impl Checker<'_> {
             };
             return (vec![(key, t)], Vec::new());
         }
+        if tag == "string" && self.holds_strings(ty) {
+            // An interface value that may be a string.
+            return (vec![(key, Ty::Str)], Vec::new());
+        }
         let matched: Vec<Ty> = ty
             .members()
             .into_iter()
@@ -983,6 +987,12 @@ impl Checker<'_> {
     }
 
     // ----- expressions -----
+
+    /// Whether values of interface type `t` may be strings (which
+    /// implement interfaces with the methods of their prototype).
+    pub(crate) fn holds_strings(&mut self, t: Ty) -> bool {
+        t.is_structural() && self.structural_mismatch(Ty::Str, t) == Some(None)
+    }
 
     /// `typeof` tag for a non-union type (including constructor types, which
     /// are `"function"` in JavaScript).
@@ -1094,7 +1104,7 @@ impl Checker<'_> {
                 span,
             );
         }
-        if e.ty.is_union() || e.ty.is_dynamic() {
+        if e.ty.is_union() || e.ty.is_dynamic() || self.holds_strings(e.ty) {
             return mk(ExprKind::TypeOf(Box::new(e)), Ty::Str, span);
         }
         let tag = self.typeof_tag_of(e.ty).to_string();
