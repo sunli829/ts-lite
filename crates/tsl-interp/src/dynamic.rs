@@ -5,7 +5,7 @@
 //! an array, an object, or a boxed primitive.
 
 use tsl_bytecode::Program;
-use tsl_mir::{CastTarget, ElemKind, PrimKind};
+use tsl_mir::{CastTarget, ClassKind, ElemKind, PrimKind};
 use tsl_runtime::{
     array_get, array_len, array_prim, is_nullish, num, str_len, str_ref, ErrorKind, Heap, Raw,
     RuntimeError, ValueKind, NULL, PRIM_REF, UNDEFINED,
@@ -286,7 +286,11 @@ pub(crate) unsafe fn dyn_get(
         }
         ValueKind::Object(t) if t >= first_class && t - first_class < prog.classes.len() as u32 => {
             let class = &prog.classes[(t - first_class) as usize];
-            if let Some(rest) = class.name.strip_prefix("#class:") {
+            if let Some(rest) = class
+                .name
+                .strip_prefix("#class:")
+                .filter(|_| class.kind == ClassKind::ClassValue)
+            {
                 if name == "name" {
                     let short = rest.rsplit('.').next().unwrap_or(rest);
                     return Ok(heap.alloc_str(short));

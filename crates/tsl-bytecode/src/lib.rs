@@ -1018,6 +1018,7 @@ pub fn is_hidden_field(name: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Class {
     pub name: String,
+    pub kind: tsl_mir::ClassKind,
     pub parent: Option<u32>,
     pub size: u32,
     pub ptr_offsets: Vec<u32>,

@@ -1104,10 +1104,7 @@ impl Lowerer {
                         && args.len() <= 3 =>
                 {
                     Some(TypeExpr::Generic {
-                        name: Ident {
-                            name: "AsyncGenerator".into(),
-                            span: name.span,
-                        },
+                        name: Ident::prelude("AsyncGenerator", name.span),
                         args,
                         span,
                     })
@@ -1136,10 +1133,7 @@ impl Lowerer {
                         && args.len() <= 3 =>
                 {
                     Some(TypeExpr::Generic {
-                        name: Ident {
-                            name: "Generator".into(),
-                            span: name.span,
-                        },
+                        name: Ident::prelude("Generator", name.span),
                         args,
                         span,
                     })
@@ -1339,10 +1333,7 @@ impl Lowerer {
                 name: self.ident(d.id.name.as_str(), d.id.span),
                 type_params,
                 ty: TypeExpr::Generic {
-                    name: Ident {
-                        name: "Record".into(),
-                        span,
-                    },
+                    name: Ident::prelude("Record", span),
                     args: vec![key, value],
                     span,
                 },
@@ -2811,10 +2802,7 @@ impl Lowerer {
                     let value = self.type_expr(&sig.type_annotation.type_annotation)?;
                     let span = self.span(l.span);
                     return Some(TypeExpr::Generic {
-                        name: Ident {
-                            name: "Record".into(),
-                            span,
-                        },
+                        name: Ident::prelude("Record", span),
                         args: vec![key, value],
                         span,
                     });
@@ -4298,7 +4286,7 @@ impl Lowerer {
                     span: self.span(r.span),
                 };
                 ExprKind::New {
-                    class: self.ident("RegExp", r.span),
+                    class: Ident::prelude("RegExp", self.span(r.span)),
                     type_args: Vec::new(),
                     args: vec![
                         str_expr(r.regex.pattern.text.to_string()),

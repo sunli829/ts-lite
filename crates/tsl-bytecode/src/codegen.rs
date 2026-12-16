@@ -61,6 +61,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
             .iter()
             .map(|c| Class {
                 name: c.name.clone(),
+                kind: c.kind,
                 parent: c.parent,
                 size: c.size,
                 ptr_offsets: c.ptr_offsets.clone(),

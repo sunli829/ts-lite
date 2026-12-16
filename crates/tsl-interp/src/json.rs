@@ -3,7 +3,7 @@
 //! metadata (field names and kinds).
 
 use tsl_bytecode::Program;
-use tsl_mir::{ElemKind, PrimKind, TypeDesc};
+use tsl_mir::{ClassKind, ElemKind, PrimKind, TypeDesc};
 use tsl_runtime::{
     array_get, array_len, array_prim, dict_get, num, str_ref, ErrorKind, Heap, Intrinsic, Raw,
     RuntimeError, StrBuilder, Units, ValueKind, NULL, PRIM_REF,
@@ -181,22 +181,21 @@ impl Writer<'_> {
                         && ((t - self.first_class) as usize) < self.prog.classes.len()
                     {
                         let class = &self.prog.classes[(t - self.first_class) as usize];
-                        if class.name.starts_with("#class:") {
+                        if class.kind == ClassKind::ClassValue {
                             return Ok(false);
                         }
                         // `bigint` values (also in a typed array) cannot be
                         // serialized, as in JavaScript.
-                        if matches!(
-                            class.name.as_str(),
-                            "__bigint" | "BigInt64Array" | "BigUint64Array"
-                        ) {
+                        if class.kind == ClassKind::BigInt
+                            || matches!(class.kind, ClassKind::TypedArray(k) if k.is_bigint())
+                        {
                             return Err(RuntimeError::new(
                                 ErrorKind::TypeError,
                                 "Do not know how to serialize a BigInt",
                             ));
                         }
                         // A tuple (type `[A, B]`, fields `0`, `1`, ...).
-                        tuple = class.name.starts_with('[');
+                        tuple = class.kind == ClassKind::Tuple;
                         let read =
                             |name: &str| {
                                 class.fields.iter().find(|f| f.0 == name).map(
@@ -213,12 +212,12 @@ impl Writer<'_> {
                                 )
                             };
                         // A typed array: its elements under `"0"`, `"1"`, ...
-                        if tsl_runtime::bytes::typed_array_size(&class.name).is_some() {
+                        if let ClassKind::TypedArray(kind) = class.kind {
                             if let (Some(bytes), Some(offset), Some(len)) =
                                 (read("__bytes"), read("__offset"), read("__len"))
                             {
                                 let values = tsl_runtime::bytes::typed_array_values(
-                                    &class.name,
+                                    kind,
                                     bytes,
                                     offset as u32,
                                     len as u32,
@@ -231,11 +230,13 @@ impl Writer<'_> {
                         // A `RegExp`, `ArrayBuffer` or `DataView` has no own
                         // enumerable properties (nor, besides its elements, a
                         // typed array).
-                        let fields_of = if class.name == "RegExp"
-                            || class.name == "ArrayBuffer"
-                            || class.name == "DataView"
-                            || tsl_runtime::bytes::typed_array_size(&class.name).is_some()
-                        {
+                        let fields_of = if matches!(
+                            class.kind,
+                            ClassKind::RegExp
+                                | ClassKind::ArrayBuffer
+                                | ClassKind::DataView
+                                | ClassKind::TypedArray(_)
+                        ) {
                             &[][..]
                         } else {
                             &class.fields[..]

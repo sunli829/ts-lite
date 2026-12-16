@@ -106,29 +106,20 @@ pub unsafe fn bytes_op(op: Intrinsic, a: &[Raw]) -> Result<Raw, RuntimeError> {
     }
 }
 
-/// The element size of the prelude's typed array class `name`, if it is
-/// one (a subclass such as `Buffer` is given by its base's name).
-pub fn typed_array_size(name: &str) -> Option<u32> {
-    Some(match name {
-        "Int8Array" | "Uint8Array" | "Uint8ClampedArray" => 1,
-        "Int16Array" | "Uint16Array" => 2,
-        "Int32Array" | "Uint32Array" | "Float32Array" => 4,
-        "Float64Array" | "BigInt64Array" | "BigUint64Array" => 8,
-        _ => return None,
-    })
-}
-
-/// The elements of a typed array of class `name` (see
-/// [`typed_array_size`]): `len` elements at byte `offset` of the `u8[]`
-/// `bytes`, as numbers (64-bit integers converted).
+/// The elements of a typed array of kind `kind`: `len` elements at byte
+/// `offset` of the `u8[]` `bytes`, as numbers (64-bit integers converted).
 ///
 /// # Safety
 ///
 /// `bytes` must be a live `u8[]` holding the elements.
-pub unsafe fn typed_array_values(name: &str, bytes: Raw, offset: u32, len: u32) -> Vec<f64> {
-    let Some(size) = typed_array_size(name) else {
-        return Vec::new();
-    };
+pub unsafe fn typed_array_values(
+    kind: tsl_hir::TypedArrayKind,
+    bytes: Raw,
+    offset: u32,
+    len: u32,
+) -> Vec<f64> {
+    use tsl_hir::TypedArrayKind as K;
+    let size = kind.size();
     // SAFETY: guaranteed by the caller.
     let all = unsafe { byte_slice(bytes) };
     let mut out = Vec::with_capacity(len as usize);
@@ -139,17 +130,17 @@ pub unsafe fn typed_array_values(name: &str, bytes: Raw, offset: u32, len: u32) 
         };
         let mut w = [0u8; 8];
         w[..b.len()].copy_from_slice(b);
-        out.push(match name {
-            "Int8Array" => b[0] as i8 as f64,
-            "Uint8Array" | "Uint8ClampedArray" => b[0] as f64,
-            "Int16Array" => i16::from_le_bytes([b[0], b[1]]) as f64,
-            "Uint16Array" => u16::from_le_bytes([b[0], b[1]]) as f64,
-            "Int32Array" => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-            "Uint32Array" => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-            "Float32Array" => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
-            "BigInt64Array" => i64::from_le_bytes(w) as f64,
-            "BigUint64Array" => u64::from_le_bytes(w) as f64,
-            _ => f64::from_le_bytes(w),
+        out.push(match kind {
+            K::Int8 => b[0] as i8 as f64,
+            K::Uint8 | K::Uint8Clamped => b[0] as f64,
+            K::Int16 => i16::from_le_bytes([b[0], b[1]]) as f64,
+            K::Uint16 => u16::from_le_bytes([b[0], b[1]]) as f64,
+            K::Int32 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+            K::Uint32 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+            K::Float32 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+            K::BigInt64 => i64::from_le_bytes(w) as f64,
+            K::BigUint64 => u64::from_le_bytes(w) as f64,
+            K::Float64 => f64::from_le_bytes(w),
         });
     }
     out

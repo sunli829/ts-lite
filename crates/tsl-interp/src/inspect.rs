@@ -4,7 +4,7 @@
 //! `Point { x: 1 }`, `Map(1) { 'a' => 1 }`, long arrays grouped in columns.
 
 use tsl_bytecode::Program;
-use tsl_mir::ElemKind;
+use tsl_mir::{ClassKind, ElemKind, TypedArrayKind};
 use tsl_runtime::{
     array_get, array_len, array_prim, dict_get, is_nullish, num, str_ref, Heap, Raw, StrBuilder,
     Units, ValueKind, PRIM_REF,
@@ -224,10 +224,17 @@ impl<'a> Inspector<'a> {
             .map(|(_, v)| v)
     }
 
-    /// Whether class `t` is `Error` or derives from it.
+    /// Whether class `t` is the prelude's `Error` or derives from it.
     fn is_error(&self, mut class: &'a tsl_bytecode::Class) -> bool {
+        let Some(error) = self
+            .prog
+            .errors
+            .map(|e| &self.prog.classes[e.error as usize])
+        else {
+            return false;
+        };
         loop {
-            if class.name == "Error" {
+            if std::ptr::eq(class, error) {
                 return true;
             }
             match class.parent.and_then(|p| self.prog.classes.get(p as usize)) {
@@ -343,10 +350,10 @@ impl<'a> Inspector<'a> {
                         }
                         // The prelude's classes for the `bigint` and
                         // `symbol` primitives: `5n`, `Symbol(k)`.
-                        if class.name == "__bigint" {
+                        if class.kind == ClassKind::BigInt {
                             return self.bigint_text(raw, class);
                         }
-                        if class.name == "__symbol" {
+                        if class.kind == ClassKind::Symbol {
                             let desc = match self.field_named(raw, class, "description") {
                                 Some(Val::Ref(r)) if self.heap.kind_of(r) == ValueKind::Str => {
                                     str_ref(r).into_owned()
@@ -355,7 +362,7 @@ impl<'a> Inspector<'a> {
                             };
                             return format!("Symbol({desc})");
                         }
-                        if class.name == "RegExp" {
+                        if class.kind == ClassKind::RegExp {
                             let text = |v: Option<Val>| match v {
                                 Some(Val::Ref(r)) if r != 0 => str_ref(r).into_owned(),
                                 _ => String::new(),
@@ -367,8 +374,8 @@ impl<'a> Inspector<'a> {
                         if let Some(text) = self.binary_text(raw, class, recurse) {
                             return text;
                         }
-                        if class.name.starts_with("Map<") || class.name.starts_with("Set<") {
-                            let map_raw = if class.name.starts_with("Set<") {
+                        if matches!(class.kind, ClassKind::Map | ClassKind::Set) {
+                            let map_raw = if class.kind == ClassKind::Set {
                                 match self.field_named(raw, class, "map") {
                                     Some(Val::Ref(m)) => m,
                                     _ => 0,
@@ -377,13 +384,13 @@ impl<'a> Inspector<'a> {
                                 raw
                             };
                             let entries = self.map_entries(map_raw);
-                            let shape = if class.name.starts_with("Set<") {
+                            let shape = if class.kind == ClassKind::Set {
                                 Shape::Set(entries.into_iter().map(|(k, _)| k).collect())
                             } else {
                                 Shape::Map(entries)
                             };
                             (String::new(), shape, name)
-                        } else if class.name.starts_with('[') {
+                        } else if class.kind == ClassKind::Tuple {
                             // A tuple (fields `0`, `1`, ... in order).
                             let items = self
                                 .class_fields(raw, class)
@@ -391,9 +398,13 @@ impl<'a> Inspector<'a> {
                                 .map(|(_, v)| v)
                                 .collect();
                             (String::new(), Shape::Array(items), "Array")
-                        } else if let Some(short) = class.name.strip_prefix("#class:") {
+                        } else if let Some(short) = class
+                            .name
+                            .strip_prefix("#class:")
+                            .filter(|_| class.kind == ClassKind::ClassValue)
+                        {
                             return format!("[class {short}]");
-                        } else if class.name.starts_with('{') || class.name.starts_with('<') {
+                        } else if class.kind == ClassKind::ObjectLiteral {
                             // An object literal's layout.
                             (
                                 String::new(),
@@ -598,7 +609,7 @@ impl<'a> Inspector<'a> {
             }
             let mut entries: Vec<String>;
             let open;
-            if tsl_runtime::bytes::typed_array_size(name).is_some() {
+            if let ClassKind::TypedArray(kind) = class.kind {
                 let bytes = reference(self.field_named(raw, class, "__bytes"));
                 let offset = int(self.field_named(raw, class, "__offset"));
                 let len = int(self.field_named(raw, class, "__len"));
@@ -608,7 +619,7 @@ impl<'a> Inspector<'a> {
                 if recurse > DEPTH && len > 0 {
                     return Some(format!("[{name}]"));
                 }
-                let values = tsl_runtime::bytes::typed_array_values(name, bytes, offset, len);
+                let values = tsl_runtime::bytes::typed_array_values(kind, bytes, offset, len);
                 let vals: Vec<Val> = values.iter().map(|x| Val::Prim(0, x.to_bits())).collect();
                 open = format!("{name}({len}) [");
                 if vals.is_empty() {
@@ -616,7 +627,7 @@ impl<'a> Inspector<'a> {
                 }
                 let shown = vals.len().min(MAX_ARRAY_LENGTH);
                 self.current_depth = recurse;
-                entries = if name.starts_with("Big") {
+                entries = if kind.is_bigint() {
                     // 64-bit integers, exactly: `5n` (the values above only
                     // serve the column alignment).
                     let all = tsl_runtime::bytes::byte_slice(bytes);
@@ -625,7 +636,7 @@ impl<'a> Inspector<'a> {
                             let at = offset as usize + i * 8;
                             let mut w = [0u8; 8];
                             w.copy_from_slice(&all[at..at + 8]);
-                            if name == "BigInt64Array" {
+                            if kind == TypedArrayKind::BigInt64 {
                                 format!("{}n", i64::from_le_bytes(w))
                             } else {
                                 format!("{}n", u64::from_le_bytes(w))
@@ -651,8 +662,8 @@ impl<'a> Inspector<'a> {
                 }
                 return Some(self.reduce_to_single_string(entries, &open, "]", n, recurse));
             }
-            match name {
-                "ArrayBuffer" => {
+            match class.kind {
+                ClassKind::ArrayBuffer => {
                     let bytes = reference(self.field_named(raw, class, "__bytes"));
                     if bytes == 0 {
                         return None;
@@ -675,7 +686,7 @@ impl<'a> Inspector<'a> {
                     open = "ArrayBuffer {".to_string();
                     self.current_depth = recurse;
                 }
-                "DataView" => {
+                ClassKind::DataView => {
                     let buffer = reference(self.field_named(raw, class, "buffer"));
                     let num = |v: Option<Val>| match v {
                         Some(Val::Prim(k, r)) => prim(k, r),
@@ -757,7 +768,7 @@ impl<'a> Inspector<'a> {
                 ValueKind::Array => Some(self.array_items(raw)),
                 ValueKind::Object(t) => {
                     let class = self.class_of(t)?;
-                    if class.name.starts_with('[') {
+                    if class.kind == ClassKind::Tuple {
                         Some(
                             self.class_fields(raw, class)
                                 .into_iter()

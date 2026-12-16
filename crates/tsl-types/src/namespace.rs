@@ -72,7 +72,17 @@ impl Checker<'_> {
     pub(crate) fn module_get(&self, name: &str) -> Option<Binding> {
         // The compiler's own references to the prelude (`prelude_ident`).
         if let Some(rest) = name.strip_prefix(PRELUDE_REF) {
-            return self.prelude_get(rest);
+            // Only a prelude declaration (never a user one of that name).
+            return self
+                .module_scope
+                .get(&format!("{PRELUDE_NS}.{rest}"))
+                .or_else(|| {
+                    self.prelude_names
+                        .contains(rest)
+                        .then(|| self.module_scope.get(rest))
+                        .flatten()
+                })
+                .copied();
         }
         if let Some((_, b)) = self.local_types.iter().rev().find(|(n, _)| n == name) {
             return Some(*b);

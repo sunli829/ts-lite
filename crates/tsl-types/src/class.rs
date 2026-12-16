@@ -82,6 +82,9 @@ pub(crate) struct ClassInfo {
     pub state: ResolveState,
     /// The class of an object literal shape (no declaration).
     pub anonymous: bool,
+    /// What the runtime treats instances as: set for synthesized classes;
+    /// for declared ones derived in `finish_classes`.
+    pub kind: hir::ClassKind,
     /// Non-empty for generic class templates, which are never resolved
     /// themselves; see `generics`.
     pub type_params: Vec<ast::TypeParam>,
@@ -159,6 +162,7 @@ impl Checker<'_> {
             is_abstract: c.is_abstract,
             state: ResolveState::Pending,
             anonymous: false,
+            kind: hir::ClassKind::Plain,
             type_params: c.type_params.clone(),
             type_args: Vec::new(),
             template: None,
@@ -1610,10 +1614,49 @@ impl Checker<'_> {
         self.sole_impl(class, slot).unwrap_or(func)
     }
 
+    /// The runtime kind of each prelude class that has one, by class index.
+    fn prelude_class_kinds(&self) -> HashMap<usize, hir::ClassKind> {
+        use hir::ClassKind as K;
+        let named = [
+            ("__bigint", K::BigInt),
+            ("__symbol", K::Symbol),
+            ("RegExp", K::RegExp),
+            ("Map", K::Map),
+            ("Set", K::Set),
+            ("ArrayBuffer", K::ArrayBuffer),
+            ("DataView", K::DataView),
+        ];
+        let typed = hir::TypedArrayKind::ALL
+            .iter()
+            .map(|&(k, n)| (n, K::TypedArray(k)));
+        named
+            .into_iter()
+            .chain(typed)
+            .filter_map(|(n, k)| match self.prelude_get(n) {
+                Some(Binding::Class(c)) => Some((c, k)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The runtime kind of class `c` (a subclass of a prelude class is
+    /// `Plain`).
+    fn class_kind(&self, c: usize, prelude: &HashMap<usize, hir::ClassKind>) -> hir::ClassKind {
+        let info = &self.classes[c];
+        if info.kind != hir::ClassKind::Plain {
+            return info.kind;
+        }
+        let decl = info.template.unwrap_or(c);
+        prelude.get(&decl).copied().unwrap_or(hir::ClassKind::Plain)
+    }
+
     pub(crate) fn finish_classes(&self) -> Vec<hir::Class> {
+        let prelude = self.prelude_class_kinds();
         self.classes
             .iter()
-            .map(|c| hir::Class {
+            .enumerate()
+            .map(|(i, c)| hir::Class {
+                kind: self.class_kind(i, &prelude),
                 name: c.name.clone(),
                 ty: c.ty,
                 parent: c.parent.map(|p| hir::ClassId(p as u32)),

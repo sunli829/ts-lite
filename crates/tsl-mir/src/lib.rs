@@ -30,7 +30,7 @@ pub use int_range::narrow_int_loops;
 pub use licm::hoist_loop_invariants;
 pub use localize::localize_dynamic_values;
 pub use lower::{lower_program, lower_program_with_sources};
-pub use tsl_hir::{eval_math, Intrinsic, MathOp};
+pub use tsl_hir::{eval_math, ClassKind, Intrinsic, MathOp, TypedArrayKind};
 
 /// Machine-level type of a [`Var`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -979,6 +979,7 @@ pub struct ITable {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClassLayout {
     pub name: String,
+    pub kind: ClassKind,
     pub parent: Option<u32>,
     /// Object size in bytes, header included.
     pub size: u32,

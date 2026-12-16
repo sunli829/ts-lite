@@ -43,7 +43,7 @@ impl Checker<'_> {
                     .any(|s| matches!(s, ast::MemberSig::Ctor { .. }));
         }
         if let Some(c) = self.class_index(ty) {
-            return self.classes[c].name.starts_with("#class:");
+            return self.classes[c].kind == hir::ClassKind::ClassValue;
         }
         false
     }
@@ -600,6 +600,7 @@ impl Checker<'_> {
             is_abstract: false,
             state: ResolveState::Done,
             anonymous: true,
+            kind: hir::ClassKind::ClassValue,
             type_params: Vec::new(),
             type_args: Vec::new(),
             template: None,

@@ -1112,10 +1112,13 @@ impl Checker<'_> {
 
     /// Built-in generic types; `None` when `name` is not one of them (or is
     /// shadowed by a declaration).
-    /// Whether `name` is the builtin type `builtin`, i.e. it is spelled so
-    /// and no declaration in scope (a module binding or a type parameter)
-    /// shadows it.
+    /// Whether `name` is the builtin type `builtin`: spelled so with no
+    /// declaration in scope (a module binding or a type parameter)
+    /// shadowing it, or the compiler's `#prelude.` reference to it.
     pub(crate) fn is_builtin_type(&self, name: &ast::Ident, builtin: &str) -> bool {
+        if let Some(rest) = name.name.strip_prefix(ast::PRELUDE_REF) {
+            return rest == builtin;
+        }
         name.name == builtin
             && self.module_get(&name.name).is_none()
             && self.type_param(&name.name).is_none()

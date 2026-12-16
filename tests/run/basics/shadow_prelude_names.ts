@@ -29,6 +29,9 @@ function arrays(): void {
   const a: Array<number> = { only: 3 };
   const r: Record<string, number> = { key: "k", value: 4 };
   console.log(a.only, r.key, r.value);
+  // An index signature is still a dictionary.
+  const d: { [k: string]: number } = { z: 1 };
+  console.log(d["z"]);
 }
 async function main(): Promise<void> {
   console.log(await f());

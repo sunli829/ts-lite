@@ -99,6 +99,81 @@ pub struct Class {
     /// Implementation of each virtual-method slot.
     pub vtable: Vec<FuncId>,
     pub is_abstract: bool,
+    pub kind: ClassKind,
+}
+
+/// What the runtime treats instances of a class as (for `typeof`,
+/// inspection, JSON and dynamic property access). The compiler sets it by
+/// how it synthesized the class and by the identity of prelude classes, so
+/// the runtime never looks at class names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ClassKind {
+    /// A class declared in TypeScript.
+    #[default]
+    Plain,
+    /// The object of a class used as a value (`typeof C`).
+    ClassValue,
+    /// A tuple type `[A, B]` (fields `0`, `1`, ...).
+    Tuple,
+    /// The layout of an object literal type.
+    ObjectLiteral,
+    /// The prelude's class of `bigint` values.
+    BigInt,
+    /// The prelude's class of `symbol` values.
+    Symbol,
+    RegExp,
+    Map,
+    Set,
+    ArrayBuffer,
+    DataView,
+    TypedArray(TypedArrayKind),
+}
+
+/// The element type of a typed array class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TypedArrayKind {
+    Int8,
+    Uint8,
+    Uint8Clamped,
+    Int16,
+    Uint16,
+    Int32,
+    Uint32,
+    Float32,
+    Float64,
+    BigInt64,
+    BigUint64,
+}
+
+impl TypedArrayKind {
+    pub const ALL: [(TypedArrayKind, &'static str); 11] = [
+        (Self::Int8, "Int8Array"),
+        (Self::Uint8, "Uint8Array"),
+        (Self::Uint8Clamped, "Uint8ClampedArray"),
+        (Self::Int16, "Int16Array"),
+        (Self::Uint16, "Uint16Array"),
+        (Self::Int32, "Int32Array"),
+        (Self::Uint32, "Uint32Array"),
+        (Self::Float32, "Float32Array"),
+        (Self::Float64, "Float64Array"),
+        (Self::BigInt64, "BigInt64Array"),
+        (Self::BigUint64, "BigUint64Array"),
+    ];
+
+    /// The size of an element in bytes.
+    pub fn size(self) -> u32 {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+
+    /// Whether the elements are `bigint`s.
+    pub fn is_bigint(self) -> bool {
+        matches!(self, Self::BigInt64 | Self::BigUint64)
+    }
 }
 
 #[derive(Debug, Clone)]

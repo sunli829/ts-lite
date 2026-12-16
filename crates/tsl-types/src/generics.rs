@@ -984,6 +984,7 @@ impl Checker<'_> {
             is_abstract: decl.is_abstract,
             state: ResolveState::Pending,
             anonymous: false,
+            kind: hir::ClassKind::Plain,
             type_params: Vec::new(),
             type_args: env,
             template: Some(template),

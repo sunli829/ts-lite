@@ -29,7 +29,12 @@ fn literal_flags(e: &ast::Expr) -> Option<&str> {
     let ast::ExprKind::New { class, args, .. } = &e.kind else {
         return None;
     };
-    if class.name != "RegExp" {
+    if class
+        .name
+        .strip_prefix(ast::PRELUDE_REF)
+        .unwrap_or(&class.name)
+        != "RegExp"
+    {
         return None;
     }
     match args.as_slice() {

@@ -991,6 +991,11 @@ impl Checker<'_> {
             is_abstract: false,
             state: ResolveState::Done,
             anonymous: true,
+            kind: if crate::typeops::tuple_elems(shape).is_some() {
+                hir::ClassKind::Tuple
+            } else {
+                hir::ClassKind::ObjectLiteral
+            },
             type_params: Vec::new(),
             type_args: Vec::new(),
             template: None,

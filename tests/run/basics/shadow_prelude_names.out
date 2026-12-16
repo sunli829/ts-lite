@@ -4,4 +4,5 @@ console.log: 5
 console.log: mine 7 2
 console.log: a|b1
 console.log: 3 k 4
+console.log: 1
 console.log: 30

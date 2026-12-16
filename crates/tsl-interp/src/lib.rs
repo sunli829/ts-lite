@@ -11,6 +11,7 @@ mod native;
 pub use native::helper_table;
 use native::Env;
 use tsl_bytecode::{ConvOp, ExtOp, Op, PrimKind, Program, Reg, TypeTest, NO_REG};
+use tsl_mir::ClassKind;
 use tsl_runtime::{
     array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
     array_get_unchecked, array_len, array_pop, array_set, array_set_u32_unchecked,
@@ -2444,28 +2445,14 @@ fn typeof_tag(
         ValueKind::Prim(BOOL_TAG) => "boolean",
         ValueKind::Prim(_) => "number",
         ValueKind::Object(t) if is_closure_type(closures, t) => "function",
-        ValueKind::Object(t)
-            if t >= first_class
-                && ((t - first_class) as usize) < prog.classes.len()
-                && prog.classes[(t - first_class) as usize]
-                    .name
-                    .starts_with("#class:") =>
-        {
-            "function"
-        }
-        // The prelude's classes for the `bigint` and `symbol` primitives.
-        ValueKind::Object(t)
-            if t >= first_class
-                && ((t - first_class) as usize) < prog.classes.len()
-                && matches!(
-                    prog.classes[(t - first_class) as usize].name.as_str(),
-                    "__bigint" | "__symbol"
-                ) =>
-        {
-            if prog.classes[(t - first_class) as usize].name == "__bigint" {
-                "bigint"
-            } else {
-                "symbol"
+        ValueKind::Object(t) if t >= first_class => {
+            match prog.classes.get((t - first_class) as usize).map(|c| c.kind) {
+                Some(ClassKind::ClassValue) => "function",
+                // The prelude's classes for the `bigint` and `symbol`
+                // primitives.
+                Some(ClassKind::BigInt) => "bigint",
+                Some(ClassKind::Symbol) => "symbol",
+                _ => "object",
             }
         }
         ValueKind::Null | ValueKind::Array | ValueKind::Object(_) => "object",

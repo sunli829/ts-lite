@@ -904,7 +904,7 @@ fn is_subclass(classes: &[ClassLayout], mut class: u32, target: u32) -> bool {
 }
 
 fn fold_object_typetest(classes: &[ClassLayout], class: u32, test: TypeTest) -> Option<bool> {
-    let is_class_val = classes[class as usize].name.starts_with("#class:");
+    let is_class_val = classes[class as usize].kind == crate::ClassKind::ClassValue;
     match test {
         TypeTest::Null
         | TypeTest::Undefined
@@ -927,6 +927,7 @@ mod tests {
     fn empty_class(name: &str, fields: Vec<(u32, ElemKind)>) -> ClassLayout {
         ClassLayout {
             name: name.into(),
+            kind: crate::ClassKind::Plain,
             parent: None,
             size: 24,
             fields,

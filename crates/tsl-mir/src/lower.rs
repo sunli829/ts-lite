@@ -132,6 +132,7 @@ fn layouts(prog: &hir::Program) -> Vec<ClassLayout> {
                 .collect(),
             field_names: class.fields.iter().map(|f| f.name.clone()).collect(),
             name: class.name.clone(),
+            kind: class.kind,
             parent: class.parent.map(|p| p.0),
             size,
             fields,
