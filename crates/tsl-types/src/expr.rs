@@ -337,6 +337,17 @@ impl Checker<'_> {
                 }
             };
         }
+        if e.ty.is_union()
+            && e.ty.members().iter().all(|m| {
+                m.is_reference() && !m.is_nullish() && (*m == target || self.upcasts_to(*m, target))
+            })
+        {
+            // References to subclasses of `target` (in a union, references
+            // are not boxed: the representation is the same).
+            let mut e = e;
+            e.ty = target;
+            return e;
+        }
         if e.ty.is_union() || e.ty.is_nullish() {
             self.union_mismatch(&e, target);
             return error_expr(e.span);
@@ -3580,7 +3591,7 @@ impl Checker<'_> {
                     });
                     out.push(x);
                 }
-                let t = ty.expect("non-empty");
+                let t = self.reduce_subtypes(ty.expect("non-empty"));
                 if t == Ty::Error {
                     return error_expr(span);
                 }
@@ -3601,6 +3612,30 @@ impl Checker<'_> {
             return error_expr(span);
         }
         mk(ExprKind::ArrayLit(out), Ty::array(elem), span)
+    }
+
+    /// Union `t` without the members that are references to subclasses of
+    /// other members (as in TypeScript, `[buf, new Uint8Array()]` is a
+    /// `Uint8Array[]` when `Buffer` extends `Uint8Array`).
+    pub(crate) fn reduce_subtypes(&self, t: Ty) -> Ty {
+        if !t.is_union() {
+            return t;
+        }
+        let members = t.members();
+        let kept: Vec<Ty> = members
+            .iter()
+            .copied()
+            .filter(|&m| {
+                !(m.is_reference()
+                    && !m.is_nullish()
+                    && members.iter().any(|&o| o != m && self.upcasts_to(m, o)))
+            })
+            .collect();
+        if kept.len() == members.len() {
+            t
+        } else {
+            Ty::union(kept)
+        }
     }
 
     fn method_call(
