@@ -554,8 +554,8 @@ export class ServerResponse extends EventEmitter {
     this._flushHeaders();
     const bytes =
       chunk instanceof Buffer
-        ? chunk._bytes
-        : Buffer.from(chunk, encoding !== undefined ? encoding : "utf8")._bytes;
+        ? chunk._raw()
+        : Buffer.from(chunk, encoding !== undefined ? encoding : "utf8")._raw();
     _net.httpRespondChunk(this._reqId, bytes);
     return true;
   }
@@ -610,8 +610,8 @@ export class ServerResponse extends EventEmitter {
     if (payload !== undefined) {
       finalBytes =
         payload instanceof Buffer
-          ? payload._bytes
-          : Buffer.from(payload, enc)._bytes;
+          ? payload._raw()
+          : Buffer.from(payload, enc)._raw();
     }
     _net.httpRespondEnd(this._reqId, finalBytes);
     this.emit("finish");
@@ -1044,7 +1044,7 @@ export class ClientRequest extends EventEmitter {
         this._method,
         url,
         _recordToHeadersJson(this._headers),
-        body._bytes,
+        body._raw(),
         protoHint,
         this._ca,
         this._rejectUnauthorized

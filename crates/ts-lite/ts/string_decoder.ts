@@ -123,8 +123,9 @@ export class StringDecoder {
     for (let i: i32 = 0; i < this._pending.length; i++) {
       combined.push(this._pending[i]);
     }
-    for (let i: i32 = 0; i < input._bytes.length; i++) {
-      combined.push(input._bytes[i]);
+    const raw = input._raw();
+    for (let i: i32 = 0; i < raw.length; i++) {
+      combined.push(raw[i]);
     }
     this._pending = [];
 

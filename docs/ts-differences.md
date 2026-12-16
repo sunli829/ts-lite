@@ -176,6 +176,9 @@
 | 类型化数组的构造参数与 `set` 的来源 | 数组样对象（`ArrayLike`）、可迭代对象 | 数组或任意 `Iterable<number>`（含 `Set`、生成器），不收只有 `length` 与下标的普通对象 |
 | 类型化数组的 `keys` / `values` / `entries` 与迭代器 | `ArrayIterator` | `Generator`（同数组） |
 | 类型化数组的 `toLocaleString`、`Float16Array` | 支持 | 不支持 |
+| `Buffer`（模块 `buffer`） | `Uint8Array` 的子类，有内存池（`Buffer.from` 的小缓冲区共用一个 8 KB 的 `ArrayBuffer`，`byteOffset` 非 0） | 同为 `Uint8Array` 的子类，`slice` / `subarray` 共享内存；没有内存池，每个 `Buffer` 有自己的 `ArrayBuffer`；越界下标读同类型化数组为 `RangeError` |
+| `new Buffer(...)` | 已弃用的构造（字符串、长度、数组） | 只收 `u8[]`（直接接管，不复制）或 `ArrayBuffer` 视图参数；请用 `Buffer.from` / `alloc` |
+| `Buffer` 的内部成员 | 无 | 另有 `toBytes()`（复制为 `u8[]`）、`Buffer.fromBytes(u8[])` 与内部的 `_raw()`（供宿主函数） |
 
 ### 3.5 类与对象
 

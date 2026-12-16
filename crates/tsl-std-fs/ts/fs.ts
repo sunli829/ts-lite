@@ -335,7 +335,7 @@ export class FileHandle {
     const pos = position !== undefined && position !== null ? position : -1;
     const data = await _fs.readAsync(i32(Math.trunc(this.fd)), i32(len), pos);
     for (let i: i32 = 0; i < data.length && off + f64(i) < buffer.length; i++) {
-      buffer._bytes[i32(off) + i] = data[i];
+      buffer[i32(off) + i] = f64(data[i]);
     }
     return { bytesRead: f64(data.length), buffer };
   }
@@ -375,7 +375,7 @@ export class FileHandle {
     if (typeof data === "string") {
       const buf = Buffer.from(data, "utf8");
       const pos = offset !== undefined ? offset : -1;
-      const n = await _fs.writeAsync(i32(Math.trunc(this.fd)), buf._bytes, pos);
+      const n = await _fs.writeAsync(i32(Math.trunc(this.fd)), buf._raw(), pos);
       return { bytesWritten: f64(n), buffer: buf };
     }
     const off = offset !== undefined ? Math.trunc(offset) : 0;
@@ -383,7 +383,7 @@ export class FileHandle {
       length !== undefined ? Math.trunc(length) : Math.max(0, data.length - off);
     const pos = position !== undefined && position !== null ? position : -1;
     const slice = data.subarray(off, off + len);
-    const n = await _fs.writeAsync(i32(Math.trunc(this.fd)), slice._bytes, pos);
+    const n = await _fs.writeAsync(i32(Math.trunc(this.fd)), slice._raw(), pos);
     return { bytesWritten: f64(n), buffer: data };
   }
 
@@ -600,8 +600,8 @@ export class WriteStream extends Writable {
   _write(chunk: unknown, encoding: string, callback: (err?: Error | null) => void): void {
     const bytes =
       chunk instanceof Buffer
-        ? chunk._bytes
-        : Buffer.from(String(chunk), encoding !== "" ? encoding : "utf8")._bytes;
+        ? chunk._raw()
+        : Buffer.from(String(chunk), encoding !== "" ? encoding : "utf8")._raw();
     _fs
       .writeAsync(this._fd, bytes, -1)
       .then((n: i32) => {
@@ -644,9 +644,9 @@ function resolveEncoding(options?: string | EncodingOptions | null): string | nu
 
 function toBytes(data: string | Buffer, encoding?: string): u8[] {
   if (data instanceof Buffer) {
-    return data._bytes;
+    return data._raw();
   }
-  return Buffer.from(data, encoding !== undefined ? encoding : "utf8")._bytes;
+  return Buffer.from(data, encoding !== undefined ? encoding : "utf8")._raw();
 }
 
 function timeToSec(t: number | Date): number {
@@ -1164,7 +1164,7 @@ export function readSync(
   const pos = position !== undefined && position !== null ? position : -1;
   const data = _fs.readSync(i32(Math.trunc(fd)), i32(len), pos);
   for (let i: i32 = 0; i < data.length && off + f64(i) < buffer.length; i++) {
-    buffer._bytes[i32(off) + i] = data[i];
+    buffer[i32(off) + i] = f64(data[i]);
   }
   return f64(data.length);
 }
@@ -1188,14 +1188,14 @@ export function writeSync(
 ): number {
   if (typeof data === "string") {
     const pos = offset !== undefined ? offset : -1;
-    const bytes = Buffer.from(data, "utf8")._bytes;
+    const bytes = Buffer.from(data, "utf8")._raw();
     return f64(_fs.writeSync(i32(Math.trunc(fd)), bytes, pos));
   }
   const off = offset !== undefined ? Math.trunc(offset) : 0;
   const len =
     length !== undefined ? Math.trunc(length) : Math.max(0, data.length - off);
   const pos = position !== undefined && position !== null ? position : -1;
-  const slice = data.subarray(off, off + len)._bytes;
+  const slice = data.subarray(off, off + len)._raw();
   return f64(_fs.writeSync(i32(Math.trunc(fd)), slice, pos));
 }
 

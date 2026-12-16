@@ -567,6 +567,35 @@ impl<'a> Inspector<'a> {
                 _ => 0,
             };
             let name = class.name.as_str();
+            // `Buffer` of module `buffer` (a `Uint8Array`, so with its
+            // view fields): `<Buffer 68 69>`, at most `INSPECT_MAX_BYTES`
+            // (50) bytes.
+            if display_name(name) == "Buffer" && self.field_named(raw, class, "__len").is_some() {
+                let bytes = reference(self.field_named(raw, class, "__bytes"));
+                if bytes != 0 {
+                    let offset = int(self.field_named(raw, class, "__offset")) as usize;
+                    let len = int(self.field_named(raw, class, "__len")) as usize;
+                    let all = tsl_runtime::bytes::byte_slice(bytes);
+                    let view = all.get(offset..offset + len).unwrap_or(&[]);
+                    let shown = view.len().min(50);
+                    let mut text = String::from("<Buffer");
+                    for b in &view[..shown] {
+                        text.push_str(&format!(" {b:02x}"));
+                    }
+                    if view.len() > shown {
+                        let more = view.len() - shown;
+                        text.push_str(&format!(
+                            " ... {more} more byte{}",
+                            if more > 1 { "s" } else { "" }
+                        ));
+                    }
+                    if view.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push('>');
+                    return Some(text);
+                }
+            }
             let mut entries: Vec<String>;
             let open;
             if tsl_runtime::bytes::typed_array_size(name).is_some() {

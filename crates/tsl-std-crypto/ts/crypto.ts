@@ -176,12 +176,12 @@ function toBytes(data: BinaryLike | KeyObject | null | undefined, encoding?: str
     return [];
   }
   if (data instanceof Buffer) {
-    return data._bytes;
+    return data._raw();
   }
   if (data instanceof KeyObject) {
     return data._bytes;
   }
-  return Buffer.from(data, encoding !== undefined ? encoding : "utf8")._bytes;
+  return Buffer.from(data, encoding !== undefined ? encoding : "utf8")._raw();
 }
 
 interface ExtractedKey {
@@ -207,10 +207,10 @@ function extractKeyInput(key: KeyInput): ExtractedKey {
     bytes = key._bytes;
     format = key._format;
   } else if (key instanceof Buffer) {
-    bytes = key._bytes;
+    bytes = key._raw();
     format = "pem";
   } else if (typeof key === "string") {
-    bytes = Buffer.from(key, "utf8")._bytes;
+    bytes = Buffer.from(key, "utf8")._raw();
     format = "pem";
   } else {
     const inner = key.key;
@@ -218,9 +218,9 @@ function extractKeyInput(key: KeyInput): ExtractedKey {
       bytes = inner._bytes;
       format = inner._format;
     } else if (inner instanceof Buffer) {
-      bytes = inner._bytes;
+      bytes = inner._raw();
     } else {
-      bytes = Buffer.from(inner, "utf8")._bytes;
+      bytes = Buffer.from(inner, "utf8")._raw();
     }
     if (key.format !== undefined) format = key.format;
     if (key.padding !== undefined) padding = i32(Math.trunc(key.padding));
@@ -1892,7 +1892,7 @@ export function randomFillSync(buffer: Buffer, offset?: number, size?: number): 
   const len = size !== undefined ? Math.trunc(size) : buffer.length - off;
   const rnd = _crypto.randomBytes(i32(len));
   for (let i: i32 = 0; i < rnd.length && off + f64(i) < buffer.length; i++) {
-    buffer._bytes[i32(off) + i] = rnd[i];
+    buffer[i32(off) + i] = f64(rnd[i]);
   }
   return buffer;
 }
@@ -1962,7 +1962,7 @@ export function randomInt(min: number, max?: number): number {
  * ```
  */
 export function timingSafeEqual(a: Buffer, b: Buffer): boolean {
-  return _crypto.timingSafeEqual(a._bytes, b._bytes);
+  return _crypto.timingSafeEqual(a._raw(), b._raw());
 }
 
 /**

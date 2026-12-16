@@ -240,6 +240,19 @@ mod host_core {
         }
     }
 
+    /// The bytes `start..end` of `bytes` (clamped) decoded with `enc`.
+    #[ts_fn]
+    pub fn bytes_range_to_str(
+        bytes: &[u8],
+        start: i32,
+        end: i32,
+        enc: &str,
+    ) -> std::result::Result<String, HostError> {
+        let end = (end.max(0) as usize).min(bytes.len());
+        let start = (start.max(0) as usize).min(end);
+        bytes_to_str(&bytes[start..end], enc)
+    }
+
     #[ts_fn]
     pub fn byte_length(s: &str, enc: &str) -> std::result::Result<i32, HostError> {
         Ok(str_to_bytes(s, enc)?.len() as i32)

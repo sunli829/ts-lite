@@ -327,7 +327,7 @@ export class Socket extends EventEmitter {
       cb = encodingOrCb;
     }
     const bytes: u8[] =
-      data instanceof Buffer ? data.toBytes() : Buffer.from(data, enc)._bytes;
+      data instanceof Buffer ? data.toBytes() : Buffer.from(data, enc)._raw();
     const onDone = cb;
     this._writeChain = this._writeChain.then(async () => {
       if (this._destroyed || this._id < 0) return;

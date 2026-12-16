@@ -262,7 +262,7 @@ export class TLSSocket extends EventEmitter {
     } else if (typeof encodingOrCb === "function") {
       cb = encodingOrCb;
     }
-    const bytes = data instanceof Buffer ? data._bytes : Buffer.from(data, enc)._bytes;
+    const bytes = data instanceof Buffer ? data._raw() : Buffer.from(data, enc)._raw();
     const onDone = cb;
     _net
       .tlsWrite(this._id, bytes)

@@ -120,9 +120,17 @@ function __zeroBytes(count: i32): u8[] {
  * console.log(buf.slice(1).byteLength); // 3
  * ```
  */
+/** An `ArrayBuffer` holding `bytes`, not copied (internal: `Buffer`
+ * wraps the bytes of host functions). */
+function __adoptBytes(bytes: u8[]): ArrayBuffer {
+  const b = new ArrayBuffer(0);
+  b.__bytes = bytes;
+  return b;
+}
+
 class ArrayBuffer {
-  /** The bytes (internal; views share them). */
-  readonly __bytes: u8[];
+  /** The bytes (internal; views share them; set by `__adoptBytes`). */
+  __bytes: u8[];
 
   /**
    * A buffer of `byteLength` zero bytes.

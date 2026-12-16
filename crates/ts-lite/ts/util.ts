@@ -377,7 +377,7 @@ export class TextDecoder {
    */
   decode(input?: Buffer | u8[]): string {
     if (input === undefined) return "";
-    const bytes: u8[] = input instanceof Buffer ? input._bytes : input;
+    const bytes: u8[] = input instanceof Buffer ? input._raw() : input;
     return _core.textDecode(bytes, this.encoding, this.fatal, this.ignoreBOM);
   }
 }

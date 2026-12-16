@@ -295,8 +295,8 @@ export class ServerHttp2Stream extends EventEmitter {
     }
     const bytes =
       chunk instanceof Buffer
-        ? chunk._bytes
-        : Buffer.from(chunk, encoding !== undefined ? encoding : "utf8")._bytes;
+        ? chunk._raw()
+        : Buffer.from(chunk, encoding !== undefined ? encoding : "utf8")._raw();
     _net.httpRespondChunk(this._reqId, bytes);
     return true;
   }
@@ -352,8 +352,8 @@ export class ServerHttp2Stream extends EventEmitter {
     if (payload !== undefined) {
       finalBytes =
         payload instanceof Buffer
-          ? payload._bytes
-          : Buffer.from(payload, enc)._bytes;
+          ? payload._raw()
+          : Buffer.from(payload, enc)._raw();
     }
     _net.httpRespondEnd(this._reqId, finalBytes);
     this.emit("finish");
@@ -758,7 +758,7 @@ export class ClientHttp2Stream extends EventEmitter {
         this._method,
         this._path,
         _recordToHeadersJson(this._headers),
-        body._bytes
+        body._raw()
       );
       const unpacked = _unpackMetaAndBody(packed);
       const meta = unpacked.meta;

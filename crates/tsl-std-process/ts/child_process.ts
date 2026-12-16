@@ -88,8 +88,8 @@ export interface ExecResult {
 
 function inputBytes(input?: string | Buffer): u8[] {
   if (input === undefined) return [];
-  if (input instanceof Buffer) return input._bytes;
-  return Buffer.from(input, "utf8")._bytes;
+  if (input instanceof Buffer) return input._raw();
+  return Buffer.from(input, "utf8")._raw();
 }
 
 function encodeEnv(env?: Record<string, string>): string[] {
@@ -117,8 +117,8 @@ class ChildStdinStream extends Writable {
   _write(chunk: unknown, encoding: string, callback: (err?: Error | null) => void): void {
     const bytes =
       chunk instanceof Buffer
-        ? chunk._bytes
-        : Buffer.from(String(chunk), encoding !== "" ? encoding : "utf8")._bytes;
+        ? chunk._raw()
+        : Buffer.from(String(chunk), encoding !== "" ? encoding : "utf8")._raw();
     _proc
       .childWriteStdin(this._childId, bytes)
       .then(() => {

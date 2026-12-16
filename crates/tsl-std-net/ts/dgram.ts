@@ -261,7 +261,7 @@ export class Socket extends EventEmitter {
           ? "::1"
           : "127.0.0.1";
     const bytes: u8[] =
-      msg instanceof Buffer ? msg.toBytes() : Buffer.from(msg, "utf8")._bytes;
+      msg instanceof Buffer ? msg.toBytes() : Buffer.from(msg, "utf8")._raw();
     const onDone = cb;
     _net
       .udpSend(this._id, bytes, i32(Math.trunc(port)), targetHost)
