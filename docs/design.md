@@ -1643,17 +1643,17 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | ~~`Promise.all` 等为数组字面量参数单独推断元组类型~~ | **已完成（11.14 D0 / D4）**：前导库按 TS 的声明写签名，结果用映射表达式构造 |
 | ~~数组方法：检查器把 `xs.f(args)` 改写为前导库的 `__array_f(xs, args)`~~ | **基本完成（2b-3）**：前导库 `array.ts` 以 `Array.prototype.m = function <T>(this: T[], ...)` 定义；`concat` 也已移入前导库（11.14 D4，剩余参数元组加映射表达式） |
 | ~~`bigint` 的运算符由检查器按名字改写为 `__bigint` 的方法调用~~ | **已完成（11.14 D6-1、D6-2）**：通用的运算符重载机制（仅前导库）：方法上的装饰器 `@operator("+")`，`operator` 声明在私有模块 `native:operator`、绑定原语 `hir::Prim::Operator`（编译器不看名字，只认原语；其他装饰器仍报 `TSL1006`，与将来支持的 TS 装饰器不冲突）。类记录自己实现的运算符（继承父类，子类可替换），使用处变为普通方法调用（被覆盖时经 vtable）。`bigint` 的运算符改为在 `prelude/bigint.ts` 中用装饰器声明，删除 `bigint_binary` 与 `++` / `--` / 一元 / 复合赋值中的 bigint 分支 |
-| `p.then(cb)` 按方法名探测回调返回 `Promise` 时改调 `__thenAsync`（`expr.rs` `method_call_on`） | 前导库 `then` 写重载（回调返回 `Promise<U>` 的一条在前），由重载解析选择 |
-| `new Set(x)` / `new Map(x)` 按类名把非数组可迭代对象改写为 `[...x]` | 构造参数按 TS 声明为 `Iterable<T>` / `Iterable<readonly [K, V]>` |
+| ~~`p.then(cb)` 按方法名探测回调返回 `Promise` 时改调 `__thenAsync`（`expr.rs` `method_call_on`）~~ | **已完成（11.15 第 3 批）**：未用重载（类方法重载在实现签名上解析，且函数类型的返回值不协变），改为 TS 的写法 `then<R>(f: (value: T) => R): Promise<Awaited<R>>`，前导库在泛型静态方法 `settle` 中按 `instanceof Promise` 展开（每个实例在编译期确定）；`void` 结果可存入含 `undefined` 的联合 |
+| `new Set(x)` / `new Map(x)` 按类名把非数组可迭代对象改写为 `[...x]` | 构造参数按 TS 声明为 `Iterable<T>` / `Iterable<readonly [K, V]>`。**前提未满足**：`Iterable<T>` 目前只能作泛型约束（每次调用按实际类型编译），不能作运行时参数类型，也不能从它推断类型参数；需先让 `Iterable<T>` 成为可传递的值类型 |
 | `push` / `pop` 由检查器生成 `ArrayPush` / `ArrayPop`，因此不参与接口匹配 | 前导库 `Array.prototype.push = function <T>(this: T[], ...items: T[])` 绑定 `native:array` 原语，靠剩余参数特化与内联保持性能；`pop()!` 的优化改为 MIR 折叠 |
-| `Symbol.iterator` 等、`Symbol.for` / `keyFor`、`BigInt.asIntN` / `asUintN` 按名字路由（`stdlib.rs`） | 前导库 `namespace Symbol` / `namespace BigInt` 与同名函数合并 |
-| `new Array(n).fill(v)` 按名字改调 `newFilled`；`new Array` 按类名分流 | 构造函数重载表达，融合移到 MIR |
-| `Promise` / `Generator` 等的 `void` 类型参数按类名替换为 `undefined` | 通用规则：实例化类时 `void` 类型参数一律按 `undefined` 存 |
-| `Array<T>` / `Record<K, V>` 按名字解析（4 处，不看用户遮蔽）；`Partial` 等工具类型写在检查器里 | 前导库 `type Array<T> = T[]`、`type Record<…> = { [P in K]: V }`，工具类型用映射 / 条件类型写在前导库 |
-| `TemplateStringsArray` 按类名字符串识别 | 用前导库类的身份（`prelude_get`）比较 |
-| 合成的 AST 以裸名 `Promise` / `Error` 引用前导库类（用户遮蔽时出错） | 一律经 `prelude_get` 取类 |
-| 运行时按类名判断：`typeof` / `instanceof` / JSON / inspect 看 `"#class:"`、`"__bigint"`、`"__symbol"`、`"Buffer"`、泛型基类名 | 检查器在类布局中写入结构化标志（类的种类、泛型模板），运行时只读标志 |
-| 语法层按名字处理 `Symbol.*`、`Promise`（async 返回类型）、`Reflect`、`eval`、`.prototype.x =`，且不看作用域；生成器返回类型 `Iterable<T>` / `Iterator<T>` 被改名为 `Generator<T>` | 语法层只保留语法，判断移到检查器（解析出绑定之后）；生成器返回类型按可赋值关系检查并保留声明的类型 |
+| ~~`Symbol.iterator` 等、`Symbol.for` / `keyFor`、`BigInt.asIntN` / `asUintN` 按名字路由（`stdlib.rs`）~~ | **已完成（11.15 第 3 批）**：前导库 `namespace Symbol` / `namespace BigInt` 与同名函数合并，删除 `std_member` / `std_call`。只剩 `Symbol.for`（`for` 是关键字，不能作命名空间成员）：限定名 `Symbol.for` 按前导库 `Symbol` 的身份映射到 `__symbol.for`（`symbol_for_call`） |
+| `new Array(n).fill(v)` 按名字改调 `newFilled`；`new Array` 按类名分流（已看用户遮蔽） | 构造函数重载表达，融合移到 MIR。难点：数组无空洞，`new Array<T>(n)` 只对有零值的元素类型成立，需要能在签名中表达“`T` 有零值” |
+| ~~`Promise` / `Generator` 等的 `void` 类型参数按类名替换为 `undefined`~~ | **已完成（11.15 第 3 批）**：实例化类与接口时 `void` 类型参数一律按 `undefined` 存（`void_as_undefined`） |
+| `Array<T>` / `Record<K, V>` 按名字解析；`Partial` 等工具类型写在检查器里 | **部分完成（11.15 第 3 批）**：各处统一经 `is_builtin_type`，用户声明的同名类型 / 类型参数优先；编译器合成的 `#prelude.Record`（索引签名）不受遮蔽。剩余：移到前导库需要映射类型的键为类型参数（`[P in K]`）、`keyof any` 与 `any`，目前不支持 |
+| ~~`TemplateStringsArray` 按类名字符串识别~~ | **已完成（11.15 第 3 批）**：按前导库类的身份比较；也可隐式赋给 `readonly string[]` |
+| ~~合成的 AST 以裸名 `Promise` / `Error` 引用前导库类（用户遮蔽时出错）~~ | **已完成（11.15 第 3 批）**：语法层与检查器合成的代码一律写 `#prelude.<名字>`（`ast::Ident::prelude`），`module_get` 只在前导库声明中查找（不回落到用户同名声明）：async 函数与生成器、标签模板、正则字面量、索引签名（`Record`）、类检查的 `TypeError` |
+| 运行时按类名判断：`typeof` / `instanceof` / JSON / inspect 看 `"#class:"`、`"__bigint"`、`"__symbol"`、`"Buffer"`、泛型基类名 | **基本完成（11.15 第 3 批）**：类布局带 `ClassKind`（类值、元组、对象字面量、`bigint`、`symbol`、`RegExp`、`Map`、`Set`、`ArrayBuffer`、`DataView`、各类型化数组 `TypedArrayKind`），检查器按合成方式与前导库类的身份设置，`typeof` / JSON / inspect / 动态属性与逃逸分析只读它；`Error` 判断按 `ErrorInfo` 中的类。剩余：inspect 的 `<Buffer …>`（模块 `buffer` 的类，检查器拿不到模块身份）与 `native.rs` 中 `toJSON` 的特例 |
+| 语法层按名字处理 `Symbol.*`、`Promise`（async 返回类型）、`Reflect`、`eval`、`.prototype.x =`，且不看作用域；生成器返回类型 `Iterable<T>` / `Iterator<T>` 被改名为 `Generator<T>` | 语法层只保留语法，判断移到检查器（解析出绑定之后）；生成器返回类型按可赋值关系检查并保留声明的类型。（11.15 第 3 批：改名的目标已是 `#prelude.Generator`，不受用户遮蔽） |
 
 完成后，类型检查器中不应再出现按 API 名字匹配的分支。
 
@@ -1744,7 +1744,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 |----|------|------|
 | 1 | 正确性：局部类只捕获外层函数作用域中的名字（语法层预扫描，捕获的名字在检查器中遮蔽模块名）；MIR 指令统一的副作用分类 `Inst::effects()`（调用、可能失败、分配、写字段），LICM、内联与 JIT 共用，LICM 不再把可能失败的 `FieldGet` 提出可能不执行的循环；内联接受 `Concat`，收窄为 `never` 的值传给 `never` 参数 / 局部变量时为 i32 占位（修复死代码中 JIT 的类型不符）；数组长度上限 2^30（`MAX_ARRAY_LENGTH`，BCE 依赖它），带回调的数组方法只访问开始时长度以内且仍存在的下标，相对下标先截断小数；`TypedFunc` 绑定所属 VM 与模块（不符时报错而非未定义行为）；`.tslc` 头部带 HIR / MIR / 字节码定义的模式指纹（`SCHEMA_HASH`），文档注明只加载可信输入 | 已完成 |
 | 2 | 去重与整理：解释器与 JIT 共用接口字段读写（`iface_read` / `iface_write`）、类型测试（`type_test`）与闭包类型判断；原始类型标签只有 `PrimKind::tag` 一套（`Concat` 操作数编码改为标签加 1，去掉 `prim_to_str` 的二次映射与各处魔数）；分派表行宽 `table_stride` 共用，原生代码的扁平接口表只含类的行；JIT 16 字节内联分配合并为 `bump16`；`kind_of` 的装箱原始类型判断改为区间比较；`ErrorKind::SyntaxError`（不再靠改错误名）；codegen 中操作数位宽统一检查（`fit`、`MAX_INTRINSIC_ARGS`）；GC 的 `shade` / `write_barrier` / `Marker::mark` 改为 `unsafe fn`；`env()` 写明引用不得跨辅助函数调用持有，并修正 `call_func` / `throw` / `catch` 中的别名。MIR：前驱、支配树与赋值次数统一到 `cfg.rs`（`preds` / `dominators` / `def_counts`，修正 BCE 对 `then == else_` 重复计前驱），`inline.rs` 用 `Terminator::successors`；直接降为专用指令的原语从 `Intrinsic` 移到 `InstPrim`（`charCodeAt` 与 `reflect` 的 `getField` / `lengthOf` / `callMethod` / `call`），后端不再有不可达分支；按码点取字符的指令改名 `StrCodePointStr`（与按码元的 `charAt` 区分），`has_side_effects` 改名 `may_assign_local`。检查器：推测检查统一为 `speculate`（只隔离诊断，`probe` 照旧整体撤销），合成函数统一为 `push_synth_func` / `return_call`，修改数组的方法名单只留一份 | 已完成 |
-| 3 | 清除按名字的特殊处理（检查器、运行时类名判断、语法层，见 11.12） | 计划中 |
+| 3 | 清除按名字的特殊处理（见 11.12 各行的“11.15 第 3 批”）：合成代码经 `#prelude.` 引用前导库声明；`Array` / `Record` 看用户遮蔽；`void` 类型参数通用规则；`then` 用 `Awaited`；`Symbol` / `BigInt` 静态成员改为合并的命名空间；运行时改读类布局中的 `ClassKind`。剩余：`new Set/Map(iterable)`（需 `Iterable<T>` 值类型）、`push` / `pop` 移入前导库、`new Array(n)`、工具类型移入前导库、语法层的名字判断、`Buffer` 的 inspect | 部分完成 |
 | 4 | CLI 参数解析、`process.exit`、测试框架、公开 API 泄漏、长函数拆分、死代码与过时注释 | 计划中 |
 
 ## 12. 主要风险与对策
