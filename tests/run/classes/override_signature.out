@@ -1,0 +1,6 @@
+console.log: 1 1
+console.log: 101 2
+console.log: 1001 2
+console.log: 1003 2
+console.log: B.h number 5
+console.log: B.h string five

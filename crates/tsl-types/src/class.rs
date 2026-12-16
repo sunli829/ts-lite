@@ -6,7 +6,9 @@ use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, GlobalId, Place, Ty};
 use tsl_syntax::ast::{self, Access};
 
-use crate::{Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, GlobalInfo, RetMode};
+use crate::{
+    expr::mk, Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, GlobalInfo, RetMode,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolveState {
@@ -36,6 +38,18 @@ pub(crate) struct MethodInfo {
     pub owner: usize,
     pub access: Access,
     pub is_abstract: bool,
+}
+
+/// A vtable entry taking calls with the signature of method `base` to
+/// method `func` of class `class`, which overrides it with another
+/// signature and is in slot `slot`.
+pub(crate) struct OverrideThunk {
+    pub thunk: FuncId,
+    pub class: usize,
+    pub base: FuncId,
+    pub func: FuncId,
+    pub slot: u32,
+    pub span: Span,
 }
 
 #[derive(Clone, Copy)]
@@ -723,6 +737,21 @@ impl Checker<'_> {
                 continue;
             }
             match methods.iter_mut().find(|x| x.name == m.name.name) {
+                Some(existing) if self.override_changes_abi(existing.func, func) => {
+                    // Another signature: a new slot for calls with this
+                    // one, and in the old slot a thunk converting calls
+                    // with the overridden signature.
+                    let base = existing.func;
+                    let slot = vtable.len() as u32;
+                    vtable.push(func);
+                    let thunk = self.declare_override_thunk(idx, base, func, slot, m.name.span);
+                    vtable[existing.slot as usize] = thunk;
+                    existing.slot = slot;
+                    existing.func = func;
+                    existing.owner = idx;
+                    existing.access = m.access;
+                    existing.is_abstract = is_abstract;
+                }
                 Some(existing) => {
                     // Override: same slot, new implementation.
                     vtable[existing.slot as usize] = func;
@@ -1429,6 +1458,153 @@ impl Checker<'_> {
     /// Whether calls of `slot` on objects of class `class` must dispatch
     /// dynamically (objects of the class and its subclasses may run
     /// different functions for it).
+    /// Whether method `func` overriding `base` takes or returns values
+    /// another way, so calls made with `base`'s signature need converting:
+    /// other parameter types or another number of parameters, or a
+    /// return type that is not the same or a subclass (an inferred return
+    /// type is taken as the same).
+    fn override_changes_abi(&self, base: FuncId, func: FuncId) -> bool {
+        let b = &self.funcs[base.0 as usize];
+        let f = &self.funcs[func.0 as usize];
+        if b.params != f.params {
+            return true;
+        }
+        match (b.ret, f.ret) {
+            (Some(br), Some(fr)) if br != fr => {
+                match (self.class_index(br), self.class_index(fr)) {
+                    (Some(bc), Some(fc)) => !self.is_subclass(fc, bc),
+                    _ => true,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Declares the thunk taking calls of `base`'s signature to `func`
+    /// (in vtable slot `slot` of class `class`); its body is built by
+    /// [`Self::build_override_thunks`].
+    fn declare_override_thunk(
+        &mut self,
+        class: usize,
+        base: FuncId,
+        func: FuncId,
+        slot: u32,
+        span: Span,
+    ) -> FuncId {
+        let id = FuncId(self.funcs.len() as u32);
+        let b = &self.funcs[base.0 as usize];
+        let name = format!("{}#override", self.funcs[func.0 as usize].name);
+        let params = b.params.clone();
+        let ret = b.ret;
+        self.funcs.push(FuncInfo {
+            name: name.clone(),
+            source: FuncSource::Abstract,
+            params,
+            ret,
+            state: CheckState::Done,
+            hir: None,
+            exported: false,
+            this_class: Some(class),
+            class_scope: Some(class),
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+        });
+        self.override_thunks.push(OverrideThunk {
+            thunk: id,
+            class,
+            base,
+            func,
+            slot,
+            span,
+        });
+        id
+    }
+
+    /// Builds the bodies of the override thunks (after checking, when the
+    /// inferred return types are known): each converts its arguments to
+    /// the overriding method's parameter types (`undefined` for the
+    /// optional parameters it adds), calls the method's slot, and converts
+    /// the result back.
+    pub(crate) fn build_override_thunks(&mut self) {
+        let thunks = std::mem::take(&mut self.override_thunks);
+        for t in thunks {
+            self.build_override_thunk(&t);
+        }
+    }
+
+    fn build_override_thunk(&mut self, t: &OverrideThunk) {
+        let base_params = self.funcs[t.base.0 as usize].params.clone();
+        let base_ret = self.funcs[t.base.0 as usize].ret.unwrap_or(Ty::Error);
+        let params = self.funcs[t.func.0 as usize].params.clone();
+        let ret = self.funcs[t.func.0 as usize].ret.unwrap_or(Ty::Error);
+        let span = t.span;
+        let mut locals = vec![hir::Local {
+            name: "this".into(),
+            ty: self.classes[t.class].ty,
+            boxed: false,
+        }];
+        locals.extend(base_params.iter().enumerate().map(|(i, &ty)| hir::Local {
+            name: format!("#p{i}"),
+            ty,
+            boxed: false,
+        }));
+        let mark = self.diags.len();
+        let mut args = vec![mk(
+            ExprKind::Load(Place::Local(hir::LocalId(0))),
+            locals[0].ty,
+            span,
+        )];
+        let mut ok = true;
+        for (i, &ty) in params.iter().enumerate() {
+            let arg = match base_params.get(i) {
+                Some(&bt) => {
+                    let load = mk(
+                        ExprKind::Load(Place::Local(hir::LocalId(i as u32 + 1))),
+                        bt,
+                        span,
+                    );
+                    self.coerce(load, ty)
+                }
+                None if ty.is_nullable() => mk(ExprKind::Const(hir::Const::Undefined), ty, span),
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            args.push(arg);
+        }
+        let call = mk(ExprKind::CallVirtual { slot: t.slot, args }, ret, span);
+        let body = if !ok {
+            Vec::new()
+        } else if base_ret == Ty::Void {
+            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
+        } else {
+            let value = self.coerce(call, base_ret);
+            vec![hir::Stmt::Return(Some(value))]
+        };
+        if !ok || self.diags.len() != mark {
+            self.diags.truncate(mark);
+            let base_name = self.funcs[t.base.0 as usize].name.clone();
+            let name = self.funcs[t.func.0 as usize].name.clone();
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!("method `{name}` is not compatible with `{base_name}`, which it overrides"),
+                span,
+            );
+        }
+        let info = &mut self.funcs[t.thunk.0 as usize];
+        info.ret = Some(base_ret);
+        info.hir = Some(hir::Function {
+            name: info.name.clone(),
+            params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+            ret: base_ret,
+            locals,
+            body,
+            span,
+            captures: None,
+        });
+    }
+
     pub(crate) fn is_virtual(&self, class: usize, slot: u32) -> bool {
         self.sole_impl(class, slot).is_none()
     }

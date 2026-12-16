@@ -1,0 +1,17 @@
+error[TSL2001]: method `B.f` is not compatible with `A.f`, which it overrides
+ --> override_incompatible.ts:8:3
+  |
+8 |   f(x: string): void {}
+  |   ^
+
+error[TSL2001]: method `C.f` is not compatible with `A.f`, which it overrides
+  --> override_incompatible.ts:11:3
+   |
+11 |   f(x: number, y: string): void {}
+   |   ^
+
+error[TSL2001]: method `C.g` is not compatible with `A.g`, which it overrides
+  --> override_incompatible.ts:12:3
+   |
+12 |   g(): string {
+   |   ^

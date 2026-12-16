@@ -242,6 +242,7 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
             break;
         }
     }
+    c.build_override_thunks();
     // Without promises there is nothing for the host to run.
     if !c.classes.iter().any(|k| k.name.starts_with("Promise<")) {
         for f in c.funcs.iter_mut().filter(|f| f.name == "__runMicrotasks") {
@@ -470,6 +471,9 @@ struct Checker<'a> {
     /// Itable entries for class methods with fewer parameters than the
     /// interface method, by class method and interface parameter count.
     fewer_params_thunks: HashMap<(FuncId, usize), FuncId>,
+    /// Overrides with another signature than the method they override
+    /// (see `class::OverrideThunk`); their bodies are built after checking.
+    override_thunks: Vec<class::OverrideThunk>,
     /// Synthesized getter thunks for optional interface methods implemented
     /// by real class methods or omitted (`undefined`).
     opt_method_thunks: HashMap<(usize, String, Ty), FuncId>,
@@ -720,6 +724,7 @@ impl<'a> Checker<'a> {
             accessor_names: HashSet::new(),
             field_accessor_thunks: HashMap::new(),
             fewer_params_thunks: HashMap::new(),
+            override_thunks: Vec::new(),
             opt_method_thunks: HashMap::new(),
             enums: Vec::new(),
             ns: String::new(),
