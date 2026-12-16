@@ -5,45 +5,45 @@
 //! an array, an object, or a boxed primitive.
 
 use tsl_bytecode::Program;
-use tsl_mir::{CastTarget, ElemKind};
+use tsl_mir::{CastTarget, ElemKind, PrimKind};
 use tsl_runtime::{
     array_get, array_len, array_prim, is_nullish, num, str_len, str_ref, ErrorKind, Heap, Raw,
     RuntimeError, ValueKind, NULL, PRIM_REF, UNDEFINED,
 };
 
-use crate::{field, instance_of, prim_index};
+use crate::{field, instance_of, BOOL_TAG, F64_TAG};
 
 /// A primitive's value as a number.
 pub(crate) fn to_f64(kind: u8, raw: Raw) -> f64 {
-    match kind {
-        0 => f64::from_bits(raw),
-        1 => f32::from_bits(raw as u32) as f64,
-        2 => raw as u32 as i32 as f64,
-        3 => raw as i64 as f64,
-        4 => (raw & 0xff) as f64,
-        _ => (raw != 0) as i32 as f64,
+    match PrimKind::ALL[kind as usize] {
+        PrimKind::F64 => f64::from_bits(raw),
+        PrimKind::F32 => f32::from_bits(raw as u32) as f64,
+        PrimKind::I32 => raw as u32 as i32 as f64,
+        PrimKind::I64 => raw as i64 as f64,
+        PrimKind::U8 => (raw & 0xff) as f64,
+        PrimKind::Bool => (raw != 0) as i32 as f64,
     }
 }
 
 /// A number as a raw primitive of `kind` (with the explicit conversion
 /// functions' semantics).
 pub(crate) fn from_f64(kind: u8, x: f64) -> Raw {
-    match kind {
-        0 => x.to_bits(),
-        1 => (x as f32).to_bits() as Raw,
-        2 => num::f64_to_i32(x) as u32 as Raw,
-        3 => num::f64_to_i64(x) as Raw,
-        _ => (num::f64_to_i32(x) & 0xff) as Raw,
+    match PrimKind::ALL[kind as usize] {
+        PrimKind::F64 => x.to_bits(),
+        PrimKind::F32 => (x as f32).to_bits() as Raw,
+        PrimKind::I32 => num::f64_to_i32(x) as u32 as Raw,
+        PrimKind::I64 => num::f64_to_i64(x) as Raw,
+        PrimKind::U8 | PrimKind::Bool => (num::f64_to_i32(x) & 0xff) as Raw,
     }
 }
 
-fn describe(kind: ValueKind) -> &'static str {
+pub(crate) fn describe(kind: ValueKind) -> &'static str {
     match kind {
         ValueKind::Undefined => "undefined",
         ValueKind::Null => "null",
         ValueKind::Str => "a string",
         ValueKind::Array => "an array",
-        ValueKind::Prim(5) => "a boolean",
+        ValueKind::Prim(BOOL_TAG) => "a boolean",
         ValueKind::Prim(_) => "a number",
         ValueKind::Object(_) => "an object",
     }
@@ -51,7 +51,7 @@ fn describe(kind: ValueKind) -> &'static str {
 
 fn target_name(prog: &Program, t: &CastTarget) -> String {
     match t {
-        CastTarget::Prim(p) => match prim_index(*p) {
+        CastTarget::Prim(p) => match p.tag() {
             0 => "number".into(),
             1 => "f32".into(),
             2 => "i32".into(),
@@ -123,12 +123,12 @@ pub(crate) unsafe fn checked_cast(
             let ValueKind::Prim(k) = kind else {
                 return Err(fail());
             };
-            let want = prim_index(*p);
+            let want = p.tag();
             // SAFETY: a boxed primitive holds its value after the header.
             let raw = unsafe { field::<u64>(v, 8) };
             if k == want {
                 Ok(raw)
-            } else if k == 5 || want == 5 {
+            } else if k == BOOL_TAG || want == BOOL_TAG {
                 Err(fail())
             } else {
                 Ok(from_f64(want, to_f64(k, raw)))
@@ -139,7 +139,7 @@ pub(crate) unsafe fn checked_cast(
             let tag = unsafe { array_prim(v) };
             let ok = match elem.as_deref() {
                 None => tag == PRIM_REF,
-                Some(CastTarget::Prim(p)) => tag == prim_index(*p),
+                Some(CastTarget::Prim(p)) => tag == p.tag(),
                 Some(t) => {
                     tag == PRIM_REF
                         && (0..unsafe { array_len(v) } as i64).all(|i| {
@@ -172,8 +172,8 @@ pub(crate) unsafe fn checked_cast(
             // SAFETY: as above.
             let raw = unsafe { checked_cast(heap, prog, first_class, v, inner) }?;
             match **inner {
-                CastTarget::Prim(p) if kind != ValueKind::Prim(prim_index(p)) => {
-                    Ok(heap.alloc_prim(prim_index(p), raw))
+                CastTarget::Prim(p) if kind != ValueKind::Prim(p.tag()) => {
+                    Ok(heap.alloc_prim(p.tag(), raw))
                 }
                 _ => Ok(v),
             }
@@ -269,7 +269,7 @@ pub(crate) unsafe fn dyn_get(
             }
         });
     }
-    let number = |heap: &mut Heap, x: f64| heap.alloc_prim(0, x.to_bits());
+    let number = |heap: &mut Heap, x: f64| heap.alloc_prim(F64_TAG, x.to_bits());
     match kind {
         ValueKind::Undefined | ValueKind::Null => Err(RuntimeError::new(
             ErrorKind::TypeError,
@@ -300,22 +300,21 @@ pub(crate) unsafe fn dyn_get(
             // SAFETY: the class layout has this field.
             unsafe {
                 Ok(match elem {
-                    ElemKind::U8 => heap.alloc_prim(4, field::<u8>(obj, off) as Raw),
-                    ElemKind::Bool => heap.alloc_prim(5, field::<u8>(obj, off) as Raw),
-                    ElemKind::I32 => heap.alloc_prim(2, field::<u32>(obj, off) as Raw),
-                    ElemKind::F32 => heap.alloc_prim(1, field::<u32>(obj, off) as Raw),
-                    ElemKind::I64 => heap.alloc_prim(3, field::<u64>(obj, off)),
-                    ElemKind::F64 => heap.alloc_prim(0, field::<u64>(obj, off)),
+                    ElemKind::U8 | ElemKind::Bool => {
+                        heap.alloc_prim(elem.prim_tag(), field::<u8>(obj, off) as Raw)
+                    }
+                    ElemKind::I32 | ElemKind::F32 => {
+                        heap.alloc_prim(elem.prim_tag(), field::<u32>(obj, off) as Raw)
+                    }
+                    ElemKind::I64 | ElemKind::F64 => {
+                        heap.alloc_prim(elem.prim_tag(), field::<u64>(obj, off))
+                    }
                     ElemKind::Ref | ElemKind::NullableRef => tsl_runtime::read_ref_field(obj, off),
                 })
             }
         }
         _ => Ok(0),
     }
-}
-
-pub(crate) fn describe_kind(kind: ValueKind) -> &'static str {
-    describe(kind)
 }
 
 /// A number (an `any` value) as an index.

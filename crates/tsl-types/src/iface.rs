@@ -1057,19 +1057,13 @@ impl Checker<'_> {
             ret,
             span,
         );
-        let body = if ret == Ty::Void {
-            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
-        } else {
-            vec![hir::Stmt::Return(Some(call))]
-        };
+        let body = crate::return_call(call, ret);
         let fname = format!("{}.{name}", self.classes[class].name);
         let func = hir::FuncId(self.funcs.len() as u32);
-        self.funcs.push(crate::FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: fname.clone(),
-            source: crate::FuncSource::Abstract,
             params,
             ret: Some(ret),
-            state: crate::CheckState::Done,
             hir: Some(hir::Function {
                 name: fname,
                 params: (0..locals.len() as u32).map(hir::LocalId).collect(),
@@ -1079,11 +1073,8 @@ impl Checker<'_> {
                 span,
                 captures: None,
             }),
-            exported: false,
             this_class: Some(class),
             class_scope: Some(class),
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         let c = &mut self.classes[class];
         let slot = c.vtable.len() as u32;
@@ -1985,20 +1976,14 @@ impl Checker<'_> {
             })
             .collect();
         let call = mk(ExprKind::Call { func: method, args }, ret, span);
-        let body = if ret == Ty::Void {
-            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
-        } else {
-            vec![hir::Stmt::Return(Some(call))]
-        };
+        let body = crate::return_call(call, ret);
         let name = format!("{}#fewer", self.funcs[method.0 as usize].name);
         let param_ids: Vec<LocalId> = (0..locals.len() as u32).map(LocalId).collect();
         let id = hir::FuncId(self.funcs.len() as u32);
-        self.funcs.push(crate::FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: name.clone(),
-            source: crate::FuncSource::Abstract,
             params: params.to_vec(),
             ret: Some(ret),
-            state: crate::CheckState::Done,
             hir: Some(hir::Function {
                 name,
                 params: param_ids,
@@ -2008,11 +1993,8 @@ impl Checker<'_> {
                 span,
                 captures: None,
             }),
-            exported: false,
             this_class: Some(class),
             class_scope: Some(class),
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         self.fewer_params_thunks.insert(key, id);
         id
@@ -2088,12 +2070,10 @@ impl Checker<'_> {
         };
         let param_ids: Vec<LocalId> = (0..locals.len() as u32).map(LocalId).collect();
         let id = hir::FuncId(self.funcs.len() as u32);
-        self.funcs.push(crate::FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: name.clone(),
-            source: crate::FuncSource::Abstract,
             params,
             ret: Some(ret),
-            state: crate::CheckState::Done,
             hir: Some(hir::Function {
                 name,
                 params: param_ids,
@@ -2103,11 +2083,8 @@ impl Checker<'_> {
                 span,
                 captures: None,
             }),
-            exported: false,
             this_class: Some(class),
             class_scope: Some(class),
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         self.field_accessor_thunks.insert(key, id);
         id
@@ -2146,12 +2123,10 @@ impl Checker<'_> {
         };
         let name = format!("{}.opt#{prop}", self.classes[class].name);
         let id = hir::FuncId(self.funcs.len() as u32);
-        self.funcs.push(crate::FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: name.clone(),
-            source: crate::FuncSource::Abstract,
             params: Vec::new(),
             ret: Some(ret_ty),
-            state: crate::CheckState::Done,
             hir: Some(hir::Function {
                 name,
                 params: vec![LocalId(0)],
@@ -2161,11 +2136,8 @@ impl Checker<'_> {
                 span,
                 captures: None,
             }),
-            exported: false,
             this_class: Some(class),
             class_scope: Some(class),
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         self.opt_method_thunks.insert(key, id);
         id

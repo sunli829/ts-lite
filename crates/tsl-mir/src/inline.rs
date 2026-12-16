@@ -505,7 +505,7 @@ struct CfgBody {
 
 /// The blocks every path from which ends in a `throw`: error paths. They
 /// may call anything when inlined, since they do not run normally.
-pub(crate) fn cold_blocks(f: &Function) -> Vec<bool> {
+fn cold_blocks(f: &Function) -> Vec<bool> {
     let mut cold = vec![false; f.blocks.len()];
     loop {
         let mut changed = false;
@@ -515,11 +515,10 @@ pub(crate) fn cold_blocks(f: &Function) -> Vec<bool> {
             }
             let now = match block.term {
                 Terminator::Throw(_) => true,
-                Terminator::Jump(t) => cold[t.0 as usize],
-                Terminator::Branch { then, else_, .. } => {
-                    cold[then.0 as usize] && cold[else_.0 as usize]
-                }
                 Terminator::Return(_) | Terminator::Unreachable => false,
+                Terminator::Jump(_) | Terminator::Branch { .. } => {
+                    block.term.successors().into_iter().all(|t| cold[t])
+                }
             };
             if now {
                 cold[b] = true;
@@ -586,20 +585,13 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
     fn check_acyclic(f: &Function, b: usize, color: &mut [u8]) -> bool {
         color[b] = 1;
         let ok = match f.blocks[b].term {
-            Terminator::Jump(t) => {
-                let ti = t.0 as usize;
-                color[ti] != 1 && (color[ti] == 2 || check_acyclic(f, ti, color))
-            }
-            Terminator::Branch { then, else_, .. } => {
-                let t = then.0 as usize;
-                let e = else_.0 as usize;
-                color[t] != 1
-                    && (color[t] == 2 || check_acyclic(f, t, color))
-                    && color[e] != 1
-                    && (color[e] == 2 || check_acyclic(f, e, color))
-            }
             Terminator::Return(_) | Terminator::Throw(_) => true,
             Terminator::Unreachable => false,
+            Terminator::Jump(_) | Terminator::Branch { .. } => f.blocks[b]
+                .term
+                .successors()
+                .into_iter()
+                .all(|t| color[t] != 1 && (color[t] == 2 || check_acyclic(f, t, color))),
         };
         color[b] = 2;
         ok
@@ -692,13 +684,8 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
                     }
                 }
             };
-            match f.blocks[bi].term {
-                Terminator::Jump(t) => prop(t.0 as usize, &cur),
-                Terminator::Branch { then, else_, .. } => {
-                    prop(then.0 as usize, &cur);
-                    prop(else_.0 as usize, &cur);
-                }
-                _ => {}
+            for t in f.blocks[bi].term.successors() {
+                prop(t, &cur);
             }
         }
         if !changed {
@@ -1211,16 +1198,8 @@ fn specialized(g: &Function, k: usize, l: FuncId) -> Option<Function> {
         return None;
     }
     let insts = || g.blocks.iter().flat_map(|b| b.insts.iter());
-    let mut defs: HashMap<Var, u32> = HashMap::new();
-    for p in &g.params {
-        *defs.entry(*p).or_default() += 1;
-    }
-    for inst in insts() {
-        if let Some(d) = inst.def() {
-            *defs.entry(d).or_default() += 1;
-        }
-    }
-    let single = |v: &Var| defs.get(v) == Some(&1);
+    let defs = crate::cfg::def_counts(g);
+    let single = |v: &Var| defs[v.0 as usize] == 1;
     // The parameter and its (single-assignment) copies.
     let mut alias = vec![g.params[k]];
     if !single(&alias[0]) {

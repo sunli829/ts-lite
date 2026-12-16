@@ -1,14 +1,105 @@
-//! Branches on constants.
+//! Control-flow utilities shared by the passes (predecessors, dominators,
+//! assignment counts), and the simplification of the control flow.
 //!
-//! A branch whose condition is a constant set in the same block becomes a
-//! jump, and blocks no longer reachable are emptied. Such branches come
-//! from type tests the checker decides, e.g. `typeof k === "string"` in a
-//! generic function instantiated for `string`: the function is then
-//! straight-line code the inliner accepts.
+//! Branches on constants: a branch whose condition is a constant set in the
+//! same block becomes a jump, and blocks no longer reachable are emptied.
+//! Such branches come from type tests the checker decides, e.g.
+//! `typeof k === "string"` in a generic function instantiated for `string`:
+//! the function is then straight-line code the inliner accepts.
 
 use std::collections::HashMap;
 
 use crate::{BlockId, Const, Function, Inst, Program, Terminator, Var};
+
+/// The predecessors of every block, each listed once. With
+/// `handlers`, a handler block is also entered from every block it guards
+/// (otherwise it looks unreachable, and so dominated by any block).
+pub(crate) fn preds(f: &Function, handlers: bool) -> Vec<Vec<usize>> {
+    let mut preds = vec![Vec::new(); f.blocks.len()];
+    for (bi, b) in f.blocks.iter().enumerate() {
+        for t in b.term.successors() {
+            if !preds[t].contains(&bi) {
+                preds[t].push(bi);
+            }
+        }
+        if let (true, Some((h, _))) = (handlers, b.handler) {
+            if !preds[h.0 as usize].contains(&bi) {
+                preds[h.0 as usize].push(bi);
+            }
+        }
+    }
+    preds
+}
+
+/// Block dominator sets (dense bitsets over `0..n`) of reachable blocks.
+pub(crate) fn dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
+    let words = n.div_ceil(64).max(1);
+    let mut all_ones = vec![u64::MAX; words];
+    let rem = n % 64;
+    if rem != 0 {
+        all_ones[words - 1] = (1u64 << rem) - 1;
+    }
+    let mut dom = vec![all_ones; n];
+    if n == 0 {
+        return dom;
+    }
+    dom[0] = vec![0; words];
+    dom[0][0] = 1;
+
+    loop {
+        let mut changed = false;
+        for b in 1..n {
+            if preds[b].is_empty() {
+                continue;
+            }
+            let mut next = vec![u64::MAX; words];
+            for &p in &preds[b] {
+                for w in 0..words {
+                    next[w] &= dom[p][w];
+                }
+            }
+            next[b / 64] |= 1u64 << (b % 64);
+            if next != dom[b] {
+                dom[b] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    dom
+}
+
+/// Whether block `a` dominates block `b` (`dom` from [`dominators`]).
+pub(crate) fn dominates(dom: &[Vec<u64>], a: usize, b: usize) -> bool {
+    (dom[b][a / 64] >> (a % 64)) & 1 != 0
+}
+
+/// The number of assignments of every variable: parameters count once,
+/// and the error variable of a handler (set when the handler is entered)
+/// at least twice, so it is never taken as assigned once.
+///
+/// The MIR is not in SSA form: a pass that takes a variable assigned once
+/// as having one value everywhere relies on variables not being read
+/// before they are assigned (the checker's definite assignment).
+pub(crate) fn def_counts(f: &Function) -> Vec<u32> {
+    let mut defs = vec![0u32; f.vars.len()];
+    for p in &f.params {
+        defs[p.0 as usize] += 1;
+    }
+    for b in &f.blocks {
+        if let Some((_, v)) = b.handler {
+            defs[v.0 as usize] = defs[v.0 as usize].max(2);
+        }
+        for inst in &b.insts {
+            if let Some(d) = inst.def() {
+                defs[d.0 as usize] += 1;
+            }
+        }
+    }
+    defs
+}
 
 /// Simplifies the branches of every function.
 pub fn simplify_branches(prog: &mut Program) {

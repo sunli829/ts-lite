@@ -81,18 +81,6 @@ fn zero(b: &mut FunctionBuilder<'_>, t: types::Type) -> Value {
     }
 }
 
-/// The runtime's index of a primitive kind (as in boxed primitives).
-fn prim_index(k: PrimKind) -> i64 {
-    match k {
-        PrimKind::F64 => 0,
-        PrimKind::F32 => 1,
-        PrimKind::I32 => 2,
-        PrimKind::I64 => 3,
-        PrimKind::U8 => 4,
-        PrimKind::Bool => 5,
-    }
-}
-
 struct Ctx<'a, 'b> {
     b: FunctionBuilder<'b>,
     m: &'a mut JITModule,
@@ -241,63 +229,39 @@ impl Ctx<'_, '_> {
     /// Allocates a 16-byte closure box inline from the class-0 allocation run,
     /// falling back to [`Helper::BoxNew`] when the run is exhausted.
     fn box_new(&mut self, is_ref: bool) -> Value {
-        let ctx = self.ctx;
-        if !self.h.inline_alloc {
-            let r = self.i32c(is_ref as i64);
-            return self.rt1(Helper::BoxNew, &[ctx, r]);
-        }
-        let off = (tsl_gc::run_index(0, is_ref) * size_of::<tsl_gc::Run>()) as i32;
-        let runs = self
-            .b
-            .ins()
-            .load(types::I64, mem(), ctx, ctx_offset::ALLOC_RUNS);
-        let next = self.b.ins().load(types::I64, mem(), runs, off);
-        let end = self.b.ins().load(types::I64, mem(), runs, off + 8);
-        let bumped = self.b.ins().iadd_imm_s(next, 16);
-        let fits = self
-            .b
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, bumped, end);
-        let fast = self.b.create_block();
-        let slow = self.b.create_block();
-        let join = self.b.create_block();
-        self.b.append_block_param(join, types::I64);
-        self.b.ins().brif(fits, fast, NO_ARGS, slow, NO_ARGS);
-
-        self.b.switch_to_block(fast);
-        self.b.ins().store(mem(), bumped, runs, off);
-        let base = self
-            .b
-            .ins()
-            .load(types::I32, mem(), ctx, ctx_offset::PRIM_BOX);
-        // `leaf_box_ty` is `PRIM_BOX - 2`, `ref_box_ty` is `PRIM_BOX - 1`.
-        let tid = self.b.ins().iadd_imm_s(base, if is_ref { -1 } else { -2 });
-        let tid = self.b.ins().uextend(types::I64, tid);
-        let zero = self.b.ins().iconst(types::I64, 0);
-        self.b.ins().store(mem(), tid, next, 0);
-        self.b.ins().store(mem(), zero, next, 8);
-        self.b.ins().jump(join, &[BlockArg::Value(next)]);
-
-        self.b.set_cold_block(slow);
-        self.b.switch_to_block(slow);
         let r = self.i32c(is_ref as i64);
-        let o = self.rt1(Helper::BoxNew, &[ctx, r]);
-        self.b.ins().jump(join, &[BlockArg::Value(o)]);
-
-        self.b.switch_to_block(join);
-        self.b.block_params(join)[0]
+        // `leaf_box_ty` is `PRIM_BOX - 2`, `ref_box_ty` is `PRIM_BOX - 1`.
+        let tid_off = if is_ref { -1 } else { -2 };
+        self.bump16(is_ref, tid_off, None, Helper::BoxNew, &[r])
     }
 
     /// Boxes a primitive value inline from the 16-byte noscan allocation run,
     /// falling back to [`Helper::BoxPrim`] when the run is exhausted.
     fn box_prim(&mut self, kind: PrimKind, raw: Value) -> Value {
+        let k_idx = kind.tag() as i64;
+        let k = self.i32c(k_idx);
+        self.bump16(false, k_idx, Some(raw), Helper::BoxPrim, &[k, raw])
+    }
+
+    /// A 16-byte object of type id `PRIM_BOX + tid_off` whose second word is
+    /// `payload` (or 0), bumped from the class-0 allocation run (`scan` for
+    /// the traced one); when the run is used up (or inline allocation is
+    /// off), `slow(ctx, slow_args...)` allocates it.
+    fn bump16(
+        &mut self,
+        scan: bool,
+        tid_off: i64,
+        payload: Option<Value>,
+        slow_helper: Helper,
+        slow_args: &[Value],
+    ) -> Value {
         let ctx = self.ctx;
-        let k_idx = prim_index(kind);
+        let mut args = vec![ctx];
+        args.extend_from_slice(slow_args);
         if !self.h.inline_alloc {
-            let k = self.i32c(k_idx);
-            return self.rt1(Helper::BoxPrim, &[ctx, k, raw]);
+            return self.rt1(slow_helper, &args);
         }
-        let off = (tsl_gc::run_index(0, false) * size_of::<tsl_gc::Run>()) as i32;
+        let off = (tsl_gc::run_index(0, scan) * size_of::<tsl_gc::Run>()) as i32;
         let runs = self
             .b
             .ins()
@@ -321,16 +285,16 @@ impl Ctx<'_, '_> {
             .b
             .ins()
             .load(types::I32, mem(), ctx, ctx_offset::PRIM_BOX);
-        let tid = self.b.ins().iadd_imm_s(base, k_idx);
+        let tid = self.b.ins().iadd_imm_s(base, tid_off);
         let tid = self.b.ins().uextend(types::I64, tid);
+        let payload = payload.unwrap_or_else(|| self.b.ins().iconst(types::I64, 0));
         self.b.ins().store(mem(), tid, next, 0);
-        self.b.ins().store(mem(), raw, next, 8);
+        self.b.ins().store(mem(), payload, next, 8);
         self.b.ins().jump(join, &[BlockArg::Value(next)]);
 
         self.b.set_cold_block(slow);
         self.b.switch_to_block(slow);
-        let k = self.i32c(k_idx);
-        let o = self.rt1(Helper::BoxPrim, &[ctx, k, raw]);
+        let o = self.rt1(slow_helper, &args);
         self.b.ins().jump(join, &[BlockArg::Value(o)]);
 
         self.b.switch_to_block(join);
@@ -1612,10 +1576,10 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let r = c.b.block_params(join)[0];
             c.set(*dst, r);
         }
-        Inst::StrCharAt { dst, string, index } => {
+        Inst::StrCodePointStr { dst, string, index } => {
             let s = c.get(*string);
             let i = c.get(*index);
-            let r = c.rt1(Helper::StrCharAt, &[ctx, s, i]);
+            let r = c.rt1(Helper::StrCodePointStr, &[ctx, s, i]);
             c.check_pending();
             c.set(*dst, r);
         }
@@ -1876,7 +1840,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 TypeTest::Null | TypeTest::Undefined | TypeTest::Nullish => {
                     unreachable!("tested inline")
                 }
-                TypeTest::Prim(k) => (tt::PRIM, prim_index(k)),
+                TypeTest::Prim(k) => (tt::PRIM, k.tag() as i64),
                 TypeTest::Str => (tt::STR, 0),
                 TypeTest::Array => (tt::ARRAY, 0),
                 TypeTest::Function => (tt::FUNCTION, 0),
@@ -1926,7 +1890,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 c.b.switch_to_block(boxed);
                 let tid = c.b.ins().load(types::I32, mem(), v, 0);
                 let base = c.b.ins().load(types::I32, mem(), ctx, ctx_offset::PRIM_BOX);
-                let want = c.b.ins().iadd_imm_s(base, prim_index(kind));
+                let want = c.b.ins().iadd_imm_s(base, kind.tag() as i64);
                 let same = c.b.ins().icmp(IntCC::Equal, tid, want);
                 c.b.ins().brif(same, fast, NO_ARGS, slow, NO_ARGS);
                 c.b.switch_to_block(fast);
@@ -2398,11 +2362,11 @@ fn convert(c: &mut Ctx<'_, '_>, op: ConvOp, src_ty: MTy, x: Value) -> Value {
         }
         ConvOp::UnionToStr => c.rt1(Helper::UnionToStr, &[ctx, x]),
         ConvOp::StrToF64 => c.rt1(Helper::StrToF64, &[x]),
-        ConvOp::F64ToStr => prim_to_str(c, 0),
-        ConvOp::F32ToStr => prim_to_str(c, 1),
-        ConvOp::I32ToStr => prim_to_str(c, 2),
-        ConvOp::I64ToStr => prim_to_str(c, 3),
-        ConvOp::BoolToStr => prim_to_str(c, 5),
+        ConvOp::F64ToStr => prim_to_str(c, PrimKind::F64.tag() as i64),
+        ConvOp::F32ToStr => prim_to_str(c, PrimKind::F32.tag() as i64),
+        ConvOp::I32ToStr => prim_to_str(c, PrimKind::I32.tag() as i64),
+        ConvOp::I64ToStr => prim_to_str(c, PrimKind::I64.tag() as i64),
+        ConvOp::BoolToStr => prim_to_str(c, PrimKind::Bool.tag() as i64),
     }
 }
 

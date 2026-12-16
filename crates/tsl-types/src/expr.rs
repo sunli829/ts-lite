@@ -3802,18 +3802,7 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let name = method.name.as_str();
-        if matches!(
-            name,
-            "push"
-                | "pop"
-                | "shift"
-                | "unshift"
-                | "splice"
-                | "sort"
-                | "reverse"
-                | "fill"
-                | "copyWithin"
-        ) {
+        if is_array_mutator(name) {
             let ty = obj.ty;
             self.diags.push(
                 Diagnostic::error(
@@ -4080,18 +4069,7 @@ impl Checker<'_> {
         if let Some(class) = self.class_index(obj.ty) {
             if self.classes[class].name == "TemplateStringsArray"
                 && self.classes[class].method(&method.name).is_none()
-                && !matches!(
-                    method.name.as_str(),
-                    "push"
-                        | "pop"
-                        | "shift"
-                        | "unshift"
-                        | "splice"
-                        | "sort"
-                        | "reverse"
-                        | "fill"
-                        | "copyWithin"
-                )
+                && !is_array_mutator(&method.name)
             {
                 let cooked = self.template_strings_as_array(obj.clone());
                 if let Ok(e) = self.builtin_method(ctx, cooked, method, args, span) {
@@ -4180,25 +4158,23 @@ impl Checker<'_> {
                 .all(|m| self.class_index(*m).is_some())
         {
             let mut stmts = Vec::new();
-            let mut probe = self.probe_diagnostics();
-            let shared: Vec<ast::Expr> = args
-                .iter()
-                .map(|a| match &a.kind {
-                    ast::ExprKind::Lambda(_)
-                    | ast::ExprKind::Ident(_)
-                    | ast::ExprKind::Number { .. }
-                    | ast::ExprKind::Str(_)
-                    | ast::ExprKind::Bool(_)
-                    | ast::ExprKind::Null => a.clone(),
-                    _ => {
-                        let x = self.check_expr(ctx, a, None);
-                        self.bind_temp(ctx, x, &mut stmts)
-                    }
-                })
-                .collect();
-            let failed = self.diags.has_errors();
-            self.restore_diagnostics(&mut probe);
-            if !failed {
+            let (shared, diags) = self.speculate(|c| -> Vec<ast::Expr> {
+                args.iter()
+                    .map(|a| match &a.kind {
+                        ast::ExprKind::Lambda(_)
+                        | ast::ExprKind::Ident(_)
+                        | ast::ExprKind::Number { .. }
+                        | ast::ExprKind::Str(_)
+                        | ast::ExprKind::Bool(_)
+                        | ast::ExprKind::Null => a.clone(),
+                        _ => {
+                            let x = c.check_expr(ctx, a, None);
+                            c.bind_temp(ctx, x, &mut stmts)
+                        }
+                    })
+                    .collect()
+            });
+            if !diags.has_errors() {
                 let r = self.union_class_dispatch(ctx, obj, span, |this, ctx, member| {
                     this.method_call_on(ctx, member, method, type_args, &shared, span)
                 });
@@ -4269,22 +4245,21 @@ impl Checker<'_> {
             return Err(obj);
         };
         let mut stmts = Vec::new();
-        let mut probe = self.probe_diagnostics();
-        let u = self.temp(ctx, obj.clone(), &mut stmts);
-        let branches: Vec<hir::Expr> = members
-            .iter()
-            .map(|m| {
-                let narrowed = self.narrow_expr(u.clone(), *m);
-                access(self, ctx, narrowed)
-            })
-            .collect();
-        let failed = self.diags.has_errors() || branches.iter().any(|b| b.ty == Ty::Error);
-        let mut branch_diags = self.probe_diagnostics();
-        self.restore_diagnostics(&mut probe);
-        if failed {
+        let ((u, branches), branch_diags) = self.speculate(|c| {
+            let u = c.temp(ctx, obj.clone(), &mut stmts);
+            let branches: Vec<hir::Expr> = members
+                .iter()
+                .map(|m| {
+                    let narrowed = c.narrow_expr(u.clone(), *m);
+                    access(c, ctx, narrowed)
+                })
+                .collect();
+            (u, branches)
+        });
+        if branch_diags.has_errors() || branches.iter().any(|b| b.ty == Ty::Error) {
             return Err(obj);
         }
-        self.diags.extend(std::mem::take(&mut branch_diags));
+        self.diags.extend(branch_diags);
         let void = branches.iter().all(|b| b.ty == Ty::Void);
         let ty = if void {
             Ty::Void
@@ -4898,9 +4873,7 @@ impl Checker<'_> {
             && args.len() == 1
             && !matches!(args[0].kind, ast::ExprKind::Array(_))
         {
-            let saved = std::mem::take(&mut self.diags);
-            let probed_ty = self.check_expr(ctx, &args[0], None).ty;
-            self.diags = saved;
+            let (probed_ty, _) = self.speculate(|c| c.check_expr(ctx, &args[0], None).ty);
             let is_non_array_iterable = probed_ty != Ty::Error
                 && probed_ty != Ty::Undefined
                 && probed_ty.non_null().elem().is_none()

@@ -138,6 +138,8 @@ pub enum Prim {
     Math(MathOp),
     /// [`ExprKind::Intrinsic`].
     Intrinsic(Intrinsic),
+    /// A dedicated MIR instruction (see [`InstPrim`]).
+    Inst(InstPrim),
     /// Type reflection: a declared generic function `f<T>(): i32` whose
     /// result is the index of the description of `T` in
     /// [`Program::types`] (a constant of each instance).
@@ -147,6 +149,36 @@ pub enum Prim {
     /// modules; the checker binds the operator to the decorated method.
     /// Never called.
     Operator,
+}
+
+impl From<Intrinsic> for Prim {
+    fn from(op: Intrinsic) -> Self {
+        Prim::Intrinsic(op)
+    }
+}
+
+impl From<InstPrim> for Prim {
+    fn from(op: InstPrim) -> Self {
+        Prim::Inst(op)
+    }
+}
+
+/// Host functions MIR lowers to dedicated instructions rather than to
+/// intrinsics (so no backend sees them as such).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum InstPrim {
+    /// `StrCodeUnit(s, i)`: `s.charCodeAt(i)`.
+    StrCodeUnit,
+    /// Reflection on `unknown` values (the `reflect` module; design doc
+    /// 8.4, 11.14), the runtime's type-directed lookups: `ReflectGet(o,
+    /// key)` a property or array element (`undefined` if absent),
+    /// `ReflectLength(a)` an array's length, `ReflectCall(o, name,
+    /// args...)` calls method `name` (a string) of `o`, `ReflectApply(f,
+    /// args...)` calls the function `f` with the arguments (any number).
+    ReflectGet,
+    ReflectLength,
+    ReflectCall,
+    ReflectApply,
 }
 
 /// What a host entry is.
@@ -615,7 +647,6 @@ pub fn eval_math(op: MathOp, a: f64, b: f64) -> f64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Intrinsic {
     StrCharAt,
-    StrCharCodeAt,
     StrCodePointAt,
     StrAt,
     StrIndexOf,
@@ -697,21 +728,9 @@ pub enum Intrinsic {
     EphemeronKey,
     EphemeronVal,
     EphemeronSetVal,
-    /// Reflection on `unknown` values (the `reflect` module; design doc
-    /// 8.4, 11.14). Lowered by MIR to the runtime's type-directed lookups,
-    /// never reaching a backend as intrinsics: `ReflectGet(o, key)` a
-    /// property or array element (`undefined` if absent),
-    /// `ReflectLength(a)` an array's length, `ReflectCall(o, name,
-    /// args...)` calls method `name` (a string) of `o`.
-    ReflectGet,
-    ReflectLength,
-    ReflectCall,
     /// `ReflectDeepEqual(a, b, strict)`: deep equality by reflection over
     /// the runtime layout (`util.isDeepStrictEqual`).
     ReflectDeepEqual,
-    /// `ReflectApply(f, args...)`: calls the function `f` with the
-    /// arguments (any number).
-    ReflectApply,
     /// Byte memory (`native:bytes`, backing `ArrayBuffer` and its views):
     /// `BytesGetX(bytes, offset, littleEndian)` reads the value of type `X`
     /// stored at byte `offset` of the `u8[]` `bytes` (`I8` .. `I32` as
@@ -790,11 +809,10 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 79] = {
+    pub const ALL: [Intrinsic; 74] = {
         use Intrinsic::*;
         [
             StrCharAt,
-            StrCharCodeAt,
             StrCodePointAt,
             StrAt,
             StrIndexOf,
@@ -849,11 +867,7 @@ impl Intrinsic {
             EphemeronKey,
             EphemeronVal,
             EphemeronSetVal,
-            ReflectGet,
-            ReflectLength,
-            ReflectCall,
             ReflectDeepEqual,
-            ReflectApply,
             BytesGetI8,
             BytesGetU8,
             BytesGetI16,
@@ -977,7 +991,7 @@ pub enum ExprKind {
     StrLen(Box<Expr>),
     /// The code point starting at unit `index` of a `string`, as a
     /// `string` (used by `for...of` over strings).
-    StrCharAt {
+    StrCodePointStr {
         string: Box<Expr>,
         index: Box<Expr>,
     },

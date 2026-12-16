@@ -1,9 +1,9 @@
 //! Mid-level IR.
 //!
 //! A control-flow graph of basic blocks over typed virtual registers
-//! ([`Var`]). In this first version variables may be assigned more than
-//! once (it is not SSA); the JIT builds SSA with `cranelift-frontend`, and
-//! optimization passes will introduce SSA when they need it.
+//! ([`Var`]). Variables may be assigned more than once (it is not SSA);
+//! the JIT builds SSA with `cranelift-frontend`, and the passes treat a
+//! variable assigned once (`cfg::def_counts`) as having a single value.
 
 mod bce;
 mod cfg;
@@ -139,6 +139,42 @@ pub enum PrimKind {
     I64,
     U8,
     Bool,
+}
+
+impl PrimKind {
+    /// Every kind, indexed by its [`tag`](Self::tag).
+    pub const ALL: [PrimKind; 6] = [
+        PrimKind::F64,
+        PrimKind::F32,
+        PrimKind::I32,
+        PrimKind::I64,
+        PrimKind::U8,
+        PrimKind::Bool,
+    ];
+
+    /// The machine type of a primitive of this kind.
+    pub fn mty(self) -> MTy {
+        match self {
+            PrimKind::F64 => MTy::F64,
+            PrimKind::F32 => MTy::F32,
+            PrimKind::I32 | PrimKind::U8 => MTy::I32,
+            PrimKind::I64 => MTy::I64,
+            PrimKind::Bool => MTy::Bool,
+        }
+    }
+
+    /// The runtime tag of a boxed primitive of this kind (and of an array
+    /// of such elements).
+    pub const fn tag(self) -> u8 {
+        match self {
+            PrimKind::F64 => 0,
+            PrimKind::F32 => 1,
+            PrimKind::I32 => 2,
+            PrimKind::I64 => 3,
+            PrimKind::U8 => 4,
+            PrimKind::Bool => 5,
+        }
+    }
 }
 
 /// How an `any` value is passed to a parameter (or stored in a field)
@@ -355,24 +391,32 @@ pub enum ConvOp {
     StrToF64,
 }
 
+/// The row width of a flat dispatch table whose rows have the lengths
+/// `lens` (vtables of classes, methods of itables): the longest, at least 1.
+/// Native code indexes the tables the interpreter lays out with it.
+pub fn table_stride(lens: impl Iterator<Item = usize>) -> u32 {
+    lens.max().unwrap_or(0).max(1) as u32
+}
+
 /// The most operands of a [`Inst::Concat`] that formats numbers itself.
 pub const MAX_MIXED_CONCAT: usize = 16;
 
 /// The kinds of [`Inst::Concat`] operands, 4 bits each (operand `i` at bit
-/// `4 * i`): 0 string, 1 `i32`, 2 `i64`, 3 `f64`, 4 `f32`, 5 boolean. All
-/// strings give 0.
+/// `4 * i`): 0 for a string, else the [`PrimKind::tag`] of the primitive
+/// plus 1 (as `Heap::prim_string` takes). All strings give 0.
 pub fn concat_kinds(types: impl Iterator<Item = MTy>) -> u64 {
     let mut kinds = 0;
     for (i, t) in types.enumerate() {
-        let k: u64 = match t {
+        let prim = match t {
             // A reference operand is a string (e.g. a narrowed union).
-            MTy::Str | MTy::Ref => 0,
-            MTy::I32 => 1,
-            MTy::I64 => 2,
-            MTy::F64 => 3,
-            MTy::F32 => 4,
-            MTy::Bool => 5,
+            MTy::Str | MTy::Ref => None,
+            MTy::I32 => Some(PrimKind::I32),
+            MTy::I64 => Some(PrimKind::I64),
+            MTy::F64 => Some(PrimKind::F64),
+            MTy::F32 => Some(PrimKind::F32),
+            MTy::Bool => Some(PrimKind::Bool),
         };
+        let k = prim.map_or(0, |p| p.tag() as u64 + 1);
         if k != 0 {
             assert!(i < MAX_MIXED_CONCAT, "too many Concat operands");
             kinds |= k << (4 * i);
@@ -476,7 +520,7 @@ pub enum Inst {
         index: Var,
     },
     /// The code point at unit `index` of a string, as a string.
-    StrCharAt {
+    StrCodePointStr {
         dst: Var,
         string: Var,
         index: Var,

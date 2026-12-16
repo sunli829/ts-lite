@@ -562,9 +562,7 @@ impl Checker<'_> {
                         ast::ExprKind::Spread(inner) => inner,
                         _ => item,
                     };
-                    let saved = std::mem::take(&mut self.diags);
-                    let t = self.check_expr(ctx, probe, None).ty;
-                    let new_diags = std::mem::replace(&mut self.diags, saved);
+                    let (t, new_diags) = self.speculate(|c| c.check_expr(ctx, probe, None).ty);
                     if t == Ty::Error {
                         self.diags.extend(new_diags);
                     }

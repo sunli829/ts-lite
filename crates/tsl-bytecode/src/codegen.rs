@@ -101,6 +101,12 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
     })
 }
 
+/// `x` as a narrower operand field, or an error naming `what` in function
+/// `f` when it does not fit.
+fn fit<T: TryFrom<usize>>(f: &mir::Function, x: usize, what: &str) -> Result<T, CodegenError> {
+    T::try_from(x).map_err(|_| CodegenError(format!("in `{}`: too many {what} ({x})", f.name)))
+}
+
 fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, CodegenError> {
     let alloc = crate::regalloc::allocate(f);
     if alloc.n_regs >= NO_REG as u32 {
@@ -314,6 +320,13 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     });
                 }
                 Inst::Intrinsic { dst, op, args } => {
+                    if args.len() > crate::MAX_INTRINSIC_ARGS {
+                        return Err(CodegenError(format!(
+                            "in `{}`: too many intrinsic operands ({})",
+                            f.name,
+                            args.len()
+                        )));
+                    }
                     let n = args.len() as u8;
                     let args = pool(args, &mut arg_pool);
                     code.push(push_ext(
@@ -387,7 +400,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         ExtOp::Concat {
                             d: reg(*dst),
                             args,
-                            n: parts.len() as u16,
+                            n: fit(f, parts.len(), "concatenated values")?,
                         },
                     ));
                 }
@@ -435,7 +448,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     s: reg(*string),
                     i: reg(*index),
                 }),
-                Inst::StrCharAt { dst, string, index } => code.push(Op::StrCharAt {
+                Inst::StrCodePointStr { dst, string, index } => code.push(Op::StrCodePointStr {
                     d: reg(*dst),
                     s: reg(*string),
                     i: reg(*index),
@@ -727,7 +740,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                             prim: elem.prim_tag(),
                             keys: *keys,
                             args,
-                            n: values.len() as u16,
+                            n: fit(f, values.len(), "dictionary entries")?,
                         },
                     ));
                 }
@@ -769,7 +782,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         ExtOp::DynCall {
                             d: reg(*dst),
                             args: pooled,
-                            n: all.len() as u16,
+                            n: fit(f, all.len(), "arguments")?,
                             name: name.map(|n| n.0).unwrap_or(u32::MAX),
                         },
                     ));
@@ -804,8 +817,9 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     ExtOp::IGet {
                         d: reg(*dst),
                         o: reg(*object),
+                        // (`generate` checks that interface ids fit.)
                         iface: *iface as u16,
-                        member: *member as u16,
+                        member: fit(f, *member as usize, "interface members")?,
                     },
                 )),
                 Inst::IfaceSet {
@@ -817,8 +831,9 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                     &mut ext,
                     ExtOp::ISet {
                         o: reg(*object),
+                        // (`generate` checks that interface ids fit.)
                         iface: *iface as u16,
-                        member: *member as u16,
+                        member: fit(f, *member as usize, "interface members")?,
                         v: reg(*value),
                     },
                 )),
@@ -834,7 +849,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
                         ExtOp::ICall {
                             d: dst.map(reg).unwrap_or(NO_REG),
                             iface: *iface as u16,
-                            method: *method as u16,
+                            method: fit(f, *method as usize, "interface methods")?,
                             args,
                         },
                     ));

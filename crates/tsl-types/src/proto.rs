@@ -139,12 +139,10 @@ impl Checker<'_> {
         let id = FuncId(self.funcs.len() as u32);
         let mut all = vec![recv];
         all.extend(params.iter().copied());
-        self.funcs.push(crate::FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: name.clone(),
-            source: FuncSource::Abstract,
             params: all,
             ret: Some(ret),
-            state: crate::CheckState::Done,
             hir: Some(hir::Function {
                 name,
                 params: (0..locals.len() as u32).map(hir::LocalId).collect(),
@@ -154,11 +152,8 @@ impl Checker<'_> {
                 span,
                 captures: None,
             }),
-            exported: false,
             this_class: None,
             class_scope: None,
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         self.length_thunks.insert((recv, setter), id);
         id

@@ -11,12 +11,6 @@ use tsl_runtime::{
 
 use crate::field;
 
-fn syntax_error(message: String) -> RuntimeError {
-    let mut e = RuntimeError::new(ErrorKind::Error, message);
-    e.name = "SyntaxError".into();
-    e
-}
-
 /// A string as a JSON string literal; unpaired surrogates are escaped.
 fn quote(s: Units<'_>, out: &mut String) {
     out.push('"');
@@ -367,7 +361,7 @@ impl Parser<'_, '_> {
     }
 
     fn fail<T>(&self) -> Result<T, RuntimeError> {
-        Err(syntax_error(match self.peek() {
+        Err(RuntimeError::syntax(match self.peek() {
             Some(c) => format!("Unexpected token '{c}' in JSON at position {}", self.i),
             None => "Unexpected end of JSON input".into(),
         }))
@@ -577,11 +571,11 @@ impl Parser<'_, '_> {
             }
             't' if self.rest_starts_with("true") => {
                 self.i += 4;
-                Ok(self.heap.alloc_prim(5, 1))
+                Ok(self.heap.alloc_prim(PrimKind::Bool.tag(), 1))
             }
             'f' if self.rest_starts_with("false") => {
                 self.i += 5;
-                Ok(self.heap.alloc_prim(5, 0))
+                Ok(self.heap.alloc_prim(PrimKind::Bool.tag(), 0))
             }
             'n' if self.rest_starts_with("null") => {
                 self.i += 4;
@@ -589,7 +583,7 @@ impl Parser<'_, '_> {
             }
             '-' | '0'..='9' => {
                 let x = self.number()?;
-                Ok(self.heap.alloc_prim(0, x.to_bits()))
+                Ok(self.heap.alloc_prim(PrimKind::F64.tag(), x.to_bits()))
             }
             _ => self.fail(),
         }
@@ -735,7 +729,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
             TypeDesc::Prim(k) => {
                 if matches!(c, Some('-' | '0'..='9')) {
                     let x = self.p.number()?;
-                    Ok(crate::dynamic::from_f64(prim_tag(*k), x))
+                    Ok(crate::dynamic::from_f64(k.tag(), x))
                 } else {
                     self.mismatch(ty)
                 }
@@ -757,7 +751,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 let v = unsafe { self.value(*inner)? };
                 Ok(match &self.prog.types[*inner as usize] {
                     // Primitives in unions are boxed.
-                    TypeDesc::Prim(k) => self.p.heap.alloc_prim(prim_tag(*k), v),
+                    TypeDesc::Prim(k) => self.p.heap.alloc_prim(k.tag(), v),
                     _ => v,
                 })
             }
@@ -880,17 +874,6 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 Ok(obj)
             }
         }
-    }
-}
-
-fn prim_tag(k: PrimKind) -> u8 {
-    match k {
-        PrimKind::F64 => 0,
-        PrimKind::F32 => 1,
-        PrimKind::I32 => 2,
-        PrimKind::I64 => 3,
-        PrimKind::U8 => 4,
-        PrimKind::Bool => 5,
     }
 }
 

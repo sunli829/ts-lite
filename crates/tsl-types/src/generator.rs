@@ -29,7 +29,7 @@ use crate::{
     destructure::{e, ident, member, name_expr},
     expr::error_expr,
     resumable::Glue,
-    Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, RetMode,
+    Binding, CheckState, Checker, FnCtx, FuncSource, RetMode,
 };
 
 const PROMISE: &str = "#p";
@@ -690,18 +690,13 @@ impl Checker<'_> {
         }
         let step_id = FuncId(self.funcs.len() as u32);
         let (outer, step) = crate::resumable::lower(f, &glue, step_id);
-        self.funcs.push(FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: step.name.clone(),
-            source: FuncSource::Abstract,
             params: gen.map(|_| vec![ret]).unwrap_or_default(),
             ret: Some(step.ret),
-            state: CheckState::Done,
             hir: Some(step),
-            exported: false,
             this_class: None,
             class_scope: ctx.class_scope,
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         Some(outer)
     }

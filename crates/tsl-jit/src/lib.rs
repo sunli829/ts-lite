@@ -317,21 +317,9 @@ impl Jit {
                 .map_err(|e| JitError(format!("declaring {name}: {e}")))
         };
         let n_classes = prog.classes.len() as u32;
-        let vt_stride = prog
-            .classes
-            .iter()
-            .map(|c| c.vtable.len())
-            .max()
-            .unwrap_or(0)
-            .max(1) as u32;
+        let vt_stride = mir::table_stride(prog.classes.iter().map(|c| c.vtable.len()));
         let n_ifaces = prog.n_ifaces;
-        let it_stride = prog
-            .itables
-            .iter()
-            .map(|t| t.methods.len())
-            .max()
-            .unwrap_or(0)
-            .max(1) as u32;
+        let it_stride = mir::table_stride(prog.itables.iter().map(|t| t.methods.len()));
         let no_fail: Vec<bool> = prog
             .funcs
             .iter()

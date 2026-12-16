@@ -19,7 +19,7 @@ use crate::{
     class::{ClassInfo, MethodInfo, ResolveState, StaticMember},
     expr::error_expr,
     iface::{CtorSig, IfaceInfo, Members},
-    CheckState, Checker, FnCtx, FuncInfo, FuncSource, GlobalInfo, RetMode,
+    Checker, FnCtx, GlobalInfo, RetMode,
 };
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
@@ -339,12 +339,10 @@ impl Checker<'_> {
 
         // Default empty constructor for the zero-field companion class.
         let comp_ctor = FuncId(self.funcs.len() as u32);
-        self.funcs.push(FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: format!("{comp_name}.constructor"),
-            source: FuncSource::Abstract,
             params: Vec::new(),
             ret: Some(Ty::Void),
-            state: CheckState::Done,
             hir: Some(hir::Function {
                 name: format!("{comp_name}.constructor"),
                 params: vec![LocalId(0)],
@@ -358,11 +356,8 @@ impl Checker<'_> {
                 span: Span::default(),
                 captures: None,
             }),
-            exported: false,
             this_class: Some(comp),
             class_scope: Some(comp),
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
 
         let mut methods: Vec<MethodInfo> = Vec::new();
@@ -390,12 +385,10 @@ impl Checker<'_> {
                 param_ids.push(id);
             }
             let func = FuncId(this.funcs.len() as u32);
-            this.funcs.push(FuncInfo {
+            this.push_synth_func(crate::SynthFunc {
                 name: format!("{comp_name}.{name}"),
-                source: FuncSource::Abstract,
                 params,
                 ret: Some(ret),
-                state: CheckState::Done,
                 hir: Some(hir::Function {
                     name: format!("{comp_name}.{name}"),
                     params: param_ids,
@@ -405,11 +398,8 @@ impl Checker<'_> {
                     span: Span::default(),
                     captures: None,
                 }),
-                exported: false,
                 this_class: Some(comp),
                 class_scope: Some(comp),
-                type_params: Vec::new(),
-                type_args: Vec::new(),
             });
             let slot = vtable.len() as u32;
             vtable.push(func);

@@ -605,19 +605,8 @@ fn eliminate_in_func(f: &mut Function, version_loops: bool) {
 fn version_counted_loops(f: &mut Function) {
     use crate::{Block, BlockId};
 
-    // Build predecessor lists.
     let n_orig = f.blocks.len();
-    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_orig];
-    for (bi, b) in f.blocks.iter().enumerate() {
-        match b.term {
-            Terminator::Jump(t) => preds[t.0 as usize].push(bi),
-            Terminator::Branch { then, else_, .. } => {
-                preds[then.0 as usize].push(bi);
-                preds[else_.0 as usize].push(bi);
-            }
-            _ => {}
-        }
-    }
+    let preds = crate::cfg::preds(f, false);
 
     struct Candidate {
         pre: usize,

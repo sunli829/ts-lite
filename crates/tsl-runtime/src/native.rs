@@ -299,7 +299,7 @@ helpers! {
     StrCodeUnit = "tsl_str_code_unit"(Ptr, Ptr, F64) -> F64;
     /// The code point at a unit index, as a string, and its length in
     /// units: `(ctx, s, index)`; fail out of range.
-    StrCharAt = "tsl_str_char_at"(Ptr, Ptr, I32) -> Ptr;
+    StrCodePointStr = "tsl_str_code_point_str"(Ptr, Ptr, I32) -> Ptr;
     StrCharLen = "tsl_str_char_len"(Ptr, Ptr, I32) -> I32;
     /// `s[index]` as a string: `(ctx, s, index)`; fails out of range or
     /// for a non-integer index.

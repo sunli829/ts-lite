@@ -327,6 +327,26 @@ enum CheckState {
     Done,
 }
 
+/// A function the checker builds itself (adapters, thunks, companion
+/// methods): already checked, with no source of its own.
+pub(crate) struct SynthFunc {
+    pub name: String,
+    pub params: Vec<Ty>,
+    pub ret: Option<Ty>,
+    pub hir: Option<hir::Function>,
+    pub this_class: Option<usize>,
+    pub class_scope: Option<usize>,
+}
+
+/// The body of a function that returns the value of `call` (of type `ret`).
+pub(crate) fn return_call(call: hir::Expr, ret: Ty) -> Vec<hir::Stmt> {
+    if ret == Ty::Void {
+        vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
+    } else {
+        vec![hir::Stmt::Return(Some(call))]
+    }
+}
+
 struct FuncInfo {
     name: String,
     source: FuncSource,
@@ -692,6 +712,25 @@ impl FnCtx {
 }
 
 impl<'a> Checker<'a> {
+    /// Adds a function the checker built (see [`SynthFunc`]).
+    pub(crate) fn push_synth_func(&mut self, f: SynthFunc) -> FuncId {
+        let id = FuncId(self.funcs.len() as u32);
+        self.funcs.push(FuncInfo {
+            name: f.name,
+            source: FuncSource::Abstract,
+            params: f.params,
+            ret: f.ret,
+            state: CheckState::Done,
+            hir: f.hir,
+            exported: false,
+            this_class: f.this_class,
+            class_scope: f.class_scope,
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+        });
+        id
+    }
+
     fn new(module: &'a ast::Module, hosts: &[HostSig]) -> Self {
         Self {
             in_loop: false,
@@ -3578,9 +3617,7 @@ impl<'a> Checker<'a> {
             } => {
                 // Iterates over the keys: those of a dictionary, or the
                 // field names of an object (known statically).
-                let saved = std::mem::take(&mut self.diags);
-                let t = self.check_expr(ctx, object, None).ty;
-                self.diags = saved;
+                let (t, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
                 let span = object.span;
                 let e = |kind| ast::Expr { kind, span };
                 let keys: Option<Vec<String>> = if t.dict_value().is_some() || t == Ty::Error {
@@ -4156,7 +4193,7 @@ impl<'a> Checker<'a> {
         );
         let element = if is_str {
             mk(
-                ExprKind::StrCharAt {
+                ExprKind::StrCodePointStr {
                     string: Box::new(load_tmp()),
                     index: Box::new(load_idx()),
                 },

@@ -89,11 +89,11 @@ impl Checker<'_> {
     pub(crate) fn native_body(&mut self, id: FuncId, f: &ast::FnDecl) {
         let (module, name) = f.native.as_ref().expect("a native function");
         let span = f.span;
-        let prim = self
+        let host = self
             .hosts
             .iter()
-            .find(|h| h.module.as_deref() == Some(module.as_str()) && h.name == *name)
-            .and_then(|h| h.prim);
+            .position(|h| h.module.as_deref() == Some(module.as_str()) && h.name == *name);
+        let prim = host.and_then(|i| self.hosts[i].prim);
         let info = &self.funcs[id.0 as usize];
         let tys = info.params.clone();
         let ret = info.ret.unwrap_or(Ty::Error);
@@ -112,6 +112,11 @@ impl Checker<'_> {
             .collect();
         let value = match prim {
             Some(hir::Prim::Intrinsic(op)) => mk(ExprKind::Intrinsic { op, args }, ret, span),
+            // MIR lowers the call to the instruction.
+            Some(hir::Prim::Inst(_)) => {
+                let host = hir::HostFnId(host.expect("a host") as u32);
+                mk(ExprKind::CallHost { host, args }, ret, span)
+            }
             Some(hir::Prim::Math(op)) => mk(ExprKind::Math { op, args }, ret, span),
             // Only meaningful as a method decorator (see `operator`); a
             // call does nothing.

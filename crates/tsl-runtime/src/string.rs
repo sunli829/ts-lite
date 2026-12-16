@@ -684,8 +684,8 @@ impl Heap {
         }
     }
 
-    /// `String(x)` of a number or boolean of `kind` (1 `i32`, 2 `i64`,
-    /// 3 `f64`, 4 `f32`, 5 boolean).
+    /// `String(x)` of a number or boolean of `kind` (as in `push_prim`: the
+    /// primitive's tag plus 1).
     pub fn prim_string(&mut self, kind: u64, raw: Raw) -> Raw {
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
@@ -809,19 +809,21 @@ impl Heap {
                     }
                     pos += len;
                 }
-                1 => {
+                // `i32`, `i64` (kinds as in `push_prim`).
+                3 => {
                     if pos + 21 > buf.len() {
                         return None;
                     }
                     pos += crate::num::write_i64_buf(&mut buf[pos..], p as u32 as i32 as i64);
                 }
-                2 => {
+                4 => {
                     if pos + 21 > buf.len() {
                         return None;
                     }
                     pos += crate::num::write_i64_buf(&mut buf[pos..], p as i64);
                 }
-                3 => {
+                // `f64`.
+                1 => {
                     let v = f64::from_bits(p);
                     if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
                         if pos + 21 > buf.len() {
@@ -838,7 +840,8 @@ impl Heap {
                         pos += s.len();
                     }
                 }
-                5 => {
+                // boolean.
+                6 => {
                     let s: &[u8] = if p as u8 != 0 { b"true" } else { b"false" };
                     if pos + s.len() > buf.len() {
                         return None;
@@ -857,14 +860,15 @@ impl Heap {
     }
 }
 
-/// Appends `String(x)` of a number or boolean (kinds as in
-/// [`Heap::prim_string`]).
+/// Appends `String(x)` of primitive `p` of `kind`: the primitive's tag
+/// (boxed primitives, `tsl_mir::PrimKind::tag`) plus 1.
 fn push_prim(out: &mut Vec<u8>, kind: u64, p: Raw) {
     match kind {
-        1 => crate::num::push_i64(out, p as u32 as i32 as i64),
-        2 => crate::num::push_i64(out, p as i64),
-        3 => crate::num::push_f64(out, f64::from_bits(p)),
-        4 => out.extend_from_slice(crate::num::f32_to_string(f32::from_bits(p as u32)).as_bytes()),
+        1 => crate::num::push_f64(out, f64::from_bits(p)),
+        2 => out.extend_from_slice(crate::num::f32_to_string(f32::from_bits(p as u32)).as_bytes()),
+        3 => crate::num::push_i64(out, p as u32 as i32 as i64),
+        4 => crate::num::push_i64(out, p as i64),
+        5 => crate::num::push_i64(out, p as u8 as i64),
         _ => out.extend_from_slice(if p as u8 != 0 { b"true" } else { b"false" }),
     }
 }

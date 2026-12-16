@@ -905,11 +905,10 @@ impl Heap {
     fn locate(&self, obj: NonNull<ObjHeader>) -> (u32, u32) {
         let addr = obj.as_ptr() as usize;
         let base = addr & !(ARENA_SIZE - 1);
-        let page = (addr - base) >> 13; // PAGE_SIZE == 8192
-                                        // SAFETY: every object lies in an arena
-                                        // whose first page holds a
-                                        // header. Objects of huge arenas start
-                                        // at page 1.
+        // PAGE_SIZE == 8192
+        let page = (addr - base) >> 13;
+        // SAFETY: every object lies in an arena whose first page holds a
+        // header. Objects of huge arenas start at page 1.
         let span_id = unsafe { (*(base as *const ArenaHeader)).page_span[page] };
         // SAFETY: `span_id` came from a live object's arena page table.
         let span = unsafe { self.spans.get_unchecked(span_id as usize) };
@@ -933,17 +932,27 @@ impl Heap {
     /// The write barrier (an insertion barrier, Dijkstra): `raw`, a
     /// reference just stored into a heap object, is marked so that it is
     /// scanned in this cycle. Does nothing when not marking.
-    pub fn shade(&mut self, raw: u64) {
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be below [`MIN_ADDRESS`] or a live object of this heap.
+    pub unsafe fn shade(&mut self, raw: u64) {
         if self.marking {
-            Marker { heap: self }.mark(raw);
+            // SAFETY: guaranteed by the caller.
+            unsafe { Marker { heap: self }.mark(raw) };
         }
     }
 
     /// Full write barrier for storing reference `val` into heap object
     /// `container`: marks `container`'s page dirty for generational sticky-mark
     /// minor GCs and shades `val` when an incremental major cycle is active.
+    ///
+    /// # Safety
+    ///
+    /// `container` and `val` must each be below [`MIN_ADDRESS`] or a live
+    /// object of this heap.
     #[inline(always)]
-    pub fn write_barrier(&mut self, container: u64, val: u64) {
+    pub unsafe fn write_barrier(&mut self, container: u64, val: u64) {
         if val >= MIN_ADDRESS {
             if container >= MIN_ADDRESS {
                 let addr = container as usize;
@@ -956,7 +965,8 @@ impl Heap {
                 }
             }
             if self.marking {
-                Marker { heap: self }.mark(val);
+                // SAFETY: guaranteed by the caller.
+                unsafe { Marker { heap: self }.mark(val) };
             }
         }
     }
@@ -1301,7 +1311,9 @@ impl Heap {
                     && val >= MIN_ADDRESS
                     && !self.is_marked_raw(val)
                 {
-                    Marker { heap: self }.mark(val);
+                    // SAFETY: marked values are live objects or below
+                    // `MIN_ADDRESS`.
+                    unsafe { Marker { heap: self }.mark(val) };
                     progressed = true;
                 }
             }
@@ -1708,8 +1720,12 @@ pub struct Marker<'a> {
 
 impl Marker<'_> {
     /// Marks a raw reference; values below [`MIN_ADDRESS`] are ignored.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be below [`MIN_ADDRESS`] or a live object of the heap.
     #[inline(always)]
-    pub fn mark(&mut self, raw: u64) {
+    pub unsafe fn mark(&mut self, raw: u64) {
         if raw >= MIN_ADDRESS {
             // SAFETY: not null.
             self.mark_ptr(unsafe { NonNull::new_unchecked(raw as *mut ObjHeader) });
@@ -1892,7 +1908,9 @@ impl Marker<'_> {
                 for i in start_idx..end {
                     // SAFETY: the object holds `aux` pointer slots.
                     let v = unsafe { (base.add(start + i * 8) as *const u64).read() };
-                    self.mark(v);
+                    // SAFETY: marked values are live objects or below
+                    // `MIN_ADDRESS`.
+                    unsafe { self.mark(v) };
                 }
             }
             _ => unreachable!("only slot arrays are chunked"),
@@ -1920,14 +1938,20 @@ impl Marker<'_> {
                         let o1 = offsets[1] as usize;
                         let v0 = unsafe { (base.add(o0) as *const u64).read() };
                         let v1 = unsafe { (base.add(o1) as *const u64).read() };
-                        self.mark(v0);
-                        self.mark(v1);
+                        // SAFETY: marked values are live objects or below
+                        // `MIN_ADDRESS`.
+                        unsafe { self.mark(v0) };
+                        // SAFETY: marked values are live objects or below
+                        // `MIN_ADDRESS`.
+                        unsafe { self.mark(v1) };
                         1
                     }
                     1 => {
                         let o0 = offsets[0] as usize;
                         let v0 = unsafe { (base.add(o0) as *const u64).read() };
-                        self.mark(v0);
+                        // SAFETY: marked values are live objects or below
+                        // `MIN_ADDRESS`.
+                        unsafe { self.mark(v0) };
                         1
                     }
                     len => {
@@ -1941,7 +1965,9 @@ impl Marker<'_> {
                             let off = unsafe { ptr.add(i).read() };
                             // SAFETY: the type says a pointer lives here.
                             let v = unsafe { (base.add(off as usize) as *const u64).read() };
-                            self.mark(v);
+                            // SAFETY: marked values are live objects or below
+                            // `MIN_ADDRESS`.
+                            unsafe { self.mark(v) };
                         }
                         1 + len / SLOTS_PER_WORK
                     }

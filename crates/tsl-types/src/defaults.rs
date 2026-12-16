@@ -96,11 +96,8 @@ impl Checker<'_> {
                 },
             );
         }
-        let saved = std::mem::take(&mut self.diags);
-        let e = self.check_expr(&mut ctx, d, None);
-        let failed = self.diags.has_errors() || e.ty == Ty::Error;
-        self.diags = saved;
-        if failed {
+        let (e, diags) = self.speculate(|c| c.check_expr(&mut ctx, d, None));
+        if diags.has_errors() || e.ty == Ty::Error {
             self.diags.push(
                 Diagnostic::error(
                     codes::IMPLICIT_ANY,

@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 
-use tsl_bytecode::Program;
+use tsl_bytecode::{PrimKind, Program, TypeTest};
 use tsl_runtime::{
     array_len, array_pop, array_set, aux_of, is_nullish,
     native::{fail as fail_code, pending, type_test as tt, Helper, HelperTable, NativeCode, VmCtx},
@@ -16,8 +16,8 @@ use tsl_runtime::{
 };
 
 use crate::{
-    array_index_error, call_host_fn, collect, field, fill_stack, has_stack, instance_of, itable,
-    make_error, native_stack_limit, no_itable, outer_names, run, set_field, union_to_str,
+    array_index_error, call_host_fn, collect, fill_stack, has_stack, instance_of, is_closure_type,
+    itable, make_error, native_stack_limit, no_itable, outer_names, run, set_field, union_to_str,
     union_truthy, value_eq, HostCx, HostData, HostFn, Outer, State, Unwind, MAX_REENTRIES,
     RED_ZONE, RUN_FRAME, STACK_SEGMENT,
 };
@@ -52,9 +52,14 @@ impl Env<'_> {
     }
 }
 
+/// The interpreter state of running native code.
+///
 /// # Safety
 ///
-/// `ctx` must be the context of running native code, with `env` set.
+/// `ctx` must be the context of running native code, with `env` set. Each
+/// call makes a new exclusive reference: one obtained earlier must not be
+/// used after another call (directly or through a helper taking `ctx`, such
+/// as [`raise`] or [`safepoint`]); take a fresh one instead.
 pub(crate) unsafe fn env<'a>(ctx: *mut VmCtx) -> &'a mut Env<'a> {
     // SAFETY: guaranteed by the caller.
     unsafe { &mut *((*ctx).env as *mut Env<'a>) }
@@ -144,15 +149,8 @@ unsafe extern "C" fn concat(ctx: *mut VmCtx, parts: *const u64, n: u32, kinds: u
 
 unsafe extern "C" fn prim_to_str(ctx: *mut VmCtx, kind: u32, v: u64) -> u64 {
     unsafe {
-        // `PrimKind` order to the kinds of `Heap::prim_string`.
-        let k = match kind {
-            0 => 3,
-            1 => 4,
-            2 | 4 => 1,
-            3 => 2,
-            _ => 5,
-        };
-        let s = env(ctx).heap.prim_string(k, v);
+        // `kind` is a primitive tag; `Heap::prim_string` takes it plus 1.
+        let s = env(ctx).heap.prim_string(kind as u64 + 1, v);
         safepoint(ctx, s)
     }
 }
@@ -204,7 +202,7 @@ unsafe extern "C" fn str_code_unit(ctx: *mut VmCtx, s: u64, i: f64) -> f64 {
     unsafe { env(ctx).heap.char_code_at(s, i) }
 }
 
-unsafe extern "C" fn str_char_at(ctx: *mut VmCtx, s: u64, i: i32) -> u64 {
+unsafe extern "C" fn str_code_point_str(ctx: *mut VmCtx, s: u64, i: i32) -> u64 {
     unsafe {
         let r = env(ctx).heap.code_point_string(s, i);
         checked(ctx, r)
@@ -335,10 +333,7 @@ unsafe extern "C" fn new_object(ctx: *mut VmCtx, class: u32) -> u64 {
 
 unsafe extern "C" fn fail(ctx: *mut VmCtx, what: u32) {
     let error = match what {
-        fail_code::UNINIT_FIELD => RuntimeError::new(
-            ErrorKind::TypeError,
-            "a field was read before it was initialized",
-        ),
+        fail_code::UNINIT_FIELD => RuntimeError::uninit_field(),
         fail_code::NULL => RuntimeError::nullish(),
         _ => RuntimeError::new(ErrorKind::InternalError, "internal error"),
     };
@@ -361,44 +356,37 @@ unsafe extern "C" fn instance_of_h(ctx: *mut VmCtx, obj: u64, class: u32) -> u32
 unsafe extern "C" fn iface_get(ctx: *mut VmCtx, obj: u64, iface: u32, member: u32) -> u64 {
     unsafe {
         let e = env(ctx);
-        let Some(t) = itable(e.prog, e.heap, obj, e.first_class, iface as u16) else {
-            raise(ctx, no_itable());
-            return 0;
-        };
-        let (off, size, check_init, is_ref) = t.fields[member as usize];
-        let v = if is_ref {
-            tsl_runtime::read_ref_field(obj, off)
-        } else {
-            match size {
-                1 => field::<u8>(obj, off) as Raw,
-                4 => field::<u32>(obj, off) as Raw,
-                _ => field::<u64>(obj, off),
+        match crate::iface_read(
+            e.prog,
+            e.heap,
+            e.first_class,
+            obj,
+            iface as u16,
+            member as u16,
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                raise(ctx, err);
+                0
             }
-        };
-        if check_init && v == 0 {
-            fail(ctx, fail_code::UNINIT_FIELD);
         }
-        v
     }
 }
 
 unsafe extern "C" fn iface_set(ctx: *mut VmCtx, obj: u64, iface: u32, member: u32, v: u64) {
     unsafe {
         let e = env(ctx);
-        let Some(t) = itable(e.prog, e.heap, obj, e.first_class, iface as u16) else {
-            raise(ctx, no_itable());
-            return;
-        };
-        let (off, size, _, is_ref) = t.fields[member as usize];
-        if is_ref {
-            e.heap.write_barrier(obj, v);
-            tsl_runtime::write_ref_field(obj, off, v);
-        } else {
-            match size {
-                1 => set_field::<u8>(obj, off, v as u8),
-                4 => set_field::<u32>(obj, off, v as u32),
-                _ => set_field::<u64>(obj, off, v),
-            }
+        let r = crate::iface_write(
+            e.prog,
+            e.heap,
+            e.first_class,
+            obj,
+            iface as u16,
+            member as u16,
+            v,
+        );
+        if let Err(err) = r {
+            raise(ctx, err);
         }
     }
 }
@@ -456,25 +444,18 @@ unsafe extern "C" fn box_prim(ctx: *mut VmCtx, kind: u32, v: u64) -> u64 {
 }
 
 unsafe extern "C" fn type_test(ctx: *mut VmCtx, v: u64, test: u32, arg: u32) -> u32 {
+    let test = match test {
+        tt::PRIM => TypeTest::Prim(PrimKind::ALL[arg as usize]),
+        tt::STR => TypeTest::Str,
+        tt::ARRAY => TypeTest::Array,
+        tt::FUNCTION => TypeTest::Function,
+        tt::CLASS => TypeTest::Class(arg),
+        tt::IFACE => TypeTest::Iface(arg),
+        _ => TypeTest::Object,
+    };
     unsafe {
         let e = env(ctx);
-        let kind = e.heap.kind_of(v);
-        let (lo, hi) = e.closure_range;
-        let is_closure = |t: u32| t >= lo && t < hi;
-        let ok = match test {
-            tt::PRIM => kind == ValueKind::Prim(arg as u8),
-            tt::STR => kind == ValueKind::Str,
-            tt::ARRAY => kind == ValueKind::Array,
-            tt::FUNCTION => matches!(kind, ValueKind::Object(t) if is_closure(t)),
-            tt::CLASS => instance_of(e.prog, v, e.first_class, e.prog.classes.len() as u32, arg),
-            tt::IFACE => {
-                (matches!(kind, ValueKind::Str | ValueKind::Array)
-                    || matches!(kind, ValueKind::Object(t) if !is_closure(t)))
-                    && itable(e.prog, e.heap, v, e.first_class, arg as u16).is_some()
-            }
-            _ => matches!(kind, ValueKind::Object(t) if !is_closure(t)),
-        };
-        ok as u32
+        crate::type_test(e.prog, e.heap, e.first_class, e.closure_range, v, test) as u32
     }
 }
 
@@ -579,7 +560,6 @@ pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u6
             raise(ctx, RuntimeError::range("maximum call stack size exceeded"));
             return 0;
         }
-        let globals = std::slice::from_raw_parts_mut(c.globals, e.prog.globals.len());
         // The native frames below the run go on the frame stack for its
         // stack traces; inside the run, no native code is innermost.
         let fbase = push_native_frames(ctx);
@@ -588,7 +568,9 @@ pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u6
             raise(ctx, RuntimeError::range("maximum call stack size exceeded"));
             return 0;
         }
+        let e = env(ctx);
         let c = &mut *ctx;
+        let globals = std::slice::from_raw_parts_mut(c.globals, e.prog.globals.len());
         let entered_at = c.fstack_top;
         let mut regs = Vec::new();
         let state = State {
@@ -631,7 +613,7 @@ pub(crate) unsafe fn call_func(ctx: *mut VmCtx, callee: u32, args: &[u64]) -> u6
         match result {
             Ok(v) => v.unwrap_or(0),
             Err(Unwind::Thrown(exc)) => {
-                e.thrown = exc;
+                env(ctx).thrown = exc;
                 (*ctx).pending = pending::THROWN;
                 0
             }
@@ -938,8 +920,7 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                         return 0;
                     }
                 }
-                if !matches!(kind, ValueKind::Object(t) if t >= e.closure_range.0 && t < e.closure_range.1)
-                {
+                if !matches!(kind, ValueKind::Object(t) if is_closure_type(e.closure_range, t)) {
                     return type_error(ctx, format!("`{n}` is not a function"));
                 }
             }
@@ -966,7 +947,7 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                             .map(|(_, off, _, _)| tsl_runtime::read_ref_field(callee, *off as u16));
                         if let Some(fv) = field_val {
                             if let ValueKind::Object(ct) = e.heap.kind_of(fv) {
-                                if ct >= e.closure_range.0 && ct < e.closure_range.1 {
+                                if is_closure_type(e.closure_range, ct) {
                                     callee = fv;
                                     aux_of(fv)
                                 } else {
@@ -987,19 +968,14 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
             (Some(n), k) => {
                 return type_error(
                     ctx,
-                    format!(
-                        "`{n}` is not a method of {}",
-                        crate::dynamic::describe_kind(k)
-                    ),
+                    format!("`{n}` is not a method of {}", crate::dynamic::describe(k)),
                 )
             }
-            (None, ValueKind::Object(t)) if t >= e.closure_range.0 && t < e.closure_range.1 => {
-                aux_of(callee)
-            }
+            (None, ValueKind::Object(t)) if is_closure_type(e.closure_range, t) => aux_of(callee),
             (None, k) => {
                 return type_error(
                     ctx,
-                    format!("{} is not a function", crate::dynamic::describe_kind(k)),
+                    format!("{} is not a function", crate::dynamic::describe(k)),
                 )
             }
         };
@@ -1057,7 +1033,7 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
         }
         let boxed = match sig.ret {
             tsl_mir::DynRet::Void => 0,
-            tsl_mir::DynRet::Prim(k) => env(ctx).heap.alloc_prim(crate::prim_index(k), r),
+            tsl_mir::DynRet::Prim(k) => env(ctx).heap.alloc_prim(k.tag(), r),
             tsl_mir::DynRet::Ref => r,
         };
         safepoint(ctx, boxed)
@@ -1151,11 +1127,10 @@ unsafe extern "C" fn tick(ctx: *mut VmCtx) {
 
 unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
     unsafe {
-        let c = &mut *ctx;
-        let code = std::mem::take(&mut c.pending);
+        let code = std::mem::take(&mut (*ctx).pending);
         let e = env(ctx);
         if code == pending::THROWN {
-            c.trace_len = 0;
+            (*ctx).trace_len = 0;
             return e.thrown;
         }
         let err = if code == pending::ERROR {
@@ -1163,21 +1138,21 @@ unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
         } else {
             tsl_runtime::native::pending_error(code)
         };
-        let info = e.prog.errors.as_ref().expect("error classes");
-        let obj = make_error(e.heap, e.prog, e.class_types, info, &err);
+        let prog = e.prog;
+        let info = prog.errors.as_ref().expect("error classes");
+        let obj = make_error(e.heap, prog, e.class_types, info, &err);
         // The frames that returned because of the error, then the rest of
         // the call stack.
-        let trace = std::slice::from_raw_parts(c.trace, c.trace_len as usize);
+        let trace = std::slice::from_raw_parts((*ctx).trace, (*ctx).trace_len as usize);
         let mut names: Vec<String> = trace
             .iter()
             .flat_map(|&entry| {
                 let (f, packed_loc) = tsl_runtime::native::unpack_frame(entry);
-                e.prog
-                    .frames(f, tsl_bytecode::SourceLoc::unpack(packed_loc))
+                prog.frames(f, tsl_bytecode::SourceLoc::unpack(packed_loc))
             })
             .collect();
         chain_names(ctx, loc, &mut names);
-        fill_stack(e.heap, info, obj, &names);
+        fill_stack(env(ctx).heap, info, obj, &names);
         (*ctx).trace_len = 0;
         safepoint(ctx, obj)
     }
@@ -1185,16 +1160,15 @@ unsafe extern "C" fn catch(ctx: *mut VmCtx, loc: u32) -> u64 {
 
 unsafe extern "C" fn throw(ctx: *mut VmCtx, obj: u64) {
     unsafe {
-        let e = env(ctx);
-        let info = e.prog.errors.as_ref().expect("error classes");
+        let prog = env(ctx).prog;
+        let info = prog.errors.as_ref().expect("error classes");
         if !has_stack(info, obj) {
             let mut names = Vec::new();
             chain_names(ctx, 0, &mut names);
-            fill_stack(e.heap, info, obj, &names);
+            fill_stack(env(ctx).heap, info, obj, &names);
             safepoint(ctx, obj);
         }
-        let e = env(ctx);
-        e.thrown = obj;
+        env(ctx).thrown = obj;
         let c = &mut *ctx;
         c.trace_len = 0;
         c.pending = pending::THROWN;
@@ -1217,7 +1191,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::ParseInt => parse_int_h as *const u8,
                 Helper::RegexExecParts => regex_exec_parts_h as *const u8,
                 Helper::StrCodeUnit => str_code_unit as *const u8,
-                Helper::StrCharAt => str_char_at as *const u8,
+                Helper::StrCodePointStr => str_code_point_str as *const u8,
                 Helper::StrCharLen => str_char_len as *const u8,
                 Helper::StrIndex => str_index as *const u8,
                 Helper::IndexFail => index_fail as *const u8,

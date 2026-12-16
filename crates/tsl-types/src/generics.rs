@@ -328,16 +328,15 @@ impl Checker<'_> {
                     .iter()
                     .any(|x| matches!(x.kind, ast::ExprKind::Spread(_)))
             {
-                let mut probe = self.probe_diagnostics();
-                let elems: Vec<Ty> = tail
-                    .iter()
-                    .map(|a| match &a.kind {
-                        // `[]` is `never[]`, as in TypeScript.
-                        ast::ExprKind::Array(items) if items.is_empty() => Ty::array(Ty::Never),
-                        _ => self.check_expr(ctx, a, None).ty,
-                    })
-                    .collect();
-                self.restore_diagnostics(&mut probe);
+                let (elems, _) = self.speculate(|c| -> Vec<Ty> {
+                    tail.iter()
+                        .map(|a| match &a.kind {
+                            // `[]` is `never[]`, as in TypeScript.
+                            ast::ExprKind::Array(items) if items.is_empty() => Ty::array(Ty::Never),
+                            _ => c.check_expr(ctx, a, None).ty,
+                        })
+                        .collect()
+                });
                 if !elems.contains(&Ty::Error) {
                     bindings.insert(id.name.clone(), crate::typeops::tuple_type(elems));
                     rest_tuple_from = start;
@@ -361,9 +360,7 @@ impl Checker<'_> {
             if let ast::ExprKind::Spread(inner) = &a.kind {
                 // The array for a rest parameter: matched against its type
                 // (checked again when the call is built).
-                let saved = std::mem::take(&mut self.diags);
-                let e = self.check_expr(ctx, inner, None);
-                self.diags = saved;
+                let (e, _) = self.speculate(|c| c.check_expr(ctx, inner, None));
                 if let Some(te) = sig
                     .params
                     .last()
@@ -391,12 +388,12 @@ impl Checker<'_> {
                         .iter()
                         .any(|x| matches!(x.kind, ast::ExprKind::Spread(_)))
                 {
-                    let mut probe = self.probe_diagnostics();
-                    let elems: Vec<Ty> = items
-                        .iter()
-                        .map(|item| self.check_expr(ctx, item, None).ty)
-                        .collect();
-                    self.restore_diagnostics(&mut probe);
+                    let (elems, _) = self.speculate(|c| -> Vec<Ty> {
+                        items
+                            .iter()
+                            .map(|item| c.check_expr(ctx, item, None).ty)
+                            .collect()
+                    });
                     if !elems.contains(&Ty::Error) {
                         bindings.insert(id.name.clone(), crate::typeops::tuple_type(elems));
                         continue;
@@ -417,12 +414,12 @@ impl Checker<'_> {
                     && elems.iter().all(|e| !matches!(e, ast::TupleElem::Rest(_)))
                     && mentions_unbound(param_te.unwrap(), &vars, &HashMap::new())
                 {
-                    let mut probe = self.probe_diagnostics();
-                    for (item, el) in items.iter().zip(elems) {
-                        let ty = self.check_expr(ctx, item, None).ty;
-                        self.unify_te(el.ty(), ty, &vars, &mut bindings);
-                    }
-                    self.restore_diagnostics(&mut probe);
+                    self.speculate(|c| {
+                        for (item, el) in items.iter().zip(elems) {
+                            let ty = c.check_expr(ctx, item, None).ty;
+                            c.unify_te(el.ty(), ty, &vars, &mut bindings);
+                        }
+                    });
                     continue;
                 }
             }
@@ -487,11 +484,8 @@ impl Checker<'_> {
             // used, as without them).
             if let (ast::ExprKind::Lambda(lam), Some((ps, r))) = (&a.kind, in_context.clone()) {
                 if in_context != plain {
-                    let mut probe = self.probe_diagnostics();
-                    let e = self.check_lambda_with(ctx, lam, Some(ps), r);
-                    let fits = self.diags.is_empty();
-                    self.restore_diagnostics(&mut probe);
-                    if fits {
+                    let (e, diags) = self.speculate(|c| c.check_lambda_with(ctx, lam, Some(ps), r));
+                    if diags.is_empty() {
                         if let Some(p) = param_te {
                             self.unify_te(p, e.ty, &vars, &mut bindings);
                         }
@@ -1082,9 +1076,7 @@ impl Checker<'_> {
                 continue;
             }
             // Checked again later with the instance's parameter types.
-            let mut probe = self.probe_diagnostics();
-            let e = self.check_expr(ctx, a, None);
-            self.restore_diagnostics(&mut probe);
+            let (e, _) = self.speculate(|c| c.check_expr(ctx, a, None));
             if let Some(t) = p_ty {
                 self.unify_te(t, e.ty, &vars, &mut bindings);
             }
@@ -1126,12 +1118,16 @@ impl Checker<'_> {
         Some(tys)
     }
 
-    pub(crate) fn probe_diagnostics(&mut self) -> tsl_diagnostics::Diagnostics {
-        std::mem::take(&mut self.diags)
-    }
-
-    pub(crate) fn restore_diagnostics(&mut self, saved: &mut tsl_diagnostics::Diagnostics) {
-        self.diags = std::mem::take(saved);
+    /// Runs `f` for its result alone: the diagnostics it adds are returned
+    /// instead of reported. Other checker state it changes stays (see
+    /// [`Checker::probe`] for a check whose effects are all undone).
+    pub(crate) fn speculate<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> (R, tsl_diagnostics::Diagnostics) {
+        let saved = std::mem::take(&mut self.diags);
+        let r = f(self);
+        (r, std::mem::replace(&mut self.diags, saved))
     }
 
     // ----- interfaces and aliases -----

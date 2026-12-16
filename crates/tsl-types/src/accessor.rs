@@ -16,7 +16,7 @@ use crate::{
     class::MethodInfo,
     destructure::{e, ident, member, name_expr},
     expr::error_expr,
-    Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource,
+    Binding, Checker, FnCtx,
 };
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
@@ -394,19 +394,13 @@ impl Checker<'_> {
             }
         };
         let call = mk(kind, ret, span);
-        let body = if ret == Ty::Void {
-            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
-        } else {
-            vec![hir::Stmt::Return(Some(call))]
-        };
+        let body = crate::return_call(call, ret);
         let name = format!("<bound {}.{}>", self.classes[class].name, m.name);
         let w = FuncId(self.funcs.len() as u32);
-        self.funcs.push(FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: name.clone(),
-            source: FuncSource::Abstract,
             params: params.to_vec(),
             ret: Some(ret),
-            state: CheckState::Done,
             hir: Some(hir::Function {
                 name,
                 params: (0..locals.len() as u32).map(LocalId).collect(),
@@ -419,11 +413,8 @@ impl Checker<'_> {
                     boxed: false,
                 }]),
             }),
-            exported: false,
             this_class: None,
             class_scope: None,
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         w
     }

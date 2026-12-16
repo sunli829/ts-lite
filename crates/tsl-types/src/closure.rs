@@ -13,9 +13,7 @@ use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty};
 use tsl_syntax::ast;
 
-use crate::{
-    destructure::name_expr, Binding, CheckState, Checker, FnCtx, FuncInfo, FuncSource, RetMode,
-};
+use crate::{destructure::name_expr, Binding, Checker, FnCtx, RetMode};
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum CaptureSource {
@@ -984,18 +982,13 @@ impl Checker<'_> {
         };
         let fty = Ty::func_rest(spec.param_tys.clone(), ret, rest);
         let func = FuncId(self.funcs.len() as u32);
-        self.funcs.push(FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: spec.name.clone(),
-            source: FuncSource::Abstract,
             params: spec.param_tys.clone(),
             ret: Some(ret),
-            state: CheckState::Done,
             hir: Some(function),
-            exported: false,
             this_class: None,
             class_scope: ctx.class_scope,
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         // Values to store in the closure, evaluated in the enclosing code.
         let mut values = Vec::new();
@@ -1104,11 +1097,7 @@ impl Checker<'_> {
             Binding::Host(host) => mk(ExprKind::CallHost { host, args }, ret, span),
             _ => unreachable!(),
         };
-        let body = if ret == Ty::Void {
-            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
-        } else {
-            vec![hir::Stmt::Return(Some(call))]
-        };
+        let body = crate::return_call(call, ret);
         let name = format!(
             "<value of {}>",
             match target {
@@ -1118,12 +1107,10 @@ impl Checker<'_> {
             }
         );
         let w = FuncId(self.funcs.len() as u32);
-        self.funcs.push(FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: name.clone(),
-            source: FuncSource::Abstract,
             params,
             ret: Some(ret),
-            state: CheckState::Done,
             hir: Some(hir::Function {
                 name,
                 params: (0..locals.len() as u32).map(LocalId).collect(),
@@ -1133,11 +1120,8 @@ impl Checker<'_> {
                 span,
                 captures: Some(Vec::new()),
             }),
-            exported: false,
             this_class: None,
             class_scope: None,
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         self.adapters.insert(key, w);
         mk(

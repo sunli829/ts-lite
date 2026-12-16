@@ -795,13 +795,19 @@ impl Machine {
         let pins = self.pins.lock().expect("pins lock");
         self.heap.collect(|m| {
             for &g in ptr_globals {
-                m.mark(globals[g as usize]);
+                // SAFETY: marked values are live objects or below
+                // `MIN_ADDRESS`.
+                unsafe { m.mark(globals[g as usize]) };
             }
             for &s in strings {
-                m.mark(s);
+                // SAFETY: marked values are live objects or below
+                // `MIN_ADDRESS`.
+                unsafe { m.mark(s) };
             }
             for &r in pins.slots.iter() {
-                m.mark(r);
+                // SAFETY: marked values are live objects or below
+                // `MIN_ADDRESS`.
+                unsafe { m.mark(r) };
             }
         });
     }
@@ -1375,13 +1381,15 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::StrCodeUnit { d, s, i } => {
                 set_f64!(d, unsafe { heap.char_code_at(r!(s), f64_!(i)) })
             }
-            Op::StrCharAt { d, s, i } => match unsafe { heap.code_point_string(r!(s), i32_!(i)) } {
-                Ok(c) => {
-                    set!(d, c);
-                    safepoint!();
+            Op::StrCodePointStr { d, s, i } => {
+                match unsafe { heap.code_point_string(r!(s), i32_!(i)) } {
+                    Ok(c) => {
+                        set!(d, c);
+                        safepoint!();
+                    }
+                    Err(e) => fail!(e),
                 }
-                Err(e) => fail!(e),
-            },
+            }
             Op::StrCharLen { d, s, i } => match unsafe { heap.code_point_len(r!(s), i32_!(i)) } {
                 Ok(n) => set_i32!(d, n),
                 Err(e) => fail!(e),
@@ -1540,10 +1548,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::FGetRef { d, o, off } => {
                 let v = unsafe { read_ref_field(r!(o), off) };
                 if v == 0 {
-                    fail!(RuntimeError::new(
-                        ErrorKind::TypeError,
-                        "a field was read before it was initialized"
-                    ));
+                    fail!(RuntimeError::uninit_field());
                 }
                 set!(d, v);
             }
@@ -1554,7 +1559,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::FSetRef { o, off, v } => {
                 let obj = r!(o);
                 let val = r!(v);
-                heap.write_barrier(obj, val);
+                // SAFETY: the object and the stored value are live (or `null` /
+                // `undefined`).
+                unsafe { heap.write_barrier(obj, val) };
                 unsafe { write_ref_field(obj, off, val) }
             }
             Op::BoxNew { d, is_ref } => {
@@ -1569,7 +1576,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::BoxSetRef { b, v } => {
                 let obj = r!(b);
                 let val = r!(v);
-                heap.write_barrier(obj, val);
+                // SAFETY: as above.
+                unsafe { heap.write_barrier(obj, val) };
                 unsafe { set_field::<u64>(obj, 8, val) }
             }
             Op::CapGet { d, env, idx } => {
@@ -1581,7 +1589,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::CapSetRef { env, idx, v } => {
                 let obj = r!(env);
                 let val = r!(v);
-                heap.write_barrier(obj, val);
+                // SAFETY: as above.
+                unsafe { heap.write_barrier(obj, val) };
                 unsafe { set_field::<u64>(obj, 8 + 8 * idx, val) };
             }
             Op::CallClo { d, args } => {
@@ -1590,7 +1599,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 invoke!(d, callee, args)
             }
             Op::BoxPrim { d, s, kind } => {
-                let p = heap.alloc_prim(prim_index(kind), r!(s));
+                let p = heap.alloc_prim(kind.tag(), r!(s));
                 set!(d, p);
                 safepoint!();
             }
@@ -1653,7 +1662,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
 
             Op::Ext { idx } => match unsafe { *func.ext.get_unchecked(idx as usize) } {
                 ExtOp::Intrinsic { d, op, args, n } => {
-                    let mut argv = [0 as Raw; 8];
+                    let mut argv = [0 as Raw; tsl_bytecode::MAX_INTRINSIC_ARGS];
                     for (i, slot) in argv.iter_mut().enumerate().take(n as usize) {
                         *slot = r!(func.arg_pool[args as usize + i]);
                     }
@@ -1745,30 +1754,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     iface,
                     member,
                 } => {
-                    let obj = r!(o);
-                    let Some(t) = itable(prog, heap, obj, first_class, iface) else {
-                        fail!(no_itable());
-                    };
-                    let (off, size, check_init, is_ref) = t.fields[member as usize];
-                    // SAFETY: the itable gives a field of the object's class.
-                    let v = unsafe {
-                        if is_ref {
-                            read_ref_field(obj, off)
-                        } else {
-                            match size {
-                                1 => field::<u8>(obj, off) as Raw,
-                                4 => field::<u32>(obj, off) as Raw,
-                                _ => field::<u64>(obj, off),
-                            }
-                        }
-                    };
-                    if check_init && v == 0 {
-                        fail!(RuntimeError::new(
-                            ErrorKind::TypeError,
-                            "a field was read before it was initialized"
-                        ));
+                    // SAFETY: interface registers hold live objects.
+                    match unsafe { iface_read(prog, heap, first_class, r!(o), iface, member) } {
+                        Ok(v) => set!(d, v),
+                        Err(e) => fail!(e),
                     }
-                    set!(d, v);
                 }
                 ExtOp::ISet {
                     o,
@@ -1776,24 +1766,12 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     member,
                     v,
                 } => {
-                    let obj = r!(o);
-                    let Some(t) = itable(prog, heap, obj, first_class, iface) else {
-                        fail!(no_itable());
-                    };
-                    let (off, size, _, is_ref) = t.fields[member as usize];
-                    let value = r!(v);
                     // SAFETY: as above.
-                    unsafe {
-                        if is_ref {
-                            heap.write_barrier(obj, value);
-                            write_ref_field(obj, off, value);
-                        } else {
-                            match size {
-                                1 => set_field::<u8>(obj, off, value as u8),
-                                4 => set_field::<u32>(obj, off, value as u32),
-                                _ => set_field::<u64>(obj, off, value),
-                            }
-                        }
+                    let r = unsafe {
+                        iface_write(prog, heap, first_class, r!(o), iface, member, r!(v))
+                    };
+                    if let Err(e) = r {
+                        fail!(e);
                     }
                 }
                 ExtOp::ICall {
@@ -1825,29 +1803,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     safepoint!();
                 }
                 ExtOp::TypeTest { d, s, test } => {
-                    let v = r!(s);
-                    let kind = unsafe { heap.kind_of(v) };
-                    let is_closure = |t: u32| t >= closure_range.0 && t < closure_range.1;
-                    let ok = match test {
-                        TypeTest::Null => kind == ValueKind::Null,
-                        TypeTest::Undefined => kind == ValueKind::Undefined,
-                        TypeTest::Nullish => is_nullish(v),
-                        TypeTest::Prim(p) => kind == ValueKind::Prim(prim_index(p)),
-                        TypeTest::Str => kind == ValueKind::Str,
-                        TypeTest::Array => kind == ValueKind::Array,
-                        TypeTest::Function => {
-                            matches!(kind, ValueKind::Object(t) if is_closure(t))
-                        }
-                        TypeTest::Class(c) => instance_of(prog, v, first_class, n_classes, c),
-                        TypeTest::Object => {
-                            matches!(kind, ValueKind::Object(t) if !is_closure(t))
-                        }
-                        TypeTest::Iface(i) => {
-                            (matches!(kind, ValueKind::Str | ValueKind::Array)
-                                || matches!(kind, ValueKind::Object(t) if !is_closure(t)))
-                                && itable(prog, heap, v, first_class, i as u16).is_some()
-                        }
-                    };
+                    // SAFETY: tested registers hold 0 or live objects.
+                    let ok =
+                        unsafe { type_test(prog, heap, first_class, closure_range, r!(s), test) };
                     set_bool!(d, ok);
                 }
                 ExtOp::CheckedCast { d, s, t } => {
@@ -2392,7 +2350,7 @@ fn make_error(
     let class = match err.kind {
         ErrorKind::RangeError => info.range_error,
         ErrorKind::TypeError => info.type_error,
-        _ if err.name == "SyntaxError" => info.syntax_error,
+        ErrorKind::SyntaxError => info.syntax_error,
         _ => info.error,
     };
     // Subclasses of `Error` keep its fields at the same offsets.
@@ -2472,17 +2430,6 @@ fn error_of_object(info: &tsl_bytecode::ErrorInfo, exc: Raw) -> RuntimeError {
     }
 }
 
-fn prim_index(k: PrimKind) -> u8 {
-    match k {
-        PrimKind::F64 => 0,
-        PrimKind::F32 => 1,
-        PrimKind::I32 => 2,
-        PrimKind::I64 => 3,
-        PrimKind::U8 => 4,
-        PrimKind::Bool => 5,
-    }
-}
-
 /// JavaScript's `typeof` of a value of `kind`; closures have GC type ids in
 /// `closures`.
 fn typeof_tag(
@@ -2494,9 +2441,9 @@ fn typeof_tag(
     match kind {
         ValueKind::Undefined => "undefined",
         ValueKind::Str => "string",
-        ValueKind::Prim(5) => "boolean",
+        ValueKind::Prim(BOOL_TAG) => "boolean",
         ValueKind::Prim(_) => "number",
-        ValueKind::Object(t) if t >= closures.0 && t < closures.1 => "function",
+        ValueKind::Object(t) if is_closure_type(closures, t) => "function",
         ValueKind::Object(t)
             if t >= first_class
                 && ((t - first_class) as usize) < prog.classes.len()
@@ -2572,13 +2519,13 @@ unsafe fn value_eq(heap: &Heap, a: Raw, b: Raw) -> bool {
             (ValueKind::Prim(x), ValueKind::Prim(y)) if x == y => {
                 let (va, vb) = (field::<u64>(a, 8), field::<u64>(b, 8));
                 match x {
-                    0 => f64::from_bits(va) == f64::from_bits(vb),
-                    1 => f32::from_bits(va as u32) == f32::from_bits(vb as u32),
+                    F64_TAG => f64::from_bits(va) == f64::from_bits(vb),
+                    F32_TAG => f32::from_bits(va as u32) == f32::from_bits(vb as u32),
                     _ => va == vb,
                 }
             }
             // Numbers of different kinds (from `any`) compare by value.
-            (ValueKind::Prim(x), ValueKind::Prim(y)) if x != 5 && y != 5 => {
+            (ValueKind::Prim(x), ValueKind::Prim(y)) if x != BOOL_TAG && y != BOOL_TAG => {
                 dynamic::to_f64(x, field::<u64>(a, 8)) == dynamic::to_f64(y, field::<u64>(b, 8))
             }
             _ => false,
@@ -2745,30 +2692,134 @@ fn itable<'p>(
     prog.itables.get(i as usize)
 }
 
+/// Tags of boxed primitives (see [`PrimKind::tag`]), for patterns.
+pub(crate) const F64_TAG: u8 = PrimKind::F64.tag();
+pub(crate) const F32_TAG: u8 = PrimKind::F32.tag();
+pub(crate) const BOOL_TAG: u8 = PrimKind::Bool.tag();
+
+/// Whether GC type id `t` is a closure's (closures have the type ids in
+/// `closures`, a half-open range).
+fn is_closure_type(closures: (u32, u32), t: u32) -> bool {
+    t >= closures.0 && t < closures.1
+}
+
+/// Reads member `member` of interface `iface` from `obj` (the interpreter's
+/// and native code's interface field read).
+///
+/// # Safety
+///
+/// `obj` must be a live object of `heap`.
+unsafe fn iface_read(
+    prog: &Program,
+    heap: &Heap,
+    first_class: u32,
+    obj: Raw,
+    iface: u16,
+    member: u16,
+) -> Result<Raw, RuntimeError> {
+    let t = itable(prog, heap, obj, first_class, iface).ok_or_else(no_itable)?;
+    let (off, size, check_init, is_ref) = t.fields[member as usize];
+    // SAFETY: the itable gives a field of the object's class.
+    let v = unsafe {
+        if is_ref {
+            read_ref_field(obj, off)
+        } else {
+            match size {
+                1 => field::<u8>(obj, off) as Raw,
+                4 => field::<u32>(obj, off) as Raw,
+                _ => field::<u64>(obj, off),
+            }
+        }
+    };
+    if check_init && v == 0 {
+        return Err(RuntimeError::uninit_field());
+    }
+    Ok(v)
+}
+
+/// Writes `v` to member `member` of interface `iface` of `obj`.
+///
+/// # Safety
+///
+/// `obj` must be a live object of `heap`, and `v` a value of the member's
+/// type.
+unsafe fn iface_write(
+    prog: &Program,
+    heap: &mut Heap,
+    first_class: u32,
+    obj: Raw,
+    iface: u16,
+    member: u16,
+    v: Raw,
+) -> Result<(), RuntimeError> {
+    let t = itable(prog, heap, obj, first_class, iface).ok_or_else(no_itable)?;
+    let (off, size, _, is_ref) = t.fields[member as usize];
+    // SAFETY: as above.
+    unsafe {
+        if is_ref {
+            heap.write_barrier(obj, v);
+            write_ref_field(obj, off, v);
+        } else {
+            match size {
+                1 => set_field::<u8>(obj, off, v as u8),
+                4 => set_field::<u32>(obj, off, v as u32),
+                _ => set_field::<u64>(obj, off, v),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `v` passes `test`; closures have GC type ids in `closures`.
+///
+/// # Safety
+///
+/// `v` must be 0 or a live object of `heap`.
+unsafe fn type_test(
+    prog: &Program,
+    heap: &Heap,
+    first_class: u32,
+    closures: (u32, u32),
+    v: Raw,
+    test: TypeTest,
+) -> bool {
+    // SAFETY: guaranteed by the caller.
+    let kind = unsafe { heap.kind_of(v) };
+    let is_closure = |t: u32| is_closure_type(closures, t);
+    let is_object = matches!(kind, ValueKind::Object(t) if !is_closure(t));
+    match test {
+        TypeTest::Null => kind == ValueKind::Null,
+        TypeTest::Undefined => kind == ValueKind::Undefined,
+        TypeTest::Nullish => is_nullish(v),
+        TypeTest::Prim(p) => kind == ValueKind::Prim(p.tag()),
+        TypeTest::Str => kind == ValueKind::Str,
+        TypeTest::Array => kind == ValueKind::Array,
+        TypeTest::Function => matches!(kind, ValueKind::Object(t) if is_closure(t)),
+        TypeTest::Class(c) => instance_of(prog, v, first_class, prog.classes.len() as u32, c),
+        TypeTest::Object => is_object,
+        TypeTest::Iface(i) => {
+            (is_object || matches!(kind, ValueKind::Str | ValueKind::Array))
+                && itable(prog, heap, v, first_class, i as u16).is_some()
+        }
+    }
+}
+
 /// Flat method tables for native code: `(vtables, itables, vt_stride,
 /// it_stride)` (see [`VmCtx::vtables`] and [`VmCtx::itables`]). Never
-/// empty, so that clamped lookups stay in bounds.
+/// empty, so that clamped lookups stay in bounds. Only the rows of classes:
+/// native code dispatches on strings and arrays through the runtime.
 fn dispatch_tables(prog: &Program) -> (Box<[u32]>, Box<[u32]>, u32, u32) {
-    let vt_stride = prog
-        .classes
-        .iter()
-        .map(|c| c.vtable.len())
-        .max()
-        .unwrap_or(0)
-        .max(1);
+    let vt_stride = tsl_mir::table_stride(prog.classes.iter().map(|c| c.vtable.len())) as usize;
     let mut vt = vec![u32::MAX; prog.classes.len().max(1) * vt_stride];
     for (c, class) in prog.classes.iter().enumerate() {
         vt[c * vt_stride..c * vt_stride + class.vtable.len()].copy_from_slice(&class.vtable);
     }
-    let it_stride = prog
-        .itables
-        .iter()
-        .map(|t| t.methods.len())
-        .max()
-        .unwrap_or(0)
-        .max(1);
-    let mut it = vec![u32::MAX; prog.itable_index.len().max(1) * it_stride];
-    for (k, &i) in prog.itable_index.iter().enumerate() {
+    let it_stride = tsl_mir::table_stride(prog.itables.iter().map(|t| t.methods.len())) as usize;
+    // Native code clamps the class index to a class (0 when there is none).
+    let n_ifaces = prog.n_ifaces as usize;
+    let class_rows = prog.classes.len() * n_ifaces;
+    let mut it = vec![u32::MAX; prog.classes.len().max(1) * n_ifaces.max(1) * it_stride];
+    for (k, &i) in prog.itable_index.iter().enumerate().take(class_rows) {
         if let Some(t) = prog.itables.get(i as usize) {
             it[k * it_stride..k * it_stride + t.methods.len()].copy_from_slice(&t.methods);
         }
@@ -2831,16 +2882,20 @@ fn collect(
 ) {
     let roots = |m: &mut tsl_runtime::Marker<'_>| {
         for &s in strings {
-            m.mark(s);
+            // SAFETY: marked values are live objects or below `MIN_ADDRESS`.
+            unsafe { m.mark(s) };
         }
         for &g in ptr_globals {
-            m.mark(globals[g as usize]);
+            // SAFETY: marked values are live objects or below `MIN_ADDRESS`.
+            unsafe { m.mark(globals[g as usize]) };
         }
         let mut next = Some(seg);
         while let Some(s) = next {
             let mut frame = |func: u32, base: usize| {
                 for &r in &prog.funcs[func as usize].ptr_regs {
-                    m.mark(s.regs[base + r as usize]);
+                    // SAFETY: marked values are live objects or below
+                    // `MIN_ADDRESS`.
+                    unsafe { m.mark(s.regs[base + r as usize]) };
                 }
             };
             for f in s.frames {
@@ -2853,7 +2908,9 @@ fn collect(
         }
         for roots in extra {
             for &r in *roots {
-                m.mark(r);
+                // SAFETY: marked values are live objects or below
+                // `MIN_ADDRESS`.
+                unsafe { m.mark(r) };
             }
         }
     };
@@ -2911,11 +2968,11 @@ fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
         }
         // SAFETY: string registers hold references from `heap`.
         ConvOp::StrToBool => (unsafe { str_len(v) } != 0) as u64,
-        ConvOp::BoolToStr => heap.prim_string(5, v),
-        ConvOp::I32ToStr => heap.prim_string(1, v),
-        ConvOp::I64ToStr => heap.prim_string(2, v),
-        ConvOp::F32ToStr => heap.prim_string(4, v),
-        ConvOp::F64ToStr => heap.prim_string(3, v),
+        ConvOp::BoolToStr => heap.prim_string(PrimKind::Bool.tag() as u64 + 1, v),
+        ConvOp::I32ToStr => heap.prim_string(PrimKind::I32.tag() as u64 + 1, v),
+        ConvOp::I64ToStr => heap.prim_string(PrimKind::I64.tag() as u64 + 1, v),
+        ConvOp::F32ToStr => heap.prim_string(PrimKind::F32.tag() as u64 + 1, v),
+        ConvOp::F64ToStr => heap.prim_string(PrimKind::F64.tag() as u64 + 1, v),
         // SAFETY: string registers hold references from `heap`.
         ConvOp::StrToF64 => num::str_to_f64(&unsafe { str_ref(v) }).to_bits(),
     }

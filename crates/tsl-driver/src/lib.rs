@@ -529,21 +529,23 @@ pub fn builtin_hosts() -> Vec<HostSig> {
     ]);
     // `native:string`, `native:console`, `native:date` and `native:regexp`
     // (`prelude/string.ts`, ...), likewise.
-    let prim = |module: &str, name: &str, params: Vec<Ty>, ret: Ty, op| HostSig {
+    let prim_of = |module: &str, name: &str, params: Vec<Ty>, ret: Ty, p| HostSig {
         module: Some(module.into()),
         kind: tsl_hir::HostKind::Function,
         name: name.into(),
         params,
         ret,
         allowed_importers: Some(vec![tsl_types::PRELUDE_IMPORTER.into()]),
-        prim: Some(tsl_hir::Prim::Intrinsic(op)),
+        prim: Some(p),
     };
-    use tsl_hir::Intrinsic as I;
+    let prim = |module: &str, name: &str, params: Vec<Ty>, ret: Ty, op| {
+        prim_of(module, name, params, ret, tsl_hir::Prim::Intrinsic(op))
+    };
+    use tsl_hir::{InstPrim, Intrinsic as I};
     // The methods of strings (`prelude/string.ts`): the receiver first.
     let (n, st) = (Ty::F64, Ty::Str);
-    let string_ops: [(&str, &[Ty], Ty, I); 19] = [
+    let string_ops: [(&str, &[Ty], Ty, I); 18] = [
         ("charAt", &[n], st, I::StrCharAt),
-        ("charCodeAt", &[n], n, I::StrCharCodeAt),
         ("codePointAt", &[n], n, I::StrCodePointAt),
         ("at", &[n], Ty::union([st, Ty::Undefined]), I::StrAt),
         ("indexOf", &[st, n], n, I::StrIndexOf),
@@ -567,6 +569,13 @@ pub fn builtin_hosts() -> Vec<HostSig> {
         all.extend_from_slice(params);
         prim("native:string", name, all, ret, op)
     }));
+    hosts.push(prim_of(
+        "native:string",
+        "charCodeAt",
+        vec![st, n],
+        n,
+        InstPrim::StrCodeUnit.into(),
+    ));
     hosts.push(prim(
         "native:string",
         "compare",
@@ -805,32 +814,42 @@ pub fn builtin_hosts() -> Vec<HostSig> {
     );
     // `reflect`: reflection on `unknown` values, public (design doc 8.4,
     // 11.14).
-    let public = |name: &str, params: Vec<Ty>, ret: Ty, op| HostSig {
+    let public = |name: &str, params: Vec<Ty>, ret: Ty, p: tsl_hir::Prim| HostSig {
         allowed_importers: None,
-        ..prim("reflect", name, params, ret, op)
+        ..prim_of("reflect", name, params, ret, p)
     };
     hosts.extend([
         public(
             "getField",
             vec![Ty::Unknown, Ty::Unknown],
             Ty::Unknown,
-            I::ReflectGet,
+            InstPrim::ReflectGet.into(),
         ),
-        public("lengthOf", vec![Ty::Unknown], Ty::Unknown, I::ReflectLength),
+        public(
+            "lengthOf",
+            vec![Ty::Unknown],
+            Ty::Unknown,
+            InstPrim::ReflectLength.into(),
+        ),
         public(
             "fieldNames",
             vec![Ty::Unknown],
             Ty::array(Ty::Str),
-            I::AnyKeys,
+            I::AnyKeys.into(),
         ),
-        public("hasField", vec![Ty::Unknown, Ty::Str], Ty::Bool, I::AnyHas),
+        public(
+            "hasField",
+            vec![Ty::Unknown, Ty::Str],
+            Ty::Bool,
+            I::AnyHas.into(),
+        ),
         public(
             "deepEqual",
             vec![Ty::Unknown, Ty::Unknown, Ty::Bool],
             Ty::Bool,
-            I::ReflectDeepEqual,
+            I::ReflectDeepEqual.into(),
         ),
-        public("inspect", vec![Ty::Unknown], Ty::Str, I::Inspect),
+        public("inspect", vec![Ty::Unknown], Ty::Str, I::Inspect.into()),
     ]);
     // `callMethod0` ... `callMethod4`: calls a method, named by a string,
     // of a value seen as `unknown`.
@@ -841,7 +860,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
             &format!("callMethod{n}"),
             params,
             Ty::Unknown,
-            I::ReflectCall,
+            InstPrim::ReflectCall.into(),
         )
     }));
     // `call0` ... `call6`: calls a function seen as `unknown`.
@@ -850,7 +869,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
             &format!("call{n}"),
             vec![Ty::Unknown; n + 1],
             Ty::Unknown,
-            I::ReflectApply,
+            InstPrim::ReflectApply.into(),
         )
     }));
     hosts

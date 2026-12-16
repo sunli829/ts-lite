@@ -385,7 +385,7 @@ pub enum Op {
         i: Reg,
     },
     /// The code point at unit `i` of `s`, as a string.
-    StrCharAt {
+    StrCodePointStr {
         d: Reg,
         s: Reg,
         i: Reg,
@@ -832,10 +832,15 @@ pub fn bytes_op(kind: u8) -> (Intrinsic, bool) {
     )
 }
 
+/// The most operands of an [`ExtOp::Intrinsic`].
+pub const MAX_INTRINSIC_ARGS: usize = 8;
+
 /// Out-of-line extended instructions referenced by [`Op::Ext`] so that every
 /// hot [`Op`] stays strictly 8 bytes for I-cache density.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ExtOp {
+    /// `n` (at most [`MAX_INTRINSIC_ARGS`]) operands from the argument
+    /// pool at `args`.
     Intrinsic {
         d: Reg,
         op: Intrinsic,

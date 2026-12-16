@@ -73,7 +73,7 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         }
         E::Update { place, .. } => place_exprs_mut(place),
         E::Cond { cond, then, else_ } => vec![&mut **cond, &mut **then, &mut **else_],
-        E::StrCharAt { string, index }
+        E::StrCodePointStr { string, index }
         | E::StrCharLen { string, index }
         | E::StrIndex { string, index } => vec![&mut **string, &mut **index],
         E::ArrayPush { array, values } => {
@@ -156,7 +156,7 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         }
         E::Update { place, .. } => place_exprs(place),
         E::Cond { cond, then, else_ } => vec![&**cond, &**then, &**else_],
-        E::StrCharAt { string, index }
+        E::StrCodePointStr { string, index }
         | E::StrCharLen { string, index }
         | E::StrIndex { string, index } => vec![&**string, &**index],
         E::ArrayPush { array, values } => {

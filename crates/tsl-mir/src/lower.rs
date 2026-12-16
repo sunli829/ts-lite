@@ -1017,7 +1017,7 @@ impl<'a> FnBuilder<'a> {
                 None => panic!("operand value"),
             };
             let reads_local = matches!(e.kind, ExprKind::Load(Place::Local(_)));
-            if reads_local && exprs[i + 1..].iter().any(|x| has_side_effects(x)) {
+            if reads_local && exprs[i + 1..].iter().any(|x| may_assign_local(x)) {
                 let copy = self.new_var(self.vars[v.0 as usize]);
                 self.emit(Inst::Copy { dst: copy, src: v });
                 out.push(copy);
@@ -1091,83 +1091,6 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Unary { op, expr } => {
                 let v = self.expr(expr).expect("operand value");
                 Some(self.unary(*op, e.ty, v))
-            }
-            ExprKind::Intrinsic {
-                op: hir::Intrinsic::StrCharCodeAt,
-                args,
-            } => {
-                let vs = self.operands(&[&args[0], &args[1]]);
-                let dst = self.new_var(MTy::F64);
-                self.emit(Inst::StrCodeUnit {
-                    dst,
-                    string: vs[0],
-                    index: vs[1],
-                });
-                Some(dst)
-            }
-            // Reflection on `unknown` values: the runtime's type-directed
-            // lookups.
-            ExprKind::Intrinsic {
-                op: hir::Intrinsic::ReflectGet,
-                args,
-            } => {
-                let vs = self.operands(&[&args[0], &args[1]]);
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::DynIndex {
-                    dst,
-                    object: vs[0],
-                    index: vs[1],
-                });
-                Some(dst)
-            }
-            ExprKind::Intrinsic {
-                op: hir::Intrinsic::ReflectLength,
-                args,
-            } => {
-                let object = self.expr(&args[0]).expect("reflected value");
-                let name = self.strings.intern("length");
-                let dst = self.new_var(MTy::Ref);
-                let ic = self.strings.n_ics;
-                self.strings.n_ics += 1;
-                self.emit(Inst::DynGet {
-                    dst,
-                    object,
-                    name,
-                    ic,
-                });
-                Some(dst)
-            }
-            ExprKind::Intrinsic {
-                op: hir::Intrinsic::ReflectApply,
-                args,
-            } => {
-                let refs: Vec<&hir::Expr> = args.iter().collect();
-                let vs = self.operands(&refs);
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::DynCall {
-                    dst,
-                    callee: vs[0],
-                    name: None,
-                    args: vs[1..].to_vec(),
-                });
-                Some(dst)
-            }
-            // `ReflectCall(o, name, args...)`: calls method `name` of `o`.
-            ExprKind::Intrinsic {
-                op: hir::Intrinsic::ReflectCall,
-                args,
-            } => {
-                let refs: Vec<&hir::Expr> = args.iter().collect();
-                let vs = self.operands(&refs);
-                let name = Some(self.strings.intern(crate::DYN_METHOD_NAME));
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::DynCall {
-                    dst,
-                    callee: vs[0],
-                    name,
-                    args: vs[1..].to_vec(),
-                });
-                Some(dst)
             }
             ExprKind::Intrinsic { op, args } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
@@ -1253,7 +1176,7 @@ impl<'a> FnBuilder<'a> {
             ExprKind::CompoundAssign { place, op, value } => {
                 let p = self.place_ref(place, e.ty);
                 let mut old = self.load(&p);
-                if matches!(p, PlaceRef::Local(_)) && has_side_effects(value) {
+                if matches!(p, PlaceRef::Local(_)) && may_assign_local(value) {
                     let copy = self.new_var(self.vars[old.0 as usize]);
                     self.emit(Inst::Copy {
                         dst: copy,
@@ -1338,6 +1261,7 @@ impl<'a> FnBuilder<'a> {
                         op,
                         args: args.clone(),
                     },
+                    hir::Prim::Inst(op) => return Some(self.inst_prim(op, args)),
                     // Only bound through declared generic functions, whose
                     // bodies the checker replaces with the constant.
                     hir::Prim::TypeOf | hir::Prim::Operator => {
@@ -1385,10 +1309,10 @@ impl<'a> FnBuilder<'a> {
                 dst
             }
             ExprKind::StrLen(s) => Some(self.str_len(s)),
-            ExprKind::StrCharAt { string, index } => {
+            ExprKind::StrCodePointStr { string, index } => {
                 let vs = self.operands(&[string, index]);
                 let dst = self.new_var(MTy::Str);
-                self.emit(Inst::StrCharAt {
+                self.emit(Inst::StrCodePointStr {
                     dst,
                     string: vs[0],
                     index: vs[1],
@@ -1910,6 +1834,63 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
+    /// A host function bound to a dedicated instruction (`InstPrim`).
+    fn inst_prim(&mut self, op: hir::InstPrim, args: &[hir::Expr]) -> Var {
+        let refs: Vec<&hir::Expr> = args.iter().collect();
+        match op {
+            hir::InstPrim::StrCodeUnit => {
+                let vs = self.operands(&refs);
+                let dst = self.new_var(MTy::F64);
+                self.emit(Inst::StrCodeUnit {
+                    dst,
+                    string: vs[0],
+                    index: vs[1],
+                });
+                dst
+            }
+            // Reflection on `unknown` values: the runtime's type-directed
+            // lookups.
+            hir::InstPrim::ReflectGet => {
+                let vs = self.operands(&refs);
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DynIndex {
+                    dst,
+                    object: vs[0],
+                    index: vs[1],
+                });
+                dst
+            }
+            hir::InstPrim::ReflectLength => {
+                let object = self.expr(&args[0]).expect("reflected value");
+                let name = self.strings.intern("length");
+                let dst = self.new_var(MTy::Ref);
+                let ic = self.strings.n_ics;
+                self.strings.n_ics += 1;
+                self.emit(Inst::DynGet {
+                    dst,
+                    object,
+                    name,
+                    ic,
+                });
+                dst
+            }
+            hir::InstPrim::ReflectApply | hir::InstPrim::ReflectCall => {
+                let vs = self.operands(&refs);
+                // `ReflectCall(o, name, args...)` calls method `name` of `o`.
+                let name = (op == hir::InstPrim::ReflectCall)
+                    .then(|| self.strings.intern(crate::DYN_METHOD_NAME));
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::DynCall {
+                    dst,
+                    callee: vs[0],
+                    name,
+                    args: vs[1..].to_vec(),
+                });
+                dst
+            }
+        }
+    }
+
     /// Assigns `v` to the local variable `dst`. A `never` local (narrowed to
     /// an impossible type, assigned only in dead code) holds an `i32`
     /// placeholder whatever the value's machine type.
@@ -2120,7 +2101,10 @@ fn concat_operand(e: &hir::Expr) -> &hir::Expr {
     }
 }
 
-fn has_side_effects(e: &hir::Expr) -> bool {
+/// Whether evaluating `e` may assign an (unboxed) local variable, so that an
+/// earlier operand reading one must be copied first (see `operands`).
+/// Conservative: calls, assignments and the like count.
+fn may_assign_local(e: &hir::Expr) -> bool {
     match &e.kind {
         ExprKind::Const(_)
         | ExprKind::Load(
@@ -2136,7 +2120,7 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::CaptureCellOf(_)
         | ExprKind::NewCell(_) => false,
         ExprKind::CellLet { .. } => true,
-        ExprKind::Closure { captures, .. } => captures.iter().any(has_side_effects),
+        ExprKind::Closure { captures, .. } => captures.iter().any(may_assign_local),
         ExprKind::CheckedCast(_) => true,
         ExprKind::DictNew(_)
         | ExprKind::DictGet { .. }
@@ -2147,20 +2131,20 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         ExprKind::BoxValue(e)
         | ExprKind::UnboxValue(e)
         | ExprKind::TypeOf(e)
-        | ExprKind::TypeTest { expr: e, .. } => has_side_effects(e),
-        ExprKind::ValueEq { lhs, rhs, .. } => has_side_effects(lhs) || has_side_effects(rhs),
+        | ExprKind::TypeTest { expr: e, .. } => may_assign_local(e),
+        ExprKind::ValueEq { lhs, rhs, .. } => may_assign_local(lhs) || may_assign_local(rhs),
         ExprKind::NonNull(_) | ExprKind::Seq { .. } => true,
         ExprKind::CallClosure { .. } => true,
         ExprKind::Load(Place::Elem { array, index }) => {
-            has_side_effects(array) || has_side_effects(index)
+            may_assign_local(array) || may_assign_local(index)
         }
         ExprKind::Load(Place::Field { object, .. } | Place::IfaceField { object, .. }) => {
-            has_side_effects(object)
+            may_assign_local(object)
         }
         ExprKind::CallIface { .. } => true,
-        ExprKind::ObjectLit { fields, .. } => fields.iter().any(|(_, e)| has_side_effects(e)),
+        ExprKind::ObjectLit { fields, .. } => fields.iter().any(|(_, e)| may_assign_local(e)),
         ExprKind::New { .. } | ExprKind::CallVirtual { .. } => true,
-        ExprKind::InstanceOf { expr, .. } => has_side_effects(expr),
+        ExprKind::InstanceOf { expr, .. } => may_assign_local(expr),
         ExprKind::Assign { .. }
         | ExprKind::CompoundAssign { .. }
         | ExprKind::Update { .. }
@@ -2168,28 +2152,28 @@ fn has_side_effects(e: &hir::Expr) -> bool {
         | ExprKind::CallHost { .. }
         | ExprKind::ArrayPush { .. }
         | ExprKind::ArrayPop(_) => true,
-        ExprKind::ArrayLit(items) => items.iter().any(has_side_effects),
-        ExprKind::ArrayLen(a) => has_side_effects(a),
-        ExprKind::StrCharAt { string, index } | ExprKind::StrCharLen { string, index } => {
-            has_side_effects(string) || has_side_effects(index)
+        ExprKind::ArrayLit(items) => items.iter().any(may_assign_local),
+        ExprKind::ArrayLen(a) => may_assign_local(a),
+        ExprKind::StrCodePointStr { string, index } | ExprKind::StrCharLen { string, index } => {
+            may_assign_local(string) || may_assign_local(index)
         }
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Compare { lhs, rhs, .. }
-        | ExprKind::Logical { lhs, rhs, .. } => has_side_effects(lhs) || has_side_effects(rhs),
+        | ExprKind::Logical { lhs, rhs, .. } => may_assign_local(lhs) || may_assign_local(rhs),
         ExprKind::Math { op, args } => {
-            *op == hir::MathOp::Random || args.iter().any(has_side_effects)
+            *op == hir::MathOp::Random || args.iter().any(may_assign_local)
         }
         ExprKind::Intrinsic { .. } => true,
         ExprKind::Unary { expr, .. } | ExprKind::Convert(expr) | ExprKind::StrLen(expr) => {
-            has_side_effects(expr)
+            may_assign_local(expr)
         }
-        ExprKind::StrIndex { string, index } => has_side_effects(string) || has_side_effects(index),
+        ExprKind::StrIndex { string, index } => may_assign_local(string) || may_assign_local(index),
         ExprKind::Await { .. } | ExprKind::Yield { .. } => {
             unreachable!("`await` / `yield` are rewritten by the checker")
         }
-        ExprKind::Concat(parts) => parts.iter().any(has_side_effects),
+        ExprKind::Concat(parts) => parts.iter().any(may_assign_local),
         ExprKind::Cond { cond, then, else_ } => {
-            has_side_effects(cond) || has_side_effects(then) || has_side_effects(else_)
+            may_assign_local(cond) || may_assign_local(then) || may_assign_local(else_)
         }
     }
 }

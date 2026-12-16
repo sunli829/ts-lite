@@ -307,11 +307,9 @@ impl Checker<'_> {
         if from == to || from == Ty::Never || to == Ty::Unknown {
             return true;
         }
-        let saved = std::mem::take(&mut self.diags);
-        self.coerce(mk(ExprKind::Const(Const::Null), from, Span::default()), to);
-        let ok = self.diags.is_empty();
-        self.diags = saved;
-        ok
+        let (_, diags) = self
+            .speculate(|c| c.coerce(mk(ExprKind::Const(Const::Null), from, Span::default()), to));
+        diags.is_empty()
     }
 
     /// The index of the description of `ty` in `hir::Program::types`

@@ -134,7 +134,7 @@ impl Inst {
             Inst::Intrinsic { op, .. } => intrinsic_effects(*op),
             Inst::Concat { .. }
             | Inst::StrIndex { .. }
-            | Inst::StrCharAt { .. }
+            | Inst::StrCodePointStr { .. }
             | Inst::StrCharLen { .. }
             | Inst::ToIndex { .. }
             | Inst::ArrayNew { .. }

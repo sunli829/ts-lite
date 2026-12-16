@@ -109,20 +109,7 @@ enum Replacement {
 
 fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
     let n_vars = f.vars.len();
-    let mut defs = vec![0u32; n_vars];
-    for &p in &f.params {
-        defs[p.0 as usize] += 1;
-    }
-    for block in &f.blocks {
-        if let Some((_, catch)) = block.handler {
-            defs[catch.0 as usize] += 1;
-        }
-        for inst in &block.insts {
-            if let Some(d) = inst.def() {
-                defs[d.0 as usize] += 1;
-            }
-        }
-    }
+    let defs = crate::cfg::def_counts(f);
 
     // 1. Collect single-definition allocation candidates.
     let mut cands: Vec<Candidate> = Vec::new();

@@ -48,23 +48,13 @@ fn prim_typeof(kind: PrimKind) -> &'static str {
     }
 }
 
-fn prim_mty(kind: PrimKind) -> MTy {
-    match kind {
-        PrimKind::F64 => MTy::F64,
-        PrimKind::F32 => MTy::F32,
-        PrimKind::I32 | PrimKind::U8 => MTy::I32,
-        PrimKind::I64 => MTy::I64,
-        PrimKind::Bool => MTy::Bool,
-    }
-}
-
 /// Checks if a `CheckedCast` from localized `src_kind` to `casts[target]`
 /// producing `dst_mty` can be lowered without boxing.
 fn cast_lowering(src_kind: PrimKind, target: &CastTarget, dst_mty: MTy) -> Option<Option<ConvOp>> {
     let CastTarget::Prim(dst_kind) = *target else {
         return None;
     };
-    if dst_mty != prim_mty(dst_kind) {
+    if dst_mty != dst_kind.mty() {
         return None;
     }
     if src_kind == dst_kind {
@@ -152,7 +142,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
             }
             match *inst {
                 Inst::BoxPrim { dst, kind: pk, src } => {
-                    if f.vars[src.0 as usize] == prim_mty(pk) {
+                    if f.vars[src.0 as usize] == pk.mty() {
                         assign_kind(dst, pk, &mut kind, &mut banned);
                     } else {
                         banned[dst.0 as usize] = true;
@@ -270,7 +260,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                                 progress = true;
                                 continue;
                             };
-                            if f.vars[dst.0 as usize] != prim_mty(sk) {
+                            if f.vars[dst.0 as usize] != sk.mty() {
                                 banned[src.0 as usize] = true;
                                 progress = true;
                             }
@@ -327,7 +317,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
     let mut any = false;
     for (i, slot) in f.vars.iter_mut().enumerate().take(n) {
         if let Some(k) = loc_kind(Var(i as u32)) {
-            *slot = prim_mty(k);
+            *slot = k.mty();
             any = true;
         }
     }
@@ -368,7 +358,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                     new_insts.push(Inst::Compare {
                         dst,
                         op: if equal { CmpOp::Eq } else { CmpOp::Ne },
-                        ty: prim_mty(k),
+                        ty: k.mty(),
                         lhs,
                         rhs,
                     });

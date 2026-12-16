@@ -395,7 +395,11 @@ impl Heap {
     /// Allocates a reference array initialized directly from `elems`, avoiding
     /// redundant zero-initialization of the array object and element buffer.
     #[inline]
-    pub(crate) fn alloc_ref_array_from_slice(&mut self, elems: &[Raw]) -> Raw {
+    /// # Safety
+    ///
+    /// Each element must be `null`, `undefined` or a live object of this
+    /// heap.
+    pub(crate) unsafe fn alloc_ref_array_from_slice(&mut self, elems: &[Raw]) -> Raw {
         let len = elems.len() as u32;
         if len == 0 {
             return self.alloc_array(
@@ -433,7 +437,8 @@ impl Heap {
         }
         if self.gc.is_marking() {
             for &v in elems {
-                self.gc.shade(v);
+                // SAFETY: guaranteed by the caller.
+                unsafe { self.gc.shade(v) };
             }
         }
         arr
@@ -713,7 +718,7 @@ mod tests {
         }
         // SAFETY: as above.
         let popped = unsafe { array_pop(arr) }.unwrap();
-        heap.collect(|m| m.mark(arr));
+        heap.collect(|m| unsafe { m.mark(arr) });
         // SAFETY: elements are reachable from `arr`.
         unsafe {
             assert_eq!(crate::str_ref(array_get(arr, 998).unwrap()), "s998");

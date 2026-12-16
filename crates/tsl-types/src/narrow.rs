@@ -717,7 +717,6 @@ impl Checker<'_> {
                         if !matches!(decl.ret, Some(ast::TypeExpr::Predicate(_))) {
                             return None;
                         }
-                        let mut probe = self.probe_diagnostics();
                         let sig = crate::generics::GenericSig {
                             name: &decl.name.name,
                             type_params: &decl.type_params,
@@ -725,10 +724,10 @@ impl Checker<'_> {
                             ret: decl.ret.as_ref(),
                             outer: Vec::new(),
                         };
-                        let inst = self
-                            .infer_call(ctx, &sig, type_args, args, span)
-                            .and_then(|(tys, _)| self.instantiate_fn(fid, tys, span));
-                        self.restore_diagnostics(&mut probe);
+                        let (inst, _) = self.speculate(|c| {
+                            c.infer_call(ctx, &sig, type_args, args, span)
+                                .and_then(|(tys, _)| c.instantiate_fn(fid, tys, span))
+                        });
                         return inst.and_then(|f| self.predicates.get(&f).cloned());
                     }
                     self.predicates.get(&fid).cloned()
@@ -765,9 +764,7 @@ impl Checker<'_> {
                         }
                     }
                 }
-                let mut probe = self.probe_diagnostics();
-                let obj_ty = self.check_expr(ctx, object, None).ty;
-                self.restore_diagnostics(&mut probe);
+                let (obj_ty, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
                 if let Some(c) = self.class_index(obj_ty) {
                     if let Some(m) = self.classes[c].method(&property.name) {
                         let func = m.func;

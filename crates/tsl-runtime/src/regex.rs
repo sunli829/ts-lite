@@ -27,12 +27,6 @@ pub(crate) struct Regexes {
     ascii: Option<(Raw, usize, u64, bool)>,
 }
 
-fn syntax_error(message: String) -> RuntimeError {
-    let mut e = RuntimeError::new(crate::ErrorKind::Error, message);
-    e.name = "SyntaxError".into();
-    e
-}
-
 /// The code points of `u` (unpaired surrogates preserved as-is).
 fn code_points(u: Units<'_>) -> Vec<u32> {
     let mut out = Vec::with_capacity(u.len());
@@ -64,14 +58,14 @@ impl Heap {
         let mut seen = String::new();
         for c in flags_text.chars() {
             if !"dgimsuyv".contains(c) || seen.contains(c) {
-                return Err(syntax_error(format!(
+                return Err(RuntimeError::syntax(format!(
                     "Invalid flags supplied to RegExp constructor '{flags_text}'"
                 )));
             }
             seen.push(c);
         }
         if seen.contains('u') && seen.contains('v') {
-            return Err(syntax_error(format!(
+            return Err(RuntimeError::syntax(format!(
                 "Invalid flags supplied to RegExp constructor '{flags_text}'"
             )));
         }
@@ -89,7 +83,7 @@ impl Heap {
             src.iter().map(|u| u as u32).collect()
         };
         let re = Regex::from_unicode(&points, engine_flags).map_err(|e| {
-            syntax_error(format!(
+            RuntimeError::syntax(format!(
                 "Invalid regular expression: /{source_text}/{flags_text}: {e}"
             ))
         })?;
@@ -267,7 +261,7 @@ impl Heap {
                             }
                         };
                     }
-                    return Ok(self.alloc_ref_array_from_slice(&vals[..n_groups]));
+                    return Ok(unsafe { self.alloc_ref_array_from_slice(&vals[..n_groups]) });
                 }
             }
         }
@@ -295,7 +289,7 @@ impl Heap {
             };
             vals.push(val);
         }
-        Ok(self.alloc_ref_array_from_slice(&vals))
+        Ok(unsafe { self.alloc_ref_array_from_slice(&vals) })
     }
 
     /// `RegexNames(handle)`: the name of each capture group (`""` if
@@ -304,7 +298,7 @@ impl Heap {
     pub(crate) fn regex_names(&mut self, handle: f64) -> Result<Raw, RuntimeError> {
         let group_names = self.compiled(handle)?.group_names();
         if !group_names.iter().any(Option::is_some) {
-            return Ok(self.alloc_ref_array_from_slice(&[]));
+            return Ok(unsafe { self.alloc_ref_array_from_slice(&[]) });
         }
         let names: Vec<String> = group_names
             .iter()
@@ -314,7 +308,7 @@ impl Heap {
         for n in &names {
             vals.push(self.alloc_str(n));
         }
-        Ok(self.alloc_ref_array_from_slice(&vals))
+        Ok(unsafe { self.alloc_ref_array_from_slice(&vals) })
     }
 
     /// `RegexReplace(handle, text, replacement, mode)`: replaces matches with

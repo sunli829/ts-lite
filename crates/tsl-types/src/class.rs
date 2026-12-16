@@ -1496,18 +1496,13 @@ impl Checker<'_> {
         let name = format!("{}#override", self.funcs[func.0 as usize].name);
         let params = b.params.clone();
         let ret = b.ret;
-        self.funcs.push(FuncInfo {
+        self.push_synth_func(crate::SynthFunc {
             name: name.clone(),
-            source: FuncSource::Abstract,
             params,
             ret,
-            state: CheckState::Done,
             hir: None,
-            exported: false,
             this_class: Some(class),
             class_scope: Some(class),
-            type_params: Vec::new(),
-            type_args: Vec::new(),
         });
         self.override_thunks.push(OverrideThunk {
             thunk: id,

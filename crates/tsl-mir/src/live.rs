@@ -68,7 +68,7 @@ impl Inst {
             | StrLen { dst, .. }
             | StrIndex { dst, .. }
             | StrCodeUnit { dst, .. }
-            | StrCharAt { dst, .. }
+            | StrCodePointStr { dst, .. }
             | StrCharLen { dst, .. }
             | ToIndex { dst, .. }
             | ArrayNew { dst, .. }
@@ -132,7 +132,7 @@ impl Inst {
             | StrLen { dst, .. }
             | StrIndex { dst, .. }
             | StrCodeUnit { dst, .. }
-            | StrCharAt { dst, .. }
+            | StrCodePointStr { dst, .. }
             | StrCharLen { dst, .. }
             | ToIndex { dst, .. }
             | ArrayNew { dst, .. }
@@ -218,7 +218,7 @@ impl Inst {
             StrLen { string, .. } => f(*string),
             StrIndex { string, index, .. }
             | StrCodeUnit { string, index, .. }
-            | StrCharAt { string, index, .. }
+            | StrCodePointStr { string, index, .. }
             | StrCharLen { string, index, .. } => {
                 f(*string);
                 f(*index);
@@ -321,7 +321,7 @@ impl Inst {
             StrLen { string, .. } => f(string),
             StrIndex { string, index, .. }
             | StrCodeUnit { string, index, .. }
-            | StrCharAt { string, index, .. }
+            | StrCodePointStr { string, index, .. }
             | StrCharLen { string, index, .. } => {
                 f(string);
                 f(index);

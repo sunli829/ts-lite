@@ -72,6 +72,8 @@ pub fn is_nullish(v: Raw) -> bool {
 pub enum ErrorKind {
     RangeError,
     TypeError,
+    /// Invalid JSON text or regular expression pattern.
+    SyntaxError,
     /// An error returned by a Rust host function.
     HostError,
     /// The VM reached a state the compiler guarantees impossible.
@@ -88,6 +90,7 @@ impl fmt::Display for ErrorKind {
         f.write_str(match self {
             ErrorKind::RangeError => "RangeError",
             ErrorKind::TypeError => "TypeError",
+            ErrorKind::SyntaxError => "SyntaxError",
             ErrorKind::HostError => "HostError",
             ErrorKind::InternalError => "InternalError",
             ErrorKind::Error => "Error",
@@ -122,12 +125,24 @@ impl RuntimeError {
         Self::new(ErrorKind::RangeError, message)
     }
 
+    pub fn syntax(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::SyntaxError, message)
+    }
+
     /// `x!` (or `a.pop()!` on an empty array) where `x` is `null` or
     /// `undefined`.
     pub fn nullish() -> Self {
         Self::new(
             ErrorKind::TypeError,
             "a null or undefined value was used where a non-null value is required",
+        )
+    }
+
+    /// A field read before the constructor initialized it.
+    pub fn uninit_field() -> Self {
+        Self::new(
+            ErrorKind::TypeError,
+            "a field was read before it was initialized",
         )
     }
 
@@ -281,7 +296,7 @@ impl Heap {
         let ref_box_ty = gc.register_type(tsl_gc::Trace::Fields(vec![8].into_boxed_slice()));
         let prim_tys: [tsl_gc::TypeId; 6] =
             std::array::from_fn(|_| gc.register_type(tsl_gc::Trace::Leaf));
-        debug_assert!((0..6).all(|i| prim_tys[i].0 == prim_tys[0].0 + i as u32));
+        assert!((0..6).all(|i| prim_tys[i].0 == prim_tys[0].0 + i as u32));
         assert_eq!(leaf_box_ty.0 + 2, prim_tys[0].0);
         assert_eq!(ref_box_ty.0 + 1, prim_tys[0].0);
         let host_ty = gc.register_finalized_type(tsl_gc::Trace::Leaf, finalize_host);
@@ -477,7 +492,8 @@ impl Heap {
             ValueKind::Str
         } else if self.is_array_type(t) {
             ValueKind::Array
-        } else if let Some(i) = self.prim_tys.iter().position(|p| p.0 == t) {
+        } else if let Some(i) = t.checked_sub(self.prim_tys[0].0).filter(|&i| i < 6) {
+            // The boxed primitive types are consecutive (see `Heap::new`).
             ValueKind::Prim(i as u8)
         } else {
             ValueKind::Object(t)
@@ -493,7 +509,8 @@ impl Heap {
     pub fn collect(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
         let single = &self.single_chars;
         self.gc.collect(|m| {
-            single.iter().for_each(|&s| m.mark(s));
+            // SAFETY: the single-character strings live as long as the heap.
+            single.iter().for_each(|&s| unsafe { m.mark(s) });
             roots(m)
         })
     }
@@ -502,7 +519,8 @@ impl Heap {
     pub fn step(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
         let single = &self.single_chars;
         self.gc.step(|m| {
-            single.iter().for_each(|&s| m.mark(s));
+            // SAFETY: the single-character strings live as long as the heap.
+            single.iter().for_each(|&s| unsafe { m.mark(s) });
             roots(m)
         })
     }
@@ -515,15 +533,26 @@ impl Heap {
 
     /// The write barrier: call with each reference stored into a heap
     /// object (0 is ignored).
-    pub fn shade(&mut self, raw: Raw) {
-        self.gc.shade(raw)
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be `null`, `undefined` or a live object of this heap.
+    pub unsafe fn shade(&mut self, raw: Raw) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.gc.shade(raw) }
     }
 
     /// Full write barrier for storing reference `val` into heap object
     /// `container`.
+    ///
+    /// # Safety
+    ///
+    /// `container` and `val` must each be `null`, `undefined` or a live
+    /// object of this heap.
     #[inline(always)]
-    pub fn write_barrier(&mut self, container: Raw, val: Raw) {
-        self.gc.write_barrier(container, val);
+    pub unsafe fn write_barrier(&mut self, container: Raw, val: Raw) {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.gc.write_barrier(container, val) }
     }
 
     pub fn stats(&self) -> GcStats {
@@ -722,7 +751,7 @@ mod tests {
             assert_eq!(str_ref(b), "x");
             assert_eq!(str_ref(empty), "");
         }
-        heap.collect(|m| m.mark(a));
+        heap.collect(|m| unsafe { m.mark(a) });
         // "héllo" (one byte per unit) and the shared strings remain.
         assert_eq!(heap.stats().bytes_in_use, 16 + string::SHARED_BYTES);
         // SAFETY: `a` was kept alive.

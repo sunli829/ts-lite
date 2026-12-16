@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 
 use crate::{
-    int_range::{compute_dominators, compute_preds, dominates},
+    cfg::{def_counts, dominates, dominators, preds},
     BinOp, Function, Inst, Program, Terminator, Var,
 };
 
@@ -45,34 +45,10 @@ fn hoist_in_func(f: &mut Function) -> bool {
     if n == 0 {
         return false;
     }
-    // Exception edges count: a handler block is entered from every block
-    // it guards (otherwise it looks unreachable, and so dominated by any
-    // block).
-    let mut preds = compute_preds(f);
-    for (bi, b) in f.blocks.iter().enumerate() {
-        if let Some((h, _)) = b.handler {
-            if !preds[h.0 as usize].contains(&bi) {
-                preds[h.0 as usize].push(bi);
-            }
-        }
-    }
-    let dom = compute_dominators(n, &preds);
-    let mut defs = vec![0u32; f.vars.len()];
-    for p in &f.params {
-        defs[p.0 as usize] += 1;
-    }
-    for b in &f.blocks {
-        // The error variable of a handler is set when the handler is
-        // entered: never treated as defined once outside a loop.
-        if let Some((_, v)) = b.handler {
-            defs[v.0 as usize] = defs[v.0 as usize].max(2);
-        }
-        for inst in &b.insts {
-            if let Some(d) = inst.def() {
-                defs[d.0 as usize] += 1;
-            }
-        }
-    }
+    // Exception edges count (see `cfg::preds`).
+    let preds = preds(f, true);
+    let dom = dominators(n, &preds);
+    let defs = def_counts(f);
     let mut changed = false;
     for header in 0..n {
         // Back edges into `header`.

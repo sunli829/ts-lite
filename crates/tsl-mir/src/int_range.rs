@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
-    live, BinOp, BlockId, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, SourceLoc,
+    cfg, live, BinOp, BlockId, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, SourceLoc,
     Terminator, Var,
 };
 
@@ -56,69 +56,6 @@ struct LatchPattern {
     copy_idx: Option<usize>,
     /// Signed integer step (`+k` or `-k`, non-zero, `|step| <= 1024`).
     step: i32,
-}
-
-pub(crate) fn compute_preds(f: &Function) -> Vec<Vec<usize>> {
-    let n = f.blocks.len();
-    let mut preds = vec![Vec::new(); n];
-    for (bi, b) in f.blocks.iter().enumerate() {
-        match b.term {
-            Terminator::Jump(t) => preds[t.0 as usize].push(bi),
-            Terminator::Branch { then, else_, .. } => {
-                preds[then.0 as usize].push(bi);
-                if else_ != then {
-                    preds[else_.0 as usize].push(bi);
-                }
-            }
-            _ => {}
-        }
-    }
-    preds
-}
-
-/// Computes block dominator sets (dense bitsets over `0..n`) for reachable
-/// blocks.
-pub(crate) fn compute_dominators(n: usize, preds: &[Vec<usize>]) -> Vec<Vec<u64>> {
-    let words = n.div_ceil(64).max(1);
-    let mut all_ones = vec![u64::MAX; words];
-    let rem = n % 64;
-    if rem != 0 {
-        all_ones[words - 1] = (1u64 << rem) - 1;
-    }
-    let mut dom = vec![all_ones; n];
-    if n == 0 {
-        return dom;
-    }
-    dom[0] = vec![0; words];
-    dom[0][0] = 1;
-
-    loop {
-        let mut changed = false;
-        for b in 1..n {
-            if preds[b].is_empty() {
-                continue;
-            }
-            let mut next = vec![u64::MAX; words];
-            for &p in &preds[b] {
-                for w in 0..words {
-                    next[w] &= dom[p][w];
-                }
-            }
-            next[b / 64] |= 1u64 << (b % 64);
-            if next != dom[b] {
-                dom[b] = next;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    dom
-}
-
-pub(crate) fn dominates(dom: &[Vec<u64>], a: usize, b: usize) -> bool {
-    (dom[b][a / 64] >> (a % 64)) & 1 != 0
 }
 
 fn exact_f64_const(
@@ -465,25 +402,18 @@ fn narrow_one_loop(f: &mut Function) -> bool {
         return false;
     }
 
-    let preds = compute_preds(f);
-    let dom = compute_dominators(n_blocks, &preds);
+    let preds = cfg::preds(f, false);
+    let dom = cfg::dominators(n_blocks, &preds);
     let liv = live::liveness(f);
 
-    let mut defs = vec![0u32; n_vars];
+    let defs = cfg::def_counts(f);
     let mut uses = vec![0u32; n_vars];
     let mut single_def_const: HashMap<Var, f64> = HashMap::new();
     let mut single_def_i32_conv: HashMap<Var, Var> = HashMap::new();
 
-    for &p in &f.params {
-        defs[p.0 as usize] += 1;
-    }
     for block in &f.blocks {
-        if let Some((_, c)) = block.handler {
-            defs[c.0 as usize] += 1;
-        }
         for inst in &block.insts {
             if let Some(d) = inst.def() {
-                defs[d.0 as usize] += 1;
                 match *inst {
                     Inst::Const {
                         value: Const::F64(x),
@@ -511,9 +441,9 @@ fn narrow_one_loop(f: &mut Function) -> bool {
             continue;
         }
         let (p0, p1) = (preds[head][0], preds[head][1]);
-        let (pre, latch) = if dominates(&dom, head, p1) && !dominates(&dom, head, p0) {
+        let (pre, latch) = if cfg::dominates(&dom, head, p1) && !cfg::dominates(&dom, head, p0) {
             (p0, p1)
-        } else if dominates(&dom, head, p0) && !dominates(&dom, head, p1) {
+        } else if cfg::dominates(&dom, head, p0) && !cfg::dominates(&dom, head, p1) {
             (p1, p0)
         } else {
             continue;
