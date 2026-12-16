@@ -251,6 +251,8 @@ pub enum TypeTest {
     Function,
     Class(u32),
     Object,
+    /// Has an itable for interface `.0` (see `tsl_hir::TypeTest::Iface`).
+    Iface(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

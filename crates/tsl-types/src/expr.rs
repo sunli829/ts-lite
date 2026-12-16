@@ -536,6 +536,21 @@ impl Checker<'_> {
                 span,
             );
         }
+        // An array: its prototype's `toString()` (the elements' strings,
+        // each converted by its static type, joined with `,`).
+        let e = if e.ty.elem().is_some() && !e.ty.is_union() {
+            let span = e.span;
+            let name = ast::Ident {
+                name: "toString".into(),
+                span,
+            };
+            match self.proto_call(ctx, e, &name, &[], span) {
+                Ok(call) => return call,
+                Err(e) => e,
+            }
+        } else {
+            e
+        };
         // Arrays (their elements joined with `,`) and other objects
         // (`[object Object]`): formatted at run time as union values.
         if e.ty.elem().is_some()
@@ -552,6 +567,12 @@ impl Checker<'_> {
             let t = e.ty;
             let u = self.coerce(e, Ty::union([t, Ty::Undefined]));
             return mk(ExprKind::Convert(Box::new(u)), Ty::Str, span);
+        }
+        // A value of any type: its `toString()` if it is an object with one
+        // (tested at run time through the interface `{ toString(): string }`),
+        // otherwise formatted as a union value.
+        if e.ty == Ty::Unknown || e.ty == Ty::AnyObject || e.ty.is_dynamic() {
+            return self.dynamic_to_string(ctx, e);
         }
         match e.ty {
             Ty::Str | Ty::Error | Ty::Never => e,
@@ -573,6 +594,68 @@ impl Checker<'_> {
                 error_expr(e.span)
             }
         }
+    }
+
+    /// `String(e)` of a value of type `unknown` / `object` / `any`: calls
+    /// its `toString()` when it has an itable for `{ toString(): string }`
+    /// (class instances with such a method), otherwise formats it as a
+    /// union value.
+    fn dynamic_to_string(&mut self, ctx: &mut FnCtx, e: hir::Expr) -> hir::Expr {
+        let span = e.span;
+        let sig = ast::MemberSig::Method {
+            name: ast::Ident {
+                name: "toString".into(),
+                span,
+            },
+            type_params: Vec::new(),
+            params: Vec::new(),
+            ret: ast::TypeExpr::Named(ast::Ident {
+                name: "string".into(),
+                span,
+            }),
+        };
+        let iface = self.object_type(&[sig], span);
+        let id = self.iface_id(iface);
+        let mut stmts = Vec::new();
+        let t = self.bind_temp(ctx, e, &mut stmts);
+        let v = self.check_expr(ctx, &t, None);
+        let test = mk(
+            ExprKind::TypeTest {
+                expr: Box::new(v.clone()),
+                test: hir::TypeTest::Iface(id),
+            },
+            Ty::Bool,
+            span,
+        );
+        let mut recv = v.clone();
+        recv.ty = iface;
+        let call = mk(
+            ExprKind::CallIface {
+                iface: id,
+                method: 0,
+                args: vec![recv],
+            },
+            Ty::Str,
+            span,
+        );
+        let other = mk(ExprKind::Convert(Box::new(v)), Ty::Str, span);
+        let value = mk(
+            ExprKind::Cond {
+                cond: Box::new(test),
+                then: Box::new(call),
+                else_: Box::new(other),
+            },
+            Ty::Str,
+            span,
+        );
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            Ty::Str,
+            span,
+        )
     }
 
     /// A function with fewer parameters than the expected function type

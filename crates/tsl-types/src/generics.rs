@@ -458,13 +458,49 @@ impl Checker<'_> {
             }
             checked[i] = Some(e);
         }
+        // The type parameters the expected type of the call gives (matched
+        // against the return type): used for those the lambdas' parameter
+        // and return types still need, so that `const xs: Animal[] =
+        // dogs.map((d) => d)` makes `U` `Animal` (each returned `Dog` is
+        // converted; a `Dog[]` would not convert to `Animal[]`).
+        let mut contextual = HashMap::new();
+        if let (Some(ret), Some(expected)) = (sig.ret, expected) {
+            self.unify_te(ret, expected, &vars, &mut contextual);
+        }
         for (i, a) in args.iter().enumerate() {
             if i >= rest_tuple_from || !deferred(self, ctx, a) {
                 continue;
             }
-            let expected = arg_type_expr(sig.params, i + offset)
-                .and_then(|t| self.partial_signature(t, &vars, &bindings, &sig.outer));
-            let e = match (&a.kind, expected) {
+            let mut with_context = bindings.clone();
+            for (k, &v) in &contextual {
+                if v != Ty::Error {
+                    with_context.entry(k.clone()).or_insert(v);
+                }
+            }
+            let param_te = arg_type_expr(sig.params, i + offset);
+            let plain =
+                param_te.and_then(|t| self.partial_signature(t, &vars, &bindings, &sig.outer));
+            let in_context =
+                param_te.and_then(|t| self.partial_signature(t, &vars, &with_context, &sig.outer));
+            // A lambda checked with the contextual types when they fit it
+            // (otherwise the mismatch is reported where the result is
+            // used, as without them).
+            if let (ast::ExprKind::Lambda(lam), Some((ps, r))) = (&a.kind, in_context.clone()) {
+                if in_context != plain {
+                    let mut probe = self.probe_diagnostics();
+                    let e = self.check_lambda_with(ctx, lam, Some(ps), r);
+                    let fits = self.diags.is_empty();
+                    self.restore_diagnostics(&mut probe);
+                    if fits {
+                        if let Some(p) = param_te {
+                            self.unify_te(p, e.ty, &vars, &mut bindings);
+                        }
+                        checked[i] = Some(e);
+                        continue;
+                    }
+                }
+            }
+            let e = match (&a.kind, plain) {
                 (ast::ExprKind::Lambda(lam), Some((ps, r))) => {
                     self.check_lambda_with(ctx, lam, Some(ps), r)
                 }

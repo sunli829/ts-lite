@@ -1,0 +1,6 @@
+console.log: dog,dog,animal
+console.log: dog,dog
+console.log: 10,20,x
+console.log: 1+1 2+2
+console.log: 1
+console.log: dog

@@ -91,6 +91,17 @@ class Error {
       this.cause = options.cause;
     }
   }
+
+  /** `name: message` (just one of them when the other is empty). */
+  toString(): string {
+    if (this.name === "") {
+      return this.message;
+    }
+    if (this.message === "") {
+      return this.name;
+    }
+    return this.name + ": " + this.message;
+  }
 }
 
 /**

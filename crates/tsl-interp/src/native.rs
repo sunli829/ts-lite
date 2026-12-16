@@ -458,6 +458,11 @@ unsafe extern "C" fn type_test(ctx: *mut VmCtx, v: u64, test: u32, arg: u32) -> 
             tt::ARRAY => kind == ValueKind::Array,
             tt::FUNCTION => matches!(kind, ValueKind::Object(t) if is_closure(t)),
             tt::CLASS => instance_of(e.prog, v, e.first_class, e.prog.classes.len() as u32, arg),
+            tt::IFACE => {
+                (matches!(kind, ValueKind::Str | ValueKind::Array)
+                    || matches!(kind, ValueKind::Object(t) if !is_closure(t)))
+                    && itable(e.prog, e.heap, v, e.first_class, arg as u16).is_some()
+            }
             _ => matches!(kind, ValueKind::Object(t) if !is_closure(t)),
         };
         ok as u32

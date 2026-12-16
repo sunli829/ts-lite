@@ -1590,6 +1590,7 @@ impl<'a> FnBuilder<'a> {
                     hir::TypeTest::Function => TypeTest::Function,
                     hir::TypeTest::Class(c) => TypeTest::Class(c.0),
                     hir::TypeTest::Object => TypeTest::Object,
+                    hir::TypeTest::Iface(i) => TypeTest::Iface(i.0),
                 };
                 self.emit(Inst::TypeTest { dst, src, test });
                 Some(dst)

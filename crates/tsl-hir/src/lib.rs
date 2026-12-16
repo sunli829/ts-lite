@@ -352,6 +352,9 @@ pub enum TypeTest {
     /// Any object that is not a string, array or function (`typeof` is
     /// "object").
     Object,
+    /// A value of the interface (a class instance, string or array that
+    /// has an itable for it).
+    Iface(IfaceId),
 }
 
 /// Something that can be read and assigned.

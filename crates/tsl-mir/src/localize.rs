@@ -68,7 +68,8 @@ fn fold_typetest(kind: PrimKind, test: TypeTest) -> bool {
         | TypeTest::Array
         | TypeTest::Function
         | TypeTest::Class(_)
-        | TypeTest::Object => false,
+        | TypeTest::Object
+        | TypeTest::Iface(_) => false,
     }
 }
 

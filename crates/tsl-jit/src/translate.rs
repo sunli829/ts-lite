@@ -1882,6 +1882,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 TypeTest::Function => (tt::FUNCTION, 0),
                 TypeTest::Class(k) => (tt::CLASS, k as i64),
                 TypeTest::Object => (tt::OBJECT, 0),
+                TypeTest::Iface(i) => (tt::IFACE, i as i64),
             };
             let code = c.i32c(code as i64);
             let arg = c.i32c(arg);

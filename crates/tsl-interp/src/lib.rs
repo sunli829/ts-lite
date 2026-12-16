@@ -1837,6 +1837,11 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                         TypeTest::Object => {
                             matches!(kind, ValueKind::Object(t) if !is_closure(t))
                         }
+                        TypeTest::Iface(i) => {
+                            (matches!(kind, ValueKind::Str | ValueKind::Array)
+                                || matches!(kind, ValueKind::Object(t) if !is_closure(t)))
+                                && itable(prog, heap, v, first_class, i as u16).is_some()
+                        }
                     };
                     set_bool!(d, ok);
                 }

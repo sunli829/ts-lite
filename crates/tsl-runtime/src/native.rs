@@ -405,6 +405,7 @@ pub mod type_test {
     pub const FUNCTION: u32 = 4;
     pub const CLASS: u32 = 5;
     pub const OBJECT: u32 = 6;
+    pub const IFACE: u32 = 7;
 }
 
 /// Addresses of the runtime helpers, indexed by [`Helper`].

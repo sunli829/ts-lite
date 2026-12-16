@@ -309,7 +309,11 @@ Array.prototype.join = function <T>(this: readonly T[], separator: string = ",")
     if (i > 0) {
       out += separator;
     }
-    out += this[i];
+    const x = this[i];
+    // (`null` and `undefined` are empty.)
+    if (x !== null && x !== undefined) {
+      out += x;
+    }
   }
   return out;
 };

@@ -1,0 +1,9 @@
+console.log: TypeError: boom TypeError: boom TypeError: boom
+console.log: RangeError: x
+console.log: P! P!
+console.log: [object Object]
+console.log: Error Error: m
+console.log: m
+console.log: P!,P! 1,2,3
+console.log: ,,1 --1
+console.log: Error: a,TypeError: b
