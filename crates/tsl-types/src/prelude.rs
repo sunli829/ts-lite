@@ -21,7 +21,6 @@ use crate::{
 pub(crate) enum PreludeClass {
     Array,
     Symbol,
-    BigInt,
     RegExp,
 }
 
@@ -30,7 +29,6 @@ impl PreludeClass {
         match self {
             Self::Array => "__Array",
             Self::Symbol => "__symbol",
-            Self::BigInt => "__bigint",
             Self::RegExp => "RegExp",
         }
     }

@@ -588,3 +588,15 @@ function BigInt(x: number | string): __bigint {
   }
   return new __bigint(sign, digits);
 }
+
+/** The static functions of {@link BigInt}. */
+namespace BigInt {
+  /** Wraps `x` to an unsigned `bits`-bit integer. */
+  export function asUintN(bits: number, x: __bigint): __bigint {
+    return __bigint.asUintN(bits, x);
+  }
+  /** Wraps `x` to a signed `bits`-bit integer. */
+  export function asIntN(bits: number, x: __bigint): __bigint {
+    return __bigint.asIntN(bits, x);
+  }
+}

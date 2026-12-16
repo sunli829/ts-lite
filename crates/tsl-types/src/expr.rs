@@ -1342,9 +1342,6 @@ impl Checker<'_> {
                 if let Some(n) = Self::rest_length(ctx, object, &property.name) {
                     return mk(ExprKind::Const(Const::I32(n as i32)), Ty::I32, span);
                 }
-                if let Some(e) = self.std_member(ctx, object, property, span) {
-                    return e;
-                }
                 if let Some(e) = self.static_member(ctx, object, property, span) {
                     return e;
                 }
@@ -4374,6 +4371,9 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         if let ast::ExprKind::Ident(name) = &callee.kind {
+            if let Some(e) = self.symbol_for_call(ctx, name, args, span) {
+                return e;
+            }
             if let Some(Binding::Func(id)) = self.resolve_name(ctx, &name.name) {
                 if self.generic_overloads.contains_key(&id) {
                     return self.concrete_generic_overload_call(
@@ -4405,9 +4405,6 @@ impl Checker<'_> {
                     let value = self.check_expr(ctx, callee, None);
                     return self.call_value(ctx, value, args, span);
                 }
-            }
-            if let Some(e) = self.std_call(ctx, object, property, type_args, args, span) {
-                return e;
             }
             return self.method_call(ctx, object, property, type_args, args, span);
         }

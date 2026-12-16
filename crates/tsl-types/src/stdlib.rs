@@ -84,79 +84,29 @@ impl Checker<'_> {
         Some(out)
     }
 
-    /// `Math.PI`, `Number.MAX_SAFE_INTEGER`, `Symbol.dispose`, ...
-    pub(crate) fn std_member(
+    /// `Symbol.for(key)` (the qualified name `Symbol.for` of the prelude's
+    /// `Symbol`): `for` cannot name a member of a namespace, so the
+    /// prelude declares it as `__symbol.for`.
+    pub(crate) fn symbol_for_call(
         &mut self,
         ctx: &mut FnCtx,
-        object: &ast::Expr,
-        property: &ast::Ident,
-        span: Span,
-    ) -> Option<hir::Expr> {
-        // Well-known symbols (`Symbol.iterator`, `Symbol.dispose`, ...).
-        if let ast::ExprKind::Ident(id) = &object.kind {
-            if id.name == "Symbol"
-                && matches!(self.lookup(ctx, "Symbol"), Some(crate::Binding::Func(_)))
-                && matches!(
-                    property.name.as_str(),
-                    "iterator" | "asyncIterator" | "dispose" | "asyncDispose" | "toStringTag"
-                )
-            {
-                let sym_obj = ast::Expr {
-                    kind: ast::ExprKind::Ident(ast::Ident {
-                        name: "__symbol".into(),
-                        span: id.span,
-                    }),
-                    span: id.span,
-                };
-                if let Some(e) = self.static_member(ctx, &sym_obj, property, span) {
-                    return Some(e);
-                }
-            }
-        }
-        None
-    }
-
-    /// `Object.keys(o)`, `Array.from(xs)`, ...
-    pub(crate) fn std_call(
-        &mut self,
-        ctx: &mut FnCtx,
-        object: &ast::Expr,
-        property: &ast::Ident,
-        _type_args: &[ast::TypeExpr],
+        name: &ast::Ident,
         args: &[ast::Expr],
         span: Span,
     ) -> Option<hir::Expr> {
-        // `Symbol.for(key)` / `Symbol.keyFor(sym)` and `BigInt.asIntN` /
-        // `BigInt.asUintN`.
-        if let ast::ExprKind::Ident(id) = &object.kind {
-            if id.name == "Symbol"
-                && matches!(self.lookup(ctx, "Symbol"), Some(crate::Binding::Func(_)))
-                && matches!(property.name.as_str(), "for" | "keyFor")
-            {
-                return Some(self.call_prelude_static_ast(
-                    ctx,
-                    crate::prelude::PreludeClass::Symbol,
-                    &property.name,
-                    &[],
-                    args,
-                    span,
-                ));
-            }
-            if id.name == "BigInt"
-                && matches!(self.lookup(ctx, "BigInt"), Some(crate::Binding::Func(_)))
-                && matches!(property.name.as_str(), "asIntN" | "asUintN")
-            {
-                return Some(self.call_prelude_static_ast(
-                    ctx,
-                    crate::prelude::PreludeClass::BigInt,
-                    &property.name,
-                    &[],
-                    args,
-                    span,
-                ));
-            }
+        let ns = name.name.strip_suffix(".for")?;
+        let sym = self.prelude_get("Symbol")?;
+        if self.module_get(ns) != Some(sym) {
+            return None;
         }
-        None
+        Some(self.call_prelude_static_ast(
+            ctx,
+            crate::prelude::PreludeClass::Symbol,
+            "for",
+            &[],
+            args,
+            span,
+        ))
     }
 
     pub(crate) fn intrinsic(
