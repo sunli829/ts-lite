@@ -1743,7 +1743,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 批 | 内容 | 状态 |
 |----|------|------|
 | 1 | 正确性：局部类只捕获外层函数作用域中的名字（语法层预扫描，捕获的名字在检查器中遮蔽模块名）；MIR 指令统一的副作用分类 `Inst::effects()`（调用、可能失败、分配、写字段），LICM、内联与 JIT 共用，LICM 不再把可能失败的 `FieldGet` 提出可能不执行的循环；内联接受 `Concat`，收窄为 `never` 的值传给 `never` 参数 / 局部变量时为 i32 占位（修复死代码中 JIT 的类型不符）；数组长度上限 2^30（`MAX_ARRAY_LENGTH`，BCE 依赖它），带回调的数组方法只访问开始时长度以内且仍存在的下标，相对下标先截断小数；`TypedFunc` 绑定所属 VM 与模块（不符时报错而非未定义行为）；`.tslc` 头部带 HIR / MIR / 字节码定义的模式指纹（`SCHEMA_HASH`），文档注明只加载可信输入 | 已完成 |
-| 2 | 去重与整理：解释器 / JIT 共用接口读写、类型测试与原始类型标签；`cfg.rs` 收拢 CFG 工具；MIR 中不可达的 `Intrinsic` 变体、命名；检查器合成函数与推测的统一；GC 接口改 `unsafe fn` 等 | 计划中 |
+| 2 | 去重与整理：解释器与 JIT 共用接口字段读写（`iface_read` / `iface_write`）、类型测试（`type_test`）与闭包类型判断；原始类型标签只有 `PrimKind::tag` 一套（`Concat` 操作数编码改为标签加 1，去掉 `prim_to_str` 的二次映射与各处魔数）；分派表行宽 `table_stride` 共用，原生代码的扁平接口表只含类的行；JIT 16 字节内联分配合并为 `bump16`；`kind_of` 的装箱原始类型判断改为区间比较；`ErrorKind::SyntaxError`（不再靠改错误名）；codegen 中操作数位宽统一检查（`fit`、`MAX_INTRINSIC_ARGS`）；GC 的 `shade` / `write_barrier` / `Marker::mark` 改为 `unsafe fn`；`env()` 写明引用不得跨辅助函数调用持有，并修正 `call_func` / `throw` / `catch` 中的别名。MIR：前驱、支配树与赋值次数统一到 `cfg.rs`（`preds` / `dominators` / `def_counts`，修正 BCE 对 `then == else_` 重复计前驱），`inline.rs` 用 `Terminator::successors`；直接降为专用指令的原语从 `Intrinsic` 移到 `InstPrim`（`charCodeAt` 与 `reflect` 的 `getField` / `lengthOf` / `callMethod` / `call`），后端不再有不可达分支；按码点取字符的指令改名 `StrCodePointStr`（与按码元的 `charAt` 区分），`has_side_effects` 改名 `may_assign_local`。检查器：推测检查统一为 `speculate`（只隔离诊断，`probe` 照旧整体撤销），合成函数统一为 `push_synth_func` / `return_call`，修改数组的方法名单只留一份 | 已完成 |
 | 3 | 清除按名字的特殊处理（检查器、运行时类名判断、语法层，见 11.12） | 计划中 |
 | 4 | CLI 参数解析、`process.exit`、测试框架、公开 API 泄漏、长函数拆分、死代码与过时注释 | 计划中 |
 
