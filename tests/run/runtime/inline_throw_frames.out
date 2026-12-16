@@ -1,0 +1,9 @@
+console.log: 18
+console.log: RangeError: negative: -1
+    at check (inline_throw_frames.ts:5)
+    at twice (inline_throw_frames.ts:10)
+    at sum (inline_throw_frames.ts:15)
+    at <module> (inline_throw_frames.ts:21)
+console.log: 206
+console.log: 1.5
+console.log: Offset is outside the bounds of the DataView

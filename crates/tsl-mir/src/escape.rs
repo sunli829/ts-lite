@@ -33,14 +33,21 @@ pub fn scalar_replace_aggregates(prog: &mut Program) -> bool {
     let classes = prog.classes.clone();
     let mut any_changed = false;
     for f in &mut prog.funcs {
-        for _ in 0..MAX_ROUNDS {
-            if !sra_round(f, &classes) {
-                break;
-            }
-            any_changed = true;
-        }
+        any_changed |= scalar_replace_function(f, &classes);
     }
     any_changed
+}
+
+/// [`scalar_replace_aggregates`] for one function.
+pub(crate) fn scalar_replace_function(f: &mut Function, classes: &[ClassLayout]) -> bool {
+    let mut changed = false;
+    for _ in 0..MAX_ROUNDS {
+        if !sra_round(f, classes) {
+            break;
+        }
+        changed = true;
+    }
+    changed
 }
 
 #[derive(Clone)]

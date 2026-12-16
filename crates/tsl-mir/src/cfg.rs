@@ -19,6 +19,13 @@ pub fn simplify_branches(prog: &mut Program) {
     }
 }
 
+/// [`simplify_branches`] for one function.
+pub(crate) fn simplify_function(f: &mut Function) {
+    if fold_branches(f) {
+        empty_unreachable(f);
+    }
+}
+
 /// Turns branches on constants into jumps; returns whether there were any.
 fn fold_branches(f: &mut Function) -> bool {
     let mut changed = false;

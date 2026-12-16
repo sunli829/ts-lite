@@ -728,8 +728,9 @@ pub struct SourceLoc {
 
 impl SourceLoc {
     pub const NONE: Self = Self { file: 0, line: 0 };
-    /// The file of inlined locations.
-    pub const INLINED: u32 = 4095;
+    /// The file of inlined locations (the largest whose packed locations
+    /// fit in 31 bits, the most Cranelift keeps of a source location).
+    pub const INLINED: u32 = 2047;
 
     /// The location of entry `index` of [`Program::inline_locs`] (`NONE`
     /// when out of range).
@@ -752,7 +753,7 @@ impl SourceLoc {
         self.line != 0
     }
 
-    /// Packs `(file, line)` into a single `u32` (`file <= 4095`, `line <
+    /// Packs `(file, line)` into a single `u32` (`file <= 2047`, `line <
     /// 2^20`), returning `0` when invalid or out of range.
     pub fn pack(self) -> u32 {
         if self.line == 0 || self.file > Self::INLINED || self.line >= (1 << 20) {

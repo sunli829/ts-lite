@@ -486,7 +486,11 @@ pub(crate) fn local(inst: &Inst) -> bool {
         | Inst::CaptureGet { .. }
         | Inst::NewClosure { .. }
         | Inst::NewObject { .. }
+        | Inst::BoxPrim { .. }
         | Inst::UnboxPrim { .. }
+        | Inst::ValueEq { .. }
+        | Inst::TypeOf { .. }
+        | Inst::InstanceOf { .. }
         | Inst::CheckNonNull { .. }
         | Inst::TypeTest { .. } => true,
         // Converting to text or from JSON may call `toString` / `toJSON`.
@@ -502,9 +506,13 @@ pub(crate) fn local(inst: &Inst) -> bool {
     }
 }
 
-/// Maximum blocks and instructions for acyclic multi-block function inlining.
-const MAX_CFG_BLOCKS: usize = 10;
+/// Maximum blocks and instructions for acyclic multi-block function inlining
+/// (not counting cold blocks).
+const MAX_CFG_BLOCKS: usize = 12;
 const MAX_CFG_INSTS: usize = 32;
+/// Maximum cold blocks (every path from them throws) and their instructions.
+const MAX_COLD_BLOCKS: usize = 4;
+const MAX_COLD_INSTS: usize = 32;
 /// Cap caller block count after multi-block inlining to avoid code bloat.
 const MAX_CALLER_BLOCKS: usize = 256;
 
@@ -514,6 +522,37 @@ struct CfgBody {
     non_null: Vec<bool>,
     params: Vec<Var>,
     blocks: Vec<Block>,
+    /// See [`cold_blocks`].
+    cold: Vec<bool>,
+}
+
+/// The blocks every path from which ends in a `throw`: error paths. They
+/// may call anything when inlined, since they do not run normally.
+pub(crate) fn cold_blocks(f: &Function) -> Vec<bool> {
+    let mut cold = vec![false; f.blocks.len()];
+    loop {
+        let mut changed = false;
+        for (b, block) in f.blocks.iter().enumerate() {
+            if cold[b] {
+                continue;
+            }
+            let now = match block.term {
+                Terminator::Throw(_) => true,
+                Terminator::Jump(t) => cold[t.0 as usize],
+                Terminator::Branch { then, else_, .. } => {
+                    cold[then.0 as usize] && cold[else_.0 as usize]
+                }
+                Terminator::Return(_) | Terminator::Unreachable => false,
+            };
+            if now {
+                cold[b] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return cold;
+        }
+    }
 }
 
 /// Computes which functions in `prog` call nothing but such functions and
@@ -556,11 +595,12 @@ fn compute_leaves(prog: &Program) -> Vec<bool> {
 /// defines every local before any read on all paths.
 fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
     let nb = f.blocks.len();
-    if !(2..=MAX_CFG_BLOCKS).contains(&nb) {
+    // (Unreachable blocks do not count, but bound the work.)
+    if !(2..=4 * (MAX_CFG_BLOCKS + MAX_COLD_BLOCKS)).contains(&nb) {
         return None;
     }
-    let total_insts: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
-    if total_insts > MAX_CFG_INSTS {
+    let cold = cold_blocks(f);
+    if cold[0] {
         return None;
     }
     // Check acyclic (DFS 3-color) and non-failing instructions/terminators.
@@ -580,13 +620,44 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
                     && color[e] != 1
                     && (color[e] == 2 || check_acyclic(f, e, color))
             }
-            Terminator::Return(_) => true,
-            Terminator::Throw(_) | Terminator::Unreachable => false,
+            Terminator::Return(_) | Terminator::Throw(_) => true,
+            Terminator::Unreachable => false,
         };
         color[b] = 2;
         ok
     }
     if !check_acyclic(f, 0, &mut color) {
+        return None;
+    }
+    // Size limits over the reachable blocks.
+    let (mut hot_blocks, mut hot_insts, mut cold_count, mut cold_insts) = (0, 0, 0, 0);
+    for (b, block) in f.blocks.iter().enumerate() {
+        if color[b] == 0 {
+            continue;
+        }
+        if block.insts.is_empty() && matches!(block.term, Terminator::Jump(_)) {
+            // Left over by earlier inlining; costs nothing once merged.
+            continue;
+        }
+        // Copies mostly disappear in copy propagation.
+        let size = block
+            .insts
+            .iter()
+            .filter(|i| !matches!(i, Inst::Copy { .. }))
+            .count();
+        if cold[b] {
+            cold_count += 1;
+            cold_insts += size;
+        } else {
+            hot_blocks += 1;
+            hot_insts += size;
+        }
+    }
+    if hot_blocks > MAX_CFG_BLOCKS
+        || hot_insts > MAX_CFG_INSTS
+        || cold_count > MAX_COLD_BLOCKS
+        || cold_insts > MAX_COLD_INSTS
+    {
         return None;
     }
     for (bi, b) in f.blocks.iter().enumerate() {
@@ -597,10 +668,11 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
             return None;
         }
         for inst in &b.insts {
-            let ok = match inst {
-                Inst::Call { func, .. } => func.0 as usize != fi && no_fail[func.0 as usize],
-                _ => local(inst),
-            };
+            let ok = cold[bi]
+                || match inst {
+                    Inst::Call { func, .. } => func.0 as usize != fi && no_fail[func.0 as usize],
+                    _ => local(inst),
+                };
             if !ok {
                 return None;
             }
@@ -671,7 +743,9 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
         }
         match f.blocks[bi].term {
             Terminator::Branch { cond, .. } if !cur[cond.0 as usize] => return None,
-            Terminator::Return(Some(v)) if !cur[v.0 as usize] => return None,
+            Terminator::Return(Some(v)) | Terminator::Throw(v) if !cur[v.0 as usize] => {
+                return None
+            }
             _ => {}
         }
     }
@@ -700,6 +774,7 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
         non_null: f.non_null.clone(),
         params: f.params.clone(),
         blocks,
+        cold,
     })
 }
 
@@ -716,10 +791,18 @@ fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
         return false;
     }
 
+    let classes = prog.classes.clone();
     let mut changed = false;
     for (fi, f) in prog.funcs.iter_mut().enumerate() {
+        // Calls on error paths are not worth inlining.
+        let mut cold = cold_blocks(f);
+        let mut changed_here = false;
         let mut bi = 0usize;
         while bi < f.blocks.len() && f.blocks.len() < MAX_CALLER_BLOCKS {
+            if cold[bi] {
+                bi += 1;
+                continue;
+            }
             let call_pos = f.blocks[bi].insts.iter().position(|inst| {
                 matches!(
                     inst,
@@ -801,7 +884,9 @@ fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
                         Terminator::Jump(cont_id)
                     }
                     Terminator::Unreachable => Terminator::Unreachable,
-                    Terminator::Throw(_) => unreachable!(),
+                    // Thrown to the caller's handler, with the frames of
+                    // the inlined function (inlined locations).
+                    Terminator::Throw(v) => Terminator::Throw(vmap(v)),
                 };
                 let term_loc = origins.at(body.func, cb.term_loc, call_loc);
                 f.blocks.push(Block {
@@ -813,6 +898,8 @@ fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
                 });
             }
 
+            cold.extend_from_slice(&body.cold);
+            cold.push(false);
             // Continuation block holds the rest of the caller block (placed
             // after callee blocks so returns jump forward, not backward).
             f.blocks.push(Block {
@@ -822,10 +909,18 @@ fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
                 term_loc: orig_term_loc,
                 handler: caller_handler,
             });
-            changed = true;
+            changed_here = true;
             // Re-scan from continuation block (or next block) on subsequent
             // iterations.
             bi += 1;
+        }
+        if changed_here {
+            // Unions boxed for the inlined body, and branches on what it
+            // tests of them, go away, so that the function may be inlined
+            // in turn.
+            crate::escape::scalar_replace_function(f, &classes);
+            crate::cfg::simplify_function(f);
+            changed = true;
         }
     }
     changed

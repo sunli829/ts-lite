@@ -160,7 +160,8 @@ fn span_to_loc(sources: Option<&SourceMap>, span: Span) -> SourceLoc {
         return SourceLoc::NONE;
     }
     let idx = span.file.0 as usize;
-    if idx >= sm.len() {
+    // (Larger file numbers cannot be packed, or mean inlined locations.)
+    if idx >= sm.len() || span.file.0 >= SourceLoc::INLINED {
         return SourceLoc::NONE;
     }
     let (line0, _) = sm.file(span.file).line_col(span.start);
