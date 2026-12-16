@@ -1643,6 +1643,17 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | ~~`Promise.all` 等为数组字面量参数单独推断元组类型~~ | **已完成（11.14 D0 / D4）**：前导库按 TS 的声明写签名，结果用映射表达式构造 |
 | ~~数组方法：检查器把 `xs.f(args)` 改写为前导库的 `__array_f(xs, args)`~~ | **基本完成（2b-3）**：前导库 `array.ts` 以 `Array.prototype.m = function <T>(this: T[], ...)` 定义；`concat` 也已移入前导库（11.14 D4，剩余参数元组加映射表达式） |
 | ~~`bigint` 的运算符由检查器按名字改写为 `__bigint` 的方法调用~~ | **已完成（11.14 D6-1、D6-2）**：通用的运算符重载机制（仅前导库）：方法上的装饰器 `@operator("+")`，`operator` 声明在私有模块 `native:operator`、绑定原语 `hir::Prim::Operator`（编译器不看名字，只认原语；其他装饰器仍报 `TSL1006`，与将来支持的 TS 装饰器不冲突）。类记录自己实现的运算符（继承父类，子类可替换），使用处变为普通方法调用（被覆盖时经 vtable）。`bigint` 的运算符改为在 `prelude/bigint.ts` 中用装饰器声明，删除 `bigint_binary` 与 `++` / `--` / 一元 / 复合赋值中的 bigint 分支 |
+| `p.then(cb)` 按方法名探测回调返回 `Promise` 时改调 `__thenAsync`（`expr.rs` `method_call_on`） | 前导库 `then` 写重载（回调返回 `Promise<U>` 的一条在前），由重载解析选择 |
+| `new Set(x)` / `new Map(x)` 按类名把非数组可迭代对象改写为 `[...x]` | 构造参数按 TS 声明为 `Iterable<T>` / `Iterable<readonly [K, V]>` |
+| `push` / `pop` 由检查器生成 `ArrayPush` / `ArrayPop`，因此不参与接口匹配 | 前导库 `Array.prototype.push = function <T>(this: T[], ...items: T[])` 绑定 `native:array` 原语，靠剩余参数特化与内联保持性能；`pop()!` 的优化改为 MIR 折叠 |
+| `Symbol.iterator` 等、`Symbol.for` / `keyFor`、`BigInt.asIntN` / `asUintN` 按名字路由（`stdlib.rs`） | 前导库 `namespace Symbol` / `namespace BigInt` 与同名函数合并 |
+| `new Array(n).fill(v)` 按名字改调 `newFilled`；`new Array` 按类名分流 | 构造函数重载表达，融合移到 MIR |
+| `Promise` / `Generator` 等的 `void` 类型参数按类名替换为 `undefined` | 通用规则：实例化类时 `void` 类型参数一律按 `undefined` 存 |
+| `Array<T>` / `Record<K, V>` 按名字解析（4 处，不看用户遮蔽）；`Partial` 等工具类型写在检查器里 | 前导库 `type Array<T> = T[]`、`type Record<…> = { [P in K]: V }`，工具类型用映射 / 条件类型写在前导库 |
+| `TemplateStringsArray` 按类名字符串识别 | 用前导库类的身份（`prelude_get`）比较 |
+| 合成的 AST 以裸名 `Promise` / `Error` 引用前导库类（用户遮蔽时出错） | 一律经 `prelude_get` 取类 |
+| 运行时按类名判断：`typeof` / `instanceof` / JSON / inspect 看 `"#class:"`、`"__bigint"`、`"__symbol"`、`"Buffer"`、泛型基类名 | 检查器在类布局中写入结构化标志（类的种类、泛型模板），运行时只读标志 |
+| 语法层按名字处理 `Symbol.*`、`Promise`（async 返回类型）、`Reflect`、`eval`、`.prototype.x =`，且不看作用域；生成器返回类型 `Iterable<T>` / `Iterator<T>` 被改名为 `Generator<T>` | 语法层只保留语法，判断移到检查器（解析出绑定之后）；生成器返回类型按可赋值关系检查并保留声明的类型 |
 
 完成后，类型检查器中不应再出现按 API 名字匹配的分支。
 
