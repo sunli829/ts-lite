@@ -18,7 +18,19 @@ pub fn width(op: Intrinsic) -> u32 {
     }
 }
 
-/// Runs a `Bytes*` intrinsic (see [`Intrinsic`]).
+/// `index` as an element index of a typed array of `len` elements
+/// (`BytesElemIndex`): a `RangeError` unless an integer in `0..len`.
+pub fn elem_index(index: f64, len: i32) -> Result<i32, RuntimeError> {
+    if index >= 0.0 && index < len as f64 && index.trunc() == index {
+        return Ok(index as i32);
+    }
+    Err(RuntimeError::range(format!(
+        "index {} is out of range for a typed array of length {len}",
+        crate::num::f64_to_string(index)
+    )))
+}
+
+/// Runs a `Bytes*` load or store (see [`Intrinsic`]).
 ///
 /// # Safety
 ///
@@ -90,5 +102,71 @@ pub(crate) unsafe fn bytes_op(op: Intrinsic, a: &[Raw]) -> Result<Raw, RuntimeEr
                 0
             }
         })
+    }
+}
+
+/// The element size of the prelude's typed array class `name`, if it is
+/// one (a subclass such as `Buffer` is given by its base's name).
+pub fn typed_array_size(name: &str) -> Option<u32> {
+    Some(match name {
+        "Int8Array" | "Uint8Array" | "Uint8ClampedArray" => 1,
+        "Int16Array" | "Uint16Array" => 2,
+        "Int32Array" | "Uint32Array" | "Float32Array" => 4,
+        "Float64Array" | "BigInt64Array" | "BigUint64Array" => 8,
+        _ => return None,
+    })
+}
+
+/// The elements of a typed array of class `name` (see
+/// [`typed_array_size`]): `len` elements at byte `offset` of the `u8[]`
+/// `bytes`, as numbers (64-bit integers converted).
+///
+/// # Safety
+///
+/// `bytes` must be a live `u8[]` holding the elements.
+pub unsafe fn typed_array_values(name: &str, bytes: Raw, offset: u32, len: u32) -> Vec<f64> {
+    let Some(size) = typed_array_size(name) else {
+        return Vec::new();
+    };
+    // SAFETY: guaranteed by the caller.
+    let all = unsafe { byte_slice(bytes) };
+    let mut out = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let at = (offset + i * size) as usize;
+        let Some(b) = all.get(at..at + size as usize) else {
+            break;
+        };
+        let mut w = [0u8; 8];
+        w[..b.len()].copy_from_slice(b);
+        out.push(match name {
+            "Int8Array" => b[0] as i8 as f64,
+            "Uint8Array" | "Uint8ClampedArray" => b[0] as f64,
+            "Int16Array" => i16::from_le_bytes([b[0], b[1]]) as f64,
+            "Uint16Array" => u16::from_le_bytes([b[0], b[1]]) as f64,
+            "Int32Array" => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+            "Uint32Array" => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+            "Float32Array" => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+            "BigInt64Array" => i64::from_le_bytes(w) as f64,
+            "BigUint64Array" => u64::from_le_bytes(w) as f64,
+            _ => f64::from_le_bytes(w),
+        });
+    }
+    out
+}
+
+/// The bytes of a `u8[]`.
+///
+/// # Safety
+///
+/// `bytes` must be a live `u8[]`, not modified while the slice is used.
+pub unsafe fn byte_slice<'a>(bytes: Raw) -> &'a [u8] {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let len = array_len(bytes) as usize;
+        if len == 0 {
+            return &[];
+        }
+        let p = (*(bytes as *const Raw).add(1) as *const u8).add(HEADER_SIZE);
+        std::slice::from_raw_parts(p, len)
     }
 }

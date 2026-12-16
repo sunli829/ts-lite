@@ -764,6 +764,11 @@ impl Heap {
                 | I::BytesSetF32
                 | I::BytesSetF64
                 | I::BytesSetI64 => crate::bytes::bytes_op(op, a)?,
+                I::BytesElemSlot => crate::bytes::elem_index(f(a[0]), a[1] as u32 as i32)
+                    .unwrap_or(-1) as u32 as Raw,
+                I::BytesElemIndex => {
+                    crate::bytes::elem_index(f(a[0]), a[1] as u32 as i32)? as u32 as Raw
+                }
                 I::ReflectGet | I::ReflectLength | I::ReflectCall | I::ReflectApply => {
                     unreachable!("reflection is lowered by MIR")
                 }

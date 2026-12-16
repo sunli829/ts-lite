@@ -170,6 +170,11 @@
 | `ArrayBufferView` | 只是接口类型 | 前导库视图基类的类型别名（不能作值使用，与 TS 相同） |
 | `ArrayBuffer` 的成员 | 只有标准成员 | 另有内部字段 `__bytes`（视图共享的字节数组） |
 | `DataView` 的 `getFloat16` / `setFloat16`（ES2025）、`getBigInt64` 等 | 支持 | `Float16` 不支持；`BigInt64` 系列待 D6-3c |
+| 类型化数组越界读（`a[10]`，长度 3）或非整数下标 | `undefined` | `RangeError`（元素类型如实为 `number`，与普通数组一致）；越界写同 JS 忽略 |
+| 类型化数组的类型参数（TS 5.7 起 `Uint8Array<ArrayBuffer>`） | 有 | 不是泛型 |
+| 类型化数组的构造参数与 `set` 的来源 | 数组样对象（`ArrayLike`）、可迭代对象 | 数组或任意 `Iterable<number>`（含 `Set`、生成器），不收只有 `length` 与下标的普通对象 |
+| 类型化数组的 `keys` / `values` / `entries` 与迭代器 | `ArrayIterator` | `Generator`（同数组） |
+| 类型化数组的 `toLocaleString`、`Float16Array` | 支持 | 不支持 |
 
 ### 3.5 类与对象
 

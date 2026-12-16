@@ -1,0 +1,25 @@
+console.log: 4 1 44 255 1-2-44-255 1 1
+console.log: 12,1,44,255 4 0
+console.log: 0,1.5,1.5,0 0,1.5,3,0 3 |0|1.5|1.5|0
+console.log: 5,-3,4464,2 -3,2,5,4464 1 true 4464
+console.log: 0,0,0,0,4,3,2,1,0,0,0,0,0,0,0,0 4 2
+console.log: 10203ff 4 4
+console.log: 255,0,2,2,0,0
+console.log: 1.100000023841858 1.100000023841858,2.5
+console.log: 1,-2 7,8
+console.log: 0 4
+console.log: 1 5
+console.log: 9,8 10,20
+console.log: 1,2,3 3,1,2 2,1,3 9,1,2 1,2
+console.log: 3,2 1 2 true true
+console.log: 3,7,8
+console.log: 7,8,8
+console.log: 8,8,7
+console.log: true 12 8,8,7
+console.log: RangeError: index 5 is out of range for a typed array of length 3
+console.log: RangeError: start offset of Uint16Array should be a multiple of 2
+console.log: RangeError: byte length of Uint32Array should be a multiple of 4
+console.log: RangeError: Invalid typed array length: 20
+console.log: RangeError: offset is out of bounds
+console.log: RangeError: Invalid typed array index
+console.log: RangeError: Invalid typed array length: -1

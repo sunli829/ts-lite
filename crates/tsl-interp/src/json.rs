@@ -192,8 +192,45 @@ impl Writer<'_> {
                         }
                         // A tuple (type `[A, B]`, fields `0`, `1`, ...).
                         tuple = class.name.starts_with('[');
-                        // A `RegExp` has no own enumerable properties.
-                        let fields_of = if class.name == "RegExp" {
+                        let read =
+                            |name: &str| {
+                                class.fields.iter().find(|f| f.0 == name).map(
+                                    |(_, off, elem, _)| {
+                                        let off = *off as u16;
+                                        if elem.is_ref() {
+                                            tsl_runtime::read_ref_field(raw, off)
+                                        } else if elem.size() == 4 {
+                                            field::<u32>(raw, off) as Raw
+                                        } else {
+                                            field::<u64>(raw, off)
+                                        }
+                                    },
+                                )
+                            };
+                        // A typed array: its elements under `"0"`, `"1"`, ...
+                        if tsl_runtime::bytes::typed_array_size(&class.name).is_some() {
+                            if let (Some(bytes), Some(offset), Some(len)) =
+                                (read("__bytes"), read("__offset"), read("__len"))
+                            {
+                                let values = tsl_runtime::bytes::typed_array_values(
+                                    &class.name,
+                                    bytes,
+                                    offset as u32,
+                                    len as u32,
+                                );
+                                for (i, x) in values.into_iter().enumerate() {
+                                    fields.push((i.to_string(), ElemKind::F64, x.to_bits()));
+                                }
+                            }
+                        }
+                        // A `RegExp`, `ArrayBuffer` or `DataView` has no own
+                        // enumerable properties (nor, besides its elements, a
+                        // typed array).
+                        let fields_of = if class.name == "RegExp"
+                            || class.name == "ArrayBuffer"
+                            || class.name == "DataView"
+                            || tsl_runtime::bytes::typed_array_size(&class.name).is_some()
+                        {
                             &[][..]
                         } else {
                             &class.fields[..]

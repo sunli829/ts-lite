@@ -1386,18 +1386,57 @@ impl Checker<'_> {
         }
     }
 
-    /// Whether calls of `slot` on objects of class `class` must dispatch
-    /// dynamically (some subclass overrides it).
-    pub(crate) fn is_virtual(&self, class: usize, slot: u32) -> bool {
+    /// The function that objects of class `class` and of its subclasses
+    /// all run for `slot`, when there is one: the implementation shared by
+    /// every concrete class that can be the receiver (even when `class`
+    /// declares the method abstract), or else the method of `class` itself
+    /// when no subclass overrides it.
+    fn sole_impl(&self, class: usize, slot: u32) -> Option<FuncId> {
+        let mut found = None;
+        for (k, c) in self.classes.iter().enumerate() {
+            if c.state != ResolveState::Done
+                || c.is_abstract
+                || !c.type_params.is_empty()
+                || !self.is_subclass(k, class)
+            {
+                continue;
+            }
+            let g = *c.vtable.get(slot as usize)?;
+            match found {
+                None => found = Some(g),
+                Some(f) if f != g => return None,
+                _ => {}
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+        // No concrete receiver yet: the method itself, unless abstract or
+        // overridden.
         let f = self.classes[class].vtable[slot as usize];
-        self.classes.iter().enumerate().any(|(k, c)| {
+        let overridden = self.classes.iter().enumerate().any(|(k, c)| {
             c.state == ResolveState::Done
                 && self.is_subclass(k, class)
                 && c.vtable.get(slot as usize).is_some_and(|&g| g != f)
-        }) || self.classes[class]
+        });
+        let is_abstract = self.classes[class]
             .methods
             .iter()
-            .any(|m| m.slot == slot && m.is_abstract)
+            .any(|m| m.slot == slot && m.is_abstract);
+        (!overridden && !is_abstract).then_some(f)
+    }
+
+    /// Whether calls of `slot` on objects of class `class` must dispatch
+    /// dynamically (objects of the class and its subclasses may run
+    /// different functions for it).
+    pub(crate) fn is_virtual(&self, class: usize, slot: u32) -> bool {
+        self.sole_impl(class, slot).is_none()
+    }
+
+    /// The function a non-virtual call of `slot` on class `class` runs
+    /// (`func` is the method found on `class`).
+    pub(crate) fn direct_func(&self, class: usize, slot: u32, func: FuncId) -> FuncId {
+        self.sole_impl(class, slot).unwrap_or(func)
     }
 
     pub(crate) fn finish_classes(&self) -> Vec<hir::Class> {

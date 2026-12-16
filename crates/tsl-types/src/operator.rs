@@ -224,7 +224,7 @@ impl Checker<'_> {
             }
         } else {
             ExprKind::Call {
-                func: m.func,
+                func: self.direct_func(class, m.slot, m.func),
                 args: all,
             }
         };

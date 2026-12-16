@@ -1384,6 +1384,52 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 c.set(*d, a);
             }
         }
+        Inst::Intrinsic {
+            dst,
+            op: mir::Intrinsic::BytesElemIndex,
+            args,
+        } => {
+            // An integer in `0..len`, or the runtime reports the error.
+            let x = c.get(args[0]);
+            let len = c.get(args[1]);
+            let i = c.b.ins().fcvt_to_sint_sat(types::I32, x);
+            let back = c.b.ins().fcvt_from_sint(types::F64, i);
+            let exact = c.b.ins().fcmp(FloatCC::Equal, back, x);
+            let inside = c.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+            let ok = c.b.ins().band(exact, inside);
+            let err = c.b.create_block();
+            let next = c.b.create_block();
+            c.b.ins().brif(ok, next, NO_ARGS, err, NO_ARGS);
+            c.b.set_cold_block(err);
+            c.b.switch_to_block(err);
+            let addr = c.raw_array(args);
+            let k = c.i32c(mir::Intrinsic::BytesElemIndex as i64);
+            let n = c.i32c(args.len() as i64);
+            c.rt1(Helper::Intrinsic, &[ctx, k, addr, n]);
+            let loc = c.i32c(c.cur_loc as i64);
+            c.b.ins().jump(c.err, &[ir::BlockArg::Value(loc)]);
+            c.b.switch_to_block(next);
+            if let Some(d) = dst {
+                c.set(*d, i);
+            }
+        }
+        Inst::Intrinsic {
+            dst: Some(d),
+            op: mir::Intrinsic::BytesElemSlot,
+            args,
+        } => {
+            // An integer in `0..len`, or -1.
+            let x = c.get(args[0]);
+            let len = c.get(args[1]);
+            let i = c.b.ins().fcvt_to_sint_sat(types::I32, x);
+            let back = c.b.ins().fcvt_from_sint(types::F64, i);
+            let exact = c.b.ins().fcmp(FloatCC::Equal, back, x);
+            let inside = c.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+            let ok = c.b.ins().band(exact, inside);
+            let none = c.i32c(-1);
+            let v = c.b.ins().select(ok, i, none);
+            c.set(*d, v);
+        }
         Inst::Intrinsic { dst, op, args } if is_bytes_op(*op) => {
             c.bytes_op(ctx, *op, args, *dst);
         }
@@ -2882,6 +2928,10 @@ fn may_collect(f: &mir::Function, inst: &Inst) -> bool {
             ..
         } => false,
         Inst::Intrinsic { op, .. } if is_bytes_op(*op) => false,
+        Inst::Intrinsic {
+            op: mir::Intrinsic::BytesElemIndex | mir::Intrinsic::BytesElemSlot,
+            ..
+        } => false,
         Inst::Convert { dst, .. } => f.vars[dst.0 as usize].is_ref(),
         // Includes `ArraySet`, which appends (and allocates) at the end.
         _ => true,

@@ -764,7 +764,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
     // `native:bytes`: typed loads and stores in a `u8[]` (`prelude/
     // arraybuffer.ts`), private to the prelude.
     let (u, b, i32_, f64_, i64_) = (Ty::Unknown, Ty::Bool, Ty::I32, Ty::F64, Ty::I64);
-    let bytes_ops: [(&str, Vec<Ty>, Ty, I); 15] = [
+    let bytes_ops: [(&str, Vec<Ty>, Ty, I); 17] = [
         ("getInt8", vec![u, i32_, b], i32_, I::BytesGetI8),
         ("getUint8", vec![u, i32_, b], i32_, I::BytesGetU8),
         ("getInt16", vec![u, i32_, b], i32_, I::BytesGetI16),
@@ -790,6 +790,8 @@ pub fn builtin_hosts() -> Vec<HostSig> {
             I::BytesSetF64,
         ),
         ("setInt64", vec![u, i32_, i64_, b], Ty::Void, I::BytesSetI64),
+        ("elemIndex", vec![f64_, i32_], i32_, I::BytesElemIndex),
+        ("elemSlot", vec![f64_, i32_], i32_, I::BytesElemSlot),
     ];
     hosts.extend(
         bytes_ops
@@ -852,7 +854,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
 /// The number of built-in host functions bound to intrinsic primitives at
 /// the end of [`builtin_hosts`] after the `native:math` ones (the VM never
 /// calls them: every call compiles to the primitive).
-pub const INTRINSIC_PRIM_HOSTS: usize = 87;
+pub const INTRINSIC_PRIM_HOSTS: usize = 89;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).

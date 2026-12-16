@@ -293,7 +293,7 @@ impl Checker<'_> {
                     }
                 } else {
                     ExprKind::Call {
-                        func: method.func,
+                        func: self.direct_func(class, method.slot, method.func),
                         args: all,
                     }
                 };
@@ -734,7 +734,10 @@ impl Checker<'_> {
         } else if self.is_virtual(class, slot) {
             ExprKind::CallVirtual { slot, args: all }
         } else {
-            ExprKind::Call { func, args: all }
+            ExprKind::Call {
+                func: self.direct_func(class, slot, func),
+                args: all,
+            }
         };
         let call = mk(kind, impl_ret, span);
         self.convert_overload_ret(call, impl_ret, ov_ret)

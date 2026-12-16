@@ -364,7 +364,10 @@ impl Checker<'_> {
         let kind = if self.is_virtual(class, m.slot) {
             ExprKind::CallVirtual { slot: m.slot, args }
         } else {
-            ExprKind::Call { func: m.func, args }
+            ExprKind::Call {
+                func: self.direct_func(class, m.slot, m.func),
+                args,
+            }
         };
         let call = mk(kind, ret, span);
         let body = if ret == Ty::Void {

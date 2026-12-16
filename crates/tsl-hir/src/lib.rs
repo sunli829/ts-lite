@@ -706,7 +706,11 @@ pub enum Intrinsic {
     /// `i32`, `U32`, `F32` and `F64` as `number`, `I64` as `i64`);
     /// `BytesSetN(bytes, offset, value, littleEndian)` stores the low `N`
     /// bits of an `i32` (`8` .. `32`), a `number` (`F32`, `F64`) or an `i64`.
-    /// A range outside `bytes` is a `RangeError`.
+    /// A range outside `bytes` is a `RangeError`. `BytesElemIndex(index,
+    /// length)` is `index` as an `i32` when it is an integer in
+    /// `0..length`, otherwise a `RangeError` (element reads of typed arrays);
+    /// `BytesElemSlot(index, length)` the same but -1 instead of the error
+    /// (element writes, ignored out of range).
     BytesGetI8,
     BytesGetU8,
     BytesGetI16,
@@ -722,6 +726,8 @@ pub enum Intrinsic {
     BytesSetF32,
     BytesSetF64,
     BytesSetI64,
+    BytesElemIndex,
+    BytesElemSlot,
 }
 
 impl Intrinsic {
@@ -768,7 +774,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 76] = {
+    pub const ALL: [Intrinsic; 78] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -847,6 +853,8 @@ impl Intrinsic {
             BytesSetF32,
             BytesSetF64,
             BytesSetI64,
+            BytesElemIndex,
+            BytesElemSlot,
         ]
     };
 }

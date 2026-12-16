@@ -5086,7 +5086,7 @@ impl Checker<'_> {
             }
         } else {
             ExprKind::Call {
-                func: m.func,
+                func: self.direct_func(class, m.slot, m.func),
                 args: all,
             }
         };
@@ -5320,7 +5320,10 @@ impl Checker<'_> {
         } else if self.is_virtual(class, slot) {
             ExprKind::CallVirtual { slot, args: all }
         } else {
-            ExprKind::Call { func, args: all }
+            ExprKind::Call {
+                func: self.direct_func(class, slot, func),
+                args: all,
+            }
         };
         mk(kind, ret, span)
     }

@@ -364,6 +364,9 @@ impl<'a> Inspector<'a> {
                             let flags = text(self.field_named(raw, class, "flags"));
                             return format!("/{source}/{flags}");
                         }
+                        if let Some(text) = self.binary_text(raw, class, recurse) {
+                            return text;
+                        }
                         if class.name.starts_with("Map<") || class.name.starts_with("Set<") {
                             let map_raw = if class.name.starts_with("Set<") {
                                 match self.field_named(raw, class, "map") {
@@ -541,6 +544,119 @@ impl<'a> Inspector<'a> {
                 .filter(|(_, l)| matches!(l, Val::Prim(_, r) if r & 1 != 0))
                 .map(|((k, v), _)| (k, v))
                 .collect()
+        }
+    }
+
+    /// `ArrayBuffer`, `DataView` and the typed arrays as Node shows them:
+    /// `Uint8Array(2) [ 1, 2 ]`, `ArrayBuffer { [Uint8Contents]: <01 02>,
+    /// byteLength: 2 }`, `DataView { byteLength, byteOffset, buffer }`.
+    unsafe fn binary_text(
+        &mut self,
+        raw: Raw,
+        class: &tsl_bytecode::Class,
+        recurse: usize,
+    ) -> Option<String> {
+        // SAFETY: `raw` is a live instance of `class`.
+        unsafe {
+            let int = |v: Option<Val>| match v {
+                Some(Val::Prim(_, r)) => r as u32,
+                _ => 0,
+            };
+            let reference = |v: Option<Val>| match v {
+                Some(Val::Ref(r)) if !is_nullish(r) => r,
+                _ => 0,
+            };
+            let name = class.name.as_str();
+            let mut entries: Vec<String>;
+            let open;
+            if tsl_runtime::bytes::typed_array_size(name).is_some() {
+                let bytes = reference(self.field_named(raw, class, "__bytes"));
+                let offset = int(self.field_named(raw, class, "__offset"));
+                let len = int(self.field_named(raw, class, "__len"));
+                if bytes == 0 {
+                    return None;
+                }
+                if recurse > DEPTH && len > 0 {
+                    return Some(format!("[{name}]"));
+                }
+                let values = tsl_runtime::bytes::typed_array_values(name, bytes, offset, len);
+                let vals: Vec<Val> = values.iter().map(|x| Val::Prim(0, x.to_bits())).collect();
+                open = format!("{name}({len}) [");
+                if vals.is_empty() {
+                    return Some(format!("{open}]"));
+                }
+                let shown = vals.len().min(MAX_ARRAY_LENGTH);
+                self.current_depth = recurse;
+                entries = vals[..shown]
+                    .iter()
+                    .map(|v| self.value(*v, recurse + 1))
+                    .collect();
+                if vals.len() > shown {
+                    let more = vals.len() - shown;
+                    entries.push(format!(
+                        "... {more} more item{}",
+                        if more > 1 { "s" } else { "" }
+                    ));
+                }
+                let n = entries.len();
+                if n > 6 {
+                    entries = self.group_array_elements(entries, &vals);
+                }
+                return Some(self.reduce_to_single_string(entries, &open, "]", n, recurse));
+            }
+            match name {
+                "ArrayBuffer" => {
+                    let bytes = reference(self.field_named(raw, class, "__bytes"));
+                    if bytes == 0 {
+                        return None;
+                    }
+                    let all = tsl_runtime::bytes::byte_slice(bytes);
+                    let shown = all.len().min(MAX_ARRAY_LENGTH);
+                    let mut hex: Vec<String> =
+                        all[..shown].iter().map(|b| format!("{b:02x}")).collect();
+                    if all.len() > shown {
+                        let more = all.len() - shown;
+                        hex.push(format!(
+                            "... {more} more byte{}",
+                            if more > 1 { "s" } else { "" }
+                        ));
+                    }
+                    entries = vec![
+                        format!("[Uint8Contents]: <{}>", hex.join(" ")),
+                        format!("byteLength: {}", all.len()),
+                    ];
+                    open = "ArrayBuffer {".to_string();
+                    self.current_depth = recurse;
+                }
+                "DataView" => {
+                    let buffer = reference(self.field_named(raw, class, "buffer"));
+                    let num = |v: Option<Val>| match v {
+                        Some(Val::Prim(k, r)) => prim(k, r),
+                        _ => "0".into(),
+                    };
+                    let len = num(self.field_named(raw, class, "byteLength"));
+                    let offset = num(self.field_named(raw, class, "byteOffset"));
+                    if recurse > DEPTH {
+                        return Some("[DataView]".into());
+                    }
+                    self.current_depth = recurse;
+                    self.indentation += 2;
+                    let buf = self.value(Val::Ref(buffer), recurse + 1);
+                    self.indentation -= 2;
+                    entries = vec![
+                        format!("byteLength: {len}"),
+                        format!("byteOffset: {offset}"),
+                        format!("buffer: {buf}"),
+                    ];
+                    open = "DataView {".to_string();
+                }
+                _ => return None,
+            }
+            if recurse > DEPTH {
+                return Some(format!("[{name}]"));
+            }
+            let n = entries.len();
+            Some(self.reduce_to_single_string(entries, &open, "}", n, recurse))
         }
     }
 
