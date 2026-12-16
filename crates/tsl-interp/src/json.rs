@@ -190,6 +190,17 @@ impl Writer<'_> {
                         if class.name.starts_with("#class:") {
                             return Ok(false);
                         }
+                        // `bigint` values (also in a typed array) cannot be
+                        // serialized, as in JavaScript.
+                        if matches!(
+                            class.name.as_str(),
+                            "__bigint" | "BigInt64Array" | "BigUint64Array"
+                        ) {
+                            return Err(RuntimeError::new(
+                                ErrorKind::TypeError,
+                                "Do not know how to serialize a BigInt",
+                            ));
+                        }
                         // A tuple (type `[A, B]`, fields `0`, `1`, ...).
                         tuple = class.name.starts_with('[');
                         let read =

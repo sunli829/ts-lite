@@ -202,7 +202,12 @@ fn parse_with_prelude(
         load_prelude(sources, name, text);
     }
     let optional: [OptionalPrelude; 5] = [
-        (uses_bigint, PRELUDE_BIGINT_NAME, PRELUDE_BIGINT),
+        // Binary data uses `bigint` (`BigInt64Array`, `DataView.getBigInt64`).
+        (
+            |text| uses_bigint(text) || uses_binary(text),
+            PRELUDE_BIGINT_NAME,
+            PRELUDE_BIGINT,
+        ),
         (uses_symbol, PRELUDE_SYMBOL_NAME, PRELUDE_SYMBOL),
         (
             |text| text.contains("Date"),

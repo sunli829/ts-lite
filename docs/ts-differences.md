@@ -169,7 +169,8 @@
 | `ArrayBuffer` 的最大长度 | 由引擎决定（V8 约 2^53 - 1 内的可分配值） | 2^31 - 1 字节，更大为 `RangeError: Invalid array buffer length` |
 | `ArrayBufferView` | 只是接口类型 | 前导库视图基类的类型别名（不能作值使用，与 TS 相同） |
 | `ArrayBuffer` 的成员 | 只有标准成员 | 另有内部字段 `__bytes`（视图共享的字节数组） |
-| `DataView` 的 `getFloat16` / `setFloat16`（ES2025）、`getBigInt64` 等 | 支持 | `Float16` 不支持；`BigInt64` 系列待 D6-3c |
+| `DataView` 的 `getFloat16` / `setFloat16`（ES2025） | 支持 | 不支持 |
+| `BigInt64Array` / `BigUint64Array` 与 `DataView` 的 `getBigInt64` 等的性能 | 引擎内置 | 经前导库的 `bigint`（10^7 进制）转换，每个元素读写都要构造 `bigint`，比数值类型化数组慢得多 |
 | 类型化数组越界读（`a[10]`，长度 3）或非整数下标 | `undefined` | `RangeError`（元素类型如实为 `number`，与普通数组一致）；越界写同 JS 忽略 |
 | 类型化数组的类型参数（TS 5.7 起 `Uint8Array<ArrayBuffer>`） | 有 | 不是泛型 |
 | 类型化数组的构造参数与 `set` 的来源 | 数组样对象（`ArrayLike`）、可迭代对象 | 数组或任意 `Iterable<number>`（含 `Set`、生成器），不收只有 `length` 与下标的普通对象 |

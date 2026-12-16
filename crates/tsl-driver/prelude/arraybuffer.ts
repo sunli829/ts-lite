@@ -279,6 +279,18 @@ class DataView extends __ArrayBufferView {
   setFloat64(byteOffset: number, value: number, littleEndian?: boolean): void {
     __bytesSetFloat64(this.__bytes, this.at(byteOffset, 8), value, littleEndian === true);
   }
+  getBigInt64(byteOffset: number, littleEndian?: boolean): bigint {
+    return __loadBig64(this.__bytes, this.at(byteOffset, 8), littleEndian === true, true);
+  }
+  getBigUint64(byteOffset: number, littleEndian?: boolean): bigint {
+    return __loadBig64(this.__bytes, this.at(byteOffset, 8), littleEndian === true, false);
+  }
+  setBigInt64(byteOffset: number, value: bigint, littleEndian?: boolean): void {
+    __storeBig64(this.__bytes, this.at(byteOffset, 8), value, littleEndian === true);
+  }
+  setBigUint64(byteOffset: number, value: bigint, littleEndian?: boolean): void {
+    __storeBig64(this.__bytes, this.at(byteOffset, 8), value, littleEndian === true);
+  }
 }
 
 /** `ToUint8Clamp`: rounded half to even, clamped to `0..=255` (NaN is 0). */
@@ -324,11 +336,37 @@ function __numberOrder(a: number, b: number): number {
 }
 
 /** The elements given to a typed array's constructor or `set`. */
-function __numbers(src: readonly number[] | Iterable<number>): readonly number[] {
+function __elems<E>(src: readonly E[] | Iterable<E>): readonly E[] {
   if (Array.isArray(src)) {
     return src;
   }
   return Array.from(src);
+}
+
+/** 2^32 as a bigint. */
+const __BI_2_32: bigint = __bigintLit("4294967296");
+
+/** The 64-bit integer at byte `offset` of `bytes`, signed or not. */
+function __loadBig64(bytes: u8[], offset: i32, littleEndian: boolean, signed: boolean): bigint {
+  const loAt = littleEndian ? offset : offset + 4;
+  const hiAt = littleEndian ? offset + 4 : offset;
+  const lo = __bytesGetUint32(bytes, loAt, littleEndian);
+  const hi = signed ? f64(__bytesGetInt32(bytes, hiAt, littleEndian)) : __bytesGetUint32(bytes, hiAt, littleEndian);
+  return BigInt(hi) * __BI_2_32 + BigInt(lo);
+}
+
+/** Stores the low 64 bits of `value` at byte `offset` of `bytes`. */
+function __storeBig64(bytes: u8[], offset: i32, value: bigint, littleEndian: boolean): void {
+  const w = __bigint.asUintN(64, value);
+  const lo = Number(w % __BI_2_32);
+  const hi = Number(w / __BI_2_32);
+  __bytesSet32(bytes, littleEndian ? offset : offset + 4, i32(lo | 0), littleEndian);
+  __bytesSet32(bytes, littleEndian ? offset + 4 : offset, i32(hi | 0), littleEndian);
+}
+
+/** The order of `sort` on bigints. */
+function __bigintOrder(a: bigint, b: bigint): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /**
@@ -336,7 +374,7 @@ function __numbers(src: readonly number[] | Iterable<number>): readonly number[]
  * (each class has its own instance of these methods, so calls between
  * them are direct).
  */
-abstract class __TypedArray<Self> extends __ArrayBufferView {
+abstract class __TypedArray<Self, E> extends __ArrayBufferView {
   /** The number of elements. */
   readonly length: number;
   /** The size of an element in bytes. */
@@ -345,9 +383,11 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   readonly __len: i32;
 
   /** Element `i` (internal; `i` in bounds). */
-  abstract __get(i: i32): number;
+  abstract __get(i: i32): E;
   /** Stores `v` converted to the element type at `i` (internal). */
-  abstract __put(i: i32, v: number): void;
+  abstract __put(i: i32, v: E): void;
+  /** The order of `sort` without a comparator (internal). */
+  abstract __order(a: E, b: E): number;
   /** A new zeroed array of `len` elements (internal). */
   abstract __make(len: i32): Self;
   /** A view of `len` elements of `buffer` at `byteOffset` (internal). */
@@ -358,14 +398,14 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   constructor(
     name: string,
     size: i32,
-    arg?: number | ArrayBuffer | readonly number[] | Iterable<number>,
+    arg?: number | ArrayBuffer | readonly E[] | Iterable<E>,
     byteOffset?: number,
     length?: number,
   ) {
     let buffer: ArrayBuffer;
     let offset: i32 = 0;
     let len: i32 = 0;
-    let src: readonly number[] = [];
+    let src: readonly E[] = [];
     if (arg === undefined) {
       buffer = new ArrayBuffer(0);
     } else if (typeof arg === "number") {
@@ -396,7 +436,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
       }
       buffer = arg;
     } else {
-      src = __numbers(arg);
+      src = __elems<E>(arg);
       len = src.length;
       if (f64(len) * size > __MAX_BYTE_LENGTH) {
         throw new RangeError("Invalid typed array length: " + len);
@@ -414,13 +454,13 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
 
   /** Element `index`; a `RangeError` when out of range. */
   @__operator("[]")
-  __index(index: number): number {
+  __index(index: number): E {
     return this.__get(__bytesElemIndex(index, this.__len));
   }
 
   /** Stores `value` at `index` (ignored when out of range). */
   @__operator("[]=")
-  __store(index: number, value: number): void {
+  __store(index: number, value: E): void {
     const i = __bytesElemSlot(index, this.__len);
     if (i >= 0) {
       this.__put(i, value);
@@ -428,7 +468,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** The element at a relative index (negative: from the end). */
-  at(index: number): number | undefined {
+  at(index: number): E | undefined {
     let n = Math.trunc(index);
     if (n !== n) {
       n = 0;
@@ -472,7 +512,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** `[index, value]` pairs. */
-  *entries(): Generator<[number, number]> {
+  *entries(): Generator<[number, E]> {
     for (let i: i32 = 0; i < this.__len; i++) {
       yield [i, this.__get(i)];
     }
@@ -486,18 +526,18 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** The elements. */
-  *values(): Generator<number> {
+  *values(): Generator<E> {
     for (let i: i32 = 0; i < this.__len; i++) {
       yield this.__get(i);
     }
   }
 
-  [Symbol.iterator](): Generator<number> {
+  [Symbol.iterator](): Generator<E> {
     return this.values();
   }
 
   /** Whether `predicate` is true for every element. */
-  every(predicate: (value: number, index: number, array: Self) => boolean): boolean {
+  every(predicate: (value: E, index: number, array: Self) => boolean): boolean {
     for (let i: i32 = 0; i < this.__len; i++) {
       if (!predicate(this.__get(i), i, this.__self())) {
         return false;
@@ -507,7 +547,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** Whether `predicate` is true for some element. */
-  some(predicate: (value: number, index: number, array: Self) => boolean): boolean {
+  some(predicate: (value: E, index: number, array: Self) => boolean): boolean {
     for (let i: i32 = 0; i < this.__len; i++) {
       if (predicate(this.__get(i), i, this.__self())) {
         return true;
@@ -517,7 +557,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** Sets the elements from `start` to before `end` to `value`. */
-  fill(value: number, start?: number, end?: number): Self {
+  fill(value: E, start?: number, end?: number): Self {
     const from = __relIndex(start, this.__len, 0);
     const to = __relIndex(end, this.__len, this.__len);
     for (let i: i32 = from; i < to; i++) {
@@ -527,8 +567,8 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** A new array of the elements for which `predicate` is true. */
-  filter(predicate: (value: number, index: number, array: Self) => boolean): Self {
-    const kept: number[] = [];
+  filter(predicate: (value: E, index: number, array: Self) => boolean): Self {
+    const kept: E[] = [];
     for (let i: i32 = 0; i < this.__len; i++) {
       const v = this.__get(i);
       if (predicate(v, i, this.__self())) {
@@ -544,7 +584,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** The first element for which `predicate` is true. */
-  find(predicate: (value: number, index: number, array: Self) => boolean): number | undefined {
+  find(predicate: (value: E, index: number, array: Self) => boolean): E | undefined {
     for (let i: i32 = 0; i < this.__len; i++) {
       const v = this.__get(i);
       if (predicate(v, i, this.__self())) {
@@ -555,7 +595,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** The index of the first element for which `predicate` is true (-1: none). */
-  findIndex(predicate: (value: number, index: number, array: Self) => boolean): number {
+  findIndex(predicate: (value: E, index: number, array: Self) => boolean): number {
     for (let i: i32 = 0; i < this.__len; i++) {
       if (predicate(this.__get(i), i, this.__self())) {
         return i;
@@ -565,7 +605,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** The last element for which `predicate` is true. */
-  findLast(predicate: (value: number, index: number, array: Self) => boolean): number | undefined {
+  findLast(predicate: (value: E, index: number, array: Self) => boolean): E | undefined {
     for (let i: i32 = this.__len - 1; i >= 0; i--) {
       const v = this.__get(i);
       if (predicate(v, i, this.__self())) {
@@ -576,7 +616,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** The index of the last element for which `predicate` is true (-1: none). */
-  findLastIndex(predicate: (value: number, index: number, array: Self) => boolean): number {
+  findLastIndex(predicate: (value: E, index: number, array: Self) => boolean): number {
     for (let i: i32 = this.__len - 1; i >= 0; i--) {
       if (predicate(this.__get(i), i, this.__self())) {
         return i;
@@ -586,14 +626,14 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** Calls `callbackfn` for each element. */
-  forEach(callbackfn: (value: number, index: number, array: Self) => void): void {
+  forEach(callbackfn: (value: E, index: number, array: Self) => void): void {
     for (let i: i32 = 0; i < this.__len; i++) {
       callbackfn(this.__get(i), i, this.__self());
     }
   }
 
   /** Whether `searchElement` occurs from `fromIndex` on (NaN is found). */
-  includes(searchElement: number, fromIndex?: number): boolean {
+  includes(searchElement: E, fromIndex?: number): boolean {
     for (let i: i32 = __relIndex(fromIndex, this.__len, 0); i < this.__len; i++) {
       const v = this.__get(i);
       if (v === searchElement || (v !== v && searchElement !== searchElement)) {
@@ -604,7 +644,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** The first index of `searchElement` from `fromIndex` on (-1: none). */
-  indexOf(searchElement: number, fromIndex?: number): number {
+  indexOf(searchElement: E, fromIndex?: number): number {
     for (let i: i32 = __relIndex(fromIndex, this.__len, 0); i < this.__len; i++) {
       if (this.__get(i) === searchElement) {
         return i;
@@ -614,7 +654,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** The last index of `searchElement` at or before `fromIndex` (-1: none). */
-  lastIndexOf(searchElement: number, fromIndex?: number): number {
+  lastIndexOf(searchElement: E, fromIndex?: number): number {
     let start: i32 = this.__len - 1;
     if (fromIndex !== undefined) {
       let n = Math.trunc(fromIndex);
@@ -653,7 +693,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** A new array of the results of `callbackfn` on each element. */
-  map(callbackfn: (value: number, index: number, array: Self) => number): Self {
+  map(callbackfn: (value: E, index: number, array: Self) => E): Self {
     const out = this.__make(this.__len);
     const o = out;
     for (let i: i32 = 0; i < this.__len; i++) {
@@ -664,13 +704,13 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
 
   /** The elements combined by `callbackfn` from the first to the last,
    * starting with `initialValue` (or the first element). */
-  reduce(callbackfn: (previousValue: number, currentValue: number, currentIndex: number, array: Self) => number): number;
+  reduce(callbackfn: (previousValue: E, currentValue: E, currentIndex: number, array: Self) => E): E;
   reduce<U>(
-    callbackfn: (previousValue: U, currentValue: number, currentIndex: number, array: Self) => U,
+    callbackfn: (previousValue: U, currentValue: E, currentIndex: number, array: Self) => U,
     initialValue: U,
   ): U;
-  reduce<U = number>(
-    callbackfn: (previousValue: U, currentValue: number, currentIndex: number, array: Self) => U,
+  reduce<U = E>(
+    callbackfn: (previousValue: U, currentValue: E, currentIndex: number, array: Self) => U,
     ...initialValue: U[]
   ): U {
     for (const init of initialValue) {
@@ -691,13 +731,13 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** As `reduce`, from the last element to the first. */
-  reduceRight(callbackfn: (previousValue: number, currentValue: number, currentIndex: number, array: Self) => number): number;
+  reduceRight(callbackfn: (previousValue: E, currentValue: E, currentIndex: number, array: Self) => E): E;
   reduceRight<U>(
-    callbackfn: (previousValue: U, currentValue: number, currentIndex: number, array: Self) => U,
+    callbackfn: (previousValue: U, currentValue: E, currentIndex: number, array: Self) => U,
     initialValue: U,
   ): U;
-  reduceRight<U = number>(
-    callbackfn: (previousValue: U, currentValue: number, currentIndex: number, array: Self) => U,
+  reduceRight<U = E>(
+    callbackfn: (previousValue: U, currentValue: E, currentIndex: number, array: Self) => U,
     ...initialValue: U[]
   ): U {
     for (const init of initialValue) {
@@ -728,9 +768,9 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** Stores the values of `array` from element `offset` on. */
-  set(array: readonly number[] | Iterable<number>, offset?: number): void {
+  set(array: readonly E[] | Iterable<E>, offset?: number): void {
     const at = __toIndex(offset, "offset is out of bounds");
-    const src = __numbers(array);
+    const src = __elems<E>(array);
     if (f64(at) + src.length > this.__len) {
       throw new RangeError("offset is out of bounds");
     }
@@ -755,12 +795,12 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** Sorts the elements in place by `compareFn`, or numerically. */
-  sort(compareFn?: (a: number, b: number) => number): Self {
-    const xs: number[] = [];
+  sort(compareFn?: (a: E, b: E) => number): Self {
+    const xs: E[] = [];
     for (let i: i32 = 0; i < this.__len; i++) {
       xs.push(this.__get(i));
     }
-    xs.sort(compareFn === undefined ? __numberOrder : compareFn);
+    xs.sort(compareFn === undefined ? (a: E, b: E): number => this.__order(a, b) : compareFn);
     for (let i: i32 = 0; i < this.__len; i++) {
       this.__put(i, xs[i]);
     }
@@ -787,7 +827,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
   }
 
   /** A sorted copy. */
-  toSorted(compareFn?: (a: number, b: number) => number): Self {
+  toSorted(compareFn?: (a: E, b: E) => number): Self {
     const out = this.slice();
     out.sort(compareFn);
     return out;
@@ -800,7 +840,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
 
   /** A copy with `value` at `index` (relative); a `RangeError` when out of
    * range. */
-  with(index: number, value: number): Self {
+  with(index: number, value: E): Self {
     let n = Math.trunc(index);
     if (n !== n) {
       n = 0;
@@ -829,7 +869,7 @@ abstract class __TypedArray<Self> extends __ArrayBufferView {
  * console.log(a.length, a[0]); // 3 7
  * ```
  */
-class Int8Array extends __TypedArray<Int8Array> {
+class Int8Array extends __TypedArray<Int8Array, number> {
   /** The size of an element in bytes. */
   static readonly BYTES_PER_ELEMENT: number = 1;
 
@@ -857,6 +897,9 @@ class Int8Array extends __TypedArray<Int8Array> {
   __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): Int8Array {
     return new Int8Array(buffer, byteOffset, len);
   }
+  __order(a: number, b: number): number {
+    return __numberOrder(a, b);
+  }
   __self(): Int8Array {
     return this;
   }
@@ -867,7 +910,7 @@ class Int8Array extends __TypedArray<Int8Array> {
     source: readonly number[] | Iterable<number>,
     mapfn?: (v: number, k: number) => number,
   ): Int8Array {
-    const xs = __numbers(source);
+    const xs = __elems<number>(source);
     if (mapfn === undefined) {
       return new Int8Array(xs);
     }
@@ -892,7 +935,7 @@ class Int8Array extends __TypedArray<Int8Array> {
  * console.log(a.length, a[0]); // 3 7
  * ```
  */
-class Uint8Array extends __TypedArray<Uint8Array> {
+class Uint8Array extends __TypedArray<Uint8Array, number> {
   /** The size of an element in bytes. */
   static readonly BYTES_PER_ELEMENT: number = 1;
 
@@ -920,6 +963,9 @@ class Uint8Array extends __TypedArray<Uint8Array> {
   __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): Uint8Array {
     return new Uint8Array(buffer, byteOffset, len);
   }
+  __order(a: number, b: number): number {
+    return __numberOrder(a, b);
+  }
   __self(): Uint8Array {
     return this;
   }
@@ -930,7 +976,7 @@ class Uint8Array extends __TypedArray<Uint8Array> {
     source: readonly number[] | Iterable<number>,
     mapfn?: (v: number, k: number) => number,
   ): Uint8Array {
-    const xs = __numbers(source);
+    const xs = __elems<number>(source);
     if (mapfn === undefined) {
       return new Uint8Array(xs);
     }
@@ -955,7 +1001,7 @@ class Uint8Array extends __TypedArray<Uint8Array> {
  * console.log(a.length, a[0]); // 3 7
  * ```
  */
-class Uint8ClampedArray extends __TypedArray<Uint8ClampedArray> {
+class Uint8ClampedArray extends __TypedArray<Uint8ClampedArray, number> {
   /** The size of an element in bytes. */
   static readonly BYTES_PER_ELEMENT: number = 1;
 
@@ -983,6 +1029,9 @@ class Uint8ClampedArray extends __TypedArray<Uint8ClampedArray> {
   __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): Uint8ClampedArray {
     return new Uint8ClampedArray(buffer, byteOffset, len);
   }
+  __order(a: number, b: number): number {
+    return __numberOrder(a, b);
+  }
   __self(): Uint8ClampedArray {
     return this;
   }
@@ -993,7 +1042,7 @@ class Uint8ClampedArray extends __TypedArray<Uint8ClampedArray> {
     source: readonly number[] | Iterable<number>,
     mapfn?: (v: number, k: number) => number,
   ): Uint8ClampedArray {
-    const xs = __numbers(source);
+    const xs = __elems<number>(source);
     if (mapfn === undefined) {
       return new Uint8ClampedArray(xs);
     }
@@ -1018,7 +1067,7 @@ class Uint8ClampedArray extends __TypedArray<Uint8ClampedArray> {
  * console.log(a.length, a[0]); // 3 7
  * ```
  */
-class Int16Array extends __TypedArray<Int16Array> {
+class Int16Array extends __TypedArray<Int16Array, number> {
   /** The size of an element in bytes. */
   static readonly BYTES_PER_ELEMENT: number = 2;
 
@@ -1046,6 +1095,9 @@ class Int16Array extends __TypedArray<Int16Array> {
   __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): Int16Array {
     return new Int16Array(buffer, byteOffset, len);
   }
+  __order(a: number, b: number): number {
+    return __numberOrder(a, b);
+  }
   __self(): Int16Array {
     return this;
   }
@@ -1056,7 +1108,7 @@ class Int16Array extends __TypedArray<Int16Array> {
     source: readonly number[] | Iterable<number>,
     mapfn?: (v: number, k: number) => number,
   ): Int16Array {
-    const xs = __numbers(source);
+    const xs = __elems<number>(source);
     if (mapfn === undefined) {
       return new Int16Array(xs);
     }
@@ -1081,7 +1133,7 @@ class Int16Array extends __TypedArray<Int16Array> {
  * console.log(a.length, a[0]); // 3 7
  * ```
  */
-class Uint16Array extends __TypedArray<Uint16Array> {
+class Uint16Array extends __TypedArray<Uint16Array, number> {
   /** The size of an element in bytes. */
   static readonly BYTES_PER_ELEMENT: number = 2;
 
@@ -1109,6 +1161,9 @@ class Uint16Array extends __TypedArray<Uint16Array> {
   __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): Uint16Array {
     return new Uint16Array(buffer, byteOffset, len);
   }
+  __order(a: number, b: number): number {
+    return __numberOrder(a, b);
+  }
   __self(): Uint16Array {
     return this;
   }
@@ -1119,7 +1174,7 @@ class Uint16Array extends __TypedArray<Uint16Array> {
     source: readonly number[] | Iterable<number>,
     mapfn?: (v: number, k: number) => number,
   ): Uint16Array {
-    const xs = __numbers(source);
+    const xs = __elems<number>(source);
     if (mapfn === undefined) {
       return new Uint16Array(xs);
     }
@@ -1144,7 +1199,7 @@ class Uint16Array extends __TypedArray<Uint16Array> {
  * console.log(a.length, a[0]); // 3 7
  * ```
  */
-class Int32Array extends __TypedArray<Int32Array> {
+class Int32Array extends __TypedArray<Int32Array, number> {
   /** The size of an element in bytes. */
   static readonly BYTES_PER_ELEMENT: number = 4;
 
@@ -1172,6 +1227,9 @@ class Int32Array extends __TypedArray<Int32Array> {
   __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): Int32Array {
     return new Int32Array(buffer, byteOffset, len);
   }
+  __order(a: number, b: number): number {
+    return __numberOrder(a, b);
+  }
   __self(): Int32Array {
     return this;
   }
@@ -1182,7 +1240,7 @@ class Int32Array extends __TypedArray<Int32Array> {
     source: readonly number[] | Iterable<number>,
     mapfn?: (v: number, k: number) => number,
   ): Int32Array {
-    const xs = __numbers(source);
+    const xs = __elems<number>(source);
     if (mapfn === undefined) {
       return new Int32Array(xs);
     }
@@ -1207,7 +1265,7 @@ class Int32Array extends __TypedArray<Int32Array> {
  * console.log(a.length, a[0]); // 3 7
  * ```
  */
-class Uint32Array extends __TypedArray<Uint32Array> {
+class Uint32Array extends __TypedArray<Uint32Array, number> {
   /** The size of an element in bytes. */
   static readonly BYTES_PER_ELEMENT: number = 4;
 
@@ -1235,6 +1293,9 @@ class Uint32Array extends __TypedArray<Uint32Array> {
   __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): Uint32Array {
     return new Uint32Array(buffer, byteOffset, len);
   }
+  __order(a: number, b: number): number {
+    return __numberOrder(a, b);
+  }
   __self(): Uint32Array {
     return this;
   }
@@ -1245,7 +1306,7 @@ class Uint32Array extends __TypedArray<Uint32Array> {
     source: readonly number[] | Iterable<number>,
     mapfn?: (v: number, k: number) => number,
   ): Uint32Array {
-    const xs = __numbers(source);
+    const xs = __elems<number>(source);
     if (mapfn === undefined) {
       return new Uint32Array(xs);
     }
@@ -1270,7 +1331,7 @@ class Uint32Array extends __TypedArray<Uint32Array> {
  * console.log(a.length, a[0]); // 3 7
  * ```
  */
-class Float32Array extends __TypedArray<Float32Array> {
+class Float32Array extends __TypedArray<Float32Array, number> {
   /** The size of an element in bytes. */
   static readonly BYTES_PER_ELEMENT: number = 4;
 
@@ -1298,6 +1359,9 @@ class Float32Array extends __TypedArray<Float32Array> {
   __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): Float32Array {
     return new Float32Array(buffer, byteOffset, len);
   }
+  __order(a: number, b: number): number {
+    return __numberOrder(a, b);
+  }
   __self(): Float32Array {
     return this;
   }
@@ -1308,7 +1372,7 @@ class Float32Array extends __TypedArray<Float32Array> {
     source: readonly number[] | Iterable<number>,
     mapfn?: (v: number, k: number) => number,
   ): Float32Array {
-    const xs = __numbers(source);
+    const xs = __elems<number>(source);
     if (mapfn === undefined) {
       return new Float32Array(xs);
     }
@@ -1333,7 +1397,7 @@ class Float32Array extends __TypedArray<Float32Array> {
  * console.log(a.length, a[0]); // 3 7
  * ```
  */
-class Float64Array extends __TypedArray<Float64Array> {
+class Float64Array extends __TypedArray<Float64Array, number> {
   /** The size of an element in bytes. */
   static readonly BYTES_PER_ELEMENT: number = 8;
 
@@ -1361,6 +1425,9 @@ class Float64Array extends __TypedArray<Float64Array> {
   __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): Float64Array {
     return new Float64Array(buffer, byteOffset, len);
   }
+  __order(a: number, b: number): number {
+    return __numberOrder(a, b);
+  }
   __self(): Float64Array {
     return this;
   }
@@ -1371,7 +1438,7 @@ class Float64Array extends __TypedArray<Float64Array> {
     source: readonly number[] | Iterable<number>,
     mapfn?: (v: number, k: number) => number,
   ): Float64Array {
-    const xs = __numbers(source);
+    const xs = __elems<number>(source);
     if (mapfn === undefined) {
       return new Float64Array(xs);
     }
@@ -1384,3 +1451,135 @@ class Float64Array extends __TypedArray<Float64Array> {
   }
 }
 
+
+/**
+ * An array of 64-bit signed integers (`bigint`) in an {@link ArrayBuffer} (little endian),
+ * 8 bytes each; stored values wrap to 64 bits. Reading out of range is a
+ * `RangeError`; writing out of range is ignored.
+ *
+ * @example
+ * ```ts
+ * const a = new BigInt64Array([1n, 2n]);
+ * a[0] = 7n;
+ * console.log(a.length, a[0]); // 2 7n
+ * ```
+ */
+class BigInt64Array extends __TypedArray<BigInt64Array, bigint> {
+  /** The size of an element in bytes. */
+  static readonly BYTES_PER_ELEMENT: number = 8;
+
+  /**
+   * A new array: of `length` zeros, of the given elements, or a view of
+   * `length` elements of a buffer from `byteOffset`.
+   */
+  constructor(
+    arg?: number | ArrayBuffer | readonly bigint[] | Iterable<bigint>,
+    byteOffset?: number,
+    length?: number,
+  ) {
+    super("BigInt64Array", 8, arg, byteOffset, length);
+  }
+
+  __get(i: i32): bigint {
+    return __loadBig64(this.__bytes, this.__offset + i * 8, true, true);
+  }
+  __put(i: i32, v: bigint): void {
+    __storeBig64(this.__bytes, this.__offset + i * 8, v, true);
+  }
+  __make(len: i32): BigInt64Array {
+    return new BigInt64Array(len);
+  }
+  __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): BigInt64Array {
+    return new BigInt64Array(buffer, byteOffset, len);
+  }
+  __order(a: bigint, b: bigint): number {
+    return __bigintOrder(a, b);
+  }
+  __self(): BigInt64Array {
+    return this;
+  }
+
+  /** A new array of the elements of `source`, each passed through `mapfn`
+   * if given. */
+  static from(
+    source: readonly bigint[] | Iterable<bigint>,
+    mapfn?: (v: bigint, k: number) => bigint,
+  ): BigInt64Array {
+    const xs = __elems<bigint>(source);
+    if (mapfn === undefined) {
+      return new BigInt64Array(xs);
+    }
+    return new BigInt64Array(xs.map((v, k) => mapfn(v, k)));
+  }
+
+  /** A new array of the arguments. */
+  static of(...items: bigint[]): BigInt64Array {
+    return new BigInt64Array(items);
+  }
+}
+
+/**
+ * An array of 64-bit unsigned integers (`bigint`) in an {@link ArrayBuffer} (little endian),
+ * 8 bytes each; stored values wrap to 64 bits. Reading out of range is a
+ * `RangeError`; writing out of range is ignored.
+ *
+ * @example
+ * ```ts
+ * const a = new BigUint64Array([1n, 2n]);
+ * a[0] = 7n;
+ * console.log(a.length, a[0]); // 2 7n
+ * ```
+ */
+class BigUint64Array extends __TypedArray<BigUint64Array, bigint> {
+  /** The size of an element in bytes. */
+  static readonly BYTES_PER_ELEMENT: number = 8;
+
+  /**
+   * A new array: of `length` zeros, of the given elements, or a view of
+   * `length` elements of a buffer from `byteOffset`.
+   */
+  constructor(
+    arg?: number | ArrayBuffer | readonly bigint[] | Iterable<bigint>,
+    byteOffset?: number,
+    length?: number,
+  ) {
+    super("BigUint64Array", 8, arg, byteOffset, length);
+  }
+
+  __get(i: i32): bigint {
+    return __loadBig64(this.__bytes, this.__offset + i * 8, true, false);
+  }
+  __put(i: i32, v: bigint): void {
+    __storeBig64(this.__bytes, this.__offset + i * 8, v, true);
+  }
+  __make(len: i32): BigUint64Array {
+    return new BigUint64Array(len);
+  }
+  __view(buffer: ArrayBuffer, byteOffset: i32, len: i32): BigUint64Array {
+    return new BigUint64Array(buffer, byteOffset, len);
+  }
+  __order(a: bigint, b: bigint): number {
+    return __bigintOrder(a, b);
+  }
+  __self(): BigUint64Array {
+    return this;
+  }
+
+  /** A new array of the elements of `source`, each passed through `mapfn`
+   * if given. */
+  static from(
+    source: readonly bigint[] | Iterable<bigint>,
+    mapfn?: (v: bigint, k: number) => bigint,
+  ): BigUint64Array {
+    const xs = __elems<bigint>(source);
+    if (mapfn === undefined) {
+      return new BigUint64Array(xs);
+    }
+    return new BigUint64Array(xs.map((v, k) => mapfn(v, k)));
+  }
+
+  /** A new array of the arguments. */
+  static of(...items: bigint[]): BigUint64Array {
+    return new BigUint64Array(items);
+  }
+}

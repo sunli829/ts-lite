@@ -587,10 +587,28 @@ impl<'a> Inspector<'a> {
                 }
                 let shown = vals.len().min(MAX_ARRAY_LENGTH);
                 self.current_depth = recurse;
-                entries = vals[..shown]
-                    .iter()
-                    .map(|v| self.value(*v, recurse + 1))
-                    .collect();
+                entries = if name.starts_with("Big") {
+                    // 64-bit integers, exactly: `5n` (the values above only
+                    // serve the column alignment).
+                    let all = tsl_runtime::bytes::byte_slice(bytes);
+                    (0..shown)
+                        .map(|i| {
+                            let at = offset as usize + i * 8;
+                            let mut w = [0u8; 8];
+                            w.copy_from_slice(&all[at..at + 8]);
+                            if name == "BigInt64Array" {
+                                format!("{}n", i64::from_le_bytes(w))
+                            } else {
+                                format!("{}n", u64::from_le_bytes(w))
+                            }
+                        })
+                        .collect()
+                } else {
+                    vals[..shown]
+                        .iter()
+                        .map(|v| self.value(*v, recurse + 1))
+                        .collect()
+                };
                 if vals.len() > shown {
                     let more = vals.len() - shown;
                     entries.push(format!(
