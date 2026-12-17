@@ -2827,16 +2827,15 @@ impl Checker<'_> {
         )
     }
 
-    /// Calls an `any` value or its method (design doc 3.9, P2).
-    pub(crate) fn dyn_call(
+    /// Reports a call of a value that is not a function (a dynamic value;
+    /// the arguments are still checked).
+    pub(crate) fn report_uncallable(
         &mut self,
         ctx: &mut FnCtx,
         callee: hir::Expr,
-        method: Option<&ast::Ident>,
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let _ = method;
         for a in args {
             self.check_expr(ctx, a, None);
         }
@@ -4015,7 +4014,7 @@ impl Checker<'_> {
             return error_expr(span);
         }
         if obj.ty.is_dynamic() {
-            return self.dyn_call(ctx, obj, Some(method), args, span);
+            return self.report_uncallable(ctx, obj, args, span);
         }
         if obj.ty.is_nullable() {
             self.diags.push(

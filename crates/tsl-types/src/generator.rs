@@ -1426,7 +1426,6 @@ impl Checker<'_> {
         )
     }
 
-    /// The value type of a `Promise<T>` instance type.
     /// The type `Promise<elem>`.
     pub(crate) fn promise_of(&mut self, elem: Ty, span: Span) -> Ty {
         self.resolve_type(&ast::TypeExpr::Generic {
@@ -1436,6 +1435,7 @@ impl Checker<'_> {
         })
     }
 
+    /// The value type of a `Promise<T>` instance type.
     pub(crate) fn promise_elem(&self, ty: Ty) -> Option<Ty> {
         let c = self.class_index(ty)?;
         let Some(Binding::Class(template)) = self.prelude_get("Promise") else {

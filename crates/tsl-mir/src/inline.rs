@@ -535,11 +535,11 @@ fn cold_blocks(f: &Function) -> Vec<bool> {
 /// (their instructions may fail), by a simple fixpoint over direct calls.
 fn compute_leaves(prog: &Program) -> Vec<bool> {
     let n = prog.funcs.len();
-    let mut no_fail = vec![true; n];
+    let mut leaves = vec![true; n];
     loop {
         let mut changed = false;
         for (fi, f) in prog.funcs.iter().enumerate() {
-            if !no_fail[fi] {
+            if !leaves[fi] {
                 continue;
             }
             let ok = f.blocks.iter().all(|b| {
@@ -549,12 +549,12 @@ fn compute_leaves(prog: &Program) -> Vec<bool> {
                         Terminator::Jump(_) | Terminator::Branch { .. } | Terminator::Return(_)
                     )
                     && b.insts.iter().all(|inst| match inst {
-                        Inst::Call { func, .. } => no_fail[func.0 as usize],
+                        Inst::Call { func, .. } => leaves[func.0 as usize],
                         _ => local(inst),
                     })
             });
             if !ok {
-                no_fail[fi] = false;
+                leaves[fi] = false;
                 changed = true;
             }
         }
@@ -562,7 +562,7 @@ fn compute_leaves(prog: &Program) -> Vec<bool> {
             break;
         }
     }
-    no_fail
+    leaves
 }
 
 /// Returns `Some(CfgBody)` if `f` is a small acyclic multi-block function
@@ -570,7 +570,7 @@ fn compute_leaves(prog: &Program) -> Vec<bool> {
 /// [`compute_leaves`] on its hot paths (cold blocks, from which every path
 /// throws, may call anything), has no exception handlers, and defines every
 /// local before any read on all paths.
-fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
+fn inlinable_cfg(f: &Function, fi: usize, leaves: &[bool]) -> Option<CfgBody> {
     let nb = f.blocks.len();
     // (Unreachable blocks do not count, but bound the work.)
     if !(2..=4 * (MAX_CFG_BLOCKS + MAX_COLD_BLOCKS)).contains(&nb) {
@@ -640,7 +640,7 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
         for inst in &b.insts {
             let ok = cold[bi]
                 || match inst {
-                    Inst::Call { func, .. } => func.0 as usize != fi && no_fail[func.0 as usize],
+                    Inst::Call { func, .. } => func.0 as usize != fi && leaves[func.0 as usize],
                     _ => local(inst),
                 };
             if !ok {
@@ -745,12 +745,12 @@ fn inlinable_cfg(f: &Function, fi: usize, no_fail: &[bool]) -> Option<CfgBody> {
 
 /// Inlines direct calls to small acyclic non-failing multi-block functions.
 fn inline_small_cfg_round(prog: &mut Program, origins: &mut Origins) -> bool {
-    let no_fail = compute_leaves(prog);
+    let leaves = compute_leaves(prog);
     let bodies: Vec<Option<CfgBody>> = prog
         .funcs
         .iter()
         .enumerate()
-        .map(|(fi, f)| inlinable_cfg(f, fi, &no_fail))
+        .map(|(fi, f)| inlinable_cfg(f, fi, &leaves))
         .collect();
     if bodies.iter().all(Option::is_none) {
         return false;
