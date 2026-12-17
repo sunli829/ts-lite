@@ -10,7 +10,7 @@
 |---|------|
 | P1 | **标准库最小化**：核心只保留语言语义直接依赖的内建（前导库）；其余能力以**依赖包**的形式在 `tslite.json` 中按项目引入 |
 | P2 | **两种依赖**：纯 TS 包；Rust 包（Rust 代码 + TS 外壳，形态同现有 `tsl-std-*`） |
-| P3 | **AOT 编译**：`tsl build` 输出原生可执行文件，或供宿主链接的 `.a` / `.o`；Rust 依赖自动编译为静态库一起链接 |
+| P3 | **AOT 编译**：`tsl build` 只输出完整应用（各桌面平台的可执行文件、iOS 的签名 `.app`），不输出 `.a` / `.o`；Rust 依赖自动编译为静态库一起链接 |
 | P4 | **自研链接器**：原生（ELF / PE / Mach-O）与 wasm 的链接都由 ts-lite 自己的链接器 `tsl-link` 完成，不依赖系统链接器，也不依赖 lld / wasm-ld |
 | P5 | **Web 平台**：TS 编译为 JS 在浏览器中运行；Rust 依赖编译为 wasm |
 | P6 | **平台可用性可检查**：每个包、每个 API 可声明支持的平台，用到当前目标平台不支持的 API 是**编译错误** |
@@ -288,8 +288,22 @@ HIR 适合作为 JS 后端的输入：
 
 ### 6.1 产物
 
-- 可执行文件（缺省）；
-- `--emit staticlib` / `--emit obj`：供宿主程序链接（iOS 等禁止运行时生成代码的平台只能这样用）。
+AOT **只输出完整应用**，不输出供宿主链接的 `.a` / `.o`：
+
+| 平台 | 产物 |
+|------|------|
+| Linux / Windows / macOS | 可执行文件 |
+| iOS（真机 `arm64-apple-ios`、模拟器 `arm64-apple-ios-sim`） | 签名后的 `.app` 应用包 |
+
+iOS 禁止的只是运行时生成机器码（JIT），AOT 产物与普通 iOS 应用无异。生成完整 iOS 应用需要：
+
+1. `tsl-link` 的 Mach-O arm64 支持，链接 libSystem、UIKit 等系统框架（SDK 的 `.tbd` 桩，来源见第 10 节）；
+2. 打包 `.app`：可执行文件、`Info.plist`、图标与资源；
+3. 自研签名：Apple 开发者证书、entitlements、provisioning profile（真机不接受 ad-hoc 签名；参考 apple-codesign 不依赖 macOS 的实现）；
+4. 应用生命周期与 UI：入口调用 `UIApplicationMain`，经 Objective-C 运行时（`objc_msgSend`）提供 UIKit 绑定，作为 iOS 平台的官方包；
+5. 上架所需的上传（App Store Connect）不在 `tsl` 范围内。
+
+把 ts-lite 嵌入 Rust 宿主程序仍走 `ts-lite` crate 的 VM（解释器 / JIT，iOS 上只用解释器），与 AOT 无关。
 
 ### 6.2 代码生成
 
@@ -324,7 +338,7 @@ HIR 适合作为 JS 后端的输入：
 | 1 | ELF | x86_64 / aarch64 Linux | musl 完全静态，无动态段；最规整，先行 |
 | 2 | wasm | wasm32 | 可重定位 wasm 目标文件（tool-conventions 的 `linking` / `reloc.*` 段）→ 最终模块；格式最简单 |
 | 3 | PE/COFF | x86_64 / aarch64 Windows | 生成系统 DLL（`kernel32.dll` 等）的导入表，导入库由 ts-lite 自己生成；`.pdata` / `.xdata` 展开表 |
-| 4 | Mach-O | arm64 / x86_64 macOS（及 iOS 的 `.a` 输出） | 必须动态链接 `libSystem`；chained fixups；arm64 的 ad-hoc 代码签名 |
+| 4 | Mach-O | arm64 / x86_64 macOS；arm64 iOS（真机与模拟器） | 必须动态链接 `libSystem` 与系统框架；chained fixups；macOS 的 ad-hoc 签名，iOS 用证书签名（6.1） |
 
 ### 7.2 输入
 
@@ -365,7 +379,7 @@ AOT 前端（第 6 节）先于链接器完成时，开发期间用 lld 跑通�
 ## 8. 命令行
 
 ```
-tsl build [--target native|web] [--triple <三元组>] [--emit exe|staticlib|obj] [-o <输出>] <入口.ts>
+tsl build [--target native|web] [--triple <三元组>] [-o <输出>] <入口.ts>
 ```
 
 - 缺省读取项目的 `tslite.json`；
@@ -383,7 +397,8 @@ tsl build [--target native|web] [--triple <三元组>] [--emit exe|staticlib|obj
 | 3 | `tsl-link` ELF（x86_64 / aarch64，musl 静态） | 差异测试与 `aot` 模式在 Linux 上全过，替换 lld |
 | 4 | `tsl-link` PE/COFF | 同上（Windows） |
 | 5 | Web：`tsl-js` 后端、Web 运行时、`tsl-link` wasm、胶水 JS、两平台共有的原语（`fetch` 传输、定时器、随机数、`performance`、`console`） | lang 测试 `js` 模式全过；crypto 包在 `js` 模式下的测试全过 |
-| 6 | `tsl-link` Mach-O、iOS `.a` 输出；Web 专有包（DOM 等）与无头浏览器测试；编译期平台常量 | — |
+| 6 | `tsl-link` Mach-O（macOS）；Web 专有包（DOM 等）与无头浏览器测试；编译期平台常量 | — |
+| 6a | iOS 完整应用：Mach-O arm64 iOS、`.app` 打包、证书签名、`UIApplicationMain` 入口与 UIKit 绑定包 | 示例应用在模拟器与真机上运行 |
 | 7 | 包仓库：用户 TS 包与 Rust 包按名字与版本分发（源码） | — |
 
 ---
