@@ -72,19 +72,32 @@ fn proto_assignment<'e, 'a>(
     Some((class, method, f))
 }
 
-/// `X.prototype.m` or `X.prototype[Symbol.iterator]` (method `@@iterator`)
-/// with identifier `X`: `X` and the method name.
+/// The member name of a well-known symbol (`Symbol.iterator` is
+/// `@@iterator`, ...).
+fn well_known_symbol(m: &o::StaticMemberExpression<'_>) -> Option<&'static str> {
+    if !matches!(&m.object, o::Expression::Identifier(i) if i.name == "Symbol") {
+        return None;
+    }
+    Some(match m.property.name.as_str() {
+        "iterator" => "@@iterator",
+        "asyncIterator" => "@@asyncIterator",
+        "dispose" => "@@dispose",
+        "asyncDispose" => "@@asyncDispose",
+        "toStringTag" => "@@toStringTag",
+        _ => return None,
+    })
+}
+
+/// `X.prototype.m` or `X.prototype[Symbol.iterator]` (method `@@iterator`,
+/// any well-known symbol) with identifier `X`: `X` and the method name.
 fn proto_target<'e>(target: &'e o::AssignmentTarget<'_>) -> Option<(&'e str, &'e str)> {
     let (object, method, optional) = match target {
         o::AssignmentTarget::StaticMemberExpression(m) => {
             (&m.object, m.property.name.as_str(), m.optional)
         }
         o::AssignmentTarget::ComputedMemberExpression(m) => match &m.expression {
-            o::Expression::StaticMemberExpression(k)
-                if k.property.name == "iterator"
-                    && matches!(&k.object, o::Expression::Identifier(i) if i.name == "Symbol") =>
-            {
-                (&m.object, "@@iterator", m.optional)
+            o::Expression::StaticMemberExpression(k) => {
+                (&m.object, well_known_symbol(k)?, m.optional)
             }
             _ => return None,
         },
@@ -1612,21 +1625,8 @@ impl Lowerer {
             o::PropertyKey::PrivateIdentifier(id) => {
                 Some(self.ident(&format!("#{}", id.name.as_str()), id.span))
             }
-            o::PropertyKey::StaticMemberExpression(m)
-                if matches!(
-                    m.property.name.as_str(),
-                    "iterator" | "asyncIterator" | "dispose" | "asyncDispose" | "toStringTag"
-                ) && matches!(&m.object, o::Expression::Identifier(i) if i.name == "Symbol") =>
-            {
-                let name = match m.property.name.as_str() {
-                    "iterator" => "@@iterator",
-                    "asyncIterator" => "@@asyncIterator",
-                    "dispose" => "@@dispose",
-                    "asyncDispose" => "@@asyncDispose",
-                    "toStringTag" => "@@toStringTag",
-                    _ => unreachable!(),
-                };
-                Some(self.ident(name, m.span))
+            o::PropertyKey::StaticMemberExpression(m) if well_known_symbol(m).is_some() => {
+                Some(self.ident(well_known_symbol(m)?, m.span))
             }
             o::PropertyKey::StaticStringLiteral(s) | o::PropertyKey::StringLiteral(s) => {
                 s.value.as_str().map(|v| self.ident(v, s.span))
@@ -1649,21 +1649,8 @@ impl Lowerer {
             // Well-known symbol member names: `[Symbol.iterator]`,
             // `[Symbol.asyncIterator]`, `[Symbol.dispose]`,
             // `[Symbol.asyncDispose]`, `[Symbol.toStringTag]`.
-            o::PropertyKey::StaticMemberExpression(m)
-                if matches!(
-                    m.property.name.as_str(),
-                    "iterator" | "asyncIterator" | "dispose" | "asyncDispose" | "toStringTag"
-                ) && matches!(&m.object, o::Expression::Identifier(i) if i.name == "Symbol") =>
-            {
-                let name = match m.property.name.as_str() {
-                    "iterator" => "@@iterator",
-                    "asyncIterator" => "@@asyncIterator",
-                    "dispose" => "@@dispose",
-                    "asyncDispose" => "@@asyncDispose",
-                    "toStringTag" => "@@toStringTag",
-                    _ => unreachable!(),
-                };
-                Some(self.ident(name, m.span))
+            o::PropertyKey::StaticMemberExpression(m) if well_known_symbol(m).is_some() => {
+                Some(self.ident(well_known_symbol(m)?, m.span))
             }
             // `"a-b": v`, `["a"]: v`
             o::PropertyKey::StaticStringLiteral(s) | o::PropertyKey::StringLiteral(s) => {
@@ -3932,7 +3919,7 @@ impl Lowerer {
                                 codes::NEW_FUNCTION,
                                 "`new Function` is not supported",
                                 "write the code as a normal function; to load scripts at run \
-                                 time, let the Rust host call `vm.load_file`",
+                                 time, let the Rust host call `vm.load`",
                                 n.span,
                             );
                             return None;
@@ -4328,7 +4315,7 @@ impl Lowerer {
                     codes::EVAL,
                     "`eval` is not supported",
                     "write the code as a normal function; to load scripts at run time, \
-                         let the Rust host call `vm.load_file`",
+                         let the Rust host call `vm.load`",
                     c.span,
                 );
                 return None;
@@ -4452,25 +4439,15 @@ impl Lowerer {
         // `o[Symbol.dispose]`, `o[Symbol.asyncDispose]`, `o[Symbol.iterator]`,
         // `o[Symbol.asyncIterator]`, `o[Symbol.toStringTag]`.
         if let o::Expression::StaticMemberExpression(sym) = &m.expression {
-            if matches!(&sym.object, o::Expression::Identifier(i) if i.name == "Symbol") {
-                let well_known = match sym.property.name.as_str() {
-                    "iterator" => Some("@@iterator"),
-                    "asyncIterator" => Some("@@asyncIterator"),
-                    "dispose" => Some("@@dispose"),
-                    "asyncDispose" => Some("@@asyncDispose"),
-                    "toStringTag" => Some("@@toStringTag"),
-                    _ => None,
-                };
-                if let Some(name) = well_known {
-                    return Some(Expr {
-                        kind: ExprKind::Member {
-                            object: self.boxed(&m.object)?,
-                            property: self.ident(name, sym.span),
-                            optional: m.optional,
-                        },
-                        span: self.span(m.span),
-                    });
-                }
+            if let Some(name) = well_known_symbol(sym) {
+                return Some(Expr {
+                    kind: ExprKind::Member {
+                        object: self.boxed(&m.object)?,
+                        property: self.ident(name, sym.span),
+                        optional: m.optional,
+                    },
+                    span: self.span(m.span),
+                });
             }
         }
         // `o["name"]` is `o.name` (also for names that are not identifiers).

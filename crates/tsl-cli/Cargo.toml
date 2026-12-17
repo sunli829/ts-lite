@@ -12,7 +12,6 @@ path = "src/main.rs"
 [dependencies]
 ts-lite.workspace = true
 tsl-doc.workspace = true
-tsl-driver.workspace = true
 tsl-hir.workspace = true
 tsl-std-path = { path = "../tsl-std-path", optional = true }
 tsl-std-os = { path = "../tsl-std-os", optional = true }

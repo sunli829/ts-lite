@@ -5,6 +5,7 @@ use std::{
     process::ExitCode,
 };
 
+use ts_lite::Vm;
 use tsl_doc::{generate_docs, write_html_site, DocConfig, ModuleCategory, ModuleInput, Theme};
 
 use crate::new_vm;
@@ -241,7 +242,7 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
     // 3. Built-in prelude globals (merged into one pinned top-level `Globals`
     //    module)
     if include_prelude && !is_excluded("globals", Some("Globals")) {
-        for (short, src) in tsl_driver::prelude_sources() {
+        for (short, src) in Vm::prelude_sources() {
             if is_excluded(short, None) {
                 continue;
             }

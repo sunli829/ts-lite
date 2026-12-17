@@ -417,7 +417,8 @@ function add(a: i32, b: i32): i32 { return a + b; }
 export { add as sum };
 export function triple(x: i32): i32 { return x * 3; }
 "#,
-    );
+    )
+    .unwrap();
     vm.load(
         "main.ts",
         r#"

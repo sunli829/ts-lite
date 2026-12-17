@@ -2930,7 +2930,6 @@ version = "0.1.0"
 dependencies = [
  "ts-lite",
  "tsl-doc",
- "tsl-driver",
  "tsl-hir",
  "tsl-std-crypto",
  "tsl-std-fs",
@@ -3188,6 +3187,7 @@ dependencies = [
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
+ "oxc_diagnostics",
  "oxc_parser",
  "oxc_span",
  "oxc_syntax",

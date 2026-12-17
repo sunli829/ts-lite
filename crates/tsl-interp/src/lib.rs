@@ -333,7 +333,7 @@ impl Default for Options {
 
 /// One program loaded into an interpreter.
 pub struct Machine {
-    prog: Program,
+    prog: std::sync::Arc<Program>,
     heap: Heap,
     globals: Vec<Raw>,
     /// Indices of globals that hold references.
@@ -558,17 +558,22 @@ fn outer_names(
 
 impl Machine {
     /// Prepares `prog` for execution. `hosts` must match `prog.hosts`.
-    pub fn new(prog: Program, hosts: Vec<HostFn>, options: Options) -> Self {
+    pub fn new(
+        prog: impl Into<std::sync::Arc<Program>>,
+        hosts: Vec<HostFn>,
+        options: Options,
+    ) -> Self {
         Self::with_native(prog, hosts, options, None)
     }
 
     /// Like [`Machine::new`], with natively compiled functions.
     pub fn with_native(
-        prog: Program,
+        prog: impl Into<std::sync::Arc<Program>>,
         hosts: Vec<HostFn>,
         options: Options,
         native: Option<NativeCode>,
     ) -> Self {
+        let prog: std::sync::Arc<Program> = prog.into();
         assert_eq!(prog.hosts.len(), hosts.len(), "host functions do not match");
         let mut heap = Heap::new(options.gc);
         heap.ics = vec![[u32::MAX, 0]; prog.n_ics as usize];

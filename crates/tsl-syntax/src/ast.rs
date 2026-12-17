@@ -6,7 +6,7 @@
 
 use tsl_diagnostics::{FileId, Span};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Module {
     pub file: FileId,
     pub items: Vec<Item>,
@@ -26,6 +26,16 @@ pub struct Module {
     /// logical_name)`. Used by the type checker to enforce private native
     /// module visibility.
     pub virtual_modules: Vec<(String, String)>,
+}
+
+impl Module {
+    /// A module of `file` without declarations.
+    pub fn empty(file: FileId) -> Module {
+        Module {
+            file,
+            ..Module::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -65,7 +65,8 @@ fn add_modules(vm: &mut Vm, case: &Path) {
     for e in entries {
         let p = e.expect("dir entry").path();
         let text = fs::read_to_string(&p).expect("read module");
-        vm.add_source(&format!("modules/{}", file_name(&p)), &text);
+        vm.add_source(&format!("modules/{}", file_name(&p)), &text)
+            .expect("add module");
     }
 }
 

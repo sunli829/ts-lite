@@ -24,12 +24,21 @@ const FLAG_HAS_MIR: u32 = 1 << 1;
 const KNOWN_FLAGS: u32 = FLAG_HAS_MIR;
 const HEADER_LEN: usize = 32;
 
+/// The signature of a function a [`CompiledModule`] exports.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExportSig<'a> {
+    pub name: &'a str,
+    pub params: &'a [crate::Type],
+    pub ret: crate::Type,
+}
+
 /// A precompiled TypeScript module that can be serialized to `.tslc` bytes and
 /// loaded into a [`crate::Vm`] without re-running the frontend compiler.
 #[derive(Debug, Clone)]
 pub struct CompiledModule {
-    pub(crate) bytecode: tsl_bytecode::Program,
-    pub(crate) mir: Option<tsl_mir::Program>,
+    /// Shared, so that loading a module into several VMs does not copy it.
+    pub(crate) bytecode: std::sync::Arc<tsl_bytecode::Program>,
+    pub(crate) mir: Option<std::sync::Arc<tsl_mir::Program>>,
     pub(crate) exports: Vec<ExportInfo>,
     pub(crate) warnings: Diagnostics,
     pub(crate) host_sig_hash: u64,
@@ -76,9 +85,17 @@ impl CompiledModule {
         &self.warnings
     }
 
-    /// Exported functions of this compiled module.
-    pub fn exports(&self) -> &[ExportInfo] {
-        &self.exports
+    /// The signatures of the functions this module exports (not the
+    /// compiler's internal `__` entries).
+    pub fn exports(&self) -> impl Iterator<Item = ExportSig<'_>> {
+        self.exports
+            .iter()
+            .filter(|e| !e.name.starts_with("__"))
+            .map(|e| ExportSig {
+                name: &e.name,
+                params: &e.params,
+                ret: e.ret,
+            })
     }
 
     /// Serializes this compiled module into compact `.tslc` binary bytes.
@@ -98,7 +115,7 @@ impl CompiledModule {
 
         let payload = Payload {
             bytecode: &self.bytecode,
-            mir: self.mir.as_ref(),
+            mir: self.mir.as_deref(),
             exports: &self.exports,
         };
         let mut enc = BinEncoder { out };
@@ -155,8 +172,8 @@ impl CompiledModule {
             return Err(Error::Binary("corrupted .tslc header flags".into()));
         }
         Ok(Self {
-            bytecode: payload.bytecode,
-            mir: payload.mir,
+            bytecode: payload.bytecode.into(),
+            mir: payload.mir.map(Into::into),
             exports: payload.exports,
             warnings: Diagnostics::new(),
             host_sig_hash,
@@ -704,11 +721,6 @@ impl<'de> de::Deserializer<'de> for &mut BinDecoder<'de> {
 
     fn deserialize_seq<V: de::Visitor<'de>>(self, visitor: V) -> BinResult<V::Value> {
         let len = self.read_len()?;
-        if len > self.input.len() && len > 0 {
-            // Even zero-sized elements are rare here; cap hint safely via
-            // SeqAccess.
-            let _ = len;
-        }
         visitor.visit_seq(BinSeq {
             dec: self,
             remaining: len,

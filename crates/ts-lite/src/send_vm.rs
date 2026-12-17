@@ -72,8 +72,8 @@ impl SendVm {
 
     /// Adds a source file that can be imported by relative path during
     /// `load`/`compile`.
-    pub fn add_source(&mut self, name: &str, source: &str) {
-        self.inner.add_source(name, source);
+    pub fn add_source(&mut self, name: &str, source: &str) -> Result<()> {
+        self.inner.add_source(name, source)
     }
 
     /// Sets script arguments visible via `process` / `HostCx::vm_args`.

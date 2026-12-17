@@ -34,7 +34,7 @@ mod value;
 use std::{collections::HashMap, fmt, marker::PhantomData, sync::Arc};
 
 pub use asyncs::IntoAsyncHostFn;
-pub use binary::CompiledModule;
+pub use binary::{CompiledModule, ExportSig};
 pub use bindgen::generate_rust_bindings;
 pub use callback::{GcRef, Root, TsFunc};
 pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
@@ -134,11 +134,24 @@ impl InterruptHandle {
     }
 }
 
-/// Durations of the phases of [`Vm::load`].
+/// The result of [`Vm::check`].
+#[derive(Debug, Clone)]
+pub struct CheckResult {
+    /// Errors, warnings and performance notes (P1 notes have severity
+    /// `Info`).
+    pub diagnostics: Diagnostics,
+    /// A per-function summary of the performance diagnostics.
+    pub perf_report: String,
+}
+
+/// Durations of the phases of [`Vm::load`] (and [`Vm::load_bytes`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoadTimings {
-    /// Parsing, type checking and lowering to bytecode and MIR.
+    /// Parsing, type checking and lowering to bytecode and MIR (zero for a
+    /// precompiled module).
     pub compile: std::time::Duration,
+    /// Decoding a `.tslc` binary ([`Vm::load_bytes`]).
+    pub decode: std::time::Duration,
     /// Generating native code.
     pub jit: std::time::Duration,
     /// Running the module's top-level code.
@@ -324,14 +337,47 @@ impl Vm {
             .collect()
     }
 
-    /// Mutable access to the VM's source map (for tools like `tsl check`).
-    pub fn sources_mut(&mut self) -> &mut SourceMap {
-        &mut self.sources
+    /// Type-checks `source` (named `name`) against the registered host API
+    /// and the host functions declared in `declarations` (`(file name,
+    /// text)` of `.d.ts` files), without compiling or running it. Errors in
+    /// a declaration file are returned as [`Error::Compile`]; the script's
+    /// own diagnostics, including performance notes, are in the result.
+    pub fn check(
+        &mut self,
+        name: &str,
+        source: &str,
+        declarations: &[(&str, &str)],
+    ) -> Result<CheckResult> {
+        let mut hosts = self.host_sigs.clone();
+        for (decl_name, text) in declarations {
+            let file = self.sources.add(*decl_name, *text);
+            let (sigs, diags) = tsl_driver::host_declarations(&self.sources, file);
+            if diags.has_errors() {
+                return Err(Error::Compile {
+                    rendered: self.sources.render_all(&diags),
+                    diagnostics: diags,
+                });
+            }
+            hosts.extend(sigs);
+        }
+        let file = self.sources.add(name, source);
+        let diagnostics = tsl_driver::check(&mut self.sources, file, &hosts);
+        let perf_report = tsl_driver::perf_report(&self.sources, file, &diagnostics);
+        Ok(CheckResult {
+            diagnostics,
+            perf_report,
+        })
     }
 
-    /// The registered host signatures (for tools like `tsl check`).
-    pub fn host_sigs(&self) -> &[HostSig] {
-        &self.host_sigs
+    /// The built-in prelude's TypeScript sources (`(logical name, text)`),
+    /// for documentation tools (`tsl doc`).
+    pub fn prelude_sources() -> Vec<(&'static str, &'static str)> {
+        tsl_driver::prelude_sources()
+    }
+
+    /// Renders diagnostics (with source excerpts) like the compiler does.
+    pub fn render(&self, diagnostics: &Diagnostics) -> String {
+        self.sources.render_all(diagnostics)
     }
 
     /// Registers a module of host functions that TypeScript code can import.
@@ -501,8 +547,11 @@ impl Vm {
     /// `import { f } from "./util"` in a module named `main.ts` finds the
     /// source added as `util.ts` (paths are resolved relative to the
     /// importing module's name; files not added are read from disk).
-    pub fn add_source(&mut self, name: &str, source: &str) {
-        self.sources.add(name, source);
+    ///
+    /// Like [`Vm::register_ts_module`], it fails after a module was loaded
+    /// or when a source with that name was already added.
+    pub fn add_source(&mut self, name: &str, source: &str) -> Result<()> {
+        self.register_ts_module(name, source)
     }
 
     /// Compiles `source` into a reusable [`CompiledModule`] (bytecode, MIR, and
@@ -544,8 +593,8 @@ impl Vm {
             diagnostics,
         })?;
         Ok(CompiledModule {
-            bytecode: compiled.bytecode,
-            mir: Some(compiled.mir),
+            bytecode: compiled.bytecode.into(),
+            mir: Some(compiled.mir.into()),
             exports: compiled.exports,
             warnings: compiled.warnings,
             host_sig_hash: binary::host_sig_hash(&self.host_sigs),
@@ -554,16 +603,18 @@ impl Vm {
     }
 
     /// Loads a precompiled [`CompiledModule`] and runs its top-level code
-    /// without running the frontend compiler.
+    /// without running the frontend compiler. The module's code is shared
+    /// (reference-counted), not copied.
     pub fn load_compiled(&mut self, module: &CompiledModule) -> Result<()> {
-        self.load_compiled_inner(module.clone(), std::time::Duration::ZERO)
+        self.load_compiled_inner(module.clone(), LoadTimings::default())
     }
 
     /// Loads a shared `Arc<CompiledModule>` (for example, compiled once and
     /// shared across multiple VMs in a thread pool) and runs its top-level
-    /// code.
+    /// code. Like [`Vm::load_compiled`], it shares the module's code rather
+    /// than copying it.
     pub fn load_shared(&mut self, module: &Arc<CompiledModule>) -> Result<()> {
-        self.load_compiled_inner((**module).clone(), std::time::Duration::ZERO)
+        self.load_compiled(module)
     }
 
     /// Decodes a `.tslc` binary produced by [`CompiledModule::to_bytes`] and
@@ -573,13 +624,20 @@ impl Vm {
         let start = std::time::Instant::now();
         let module = CompiledModule::from_bytes(bytes)?;
         let decode_time = start.elapsed();
-        self.load_compiled_inner(module, decode_time)
+        self.load_compiled_inner(
+            module,
+            LoadTimings {
+                decode: decode_time,
+                ..LoadTimings::default()
+            },
+        )
     }
 
     fn load_compiled_inner(
         &mut self,
         module: CompiledModule,
-        compile_time: std::time::Duration,
+        // The compile or decode time (the rest is measured here).
+        timings: LoadTimings,
     ) -> Result<()> {
         if self.machine.is_some() {
             return Err(Error::State(
@@ -653,7 +711,8 @@ impl Vm {
             Err(e) => Err(Error::from(e)),
         };
         self.timings = LoadTimings {
-            compile: compile_time,
+            compile: timings.compile,
+            decode: timings.decode,
             jit: jitted_at - jit_start,
             init: jitted_at.elapsed(),
         };
@@ -664,8 +723,14 @@ impl Vm {
     pub fn load(&mut self, name: &str, source: &str) -> Result<()> {
         let start = std::time::Instant::now();
         let compiled = self.compile(name, source)?;
-        let compile_time = start.elapsed();
-        self.load_compiled_inner(compiled, compile_time)
+        let compile = start.elapsed();
+        self.load_compiled_inner(
+            compiled,
+            LoadTimings {
+                compile,
+                ..LoadTimings::default()
+            },
+        )
     }
 
     /// Runs the callbacks of settled promises (and those they queue) until
@@ -977,14 +1042,10 @@ fn declarations(decls: &[HostDecl<'_>], builtins: usize) -> String {
             out.push_str(indent);
             out.push_str("/**\n");
             for line in doc.lines() {
-                let _ = writeln!(out, "{indent} * {line}");
+                // No trailing space on an empty line.
+                let sep = if line.is_empty() { "" } else { " " };
+                let _ = writeln!(out, "{indent} *{sep}{line}");
             }
-            // No trailing spaces on empty lines.
-            *out = out.replace(
-                " * 
-", " *
-",
-            );
             let _ = writeln!(out, "{indent} */");
         }
         // Methods do not declare the object parameter.

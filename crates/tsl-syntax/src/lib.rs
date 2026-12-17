@@ -12,10 +12,6 @@ use oxc_parser::Parser;
 use oxc_span::SourceType;
 use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, Span};
 
-/// Parses one TypeScript module.
-///
-/// Returns the module (possibly partial) together with all diagnostics.
-/// Callers must check [`Diagnostics::has_errors`] before using the result.
 /// Parses a module imported by another one: its declarations are placed in
 /// the namespace `ns` (e.g. `#m1`).
 pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics) {
@@ -30,8 +26,22 @@ pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics
     let ret = Parser::new(&allocator, text, SourceType::ts())
         .with_options(options)
         .parse();
+    let mut diags = syntax_errors(file, ret.diagnostics.into_vec());
+    if diags.has_errors() {
+        return (ast::Module::empty(file), diags);
+    }
+    let mut lowerer = lower::Lowerer::new(file);
+    lowerer.mapped_keyof = mapped_keyof;
+    lowerer.enter_module_ns(ns);
+    let module = lowerer.module(&ret.program);
+    diags.extend(lowerer.diags);
+    (module, diags)
+}
+
+/// oxc's syntax errors as diagnostics of `file`.
+fn syntax_errors(file: FileId, errors: Vec<oxc_diagnostics::OxcDiagnostic>) -> Diagnostics {
     let mut diags = Diagnostics::new();
-    for err in ret.diagnostics.into_vec() {
+    for err in errors {
         let mut d = Diagnostic::error(codes::SYNTAX, err.message.to_string());
         if let Some(label) = err.labels.first() {
             let start = label.offset();
@@ -42,27 +52,7 @@ pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics
         }
         diags.push(d);
     }
-    if diags.has_errors() {
-        return (
-            ast::Module {
-                file,
-                items: Vec::new(),
-                namespaces: Vec::new(),
-                stmt_ns: Vec::new(),
-                ns_exports: Vec::new(),
-                default_exports: Vec::new(),
-                prelude_files: Vec::new(),
-                virtual_modules: Vec::new(),
-            },
-            diags,
-        );
-    }
-    let mut lowerer = lower::Lowerer::new(file);
-    lowerer.mapped_keyof = mapped_keyof;
-    lowerer.enter_module_ns(ns);
-    let module = lowerer.module(&ret.program);
-    diags.extend(lowerer.diags);
-    (module, diags)
+    diags
 }
 
 /// The offset of the first syntax error oxc reports for `src`.
@@ -171,15 +161,7 @@ pub fn parse(file: FileId, text: &str) -> (ast::Module, Diagnostics) {
 pub fn parse_declarations(file: FileId, text: &str) -> (Vec<ast::Declared>, Diagnostics) {
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, text, SourceType::d_ts()).parse();
-    let mut diags = Diagnostics::new();
-    for err in ret.diagnostics.into_vec() {
-        let mut d = Diagnostic::error(codes::SYNTAX, err.message.to_string());
-        if let Some(label) = err.labels.first() {
-            let start = label.offset();
-            d = d.with_span(Span::new(file, start, start + label.len()));
-        }
-        diags.push(d);
-    }
+    let mut diags = syntax_errors(file, ret.diagnostics.into_vec());
     if diags.has_errors() {
         return (Vec::new(), diags);
     }

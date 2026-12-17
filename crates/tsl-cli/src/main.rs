@@ -534,36 +534,37 @@ fn check(path: &str, source: &str, settings: &Settings, perf: Perf) -> ExitCode 
             return ExitCode::FAILURE;
         }
     };
-    let mut hosts = vm.host_sigs().to_vec();
-    let sources = vm.sources_mut();
+    let mut texts = Vec::new();
     for d in decls {
-        let text = match std::fs::read_to_string(d) {
-            Ok(t) => t,
+        match std::fs::read_to_string(d) {
+            Ok(t) => texts.push((d.as_str(), t)),
             Err(e) => {
                 eprintln!("error: cannot read `{d}`: {e}");
                 return ExitCode::from(2);
             }
-        };
-        let decl_file = sources.add(d, text);
-        let (sigs, diags) = tsl_driver::host_declarations(sources, decl_file);
-        if !diags.is_empty() {
-            eprint!("{}", sources.render_all(&diags));
         }
-        if diags.has_errors() {
+    }
+    let declarations: Vec<(&str, &str)> = texts.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    let result = match vm.check(path, source, &declarations) {
+        Ok(r) => r,
+        Err(Error::Compile { rendered, .. }) => {
+            eprint!("{rendered}");
             return ExitCode::FAILURE;
         }
-        hosts.extend(sigs);
-    }
-    let file = sources.add(path, source);
-    let mut diags = tsl_driver::check(sources, file, &hosts);
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     if perf.report {
-        eprint!("{}", tsl_driver::perf_report(sources, file, &diags));
+        eprint!("{}", result.perf_report);
     }
+    let mut diags = result.diagnostics;
     if !perf.verbose {
         diags.retain(|d| !(d.is_perf() && d.severity == ts_lite::Severity::Info));
     }
     if !diags.is_empty() {
-        eprint!("{}", sources.render_all(&diags));
+        eprint!("{}", vm.render(&diags));
     }
     if diags.has_errors() {
         ExitCode::FAILURE
