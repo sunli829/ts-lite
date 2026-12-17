@@ -419,74 +419,11 @@ impl Checker<'_> {
         let decl = self.class_decl(idx).clone();
 
         // Parent.
-        if let Some((base, args)) = &decl.extends {
-            match self.module_get(&base.name) {
-                Some(Binding::Class(p)) => {
-                    let p = if self.classes[p].type_params.is_empty() {
-                        if let Some(a) = args.first() {
-                            self.error(
-                                codes::TYPE_MISMATCH,
-                                format!("class `{}` is not generic", base.name),
-                                a.span(),
-                            );
-                        }
-                        Some(p)
-                    } else if args.is_empty() && !crate::all_defaulted(&self.classes[p].type_params)
-                    {
-                        self.needs_type_args(base);
-                        None
-                    } else {
-                        let ty = self.resolve_generic(base, args, base.span);
-                        self.class_index(ty)
-                    };
-                    if let Some(p) = p {
-                        self.resolve_class(p);
-                        if self.classes[p].state == ResolveState::Done {
-                            self.classes[idx].parent = Some(p);
-                        }
-                    }
-                }
-                _ => self.error(
-                    codes::NOT_A_CLASS,
-                    format!("`{}` is not a class", base.name),
-                    base.span,
-                ),
-            }
-        }
+        self.resolve_parent(idx, &decl);
 
         let parent = self.classes[idx].parent;
-        let mut generic_methods: Vec<GenericMethod> = match parent {
-            Some(p) => self.classes[p]
-                .generic_methods
-                .iter()
-                .filter(|g| !g.is_static)
-                .cloned()
-                .collect(),
-            None => Vec::new(),
-        };
-        let (mut fields, mut methods, mut vtable) = match parent {
-            Some(p) => {
-                let pc = &self.classes[p];
-                (
-                    pc.fields
-                        .iter()
-                        .map(|f| FieldInfo {
-                            name: f.name.clone(),
-                            ty: f.ty,
-                            readonly: f.readonly,
-                            access: f.access,
-                            owner: f.owner,
-                            span: f.span,
-                            init: None,
-                            param: None,
-                        })
-                        .collect::<Vec<_>>(),
-                    pc.methods.clone(),
-                    pc.vtable.clone(),
-                )
-            }
-            None => (Vec::new(), Vec::new(), Vec::new()),
-        };
+        let (mut generic_methods, mut fields, mut methods, mut vtable) =
+            self.inherited_members(parent);
         // Variables of the function a local class uses: hidden fields,
         // initialized first (see `localclass`).
         for name in self.capture_fields(&decl.captures, &fields) {
@@ -601,6 +538,153 @@ impl Checker<'_> {
         let mut own_statics: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         // Methods.
+        self.resolve_methods(
+            idx,
+            &decl,
+            &seen,
+            &mut own_statics,
+            &mut generic_methods,
+            &mut methods,
+            &mut vtable,
+        );
+
+        // Static fields become module globals.
+        self.resolve_static_fields(idx, &decl, &mut own_statics);
+
+        // Constructor function.
+        let ctor = self.declare_ctor_func(idx, &decl, ctor_params);
+
+        // If this class declares a plain field (or parameter property) whose
+        // name matches an inherited abstract property (`get#<name>` /
+        // `set#<name>`), synthesize the concrete overriding getter/setter
+        // thunks so virtual dispatch through the abstract base works.
+        self.synthesize_field_accessors(idx, &mut methods, &mut fields, &mut vtable);
+
+        if !decl.is_abstract {
+            if let Some(m) = methods.iter().find(|m| m.is_abstract) {
+                self.error(
+                    codes::ABSTRACT,
+                    format!(
+                        "class `{}` must implement the abstract method `{}`",
+                        decl.name.name, m.name
+                    ),
+                    decl.name.span,
+                );
+            }
+        }
+        let operators = self.class_operators(idx, &decl, &methods);
+        let c = &mut self.classes[idx];
+        c.operators = operators;
+        c.fields = fields;
+        c.methods = methods;
+        c.vtable = vtable;
+        c.ctor = ctor;
+        c.generic_methods = generic_methods;
+        c.state = ResolveState::Done;
+
+        // The instances of inherited generic methods that were already
+        // given vtable slots.
+        self.fill_inherited_generic_slots(idx, parent);
+    }
+
+    /// Resolves the parent class of class `idx` from its `extends` clause.
+    fn resolve_parent(&mut self, idx: usize, decl: &ast::ClassDecl) {
+        if let Some((base, args)) = &decl.extends {
+            match self.module_get(&base.name) {
+                Some(Binding::Class(p)) => {
+                    let p = if self.classes[p].type_params.is_empty() {
+                        if let Some(a) = args.first() {
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                format!("class `{}` is not generic", base.name),
+                                a.span(),
+                            );
+                        }
+                        Some(p)
+                    } else if args.is_empty() && !crate::all_defaulted(&self.classes[p].type_params)
+                    {
+                        self.needs_type_args(base);
+                        None
+                    } else {
+                        let ty = self.resolve_generic(base, args, base.span);
+                        self.class_index(ty)
+                    };
+                    if let Some(p) = p {
+                        self.resolve_class(p);
+                        if self.classes[p].state == ResolveState::Done {
+                            self.classes[idx].parent = Some(p);
+                        }
+                    }
+                }
+                _ => self.error(
+                    codes::NOT_A_CLASS,
+                    format!("`{}` is not a class", base.name),
+                    base.span,
+                ),
+            }
+        }
+    }
+
+    /// The members a class inherits from `parent`: its instance generic
+    /// methods, fields (without initializers), methods and vtable.
+    #[allow(clippy::type_complexity)]
+    fn inherited_members(
+        &self,
+        parent: Option<usize>,
+    ) -> (
+        Vec<GenericMethod>,
+        Vec<FieldInfo>,
+        Vec<MethodInfo>,
+        Vec<FuncId>,
+    ) {
+        let generic_methods: Vec<GenericMethod> = match parent {
+            Some(p) => self.classes[p]
+                .generic_methods
+                .iter()
+                .filter(|g| !g.is_static)
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        let (fields, methods, vtable) = match parent {
+            Some(p) => {
+                let pc = &self.classes[p];
+                (
+                    pc.fields
+                        .iter()
+                        .map(|f| FieldInfo {
+                            name: f.name.clone(),
+                            ty: f.ty,
+                            readonly: f.readonly,
+                            access: f.access,
+                            owner: f.owner,
+                            span: f.span,
+                            init: None,
+                            param: None,
+                        })
+                        .collect::<Vec<_>>(),
+                    pc.methods.clone(),
+                    pc.vtable.clone(),
+                )
+            }
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        (generic_methods, fields, methods, vtable)
+    }
+
+    /// Declares the methods of class `idx`: generic methods, static methods,
+    /// and instance methods with their vtable slots.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_methods(
+        &mut self,
+        idx: usize,
+        decl: &ast::ClassDecl,
+        seen: &HashMap<String, Span>,
+        own_statics: &mut std::collections::HashSet<String>,
+        generic_methods: &mut Vec<GenericMethod>,
+        methods: &mut Vec<MethodInfo>,
+        vtable: &mut Vec<FuncId>,
+    ) {
         let mut method_names: HashMap<String, Span> = HashMap::new();
         for (mi, m) in decl.methods.iter().enumerate() {
             if m.is_static {
@@ -778,8 +862,15 @@ impl Checker<'_> {
                 }
             }
         }
+    }
 
-        // Static fields become module globals.
+    /// Declares the static fields of class `idx` as module globals.
+    fn resolve_static_fields(
+        &mut self,
+        idx: usize,
+        decl: &ast::ClassDecl,
+        own_statics: &mut std::collections::HashSet<String>,
+    ) {
         for f in decl.fields.iter().filter(|f| f.is_static) {
             let ty = f.ty.as_ref().map(|t| self.resolve_type(t));
             let global = GlobalId(self.globals.len() as u32);
@@ -807,8 +898,15 @@ impl Checker<'_> {
                 },
             );
         }
+    }
 
-        // Constructor function.
+    /// Declares the constructor function of class `idx`.
+    fn declare_ctor_func(
+        &mut self,
+        idx: usize,
+        decl: &ast::ClassDecl,
+        ctor_params: Vec<Ty>,
+    ) -> FuncId {
         let ctor = FuncId(self.funcs.len() as u32);
         if let Some(c) = &decl.ctor {
             if !c.overloads.is_empty() {
@@ -829,12 +927,19 @@ impl Checker<'_> {
             type_params: Vec::new(),
             type_args: self.classes[idx].type_args.clone(),
         });
+        ctor
+    }
 
-        // If this class declares a plain field (or parameter property) whose
-        // name matches an inherited abstract property (`get#<name>` /
-        // `set#<name>`), synthesize the concrete overriding getter/setter
-        // thunks so virtual dispatch through the abstract base works.
-        for m in &mut methods {
+    /// Implements inherited abstract accessors (`get#p` / `set#p`) with thunks
+    /// reading or writing a plain field `p` of class `idx`.
+    fn synthesize_field_accessors(
+        &mut self,
+        idx: usize,
+        methods: &mut [MethodInfo],
+        fields: &mut [FieldInfo],
+        vtable: &mut [FuncId],
+    ) {
+        for m in methods.iter_mut() {
             if !m.is_abstract {
                 continue;
             }
@@ -874,31 +979,11 @@ impl Checker<'_> {
                 }
             }
         }
+    }
 
-        if !decl.is_abstract {
-            if let Some(m) = methods.iter().find(|m| m.is_abstract) {
-                self.error(
-                    codes::ABSTRACT,
-                    format!(
-                        "class `{}` must implement the abstract method `{}`",
-                        decl.name.name, m.name
-                    ),
-                    decl.name.span,
-                );
-            }
-        }
-        let operators = self.class_operators(idx, &decl, &methods);
-        let c = &mut self.classes[idx];
-        c.operators = operators;
-        c.fields = fields;
-        c.methods = methods;
-        c.vtable = vtable;
-        c.ctor = ctor;
-        c.generic_methods = generic_methods;
-        c.state = ResolveState::Done;
-
-        // The instances of inherited generic methods that were already
-        // given vtable slots.
+    /// Fills the slots of class `idx` for the instances of inherited generic
+    /// methods that were already given vtable slots.
+    fn fill_inherited_generic_slots(&mut self, idx: usize, parent: Option<usize>) {
         let mut a = parent;
         while let Some(p) = a {
             for (name, args, slot) in self.classes[p].generic_slots.clone() {

@@ -850,53 +850,10 @@ impl Checker<'_> {
                 span,
             ),
             ast::ExprKind::Template { quasis, exprs } => {
-                let mut parts = Vec::new();
-                for (i, q) in quasis.iter().enumerate() {
-                    if !q.is_empty() {
-                        parts.push(mk(ExprKind::Const(Const::Str(q.clone())), Ty::Str, span));
-                    }
-                    if let Some(x) = exprs.get(i) {
-                        let x = self.check_expr(ctx, x, None);
-                        parts.push(self.stringify(ctx, x));
-                    }
-                }
-                mk(ExprKind::Concat(parts), Ty::Str, span)
+                self.check_template(ctx, quasis, exprs, span)
             }
-            ast::ExprKind::Ident(id) => {
-                // A generic function as a value: its type arguments come
-                // from the expected function type.
-                if let Some(Binding::Func(f)) = self.resolve_name(ctx, &id.name) {
-                    if !self.funcs[f.0 as usize].type_params.is_empty() {
-                        // (adapted when it has fewer parameters, as below)
-                        let x = self.generic_value(f, &[], expected, span);
-                        return self.fewer_params(ctx, id, x, expected);
-                    }
-                }
-                if let Some(Binding::Namespace(i)) = self.resolve_name(ctx, &id.name) {
-                    if !self.module.namespaces[i].starts_with('#') {
-                        return self.namespace_value(ctx, i, expected, span);
-                    }
-                }
-                let x = self.ident(ctx, id);
-                self.fewer_params(ctx, id, x, expected)
-            }
-            ast::ExprKind::Comma(items) => {
-                let (last, init) = items.split_last().expect("a comma expression");
-                let stmts = init
-                    .iter()
-                    .map(|x| hir::Stmt::Expr(self.check_expr(ctx, x, None)))
-                    .collect();
-                let value = self.check_expr(ctx, last, expected);
-                let ty = value.ty;
-                mk(
-                    ExprKind::Seq {
-                        stmts,
-                        value: Box::new(value),
-                    },
-                    ty,
-                    span,
-                )
-            }
+            ast::ExprKind::Ident(id) => self.check_ident_expr(ctx, id, expected, span),
+            ast::ExprKind::Comma(items) => self.check_comma(ctx, items, expected, span),
             ast::ExprKind::Spread(_) => {
                 self.error(
                     codes::NOT_IMPLEMENTED,
@@ -906,78 +863,13 @@ impl Checker<'_> {
                 error_expr(span)
             }
             ast::ExprKind::Instantiation { expr, type_args } => {
-                if let ast::ExprKind::Ident(id) = &expr.kind {
-                    match self.resolve_name(ctx, &id.name) {
-                        Some(Binding::Func(f))
-                            if !self.funcs[f.0 as usize].type_params.is_empty() =>
-                        {
-                            return self.generic_value(f, type_args, expected, span);
-                        }
-                        Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
-                            let tys: Vec<Ty> = type_args
-                                .iter()
-                                .map(|t| self.resolve_type_in(ctx, t))
-                                .collect();
-                            return match self.instantiate_class(c, tys, span) {
-                                Some(inst) => self.class_as_value(inst, span),
-                                None => error_expr(span),
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    "type arguments can only be given to a generic function or class here",
-                    span,
-                );
-                error_expr(span)
+                self.check_instantiation(ctx, expr, type_args, expected, span)
             }
             ast::ExprKind::ClassExpr { qualified, .. } => {
-                let Some(Binding::Class(c)) = self.module_scope.get(qualified).copied() else {
-                    return error_expr(span);
-                };
-                self.bind_class_captures(ctx, c);
-                let stmts = self.stage_class_captures_stmts(ctx, c, span);
-                let val = self.class_as_value(c, span);
-                if stmts.is_empty() {
-                    val
-                } else {
-                    let ty = val.ty;
-                    mk(
-                        ExprKind::Seq {
-                            stmts,
-                            value: Box::new(val),
-                        },
-                        ty,
-                        span,
-                    )
-                }
+                self.check_class_expr(ctx, qualified, span)
             }
             ast::ExprKind::Unary { op, expr } => self.unary(ctx, *op, expr, expected, span),
-            ast::ExprKind::As { expr, ty } => {
-                let target = self.resolve_type_in(ctx, ty);
-                let x = self.check_expr(ctx, expr, Some(target));
-                if let (Some(_), Some(elems)) = (x.ty.elem(), crate::typeops::tuple_elems(target)) {
-                    if elems.is_empty() && x.ty == Ty::array(Ty::Never) {
-                        return x;
-                    }
-                    if !elems.is_empty() {
-                        self.diags.push(
-                            Diagnostic::error(
-                                codes::TYPE_MISMATCH,
-                                format!("cannot convert `{}` to `{target}` with `as`", x.ty),
-                            )
-                            .with_span(span)
-                            .with_help(
-                                "an array is not a tuple; build the tuple from its elements, e.g. `[a[0], a[1]]`",
-                            ),
-                        );
-                        return error_expr(span);
-                    }
-                }
-                self.as_cast(x, target, span)
-            }
+            ast::ExprKind::As { expr, ty } => self.check_as(ctx, expr, ty, span),
             ast::ExprKind::Satisfies { expr, ty } => {
                 let target = self.resolve_type_in(ctx, ty);
                 let x = self.check_expr(ctx, expr, Some(target));
@@ -1003,73 +895,7 @@ impl Checker<'_> {
                 cond: c,
                 then,
                 else_,
-            } => {
-                // (`const d = c ? "up" : "down"` has type `"up" | "down"`.)
-                let keep = self.literal_ctx;
-                let (t, f) = self.cond_facts(ctx, c);
-                let cond = self.check_cond(ctx, c);
-                let saved = ctx.narrow.clone();
-                self.apply_facts(ctx, &t);
-                self.keep_literals = keep;
-                let then = self.check_expr(ctx, then, expected);
-                ctx.narrow = saved.clone();
-                self.apply_facts(ctx, &f);
-                let hint = if then.ty.is_numeric() {
-                    Some(then.ty.repr())
-                } else {
-                    expected
-                };
-                self.keep_literals = keep;
-                let else_ = self.check_expr(ctx, else_, hint);
-                ctx.narrow = saved;
-                let (at, bt) = (then.ty, else_.ty);
-                let unified = match self.unify(then.clone(), else_.clone()) {
-                    Ok(v) => Ok(v),
-                    Err(e) if at.is_value() && bt.is_value() => {
-                        // Different types: the result is their union.
-                        let u = Ty::union([at, bt]);
-                        if u == Ty::Unknown {
-                            let (a, b) = (self.coerce(then, u), self.coerce(else_, u));
-                            return mk(
-                                ExprKind::Cond {
-                                    cond: Box::new(cond),
-                                    then: Box::new(a),
-                                    else_: Box::new(b),
-                                },
-                                u,
-                                span,
-                            );
-                        }
-                        match (
-                            self.coerce_to_union(then, u),
-                            self.coerce_to_union(else_, u),
-                        ) {
-                            (Ok(a), Ok(b)) => Ok((a, b, u)),
-                            _ => Err(e),
-                        }
-                    }
-                    Err(e) => Err(e),
-                };
-                match unified {
-                    Ok((then, else_, ty)) => mk(
-                        ExprKind::Cond {
-                            cond: Box::new(cond),
-                            then: Box::new(then),
-                            else_: Box::new(else_),
-                        },
-                        ty,
-                        span,
-                    ),
-                    Err((a, b)) => {
-                        self.error(
-                            codes::TYPE_MISMATCH,
-                            format!("the branches have different types: `{a}` and `{b}`"),
-                            span,
-                        );
-                        error_expr(span)
-                    }
-                }
-            }
+            } => self.check_cond_expr(ctx, c, then, else_, expected, span),
             ast::ExprKind::Assign { op, target, value } => {
                 self.assign(ctx, *op, target, value, span)
             }
@@ -1101,60 +927,11 @@ impl Checker<'_> {
                     .and_then(crate::typeops::tuple_elems)
                     .is_some_and(|e| !e.is_empty()) =>
             {
-                let props: Vec<(ast::Ident, ast::Expr)> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, x)| {
-                        (
-                            ast::Ident {
-                                name: i.to_string(),
-                                span: x.span,
-                            },
-                            x.clone(),
-                        )
-                    })
-                    .collect();
-                self.object_literal(ctx, &props, expected, span)
+                self.check_tuple_literal(ctx, items, expected, span)
             }
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Object(props) if props.iter().any(|(k, _)| k.name == "...") => {
-                // If expected type is a dictionary or any spread operand is a
-                // dictionary (`Record<string, V>`), build a dictionary literal.
-                let is_dict_target = expected.is_some_and(|t| t.non_null().dict_value().is_some());
-                let has_dict_spread = is_dict_target
-                    || props.iter().any(|(k, v)| {
-                        k.name == "..."
-                            && self
-                                .path_of(ctx, v)
-                                .is_some_and(|(_, t)| t.dict_value().is_some())
-                    });
-                if has_dict_spread {
-                    let entries: Vec<ast::ObjEntry> = props
-                        .iter()
-                        .map(|(k, v)| {
-                            if k.name == "..." {
-                                ast::ObjEntry::Spread(v.clone())
-                            } else {
-                                ast::ObjEntry::Named(k.clone(), v.clone())
-                            }
-                        })
-                        .collect();
-                    return self.build_dict_literal(ctx, &entries, expected, span);
-                }
-                let mut stmts = Vec::new();
-                let Some(plain) = self.expand_object_spread(ctx, props, &mut stmts) else {
-                    return error_expr(span);
-                };
-                let value = self.object_literal(ctx, &plain, expected, span);
-                let ty = value.ty;
-                mk(
-                    ExprKind::Seq {
-                        stmts,
-                        value: Box::new(value),
-                    },
-                    ty,
-                    span,
-                )
+                self.check_object_spread(ctx, props, expected, span)
             }
             ast::ExprKind::ObjectComputed(entries) => {
                 self.check_object_computed(ctx, entries, expected, span)
@@ -1214,123 +991,14 @@ impl Checker<'_> {
                 class,
                 type_args,
                 args,
-            } => {
-                if class.name == "Array"
-                    && matches!(
-                        self.lookup(ctx, "Array"),
-                        None | Some(Binding::Namespace(_))
-                    )
-                {
-                    return self.new_array(ctx, type_args, args, expected, span);
-                }
-                let new = self.new_object(ctx, class, type_args, args, span);
-                self.stage_captures(ctx, new)
-            }
+            } => self.check_new(ctx, class, type_args, args, expected, span),
             ast::ExprKind::NewExpr {
                 callee,
                 type_args,
                 args,
             } => self.new_from_value(ctx, callee, type_args, args, span),
             ast::ExprKind::InstanceOf { expr, class } => {
-                let x = self.check_expr(ctx, expr, None);
-                let direct_class = if !class.name.contains('.') {
-                    match self.lookup(ctx, &class.name) {
-                        Some(Binding::Class(c)) => Some(c),
-                        Some(
-                            Binding::Local { .. } | Binding::Captured(_) | Binding::Global { .. },
-                        ) => {
-                            let rhs = Self::dotted_to_expr(class);
-                            return self.instanceof_value(ctx, x, &rhs, span);
-                        }
-                        _ => None,
-                    }
-                } else if let Some(Binding::Class(c)) = self.module_get(&class.name) {
-                    Some(c)
-                } else {
-                    let rhs = Self::dotted_to_expr(class);
-                    return self.instanceof_value(ctx, x, &rhs, span);
-                };
-                let Some(target) = direct_class.or_else(|| self.class_by_name(class)) else {
-                    return error_expr(span);
-                };
-                if x.ty == Ty::Error {
-                    return error_expr(span);
-                }
-                // `never` (unreachable code, e.g. an instantiation over an
-                // empty tuple) is assignable to anything, as in TypeScript.
-                if x.ty == Ty::Never {
-                    return mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span);
-                }
-                // In a generic instance (`v: V` with `V = string`), as tsc
-                // allows on a type parameter: never an instance.
-                if (!x.ty.is_reference() || x.ty == Ty::Str) && !self.type_env.is_empty() {
-                    return mk(
-                        ExprKind::Seq {
-                            stmts: vec![hir::Stmt::Expr(x)],
-                            value: Box::new(mk(
-                                ExprKind::Const(Const::Bool(false)),
-                                Ty::Bool,
-                                span,
-                            )),
-                        },
-                        Ty::Bool,
-                        span,
-                    );
-                }
-                if !x.ty.is_reference() || x.ty == Ty::Str {
-                    self.error(
-                        codes::TYPE_MISMATCH,
-                        format!("`instanceof` needs an object, found `{}`", x.ty),
-                        expr.span,
-                    );
-                    return error_expr(span);
-                }
-                // A generic class: a test for each of its instantiations
-                // among the members of the operand's type (`v instanceof
-                // Promise` on `Promise<number> | string`).
-                if !self.classes[target].type_params.is_empty() && !x.ty.is_dynamic() {
-                    let classes: Vec<usize> =
-                        x.ty.members()
-                            .into_iter()
-                            .filter_map(|m| self.class_index(m))
-                            .filter(|&k| k != target && self.is_instance_of(k, target))
-                            .collect();
-                    let mut stmts = Vec::new();
-                    let v = self.temp(ctx, x, &mut stmts);
-                    let mut test: Option<hir::Expr> = None;
-                    for k in classes {
-                        let t = mk(
-                            ExprKind::InstanceOf {
-                                expr: Box::new(v.clone()),
-                                class: hir::ClassId(k as u32),
-                            },
-                            Ty::Bool,
-                            span,
-                        );
-                        test = Some(match test {
-                            None => t,
-                            Some(prev) => logical_bool(false, prev, t, span),
-                        });
-                    }
-                    let value = test
-                        .unwrap_or_else(|| mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span));
-                    return mk(
-                        ExprKind::Seq {
-                            stmts,
-                            value: Box::new(value),
-                        },
-                        Ty::Bool,
-                        span,
-                    );
-                }
-                mk(
-                    ExprKind::InstanceOf {
-                        expr: Box::new(x),
-                        class: hir::ClassId(target as u32),
-                    },
-                    Ty::Bool,
-                    span,
-                )
+                self.check_instanceof(ctx, expr, class, span)
             }
             ast::ExprKind::InstanceOfExpr { expr, rhs } => {
                 let x = self.check_expr(ctx, expr, None);
@@ -1338,23 +1006,7 @@ impl Checker<'_> {
             }
             ast::ExprKind::Member {
                 object, property, ..
-            } => {
-                if let Some(n) = Self::rest_length(ctx, object, &property.name) {
-                    return mk(ExprKind::Const(Const::I32(n as i32)), Ty::I32, span);
-                }
-                if let Some(e) = self.static_member(ctx, object, property, span) {
-                    return e;
-                }
-                let obj = self.check_expr(ctx, object, None);
-                let e = self.member_access(ctx, obj, property, span);
-                // A narrowed field path (`x.f` after `x.f !== null`).
-                if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, ast_expr) {
-                    if let Some(t) = self.narrowed(ctx, &key) {
-                        return self.narrow_path_read(ctx, &key, e, t);
-                    }
-                }
-                e
-            }
+            } => self.check_member_expr(ctx, ast_expr, object, property, span),
             ast::ExprKind::Index { object, index, .. } => {
                 if let Some(e) = self.enum_index(ctx, e) {
                     return self.check_expr(ctx, &e, expected);
@@ -1363,20 +1015,486 @@ impl Checker<'_> {
                 self.index_expr(ctx, obj, object.span, index, span)
             }
             ast::ExprKind::Null => mk(ExprKind::Const(hir::Const::Null), Ty::Null, span),
-            ast::ExprKind::NonNull(inner) => {
-                let x = match self.pop_non_null(ctx, inner) {
-                    Some(Ok(last)) => return last,
-                    Some(Err(x)) => x,
-                    None => self.check_expr(ctx, inner, None),
-                };
-                if !x.ty.is_nullable() {
-                    return x;
-                }
-                let (t, ty) = (x.ty.non_null(), x.ty);
-                let checked = mk(ExprKind::NonNull(Box::new(x)), ty, span);
-                self.narrow_expr(checked, t)
+            ast::ExprKind::NonNull(inner) => self.check_non_null(ctx, inner, span),
+        }
+    }
+
+    /// Checks a template literal: the concatenation of its parts.
+    fn check_template(
+        &mut self,
+        ctx: &mut FnCtx,
+        quasis: &[String],
+        exprs: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let mut parts = Vec::new();
+        for (i, q) in quasis.iter().enumerate() {
+            if !q.is_empty() {
+                parts.push(mk(ExprKind::Const(Const::Str(q.clone())), Ty::Str, span));
+            }
+            if let Some(x) = exprs.get(i) {
+                let x = self.check_expr(ctx, x, None);
+                parts.push(self.stringify(ctx, x));
             }
         }
+        mk(ExprKind::Concat(parts), Ty::Str, span)
+    }
+
+    /// Checks an identifier used as a value.
+    fn check_ident_expr(
+        &mut self,
+        ctx: &mut FnCtx,
+        id: &ast::Ident,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        // A generic function as a value: its type arguments come
+        // from the expected function type.
+        if let Some(Binding::Func(f)) = self.resolve_name(ctx, &id.name) {
+            if !self.funcs[f.0 as usize].type_params.is_empty() {
+                // (adapted when it has fewer parameters, as below)
+                let x = self.generic_value(f, &[], expected, span);
+                return self.fewer_params(ctx, id, x, expected);
+            }
+        }
+        if let Some(Binding::Namespace(i)) = self.resolve_name(ctx, &id.name) {
+            if !self.module.namespaces[i].starts_with('#') {
+                return self.namespace_value(ctx, i, expected, span);
+            }
+        }
+        let x = self.ident(ctx, id);
+        self.fewer_params(ctx, id, x, expected)
+    }
+
+    /// Checks a comma expression `a, b, c`.
+    fn check_comma(
+        &mut self,
+        ctx: &mut FnCtx,
+        items: &[ast::Expr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let (last, init) = items.split_last().expect("a comma expression");
+        let stmts = init
+            .iter()
+            .map(|x| hir::Stmt::Expr(self.check_expr(ctx, x, None)))
+            .collect();
+        let value = self.check_expr(ctx, last, expected);
+        let ty = value.ty;
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        )
+    }
+
+    /// Checks an instantiation expression `f<T>` / `C<T>`.
+    fn check_instantiation(
+        &mut self,
+        ctx: &mut FnCtx,
+        expr: &ast::Expr,
+        type_args: &[ast::TypeExpr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        if let ast::ExprKind::Ident(id) = &expr.kind {
+            match self.resolve_name(ctx, &id.name) {
+                Some(Binding::Func(f)) if !self.funcs[f.0 as usize].type_params.is_empty() => {
+                    return self.generic_value(f, type_args, expected, span);
+                }
+                Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
+                    let tys: Vec<Ty> = type_args
+                        .iter()
+                        .map(|t| self.resolve_type_in(ctx, t))
+                        .collect();
+                    return match self.instantiate_class(c, tys, span) {
+                        Some(inst) => self.class_as_value(inst, span),
+                        None => error_expr(span),
+                    };
+                }
+                _ => {}
+            }
+        }
+        self.error(
+            codes::TYPE_MISMATCH,
+            "type arguments can only be given to a generic function or class here",
+            span,
+        );
+        error_expr(span)
+    }
+
+    /// Checks a class expression: the class value, after staging its captures.
+    fn check_class_expr(&mut self, ctx: &mut FnCtx, qualified: &str, span: Span) -> hir::Expr {
+        let Some(Binding::Class(c)) = self.module_scope.get(qualified).copied() else {
+            return error_expr(span);
+        };
+        self.bind_class_captures(ctx, c);
+        let stmts = self.stage_class_captures_stmts(ctx, c, span);
+        let val = self.class_as_value(c, span);
+        if stmts.is_empty() {
+            val
+        } else {
+            let ty = val.ty;
+            mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(val),
+                },
+                ty,
+                span,
+            )
+        }
+    }
+
+    /// Checks `expr as T`.
+    fn check_as(
+        &mut self,
+        ctx: &mut FnCtx,
+        expr: &ast::Expr,
+        ty: &ast::TypeExpr,
+        span: Span,
+    ) -> hir::Expr {
+        let target = self.resolve_type_in(ctx, ty);
+        let x = self.check_expr(ctx, expr, Some(target));
+        if let (Some(_), Some(elems)) = (x.ty.elem(), crate::typeops::tuple_elems(target)) {
+            if elems.is_empty() && x.ty == Ty::array(Ty::Never) {
+                return x;
+            }
+            if !elems.is_empty() {
+                self.diags.push(
+                            Diagnostic::error(
+                                codes::TYPE_MISMATCH,
+                                format!("cannot convert `{}` to `{target}` with `as`", x.ty),
+                            )
+                            .with_span(span)
+                            .with_help(
+                                "an array is not a tuple; build the tuple from its elements, e.g. `[a[0], a[1]]`",
+                            ),
+                        );
+                return error_expr(span);
+            }
+        }
+        self.as_cast(x, target, span)
+    }
+
+    /// Checks a conditional expression `c ? then : else_`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_cond_expr(
+        &mut self,
+        ctx: &mut FnCtx,
+        c: &ast::Expr,
+        then: &ast::Expr,
+        else_: &ast::Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        // (`const d = c ? "up" : "down"` has type `"up" | "down"`.)
+        let keep = self.literal_ctx;
+        let (t, f) = self.cond_facts(ctx, c);
+        let cond = self.check_cond(ctx, c);
+        let saved = ctx.narrow.clone();
+        self.apply_facts(ctx, &t);
+        self.keep_literals = keep;
+        let then = self.check_expr(ctx, then, expected);
+        ctx.narrow = saved.clone();
+        self.apply_facts(ctx, &f);
+        let hint = if then.ty.is_numeric() {
+            Some(then.ty.repr())
+        } else {
+            expected
+        };
+        self.keep_literals = keep;
+        let else_ = self.check_expr(ctx, else_, hint);
+        ctx.narrow = saved;
+        let (at, bt) = (then.ty, else_.ty);
+        let unified = match self.unify(then.clone(), else_.clone()) {
+            Ok(v) => Ok(v),
+            Err(e) if at.is_value() && bt.is_value() => {
+                // Different types: the result is their union.
+                let u = Ty::union([at, bt]);
+                if u == Ty::Unknown {
+                    let (a, b) = (self.coerce(then, u), self.coerce(else_, u));
+                    return mk(
+                        ExprKind::Cond {
+                            cond: Box::new(cond),
+                            then: Box::new(a),
+                            else_: Box::new(b),
+                        },
+                        u,
+                        span,
+                    );
+                }
+                match (
+                    self.coerce_to_union(then, u),
+                    self.coerce_to_union(else_, u),
+                ) {
+                    (Ok(a), Ok(b)) => Ok((a, b, u)),
+                    _ => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        match unified {
+            Ok((then, else_, ty)) => mk(
+                ExprKind::Cond {
+                    cond: Box::new(cond),
+                    then: Box::new(then),
+                    else_: Box::new(else_),
+                },
+                ty,
+                span,
+            ),
+            Err((a, b)) => {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    format!("the branches have different types: `{a}` and `{b}`"),
+                    span,
+                );
+                error_expr(span)
+            }
+        }
+    }
+
+    /// Checks an array literal whose expected type is a tuple (as an object
+    /// literal with index keys).
+    fn check_tuple_literal(
+        &mut self,
+        ctx: &mut FnCtx,
+        items: &[ast::Expr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let props: Vec<(ast::Ident, ast::Expr)> = items
+            .iter()
+            .enumerate()
+            .map(|(i, x)| {
+                (
+                    ast::Ident {
+                        name: i.to_string(),
+                        span: x.span,
+                    },
+                    x.clone(),
+                )
+            })
+            .collect();
+        self.object_literal(ctx, &props, expected, span)
+    }
+
+    /// Checks an object literal with spread entries (`{ ...a, b: 1 }`).
+    fn check_object_spread(
+        &mut self,
+        ctx: &mut FnCtx,
+        props: &[(ast::Ident, ast::Expr)],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        // If expected type is a dictionary or any spread operand is a
+        // dictionary (`Record<string, V>`), build a dictionary literal.
+        let is_dict_target = expected.is_some_and(|t| t.non_null().dict_value().is_some());
+        let has_dict_spread = is_dict_target
+            || props.iter().any(|(k, v)| {
+                k.name == "..."
+                    && self
+                        .path_of(ctx, v)
+                        .is_some_and(|(_, t)| t.dict_value().is_some())
+            });
+        if has_dict_spread {
+            let entries: Vec<ast::ObjEntry> = props
+                .iter()
+                .map(|(k, v)| {
+                    if k.name == "..." {
+                        ast::ObjEntry::Spread(v.clone())
+                    } else {
+                        ast::ObjEntry::Named(k.clone(), v.clone())
+                    }
+                })
+                .collect();
+            return self.build_dict_literal(ctx, &entries, expected, span);
+        }
+        let mut stmts = Vec::new();
+        let Some(plain) = self.expand_object_spread(ctx, props, &mut stmts) else {
+            return error_expr(span);
+        };
+        let value = self.object_literal(ctx, &plain, expected, span);
+        let ty = value.ty;
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        )
+    }
+
+    /// Checks `new C<T>(args)`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_new(
+        &mut self,
+        ctx: &mut FnCtx,
+        class: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        if class.name == "Array"
+            && matches!(
+                self.lookup(ctx, "Array"),
+                None | Some(Binding::Namespace(_))
+            )
+        {
+            return self.new_array(ctx, type_args, args, expected, span);
+        }
+        let new = self.new_object(ctx, class, type_args, args, span);
+        self.stage_captures(ctx, new)
+    }
+
+    /// Checks `expr instanceof C` with `C` a (possibly dotted) name.
+    fn check_instanceof(
+        &mut self,
+        ctx: &mut FnCtx,
+        expr: &ast::Expr,
+        class: &ast::Ident,
+        span: Span,
+    ) -> hir::Expr {
+        let x = self.check_expr(ctx, expr, None);
+        let direct_class = if !class.name.contains('.') {
+            match self.lookup(ctx, &class.name) {
+                Some(Binding::Class(c)) => Some(c),
+                Some(Binding::Local { .. } | Binding::Captured(_) | Binding::Global { .. }) => {
+                    let rhs = Self::dotted_to_expr(class);
+                    return self.instanceof_value(ctx, x, &rhs, span);
+                }
+                _ => None,
+            }
+        } else if let Some(Binding::Class(c)) = self.module_get(&class.name) {
+            Some(c)
+        } else {
+            let rhs = Self::dotted_to_expr(class);
+            return self.instanceof_value(ctx, x, &rhs, span);
+        };
+        let Some(target) = direct_class.or_else(|| self.class_by_name(class)) else {
+            return error_expr(span);
+        };
+        if x.ty == Ty::Error {
+            return error_expr(span);
+        }
+        // `never` (unreachable code, e.g. an instantiation over an
+        // empty tuple) is assignable to anything, as in TypeScript.
+        if x.ty == Ty::Never {
+            return mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span);
+        }
+        // In a generic instance (`v: V` with `V = string`), as tsc
+        // allows on a type parameter: never an instance.
+        if (!x.ty.is_reference() || x.ty == Ty::Str) && !self.type_env.is_empty() {
+            return mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(x)],
+                    value: Box::new(mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span)),
+                },
+                Ty::Bool,
+                span,
+            );
+        }
+        if !x.ty.is_reference() || x.ty == Ty::Str {
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!("`instanceof` needs an object, found `{}`", x.ty),
+                expr.span,
+            );
+            return error_expr(span);
+        }
+        // A generic class: a test for each of its instantiations
+        // among the members of the operand's type (`v instanceof
+        // Promise` on `Promise<number> | string`).
+        if !self.classes[target].type_params.is_empty() && !x.ty.is_dynamic() {
+            let classes: Vec<usize> =
+                x.ty.members()
+                    .into_iter()
+                    .filter_map(|m| self.class_index(m))
+                    .filter(|&k| k != target && self.is_instance_of(k, target))
+                    .collect();
+            let mut stmts = Vec::new();
+            let v = self.temp(ctx, x, &mut stmts);
+            let mut test: Option<hir::Expr> = None;
+            for k in classes {
+                let t = mk(
+                    ExprKind::InstanceOf {
+                        expr: Box::new(v.clone()),
+                        class: hir::ClassId(k as u32),
+                    },
+                    Ty::Bool,
+                    span,
+                );
+                test = Some(match test {
+                    None => t,
+                    Some(prev) => logical_bool(false, prev, t, span),
+                });
+            }
+            let value =
+                test.unwrap_or_else(|| mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span));
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(value),
+                },
+                Ty::Bool,
+                span,
+            );
+        }
+        mk(
+            ExprKind::InstanceOf {
+                expr: Box::new(x),
+                class: hir::ClassId(target as u32),
+            },
+            Ty::Bool,
+            span,
+        )
+    }
+
+    /// Checks `object.property`.
+    fn check_member_expr(
+        &mut self,
+        ctx: &mut FnCtx,
+        ast_expr: &ast::Expr,
+        object: &ast::Expr,
+        property: &ast::Ident,
+        span: Span,
+    ) -> hir::Expr {
+        if let Some(n) = Self::rest_length(ctx, object, &property.name) {
+            return mk(ExprKind::Const(Const::I32(n as i32)), Ty::I32, span);
+        }
+        if let Some(e) = self.static_member(ctx, object, property, span) {
+            return e;
+        }
+        let obj = self.check_expr(ctx, object, None);
+        let e = self.member_access(ctx, obj, property, span);
+        // A narrowed field path (`x.f` after `x.f !== null`).
+        if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, ast_expr) {
+            if let Some(t) = self.narrowed(ctx, &key) {
+                return self.narrow_path_read(ctx, &key, e, t);
+            }
+        }
+        e
+    }
+
+    /// Checks `inner!`.
+    fn check_non_null(&mut self, ctx: &mut FnCtx, inner: &ast::Expr, span: Span) -> hir::Expr {
+        let x = match self.pop_non_null(ctx, inner) {
+            Some(Ok(last)) => return last,
+            Some(Err(x)) => x,
+            None => self.check_expr(ctx, inner, None),
+        };
+        if !x.ty.is_nullable() {
+            return x;
+        }
+        let (t, ty) = (x.ty.non_null(), x.ty);
+        let checked = mk(ExprKind::NonNull(Box::new(x)), ty, span);
+        self.narrow_expr(checked, t)
     }
 
     /// `obj.property` for a checked, non-null object.
@@ -3976,34 +4094,10 @@ impl Checker<'_> {
                 return self.tuple_method(ctx, obj, elems.len(), method, type_args, args, span);
             }
         }
-        if let Some(class) = self.class_index(obj.ty) {
-            if let Some(g) = self.classes[class]
-                .generic_methods
-                .iter()
-                .find(|g| g.name == method.name && !g.is_static)
-                .cloned()
-            {
-                return self.generic_method_call(ctx, obj, class, g, type_args, args, span);
-            }
-            if let Some(m) = self.classes[class].method(&method.name).cloned() {
-                if self.generic_overloads.contains_key(&m.func) {
-                    self.check_access(ctx, m.access, m.owner, &method.name, method.span);
-                    return self.concrete_generic_overload_call(
-                        ctx,
-                        crate::overload::OverloadTarget::Instance {
-                            obj,
-                            class,
-                            method: &m,
-                        },
-                        m.func,
-                        &method.name,
-                        type_args,
-                        args,
-                        span,
-                    );
-                }
-            }
-        }
+        let obj = match self.generic_class_method_call(ctx, obj, method, type_args, args, span) {
+            Ok(e) => return e,
+            Err(obj) => obj,
+        };
         if let Some(t) = type_args.first().filter(|_| !obj.ty.is_structural()) {
             self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
         }
@@ -4047,22 +4141,7 @@ impl Checker<'_> {
             return self.instance_call(ctx, obj, class, method, args, span);
         }
         if let Some(class) = self.host_class_of(obj.ty) {
-            let Some(m) = self.host_member(class, Some(&method.name)) else {
-                self.error(
-                    codes::NO_PROPERTY,
-                    format!("`{}` has no method `{}`", obj.ty, method.name),
-                    method.span,
-                );
-                for a in args {
-                    self.check_expr(ctx, a, None);
-                }
-                return error_expr(span);
-            };
-            let sig = self.hosts[m.0 as usize].clone();
-            let rest = self.check_args(ctx, &method.name, &sig.params[1..], args, span);
-            let mut all = vec![obj];
-            all.extend(rest);
-            return mk(ExprKind::CallHost { host: m, args: all }, sig.ret, span);
+            return self.host_method_call(ctx, obj, class, method, args, span);
         }
         if obj.ty.is_structural() {
             if let Some(e) = self.iface_call(ctx, obj, method, type_args, args, span) {
@@ -4118,6 +4197,90 @@ impl Checker<'_> {
         // class. Arguments are evaluated once, before the dispatch (lambdas,
         // literals and names are checked again in each branch, for their
         // contextual types).
+        self.union_method_call(ctx, obj, method, type_args, args, span)
+    }
+
+    /// Calls a generic method, or a method with generic overloads, of a class
+    /// instance `obj`; gives `obj` back when the method is neither.
+    fn generic_class_method_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<hir::Expr, hir::Expr> {
+        if let Some(class) = self.class_index(obj.ty) {
+            if let Some(g) = self.classes[class]
+                .generic_methods
+                .iter()
+                .find(|g| g.name == method.name && !g.is_static)
+                .cloned()
+            {
+                return Ok(self.generic_method_call(ctx, obj, class, g, type_args, args, span));
+            }
+            if let Some(m) = self.classes[class].method(&method.name).cloned() {
+                if self.generic_overloads.contains_key(&m.func) {
+                    self.check_access(ctx, m.access, m.owner, &method.name, method.span);
+                    return Ok(self.concrete_generic_overload_call(
+                        ctx,
+                        crate::overload::OverloadTarget::Instance {
+                            obj,
+                            class,
+                            method: &m,
+                        },
+                        m.func,
+                        &method.name,
+                        type_args,
+                        args,
+                        span,
+                    ));
+                }
+            }
+        }
+        Err(obj)
+    }
+
+    /// Calls `method` of a host class instance `obj`.
+    fn host_method_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        class: u32,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let Some(m) = self.host_member(class, Some(&method.name)) else {
+            self.error(
+                codes::NO_PROPERTY,
+                format!("`{}` has no method `{}`", obj.ty, method.name),
+                method.span,
+            );
+            for a in args {
+                self.check_expr(ctx, a, None);
+            }
+            return error_expr(span);
+        };
+        let sig = self.hosts[m.0 as usize].clone();
+        let rest = self.check_args(ctx, &method.name, &sig.params[1..], args, span);
+        let mut all = vec![obj];
+        all.extend(rest);
+        mk(ExprKind::CallHost { host: m, args: all }, sig.ret, span)
+    }
+
+    /// Calls `method` on a union of classes, dispatching on the object's
+    /// class (or reports that there is no such method).
+    fn union_method_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
         if obj.ty.is_union()
             && obj
                 .ty
