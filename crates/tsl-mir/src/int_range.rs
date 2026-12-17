@@ -485,24 +485,8 @@ fn narrow_one_loop(f: &mut Function) -> bool {
 
         // Try both `(lhs = idx, rhs = limit)` and swapped `(rhs = idx, lhs =
         // limit)`.
-        let orientations = match raw_op {
-            CmpOp::Lt => [
-                (raw_lhs, raw_rhs, false, true),
-                (raw_rhs, raw_lhs, false, false),
-            ],
-            CmpOp::Le => [
-                (raw_lhs, raw_rhs, true, true),
-                (raw_rhs, raw_lhs, true, false),
-            ],
-            CmpOp::Gt => [
-                (raw_lhs, raw_rhs, false, false),
-                (raw_rhs, raw_lhs, false, true),
-            ],
-            CmpOp::Ge => [
-                (raw_lhs, raw_rhs, true, false),
-                (raw_rhs, raw_lhs, true, true),
-            ],
-            _ => continue,
+        let Some(orientations) = cmp_orientations(raw_op, raw_lhs, raw_rhs) else {
+            continue;
         };
 
         for (idx, limit, inclusive, ascending) in orientations {
@@ -590,17 +574,7 @@ fn narrow_one_loop(f: &mut Function) -> bool {
             f.vars.push(MTy::I32);
 
             // 1. Initialize `i_i32` at the end of `pre`.
-            let pre_loc = f.blocks[pre].term_loc;
-            match init_kind {
-                InitKind::Const(c) => f.blocks[pre].insts.push(Inst::Const {
-                    dst: i_i32,
-                    value: Const::I32(c),
-                }),
-                InitKind::I32Var(v) => f.blocks[pre].insts.push(Inst::Copy { dst: i_i32, src: v }),
-            }
-            if !f.blocks[pre].locs.is_empty() {
-                f.blocks[pre].locs.push(pre_loc);
-            }
+            init_narrowed(f, pre, i_i32, init_kind);
 
             // 2. Rewrite header compare to `MTy::I32`.
             let cmp_op = match (ascending, inclusive) {
@@ -626,6 +600,51 @@ fn narrow_one_loop(f: &mut Function) -> bool {
     }
 
     false
+}
+
+/// The two readings `(idx, limit, inclusive, ascending)` of the header compare
+/// `raw_lhs raw_op raw_rhs`; `None` for an operator other than `<`, `<=`, `>`,
+/// `>=`.
+fn cmp_orientations(
+    raw_op: CmpOp,
+    raw_lhs: Var,
+    raw_rhs: Var,
+) -> Option<[(Var, Var, bool, bool); 2]> {
+    let orientations = match raw_op {
+        CmpOp::Lt => [
+            (raw_lhs, raw_rhs, false, true),
+            (raw_rhs, raw_lhs, false, false),
+        ],
+        CmpOp::Le => [
+            (raw_lhs, raw_rhs, true, true),
+            (raw_rhs, raw_lhs, true, false),
+        ],
+        CmpOp::Gt => [
+            (raw_lhs, raw_rhs, false, false),
+            (raw_rhs, raw_lhs, false, true),
+        ],
+        CmpOp::Ge => [
+            (raw_lhs, raw_rhs, true, false),
+            (raw_rhs, raw_lhs, true, true),
+        ],
+        _ => return None,
+    };
+    Some(orientations)
+}
+
+/// Step 1 of the narrowing: initializes `i_i32` at the end of `pre`.
+fn init_narrowed(f: &mut Function, pre: usize, i_i32: Var, init_kind: InitKind) {
+    let pre_loc = f.blocks[pre].term_loc;
+    match init_kind {
+        InitKind::Const(c) => f.blocks[pre].insts.push(Inst::Const {
+            dst: i_i32,
+            value: Const::I32(c),
+        }),
+        InitKind::I32Var(v) => f.blocks[pre].insts.push(Inst::Copy { dst: i_i32, src: v }),
+    }
+    if !f.blocks[pre].locs.is_empty() {
+        f.blocks[pre].locs.push(pre_loc);
+    }
 }
 
 /// The blocks of the natural loop of back edge `latch -> head` (backward BFS
