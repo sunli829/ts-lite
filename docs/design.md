@@ -58,7 +58,7 @@ ts-lite 反其道而行：**把 TypeScript 的类型当作真实的、可信的�
 
 - 能继承官方行为的地方就保持一致，不另起一套。
 - 无法保持一致时，**显式地改变**：提供新的写法或接口，而不是给标准写法暗中附加不同的语义。例如解析 JSON 到接口类型：官方 `const u: U = JSON.parse(s)` / `JSON.parse(s) as U` 在运行时不检查也不报错，ts-lite 不改变这两种写法的含义，而是扩展标准库，提供 `JSON.parse<U>(s)` 按类型直接解析并检查。
-- **类型如实描述值，约束放在类型系统中**：每个特性都要能用 TypeScript 的类型系统描述，并且静态类型就是运行时可能取到的值的集合。`string` 就是 `string`，不可能是 `undefined`，所以不会出现“判断一个 `string` 是不是 `undefined`”的代码路径。官方声明本身不严密时（例如正则匹配结果 `RegExpMatchArray` 声明为 `Array<string>`，未参与匹配的分组实际却是 `undefined`），ts-lite 采用如实的类型（`Array<string | undefined>`），由类型检查要求使用者处理缺失的情况（`m[1] ?? ""`、`m[1]!`），而不是沿用官方类型再靠运行时检查兜底。
+- **类型如实描述值，约束放在类型系统中**（2026-12-17 起由 js-compat.md 取代：类型照 tsc，表示容纳泄漏的 `undefined` / `null`，结果同 JS；见 11.16）：每个特性都要能用 TypeScript 的类型系统描述，并且静态类型就是运行时可能取到的值的集合。`string` 就是 `string`，不可能是 `undefined`，所以不会出现“判断一个 `string` 是不是 `undefined`”的代码路径。官方声明本身不严密时（例如正则匹配结果 `RegExpMatchArray` 声明为 `Array<string>`，未参与匹配的分组实际却是 `undefined`），ts-lite 采用如实的类型（`Array<string | undefined>`），由类型检查要求使用者处理缺失的情况（`m[1] ?? ""`、`m[1]!`），而不是沿用官方类型再靠运行时检查兜底。
 - 每一处与官方不一致的地方都记录在 `docs/ts-differences.md`。
 
 ### 编译器不为具体 API 开口子
@@ -256,7 +256,7 @@ ts-lite 不使用官方 TypeScript 编译器（tsc）或 Node.js 做任何事情
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
 | 整数类型溢出 | 无整数类型 | 二进制补码回绕（同 Go） |
-| 数组越界读 | 返回 `undefined` | 在期望 `undefined` 的位置（`??`、`=== undefined`、`?.`、条件、`T \| undefined` 类型的值，见 3.8）得到 `undefined`；作为 `T` 使用时抛 `RangeError` |
+| 数组越界读 | 返回 `undefined` | 相同（js-compat 第 2 步起；每种槽都能容纳 `undefined`，见 11.16）；`i32` 等扩展整数类型的数组仍抛 `RangeError` |
 | `==` | 带隐式类型转换 | 等同于 `===`（包括 `any` 值之间的比较：比较 tag 与内容，不做转换），只有 `null == undefined` 为真 |
 | 隐式转换 | 规则复杂 | 只保留以下几种，且规则固定：`str + x` 把 `x` 格式化为字符串；一元 `+str` 解析为数字（失败为 `NaN`）；条件判断中 `false`、空值、`0`、`NaN`、`""` 为假，其余为真。都是 P0。**当前实现（M0）**：`&&` / `||` 的结果总是 `boolean`（操作数按真值规则判断），尚不返回操作数本身的值 |
 | 字符串编码 | UTF-16 | UTF-16 码元（同 JS；C2 之前是 UTF-8 字节），见 3.7 |
@@ -474,12 +474,12 @@ GC 只有单线程增量标记一种实现，没有对应的 feature（后台并
   - 分支各自从状态副本开始，结束时合并；不能正常结束的分支（`return`、`break` 等）不参与合并，因此 `if (x === null) return;` 之后 `x` 不为 null。
   - 声明时的初值和赋值也会收窄（`let x: T | null = new T()` 之后 `x` 是 `T`）；进入循环前，清除循环中被赋值的路径；循环体内没有 `break` 时，循环之后应用条件为假的事实。
   - 被闭包修改的变量（box）不参与收窄；字段收窄在对同名字段赋值后失效（调用函数不会使之失效，与 TS 相同）。被调用的函数可能改掉字段与模块级变量，所以读取收窄后的字段或模块级变量时在运行时检查（去掉 `null` / `undefined` 的收窄是一次 `!` 检查，其余是检查型转换），不符时抛 `TypeError`，而不是把值当作收窄后的类型使用（C4a 之前这里不检查，可能读到错误类型的值而崩溃）；局部变量不能被其他函数修改，不检查。
-- `x?.f`、`x?.[i]`、`x?.m()`、`f?.()`：与 JS 相同，`?.` 的对象为 `null` 或 `undefined` 时整条链（到括号或链的末尾为止）都是 `undefined`，`a?.b.c` 中的 `.c` 不再求值（C3 起；之前只作用于这一环）。语法层保留链的边界（AST `Chain`），检查器从最内层的 `?.` 开始：先求值它的对象，非空时把链的其余部分（对象换成存放该值的临时变量）递归检查。`x ?? y` 只在 `x` 可空时求值 `y`。`x!` 在运行时检查（为 `null` 或 `undefined` 时抛 `TypeError`；TS 不检查）。
+- `x?.f`、`x?.[i]`、`x?.m()`、`f?.()`：与 JS 相同，`?.` 的对象为 `null` 或 `undefined` 时整条链（到括号或链的末尾为止）都是 `undefined`，`a?.b.c` 中的 `.c` 不再求值（C3 起；之前只作用于这一环）。语法层保留链的边界（AST `Chain`），检查器从最内层的 `?.` 开始：先求值它的对象，非空时把链的其余部分（对象换成存放该值的临时变量）递归检查。`x ?? y` 只在 `x` 可空时求值 `y`。`x!` 只改静态类型、不检查（同 TS；js-compat 第 2 步起）。
 - `typeof` 对静态类型在编译期求值，对联合类型在运行时求值；`typeof null` 为 `"object"`，`typeof undefined` 为 `"undefined"`。
 - 联合类型的 `===` 按“类型相同且值相同”比较（字符串比较内容，对象比较引用），不做类型转换；`==` 只多一条 `null == undefined`（两侧都可能为空时改写为 `(#a == null) ? (#b == null) : #a === #b`）。与 `null` / `undefined` 字面量比较时，若左侧的类型不含它，结果在编译期确定（TS 允许这种比较，如 `void` 函数的结果 `=== undefined` 为真）。模板字符串与拼接中联合值按 JS 的规则格式化（`"null"` / `"undefined"`）。
 - 可选参数 `x?: T` 与可选属性、可选字段的类型是 `T | undefined`，省略时为 `undefined`（C3 之前是 `T | null` / `null`）；**末尾任何可空类型的参数都可以省略**（比 TS 宽松）。可空类型的字段不要求初始化（默认 `undefined`）。`void` 结果用作值（`Promise<void>` 的兑现值、`void expr`）是 `undefined`。
 - 返回类型推断（C4b 起）：多个 `return` 的类型不同时取公共类型（数值取较宽者，否则为联合，与 TS 相同），`return;` / `return undefined` / 走到函数末尾与有值的 `return` 并存时含 `undefined`；写出的返回类型含 `undefined` 时也允许 `return;` 与走到末尾。递归函数（C5a 起）也推断：第一遍把对自身的调用当作返回 `never`，由其他 `return` 得出类型，再以它为已知类型重查；每个 `return` 都是递归调用时须写出返回类型。`async` 函数不写返回类型时推断 `Promise<T>`。
-- 可辨识联合的 `switch`（C4b 起）：判别字段的 `case` 覆盖了联合的所有成员且没有 `default` 时，`switch` 之后视为不可到达，并在那里生成 `throw new TypeError(...)`（TS 靠类型保证不会到达；值来自 `any` 等处时可能到达）。
+- 可辨识联合的 `switch`（C4b 起）：判别字段的 `case` 覆盖了联合的所有成员且没有 `default` 时，`switch` 之后视为不可到达（HIR `Stmt::Exhausted`，不生成代码）；值不属于任何成员时（如构造期间读到的未赋值字段）按 JS 继续执行之后的代码。
 
 ### 3.4 接口与结构化类型
 
@@ -537,7 +537,7 @@ TS 的接口是结构化的：任何形状匹配的类都满足接口。采用 *
 
 ### 3.7 字符串
 
-- 语义与 JS 相同（兼容性阶段 C2 起；之前是 UTF-8 字节）：字符串是不可变的 UTF-16 码元序列，可以含孤立代理项；`s.length` 是码元数（`i32`），`s[i]` 是第 `i` 个码元组成的字符串（下标可以是 `i32` 或整数值的 `number`，越界或非整数抛 `RangeError`），`for (const ch of s)` 按码点迭代，`<` / `>` 按码元比较；字符串方法的下标都按码元（见 11.11 的 C2）。
+- 语义与 JS 相同（兼容性阶段 C2 起；之前是 UTF-8 字节）：字符串是不可变的 UTF-16 码元序列，可以含孤立代理项；`s.length` 是码元数（`i32`），`s[i]` 是第 `i` 个码元组成的字符串（越界或非整数下标读到 `undefined`，同 JS），`for (const ch of s)` 按码点迭代，`<` / `>` 按码元比较；字符串方法的下标都按码元（见 11.11 的 C2）。
 - **表示**（同 V8，实现在 `tsl-runtime` 的 `string.rs`，其他代码不直接读字符串内存）：四种 GC 类型，类型号固定（0、15、16、17，`Heap::new` 中断言），对象头的 `aux` 都是码元长度。
   - **单字节顺序串**：所有码元 ≤ `0xFF`（Latin-1，含 ASCII），每码元 1 字节，紧随对象头；分配时能放进单字节的一律用这种。
   - **双字节顺序串**：UTF-16 码元。
@@ -552,12 +552,12 @@ TS 的接口是结构化的：任何形状匹配的类都满足接口。采用 *
 ### 3.8 数组
 
 - `T[]` 是 `{ header, len: u32, cap: u32, data: *mut T }`，元素按值内联。
-- 越界读：`a[i]` 的类型就是 `T`（同 TS 默认，不开 `noUncheckedIndexedAccess`），`number[]` 等按值存放，`T` 中放不下 `undefined`。因此（C3 起）：下标读取出现在期望 `undefined` 的位置——`??` 的左侧、与 `null` / `undefined` 字面量的比较、`typeof`、`?.` 的对象、条件（`if`、`!`、`&&` / `||` 的左侧）、类型含 `undefined` 的声明 / 赋值 / 实参 / 返回值——时，检查器把它改写为 `(#a = a, #i = i, 0 <= #i < #a.length 且为整数 ? #a[#i] : undefined)`，类型为 `T | undefined`，越界得到 `undefined`（与 JS 相同，如 `a[5] ?? 0`）；其余位置作为 `T` 使用，越界**抛 `RangeError`**（JS 会得到 `undefined` 再参与运算，如 `a[5] + 1` 为 `NaN`）。字符串的 `s[i]` 相同。
+- 越界读：`a[i]` 的类型就是 `T`（同 TS 默认，不开 `noUncheckedIndexedAccess`），越界或非整数下标读到 `undefined`（同 JS）：`number` / `boolean` 元素以 U-NaN / `UNDEFINED_BOOL` 表示它，引用元素为 `UNDEFINED`（js-compat 第 1、2 步，见 11.16；此前 C3 起只在“可能缺失”的位置改写为带检查的读，其余位置抛 `RangeError`）。字符串的 `s[i]`、元组的变量下标读相同；`i32` 等扩展整数类型的数组仍抛 `RangeError`。
 - 写入 `a[a.length] = x` 允许（等价于 push）；更远的写入抛 `RangeError`（无空洞）。
 - 边界检查消除：MIR 层对 `for (let i = 0; i < a.length; i++)` 模式消除检查。
 - **当前实现（M1.2）**：
   - 布局：数组对象 24 字节（对象头的 `aux` 存长度，之后是缓冲区指针、容量、元素大小、是否为引用），元素存放在单独的缓冲区对象中，按类型内联（`u8`/`boolean` 1 字节，`i32`/`f32` 4 字节，`i64`/`number`/引用 8 字节）；扩容时只换缓冲区，数组对象地址不变。引用元素的缓冲区是 scan 对象，未使用的槽位始终为 0。
-  - 下标可以是 `i32` 或整数值的 `number`（非整数抛 `RangeError`）；读越界抛 `RangeError`；写在 `length` 处等于 `push`，更远处抛 `RangeError`。
+  - 下标可以是 `i32` 或整数值的 `number`（非整数抛 `RangeError`）；读越界得到缺失值（扩展整数类型抛 `RangeError`）；写在 `length` 处等于 `push`，更远处抛 `RangeError`。
   - 语言内建只有 `length`、`push(...values)`（返回新长度）与 `pop()`。`pop()` 与 TS 相同返回 `T | undefined`（空数组为 `undefined`，C3 起；之前抛 `RangeError`）：改写为 `(#a = a, #a.length > 0 ? #a.pop() : undefined)`，值类型的元素要装箱；`a.pop()!` 直接弹出、不装箱，空数组抛与 `!` 相同的 `TypeError`。其他方法属于标准库。
   - `==` / `!=` 按引用比较。
   - `for...of` 在类型检查阶段降级为下标循环，循环条件每次重新读取长度。
@@ -1459,7 +1459,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 **语句与表达式（M7.3）**：
 - **`switch`**：检查器展开为一个带标签的块：判别式求值一次存入临时变量，依次与 `case` 值比较（`===`，惰性求值）得到入口下标（没有匹配时为 `default` 的位置或末尾），第 k 个子句在“入口下标 ≤ k”时执行，自然实现贯穿；不带标签的 `break` 跳出 `switch`，`continue` 仍作用于外层循环。
 - **`for...in`**：字典展开为遍历 `Object.keys(d)`；类实例与接口 / 对象类型的值展开为遍历其字段名的常量数组（对象表达式仍求值一次）。`any` 与数组尚未支持。
-- **确定赋值**：没有初始值的局部变量 `let x: T;` 以零值初始化，并在收窄状态中记一个“未赋值”标记；赋值时清除，分支合并时取并集（任一路径未赋值即未赋值），循环后恢复为进入循环时的状态（循环体可能一次也不执行），读取带标记的变量报错。模块级的 `let x: T;` 可能在任何函数中被读取，非空引用类型的此类变量在读取处加空值检查，赋值前读取抛出 `TypeError`（原始类型读到零值，与 JS 的 `undefined` 不同）。
+- **确定赋值**：没有初始值的局部变量 `let x: T;` 以零值初始化，并在收窄状态中记一个“未赋值”标记；赋值时清除，分支合并时取并集（任一路径未赋值即未赋值），循环后恢复为进入循环时的状态（循环体可能一次也不执行），读取带标记的变量报错。模块级的 `let x: T;` 可能在任何函数中被读取，赋值前读到 `undefined`（同 JS，js-compat 第 2 步起）。
 - **`var`**：绑定声明在函数体的最外层作用域（模块级的 `var` 是模块变量），同名的再次 `var` 声明是赋值；不支持在声明前使用（JS 的提升会得到 `undefined`）。
 - **其他**：逗号表达式与 `void` 用 HIR 的 `Seq`；`"k" in obj` 的键是字面量、`obj` 是静态已知的类 / 接口 / 对象类型时编译期求值（仍计算 `obj`）；`delete obj.f` 用于可空字段时赋 `null` 并得到 `true`；`x!: T` 与 `declare x: T` 字段不做初始化检查（读取尚未赋值的引用字段已有运行时检查）。
 
@@ -1749,6 +1749,19 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 2 | 去重与整理：解释器与 JIT 共用接口字段读写（`iface_read` / `iface_write`）、类型测试（`type_test`）与闭包类型判断；原始类型标签只有 `PrimKind::tag` 一套（`Concat` 操作数编码改为标签加 1，去掉 `prim_to_str` 的二次映射与各处魔数）；分派表行宽 `table_stride` 共用，原生代码的扁平接口表只含类的行；JIT 16 字节内联分配合并为 `bump16`；`kind_of` 的装箱原始类型判断改为区间比较；`ErrorKind::SyntaxError`（不再靠改错误名）；codegen 中操作数位宽统一检查（`fit`、`MAX_INTRINSIC_ARGS`）；GC 的 `shade` / `write_barrier` / `Marker::mark` 改为 `unsafe fn`；`env()` 写明引用不得跨辅助函数调用持有，并修正 `call_func` / `throw` / `catch` 中的别名。MIR：前驱、支配树与赋值次数统一到 `cfg.rs`（`preds` / `dominators` / `def_counts`，修正 BCE 对 `then == else_` 重复计前驱），`inline.rs` 用 `Terminator::successors`；直接降为专用指令的原语从 `Intrinsic` 移到 `InstPrim`（`charCodeAt` 与 `reflect` 的 `getField` / `lengthOf` / `callMethod` / `call`），后端不再有不可达分支；按码点取字符的指令改名 `StrCodePointStr`（与按码元的 `charAt` 区分），`has_side_effects` 改名 `may_assign_local`。检查器：推测检查统一为 `speculate`（只隔离诊断，`probe` 照旧整体撤销），合成函数统一为 `push_synth_func` / `return_call`，修改数组的方法名单只留一份 | 已完成 |
 | 3 | 清除按名字的特殊处理（见 11.12 各行的“11.15 第 3 批”）：合成代码经 `#prelude.` 引用前导库声明；`Array` / `Record` 看用户遮蔽；`void` 类型参数通用规则；`then` 用 `Awaited`；`Symbol` / `BigInt` 静态成员改为合并的命名空间；运行时改读类布局中的 `ClassKind`。剩余：`new Set/Map(iterable)`（需 `Iterable<T>` 值类型）、`push` / `pop` 移入前导库、`new Array(n)`、工具类型移入前导库、语法层的名字判断、`Buffer` 的 inspect | 部分完成 |
 | 4 | CLI 单遍解析（文件之后的参数归脚本，`--` 结束选项，未知选项报错，GC 开关进设置）；`process.exit` 经不可捕获的 `ErrorKind::Exit(code)`（扩展 ABI `error_kind::EXIT`），正常结束时以 `process.exitCode` 退出；`console.log` 忽略写错误（管道关闭不再 abort）；lang 测试按用例收集结果（模式不一致、编译失败、缺期望文件都算失败且不 bless）、并行、`TSL_TEST_FILTER`、行级差异；公开 API：`Vm::check` / `Vm::render` / `Vm::prelude_sources` 取代 `sources_mut` / `host_sigs`，`CompiledModule::exports` 返回 `ExportSig`，编译产物以 `Arc` 共享（`load_compiled` / `load_shared` 不再深拷贝），`LoadTimings::decode`，`add_source` 与 `register_ts_module` 同样检查；重复代码（oxc 诊断转换、知名符号映射、`Module::empty`）与死代码、过时注释。非热路径的超长函数按阶段 / 语法类别拆分（检查器 `check_stmt` / `check_expr_inner` / `method_call_on` / `resolve_class_inner`，lowerer 的 `expr` / `class_named` / `stmt_into` / `type_expr`，MIR 的 `sra_round` / `narrow_one_loop` / `expr_inner` / `version_counted_loops` / `localize_func`，codegen 的 `gen_function`）。剩余：热路径的解释器 `run` 与 JIT `translate_inst` 暂不拆；清单外仍超 200 行的有 `pre_scan_accessors`、`check_switch`、`binary`、`coerce`、`assign`、`top_level_inner` | 已完成 |
+
+### 11.16 结果对齐 tsc + JS（js-compat，分支 `nsh-support`）
+
+计划见 js-compat.md：类型规则照 tsc 6.0.3 `--strict`，运行结果照 node；每种槽都能容纳泄漏进来的 `undefined` / `null`，不为“类型如实”加检查。
+
+| 步 | 内容 | 状态 |
+|----|------|------|
+| 1+2 | 表示层与去掉“类型如实”的检查 | 已完成。**表示**：引用槽 `UNDEFINED` = 0、`NULL` = 8；`number` 槽 U-NaN（`0x7FF0_0000_0000_0001`）/ N-NaN（`…0002`）；`boolean` 槽三态，0 / 1 / `UNDEFINED_BOOL` = 2 / `NULL_BOOL` = 4，真值取最低位（JIT 对不能证明只取 0 / 1 的布尔值在分支与 `!` 处掩码，`mir::plain_bools`）。`Ty::holds_missing` / `PrimKind::holds_missing` 描述哪些表示能容纳缺失值；`i32` 等扩展整数类型不能，仍保留原来的检查。`UnboxPrim` 把 `undefined` / `null` 变为目标种类的缺失值，`BoxPrim` 反之；`TypeTest` / `TypeOf` 接受原始类型的源（解释器与 JIT 按源变量的 MTy 分派，JIT 内联，`typeof` 经 `TypeOfPrim`）；f64 相等比较中 U-NaN === U-NaN（`num::f64_eq`，JIT 只在无序时走冷路径）；转字符串、`console.log`、`JSON.stringify` 显示 `undefined` / `null`。逃逸分析与局部化（`escape.rs` / `localize.rs`）把装箱后的类型测试改写为对标量的测试。检查器中 `== null`、`??`、`?.`、`typeof` 对能容纳缺失值的非可空类型也在运行时判断；动态值的 `typeof x === "number" / "string" / "boolean" / "undefined"` 直接降为类型测试（新增 `TypeTest::Number`，任意数值种类），不再生成字符串。**去掉的检查**：数组 / 字符串 / 元组的越界与非整数下标读（得到缺失值）；构造期间读未赋值字段（类布局给出初值 `ClassLayout::initial_words`：数值为 U-NaN，布尔为 2；删除 `FGetRefNull` 与字段未初始化检查）；`x!` 只改类型；字段 / 全局变量收窄后的保底检查；覆盖全部成员的 `switch` 末尾（HIR `Stmt::Exhausted`，不生成代码）；函数末尾落空返回缺失值；字典读 `d[k]` 的类型为 `T`（同 tsc；值为扩展整数类型时仍为 `T \| undefined`），数组值的 `ArrayTag` 对缺失值不做事；空数组 `pop` / `shift` 得到缺失值；生成器恢复时省略 `next()` 实参得到 `undefined`，结束后的结果为 `{ value: undefined, done: true }`，`return(v)` 对已结束的生成器返回 `v`；没有初值的 `let x: T;` 为 `undefined`。**错误消息**：读写与调用缺失值的消息同 V8（`Cannot read properties of undefined (reading 'x')`、`fs[0] is not a function`，HIR `Access::Call` / MIR `NullOp::Call`）。删除 `Helper::Fail`。**性能**：判空检查由降级统一插入、`nullcheck` 去掉多余的（分支上排除了 `undefined` / `null` 的类型测试使被测变量非空；模块初始化中整个程序只赋值一次的全局变量在赋了非空值之后非空）；方法的 `this` 视为非空（`Function.non_null`）；LICM 可把可能为空的对象的字段读提出循环，经 `ConvOp::NullSafeAddr`（缺失值换成运行时的全零静态对象 `NULL_SAFE_OBJECT`，偏移在 `NULL_SAFE_BYTES` 以内）读出，原位置的检查保留；字节码把紧跟其后、使用同一对象的数组 / 字段指令与检查融合（`Op::checks_null`，指令自己判空，出错时按 `Function.null_sites` 生成原来的消息），解释器少一次分派；引用的 `undefined` / `null` 测试有专用字节码 `Op::NullTest`；JIT 带检查的数组读沿用外提的缓冲区指针。不对齐：`number` 槽里泄漏的 `null`（N-NaN）参与算术与比较按 `NaN` 计算（JS 按 0），在每次浮点运算上判断会使 nbody / mandelbrot 慢 70%~160%，记入 ts-differences。顺带修正：不接收 `ctx` 的辅助函数（`StrToF64` 等，`Helper::takes_ctx`）不再经退出桩（桩把帧指针写到第一个参数处，混合模式下破坏堆）。测试：兼容测试 `missing_values`、`unsound_paths`、`typeof_dynamic`、`generator_completion`。剩余：类型化数组的越界读（需第 3 步的 `as`）；函数在模块顶层声明执行之前读取 `let` / `const` 的 TDZ；写在 `length` 之后的空洞 |
+| 3 | 类型规则对齐 tsc | 未开始 |
+| 4 | 对象模型 | 未开始 |
+| 5 | 动态层 | 未开始 |
+| 6 | 标准库对齐 | 未开始 |
+| 7 | 差分测试 | 未开始 |
 
 ## 12. 主要风险与对策
 
