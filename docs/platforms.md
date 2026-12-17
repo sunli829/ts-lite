@@ -343,6 +343,55 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 
 尚未覆盖：运行时语义差异（数组越界抛 `RangeError`、对象字面量属性顺序等）类型检查发现不了，在 nsh 的测试套件中暴露。
 
+### 8.2 静态接入方案
+
+**总原则**：泛型与结构化的部分写在 TS 中、由 ts-lite 单态化；Rust 宿主只处理具体类型（数值、字符串、句柄）。不靠 `unknown` 装箱与运行时按名查找。
+
+#### 8.2.1 JSX 归 nsh，ts-lite 提供通用的源变换钩子
+
+nsh 的 JSX 语义属于框架（`crates/nsh-bundler/src/jsx.rs`，Solid 风格）：
+
+- 组件以 props 对象调用（不追踪），静态 props 是值，动态的是 getter（`get title() { return … }`），`children` 也是 getter；展开经 `merge` 保留 getter。
+- 宿主元素（`View`、`Text` 等）就地编成渲染器调用：静态值 `prop(el, "name", v)`，动态值 `bindProp(el, "name", () => …)`、`insert`；静态子树打包成模板（`template` / `clone`）。
+- `<If>` / `<Each>` 是控制流。
+
+ts-lite 不内置任何 JSX 语义，只提供**通用的源变换钩子**：语法层在 oxc AST 上、降为 ts-lite AST 之前调用嵌入方注册的变换（Rust trait）。nsh 的 JSX 编译器作为钩子运行，输出**带类型的 TS**（现在输出 JS）。它本来就在 oxc AST 上工作（生成带空位的代码再把应用自己的表达式移进去），表达式保留原来的 span，所以 ts-lite 的诊断仍指向原 TSX 位置。前提：两边的 oxc 版本对齐（nsh 现为 0.153，ts-lite 为 0.162）。
+
+#### 8.2.2 宿主元素的属性按属性定型
+
+`prop(el, "testID", v)` 以字符串属性名加任意值调用，只能装箱。改为 nsh 的声明生成器从 Rust 的属性注册表为每个属性生成带类型的设置函数（或按元素生成带类型字段的宿主类），JSX 编译器直接调用；宿主收到的是具体类型的值。
+
+#### 8.2.3 响应式 API 写在 TS 中
+
+`signal<T>`、`computed<T>`、`Resource<T>`、`Context<T>` 是泛型，值的类型随应用而定。宿主若持有 `T` 的值就只能装箱。改为：值与泛型逻辑在 nsh 的 TS 包中（如 `class` 持有 `T` 类型的字段，单态化），Rust 的响应式核心只处理依赖图（节点句柄的追踪与通知）。
+
+#### 8.2.4 可调用且带成员的值
+
+`Signal<T>` 是 `{ (): T; set(v: T): void; update(f): void }`。
+
+- **只有调用签名的接口**与对应的函数类型等价（同 TS），表示即闭包。
+- **调用签名 + 成员**：支持 TS 的函数扩展属性写法（TS 3.1 起：`const s = () => v; s.set = (x: T) => { … };`，在同一作用域内对函数赋属性，TS 推断出带调用签名与成员的类型）。编译期知道完整形状，表示为带额外字段的闭包对象，其接口表含调用槽；调用 `s()` 与读 `s.set` 都是静态分派。不需要 `Object.assign`。
+
+#### 8.2.5 保留 getter 的展开与 `split`
+
+JS 的 `{ ...a }` 会立即求值 getter，响应式的展开需要**转发**：新对象的每个字段都是读源对象同名字段的 getter。ts-lite 已有值层面的映射表达式 `{ [K in keyof x]: x[K] }`（TS 没有的扩展，4.4），增加其 getter 形式：
+
+```ts
+const forwarded = { get [K in keyof x]() { return x[K]; } };
+```
+
+按 `x` 的静态类型逐字段展开为 getter，零动态。nsh 的 JSX 编译器（多个展开时依次展开，后者覆盖前者）与 `split` 的 TS 实现使用它。
+
+#### 8.2.6 ts-lite 侧的规则对齐（均同 TS）
+
+- 只有 getter 的对象字面量可赋给字段可写的接口（组件 props 的 getter；写入时抛 `TypeError`，同 JS 严格模式）。
+- 有返回值的函数可赋给返回 `void` 的函数类型（编译器生成丢弃返回值的适配）。
+- 必填属性的对象可赋给可选属性的接口（编译器生成适配或按接口表读取）。
+- 可选回调 `(() => void) | undefined` 的上下文定型、属性上的 `as const`。
+- 递归类型别名（递归只经过引用类型：数组、函数、类、接口）。
+- `keyof` 为字面量联合；单态化后 `T[K]` 中的 `K` 是具体字面量，即静态字段访问。
+- 泛型 `Pick` / `Omit`（键为 `K[number]`）、映射类型的键重映射与模板字面量类型。
+
 ---
 
 ## 9. 实施阶段
