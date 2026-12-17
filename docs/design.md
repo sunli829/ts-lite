@@ -146,7 +146,7 @@ ts-lite 是 TypeScript 的子集。对于会让布局在编译期无法确定的
 
 | 特性 | 不支持的原因 | 替代写法 |
 |------|--------------|----------|
-| `eval`、`new Function` | 需要运行时内嵌编译器；直接 `eval` 还会让所在函数的局部变量全部搬到堆上 | 写成普通函数；需要运行时加载脚本时，由 Rust 宿主调用 `vm.load_file` 加载新模块 |
+| `eval`、`new Function` | 需要运行时内嵌编译器；直接 `eval` 还会让所在函数的局部变量全部搬到堆上 | 写成普通函数；需要运行时加载脚本时，由 Rust 宿主用新的 VM 加载新模块（`vm.load(name, source)`） |
 | 非字面量路径的动态 `import()` | 需要运行时编译 | 用字面量路径，或由宿主加载 |
 | 运行时修改原型（`C.prototype.m = …`、`Object.setPrototypeOf`、`__proto__`） | 代价扩散：整个类及其子类的方法调用都要变成动态分派 | 继承、组合，或把可替换的行为声明为函数类型的字段 |
 | 给类实例或静态类型对象添加未声明的属性 | 代价扩散：所有对象都得能挂额外属性表 | 声明可选字段，或使用 `Map`；经由 `any` 尝试时运行时抛 `TypeError` |
@@ -923,7 +923,7 @@ pub enum ExecMode {
 use ts_lite::{Vm, VmConfig, TypedFunc};
 
 fn main() -> ts_lite::Result<()> {
-    let mut vm = Vm::new(VmConfig::default());
+    let mut vm = Vm::with_config(VmConfig::default());
 
     // 静态链接的宿主模块（见 6.2）
     vm.register_module(host::math_ext())?;
@@ -931,11 +931,12 @@ fn main() -> ts_lite::Result<()> {
     // 动态链接的原生模块（见 6.8）
     vm.load_native("plugins/libimage_ext.so")?;
 
-    // 编译并加载
-    let module = vm.load_file("scripts/main.ts")?;
+    // 编译并加载（运行顶层代码）
+    let source = std::fs::read_to_string("scripts/main.ts")?;
+    vm.load("main.ts", &source)?;
 
-    // 强类型获取 TS 导出函数：签名在加载时与 TS 声明对照校验
-    let add: TypedFunc<(i32, i32), i32> = module.get_func(&vm, "add")?;
+    // 强类型获取 TS 导出函数：签名在获取时与 TS 声明对照校验
+    let add: TypedFunc<(i32, i32), i32> = vm.get_func("add")?;
     let r = add.call(&mut vm, (1, 2))?;
     assert_eq!(r, 3);
     Ok(())
@@ -1745,7 +1746,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 1 | 正确性：局部类只捕获外层函数作用域中的名字（语法层预扫描，捕获的名字在检查器中遮蔽模块名）；MIR 指令统一的副作用分类 `Inst::effects()`（调用、可能失败、分配、写字段），LICM、内联与 JIT 共用，LICM 不再把可能失败的 `FieldGet` 提出可能不执行的循环；内联接受 `Concat`，收窄为 `never` 的值传给 `never` 参数 / 局部变量时为 i32 占位（修复死代码中 JIT 的类型不符）；数组长度上限 2^30（`MAX_ARRAY_LENGTH`，BCE 依赖它），带回调的数组方法只访问开始时长度以内且仍存在的下标，相对下标先截断小数；`TypedFunc` 绑定所属 VM 与模块（不符时报错而非未定义行为）；`.tslc` 头部带 HIR / MIR / 字节码定义的模式指纹（`SCHEMA_HASH`），文档注明只加载可信输入 | 已完成 |
 | 2 | 去重与整理：解释器与 JIT 共用接口字段读写（`iface_read` / `iface_write`）、类型测试（`type_test`）与闭包类型判断；原始类型标签只有 `PrimKind::tag` 一套（`Concat` 操作数编码改为标签加 1，去掉 `prim_to_str` 的二次映射与各处魔数）；分派表行宽 `table_stride` 共用，原生代码的扁平接口表只含类的行；JIT 16 字节内联分配合并为 `bump16`；`kind_of` 的装箱原始类型判断改为区间比较；`ErrorKind::SyntaxError`（不再靠改错误名）；codegen 中操作数位宽统一检查（`fit`、`MAX_INTRINSIC_ARGS`）；GC 的 `shade` / `write_barrier` / `Marker::mark` 改为 `unsafe fn`；`env()` 写明引用不得跨辅助函数调用持有，并修正 `call_func` / `throw` / `catch` 中的别名。MIR：前驱、支配树与赋值次数统一到 `cfg.rs`（`preds` / `dominators` / `def_counts`，修正 BCE 对 `then == else_` 重复计前驱），`inline.rs` 用 `Terminator::successors`；直接降为专用指令的原语从 `Intrinsic` 移到 `InstPrim`（`charCodeAt` 与 `reflect` 的 `getField` / `lengthOf` / `callMethod` / `call`），后端不再有不可达分支；按码点取字符的指令改名 `StrCodePointStr`（与按码元的 `charAt` 区分），`has_side_effects` 改名 `may_assign_local`。检查器：推测检查统一为 `speculate`（只隔离诊断，`probe` 照旧整体撤销），合成函数统一为 `push_synth_func` / `return_call`，修改数组的方法名单只留一份 | 已完成 |
 | 3 | 清除按名字的特殊处理（见 11.12 各行的“11.15 第 3 批”）：合成代码经 `#prelude.` 引用前导库声明；`Array` / `Record` 看用户遮蔽；`void` 类型参数通用规则；`then` 用 `Awaited`；`Symbol` / `BigInt` 静态成员改为合并的命名空间；运行时改读类布局中的 `ClassKind`。剩余：`new Set/Map(iterable)`（需 `Iterable<T>` 值类型）、`push` / `pop` 移入前导库、`new Array(n)`、工具类型移入前导库、语法层的名字判断、`Buffer` 的 inspect | 部分完成 |
-| 4 | CLI 参数解析、`process.exit`、测试框架、公开 API 泄漏、长函数拆分、死代码与过时注释 | 计划中 |
+| 4 | CLI 单遍解析（文件之后的参数归脚本，`--` 结束选项，未知选项报错，GC 开关进设置）；`process.exit` 经不可捕获的 `ErrorKind::Exit(code)`（扩展 ABI `error_kind::EXIT`），正常结束时以 `process.exitCode` 退出；`console.log` 忽略写错误（管道关闭不再 abort）；lang 测试按用例收集结果（模式不一致、编译失败、缺期望文件都算失败且不 bless）、并行、`TSL_TEST_FILTER`、行级差异；公开 API：`Vm::check` / `Vm::render` / `Vm::prelude_sources` 取代 `sources_mut` / `host_sigs`，`CompiledModule::exports` 返回 `ExportSig`，编译产物以 `Arc` 共享（`load_compiled` / `load_shared` 不再深拷贝），`LoadTimings::decode`，`add_source` 与 `register_ts_module` 同样检查；重复代码（oxc 诊断转换、知名符号映射、`Module::empty`）与死代码、过时注释。剩余：超长函数拆分（`check_stmt`、`run`、`translate_inst`、`gen_function`、`sra_round`、lowerer 的 `expr` 等） | 部分完成 |
 
 ## 12. 主要风险与对策
 
