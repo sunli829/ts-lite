@@ -331,15 +331,18 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 
 已可用：重载、泛型默认值、`satisfies`、顶层 `as const`、`keyof typeof`、可辨识联合、多继承接口、行内对象字面量的 props（含 `...rest` 展开）、字符串字面量联合。
 
+**原则**：nsh **使用方**写的 TS / TSX 尽量不改（以 nsh 的 `examples/` 与 `website/demos` 为代表）；nsh **内部**（声明生成器、JSX 编译器、运行时与绑定、`crates/` 下的测试）可以改。
+
 **与 ts-lite 规则冲突的写法及决定**：
 
-| 写法 | 决定 |
-|------|------|
-| 交叉类型 `A & B`（声明中组合 props、`MotionFrame`、i18n 的 `string & {}`；应用中 `e as Error & { code?: string }` 约 17 处） | **改 nsh**：声明生成器改用 `interface extends` 或合并后的对象类型；带错误码的错误用有 `code` 字段的错误类 |
-| 联合中含 `void`（`effect(fn: () => void \| (() => void))`） | **改 nsh 的声明**：写成两个重载 |
-| 返回值的函数赋给 `() => void`；必填属性的对象变量传给可选属性的接口 | **ts-lite 对齐 TS**：编译器生成适配（丢弃返回值、必填字段转可选），同现有少参数回调的适配闭包 |
-| 向下转型 `as`（应用中约 100 处：`as DocNode`、`as Extract<…>`、`e.target as HTMLElement`） | **改 nsh 代码**为 `instanceof` / 判别字段收窄 |
-| `any`（声明中少量：富文本编辑器扩展的 `options: any`、`globals` 中的流 API） | 改 nsh 的声明为具体类型或 `unknown` |
+| 写法 | 位置 | 决定 |
+|------|------|------|
+| 交叉类型 `A & B`（组合 props、`MotionFrame`、i18n 的 `string & {}`） | nsh 声明 | **改 nsh 的声明生成器**：改用 `interface extends` 或合并后的对象类型 |
+| `(e as Error & { code?: string }).code` | 使用方 4 处、nsh 内部测试 5 处 | **ts-lite 支持检查型 `as` 到交叉类型**：只在 `as` 中允许 `T & { 额外的可选属性 }`；值的实际类有该字段就读它，否则为 `undefined` |
+| 联合中含 `void`（`effect(fn: () => void \| (() => void))`） | nsh 声明 | **改 nsh 的声明**：写成两个重载，使用方写法不变 |
+| 返回值的函数赋给 `() => void`；必填属性的对象变量传给可选属性的接口 | 使用方 | **ts-lite 对齐 TS**：编译器生成适配（丢弃返回值、必填字段转可选），同现有少参数回调的适配闭包 |
+| 向下转型 `as`（`as DocNode`、`as Extract<…>`、`e.target as HTMLElement`） | 使用方约 110 处（`examples` 76、`website` 37） | **ts-lite 恢复检查型 `as`**：向下转型生成一次运行时类型测试，失败抛 `TypeError`（同 `design.md` 11.14 之前的 `CheckedCast`）；向上转型仍零成本。调整 11.14 中"`as` 只允许零成本转换"的规则 |
+| `any`（富文本编辑器扩展的 `options: any`、`globals` 中的流 API） | nsh 声明 | 改 nsh 的声明为具体类型或 `unknown` |
 
 尚未覆盖：运行时语义差异（数组越界抛 `RangeError`、对象字面量属性顺序等）类型检查发现不了，在 nsh 的测试套件中暴露。
 
