@@ -1101,7 +1101,7 @@ HostModule::new("host:bank").class(
 
 ### 6.8 静态链接与动态链接
 
-> **计划变更**：多平台方案（`platforms.md` 2.6）改为 AOT 与静态链接，动态链接方式（`Vm::load_native`、`native-dylib`、`tsl --ext`）将被移除，本节的动态链接部分届时作废。
+> **计划变更**：多平台方案（`platforms.md` 3.5）改为一律静态链接（预编译运行器，或带用户 Rust 包时重编运行器），动态链接方式（`Vm::load_native`、`native-dylib`、`tsl --ext`）将被移除，本节的动态链接部分届时作废。
 
 Rust 代码可以用两种方式提供给 TS 使用。两者共用同一套宏和同一种模块描述符格式。只使用 6.3 中可映射类型的模块，**同一份 Rust 源码不用修改就能以任一方式构建**（由 crate 的 feature 选择依赖 `ts-lite` 还是 `tsl-native`）。
 
