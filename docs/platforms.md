@@ -312,6 +312,37 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 | 打包 | nsh 的 `bundle.nshc` 换成 `.tslc`，运行器换成内嵌 ts-lite 的版本；打包、签名、在线更新流程不变 |
 | 性能 | 各平台对照 QuickJS 的基准（启动、渲染、列表滚动、iOS 解释执行） |
 
+### 8.1 类型规则对照结果
+
+用 `tsl check` 对 nsh 生成的声明（约 1.8 万行）中的关键写法逐个探测，并统计应用代码（959 个 TS / TSX 文件）的写法。JSX 尚不支持，TSX 本身未能检查。
+
+**ts-lite 缺少、需要补上的 TS 特性**（与设计不冲突，按官方 TS 行为实现）：
+
+| 特性 | nsh 中的用处 | 程度 |
+|------|-------------|------|
+| 接口的调用签名（`interface Accessor<T> { (): T }`，可调用且带方法的对象） | `Accessor`、`Signal`、`Context`、`Resource`——响应式核心 | 阻塞 |
+| 递归类型别名 | `JSX.Element`（含 `() => Element` 与数组）、`StyleProp<T>` | 阻塞 |
+| JSX / TSX | 全部 TSX；`IntrinsicElements` 为空，元素都是组件函数，JSX 即"函数调用 + props 对象字面量" | 阻塞 |
+| `keyof` 为字面量联合、以泛型 `K` 做索引访问 | `token<K extends keyof Tokens>(name: K): Tokens[K]` | 高 |
+| 以 `K[number]` 为键的泛型 `Pick` / `Omit`；`as const` 元组满足 `readonly (keyof T)[]` 约束 | `split(props, keys)` | 高 |
+| 有返回值的箭头函数作为可选回调 `(() => void) \| undefined` 的上下文定型 | JSX 事件处理器（`onPress={() => xs.push(1)}`） | 高 |
+| 对象属性上的 `as const`（现被拓宽为 `string`） | `{ variant: "primary" as const }` | 中 |
+| 映射类型的键重映射与模板字面量类型（`as \`on${Capitalize<K>}\``） | `NativeEventHandlers<E>` | 中 |
+
+已可用：重载、泛型默认值、`satisfies`、顶层 `as const`、`keyof typeof`、可辨识联合、多继承接口、行内对象字面量的 props（含 `...rest` 展开）、字符串字面量联合。
+
+**与 ts-lite 规则冲突的写法及决定**：
+
+| 写法 | 决定 |
+|------|------|
+| 交叉类型 `A & B`（声明中组合 props、`MotionFrame`、i18n 的 `string & {}`；应用中 `e as Error & { code?: string }` 约 17 处） | **改 nsh**：声明生成器改用 `interface extends` 或合并后的对象类型；带错误码的错误用有 `code` 字段的错误类 |
+| 联合中含 `void`（`effect(fn: () => void \| (() => void))`） | **改 nsh 的声明**：写成两个重载 |
+| 返回值的函数赋给 `() => void`；必填属性的对象变量传给可选属性的接口 | **ts-lite 对齐 TS**：编译器生成适配（丢弃返回值、必填字段转可选），同现有少参数回调的适配闭包 |
+| 向下转型 `as`（应用中约 100 处：`as DocNode`、`as Extract<…>`、`e.target as HTMLElement`） | **改 nsh 代码**为 `instanceof` / 判别字段收窄 |
+| `any`（声明中少量：富文本编辑器扩展的 `options: any`、`globals` 中的流 API） | 改 nsh 的声明为具体类型或 `unknown` |
+
+尚未覆盖：运行时语义差异（数组越界抛 `RangeError`、对象字面量属性顺序等）类型检查发现不了，在 nsh 的测试套件中暴露。
+
 ---
 
 ## 9. 实施阶段
@@ -320,7 +351,7 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 |------|------|------|
 | 1 | 依赖机制：模块解析顺序与官方模块清单（保留名）、`tslite.json` 的 TS 包与 Rust 包、包级 `targets` 与 `@platform`、`TSL2030`、自动核对；`tsl-std-*` 与 `std_core` 的模块改为官方包；移除动态库扩展；带用户 Rust 包时重编运行器与共享缓存 | 现有测试全过（官方包按导入解析）；用户 TS 包与 Rust 包的用例；保留名冲突与平台检查的 check 用例 |
 | 2 | 运行器：发布运行器（只加载 `.tslc`、不含编译器）与开发运行器；`tsl build` 的独立程序；`.tslc` 版本校验 | 各桌面平台独立程序运行 lang 用例；发布运行器体积报告 |
-| 3 | JSX / TSX | JSX 的 check 与 run 用例 |
+| 3 | JSX / TSX 与 8.1 中 ts-lite 缺少的 TS 特性（调用签名、递归类型别名、`keyof` 字面量联合与泛型索引访问、泛型 `Pick` / `Omit`、可选回调的上下文定型、属性上的 `as const`、键重映射）；函数与结构兼容对齐 TS | 各特性的 check 与 run 用例；nsh 声明在 ts-lite 下通过检查（nsh 侧按 8.1 改完之后） |
 | 4 | nsh 接入（第 8 节）：宿主绑定、打包替换、nsh examples 通过、iOS 解释执行基准 | nsh 的测试与 examples 在各平台通过；基准不低于 QuickJS |
 | 5 | Web：`tsl-js` 后端、Web 运行时、wasm 胶水、两平台共有的原语（`fetch` 传输、定时器、随机数、`performance`、`console`）；nsh Web 目标改用它 | lang 测试 `js` 模式全过；crypto 包在 `js` 模式下的测试全过；nsh Web 示例运行 |
 | 6 | Web 专有包（DOM 等）与无头浏览器测试；编译期平台常量 | — |
@@ -334,4 +365,4 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 - **独立程序中 `.tslc` 的位置**：资源目录还是附加在可执行文件末尾（5.4）。
 - **调试信息**：原生运行器的崩溃符号化；Web 的 source map 范围。
 - **JSX 的类型规则**：内建元素、组件属性与 `children` 的定型方式，需结合 nsh 的类型声明确定（阶段 3）。
-- **nsh API 与 ts-lite 规则的冲突**：对照结果出来后逐项决定改 ts-lite 还是改 nsh（阶段 4）。
+- **接口调用签名的运行时表示**：可调用且带方法的值（`Signal`）由宿主创建时如何表示（闭包加方法表，或带调用方法的宿主类）。
