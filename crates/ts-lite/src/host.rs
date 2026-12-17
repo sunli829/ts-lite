@@ -227,6 +227,12 @@ impl HostError {
     pub fn range_error(message: impl Into<String>) -> Self {
         Self(RuntimeError::range(message))
     }
+
+    /// Ends the program with exit code `code` (`process.exit`; cannot be
+    /// caught by TypeScript code).
+    pub fn exit(code: i32) -> Self {
+        Self(RuntimeError::exit(code))
+    }
 }
 
 /// Any error converts to an `Error` with its message; a [`RuntimeError`]

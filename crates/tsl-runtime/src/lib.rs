@@ -83,6 +83,9 @@ pub enum ErrorKind {
     /// Execution was stopped (interrupt, fuel or heap limit, design doc
     /// 6.7). TypeScript code cannot catch it.
     Interrupted,
+    /// The program asked to end with this exit code (`process.exit`).
+    /// TypeScript code cannot catch it.
+    Exit(i32),
 }
 
 impl fmt::Display for ErrorKind {
@@ -95,6 +98,7 @@ impl fmt::Display for ErrorKind {
             ErrorKind::InternalError => "InternalError",
             ErrorKind::Error => "Error",
             ErrorKind::Interrupted => "Interrupted",
+            ErrorKind::Exit(_) => "Exit",
         })
     }
 }
@@ -157,6 +161,18 @@ impl RuntimeError {
 
     pub fn is_interrupt(&self) -> bool {
         self.kind == ErrorKind::Interrupted
+    }
+
+    /// Ends the program with exit code `code` (cannot be caught by
+    /// TypeScript code).
+    pub fn exit(code: i32) -> Self {
+        Self::new(ErrorKind::Exit(code), format!("process.exit({code})"))
+    }
+
+    /// Whether TypeScript `catch` / `finally` blocks let it pass: an
+    /// interrupt or an exit.
+    pub fn is_uncatchable(&self) -> bool {
+        matches!(self.kind, ErrorKind::Interrupted | ErrorKind::Exit(_))
     }
 }
 

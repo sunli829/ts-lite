@@ -149,6 +149,7 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
+| `tsl run` 的命令行 | `node [options] script [args]`：脚本之后的参数都属于脚本 | 相同：选项写在文件之前（`--` 结束选项），文件之后的参数原样进入 `process.argv`；未知选项报错。`process.exit(code)` 与 Node 一样不可捕获（`catch` / `finally` 都不执行）；程序正常结束时以 `process.exitCode` 退出（POSIX 下退出码按 8 位截断） |
 | 事件循环 | 宿主（浏览器 / Node）自动运行微任务、定时器与 I/O 回调 | `Vm::load` 结束时运行一次微任务；之后由宿主调用 `Vm::run_microtasks`，或用 `Vm::block_on_idle`（自建 tokio 运行时）/ 在 tokio 运行时中 `await vm.run_until_idle()` 驱动异步宿主函数与定时器（`tsl run` 会这样做）；不驱动时定时器不会触发 |
 | `setTimeout` / `setInterval`（C6a 起） | 额外参数传给回调，返回值在 Node 中是 `Timeout` 对象 | 不支持额外参数；返回 `number`；小于 1 ms 的延迟按 1 ms（同 Node）；同时到期的定时器按到期时间、再按创建顺序执行，每个回调之后运行其微任务 |
 | 拒绝异步宿主函数 | — | TS 收到 `Error`，`message` 为宿主错误的消息 |

@@ -207,7 +207,14 @@ pub(crate) fn run_doc(args: &[String]) -> ExitCode {
     // 2. Standard library & loaded extensions' TS modules (never Rust host
     //    modules)
     if include_std || !exts.is_empty() || !ext_dirs.is_empty() {
-        let vm = match new_vm(false, include_std, &exts, &ext_dirs, Vec::new()) {
+        let vm = match new_vm(
+            false,
+            include_std,
+            Default::default(),
+            &exts,
+            &ext_dirs,
+            Vec::new(),
+        ) {
             Ok(vm) => vm,
             Err(e) => {
                 eprintln!("error: {e}");

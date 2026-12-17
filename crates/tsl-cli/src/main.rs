@@ -3,7 +3,7 @@
 mod config;
 mod doc;
 
-use std::process::ExitCode;
+use std::{io::Write, process::ExitCode};
 
 use ts_lite::{generate_rust_bindings, CompiledModule, Error, Type, Vm};
 
@@ -13,7 +13,10 @@ usage: tsl run [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]..
        tsl check [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--perf-report] [--perf-verbose] [file.ts]
        tsl bindgen [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--name <StructName>] [-o <out.rs>] [file.ts]
        tsl dts [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]...
-       tsl doc [--no-std] [--no-prelude] [--exclude <pattern>]... [--title <title>] [--theme <theme>] [--custom-css <file>] [-o <dir>] [file.ts|dir]...";
+       tsl doc [--no-std] [--no-prelude] [--exclude <pattern>]... [--title <title>] [--theme <theme>] [--custom-css <file>] [-o <dir>] [file.ts|dir]...
+
+Options go before the file (`--` ends them); the arguments after the file
+are the script's (`process.argv`).";
 
 /// Stack size of the thread that runs programs: natively compiled code
 /// recurses on the machine stack (reserved address space; memory is only
@@ -30,246 +33,240 @@ fn main() -> ExitCode {
         .unwrap_or(ExitCode::FAILURE)
 }
 
+/// The parsed command line: options up to the file, then the file and the
+/// script's own arguments (never read as options).
+#[derive(Default)]
+struct Cli {
+    cmd: String,
+    config: Option<String>,
+    no_jit: bool,
+    no_std: bool,
+    jit_report: bool,
+    time: bool,
+    gc_stw: bool,
+    gc_verify: bool,
+    heap_dump: bool,
+    perf: Perf,
+    decls: Vec<String>,
+    exts: Vec<String>,
+    ext_dirs: Vec<String>,
+    name: Option<String>,
+    out: Option<String>,
+    file: Option<String>,
+    script_args: Vec<String>,
+}
+
+impl Cli {
+    /// Parses `args` (without the program name) in one pass: the first
+    /// positional argument is the command, the second the file; everything
+    /// after the file belongs to the script. `--` ends the options.
+    fn parse(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
+        let mut cli = Cli::default();
+        let mut args = args.into_iter();
+        let mut options = true;
+        while let Some(arg) = args.next() {
+            if cli.file.is_some() {
+                cli.script_args.push(arg);
+                continue;
+            }
+            if options && arg.starts_with('-') && arg != "-" {
+                let mut value = |name: &str| {
+                    args.next()
+                        .ok_or_else(|| format!("option `{name}` needs a value"))
+                };
+                match arg.as_str() {
+                    "--" => options = false,
+                    "--config" => cli.config = Some(value(&arg)?),
+                    "--no-jit" => cli.no_jit = true,
+                    "--no-std" => cli.no_std = true,
+                    "--jit-report" => cli.jit_report = true,
+                    "--time" => cli.time = true,
+                    "--gc-stw" => cli.gc_stw = true,
+                    "--gc-verify" => cli.gc_verify = true,
+                    "--heap-dump" => cli.heap_dump = true,
+                    "--perf-report" => cli.perf.report = true,
+                    "--perf-verbose" => cli.perf.verbose = true,
+                    "--decl" => cli.decls.push(value(&arg)?),
+                    "--ext" => cli.exts.push(value(&arg)?),
+                    "--ext-dir" => cli.ext_dirs.push(value(&arg)?),
+                    "--name" => cli.name = Some(value(&arg)?),
+                    "-o" | "--out" => cli.out = Some(value(&arg)?),
+                    _ => return Err(format!("unknown option `{arg}`")),
+                }
+            } else if cli.cmd.is_empty() {
+                cli.cmd = arg;
+            } else {
+                cli.file = Some(arg);
+            }
+        }
+        Ok(cli)
+    }
+}
+
+/// The settings of a command: the command line over the project file.
+struct Settings {
+    jit: bool,
+    enable_std: bool,
+    gc: ts_lite::GcConfig,
+    decls: Vec<String>,
+    exts: Vec<String>,
+    ext_dirs: Vec<String>,
+}
+
+impl Settings {
+    fn new(cli: &Cli, project: Option<&(std::path::PathBuf, config::ProjectConfig)>) -> Settings {
+        let cfg = project.map(|(_, c)| c);
+        let flag = |cli: bool, cfg_flag: fn(&config::ProjectConfig) -> Option<bool>| {
+            cli || cfg.and_then(cfg_flag).unwrap_or(false)
+        };
+        let mut s = Settings {
+            jit: !flag(cli.no_jit, |c| c.no_jit),
+            enable_std: !flag(cli.no_std, |c| c.no_std),
+            gc: ts_lite::GcConfig {
+                // Stop-the-world collections instead of incremental
+                // marking (for comparisons).
+                incremental: !flag(cli.gc_stw, |c| c.gc_stw),
+                verify: flag(cli.gc_verify, |c| c.gc_verify),
+                ..Default::default()
+            },
+            decls: Vec::new(),
+            exts: Vec::new(),
+            ext_dirs: Vec::new(),
+        };
+        if let Some((file, cfg)) = project {
+            let rel = |xs: &[String]| -> Vec<String> {
+                xs.iter().map(|x| config::resolve_rel(file, x)).collect()
+            };
+            s.decls = rel(&cfg.decls);
+            s.exts = rel(&cfg.exts);
+            s.ext_dirs = rel(&cfg.ext_dirs);
+        }
+        s.decls.extend(cli.decls.iter().cloned());
+        s.exts.extend(cli.exts.iter().cloned());
+        s.ext_dirs.extend(cli.ext_dirs.iter().cloned());
+        s
+    }
+
+    fn vm(&self, jit: bool, argv: Vec<String>) -> ts_lite::Result<Vm> {
+        new_vm(
+            jit,
+            self.enable_std,
+            self.gc,
+            &self.exts,
+            &self.ext_dirs,
+            argv,
+        )
+    }
+}
+
+fn usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    ExitCode::from(2)
+}
+
 fn real_main() -> ExitCode {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("doc") {
         return doc::run_doc(&args[1..]);
     }
-    let mut config_path: Option<String> = None;
-    while let Some(i) = args.iter().position(|a| a == "--config") {
-        if i + 1 >= args.len() {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-        config_path = Some(args.remove(i + 1));
-        args.remove(i);
+    if matches!(
+        args.first().map(String::as_str),
+        Some("-h" | "--help" | "help")
+    ) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
     }
-    let project_cfg = match config::load_config(config_path.as_deref()) {
+    let cli = match Cli::parse(args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return usage();
+        }
+    };
+    let project = match config::load_config(cli.config.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}");
             return ExitCode::from(2);
         }
     };
-    let before = args.len();
-    args.retain(|a| a != "--no-jit");
-    let cli_no_jit = args.len() != before;
-    let jit = !(cli_no_jit
-        || project_cfg
-            .as_ref()
-            .and_then(|(_, c)| c.no_jit)
-            .unwrap_or(false));
-    let before = args.len();
-    args.retain(|a| a != "--no-std");
-    let cli_no_std = args.len() != before;
-    let enable_std = !(cli_no_std
-        || project_cfg
-            .as_ref()
-            .and_then(|(_, c)| c.no_std)
-            .unwrap_or(false));
-    let before = args.len();
-    args.retain(|a| a != "--jit-report");
-    let report = args.len() != before;
-    let before = args.len();
-    args.retain(|a| a != "--time");
-    let time = args.len() != before;
-    let before = args.len();
-    args.retain(|a| a != "--gc-stw");
-    // Stop-the-world collections instead of incremental marking (for
-    // comparisons).
-    let stw = (args.len() != before)
-        || project_cfg
-            .as_ref()
-            .and_then(|(_, c)| c.gc_stw)
-            .unwrap_or(false);
-    STW.store(stw, std::sync::atomic::Ordering::Relaxed);
-    let before = args.len();
-    args.retain(|a| a != "--gc-verify");
-    let gc_verify = (args.len() != before)
-        || project_cfg
-            .as_ref()
-            .and_then(|(_, c)| c.gc_verify)
-            .unwrap_or(false);
-    GC_VERIFY.store(gc_verify, std::sync::atomic::Ordering::Relaxed);
-    let before = args.len();
-    args.retain(|a| a != "--heap-dump");
-    let heap_dump = args.len() != before;
-    let mut perf = Perf::default();
-    for (flag, on) in [
-        ("--perf-report", &mut perf.report),
-        ("--perf-verbose", &mut perf.verbose),
-    ] {
-        let before = args.len();
-        args.retain(|a| a != flag);
-        *on = args.len() != before;
-    }
-    let mut decls = Vec::new();
-    let mut exts = Vec::new();
-    let mut ext_dirs = Vec::new();
-    if let Some((ref cfg_file, ref cfg)) = project_cfg {
-        for d in &cfg.decls {
-            decls.push(config::resolve_rel(cfg_file, d));
+    let settings = Settings::new(&cli, project.as_ref());
+    if cli.cmd == "dts" {
+        if cli.file.is_some() {
+            return usage();
         }
-        for e in &cfg.exts {
-            exts.push(config::resolve_rel(cfg_file, e));
-        }
-        for d in &cfg.ext_dirs {
-            ext_dirs.push(config::resolve_rel(cfg_file, d));
-        }
-    }
-    while let Some(i) = args.iter().position(|a| a == "--decl") {
-        if i + 1 >= args.len() {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-        decls.push(args.remove(i + 1));
-        args.remove(i);
-    }
-    while let Some(i) = args.iter().position(|a| a == "--ext") {
-        if i + 1 >= args.len() {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-        exts.push(args.remove(i + 1));
-        args.remove(i);
-    }
-    while let Some(i) = args.iter().position(|a| a == "--ext-dir") {
-        if i + 1 >= args.len() {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-        ext_dirs.push(args.remove(i + 1));
-        args.remove(i);
-    }
-    let mut bindgen_name: Option<String> = None;
-    while let Some(i) = args.iter().position(|a| a == "--name") {
-        if i + 1 >= args.len() {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-        bindgen_name = Some(args.remove(i + 1));
-        args.remove(i);
-    }
-    let mut out_path: Option<String> = None;
-    while let Some(i) = args.iter().position(|a| a == "-o" || a == "--out") {
-        if i + 1 >= args.len() {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-        out_path = Some(args.remove(i + 1));
-        args.remove(i);
-    }
-    if args == ["dts"] {
-        match new_vm(false, enable_std, &exts, &ext_dirs, Vec::new()) {
+        return match settings.vm(false, Vec::new()) {
             Ok(vm) => {
                 print!("{}", vm.host_declarations());
-                return ExitCode::SUCCESS;
+                ExitCode::SUCCESS
             }
             Err(e) => {
                 eprintln!("error: {e}");
-                return ExitCode::FAILURE;
+                ExitCode::FAILURE
             }
-        }
+        };
     }
-    if args.is_empty() {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+    if !matches!(cli.cmd.as_str(), "run" | "build" | "check" | "bindgen") {
+        return usage();
     }
-    let cmd = args[0].as_str();
-    let entry_from_cfg = project_cfg
+    let entry = project
         .as_ref()
         .and_then(|(f, c)| c.entry.as_deref().map(|e| config::resolve_rel(f, e)));
-    let (path, script_args) = if args.len() >= 2 {
-        (args[1].clone(), args[2..].to_vec())
-    } else if let Some(entry) = entry_from_cfg {
-        (entry, Vec::new())
-    } else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+    let Some(path) = cli.file.clone().or(entry) else {
+        return usage();
     };
-    let path = path.as_str();
-    if (cmd == "check" || cmd == "build" || cmd == "bindgen") && !script_args.is_empty() {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+    if cli.cmd != "run" && !cli.script_args.is_empty() {
+        return usage();
     }
-    match cmd {
-        "run" => {
-            let bytes = match std::fs::read(path) {
-                Ok(b) => b,
-                Err(e) => {
-                    eprintln!("error: cannot read `{path}`: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            run(
-                path,
-                &bytes,
-                RunOpts {
-                    jit,
-                    enable_std,
-                    exts: &exts,
-                    ext_dirs: &ext_dirs,
-                    script_args,
-                    report,
-                    time,
-                    heap_dump,
-                },
-            )
+    let path = path.as_str();
+    if cli.cmd == "run" {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("error: cannot read `{path}`: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        return run(path, &bytes, &settings, &cli);
+    }
+    let source = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: cannot read `{path}`: {e}");
+            return ExitCode::from(2);
         }
+    };
+    match cli.cmd.as_str() {
         "build" => {
-            let source = match std::fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: cannot read `{path}`: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let dest = out_path.unwrap_or_else(|| {
+            let dest = cli.out.clone().unwrap_or_else(|| {
                 std::path::Path::new(path)
                     .with_extension("tslc")
                     .to_string_lossy()
                     .into_owned()
             });
-            build(path, &source, &dest, jit, enable_std, &exts, &ext_dirs)
+            build(path, &source, &dest, &settings)
         }
         "bindgen" => {
-            let source = match std::fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: cannot read `{path}`: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            let struct_name = bindgen_name.unwrap_or_else(|| default_struct_name(path));
-            bindgen_cmd(
-                path,
-                &source,
-                &struct_name,
-                out_path.as_deref(),
-                enable_std,
-                &exts,
-                &ext_dirs,
-            )
+            let struct_name = cli
+                .name
+                .clone()
+                .unwrap_or_else(|| default_struct_name(path));
+            bindgen_cmd(path, &source, &struct_name, cli.out.as_deref(), &settings)
         }
-        "check" => {
-            let source = match std::fs::read_to_string(path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("error: cannot read `{path}`: {e}");
-                    return ExitCode::from(2);
-                }
-            };
-            check(path, &source, enable_std, &exts, &ext_dirs, &decls, perf)
-        }
-        _ => {
-            eprintln!("{USAGE}");
-            ExitCode::from(2)
-        }
+        _ => check(path, &source, &settings, cli.perf),
     }
 }
 
-static STW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static GC_VERIFY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The exit status of a program that finished normally: its
+/// `process.exitCode`.
+fn finished_code() -> ExitCode {
+    #[cfg(feature = "std-process")]
+    {
+        ExitCode::from(tsl_std_process::exit_code() as u8)
+    }
+    #[cfg(not(feature = "std-process"))]
+    ExitCode::SUCCESS
+}
 
 fn register_std_extensions(vm: &mut Vm) -> ts_lite::Result<()> {
     let _ = vm;
@@ -293,15 +290,11 @@ fn register_std_extensions(vm: &mut Vm) -> ts_lite::Result<()> {
 fn new_vm(
     jit: bool,
     enable_std: bool,
+    gc: ts_lite::GcConfig,
     exts: &[String],
     ext_dirs: &[String],
     argv: Vec<String>,
 ) -> ts_lite::Result<Vm> {
-    let gc = ts_lite::GcConfig {
-        incremental: !STW.load(std::sync::atomic::Ordering::Relaxed),
-        verify: GC_VERIFY.load(std::sync::atomic::Ordering::Relaxed),
-        ..Default::default()
-    };
     let mut vm = Vm::with_config(ts_lite::VmConfig {
         jit,
         gc,
@@ -309,7 +302,8 @@ fn new_vm(
     });
     vm.set_args(argv);
     vm.register_fn("print", &[Type::Str], Type::Void, |cx, args| {
-        println!("{}", cx.str(args[0]));
+        // A closed pipe is ignored (`println!` would panic).
+        let _ = writeln!(std::io::stdout().lock(), "{}", cx.str(args[0]));
         Ok(0)
     })?;
     if enable_std {
@@ -322,17 +316,6 @@ fn new_vm(
         vm.load_native_dir(dir)?;
     }
     Ok(vm)
-}
-
-struct RunOpts<'a> {
-    jit: bool,
-    enable_std: bool,
-    exts: &'a [String],
-    ext_dirs: &'a [String],
-    script_args: Vec<String>,
-    report: bool,
-    time: bool,
-    heap_dump: bool,
 }
 
 fn default_struct_name(path: &str) -> String {
@@ -366,11 +349,9 @@ fn bindgen_cmd(
     source: &str,
     struct_name: &str,
     out_path: Option<&str>,
-    enable_std: bool,
-    exts: &[String],
-    ext_dirs: &[String],
+    settings: &Settings,
 ) -> ExitCode {
-    let mut vm = match new_vm(false, enable_std, exts, ext_dirs, Vec::new()) {
+    let mut vm = match settings.vm(false, Vec::new()) {
         Ok(vm) => vm,
         Err(e) => {
             eprintln!("error: {e}");
@@ -404,22 +385,10 @@ fn bindgen_cmd(
     }
 }
 
-fn build(
-    path: &str,
-    source: &str,
-    dest: &str,
-    include_mir: bool,
-    enable_std: bool,
-    exts: &[String],
-    ext_dirs: &[String],
-) -> ExitCode {
-    let mut vm = match new_vm(
-        include_mir,
-        enable_std,
-        exts,
-        ext_dirs,
-        vec!["tsl".to_string(), path.to_string()],
-    ) {
+fn build(path: &str, source: &str, dest: &str, settings: &Settings) -> ExitCode {
+    // With the JIT, the module keeps its MIR (for native code at load).
+    let include_mir = settings.jit;
+    let mut vm = match settings.vm(include_mir, vec!["tsl".to_string(), path.to_string()]) {
         Ok(vm) => vm,
         Err(e) => {
             eprintln!("error: {e}");
@@ -454,23 +423,13 @@ fn build(
     ExitCode::SUCCESS
 }
 
-fn run(path: &str, input: &[u8], opts: RunOpts<'_>) -> ExitCode {
-    let RunOpts {
-        jit,
-        enable_std,
-        exts,
-        ext_dirs,
-        script_args,
-        report,
-        time,
-        heap_dump,
-    } = opts;
+fn run(path: &str, input: &[u8], settings: &Settings, cli: &Cli) -> ExitCode {
     let exec = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "tsl".to_string());
     let mut argv = vec![exec, path.to_string()];
-    argv.extend(script_args);
-    let mut vm = match new_vm(jit, enable_std, exts, ext_dirs, argv) {
+    argv.extend(cli.script_args.iter().cloned());
+    let mut vm = match settings.vm(settings.jit, argv) {
         Ok(vm) => vm,
         Err(e) => {
             eprintln!("error: {e}");
@@ -496,7 +455,7 @@ fn run(path: &str, input: &[u8], opts: RunOpts<'_>) -> ExitCode {
         idle = start.elapsed();
         r
     });
-    if time {
+    if cli.time {
         let t = vm.load_timings();
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
         eprintln!(
@@ -517,7 +476,7 @@ fn run(path: &str, input: &[u8], opts: RunOpts<'_>) -> ExitCode {
             g.pause_total_ns as f64 / 1e6
         );
     }
-    if report {
+    if cli.jit_report {
         let (native, interpreted) = vm.function_tiers();
         eprintln!("native ({}): {}", native.len(), native.join(", "));
         eprintln!(
@@ -526,7 +485,7 @@ fn run(path: &str, input: &[u8], opts: RunOpts<'_>) -> ExitCode {
             interpreted.join(", ")
         );
     }
-    if heap_dump {
+    if cli.heap_dump {
         let dump = vm.heap_dump();
         let total_count: u64 = dump.iter().map(|e| e.count).sum();
         let total_bytes: usize = dump.iter().map(|e| e.bytes).sum();
@@ -539,20 +498,15 @@ fn run(path: &str, input: &[u8], opts: RunOpts<'_>) -> ExitCode {
         }
     }
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => finished_code(),
         Err(Error::Compile { rendered, .. }) => {
             eprint!("{rendered}");
             ExitCode::FAILURE
         }
-        Err(Error::Runtime(ref e)) if e.name == "ProcessExitError" => {
-            let code = e
-                .message
-                .strip_prefix("process.exit(")
-                .and_then(|s| s.strip_suffix(')'))
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(1);
-            ExitCode::from(code as u8)
-        }
+        Err(Error::Runtime(ts_lite::RuntimeError {
+            kind: ts_lite::ErrorKind::Exit(code),
+            ..
+        })) => ExitCode::from(code as u8),
         Err(e) => {
             eprintln!("uncaught {e}");
             ExitCode::FAILURE
@@ -560,34 +514,20 @@ fn run(path: &str, input: &[u8], opts: RunOpts<'_>) -> ExitCode {
     }
 }
 
-/// Checks a script against the host functions of `tsl run` and those in
-/// the declaration files.
 /// Performance warning options of `tsl check` (design doc 1.2.4).
 #[derive(Default, Clone, Copy)]
 struct Perf {
-    /// Treat P2 warnings as errors.
     /// Print a summary per function.
     report: bool,
     /// Also show P1 notes.
     verbose: bool,
 }
 
-fn check(
-    path: &str,
-    source: &str,
-    enable_std: bool,
-    exts: &[String],
-    ext_dirs: &[String],
-    decls: &[String],
-    perf: Perf,
-) -> ExitCode {
-    let mut vm = match new_vm(
-        false,
-        enable_std,
-        exts,
-        ext_dirs,
-        vec!["tsl".to_string(), path.to_string()],
-    ) {
+/// Checks a script against the host functions of `tsl run` and those in
+/// the declaration files.
+fn check(path: &str, source: &str, settings: &Settings, perf: Perf) -> ExitCode {
+    let decls = &settings.decls;
+    let mut vm = match settings.vm(false, vec!["tsl".to_string(), path.to_string()]) {
         Ok(vm) => vm,
         Err(e) => {
             eprintln!("error: {e}");
@@ -629,5 +569,53 @@ fn check(
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+
+    fn parse(args: &[&str]) -> Result<Cli, String> {
+        Cli::parse(args.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn options_after_the_file_belong_to_the_script() {
+        let cli = parse(&["run", "--time", "tool.ts", "-o", "out.txt", "--time"]).unwrap();
+        assert_eq!(cli.cmd, "run");
+        assert!(cli.time);
+        assert_eq!(cli.out, None);
+        assert_eq!(cli.file.as_deref(), Some("tool.ts"));
+        assert_eq!(cli.script_args, ["-o", "out.txt", "--time"]);
+    }
+
+    #[test]
+    fn options_before_the_command_and_values() {
+        let cli = parse(&[
+            "--no-jit", "build", "--ext", "a.dll", "-o", "x.tslc", "m.ts",
+        ])
+        .unwrap();
+        assert!(cli.no_jit);
+        assert_eq!(cli.cmd, "build");
+        assert_eq!(cli.exts, ["a.dll"]);
+        assert_eq!(cli.out.as_deref(), Some("x.tslc"));
+        assert_eq!(cli.file.as_deref(), Some("m.ts"));
+    }
+
+    #[test]
+    fn unknown_options_and_missing_values_are_errors() {
+        assert_eq!(
+            parse(&["run", "--tme", "a.ts"]).err().unwrap(),
+            "unknown option `--tme`"
+        );
+        assert!(parse(&["run", "--ext"]).is_err());
+    }
+
+    #[test]
+    fn double_dash_ends_the_options() {
+        let cli = parse(&["run", "--", "-weird.ts", "x"]).unwrap();
+        assert_eq!(cli.file.as_deref(), Some("-weird.ts"));
+        assert_eq!(cli.script_args, ["x"]);
     }
 }

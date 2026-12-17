@@ -1139,7 +1139,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         ($e:expr) => {{
             let mut err: RuntimeError = $e;
             match &prog.errors {
-                Some(info) if !err.is_interrupt() => {
+                Some(info) if !err.is_uncatchable() => {
                     let exc = make_error(heap, prog, class_types, info, &err);
                     throw_value!(exc)
                 }
@@ -2249,7 +2249,7 @@ fn invoke_native_slow(
         Ok(v) => Ok(v),
         Err(Unwind::Thrown(exc)) => Err(Unwind::Thrown(exc)),
         Err(Unwind::Error(err)) => {
-            let Some(info) = prog.errors.as_ref().filter(|_| !err.is_interrupt()) else {
+            let Some(info) = prog.errors.as_ref().filter(|_| !err.is_uncatchable()) else {
                 let mut err = err;
                 let mut names = prog.frames(
                     cur,

@@ -18,7 +18,7 @@ fn run_both_modes(src: &str) {
 fn process_timers_perf_and_child_process_parity() {
     run_both_modes(
         r#"
-import process, { argv, pid, cwd, hrtime, hrtimeBigInt, nextTick, memoryUsage, setEnv, getEnv, deleteEnv, ProcessExitError } from "process";
+import process, { argv, pid, cwd, hrtime, hrtimeBigInt, nextTick, memoryUsage, setEnv, getEnv, deleteEnv } from "process";
 import { execSync, exec, spawn } from "child_process";
 import { Buffer } from "buffer";
 import timers from "timers";
@@ -42,9 +42,6 @@ const h1 = hrtime(h0);
 assert.ok(h1[0] >= 0 && h1[1] >= 0);
 assert.ok(hrtimeBigInt() >= 0n);
 
-assert.throws(() => {
-  process.exit(42);
-}, ProcessExitError);
 
 // perf_hooks
 const t0 = performance.now();
@@ -107,4 +104,50 @@ async function testAsync(): Promise<void> {
 testAsync();
 "#,
     );
+}
+
+#[test]
+fn exit_cannot_be_caught_and_carries_the_code() {
+    for jit in [false, true] {
+        let mut vm = Vm::with_config(VmConfig {
+            jit,
+            ..VmConfig::default()
+        });
+        vm.register_extension(tsl_std_process::entry).unwrap();
+        vm.register_fn(
+            "print",
+            &[ts_lite::Type::Str],
+            ts_lite::Type::Void,
+            |cx, args| {
+                panic!("reached print: {}", cx.str(args[0]));
+            },
+        )
+        .unwrap();
+        let err = vm
+            .load(
+                "test.ts",
+                r#"
+import process from "process";
+function f(): void {
+  try {
+    process.exit(42.9);
+  } catch (e) {
+    print("caught");
+  } finally {
+    print("finally");
+  }
+}
+f();
+print("after");
+"#,
+            )
+            .and_then(|()| vm.block_on_idle())
+            .expect_err("process.exit ends the program");
+        match err {
+            ts_lite::Error::Runtime(e) => {
+                assert_eq!(e.kind, ts_lite::ErrorKind::Exit(42), "jit={jit}")
+            }
+            e => panic!("jit={jit}: {e}"),
+        }
+    }
 }

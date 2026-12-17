@@ -180,6 +180,7 @@ unsafe fn take_error(error: TslError) -> RuntimeError {
     match error.kind {
         error_kind::TYPE_ERROR => RuntimeError::new(ErrorKind::TypeError, message),
         error_kind::RANGE_ERROR => RuntimeError::range(message),
+        error_kind::EXIT => RuntimeError::exit(message.parse().unwrap_or(1)),
         _ => RuntimeError::host(message),
     }
 }
@@ -200,12 +201,13 @@ unsafe extern "C" fn call(
                 TSL_OK
             }
             Err(e) => {
-                let kind = match e.kind {
-                    ErrorKind::TypeError => error_kind::TYPE_ERROR,
-                    ErrorKind::RangeError => error_kind::RANGE_ERROR,
-                    _ => error_kind::ERROR,
+                let (kind, message) = match e.kind {
+                    ErrorKind::TypeError => (error_kind::TYPE_ERROR, e.message),
+                    ErrorKind::RangeError => (error_kind::RANGE_ERROR, e.message),
+                    ErrorKind::Exit(code) => (error_kind::EXIT, code.to_string()),
+                    _ => (error_kind::ERROR, e.message),
                 };
-                let message = e.message.into_bytes().into_boxed_slice();
+                let message = message.into_bytes().into_boxed_slice();
                 let len = message.len();
                 *error = TslError {
                     kind,

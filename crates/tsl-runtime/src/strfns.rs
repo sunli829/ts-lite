@@ -788,10 +788,17 @@ impl Heap {
                 I::ConsoleLog | I::ConsoleError => {
                     let text = str_ref(a[0]);
                     let err = op == I::ConsoleError;
+                    // Write errors (a closed pipe) are ignored, as by
+                    // Node.js's console; `println!` would panic.
+                    use std::io::Write;
                     match console {
                         Some(c) => (c.0)(err, &text),
-                        None if err => eprintln!("{text}"),
-                        None => println!("{text}"),
+                        None if err => {
+                            let _ = writeln!(std::io::stderr().lock(), "{text}");
+                        }
+                        None => {
+                            let _ = writeln!(std::io::stdout().lock(), "{text}");
+                        }
                     }
                     0
                 }

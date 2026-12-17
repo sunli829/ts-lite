@@ -73,7 +73,7 @@ pub(crate) unsafe fn env<'a>(ctx: *mut VmCtx) -> &'a mut Env<'a> {
 unsafe fn raise(ctx: *mut VmCtx, err: RuntimeError) {
     // SAFETY: guaranteed by the caller.
     unsafe {
-        (*ctx).pending = if err.is_interrupt() {
+        (*ctx).pending = if err.is_uncatchable() {
             pending::INTERRUPTED
         } else {
             pending::ERROR

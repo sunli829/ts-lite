@@ -213,6 +213,15 @@ impl HostError {
             message: message.into(),
         }
     }
+
+    /// Ends the program with exit code `code` (`process.exit`; cannot be
+    /// caught by TypeScript code).
+    pub fn exit(code: i32) -> Self {
+        Self {
+            kind: error_kind::EXIT,
+            message: code.to_string(),
+        }
+    }
 }
 
 impl<E: std::error::Error> From<E> for HostError {
