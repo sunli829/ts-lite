@@ -44,13 +44,60 @@
 
 ## 2. 标准库最小化与依赖
 
-### 2.1 核心保留什么
+### 2.1 核心与官方包的划分
 
-核心（随 ts-lite 发布、无需声明）只包含**前导库**及其原语：`Array`、`String`、`Number`、`Math`、`JSON`、`Map` / `Set`、`Promise`、`Date`、`RegExp`、`bigint` / `symbol`、二进制数据、`console`、定时器、`reflect`，以及 `buffer` 等语言层面普遍依赖的少量公开模块（清单在实施第 1 阶段确定）。
+**划分原则**：ECMAScript 内建与语言机制本身需要的放核心；Node / Web 风格的宿主 API 与工具库（包括纯 TS 写的）一律作为官方包。核心随语言提供，不经包机制；官方包随 tsl 安装包附带源码，导入了才编译（2.2）。
 
-现有 `tsl-std-*`（crypto、fs、net、os、path、process、zlib）改为**官方包**：形态不变（Rust + TS），不再编进 `tsl` 可执行文件，而是**随 tsl 安装包附带源码**，程序导入了才编译、链接（2.2）。
+现状（对照）：除前导库外，还有 19 个纯 TS 公开模块内置在 `ts-lite` crate 中（`std_core.rs`，约 9600 行 TS，底层原语 `native:core`）；7 个 `tsl-std-*` crate 提供其余模块，直接编进 `tsl` 并预先注册（`register_std_extensions`）；用户的 Rust 扩展只能编成动态库经 `--ext` 加载；用户的 TS 包不支持（TS 之间只能相对路径导入）。
 
-现状（对照）：官方扩展直接编进 `tsl` 并预先注册（`register_std_extensions`）；用户的 Rust 扩展只能编成动态库、经 `--ext` / `--ext-dir` 在运行时加载；用户的 TS 包不支持（TS 之间只能相对路径导入）。
+#### 2.1.1 核心
+
+| 内容 | 现位置 | 说明 |
+|------|--------|------|
+| 前导库全局：`Array`、`String`、`Number`、`Boolean`、`Math`、`JSON`、`Object`、`Map` / `Set` / `WeakMap` / `WeakSet` / `WeakRef`、`Promise`、`Date`、`RegExp`、`bigint`（`BigInt`）、`Symbol`、`ArrayBuffer` / `DataView` / 类型化数组、`Error` 及其子类、`Generator` / 迭代协议、`globalThis` | `tsl-driver/prelude` | ECMAScript 内建 |
+| 全局 `console`（`log` / `info` / `debug` / `error` / `warn`） | `prelude/console.ts` | 语言层面的输出；**模块** `console`（`Console` 类）是官方包 |
+| 全局 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` | `prelude/timers.ts` | 事件循环的一部分；**模块** `timers`、`timers/promises` 是官方包 |
+| 公开模块 `reflect` | `tsl-driver` | 读取 `unknown` 值的唯一途径，`JSON.parse<T>` 依赖其原语，属语言机制 |
+| 公开模块 `platform`（新增，3.5） | — | 编译期目标平台常量 |
+
+`native:core` 中的原语（字符串与字节的编码转换、`f32` / `f64` 与字节互转）并入前导库的原语（`native:string` / `native:bytes`；`DataView` 已有浮点与字节互转），使依赖它们的官方包成为纯 TS 包。
+
+#### 2.1.2 官方包（纯 TS）
+
+两个平台都可用，除非另注。
+
+| 包 | 提供的模块 | 依赖的官方包 | 现位置 |
+|----|-----------|--------------|--------|
+| `buffer` | `buffer`、`string_decoder` | — | `ts-lite/ts` |
+| `events` | `events` | — | `ts-lite/ts` |
+| `util` | `util`、`util/types` | `buffer` | `ts-lite/ts` |
+| `assert` | `assert` | `util` | `ts-lite/ts` |
+| `url` | `url`、`querystring`、`punycode` | — | `ts-lite/ts` |
+| `stream` | `stream`、`stream/promises`、`stream/consumers`、`stream/web` | `buffer`、`events` | `ts-lite/ts` |
+| `console` | `console`（`Console` 类） | `util` | `ts-lite/ts` |
+| `readline` | `readline`、`readline/promises` | `buffer`、`events`、`stream` | `ts-lite/ts` |
+| `diagnostics_channel` | `diagnostics_channel` | — | `ts-lite/ts` |
+| `async_hooks` | `async_hooks` | — | `ts-lite/ts` |
+| `constants` | `constants` | — | `ts-lite/ts` |
+| `timers` | `timers`、`timers/promises` | — | `tsl-std-process`（移出，基于全局定时器） |
+| `path` | `path`、`path/posix`、`path/win32` | — | `tsl-std-path`（原语只有 `cwd` 与 `is_windows`；Web 上的语义待定，见第 10 节） |
+
+#### 2.1.3 官方包（Rust）
+
+| 包 | 提供的模块 | 平台 | 依赖的官方包 | 现位置 |
+|----|-----------|------|--------------|--------|
+| `crypto` | `crypto` | native、web（wasm） | `buffer` | `tsl-std-crypto` |
+| `zlib` | `zlib` | native、web（wasm） | `buffer`、`stream` | `tsl-std-zlib` |
+| `fetch` | `fetch` | native、web（传输原语两份，3.6） | `buffer`、`url` | `tsl-std-net`（拆出） |
+| `perf_hooks` | `perf_hooks` | native、web（`performance.now`） | — | `tsl-std-process`（拆出） |
+| `fs` | `fs`、`fs/promises` | native | `buffer`、`events`、`stream` | `tsl-std-fs` |
+| `os` | `os` | native | — | `tsl-std-os` |
+| `process` | `process`、`child_process` | native | `buffer`、`events`、`stream` | `tsl-std-process` |
+| `net` | `net`、`dgram`、`tls`、`dns`、`dns/promises`、`http`、`https`、`http2` | native | `buffer`、`events`、`url` | `tsl-std-net` |
+
+拆分依据：同一包内的模块在平台支持上一致；两个平台都能用的（`fetch`、`perf_hooks`、`timers`）从只有原生的包中拆出。官方包之间的依赖由 tsl 自动带上（导入 `fs` 即连带 `buffer`、`events`、`stream`）。
+
+CLI 专用的全局 `print(s: string)` 不属于标准库，保留为 `tsl` 命令行与测试的宿主函数。
 
 ### 2.2 模块解析与官方包
 
@@ -348,6 +395,7 @@ tsl build [--target native|web] [--triple <三元组>] [--emit exe|staticlib|obj
 - **Windows 的 CRT**：Rust 的 `windows-gnu` 目标（mingw 运行时，可随 ts-lite 分发）还是 `windows-msvc`（需 UCRT / vcruntime 的导入库，由 ts-lite 自己生成）。
 - **macOS 的 `libSystem` 桩**：SDK 的 `.tbd` 不能随意分发；可能需要从系统中读取（要求安装 Xcode Command Line Tools），或自行生成符号清单。
 - **`tsl-abi` / `tsl-native` 的去留**：二者原为动态库的 C ABI 边界而设（模块中不带 VM）。动态库移除后，AOT 代码与 wasm 胶水调用原语仍需要稳定的 C ABI，可能保留描述符格式、简化其余部分；在实施第 1 阶段确定。
+- **`path` 在 Web 上**：只提供 posix 语义、`cwd()` 为 `/`，还是整个包只限原生。
 - **`tsl` 自带哪些官方包**（2.6）：全部官方包都编进 `tsl`（`tsl run` 用官方包无需重编运行器），还是只带最常用的几个。
 - **调试信息与 source map** 的范围（AOT 第一版不输出 DWARF / PDB）。
 - **现有动态扩展（`native-dylib`）** 在新依赖机制下是否保留。
