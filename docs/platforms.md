@@ -116,7 +116,9 @@
 
 ### 2.6 开发期运行
 
-`tsl run` 使用用户 Rust 包时如何加载（重编一个包含这些包的运行器并缓存，或沿用动态库加载），以及现有 `--ext` 动态库加载是否保留，见第 10 节。
+**不再支持动态库扩展**：Rust 包一律经汇总 crate 静态链接。移除 `Vm::load_native` / `load_native_dir`、`native-dylib` feature（`libloading`）与 `tsl` 的 `--ext` / `--ext-dir`；嵌入方仍可用 `Vm::register_extension` 静态注册扩展（`design.md` 6.8 的静态链接方式）。
+
+`tsl run` 用到的 Rust 包（官方包或用户包）不在 `tsl` 自带的集合中时，经汇总 crate 编出一个包含这些包的运行器（解释器 + JIT 与 `tsl run` 相同），缓存在项目构建目录中，依赖不变时直接复用；首次运行较慢。
 
 ---
 
@@ -329,7 +331,7 @@ tsl build [--target native|web] [--triple <三元组>] [--emit exe|staticlib|obj
 
 | 阶段 | 内容 | 验收 |
 |------|------|------|
-| 1 | 依赖机制：模块解析顺序与官方模块清单（保留名）、`tslite.json` 的 TS 包与 Rust 包、汇总 crate（运行时、官方包源码随安装包附带）、包级 `targets` 与 `@platform`、`TSL2030`、自动核对；`tsl-std-*` 改为官方包；HIR 可达性裁剪 | 现有测试全过（官方包按导入解析）；用户 TS 包与 Rust 包的用例；保留名冲突与平台检查的 check 用例 |
+| 1 | 依赖机制：模块解析顺序与官方模块清单（保留名）、`tslite.json` 的 TS 包与 Rust 包、汇总 crate（运行时、官方包源码随安装包附带）、包级 `targets` 与 `@platform`、`TSL2030`、自动核对；`tsl-std-*` 改为官方包；移除动态库扩展（`load_native`、`native-dylib`、`--ext`）；`tsl run` 的运行器重编与缓存；HIR 可达性裁剪 | 现有测试全过（官方包按导入解析）；用户 TS 包与 Rust 包的用例；保留名冲突与平台检查的 check 用例 |
 | 2 | 原生 AOT 前端：cranelift-object、静态数据、汇总 crate 的静态库、按用到的原语生成注册表、启动入口、混合模式；开发期用 lld 链接 | lang 测试 `aot` 模式全过（Linux / Windows） |
 | 3 | `tsl-link` ELF（x86_64 / aarch64，musl 静态） | 差异测试与 `aot` 模式在 Linux 上全过，替换 lld |
 | 4 | `tsl-link` PE/COFF | 同上（Windows） |
@@ -345,7 +347,7 @@ tsl build [--target native|web] [--triple <三元组>] [--emit exe|staticlib|obj
 - **前导库 `bigint` 在 Web 上**：继续用前导库的 TS 实现（与原生一致），还是映射到 JS 原生 `BigInt`（快，但需保证全部运算结果一致）。
 - **Windows 的 CRT**：Rust 的 `windows-gnu` 目标（mingw 运行时，可随 ts-lite 分发）还是 `windows-msvc`（需 UCRT / vcruntime 的导入库，由 ts-lite 自己生成）。
 - **macOS 的 `libSystem` 桩**：SDK 的 `.tbd` 不能随意分发；可能需要从系统中读取（要求安装 Xcode Command Line Tools），或自行生成符号清单。
-- **开发期 Rust 包的加载方式**（见 2.6）：倾向于 `tsl run` 用到用户 Rust 包时重编一个包含这些包的运行器并缓存（首次较慢）。
-- **现有 `--ext` 动态库加载**：倾向于只为嵌入场景保留，`tsl` 命令行改用依赖声明。
+- **`tsl-abi` / `tsl-native` 的去留**：二者原为动态库的 C ABI 边界而设（模块中不带 VM）。动态库移除后，AOT 代码与 wasm 胶水调用原语仍需要稳定的 C ABI，可能保留描述符格式、简化其余部分；在实施第 1 阶段确定。
+- **`tsl` 自带哪些官方包**（2.6）：全部官方包都编进 `tsl`（`tsl run` 用官方包无需重编运行器），还是只带最常用的几个。
 - **调试信息与 source map** 的范围（AOT 第一版不输出 DWARF / PDB）。
 - **现有动态扩展（`native-dylib`）** 在新依赖机制下是否保留。
