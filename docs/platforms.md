@@ -28,16 +28,16 @@
 .ts ─ 语法 ─ 检查器 ─ HIR ─┬─ MIR ─┬─ 字节码 ─ 解释器 / JIT   （tsl run，现状）
                            │       └─ cranelift-object ─ .o ┐
                            │                                ├─ tsl-link ─ 可执行文件 / .a
-                           │    libtsl_rt.a（预编译）────────┤
-                           │    Rust 依赖汇总 crate ─ .a ────┘
+                           │  汇总 crate（运行时 + 用到的 ─ .a ┘
+                           │  官方包 + 用户 Rust 包，源码编译）
                            │
                            └─ JS 后端 ─ app.js ┐
                                 JS 运行时 ──────┼─ Web 产物
-              Rust 依赖汇总 crate ─ wasm 目标文件 ─ tsl-link ─ app.wasm + 胶水 JS
+              汇总 crate（用到的 Rust 包）─ wasm 目标文件 ─ tsl-link ─ app.wasm + 胶水 JS
 ```
 
 - **开发期**（`tsl run`、测试）：保持现状，解释器 + JIT。
-- **原生 AOT**（`tsl build --target native`）：MIR 经 cranelift 输出目标文件，与预编译的运行时库、Rust 依赖静态库一起由 `tsl-link` 链接。
+- **原生 AOT**（`tsl build --target native`）：MIR 经 cranelift 输出目标文件，与汇总 crate 编出的静态库（运行时与用到的 Rust 包，一律从源码编译）一起由 `tsl-link` 链接。
 - **Web**（`tsl build --target web`）：HIR 经 JS 后端输出 JS；Rust 依赖编成 wasm 目标文件，由 `tsl-link` 链接成 `.wasm`，并生成胶水 JS。
 
 ---
@@ -48,9 +48,22 @@
 
 核心（随 ts-lite 发布、无需声明）只包含**前导库**及其原语：`Array`、`String`、`Number`、`Math`、`JSON`、`Map` / `Set`、`Promise`、`Date`、`RegExp`、`bigint` / `symbol`、二进制数据、`console`、定时器、`reflect`，以及 `buffer` 等语言层面普遍依赖的少量公开模块（清单在实施第 1 阶段确定）。
 
-现有 `tsl-std-*`（crypto、fs、net、os、path、process、zlib）改为**依赖包**：形态不变（Rust + TS），但不再默认可用，需在项目中声明。
+现有 `tsl-std-*`（crypto、fs、net、os、path、process、zlib）改为**官方包**：形态不变（Rust + TS），不再编进 `tsl` 可执行文件，而是**随 tsl 安装包附带源码**，程序导入了才编译、链接（2.2）。
 
-### 2.2 `tslite.json` 中的依赖
+现状（对照）：官方扩展直接编进 `tsl` 并预先注册（`register_std_extensions`）；用户的 Rust 扩展只能编成动态库、经 `--ext` / `--ext-dir` 在运行时加载；用户的 TS 包不支持（TS 之间只能相对路径导入）。
+
+### 2.2 模块解析与官方包
+
+`import ... from "<名字>"` 按以下顺序解析：
+
+1. 以 `./` / `../` 开头：项目中的文件（同现状）。
+2. **官方模块名**：tsl 内置一份清单，把模块名映射到官方包（一个包可提供多个模块，如 net 包提供 `http`、`https`、`dns`、`net` 等）。无需在 `tslite.json` 中声明，导入即用。
+3. `tslite.json` 的 `dependencies` 中声明的名字：**用户包**（TS 包或 Rust 包）。
+4. 都找不到：编译错误。
+
+官方模块名是**保留名**：用户依赖不能取 `crypto`、`fs` 等名字，冲突时报错，不允许覆盖（同一个 `import` 在不同项目中总是指向同一实现）。因此不需要 `tsl:` 之类的前缀，沿用"公开模块用裸名"的约定。
+
+官方包的源码随 tsl 安装包附带（离线可用，版本与 tsl 一致），汇总 crate 按路径依赖它们（2.5）。官方包与 tsl 同版本发布，不能单独选版本。
 
 ```jsonc
 {
@@ -59,13 +72,14 @@
     // TS 包：路径或（将来的）包仓库名
     "utils": { "path": "../utils" },
     // Rust 包：一个带 ts-lite 元数据的 Cargo crate
-    "crypto": { "rust": { "path": "../tsl-std-crypto" } },
-    "zlib":   { "rust": { "version": "0.1" } }
+    "imagekit": { "rust": { "path": "../imagekit" } },
+    "fastjson": { "rust": { "version": "0.1" } }
   }
+  // crypto、fs 等官方包无需声明
 }
 ```
 
-- 依赖名即导入用的模块名（`import { createHash } from "crypto"`），沿用"公开模块用裸名"的约定。
+- 依赖名即导入用的模块名（`import { resize } from "imagekit"`）。
 - 包内的私有原语模块仍为 `native:*`，只能在所属包内部导入（外部导入报 `TSL2022`，同现状）。
 
 ### 2.3 TS 包
@@ -89,20 +103,20 @@
 
 ### 2.5 汇总 crate
 
-`tsl build` 为每个项目在构建目录中生成一个临时 crate（`tsl-deps`），依赖项目中全部 Rust 包，并导出一个注册入口，把各包的原语登记到运行时。用固定参数调用 cargo：
+`tsl build` 为每个项目在构建目录中生成一个临时 crate（`tsl-deps`），依赖**运行时、程序导入的官方包与声明的用户 Rust 包**（均按路径指向源码，运行时与官方包的源码在 tsl 安装目录中），并导出注册入口，把用到的原语登记到运行时。注册表由编译器按程序实际用到的原语生成，不列出全部原语，链接器因此只拉入用到的代码。用固定参数调用 cargo：
 
 | 目标 | crate 类型 | Rust 目标 | 说明 |
 |------|-----------|-----------|------|
 | 原生 | `staticlib` | 如 `x86_64-unknown-linux-musl`、`x86_64-pc-windows-gnu` | 一个 `.a`，由 `tsl-link` 链接 |
 | Web | `staticlib` | `wasm32-unknown-unknown` | 一个 wasm 目标文件归档，由 `tsl-link` 链接成 `.wasm` |
 
-汇总成一个库，避免每个包各带一份 Rust std 与内存分配器。固定的编译参数（`panic=abort`、`codegen-units`、重定位模型等）也减少了链接器要处理的情形。
+汇总成一个库，整个产物只有一份 Rust std 与内存分配器（两个各自编出的 Rust 静态库放在一起链接会有重复符号，所以运行时也必须在同一个汇总 crate 中编译，不预编译）。固定的编译参数（`panic=abort`、`codegen-units`、重定位模型等）也减少了链接器要处理的情形。cargo 的增量缓存放在项目构建目录中，依赖不变时不重新编译。
 
-**工具链要求**：使用了 Rust 依赖的项目要求用户安装 Rust 工具链（cargo 与对应的 rustup 目标）；纯 TS 项目不需要。将来由包仓库按目标平台分发预编译的 `.a` / wasm 归档，免去安装（见第 9 节）。
+**工具链要求**：**一律从源码编译，`tsl build` 要求用户安装 Rust 工具链**（cargo 与对应的 rustup 目标，如 `x86_64-unknown-linux-musl`、`wasm32-unknown-unknown`），纯 TS 项目也一样（运行时同样从源码编译）。不提供预编译的运行时或包产物。
 
 ### 2.6 开发期运行
 
-`tsl run` 使用 Rust 依赖时，同样经汇总 crate 构建，但输出动态库由 VM 加载（沿用现有 `native-dylib` 的加载路径），或构建一个带这些依赖的 `tsl` 可执行文件。二者择一在实施第 1 阶段确定。
+`tsl run` 使用用户 Rust 包时如何加载（重编一个包含这些包的运行器并缓存，或沿用动态库加载），以及现有 `--ext` 动态库加载是否保留，见第 10 节。
 
 ---
 
@@ -238,7 +252,7 @@ HIR 适合作为 JS 后端的输入：
 
 ### 6.4 运行时库
 
-`libtsl_rt.a`：tsl-runtime、GC、解释器、前导库原语等，按目标三元组预编译后随 ts-lite 发布，纯 TS 项目无需 Rust 工具链。
+运行时（tsl-runtime、GC、解释器、前导库原语等）的源码随 tsl 安装包附带，作为汇总 crate 的依赖与官方包、用户 Rust 包一起编成一个静态库（下文的 `libtsl_rt.a` 即指汇总 crate 的产物），不预编译。
 
 ### 6.5 覆盖面
 
@@ -266,7 +280,7 @@ HIR 适合作为 JS 后端的输入：
 ### 7.2 输入
 
 - cranelift 输出的目标文件（格式完全可控）；
-- `libtsl_rt.a` 与汇总 crate 的 `.a`（rustc 产出，含 TLS、COMDAT、`.eh_frame` 等）；
+- 汇总 crate 的 `.a`（运行时与 Rust 包，rustc 产出，含 TLS、COMDAT、`.eh_frame` 等）；
 - C 运行时：Linux 用随 ts-lite 发布的 musl（`crt1.o`、`libc.a`）；Windows 的 CRT 选择见第 10 节；macOS 需要 `libSystem` 的桩（`.tbd`），来源见第 10 节。
 
 ### 7.3 功能清单
@@ -315,13 +329,13 @@ tsl build [--target native|web] [--triple <三元组>] [--emit exe|staticlib|obj
 
 | 阶段 | 内容 | 验收 |
 |------|------|------|
-| 1 | 依赖机制：`tslite.json` 的 TS 包与 Rust 包、汇总 crate、包级 `targets` 与 `@platform`、`TSL2030`、自动核对；`tsl-std-*` 改为依赖包；HIR 可达性裁剪 | 现有测试全过（经依赖声明引入 std 包）；平台检查的 check 用例 |
-| 2 | 原生 AOT 前端：cranelift-object、静态数据、`libtsl_rt.a`、启动入口、混合模式；开发期用 lld 链接 | lang 测试 `aot` 模式全过（Linux / Windows） |
+| 1 | 依赖机制：模块解析顺序与官方模块清单（保留名）、`tslite.json` 的 TS 包与 Rust 包、汇总 crate（运行时、官方包源码随安装包附带）、包级 `targets` 与 `@platform`、`TSL2030`、自动核对；`tsl-std-*` 改为官方包；HIR 可达性裁剪 | 现有测试全过（官方包按导入解析）；用户 TS 包与 Rust 包的用例；保留名冲突与平台检查的 check 用例 |
+| 2 | 原生 AOT 前端：cranelift-object、静态数据、汇总 crate 的静态库、按用到的原语生成注册表、启动入口、混合模式；开发期用 lld 链接 | lang 测试 `aot` 模式全过（Linux / Windows） |
 | 3 | `tsl-link` ELF（x86_64 / aarch64，musl 静态） | 差异测试与 `aot` 模式在 Linux 上全过，替换 lld |
 | 4 | `tsl-link` PE/COFF | 同上（Windows） |
 | 5 | Web：`tsl-js` 后端、Web 运行时、`tsl-link` wasm、胶水 JS、两平台共有的原语（`fetch` 传输、定时器、随机数、`performance`、`console`） | lang 测试 `js` 模式全过；crypto 包在 `js` 模式下的测试全过 |
 | 6 | `tsl-link` Mach-O、iOS `.a` 输出；Web 专有包（DOM 等）与无头浏览器测试；编译期平台常量 | — |
-| 7 | 包仓库：TS 包分发，Rust 包按目标平台分发预编译产物（免装 Rust 工具链） | — |
+| 7 | 包仓库：用户 TS 包与 Rust 包按名字与版本分发（源码） | — |
 
 ---
 
@@ -331,6 +345,7 @@ tsl build [--target native|web] [--triple <三元组>] [--emit exe|staticlib|obj
 - **前导库 `bigint` 在 Web 上**：继续用前导库的 TS 实现（与原生一致），还是映射到 JS 原生 `BigInt`（快，但需保证全部运算结果一致）。
 - **Windows 的 CRT**：Rust 的 `windows-gnu` 目标（mingw 运行时，可随 ts-lite 分发）还是 `windows-msvc`（需 UCRT / vcruntime 的导入库，由 ts-lite 自己生成）。
 - **macOS 的 `libSystem` 桩**：SDK 的 `.tbd` 不能随意分发；可能需要从系统中读取（要求安装 Xcode Command Line Tools），或自行生成符号清单。
-- **开发期 Rust 依赖的加载方式**：动态库加载还是重建 `tsl` 可执行文件（见 2.6）。
+- **开发期 Rust 包的加载方式**（见 2.6）：倾向于 `tsl run` 用到用户 Rust 包时重编一个包含这些包的运行器并缓存（首次较慢）。
+- **现有 `--ext` 动态库加载**：倾向于只为嵌入场景保留，`tsl` 命令行改用依赖声明。
 - **调试信息与 source map** 的范围（AOT 第一版不输出 DWARF / PDB）。
 - **现有动态扩展（`native-dylib`）** 在新依赖机制下是否保留。
