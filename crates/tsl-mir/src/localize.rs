@@ -114,27 +114,85 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
         });
     }
 
-    let assign_kind =
-        |v: Var, k: PrimKind, kind: &mut [Option<PrimKind>], banned: &mut [bool]| -> bool {
-            let idx = v.0 as usize;
-            if banned[idx] {
-                return false;
-            }
-            match kind[idx] {
-                None => {
-                    kind[idx] = Some(k);
-                    true
-                }
-                Some(prev) if prev == k => false,
-                Some(_) => {
-                    banned[idx] = true;
-                    true
-                }
-            }
-        };
-
     // Pass 1: inspect definitions and seed initial kinds; ban any variable
     // with an unsupported definition or use shape.
+    seed_kinds(f, casts, &mut kind, &mut banned, &mut has_def);
+
+    for i in 0..n {
+        if !has_def[i] {
+            banned[i] = true;
+        }
+    }
+
+    // Pass 2: propagate kinds forward across `Copy` until fixpoint.
+    propagate_copy_kinds(f, &mut kind, &mut banned);
+
+    // Any variable that still has no inferred kind cannot be localized.
+    for i in 0..n {
+        if kind[i].is_none() {
+            banned[i] = true;
+        }
+    }
+
+    // Pass 3: fixpoint consistency pruning. Every surviving variable must have
+    // all its definitions and all its uses compatible with the surviving set.
+    prune_inconsistent(f, casts, &kind, &mut banned);
+
+    let loc_kind = |v: Var| -> Option<PrimKind> {
+        if banned[v.0 as usize] {
+            None
+        } else {
+            kind[v.0 as usize]
+        }
+    };
+
+    let mut any = false;
+    for (i, slot) in f.vars.iter_mut().enumerate().take(n) {
+        if let Some(k) = loc_kind(Var(i as u32)) {
+            *slot = k.mty();
+            any = true;
+        }
+    }
+    if !any {
+        return false;
+    }
+
+    // Pass 4: rewrite instructions touching localized variables.
+    rewrite_localized(f, casts, strings, loc_kind);
+
+    true
+}
+
+/// Records kind `k` for `v`; bans `v` on a conflicting kind. Returns whether
+/// anything changed.
+fn assign_kind(v: Var, k: PrimKind, kind: &mut [Option<PrimKind>], banned: &mut [bool]) -> bool {
+    let idx = v.0 as usize;
+    if banned[idx] {
+        return false;
+    }
+    match kind[idx] {
+        None => {
+            kind[idx] = Some(k);
+            true
+        }
+        Some(prev) if prev == k => false,
+        Some(_) => {
+            banned[idx] = true;
+            true
+        }
+    }
+}
+
+/// Pass 1 of [`localize_func`]: inspects the definitions, seeding the kinds
+/// of boxed primitives and banning variables with an unsupported definition or
+/// use shape; records which variables are defined.
+fn seed_kinds(
+    f: &Function,
+    casts: &[CastTarget],
+    kind: &mut [Option<PrimKind>],
+    banned: &mut [bool],
+    has_def: &mut [bool],
+) {
     for block in &f.blocks {
         for inst in &block.insts {
             if let Some(d) = inst.def() {
@@ -143,7 +201,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
             match *inst {
                 Inst::BoxPrim { dst, kind: pk, src } => {
                     if f.vars[src.0 as usize] == pk.mty() {
-                        assign_kind(dst, pk, &mut kind, &mut banned);
+                        assign_kind(dst, pk, kind, banned);
                     } else {
                         banned[dst.0 as usize] = true;
                     }
@@ -196,14 +254,11 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
             }
         }
     }
+}
 
-    for i in 0..n {
-        if !has_def[i] {
-            banned[i] = true;
-        }
-    }
-
-    // Pass 2: propagate kinds forward across `Copy` until fixpoint.
+/// Pass 2 of [`localize_func`]: propagates kinds forward across `Copy` until a
+/// fixpoint.
+fn propagate_copy_kinds(f: &Function, kind: &mut [Option<PrimKind>], banned: &mut [bool]) {
     loop {
         let mut progress = false;
         for block in &f.blocks {
@@ -215,7 +270,7 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
                             progress = true;
                         }
                     } else if let Some(k) = kind[src.0 as usize] {
-                        if assign_kind(dst, k, &mut kind, &mut banned) {
+                        if assign_kind(dst, k, kind, banned) {
                             progress = true;
                         }
                     }
@@ -226,16 +281,16 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
             break;
         }
     }
+}
 
-    // Any variable that still has no inferred kind cannot be localized.
-    for i in 0..n {
-        if kind[i].is_none() {
-            banned[i] = true;
-        }
-    }
-
-    // Pass 3: fixpoint consistency pruning. Every surviving variable must have
-    // all its definitions and all its uses compatible with the surviving set.
+/// Pass 3 of [`localize_func`]: bans, to a fixpoint, the variables with a
+/// definition or use incompatible with the surviving set.
+fn prune_inconsistent(
+    f: &Function,
+    casts: &[CastTarget],
+    kind: &[Option<PrimKind>],
+    banned: &mut [bool],
+) {
     loop {
         let mut progress = false;
         for block in &f.blocks {
@@ -305,27 +360,16 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
             break;
         }
     }
+}
 
-    let loc_kind = |v: Var| -> Option<PrimKind> {
-        if banned[v.0 as usize] {
-            None
-        } else {
-            kind[v.0 as usize]
-        }
-    };
-
-    let mut any = false;
-    for (i, slot) in f.vars.iter_mut().enumerate().take(n) {
-        if let Some(k) = loc_kind(Var(i as u32)) {
-            *slot = k.mty();
-            any = true;
-        }
-    }
-    if !any {
-        return false;
-    }
-
-    // Pass 4: rewrite instructions touching localized variables.
+/// Pass 4 of [`localize_func`]: rewrites the instructions touching localized
+/// variables (`loc_kind` gives the kind of a localized variable).
+fn rewrite_localized(
+    f: &mut Function,
+    casts: &[CastTarget],
+    strings: &mut Vec<String>,
+    loc_kind: impl Fn(Var) -> Option<PrimKind>,
+) {
     for block in &mut f.blocks {
         let old_locs = std::mem::take(&mut block.locs);
         let mut new_insts = Vec::with_capacity(block.insts.len());
@@ -431,8 +475,6 @@ fn localize_func(f: &mut Function, casts: &[CastTarget], strings: &mut Vec<Strin
         block.insts = new_insts;
         block.locs = new_locs;
     }
-
-    true
 }
 
 #[cfg(test)]

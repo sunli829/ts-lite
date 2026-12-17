@@ -117,6 +117,56 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
     let mut alloc_at: HashMap<(usize, usize), usize> = HashMap::new();
     let mut copies: Vec<(Var, Var)> = Vec::new();
 
+    collect_candidates(f, &defs, &mut cands, &mut owner, &mut alloc_at, &mut copies);
+
+    if cands.is_empty() {
+        return false;
+    }
+
+    // 2. Propagate single-def `Copy` aliases; any multi-def copy target escapes
+    //    the source allocation.
+    propagate_aliases(&defs, &copies, &mut owner, &mut cands);
+
+    // 3. Reject any allocation that has an alias live immediately BEFORE the
+    //    allocation executes (prevents conflating two dynamic instances from
+    //    different loop iterations, or catch-handler references).
+    reject_live_before_alloc(f, &alloc_at, &mut cands);
+
+    // 4. Inspect every use of every variable across the function.
+    classify_uses(f, classes, &owner, &mut cands);
+
+    // 5. Definite-initialization analysis in `b_alloc` after `i_alloc`:
+    //    - Tracks which fields/boxes are written before any read (allowing us
+    //      to omit redundant zero-init `Const`s and preserve single-def chains
+    //      for nested allocations in subsequent rounds).
+    //    - Rejects `NewObject` if any `ElemKind::Ref` field can be read before
+    //      being written (preserving `UNINIT_FIELD` `TypeError`).
+    definite_init(f, &owner, &mut cands);
+
+    if cands.iter().all(|c| c.escaped) {
+        return false;
+    }
+
+    // 6. Allocate scalar variables for each surviving candidate.
+    let repls = allocate_replacements(f, &cands);
+
+    // 7. Rewrite every block in a single pass.
+    rewrite(f, classes, &owner, &alloc_at, &repls);
+
+    true
+}
+
+/// Step 1 of [`sra_round`]: collects the single-definition allocations of `f`
+/// as candidates (with their owner variable and position), and the `Copy`
+/// instructions.
+fn collect_candidates(
+    f: &Function,
+    defs: &[u32],
+    cands: &mut Vec<Candidate>,
+    owner: &mut [Option<usize>],
+    alloc_at: &mut HashMap<(usize, usize), usize>,
+    copies: &mut Vec<(Var, Var)>,
+) {
     for (bi, block) in f.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
             let kind = match inst {
@@ -167,16 +217,19 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
             }
         }
     }
+}
 
-    if cands.is_empty() {
-        return false;
-    }
-
-    // 2. Propagate single-def `Copy` aliases; any multi-def copy target escapes
-    //    the source allocation.
+/// Step 2 of [`sra_round`]: propagates single-def `Copy` aliases to a fixpoint;
+/// any multi-def copy target escapes the source allocation.
+fn propagate_aliases(
+    defs: &[u32],
+    copies: &[(Var, Var)],
+    owner: &mut [Option<usize>],
+    cands: &mut [Candidate],
+) {
     loop {
         let mut progress = false;
-        for &(dst, src) in &copies {
+        for &(dst, src) in copies {
             let Some(cid) = owner[src.0 as usize] else {
                 continue;
             };
@@ -195,13 +248,18 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
             break;
         }
     }
+}
 
-    // 3. Reject any allocation that has an alias live immediately BEFORE the
-    //    allocation executes (prevents conflating two dynamic instances from
-    //    different loop iterations, or catch-handler references).
+/// Step 3 of [`sra_round`]: rejects any allocation that has an alias live
+/// immediately before the allocation executes.
+fn reject_live_before_alloc(
+    f: &Function,
+    alloc_at: &HashMap<(usize, usize), usize>,
+    cands: &mut [Candidate],
+) {
     let liv = live::liveness(f);
     let mut blocks_with_cands: HashSet<usize> = HashSet::new();
-    for c in &cands {
+    for c in cands.iter() {
         if !c.escaped {
             blocks_with_cands.insert(c.block);
         }
@@ -231,8 +289,17 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
             }
         }
     }
+}
 
-    // 4. Inspect every use of every variable across the function.
+/// Step 4 of [`sra_round`]: inspects every use of every candidate alias,
+/// recording the fields / captures / cells read and marking the candidates
+/// used in any other way as escaped.
+fn classify_uses(
+    f: &Function,
+    classes: &[ClassLayout],
+    owner: &[Option<usize>],
+    cands: &mut [Candidate],
+) {
     for block in &f.blocks {
         block.term.uses(|v| {
             if let Some(cid) = owner[v.0 as usize] {
@@ -240,227 +307,14 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
             }
         });
         for inst in &block.insts {
-            match inst {
-                Inst::Copy { dst, src } => {
-                    if let Some(cid) = owner[src.0 as usize] {
-                        if owner[dst.0 as usize] != Some(cid) {
-                            cands[cid].escaped = true;
-                        }
-                    }
-                }
-                Inst::CheckNonNull { .. } => {
-                    // All 4 allocation kinds are guaranteed non-null.
-                }
-                Inst::FieldGet {
-                    dst,
-                    object,
-                    offset,
-                    elem,
-                } => {
-                    if let Some(cid) = owner[object.0 as usize] {
-                        if !cands[cid].escaped {
-                            let ok = match cands[cid].kind {
-                                AllocKind::Object { class } => {
-                                    let dst_ty = f.vars[dst.0 as usize];
-                                    let valid_field = classes[class as usize]
-                                        .fields
-                                        .iter()
-                                        .any(|&(o, e)| o == *offset && e == *elem)
-                                        && elem_matches_mty(*elem, dst_ty);
-                                    if valid_field {
-                                        if *elem == ElemKind::Ref {
-                                            cands[cid].read_ref_offsets.insert(*offset);
-                                        }
-                                        let entry = cands[cid]
-                                            .read_fields
-                                            .entry(*offset)
-                                            .or_insert((*elem, field_mty(*elem, dst_ty)));
-                                        if entry.0 != *elem {
-                                            false
-                                        } else {
-                                            if entry.1 == MTy::Str && dst_ty == MTy::Ref {
-                                                entry.1 = MTy::Ref;
-                                            }
-                                            true
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                }
-                                _ => false,
-                            };
-                            if !ok {
-                                cands[cid].escaped = true;
-                            }
-                        }
-                    }
-                }
-                Inst::FieldSet {
-                    object,
-                    offset,
-                    value,
-                    elem,
-                } => {
-                    // A value stored into a heap object escapes in this round
-                    // (it may become non-escaping in the next round once the
-                    // outer object is scalar-replaced).
-                    if let Some(vcid) = owner[value.0 as usize] {
-                        cands[vcid].escaped = true;
-                    }
-                    if let Some(cid) = owner[object.0 as usize] {
-                        if !cands[cid].escaped {
-                            let ok = match cands[cid].kind {
-                                AllocKind::Object { class } => {
-                                    let val_ty = f.vars[value.0 as usize];
-                                    owner[value.0 as usize] != Some(cid)
-                                        && classes[class as usize]
-                                            .fields
-                                            .iter()
-                                            .any(|&(o, e)| o == *offset && e == *elem)
-                                        && elem_matches_mty(*elem, val_ty)
-                                }
-                                _ => false,
-                            };
-                            if !ok {
-                                cands[cid].escaped = true;
-                            }
-                        }
-                    }
-                }
-                Inst::InstanceOf { object, .. } => {
-                    if let Some(cid) = owner[object.0 as usize] {
-                        if !matches!(cands[cid].kind, AllocKind::Object { .. }) {
-                            cands[cid].escaped = true;
-                        }
-                    }
-                }
-                Inst::TypeTest { src, test, .. } => {
-                    if let Some(cid) = owner[src.0 as usize] {
-                        let ok = match cands[cid].kind {
-                            AllocKind::Object { class } => {
-                                fold_object_typetest(classes, class, *test).is_some()
-                            }
-                            AllocKind::BoxPrim { .. } => true,
-                            _ => false,
-                        };
-                        if !ok {
-                            cands[cid].escaped = true;
-                        }
-                    }
-                }
-                Inst::Convert { op, src, .. } => {
-                    if let Some(cid) = owner[src.0 as usize] {
-                        match (&cands[cid].kind, op) {
-                            (AllocKind::Object { .. }, ConvOp::RefToBool | ConvOp::UnionToBool) => {
-                            }
-                            (AllocKind::BoxPrim { .. }, ConvOp::RefToBool) => {}
-                            (AllocKind::BoxPrim { .. }, ConvOp::UnionToBool) => {
-                                cands[cid].prim_read = true;
-                            }
-                            _ => cands[cid].escaped = true,
-                        }
-                    }
-                }
-                Inst::CaptureGet { dst, env, index } => {
-                    if let Some(cid) = owner[env.0 as usize] {
-                        if !cands[cid].escaped {
-                            let ok = match &cands[cid].kind {
-                                AllocKind::Closure { captures } => {
-                                    let idx = *index as usize;
-                                    if idx < captures.len()
-                                        && mty_compatible(
-                                            f.vars[captures[idx].0 as usize],
-                                            f.vars[dst.0 as usize],
-                                        )
-                                    {
-                                        cands[cid].read_captures.insert(*index);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                }
-                                _ => false,
-                            };
-                            if !ok {
-                                cands[cid].escaped = true;
-                            }
-                        }
-                    }
-                }
-                Inst::BoxGet { dst, boxed } => {
-                    if let Some(cid) = owner[boxed.0 as usize] {
-                        if !cands[cid].escaped {
-                            let dst_ty = f.vars[dst.0 as usize];
-                            let ok = match cands[cid].kind {
-                                AllocKind::Box { is_ref } if dst_ty.is_ref() == is_ref => {
-                                    cands[cid].box_read = true;
-                                    unify_box_ty(&mut cands[cid].box_ty, dst_ty)
-                                }
-                                _ => false,
-                            };
-                            if !ok {
-                                cands[cid].escaped = true;
-                            }
-                        }
-                    }
-                }
-                Inst::BoxSet { boxed, value } => {
-                    if let Some(vcid) = owner[value.0 as usize] {
-                        cands[vcid].escaped = true;
-                    }
-                    if let Some(cid) = owner[boxed.0 as usize] {
-                        if !cands[cid].escaped {
-                            let val_ty = f.vars[value.0 as usize];
-                            let ok = match cands[cid].kind {
-                                AllocKind::Box { is_ref }
-                                    if val_ty.is_ref() == is_ref
-                                        && owner[value.0 as usize] != Some(cid) =>
-                                {
-                                    unify_box_ty(&mut cands[cid].box_ty, val_ty)
-                                }
-                                _ => false,
-                            };
-                            if !ok {
-                                cands[cid].escaped = true;
-                            }
-                        }
-                    }
-                }
-                Inst::UnboxPrim { dst, src } => {
-                    if let Some(cid) = owner[src.0 as usize] {
-                        if !cands[cid].escaped {
-                            let ok = match cands[cid].kind {
-                                AllocKind::BoxPrim { src: orig, .. }
-                                    if f.vars[dst.0 as usize] == f.vars[orig.0 as usize] =>
-                                {
-                                    cands[cid].prim_read = true;
-                                    true
-                                }
-                                _ => false,
-                            };
-                            if !ok {
-                                cands[cid].escaped = true;
-                            }
-                        }
-                    }
-                }
-                other => {
-                    other.uses(|v| {
-                        if let Some(cid) = owner[v.0 as usize] {
-                            cands[cid].escaped = true;
-                        }
-                    });
-                }
-            }
+            classify_inst(f, classes, owner, cands, inst);
         }
     }
+}
 
-    // 5. Definite-initialization analysis in `b_alloc` after `i_alloc`:
-    //    - Tracks which fields/boxes are written before any read (allowing us
-    //      to omit redundant zero-init `Const`s and preserve single-def chains
-    //      for nested allocations in subsequent rounds).
-    //    - Rejects `NewObject` if any `ElemKind::Ref` field can be read before
-    //      being written (preserving `UNINIT_FIELD` `TypeError`).
+/// Step 5 of [`sra_round`]: definite-initialization analysis in the block of
+/// each allocation, after it.
+fn definite_init(f: &Function, owner: &[Option<usize>], cands: &mut [Candidate]) {
     for (cid, cand) in cands.iter_mut().enumerate() {
         if cand.escaped {
             continue;
@@ -552,12 +406,11 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
             _ => {}
         }
     }
+}
 
-    if cands.iter().all(|c| c.escaped) {
-        return false;
-    }
-
-    // 6. Allocate scalar variables for each surviving candidate.
+/// Step 6 of [`sra_round`]: allocates the scalar variables of each surviving
+/// candidate.
+fn allocate_replacements(f: &mut Function, cands: &[Candidate]) -> Vec<Option<Replacement>> {
     let mut repls: Vec<Option<Replacement>> = (0..cands.len()).map(|_| None).collect();
     for (cid, c) in cands.iter().enumerate() {
         if c.escaped {
@@ -616,8 +469,18 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
         };
         repls[cid] = Some(repl);
     }
+    repls
+}
 
-    // 7. Rewrite every block in a single pass.
+/// Step 7 of [`sra_round`]: rewrites every block in a single pass, replacing
+/// the allocations and their uses by the scalar variables.
+fn rewrite(
+    f: &mut Function,
+    classes: &[ClassLayout],
+    owner: &[Option<usize>],
+    alloc_at: &HashMap<(usize, usize), usize>,
+    repls: &[Option<Replacement>],
+) {
     for (bi, block) in f.blocks.iter_mut().enumerate() {
         let old = std::mem::take(&mut block.insts);
         let old_locs = std::mem::take(&mut block.locs);
@@ -627,211 +490,465 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
             let loc = old_locs.get(ii).copied().unwrap_or(SourceLoc::NONE);
             if let Some(&cid) = alloc_at.get(&(bi, ii)) {
                 if let Some(repl) = &repls[cid] {
-                    match repl {
-                        Replacement::Object { init_order, .. } => {
-                            for &(var, mty) in init_order {
-                                out.push(Inst::Const {
-                                    dst: var,
-                                    value: zero_const(mty),
-                                });
-                            }
-                        }
-                        Replacement::Closure { init_order, .. } => {
-                            for &(var, src) in init_order {
-                                out.push(Inst::Copy { dst: var, src });
-                            }
-                        }
-                        Replacement::Box { var } => {
-                            if let Some((v, mty, needs_zero)) = *var {
-                                if needs_zero {
-                                    out.push(Inst::Const {
-                                        dst: v,
-                                        value: zero_const(mty),
-                                    });
-                                }
-                            }
-                        }
-                        Replacement::BoxPrim { var, .. } => {
-                            if let Some((v, src)) = *var {
-                                out.push(Inst::Copy { dst: v, src });
-                            }
-                        }
-                    }
+                    emit_alloc_init(repl, &mut out);
                     out_locs.resize(out.len(), loc);
                     continue;
                 }
             }
 
-            match inst {
-                Inst::Copy { src, .. }
-                    if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
-                {
-                    // Drop internal alias copy.
-                }
-                Inst::CheckNonNull { src }
-                    if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
-                {
-                    // Non-escaping allocation is never null.
-                }
-                Inst::FieldGet {
-                    dst,
-                    object,
-                    offset,
-                    ..
-                } if owner[object.0 as usize].is_some_and(|cid| repls[cid].is_some()) => {
-                    let cid = owner[object.0 as usize].unwrap();
-                    if let Some(Replacement::Object { fields, .. }) = &repls[cid] {
-                        let &(src, _) = &fields[&offset];
-                        out.push(Inst::Copy { dst, src });
-                    }
-                }
-                Inst::FieldSet {
-                    object,
-                    offset,
-                    value,
-                    ..
-                } if owner[object.0 as usize].is_some_and(|cid| repls[cid].is_some()) => {
-                    let cid = owner[object.0 as usize].unwrap();
-                    if let Some(Replacement::Object { fields, .. }) = &repls[cid] {
-                        if let Some(&(dst, elem)) = fields.get(&offset) {
-                            if elem == ElemKind::U8 {
-                                out.push(Inst::Convert {
-                                    dst,
-                                    op: ConvOp::WrapU8,
-                                    src: value,
-                                });
-                            } else {
-                                out.push(Inst::Copy { dst, src: value });
-                            }
-                        }
-                        // Otherwise write-only field: drop store.
-                    }
-                }
-                Inst::InstanceOf {
-                    dst,
-                    object,
-                    class: target,
-                } if owner[object.0 as usize].is_some_and(|cid| repls[cid].is_some()) => {
-                    let cid = owner[object.0 as usize].unwrap();
-                    if let Some(Replacement::Object { class, .. }) = &repls[cid] {
-                        out.push(Inst::Const {
-                            dst,
-                            value: Const::Bool(is_subclass(classes, *class, target)),
-                        });
-                    }
-                }
-                Inst::TypeTest { dst, src, test }
-                    if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
-                {
-                    let cid = owner[src.0 as usize].unwrap();
-                    let val = match repls[cid].as_ref().unwrap() {
-                        Replacement::Object { class, .. } => {
-                            fold_object_typetest(classes, *class, test).unwrap()
-                        }
-                        Replacement::BoxPrim { kind, .. } => test.on_prim(*kind),
-                        _ => unreachable!(),
-                    };
-                    out.push(Inst::Const {
-                        dst,
-                        value: Const::Bool(val),
-                    });
-                }
-                Inst::Convert { dst, op, src }
-                    if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
-                {
-                    let cid = owner[src.0 as usize].unwrap();
-                    match (repls[cid].as_ref().unwrap(), op) {
-                        (Replacement::Object { .. }, ConvOp::RefToBool | ConvOp::UnionToBool)
-                        | (Replacement::BoxPrim { .. }, ConvOp::RefToBool) => {
-                            out.push(Inst::Const {
-                                dst,
-                                value: Const::Bool(true),
-                            });
-                        }
-                        (Replacement::BoxPrim { kind, var }, ConvOp::UnionToBool) => {
-                            let (v, _) = var.unwrap();
-                            match kind {
-                                PrimKind::Bool => out.push(Inst::Copy { dst, src: v }),
-                                PrimKind::I32 | PrimKind::U8 => out.push(Inst::Convert {
-                                    dst,
-                                    op: ConvOp::I32ToBool,
-                                    src: v,
-                                }),
-                                PrimKind::I64 => out.push(Inst::Convert {
-                                    dst,
-                                    op: ConvOp::I64ToBool,
-                                    src: v,
-                                }),
-                                PrimKind::F32 => out.push(Inst::Convert {
-                                    dst,
-                                    op: ConvOp::F32ToBool,
-                                    src: v,
-                                }),
-                                PrimKind::F64 => out.push(Inst::Convert {
-                                    dst,
-                                    op: ConvOp::F64ToBool,
-                                    src: v,
-                                }),
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                }
-                Inst::CaptureGet { dst, env, index }
-                    if owner[env.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
-                {
-                    let cid = owner[env.0 as usize].unwrap();
-                    if let Some(Replacement::Closure { caps, .. }) = &repls[cid] {
-                        let src = caps[&index];
-                        out.push(Inst::Copy { dst, src });
-                    }
-                }
-                Inst::BoxGet { dst, boxed }
-                    if owner[boxed.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
-                {
-                    let cid = owner[boxed.0 as usize].unwrap();
-                    if let Some(Replacement::Box {
-                        var: Some((src, _, _)),
-                    }) = &repls[cid]
-                    {
-                        out.push(Inst::Copy { dst, src: *src });
-                    }
-                }
-                Inst::BoxSet { boxed, value }
-                    if owner[boxed.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
-                {
-                    let cid = owner[boxed.0 as usize].unwrap();
-                    if let Some(Replacement::Box {
-                        var: Some((dst, _, _)),
-                    }) = &repls[cid]
-                    {
-                        out.push(Inst::Copy {
-                            dst: *dst,
-                            src: value,
-                        });
-                    }
-                    // Otherwise write-only box: drop store.
-                }
-                Inst::UnboxPrim { dst, src }
-                    if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
-                {
-                    let cid = owner[src.0 as usize].unwrap();
-                    if let Some(Replacement::BoxPrim {
-                        var: Some((v, _)), ..
-                    }) = &repls[cid]
-                    {
-                        out.push(Inst::Copy { dst, src: *v });
-                    }
-                }
-                other => out.push(other),
-            }
+            rewrite_inst(classes, owner, repls, inst, &mut out);
             out_locs.resize(out.len(), loc);
         }
         block.insts = out;
         block.locs = out_locs;
     }
+}
 
-    true
+/// The part of [`classify_uses`] for one instruction.
+fn classify_inst(
+    f: &Function,
+    classes: &[ClassLayout],
+    owner: &[Option<usize>],
+    cands: &mut [Candidate],
+    inst: &Inst,
+) {
+    match inst {
+        Inst::Copy { dst, src } => {
+            if let Some(cid) = owner[src.0 as usize] {
+                if owner[dst.0 as usize] != Some(cid) {
+                    cands[cid].escaped = true;
+                }
+            }
+        }
+        Inst::CheckNonNull { .. } => {
+            // All 4 allocation kinds are guaranteed non-null.
+        }
+        Inst::FieldGet {
+            dst,
+            object,
+            offset,
+            elem,
+        } => {
+            if let Some(cid) = owner[object.0 as usize] {
+                if !cands[cid].escaped {
+                    let ok = match cands[cid].kind {
+                        AllocKind::Object { class } => read_object_field(
+                            f,
+                            classes,
+                            &mut cands[cid],
+                            class,
+                            *dst,
+                            *offset,
+                            *elem,
+                        ),
+                        _ => false,
+                    };
+                    if !ok {
+                        cands[cid].escaped = true;
+                    }
+                }
+            }
+        }
+        Inst::FieldSet {
+            object,
+            offset,
+            value,
+            elem,
+        } => {
+            // A value stored into a heap object escapes in this round
+            // (it may become non-escaping in the next round once the
+            // outer object is scalar-replaced).
+            if let Some(vcid) = owner[value.0 as usize] {
+                cands[vcid].escaped = true;
+            }
+            if let Some(cid) = owner[object.0 as usize] {
+                if !cands[cid].escaped {
+                    let ok = match cands[cid].kind {
+                        AllocKind::Object { class } => {
+                            let val_ty = f.vars[value.0 as usize];
+                            owner[value.0 as usize] != Some(cid)
+                                && classes[class as usize]
+                                    .fields
+                                    .iter()
+                                    .any(|&(o, e)| o == *offset && e == *elem)
+                                && elem_matches_mty(*elem, val_ty)
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        cands[cid].escaped = true;
+                    }
+                }
+            }
+        }
+        Inst::InstanceOf { object, .. } => {
+            if let Some(cid) = owner[object.0 as usize] {
+                if !matches!(cands[cid].kind, AllocKind::Object { .. }) {
+                    cands[cid].escaped = true;
+                }
+            }
+        }
+        Inst::TypeTest { src, test, .. } => {
+            if let Some(cid) = owner[src.0 as usize] {
+                let ok = match cands[cid].kind {
+                    AllocKind::Object { class } => {
+                        fold_object_typetest(classes, class, *test).is_some()
+                    }
+                    AllocKind::BoxPrim { .. } => true,
+                    _ => false,
+                };
+                if !ok {
+                    cands[cid].escaped = true;
+                }
+            }
+        }
+        Inst::Convert { op, src, .. } => {
+            if let Some(cid) = owner[src.0 as usize] {
+                match (&cands[cid].kind, op) {
+                    (AllocKind::Object { .. }, ConvOp::RefToBool | ConvOp::UnionToBool) => {}
+                    (AllocKind::BoxPrim { .. }, ConvOp::RefToBool) => {}
+                    (AllocKind::BoxPrim { .. }, ConvOp::UnionToBool) => {
+                        cands[cid].prim_read = true;
+                    }
+                    _ => cands[cid].escaped = true,
+                }
+            }
+        }
+        Inst::CaptureGet { dst, env, index } => {
+            if let Some(cid) = owner[env.0 as usize] {
+                if !cands[cid].escaped {
+                    let ok = match &cands[cid].kind {
+                        AllocKind::Closure { captures } => {
+                            let idx = *index as usize;
+                            if idx < captures.len()
+                                && mty_compatible(
+                                    f.vars[captures[idx].0 as usize],
+                                    f.vars[dst.0 as usize],
+                                )
+                            {
+                                cands[cid].read_captures.insert(*index);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        cands[cid].escaped = true;
+                    }
+                }
+            }
+        }
+        Inst::BoxGet { dst, boxed } => {
+            if let Some(cid) = owner[boxed.0 as usize] {
+                if !cands[cid].escaped {
+                    let dst_ty = f.vars[dst.0 as usize];
+                    let ok = match cands[cid].kind {
+                        AllocKind::Box { is_ref } if dst_ty.is_ref() == is_ref => {
+                            cands[cid].box_read = true;
+                            unify_box_ty(&mut cands[cid].box_ty, dst_ty)
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        cands[cid].escaped = true;
+                    }
+                }
+            }
+        }
+        Inst::BoxSet { boxed, value } => {
+            if let Some(vcid) = owner[value.0 as usize] {
+                cands[vcid].escaped = true;
+            }
+            if let Some(cid) = owner[boxed.0 as usize] {
+                if !cands[cid].escaped {
+                    let val_ty = f.vars[value.0 as usize];
+                    let ok = match cands[cid].kind {
+                        AllocKind::Box { is_ref }
+                            if val_ty.is_ref() == is_ref
+                                && owner[value.0 as usize] != Some(cid) =>
+                        {
+                            unify_box_ty(&mut cands[cid].box_ty, val_ty)
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        cands[cid].escaped = true;
+                    }
+                }
+            }
+        }
+        Inst::UnboxPrim { dst, src } => {
+            if let Some(cid) = owner[src.0 as usize] {
+                if !cands[cid].escaped {
+                    let ok = match cands[cid].kind {
+                        AllocKind::BoxPrim { src: orig, .. }
+                            if f.vars[dst.0 as usize] == f.vars[orig.0 as usize] =>
+                        {
+                            cands[cid].prim_read = true;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !ok {
+                        cands[cid].escaped = true;
+                    }
+                }
+            }
+        }
+        other => {
+            other.uses(|v| {
+                if let Some(cid) = owner[v.0 as usize] {
+                    cands[cid].escaped = true;
+                }
+            });
+        }
+    }
+}
+
+/// Records a `FieldGet` of field `offset` from candidate object `cand` of class
+/// `class` into `dst`; false when the read does not match the field.
+fn read_object_field(
+    f: &Function,
+    classes: &[ClassLayout],
+    cand: &mut Candidate,
+    class: u32,
+    dst: Var,
+    offset: u32,
+    elem: ElemKind,
+) -> bool {
+    let dst_ty = f.vars[dst.0 as usize];
+    let valid_field = classes[class as usize]
+        .fields
+        .iter()
+        .any(|&(o, e)| o == offset && e == elem)
+        && elem_matches_mty(elem, dst_ty);
+    if valid_field {
+        if elem == ElemKind::Ref {
+            cand.read_ref_offsets.insert(offset);
+        }
+        let entry = cand
+            .read_fields
+            .entry(offset)
+            .or_insert((elem, field_mty(elem, dst_ty)));
+        if entry.0 != elem {
+            false
+        } else {
+            if entry.1 == MTy::Str && dst_ty == MTy::Ref {
+                entry.1 = MTy::Ref;
+            }
+            true
+        }
+    } else {
+        false
+    }
+}
+
+/// Emits the initialization of the scalar variables replacing an allocation.
+fn emit_alloc_init(repl: &Replacement, out: &mut Vec<Inst>) {
+    match repl {
+        Replacement::Object { init_order, .. } => {
+            for &(var, mty) in init_order {
+                out.push(Inst::Const {
+                    dst: var,
+                    value: zero_const(mty),
+                });
+            }
+        }
+        Replacement::Closure { init_order, .. } => {
+            for &(var, src) in init_order {
+                out.push(Inst::Copy { dst: var, src });
+            }
+        }
+        Replacement::Box { var } => {
+            if let Some((v, mty, needs_zero)) = *var {
+                if needs_zero {
+                    out.push(Inst::Const {
+                        dst: v,
+                        value: zero_const(mty),
+                    });
+                }
+            }
+        }
+        Replacement::BoxPrim { var, .. } => {
+            if let Some((v, src)) = *var {
+                out.push(Inst::Copy { dst: v, src });
+            }
+        }
+    }
+}
+
+/// Rewrites one instruction that is not an allocation: a use of a replaced
+/// allocation becomes a use of its scalar variables (or is dropped).
+fn rewrite_inst(
+    classes: &[ClassLayout],
+    owner: &[Option<usize>],
+    repls: &[Option<Replacement>],
+    inst: Inst,
+    out: &mut Vec<Inst>,
+) {
+    match inst {
+        Inst::Copy { src, .. } if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) => {
+            // Drop internal alias copy.
+        }
+        Inst::CheckNonNull { src }
+            if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
+        {
+            // Non-escaping allocation is never null.
+        }
+        Inst::FieldGet {
+            dst,
+            object,
+            offset,
+            ..
+        } if owner[object.0 as usize].is_some_and(|cid| repls[cid].is_some()) => {
+            let cid = owner[object.0 as usize].unwrap();
+            if let Some(Replacement::Object { fields, .. }) = &repls[cid] {
+                let &(src, _) = &fields[&offset];
+                out.push(Inst::Copy { dst, src });
+            }
+        }
+        Inst::FieldSet {
+            object,
+            offset,
+            value,
+            ..
+        } if owner[object.0 as usize].is_some_and(|cid| repls[cid].is_some()) => {
+            let cid = owner[object.0 as usize].unwrap();
+            if let Some(Replacement::Object { fields, .. }) = &repls[cid] {
+                if let Some(&(dst, elem)) = fields.get(&offset) {
+                    if elem == ElemKind::U8 {
+                        out.push(Inst::Convert {
+                            dst,
+                            op: ConvOp::WrapU8,
+                            src: value,
+                        });
+                    } else {
+                        out.push(Inst::Copy { dst, src: value });
+                    }
+                }
+                // Otherwise write-only field: drop store.
+            }
+        }
+        Inst::InstanceOf {
+            dst,
+            object,
+            class: target,
+        } if owner[object.0 as usize].is_some_and(|cid| repls[cid].is_some()) => {
+            let cid = owner[object.0 as usize].unwrap();
+            if let Some(Replacement::Object { class, .. }) = &repls[cid] {
+                out.push(Inst::Const {
+                    dst,
+                    value: Const::Bool(is_subclass(classes, *class, target)),
+                });
+            }
+        }
+        Inst::TypeTest { dst, src, test }
+            if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
+        {
+            let cid = owner[src.0 as usize].unwrap();
+            let val = match repls[cid].as_ref().unwrap() {
+                Replacement::Object { class, .. } => {
+                    fold_object_typetest(classes, *class, test).unwrap()
+                }
+                Replacement::BoxPrim { kind, .. } => test.on_prim(*kind),
+                _ => unreachable!(),
+            };
+            out.push(Inst::Const {
+                dst,
+                value: Const::Bool(val),
+            });
+        }
+        Inst::Convert { dst, op, src }
+            if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
+        {
+            let cid = owner[src.0 as usize].unwrap();
+            match (repls[cid].as_ref().unwrap(), op) {
+                (Replacement::Object { .. }, ConvOp::RefToBool | ConvOp::UnionToBool)
+                | (Replacement::BoxPrim { .. }, ConvOp::RefToBool) => {
+                    out.push(Inst::Const {
+                        dst,
+                        value: Const::Bool(true),
+                    });
+                }
+                (Replacement::BoxPrim { kind, var }, ConvOp::UnionToBool) => {
+                    let (v, _) = var.unwrap();
+                    match kind {
+                        PrimKind::Bool => out.push(Inst::Copy { dst, src: v }),
+                        PrimKind::I32 | PrimKind::U8 => out.push(Inst::Convert {
+                            dst,
+                            op: ConvOp::I32ToBool,
+                            src: v,
+                        }),
+                        PrimKind::I64 => out.push(Inst::Convert {
+                            dst,
+                            op: ConvOp::I64ToBool,
+                            src: v,
+                        }),
+                        PrimKind::F32 => out.push(Inst::Convert {
+                            dst,
+                            op: ConvOp::F32ToBool,
+                            src: v,
+                        }),
+                        PrimKind::F64 => out.push(Inst::Convert {
+                            dst,
+                            op: ConvOp::F64ToBool,
+                            src: v,
+                        }),
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        Inst::CaptureGet { dst, env, index }
+            if owner[env.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
+        {
+            let cid = owner[env.0 as usize].unwrap();
+            if let Some(Replacement::Closure { caps, .. }) = &repls[cid] {
+                let src = caps[&index];
+                out.push(Inst::Copy { dst, src });
+            }
+        }
+        Inst::BoxGet { dst, boxed }
+            if owner[boxed.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
+        {
+            let cid = owner[boxed.0 as usize].unwrap();
+            if let Some(Replacement::Box {
+                var: Some((src, _, _)),
+            }) = &repls[cid]
+            {
+                out.push(Inst::Copy { dst, src: *src });
+            }
+        }
+        Inst::BoxSet { boxed, value }
+            if owner[boxed.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
+        {
+            let cid = owner[boxed.0 as usize].unwrap();
+            if let Some(Replacement::Box {
+                var: Some((dst, _, _)),
+            }) = &repls[cid]
+            {
+                out.push(Inst::Copy {
+                    dst: *dst,
+                    src: value,
+                });
+            }
+            // Otherwise write-only box: drop store.
+        }
+        Inst::UnboxPrim { dst, src }
+            if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
+        {
+            let cid = owner[src.0 as usize].unwrap();
+            if let Some(Replacement::BoxPrim {
+                var: Some((v, _)), ..
+            }) = &repls[cid]
+            {
+                out.push(Inst::Copy { dst, src: *v });
+            }
+        }
+        other => out.push(other),
+    }
 }
 
 fn fresh_var(f: &mut Function, ty: MTy) -> Var {

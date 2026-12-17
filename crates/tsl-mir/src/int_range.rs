@@ -457,19 +457,7 @@ fn narrow_one_loop(f: &mut Function) -> bool {
         }
 
         // Collect natural loop blocks via backward BFS from `latch` to `head`.
-        let mut loop_blocks = HashSet::new();
-        loop_blocks.insert(head);
-        let mut queue = VecDeque::new();
-        if loop_blocks.insert(latch) {
-            queue.push_back(latch);
-        }
-        while let Some(b) = queue.pop_front() {
-            for &p in &preds[b] {
-                if loop_blocks.insert(p) {
-                    queue.push_back(p);
-                }
-            }
-        }
+        let loop_blocks = natural_loop(&preds, head, latch);
 
         // Verify single-entry natural loop (every non-head block has all preds
         // inside `loop_blocks`).
@@ -526,25 +514,7 @@ fn narrow_one_loop(f: &mut Function) -> bool {
             }
 
             // Ensure `idx` is defined ONLY in `latch` inside `loop_blocks`.
-            let mut idx_defs_in_loop = 0u32;
-            let mut idx_def_only_in_latch = true;
-            for &bi in &loop_blocks {
-                if let Some((_, c)) = f.blocks[bi].handler {
-                    if c == idx {
-                        idx_def_only_in_latch = false;
-                        break;
-                    }
-                }
-                for inst in &f.blocks[bi].insts {
-                    if inst.def() == Some(idx) {
-                        idx_defs_in_loop += 1;
-                        if bi != latch {
-                            idx_def_only_in_latch = false;
-                        }
-                    }
-                }
-            }
-            if !idx_def_only_in_latch || idx_defs_in_loop != 1 {
+            if !defined_only_in_latch(f, &loop_blocks, latch, idx) {
                 continue;
             }
 
@@ -595,68 +565,19 @@ fn narrow_one_loop(f: &mut Function) -> bool {
             // Check all exit targets outside `loop_blocks`: if `idx` is live-in
             // at an exit target `s`, every predecessor of `s` must be inside
             // `loop_blocks` so we can materialize `idx` once at the top of `s`.
-            let mut live_exits = HashSet::new();
-            let mut exits_ok = true;
-            for &bi in &loop_blocks {
-                let succs: Vec<usize> = match f.blocks[bi].term {
-                    Terminator::Jump(t) => vec![t.0 as usize],
-                    Terminator::Branch { then, else_, .. } => {
-                        vec![then.0 as usize, else_.0 as usize]
-                    }
-                    _ => vec![],
-                };
-                for s in succs {
-                    if !loop_blocks.contains(&s) && liv.live_in[s].contains(idx) {
-                        if preds[s].iter().all(|p| loop_blocks.contains(p)) {
-                            live_exits.insert(s);
-                        } else {
-                            exits_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !exits_ok {
-                    break;
-                }
-            }
-            if !exits_ok {
+            let Some(live_exits) = loop_live_exits(f, &preds, &liv, &loop_blocks, idx) else {
                 continue;
-            }
+            };
 
             // Count integer-friendly vs f64 uses of `idx` inside the loop
             // (excluding the header compare and latch increment).
-            let mut int_uses = 0u32;
-            let mut f64_uses = 0u32;
-            for &bi in &loop_blocks {
-                for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
-                    if bi == head && ii == cmp_idx {
-                        continue;
-                    }
-                    if bi == latch && ii == latch_pat.bin_idx {
-                        continue;
-                    }
-                    match *inst {
-                        Inst::ToIndex { src, .. } if src == idx => int_uses += 1,
-                        Inst::Convert {
-                            op: ConvOp::F64ToI32,
-                            src,
-                            ..
-                        } if src == idx => int_uses += 1,
-                        _ => {
-                            inst.uses(|v| {
-                                if v == idx {
-                                    f64_uses += 1;
-                                }
-                            });
-                        }
-                    }
-                }
-                f.blocks[bi].term.uses(|v| {
-                    if v == idx {
-                        f64_uses += 1;
-                    }
-                });
-            }
+            let (int_uses, f64_uses) = count_idx_uses(
+                f,
+                &loop_blocks,
+                idx,
+                (head, cmp_idx),
+                (latch, latch_pat.bin_idx),
+            );
 
             // Profitable when we eliminate at least one `ToIndex`/`F64ToI32`
             // or when `idx` needs zero `I32ToF64` materializations in the loop.
@@ -688,157 +609,322 @@ fn narrow_one_loop(f: &mut Function) -> bool {
                 (false, false) => CmpOp::Gt,
                 (false, true) => CmpOp::Ge,
             };
-            match limit_kind {
-                LimitKind::I32Var(lim_v) => {
-                    f.blocks[head].insts[cmp_idx] = Inst::Compare {
-                        dst: cond,
-                        op: cmp_op,
-                        ty: MTy::I32,
-                        lhs: i_i32,
-                        rhs: lim_v,
-                    };
-                }
-                LimitKind::Const(c) => {
-                    let lim_v = Var(f.vars.len() as u32);
-                    f.vars.push(MTy::I32);
-                    let cmp_loc = f.blocks[head].loc_at(cmp_idx);
-                    f.blocks[head].insts[cmp_idx] = Inst::Compare {
-                        dst: cond,
-                        op: cmp_op,
-                        ty: MTy::I32,
-                        lhs: i_i32,
-                        rhs: lim_v,
-                    };
-                    f.blocks[head].insts.insert(
-                        cmp_idx,
-                        Inst::Const {
-                            dst: lim_v,
-                            value: Const::I32(c),
-                        },
-                    );
-                    if f.blocks[head].locs.len() >= cmp_idx {
-                        f.blocks[head].locs.insert(cmp_idx, cmp_loc);
-                    }
-                }
-            }
+            rewrite_header_cmp(f, head, cmp_idx, cond, cmp_op, i_i32, limit_kind);
 
             // 3. Rewrite latch increment to `MTy::I32`.
-            let step_v = Var(f.vars.len() as u32);
-            f.vars.push(MTy::I32);
-            let old_latch_locs = std::mem::take(&mut f.blocks[latch].locs);
-            let mut new_latch = Vec::with_capacity(f.blocks[latch].insts.len() + 1);
-            let mut new_latch_locs = Vec::with_capacity(old_latch_locs.len() + 1);
-            for (ii, inst) in f.blocks[latch].insts.drain(..).enumerate() {
-                let loc = old_latch_locs.get(ii).copied().unwrap_or(SourceLoc::NONE);
-                if ii == latch_pat.bin_idx {
-                    new_latch.push(Inst::Const {
-                        dst: step_v,
-                        value: Const::I32(latch_pat.step),
-                    });
-                    new_latch.push(Inst::Binary {
-                        dst: i_i32,
-                        op: BinOp::Add,
-                        ty: MTy::I32,
-                        lhs: i_i32,
-                        rhs: step_v,
-                    });
-                } else if latch_pat.copy_idx == Some(ii) {
-                    // Dead copy into old `f64` `idx`; drop it.
-                } else {
-                    new_latch.push(inst);
-                }
-                new_latch_locs.resize(new_latch.len(), loc);
-            }
-            f.blocks[latch].insts = new_latch;
-            f.blocks[latch].locs = new_latch_locs;
+            rewrite_latch(f, latch, &latch_pat, i_i32);
 
             // 4. Rewrite uses of `idx` inside all `loop_blocks`.
-            let mut sorted_loop: Vec<usize> = loop_blocks.into_iter().collect();
-            sorted_loop.sort_unstable();
-            for bi in sorted_loop {
-                let old_locs = std::mem::take(&mut f.blocks[bi].locs);
-                let mut new_insts = Vec::with_capacity(f.blocks[bi].insts.len());
-                let mut new_locs = Vec::with_capacity(old_locs.len());
-                for (ii, inst) in f.blocks[bi].insts.drain(..).enumerate() {
-                    let loc = old_locs.get(ii).copied().unwrap_or(SourceLoc::NONE);
-                    match inst {
-                        Inst::ToIndex { dst, src } if src == idx => {
-                            new_insts.push(Inst::Copy { dst, src: i_i32 });
-                        }
-                        Inst::Convert {
-                            dst,
-                            op: ConvOp::F64ToI32,
-                            src,
-                        } if src == idx => {
-                            new_insts.push(Inst::Copy { dst, src: i_i32 });
-                        }
-                        mut other => {
-                            let mut uses_idx = false;
-                            other.uses(|v| {
-                                if v == idx {
-                                    uses_idx = true;
-                                }
-                            });
-                            if uses_idx {
-                                let tmp = Var(f.vars.len() as u32);
-                                f.vars.push(MTy::F64);
-                                new_insts.push(Inst::Convert {
-                                    dst: tmp,
-                                    op: ConvOp::I32ToF64,
-                                    src: i_i32,
-                                });
-                                replace_var_in_inst(&mut other, idx, tmp);
-                            }
-                            new_insts.push(other);
-                        }
-                    }
-                    new_locs.resize(new_insts.len(), loc);
-                }
-                let mut term_uses_idx = false;
-                f.blocks[bi].term.uses(|v| {
-                    if v == idx {
-                        term_uses_idx = true;
-                    }
-                });
-                if term_uses_idx {
-                    let tmp = Var(f.vars.len() as u32);
-                    f.vars.push(MTy::F64);
-                    new_insts.push(Inst::Convert {
-                        dst: tmp,
-                        op: ConvOp::I32ToF64,
-                        src: i_i32,
-                    });
-                    new_locs.push(f.blocks[bi].term_loc);
-                    replace_var_in_term(&mut f.blocks[bi].term, idx, tmp);
-                }
-                f.blocks[bi].insts = new_insts;
-                f.blocks[bi].locs = new_locs;
-            }
+            rewrite_idx_uses(f, loop_blocks, idx, i_i32);
 
             // 5. Materialize `idx` on entry to any exit block where `idx` is
             //    live.
-            let mut sorted_exits: Vec<usize> = live_exits.into_iter().collect();
-            sorted_exits.sort_unstable();
-            for s in sorted_exits {
-                let first_loc = f.blocks[s].loc_at(0);
-                f.blocks[s].insts.insert(
-                    0,
-                    Inst::Convert {
-                        dst: idx,
-                        op: ConvOp::I32ToF64,
-                        src: i_i32,
-                    },
-                );
-                if !f.blocks[s].locs.is_empty() {
-                    f.blocks[s].locs.insert(0, first_loc);
-                }
-            }
+            materialize_at_exits(f, live_exits, idx, i_i32);
 
             return true;
         }
     }
 
     false
+}
+
+/// The blocks of the natural loop of back edge `latch -> head` (backward BFS
+/// from `latch` to `head`).
+fn natural_loop(preds: &[Vec<usize>], head: usize, latch: usize) -> HashSet<usize> {
+    let mut loop_blocks = HashSet::new();
+    loop_blocks.insert(head);
+    let mut queue = VecDeque::new();
+    if loop_blocks.insert(latch) {
+        queue.push_back(latch);
+    }
+    while let Some(b) = queue.pop_front() {
+        for &p in &preds[b] {
+            if loop_blocks.insert(p) {
+                queue.push_back(p);
+            }
+        }
+    }
+    loop_blocks
+}
+
+/// Whether `idx` is defined exactly once in `loop_blocks`, in `latch` (and is
+/// not a catch variable of any of them).
+fn defined_only_in_latch(
+    f: &Function,
+    loop_blocks: &HashSet<usize>,
+    latch: usize,
+    idx: Var,
+) -> bool {
+    let mut idx_defs_in_loop = 0u32;
+    let mut idx_def_only_in_latch = true;
+    for &bi in loop_blocks {
+        if let Some((_, c)) = f.blocks[bi].handler {
+            if c == idx {
+                idx_def_only_in_latch = false;
+                break;
+            }
+        }
+        for inst in &f.blocks[bi].insts {
+            if inst.def() == Some(idx) {
+                idx_defs_in_loop += 1;
+                if bi != latch {
+                    idx_def_only_in_latch = false;
+                }
+            }
+        }
+    }
+    idx_def_only_in_latch && idx_defs_in_loop == 1
+}
+
+/// The exit targets of `loop_blocks` where `idx` is live-in; `None` if such a
+/// target has a predecessor outside the loop (so `idx` cannot be
+/// materialized once at its top).
+fn loop_live_exits(
+    f: &Function,
+    preds: &[Vec<usize>],
+    liv: &live::Liveness,
+    loop_blocks: &HashSet<usize>,
+    idx: Var,
+) -> Option<HashSet<usize>> {
+    let mut live_exits = HashSet::new();
+    let mut exits_ok = true;
+    for &bi in loop_blocks {
+        let succs: Vec<usize> = match f.blocks[bi].term {
+            Terminator::Jump(t) => vec![t.0 as usize],
+            Terminator::Branch { then, else_, .. } => {
+                vec![then.0 as usize, else_.0 as usize]
+            }
+            _ => vec![],
+        };
+        for s in succs {
+            if !loop_blocks.contains(&s) && liv.live_in[s].contains(idx) {
+                if preds[s].iter().all(|p| loop_blocks.contains(p)) {
+                    live_exits.insert(s);
+                } else {
+                    exits_ok = false;
+                    break;
+                }
+            }
+        }
+        if !exits_ok {
+            break;
+        }
+    }
+    exits_ok.then_some(live_exits)
+}
+
+/// Counts the integer-friendly (`ToIndex` / `F64ToI32`) and the `f64` uses of
+/// `idx` in `loop_blocks`, excluding the instructions at `skip_cmp` (header
+/// compare) and `skip_step` (latch increment), as `(block, index)`.
+fn count_idx_uses(
+    f: &Function,
+    loop_blocks: &HashSet<usize>,
+    idx: Var,
+    skip_cmp: (usize, usize),
+    skip_step: (usize, usize),
+) -> (u32, u32) {
+    let (head, cmp_idx) = skip_cmp;
+    let (latch, bin_idx) = skip_step;
+    let mut int_uses = 0u32;
+    let mut f64_uses = 0u32;
+    for &bi in loop_blocks {
+        for (ii, inst) in f.blocks[bi].insts.iter().enumerate() {
+            if bi == head && ii == cmp_idx {
+                continue;
+            }
+            if bi == latch && ii == bin_idx {
+                continue;
+            }
+            match *inst {
+                Inst::ToIndex { src, .. } if src == idx => int_uses += 1,
+                Inst::Convert {
+                    op: ConvOp::F64ToI32,
+                    src,
+                    ..
+                } if src == idx => int_uses += 1,
+                _ => {
+                    inst.uses(|v| {
+                        if v == idx {
+                            f64_uses += 1;
+                        }
+                    });
+                }
+            }
+        }
+        f.blocks[bi].term.uses(|v| {
+            if v == idx {
+                f64_uses += 1;
+            }
+        });
+    }
+    (int_uses, f64_uses)
+}
+
+/// Step 2 of the narrowing: rewrites the header compare `cond` at `cmp_idx` to
+/// compare `i_i32` with the `I32` limit.
+fn rewrite_header_cmp(
+    f: &mut Function,
+    head: usize,
+    cmp_idx: usize,
+    cond: Var,
+    cmp_op: CmpOp,
+    i_i32: Var,
+    limit_kind: LimitKind,
+) {
+    match limit_kind {
+        LimitKind::I32Var(lim_v) => {
+            f.blocks[head].insts[cmp_idx] = Inst::Compare {
+                dst: cond,
+                op: cmp_op,
+                ty: MTy::I32,
+                lhs: i_i32,
+                rhs: lim_v,
+            };
+        }
+        LimitKind::Const(c) => {
+            let lim_v = Var(f.vars.len() as u32);
+            f.vars.push(MTy::I32);
+            let cmp_loc = f.blocks[head].loc_at(cmp_idx);
+            f.blocks[head].insts[cmp_idx] = Inst::Compare {
+                dst: cond,
+                op: cmp_op,
+                ty: MTy::I32,
+                lhs: i_i32,
+                rhs: lim_v,
+            };
+            f.blocks[head].insts.insert(
+                cmp_idx,
+                Inst::Const {
+                    dst: lim_v,
+                    value: Const::I32(c),
+                },
+            );
+            if f.blocks[head].locs.len() >= cmp_idx {
+                f.blocks[head].locs.insert(cmp_idx, cmp_loc);
+            }
+        }
+    }
+}
+
+/// Step 3 of the narrowing: rewrites the latch increment to an `I32` add of
+/// the step to `i_i32`, dropping the dead copy into the old `f64` variable.
+fn rewrite_latch(f: &mut Function, latch: usize, latch_pat: &LatchPattern, i_i32: Var) {
+    let step_v = Var(f.vars.len() as u32);
+    f.vars.push(MTy::I32);
+    let old_latch_locs = std::mem::take(&mut f.blocks[latch].locs);
+    let mut new_latch = Vec::with_capacity(f.blocks[latch].insts.len() + 1);
+    let mut new_latch_locs = Vec::with_capacity(old_latch_locs.len() + 1);
+    for (ii, inst) in f.blocks[latch].insts.drain(..).enumerate() {
+        let loc = old_latch_locs.get(ii).copied().unwrap_or(SourceLoc::NONE);
+        if ii == latch_pat.bin_idx {
+            new_latch.push(Inst::Const {
+                dst: step_v,
+                value: Const::I32(latch_pat.step),
+            });
+            new_latch.push(Inst::Binary {
+                dst: i_i32,
+                op: BinOp::Add,
+                ty: MTy::I32,
+                lhs: i_i32,
+                rhs: step_v,
+            });
+        } else if latch_pat.copy_idx == Some(ii) {
+            // Dead copy into old `f64` `idx`; drop it.
+        } else {
+            new_latch.push(inst);
+        }
+        new_latch_locs.resize(new_latch.len(), loc);
+    }
+    f.blocks[latch].insts = new_latch;
+    f.blocks[latch].locs = new_latch_locs;
+}
+
+/// Step 4 of the narrowing: rewrites the uses of `idx` in `loop_blocks` to
+/// `i_i32` (index conversions become copies; other uses get an `I32ToF64`
+/// conversion).
+fn rewrite_idx_uses(f: &mut Function, loop_blocks: HashSet<usize>, idx: Var, i_i32: Var) {
+    let mut sorted_loop: Vec<usize> = loop_blocks.into_iter().collect();
+    sorted_loop.sort_unstable();
+    for bi in sorted_loop {
+        let old_locs = std::mem::take(&mut f.blocks[bi].locs);
+        let mut new_insts = Vec::with_capacity(f.blocks[bi].insts.len());
+        let mut new_locs = Vec::with_capacity(old_locs.len());
+        for (ii, inst) in f.blocks[bi].insts.drain(..).enumerate() {
+            let loc = old_locs.get(ii).copied().unwrap_or(SourceLoc::NONE);
+            match inst {
+                Inst::ToIndex { dst, src } if src == idx => {
+                    new_insts.push(Inst::Copy { dst, src: i_i32 });
+                }
+                Inst::Convert {
+                    dst,
+                    op: ConvOp::F64ToI32,
+                    src,
+                } if src == idx => {
+                    new_insts.push(Inst::Copy { dst, src: i_i32 });
+                }
+                mut other => {
+                    let mut uses_idx = false;
+                    other.uses(|v| {
+                        if v == idx {
+                            uses_idx = true;
+                        }
+                    });
+                    if uses_idx {
+                        let tmp = Var(f.vars.len() as u32);
+                        f.vars.push(MTy::F64);
+                        new_insts.push(Inst::Convert {
+                            dst: tmp,
+                            op: ConvOp::I32ToF64,
+                            src: i_i32,
+                        });
+                        replace_var_in_inst(&mut other, idx, tmp);
+                    }
+                    new_insts.push(other);
+                }
+            }
+            new_locs.resize(new_insts.len(), loc);
+        }
+        let mut term_uses_idx = false;
+        f.blocks[bi].term.uses(|v| {
+            if v == idx {
+                term_uses_idx = true;
+            }
+        });
+        if term_uses_idx {
+            let tmp = Var(f.vars.len() as u32);
+            f.vars.push(MTy::F64);
+            new_insts.push(Inst::Convert {
+                dst: tmp,
+                op: ConvOp::I32ToF64,
+                src: i_i32,
+            });
+            new_locs.push(f.blocks[bi].term_loc);
+            replace_var_in_term(&mut f.blocks[bi].term, idx, tmp);
+        }
+        f.blocks[bi].insts = new_insts;
+        f.blocks[bi].locs = new_locs;
+    }
+}
+
+/// Step 5 of the narrowing: materializes `idx` from `i_i32` on entry to the
+/// exit blocks where it is live.
+fn materialize_at_exits(f: &mut Function, live_exits: HashSet<usize>, idx: Var, i_i32: Var) {
+    let mut sorted_exits: Vec<usize> = live_exits.into_iter().collect();
+    sorted_exits.sort_unstable();
+    for s in sorted_exits {
+        let first_loc = f.blocks[s].loc_at(0);
+        f.blocks[s].insts.insert(
+            0,
+            Inst::Convert {
+                dst: idx,
+                op: ConvOp::I32ToF64,
+                src: i_i32,
+            },
+        );
+        if !f.blocks[s].locs.is_empty() {
+            f.blocks[s].locs.insert(0, first_loc);
+        }
+    }
 }
 
 /// Replaces the uses of `from` in `inst` with `to`.

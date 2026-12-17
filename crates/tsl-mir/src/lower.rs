@@ -1085,6 +1085,89 @@ impl<'a> FnBuilder<'a> {
                 let p = self.place_ref(place, e.ty);
                 Some(self.load(&p))
             }
+            ExprKind::Binary { .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Intrinsic { .. }
+            | ExprKind::Math { .. }
+            | ExprKind::Compare { .. }
+            | ExprKind::Logical { .. }
+            | ExprKind::Convert(..)
+            | ExprKind::Concat(..)
+            | ExprKind::TypeTest { .. }
+            | ExprKind::TypeOf(..)
+            | ExprKind::ValueEq { .. }
+            | ExprKind::NonNull(..) => self.operator_expr(e),
+            ExprKind::Assign { .. } | ExprKind::CompoundAssign { .. } | ExprKind::Update { .. } => {
+                self.assign_expr(e)
+            }
+            ExprKind::Call { .. }
+            | ExprKind::CallHost { .. }
+            | ExprKind::New { .. }
+            | ExprKind::CallVirtual { .. }
+            | ExprKind::CallClosure { .. }
+            | ExprKind::CallIface { .. } => self.call_expr(e),
+            ExprKind::Cond { cond, then, else_ } => {
+                let c = self.expr(cond).expect("condition value");
+                let dst = ty.map(|t| self.new_var(t));
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let join = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: c,
+                    then: then_bb,
+                    else_: else_bb,
+                });
+                for (bb, branch) in [(then_bb, then), (else_bb, else_)] {
+                    self.switch_to(bb);
+                    let v = self.expr(branch);
+                    if let (Some(dst), Some(v)) = (dst, v) {
+                        self.emit(Inst::Copy { dst, src: v });
+                    }
+                    self.jump(join);
+                }
+                self.switch_to(join);
+                dst
+            }
+            ExprKind::StrLen(..)
+            | ExprKind::StrCodePointStr { .. }
+            | ExprKind::StrCharLen { .. }
+            | ExprKind::ArrayLit(..)
+            | ExprKind::ArrayLen(..)
+            | ExprKind::ArrayPush { .. }
+            | ExprKind::DictNew(..)
+            | ExprKind::DictGet { .. }
+            | ExprKind::DictSet { .. }
+            | ExprKind::DictDelete { .. }
+            | ExprKind::DictHas { .. }
+            | ExprKind::DictKeys(..)
+            | ExprKind::ArrayPop(..)
+            | ExprKind::StrIndex { .. } => self.collection_expr(e),
+            ExprKind::InstanceOf { .. }
+            | ExprKind::Closure { .. }
+            | ExprKind::BoxOf(..)
+            | ExprKind::BoxValue(..)
+            | ExprKind::CheckedCast(..)
+            | ExprKind::UnboxValue(..)
+            | ExprKind::CaptureBoxOf(..)
+            | ExprKind::CaptureCellOf(..)
+            | ExprKind::CellLet { .. }
+            | ExprKind::NewCell(..)
+            | ExprKind::ObjectLit { .. } => self.object_expr(e),
+            ExprKind::Seq { stmts, value } => {
+                self.stmts(stmts);
+                self.expr(value)
+            }
+            ExprKind::Await { .. } | ExprKind::Yield { .. } => {
+                unreachable!("`await` / `yield` are rewritten by the checker")
+            }
+        }
+    }
+
+    /// Lowers an operator expression: arithmetic, comparison, logic, conversion
+    /// or type test.
+    fn operator_expr(&mut self, e: &hir::Expr) -> Option<Var> {
+        let ty = mty(e.ty);
+        match &e.kind {
             ExprKind::Binary { op, lhs, rhs } => {
                 let vs = self.operands(&[lhs, rhs]);
                 Some(self.binary(*op, e.ty, vs[0], vs[1]))
@@ -1168,6 +1251,73 @@ impl<'a> FnBuilder<'a> {
                 self.emit(Inst::Concat { dst, parts });
                 Some(dst)
             }
+            ExprKind::TypeTest { expr, test } => {
+                let src = self.expr(expr).expect("tested value");
+                let dst = self.new_var(MTy::Bool);
+                let test = match *test {
+                    hir::TypeTest::Null => TypeTest::Null,
+                    hir::TypeTest::Undefined => TypeTest::Undefined,
+                    hir::TypeTest::Nullish => TypeTest::Nullish,
+                    hir::TypeTest::Prim(t) => TypeTest::Prim(prim_kind(t)),
+                    hir::TypeTest::Str => TypeTest::Str,
+                    hir::TypeTest::Array => TypeTest::Array,
+                    hir::TypeTest::Function => TypeTest::Function,
+                    hir::TypeTest::Class(c) => TypeTest::Class(c.0),
+                    hir::TypeTest::Object => TypeTest::Object,
+                    hir::TypeTest::Iface(i) => TypeTest::Iface(i.0),
+                };
+                self.emit(Inst::TypeTest { dst, src, test });
+                Some(dst)
+            }
+            ExprKind::TypeOf(inner) => {
+                let src = self.expr(inner).expect("value");
+                let dst = self.new_var(MTy::Str);
+                self.emit(Inst::TypeOf { dst, src });
+                Some(dst)
+            }
+            ExprKind::ValueEq { lhs, rhs, equal } => {
+                let vs = self.operands(&[lhs, rhs]);
+                let dst = self.new_var(MTy::Bool);
+                let is_nullish = |e: &hir::Expr| {
+                    matches!(
+                        e.kind,
+                        ExprKind::Const(hir::Const::Null | hir::Const::Undefined)
+                    )
+                };
+                if is_nullish(lhs) || is_nullish(rhs) {
+                    // `null` and `undefined` are each one constant: compare
+                    // references.
+                    self.emit(Inst::Compare {
+                        dst,
+                        op: if *equal { CmpOp::Eq } else { CmpOp::Ne },
+                        ty: MTy::Ref,
+                        lhs: vs[0],
+                        rhs: vs[1],
+                    });
+                    return Some(dst);
+                }
+                self.emit(Inst::ValueEq {
+                    dst,
+                    lhs: vs[0],
+                    rhs: vs[1],
+                    equal: *equal,
+                });
+                Some(dst)
+            }
+            ExprKind::NonNull(inner) => {
+                let src = self.expr(inner).expect("value");
+                self.emit(Inst::CheckNonNull { src });
+                Some(src)
+            }
+            _ => unreachable!("not an operator expression"),
+        }
+    }
+
+    /// Lowers an assignment, compound assignment or update to a place of a
+    /// value type.
+    fn assign_expr(&mut self, e: &hir::Expr) -> Option<Var> {
+        let ty = mty(e.ty);
+        match &e.kind {
             ExprKind::Assign { place, value } => {
                 let p = self.place_ref(place, e.ty);
                 let v = self.expr(value).expect("assigned value");
@@ -1237,6 +1387,15 @@ impl<'a> FnBuilder<'a> {
                 self.store(&p, new);
                 Some(if *prefix { new } else { old })
             }
+            _ => unreachable!("not an assignment"),
+        }
+    }
+
+    /// Lowers a call: direct, host, virtual, closure, interface or constructor
+    /// call.
+    fn call_expr(&mut self, e: &hir::Expr) -> Option<Var> {
+        let ty = mty(e.ty);
+        match &e.kind {
             ExprKind::Call { func, args } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);
@@ -1287,28 +1446,69 @@ impl<'a> FnBuilder<'a> {
                 });
                 dst
             }
-            ExprKind::Cond { cond, then, else_ } => {
-                let c = self.expr(cond).expect("condition value");
-                let dst = ty.map(|t| self.new_var(t));
-                let then_bb = self.new_block();
-                let else_bb = self.new_block();
-                let join = self.new_block();
-                self.terminate(Terminator::Branch {
-                    cond: c,
-                    then: then_bb,
-                    else_: else_bb,
+            ExprKind::New { class, ctor, args } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let mut vs = self.operands(&refs);
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::NewObject {
+                    dst,
+                    class: class.0,
                 });
-                for (bb, branch) in [(then_bb, then), (else_bb, else_)] {
-                    self.switch_to(bb);
-                    let v = self.expr(branch);
-                    if let (Some(dst), Some(v)) = (dst, v) {
-                        self.emit(Inst::Copy { dst, src: v });
-                    }
-                    self.jump(join);
+                vs.insert(0, dst);
+                self.emit(Inst::Call {
+                    dst: None,
+                    func: FuncId(ctor.0),
+                    args: vs,
+                });
+                Some(dst)
+            }
+            ExprKind::CallVirtual { slot, args } => {
+                let target = self.devirtualize(args[0].ty, *slot);
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let args = self.operands(&refs);
+                let dst = ty.map(|t| self.new_var(t));
+                match target {
+                    Some(func) => self.emit(Inst::Call { dst, func, args }),
+                    None => self.emit(Inst::CallVirtual {
+                        dst,
+                        slot: *slot,
+                        args,
+                    }),
                 }
-                self.switch_to(join);
                 dst
             }
+            ExprKind::CallClosure { callee, args } => {
+                let mut refs: Vec<&hir::Expr> = vec![callee];
+                refs.extend(args.iter());
+                let args = self.operands(&refs);
+                let dst = ty.map(|t| self.new_var(t));
+                self.emit(Inst::CallClosure { dst, args });
+                dst
+            }
+            ExprKind::CallIface {
+                iface,
+                method,
+                args,
+            } => {
+                let refs: Vec<&hir::Expr> = args.iter().collect();
+                let args = self.operands(&refs);
+                let dst = ty.map(|t| self.new_var(t));
+                self.emit(Inst::CallIface {
+                    dst,
+                    iface: iface.0,
+                    method: *method,
+                    args,
+                });
+                dst
+            }
+            _ => unreachable!("not a call"),
+        }
+    }
+
+    /// Lowers a string, array or dictionary operation.
+    fn collection_expr(&mut self, e: &hir::Expr) -> Option<Var> {
+        let ty = mty(e.ty);
+        match &e.kind {
             ExprKind::StrLen(s) => Some(self.str_len(s)),
             ExprKind::StrCodePointStr { string, index } => {
                 let vs = self.operands(&[string, index]);
@@ -1372,77 +1572,6 @@ impl<'a> FnBuilder<'a> {
                 }
                 Some(len)
             }
-            ExprKind::New { class, ctor, args } => {
-                let refs: Vec<&hir::Expr> = args.iter().collect();
-                let mut vs = self.operands(&refs);
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::NewObject {
-                    dst,
-                    class: class.0,
-                });
-                vs.insert(0, dst);
-                self.emit(Inst::Call {
-                    dst: None,
-                    func: FuncId(ctor.0),
-                    args: vs,
-                });
-                Some(dst)
-            }
-            ExprKind::CallVirtual { slot, args } => {
-                let target = self.devirtualize(args[0].ty, *slot);
-                let refs: Vec<&hir::Expr> = args.iter().collect();
-                let args = self.operands(&refs);
-                let dst = ty.map(|t| self.new_var(t));
-                match target {
-                    Some(func) => self.emit(Inst::Call { dst, func, args }),
-                    None => self.emit(Inst::CallVirtual {
-                        dst,
-                        slot: *slot,
-                        args,
-                    }),
-                }
-                dst
-            }
-            ExprKind::InstanceOf { expr, class } => {
-                let object = self.expr(expr).expect("object value");
-                let dst = self.new_var(MTy::Bool);
-                self.emit(Inst::InstanceOf {
-                    dst,
-                    object,
-                    class: class.0,
-                });
-                Some(dst)
-            }
-            ExprKind::Closure { func, captures } => {
-                let refs: Vec<&hir::Expr> = captures.iter().collect();
-                let captures = self.operands(&refs);
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::NewClosure {
-                    dst,
-                    func: FuncId(func.0),
-                    captures,
-                });
-                Some(dst)
-            }
-            ExprKind::BoxOf(l) => Some(self.locals[l.0 as usize]),
-            ExprKind::BoxValue(inner) => {
-                let src = self.expr(inner).expect("boxed value");
-                let dst = self.new_var(MTy::Ref);
-                self.emit(Inst::BoxPrim {
-                    dst,
-                    kind: prim_kind(inner.ty),
-                    src,
-                });
-                Some(dst)
-            }
-            ExprKind::CheckedCast(inner) => {
-                let src = self.expr(inner).expect("any value");
-                let t = self.cast_target(e.ty);
-                let target = intern_cast(&mut self.strings.casts, t);
-                let dst = self.new_var(mty(e.ty).expect("cast target"));
-                self.emit(Inst::CheckedCast { dst, src, target });
-                Some(dst)
-            }
             ExprKind::DictNew(entries) => {
                 let refs: Vec<&hir::Expr> = entries.iter().map(|(_, v)| v).collect();
                 let values = self.operands(&refs);
@@ -1496,73 +1625,76 @@ impl<'a> FnBuilder<'a> {
                 self.emit(Inst::DictKeys { dst, dict });
                 Some(dst)
             }
+            ExprKind::ArrayPop(a) => {
+                let elem = elem_kind(a.ty.elem().expect("array type"));
+                let array = self.expr(a).expect("array value");
+                let dst = self.new_var(ty.expect("element value"));
+                self.emit(Inst::ArrayPop { dst, array, elem });
+                Some(dst)
+            }
+            ExprKind::StrIndex { string, index } => {
+                let vs = self.operands(&[string, index]);
+                let dst = self.new_var(MTy::Str);
+                self.emit(Inst::StrIndex {
+                    dst,
+                    string: vs[0],
+                    index: vs[1],
+                });
+                Some(dst)
+            }
+            _ => unreachable!("not a string, array or dictionary operation"),
+        }
+    }
+
+    /// Lowers an object, closure, box or capture-cell expression.
+    fn object_expr(&mut self, e: &hir::Expr) -> Option<Var> {
+        let ty = mty(e.ty);
+        match &e.kind {
+            ExprKind::InstanceOf { expr, class } => {
+                let object = self.expr(expr).expect("object value");
+                let dst = self.new_var(MTy::Bool);
+                self.emit(Inst::InstanceOf {
+                    dst,
+                    object,
+                    class: class.0,
+                });
+                Some(dst)
+            }
+            ExprKind::Closure { func, captures } => {
+                let refs: Vec<&hir::Expr> = captures.iter().collect();
+                let captures = self.operands(&refs);
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::NewClosure {
+                    dst,
+                    func: FuncId(func.0),
+                    captures,
+                });
+                Some(dst)
+            }
+            ExprKind::BoxOf(l) => Some(self.locals[l.0 as usize]),
+            ExprKind::BoxValue(inner) => {
+                let src = self.expr(inner).expect("boxed value");
+                let dst = self.new_var(MTy::Ref);
+                self.emit(Inst::BoxPrim {
+                    dst,
+                    kind: prim_kind(inner.ty),
+                    src,
+                });
+                Some(dst)
+            }
+            ExprKind::CheckedCast(inner) => {
+                let src = self.expr(inner).expect("any value");
+                let t = self.cast_target(e.ty);
+                let target = intern_cast(&mut self.strings.casts, t);
+                let dst = self.new_var(mty(e.ty).expect("cast target"));
+                self.emit(Inst::CheckedCast { dst, src, target });
+                Some(dst)
+            }
             ExprKind::UnboxValue(inner) => {
                 let src = self.expr(inner).expect("union value");
                 let dst = self.new_var(ty.expect("unboxed value"));
                 self.emit(Inst::UnboxPrim { dst, src });
                 Some(dst)
-            }
-            ExprKind::TypeTest { expr, test } => {
-                let src = self.expr(expr).expect("tested value");
-                let dst = self.new_var(MTy::Bool);
-                let test = match *test {
-                    hir::TypeTest::Null => TypeTest::Null,
-                    hir::TypeTest::Undefined => TypeTest::Undefined,
-                    hir::TypeTest::Nullish => TypeTest::Nullish,
-                    hir::TypeTest::Prim(t) => TypeTest::Prim(prim_kind(t)),
-                    hir::TypeTest::Str => TypeTest::Str,
-                    hir::TypeTest::Array => TypeTest::Array,
-                    hir::TypeTest::Function => TypeTest::Function,
-                    hir::TypeTest::Class(c) => TypeTest::Class(c.0),
-                    hir::TypeTest::Object => TypeTest::Object,
-                    hir::TypeTest::Iface(i) => TypeTest::Iface(i.0),
-                };
-                self.emit(Inst::TypeTest { dst, src, test });
-                Some(dst)
-            }
-            ExprKind::TypeOf(inner) => {
-                let src = self.expr(inner).expect("value");
-                let dst = self.new_var(MTy::Str);
-                self.emit(Inst::TypeOf { dst, src });
-                Some(dst)
-            }
-            ExprKind::ValueEq { lhs, rhs, equal } => {
-                let vs = self.operands(&[lhs, rhs]);
-                let dst = self.new_var(MTy::Bool);
-                let is_nullish = |e: &hir::Expr| {
-                    matches!(
-                        e.kind,
-                        ExprKind::Const(hir::Const::Null | hir::Const::Undefined)
-                    )
-                };
-                if is_nullish(lhs) || is_nullish(rhs) {
-                    // `null` and `undefined` are each one constant: compare
-                    // references.
-                    self.emit(Inst::Compare {
-                        dst,
-                        op: if *equal { CmpOp::Eq } else { CmpOp::Ne },
-                        ty: MTy::Ref,
-                        lhs: vs[0],
-                        rhs: vs[1],
-                    });
-                    return Some(dst);
-                }
-                self.emit(Inst::ValueEq {
-                    dst,
-                    lhs: vs[0],
-                    rhs: vs[1],
-                    equal: *equal,
-                });
-                Some(dst)
-            }
-            ExprKind::NonNull(inner) => {
-                let src = self.expr(inner).expect("value");
-                self.emit(Inst::CheckNonNull { src });
-                Some(src)
-            }
-            ExprKind::Seq { stmts, value } => {
-                self.stmts(stmts);
-                self.expr(value)
             }
             ExprKind::CaptureBoxOf(i) => {
                 let dst = self.new_var(MTy::Ref);
@@ -1607,30 +1739,6 @@ impl<'a> FnBuilder<'a> {
                 });
                 Some(cell)
             }
-            ExprKind::CallClosure { callee, args } => {
-                let mut refs: Vec<&hir::Expr> = vec![callee];
-                refs.extend(args.iter());
-                let args = self.operands(&refs);
-                let dst = ty.map(|t| self.new_var(t));
-                self.emit(Inst::CallClosure { dst, args });
-                dst
-            }
-            ExprKind::CallIface {
-                iface,
-                method,
-                args,
-            } => {
-                let refs: Vec<&hir::Expr> = args.iter().collect();
-                let args = self.operands(&refs);
-                let dst = ty.map(|t| self.new_var(t));
-                self.emit(Inst::CallIface {
-                    dst,
-                    iface: iface.0,
-                    method: *method,
-                    args,
-                });
-                dst
-            }
             ExprKind::ObjectLit { class, fields } => {
                 let refs: Vec<&hir::Expr> = fields.iter().map(|(_, e)| e).collect();
                 let vs = self.operands(&refs);
@@ -1650,26 +1758,7 @@ impl<'a> FnBuilder<'a> {
                 }
                 Some(dst)
             }
-            ExprKind::ArrayPop(a) => {
-                let elem = elem_kind(a.ty.elem().expect("array type"));
-                let array = self.expr(a).expect("array value");
-                let dst = self.new_var(ty.expect("element value"));
-                self.emit(Inst::ArrayPop { dst, array, elem });
-                Some(dst)
-            }
-            ExprKind::Await { .. } | ExprKind::Yield { .. } => {
-                unreachable!("`await` / `yield` are rewritten by the checker")
-            }
-            ExprKind::StrIndex { string, index } => {
-                let vs = self.operands(&[string, index]);
-                let dst = self.new_var(MTy::Str);
-                self.emit(Inst::StrIndex {
-                    dst,
-                    string: vs[0],
-                    index: vs[1],
-                });
-                Some(dst)
-            }
+            _ => unreachable!("not an object, closure or cell expression"),
         }
     }
 

@@ -608,221 +608,23 @@ fn version_counted_loops(f: &mut Function) {
     let n_orig = f.blocks.len();
     let preds = crate::cfg::preds(f, false);
 
-    struct Candidate {
-        pre: usize,
-        head: usize,
-        body: usize,
-        cont: usize,
-        exit: usize,
-        idx: Var,
-        limit: Var,
-        /// True for `idx <= limit`, false for `idx < limit`.
-        inclusive: bool,
-        /// Step variable (or constant positive step in `cont`).
-        step_var: Option<Var>,
-        step_const: Option<i32>,
-        arrays: Vec<Var>,
-    }
-
     let mut candidates = Vec::new();
     let mut claimed_blocks: HashSet<usize> = HashSet::new();
 
     for head in 0..n_orig {
-        if claimed_blocks.contains(&head) || preds[head].len() != 2 {
-            continue;
-        }
-        let Terminator::Branch { cond, then, else_ } = f.blocks[head].term else {
+        let Some(cand) = find_counted_loop(f, &preds, head, &claimed_blocks) else {
             continue;
         };
-        let body = then.0 as usize;
-        let exit = else_.0 as usize;
-        if body == head || body == exit || preds[body].as_slice() != [head] {
-            continue;
-        }
-        let Terminator::Jump(cont_id) = f.blocks[body].term else {
-            continue;
-        };
-        let cont = cont_id.0 as usize;
-        if cont == head || cont == body || preds[cont].as_slice() != [body] {
-            continue;
-        }
-        if f.blocks[cont].term != Terminator::Jump(BlockId(head as u32)) {
-            continue;
-        }
-        // Identify the single entry predecessor `pre` (other than `cont`).
-        let pre = if preds[head][0] == cont {
-            preds[head][1]
-        } else if preds[head][1] == cont {
-            preds[head][0]
-        } else {
-            continue;
-        };
-        if pre == head || pre == body || pre == cont || claimed_blocks.contains(&pre) {
-            continue;
-        }
-        // Require `pre` to end with an unconditional jump to `head` so we can
-        // replace it with the preheader guard chain cleanly.
-        if f.blocks[pre].term != Terminator::Jump(BlockId(head as u32)) {
-            continue;
-        }
-        let handler = f.blocks[head].handler;
-        if f.blocks[body].handler != handler
-            || f.blocks[cont].handler != handler
-            || f.blocks[pre].handler != handler
-        {
-            continue;
-        }
-
-        // Parse header condition: `cond = Cmp(Le | Lt, I32, idx, limit)` (or
-        // reversed).
-        let Some((idx, limit, inclusive)) = parse_head_cmp(&f.blocks[head].insts, cond) else {
-            continue;
-        };
-        if f.vars[idx.0 as usize] != MTy::I32 || f.vars[limit.0 as usize] != MTy::I32 {
-            continue;
-        }
-
-        // Parse latch increment in `cont`: `idx = idx + step` (step var or
-        // positive const).
-        let Some((step_var, step_const)) = parse_cont_step(&f.blocks[cont].insts, idx) else {
-            continue;
-        };
-
-        // Check that `body` contains at least one checked `ArrayGet`/`ArraySet`
-        // indexed by `idx`, has no mutating/calling ops, and does not modify
-        // `idx`, `limit`, `step_var`, or any accessed array.
-        let mut arrays = Vec::new();
-        let mut body_ok = true;
-        for inst in &f.blocks[body].insts {
-            if let Some(d) = inst.def() {
-                if d == idx || d == limit || step_var == Some(d) {
-                    body_ok = false;
-                    break;
-                }
-            }
-            match *inst {
-                Inst::ArrayGet {
-                    array,
-                    index,
-                    checked: true,
-                    ..
-                }
-                | Inst::ArraySet {
-                    array,
-                    index,
-                    checked: true,
-                    ..
-                } if index == idx => {
-                    if !arrays.contains(&array) {
-                        arrays.push(array);
-                    }
-                }
-                Inst::Const { .. }
-                | Inst::Copy { .. }
-                | Inst::Unary { .. }
-                | Inst::Binary { .. }
-                | Inst::Compare { .. }
-                | Inst::Convert { .. }
-                | Inst::ArrayLen { .. }
-                | Inst::ArrayTag { .. }
-                | Inst::ArrayGet { .. }
-                | Inst::ArraySet { checked: false, .. }
-                | Inst::FieldGet { .. }
-                | Inst::FieldSet { .. } => {}
-                _ => {
-                    body_ok = false;
-                    break;
-                }
-            }
-        }
-        if !body_ok || arrays.is_empty() {
-            continue;
-        }
-        // Ensure none of the accessed arrays are redefined in `head`, `body`,
-        // or `cont`.
-        let array_modified = [head, body, cont].iter().any(|&bi| {
-            f.blocks[bi]
-                .insts
-                .iter()
-                .filter_map(Inst::def)
-                .any(|d| arrays.contains(&d))
-        });
-        if array_modified {
-            continue;
-        }
-        // Also ensure `head` doesn't modify `idx`, `limit`, or `step_var`.
-        let head_modifies = f.blocks[head]
-            .insts
-            .iter()
-            .filter_map(Inst::def)
-            .any(|d| d == idx || d == limit || step_var == Some(d));
-        if head_modifies {
-            continue;
-        }
-
-        claimed_blocks.insert(pre);
-        claimed_blocks.insert(head);
-        claimed_blocks.insert(body);
-        claimed_blocks.insert(cont);
-        candidates.push(Candidate {
-            pre,
-            head,
-            body,
-            cont,
-            exit,
-            idx,
-            limit,
-            inclusive,
-            step_var,
-            step_const,
-            arrays,
-        });
+        claimed_blocks.insert(cand.pre);
+        claimed_blocks.insert(cand.head);
+        claimed_blocks.insert(cand.body);
+        claimed_blocks.insert(cand.cont);
+        candidates.push(cand);
     }
 
     for cand in candidates {
         let handler = f.blocks[cand.head].handler;
-        let head_fast_id = BlockId(f.blocks.len() as u32);
-        let body_fast_id = BlockId(head_fast_id.0 + 1);
-        let cont_fast_id = BlockId(head_fast_id.0 + 2);
-
-        // Clone `head`, `body`, `cont` into fast versions with `checked =
-        // false`.
-        let mut head_fast = f.blocks[cand.head].clone();
-        head_fast.term = Terminator::Branch {
-            cond: match head_fast.term {
-                Terminator::Branch { cond, .. } => cond,
-                _ => unreachable!(),
-            },
-            then: body_fast_id,
-            else_: BlockId(cand.exit as u32),
-        };
-        let mut body_fast = f.blocks[cand.body].clone();
-        for inst in &mut body_fast.insts {
-            match inst {
-                Inst::ArrayGet {
-                    array,
-                    index,
-                    checked,
-                    ..
-                }
-                | Inst::ArraySet {
-                    array,
-                    index,
-                    checked,
-                    ..
-                } if *index == cand.idx && cand.arrays.contains(array) => {
-                    *checked = false;
-                }
-                _ => {}
-            }
-        }
-        body_fast.term = Terminator::Jump(cont_fast_id);
-        let mut cont_fast = f.blocks[cand.cont].clone();
-        cont_fast.term = Terminator::Jump(head_fast_id);
-
-        f.blocks.push(head_fast);
-        f.blocks.push(body_fast);
-        f.blocks.push(cont_fast);
+        let head_fast_id = clone_fast_loop(f, &cand);
 
         let slow_head = BlockId(cand.head as u32);
         let new_var = |f: &mut Function, ty: MTy| -> Var {
@@ -976,6 +778,224 @@ fn version_counted_loops(f: &mut Function) {
         // Final guard block jumps directly into `head_fast_id`.
         f.blocks[cur_bb].term = Terminator::Jump(head_fast_id);
     }
+}
+
+/// A canonical counted loop found by [`find_counted_loop`].
+struct CountedLoop {
+    pre: usize,
+    head: usize,
+    body: usize,
+    cont: usize,
+    exit: usize,
+    idx: Var,
+    limit: Var,
+    /// True for `idx <= limit`, false for `idx < limit`.
+    inclusive: bool,
+    /// Step variable (or constant positive step in `cont`).
+    step_var: Option<Var>,
+    step_const: Option<i32>,
+    arrays: Vec<Var>,
+}
+
+/// Recognizes the canonical counted loop with header `head` for
+/// [`version_counted_loops`] (none of its blocks in `claimed_blocks`).
+fn find_counted_loop(
+    f: &Function,
+    preds: &[Vec<usize>],
+    head: usize,
+    claimed_blocks: &HashSet<usize>,
+) -> Option<CountedLoop> {
+    use crate::BlockId;
+    if claimed_blocks.contains(&head) || preds[head].len() != 2 {
+        return None;
+    }
+    let Terminator::Branch { cond, then, else_ } = f.blocks[head].term else {
+        return None;
+    };
+    let body = then.0 as usize;
+    let exit = else_.0 as usize;
+    if body == head || body == exit || preds[body].as_slice() != [head] {
+        return None;
+    }
+    let Terminator::Jump(cont_id) = f.blocks[body].term else {
+        return None;
+    };
+    let cont = cont_id.0 as usize;
+    if cont == head || cont == body || preds[cont].as_slice() != [body] {
+        return None;
+    }
+    if f.blocks[cont].term != Terminator::Jump(BlockId(head as u32)) {
+        return None;
+    }
+    // Identify the single entry predecessor `pre` (other than `cont`).
+    let pre = if preds[head][0] == cont {
+        preds[head][1]
+    } else if preds[head][1] == cont {
+        preds[head][0]
+    } else {
+        return None;
+    };
+    if pre == head || pre == body || pre == cont || claimed_blocks.contains(&pre) {
+        return None;
+    }
+    // Require `pre` to end with an unconditional jump to `head` so we can
+    // replace it with the preheader guard chain cleanly.
+    if f.blocks[pre].term != Terminator::Jump(BlockId(head as u32)) {
+        return None;
+    }
+    let handler = f.blocks[head].handler;
+    if f.blocks[body].handler != handler
+        || f.blocks[cont].handler != handler
+        || f.blocks[pre].handler != handler
+    {
+        return None;
+    }
+
+    // Parse header condition: `cond = Cmp(Le | Lt, I32, idx, limit)` (or
+    // reversed).
+    let (idx, limit, inclusive) = parse_head_cmp(&f.blocks[head].insts, cond)?;
+    if f.vars[idx.0 as usize] != MTy::I32 || f.vars[limit.0 as usize] != MTy::I32 {
+        return None;
+    }
+
+    // Parse latch increment in `cont`: `idx = idx + step` (step var or
+    // positive const).
+    let (step_var, step_const) = parse_cont_step(&f.blocks[cont].insts, idx)?;
+
+    // Check that `body` contains at least one checked `ArrayGet`/`ArraySet`
+    // indexed by `idx`, has no mutating/calling ops, and does not modify
+    // `idx`, `limit`, `step_var`, or any accessed array.
+    let mut arrays = Vec::new();
+    let mut body_ok = true;
+    for inst in &f.blocks[body].insts {
+        if let Some(d) = inst.def() {
+            if d == idx || d == limit || step_var == Some(d) {
+                body_ok = false;
+                break;
+            }
+        }
+        match *inst {
+            Inst::ArrayGet {
+                array,
+                index,
+                checked: true,
+                ..
+            }
+            | Inst::ArraySet {
+                array,
+                index,
+                checked: true,
+                ..
+            } if index == idx => {
+                if !arrays.contains(&array) {
+                    arrays.push(array);
+                }
+            }
+            Inst::Const { .. }
+            | Inst::Copy { .. }
+            | Inst::Unary { .. }
+            | Inst::Binary { .. }
+            | Inst::Compare { .. }
+            | Inst::Convert { .. }
+            | Inst::ArrayLen { .. }
+            | Inst::ArrayTag { .. }
+            | Inst::ArrayGet { .. }
+            | Inst::ArraySet { checked: false, .. }
+            | Inst::FieldGet { .. }
+            | Inst::FieldSet { .. } => {}
+            _ => {
+                body_ok = false;
+                break;
+            }
+        }
+    }
+    if !body_ok || arrays.is_empty() {
+        return None;
+    }
+    // Ensure none of the accessed arrays are redefined in `head`, `body`,
+    // or `cont`.
+    let array_modified = [head, body, cont].iter().any(|&bi| {
+        f.blocks[bi]
+            .insts
+            .iter()
+            .filter_map(Inst::def)
+            .any(|d| arrays.contains(&d))
+    });
+    if array_modified {
+        return None;
+    }
+    // Also ensure `head` doesn't modify `idx`, `limit`, or `step_var`.
+    let head_modifies = f.blocks[head]
+        .insts
+        .iter()
+        .filter_map(Inst::def)
+        .any(|d| d == idx || d == limit || step_var == Some(d));
+    if head_modifies {
+        return None;
+    }
+
+    Some(CountedLoop {
+        pre,
+        head,
+        body,
+        cont,
+        exit,
+        idx,
+        limit,
+        inclusive,
+        step_var,
+        step_const,
+        arrays,
+    })
+}
+
+/// Appends to `f` the fast copy of the loop `cand` (head, body, cont) with
+/// unchecked array accesses; returns the id of the fast head.
+fn clone_fast_loop(f: &mut Function, cand: &CountedLoop) -> crate::BlockId {
+    use crate::BlockId;
+    let head_fast_id = BlockId(f.blocks.len() as u32);
+    let body_fast_id = BlockId(head_fast_id.0 + 1);
+    let cont_fast_id = BlockId(head_fast_id.0 + 2);
+
+    // Clone `head`, `body`, `cont` into fast versions with `checked =
+    // false`.
+    let mut head_fast = f.blocks[cand.head].clone();
+    head_fast.term = Terminator::Branch {
+        cond: match head_fast.term {
+            Terminator::Branch { cond, .. } => cond,
+            _ => unreachable!(),
+        },
+        then: body_fast_id,
+        else_: BlockId(cand.exit as u32),
+    };
+    let mut body_fast = f.blocks[cand.body].clone();
+    for inst in &mut body_fast.insts {
+        match inst {
+            Inst::ArrayGet {
+                array,
+                index,
+                checked,
+                ..
+            }
+            | Inst::ArraySet {
+                array,
+                index,
+                checked,
+                ..
+            } if *index == cand.idx && cand.arrays.contains(array) => {
+                *checked = false;
+            }
+            _ => {}
+        }
+    }
+    body_fast.term = Terminator::Jump(cont_fast_id);
+    let mut cont_fast = f.blocks[cand.cont].clone();
+    cont_fast.term = Terminator::Jump(head_fast_id);
+
+    f.blocks.push(head_fast);
+    f.blocks.push(body_fast);
+    f.blocks.push(cont_fast);
+    head_fast_id
 }
 
 fn parse_head_cmp(insts: &[Inst], cond: Var) -> Option<(Var, Var, bool)> {
