@@ -1919,305 +1919,15 @@ impl Lowerer {
                 }
             }
         }
-        let mut fields = Vec::new();
-        let mut methods = Vec::new();
-        let mut method_overloads: Vec<(String, bool, OverloadSig)> = Vec::new();
-        let mut ctor_overloads: Vec<OverloadSig> = Vec::new();
-        let mut ctor = None;
-        let mut static_blocks = Vec::new();
+        let mut cb = ClassMembers::default();
         let mut ok = true;
         for el in &c.body.body {
             match el {
                 o::ClassElement::PropertyDefinition(p) => {
-                    if let Some(d) = p.decorators.first() {
-                        self.unsupported(
-                            codes::DECORATOR,
-                            "decorators are not supported",
-                            "call a wrapper function explicitly instead",
-                            d.span,
-                        );
-                        ok = false;
-                        continue;
-                    }
-                    if p.r#type == o::PropertyDefinitionType::TSAbstractPropertyDefinition {
-                        let Some(name) = self.property_key(&p.key) else {
-                            ok = false;
-                            continue;
-                        };
-                        let ty = p
-                            .type_annotation
-                            .as_ref()
-                            .and_then(|t| self.type_expr(&t.type_annotation));
-                        let span = self.span(p.span);
-                        let acc = access(p.accessibility);
-                        // Desugar `abstract [readonly] x: T` into abstract
-                        // `get#x(): T` (and `set#x(v: T): void` if mutable).
-                        methods.push(MethodDecl {
-                            name: Ident {
-                                name: format!("get#{}", name.name),
-                                span: name.span,
-                            },
-                            type_params: Vec::new(),
-                            params: Vec::new(),
-                            ret: ty.clone(),
-                            overloads: Vec::new(),
-                            body: None,
-                            is_static: p.r#static,
-                            access: acc,
-                            generator: false,
-                            is_async: false,
-                            span,
-                            decorators: Vec::new(),
-                        });
-                        if !p.readonly {
-                            methods.push(MethodDecl {
-                                name: Ident {
-                                    name: format!("set#{}", name.name),
-                                    span: name.span,
-                                },
-                                type_params: Vec::new(),
-                                params: vec![Param {
-                                    name: Ident {
-                                        name: "#v".into(),
-                                        span: name.span,
-                                    },
-                                    ty,
-                                    optional: false,
-                                    default: None,
-                                    rest: false,
-                                    pattern: None,
-                                    span,
-                                }],
-                                ret: Some(TypeExpr::Named(Ident {
-                                    name: "void".into(),
-                                    span,
-                                })),
-                                overloads: Vec::new(),
-                                body: None,
-                                is_static: p.r#static,
-                                access: acc,
-                                generator: false,
-                                is_async: false,
-                                span,
-                                decorators: Vec::new(),
-                            });
-                        }
-                        continue;
-                    }
-                    if p.declare && p.value.is_some() {
-                        self.not_implemented("declared fields with an initializer", p.span);
-                        ok = false;
-                        continue;
-                    }
-                    let definite = p.definite || p.declare;
-                    let Some(name) = self.property_key(&p.key) else {
-                        ok = false;
-                        continue;
-                    };
-                    let ty = p
-                        .type_annotation
-                        .as_ref()
-                        .and_then(|t| self.type_expr(&t.type_annotation));
-                    let init = match &p.value {
-                        Some(v) => match self.expr(v) {
-                            Some(e) => Some(e),
-                            None => {
-                                ok = false;
-                                continue;
-                            }
-                        },
-                        None => None,
-                    };
-                    fields.push(FieldDecl {
-                        name,
-                        ty,
-                        init,
-                        is_static: p.r#static,
-                        readonly: p.readonly,
-                        optional: p.optional,
-                        definite,
-                        access: access(p.accessibility),
-                        span: self.span(p.span),
-                    });
+                    ok &= self.class_property(p, &mut cb);
                 }
                 o::ClassElement::MethodDefinition(m) => {
-                    // Decorators of plain methods are kept for the checker
-                    // (the prelude's `@operator`); others are not supported.
-                    if let Some(d) = m.decorators.first() {
-                        if m.kind != o::MethodDefinitionKind::Method {
-                            self.unsupported(
-                                codes::DECORATOR,
-                                "decorators are not supported",
-                                "call a wrapper function explicitly instead",
-                                d.span,
-                            );
-                            ok = false;
-                            continue;
-                        }
-                    }
-                    let mut decorators = Vec::new();
-                    for d in &m.decorators {
-                        match self.expr(&d.expression) {
-                            Some(e) => decorators.push(e),
-                            None => ok = false,
-                        }
-                    }
-                    let f = &m.value;
-                    match m.kind {
-                        o::MethodDefinitionKind::Constructor => {
-                            let Some(params) = self.params_with_properties(&f.params, true) else {
-                                ok = false;
-                                continue;
-                            };
-                            let Some(body) = &f.body else {
-                                if let Some(p) = params.iter().find(|p| p.param.default.is_some()) {
-                                    self.not_implemented(
-                                        "default parameters in overload signatures",
-                                        p.param.span.into_oxc(),
-                                    );
-                                    ok = false;
-                                    continue;
-                                }
-                                let plain_params: Vec<Param> =
-                                    params.into_iter().map(|p| p.param).collect();
-                                let span = self.span(m.span);
-                                ctor_overloads.push(OverloadSig {
-                                    type_params: Vec::new(),
-                                    params: plain_params,
-                                    ret: TypeExpr::Named(Ident {
-                                        name: "void".into(),
-                                        span,
-                                    }),
-                                    span,
-                                });
-                                continue;
-                            };
-                            let overloads = std::mem::take(&mut ctor_overloads);
-                            let body = self.function_body(body);
-                            ctor = Some(CtorDecl {
-                                params,
-                                overloads,
-                                body,
-                                access: access(m.accessibility),
-                                span: self.span(m.span),
-                            });
-                        }
-                        kind => {
-                            let Some(mut name) = self.property_key(&m.key) else {
-                                ok = false;
-                                continue;
-                            };
-                            // Accessors are methods named `get#x` / `set#x`.
-                            match kind {
-                                o::MethodDefinitionKind::Get => {
-                                    name.name = format!("get#{}", name.name)
-                                }
-                                o::MethodDefinitionKind::Set => {
-                                    name.name = format!("set#{}", name.name)
-                                }
-                                _ => {}
-                            }
-                            let Some(params) = self.params(&f.params) else {
-                                ok = false;
-                                continue;
-                            };
-                            let ret = f
-                                .return_type
-                                .as_ref()
-                                .and_then(|t| self.type_expr(&t.type_annotation));
-                            let Some(ret) = self.resumable_ret(ret, f.generator, f.r#async, m.span)
-                            else {
-                                ok = false;
-                                continue;
-                            };
-                            let Some(type_params) = self.type_params(f.type_parameters.as_deref())
-                            else {
-                                ok = false;
-                                continue;
-                            };
-                            let is_abstract =
-                                m.r#type == o::MethodDefinitionType::TSAbstractMethodDefinition;
-                            if f.body.is_none() && !is_abstract {
-                                // Method overload signature.
-                                if kind != o::MethodDefinitionKind::Method
-                                    || f.r#async
-                                    || f.generator
-                                {
-                                    self.not_implemented(
-                                        "accessor, `async` or generator overload signatures",
-                                        m.span,
-                                    );
-                                    ok = false;
-                                    continue;
-                                }
-                                if let Some(p) = params.iter().find(|p| p.default.is_some()) {
-                                    self.not_implemented(
-                                        "default parameters in overload signatures",
-                                        p.span.into_oxc(),
-                                    );
-                                    ok = false;
-                                    continue;
-                                }
-                                let Some(ret) = ret else {
-                                    self.unsupported(
-                                        codes::IMPLICIT_ANY,
-                                        "an overload signature needs a return type",
-                                        "write the return type, e.g. `: void`",
-                                        m.span,
-                                    );
-                                    ok = false;
-                                    continue;
-                                };
-                                method_overloads.push((
-                                    name.name,
-                                    m.r#static,
-                                    OverloadSig {
-                                        type_params,
-                                        params,
-                                        ret,
-                                        span: self.span(m.span),
-                                    },
-                                ));
-                                continue;
-                            }
-                            let overloads: Vec<OverloadSig> = {
-                                let (mine, rest): (Vec<_>, Vec<_>) =
-                                    std::mem::take(&mut method_overloads).into_iter().partition(
-                                        |(n, st, _)| *n == name.name && *st == m.r#static,
-                                    );
-                                method_overloads = rest;
-                                mine.into_iter().map(|(_, _, s)| s).collect()
-                            };
-                            if !overloads.is_empty() && f.generator {
-                                self.not_implemented("overloads of generator methods", m.span);
-                                ok = false;
-                                continue;
-                            }
-                            let body = match (&f.body, is_abstract) {
-                                (Some(b), false) => Some(self.function_body(b)),
-                                (None, true) => None,
-                                _ => {
-                                    self.not_implemented("abstract method with body", m.span);
-                                    ok = false;
-                                    continue;
-                                }
-                            };
-                            methods.push(MethodDecl {
-                                name,
-                                type_params,
-                                params,
-                                ret,
-                                overloads,
-                                body,
-                                is_static: m.r#static,
-                                access: access(m.accessibility),
-                                generator: f.generator,
-                                is_async: f.r#async,
-                                decorators,
-                                span: self.span(m.span),
-                            });
-                        }
-                    }
+                    ok &= self.class_method(m, &mut cb);
                 }
                 o::ClassElement::StaticBlock(b) => {
                     let mut stmts = Vec::new();
@@ -2228,110 +1938,11 @@ impl Lowerer {
                         stmts,
                         span: self.span(b.span),
                     };
-                    static_blocks.push((fields.len(), block));
+                    cb.static_blocks.push((cb.fields.len(), block));
                 }
                 // `accessor x = v` behaves like a plain field.
                 o::ClassElement::AccessorProperty(a) => {
-                    if let Some(d) = a.decorators.first() {
-                        self.unsupported(
-                            codes::DECORATOR,
-                            "decorators are not supported",
-                            "call a wrapper function explicitly instead",
-                            d.span,
-                        );
-                        ok = false;
-                        continue;
-                    }
-                    if a.r#type == o::AccessorPropertyType::TSAbstractAccessorProperty {
-                        let Some(name) = self.property_key(&a.key) else {
-                            ok = false;
-                            continue;
-                        };
-                        let ty = a
-                            .type_annotation
-                            .as_ref()
-                            .and_then(|t| self.type_expr(&t.type_annotation));
-                        let span = self.span(a.span);
-                        let acc = access(a.accessibility);
-                        methods.push(MethodDecl {
-                            name: Ident {
-                                name: format!("get#{}", name.name),
-                                span: name.span,
-                            },
-                            type_params: Vec::new(),
-                            params: Vec::new(),
-                            ret: ty.clone(),
-                            overloads: Vec::new(),
-                            body: None,
-                            is_static: a.r#static,
-                            access: acc,
-                            generator: false,
-                            is_async: false,
-                            span,
-                            decorators: Vec::new(),
-                        });
-                        methods.push(MethodDecl {
-                            name: Ident {
-                                name: format!("set#{}", name.name),
-                                span: name.span,
-                            },
-                            type_params: Vec::new(),
-                            params: vec![Param {
-                                name: Ident {
-                                    name: "#v".into(),
-                                    span: name.span,
-                                },
-                                ty,
-                                optional: false,
-                                default: None,
-                                rest: false,
-                                pattern: None,
-                                span,
-                            }],
-                            ret: Some(TypeExpr::Named(Ident {
-                                name: "void".into(),
-                                span,
-                            })),
-                            overloads: Vec::new(),
-                            body: None,
-                            is_static: a.r#static,
-                            access: acc,
-                            generator: false,
-                            is_async: false,
-                            span,
-                            decorators: Vec::new(),
-                        });
-                        continue;
-                    }
-                    let Some(name) = self.property_key(&a.key) else {
-                        ok = false;
-                        continue;
-                    };
-                    let ty = a
-                        .type_annotation
-                        .as_ref()
-                        .and_then(|t| self.type_expr(&t.type_annotation));
-                    let init = match &a.value {
-                        Some(v) => match self.expr(v) {
-                            Some(e) => Some(e),
-                            None => {
-                                ok = false;
-                                continue;
-                            }
-                        },
-                        None => None,
-                    };
-                    fields.push(FieldDecl {
-                        name,
-                        ty,
-                        init,
-                        is_static: a.r#static,
-                        readonly: false,
-                        optional: false,
-                        definite: a.definite,
-                        access: access(a.accessibility),
-                        span: self.span(a.span),
-                    });
+                    ok &= self.class_accessor_property(a, &mut cb);
                 }
                 o::ClassElement::TSIndexSignature(s) => {
                     self.not_implemented("index signatures", s.span);
@@ -2339,7 +1950,7 @@ impl Lowerer {
                 }
             }
         }
-        for sig in ctor_overloads {
+        for sig in cb.ctor_overloads {
             self.diags.push(
                 Diagnostic::error(
                     codes::TYPE_MISMATCH,
@@ -2350,7 +1961,7 @@ impl Lowerer {
             );
             ok = false;
         }
-        for (mname, _, sig) in method_overloads {
+        for (mname, _, sig) in cb.method_overloads {
             self.diags.push(
                 Diagnostic::error(
                     codes::TYPE_MISMATCH,
@@ -2370,14 +1981,391 @@ impl Lowerer {
             extends,
             implements,
             is_abstract: c.r#abstract,
-            fields,
-            methods,
-            ctor,
-            static_blocks,
+            fields: cb.fields,
+            methods: cb.methods,
+            ctor: cb.ctor,
+            static_blocks: cb.static_blocks,
             exported,
             captures: Vec::new(),
             span: self.span(c.span),
         })
+    }
+
+    /// Lowers a property definition of a class body into `cb`.
+    /// Returns false after reporting an error.
+    fn class_property(&mut self, p: &o::PropertyDefinition<'_>, cb: &mut ClassMembers) -> bool {
+        if let Some(d) = p.decorators.first() {
+            self.unsupported(
+                codes::DECORATOR,
+                "decorators are not supported",
+                "call a wrapper function explicitly instead",
+                d.span,
+            );
+            return false;
+        }
+        if p.r#type == o::PropertyDefinitionType::TSAbstractPropertyDefinition {
+            let Some(name) = self.property_key(&p.key) else {
+                return false;
+            };
+            let ty = p
+                .type_annotation
+                .as_ref()
+                .and_then(|t| self.type_expr(&t.type_annotation));
+            let span = self.span(p.span);
+            let acc = access(p.accessibility);
+            // Desugar `abstract [readonly] x: T` into abstract
+            // `get#x(): T` (and `set#x(v: T): void` if mutable).
+            cb.methods.push(MethodDecl {
+                name: Ident {
+                    name: format!("get#{}", name.name),
+                    span: name.span,
+                },
+                type_params: Vec::new(),
+                params: Vec::new(),
+                ret: ty.clone(),
+                overloads: Vec::new(),
+                body: None,
+                is_static: p.r#static,
+                access: acc,
+                generator: false,
+                is_async: false,
+                span,
+                decorators: Vec::new(),
+            });
+            if !p.readonly {
+                cb.methods.push(MethodDecl {
+                    name: Ident {
+                        name: format!("set#{}", name.name),
+                        span: name.span,
+                    },
+                    type_params: Vec::new(),
+                    params: vec![Param {
+                        name: Ident {
+                            name: "#v".into(),
+                            span: name.span,
+                        },
+                        ty,
+                        optional: false,
+                        default: None,
+                        rest: false,
+                        pattern: None,
+                        span,
+                    }],
+                    ret: Some(TypeExpr::Named(Ident {
+                        name: "void".into(),
+                        span,
+                    })),
+                    overloads: Vec::new(),
+                    body: None,
+                    is_static: p.r#static,
+                    access: acc,
+                    generator: false,
+                    is_async: false,
+                    span,
+                    decorators: Vec::new(),
+                });
+            }
+            return true;
+        }
+        if p.declare && p.value.is_some() {
+            self.not_implemented("declared fields with an initializer", p.span);
+            return false;
+        }
+        let definite = p.definite || p.declare;
+        let Some(name) = self.property_key(&p.key) else {
+            return false;
+        };
+        let ty = p
+            .type_annotation
+            .as_ref()
+            .and_then(|t| self.type_expr(&t.type_annotation));
+        let init = match &p.value {
+            Some(v) => match self.expr(v) {
+                Some(e) => Some(e),
+                None => {
+                    return false;
+                }
+            },
+            None => None,
+        };
+        cb.fields.push(FieldDecl {
+            name,
+            ty,
+            init,
+            is_static: p.r#static,
+            readonly: p.readonly,
+            optional: p.optional,
+            definite,
+            access: access(p.accessibility),
+            span: self.span(p.span),
+        });
+        true
+    }
+
+    /// Lowers a method, accessor or constructor definition of a class body into
+    /// `cb`. Returns false after reporting an error.
+    fn class_method(&mut self, m: &o::MethodDefinition<'_>, cb: &mut ClassMembers) -> bool {
+        let mut ok = true;
+        // Decorators of plain methods are kept for the checker
+        // (the prelude's `@operator`); others are not supported.
+        if let Some(d) = m.decorators.first() {
+            if m.kind != o::MethodDefinitionKind::Method {
+                self.unsupported(
+                    codes::DECORATOR,
+                    "decorators are not supported",
+                    "call a wrapper function explicitly instead",
+                    d.span,
+                );
+                return false;
+            }
+        }
+        let mut decorators = Vec::new();
+        for d in &m.decorators {
+            match self.expr(&d.expression) {
+                Some(e) => decorators.push(e),
+                None => ok = false,
+            }
+        }
+        let f = &m.value;
+        match m.kind {
+            o::MethodDefinitionKind::Constructor => {
+                let Some(params) = self.params_with_properties(&f.params, true) else {
+                    return false;
+                };
+                let Some(body) = &f.body else {
+                    if let Some(p) = params.iter().find(|p| p.param.default.is_some()) {
+                        self.not_implemented(
+                            "default parameters in overload signatures",
+                            p.param.span.into_oxc(),
+                        );
+                        return false;
+                    }
+                    let plain_params: Vec<Param> = params.into_iter().map(|p| p.param).collect();
+                    let span = self.span(m.span);
+                    cb.ctor_overloads.push(OverloadSig {
+                        type_params: Vec::new(),
+                        params: plain_params,
+                        ret: TypeExpr::Named(Ident {
+                            name: "void".into(),
+                            span,
+                        }),
+                        span,
+                    });
+                    return ok;
+                };
+                let overloads = std::mem::take(&mut cb.ctor_overloads);
+                let body = self.function_body(body);
+                cb.ctor = Some(CtorDecl {
+                    params,
+                    overloads,
+                    body,
+                    access: access(m.accessibility),
+                    span: self.span(m.span),
+                });
+            }
+            kind => {
+                let Some(mut name) = self.property_key(&m.key) else {
+                    return false;
+                };
+                // Accessors are methods named `get#x` / `set#x`.
+                match kind {
+                    o::MethodDefinitionKind::Get => name.name = format!("get#{}", name.name),
+                    o::MethodDefinitionKind::Set => name.name = format!("set#{}", name.name),
+                    _ => {}
+                }
+                let Some(params) = self.params(&f.params) else {
+                    return false;
+                };
+                let ret = f
+                    .return_type
+                    .as_ref()
+                    .and_then(|t| self.type_expr(&t.type_annotation));
+                let Some(ret) = self.resumable_ret(ret, f.generator, f.r#async, m.span) else {
+                    return false;
+                };
+                let Some(type_params) = self.type_params(f.type_parameters.as_deref()) else {
+                    return false;
+                };
+                let is_abstract = m.r#type == o::MethodDefinitionType::TSAbstractMethodDefinition;
+                if f.body.is_none() && !is_abstract {
+                    // Method overload signature.
+                    if kind != o::MethodDefinitionKind::Method || f.r#async || f.generator {
+                        self.not_implemented(
+                            "accessor, `async` or generator overload signatures",
+                            m.span,
+                        );
+                        return false;
+                    }
+                    if let Some(p) = params.iter().find(|p| p.default.is_some()) {
+                        self.not_implemented(
+                            "default parameters in overload signatures",
+                            p.span.into_oxc(),
+                        );
+                        return false;
+                    }
+                    let Some(ret) = ret else {
+                        self.unsupported(
+                            codes::IMPLICIT_ANY,
+                            "an overload signature needs a return type",
+                            "write the return type, e.g. `: void`",
+                            m.span,
+                        );
+                        return false;
+                    };
+                    cb.method_overloads.push((
+                        name.name,
+                        m.r#static,
+                        OverloadSig {
+                            type_params,
+                            params,
+                            ret,
+                            span: self.span(m.span),
+                        },
+                    ));
+                    return ok;
+                }
+                let overloads: Vec<OverloadSig> = {
+                    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut cb.method_overloads)
+                        .into_iter()
+                        .partition(|(n, st, _)| *n == name.name && *st == m.r#static);
+                    cb.method_overloads = rest;
+                    mine.into_iter().map(|(_, _, s)| s).collect()
+                };
+                if !overloads.is_empty() && f.generator {
+                    self.not_implemented("overloads of generator methods", m.span);
+                    return false;
+                }
+                let body = match (&f.body, is_abstract) {
+                    (Some(b), false) => Some(self.function_body(b)),
+                    (None, true) => None,
+                    _ => {
+                        self.not_implemented("abstract method with body", m.span);
+                        return false;
+                    }
+                };
+                cb.methods.push(MethodDecl {
+                    name,
+                    type_params,
+                    params,
+                    ret,
+                    overloads,
+                    body,
+                    is_static: m.r#static,
+                    access: access(m.accessibility),
+                    generator: f.generator,
+                    is_async: f.r#async,
+                    decorators,
+                    span: self.span(m.span),
+                });
+            }
+        }
+        ok
+    }
+
+    /// Lowers an `accessor` property of a class body into `cb` (as a plain
+    /// field). Returns false after reporting an error.
+    fn class_accessor_property(
+        &mut self,
+        a: &o::AccessorProperty<'_>,
+        cb: &mut ClassMembers,
+    ) -> bool {
+        if let Some(d) = a.decorators.first() {
+            self.unsupported(
+                codes::DECORATOR,
+                "decorators are not supported",
+                "call a wrapper function explicitly instead",
+                d.span,
+            );
+            return false;
+        }
+        if a.r#type == o::AccessorPropertyType::TSAbstractAccessorProperty {
+            let Some(name) = self.property_key(&a.key) else {
+                return false;
+            };
+            let ty = a
+                .type_annotation
+                .as_ref()
+                .and_then(|t| self.type_expr(&t.type_annotation));
+            let span = self.span(a.span);
+            let acc = access(a.accessibility);
+            cb.methods.push(MethodDecl {
+                name: Ident {
+                    name: format!("get#{}", name.name),
+                    span: name.span,
+                },
+                type_params: Vec::new(),
+                params: Vec::new(),
+                ret: ty.clone(),
+                overloads: Vec::new(),
+                body: None,
+                is_static: a.r#static,
+                access: acc,
+                generator: false,
+                is_async: false,
+                span,
+                decorators: Vec::new(),
+            });
+            cb.methods.push(MethodDecl {
+                name: Ident {
+                    name: format!("set#{}", name.name),
+                    span: name.span,
+                },
+                type_params: Vec::new(),
+                params: vec![Param {
+                    name: Ident {
+                        name: "#v".into(),
+                        span: name.span,
+                    },
+                    ty,
+                    optional: false,
+                    default: None,
+                    rest: false,
+                    pattern: None,
+                    span,
+                }],
+                ret: Some(TypeExpr::Named(Ident {
+                    name: "void".into(),
+                    span,
+                })),
+                overloads: Vec::new(),
+                body: None,
+                is_static: a.r#static,
+                access: acc,
+                generator: false,
+                is_async: false,
+                span,
+                decorators: Vec::new(),
+            });
+            return true;
+        }
+        let Some(name) = self.property_key(&a.key) else {
+            return false;
+        };
+        let ty = a
+            .type_annotation
+            .as_ref()
+            .and_then(|t| self.type_expr(&t.type_annotation));
+        let init = match &a.value {
+            Some(v) => match self.expr(v) {
+                Some(e) => Some(e),
+                None => {
+                    return false;
+                }
+            },
+            None => None,
+        };
+        cb.fields.push(FieldDecl {
+            name,
+            ty,
+            init,
+            is_static: a.r#static,
+            readonly: false,
+            optional: false,
+            definite: a.definite,
+            access: access(a.accessibility),
+            span: self.span(a.span),
+        });
+        true
     }
 
     /// The body of a function with its own `this` (not an arrow function).
@@ -2424,157 +2412,14 @@ impl Lowerer {
                 let elem = self.type_expr(&a.element_type)?;
                 Some(TypeExpr::Array(Box::new(elem), self.span(a.span)))
             }
-            o::TSType::TSTypeReference(r) => {
-                let name = match dotted_type(&r.type_name) {
-                    Some(n) => self.ident(&n, r.type_name.span()),
-                    None => {
-                        self.not_implemented("this type name", r.type_name.span());
-                        return None;
-                    }
-                };
-                match &r.type_arguments {
-                    None => Some(TypeExpr::Named(name)),
-                    Some(args) => {
-                        let mut out = Vec::new();
-                        for a in &args.params {
-                            out.push(self.type_expr(a)?);
-                        }
-                        Some(TypeExpr::Generic {
-                            name,
-                            args: out,
-                            span: self.span(r.span),
-                        })
-                    }
-                }
-            }
+            o::TSType::TSTypeReference(r) => self.type_reference(r),
             o::TSType::TSParenthesizedType(p) => self.type_expr(&p.type_annotation),
-            o::TSType::TSLiteralType(l) => {
-                let span = self.span(l.span);
-                let lit = match &l.literal {
-                    o::TSLiteral::BooleanLiteral(b) => LitType::Bool(b.value),
-                    o::TSLiteral::NumericLiteral(n) => LitType::Num(n.value),
-                    o::TSLiteral::StringLiteral(s) => {
-                        LitType::Str(s.value.as_str().unwrap_or_default().to_string())
-                    }
-                    o::TSLiteral::TemplateLiteral(t) => {
-                        let s = t
-                            .quasis
-                            .first()
-                            .map(|q| {
-                                q.value
-                                    .cooked
-                                    .as_ref()
-                                    .and_then(|c| c.as_str())
-                                    .unwrap_or(q.value.raw.as_str())
-                                    .to_string()
-                            })
-                            .unwrap_or_default();
-                        LitType::Str(s)
-                    }
-                    o::TSLiteral::UnaryExpression(u) => match &u.argument {
-                        o::Expression::NumericLiteral(n)
-                            if u.operator == o::UnaryOperator::UnaryNegation =>
-                        {
-                            LitType::Num(-n.value)
-                        }
-                        _ => {
-                            self.not_implemented("this literal type", u.span);
-                            return None;
-                        }
-                    },
-                    // Literal types are erased: `1n` is `bigint`.
-                    o::TSLiteral::BigIntLiteral(b) => return keyword("bigint", b.span),
-                };
-                Some(TypeExpr::Literal(lit, span))
-            }
+            o::TSType::TSLiteralType(l) => self.literal_type(l),
             // Template literal types preserve quasis & interpolated types so
             // mapped-type key remapping / `Pick` / `Omit` can compute literal
             // keys.
-            o::TSType::TSTemplateLiteralType(t) => {
-                let quasis = t
-                    .quasis
-                    .iter()
-                    .map(|q| {
-                        q.value
-                            .cooked
-                            .as_ref()
-                            .and_then(|c| c.as_str())
-                            .unwrap_or(q.value.raw.as_str())
-                            .to_string()
-                    })
-                    .collect();
-                let mut types = Vec::new();
-                for ty in &t.types {
-                    types.push(self.type_expr(ty)?);
-                }
-                Some(TypeExpr::TemplateLiteral {
-                    quasis,
-                    types,
-                    span: self.span(t.span),
-                })
-            }
-            o::TSType::TSTupleType(t) => {
-                let mut elems = Vec::new();
-                let mut seen_optional = false;
-                for el in &t.element_types {
-                    let elem = match el {
-                        o::TSTupleElement::TSOptionalType(x) => {
-                            seen_optional = true;
-                            TupleElem::Optional(self.type_expr(&x.type_annotation)?)
-                        }
-                        o::TSTupleElement::TSRestType(x) => {
-                            TupleElem::Rest(self.type_expr(&x.type_annotation)?)
-                        }
-                        o::TSTupleElement::TSNamedTupleMember(m) => {
-                            if m.optional {
-                                seen_optional = true;
-                                match m.element_type.as_ts_type() {
-                                    Some(t) => TupleElem::Optional(self.type_expr(t)?),
-                                    None => {
-                                        self.not_implemented("this tuple element", m.span);
-                                        return None;
-                                    }
-                                }
-                            } else if let o::TSTupleElement::TSRestType(r) = &m.element_type {
-                                TupleElem::Rest(self.type_expr(&r.type_annotation)?)
-                            } else {
-                                if seen_optional {
-                                    self.diags.push(
-                                        Diagnostic::error(
-                                            codes::SYNTAX,
-                                            "a required tuple element cannot follow an optional element",
-                                        )
-                                        .with_span(self.span(m.span)),
-                                    );
-                                    return None;
-                                }
-                                match m.element_type.as_ts_type() {
-                                    Some(t) => TupleElem::Required(self.type_expr(t)?),
-                                    None => {
-                                        self.not_implemented("this tuple element", m.span);
-                                        return None;
-                                    }
-                                }
-                            }
-                        }
-                        other => {
-                            if seen_optional {
-                                self.diags.push(
-                                    Diagnostic::error(
-                                        codes::SYNTAX,
-                                        "a required tuple element cannot follow an optional element",
-                                    )
-                                    .with_span(self.span(other.span())),
-                                );
-                                return None;
-                            }
-                            TupleElem::Required(self.type_expr(other.as_ts_type()?)?)
-                        }
-                    };
-                    elems.push(elem);
-                }
-                Some(TypeExpr::Tuple(elems, self.span(t.span)))
-            }
+            o::TSType::TSTemplateLiteralType(t) => self.template_literal_type(t),
+            o::TSType::TSTupleType(t) => self.tuple_type(t),
             // `A & B` is not supported (design doc 11.14): in a static
             // language it would only describe a value made to have both
             // shapes; write an interface that extends both instead.
@@ -2601,27 +2446,7 @@ impl Lowerer {
                 // `unique symbol` is `symbol`.
                 o::TSTypeOperatorOperator::Unique => self.type_expr(&op.type_annotation),
             },
-            o::TSType::TSTypeQuery(q) => {
-                let name = q.expr_name.as_ts_type_name().and_then(dotted_type);
-                match name {
-                    Some(n) => {
-                        let args = self.type_args(q.type_arguments.as_deref())?;
-                        if args.is_empty() {
-                            Some(TypeExpr::TypeOf(self.ident(&n, q.span)))
-                        } else {
-                            Some(TypeExpr::TypeOfGeneric {
-                                name: self.ident(&n, q.span),
-                                args,
-                                span: self.span(q.span),
-                            })
-                        }
-                    }
-                    None => {
-                        self.not_implemented("this `typeof` type", q.span);
-                        None
-                    }
-                }
-            }
+            o::TSType::TSTypeQuery(q) => self.type_query(q),
             o::TSType::TSIndexedAccessType(i) => Some(TypeExpr::Index {
                 object: Box::new(self.type_expr(&i.object_type)?),
                 index: Box::new(self.type_expr(&i.index_type)?),
@@ -2634,60 +2459,9 @@ impl Lowerer {
                 else_: Box::new(self.type_expr(&c.false_type)?),
                 span: self.span(c.span),
             }),
-            o::TSType::TSInferType(inf) => {
-                let name = self.ident(
-                    inf.type_parameter.name.name.as_str(),
-                    inf.type_parameter.name.span,
-                );
-                let constraint = match &inf.type_parameter.constraint {
-                    Some(c) => Some(Box::new(self.type_expr(c)?)),
-                    None => None,
-                };
-                Some(TypeExpr::Infer {
-                    name,
-                    constraint,
-                    span: self.span(inf.span),
-                })
-            }
-            o::TSType::TSTypePredicate(p) => {
-                let param = match &p.parameter_name {
-                    o::TSTypePredicateName::Identifier(id) => self.ident(id.name.as_str(), id.span),
-                    o::TSTypePredicateName::This(t) => self.ident("this", t.span),
-                };
-                let ty = match &p.type_annotation {
-                    Some(ann) => Some(self.type_expr(&ann.type_annotation)?),
-                    None => None,
-                };
-                Some(TypeExpr::Predicate(Box::new(TypePredicate {
-                    param,
-                    ty,
-                    asserts: p.asserts,
-                    span: self.span(p.span),
-                })))
-            }
-            o::TSType::TSMappedType(m) => {
-                let as_name = match &m.name_type {
-                    Some(n) => Some(Box::new(self.type_expr(n)?)),
-                    None => None,
-                };
-                let Some(value) = &m.type_annotation else {
-                    self.not_implemented("mapped types without a value type", m.span);
-                    return None;
-                };
-                let optional = match m.optional {
-                    None => None,
-                    Some(o::TSMappedTypeModifierOperator::Minus) => Some(false),
-                    Some(_) => Some(true),
-                };
-                Some(TypeExpr::Mapped {
-                    param: self.ident(m.key.name.as_str(), m.key.span),
-                    keys: Box::new(self.type_expr(&m.constraint)?),
-                    as_name,
-                    value: Box::new(self.type_expr(value)?),
-                    optional,
-                    span: self.span(m.span),
-                })
-            }
+            o::TSType::TSInferType(inf) => self.infer_type(inf),
+            o::TSType::TSTypePredicate(p) => self.type_predicate(p),
+            o::TSType::TSMappedType(m) => self.mapped_type(m),
             o::TSType::TSUnionType(u) => {
                 let mut members = Vec::new();
                 for t in &u.types {
@@ -2695,113 +2469,362 @@ impl Lowerer {
                 }
                 Some(TypeExpr::Union(members, self.span(u.span)))
             }
-            o::TSType::TSConstructorType(c) => {
-                if c.type_parameters.is_some() {
-                    self.not_implemented("generic constructor types", c.span);
-                    return None;
-                }
-                let params = self.params(&c.params)?;
-                let rest = params.last().is_some_and(|p| p.rest);
-                let mut tys = Vec::new();
-                for p in params {
-                    match p.ty {
-                        Some(t) if p.optional => {
-                            let span = t.span();
-                            tys.push(TypeExpr::Union(
-                                vec![
-                                    t,
-                                    TypeExpr::Named(Ident {
-                                        name: "undefined".into(),
-                                        span,
-                                    }),
-                                ],
-                                span,
-                            ))
-                        }
-                        Some(t) => tys.push(t),
-                        None => {
-                            self.unsupported(
-                                codes::IMPLICIT_ANY,
-                                "a parameter of a constructor type needs a type annotation",
-                                "write the type",
-                                p.span.into_oxc(),
-                            );
-                            return None;
-                        }
-                    }
-                }
-                let ret = self.type_expr(&c.return_type.type_annotation)?;
-                Some(TypeExpr::Ctor {
-                    params: tys,
-                    rest,
-                    ret: Box::new(ret),
-                    is_abstract: c.r#abstract,
-                    span: self.span(c.span),
-                })
-            }
-            o::TSType::TSFunctionType(f) => {
-                let type_params = self.type_params(f.type_parameters.as_deref())?;
-                // `this: Foo` is compile-time-only and erased from runtime
-                // params.
-                let params = self.params(&f.params)?;
-                let rest = params.last().is_some_and(|p| p.rest);
-                let mut tys = Vec::new();
-                for p in params {
-                    match p.ty {
-                        Some(t) if p.optional => {
-                            let span = t.span();
-                            tys.push(TypeExpr::Union(
-                                vec![
-                                    t,
-                                    TypeExpr::Named(Ident {
-                                        name: "undefined".into(),
-                                        span,
-                                    }),
-                                ],
-                                span,
-                            ))
-                        }
-                        Some(t) => tys.push(t),
-                        None => {
-                            self.unsupported(
-                                codes::IMPLICIT_ANY,
-                                "a parameter of a function type needs a type annotation",
-                                "write the type",
-                                p.span.into_oxc(),
-                            );
-                            return None;
-                        }
-                    }
-                }
-                let ret = self.type_expr(&f.return_type.type_annotation)?;
-                Some(TypeExpr::Func {
-                    type_params,
-                    params: tys,
-                    rest,
-                    ret: Box::new(ret),
-                    span: self.span(f.span),
-                })
-            }
-            o::TSType::TSTypeLiteral(l) => {
-                // `{ [k: string]: T }` is `Record<string, T>`.
-                if let [o::TSSignature::TSIndexSignature(sig)] = l.members.as_slice() {
-                    let key = self.type_expr(&sig.parameter.type_annotation.type_annotation)?;
-                    let value = self.type_expr(&sig.type_annotation.type_annotation)?;
-                    let span = self.span(l.span);
-                    return Some(TypeExpr::Generic {
-                        name: Ident::prelude("Record", span),
-                        args: vec![key, value],
-                        span,
-                    });
-                }
-                let members = self.member_sigs(&l.members)?;
-                Some(TypeExpr::Object(members, self.span(l.span)))
-            }
+            o::TSType::TSConstructorType(c) => self.ctor_type(c),
+            o::TSType::TSFunctionType(f) => self.function_type(f),
+            o::TSType::TSTypeLiteral(l) => self.type_literal(l),
             other => {
                 self.not_implemented("this kind of type", other.span());
                 None
             }
         }
+    }
+
+    /// Lowers a type reference `N` / `N<A>`.
+    fn type_reference(&mut self, r: &o::TSTypeReference<'_>) -> Option<TypeExpr> {
+        let name = match dotted_type(&r.type_name) {
+            Some(n) => self.ident(&n, r.type_name.span()),
+            None => {
+                self.not_implemented("this type name", r.type_name.span());
+                return None;
+            }
+        };
+        match &r.type_arguments {
+            None => Some(TypeExpr::Named(name)),
+            Some(args) => {
+                let mut out = Vec::new();
+                for a in &args.params {
+                    out.push(self.type_expr(a)?);
+                }
+                Some(TypeExpr::Generic {
+                    name,
+                    args: out,
+                    span: self.span(r.span),
+                })
+            }
+        }
+    }
+
+    /// Lowers a literal type.
+    fn literal_type(&mut self, l: &o::TSLiteralType<'_>) -> Option<TypeExpr> {
+        let span = self.span(l.span);
+        let lit = match &l.literal {
+            o::TSLiteral::BooleanLiteral(b) => LitType::Bool(b.value),
+            o::TSLiteral::NumericLiteral(n) => LitType::Num(n.value),
+            o::TSLiteral::StringLiteral(s) => {
+                LitType::Str(s.value.as_str().unwrap_or_default().to_string())
+            }
+            o::TSLiteral::TemplateLiteral(t) => {
+                let s = t
+                    .quasis
+                    .first()
+                    .map(|q| {
+                        q.value
+                            .cooked
+                            .as_ref()
+                            .and_then(|c| c.as_str())
+                            .unwrap_or(q.value.raw.as_str())
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                LitType::Str(s)
+            }
+            o::TSLiteral::UnaryExpression(u) => match &u.argument {
+                o::Expression::NumericLiteral(n)
+                    if u.operator == o::UnaryOperator::UnaryNegation =>
+                {
+                    LitType::Num(-n.value)
+                }
+                _ => {
+                    self.not_implemented("this literal type", u.span);
+                    return None;
+                }
+            },
+            // Literal types are erased: `1n` is `bigint`.
+            o::TSLiteral::BigIntLiteral(b) => {
+                return Some(TypeExpr::Named(self.ident("bigint", b.span)))
+            }
+        };
+        Some(TypeExpr::Literal(lit, span))
+    }
+
+    /// Lowers a template literal type.
+    fn template_literal_type(&mut self, t: &o::TSTemplateLiteralType<'_>) -> Option<TypeExpr> {
+        let quasis = t
+            .quasis
+            .iter()
+            .map(|q| {
+                q.value
+                    .cooked
+                    .as_ref()
+                    .and_then(|c| c.as_str())
+                    .unwrap_or(q.value.raw.as_str())
+                    .to_string()
+            })
+            .collect();
+        let mut types = Vec::new();
+        for ty in &t.types {
+            types.push(self.type_expr(ty)?);
+        }
+        Some(TypeExpr::TemplateLiteral {
+            quasis,
+            types,
+            span: self.span(t.span),
+        })
+    }
+
+    /// Lowers a tuple type (optional elements must come last).
+    fn tuple_type(&mut self, t: &o::TSTupleType<'_>) -> Option<TypeExpr> {
+        let mut elems = Vec::new();
+        let mut seen_optional = false;
+        for el in &t.element_types {
+            let elem = match el {
+                o::TSTupleElement::TSOptionalType(x) => {
+                    seen_optional = true;
+                    TupleElem::Optional(self.type_expr(&x.type_annotation)?)
+                }
+                o::TSTupleElement::TSRestType(x) => {
+                    TupleElem::Rest(self.type_expr(&x.type_annotation)?)
+                }
+                o::TSTupleElement::TSNamedTupleMember(m) => {
+                    if m.optional {
+                        seen_optional = true;
+                        match m.element_type.as_ts_type() {
+                            Some(t) => TupleElem::Optional(self.type_expr(t)?),
+                            None => {
+                                self.not_implemented("this tuple element", m.span);
+                                return None;
+                            }
+                        }
+                    } else if let o::TSTupleElement::TSRestType(r) = &m.element_type {
+                        TupleElem::Rest(self.type_expr(&r.type_annotation)?)
+                    } else {
+                        if seen_optional {
+                            self.diags.push(
+                                Diagnostic::error(
+                                    codes::SYNTAX,
+                                    "a required tuple element cannot follow an optional element",
+                                )
+                                .with_span(self.span(m.span)),
+                            );
+                            return None;
+                        }
+                        match m.element_type.as_ts_type() {
+                            Some(t) => TupleElem::Required(self.type_expr(t)?),
+                            None => {
+                                self.not_implemented("this tuple element", m.span);
+                                return None;
+                            }
+                        }
+                    }
+                }
+                other => {
+                    if seen_optional {
+                        self.diags.push(
+                            Diagnostic::error(
+                                codes::SYNTAX,
+                                "a required tuple element cannot follow an optional element",
+                            )
+                            .with_span(self.span(other.span())),
+                        );
+                        return None;
+                    }
+                    TupleElem::Required(self.type_expr(other.as_ts_type()?)?)
+                }
+            };
+            elems.push(elem);
+        }
+        Some(TypeExpr::Tuple(elems, self.span(t.span)))
+    }
+
+    /// Lowers `typeof x` / `typeof f<A>` in a type.
+    fn type_query(&mut self, q: &o::TSTypeQuery<'_>) -> Option<TypeExpr> {
+        let name = q.expr_name.as_ts_type_name().and_then(dotted_type);
+        match name {
+            Some(n) => {
+                let args = self.type_args(q.type_arguments.as_deref())?;
+                if args.is_empty() {
+                    Some(TypeExpr::TypeOf(self.ident(&n, q.span)))
+                } else {
+                    Some(TypeExpr::TypeOfGeneric {
+                        name: self.ident(&n, q.span),
+                        args,
+                        span: self.span(q.span),
+                    })
+                }
+            }
+            None => {
+                self.not_implemented("this `typeof` type", q.span);
+                None
+            }
+        }
+    }
+
+    /// Lowers `infer T [extends C]`.
+    fn infer_type(&mut self, inf: &o::TSInferType<'_>) -> Option<TypeExpr> {
+        let name = self.ident(
+            inf.type_parameter.name.name.as_str(),
+            inf.type_parameter.name.span,
+        );
+        let constraint = match &inf.type_parameter.constraint {
+            Some(c) => Some(Box::new(self.type_expr(c)?)),
+            None => None,
+        };
+        Some(TypeExpr::Infer {
+            name,
+            constraint,
+            span: self.span(inf.span),
+        })
+    }
+
+    /// Lowers a type predicate `x is T` / `asserts x is T`.
+    fn type_predicate(&mut self, p: &o::TSTypePredicate<'_>) -> Option<TypeExpr> {
+        let param = match &p.parameter_name {
+            o::TSTypePredicateName::Identifier(id) => self.ident(id.name.as_str(), id.span),
+            o::TSTypePredicateName::This(t) => self.ident("this", t.span),
+        };
+        let ty = match &p.type_annotation {
+            Some(ann) => Some(self.type_expr(&ann.type_annotation)?),
+            None => None,
+        };
+        Some(TypeExpr::Predicate(Box::new(TypePredicate {
+            param,
+            ty,
+            asserts: p.asserts,
+            span: self.span(p.span),
+        })))
+    }
+
+    /// Lowers a mapped type `{ [P in K as N]?: V }`.
+    fn mapped_type(&mut self, m: &o::TSMappedType<'_>) -> Option<TypeExpr> {
+        let as_name = match &m.name_type {
+            Some(n) => Some(Box::new(self.type_expr(n)?)),
+            None => None,
+        };
+        let Some(value) = &m.type_annotation else {
+            self.not_implemented("mapped types without a value type", m.span);
+            return None;
+        };
+        let optional = match m.optional {
+            None => None,
+            Some(o::TSMappedTypeModifierOperator::Minus) => Some(false),
+            Some(_) => Some(true),
+        };
+        Some(TypeExpr::Mapped {
+            param: self.ident(m.key.name.as_str(), m.key.span),
+            keys: Box::new(self.type_expr(&m.constraint)?),
+            as_name,
+            value: Box::new(self.type_expr(value)?),
+            optional,
+            span: self.span(m.span),
+        })
+    }
+
+    /// Lowers a constructor type `new (a: A) => R`.
+    fn ctor_type(&mut self, c: &o::TSConstructorType<'_>) -> Option<TypeExpr> {
+        if c.type_parameters.is_some() {
+            self.not_implemented("generic constructor types", c.span);
+            return None;
+        }
+        let params = self.params(&c.params)?;
+        let rest = params.last().is_some_and(|p| p.rest);
+        let mut tys = Vec::new();
+        for p in params {
+            match p.ty {
+                Some(t) if p.optional => {
+                    let span = t.span();
+                    tys.push(TypeExpr::Union(
+                        vec![
+                            t,
+                            TypeExpr::Named(Ident {
+                                name: "undefined".into(),
+                                span,
+                            }),
+                        ],
+                        span,
+                    ))
+                }
+                Some(t) => tys.push(t),
+                None => {
+                    self.unsupported(
+                        codes::IMPLICIT_ANY,
+                        "a parameter of a constructor type needs a type annotation",
+                        "write the type",
+                        p.span.into_oxc(),
+                    );
+                    return None;
+                }
+            }
+        }
+        let ret = self.type_expr(&c.return_type.type_annotation)?;
+        Some(TypeExpr::Ctor {
+            params: tys,
+            rest,
+            ret: Box::new(ret),
+            is_abstract: c.r#abstract,
+            span: self.span(c.span),
+        })
+    }
+
+    /// Lowers a function type `<T>(a: A) => R`.
+    fn function_type(&mut self, f: &o::TSFunctionType<'_>) -> Option<TypeExpr> {
+        let type_params = self.type_params(f.type_parameters.as_deref())?;
+        // `this: Foo` is compile-time-only and erased from runtime
+        // params.
+        let params = self.params(&f.params)?;
+        let rest = params.last().is_some_and(|p| p.rest);
+        let mut tys = Vec::new();
+        for p in params {
+            match p.ty {
+                Some(t) if p.optional => {
+                    let span = t.span();
+                    tys.push(TypeExpr::Union(
+                        vec![
+                            t,
+                            TypeExpr::Named(Ident {
+                                name: "undefined".into(),
+                                span,
+                            }),
+                        ],
+                        span,
+                    ))
+                }
+                Some(t) => tys.push(t),
+                None => {
+                    self.unsupported(
+                        codes::IMPLICIT_ANY,
+                        "a parameter of a function type needs a type annotation",
+                        "write the type",
+                        p.span.into_oxc(),
+                    );
+                    return None;
+                }
+            }
+        }
+        let ret = self.type_expr(&f.return_type.type_annotation)?;
+        Some(TypeExpr::Func {
+            type_params,
+            params: tys,
+            rest,
+            ret: Box::new(ret),
+            span: self.span(f.span),
+        })
+    }
+
+    /// Lowers an object type literal (an index signature alone is a `Record`).
+    fn type_literal(&mut self, l: &o::TSTypeLiteral<'_>) -> Option<TypeExpr> {
+        // `{ [k: string]: T }` is `Record<string, T>`.
+        if let [o::TSSignature::TSIndexSignature(sig)] = l.members.as_slice() {
+            let key = self.type_expr(&sig.parameter.type_annotation.type_annotation)?;
+            let value = self.type_expr(&sig.type_annotation.type_annotation)?;
+            let span = self.span(l.span);
+            return Some(TypeExpr::Generic {
+                name: Ident::prelude("Record", span),
+                args: vec![key, value],
+                span,
+            });
+        }
+        let members = self.member_sigs(&l.members)?;
+        Some(TypeExpr::Object(members, self.span(l.span)))
     }
 
     /// Lowers one statement. Declarations with several declarators expand
@@ -2867,65 +2890,10 @@ impl Lowerer {
                 };
                 StmtKind::DoWhile { body, cond }
             }
-            o::Statement::ForStatement(f) => {
-                let init = match &f.init {
-                    None => None,
-                    Some(o::ForStatementInit::VariableDeclaration(d)) => {
-                        let mut init_stmts = Vec::new();
-                        self.var_decl(d, &mut init_stmts);
-                        if init_stmts.len() > 1 {
-                            // Several declarations: a block of them (its
-                            // variables belong to the loop, see `For`).
-                            let span = self.span(d.span);
-                            Some(Box::new(Stmt {
-                                kind: StmtKind::Block(Block {
-                                    stmts: init_stmts,
-                                    span,
-                                }),
-                                span,
-                            }))
-                        } else {
-                            match init_stmts.pop() {
-                                Some(s) => Some(Box::new(s)),
-                                None => return,
-                            }
-                        }
-                    }
-                    Some(init) => {
-                        let e = init.to_expression();
-                        match self.expr(e) {
-                            Some(e) => Some(Box::new(Stmt {
-                                span: e.span,
-                                kind: StmtKind::Expr(e),
-                            })),
-                            None => return,
-                        }
-                    }
-                };
-                let cond = match &f.test {
-                    Some(t) => match self.expr(t) {
-                        Some(e) => Some(e),
-                        None => return,
-                    },
-                    None => None,
-                };
-                let update = match &f.update {
-                    Some(t) => match self.expr(t) {
-                        Some(e) => Some(e),
-                        None => return,
-                    },
-                    None => None,
-                };
-                let Some(body) = self.stmt_boxed(&f.body) else {
-                    return;
-                };
-                StmtKind::For {
-                    init,
-                    cond,
-                    update,
-                    body,
-                }
-            }
+            o::Statement::ForStatement(f) => match self.lower_for(f) {
+                Some(k) => k,
+                None => return,
+            },
             o::Statement::BreakStatement(b) => StmtKind::Break(
                 b.label
                     .as_ref()
@@ -2998,319 +2966,399 @@ impl Lowerer {
                     None => return,
                 }
             }
-            o::Statement::SwitchStatement(s) => {
-                let Some(disc) = self.expr(&s.discriminant) else {
-                    return;
-                };
-                let mut cases = Vec::new();
-                for c in &s.cases {
-                    let test = match &c.test {
-                        Some(t) => match self.expr(t) {
-                            Some(e) => Some(e),
-                            None => return,
-                        },
-                        None => None,
-                    };
-                    let mut body = Vec::new();
-                    for st in &c.consequent {
-                        self.stmt_into(st, &mut body);
-                    }
-                    cases.push(SwitchCase { test, body });
-                }
-                StmtKind::Switch { disc, cases }
-            }
+            o::Statement::SwitchStatement(s) => match self.lower_switch(s) {
+                Some(k) => k,
+                None => return,
+            },
             o::Statement::ThrowStatement(s) => match self.expr(&s.argument) {
                 Some(e) => StmtKind::Throw(e),
                 None => return,
             },
-            o::Statement::TryStatement(s) => {
-                let body = self.block(&s.block);
-                let catch = match &s.handler {
-                    None => None,
-                    Some(h) => {
-                        let param = match &h.param {
-                            None => None,
-                            Some(p) => {
-                                let o::BindingPattern::BindingIdentifier(id) = &p.pattern else {
-                                    // `catch ({ message })`: the error is
-                                    // bound to an internal name, then
-                                    // destructured.
-                                    let Some(pattern) = self.binding_pattern(&p.pattern) else {
-                                        return;
-                                    };
-                                    let name = self.ident("#catch", p.span);
-                                    let mut body = self.block(&h.body);
-                                    body.stmts.insert(
-                                        0,
-                                        self.destructure_stmt(LetKind::Const, pattern, &name),
-                                    );
-                                    let finally = s.finalizer.as_ref().map(|f| self.block(f));
-                                    let kind = StmtKind::Try {
-                                        body: self.block(&s.block),
-                                        catch: Some(CatchClause {
-                                            param: Some((name, None)),
-                                            body,
-                                        }),
-                                        finally,
-                                    };
-                                    out.push(Stmt { kind, span });
-                                    return;
-                                };
-                                let ty = match &p.type_annotation {
-                                    Some(t) => match self.type_expr(&t.type_annotation) {
-                                        Some(t) => Some(t),
-                                        None => return,
-                                    },
-                                    None => None,
-                                };
-                                Some((self.ident(id.name.as_str(), id.span), ty))
-                            }
-                        };
-                        Some(CatchClause {
-                            param,
-                            body: self.block(&h.body),
-                        })
-                    }
-                };
-                let finally = s.finalizer.as_ref().map(|f| self.block(f));
-                StmtKind::Try {
-                    body,
-                    catch,
-                    finally,
-                }
-            }
-            o::Statement::ForOfStatement(s) => {
-                let is_await = s.r#await;
-                let (Some(iterable), Some(body)) = (self.expr(&s.right), self.stmt_boxed(&s.body))
-                else {
-                    return;
-                };
-                match &s.left {
-                    o::ForStatementLeft::VariableDeclaration(d) => {
-                        let (kind, using_async) = match d.kind {
-                            o::VariableDeclarationKind::Let => (LetKind::Let, None),
-                            o::VariableDeclarationKind::Const => (LetKind::Const, None),
-                            o::VariableDeclarationKind::Using => (LetKind::Const, Some(false)),
-                            o::VariableDeclarationKind::AwaitUsing => (LetKind::Const, Some(true)),
-                            _ => {
-                                self.not_implemented("this `for...of` declaration", d.span);
-                                return;
-                            }
-                        };
-                        let [decl] = d.declarations.as_slice() else {
-                            self.not_implemented("several declarations in `for...of`", d.span);
-                            return;
-                        };
-                        if decl.type_annotation.is_some() {
-                            self.not_implemented("a type annotation in `for...of`", decl.span);
-                            return;
-                        }
-                        if let Some(is_async_using) = using_async {
-                            let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
-                                self.not_implemented(
-                                    "destructuring in `for (using ... of ...)`",
-                                    decl.span,
-                                );
-                                return;
-                            };
-                            let tmp = self.ident("#using_item", decl.span);
-                            let u_stmt = Stmt {
-                                kind: StmtKind::Using {
-                                    name: self.ident(id.name.as_str(), id.span),
-                                    ty: None,
-                                    init: Expr {
-                                        kind: ExprKind::Ident(tmp.clone()),
-                                        span: self.span(decl.span),
-                                    },
-                                    is_async: is_async_using,
-                                },
-                                span: self.span(decl.span),
-                            };
-                            let body_span = body.span;
-                            StmtKind::ForOf {
-                                kind: LetKind::Const,
-                                name: tmp,
-                                iterable,
-                                body: Box::new(Stmt {
-                                    kind: StmtKind::Block(Block {
-                                        stmts: vec![u_stmt, *body],
-                                        span: body_span,
-                                    }),
-                                    span: body_span,
-                                }),
-                                is_await,
-                            }
-                        } else {
-                            match &decl.id {
-                                o::BindingPattern::BindingIdentifier(id) => StmtKind::ForOf {
-                                    kind,
-                                    name: self.ident(id.name.as_str(), id.span),
-                                    iterable,
-                                    body,
-                                    is_await,
-                                },
-                                other => {
-                                    let Some(pattern) = self.binding_pattern(other) else {
-                                        return;
-                                    };
-                                    let name = self.ident("#elem", decl.span);
-                                    let first = self.destructure_stmt(kind, pattern, &name);
-                                    let body_span = body.span;
-                                    StmtKind::ForOf {
-                                        kind: LetKind::Const,
-                                        name,
-                                        iterable,
-                                        body: Box::new(Stmt {
-                                            kind: StmtKind::Block(Block {
-                                                stmts: vec![first, *body],
-                                                span: body_span,
-                                            }),
-                                            span: body_span,
-                                        }),
-                                        is_await,
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    other => {
-                        let Some(target) = other.as_assignment_target() else {
-                            self.not_implemented("this `for...of` target", s.left.span());
-                            return;
-                        };
-                        let Some(pat) = self.assign_target(target) else {
-                            return;
-                        };
-                        let tmp = self.ident("#elem", s.left.span());
-                        let val = Expr {
-                            kind: ExprKind::Ident(tmp.clone()),
-                            span: self.span(s.left.span()),
-                        };
-                        let assign_expr = match pat {
-                            Pattern::Target(t) => Expr {
-                                kind: ExprKind::Assign {
-                                    op: None,
-                                    target: Box::new(t),
-                                    value: Box::new(val),
-                                },
-                                span: self.span(s.left.span()),
-                            },
-                            pattern => Expr {
-                                kind: ExprKind::AssignPattern {
-                                    pattern: Box::new(pattern),
-                                    value: Box::new(val),
-                                },
-                                span: self.span(s.left.span()),
-                            },
-                        };
-                        let first = Stmt {
-                            kind: StmtKind::Expr(assign_expr),
-                            span: self.span(s.left.span()),
-                        };
-                        let body_span = body.span;
-                        StmtKind::ForOf {
-                            kind: LetKind::Const,
-                            name: tmp,
-                            iterable,
-                            body: Box::new(Stmt {
-                                kind: StmtKind::Block(Block {
-                                    stmts: vec![first, *body],
-                                    span: body_span,
-                                }),
-                                span: body_span,
-                            }),
-                            is_await,
-                        }
-                    }
-                }
-            }
-            o::Statement::ForInStatement(s) => {
-                let (Some(object), Some(body)) = (self.expr(&s.right), self.stmt_boxed(&s.body))
-                else {
-                    return;
-                };
-                match &s.left {
-                    o::ForStatementLeft::VariableDeclaration(d) => {
-                        let kind = match d.kind {
-                            o::VariableDeclarationKind::Let => LetKind::Let,
-                            o::VariableDeclarationKind::Const => LetKind::Const,
-                            o::VariableDeclarationKind::Var => LetKind::Var,
-                            _ => {
-                                self.not_implemented("this `for...in` declaration", d.span);
-                                return;
-                            }
-                        };
-                        let [decl] = d.declarations.as_slice() else {
-                            self.not_implemented("several declarations in `for...in`", d.span);
-                            return;
-                        };
-                        let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
-                            self.not_implemented("destructuring in `for...in`", decl.span);
-                            return;
-                        };
-                        StmtKind::ForIn {
-                            kind,
-                            name: self.ident(id.name.as_str(), id.span),
-                            object,
-                            body,
-                        }
-                    }
-                    other => {
-                        let Some(target) = other.as_assignment_target() else {
-                            self.not_implemented("this `for...in` target", s.left.span());
-                            return;
-                        };
-                        let Some(pat) = self.assign_target(target) else {
-                            return;
-                        };
-                        let tmp = self.ident("#key", s.left.span());
-                        let val = Expr {
-                            kind: ExprKind::Ident(tmp.clone()),
-                            span: self.span(s.left.span()),
-                        };
-                        let assign_expr = match pat {
-                            Pattern::Target(t) => Expr {
-                                kind: ExprKind::Assign {
-                                    op: None,
-                                    target: Box::new(t),
-                                    value: Box::new(val),
-                                },
-                                span: self.span(s.left.span()),
-                            },
-                            pattern => Expr {
-                                kind: ExprKind::AssignPattern {
-                                    pattern: Box::new(pattern),
-                                    value: Box::new(val),
-                                },
-                                span: self.span(s.left.span()),
-                            },
-                        };
-                        let first = Stmt {
-                            kind: StmtKind::Expr(assign_expr),
-                            span: self.span(s.left.span()),
-                        };
-                        let body_span = body.span;
-                        StmtKind::ForIn {
-                            kind: LetKind::Const,
-                            name: tmp,
-                            object,
-                            body: Box::new(Stmt {
-                                kind: StmtKind::Block(Block {
-                                    stmts: vec![first, *body],
-                                    span: body_span,
-                                }),
-                                span: body_span,
-                            }),
-                        }
-                    }
-                }
-            }
+            o::Statement::TryStatement(s) => match self.lower_try(s, span, out) {
+                Some(k) => k,
+                None => return,
+            },
+            o::Statement::ForOfStatement(s) => match self.lower_for_of(s) {
+                Some(k) => k,
+                None => return,
+            },
+            o::Statement::ForInStatement(s) => match self.lower_for_in(s) {
+                Some(k) => k,
+                None => return,
+            },
             other => {
                 self.not_implemented("this statement", other.span());
                 return;
             }
         };
         out.push(Stmt { kind, span });
+    }
+
+    /// Lowers `for (init; test; update) body`.
+    /// `None` after reporting an error.
+    fn lower_for(&mut self, f: &o::ForStatement<'_>) -> Option<StmtKind> {
+        let init = match &f.init {
+            None => None,
+            Some(o::ForStatementInit::VariableDeclaration(d)) => {
+                let mut init_stmts = Vec::new();
+                self.var_decl(d, &mut init_stmts);
+                if init_stmts.len() > 1 {
+                    // Several declarations: a block of them (its
+                    // variables belong to the loop, see `For`).
+                    let span = self.span(d.span);
+                    Some(Box::new(Stmt {
+                        kind: StmtKind::Block(Block {
+                            stmts: init_stmts,
+                            span,
+                        }),
+                        span,
+                    }))
+                } else {
+                    {
+                        let s = init_stmts.pop()?;
+                        Some(Box::new(s))
+                    }
+                }
+            }
+            Some(init) => {
+                let e = init.to_expression();
+                {
+                    let e = self.expr(e)?;
+                    Some(Box::new(Stmt {
+                        span: e.span,
+                        kind: StmtKind::Expr(e),
+                    }))
+                }
+            }
+        };
+        let cond = match &f.test {
+            Some(t) => {
+                let e = self.expr(t)?;
+                Some(e)
+            }
+            None => None,
+        };
+        let update = match &f.update {
+            Some(t) => {
+                let e = self.expr(t)?;
+                Some(e)
+            }
+            None => None,
+        };
+        let body = self.stmt_boxed(&f.body)?;
+        Some(StmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+        })
+    }
+
+    /// Lowers a `switch` statement.
+    /// `None` after reporting an error.
+    fn lower_switch(&mut self, s: &o::SwitchStatement<'_>) -> Option<StmtKind> {
+        let disc = self.expr(&s.discriminant)?;
+        let mut cases = Vec::new();
+        for c in &s.cases {
+            let test = match &c.test {
+                Some(t) => {
+                    let e = self.expr(t)?;
+                    Some(e)
+                }
+                None => None,
+            };
+            let mut body = Vec::new();
+            for st in &c.consequent {
+                self.stmt_into(st, &mut body);
+            }
+            cases.push(SwitchCase { test, body });
+        }
+        Some(StmtKind::Switch { disc, cases })
+    }
+
+    /// Lowers `try`/`catch`/`finally`; a destructuring catch parameter is
+    /// pushed to `out` directly (then `None`). `None` after reporting an error.
+    fn lower_try(
+        &mut self,
+        s: &o::TryStatement<'_>,
+        span: Span,
+        out: &mut Vec<Stmt>,
+    ) -> Option<StmtKind> {
+        let body = self.block(&s.block);
+        let catch = match &s.handler {
+            None => None,
+            Some(h) => {
+                let param = match &h.param {
+                    None => None,
+                    Some(p) => {
+                        let o::BindingPattern::BindingIdentifier(id) = &p.pattern else {
+                            // `catch ({ message })`: the error is
+                            // bound to an internal name, then
+                            // destructured.
+                            let pattern = self.binding_pattern(&p.pattern)?;
+                            let name = self.ident("#catch", p.span);
+                            let mut body = self.block(&h.body);
+                            body.stmts
+                                .insert(0, self.destructure_stmt(LetKind::Const, pattern, &name));
+                            let finally = s.finalizer.as_ref().map(|f| self.block(f));
+                            let kind = StmtKind::Try {
+                                body: self.block(&s.block),
+                                catch: Some(CatchClause {
+                                    param: Some((name, None)),
+                                    body,
+                                }),
+                                finally,
+                            };
+                            out.push(Stmt { kind, span });
+                            return None;
+                        };
+                        let ty = match &p.type_annotation {
+                            Some(t) => {
+                                let t = self.type_expr(&t.type_annotation)?;
+                                Some(t)
+                            }
+                            None => None,
+                        };
+                        Some((self.ident(id.name.as_str(), id.span), ty))
+                    }
+                };
+                Some(CatchClause {
+                    param,
+                    body: self.block(&h.body),
+                })
+            }
+        };
+        let finally = s.finalizer.as_ref().map(|f| self.block(f));
+        Some(StmtKind::Try {
+            body,
+            catch,
+            finally,
+        })
+    }
+
+    /// Lowers `for [await] (left of right) body`, with `using`, destructuring
+    /// and assignment targets desugared to a temporary element. `None` after
+    /// reporting an error.
+    fn lower_for_of(&mut self, s: &o::ForOfStatement<'_>) -> Option<StmtKind> {
+        let is_await = s.r#await;
+        let (Some(iterable), Some(body)) = (self.expr(&s.right), self.stmt_boxed(&s.body)) else {
+            return None;
+        };
+        Some(match &s.left {
+            o::ForStatementLeft::VariableDeclaration(d) => {
+                let (kind, using_async) = match d.kind {
+                    o::VariableDeclarationKind::Let => (LetKind::Let, None),
+                    o::VariableDeclarationKind::Const => (LetKind::Const, None),
+                    o::VariableDeclarationKind::Using => (LetKind::Const, Some(false)),
+                    o::VariableDeclarationKind::AwaitUsing => (LetKind::Const, Some(true)),
+                    _ => {
+                        self.not_implemented("this `for...of` declaration", d.span);
+                        return None;
+                    }
+                };
+                let [decl] = d.declarations.as_slice() else {
+                    self.not_implemented("several declarations in `for...of`", d.span);
+                    return None;
+                };
+                if decl.type_annotation.is_some() {
+                    self.not_implemented("a type annotation in `for...of`", decl.span);
+                    return None;
+                }
+                if let Some(is_async_using) = using_async {
+                    let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
+                        self.not_implemented(
+                            "destructuring in `for (using ... of ...)`",
+                            decl.span,
+                        );
+                        return None;
+                    };
+                    let tmp = self.ident("#using_item", decl.span);
+                    let u_stmt = Stmt {
+                        kind: StmtKind::Using {
+                            name: self.ident(id.name.as_str(), id.span),
+                            ty: None,
+                            init: Expr {
+                                kind: ExprKind::Ident(tmp.clone()),
+                                span: self.span(decl.span),
+                            },
+                            is_async: is_async_using,
+                        },
+                        span: self.span(decl.span),
+                    };
+                    let body_span = body.span;
+                    StmtKind::ForOf {
+                        kind: LetKind::Const,
+                        name: tmp,
+                        iterable,
+                        body: Box::new(Stmt {
+                            kind: StmtKind::Block(Block {
+                                stmts: vec![u_stmt, *body],
+                                span: body_span,
+                            }),
+                            span: body_span,
+                        }),
+                        is_await,
+                    }
+                } else {
+                    match &decl.id {
+                        o::BindingPattern::BindingIdentifier(id) => StmtKind::ForOf {
+                            kind,
+                            name: self.ident(id.name.as_str(), id.span),
+                            iterable,
+                            body,
+                            is_await,
+                        },
+                        other => {
+                            let pattern = self.binding_pattern(other)?;
+                            let name = self.ident("#elem", decl.span);
+                            let first = self.destructure_stmt(kind, pattern, &name);
+                            let body_span = body.span;
+                            StmtKind::ForOf {
+                                kind: LetKind::Const,
+                                name,
+                                iterable,
+                                body: Box::new(Stmt {
+                                    kind: StmtKind::Block(Block {
+                                        stmts: vec![first, *body],
+                                        span: body_span,
+                                    }),
+                                    span: body_span,
+                                }),
+                                is_await,
+                            }
+                        }
+                    }
+                }
+            }
+            other => {
+                let Some(target) = other.as_assignment_target() else {
+                    self.not_implemented("this `for...of` target", s.left.span());
+                    return None;
+                };
+                let pat = self.assign_target(target)?;
+                let tmp = self.ident("#elem", s.left.span());
+                let val = Expr {
+                    kind: ExprKind::Ident(tmp.clone()),
+                    span: self.span(s.left.span()),
+                };
+                let assign_expr = match pat {
+                    Pattern::Target(t) => Expr {
+                        kind: ExprKind::Assign {
+                            op: None,
+                            target: Box::new(t),
+                            value: Box::new(val),
+                        },
+                        span: self.span(s.left.span()),
+                    },
+                    pattern => Expr {
+                        kind: ExprKind::AssignPattern {
+                            pattern: Box::new(pattern),
+                            value: Box::new(val),
+                        },
+                        span: self.span(s.left.span()),
+                    },
+                };
+                let first = Stmt {
+                    kind: StmtKind::Expr(assign_expr),
+                    span: self.span(s.left.span()),
+                };
+                let body_span = body.span;
+                StmtKind::ForOf {
+                    kind: LetKind::Const,
+                    name: tmp,
+                    iterable,
+                    body: Box::new(Stmt {
+                        kind: StmtKind::Block(Block {
+                            stmts: vec![first, *body],
+                            span: body_span,
+                        }),
+                        span: body_span,
+                    }),
+                    is_await,
+                }
+            }
+        })
+    }
+
+    /// Lowers `for (left in right) body`, with an assignment target desugared
+    /// to a temporary key. `None` after reporting an error.
+    fn lower_for_in(&mut self, s: &o::ForInStatement<'_>) -> Option<StmtKind> {
+        let (Some(object), Some(body)) = (self.expr(&s.right), self.stmt_boxed(&s.body)) else {
+            return None;
+        };
+        Some(match &s.left {
+            o::ForStatementLeft::VariableDeclaration(d) => {
+                let kind = match d.kind {
+                    o::VariableDeclarationKind::Let => LetKind::Let,
+                    o::VariableDeclarationKind::Const => LetKind::Const,
+                    o::VariableDeclarationKind::Var => LetKind::Var,
+                    _ => {
+                        self.not_implemented("this `for...in` declaration", d.span);
+                        return None;
+                    }
+                };
+                let [decl] = d.declarations.as_slice() else {
+                    self.not_implemented("several declarations in `for...in`", d.span);
+                    return None;
+                };
+                let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
+                    self.not_implemented("destructuring in `for...in`", decl.span);
+                    return None;
+                };
+                StmtKind::ForIn {
+                    kind,
+                    name: self.ident(id.name.as_str(), id.span),
+                    object,
+                    body,
+                }
+            }
+            other => {
+                let Some(target) = other.as_assignment_target() else {
+                    self.not_implemented("this `for...in` target", s.left.span());
+                    return None;
+                };
+                let pat = self.assign_target(target)?;
+                let tmp = self.ident("#key", s.left.span());
+                let val = Expr {
+                    kind: ExprKind::Ident(tmp.clone()),
+                    span: self.span(s.left.span()),
+                };
+                let assign_expr = match pat {
+                    Pattern::Target(t) => Expr {
+                        kind: ExprKind::Assign {
+                            op: None,
+                            target: Box::new(t),
+                            value: Box::new(val),
+                        },
+                        span: self.span(s.left.span()),
+                    },
+                    pattern => Expr {
+                        kind: ExprKind::AssignPattern {
+                            pattern: Box::new(pattern),
+                            value: Box::new(val),
+                        },
+                        span: self.span(s.left.span()),
+                    },
+                };
+                let first = Stmt {
+                    kind: StmtKind::Expr(assign_expr),
+                    span: self.span(s.left.span()),
+                };
+                let body_span = body.span;
+                StmtKind::ForIn {
+                    kind: LetKind::Const,
+                    name: tmp,
+                    object,
+                    body: Box::new(Stmt {
+                        kind: StmtKind::Block(Block {
+                            stmts: vec![first, *body],
+                            span: body_span,
+                        }),
+                        span: body_span,
+                    }),
+                }
+            }
+        })
     }
 
     fn block(&mut self, b: &o::BlockStatement<'_>) -> Block {
@@ -3649,82 +3697,10 @@ impl Lowerer {
                     return None;
                 }
             },
-            o::Expression::TemplateLiteral(t) => {
-                let mut quasis = Vec::new();
-                for q in &t.quasis {
-                    match q.value.cooked.and_then(|c| c.as_str()) {
-                        Some(v) => quasis.push(v.to_string()),
-                        None => {
-                            self.not_implemented("this template string", q.span);
-                            return None;
-                        }
-                    }
-                }
-                let mut exprs = Vec::new();
-                for x in &t.expressions {
-                    exprs.push(self.expr(x)?);
-                }
-                ExprKind::Template { quasis, exprs }
-            }
+            o::Expression::TemplateLiteral(t) => self.lower_template(t)?,
             // ``tag<T>`a${x}b` `` calls `tag<T>(new
             // TemplateStringsArray(cooked, raw), x)`.
-            o::Expression::TaggedTemplateExpression(t) => {
-                let type_args = self.type_args(t.type_arguments.as_deref())?;
-                let mut exprs = Vec::new();
-                for x in &t.quasi.expressions {
-                    exprs.push(self.expr(x)?);
-                }
-                let mut cooked = Vec::new();
-                let mut raw = Vec::new();
-                for q in &t.quasi.quasis {
-                    let r = q
-                        .value
-                        .raw
-                        .as_str()
-                        .replace("\r\n", "\n")
-                        .replace('\r', "\n");
-                    let c = q
-                        .value
-                        .cooked
-                        .and_then(|c| c.as_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| r.clone());
-                    cooked.push(Expr {
-                        kind: ExprKind::Str(c),
-                        span: self.span(q.span),
-                    });
-                    raw.push(Expr {
-                        kind: ExprKind::Str(r),
-                        span: self.span(q.span),
-                    });
-                }
-                let qspan = self.span(t.quasi.span);
-                let tsa = Expr {
-                    kind: ExprKind::New {
-                        class: Ident::prelude("TemplateStringsArray", qspan),
-                        type_args: Vec::new(),
-                        args: vec![
-                            Expr {
-                                kind: ExprKind::Array(cooked),
-                                span: qspan,
-                            },
-                            Expr {
-                                kind: ExprKind::Array(raw),
-                                span: qspan,
-                            },
-                        ],
-                    },
-                    span: qspan,
-                };
-                let mut args = vec![tsa];
-                args.extend(exprs);
-                ExprKind::Call {
-                    optional: false,
-                    callee: self.boxed(&t.tag)?,
-                    type_args,
-                    args,
-                }
-            }
+            o::Expression::TaggedTemplateExpression(t) => self.lower_tagged_template(t)?,
             o::Expression::Identifier(id) => {
                 if id.name.as_str() == "arguments" {
                     self.arguments(id.span);
@@ -3733,69 +3709,9 @@ impl Lowerer {
                 ExprKind::Ident(self.ident(id.name.as_str(), id.span))
             }
             o::Expression::ParenthesizedExpression(p) => return self.expr(&p.expression),
-            o::Expression::UnaryExpression(u) => {
-                let op = match u.operator {
-                    o::UnaryOperator::UnaryNegation => UnaryOp::Neg,
-                    o::UnaryOperator::UnaryPlus => UnaryOp::Plus,
-                    o::UnaryOperator::LogicalNot => UnaryOp::Not,
-                    o::UnaryOperator::BitwiseNot => UnaryOp::BitNot,
-                    o::UnaryOperator::Typeof => UnaryOp::TypeOf,
-                    o::UnaryOperator::Void => UnaryOp::Void,
-                    o::UnaryOperator::Delete => UnaryOp::Delete,
-                };
-                ExprKind::Unary {
-                    op,
-                    expr: self.boxed(&u.argument)?,
-                }
-            }
+            o::Expression::UnaryExpression(u) => self.lower_unary(u)?,
             o::Expression::BinaryExpression(b) => {
-                let op = match b.operator {
-                    o::BinaryOperator::Addition => BinaryOp::Add,
-                    o::BinaryOperator::Subtraction => BinaryOp::Sub,
-                    o::BinaryOperator::Multiplication => BinaryOp::Mul,
-                    o::BinaryOperator::Division => BinaryOp::Div,
-                    o::BinaryOperator::Remainder => BinaryOp::Rem,
-                    o::BinaryOperator::Exponential => BinaryOp::Exp,
-                    o::BinaryOperator::ShiftLeft => BinaryOp::Shl,
-                    o::BinaryOperator::ShiftRight => BinaryOp::Shr,
-                    o::BinaryOperator::ShiftRightZeroFill => BinaryOp::UShr,
-                    o::BinaryOperator::BitwiseAnd => BinaryOp::BitAnd,
-                    o::BinaryOperator::BitwiseOR => BinaryOp::BitOr,
-                    o::BinaryOperator::BitwiseXOR => BinaryOp::BitXor,
-                    o::BinaryOperator::StrictEquality => BinaryOp::Eq,
-                    o::BinaryOperator::StrictInequality => BinaryOp::Ne,
-                    o::BinaryOperator::Equality => BinaryOp::LooseEq,
-                    o::BinaryOperator::Inequality => BinaryOp::LooseNe,
-                    o::BinaryOperator::LessThan => BinaryOp::Lt,
-                    o::BinaryOperator::LessEqualThan => BinaryOp::Le,
-                    o::BinaryOperator::GreaterThan => BinaryOp::Gt,
-                    o::BinaryOperator::GreaterEqualThan => BinaryOp::Ge,
-                    o::BinaryOperator::In => BinaryOp::In,
-                    o::BinaryOperator::Instanceof => {
-                        let expr = self.boxed(&b.left)?;
-                        if let Some(class) = dotted(&b.right) {
-                            return Some(Expr {
-                                kind: ExprKind::InstanceOf {
-                                    expr,
-                                    class: self.ident(&class, b.right.span()),
-                                },
-                                span,
-                            });
-                        }
-                        return Some(Expr {
-                            kind: ExprKind::InstanceOfExpr {
-                                expr,
-                                rhs: self.boxed(&b.right)?,
-                            },
-                            span,
-                        });
-                    }
-                };
-                ExprKind::Binary {
-                    op,
-                    lhs: self.boxed(&b.left)?,
-                    rhs: self.boxed(&b.right)?,
-                }
+                return self.lower_binary(b, span);
             }
             o::Expression::LogicalExpression(l) => {
                 let op = match l.operator {
@@ -3815,152 +3731,11 @@ impl Lowerer {
                 else_: self.boxed(&c.alternate)?,
             },
             o::Expression::AssignmentExpression(a) => {
-                let op = match a.operator {
-                    o::AssignmentOperator::Assign => None,
-                    o::AssignmentOperator::Addition => Some(BinaryOp::Add),
-                    o::AssignmentOperator::Subtraction => Some(BinaryOp::Sub),
-                    o::AssignmentOperator::Multiplication => Some(BinaryOp::Mul),
-                    o::AssignmentOperator::Division => Some(BinaryOp::Div),
-                    o::AssignmentOperator::Remainder => Some(BinaryOp::Rem),
-                    o::AssignmentOperator::Exponential => Some(BinaryOp::Exp),
-                    o::AssignmentOperator::ShiftLeft => Some(BinaryOp::Shl),
-                    o::AssignmentOperator::ShiftRight => Some(BinaryOp::Shr),
-                    o::AssignmentOperator::ShiftRightZeroFill => Some(BinaryOp::UShr),
-                    o::AssignmentOperator::BitwiseOR => Some(BinaryOp::BitOr),
-                    o::AssignmentOperator::BitwiseXOR => Some(BinaryOp::BitXor),
-                    o::AssignmentOperator::BitwiseAnd => Some(BinaryOp::BitAnd),
-                    o::AssignmentOperator::LogicalAnd
-                    | o::AssignmentOperator::LogicalOr
-                    | o::AssignmentOperator::LogicalNullish => None,
-                };
-                let logical = match a.operator {
-                    o::AssignmentOperator::LogicalAnd => Some(LogicalOp::And),
-                    o::AssignmentOperator::LogicalOr => Some(LogicalOp::Or),
-                    o::AssignmentOperator::LogicalNullish => Some(LogicalOp::Coalesce),
-                    _ => None,
-                };
-                let target = match self.assign_target(&a.left)? {
-                    Pattern::Target(t) => t,
-                    pattern => {
-                        if op.is_some() {
-                            self.not_implemented("compound assignment to a pattern", a.span);
-                            return None;
-                        }
-                        return Some(Expr {
-                            kind: ExprKind::AssignPattern {
-                                pattern: Box::new(pattern),
-                                value: self.boxed(&a.right)?,
-                            },
-                            span,
-                        });
-                    }
-                };
-                if let Some(logical) = logical {
-                    // `a ||= b` is `a = a || b` (the target is evaluated
-                    // again).
-                    let value = Expr {
-                        kind: ExprKind::Logical {
-                            op: logical,
-                            lhs: Box::new(target.clone()),
-                            rhs: self.boxed(&a.right)?,
-                        },
-                        span,
-                    };
-                    return Some(Expr {
-                        kind: ExprKind::Assign {
-                            op: None,
-                            target: Box::new(target),
-                            value: Box::new(value),
-                        },
-                        span,
-                    });
-                }
-                ExprKind::Assign {
-                    op,
-                    target: Box::new(target),
-                    value: self.boxed(&a.right)?,
-                }
+                return self.lower_assign(a, span);
             }
-            o::Expression::UpdateExpression(u) => {
-                let target = match &u.argument {
-                    o::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Expr {
-                        kind: ExprKind::Ident(self.ident(id.name.as_str(), id.span)),
-                        span: self.span(id.span),
-                    },
-                    o::SimpleAssignmentTarget::ComputedMemberExpression(m) => {
-                        self.computed_member(m)?
-                    }
-                    o::SimpleAssignmentTarget::StaticMemberExpression(m) => {
-                        self.member_target(m)?
-                    }
-                    o::SimpleAssignmentTarget::PrivateFieldExpression(m) => {
-                        self.private_member(m)?
-                    }
-                    other => {
-                        self.not_implemented("this update target", other.span());
-                        return None;
-                    }
-                };
-                ExprKind::Update {
-                    op: match u.operator {
-                        o::UpdateOperator::Increment => UpdateOp::Inc,
-                        o::UpdateOperator::Decrement => UpdateOp::Dec,
-                    },
-                    prefix: u.prefix,
-                    target: Box::new(target),
-                }
-            }
+            o::Expression::UpdateExpression(u) => self.lower_update(u)?,
             o::Expression::CallExpression(c) => self.call_expr(c)?,
-            o::Expression::NewExpression(n) => {
-                if let o::Expression::Identifier(id) = &n.callee {
-                    match id.name.as_str() {
-                        "Function" => {
-                            self.unsupported(
-                                codes::NEW_FUNCTION,
-                                "`new Function` is not supported",
-                                "write the code as a normal function; to load scripts at run \
-                                 time, let the Rust host call `vm.load`",
-                                n.span,
-                            );
-                            return None;
-                        }
-                        "Proxy" => {
-                            self.unsupported(
-                                codes::REFLECTION,
-                                "`Proxy` is not supported",
-                                "use getters/setters or an explicit wrapper class",
-                                n.span,
-                            );
-                            return None;
-                        }
-                        _ => {}
-                    }
-                }
-                let type_args = self.type_args(n.type_arguments.as_deref())?;
-                let mut args = Vec::new();
-                for a in &n.arguments {
-                    match a {
-                        o::Argument::SpreadElement(s) => args.push(Expr {
-                            kind: ExprKind::Spread(self.boxed(&s.argument)?),
-                            span: self.span(s.span),
-                        }),
-                        other => args.push(self.expr(other.to_expression())?),
-                    }
-                }
-                if let Some(class) = dotted(&n.callee) {
-                    ExprKind::New {
-                        class: self.ident(&class, n.callee.span()),
-                        type_args,
-                        args,
-                    }
-                } else {
-                    ExprKind::NewExpr {
-                        callee: self.boxed(&n.callee)?,
-                        type_args,
-                        args,
-                    }
-                }
-            }
+            o::Expression::NewExpression(n) => self.lower_new(n)?,
             o::Expression::ThisExpression(t) if self.this_param => {
                 ExprKind::Ident(self.ident("#this", t.span))
             }
@@ -3969,86 +3744,9 @@ impl Lowerer {
             o::Expression::PrivateFieldExpression(m) => return self.private_member(m),
             o::Expression::StaticMemberExpression(m) => self.static_member(m)?,
             o::Expression::ComputedMemberExpression(m) => return self.computed_member(m),
-            o::Expression::ArrowFunctionExpression(a) => {
-                if a.type_parameters.is_some() {
-                    self.not_implemented("generic arrow functions", a.span);
-                    return None;
-                }
-                let ret = match &a.return_type {
-                    Some(t) => Some(self.type_expr(&t.type_annotation)?),
-                    None => None,
-                };
-                if a.r#async {
-                    self.resumable_ret(ret.clone(), false, true, a.span)?;
-                }
-                let params = self.params(&a.params)?;
-                let body = match &a.body {
-                    o::ArrowFunctionBody::FunctionBody(b) => LambdaBody::Block(self.arrow_body(b)),
-                    other => LambdaBody::Expr(Box::new(self.expr(other.to_expression())?)),
-                };
-                ExprKind::Lambda(Box::new(Lambda {
-                    name: None,
-                    params,
-                    ret,
-                    body,
-                    is_arrow: true,
-                    is_async: a.r#async,
-                    is_generator: false,
-                    span,
-                }))
-            }
-            o::Expression::FunctionExpression(f) => {
-                if f.type_parameters.is_some() {
-                    self.not_implemented("generic function expressions", f.span);
-                    return None;
-                }
-                let params = self.params(&f.params)?;
-                let mut ret = match &f.return_type {
-                    Some(t) => Some(self.type_expr(&t.type_annotation)?),
-                    None => None,
-                };
-                let Some(body) = &f.body else {
-                    self.not_implemented("function expressions without a body", f.span);
-                    return None;
-                };
-                if (f.r#async || f.generator) && ret.is_some() {
-                    ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
-                }
-                ExprKind::Lambda(Box::new(Lambda {
-                    name: f
-                        .id
-                        .as_ref()
-                        .map(|id| self.ident(id.name.as_str(), id.span)),
-                    params,
-                    ret,
-                    body: LambdaBody::Block(self.function_body(body)),
-                    is_arrow: false,
-                    is_async: f.r#async,
-                    is_generator: f.generator,
-                    span,
-                }))
-            }
-            o::Expression::ClassExpression(c) => {
-                self.local_count += 1;
-                let synth_name = match &c.id {
-                    Some(id) => self.ident(id.name.as_str(), id.span),
-                    None => self.ident(&format!("#class{}", self.local_count), c.span),
-                };
-                let StmtKind::LocalClass {
-                    qualified,
-                    uses,
-                    assigns,
-                    ..
-                } = self.local_class(c, Some(synth_name))?
-                else {
-                    unreachable!()
-                };
-                ExprKind::ClassExpr {
-                    qualified,
-                    uses,
-                    assigns,
-                }
-            }
+            o::Expression::ArrowFunctionExpression(a) => self.lower_arrow(a, span)?,
+            o::Expression::FunctionExpression(f) => self.lower_function_expr(f, span)?,
+            o::Expression::ClassExpression(c) => self.lower_class_expr(c)?,
             o::Expression::NullLiteral(_) => ExprKind::Null,
             o::Expression::TSNonNullExpression(n) => ExprKind::NonNull(self.boxed(&n.expression)?),
             // `x as const` preserves tuple shape on array literals.
@@ -4070,57 +3768,10 @@ impl Lowerer {
                 expr: self.boxed(&a.expression)?,
                 ty: self.type_expr(&a.type_annotation)?,
             },
-            o::Expression::ChainExpression(c) => {
-                let inner = match &c.expression {
-                    o::ChainElement::CallExpression(call) => Expr {
-                        kind: self.call_expr(call)?,
-                        span,
-                    },
-                    o::ChainElement::TSNonNullExpression(n) => Expr {
-                        kind: ExprKind::NonNull(self.boxed(&n.expression)?),
-                        span,
-                    },
-                    o::ChainElement::StaticMemberExpression(m) => Expr {
-                        kind: self.static_member(m)?,
-                        span,
-                    },
-                    o::ChainElement::ComputedMemberExpression(m) => self.computed_member(m)?,
-                    o::ChainElement::PrivateFieldExpression(m) => self.private_member(m)?,
-                };
-                ExprKind::Chain(Box::new(inner))
-            }
-            o::Expression::ArrayExpression(a) => {
-                let mut items = Vec::new();
-                for el in &a.elements {
-                    match el {
-                        o::ArrayExpressionElement::SpreadElement(s) => items.push(Expr {
-                            kind: ExprKind::Spread(self.boxed(&s.argument)?),
-                            span: self.span(s.span),
-                        }),
-                        o::ArrayExpressionElement::Elision(e) => {
-                            self.not_implemented("holes in array literals", e.span);
-                            return None;
-                        }
-                        other => items.push(self.expr(other.to_expression())?),
-                    }
-                }
-                ExprKind::Array(items)
-            }
+            o::Expression::ChainExpression(c) => self.lower_chain(c, span)?,
+            o::Expression::ArrayExpression(a) => self.lower_array(a)?,
             o::Expression::ObjectExpression(a) if self.mapped_key(a).is_some() => {
-                let (p, param, source, as_name) = self.mapped_key(a)?;
-                let param = self.ident(&param.name, param.span);
-                let source = Box::new(self.expr(source)?);
-                let as_name = match as_name {
-                    Some(t) => Some(self.type_expr(t)?),
-                    None => None,
-                };
-                let value = Box::new(self.expr(&p.value)?);
-                ExprKind::Mapped {
-                    param,
-                    source,
-                    as_name,
-                    value,
-                }
+                self.lower_mapped_object(a)?
             }
             o::Expression::ObjectExpression(a) => {
                 let has_computed = a.properties.iter().any(|p| match p {
@@ -4130,138 +3781,9 @@ impl Lowerer {
                     _ => false,
                 });
                 if has_computed {
-                    let mut entries = Vec::new();
-                    for p in &a.properties {
-                        match p {
-                            o::ObjectPropertyKind::ObjectProperty(p) => {
-                                let value = self.expr(&p.value)?;
-                                if self.static_property_key(&p.key).is_none() {
-                                    let Some(ke) = p.key.as_expression() else {
-                                        self.not_implemented(
-                                            "this computed property key",
-                                            p.key.span(),
-                                        );
-                                        return None;
-                                    };
-                                    entries.push(ObjEntry::Computed(self.expr(ke)?, value));
-                                } else {
-                                    let name = self.property_key(&p.key)?;
-                                    entries.push(ObjEntry::Named(name, value));
-                                }
-                            }
-                            o::ObjectPropertyKind::MethodProperty(m) => {
-                                let f = &m.value;
-                                if f.type_parameters.is_some() {
-                                    self.not_implemented(
-                                        "generic methods in object literals",
-                                        m.span,
-                                    );
-                                    return None;
-                                }
-                                let mut name = self.property_key(&m.key)?;
-                                match m.kind {
-                                    o::ObjectMethodKind::Get => {
-                                        name.name = format!("get#{}", name.name)
-                                    }
-                                    o::ObjectMethodKind::Set => {
-                                        name.name = format!("set#{}", name.name)
-                                    }
-                                    o::ObjectMethodKind::Method => {}
-                                }
-                                let params = self.params(&f.params)?;
-                                let mut ret = match &f.return_type {
-                                    Some(t) => Some(self.type_expr(&t.type_annotation)?),
-                                    None => None,
-                                };
-                                if (f.r#async || f.generator) && ret.is_some() {
-                                    ret =
-                                        self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
-                                }
-                                let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
-                                let lambda = Expr {
-                                    kind: ExprKind::Lambda(Box::new(Lambda {
-                                        name: None,
-                                        params,
-                                        ret,
-                                        body,
-                                        is_arrow: false,
-                                        is_async: f.r#async,
-                                        is_generator: f.generator,
-                                        span: self.span(m.span),
-                                    })),
-                                    span: self.span(m.span),
-                                };
-                                entries.push(ObjEntry::Named(name, lambda));
-                            }
-                            o::ObjectPropertyKind::SpreadProperty(s) => {
-                                entries.push(ObjEntry::Spread(self.expr(&s.argument)?));
-                            }
-                        }
-                    }
-                    ExprKind::ObjectComputed(entries)
+                    self.lower_object_computed(a)?
                 } else {
-                    let mut props = Vec::new();
-                    for p in &a.properties {
-                        match p {
-                            o::ObjectPropertyKind::ObjectProperty(p) => {
-                                let name = self.property_key(&p.key)?;
-                                let value = self.expr(&p.value)?;
-                                props.push((name, value));
-                            }
-                            // `m(x) { ... }`: a property holding a function.
-                            o::ObjectPropertyKind::MethodProperty(m) => {
-                                let f = &m.value;
-                                if f.type_parameters.is_some() {
-                                    self.not_implemented(
-                                        "generic methods in object literals",
-                                        m.span,
-                                    );
-                                    return None;
-                                }
-                                // Accessors are recorded as `get#x` / `set#x`.
-                                let mut name = self.property_key(&m.key)?;
-                                match m.kind {
-                                    o::ObjectMethodKind::Get => {
-                                        name.name = format!("get#{}", name.name)
-                                    }
-                                    o::ObjectMethodKind::Set => {
-                                        name.name = format!("set#{}", name.name)
-                                    }
-                                    o::ObjectMethodKind::Method => {}
-                                }
-                                let params = self.params(&f.params)?;
-                                let mut ret = match &f.return_type {
-                                    Some(t) => Some(self.type_expr(&t.type_annotation)?),
-                                    None => None,
-                                };
-                                if (f.r#async || f.generator) && ret.is_some() {
-                                    ret =
-                                        self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
-                                }
-                                let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
-                                let lambda = Expr {
-                                    kind: ExprKind::Lambda(Box::new(Lambda {
-                                        name: None,
-                                        params,
-                                        ret,
-                                        body,
-                                        is_arrow: false,
-                                        is_async: f.r#async,
-                                        is_generator: f.generator,
-                                        span: self.span(m.span),
-                                    })),
-                                    span: self.span(m.span),
-                                };
-                                props.push((name, lambda));
-                            }
-                            // `...value`: recorded under the name `...`.
-                            o::ObjectPropertyKind::SpreadProperty(s) => {
-                                let value = self.expr(&s.argument)?;
-                                props.push((self.ident("...", s.span), value));
-                            }
-                        }
-                    }
-                    ExprKind::Object(props)
+                    self.lower_object_plain(a)?
                 }
             }
             o::Expression::BigIntLiteral(b) => ExprKind::BigInt(b.value.to_string()),
@@ -4306,6 +3828,568 @@ impl Lowerer {
             }
         };
         Some(Expr { kind, span })
+    }
+
+    /// Lowers a template literal.
+    fn lower_template(&mut self, t: &o::TemplateLiteral<'_>) -> Option<ExprKind> {
+        let mut quasis = Vec::new();
+        for q in &t.quasis {
+            match q.value.cooked.and_then(|c| c.as_str()) {
+                Some(v) => quasis.push(v.to_string()),
+                None => {
+                    self.not_implemented("this template string", q.span);
+                    return None;
+                }
+            }
+        }
+        let mut exprs = Vec::new();
+        for x in &t.expressions {
+            exprs.push(self.expr(x)?);
+        }
+        Some(ExprKind::Template { quasis, exprs })
+    }
+
+    /// Lowers a tagged template to a call with a `TemplateStringsArray`.
+    fn lower_tagged_template(&mut self, t: &o::TaggedTemplateExpression<'_>) -> Option<ExprKind> {
+        let type_args = self.type_args(t.type_arguments.as_deref())?;
+        let mut exprs = Vec::new();
+        for x in &t.quasi.expressions {
+            exprs.push(self.expr(x)?);
+        }
+        let mut cooked = Vec::new();
+        let mut raw = Vec::new();
+        for q in &t.quasi.quasis {
+            let r = q
+                .value
+                .raw
+                .as_str()
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
+            let c = q
+                .value
+                .cooked
+                .and_then(|c| c.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| r.clone());
+            cooked.push(Expr {
+                kind: ExprKind::Str(c),
+                span: self.span(q.span),
+            });
+            raw.push(Expr {
+                kind: ExprKind::Str(r),
+                span: self.span(q.span),
+            });
+        }
+        let qspan = self.span(t.quasi.span);
+        let tsa = Expr {
+            kind: ExprKind::New {
+                class: Ident::prelude("TemplateStringsArray", qspan),
+                type_args: Vec::new(),
+                args: vec![
+                    Expr {
+                        kind: ExprKind::Array(cooked),
+                        span: qspan,
+                    },
+                    Expr {
+                        kind: ExprKind::Array(raw),
+                        span: qspan,
+                    },
+                ],
+            },
+            span: qspan,
+        };
+        let mut args = vec![tsa];
+        args.extend(exprs);
+        Some(ExprKind::Call {
+            optional: false,
+            callee: self.boxed(&t.tag)?,
+            type_args,
+            args,
+        })
+    }
+
+    /// Lowers a unary expression.
+    fn lower_unary(&mut self, u: &o::UnaryExpression<'_>) -> Option<ExprKind> {
+        let op = match u.operator {
+            o::UnaryOperator::UnaryNegation => UnaryOp::Neg,
+            o::UnaryOperator::UnaryPlus => UnaryOp::Plus,
+            o::UnaryOperator::LogicalNot => UnaryOp::Not,
+            o::UnaryOperator::BitwiseNot => UnaryOp::BitNot,
+            o::UnaryOperator::Typeof => UnaryOp::TypeOf,
+            o::UnaryOperator::Void => UnaryOp::Void,
+            o::UnaryOperator::Delete => UnaryOp::Delete,
+        };
+        Some(ExprKind::Unary {
+            op,
+            expr: self.boxed(&u.argument)?,
+        })
+    }
+
+    /// Lowers a binary expression (`instanceof` included).
+    fn lower_binary(&mut self, b: &o::BinaryExpression<'_>, span: Span) -> Option<Expr> {
+        let kind = {
+            let op = match b.operator {
+                o::BinaryOperator::Addition => BinaryOp::Add,
+                o::BinaryOperator::Subtraction => BinaryOp::Sub,
+                o::BinaryOperator::Multiplication => BinaryOp::Mul,
+                o::BinaryOperator::Division => BinaryOp::Div,
+                o::BinaryOperator::Remainder => BinaryOp::Rem,
+                o::BinaryOperator::Exponential => BinaryOp::Exp,
+                o::BinaryOperator::ShiftLeft => BinaryOp::Shl,
+                o::BinaryOperator::ShiftRight => BinaryOp::Shr,
+                o::BinaryOperator::ShiftRightZeroFill => BinaryOp::UShr,
+                o::BinaryOperator::BitwiseAnd => BinaryOp::BitAnd,
+                o::BinaryOperator::BitwiseOR => BinaryOp::BitOr,
+                o::BinaryOperator::BitwiseXOR => BinaryOp::BitXor,
+                o::BinaryOperator::StrictEquality => BinaryOp::Eq,
+                o::BinaryOperator::StrictInequality => BinaryOp::Ne,
+                o::BinaryOperator::Equality => BinaryOp::LooseEq,
+                o::BinaryOperator::Inequality => BinaryOp::LooseNe,
+                o::BinaryOperator::LessThan => BinaryOp::Lt,
+                o::BinaryOperator::LessEqualThan => BinaryOp::Le,
+                o::BinaryOperator::GreaterThan => BinaryOp::Gt,
+                o::BinaryOperator::GreaterEqualThan => BinaryOp::Ge,
+                o::BinaryOperator::In => BinaryOp::In,
+                o::BinaryOperator::Instanceof => {
+                    let expr = self.boxed(&b.left)?;
+                    if let Some(class) = dotted(&b.right) {
+                        return Some(Expr {
+                            kind: ExprKind::InstanceOf {
+                                expr,
+                                class: self.ident(&class, b.right.span()),
+                            },
+                            span,
+                        });
+                    }
+                    return Some(Expr {
+                        kind: ExprKind::InstanceOfExpr {
+                            expr,
+                            rhs: self.boxed(&b.right)?,
+                        },
+                        span,
+                    });
+                }
+            };
+            ExprKind::Binary {
+                op,
+                lhs: self.boxed(&b.left)?,
+                rhs: self.boxed(&b.right)?,
+            }
+        };
+        Some(Expr { kind, span })
+    }
+
+    /// Lowers an assignment: plain, compound, logical or to a pattern.
+    fn lower_assign(&mut self, a: &o::AssignmentExpression<'_>, span: Span) -> Option<Expr> {
+        let kind = {
+            let op = match a.operator {
+                o::AssignmentOperator::Assign => None,
+                o::AssignmentOperator::Addition => Some(BinaryOp::Add),
+                o::AssignmentOperator::Subtraction => Some(BinaryOp::Sub),
+                o::AssignmentOperator::Multiplication => Some(BinaryOp::Mul),
+                o::AssignmentOperator::Division => Some(BinaryOp::Div),
+                o::AssignmentOperator::Remainder => Some(BinaryOp::Rem),
+                o::AssignmentOperator::Exponential => Some(BinaryOp::Exp),
+                o::AssignmentOperator::ShiftLeft => Some(BinaryOp::Shl),
+                o::AssignmentOperator::ShiftRight => Some(BinaryOp::Shr),
+                o::AssignmentOperator::ShiftRightZeroFill => Some(BinaryOp::UShr),
+                o::AssignmentOperator::BitwiseOR => Some(BinaryOp::BitOr),
+                o::AssignmentOperator::BitwiseXOR => Some(BinaryOp::BitXor),
+                o::AssignmentOperator::BitwiseAnd => Some(BinaryOp::BitAnd),
+                o::AssignmentOperator::LogicalAnd
+                | o::AssignmentOperator::LogicalOr
+                | o::AssignmentOperator::LogicalNullish => None,
+            };
+            let logical = match a.operator {
+                o::AssignmentOperator::LogicalAnd => Some(LogicalOp::And),
+                o::AssignmentOperator::LogicalOr => Some(LogicalOp::Or),
+                o::AssignmentOperator::LogicalNullish => Some(LogicalOp::Coalesce),
+                _ => None,
+            };
+            let target = match self.assign_target(&a.left)? {
+                Pattern::Target(t) => t,
+                pattern => {
+                    if op.is_some() {
+                        self.not_implemented("compound assignment to a pattern", a.span);
+                        return None;
+                    }
+                    return Some(Expr {
+                        kind: ExprKind::AssignPattern {
+                            pattern: Box::new(pattern),
+                            value: self.boxed(&a.right)?,
+                        },
+                        span,
+                    });
+                }
+            };
+            if let Some(logical) = logical {
+                // `a ||= b` is `a = a || b` (the target is evaluated
+                // again).
+                let value = Expr {
+                    kind: ExprKind::Logical {
+                        op: logical,
+                        lhs: Box::new(target.clone()),
+                        rhs: self.boxed(&a.right)?,
+                    },
+                    span,
+                };
+                return Some(Expr {
+                    kind: ExprKind::Assign {
+                        op: None,
+                        target: Box::new(target),
+                        value: Box::new(value),
+                    },
+                    span,
+                });
+            }
+            ExprKind::Assign {
+                op,
+                target: Box::new(target),
+                value: self.boxed(&a.right)?,
+            }
+        };
+        Some(Expr { kind, span })
+    }
+
+    /// Lowers `++x` / `x--`.
+    fn lower_update(&mut self, u: &o::UpdateExpression<'_>) -> Option<ExprKind> {
+        let target = match &u.argument {
+            o::SimpleAssignmentTarget::AssignmentTargetIdentifier(id) => Expr {
+                kind: ExprKind::Ident(self.ident(id.name.as_str(), id.span)),
+                span: self.span(id.span),
+            },
+            o::SimpleAssignmentTarget::ComputedMemberExpression(m) => self.computed_member(m)?,
+            o::SimpleAssignmentTarget::StaticMemberExpression(m) => self.member_target(m)?,
+            o::SimpleAssignmentTarget::PrivateFieldExpression(m) => self.private_member(m)?,
+            other => {
+                self.not_implemented("this update target", other.span());
+                return None;
+            }
+        };
+        Some(ExprKind::Update {
+            op: match u.operator {
+                o::UpdateOperator::Increment => UpdateOp::Inc,
+                o::UpdateOperator::Decrement => UpdateOp::Dec,
+            },
+            prefix: u.prefix,
+            target: Box::new(target),
+        })
+    }
+
+    /// Lowers `new C(args)`.
+    fn lower_new(&mut self, n: &o::NewExpression<'_>) -> Option<ExprKind> {
+        if let o::Expression::Identifier(id) = &n.callee {
+            match id.name.as_str() {
+                "Function" => {
+                    self.unsupported(
+                        codes::NEW_FUNCTION,
+                        "`new Function` is not supported",
+                        "write the code as a normal function; to load scripts at run \
+                                 time, let the Rust host call `vm.load`",
+                        n.span,
+                    );
+                    return None;
+                }
+                "Proxy" => {
+                    self.unsupported(
+                        codes::REFLECTION,
+                        "`Proxy` is not supported",
+                        "use getters/setters or an explicit wrapper class",
+                        n.span,
+                    );
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let type_args = self.type_args(n.type_arguments.as_deref())?;
+        let mut args = Vec::new();
+        for a in &n.arguments {
+            match a {
+                o::Argument::SpreadElement(s) => args.push(Expr {
+                    kind: ExprKind::Spread(self.boxed(&s.argument)?),
+                    span: self.span(s.span),
+                }),
+                other => args.push(self.expr(other.to_expression())?),
+            }
+        }
+        Some(if let Some(class) = dotted(&n.callee) {
+            ExprKind::New {
+                class: self.ident(&class, n.callee.span()),
+                type_args,
+                args,
+            }
+        } else {
+            ExprKind::NewExpr {
+                callee: self.boxed(&n.callee)?,
+                type_args,
+                args,
+            }
+        })
+    }
+
+    /// Lowers an arrow function.
+    fn lower_arrow(&mut self, a: &o::ArrowFunctionExpression<'_>, span: Span) -> Option<ExprKind> {
+        if a.type_parameters.is_some() {
+            self.not_implemented("generic arrow functions", a.span);
+            return None;
+        }
+        let ret = match &a.return_type {
+            Some(t) => Some(self.type_expr(&t.type_annotation)?),
+            None => None,
+        };
+        if a.r#async {
+            self.resumable_ret(ret.clone(), false, true, a.span)?;
+        }
+        let params = self.params(&a.params)?;
+        let body = match &a.body {
+            o::ArrowFunctionBody::FunctionBody(b) => LambdaBody::Block(self.arrow_body(b)),
+            other => LambdaBody::Expr(Box::new(self.expr(other.to_expression())?)),
+        };
+        Some(ExprKind::Lambda(Box::new(Lambda {
+            name: None,
+            params,
+            ret,
+            body,
+            is_arrow: true,
+            is_async: a.r#async,
+            is_generator: false,
+            span,
+        })))
+    }
+
+    /// Lowers a function expression.
+    fn lower_function_expr(&mut self, f: &o::Function<'_>, span: Span) -> Option<ExprKind> {
+        if f.type_parameters.is_some() {
+            self.not_implemented("generic function expressions", f.span);
+            return None;
+        }
+        let params = self.params(&f.params)?;
+        let mut ret = match &f.return_type {
+            Some(t) => Some(self.type_expr(&t.type_annotation)?),
+            None => None,
+        };
+        let Some(body) = &f.body else {
+            self.not_implemented("function expressions without a body", f.span);
+            return None;
+        };
+        if (f.r#async || f.generator) && ret.is_some() {
+            ret = self.resumable_ret(ret, f.generator, f.r#async, f.span)?;
+        }
+        Some(ExprKind::Lambda(Box::new(Lambda {
+            name: f
+                .id
+                .as_ref()
+                .map(|id| self.ident(id.name.as_str(), id.span)),
+            params,
+            ret,
+            body: LambdaBody::Block(self.function_body(body)),
+            is_arrow: false,
+            is_async: f.r#async,
+            is_generator: f.generator,
+            span,
+        })))
+    }
+
+    /// Lowers a class expression (hoisted as a local class).
+    fn lower_class_expr(&mut self, c: &o::Class<'_>) -> Option<ExprKind> {
+        self.local_count += 1;
+        let synth_name = match &c.id {
+            Some(id) => self.ident(id.name.as_str(), id.span),
+            None => self.ident(&format!("#class{}", self.local_count), c.span),
+        };
+        let StmtKind::LocalClass {
+            qualified,
+            uses,
+            assigns,
+            ..
+        } = self.local_class(c, Some(synth_name))?
+        else {
+            unreachable!()
+        };
+        Some(ExprKind::ClassExpr {
+            qualified,
+            uses,
+            assigns,
+        })
+    }
+
+    /// Lowers an optional chain `a?.b`.
+    fn lower_chain(&mut self, c: &o::ChainExpression<'_>, span: Span) -> Option<ExprKind> {
+        let inner = match &c.expression {
+            o::ChainElement::CallExpression(call) => Expr {
+                kind: self.call_expr(call)?,
+                span,
+            },
+            o::ChainElement::TSNonNullExpression(n) => Expr {
+                kind: ExprKind::NonNull(self.boxed(&n.expression)?),
+                span,
+            },
+            o::ChainElement::StaticMemberExpression(m) => Expr {
+                kind: self.static_member(m)?,
+                span,
+            },
+            o::ChainElement::ComputedMemberExpression(m) => self.computed_member(m)?,
+            o::ChainElement::PrivateFieldExpression(m) => self.private_member(m)?,
+        };
+        Some(ExprKind::Chain(Box::new(inner)))
+    }
+
+    /// Lowers an array literal.
+    fn lower_array(&mut self, a: &o::ArrayExpression<'_>) -> Option<ExprKind> {
+        let mut items = Vec::new();
+        for el in &a.elements {
+            match el {
+                o::ArrayExpressionElement::SpreadElement(s) => items.push(Expr {
+                    kind: ExprKind::Spread(self.boxed(&s.argument)?),
+                    span: self.span(s.span),
+                }),
+                o::ArrayExpressionElement::Elision(e) => {
+                    self.not_implemented("holes in array literals", e.span);
+                    return None;
+                }
+                other => items.push(self.expr(other.to_expression())?),
+            }
+        }
+        Some(ExprKind::Array(items))
+    }
+
+    /// Lowers a value-level mapped object `{ [P in keyof x]: e }`.
+    fn lower_mapped_object(&mut self, a: &o::ObjectExpression<'_>) -> Option<ExprKind> {
+        let (p, param, source, as_name) = self.mapped_key(a)?;
+        let param = self.ident(&param.name, param.span);
+        let source = Box::new(self.expr(source)?);
+        let as_name = match as_name {
+            Some(t) => Some(self.type_expr(t)?),
+            None => None,
+        };
+        let value = Box::new(self.expr(&p.value)?);
+        Some(ExprKind::Mapped {
+            param,
+            source,
+            as_name,
+            value,
+        })
+    }
+
+    /// Lowers an object literal with computed keys.
+    fn lower_object_computed(&mut self, a: &o::ObjectExpression<'_>) -> Option<ExprKind> {
+        let mut entries = Vec::new();
+        for p in &a.properties {
+            match p {
+                o::ObjectPropertyKind::ObjectProperty(p) => {
+                    let value = self.expr(&p.value)?;
+                    if self.static_property_key(&p.key).is_none() {
+                        let Some(ke) = p.key.as_expression() else {
+                            self.not_implemented("this computed property key", p.key.span());
+                            return None;
+                        };
+                        entries.push(ObjEntry::Computed(self.expr(ke)?, value));
+                    } else {
+                        let name = self.property_key(&p.key)?;
+                        entries.push(ObjEntry::Named(name, value));
+                    }
+                }
+                o::ObjectPropertyKind::MethodProperty(m) => {
+                    let f = &m.value;
+                    if f.type_parameters.is_some() {
+                        self.not_implemented("generic methods in object literals", m.span);
+                        return None;
+                    }
+                    let mut name = self.property_key(&m.key)?;
+                    match m.kind {
+                        o::ObjectMethodKind::Get => name.name = format!("get#{}", name.name),
+                        o::ObjectMethodKind::Set => name.name = format!("set#{}", name.name),
+                        o::ObjectMethodKind::Method => {}
+                    }
+                    let params = self.params(&f.params)?;
+                    let mut ret = match &f.return_type {
+                        Some(t) => Some(self.type_expr(&t.type_annotation)?),
+                        None => None,
+                    };
+                    if (f.r#async || f.generator) && ret.is_some() {
+                        ret = self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
+                    }
+                    let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
+                    let lambda = Expr {
+                        kind: ExprKind::Lambda(Box::new(Lambda {
+                            name: None,
+                            params,
+                            ret,
+                            body,
+                            is_arrow: false,
+                            is_async: f.r#async,
+                            is_generator: f.generator,
+                            span: self.span(m.span),
+                        })),
+                        span: self.span(m.span),
+                    };
+                    entries.push(ObjEntry::Named(name, lambda));
+                }
+                o::ObjectPropertyKind::SpreadProperty(s) => {
+                    entries.push(ObjEntry::Spread(self.expr(&s.argument)?));
+                }
+            }
+        }
+        Some(ExprKind::ObjectComputed(entries))
+    }
+
+    /// Lowers an object literal with static keys.
+    fn lower_object_plain(&mut self, a: &o::ObjectExpression<'_>) -> Option<ExprKind> {
+        let mut props = Vec::new();
+        for p in &a.properties {
+            match p {
+                o::ObjectPropertyKind::ObjectProperty(p) => {
+                    let name = self.property_key(&p.key)?;
+                    let value = self.expr(&p.value)?;
+                    props.push((name, value));
+                }
+                // `m(x) { ... }`: a property holding a function.
+                o::ObjectPropertyKind::MethodProperty(m) => {
+                    let f = &m.value;
+                    if f.type_parameters.is_some() {
+                        self.not_implemented("generic methods in object literals", m.span);
+                        return None;
+                    }
+                    // Accessors are recorded as `get#x` / `set#x`.
+                    let mut name = self.property_key(&m.key)?;
+                    match m.kind {
+                        o::ObjectMethodKind::Get => name.name = format!("get#{}", name.name),
+                        o::ObjectMethodKind::Set => name.name = format!("set#{}", name.name),
+                        o::ObjectMethodKind::Method => {}
+                    }
+                    let params = self.params(&f.params)?;
+                    let mut ret = match &f.return_type {
+                        Some(t) => Some(self.type_expr(&t.type_annotation)?),
+                        None => None,
+                    };
+                    if (f.r#async || f.generator) && ret.is_some() {
+                        ret = self.resumable_ret(ret, f.generator, f.r#async, m.span)?;
+                    }
+                    let body = LambdaBody::Block(self.function_body(f.body.as_ref()?));
+                    let lambda = Expr {
+                        kind: ExprKind::Lambda(Box::new(Lambda {
+                            name: None,
+                            params,
+                            ret,
+                            body,
+                            is_arrow: false,
+                            is_async: f.r#async,
+                            is_generator: f.generator,
+                            span: self.span(m.span),
+                        })),
+                        span: self.span(m.span),
+                    };
+                    props.push((name, lambda));
+                }
+                // `...value`: recorded under the name `...`.
+                o::ObjectPropertyKind::SpreadProperty(s) => {
+                    let value = self.expr(&s.argument)?;
+                    props.push((self.ident("...", s.span), value));
+                }
+            }
+        }
+        Some(ExprKind::Object(props))
     }
 
     fn call_expr(&mut self, c: &o::CallExpression<'_>) -> Option<ExprKind> {
@@ -4773,4 +4857,19 @@ fn free_names(c: &o::Class<'_>) -> (Vec<String>, Vec<String>) {
     assigns.sort();
     assigns.dedup();
     (uses, assigns)
+}
+
+/// The members of a class body, collected by `Lowerer::class_named`.
+#[derive(Default)]
+struct ClassMembers {
+    fields: Vec<FieldDecl>,
+    methods: Vec<MethodDecl>,
+    /// Method overload signatures waiting for their implementation: name,
+    /// whether static, and the signature.
+    method_overloads: Vec<(String, bool, OverloadSig)>,
+    /// Constructor overload signatures waiting for the implementation.
+    ctor_overloads: Vec<OverloadSig>,
+    ctor: Option<CtorDecl>,
+    /// `static { ... }` blocks with the number of fields declared before each.
+    static_blocks: Vec<(usize, Block)>,
 }
