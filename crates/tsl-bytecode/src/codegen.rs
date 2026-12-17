@@ -118,9 +118,6 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
     }
     let reg = |v: mir::Var| -> Reg { alloc.map[v.0 as usize] };
     let const_bools = single_const_bools(f);
-    let mut code: Vec<Op> = Vec::new();
-    let mut ext: Vec<ExtOp> = Vec::new();
-    let mut arg_pool: Vec<Reg> = Vec::new();
     let mut line_table: Vec<(u32, mir::SourceLoc)> = Vec::new();
     let mut record_loc = |pc: u32, loc: mir::SourceLoc| {
         if line_table.last().is_none_or(|&(_, prev)| prev != loc) {
@@ -137,801 +134,282 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
     let est_ops: usize = f.blocks.iter().map(|b| b.insts.len() + 2).sum();
     let allow_rel_jumps = est_ops <= 30_000;
 
-    let pool = |regs: &[mir::Var], arg_pool: &mut Vec<Reg>| -> u32 {
-        let start = arg_pool.len() as u32;
-        arg_pool.extend(regs.iter().map(|&v| reg(v)));
-        start
-    };
-    let push_ext = |ext: &mut Vec<ExtOp>, op: ExtOp| -> Op {
-        let idx = ext.len() as u32;
-        ext.push(op);
-        Op::Ext { idx }
+    let mut em = Emitter {
+        f,
+        map: &alloc.map,
+        const_bools: &const_bools,
+        consts,
+        code: Vec::new(),
+        ext: Vec::new(),
+        arg_pool: Vec::new(),
     };
 
     for (bi, block) in f.blocks.iter().enumerate() {
-        block_start[bi] = code.len() as u32;
+        block_start[bi] = em.code.len() as u32;
         // Fuse a trailing `Compare` (and optionally a preceding `Const::I32`)
         // into `Terminator::Branch` when the boolean destination is not live
         // out.
-        let mut fused_cmp = if allow_rel_jumps {
-            match (block.insts.last(), &block.term) {
-                (
-                    Some(Inst::Compare {
-                        dst,
-                        op,
-                        ty: ty @ (MTy::I32 | MTy::F64),
-                        lhs,
-                        rhs,
-                    }),
-                    Terminator::Branch { cond, .. },
-                ) if cond == dst && !alloc.live.live_out[bi].contains(*dst) => {
-                    let is_i32 = *ty == MTy::I32;
-                    let supported =
-                        is_i32 || matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge);
-                    supported.then_some((*op, *ty, *lhs, *rhs))
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let mut end_inst = if fused_cmp.is_some() {
-            block.insts.len() - 1
-        } else {
-            block.insts.len()
-        };
-        // Try folding a trailing `Const::I32` immediately before the fused
-        // `I32` comparison into `Jmp{Lt,Le,Ge,Gt}I32Imm`.
-        let mut fused_cmp_imm: Option<(CmpOp, mir::Var, i16)> = None;
-        if let Some((op, MTy::I32, lhs, rhs)) = fused_cmp {
-            if matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge) && end_inst >= 1 {
-                if let Inst::Const {
-                    dst: c,
-                    value: Const::I32(v),
-                } = block.insts[end_inst - 1]
-                {
-                    if let Ok(imm) = i16::try_from(v) {
-                        if !alloc.live.live_out[bi].contains(c) && lhs != rhs {
-                            if rhs == c {
-                                fused_cmp_imm = Some((op, lhs, imm));
-                                fused_cmp = None;
-                                end_inst -= 1;
-                            } else if lhs == c {
-                                let swapped = match op {
-                                    CmpOp::Lt => CmpOp::Gt,
-                                    CmpOp::Le => CmpOp::Ge,
-                                    CmpOp::Gt => CmpOp::Lt,
-                                    CmpOp::Ge => CmpOp::Le,
-                                    _ => unreachable!(),
-                                };
-                                fused_cmp_imm = Some((swapped, rhs, imm));
-                                fused_cmp = None;
-                                end_inst -= 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let (fused_cmp, fused_cmp_imm, end_inst) =
+            fuse_branch_compare(block, &alloc.live.live_out[bi], allow_rel_jumps);
         let mut ii = 0usize;
         while ii < end_inst {
             // Peephole: `c = Const::I32(v); d = Add|Sub(I32, a, c)` ->
             // `AddI32Imm`.
             if ii + 1 < end_inst {
-                if let (
-                    Inst::Const {
-                        dst: c,
-                        value: Const::I32(v),
-                    },
-                    Inst::Binary {
-                        dst,
-                        op: op @ (BinOp::Add | BinOp::Sub),
-                        ty: MTy::I32,
-                        lhs,
-                        rhs,
-                    },
-                ) = (&block.insts[ii], &block.insts[ii + 1])
+                if let Some((dst, a_var, imm)) =
+                    add_imm_peephole(block, &alloc.live.live_out[bi], ii)
                 {
-                    if is_dead_after_inst(block, &alloc.live.live_out[bi], ii + 1, *c) {
-                        let fused = match op {
-                            BinOp::Add if rhs == c && lhs != c => {
-                                i16::try_from(*v).ok().map(|imm| (*lhs, imm))
-                            }
-                            BinOp::Add if lhs == c && rhs != c => {
-                                i16::try_from(*v).ok().map(|imm| (*rhs, imm))
-                            }
-                            BinOp::Sub if rhs == c && lhs != c => v
-                                .checked_neg()
-                                .and_then(|n| i16::try_from(n).ok())
-                                .map(|imm| (*lhs, imm)),
-                            _ => None,
-                        };
-                        if let Some((a_var, imm)) = fused {
-                            let pc = code.len() as u32;
-                            code.push(Op::AddI32Imm {
-                                d: reg(*dst),
-                                a: reg(a_var),
-                                imm,
-                            });
-                            record_loc(pc, block.loc_at(ii + 1));
-                            ii += 2;
-                            continue;
-                        }
-                    }
+                    let pc = em.code.len() as u32;
+                    em.code.push(Op::AddI32Imm {
+                        d: reg(dst),
+                        a: reg(a_var),
+                        imm,
+                    });
+                    record_loc(pc, block.loc_at(ii + 1));
+                    ii += 2;
+                    continue;
                 }
             }
-            let inst_pc = code.len() as u32;
+            let inst_pc = em.code.len() as u32;
             let inst_loc = block.loc_at(ii);
             let inst = &block.insts[ii];
             ii += 1;
-            match inst {
-                Inst::Const { dst, value } => {
-                    let d = reg(*dst);
-                    code.push(match *value {
-                        Const::Bool(b) => Op::ConstI32 { d, v: b as i32 },
-                        Const::I32(v) => Op::ConstI32 { d, v },
-                        Const::I64(v) => const_k(consts, d, v as u64),
-                        Const::F64(v) => const_k(consts, d, v.to_bits()),
-                        Const::F32(v) => const_k(consts, d, v.to_bits() as u64),
-                        Const::Str(s) => Op::ConstStr { d, s: s.0 },
-                        Const::Null => Op::ConstI32 {
-                            d,
-                            v: tsl_runtime::NULL as i32,
-                        },
-                        Const::Undefined => Op::ConstI32 {
-                            d,
-                            v: tsl_runtime::UNDEFINED as i32,
-                        },
-                    });
-                }
-                Inst::Copy { dst, src } => {
-                    let (d, s) = (reg(*dst), reg(*src));
-                    if d != s {
-                        code.push(Op::Mov { d, s });
-                    }
-                }
-                Inst::Intrinsic { dst, op, args }
-                    if (dst.is_some() || is_bytes_store(*op))
-                        && bytes_inst(*op, args, &const_bools).is_some() =>
-                {
-                    let kind = bytes_inst(*op, args, &const_bools).expect("checked");
-                    code.push(match (op, dst) {
-                        (mir::Intrinsic::BytesElemIndex, Some(d)) => Op::ElemIndex {
-                            d: reg(*d),
-                            i: reg(args[0]),
-                            len: reg(args[1]),
-                        },
-                        (mir::Intrinsic::BytesElemSlot, Some(d)) => Op::ElemSlot {
-                            d: reg(*d),
-                            i: reg(args[0]),
-                            len: reg(args[1]),
-                        },
-                        (op, Some(d)) if !is_bytes_store(*op) => Op::BytesGet {
-                            d: reg(*d),
-                            b: reg(args[0]),
-                            o: reg(args[1]),
-                            kind,
-                        },
-                        _ => Op::BytesSet {
-                            b: reg(args[0]),
-                            o: reg(args[1]),
-                            v: reg(args[2]),
-                            kind,
-                        },
-                    });
-                }
-                Inst::Intrinsic { dst, op, args } => {
-                    if args.len() > crate::MAX_INTRINSIC_ARGS {
-                        return Err(CodegenError(format!(
-                            "in `{}`: too many intrinsic operands ({})",
-                            f.name,
-                            args.len()
-                        )));
-                    }
-                    let n = args.len() as u8;
-                    let args = pool(args, &mut arg_pool);
-                    code.push(push_ext(
-                        &mut ext,
-                        ExtOp::Intrinsic {
-                            d: dst.map(reg).unwrap_or(NO_REG),
-                            op: *op,
-                            args,
-                            n,
-                        },
-                    ));
-                }
-                Inst::Math { dst, op, a, b } => code.push(Op::Math {
-                    d: reg(*dst),
-                    op: *op,
-                    a: reg(*a),
-                    b: reg(*b),
-                }),
-                Inst::Unary { dst, op, ty, src } => {
-                    let (d, s) = (reg(*dst), reg(*src));
-                    code.push(match (op, ty) {
-                        (UnOp::Neg, MTy::I32) => Op::NegI32 { d, s },
-                        (UnOp::Neg, MTy::I64) => Op::NegI64 { d, s },
-                        (UnOp::Neg, MTy::F64) => Op::NegF64 { d, s },
-                        (UnOp::Neg, MTy::F32) => Op::NegF32 { d, s },
-                        (UnOp::BitNot, MTy::I32) => Op::BitNotI32 { d, s },
-                        (UnOp::BitNot, MTy::I64) => Op::BitNotI64 { d, s },
-                        (UnOp::Not, MTy::Bool) => Op::NotBool { d, s },
-                        _ => return Err(unsupported(&f.name, inst)),
-                    });
-                }
-                Inst::Binary {
-                    dst,
-                    op,
-                    ty,
-                    lhs,
-                    rhs,
-                } => {
-                    let (d, a, b) = (reg(*dst), reg(*lhs), reg(*rhs));
-                    code.push(binary(*op, *ty, d, a, b).ok_or_else(|| unsupported(&f.name, inst))?);
-                }
-                Inst::Compare {
-                    dst,
-                    op,
-                    ty,
-                    lhs,
-                    rhs,
-                } => {
-                    let d = reg(*dst);
-                    let (op, a, b) = match op {
-                        CmpOp::Gt => (CmpOp::Lt, reg(*rhs), reg(*lhs)),
-                        CmpOp::Ge => (CmpOp::Le, reg(*rhs), reg(*lhs)),
-                        op => (*op, reg(*lhs), reg(*rhs)),
-                    };
-                    code.push(compare(op, *ty, d, a, b).ok_or_else(|| unsupported(&f.name, inst))?);
-                    // References compare by identity.
-                }
-                Inst::Convert { dst, op, src } => code.push(Op::Conv {
-                    op: *op,
-                    d: reg(*dst),
-                    s: reg(*src),
-                }),
-                Inst::Concat { dst, parts } => {
-                    let args = pool(parts, &mut arg_pool);
-                    let kinds = mir::concat_kinds(parts.iter().map(|p| f.vars[p.0 as usize]));
-                    for k in 0..4 {
-                        arg_pool.push((kinds >> (16 * k)) as Reg);
-                    }
-                    code.push(push_ext(
-                        &mut ext,
-                        ExtOp::Concat {
-                            d: reg(*dst),
-                            args,
-                            n: fit(f, parts.len(), "concatenated values")?,
-                        },
-                    ));
-                }
-                Inst::GlobalGet { dst, global } => code.push(Op::GlobalGet {
-                    d: reg(*dst),
-                    g: *global,
-                }),
-                Inst::GlobalSet { global, src } => code.push(Op::GlobalSet {
-                    g: *global,
-                    s: reg(*src),
-                }),
-                Inst::Call { dst, func, args } => {
-                    let d = dst.map(reg).unwrap_or(NO_REG);
-                    let args = pool(args, &mut arg_pool);
-                    if let (Ok(func16), Ok(args16)) = (u16::try_from(func.0), u16::try_from(args)) {
-                        code.push(Op::Call {
-                            d,
-                            func: func16,
-                            args: args16,
-                        });
-                    } else {
-                        code.push(push_ext(
-                            &mut ext,
-                            ExtOp::Call {
-                                d,
-                                func: func.0,
-                                args,
-                            },
-                        ));
-                    }
-                }
-                Inst::StrLen { dst, string } => code.push(Op::StrLen {
-                    d: reg(*dst),
-                    s: reg(*string),
-                }),
-                Inst::StrIndex { dst, string, index } => {
-                    let (d, s, i) = (reg(*dst), reg(*string), reg(*index));
-                    code.push(match f.vars[index.0 as usize] {
-                        MTy::F64 => Op::StrIndexF64 { d, s, i },
-                        _ => Op::StrIndex { d, s, i },
-                    });
-                }
-                Inst::StrCodeUnit { dst, string, index } => code.push(Op::StrCodeUnit {
-                    d: reg(*dst),
-                    s: reg(*string),
-                    i: reg(*index),
-                }),
-                Inst::StrCodePointStr { dst, string, index } => code.push(Op::StrCodePointStr {
-                    d: reg(*dst),
-                    s: reg(*string),
-                    i: reg(*index),
-                }),
-                Inst::StrCharLen { dst, string, index } => code.push(Op::StrCharLen {
-                    d: reg(*dst),
-                    s: reg(*string),
-                    i: reg(*index),
-                }),
-                Inst::ToIndex { dst, src } => code.push(Op::ToIndex {
-                    d: reg(*dst),
-                    s: reg(*src),
-                }),
-                Inst::ArrayNew {
-                    dst,
-                    elem,
-                    items,
-                    ty,
-                } => {
-                    let args = pool(items, &mut arg_pool);
-                    let n = u16::try_from(items.len()).map_err(|_| {
-                        CodegenError(format!(
-                            "in `{}`: array literal with more than 65535 elements",
-                            f.name
-                        ))
-                    })?;
-                    code.push(push_ext(
-                        &mut ext,
-                        ExtOp::ArrNew {
-                            d: reg(*dst),
-                            size: elem.size(),
-                            is_ref: elem.is_ref(),
-                            prim: elem.prim_tag(),
-                            args,
-                            n,
-                            ty: *ty,
-                        },
-                    ));
-                }
-                Inst::ArrayTag { array, ty } => code.push(push_ext(
-                    &mut ext,
-                    ExtOp::ArrTag {
-                        a: reg(*array),
-                        ty: *ty,
-                    },
-                )),
-                Inst::ArrayLen { dst, array } => code.push(Op::ArrLen {
-                    d: reg(*dst),
-                    a: reg(*array),
-                }),
-                Inst::ArrayGet {
-                    dst,
-                    array,
-                    index,
-                    elem,
-                    checked,
-                } => {
-                    let (d, a, i) = (reg(*dst), reg(*array), reg(*index));
-                    code.push(if *checked {
-                        Op::ArrGet { d, a, i }
-                    } else if elem.is_ref() {
-                        Op::ArrGetRefFast { d, a, i }
-                    } else {
-                        match elem.size() {
-                            1 => Op::ArrGetU8Fast { d, a, i },
-                            4 => Op::ArrGetI32Fast { d, a, i },
-                            _ => Op::ArrGetF64Fast { d, a, i },
-                        }
-                    });
-                }
-                Inst::ArraySet {
-                    array,
-                    index,
-                    value,
-                    elem,
-                    checked,
-                } => {
-                    let (a, i, v) = (reg(*array), reg(*index), reg(*value));
-                    code.push(if *checked {
-                        Op::ArrSet { a, i, v }
-                    } else if elem.is_ref() {
-                        Op::ArrSetRefFast { a, i, v }
-                    } else {
-                        match elem.size() {
-                            1 => Op::ArrSetU8Fast { a, i, v },
-                            4 => Op::ArrSetI32Fast { a, i, v },
-                            _ => Op::ArrSetF64Fast { a, i, v },
-                        }
-                    });
-                }
-                Inst::ArrayPush {
-                    dst, array, value, ..
-                } => code.push(Op::ArrPush {
-                    d: dst.map(reg).unwrap_or(NO_REG),
-                    a: reg(*array),
-                    v: reg(*value),
-                }),
-                Inst::ArrayPop { dst, array, .. } => code.push(Op::ArrPop {
-                    d: reg(*dst),
-                    a: reg(*array),
-                }),
-                Inst::NewObject { dst, class } => code.push(Op::New {
-                    d: reg(*dst),
-                    class: *class,
-                }),
-                Inst::FieldGet {
-                    dst,
-                    object,
-                    offset,
-                    elem,
-                } => {
-                    let (d, o, off) = (reg(*dst), reg(*object), field_offset(&f.name, *offset)?);
-                    code.push(match elem {
-                        ElemKind::Ref => Op::FGetRef { d, o, off },
-                        ElemKind::NullableRef => Op::FGetRefNull { d, o, off },
-                        e => match e.size() {
-                            1 => Op::FGet8 { d, o, off },
-                            4 => Op::FGet32 { d, o, off },
-                            _ => Op::FGet64 { d, o, off },
-                        },
-                    });
-                }
-                Inst::FieldSet {
-                    object,
-                    offset,
-                    value,
-                    elem,
-                } => {
-                    let (o, v, off) = (reg(*object), reg(*value), field_offset(&f.name, *offset)?);
-                    code.push(match elem.size() {
-                        _ if elem.is_ref() => Op::FSetRef { o, off, v },
-                        1 => Op::FSet8 { o, off, v },
-                        4 => Op::FSet32 { o, off, v },
-                        _ => Op::FSet64 { o, off, v },
-                    });
-                }
-                Inst::CallVirtual { dst, slot, args } => {
-                    let d = dst.map(reg).unwrap_or(NO_REG);
-                    let args = pool(args, &mut arg_pool);
-                    if let (Ok(slot16), Ok(args16)) = (u16::try_from(*slot), u16::try_from(args)) {
-                        code.push(Op::CallVirt {
-                            d,
-                            slot: slot16,
-                            args: args16,
-                        });
-                    } else {
-                        code.push(push_ext(
-                            &mut ext,
-                            ExtOp::CallVirt {
-                                d,
-                                slot: *slot,
-                                args,
-                            },
-                        ));
-                    }
-                }
-                Inst::BoxNew { dst, is_ref } => code.push(Op::BoxNew {
-                    d: reg(*dst),
-                    is_ref: *is_ref,
-                }),
-                Inst::BoxGet { dst, boxed } => code.push(Op::BoxGet {
-                    d: reg(*dst),
-                    b: reg(*boxed),
-                }),
-                Inst::BoxSet { boxed, value } => code.push(
-                    if matches!(f.vars[value.0 as usize], mir::MTy::Ref | mir::MTy::Str) {
-                        Op::BoxSetRef {
-                            b: reg(*boxed),
-                            v: reg(*value),
-                        }
-                    } else {
-                        Op::BoxSet {
-                            b: reg(*boxed),
-                            v: reg(*value),
-                        }
-                    },
-                ),
-                Inst::CaptureGet { dst, env, index } => code.push(Op::CapGet {
-                    d: reg(*dst),
-                    env: reg(*env),
-                    idx: u16::try_from(*index)
-                        .map_err(|_| CodegenError("too many captured variables".into()))?,
-                }),
-                Inst::CaptureSet { env, index, value } => {
-                    let idx = u16::try_from(*index)
-                        .map_err(|_| CodegenError("too many captured variables".into()))?;
-                    code.push(
-                        if matches!(f.vars[value.0 as usize], mir::MTy::Ref | mir::MTy::Str) {
-                            Op::CapSetRef {
-                                env: reg(*env),
-                                idx,
-                                v: reg(*value),
-                            }
-                        } else {
-                            Op::CapSet {
-                                env: reg(*env),
-                                idx,
-                                v: reg(*value),
-                            }
-                        },
-                    );
-                }
-                Inst::NewClosure {
-                    dst,
-                    func,
-                    captures,
-                } => {
-                    let args = pool(captures, &mut arg_pool);
-                    let n = u16::try_from(captures.len())
-                        .map_err(|_| CodegenError("too many captured variables".into()))?;
-                    code.push(push_ext(
-                        &mut ext,
-                        ExtOp::NewClo {
-                            d: reg(*dst),
-                            func: func.0,
-                            args,
-                            n,
-                        },
-                    ));
-                }
-                Inst::BoxPrim { dst, kind, src } => code.push(Op::BoxPrim {
-                    d: reg(*dst),
-                    s: reg(*src),
-                    kind: *kind,
-                }),
-                Inst::UnboxPrim { dst, src } => code.push(Op::UnboxPrim {
-                    d: reg(*dst),
-                    s: reg(*src),
-                }),
-                Inst::TypeTest { dst, src, test } => code.push(push_ext(
-                    &mut ext,
-                    ExtOp::TypeTest {
-                        d: reg(*dst),
-                        s: reg(*src),
-                        test: *test,
-                    },
-                )),
-                Inst::TypeOf { dst, src } => code.push(Op::TypeOf {
-                    d: reg(*dst),
-                    s: reg(*src),
-                }),
-                Inst::ValueEq {
-                    dst,
-                    lhs,
-                    rhs,
-                    equal,
-                } => code.push(Op::ValueEq {
-                    d: reg(*dst),
-                    a: reg(*lhs),
-                    b: reg(*rhs),
-                    equal: *equal,
-                }),
-                Inst::CheckNonNull { src } => code.push(Op::CheckNonNull { s: reg(*src) }),
-                Inst::CheckedCast { dst, src, target } => code.push(push_ext(
-                    &mut ext,
-                    ExtOp::CheckedCast {
-                        d: reg(*dst),
-                        s: reg(*src),
-                        t: *target,
-                    },
-                )),
-                Inst::DynGet {
-                    dst,
-                    object,
-                    name,
-                    ic,
-                } => code.push(push_ext(
-                    &mut ext,
-                    ExtOp::DynGet {
-                        d: reg(*dst),
-                        o: reg(*object),
-                        name: name.0,
-                        ic: *ic,
-                    },
-                )),
-                Inst::DictNew {
-                    dst,
-                    elem,
-                    keys,
-                    values,
-                } => {
-                    let args = pool(values, &mut arg_pool);
-                    code.push(push_ext(
-                        &mut ext,
-                        ExtOp::DictNew {
-                            d: reg(*dst),
-                            size: elem.size(),
-                            is_ref: elem.is_ref(),
-                            prim: elem.prim_tag(),
-                            keys: *keys,
-                            args,
-                            n: fit(f, values.len(), "dictionary entries")?,
-                        },
-                    ));
-                }
-                Inst::DictGet { dst, dict, key } => code.push(Op::DictGet {
-                    d: reg(*dst),
-                    o: reg(*dict),
-                    k: reg(*key),
-                }),
-                Inst::DictSet { dict, key, value } => code.push(Op::DictSet {
-                    o: reg(*dict),
-                    k: reg(*key),
-                    v: reg(*value),
-                }),
-                Inst::DictDelete { dst, dict, key } => code.push(Op::DictDelete {
-                    d: reg(*dst),
-                    o: reg(*dict),
-                    k: reg(*key),
-                }),
-                Inst::DictHas { dst, dict, key } => code.push(Op::DictHas {
-                    d: reg(*dst),
-                    o: reg(*dict),
-                    k: reg(*key),
-                }),
-                Inst::DictKeys { dst, dict } => code.push(Op::DictKeys {
-                    d: reg(*dst),
-                    o: reg(*dict),
-                }),
-                Inst::DynCall {
-                    dst,
-                    callee,
-                    name,
-                    args,
-                } => {
-                    let mut all = vec![*callee];
-                    all.extend_from_slice(args);
-                    let pooled = pool(&all, &mut arg_pool);
-                    code.push(push_ext(
-                        &mut ext,
-                        ExtOp::DynCall {
-                            d: reg(*dst),
-                            args: pooled,
-                            n: fit(f, all.len(), "arguments")?,
-                            name: name.map(|n| n.0).unwrap_or(u32::MAX),
-                        },
-                    ));
-                }
-                Inst::DynIndex { dst, object, index } => code.push(Op::DynIndex {
-                    d: reg(*dst),
-                    o: reg(*object),
-                    i: reg(*index),
-                }),
-                Inst::CallClosure { dst, args } => {
-                    let args = pool(args, &mut arg_pool);
-                    code.push(Op::CallClo {
-                        d: dst.map(reg).unwrap_or(NO_REG),
-                        args,
-                    });
-                }
-                Inst::InstanceOf { dst, object, class } => code.push(push_ext(
-                    &mut ext,
-                    ExtOp::InstOf {
-                        d: reg(*dst),
-                        o: reg(*object),
-                        class: *class,
-                    },
-                )),
-                Inst::IfaceGet {
-                    dst,
-                    object,
-                    iface,
-                    member,
-                } => code.push(push_ext(
-                    &mut ext,
-                    ExtOp::IGet {
-                        d: reg(*dst),
-                        o: reg(*object),
-                        // (`generate` checks that interface ids fit.)
-                        iface: *iface as u16,
-                        member: fit(f, *member as usize, "interface members")?,
-                    },
-                )),
-                Inst::IfaceSet {
-                    object,
-                    iface,
-                    member,
-                    value,
-                } => code.push(push_ext(
-                    &mut ext,
-                    ExtOp::ISet {
-                        o: reg(*object),
-                        // (`generate` checks that interface ids fit.)
-                        iface: *iface as u16,
-                        member: fit(f, *member as usize, "interface members")?,
-                        v: reg(*value),
-                    },
-                )),
-                Inst::CallIface {
-                    dst,
-                    iface,
-                    method,
-                    args,
-                } => {
-                    let args = pool(args, &mut arg_pool);
-                    code.push(push_ext(
-                        &mut ext,
-                        ExtOp::ICall {
-                            d: dst.map(reg).unwrap_or(NO_REG),
-                            iface: *iface as u16,
-                            method: fit(f, *method as usize, "interface methods")?,
-                            args,
-                        },
-                    ));
-                }
-                Inst::CallHost { dst, host, args } => {
-                    let args = pool(args, &mut arg_pool);
-                    code.push(push_ext(
-                        &mut ext,
-                        ExtOp::CallHost {
-                            d: dst.map(reg).unwrap_or(NO_REG),
-                            host: *host,
-                            args,
-                        },
-                    ));
-                }
-            }
-            if code.len() as u32 > inst_pc {
+            em.gen_inst(inst)?;
+            if em.code.len() as u32 > inst_pc {
                 record_loc(inst_pc, inst_loc);
             }
         }
         let next = bi + 1;
-        let term_pc = code.len() as u32;
-        match &block.term {
-            Terminator::Jump(t) => {
-                if t.0 as usize != next {
-                    fixups.push((code.len(), t.0 as usize));
-                    code.push(Op::Jmp { t: 0 });
-                }
-            }
-            Terminator::Branch { cond, then, else_ } => {
-                if let Some((op, a_var, imm)) = fused_cmp_imm {
-                    let a = reg(a_var);
-                    if then.0 as usize == next {
-                        fixups.push((code.len(), else_.0 as usize));
-                        code.push(jmp_cmp_imm(op, a, imm, false));
-                    } else {
-                        fixups.push((code.len(), then.0 as usize));
-                        code.push(jmp_cmp_imm(op, a, imm, true));
-                        if else_.0 as usize != next {
-                            fixups.push((code.len(), else_.0 as usize));
-                            code.push(Op::Jmp { t: 0 });
-                        }
-                    }
-                } else if let Some((op, ty, lhs, rhs)) = fused_cmp {
-                    let (a, b) = (reg(lhs), reg(rhs));
-                    if then.0 as usize == next {
-                        fixups.push((code.len(), else_.0 as usize));
-                        code.push(jmp_cmp(op, ty, a, b, false));
-                    } else {
-                        fixups.push((code.len(), then.0 as usize));
-                        code.push(jmp_cmp(op, ty, a, b, true));
-                        if else_.0 as usize != next {
-                            fixups.push((code.len(), else_.0 as usize));
-                            code.push(Op::Jmp { t: 0 });
-                        }
-                    }
-                } else {
-                    let c = reg(*cond);
-                    if then.0 as usize == next {
-                        fixups.push((code.len(), else_.0 as usize));
-                        code.push(Op::JmpIfNot { c, t: 0 });
-                    } else {
-                        fixups.push((code.len(), then.0 as usize));
-                        code.push(Op::JmpIf { c, t: 0 });
-                        if else_.0 as usize != next {
-                            fixups.push((code.len(), else_.0 as usize));
-                            code.push(Op::Jmp { t: 0 });
-                        }
-                    }
-                }
-            }
-            Terminator::Return(Some(v)) => code.push(Op::Ret { s: reg(*v) }),
-            Terminator::Return(None) => code.push(Op::RetVoid),
-            Terminator::Throw(v) => code.push(Op::Throw { s: reg(*v) }),
-            Terminator::Unreachable => code.push(Op::Unreachable),
-        }
-        if code.len() as u32 > term_pc {
+        let term_pc = em.code.len() as u32;
+        gen_term(
+            &mut em.code,
+            &alloc.map,
+            &block.term,
+            next,
+            (fused_cmp, fused_cmp_imm),
+            &mut fixups,
+        );
+        if em.code.len() as u32 > term_pc {
             record_loc(term_pc, block.term_loc);
         }
-        block_end[bi] = code.len() as u32;
+        block_end[bi] = em.code.len() as u32;
     }
+    let handlers = merge_handlers(f, &alloc.map, &block_start, &block_end);
+    let is_target = patch_jumps(&mut em.code, &handlers, fixups, &block_start);
+    fuse_loop_backedges(&mut em.code, &is_target);
+    Ok(Function {
+        dyn_sig: f.dyn_sig.clone(),
+        name: f.name.clone(),
+        n_regs: alloc.n_regs,
+        n_params: f.params.len() as u32,
+        ret: f.ret,
+        code: em.code,
+        ext: em.ext,
+        arg_pool: em.arg_pool,
+        ptr_regs: alloc.ptr_regs,
+        captures: f.captures.clone(),
+        handlers,
+        source: f.source,
+        line_table,
+    })
+}
+
+/// The fusion of the trailing compare of `block` into its branch:
+/// `(fused_cmp, fused_cmp_imm, end_inst)`, the compare `(op, ty, lhs, rhs)` or
+/// the compare with an immediate `(op, lhs, imm)` to fuse (at most one), and
+/// the number of instructions to emit before the terminator.
+#[allow(clippy::type_complexity)]
+fn fuse_branch_compare(
+    block: &mir::Block,
+    live_out: &mir::live::VarSet,
+    allow_rel_jumps: bool,
+) -> (
+    Option<(CmpOp, MTy, mir::Var, mir::Var)>,
+    Option<(CmpOp, mir::Var, i16)>,
+    usize,
+) {
+    let mut fused_cmp = if allow_rel_jumps {
+        match (block.insts.last(), &block.term) {
+            (
+                Some(Inst::Compare {
+                    dst,
+                    op,
+                    ty: ty @ (MTy::I32 | MTy::F64),
+                    lhs,
+                    rhs,
+                }),
+                Terminator::Branch { cond, .. },
+            ) if cond == dst && !live_out.contains(*dst) => {
+                let is_i32 = *ty == MTy::I32;
+                let supported =
+                    is_i32 || matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge);
+                supported.then_some((*op, *ty, *lhs, *rhs))
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let mut end_inst = if fused_cmp.is_some() {
+        block.insts.len() - 1
+    } else {
+        block.insts.len()
+    };
+    // Try folding a trailing `Const::I32` immediately before the fused
+    // `I32` comparison into `Jmp{Lt,Le,Ge,Gt}I32Imm`.
+    let mut fused_cmp_imm: Option<(CmpOp, mir::Var, i16)> = None;
+    if let Some((op, MTy::I32, lhs, rhs)) = fused_cmp {
+        if matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge) && end_inst >= 1 {
+            if let Inst::Const {
+                dst: c,
+                value: Const::I32(v),
+            } = block.insts[end_inst - 1]
+            {
+                if let Ok(imm) = i16::try_from(v) {
+                    if !live_out.contains(c) && lhs != rhs {
+                        if rhs == c {
+                            fused_cmp_imm = Some((op, lhs, imm));
+                            fused_cmp = None;
+                            end_inst -= 1;
+                        } else if lhs == c {
+                            let swapped = match op {
+                                CmpOp::Lt => CmpOp::Gt,
+                                CmpOp::Le => CmpOp::Ge,
+                                CmpOp::Gt => CmpOp::Lt,
+                                CmpOp::Ge => CmpOp::Le,
+                                _ => unreachable!(),
+                            };
+                            fused_cmp_imm = Some((swapped, rhs, imm));
+                            fused_cmp = None;
+                            end_inst -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (fused_cmp, fused_cmp_imm, end_inst)
+}
+
+/// The peephole `c = Const::I32(v); d = Add|Sub(I32, a, c)` at `ii` in `block`
+/// (with `c` dead after it) as `AddI32Imm` operands `(d, a, imm)`.
+fn add_imm_peephole(
+    block: &mir::Block,
+    live_out: &mir::live::VarSet,
+    ii: usize,
+) -> Option<(mir::Var, mir::Var, i16)> {
+    if let (
+        Inst::Const {
+            dst: c,
+            value: Const::I32(v),
+        },
+        Inst::Binary {
+            dst,
+            op: op @ (BinOp::Add | BinOp::Sub),
+            ty: MTy::I32,
+            lhs,
+            rhs,
+        },
+    ) = (&block.insts[ii], &block.insts[ii + 1])
+    {
+        if is_dead_after_inst(block, live_out, ii + 1, *c) {
+            let fused = match op {
+                BinOp::Add if rhs == c && lhs != c => i16::try_from(*v).ok().map(|imm| (*lhs, imm)),
+                BinOp::Add if lhs == c && rhs != c => i16::try_from(*v).ok().map(|imm| (*rhs, imm)),
+                BinOp::Sub if rhs == c && lhs != c => v
+                    .checked_neg()
+                    .and_then(|n| i16::try_from(n).ok())
+                    .map(|imm| (*lhs, imm)),
+                _ => None,
+            };
+            return fused.map(|(a_var, imm)| (*dst, a_var, imm));
+        }
+    }
+    None
+}
+
+/// Emits the terminator `term` of the block before block `next`, with the
+/// fused compare (see [`fuse_branch_compare`]); records the jumps to patch in
+/// `fixups`.
+#[allow(clippy::type_complexity)]
+fn gen_term(
+    code: &mut Vec<Op>,
+    map: &[Reg],
+    term: &Terminator,
+    next: usize,
+    fused: (
+        Option<(CmpOp, MTy, mir::Var, mir::Var)>,
+        Option<(CmpOp, mir::Var, i16)>,
+    ),
+    fixups: &mut Vec<(usize, usize)>,
+) {
+    let (fused_cmp, fused_cmp_imm) = fused;
+    let reg = |v: mir::Var| -> Reg { map[v.0 as usize] };
+    match term {
+        Terminator::Jump(t) => {
+            if t.0 as usize != next {
+                fixups.push((code.len(), t.0 as usize));
+                code.push(Op::Jmp { t: 0 });
+            }
+        }
+        Terminator::Branch { cond, then, else_ } => {
+            if let Some((op, a_var, imm)) = fused_cmp_imm {
+                let a = reg(a_var);
+                if then.0 as usize == next {
+                    fixups.push((code.len(), else_.0 as usize));
+                    code.push(jmp_cmp_imm(op, a, imm, false));
+                } else {
+                    fixups.push((code.len(), then.0 as usize));
+                    code.push(jmp_cmp_imm(op, a, imm, true));
+                    if else_.0 as usize != next {
+                        fixups.push((code.len(), else_.0 as usize));
+                        code.push(Op::Jmp { t: 0 });
+                    }
+                }
+            } else if let Some((op, ty, lhs, rhs)) = fused_cmp {
+                let (a, b) = (reg(lhs), reg(rhs));
+                if then.0 as usize == next {
+                    fixups.push((code.len(), else_.0 as usize));
+                    code.push(jmp_cmp(op, ty, a, b, false));
+                } else {
+                    fixups.push((code.len(), then.0 as usize));
+                    code.push(jmp_cmp(op, ty, a, b, true));
+                    if else_.0 as usize != next {
+                        fixups.push((code.len(), else_.0 as usize));
+                        code.push(Op::Jmp { t: 0 });
+                    }
+                }
+            } else {
+                let c = reg(*cond);
+                if then.0 as usize == next {
+                    fixups.push((code.len(), else_.0 as usize));
+                    code.push(Op::JmpIfNot { c, t: 0 });
+                } else {
+                    fixups.push((code.len(), then.0 as usize));
+                    code.push(Op::JmpIf { c, t: 0 });
+                    if else_.0 as usize != next {
+                        fixups.push((code.len(), else_.0 as usize));
+                        code.push(Op::Jmp { t: 0 });
+                    }
+                }
+            }
+        }
+        Terminator::Return(Some(v)) => code.push(Op::Ret { s: reg(*v) }),
+        Terminator::Return(None) => code.push(Op::RetVoid),
+        Terminator::Throw(v) => code.push(Op::Throw { s: reg(*v) }),
+        Terminator::Unreachable => code.push(Op::Unreachable),
+    }
+}
+
+/// The exception handler ranges of `f` (merging adjacent ranges with the same
+/// target), from the code range of each block.
+fn merge_handlers(
+    f: &mir::Function,
+    map: &[Reg],
+    block_start: &[u32],
+    block_end: &[u32],
+) -> Vec<Handler> {
+    let reg = |v: mir::Var| -> Reg { map[v.0 as usize] };
     let mut handlers: Vec<Handler> = Vec::new();
     for (bi, block) in f.blocks.iter().enumerate() {
         let Some((target, var)) = block.handler else {
@@ -953,8 +431,19 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
             _ => handlers.push(h),
         }
     }
+    handlers
+}
+
+/// Patches the jumps in `fixups` to their target blocks; returns which
+/// instructions are jump or handler targets.
+fn patch_jumps(
+    code: &mut [Op],
+    handlers: &[Handler],
+    fixups: Vec<(usize, usize)>,
+    block_start: &[u32],
+) -> Vec<bool> {
     let mut is_target = vec![false; code.len()];
-    for h in &handlers {
+    for h in handlers {
         if (h.start as usize) < is_target.len() {
             is_target[h.start as usize] = true;
         }
@@ -992,22 +481,796 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
             _ => unreachable!("fixup on a non-jump"),
         }
     }
-    fuse_loop_backedges(&mut code, &is_target);
-    Ok(Function {
-        dyn_sig: f.dyn_sig.clone(),
-        name: f.name.clone(),
-        n_regs: alloc.n_regs,
-        n_params: f.params.len() as u32,
-        ret: f.ret,
-        code,
-        ext,
-        arg_pool,
-        ptr_regs: alloc.ptr_regs,
-        captures: f.captures.clone(),
-        handlers,
-        source: f.source,
-        line_table,
-    })
+    is_target
+}
+
+/// The code of a function being generated by [`gen_function`], with what
+/// instruction selection needs.
+struct Emitter<'a> {
+    f: &'a mir::Function,
+    /// The register of each MIR variable.
+    map: &'a [Reg],
+    /// The variables that hold a single boolean constant.
+    const_bools: &'a HashMap<mir::Var, bool>,
+    /// The constant pool of the program.
+    consts: &'a mut Vec<u64>,
+    code: Vec<Op>,
+    ext: Vec<ExtOp>,
+    arg_pool: Vec<Reg>,
+}
+
+impl Emitter<'_> {
+    /// Selects the bytecode instruction(s) for one MIR instruction.
+    fn gen_inst(&mut self, inst: &Inst) -> Result<(), CodegenError> {
+        match inst {
+            Inst::Const { .. }
+            | Inst::Copy { .. }
+            | Inst::Intrinsic { .. }
+            | Inst::Math { .. }
+            | Inst::Unary { .. }
+            | Inst::Binary { .. }
+            | Inst::Compare { .. }
+            | Inst::Convert { .. }
+            | Inst::Concat { .. }
+            | Inst::GlobalGet { .. }
+            | Inst::GlobalSet { .. }
+            | Inst::ToIndex { .. } => self.gen_scalar(inst),
+            Inst::Call { .. }
+            | Inst::CallVirtual { .. }
+            | Inst::DynCall { .. }
+            | Inst::CallClosure { .. }
+            | Inst::CallIface { .. }
+            | Inst::CallHost { .. } => self.gen_call(inst),
+            Inst::StrLen { .. }
+            | Inst::StrIndex { .. }
+            | Inst::StrCodeUnit { .. }
+            | Inst::StrCodePointStr { .. }
+            | Inst::StrCharLen { .. }
+            | Inst::ArrayNew { .. }
+            | Inst::ArrayTag { .. }
+            | Inst::ArrayLen { .. }
+            | Inst::ArrayGet { .. }
+            | Inst::ArraySet { .. }
+            | Inst::ArrayPush { .. }
+            | Inst::ArrayPop { .. } => self.gen_string_array(inst),
+            Inst::NewObject { .. }
+            | Inst::FieldGet { .. }
+            | Inst::FieldSet { .. }
+            | Inst::BoxNew { .. }
+            | Inst::BoxGet { .. }
+            | Inst::BoxSet { .. }
+            | Inst::CaptureGet { .. }
+            | Inst::CaptureSet { .. }
+            | Inst::NewClosure { .. }
+            | Inst::BoxPrim { .. }
+            | Inst::UnboxPrim { .. } => self.gen_object(inst),
+            Inst::TypeTest { .. }
+            | Inst::TypeOf { .. }
+            | Inst::ValueEq { .. }
+            | Inst::CheckNonNull { .. }
+            | Inst::CheckedCast { .. }
+            | Inst::DynGet { .. }
+            | Inst::DictNew { .. }
+            | Inst::DictGet { .. }
+            | Inst::DictSet { .. }
+            | Inst::DictDelete { .. }
+            | Inst::DictHas { .. }
+            | Inst::DictKeys { .. }
+            | Inst::DynIndex { .. }
+            | Inst::InstanceOf { .. }
+            | Inst::IfaceGet { .. }
+            | Inst::IfaceSet { .. } => self.gen_dynamic(inst),
+        }
+    }
+    /// Selects the instruction for a constant, copy, arithmetic, comparison,
+    /// conversion, concatenation or global access.
+    fn gen_scalar(&mut self, inst: &Inst) -> Result<(), CodegenError> {
+        let (f, map, const_bools) = (self.f, self.map, self.const_bools);
+        let consts = &mut *self.consts;
+        let (code, ext, arg_pool) = (&mut self.code, &mut self.ext, &mut self.arg_pool);
+        let reg = |v: mir::Var| -> Reg { map[v.0 as usize] };
+        let pool = |regs: &[mir::Var], arg_pool: &mut Vec<Reg>| -> u32 {
+            let start = arg_pool.len() as u32;
+            arg_pool.extend(regs.iter().map(|&v| reg(v)));
+            start
+        };
+        let push_ext = |ext: &mut Vec<ExtOp>, op: ExtOp| -> Op {
+            let idx = ext.len() as u32;
+            ext.push(op);
+            Op::Ext { idx }
+        };
+        match inst {
+            Inst::Const { dst, value } => {
+                let d = reg(*dst);
+                code.push(match *value {
+                    Const::Bool(b) => Op::ConstI32 { d, v: b as i32 },
+                    Const::I32(v) => Op::ConstI32 { d, v },
+                    Const::I64(v) => const_k(consts, d, v as u64),
+                    Const::F64(v) => const_k(consts, d, v.to_bits()),
+                    Const::F32(v) => const_k(consts, d, v.to_bits() as u64),
+                    Const::Str(s) => Op::ConstStr { d, s: s.0 },
+                    Const::Null => Op::ConstI32 {
+                        d,
+                        v: tsl_runtime::NULL as i32,
+                    },
+                    Const::Undefined => Op::ConstI32 {
+                        d,
+                        v: tsl_runtime::UNDEFINED as i32,
+                    },
+                });
+            }
+            Inst::Copy { dst, src } => {
+                let (d, s) = (reg(*dst), reg(*src));
+                if d != s {
+                    code.push(Op::Mov { d, s });
+                }
+            }
+            Inst::Intrinsic { dst, op, args }
+                if (dst.is_some() || is_bytes_store(*op))
+                    && bytes_inst(*op, args, const_bools).is_some() =>
+            {
+                let kind = bytes_inst(*op, args, const_bools).expect("checked");
+                code.push(match (op, dst) {
+                    (mir::Intrinsic::BytesElemIndex, Some(d)) => Op::ElemIndex {
+                        d: reg(*d),
+                        i: reg(args[0]),
+                        len: reg(args[1]),
+                    },
+                    (mir::Intrinsic::BytesElemSlot, Some(d)) => Op::ElemSlot {
+                        d: reg(*d),
+                        i: reg(args[0]),
+                        len: reg(args[1]),
+                    },
+                    (op, Some(d)) if !is_bytes_store(*op) => Op::BytesGet {
+                        d: reg(*d),
+                        b: reg(args[0]),
+                        o: reg(args[1]),
+                        kind,
+                    },
+                    _ => Op::BytesSet {
+                        b: reg(args[0]),
+                        o: reg(args[1]),
+                        v: reg(args[2]),
+                        kind,
+                    },
+                });
+            }
+            Inst::Intrinsic { dst, op, args } => {
+                if args.len() > crate::MAX_INTRINSIC_ARGS {
+                    return Err(CodegenError(format!(
+                        "in `{}`: too many intrinsic operands ({})",
+                        f.name,
+                        args.len()
+                    )));
+                }
+                let n = args.len() as u8;
+                let args = pool(args, arg_pool);
+                code.push(push_ext(
+                    ext,
+                    ExtOp::Intrinsic {
+                        d: dst.map(reg).unwrap_or(NO_REG),
+                        op: *op,
+                        args,
+                        n,
+                    },
+                ));
+            }
+            Inst::Math { dst, op, a, b } => code.push(Op::Math {
+                d: reg(*dst),
+                op: *op,
+                a: reg(*a),
+                b: reg(*b),
+            }),
+            Inst::Unary { dst, op, ty, src } => {
+                let (d, s) = (reg(*dst), reg(*src));
+                code.push(match (op, ty) {
+                    (UnOp::Neg, MTy::I32) => Op::NegI32 { d, s },
+                    (UnOp::Neg, MTy::I64) => Op::NegI64 { d, s },
+                    (UnOp::Neg, MTy::F64) => Op::NegF64 { d, s },
+                    (UnOp::Neg, MTy::F32) => Op::NegF32 { d, s },
+                    (UnOp::BitNot, MTy::I32) => Op::BitNotI32 { d, s },
+                    (UnOp::BitNot, MTy::I64) => Op::BitNotI64 { d, s },
+                    (UnOp::Not, MTy::Bool) => Op::NotBool { d, s },
+                    _ => return Err(unsupported(&f.name, inst)),
+                });
+            }
+            Inst::Binary {
+                dst,
+                op,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                let (d, a, b) = (reg(*dst), reg(*lhs), reg(*rhs));
+                code.push(binary(*op, *ty, d, a, b).ok_or_else(|| unsupported(&f.name, inst))?);
+            }
+            Inst::Compare {
+                dst,
+                op,
+                ty,
+                lhs,
+                rhs,
+            } => {
+                let d = reg(*dst);
+                let (op, a, b) = match op {
+                    CmpOp::Gt => (CmpOp::Lt, reg(*rhs), reg(*lhs)),
+                    CmpOp::Ge => (CmpOp::Le, reg(*rhs), reg(*lhs)),
+                    op => (*op, reg(*lhs), reg(*rhs)),
+                };
+                code.push(compare(op, *ty, d, a, b).ok_or_else(|| unsupported(&f.name, inst))?);
+                // References compare by identity.
+            }
+            Inst::Convert { dst, op, src } => code.push(Op::Conv {
+                op: *op,
+                d: reg(*dst),
+                s: reg(*src),
+            }),
+            Inst::Concat { dst, parts } => {
+                let args = pool(parts, arg_pool);
+                let kinds = mir::concat_kinds(parts.iter().map(|p| f.vars[p.0 as usize]));
+                for k in 0..4 {
+                    arg_pool.push((kinds >> (16 * k)) as Reg);
+                }
+                code.push(push_ext(
+                    ext,
+                    ExtOp::Concat {
+                        d: reg(*dst),
+                        args,
+                        n: fit(f, parts.len(), "concatenated values")?,
+                    },
+                ));
+            }
+            Inst::GlobalGet { dst, global } => code.push(Op::GlobalGet {
+                d: reg(*dst),
+                g: *global,
+            }),
+            Inst::GlobalSet { global, src } => code.push(Op::GlobalSet {
+                g: *global,
+                s: reg(*src),
+            }),
+            Inst::ToIndex { dst, src } => code.push(Op::ToIndex {
+                d: reg(*dst),
+                s: reg(*src),
+            }),
+            _ => unreachable!("not a scalar instruction"),
+        }
+        Ok(())
+    }
+
+    /// Selects the instruction for a string or array operation.
+    fn gen_string_array(&mut self, inst: &Inst) -> Result<(), CodegenError> {
+        let (f, map) = (self.f, self.map);
+        let (code, ext, arg_pool) = (&mut self.code, &mut self.ext, &mut self.arg_pool);
+        let reg = |v: mir::Var| -> Reg { map[v.0 as usize] };
+        let pool = |regs: &[mir::Var], arg_pool: &mut Vec<Reg>| -> u32 {
+            let start = arg_pool.len() as u32;
+            arg_pool.extend(regs.iter().map(|&v| reg(v)));
+            start
+        };
+        let push_ext = |ext: &mut Vec<ExtOp>, op: ExtOp| -> Op {
+            let idx = ext.len() as u32;
+            ext.push(op);
+            Op::Ext { idx }
+        };
+        match inst {
+            Inst::StrLen { dst, string } => code.push(Op::StrLen {
+                d: reg(*dst),
+                s: reg(*string),
+            }),
+            Inst::StrIndex { dst, string, index } => {
+                let (d, s, i) = (reg(*dst), reg(*string), reg(*index));
+                code.push(match f.vars[index.0 as usize] {
+                    MTy::F64 => Op::StrIndexF64 { d, s, i },
+                    _ => Op::StrIndex { d, s, i },
+                });
+            }
+            Inst::StrCodeUnit { dst, string, index } => code.push(Op::StrCodeUnit {
+                d: reg(*dst),
+                s: reg(*string),
+                i: reg(*index),
+            }),
+            Inst::StrCodePointStr { dst, string, index } => code.push(Op::StrCodePointStr {
+                d: reg(*dst),
+                s: reg(*string),
+                i: reg(*index),
+            }),
+            Inst::StrCharLen { dst, string, index } => code.push(Op::StrCharLen {
+                d: reg(*dst),
+                s: reg(*string),
+                i: reg(*index),
+            }),
+            Inst::ArrayNew {
+                dst,
+                elem,
+                items,
+                ty,
+            } => {
+                let args = pool(items, arg_pool);
+                let n = u16::try_from(items.len()).map_err(|_| {
+                    CodegenError(format!(
+                        "in `{}`: array literal with more than 65535 elements",
+                        f.name
+                    ))
+                })?;
+                code.push(push_ext(
+                    ext,
+                    ExtOp::ArrNew {
+                        d: reg(*dst),
+                        size: elem.size(),
+                        is_ref: elem.is_ref(),
+                        prim: elem.prim_tag(),
+                        args,
+                        n,
+                        ty: *ty,
+                    },
+                ));
+            }
+            Inst::ArrayTag { array, ty } => code.push(push_ext(
+                ext,
+                ExtOp::ArrTag {
+                    a: reg(*array),
+                    ty: *ty,
+                },
+            )),
+            Inst::ArrayLen { dst, array } => code.push(Op::ArrLen {
+                d: reg(*dst),
+                a: reg(*array),
+            }),
+            Inst::ArrayGet {
+                dst,
+                array,
+                index,
+                elem,
+                checked,
+            } => {
+                let (d, a, i) = (reg(*dst), reg(*array), reg(*index));
+                code.push(if *checked {
+                    Op::ArrGet { d, a, i }
+                } else if elem.is_ref() {
+                    Op::ArrGetRefFast { d, a, i }
+                } else {
+                    match elem.size() {
+                        1 => Op::ArrGetU8Fast { d, a, i },
+                        4 => Op::ArrGetI32Fast { d, a, i },
+                        _ => Op::ArrGetF64Fast { d, a, i },
+                    }
+                });
+            }
+            Inst::ArraySet {
+                array,
+                index,
+                value,
+                elem,
+                checked,
+            } => {
+                let (a, i, v) = (reg(*array), reg(*index), reg(*value));
+                code.push(if *checked {
+                    Op::ArrSet { a, i, v }
+                } else if elem.is_ref() {
+                    Op::ArrSetRefFast { a, i, v }
+                } else {
+                    match elem.size() {
+                        1 => Op::ArrSetU8Fast { a, i, v },
+                        4 => Op::ArrSetI32Fast { a, i, v },
+                        _ => Op::ArrSetF64Fast { a, i, v },
+                    }
+                });
+            }
+            Inst::ArrayPush {
+                dst, array, value, ..
+            } => code.push(Op::ArrPush {
+                d: dst.map(reg).unwrap_or(NO_REG),
+                a: reg(*array),
+                v: reg(*value),
+            }),
+            Inst::ArrayPop { dst, array, .. } => code.push(Op::ArrPop {
+                d: reg(*dst),
+                a: reg(*array),
+            }),
+            _ => unreachable!("not a string or array instruction"),
+        }
+        Ok(())
+    }
+
+    /// Selects the instruction for an object field, box, capture or closure
+    /// operation.
+    fn gen_object(&mut self, inst: &Inst) -> Result<(), CodegenError> {
+        let (f, map) = (self.f, self.map);
+        let (code, ext, arg_pool) = (&mut self.code, &mut self.ext, &mut self.arg_pool);
+        let reg = |v: mir::Var| -> Reg { map[v.0 as usize] };
+        let pool = |regs: &[mir::Var], arg_pool: &mut Vec<Reg>| -> u32 {
+            let start = arg_pool.len() as u32;
+            arg_pool.extend(regs.iter().map(|&v| reg(v)));
+            start
+        };
+        let push_ext = |ext: &mut Vec<ExtOp>, op: ExtOp| -> Op {
+            let idx = ext.len() as u32;
+            ext.push(op);
+            Op::Ext { idx }
+        };
+        match inst {
+            Inst::NewObject { dst, class } => code.push(Op::New {
+                d: reg(*dst),
+                class: *class,
+            }),
+            Inst::FieldGet {
+                dst,
+                object,
+                offset,
+                elem,
+            } => {
+                let (d, o, off) = (reg(*dst), reg(*object), field_offset(&f.name, *offset)?);
+                code.push(match elem {
+                    ElemKind::Ref => Op::FGetRef { d, o, off },
+                    ElemKind::NullableRef => Op::FGetRefNull { d, o, off },
+                    e => match e.size() {
+                        1 => Op::FGet8 { d, o, off },
+                        4 => Op::FGet32 { d, o, off },
+                        _ => Op::FGet64 { d, o, off },
+                    },
+                });
+            }
+            Inst::FieldSet {
+                object,
+                offset,
+                value,
+                elem,
+            } => {
+                let (o, v, off) = (reg(*object), reg(*value), field_offset(&f.name, *offset)?);
+                code.push(match elem.size() {
+                    _ if elem.is_ref() => Op::FSetRef { o, off, v },
+                    1 => Op::FSet8 { o, off, v },
+                    4 => Op::FSet32 { o, off, v },
+                    _ => Op::FSet64 { o, off, v },
+                });
+            }
+            Inst::BoxNew { dst, is_ref } => code.push(Op::BoxNew {
+                d: reg(*dst),
+                is_ref: *is_ref,
+            }),
+            Inst::BoxGet { dst, boxed } => code.push(Op::BoxGet {
+                d: reg(*dst),
+                b: reg(*boxed),
+            }),
+            Inst::BoxSet { boxed, value } => code.push(
+                if matches!(f.vars[value.0 as usize], mir::MTy::Ref | mir::MTy::Str) {
+                    Op::BoxSetRef {
+                        b: reg(*boxed),
+                        v: reg(*value),
+                    }
+                } else {
+                    Op::BoxSet {
+                        b: reg(*boxed),
+                        v: reg(*value),
+                    }
+                },
+            ),
+            Inst::CaptureGet { dst, env, index } => code.push(Op::CapGet {
+                d: reg(*dst),
+                env: reg(*env),
+                idx: u16::try_from(*index)
+                    .map_err(|_| CodegenError("too many captured variables".into()))?,
+            }),
+            Inst::CaptureSet { env, index, value } => {
+                let idx = u16::try_from(*index)
+                    .map_err(|_| CodegenError("too many captured variables".into()))?;
+                code.push(
+                    if matches!(f.vars[value.0 as usize], mir::MTy::Ref | mir::MTy::Str) {
+                        Op::CapSetRef {
+                            env: reg(*env),
+                            idx,
+                            v: reg(*value),
+                        }
+                    } else {
+                        Op::CapSet {
+                            env: reg(*env),
+                            idx,
+                            v: reg(*value),
+                        }
+                    },
+                );
+            }
+            Inst::NewClosure {
+                dst,
+                func,
+                captures,
+            } => {
+                let args = pool(captures, arg_pool);
+                let n = u16::try_from(captures.len())
+                    .map_err(|_| CodegenError("too many captured variables".into()))?;
+                code.push(push_ext(
+                    ext,
+                    ExtOp::NewClo {
+                        d: reg(*dst),
+                        func: func.0,
+                        args,
+                        n,
+                    },
+                ));
+            }
+            Inst::BoxPrim { dst, kind, src } => code.push(Op::BoxPrim {
+                d: reg(*dst),
+                s: reg(*src),
+                kind: *kind,
+            }),
+            Inst::UnboxPrim { dst, src } => code.push(Op::UnboxPrim {
+                d: reg(*dst),
+                s: reg(*src),
+            }),
+            _ => unreachable!("not an object instruction"),
+        }
+        Ok(())
+    }
+
+    /// Selects the instruction for a call.
+    fn gen_call(&mut self, inst: &Inst) -> Result<(), CodegenError> {
+        let (f, map) = (self.f, self.map);
+        let (code, ext, arg_pool) = (&mut self.code, &mut self.ext, &mut self.arg_pool);
+        let reg = |v: mir::Var| -> Reg { map[v.0 as usize] };
+        let pool = |regs: &[mir::Var], arg_pool: &mut Vec<Reg>| -> u32 {
+            let start = arg_pool.len() as u32;
+            arg_pool.extend(regs.iter().map(|&v| reg(v)));
+            start
+        };
+        let push_ext = |ext: &mut Vec<ExtOp>, op: ExtOp| -> Op {
+            let idx = ext.len() as u32;
+            ext.push(op);
+            Op::Ext { idx }
+        };
+        match inst {
+            Inst::Call { dst, func, args } => {
+                let d = dst.map(reg).unwrap_or(NO_REG);
+                let args = pool(args, arg_pool);
+                if let (Ok(func16), Ok(args16)) = (u16::try_from(func.0), u16::try_from(args)) {
+                    code.push(Op::Call {
+                        d,
+                        func: func16,
+                        args: args16,
+                    });
+                } else {
+                    code.push(push_ext(
+                        ext,
+                        ExtOp::Call {
+                            d,
+                            func: func.0,
+                            args,
+                        },
+                    ));
+                }
+            }
+            Inst::CallVirtual { dst, slot, args } => {
+                let d = dst.map(reg).unwrap_or(NO_REG);
+                let args = pool(args, arg_pool);
+                if let (Ok(slot16), Ok(args16)) = (u16::try_from(*slot), u16::try_from(args)) {
+                    code.push(Op::CallVirt {
+                        d,
+                        slot: slot16,
+                        args: args16,
+                    });
+                } else {
+                    code.push(push_ext(
+                        ext,
+                        ExtOp::CallVirt {
+                            d,
+                            slot: *slot,
+                            args,
+                        },
+                    ));
+                }
+            }
+            Inst::DynCall {
+                dst,
+                callee,
+                name,
+                args,
+            } => {
+                let mut all = vec![*callee];
+                all.extend_from_slice(args);
+                let pooled = pool(&all, arg_pool);
+                code.push(push_ext(
+                    ext,
+                    ExtOp::DynCall {
+                        d: reg(*dst),
+                        args: pooled,
+                        n: fit(f, all.len(), "arguments")?,
+                        name: name.map(|n| n.0).unwrap_or(u32::MAX),
+                    },
+                ));
+            }
+            Inst::CallClosure { dst, args } => {
+                let args = pool(args, arg_pool);
+                code.push(Op::CallClo {
+                    d: dst.map(reg).unwrap_or(NO_REG),
+                    args,
+                });
+            }
+            Inst::CallIface {
+                dst,
+                iface,
+                method,
+                args,
+            } => {
+                let args = pool(args, arg_pool);
+                code.push(push_ext(
+                    ext,
+                    ExtOp::ICall {
+                        d: dst.map(reg).unwrap_or(NO_REG),
+                        iface: *iface as u16,
+                        method: fit(f, *method as usize, "interface methods")?,
+                        args,
+                    },
+                ));
+            }
+            Inst::CallHost { dst, host, args } => {
+                let args = pool(args, arg_pool);
+                code.push(push_ext(
+                    ext,
+                    ExtOp::CallHost {
+                        d: dst.map(reg).unwrap_or(NO_REG),
+                        host: *host,
+                        args,
+                    },
+                ));
+            }
+            _ => unreachable!("not a call"),
+        }
+        Ok(())
+    }
+
+    /// Selects the instruction for a type test, cast, dynamic access, interface
+    /// member or dictionary operation.
+    fn gen_dynamic(&mut self, inst: &Inst) -> Result<(), CodegenError> {
+        let (f, map) = (self.f, self.map);
+        let (code, ext, arg_pool) = (&mut self.code, &mut self.ext, &mut self.arg_pool);
+        let reg = |v: mir::Var| -> Reg { map[v.0 as usize] };
+        let pool = |regs: &[mir::Var], arg_pool: &mut Vec<Reg>| -> u32 {
+            let start = arg_pool.len() as u32;
+            arg_pool.extend(regs.iter().map(|&v| reg(v)));
+            start
+        };
+        let push_ext = |ext: &mut Vec<ExtOp>, op: ExtOp| -> Op {
+            let idx = ext.len() as u32;
+            ext.push(op);
+            Op::Ext { idx }
+        };
+        match inst {
+            Inst::TypeTest { dst, src, test } => code.push(push_ext(
+                ext,
+                ExtOp::TypeTest {
+                    d: reg(*dst),
+                    s: reg(*src),
+                    test: *test,
+                },
+            )),
+            Inst::TypeOf { dst, src } => code.push(Op::TypeOf {
+                d: reg(*dst),
+                s: reg(*src),
+            }),
+            Inst::ValueEq {
+                dst,
+                lhs,
+                rhs,
+                equal,
+            } => code.push(Op::ValueEq {
+                d: reg(*dst),
+                a: reg(*lhs),
+                b: reg(*rhs),
+                equal: *equal,
+            }),
+            Inst::CheckNonNull { src } => code.push(Op::CheckNonNull { s: reg(*src) }),
+            Inst::CheckedCast { dst, src, target } => code.push(push_ext(
+                ext,
+                ExtOp::CheckedCast {
+                    d: reg(*dst),
+                    s: reg(*src),
+                    t: *target,
+                },
+            )),
+            Inst::DynGet {
+                dst,
+                object,
+                name,
+                ic,
+            } => code.push(push_ext(
+                ext,
+                ExtOp::DynGet {
+                    d: reg(*dst),
+                    o: reg(*object),
+                    name: name.0,
+                    ic: *ic,
+                },
+            )),
+            Inst::DictNew {
+                dst,
+                elem,
+                keys,
+                values,
+            } => {
+                let args = pool(values, arg_pool);
+                code.push(push_ext(
+                    ext,
+                    ExtOp::DictNew {
+                        d: reg(*dst),
+                        size: elem.size(),
+                        is_ref: elem.is_ref(),
+                        prim: elem.prim_tag(),
+                        keys: *keys,
+                        args,
+                        n: fit(f, values.len(), "dictionary entries")?,
+                    },
+                ));
+            }
+            Inst::DictGet { dst, dict, key } => code.push(Op::DictGet {
+                d: reg(*dst),
+                o: reg(*dict),
+                k: reg(*key),
+            }),
+            Inst::DictSet { dict, key, value } => code.push(Op::DictSet {
+                o: reg(*dict),
+                k: reg(*key),
+                v: reg(*value),
+            }),
+            Inst::DictDelete { dst, dict, key } => code.push(Op::DictDelete {
+                d: reg(*dst),
+                o: reg(*dict),
+                k: reg(*key),
+            }),
+            Inst::DictHas { dst, dict, key } => code.push(Op::DictHas {
+                d: reg(*dst),
+                o: reg(*dict),
+                k: reg(*key),
+            }),
+            Inst::DictKeys { dst, dict } => code.push(Op::DictKeys {
+                d: reg(*dst),
+                o: reg(*dict),
+            }),
+            Inst::DynIndex { dst, object, index } => code.push(Op::DynIndex {
+                d: reg(*dst),
+                o: reg(*object),
+                i: reg(*index),
+            }),
+            Inst::InstanceOf { dst, object, class } => code.push(push_ext(
+                ext,
+                ExtOp::InstOf {
+                    d: reg(*dst),
+                    o: reg(*object),
+                    class: *class,
+                },
+            )),
+            Inst::IfaceGet {
+                dst,
+                object,
+                iface,
+                member,
+            } => code.push(push_ext(
+                ext,
+                ExtOp::IGet {
+                    d: reg(*dst),
+                    o: reg(*object),
+                    // (`generate` checks that interface ids fit.)
+                    iface: *iface as u16,
+                    member: fit(f, *member as usize, "interface members")?,
+                },
+            )),
+            Inst::IfaceSet {
+                object,
+                iface,
+                member,
+                value,
+            } => code.push(push_ext(
+                ext,
+                ExtOp::ISet {
+                    o: reg(*object),
+                    // (`generate` checks that interface ids fit.)
+                    iface: *iface as u16,
+                    member: fit(f, *member as usize, "interface members")?,
+                    v: reg(*value),
+                },
+            )),
+            _ => unreachable!("not a dynamic instruction"),
+        }
+        Ok(())
+    }
 }
 
 /// Returns whether `var` is definitely dead immediately after
