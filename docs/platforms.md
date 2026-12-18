@@ -318,16 +318,16 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 
 **ts-lite 缺少、需要补上的 TS 特性**（与设计不冲突，按官方 TS 行为实现）：
 
-| 特性 | nsh 中的用处 | 程度 |
-|------|-------------|------|
-| 接口的调用签名（`interface Accessor<T> { (): T }`，可调用且带方法的对象） | `Accessor`、`Signal`、`Context`、`Resource`——响应式核心 | 阻塞 |
-| 递归类型别名 | `JSX.Element`（含 `() => Element` 与数组）、`StyleProp<T>` | 阻塞 |
-| JSX / TSX | 全部 TSX；`IntrinsicElements` 为空，元素都是组件函数，JSX 即"函数调用 + props 对象字面量" | 阻塞 |
-| `keyof` 为字面量联合、以泛型 `K` 做索引访问 | `token<K extends keyof Tokens>(name: K): Tokens[K]` | 高 |
-| 以 `K[number]` 为键的泛型 `Pick` / `Omit`；`as const` 元组满足 `readonly (keyof T)[]` 约束 | `split(props, keys)` | 高 |
-| 有返回值的箭头函数作为可选回调 `(() => void) \| undefined` 的上下文定型 | JSX 事件处理器（`onPress={() => xs.push(1)}`） | 高 |
-| 对象属性上的 `as const`（现被拓宽为 `string`） | `{ variant: "primary" as const }` | 中 |
-| 映射类型的键重映射与模板字面量类型（`as \`on${Capitalize<K>}\``） | `NativeEventHandlers<E>` | 中 |
+| 特性 | nsh 中的用处 | 程度 | 状态（js-compat 第 3 步） |
+|------|-------------|------|------|
+| 接口的调用签名（`interface Accessor<T> { (): T }`，可调用且带方法的对象） | `Accessor`、`Signal`、`Context`、`Resource`——响应式核心 | 阻塞 | 只有调用签名的接口已支持；带成员的待第 4 步函数对象 |
+| 递归类型别名 | `JSX.Element`（含 `() => Element` 与数组）、`StyleProp<T>` | 阻塞 | 已支持 |
+| JSX / TSX | 全部 TSX；`IntrinsicElements` 为空，元素都是组件函数，JSX 即"函数调用 + props 对象字面量" | 阻塞 | 待做（8.2.1 源变换钩子） |
+| `keyof` 为字面量联合、以泛型 `K` 做索引访问 | `token<K extends keyof Tokens>(name: K): Tokens[K]` | 高 | 已支持 |
+| 以 `K[number]` 为键的泛型 `Pick` / `Omit`；`as const` 元组满足 `readonly (keyof T)[]` 约束 | `split(props, keys)` | 高 | 已支持 |
+| 有返回值的箭头函数作为可选回调 `(() => void) \| undefined` 的上下文定型 | JSX 事件处理器（`onPress={() => xs.push(1)}`） | 高 | 已支持 |
+| 对象属性上的 `as const`（现被拓宽为 `string`） | `{ variant: "primary" as const }` | 中 | 已支持 |
+| 映射类型的键重映射与模板字面量类型（`as \`on${Capitalize<K>}\``） | `NativeEventHandlers<E>` | 中 | 已支持 |
 
 已可用：重载、泛型默认值、`satisfies`、顶层 `as const`、`keyof typeof`、可辨识联合、多继承接口、行内对象字面量的 props（含 `...rest` 展开）、字符串字面量联合。
 
