@@ -1,0 +1,5 @@
+error[TSL2001]: expected `Tree<number>`, found `string`
+ --> generic_recursive_alias.ts:3:30
+  |
+3 | const t: Tree<number> = [1, ["x"]];
+  |                              ^^^

@@ -262,7 +262,7 @@
 | 数值类型 | 只有 `number` | 扩展了整数类型，只允许无损的隐式拓宽（`u8 → i32 → i64`、`i32 → f64`、`f32 → f64`），其余必须显式转换 |
 | 数组下标的类型 | 任意 `number` | `i32` 或整数值的 `number`（非整数在运行时报错）；`i64` 下标需显式转换 |
 | 递归函数 | 可以推断返回类型 | 同样推断（C5a 起，第一遍把递归调用当作 `never`，由其他 `return` 得出类型）；每个 `return` 都是递归调用时须写出返回类型 （tsc 对在自身返回表达式中引用自己的函数报 TS7023，ts-lite 照样推断；`const f = (…) => …` 在嵌套回调中调用自己同样适用） |
-| 引用自身的类型别名 | 支持（对象类型、联合、数组等） | 对象类型的别名（`type Tree = { kids: Tree[] }`）按同名接口处理，结构兼容性不变；联合别名（`type Json = string \| … \| Json[] \| { [k: string]: Json }`、`type List = null \| { tail: List }`）是递归类型，错误信息中写作别名名字，上下文类型、收窄、泛型推断与 `JSON.parse<Json>` 均同 TS。尚不支持：别名本身是数组或函数（`type A = A[]`，TS 允许）、泛型递归别名（`type Tree<T> = T \| Tree<T>[]`，TSL2023）；`type A = string \| A` 同 TS 报错。与其他类型合成新联合时展开成员（`Json \| undefined` 显示为成员列表） |
+| 引用自身的类型别名 | 支持（对象类型、联合、数组等） | 对象类型的别名（`type Tree = { kids: Tree[] }`）按同名接口处理，结构兼容性不变；联合别名（`type Json = string \| … \| Json[] \| { [k: string]: Json }`、`type List = null \| { tail: List }`）是递归类型，错误信息中写作别名名字，上下文类型、收窄、泛型推断与 `JSON.parse<Json>` 均同 TS。尚不支持：别名本身是数组或函数（`type A = A[]`，TS 允许）、以不同类型参数引用自身的泛型别名（`type T<A> = A \| T<A[]>`，TSL2023；以相同参数引用自身的 `type Tree<T> = T \| Tree<T>[]` 支持，按实例各是一个递归类型，写作 `Tree<number>`）；`type A = string \| A` 同 TS 报错。与其他类型合成新联合时展开成员（`Json \| undefined` 显示为成员列表） |
 | 与 `null` 比较一个不可空的值 | 部分情况报错 | 总是报错 |
 | `**` 用于整数类型 | — | 报错（先转成 `number`） |
 | 没有写入的空数组（`const a = [];` 之后没有 `push` 等） | 只在读取它的值时报错（`a.length` 可以） | 总是报错，需写出类型 |

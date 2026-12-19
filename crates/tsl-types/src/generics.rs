@@ -1188,6 +1188,19 @@ impl Checker<'_> {
             return Some(t);
         }
         let key = (item, args.clone());
+        if self.resolving_generic_aliases.contains(&key) && matches!(ty, ast::TypeExpr::Union(..)) {
+            // A union that refers to itself with the same arguments
+            // (`type S<T> = T | S<T>[]`): a recursive type, defined once
+            // the body is resolved.
+            let shown = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            let display = format!("{}<{}>", name.name, shown.join(", "));
+            return Some(
+                *self
+                    .recursive_generic_unions
+                    .entry(key)
+                    .or_insert_with(|| Ty::reserve_recursive(&display)),
+            );
+        }
         if self.resolving_generic_aliases.contains(&key) {
             self.error(
                 codes::GENERIC_RECURSION,
@@ -1206,6 +1219,19 @@ impl Checker<'_> {
         let t = self.with_type_env(&env, |this| this.resolve_type(ty));
         self.inst_depth = prev_depth;
         self.resolving_generic_aliases.pop();
+        let t = match self.recursive_generic_unions.get(&(item, args.clone())) {
+            Some(_) if t == Ty::Error => t,
+            Some(&r) if r.define_recursive(t) => r,
+            Some(_) => {
+                self.error(
+                    codes::UNKNOWN_TYPE,
+                    format!("type alias `{}` refers to itself", name.name),
+                    span,
+                );
+                Ty::Error
+            }
+            None => t,
+        };
         self.alias_instances.insert((item, args), t);
         Some(t)
     }

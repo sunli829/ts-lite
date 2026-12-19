@@ -1,0 +1,4 @@
+console.log: 2 red 2
+console.log: true q
+console.log: 15
+console.log: ["a",["b"]]
