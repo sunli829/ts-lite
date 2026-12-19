@@ -1176,7 +1176,11 @@ impl Checker<'_> {
         else {
             unreachable!()
         };
-        let mut args = self.with_defaults(type_params, args, &[]);
+        // (Defaults and the body are resolved where the alias is declared.)
+        let decl_ns = self.item_ns(item);
+        let mut args = self.with_ns(decl_ns.clone(), |this| {
+            this.with_defaults(type_params, args, &[])
+        });
         if name.name == "IteratorResult" {
             for a in &mut args {
                 if *a == Ty::Void {
@@ -1216,7 +1220,9 @@ impl Checker<'_> {
         self.resolving_generic_aliases.push(key);
         let next_depth = self.inst_depth + 1;
         let prev_depth = std::mem::replace(&mut self.inst_depth, next_depth);
-        let t = self.with_type_env(&env, |this| this.resolve_type(ty));
+        let t = self.with_ns(decl_ns, |this| {
+            this.with_type_env(&env, |this| this.resolve_type(ty))
+        });
         self.inst_depth = prev_depth;
         self.resolving_generic_aliases.pop();
         let t = match self.recursive_generic_unions.get(&(item, args.clone())) {
