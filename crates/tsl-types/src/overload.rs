@@ -30,6 +30,8 @@ pub(crate) struct Overload {
 pub(crate) struct GenericOverloads {
     pub outer: Vec<(String, Ty)>,
     pub sigs: Vec<ast::OverloadSig>,
+    /// The namespace the signatures are declared in.
+    pub ns: String,
 }
 
 /// How an overloaded call invokes its implementation.
@@ -78,6 +80,7 @@ impl Checker<'_> {
             Some(PendingOverloads::Generic(GenericOverloads {
                 outer,
                 sigs: overloads.to_vec(),
+                ns: self.ns.clone(),
             }))
         } else {
             Some(PendingOverloads::Plain(self.resolve_overloads(overloads)))
@@ -480,7 +483,8 @@ impl Checker<'_> {
     /// signatures (or the implementation) may be generic: the first of
     /// `overloads` matching a call with `args` (after a receiver of type
     /// `first`, checked already, for parameter 0), with its type arguments,
-    /// return type and the checked arguments.
+    /// return type and the checked arguments; `ns` is the namespace the
+    /// signatures are declared in.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(crate) fn match_generic_overload(
         &mut self,
@@ -492,6 +496,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
         first: Option<Ty>,
+        ns: &str,
     ) -> Option<(Vec<(String, Ty)>, Ty, Vec<Option<hir::Expr>>)> {
         let saved_expected = self.call_expected;
         for ov in overloads {
@@ -552,10 +557,13 @@ impl Checker<'_> {
             }
             let mut full_env = outer.to_vec();
             full_env.extend(ov_env.iter().cloned());
-            let (ov_params, ov_ret) = self.with_type_env(&full_env, |this| {
-                let ps = this.param_list_types(&ov.params);
-                let ret = this.resolve_type(&ov.ret);
-                (ps, ret)
+            // (The signature's types are resolved where it is declared.)
+            let (ov_params, ov_ret) = self.with_ns(ns.to_string(), |this| {
+                this.with_type_env(&full_env, |this| {
+                    let ps = this.param_list_types(&ov.params);
+                    let ret = this.resolve_type(&ov.ret);
+                    (ps, ret)
+                })
             });
             let ov_has_rest = ov.params.last().is_some_and(|p| p.rest);
             let ov_params = match first {
@@ -668,9 +676,9 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
-        let GenericOverloads { outer, sigs } = self.generic_overloads[&id].clone();
+        let GenericOverloads { outer, sigs, ns } = self.generic_overloads[&id].clone();
         let Some((_ov_env, ov_ret, checked)) =
-            self.match_generic_overload(ctx, name, &sigs, &outer, type_args, args, span, None)
+            self.match_generic_overload(ctx, name, &sigs, &outer, type_args, args, span, None, &ns)
         else {
             return error_expr(span);
         };
@@ -693,6 +701,7 @@ impl Checker<'_> {
             ast::Item::Function(d) => d.clone(),
             _ => unreachable!(),
         };
+        let ns = self.item_ns(item);
         let Some((ov_env, ov_ret, checked)) = self.match_generic_overload(
             ctx,
             &decl.name.name,
@@ -702,6 +711,7 @@ impl Checker<'_> {
             args,
             span,
             None,
+            &ns,
         ) else {
             return error_expr(span);
         };
@@ -745,6 +755,7 @@ impl Checker<'_> {
         let m = &decl.methods[g.mi];
         self.check_access(ctx, g.access, g.owner, &m.name.name, span);
         let outer = self.classes[g.owner].type_args.clone();
+        let ns = self.class_ns(g.owner);
         let Some((ov_env, ov_ret, checked)) = self.match_generic_overload(
             ctx,
             &m.name.name,
@@ -754,6 +765,7 @@ impl Checker<'_> {
             args,
             span,
             None,
+            &ns,
         ) else {
             return error_expr(span);
         };
@@ -811,6 +823,7 @@ impl Checker<'_> {
         let m = &decl.methods[g.mi];
         self.check_access(ctx, g.access, g.owner, &m.name.name, span);
         let outer = self.classes[g.owner].type_args.clone();
+        let ns = self.class_ns(g.owner);
         let Some((ov_env, ov_ret, checked)) = self.match_generic_overload(
             ctx,
             &m.name.name,
@@ -820,6 +833,7 @@ impl Checker<'_> {
             args,
             span,
             None,
+            &ns,
         ) else {
             return error_expr(span);
         };

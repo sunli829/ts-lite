@@ -225,6 +225,7 @@ impl Checker<'_> {
         let generic = !self.funcs[template.0 as usize].type_params.is_empty();
         let mut overload_ret = None;
         let (func, checked) = if !decl.overloads.is_empty() {
+            let ns = self.item_ns(item);
             let Some((env, ret, checked)) = self.match_generic_overload(
                 ctx,
                 &name,
@@ -234,6 +235,7 @@ impl Checker<'_> {
                 args,
                 span,
                 Some(obj.ty),
+                &ns,
             ) else {
                 return Ok(error_expr(span));
             };
