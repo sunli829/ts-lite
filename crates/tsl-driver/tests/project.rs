@@ -141,3 +141,42 @@ const img: string = logo;
     );
     assert_eq!(errs.len(), 2, "{errs:?}");
 }
+
+#[test]
+fn import_types() {
+    let dir = tree(
+        "import-types",
+        &[
+            (
+                "types/a.ts",
+                "export interface Point { x: number; y: number }\n\
+                 export namespace Shapes { export interface Circle { r: number } }\n\
+                 export function area(r: number): number { return r * r * 3; }\n\
+                 export interface Box<T> { v: T }",
+            ),
+            (
+                "types/g.d.ts",
+                "declare const origin: import(\"./a\").Point;\n\
+                 declare namespace J { type Elem = import(\"./a\").Shapes.Circle; }\n\
+                 declare module \"lib2\" {\n\
+                   export const f: typeof import(\"./a\").area;\n\
+                   export const b: import(\"./a\").Box<string>;\n\
+                 }",
+            ),
+        ],
+    );
+    let project = Project {
+        paths: vec![],
+        global_files: vec![format!("{dir}/types/g.d.ts")],
+    };
+    let main = r#"
+import { f, b } from "lib2";
+const p: import("./types/a").Point = { x: origin.x, y: 1 };
+const c: J.Elem = { r: 2 };
+const n: number = f(2);
+const s: string = b.v;
+"#;
+    assert_eq!(check(&dir, main, &project), Vec::<String>::new());
+    let errs = check(&dir, "const s: string = origin.x;", &project);
+    assert_eq!(errs.len(), 1, "{errs:?}");
+}

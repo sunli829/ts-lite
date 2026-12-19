@@ -51,6 +51,29 @@ pub(crate) struct Lowerer {
     ambient_fns: Vec<(Ident, bool, OverloadSig)>,
     /// See `Module::ambient_modules`.
     ambient_modules: Vec<(String, String)>,
+    /// Import types (`import("m").T`) are references through a hidden
+    /// namespace import of the module: the module namespace importing,
+    /// the specifier, the alias and the span of the first use.
+    import_types: Vec<(String, String, String, Span)>,
+    /// The type `this` denotes in the class or interface being lowered:
+    /// the class or interface itself (`this` types are not polymorphic).
+    this_type: Option<TypeExpr>,
+}
+
+/// The type `Name<T, U>` of a class or interface declared with type
+/// parameters `T, U`.
+fn self_type(name: &Ident, type_params: &[TypeParam]) -> TypeExpr {
+    if type_params.is_empty() {
+        return TypeExpr::Named(name.clone());
+    }
+    TypeExpr::Generic {
+        name: name.clone(),
+        args: type_params
+            .iter()
+            .map(|p| TypeExpr::Named(p.name.clone()))
+            .collect(),
+        span: name.span,
+    }
 }
 
 /// `a.b.c` (identifiers only) as the dotted name `"a.b.c"`.
@@ -96,6 +119,7 @@ fn well_known_symbol(m: &o::StaticMemberExpression<'_>) -> Option<&'static str> 
         "dispose" => "@@dispose",
         "asyncDispose" => "@@asyncDispose",
         "toStringTag" => "@@toStringTag",
+        "toPrimitive" => "@@toPrimitive",
         _ => return None,
     })
 }
@@ -212,7 +236,54 @@ impl Lowerer {
             ambient_class: false,
             ambient_fns: Vec::new(),
             ambient_modules: Vec::new(),
+            import_types: Vec::new(),
+            this_type: None,
         }
+    }
+
+    /// The local name of the hidden namespace import of `source` for an
+    /// import type in the current module (see `import_types`).
+    fn import_alias(&mut self, source: &str, span: oxc_span::Span) -> String {
+        let module_ns = if self.ns.starts_with("#m") {
+            self.ns.split('.').next().unwrap_or_default().to_string()
+        } else {
+            String::new()
+        };
+        if let Some((_, _, alias, _)) = self
+            .import_types
+            .iter()
+            .find(|(ns, s, _, _)| *ns == module_ns && s == source)
+        {
+            return alias.clone();
+        }
+        let alias = format!("#it{}x{}", self.file.0, self.import_types.len());
+        let span = self.span(span);
+        self.import_types
+            .push((module_ns, source.to_string(), alias.clone(), span));
+        alias
+    }
+
+    /// `import("m").A.B` as the dotted name of `A.B` through the hidden
+    /// import of `m`.
+    fn import_type_name(&mut self, i: &o::TSImportType<'_>) -> Option<Ident> {
+        fn qualified(q: &o::TSImportTypeQualifier<'_>) -> String {
+            match q {
+                o::TSImportTypeQualifier::Identifier(i) => i.name.to_string(),
+                o::TSImportTypeQualifier::QualifiedName(q) => {
+                    format!("{}.{}", qualified(&q.left), q.right.name)
+                }
+            }
+        }
+        let Some(source) = i.source.value.as_str() else {
+            self.not_implemented("module names with lone surrogates", i.source.span);
+            return None;
+        };
+        let Some(q) = &i.qualifier else {
+            self.not_implemented("import types of a whole module", i.span);
+            return None;
+        };
+        let alias = self.import_alias(source, i.span);
+        Some(self.ident(&format!("{alias}.{}", qualified(q)), i.span))
     }
 
     /// Whether a declaration (with the `declare` modifier or not) is ambient:
@@ -415,6 +486,18 @@ impl Lowerer {
         }
         items.splice(0..0, front);
         self.flush_ambient_fns(None, &mut items);
+        for (ns, source, alias, span) in std::mem::take(&mut self.import_types) {
+            items.push(Item::Import(ImportDecl {
+                source,
+                source_span: span,
+                names: Vec::new(),
+                default: None,
+                namespace: Some(Ident { name: alias, span }),
+                ns,
+                module_ns: None,
+                span,
+            }));
+        }
         self.unimplemented_overloads();
         self.link_proto_aliases(&mut items);
         let names = std::mem::take(&mut self.export_names);
@@ -821,6 +904,13 @@ impl Lowerer {
                     items.push(Item::Enum(d));
                 }
             }
+            // `export = name;` in an ambient module: its default export.
+            o::Statement::TSExportAssignment(e) if self.declare_depth > 0 => match &e.expression {
+                o::Expression::Identifier(i) => self
+                    .default_exports
+                    .push((self.ns.clone(), i.name.to_string())),
+                other => self.not_implemented("`export =` of this expression", other.span()),
+            },
             _ => {
                 let mut out = Vec::new();
                 self.stmt_into(stmt, &mut out);
@@ -1550,9 +1640,13 @@ impl Lowerer {
                 }
             }
         }
-        let members = self.member_sigs(&d.body.body)?;
+        let name = self.ident(d.id.name.as_str(), d.id.span);
+        let outer = self.this_type.replace(self_type(&name, &type_params));
+        let members = self.member_sigs(&d.body.body);
+        self.this_type = outer;
+        let members = members?;
         Some(Item::Interface(InterfaceDecl {
-            name: self.ident(d.id.name.as_str(), d.id.span),
+            name,
             type_params,
             extends,
             members,
@@ -1730,27 +1824,38 @@ impl Lowerer {
                     let ret = self.type_expr(&ret.type_annotation)?;
                     let type_params = self.type_params(m.type_parameters.as_deref())?;
                     if m.optional {
-                        // `f?(x: T): R`: an optional property of type
-                        // `(x: T) => R`.
-                        let simple = params
-                            .iter()
-                            .all(|p| !p.optional && !p.rest && p.default.is_none());
-                        let types: Option<Vec<TypeExpr>> = simple
-                            .then(|| params.iter().map(|p| p.ty.clone()).collect())
-                            .flatten();
-                        let (Some(types), true) = (types, type_params.is_empty()) else {
-                            self.not_implemented(
-                                "optional methods with type parameters, or optional, rest or default parameters",
-                                m.span,
-                            );
-                            return None;
-                        };
+                        // `f?<T>(x?: T, ...r: U[]): R`: an optional
+                        // property of type `<T>(x?: T, ...r: U[]) => R`
+                        // (optional parameters as in function types).
+                        let rest = params.last().is_some_and(|p| p.rest);
+                        let mut types = Vec::new();
+                        for p in params {
+                            let Some(t) = p.ty else {
+                                self.unsupported(
+                                    codes::IMPLICIT_ANY,
+                                    "a parameter of a method signature needs a type annotation",
+                                    "write the type",
+                                    p.span.into_oxc(),
+                                );
+                                return None;
+                            };
+                            if p.optional || p.default.is_some() {
+                                let span = t.span();
+                                let undefined = TypeExpr::Named(Ident {
+                                    name: "undefined".into(),
+                                    span,
+                                });
+                                types.push(TypeExpr::Union(vec![t, undefined], span));
+                            } else {
+                                types.push(t);
+                            }
+                        }
                         out.push(MemberSig::Property {
                             name,
                             ty: TypeExpr::Func {
-                                type_params: Vec::new(),
+                                type_params,
                                 params: types,
-                                rest: false,
+                                rest,
                                 ret: Box::new(ret),
                                 span: self.span(m.span),
                             },
@@ -2107,6 +2212,7 @@ impl Lowerer {
         let mut ok = true;
         let ambient = self.is_ambient(c.declare);
         let outer_ambient = std::mem::replace(&mut self.ambient_class, ambient);
+        let outer_this = self.this_type.replace(self_type(&name, &type_params));
         for el in &c.body.body {
             match el {
                 o::ClassElement::PropertyDefinition(p) => {
@@ -2137,6 +2243,7 @@ impl Lowerer {
             }
         }
         self.ambient_class = outer_ambient;
+        self.this_type = outer_this;
         if ambient {
             self.ambient_members(&name.name, &mut cb);
         }
@@ -2740,6 +2847,28 @@ impl Lowerer {
             o::TSType::TSConstructorType(c) => self.ctor_type(c),
             o::TSType::TSFunctionType(f) => self.function_type(f),
             o::TSType::TSTypeLiteral(l) => self.type_literal(l),
+            // `this` in a class or interface: the type itself (see
+            // `this_type`).
+            o::TSType::TSThisType(t) => match &self.this_type {
+                Some(ty) => Some(ty.clone()),
+                None => {
+                    self.not_implemented("`this` types outside classes and interfaces", t.span);
+                    None
+                }
+            },
+            o::TSType::TSImportType(i) => {
+                let name = self.import_type_name(i)?;
+                let args = self.type_args(i.type_arguments.as_deref())?;
+                if args.is_empty() {
+                    Some(TypeExpr::Named(name))
+                } else {
+                    Some(TypeExpr::Generic {
+                        name,
+                        args,
+                        span: self.span(i.span),
+                    })
+                }
+            }
             other => {
                 self.not_implemented("this kind of type", other.span());
                 None
@@ -2850,9 +2979,17 @@ impl Lowerer {
                     seen_optional = true;
                     TupleElem::Optional(self.type_expr(&x.type_annotation)?)
                 }
-                o::TSTupleElement::TSRestType(x) => {
-                    TupleElem::Rest(self.type_expr(&x.type_annotation)?)
-                }
+                o::TSTupleElement::TSRestType(x) => match &x.type_annotation {
+                    // `...name: T[]`
+                    o::TSType::TSNamedTupleMember(m) => match m.element_type.as_ts_type() {
+                        Some(t) => TupleElem::Rest(self.type_expr(t)?),
+                        None => {
+                            self.not_implemented("this tuple element", m.span);
+                            return None;
+                        }
+                    },
+                    t => TupleElem::Rest(self.type_expr(t)?),
+                },
                 o::TSTupleElement::TSNamedTupleMember(m) => {
                     if m.optional {
                         seen_optional = true;
@@ -2906,7 +3043,10 @@ impl Lowerer {
 
     /// Lowers `typeof x` / `typeof f<A>` in a type.
     fn type_query(&mut self, q: &o::TSTypeQuery<'_>) -> Option<TypeExpr> {
-        let name = q.expr_name.as_ts_type_name().and_then(dotted_type);
+        let name = match &q.expr_name {
+            o::TSTypeQueryExprName::TSImportType(i) => Some(self.import_type_name(i)?.name),
+            other => other.as_ts_type_name().and_then(dotted_type),
+        };
         match name {
             Some(n) => {
                 let args = self.type_args(q.type_arguments.as_deref())?;
