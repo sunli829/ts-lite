@@ -1006,6 +1006,13 @@ impl Checker<'_> {
         {
             return "symbol";
         }
+        // A function with properties.
+        if self
+            .class_index(t)
+            .is_some_and(|c| self.classes[c].field(ast::CALL_MEMBER).is_some())
+        {
+            return "function";
+        }
         typeof_tag(t)
     }
 
@@ -1570,6 +1577,7 @@ pub(crate) fn typeof_tag(t: Ty) -> &'static str {
         TyKind::Bool => "boolean",
         TyKind::Str => "string",
         TyKind::Func(..) => "function",
+        TyKind::Object(fields) if fields.iter().any(|f| f.0 == ast::CALL_MEMBER) => "function",
         _ => "object",
     }
 }

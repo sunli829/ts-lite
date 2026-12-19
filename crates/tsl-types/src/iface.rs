@@ -171,6 +171,21 @@ impl Checker<'_> {
         if tys.len() == 1 {
             return tys[0];
         }
+        // A function type with object types: a function with properties,
+        // its function the hidden property `#call`.
+        let is_fn = |t: &Ty| t.signature().is_some() && !t.is_structural();
+        if tys.iter().any(is_fn) && !tys.iter().all(is_fn) {
+            tys = tys
+                .into_iter()
+                .map(|t| {
+                    if is_fn(&t) {
+                        Ty::object(vec![(ast::CALL_MEMBER.to_string(), t)])
+                    } else {
+                        t
+                    }
+                })
+                .collect();
+        }
         let (structural, other): (Vec<Ty>, Vec<Ty>) = tys
             .iter()
             .partition(|t| t.is_structural() || t.dict_value().is_some());

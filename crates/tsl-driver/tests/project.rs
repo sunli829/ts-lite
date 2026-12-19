@@ -107,6 +107,8 @@ declare module "lib" {
   export function add(a: number, b: number): number;
   export interface Point { x: number; y: number }
 }
+interface Loose { id: number; [key: string]: unknown }
+declare const loose: Loose;
 "#;
     let dir = tree(
         "ambient",
@@ -132,6 +134,7 @@ const v: string = VERSION;
 const k: number = util.twice(2) + util.pi;
 const p: Point = { x: add(1, 2), y: 0 };
 const img: string = logo;
+const id: number = loose.id;
 "#;
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
     let errs = check(

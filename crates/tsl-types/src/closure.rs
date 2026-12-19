@@ -1392,6 +1392,34 @@ impl Checker<'_> {
         }
     }
 
+    /// The function of a function with properties (its `#call` member, see
+    /// [`ast::CALL_MEMBER`]).
+    pub(crate) fn call_member(&mut self, obj: hir::Expr) -> Option<hir::Expr> {
+        let span = obj.span;
+        if let Some(class) = self.class_index(obj.ty.non_null()) {
+            let (fi, f) = self.classes[class].field(ast::CALL_MEMBER)?;
+            let ty = f.ty;
+            return Some(mk(
+                ExprKind::Load(hir::Place::Field {
+                    object: Box::new(obj),
+                    class: hir::ClassId(class as u32),
+                    field: fi as u32,
+                }),
+                ty,
+                span,
+            ));
+        }
+        let members = self.members_of(obj.ty)?;
+        if !members.fields.iter().any(|f| f.0 == ast::CALL_MEMBER) {
+            return None;
+        }
+        let name = ast::Ident {
+            name: ast::CALL_MEMBER.into(),
+            span,
+        };
+        self.iface_field_read(obj, &name, span)
+    }
+
     /// Calls a value of function type.
     pub(crate) fn call_value(
         &mut self,
@@ -1404,6 +1432,9 @@ impl Checker<'_> {
             return self.report_uncallable(ctx, callee, args, span);
         }
         let Some((params, ret)) = callee.ty.signature() else {
+            if let Some(f) = self.call_member(callee.clone()) {
+                return self.call_value(ctx, f, args, span);
+            }
             if callee.ty != Ty::Error {
                 self.diags.push(
                     Diagnostic::error(

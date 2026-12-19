@@ -242,6 +242,12 @@ impl Checker<'_> {
                 return e;
             }
         }
+        // A function with properties as a function: its function.
+        if target.non_null().signature().is_some() && e.ty.signature().is_none() {
+            if let Some(f) = self.call_member(e.clone()) {
+                return self.coerce(f, target);
+            }
+        }
         // A value of type `never` (in unreachable code, e.g. a parameter of
         // a generic function narrowed by `typeof` to no member) where a
         // value of a concrete type is expected: evaluated, then a

@@ -1,19 +1,13 @@
-error[TSL0900]: call signatures together with other members is not implemented yet
- --> call_signatures.ts:3:20
+error[TSL0900]: several call signatures is not implemented yet
+ --> call_signatures.ts:5:39
   |
-3 | interface Hybrid { (x: number): number; tag: string }
-  |                    ^^^^^^^^^^^^^^^^^^^^
-
-error[TSL0900]: call signatures together with other members is not implemented yet
- --> call_signatures.ts:4:18
-  |
-4 | interface Over { (x: number): number; (x: string): string }
-  |                  ^^^^^^^^^^^^^^^^^^^^
+5 | interface Over { (x: number): number; (x: string): string }
+  |                                       ^^^^^^^^^^^^^^^^^^^
 
 error[TSL1008]: a call signature needs a return type
- --> call_signatures.ts:5:19
+ --> call_signatures.ts:6:19
   |
-5 | interface NoRet { (x: number) }
+6 | interface NoRet { (x: number) }
   |                   ^^^^^^^^^^^
   |
   = help: write the return type, e.g. `: void`

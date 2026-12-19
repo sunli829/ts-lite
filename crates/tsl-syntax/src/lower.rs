@@ -1905,15 +1905,30 @@ impl Lowerer {
                         span: self.span(c.span),
                     });
                 }
+                // In declarations the host provides values of: left out
+                // (the type then accepts fewer values, never more).
+                o::TSSignature::TSIndexSignature(_) if self.is_ambient(false) => {}
                 o::TSSignature::TSIndexSignature(sig) => {
                     self.not_implemented("index signatures together with other members", sig.span);
                     return None;
                 }
                 o::TSSignature::TSCallSignatureDeclaration(c) => {
-                    // (Several: an overloaded function type; with other
-                    // members: a function with properties.)
-                    self.not_implemented("call signatures together with other members", c.span);
-                    return None;
+                    // With other members: a function with properties, whose
+                    // function is the hidden property `#call`. (Several: an
+                    // overloaded function type.)
+                    if out.iter().any(
+                        |m| matches!(m, MemberSig::Property { name, .. } if name.name == CALL_MEMBER),
+                    ) {
+                        self.not_implemented("several call signatures", c.span);
+                        return None;
+                    }
+                    let ty = self.call_signature(c)?;
+                    out.push(MemberSig::Property {
+                        name: self.ident(CALL_MEMBER, c.span),
+                        ty,
+                        readonly: true,
+                        optional: false,
+                    });
                 }
             }
         }

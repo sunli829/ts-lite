@@ -160,6 +160,11 @@ pub struct ExportName {
 /// prelude declaration whatever user code declares (see [`Ident::prelude`]).
 pub const PRELUDE_REF: &str = "#prelude.";
 
+/// The hidden property holding the function of a function with properties
+/// (a type with a call signature and other members, or a function type
+/// intersected with an object type).
+pub const CALL_MEMBER: &str = "#call";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ident {
     pub name: String,
