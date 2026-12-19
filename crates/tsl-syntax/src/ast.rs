@@ -26,6 +26,10 @@ pub struct Module {
     /// logical_name)`. Used by the type checker to enforce private native
     /// module visibility.
     pub virtual_modules: Vec<(String, String)>,
+    /// Ambient modules (`declare module "name" { ... }`): the module name
+    /// (a pattern with one `*` for wildcard modules) and the namespace its
+    /// declarations are in. The driver resolves imports of the name to it.
+    pub ambient_modules: Vec<(String, String)>,
 }
 
 impl Module {

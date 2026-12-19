@@ -197,10 +197,16 @@ fn parse_with_prelude(
         virtual_files: Vec::new(),
         virtual_modules: Vec::new(),
         paths: project.paths.clone(),
+        ambient: module.ambient_modules.clone(),
     };
+    // The global files first: their ambient modules may be imported.
+    let mut globals = loader.load_globals(sources, &project.global_files, &mut diags);
     let root = sources.file(file).name.clone();
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
-    let globals = loader.load_globals(sources, &project.global_files, &mut diags);
+    for m in &mut globals {
+        let path = sources.file(m.file).name.clone();
+        loader.resolve_imports(sources, m, &path, &mut diags);
+    }
 
     let mut prelude_files = Vec::new();
     let mut prelude_mods = Vec::new();
@@ -274,6 +280,9 @@ struct Loader {
     virtual_modules: Vec<(String, String)>,
     /// The project's `paths` (see [`Project::paths`]).
     paths: Vec<(String, Vec<String>)>,
+    /// The ambient modules declared by the program (see
+    /// `Module::ambient_modules`).
+    ambient: Vec<(String, String)>,
 }
 
 impl Loader {
@@ -293,13 +302,27 @@ impl Loader {
                 },
                 _ => continue,
             };
-            let (target, is_virtual) = if source.starts_with("./") || source.starts_with("../") {
-                let p = resolve_path(path, source);
-                (existing_module(&p).unwrap_or(p), false)
+            let relative = source.starts_with("./") || source.starts_with("../");
+            let file_target = if relative {
+                Some(existing_module(&resolve_path(path, source)))
             } else if source.starts_with("host:") || source.starts_with("native:") {
                 continue;
-            } else if let Some(p) = self.mapped(source) {
-                (p, false)
+            } else if let Some(ns) = self.ambient_module(source, false) {
+                // Declared modules come before files, as in tsc.
+                *module_ns = Some(ns);
+                continue;
+            } else {
+                self.mapped(source).map(Some)
+            };
+            // Wildcard ambient modules (`declare module "*.png"`) come after.
+            if !matches!(file_target, Some(Some(_))) {
+                if let Some(ns) = self.ambient_module(source, true) {
+                    *module_ns = Some(ns);
+                    continue;
+                }
+            }
+            let (target, is_virtual) = if let Some(found) = file_target {
+                (found.unwrap_or_else(|| resolve_path(path, source)), false)
             } else {
                 let found = (0..sources.len())
                     .map(|i| FileId(i as u32))
@@ -333,7 +356,8 @@ impl Loader {
             self.loaded.push((target.clone(), ns.clone()));
             *module_ns = Some(ns.clone());
             let text = sources.file(file).text.clone();
-            let (mut m, more) = tsl_syntax::parse_in(file, &text, &ns);
+            let (mut m, more) = tsl_syntax::parse_file(file, &target, &text, &ns);
+            self.ambient.extend(m.ambient_modules.iter().cloned());
             diags.extend(more);
             self.resolve_imports(sources, &mut m, &target, diags);
             self.modules.push(m);
@@ -365,9 +389,10 @@ impl Loader {
         })
     }
 
-    /// Loads the global declaration files (and those they reference) and
-    /// what they import; their declarations are in the global scope, as
-    /// the root module's.
+    /// Parses the global declaration files (and those they reference) and
+    /// records their ambient modules; their declarations are in the global
+    /// scope, as the root module's. Their imports are resolved later, when
+    /// all ambient modules are known.
     fn load_globals(
         &mut self,
         sources: &mut SourceMap,
@@ -398,12 +423,36 @@ impl Loader {
             let id = sources.add(path.clone(), text);
             self.files.push(id);
             let text = sources.file(id).text.clone();
-            let (mut m, more) = tsl_syntax::parse(id, &text);
+            let (m, more) = tsl_syntax::parse_file(id, &path, &text, "");
             diags.extend(more);
-            self.resolve_imports(sources, &mut m, &path, diags);
+            self.ambient.extend(m.ambient_modules.iter().cloned());
             out.push(m);
         }
         out
+    }
+
+    /// The namespace of the ambient module declared for `spec`: one of that
+    /// exact name, or (with `wildcard`) the pattern with the longest prefix
+    /// that matches.
+    fn ambient_module(&self, spec: &str, wildcard: bool) -> Option<String> {
+        if !wildcard {
+            return self
+                .ambient
+                .iter()
+                .find(|(n, _)| n == spec)
+                .map(|(_, ns)| ns.clone());
+        }
+        self.ambient
+            .iter()
+            .filter_map(|(n, ns)| {
+                let (pre, suf) = n.split_once('*')?;
+                let fits = spec.len() >= pre.len() + suf.len()
+                    && spec.starts_with(pre)
+                    && spec.ends_with(suf);
+                fits.then_some((pre.len(), ns))
+            })
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, ns)| ns.clone())
     }
 }
 
@@ -448,7 +497,12 @@ fn resolve_file(from: &str, spec: &str) -> String {
 /// `.d.ts`, or the `index` file of the directory of that name.
 fn existing_module(path: &str) -> Option<String> {
     let is_file = |p: &str| std::path::Path::new(p).is_file();
-    if is_file(path) {
+    // Other files (assets) are modules only by ambient declarations.
+    if [".ts", ".tsx", ".mts", ".cts"]
+        .iter()
+        .any(|e| path.ends_with(e))
+        && is_file(path)
+    {
         return Some(path.to_string());
     }
     let stem = path.strip_suffix(".ts").unwrap_or(path);

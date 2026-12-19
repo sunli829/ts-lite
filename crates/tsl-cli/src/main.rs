@@ -9,7 +9,7 @@ use std::{io::Write, process::ExitCode};
 use ts_lite::{generate_rust_bindings, CompiledModule, Error, Type, Vm};
 
 const USAGE: &str = "\
-usage: tsl run [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] [--gc-verify] [--heap-dump] [file.ts|file.tslc] [args...]
+usage: tsl run [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--tsconfig <tsconfig.json>] [--jit-report] [--time] [--gc-stw] [--gc-verify] [--heap-dump] [file.ts|file.tslc] [args...]
        tsl build [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [-o <out.tslc>] [file.ts]
        tsl check [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--tsconfig <tsconfig.json>] [--perf-report] [--perf-verbose] [file.ts]
        tsl bindgen [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--name <StructName>] [-o <out.rs>] [file.ts]
@@ -439,6 +439,15 @@ fn run(path: &str, input: &[u8], settings: &Settings, cli: &Cli) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(t) = &cli.tsconfig {
+        match tsconfig::load(t) {
+            Ok(project) => vm.set_project(project),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     // The module (source or precompiled .tslc), then the event loop.
     let mut idle = std::time::Duration::ZERO;
     let load_res = if CompiledModule::is_tslc(input) {

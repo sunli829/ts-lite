@@ -15,6 +15,12 @@ use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, Span};
 /// Parses a module imported by another one: its declarations are placed in
 /// the namespace `ns` (e.g. `#m1`).
 pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics) {
+    parse_file(file, "", text, ns)
+}
+
+/// Parses the file at `path` like [`parse_in`]; a declaration file
+/// (`.d.ts`) has only ambient declarations.
+pub fn parse_file(file: FileId, path: &str, text: &str, ns: &str) -> (ast::Module, Diagnostics) {
     let allocator = Allocator::default();
     // Regular expression literals are validated (C6b).
     let options = oxc_parser::ParseOptions {
@@ -23,7 +29,12 @@ pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics
     };
     let (src, mapped_keyof) = mapped_rewrites(text, options);
     let text = src.as_str();
-    let ret = Parser::new(&allocator, text, SourceType::ts())
+    let source_type = if path.ends_with(".d.ts") {
+        SourceType::d_ts()
+    } else {
+        SourceType::ts()
+    };
+    let ret = Parser::new(&allocator, text, source_type)
         .with_options(options)
         .parse();
     let mut diags = syntax_errors(file, ret.diagnostics.into_vec());
@@ -31,6 +42,7 @@ pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics
         return (ast::Module::empty(file), diags);
     }
     let mut lowerer = lower::Lowerer::new(file);
+    lowerer.ambient_file = path.ends_with(".d.ts");
     lowerer.mapped_keyof = mapped_keyof;
     lowerer.enter_module_ns(ns);
     let module = lowerer.module(&ret.program);

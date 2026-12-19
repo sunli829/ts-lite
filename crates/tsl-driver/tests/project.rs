@@ -78,3 +78,66 @@ fn global_files_and_references() {
     };
     assert_eq!(check(&dir, "const n = 1;", &missing).len(), 1);
 }
+
+#[test]
+fn ambient_declarations() {
+    let decls = r#"
+declare function hello(name: string): string;
+declare function over(a: number): number;
+declare function over(a: string): string;
+declare const VERSION: string;
+declare class Widget {
+  constructor(id: number);
+  constructor(name: string);
+  readonly id: number;
+  get label(): string;
+  set label(v: string);
+  render(): void;
+  static create(): Widget;
+}
+declare namespace util {
+  function twice(n: number): number;
+  const pi: number;
+}
+declare module "*.png" {
+  const src: string;
+  export default src;
+}
+declare module "lib" {
+  export function add(a: number, b: number): number;
+  export interface Point { x: number; y: number }
+}
+"#;
+    let dir = tree(
+        "ambient",
+        &[
+            ("types/g.d.ts", decls),
+            ("types/m.d.ts", "export declare function m(): number;"),
+        ],
+    );
+    let project = Project {
+        paths: vec![("m".into(), vec![format!("{dir}/types/m.d.ts")])],
+        global_files: vec![format!("{dir}/types/g.d.ts")],
+    };
+    let main = r#"
+import logo from "./logo.png";
+import { add, type Point } from "lib";
+import { m } from "m";
+const s: string = hello("x");
+const n: number = over(1) + m();
+const t: string = over("a");
+const w: Widget = Widget.create();
+const l: string = w.label;
+const v: string = VERSION;
+const k: number = util.twice(2) + util.pi;
+const p: Point = { x: add(1, 2), y: 0 };
+const img: string = logo;
+"#;
+    assert_eq!(check(&dir, main, &project), Vec::<String>::new());
+    let errs = check(
+        &dir,
+        "const a: number = hello(\"x\");\nconst w = new Widget(1);\nw.id = 2;",
+        &project,
+    );
+    assert_eq!(errs.len(), 2, "{errs:?}");
+}

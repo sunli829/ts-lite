@@ -39,6 +39,18 @@ pub(crate) struct Lowerer {
     /// The variables of enclosing functions each local class uses, by the
     /// class's start offset (see `local_class_captures`).
     class_captures: std::collections::HashMap<u32, Vec<String>>,
+    /// Lowering a declaration file (`.d.ts`): every declaration is ambient.
+    pub(crate) ambient_file: bool,
+    /// Depth of `declare namespace` / `declare module` blocks being lowered.
+    declare_depth: u32,
+    /// Lowering the members of an ambient class.
+    ambient_class: bool,
+    /// Signatures of ambient functions (`declare function f(): T;`) waiting
+    /// for the end of their overload group: the name, whether exported, and
+    /// the signature (see `flush_ambient_fns`).
+    ambient_fns: Vec<(Ident, bool, OverloadSig)>,
+    /// See `Module::ambient_modules`.
+    ambient_modules: Vec<(String, String)>,
 }
 
 /// `a.b.c` (identifiers only) as the dotted name `"a.b.c"`.
@@ -130,6 +142,29 @@ fn proto_alias<'e>(e: &'e o::Expression<'_>) -> Option<(&'e str, &'e str, &'e st
     Some((class, method, f.name.as_str()))
 }
 
+/// The name of the function a statement declares without a body (an
+/// overload or ambient signature), if it does.
+fn bodiless_fn_name<'s>(stmt: &'s o::Statement<'_>) -> Option<&'s str> {
+    let f = match stmt {
+        o::Statement::FunctionDeclaration(f) => f,
+        o::Statement::ExportDeclaration(e) => match &e.declaration {
+            o::Declaration::FunctionDeclaration(f) => f,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    match f.body {
+        None => f.id.as_ref().map(|i| i.name.as_str()),
+        Some(_) => None,
+    }
+}
+
+/// Whether `ns` is the namespace of a whole module (an imported file or an
+/// ambient module), whose imports and exports are allowed.
+fn is_module_ns(ns: &str) -> bool {
+    ns.starts_with("#m") && !ns.contains('.')
+}
+
 /// Whether `f` has a `this` parameter (lowered to `#this`).
 fn has_this(f: &FnDecl) -> bool {
     f.params.first().is_some_and(|p| p.name.name == "#this")
@@ -172,6 +207,114 @@ impl Lowerer {
             proto_aliases: Vec::new(),
             mapped_keyof: Vec::new(),
             class_captures: std::collections::HashMap::new(),
+            ambient_file: false,
+            declare_depth: 0,
+            ambient_class: false,
+            ambient_fns: Vec::new(),
+            ambient_modules: Vec::new(),
+        }
+    }
+
+    /// Whether a declaration (with the `declare` modifier or not) is ambient:
+    /// it has no implementation in the program, the host provides it.
+    fn is_ambient(&self, declare: bool) -> bool {
+        declare || self.ambient_file || self.declare_depth > 0
+    }
+
+    /// The body of an ambient function: it throws, as the host does not
+    /// provide it.
+    fn ambient_body(&self, name: &str, span: Span) -> Block {
+        let msg = format!("`{name}` is declared but not provided by the host");
+        let expr = |kind| Expr { kind, span };
+        let error = ExprKind::New {
+            class: Ident {
+                name: "Error".into(),
+                span,
+            },
+            type_args: Vec::new(),
+            args: vec![expr(ExprKind::Str(msg))],
+        };
+        Block {
+            stmts: vec![Stmt {
+                kind: StmtKind::Throw(expr(error)),
+                span,
+            }],
+            span,
+        }
+    }
+
+    /// The parameters and return type of the implementation of ambient
+    /// overloads: `(...args: unknown[]): never`.
+    fn ambient_overload_impl(span: Span) -> (Vec<Param>, TypeExpr) {
+        let named = |n: &str| {
+            TypeExpr::Named(Ident {
+                name: n.into(),
+                span,
+            })
+        };
+        let args = Param {
+            name: Ident {
+                name: "args".into(),
+                span,
+            },
+            ty: Some(TypeExpr::Array(Box::new(named("unknown")), span)),
+            optional: false,
+            default: None,
+            rest: true,
+            pattern: None,
+            span,
+        };
+        (vec![args], named("never"))
+    }
+
+    /// Emits the ambient functions whose signatures were collected (all of
+    /// them, or all but the group named `keep`, which continues), each with
+    /// a throwing body, named in the current namespace.
+    fn flush_ambient_fns(&mut self, keep: Option<&str>, items: &mut Vec<Item>) {
+        let pending = std::mem::take(&mut self.ambient_fns);
+        let (kept, done): (Vec<_>, Vec<_>) = pending
+            .into_iter()
+            .partition(|(n, _, _)| Some(n.name.as_str()) == keep);
+        self.ambient_fns = kept;
+        let mut groups: Vec<(Ident, bool, Vec<OverloadSig>)> = Vec::new();
+        for (name, exported, sig) in done {
+            let exported = exported || self.declare_depth > 0;
+            match groups.iter_mut().find(|g| g.0.name == name.name) {
+                Some(g) => g.2.push(sig),
+                None => groups.push((name, exported, vec![sig])),
+            }
+        }
+        for (mut name, exported, mut sigs) in groups {
+            let span = sigs[0].span;
+            let body = self.ambient_body(&name.name, span);
+            if !self.ns.is_empty() {
+                name.name = format!("{}.{}", self.ns, name.name);
+                if exported {
+                    self.ns_exports.push(name.name.clone());
+                }
+            }
+            let (type_params, params, ret, overloads) = if sigs.len() == 1 {
+                let s = sigs.pop().expect("one signature");
+                (s.type_params, s.params, s.ret, Vec::new())
+            } else {
+                let (params, ret) = Self::ambient_overload_impl(span);
+                (Vec::new(), params, ret, sigs)
+            };
+            items.push(Item::Function(FnDecl {
+                name,
+                type_params,
+                params,
+                ret: Some(ret),
+                overloads,
+                body,
+                exported,
+                generator: false,
+                is_async: false,
+                rest_unrollable: false,
+                native: None,
+                proto: None,
+                span,
+            }));
         }
     }
 
@@ -271,6 +414,7 @@ impl Lowerer {
             *k += front.len();
         }
         items.splice(0..0, front);
+        self.flush_ambient_fns(None, &mut items);
         self.unimplemented_overloads();
         self.link_proto_aliases(&mut items);
         let names = std::mem::take(&mut self.export_names);
@@ -291,10 +435,40 @@ impl Lowerer {
             default_exports: std::mem::take(&mut self.default_exports),
             prelude_files: Vec::new(),
             virtual_modules: Vec::new(),
+            ambient_modules: std::mem::take(&mut self.ambient_modules),
         }
     }
 
+    /// `declare module "name" { ... }` (other than `native:*`): an ambient
+    /// module, lowered as a namespace of its own (see
+    /// `Module::ambient_modules`).
+    fn ambient_module(&mut self, m: &o::TSExternalModuleDeclaration<'_>, items: &mut Vec<Item>) {
+        let Some(name) = m.id.value.as_str() else {
+            self.not_implemented("module names with lone surrogates", m.id.span);
+            return;
+        };
+        if !self.ns.is_empty() {
+            self.not_implemented("ambient modules inside a namespace or module", m.span);
+            return;
+        }
+        let Some(body) = &m.body else { return };
+        let ns = format!("#ma{}x{}", self.file.0, self.ambient_modules.len());
+        self.ambient_modules.push((name.to_string(), ns.clone()));
+        self.namespaces.push(ns.clone());
+        let saved = std::mem::replace(&mut self.ns, ns);
+        self.declare_depth += 1;
+        for s in &body.body {
+            self.top_level(s, items);
+        }
+        self.flush_ambient_fns(None, items);
+        self.declare_depth -= 1;
+        self.ns = saved;
+    }
+
     fn top_level(&mut self, stmt: &o::Statement<'_>, items: &mut Vec<Item>) {
+        if !self.ambient_fns.is_empty() {
+            self.flush_ambient_fns(bodiless_fn_name(stmt), items);
+        }
         let start = items.len();
         self.top_level_inner(stmt, items);
         let nested = match stmt {
@@ -304,13 +478,20 @@ impl Lowerer {
             }
             _ => false,
         };
-        let exported = matches!(stmt, o::Statement::ExportDeclaration(_));
+        // Declarations in ambient modules and namespaces are exported.
+        let exported = matches!(stmt, o::Statement::ExportDeclaration(_)) || self.declare_depth > 0;
         if self.ns.is_empty() || nested {
-            if let o::Statement::ExportDeclaration(e) = stmt {
-                if let o::Declaration::TSNamespaceDeclaration(d) = &e.declaration {
-                    if !self.ns.is_empty() {
-                        self.ns_exports.push(format!("{}.{}", self.ns, d.id.name));
-                    }
+            let inner = match stmt {
+                o::Statement::ExportDeclaration(e) => match &e.declaration {
+                    o::Declaration::TSNamespaceDeclaration(d) => Some(d),
+                    _ => None,
+                },
+                o::Statement::TSNamespaceDeclaration(d) if exported => Some(d),
+                _ => None,
+            };
+            if let Some(d) = inner {
+                if !self.ns.is_empty() {
+                    self.ns_exports.push(format!("{}.{}", self.ns, d.id.name));
                 }
             }
             return;
@@ -345,13 +526,13 @@ impl Lowerer {
                     self.stmt_ns.push((k, ns.clone()));
                 }
                 // Imports and exports at the top level of an imported file.
-                Item::Import(i) if ns.starts_with("#m") && !ns.contains('.') => {
+                Item::Import(i) if is_module_ns(&ns) => {
                     i.ns = ns.clone();
                 }
                 Item::Import(i) => {
                     self.not_implemented_at("imports inside a namespace", i.span);
                 }
-                Item::Export(e) if ns.starts_with("#m") && !ns.contains('.') => {
+                Item::Export(e) if is_module_ns(&ns) => {
                     e.ns = ns.clone();
                 }
                 Item::Export(e) => {
@@ -381,31 +562,23 @@ impl Lowerer {
         if !self.namespaces.contains(&self.ns) {
             self.namespaces.push(self.ns.clone());
         }
+        // In `declare namespace`, declarations with values are ambient.
+        if d.declare {
+            self.declare_depth += 1;
+        }
         match &d.body {
             o::TSNamespaceDeclarationBody::TSModuleBlock(b) => {
                 for s in &b.body {
-                    if d.declare {
-                        // In `declare namespace`, lower
-                        // type/interface/enum/nested-namespace declarations and
-                        // ignore ambient value-less stubs.
-                        match s {
-                            o::Statement::TSInterfaceDeclaration(_)
-                            | o::Statement::TSTypeAliasDeclaration(_)
-                            | o::Statement::TSEnumDeclaration(_)
-                            | o::Statement::TSNamespaceDeclaration(_)
-                            | o::Statement::ExportNamedDeclaration(_) => {
-                                self.top_level(s, items);
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        self.top_level(s, items);
-                    }
+                    self.top_level(s, items);
                 }
             }
             o::TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
                 self.namespace(inner, items)
             }
+        }
+        self.flush_ambient_fns(None, items);
+        if d.declare {
+            self.declare_depth -= 1;
         }
         self.ns = saved;
     }
@@ -413,9 +586,15 @@ impl Lowerer {
     fn top_level_inner(&mut self, stmt: &o::Statement<'_>, items: &mut Vec<Item>) {
         match stmt {
             o::Statement::TSNamespaceDeclaration(d) => self.namespace(d, items),
-            o::Statement::TSExternalModuleDeclaration(m) if m.declare => {
+            o::Statement::TSExternalModuleDeclaration(m)
+                if m.id
+                    .value
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("native:")) =>
+            {
                 self.native_module(m, items)
             }
+            o::Statement::TSExternalModuleDeclaration(m) => self.ambient_module(m, items),
             o::Statement::VariableDeclaration(d) if self.class_binding(d).is_some() => {
                 let (name, c) = self.class_binding(d).expect("class binding");
                 if let Some(c) = self.class_named(c, false, Some(name)) {
@@ -1012,8 +1191,9 @@ impl Lowerer {
         };
         let Some(body) = &f.body else {
             // An overload signature: kept for the implementation that
-            // follows.
-            if f.r#async || f.generator {
+            // follows (or, if ambient, for `flush_ambient_fns`).
+            let ambient = self.is_ambient(f.declare);
+            if (f.r#async || f.generator) && !ambient {
                 self.not_implemented("`async` or generator overload signatures", f.span);
                 return None;
             }
@@ -1044,7 +1224,11 @@ impl Lowerer {
                 ret,
                 span: self.span(f.span),
             };
-            self.overloads.push((name.name, sig));
+            if ambient {
+                self.ambient_fns.push((name, exported, sig));
+            } else {
+                self.overloads.push((name.name, sig));
+            }
             return None;
         };
         let overloads: Vec<OverloadSig> = {
@@ -1921,6 +2105,8 @@ impl Lowerer {
         }
         let mut cb = ClassMembers::default();
         let mut ok = true;
+        let ambient = self.is_ambient(c.declare);
+        let outer_ambient = std::mem::replace(&mut self.ambient_class, ambient);
         for el in &c.body.body {
             match el {
                 o::ClassElement::PropertyDefinition(p) => {
@@ -1949,6 +2135,10 @@ impl Lowerer {
                     ok = false;
                 }
             }
+        }
+        self.ambient_class = outer_ambient;
+        if ambient {
+            self.ambient_members(&name.name, &mut cb);
         }
         for sig in cb.ctor_overloads {
             self.diags.push(
@@ -1989,6 +2179,71 @@ impl Lowerer {
             captures: Vec::new(),
             span: self.span(c.span),
         })
+    }
+
+    /// Gives the constructor and methods of an ambient class, declared by
+    /// signatures only, throwing bodies (overloaded ones an implementation
+    /// `(...args: unknown[]): never`).
+    fn ambient_members(&mut self, class: &str, cb: &mut ClassMembers) {
+        let ctor_sigs = std::mem::take(&mut cb.ctor_overloads);
+        if let (None, Some(first)) = (&cb.ctor, ctor_sigs.first()) {
+            let span = first.span;
+            let body = self.ambient_body(&format!("new {class}"), span);
+            let (params, overloads) = if ctor_sigs.len() == 1 {
+                (
+                    ctor_sigs.into_iter().next().expect("one").params,
+                    Vec::new(),
+                )
+            } else {
+                (Self::ambient_overload_impl(span).0, ctor_sigs)
+            };
+            cb.ctor = Some(CtorDecl {
+                params: params
+                    .into_iter()
+                    .map(|param| CtorParam {
+                        param,
+                        property: None,
+                    })
+                    .collect(),
+                overloads,
+                body,
+                access: Access::Public,
+                span,
+            });
+        }
+        let mut groups: Vec<(String, bool, Vec<OverloadSig>)> = Vec::new();
+        for (name, is_static, sig) in std::mem::take(&mut cb.method_overloads) {
+            match groups.iter_mut().find(|g| g.0 == name && g.1 == is_static) {
+                Some(g) => g.2.push(sig),
+                None => groups.push((name, is_static, vec![sig])),
+            }
+        }
+        for (name, is_static, mut sigs) in groups {
+            let span = sigs[0].span;
+            let shown = name.replace('#', " ");
+            let body = self.ambient_body(&format!("{class}.{shown}"), span);
+            let (type_params, params, ret, overloads) = if sigs.len() == 1 {
+                let s = sigs.pop().expect("one signature");
+                (s.type_params, s.params, s.ret, Vec::new())
+            } else {
+                let (params, ret) = Self::ambient_overload_impl(span);
+                (Vec::new(), params, ret, sigs)
+            };
+            cb.methods.push(MethodDecl {
+                name: Ident { name, span },
+                type_params,
+                params,
+                ret: Some(ret),
+                overloads,
+                body: Some(body),
+                is_static,
+                access: Access::Public,
+                generator: false,
+                is_async: false,
+                span,
+                decorators: Vec::new(),
+            });
+        }
     }
 
     /// Lowers a property definition of a class body into `cb`.
@@ -2071,7 +2326,7 @@ impl Lowerer {
             self.not_implemented("declared fields with an initializer", p.span);
             return false;
         }
-        let definite = p.definite || p.declare;
+        let definite = p.definite || p.declare || self.ambient_class;
         let Some(name) = self.property_key(&p.key) else {
             return false;
         };
@@ -2188,8 +2443,21 @@ impl Lowerer {
                 };
                 let is_abstract = m.r#type == o::MethodDefinitionType::TSAbstractMethodDefinition;
                 if f.body.is_none() && !is_abstract {
-                    // Method overload signature.
-                    if kind != o::MethodDefinitionKind::Method || f.r#async || f.generator {
+                    // Method overload signature (or, in an ambient class,
+                    // any member signature: see `ambient_members`).
+                    let ambient = self.ambient_class;
+                    let ret = match ret {
+                        None if ambient && kind == o::MethodDefinitionKind::Set => {
+                            Some(TypeExpr::Named(Ident {
+                                name: "void".into(),
+                                span: self.span(m.span),
+                            }))
+                        }
+                        ret => ret,
+                    };
+                    if !ambient
+                        && (kind != o::MethodDefinitionKind::Method || f.r#async || f.generator)
+                    {
                         self.not_implemented(
                             "accessor, `async` or generator overload signatures",
                             m.span,
