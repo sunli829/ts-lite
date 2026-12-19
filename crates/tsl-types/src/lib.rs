@@ -1141,24 +1141,10 @@ impl<'a> Checker<'a> {
                 ast::Item::Function(f) => {
                     let params = self.param_list_types(&f.params);
                     let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
+                    let sigs =
+                        self.pending_sigs(&f.params, f.ret.as_ref(), &f.overloads, Vec::new());
                     let id = FuncId(self.funcs.len() as u32);
-                    if let Some(pred) = self.resolve_predicate(&f.params, f.ret.as_ref()) {
-                        self.predicates.insert(id, pred);
-                    }
-                    if !f.overloads.is_empty() {
-                        if f.overloads.iter().any(|o| !o.type_params.is_empty()) {
-                            self.generic_overloads.insert(
-                                id,
-                                overload::GenericOverloads {
-                                    outer: Vec::new(),
-                                    sigs: f.overloads.clone(),
-                                },
-                            );
-                        } else {
-                            let sigs = self.resolve_overloads(&f.overloads);
-                            self.overloads.insert(id, sigs);
-                        }
-                    }
+                    self.register_sigs(id, sigs);
                     self.funcs.push(FuncInfo {
                         name: f.name.name.clone(),
                         source: FuncSource::Function(index),

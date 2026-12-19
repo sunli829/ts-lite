@@ -49,7 +49,61 @@ pub(crate) enum OverloadTarget<'a> {
     New { class: hir::ClassId, ty: Ty },
 }
 
+/// A function's predicate and overloads, resolved before its `FuncId` is
+/// taken (resolving them may instantiate generics, which add functions).
+pub(crate) struct PendingSigs {
+    predicate: Option<crate::ResolvedPredicate>,
+    overloads: Option<PendingOverloads>,
+}
+
+enum PendingOverloads {
+    Generic(GenericOverloads),
+    Plain(Vec<Overload>),
+}
+
 impl Checker<'_> {
+    /// Resolves the predicate (`params`, `ret`) and the overloads of a
+    /// function; `outer` are the type arguments of its class.
+    pub(crate) fn pending_sigs(
+        &mut self,
+        params: &[ast::Param],
+        ret: Option<&ast::TypeExpr>,
+        overloads: &[ast::OverloadSig],
+        outer: Vec<(String, Ty)>,
+    ) -> PendingSigs {
+        let predicate = self.resolve_predicate(params, ret);
+        let overloads = if overloads.is_empty() {
+            None
+        } else if overloads.iter().any(|o| !o.type_params.is_empty()) {
+            Some(PendingOverloads::Generic(GenericOverloads {
+                outer,
+                sigs: overloads.to_vec(),
+            }))
+        } else {
+            Some(PendingOverloads::Plain(self.resolve_overloads(overloads)))
+        };
+        PendingSigs {
+            predicate,
+            overloads,
+        }
+    }
+
+    /// Records `sigs` for the function `id`.
+    pub(crate) fn register_sigs(&mut self, id: FuncId, sigs: PendingSigs) {
+        if let Some(pred) = sigs.predicate {
+            self.predicates.insert(id, pred);
+        }
+        match sigs.overloads {
+            Some(PendingOverloads::Generic(g)) => {
+                self.generic_overloads.insert(id, g);
+            }
+            Some(PendingOverloads::Plain(o)) => {
+                self.overloads.insert(id, o);
+            }
+            None => {}
+        }
+    }
+
     /// Resolves non-generic overload signatures in the current `type_env`.
     pub(crate) fn resolve_overloads(&mut self, sigs: &[ast::OverloadSig]) -> Vec<Overload> {
         sigs.iter()

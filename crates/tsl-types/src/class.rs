@@ -243,24 +243,14 @@ impl Checker<'_> {
             } else {
                 m.ret.as_ref().map(|t| self.resolve_type(t))
             };
+            let sigs = self.pending_sigs(
+                &m.params,
+                m.ret.as_ref(),
+                &m.overloads,
+                self.classes[idx].type_args.clone(),
+            );
             let func = FuncId(self.funcs.len() as u32);
-            if let Some(pred) = self.resolve_predicate(&m.params, m.ret.as_ref()) {
-                self.predicates.insert(func, pred);
-            }
-            if !m.overloads.is_empty() {
-                if m.overloads.iter().any(|o| !o.type_params.is_empty()) {
-                    self.generic_overloads.insert(
-                        func,
-                        crate::overload::GenericOverloads {
-                            outer: self.classes[idx].type_args.clone(),
-                            sigs: m.overloads.clone(),
-                        },
-                    );
-                } else {
-                    let sigs = self.resolve_overloads(&m.overloads);
-                    self.overloads.insert(func, sigs);
-                }
-            }
+            self.register_sigs(func, sigs);
             self.funcs.push(FuncInfo {
                 name: format!("{}.{}", self.classes[idx].name, m.name.name),
                 source: FuncSource::Method {
@@ -767,24 +757,14 @@ impl Checker<'_> {
                     m.name.span,
                 );
             }
+            let sigs = self.pending_sigs(
+                &m.params,
+                m.ret.as_ref(),
+                &m.overloads,
+                self.classes[idx].type_args.clone(),
+            );
             let func = FuncId(self.funcs.len() as u32);
-            if let Some(pred) = self.resolve_predicate(&m.params, m.ret.as_ref()) {
-                self.predicates.insert(func, pred);
-            }
-            if !m.overloads.is_empty() {
-                if m.overloads.iter().any(|o| !o.type_params.is_empty()) {
-                    self.generic_overloads.insert(
-                        func,
-                        crate::overload::GenericOverloads {
-                            outer: self.classes[idx].type_args.clone(),
-                            sigs: m.overloads.clone(),
-                        },
-                    );
-                } else {
-                    let sigs = self.resolve_overloads(&m.overloads);
-                    self.overloads.insert(func, sigs);
-                }
-            }
+            self.register_sigs(func, sigs);
             self.funcs.push(FuncInfo {
                 name: format!("{}.{}", self.classes[idx].name, m.name.name),
                 source: if is_abstract {
@@ -907,12 +887,14 @@ impl Checker<'_> {
         decl: &ast::ClassDecl,
         ctor_params: Vec<Ty>,
     ) -> FuncId {
+        let ovs = match &decl.ctor {
+            Some(c) if !c.overloads.is_empty() => Some(self.resolve_overloads(&c.overloads)),
+            _ => None,
+        };
+        // (Taken after resolving the overloads, which may add functions.)
         let ctor = FuncId(self.funcs.len() as u32);
-        if let Some(c) = &decl.ctor {
-            if !c.overloads.is_empty() {
-                let ovs = self.resolve_overloads(&c.overloads);
-                self.overloads.insert(ctor, ovs);
-            }
+        if let Some(ovs) = ovs {
+            self.overloads.insert(ctor, ovs);
         }
         self.funcs.push(FuncInfo {
             name: format!("{}.constructor", self.classes[idx].name),
