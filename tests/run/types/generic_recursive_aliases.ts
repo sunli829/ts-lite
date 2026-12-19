@@ -30,3 +30,20 @@ function sum(t: Tree<number>): number {
 console.log(sum([1, [2, [3, 4]], 5]));
 const words: Tree<string> = ["a", ["b"]];
 console.log(JSON.stringify(words));
+
+// An alias that is an array of a union with itself.
+type RecursiveArray<T> = readonly (T | RecursiveArray<T>)[];
+type Styles<T> = T | RecursiveArray<T | false | null | undefined> | false | null | undefined;
+function count(s: Styles<Style>): number {
+  if (!s) return 0;
+  if (Array.isArray(s)) {
+    let n = 0;
+    for (const x of s) n += count(x);
+    return n;
+  }
+  return 1;
+}
+const styles: Styles<Style> = [{ color: "red" }, [null, { color: "b" }, [false]]];
+console.log(count(styles), count(null), count({ size: 1 }));
+const nested: RecursiveArray<number> = [1, [2, [3]]];
+console.log(JSON.stringify(nested));

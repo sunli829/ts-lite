@@ -219,11 +219,21 @@ impl Ty {
     }
 
     /// Gives a reserved recursive alias the structure of `body`, a union
-    /// whose members refer to it; returns `false` (leaving it empty) for
-    /// any other body. Later unions of the same members are this type.
+    /// (or an array of one) whose members refer to it; returns `false` (leaving
+    /// it empty) for any other body. Later unions of the same members are this
+    /// type.
     pub fn define_recursive(self, body: Ty) -> bool {
         let kind = body.kind();
-        if body == self || !matches!(kind, TyKind::Union(_)) {
+        let shape = match &kind {
+            // (`type A = string | A` refers to itself directly.)
+            TyKind::Union(members) => !members.contains(&self),
+            // `type A<T> = readonly (T | A<T>)[]`: an array of a union.
+            TyKind::Array(e) | TyKind::ReadonlyArray(e) => {
+                matches!(e.kind(), TyKind::Union(_))
+            }
+            _ => false,
+        };
+        if body == self || !shape {
             return false;
         }
         let mut w = interner().write().expect("type interner");
@@ -402,7 +412,9 @@ impl Ty {
         let mut flat: Vec<Ty> = Vec::new();
         for m in members {
             match m.kind() {
-                TyKind::Union(inner) => flat.extend(inner),
+                // (An empty union is a recursive alias not defined yet,
+                // which stays a member.)
+                TyKind::Union(inner) if !inner.is_empty() => flat.extend(inner),
                 _ => flat.push(m),
             }
         }

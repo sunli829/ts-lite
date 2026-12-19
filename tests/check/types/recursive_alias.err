@@ -28,12 +28,6 @@ error[TSL2002]: type alias `Self` refers to itself
 8 | type Self = Self;
   |      ^^^^
 
-error[TSL2002]: type alias `Arr` refers to itself
- --> recursive_alias.ts:9:6
-  |
-9 | type Arr = Arr[];
-  |      ^^^
-
 error[TSL2002]: type alias `A` refers to itself
   --> recursive_alias.ts:10:6
    |

@@ -1188,7 +1188,7 @@ impl Checker<'_> {
             return Some(t);
         }
         let key = (item, args.clone());
-        if self.resolving_generic_aliases.contains(&key) && matches!(ty, ast::TypeExpr::Union(..)) {
+        if self.resolving_generic_aliases.contains(&key) && recursive_shape(ty) {
             // A union that refers to itself with the same arguments
             // (`type S<T> = T | S<T>[]`): a recursive type, defined once
             // the body is resolved.
@@ -1458,4 +1458,16 @@ fn void_as_undefined(mut args: Vec<Ty>) -> Vec<Ty> {
         }
     }
     args
+}
+
+/// Whether a generic alias body may refer to itself: a union, or an array
+/// of a union (`type A<T> = readonly (T | A<T>)[]`).
+fn recursive_shape(ty: &ast::TypeExpr) -> bool {
+    match ty {
+        ast::TypeExpr::Union(..) => true,
+        ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => {
+            matches!(**e, ast::TypeExpr::Union(..))
+        }
+        _ => false,
+    }
 }

@@ -1,4 +1,4 @@
-// Union aliases may refer to themselves; other aliases may not.
+// Union and array aliases may refer to themselves; other aliases may not.
 type Json = string | number | boolean | null | Json[] | { [k: string]: Json };
 const ok: Json = { a: [1, "x", { b: null }] };
 const bad: Json = undefined;
