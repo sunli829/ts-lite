@@ -550,7 +550,10 @@ impl Checker<'_> {
                             .position(|i| i.ty == ty && ty != Ty::Error)
                         {
                             Some(i) => i,
-                            None => continue,
+                            None => {
+                                add_call_base(&mut members, ty);
+                                continue;
+                            }
                         }
                     };
                     if self.ifaces[b].state == ResolveState::InProgress {
@@ -599,7 +602,7 @@ impl Checker<'_> {
                         }
                     };
                     let ty = self.resolve_type(&texpr);
-                    if ty == Ty::Error {
+                    if ty == Ty::Error || add_call_base(&mut members, ty) {
                         continue;
                     }
                     let Some(bm) = self.members_of(ty) else {
@@ -2365,4 +2368,19 @@ impl Checker<'_> {
         self.opt_method_thunks.insert(key, id);
         id
     }
+}
+
+/// A base that is a function type (an interface with only a call
+/// signature, `interface Accessor<T> { (): T }`): the interface's function,
+/// the hidden member `#call` (unless it declares one). Whether it was one.
+fn add_call_base(members: &mut Members, ty: Ty) -> bool {
+    if ty.signature().is_none() || ty.is_structural() {
+        return false;
+    }
+    if !members.fields.iter().any(|f| f.0 == ast::CALL_MEMBER) {
+        members
+            .fields
+            .push((ast::CALL_MEMBER.to_string(), ty, true));
+    }
+    true
 }
