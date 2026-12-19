@@ -318,18 +318,20 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 
 **ts-lite 缺少、需要补上的 TS 特性**（与设计不冲突，按官方 TS 行为实现）：
 
-| 特性 | nsh 中的用处 | 程度 | 状态（js-compat 第 3 步） |
-|------|-------------|------|------|
-| 接口的调用签名（`interface Accessor<T> { (): T }`，可调用且带方法的对象） | `Accessor`、`Signal`、`Context`、`Resource`——响应式核心 | 阻塞 | 只有调用签名的接口已支持；带成员的待第 4 步函数对象 |
-| 递归类型别名 | `JSX.Element`（含 `() => Element` 与数组）、`StyleProp<T>` | 阻塞 | 已支持 |
-| JSX / TSX | 全部 TSX；`IntrinsicElements` 为空，元素都是组件函数，JSX 即"函数调用 + props 对象字面量" | 阻塞 | 待做（8.2.1 源变换钩子） |
-| `keyof` 为字面量联合、以泛型 `K` 做索引访问 | `token<K extends keyof Tokens>(name: K): Tokens[K]` | 高 | 已支持 |
-| 以 `K[number]` 为键的泛型 `Pick` / `Omit`；`as const` 元组满足 `readonly (keyof T)[]` 约束 | `split(props, keys)` | 高 | 已支持 |
-| 有返回值的箭头函数作为可选回调 `(() => void) \| undefined` 的上下文定型 | JSX 事件处理器（`onPress={() => xs.push(1)}`） | 高 | 已支持 |
-| 对象属性上的 `as const`（现被拓宽为 `string`） | `{ variant: "primary" as const }` | 中 | 已支持 |
-| 映射类型的键重映射与模板字面量类型（`as \`on${Capitalize<K>}\``） | `NativeEventHandlers<E>` | 中 | 已支持 |
+| 特性 | nsh 中的用处 | 程度 |
+|------|-------------|------|
+| 接口的调用签名（`interface Accessor<T> { (): T }`，可调用且带方法的对象） | `Accessor`、`Signal`、`Context`、`Resource`——响应式核心 | 阻塞 |
+| 递归类型别名 | `JSX.Element`（含 `() => Element` 与数组）、`StyleProp<T>` | 阻塞 |
+| JSX / TSX | 全部 TSX；`IntrinsicElements` 为空，元素都是组件函数，JSX 即"函数调用 + props 对象字面量" | 阻塞 |
+| `keyof` 为字面量联合、以泛型 `K` 做索引访问 | `token<K extends keyof Tokens>(name: K): Tokens[K]` | 高 |
+| 以 `K[number]` 为键的泛型 `Pick` / `Omit`；`as const` 元组满足 `readonly (keyof T)[]` 约束 | `split(props, keys)` | 高 |
+| 有返回值的箭头函数作为可选回调 `(() => void) \| undefined` 的上下文定型 | JSX 事件处理器（`onPress={() => xs.push(1)}`） | 高 |
+| 对象属性上的 `as const`（现被拓宽为 `string`） | `{ variant: "primary" as const }` | 中 |
+| 映射类型的键重映射与模板字面量类型（`as \`on${Capitalize<K>}\``） | `NativeEventHandlers<E>` | 中 |
 
 已可用：重载、泛型默认值、`satisfies`、顶层 `as const`、`keyof typeof`、可辨识联合、多继承接口、行内对象字面量的 props（含 `...rest` 展开）、字符串字面量联合。
+
+**定位**（2026-12-19，design.md 11.16）：目标是 nsh 使用的 strict TS（nsh 生成的 tsconfig 本就是 `"strict": true`），不追求 JS / test262 兼容。
 
 **原则**：nsh **使用方**写的 TS / TSX 尽量不改（以 nsh 的 `examples/` 与 `website/demos` 为代表）；nsh **内部**（声明生成器、JSX 编译器、运行时与绑定、`crates/` 下的测试）可以改。
 
@@ -343,6 +345,9 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 | 返回值的函数赋给 `() => void`；必填属性的对象变量传给可选属性的接口 | 使用方 | **ts-lite 对齐 TS**：编译器生成适配（丢弃返回值、必填字段转可选），同现有少参数回调的适配闭包 |
 | 向下转型 `as`（`as DocNode`、`as Extract<…>`、`e.target as HTMLElement`） | 使用方约 110 处（`examples` 76、`website` 37） | **ts-lite 恢复检查型 `as`**：向下转型生成一次运行时类型测试，失败抛 `TypeError`（同 `design.md` 11.14 之前的 `CheckedCast`）；向上转型仍零成本。调整 11.14 中"`as` 只允许零成本转换"的规则 |
 | `any`（富文本编辑器扩展的 `options: any`、`globals` 中的流 API） | nsh 声明 | 改 nsh 的声明为具体类型或 `unknown` |
+| `any` 在使用方（`children: any`；读 `JSON.parse` 结果的字段，`examples/gallery/demos/chat/local.ts`） | 使用方 2 处 | **ts-lite 支持 `any` 的最小形式 + 只读动态访问**（2026-12-19，见 design.md 11.16）：可收窄、传递、检查型转换为具体类型；读成员、调用、运算经运行时查找，只在出现 `any` 处付费；不支持写入 |
+| `Object.defineProperty` 动态加 getter（`examples/nsh-gallery-ui/theme.ts` 2 处） | 仓库内部的共享 UI 层 | **改 nsh**：写成静态的 getter 对象字面量（导出的名字与类型不变，使用方不受影响）；ts-lite 不支持运行时增加属性 |
+| 宿主 API 返回 `unknown`、使用方再 `as` 成自己的类型（编辑器的 `resolve`、`nodeRect`、`pageCoordsAtPos`、`getAttributes`、`findParentNode`） | nsh 声明 | **改 nsh 的声明为精确类型**：如实反映运行时的值时使用方的 `as` 仍成立，并多数变为零成本；验收为 `tsc --strict` 检查 examples 与 website/demos 不新增错误 |
 
 尚未覆盖：运行时语义差异（数组越界抛 `RangeError`、对象字面量属性顺序等）类型检查发现不了，在 nsh 的测试套件中暴露。
 
