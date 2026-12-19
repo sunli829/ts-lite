@@ -1778,7 +1778,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | 阶段 | 内容 | 状态 |
 |------|------|------|
 | 1 | 定位与文档；基线（75c1c10 的测试全过） | 进行中 |
-| 2 | 声明模块（`.d.ts` 作为只含类型的模块加载，按 tsconfig `paths` 解析 `nsh` / `nsh/*`）与 nsh 语料检查脚本；按“类型如实”重做 nsh 需要的类型层能力（检查型 `as`、`any` 的两层、调用签名接口与带属性的函数、递归别名、`keyof` 字面量联合与 `T[K]`、`as const` / `K[number]` 的 `Pick` / `Omit`、返回值丢弃给 `void`、推断照 tsc、结构兼容、元组与数组、对象字面量 getter 与属性顺序、多态 `this`、交叉类型）。75c1c10 之后的对应提交多数依赖 js-compat 第 1 步而不能直接合入，以 `js-compat-backup` 为参考重写；每项配 check / run 用例并跑基准 | — |
+| 2 | 声明模块（`.d.ts` 作为只含类型的模块加载，按 tsconfig `paths` 解析 `nsh` / `nsh/*`）与 nsh 语料检查脚本；按“类型如实”重做 nsh 需要的类型层能力（检查型 `as`、`any` 的两层、调用签名接口与带属性的函数、递归别名、`keyof` 字面量联合与 `T[K]`、`as const` / `K[number]` 的 `Pick` / `Omit`、返回值丢弃给 `void`、推断照 tsc、结构兼容、元组与数组、对象字面量 getter 与属性顺序、多态 `this`、交叉类型）。75c1c10 之后的对应提交多数依赖 js-compat 第 1 步而不能直接合入，以 `js-compat-backup` 为参考重写；每项配 check / run 用例并跑基准 | 进行中（`nsh-support` 分支）：tsconfig 项目加载（`paths`、`extends`、`files`、`/// <reference>`，`tsl check/run --tsconfig`）；环境声明降级（`declare function/class/const`、`.d.ts`、`declare namespace`，未由宿主提供时调用即抛错）；环境模块（`declare module "x"` 精确名优先于文件、通配 `"*.png"` 在文件之后）；`import("m").T` / `typeof import("m").x`；`this` 类型按所在类 / 接口处理（非多态）；可选方法的可选 / 剩余参数；交叉类型与单调用签名接口（移植自 js-compat-backup）；带属性的函数（隐藏成员 `#call`）；声明文件里与其他成员混合的索引签名被忽略。nsh 的全部声明文件已能降级；语料脚本 `scripts/nsh-corpus.py` 基线（2026-12-19）：531 个文件中 323 个卡在 JSX 解析，导入 nsh 的 193 个文件共享约 300 处声明文件里的检查错误 |
 | 3 | JSX：通用的源变换钩子（platforms.md 8.2.1），nsh 的 JSX 编译器输出带类型的 TS；TSX 纳入语料检查 | — |
 | 4 | 少量运行时能力：`Intl` 的 locale、`toLocale*`、URI 编解码（按需加载的前导库） | — |
 | 5 | nsh 侧改造（声明生成器、theme.ts、宿主元素属性定型、响应式 API）与宿主绑定移植；对照 QuickJS 的基准 | — |
