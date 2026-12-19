@@ -851,6 +851,10 @@ pub enum ExprKind {
     },
     /// `expr as const`
     ConstAssert(Box<Expr>),
+    /// A JSX element or fragment: the call of the component with its props
+    /// (or the array of a fragment's children), whose value is converted to
+    /// the JSX element type given (`JSX.Element`).
+    Jsx(Box<Expr>, TypeExpr),
     /// `await promise`
     Await(Box<Expr>),
     /// `123n`: the value in decimal.

@@ -1,12 +1,12 @@
 //! Language snapshot tests.
 //!
-//! * `tests/run/**/*.ts`: the program is run with a `print(s: string)` host
-//!   function; its output (plus an `uncaught ...` line for a runtime error)
-//!   must equal `*.out`. Every program runs in six modes (interpreter, native
-//!   code, and mixed frames, with incremental GC and `gc_stress`); all must
-//!   print the same.
-//! * `tests/check/**/*.ts`: the program must fail to compile; the rendered
-//!   diagnostics must equal `*.err`.
+//! * `tests/run/**/*.ts` (and `.tsx`): the program is run with a `print(s:
+//!   string)` host function; its output (plus an `uncaught ...` line for a
+//!   runtime error) must equal `*.out`. Every program runs in six modes
+//!   (interpreter, native code, and mixed frames, with incremental GC and
+//!   `gc_stress`); all must print the same.
+//! * `tests/check/**/*.ts` (and `.tsx`): the program must fail to compile; the
+//!   rendered diagnostics must equal `*.err`.
 //! * Any subdirectory named `modules/` holds helper modules imported by cases
 //!   in its parent directory and is not executed as standalone test cases.
 //!
@@ -42,7 +42,7 @@ fn collect_cases(dir: &Path, out: &mut Vec<PathBuf>) {
                 continue;
             }
             collect_cases(&path, out);
-        } else if path.extension().is_some_and(|e| e == "ts") {
+        } else if path.extension().is_some_and(|e| e == "ts" || e == "tsx") {
             out.push(path);
         }
     }

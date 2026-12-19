@@ -15,12 +15,20 @@ use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, Span};
 /// Parses a module imported by another one: its declarations are placed in
 /// the namespace `ns` (e.g. `#m1`).
 pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics) {
-    parse_file(file, "", text, ns)
+    parse_file(file, "", text, ns, None)
 }
 
 /// Parses the file at `path` like [`parse_in`]; a declaration file
-/// (`.d.ts`) has only ambient declarations.
-pub fn parse_file(file: FileId, path: &str, text: &str, ns: &str) -> (ast::Module, Diagnostics) {
+/// (`.d.ts`) has only ambient declarations, and a `.tsx` file has JSX,
+/// whose element type comes from `jsx_import_source` (tsconfig
+/// `jsxImportSource`) if given.
+pub fn parse_file(
+    file: FileId,
+    path: &str,
+    text: &str,
+    ns: &str,
+    jsx_import_source: Option<&str>,
+) -> (ast::Module, Diagnostics) {
     let allocator = Allocator::default();
     // Regular expression literals are validated (C6b).
     let options = oxc_parser::ParseOptions {
@@ -31,6 +39,8 @@ pub fn parse_file(file: FileId, path: &str, text: &str, ns: &str) -> (ast::Modul
     let text = src.as_str();
     let source_type = if path.ends_with(".d.ts") {
         SourceType::d_ts()
+    } else if path.ends_with(".tsx") {
+        SourceType::tsx()
     } else {
         SourceType::ts()
     };
@@ -43,6 +53,7 @@ pub fn parse_file(file: FileId, path: &str, text: &str, ns: &str) -> (ast::Modul
     }
     let mut lowerer = lower::Lowerer::new(file);
     lowerer.ambient_file = path.ends_with(".d.ts");
+    lowerer.jsx_import_source = jsx_import_source.map(str::to_string);
     lowerer.mapped_keyof = mapped_keyof;
     lowerer.enter_module_ns(ns);
     let module = lowerer.module(&ret.program);

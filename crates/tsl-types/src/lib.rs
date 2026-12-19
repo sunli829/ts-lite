@@ -1446,6 +1446,7 @@ impl<'a> Checker<'a> {
                 | E::Spread(x)
                 | E::Await(x)
                 | E::ConstAssert(x)
+                | E::Jsx(x, _)
                 | E::Instantiation { expr: x, .. }
                 | E::InstanceOf { expr: x, .. }
                 | E::Member { object: x, .. } => scan_expr(x, names),

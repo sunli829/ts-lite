@@ -1405,7 +1405,8 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
             | E::Chain(x)
             | E::As { expr: x, .. }
             | E::Satisfies { expr: x, .. }
-            | E::ConstAssert(x) => expr(x, l, f),
+            | E::ConstAssert(x)
+            | E::Jsx(x, _) => expr(x, l, f),
             E::Binary { lhs, rhs, .. } | E::Logical { lhs, rhs, .. } => {
                 expr(lhs, l, f);
                 expr(rhs, l, f);

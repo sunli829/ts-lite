@@ -43,6 +43,7 @@ fn paths_map_bare_modules() {
             ("core/*".into(), vec![format!("{dir}/lib/*")]),
         ],
         global_files: vec![],
+        ..Default::default()
     };
     let main = r#"
 import { one } from "core";
@@ -69,12 +70,14 @@ fn global_files_and_references() {
     let project = Project {
         paths: vec![],
         global_files: vec![format!("{dir}/types/a.ts")],
+        ..Default::default()
     };
     let main = "const n: number = fromA() + fromB();";
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
     let missing = Project {
         paths: vec![],
         global_files: vec![format!("{dir}/types/missing.ts")],
+        ..Default::default()
     };
     assert_eq!(check(&dir, "const n = 1;", &missing).len(), 1);
 }
@@ -120,6 +123,7 @@ declare const loose: Loose;
     let project = Project {
         paths: vec![("m".into(), vec![format!("{dir}/types/m.d.ts")])],
         global_files: vec![format!("{dir}/types/g.d.ts")],
+        ..Default::default()
     };
     let main = r#"
 import logo from "./logo.png";
@@ -171,6 +175,7 @@ fn import_types() {
     let project = Project {
         paths: vec![],
         global_files: vec![format!("{dir}/types/g.d.ts")],
+        ..Default::default()
     };
     let main = r#"
 import { f, b } from "lib2";
@@ -201,6 +206,7 @@ declare const h: typeof import("outer").createHash;
     let project = Project {
         paths: vec![],
         global_files: vec![format!("{dir}/types/g.d.ts")],
+        ..Default::default()
     };
     let main = r#"
 import { createHash, type Opts } from "outer";

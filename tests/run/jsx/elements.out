@@ -1,0 +1,4 @@
+console.log: 1 2 5 7
+console.log: HELLO    WORLD AGAIN & AGAIN
+console.log: [t: a|1|true]
+console.log: [ 1, 'x', null ]

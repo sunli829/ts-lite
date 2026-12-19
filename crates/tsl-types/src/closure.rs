@@ -379,6 +379,7 @@ impl Walker {
             | E::As { expr: x, .. }
             | E::Satisfies { expr: x, .. }
             | E::ConstAssert(x)
+            | E::Jsx(x, _)
             | E::Instantiation { expr: x, .. }
             | E::Spread(x) => self.expr(x),
             E::Comma(items) => items.iter().for_each(|x| self.expr(x)),

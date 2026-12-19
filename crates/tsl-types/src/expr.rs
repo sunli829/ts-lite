@@ -895,6 +895,23 @@ impl Checker<'_> {
             ast::ExprKind::ConstAssert(inner) => {
                 self.check_const_assert(ctx, inner, expected, span)
             }
+            // A JSX element: the component's result (or a fragment's
+            // children) as the JSX element type.
+            ast::ExprKind::Jsx(inner, elem) => {
+                let elem = self.resolve_type(elem);
+                if elem == Ty::Error {
+                    return self.check_expr(ctx, inner, None);
+                }
+                // (A fragment's array: as the element type's array member.)
+                let expected = match inner.kind {
+                    ast::ExprKind::Array(_) => {
+                        elem.members().into_iter().find(|m| m.elem().is_some())
+                    }
+                    _ => Some(elem),
+                };
+                let x = self.check_expr(ctx, inner, expected);
+                self.coerce(x, elem)
+            }
             ast::ExprKind::Binary { op, lhs, rhs } => {
                 self.binary(ctx, *op, lhs, rhs, expected, span)
             }

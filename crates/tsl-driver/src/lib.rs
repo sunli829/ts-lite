@@ -35,6 +35,10 @@ pub struct Project {
     /// Declaration files whose declarations are global (a `tsconfig.json`'s
     /// `files`), and those they name in `/// <reference path="..." />`.
     pub global_files: Vec<String>,
+    /// `compilerOptions.jsxImportSource`: the module whose `jsx-runtime`
+    /// gives the type of JSX elements (`JSX.Element`); without it, the
+    /// global `JSX` namespace's.
+    pub jsx_import_source: Option<String>,
 }
 
 /// Core prelude modules compiled with every program, in dependency order.
@@ -187,7 +191,10 @@ fn parse_with_prelude(
     project: &Project,
 ) -> (tsl_syntax::ast::Module, Diagnostics) {
     let mut diags = Diagnostics::new();
-    let (mut module, user_diags) = tsl_syntax::parse(file, &sources.file(file).text);
+    let root = sources.file(file).name.clone();
+    let jsx = project.jsx_import_source.as_deref();
+    let (mut module, user_diags) =
+        tsl_syntax::parse_file(file, &root, &sources.file(file).text, "", jsx);
     diags.extend(user_diags);
     // Imported TS files, dependencies first.
     let mut loader = Loader {
@@ -198,10 +205,10 @@ fn parse_with_prelude(
         virtual_modules: Vec::new(),
         paths: project.paths.clone(),
         ambient: module.ambient_modules.clone(),
+        jsx_import_source: project.jsx_import_source.clone(),
     };
     // The global files first: their ambient modules may be imported.
     let mut globals = loader.load_globals(sources, &project.global_files, &mut diags);
-    let root = sources.file(file).name.clone();
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
     for m in &mut globals {
         let path = sources.file(m.file).name.clone();
@@ -283,6 +290,8 @@ struct Loader {
     /// The ambient modules declared by the program (see
     /// `Module::ambient_modules`).
     ambient: Vec<(String, String)>,
+    /// See [`Project::jsx_import_source`].
+    jsx_import_source: Option<String>,
 }
 
 impl Loader {
@@ -356,7 +365,13 @@ impl Loader {
             self.loaded.push((target.clone(), ns.clone()));
             *module_ns = Some(ns.clone());
             let text = sources.file(file).text.clone();
-            let (mut m, more) = tsl_syntax::parse_file(file, &target, &text, &ns);
+            let (mut m, more) = tsl_syntax::parse_file(
+                file,
+                &target,
+                &text,
+                &ns,
+                self.jsx_import_source.as_deref(),
+            );
             self.ambient.extend(m.ambient_modules.iter().cloned());
             diags.extend(more);
             self.resolve_imports(sources, &mut m, &target, diags);
@@ -423,7 +438,8 @@ impl Loader {
             let id = sources.add(path.clone(), text);
             self.files.push(id);
             let text = sources.file(id).text.clone();
-            let (m, more) = tsl_syntax::parse_file(id, &path, &text, "");
+            let (m, more) =
+                tsl_syntax::parse_file(id, &path, &text, "", self.jsx_import_source.as_deref());
             diags.extend(more);
             self.ambient.extend(m.ambient_modules.iter().cloned());
             out.push(m);
