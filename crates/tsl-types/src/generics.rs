@@ -345,16 +345,21 @@ impl Checker<'_> {
         }
         // Lambdas and generic functions passed as values are checked after
         // the other arguments, with the parameter types inferred so far.
-        let deferred = |this: &mut Self, ctx: &mut FnCtx, a: &ast::Expr| match &a.kind {
+        // So are object literals for parameters whose types use them, to be
+        // checked against those types once the type parameters are known.
+        let deferred = |this: &mut Self, ctx: &mut FnCtx, a: &ast::Expr, i: usize| match &a.kind {
             ast::ExprKind::Lambda(_) => true,
             ast::ExprKind::Ident(id) => matches!(
                 this.resolve_name(ctx, &id.name),
                 Some(Binding::Func(f)) if !this.funcs[f.0 as usize].type_params.is_empty()
             ),
+            ast::ExprKind::Object(_) => this
+                .arg_type_expr(sig.params, i + offset)
+                .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::new())),
             _ => false,
         };
         for (i, a) in args.iter().enumerate() {
-            if i >= rest_tuple_from || deferred(self, ctx, a) {
+            if i >= rest_tuple_from || deferred(self, ctx, a, i) {
                 continue;
             }
             if let ast::ExprKind::Spread(inner) = &a.kind {
@@ -465,7 +470,29 @@ impl Checker<'_> {
             self.unify_te(ret, expected, &vars, &mut contextual);
         }
         for (i, a) in args.iter().enumerate() {
-            if i >= rest_tuple_from || !deferred(self, ctx, a) {
+            if i >= rest_tuple_from || !deferred(self, ctx, a, i) {
+                continue;
+            }
+            if let (ast::ExprKind::Object(_), Some(te)) =
+                (&a.kind, self.arg_type_expr(sig.params, i + offset))
+            {
+                // Against the parameter type once its type parameters are
+                // known (contextually typed, as in TypeScript), inferring
+                // those it gives first.
+                if mentions_unbound(te, &vars, &bindings) {
+                    let (e, _) = self.speculate(|c| c.check_expr(ctx, a, None));
+                    self.unify_te(te, e.ty, &vars, &mut bindings);
+                }
+                let e = if mentions_unbound(te, &vars, &bindings) {
+                    self.check_expr(ctx, a, None)
+                } else {
+                    let mut env = sig.outer.clone();
+                    env.extend(bindings.iter().map(|(k, &v)| (k.clone(), v)));
+                    let t = self.with_type_env(&env, |this| this.resolve_type(te));
+                    self.check_expr_coerce(ctx, a, t)
+                };
+                self.unify_te(te, e.ty, &vars, &mut bindings);
+                checked[i] = Some(e);
                 continue;
             }
             let mut with_context = bindings.clone();
@@ -898,6 +925,8 @@ impl Checker<'_> {
                     for (a, t) in args.iter().zip(inst_args) {
                         self.unify_te(a, t, vars, bindings);
                     }
+                } else if let Some(Binding::Interface(i)) = self.module_get(&name.name) {
+                    self.unify_iface_props(i, args, ty, vars, bindings);
                 }
             }
             ast::TypeExpr::Object(members, _) => {
@@ -925,6 +954,70 @@ impl Checker<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Unifies the generic interface `Template<args>` against `ty`, which
+    /// is not one of its instances (an object literal's type), through the
+    /// properties the interface declares: their types give its type
+    /// arguments, which are unified with `args`.
+    fn unify_iface_props(
+        &mut self,
+        template: usize,
+        args: &[ast::TypeExpr],
+        ty: Ty,
+        vars: &HashSet<String>,
+        bindings: &mut HashMap<String, Ty>,
+    ) {
+        if self.ifaces[template].type_params.is_empty() || self.ifaces[template].template.is_some()
+        {
+            return;
+        }
+        let Some(m) = self.members_of(ty) else {
+            return;
+        };
+        let info = &self.ifaces[template];
+        let params: HashSet<String> = info
+            .type_params
+            .iter()
+            .map(|p| p.name.name.clone())
+            .collect();
+        let names: Vec<String> = info
+            .type_params
+            .iter()
+            .map(|p| p.name.name.clone())
+            .collect();
+        let sigs = info.sigs.clone();
+        let ns = self.iface_ns(template);
+        let mut inner = HashMap::new();
+        self.with_ns(ns, |this| {
+            for sig in &sigs {
+                if let ast::MemberSig::Property {
+                    name,
+                    ty: pt,
+                    optional,
+                    ..
+                } = sig
+                {
+                    if let Some(f) = m.fields.iter().find(|f| f.0 == name.name) {
+                        // (`undefined` for an optional property is no
+                        // candidate.)
+                        let t = if *optional {
+                            Ty::union(f.1.members().into_iter().filter(|t| *t != Ty::Undefined))
+                        } else {
+                            f.1
+                        };
+                        if t != Ty::Never {
+                            this.unify_te(pt, t, &params, &mut inner);
+                        }
+                    }
+                }
+            }
+        });
+        for (a, n) in args.iter().zip(&names) {
+            if let Some(&t) = inner.get(n) {
+                self.unify_te(a, t, vars, bindings);
+            }
         }
     }
 
