@@ -345,124 +345,12 @@ impl Checker<'_> {
     fn resolve_interface_inner(&mut self, idx: usize) {
         match self.ifaces[idx].state {
             ResolveState::Done => return,
-            ResolveState::InProgress => {
-                let name = self.ifaces[idx].name.clone();
-                let span = self.ifaces[idx]
-                    .extends
-                    .first()
-                    .map(|e| e.0.span)
-                    .unwrap_or_default();
-                self.error(
-                    codes::NOT_A_CLASS,
-                    format!("interface `{name}` extends itself"),
-                    span,
-                );
-                return;
-            }
+            // (Its own members are known: see below.)
+            ResolveState::InProgress => return,
             ResolveState::Pending => {}
         }
         self.ifaces[idx].state = ResolveState::InProgress;
         let mut members = Members::default();
-        for (base, args) in self.ifaces[idx].extends.clone() {
-            match self.module_get(&base.name) {
-                Some(Binding::Interface(b)) => {
-                    // A generic base: its instance for the type arguments
-                    // (resolved with this interface's type parameters).
-                    let b = if self.ifaces[b].type_params.is_empty() {
-                        if let Some(a) = args.first() {
-                            self.error(
-                                codes::TYPE_MISMATCH,
-                                format!("interface `{}` is not generic", base.name),
-                                a.span(),
-                            );
-                        }
-                        b
-                    } else {
-                        let ty = if args.is_empty()
-                            && !crate::all_defaulted(&self.ifaces[b].type_params)
-                        {
-                            self.needs_type_args(&base)
-                        } else {
-                            self.resolve_generic(&base, &args, base.span)
-                        };
-                        match self
-                            .ifaces
-                            .iter()
-                            .position(|i| i.ty == ty && ty != Ty::Error)
-                        {
-                            Some(i) => i,
-                            None => continue,
-                        }
-                    };
-                    self.resolve_interface(b);
-                    let bm = self.ifaces[b].members.clone();
-                    for f in bm.fields {
-                        if !members.fields.iter().any(|g| g.0 == f.0) {
-                            members.fields.push(f);
-                        }
-                    }
-                    for m in bm.methods {
-                        if !members.methods.iter().any(|g| g.0 == m.0) {
-                            if bm.rest_methods.contains(&m.0) {
-                                members.rest_methods.insert(m.0.clone());
-                            }
-                            members.methods.push(m);
-                        }
-                    }
-                    for g in bm.generic {
-                        if !members.generic.iter().any(|x| x.0 == g.0) {
-                            members.generic.push(g);
-                        }
-                    }
-                    if members.ctor.is_none() {
-                        members.ctor = bm.ctor;
-                    }
-                }
-                // Another type with members (a type alias of an object
-                // type, `Omit<P, "k">`, a class): its members, as in tsc.
-                _ => {
-                    let texpr = if args.is_empty() {
-                        ast::TypeExpr::Named(base.clone())
-                    } else {
-                        ast::TypeExpr::Generic {
-                            name: base.clone(),
-                            args: args.clone(),
-                            span: base.span,
-                        }
-                    };
-                    let ty = self.resolve_type(&texpr);
-                    if ty == Ty::Error {
-                        continue;
-                    }
-                    let Some(bm) = self.members_of(ty) else {
-                        self.error(
-                            codes::NOT_A_CLASS,
-                            format!("`{}` is not an interface", base.name),
-                            base.span,
-                        );
-                        continue;
-                    };
-                    for f in bm.fields {
-                        if !members.fields.iter().any(|g| g.0 == f.0) {
-                            members.fields.push(f);
-                        }
-                    }
-                    for m in bm.methods {
-                        if !members.methods.iter().any(|g| g.0 == m.0) {
-                            if bm.rest_methods.contains(&m.0) {
-                                members.rest_methods.insert(m.0.clone());
-                            }
-                            members.methods.push(m);
-                        }
-                    }
-                    for g in bm.generic {
-                        if !members.generic.iter().any(|x| x.0 == g.0) {
-                            members.generic.push(g);
-                        }
-                    }
-                }
-            }
-        }
         let sigs_list = self.ifaces[idx].sigs.clone();
         let has_ctor = members.ctor.is_some()
             || sigs_list
@@ -573,6 +461,120 @@ impl Checker<'_> {
                                 members.rest_methods.insert(name.name.clone());
                             }
                             members.methods.push((name.name.clone(), ps, r));
+                        }
+                    }
+                }
+            }
+        }
+        // The interface's own members first, visible while its bases
+        // resolve (a base may refer to them: `interface P extends
+        // Host {}` with `type Host = { [K in "a"]?: P[K] }`); bases add the
+        // members it does not declare.
+        self.ifaces[idx].members = members.clone();
+        for (base, args) in self.ifaces[idx].extends.clone() {
+            match self.module_get(&base.name) {
+                Some(Binding::Interface(b)) => {
+                    // A generic base: its instance for the type arguments
+                    // (resolved with this interface's type parameters).
+                    let b = if self.ifaces[b].type_params.is_empty() {
+                        if let Some(a) = args.first() {
+                            self.error(
+                                codes::TYPE_MISMATCH,
+                                format!("interface `{}` is not generic", base.name),
+                                a.span(),
+                            );
+                        }
+                        b
+                    } else {
+                        let ty = if args.is_empty()
+                            && !crate::all_defaulted(&self.ifaces[b].type_params)
+                        {
+                            self.needs_type_args(&base)
+                        } else {
+                            self.resolve_generic(&base, &args, base.span)
+                        };
+                        match self
+                            .ifaces
+                            .iter()
+                            .position(|i| i.ty == ty && ty != Ty::Error)
+                        {
+                            Some(i) => i,
+                            None => continue,
+                        }
+                    };
+                    if self.ifaces[b].state == ResolveState::InProgress {
+                        let name = self.ifaces[idx].name.clone();
+                        self.error(
+                            codes::NOT_A_CLASS,
+                            format!("interface `{name}` extends itself"),
+                            base.span,
+                        );
+                        continue;
+                    }
+                    self.resolve_interface(b);
+                    let bm = self.ifaces[b].members.clone();
+                    for f in bm.fields {
+                        if !members.fields.iter().any(|g| g.0 == f.0) {
+                            members.fields.push(f);
+                        }
+                    }
+                    for m in bm.methods {
+                        if !members.methods.iter().any(|g| g.0 == m.0) {
+                            if bm.rest_methods.contains(&m.0) {
+                                members.rest_methods.insert(m.0.clone());
+                            }
+                            members.methods.push(m);
+                        }
+                    }
+                    for g in bm.generic {
+                        if !members.generic.iter().any(|x| x.0 == g.0) {
+                            members.generic.push(g);
+                        }
+                    }
+                    if members.ctor.is_none() {
+                        members.ctor = bm.ctor;
+                    }
+                }
+                // Another type with members (a type alias of an object
+                // type, `Omit<P, "k">`, a class): its members, as in tsc.
+                _ => {
+                    let texpr = if args.is_empty() {
+                        ast::TypeExpr::Named(base.clone())
+                    } else {
+                        ast::TypeExpr::Generic {
+                            name: base.clone(),
+                            args: args.clone(),
+                            span: base.span,
+                        }
+                    };
+                    let ty = self.resolve_type(&texpr);
+                    if ty == Ty::Error {
+                        continue;
+                    }
+                    let Some(bm) = self.members_of(ty) else {
+                        self.error(
+                            codes::NOT_A_CLASS,
+                            format!("`{}` is not an interface", base.name),
+                            base.span,
+                        );
+                        continue;
+                    };
+                    for f in bm.fields {
+                        if !members.fields.iter().any(|g| g.0 == f.0) {
+                            members.fields.push(f);
+                        }
+                    }
+                    for m in bm.methods {
+                        if !members.methods.iter().any(|g| g.0 == m.0) {
+                            if bm.rest_methods.contains(&m.0) {
+                                members.rest_methods.insert(m.0.clone());
+                            }
+                            members.methods.push(m);
+                        }
+                    }
+                    for g in bm.generic {
+                        if !members.generic.iter().any(|x| x.0 == g.0) {
+                            members.generic.push(g);
                         }
                     }
                 }

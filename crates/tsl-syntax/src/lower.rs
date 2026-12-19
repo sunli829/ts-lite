@@ -61,6 +61,9 @@ pub(crate) struct Lowerer {
     /// tsconfig `jsxImportSource`: JSX element types come from its
     /// `jsx-runtime` module (see `jsx_element_type`).
     pub(crate) jsx_import_source: Option<String>,
+    /// The file has top-level imports or exports (it is a module, not a
+    /// script).
+    module_file: bool,
 }
 
 /// The type `Name<T, U>` of a class or interface declared with type
@@ -317,6 +320,7 @@ impl Lowerer {
             import_types: Vec::new(),
             this_type: None,
             jsx_import_source: None,
+            module_file: false,
         }
     }
 
@@ -523,6 +527,18 @@ impl Lowerer {
 
     pub(crate) fn module(&mut self, program: &o::Program<'_>) -> Module {
         self.class_captures = local_class_captures(program);
+        self.module_file = program.body.iter().any(|s| {
+            matches!(
+                s,
+                o::Statement::ImportDeclaration(_)
+                    | o::Statement::ExportDeclaration(_)
+                    | o::Statement::ExportNamedDeclaration(_)
+                    | o::Statement::ExportFromDeclaration(_)
+                    | o::Statement::ExportAllDeclaration(_)
+                    | o::Statement::ExportDefaultDeclaration(_)
+                    | o::Statement::TSExportAssignment(_)
+            )
+        });
         let mut items = Vec::new();
         // Classes hoisted out of function declarations go first (the
         // functions may be called from anywhere); those of other statements
@@ -615,7 +631,12 @@ impl Lowerer {
         }
         let Some(body) = &m.body else { return };
         let ns = format!("#ma{}x{}", self.file.0, self.ambient_modules.len());
-        self.ambient_modules.push((name.to_string(), ns.clone()));
+        // In a module file, `declare module "x"` augments module `x` (its
+        // declarations are not merged into it yet); in a script, it
+        // declares `x`.
+        if !self.module_file {
+            self.ambient_modules.push((name.to_string(), ns.clone()));
+        }
         self.namespaces.push(ns.clone());
         let saved = std::mem::replace(&mut self.ns, ns);
         self.declare_depth += 1;
