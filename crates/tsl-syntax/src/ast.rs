@@ -385,6 +385,8 @@ pub enum TypeExpr {
     Object(Vec<MemberSig>, Span),
     /// `A | B`
     Union(Vec<TypeExpr>, Span),
+    /// `A & B`.
+    Intersection(Vec<TypeExpr>, Span),
     /// `(a: A, b: B) => R` or `<T>(a: T) => R` (optional parameters have type
     /// `T | undefined`; with `rest`, the last parameter is a rest parameter).
     Func {
@@ -513,7 +515,8 @@ impl TypeExpr {
             | TypeExpr::Object(_, span)
             | TypeExpr::Func { span, .. }
             | TypeExpr::Ctor { span, .. }
-            | TypeExpr::Union(_, span) => *span,
+            | TypeExpr::Union(_, span)
+            | TypeExpr::Intersection(_, span) => *span,
         }
     }
 }

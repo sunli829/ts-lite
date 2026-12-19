@@ -153,6 +153,118 @@ impl Checker<'_> {
         ty
     }
 
+    /// `A & B`: the type with the members of all of them. Object types and
+    /// interfaces merge into one (an object type when they have only
+    /// properties, an interface otherwise); a primitive with object types
+    /// ("branded" primitives, `string & { __tag: "id" }`) is the primitive.
+    pub(crate) fn intersection_type(&mut self, tys: Vec<Ty>, span: Span) -> Ty {
+        if tys.contains(&Ty::Error) {
+            return Ty::Error;
+        }
+        // `unknown` adds nothing.
+        let tys: Vec<Ty> = tys.into_iter().filter(|t| *t != Ty::Unknown).collect();
+        if tys.contains(&Ty::Never) {
+            return Ty::Never;
+        }
+        let mut tys = tys;
+        tys.dedup();
+        if tys.len() == 1 {
+            return tys[0];
+        }
+        let (structural, other): (Vec<Ty>, Vec<Ty>) = tys
+            .iter()
+            .partition(|t| t.is_structural() || t.dict_value().is_some());
+        if let [prim] = other.as_slice() {
+            if !prim.is_reference() || prim.repr() == Ty::Str {
+                return *prim;
+            }
+        }
+        if !other.is_empty() {
+            // Distinct primitives have no common value; classes and unions
+            // are not merged.
+            let all_prims = other
+                .iter()
+                .all(|t| !t.is_reference() || t.repr() == Ty::Str);
+            if all_prims {
+                return Ty::Never;
+            }
+            self.error(
+                codes::INTERSECTION,
+                format!(
+                    "an intersection with `{}` is not supported yet",
+                    other.iter().find(|t| t.is_reference()).unwrap_or(&other[0])
+                ),
+                span,
+            );
+            return Ty::Error;
+        }
+        let mut merged = Members::default();
+        let mut has_methods = false;
+        for &t in &structural {
+            let Some(m) = self.members_of(t) else {
+                self.error(
+                    codes::INTERSECTION,
+                    format!("an intersection with `{t}` is not supported yet"),
+                    span,
+                );
+                return Ty::Error;
+            };
+            if m.ctor.is_some() || !m.generic.is_empty() {
+                self.error(
+                    codes::INTERSECTION,
+                    format!("an intersection with `{t}` is not supported yet"),
+                    span,
+                );
+                return Ty::Error;
+            }
+            for (name, ty, ro) in m.fields {
+                match merged.fields.iter_mut().find(|f| f.0 == name) {
+                    None => merged.fields.push((name, ty, ro)),
+                    Some(f) if f.1 == ty || self.same_repr_subtype(f.1, ty) => {}
+                    Some(f) if self.same_repr_subtype(ty, f.1) => f.1 = ty,
+                    Some(f) => {
+                        let (a, b) = (f.1, ty);
+                        if a.is_structural() && b.is_structural() {
+                            f.1 = self.intersection_type(vec![a, b], span);
+                        } else {
+                            // (No value has both types.)
+                            f.1 = Ty::Never;
+                        }
+                    }
+                }
+            }
+            for (name, ps, r) in m.methods {
+                has_methods = true;
+                if !merged.methods.iter().any(|x| x.0 == name) {
+                    merged.methods.push((name, ps, r));
+                }
+            }
+            merged.rest_methods.extend(m.rest_methods);
+        }
+        if !has_methods {
+            return Ty::object(merged.fields.into_iter().map(|(n, t, _)| (n, t)).collect());
+        }
+        let name = structural
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(" & ");
+        let ty = Ty::new_interface(&name);
+        self.ifaces.push(IfaceInfo {
+            name,
+            ty,
+            sigs: Vec::new(),
+            extends: Vec::new(),
+            members: merged,
+            state: ResolveState::Done,
+            type_params: Vec::new(),
+            type_args: Vec::new(),
+            template: None,
+            generic_instances: Vec::new(),
+        });
+        ty
+    }
+
     pub(crate) fn resolve_alias(&mut self, name: &ast::Ident, item: usize) -> Ty {
         if let Some(&t) = self.aliases.get(&item) {
             return t;

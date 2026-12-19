@@ -1627,6 +1627,18 @@ impl Lowerer {
                 span,
             });
         }
+        // An interface of only a call signature is a function type.
+        if let ([o::TSSignature::TSCallSignatureDeclaration(c)], true) =
+            (d.body.body.as_slice(), d.extends.is_empty())
+        {
+            let ty = self.call_signature(c)?;
+            return Some(Item::TypeAlias {
+                name: self.ident(d.id.name.as_str(), d.id.span),
+                type_params,
+                ty,
+                span: self.span(d.span),
+            });
+        }
         let mut extends = Vec::new();
         for h in &d.extends {
             match &h.type_name {
@@ -1897,8 +1909,10 @@ impl Lowerer {
                     self.not_implemented("index signatures together with other members", sig.span);
                     return None;
                 }
-                other => {
-                    self.not_implemented("this kind of member signature", other.span());
+                o::TSSignature::TSCallSignatureDeclaration(c) => {
+                    // (Several: an overloaded function type; with other
+                    // members: a function with properties.)
+                    self.not_implemented("call signatures together with other members", c.span);
                     return None;
                 }
             }
@@ -2795,18 +2809,12 @@ impl Lowerer {
             // keys.
             o::TSType::TSTemplateLiteralType(t) => self.template_literal_type(t),
             o::TSType::TSTupleType(t) => self.tuple_type(t),
-            // `A & B` is not supported (design doc 11.14): in a static
-            // language it would only describe a value made to have both
-            // shapes; write an interface that extends both instead.
             o::TSType::TSIntersectionType(i) => {
-                self.diags.push(
-                    Diagnostic::error(codes::INTERSECTION, "intersection types are not supported")
-                        .with_span(self.span(i.span))
-                        .with_help(
-                            "declare an interface that extends both (`interface AB extends A, B {}`), or write the combined object type",
-                        ),
-                );
-                None
+                let mut members = Vec::new();
+                for t in &i.types {
+                    members.push(self.type_expr(t)?);
+                }
+                Some(TypeExpr::Intersection(members, self.span(i.span)))
             }
             o::TSType::TSTypeOperatorType(op) => match op.operator {
                 o::TSTypeOperatorOperator::Keyof => Some(TypeExpr::KeyOf(
@@ -3175,10 +3183,45 @@ impl Lowerer {
 
     /// Lowers a function type `<T>(a: A) => R`.
     fn function_type(&mut self, f: &o::TSFunctionType<'_>) -> Option<TypeExpr> {
-        let type_params = self.type_params(f.type_parameters.as_deref())?;
+        self.signature_type(
+            f.type_parameters.as_deref(),
+            &f.params,
+            &f.return_type.type_annotation,
+            f.span,
+        )
+    }
+
+    /// A call signature `(x: T): R` (an interface or object type of only
+    /// that) as the function type `(x: T) => R`.
+    fn call_signature(&mut self, c: &o::TSCallSignatureDeclaration<'_>) -> Option<TypeExpr> {
+        let Some(ret) = &c.return_type else {
+            self.unsupported(
+                codes::IMPLICIT_ANY,
+                "a call signature needs a return type",
+                "write the return type, e.g. `: void`",
+                c.span,
+            );
+            return None;
+        };
+        self.signature_type(
+            c.type_parameters.as_deref(),
+            &c.params,
+            &ret.type_annotation,
+            c.span,
+        )
+    }
+
+    fn signature_type(
+        &mut self,
+        type_params: Option<&o::TSTypeParameterDeclaration<'_>>,
+        params: &o::FormalParameters<'_>,
+        ret: &o::TSType<'_>,
+        span: oxc_span::Span,
+    ) -> Option<TypeExpr> {
+        let type_params = self.type_params(type_params)?;
         // `this: Foo` is compile-time-only and erased from runtime
         // params.
-        let params = self.params(&f.params)?;
+        let params = self.params(params)?;
         let rest = params.last().is_some_and(|p| p.rest);
         let mut tys = Vec::new();
         for p in params {
@@ -3208,13 +3251,13 @@ impl Lowerer {
                 }
             }
         }
-        let ret = self.type_expr(&f.return_type.type_annotation)?;
+        let ret = self.type_expr(ret)?;
         Some(TypeExpr::Func {
             type_params,
             params: tys,
             rest,
             ret: Box::new(ret),
-            span: self.span(f.span),
+            span: self.span(span),
         })
     }
 
@@ -3230,6 +3273,10 @@ impl Lowerer {
                 args: vec![key, value],
                 span,
             });
+        }
+        // `{ (x: T): R }` is `(x: T) => R`.
+        if let [o::TSSignature::TSCallSignatureDeclaration(c)] = l.members.as_slice() {
+            return self.call_signature(c);
         }
         let members = self.member_sigs(&l.members)?;
         Some(TypeExpr::Object(members, self.span(l.span)))

@@ -840,6 +840,10 @@ impl<'a> Checker<'a> {
                 };
             }
             ast::TypeExpr::Object(members, span) => return self.object_type(members, *span),
+            ast::TypeExpr::Intersection(members, span) => {
+                let tys: Vec<Ty> = members.iter().map(|m| self.resolve_type(m)).collect();
+                return self.intersection_type(tys, *span);
+            }
             ast::TypeExpr::Union(members, span) => {
                 let tys: Vec<Ty> = members.iter().map(|m| self.resolve_type(m)).collect();
                 if tys.iter().any(|t| !t.is_value()) {
@@ -1290,6 +1294,7 @@ impl<'a> Checker<'a> {
                 | ast::TypeExpr::KeyOf(e, _) => scan_type(e, names),
                 ast::TypeExpr::Generic { args, .. }
                 | ast::TypeExpr::Union(args, _)
+                | ast::TypeExpr::Intersection(args, _)
                 | ast::TypeExpr::TemplateLiteral { types: args, .. } => {
                     for a in args {
                         scan_type(a, names);

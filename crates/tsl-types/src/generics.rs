@@ -1348,7 +1348,9 @@ fn mentions_unbound(
         ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => {
             mentions_unbound(e, vars, bindings)
         }
-        ast::TypeExpr::Generic { args, .. } | ast::TypeExpr::Union(args, _) => {
+        ast::TypeExpr::Generic { args, .. }
+        | ast::TypeExpr::Union(args, _)
+        | ast::TypeExpr::Intersection(args, _) => {
             args.iter().any(|a| mentions_unbound(a, vars, bindings))
         }
         ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {

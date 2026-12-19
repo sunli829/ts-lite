@@ -197,6 +197,21 @@ impl Checker<'_> {
             }
             return Some(out);
         }
+        // `string & K` (keys as strings): the keys of the other parts.
+        if let ast::TypeExpr::Intersection(parts, _) = te {
+            let mut out: Option<Vec<String>> = None;
+            for p in parts {
+                if matches!(p, ast::TypeExpr::Named(id) if id.name == "string") {
+                    continue;
+                }
+                let keys = self.key_names(p)?;
+                out = Some(match out {
+                    None => keys,
+                    Some(prev) => prev.into_iter().filter(|k| keys.contains(k)).collect(),
+                });
+            }
+            return out;
+        }
         if let ast::TypeExpr::TemplateLiteral { quasis, types, .. } = te {
             let mut acc = vec![quasis.first().cloned().unwrap_or_default()];
             for (i, t) in types.iter().enumerate() {
@@ -1348,9 +1363,9 @@ pub(crate) fn has_typeof(te: &ast::TypeExpr) -> bool {
         ast::TypeExpr::Array(e, _)
         | ast::TypeExpr::ReadonlyArray(e, _)
         | ast::TypeExpr::KeyOf(e, _) => has_typeof(e),
-        ast::TypeExpr::Generic { args, .. } | ast::TypeExpr::Union(args, _) => {
-            args.iter().any(has_typeof)
-        }
+        ast::TypeExpr::Generic { args, .. }
+        | ast::TypeExpr::Union(args, _)
+        | ast::TypeExpr::Intersection(args, _) => args.iter().any(has_typeof),
         ast::TypeExpr::Tuple(elems, _) => elems.iter().any(|e| has_typeof(e.ty())),
         ast::TypeExpr::Object(members, _) => members.iter().any(|m| match m {
             ast::MemberSig::Property { ty, .. } => has_typeof(ty),
@@ -1394,7 +1409,9 @@ fn collect_infer_vars(te: &ast::TypeExpr, out: &mut Vec<(String, Option<ast::Typ
         ast::TypeExpr::Array(e, _)
         | ast::TypeExpr::ReadonlyArray(e, _)
         | ast::TypeExpr::KeyOf(e, _) => collect_infer_vars(e, out),
-        ast::TypeExpr::Generic { args, .. } | ast::TypeExpr::Union(args, _) => {
+        ast::TypeExpr::Generic { args, .. }
+        | ast::TypeExpr::Union(args, _)
+        | ast::TypeExpr::Intersection(args, _) => {
             for a in args {
                 collect_infer_vars(a, out);
             }

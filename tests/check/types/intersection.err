@@ -1,7 +1,17 @@
-error[TSL1012]: intersection types are not supported
- --> intersection.ts:9:15
-  |
-9 | type Person = Named & Aged;
-  |               ^^^^^^^^^^^^
-  |
-  = help: declare an interface that extends both (`interface AB extends A, B {}`), or write the combined object type
+error[TSL2010]: property `age` is missing in an object of type `{ age: number; name: string }`
+  --> intersection.ts:12:25
+   |
+12 | const missing: Person = { name: "a" };
+   |                         ^^^^^^^^^^^^^
+
+error[TSL1012]: an intersection with `C` is not supported yet
+  --> intersection.ts:16:18
+   |
+16 | type WithClass = C & Named;
+   |                  ^^^^^^^^^
+
+error[TSL2001]: expected `never`, found `string`
+  --> intersection.ts:18:29
+   |
+18 | const nothing: Impossible = "s";
+   |                             ^^^

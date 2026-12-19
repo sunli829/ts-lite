@@ -368,7 +368,7 @@ pub mod codes {
     pub const PROTOTYPE: &str = "TSL1010";
     /// The `any` type (not supported: design doc 11.14).
     pub const ANY: &str = "TSL1011";
-    /// Intersection types `A & B` (not supported: design doc 11.14).
+    /// Intersection types that cannot be merged (classes, unions).
     pub const INTERSECTION: &str = "TSL1012";
 
     pub const TYPE_MISMATCH: &str = "TSL2001";
