@@ -285,12 +285,41 @@ impl Checker<'_> {
             return t;
         }
         if self.resolving_aliases.contains(&item) {
-            self.error(
-                codes::UNKNOWN_TYPE,
-                format!("type alias `{}` refers to itself", name.name),
-                name.span,
-            );
-            return Ty::Error;
+            // An object type that refers to itself (`type Tree = { kids:
+            // Tree[] }`): an interface of that name, as TypeScript's object
+            // types are structural either way.
+            let module = self.module;
+            if let ast::Item::TypeAlias {
+                ty: ast::TypeExpr::Object(sigs, _),
+                ..
+            } = &module.items[item]
+            {
+                if let Some(&idx) = self.recursive_aliases.get(&item) {
+                    return self.ifaces[idx].ty;
+                }
+                let idx = self.ifaces.len();
+                let ty = Ty::new_interface(&name.name);
+                self.ifaces.push(IfaceInfo {
+                    name: name.name.clone(),
+                    ty,
+                    sigs: sigs.clone(),
+                    extends: Vec::new(),
+                    members: Members::default(),
+                    state: ResolveState::Pending,
+                    type_params: Vec::new(),
+                    type_args: Vec::new(),
+                    template: None,
+                    generic_instances: Vec::new(),
+                });
+                self.recursive_aliases.insert(item, idx);
+                return ty;
+            }
+            // A union that refers to itself (`type Json = ... | Json[]`):
+            // a recursive type, defined once the body is resolved.
+            return *self
+                .recursive_unions
+                .entry(item)
+                .or_insert_with(|| Ty::reserve_recursive(&name.name));
         }
         self.resolving_aliases.push(item);
         let module = self.module;
@@ -310,8 +339,30 @@ impl Checker<'_> {
             return self.needs_type_args(name);
         }
         let ns = self.item_ns(item);
-        let t = self.with_ns(ns, |this| this.resolve_type(ty));
+        let t = self.with_ns(ns.clone(), |this| this.resolve_type(ty));
         self.resolving_aliases.pop();
+        if let Some(&r) = self.recursive_unions.get(&item) {
+            let t = if t == Ty::Error {
+                t
+            } else if r.define_recursive(t) {
+                r
+            } else {
+                self.error(
+                    codes::UNKNOWN_TYPE,
+                    format!("type alias `{}` refers to itself", name.name),
+                    name.span,
+                );
+                Ty::Error
+            };
+            self.aliases.insert(item, t);
+            return t;
+        }
+        if let Some(&idx) = self.recursive_aliases.get(&item) {
+            let t = self.ifaces[idx].ty;
+            self.aliases.insert(item, t);
+            self.with_ns(ns, |this| this.resolve_interface(idx));
+            return t;
+        }
         self.aliases.insert(item, t);
         t
     }

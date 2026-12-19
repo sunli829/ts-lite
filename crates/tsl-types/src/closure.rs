@@ -491,6 +491,9 @@ impl Checker<'_> {
             if let Some((n, ty)) = &c.self_name {
                 if n == name {
                     let ty = ty.unwrap_or(Ty::Error);
+                    // (A use from a nested closure: as a direct one, the
+                    // return type guessed for it must be checked again.)
+                    self.outer[level].self_used = true;
                     return Some((CaptureSource::Local(LocalId(0)), ty, false, false));
                 }
             }

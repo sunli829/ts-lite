@@ -231,6 +231,13 @@ pub enum TypeDesc {
         elem: u32,
         kind: ElemKind,
     },
+    /// A dictionary whose values have representation `kind`.
+    Dict {
+        value: u32,
+        kind: ElemKind,
+    },
+    /// A union value of one of the members (none nullish).
+    Union(Vec<u32>),
     /// An object of class `class`; properties by field name.
     Object {
         class: u32,

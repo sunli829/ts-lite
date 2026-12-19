@@ -47,10 +47,10 @@ error[TSL2001]: expected `P`, found `K`
    = note: field `y` is missing
 
 error[TSL2002]: type alias `Loop` refers to itself
-  --> interfaces.ts:24:13
+  --> interfaces.ts:24:6
    |
 24 | type Loop = Loop;
-   |             ^^^^
+   |      ^^^^
 
 error[TSL2003]: `P` is a type, not a value
   --> interfaces.ts:25:12

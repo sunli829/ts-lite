@@ -631,7 +631,20 @@ fn type_name(types: &[TypeDesc], ty: &TypeDesc) -> String {
             }
         }
         TypeDesc::Array { .. } => "an array".into(),
-        TypeDesc::Object { .. } => "an object".into(),
+        TypeDesc::Object { .. } | TypeDesc::Dict { .. } => "an object".into(),
+        TypeDesc::Union(members) => {
+            let mut names: Vec<String> = members
+                .iter()
+                .map(|m| type_name(types, &types[*m as usize]))
+                .collect();
+            names.dedup();
+            match names.split_last() {
+                Some((last, rest)) if !rest.is_empty() => {
+                    format!("{} or {last}", rest.join(", "))
+                }
+                _ => names.concat(),
+            }
+        }
         TypeDesc::Other { name, .. } => format!("`{name}`"),
     }
 }
@@ -649,6 +662,8 @@ fn unparsable(types: &[TypeDesc], t: u32) -> Option<(&str, &str)> {
             TypeDesc::Other { name, why } => return Some((name, why)),
             TypeDesc::OrNullish { inner, .. } => stack.push(*inner),
             TypeDesc::Array { elem, .. } => stack.push(*elem),
+            TypeDesc::Dict { value, .. } => stack.push(*value),
+            TypeDesc::Union(members) => stack.extend(members),
             TypeDesc::Object { fields, .. } => stack.extend(fields.iter().map(|f| f.1)),
             TypeDesc::Unknown | TypeDesc::Prim(_) | TypeDesc::Str => {}
         }
@@ -703,6 +718,21 @@ impl<'p> TypedParser<'_, '_, 'p> {
         e
     }
 
+    /// Parses a value of type `types[t]` as a union value (primitives
+    /// boxed).
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::value`].
+    unsafe fn union_member(&mut self, t: u32) -> Result<Raw, RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        let v = unsafe { self.value(t)? };
+        Ok(match &self.prog.types[t as usize] {
+            TypeDesc::Prim(k) => self.p.heap.alloc_prim(k.tag(), v),
+            _ => v,
+        })
+    }
+
     /// Parses a value of type `ty`: a raw primitive for primitive types,
     /// a reference otherwise.
     ///
@@ -749,12 +779,71 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     return Ok(NULL);
                 }
                 // SAFETY: guaranteed by the caller.
-                let v = unsafe { self.value(*inner)? };
-                Ok(match &self.prog.types[*inner as usize] {
-                    // Primitives in unions are boxed.
-                    TypeDesc::Prim(k) => self.p.heap.alloc_prim(k.tag(), v),
-                    _ => v,
-                })
+                unsafe { self.union_member(*inner) }
+            }
+            TypeDesc::Union(members) => {
+                let types = &self.prog.types;
+                let fits = |m: &&u32| match (&types[**m as usize], c) {
+                    (TypeDesc::Prim(PrimKind::Bool), Some('t' | 'f')) => true,
+                    (TypeDesc::Prim(k), Some('-' | '0'..='9')) => *k != PrimKind::Bool,
+                    (TypeDesc::Str, Some('"')) => true,
+                    (TypeDesc::Array { .. }, Some('[')) => true,
+                    (TypeDesc::Object { .. } | TypeDesc::Dict { .. }, Some('{')) => true,
+                    (TypeDesc::Unknown, _) => true,
+                    _ => false,
+                };
+                match members.iter().find(fits) {
+                    // SAFETY: guaranteed by the caller.
+                    Some(m) => unsafe { self.union_member(*m) },
+                    None => self.mismatch(ty),
+                }
+            }
+            TypeDesc::Dict { value, kind } => {
+                if c != Some('{') {
+                    return self.mismatch(ty);
+                }
+                self.p.i += 1;
+                let mut keys: Vec<Raw> = Vec::new();
+                let mut values: Vec<Raw> = Vec::new();
+                self.p.ws();
+                if self.p.peek() == Some('}') {
+                    self.p.i += 1;
+                } else {
+                    loop {
+                        self.p.ws();
+                        if self.p.peek() != Some('"') {
+                            return self.p.fail();
+                        }
+                        let key = self.p.string()?;
+                        self.p.eat(':')?;
+                        // SAFETY: guaranteed by the caller.
+                        let v = unsafe { self.value(*value) };
+                        values.push(v.map_err(|e| {
+                            self.at(e, || format!(".{}", key.units().to_string_lossy()))
+                        })?);
+                        keys.push(self.p.heap.alloc_built(&key));
+                        self.p.ws();
+                        match self.p.peek() {
+                            Some(',') => self.p.i += 1,
+                            Some('}') => {
+                                self.p.i += 1;
+                                break;
+                            }
+                            _ => return self.p.fail(),
+                        }
+                    }
+                }
+                let layout = tsl_runtime::ElemLayout {
+                    size: kind.size(),
+                    is_ref: kind.is_ref(),
+                    prim: kind.prim_tag(),
+                };
+                Ok(crate::dynamic::dict_new(
+                    self.p.heap,
+                    layout,
+                    &keys,
+                    &values,
+                ))
             }
             TypeDesc::Array { elem, kind } => {
                 if c != Some('[') {

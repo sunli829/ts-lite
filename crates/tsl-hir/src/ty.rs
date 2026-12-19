@@ -151,6 +151,8 @@ struct Interner {
     kinds: Vec<TyKind>,
     index: HashMap<TyKind, u32>,
     class_names: Vec<String>,
+    /// The names of recursive type aliases (see [`Ty::reserve_recursive`]).
+    recursive_names: HashMap<u32, String>,
 }
 
 fn interner() -> &'static RwLock<Interner> {
@@ -166,6 +168,7 @@ fn interner() -> &'static RwLock<Interner> {
             kinds,
             index,
             class_names: Vec::new(),
+            recursive_names: HashMap::new(),
         })
     })
 }
@@ -200,6 +203,42 @@ impl Ty {
         w.kinds.push(kind.clone());
         w.index.insert(kind, i);
         Ty(i)
+    }
+
+    /// Reserves the handle of a recursive type alias (`type Json = ... |
+    /// Json[]`) so its body can refer to it; [`Ty::define_recursive`] then
+    /// gives it its structure. Until then it is an empty union. The type
+    /// is written as `name`, and code that walks types structurally stops
+    /// at it ([`Ty::is_recursive`]).
+    pub fn reserve_recursive(name: &str) -> Ty {
+        let mut w = interner().write().expect("type interner");
+        let i = w.kinds.len() as u32;
+        w.kinds.push(TyKind::Union(Vec::new()));
+        w.recursive_names.insert(i, name.to_string());
+        Ty(i)
+    }
+
+    /// Gives a reserved recursive alias the structure of `body`, a union
+    /// whose members refer to it; returns `false` (leaving it empty) for
+    /// any other body. Later unions of the same members are this type.
+    pub fn define_recursive(self, body: Ty) -> bool {
+        let kind = body.kind();
+        if body == self || !matches!(kind, TyKind::Union(_)) {
+            return false;
+        }
+        let mut w = interner().write().expect("type interner");
+        w.kinds[self.0 as usize] = kind.clone();
+        w.index.insert(kind, self.0);
+        true
+    }
+
+    /// Whether this is a recursive type alias.
+    pub fn is_recursive(self) -> bool {
+        interner()
+            .read()
+            .expect("type interner")
+            .recursive_names
+            .contains_key(&self.0)
     }
 
     pub fn array(elem: Ty) -> Ty {
@@ -569,6 +608,14 @@ impl Ty {
 
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(name) = interner()
+            .read()
+            .expect("type interner")
+            .recursive_names
+            .get(&self.0)
+        {
+            return f.write_str(name);
+        }
         match self.kind() {
             TyKind::F64 => f.write_str("number"),
             TyKind::F32 => f.write_str("f32"),
@@ -586,14 +633,26 @@ impl fmt::Display for Ty {
             TyKind::MatchArray(true) => f.write_str("RegExpExecArray"),
             TyKind::MatchArray(false) => f.write_str("RegExpMatchArray"),
             TyKind::MatchIndices(_) => f.write_str("RegExpIndicesArray"),
-            TyKind::Array(e) => match e.kind() {
-                TyKind::Union(_) | TyKind::Func(..) => write!(f, "({e})[]"),
-                _ => write!(f, "{e}[]"),
-            },
-            TyKind::ReadonlyArray(e) => match e.kind() {
-                TyKind::Union(_) | TyKind::Func(..) => write!(f, "readonly ({e})[]"),
-                _ => write!(f, "readonly {e}[]"),
-            },
+            TyKind::Array(e) | TyKind::ReadonlyArray(e) => {
+                let ro = if matches!(self.kind(), TyKind::ReadonlyArray(_)) {
+                    "readonly "
+                } else {
+                    ""
+                };
+                // (A union, a function type or several literals in
+                // parentheses.)
+                let compound = match e.kind() {
+                    _ if e.is_recursive() => false,
+                    TyKind::Union(_) | TyKind::Func(..) => true,
+                    TyKind::Literal(_, values) => values.len() > 1,
+                    _ => false,
+                };
+                if compound {
+                    write!(f, "{ro}({e})[]")
+                } else {
+                    write!(f, "{ro}{e}[]")
+                }
+            }
             TyKind::Class(c) | TyKind::Interface(c) => {
                 let name =
                     interner().read().expect("type interner").class_names[c.0 as usize].clone();

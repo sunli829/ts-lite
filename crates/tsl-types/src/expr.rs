@@ -3825,13 +3825,13 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        // `T[] | null` (an optional parameter): the array type.
+        // `T[] | null` (an optional parameter), `string | T[]`: the one
+        // array type of a union.
         let expected = expected.map(|t| {
-            let n = t.non_null();
-            if n.elem().is_some() {
-                n
-            } else {
-                t
+            let mut arrays = t.members().into_iter().filter(|m| m.elem().is_some());
+            match (arrays.next(), arrays.next()) {
+                (Some(a), None) if t.is_union() => a,
+                _ => t,
             }
         });
         if expected == Some(Ty::Error) {

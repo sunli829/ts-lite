@@ -27,8 +27,19 @@ console.log(total);
 interface WithMethod { f(): void }
 interface HasFn { cb: () => void }
 try { JSON.parse<WithMethod>("{}"); } catch (e) { if (e instanceof Error) console.log(e.name + ": " + e.message); }
-try { JSON.parse<string | number>("1"); } catch (e) { if (e instanceof Error) console.log(e.name + ": " + e.message); }
-try { JSON.parse<Record<string, number>>("{}"); } catch (e) { if (e instanceof Error) console.log(e.name + ": " + e.message); }
 try { JSON.parse<HasFn[]>("[]"); } catch (e) { if (e instanceof Error) console.log(e.name + ": " + e.message); }
 // Primitives straight from the parser.
 console.log(JSON.parse<number>("2.5") * 2, JSON.parse<i32>("7") + 1, JSON.parse<boolean>("false"));
+
+// Unions: a value is read as the first member of its JSON kind.
+const u = JSON.parse<(string | number | boolean | Item | number[])[]>('["a", 1, true, {"name": "n", "price": 2}, [3]]');
+console.log(typeof u[0], typeof u[1], typeof u[2], JSON.stringify(u[3]), u[4]);
+console.log(JSON.parse<string | number>("1"), JSON.parse<string | number>('"1"'));
+// Records: every property, in order.
+const r = JSON.parse<Record<string, number[]>>('{"b": [1], "a": [2, 3]}');
+console.log(Object.keys(r), r["a"]!.length);
+for (const bad of ['[null]', '[{"name": 1}]', '["x", [true]]']) {
+  try { JSON.parse<(string | Item | number[])[]>(bad); } catch (e) { console.log((e as Error).name + ": " + (e as Error).message); }
+}
+try { JSON.parse<Record<string, number>>('{"a": 1, "b": "2"}'); } catch (e) { console.log((e as Error).name + ": " + (e as Error).message); }
+try { JSON.parse<Record<string, number>>('[1]'); } catch (e) { console.log((e as Error).name + ": " + (e as Error).message); }

@@ -305,6 +305,13 @@ impl Checker<'_> {
                     elem: self.type_desc(elem),
                     elem_ty: elem,
                 },
+                hir::TyKind::Dict(value) => hir::TypeDesc::Dict {
+                    value: self.type_desc(value),
+                    value_ty: value,
+                },
+                hir::TyKind::Union(members) => {
+                    hir::TypeDesc::Union(members.into_iter().map(|m| self.type_desc(m)).collect())
+                }
                 hir::TyKind::Object(_) | hir::TyKind::Interface(_) => {
                     match self.members_of(ty) {
                         None => other("its members are not known".into()),
@@ -336,7 +343,7 @@ impl Checker<'_> {
                     }
                 }
                 _ => other(
-                    "only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) are described".into(),
+                    "only numbers, booleans, strings, arrays, records, object types, interfaces and their unions are described".into(),
                 ),
             }
         };

@@ -409,6 +409,11 @@ struct Checker<'a> {
     /// Resolved type aliases by module item index.
     aliases: HashMap<usize, Ty>,
     resolving_aliases: Vec<usize>,
+    /// Object type aliases that refer to themselves: the interface each
+    /// stands for (see `iface::resolve_alias`).
+    recursive_aliases: HashMap<usize, usize>,
+    /// Union aliases that refer to themselves: their reserved types.
+    recursive_unions: HashMap<usize, Ty>,
     /// Interface-like types accessed dynamically (`hir::IfaceId` order).
     used_ifaces: Vec<Ty>,
     /// Anonymous classes of object literal shapes.
@@ -744,6 +749,8 @@ impl<'a> Checker<'a> {
             ifaces: Vec::new(),
             aliases: HashMap::new(),
             resolving_aliases: Vec::new(),
+            recursive_aliases: HashMap::new(),
+            recursive_unions: HashMap::new(),
             used_ifaces: Vec::new(),
             shape_classes: HashMap::new(),
             types: Vec::new(),
@@ -2210,7 +2217,47 @@ impl<'a> Checker<'a> {
 
     /// The type of `init` (whose closures refer to the variable it
     /// initializes) from a first pass, or `None` if it has errors.
-    fn self_referring_type(&mut self, ctx: &mut FnCtx, init: &ast::Expr) -> Option<Ty> {
+    fn self_referring_type(
+        &mut self,
+        ctx: &mut FnCtx,
+        name: &ast::Ident,
+        init: &ast::Expr,
+    ) -> Option<Ty> {
+        // A function whose parameter and return types are all written:
+        // its type, as TypeScript takes it (before checking its body).
+        if let ast::ExprKind::Lambda(lam) = &init.kind {
+            if !lam.is_async && !lam.is_generator && lam.params.iter().all(|p| p.ty.is_some()) {
+                let (params, _) = self.closure_param_types(&lam.params, None);
+                let rest = lam.params.last().is_some_and(|p| p.rest);
+                if let Some(r) = &lam.ret {
+                    let ret = self.resolve_type(r);
+                    return Some(Ty::func_rest(params, ret, rest)).filter(|_| ret != Ty::Error);
+                }
+                // Without a return type: inferred by a first pass in which
+                // its own calls have type `never` (as for a function
+                // declaration calling itself).
+                let guess = Ty::func_rest(params.clone(), Ty::Never, rest);
+                let name = name.clone();
+                let mut ty = None;
+                self.probe(ctx, Some(init.span), |this, ctx| {
+                    ctx.scopes.push(HashMap::new());
+                    let local = ctx.add_local(&name.name, guess);
+                    this.declare_local(
+                        ctx,
+                        &name,
+                        Binding::Local {
+                            id: local,
+                            mutable: false,
+                        },
+                    );
+                    ty = Some(this.check_expr(ctx, init, None).ty);
+                    ctx.scopes.pop();
+                });
+                let ret = ty.and_then(|t| t.signature()).map(|(_, r)| r)?;
+                return (ret != Ty::Error && ret != Ty::Never)
+                    .then(|| Ty::func_rest(params, ret, rest));
+            }
+        }
         let mut ty = None;
         self.probe(ctx, Some(init.span), |this, ctx| {
             ty = Some(this.check_expr(ctx, init, None).ty);
@@ -2474,7 +2521,7 @@ impl<'a> Checker<'a> {
             // A closure in the initializer refers to the variable: its type
             // is that of a first pass over the initializer.
             if declared.is_none() && closure::refers_in_closure(&name.name, init) {
-                declared = self.self_referring_type(ctx, init);
+                declared = self.self_referring_type(ctx, name, init);
                 self.globals[id.0 as usize].ty = declared;
             }
             let value = match declared {
@@ -3531,7 +3578,7 @@ impl<'a> Checker<'a> {
         // (`const t = setInterval(() => clearInterval(t))`): it is
         // declared (boxed) first, then assigned.
         if closure::refers_in_closure(&name.name, init) {
-            if let Some(t) = declared.or_else(|| self.self_referring_type(ctx, init)) {
+            if let Some(t) = declared.or_else(|| self.self_referring_type(ctx, name, init)) {
                 let local = ctx.add_local(&name.name, t);
                 self.declare_let(ctx, *kind, name, local);
                 out.push(hir::Stmt::Let {

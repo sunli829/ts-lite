@@ -12,7 +12,13 @@ console.log: TypeError: JSON.parse: expected an object, got an array at $
 console.log: 1
 console.log: 750
 console.log: TypeError: JSON.parse: cannot parse into `WithMethod`: `WithMethod` has method `f`
-console.log: TypeError: JSON.parse: cannot parse into `number | string`: only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) are described
-console.log: TypeError: JSON.parse: cannot parse into `Record<string, number>`: only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) are described
-console.log: TypeError: JSON.parse: cannot parse into `() => void`: only numbers, booleans, strings, arrays, object types and interfaces (and their unions with `null` / `undefined`) are described
+console.log: TypeError: JSON.parse: cannot parse into `() => void`: only numbers, booleans, strings, arrays, records, object types, interfaces and their unions are described
 console.log: 5 8 false
+console.log: string number boolean {"name":"n","price":2} [ 3 ]
+console.log: 1 1
+console.log: [ 'b', 'a' ] 2
+console.log: TypeError: JSON.parse: expected a string, an array or an object, got null at $[0]
+console.log: TypeError: JSON.parse: expected a string, got a number at $[0].name
+console.log: TypeError: JSON.parse: expected a number, got a boolean at $[1][0]
+console.log: TypeError: JSON.parse: expected a number, got a string at $.b
+console.log: TypeError: JSON.parse: expected an object, got an array at $

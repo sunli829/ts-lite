@@ -1,0 +1,41 @@
+error[TSL2001]: expected `Json`, found `undefined`
+ --> recursive_alias.ts:4:19
+  |
+4 | const bad: Json = undefined;
+  |                   ^^^^^^^^^
+
+error[TSL2001]: expected `Json`, found `() => number`
+ --> recursive_alias.ts:5:17
+  |
+5 | const f: Json = () => 1;
+  |                 ^^^^^^^
+
+error[TSL2001]: expected `number`, found `Record<string, Json>`
+ --> recursive_alias.ts:6:19
+  |
+6 | const n: number = ok;
+  |                   ^^
+
+error[TSL2001]: expected `Json`, found `Map<string, number>`
+ --> recursive_alias.ts:7:18
+  |
+7 | let p: Json[] = [new Map<string, number>()];
+  |                  ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[TSL2002]: type alias `Self` refers to itself
+ --> recursive_alias.ts:8:6
+  |
+8 | type Self = Self;
+  |      ^^^^
+
+error[TSL2002]: type alias `Arr` refers to itself
+ --> recursive_alias.ts:9:6
+  |
+9 | type Arr = Arr[];
+  |      ^^^
+
+error[TSL2002]: type alias `A` refers to itself
+  --> recursive_alias.ts:10:6
+   |
+10 | type A = string | A;
+   |      ^

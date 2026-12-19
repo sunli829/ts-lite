@@ -78,6 +78,11 @@ pub enum TypeDesc {
     },
     /// An array with elements of type `elem_ty`.
     Array { elem: u32, elem_ty: Ty },
+    /// `Record<string, T>`: a dictionary with values of type `value_ty`.
+    Dict { value: u32, value_ty: Ty },
+    /// A union of non-nullish members (a union value: primitives boxed);
+    /// a JSON value is read as the first member of its kind.
+    Union(Vec<u32>),
     /// An object type or interface without methods: objects of the
     /// (anonymous) class `class`, with these properties.
     Object {

@@ -345,6 +345,11 @@ fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
             elem,
             kind: elem_kind(elem_ty),
         },
+        &hir::TypeDesc::Dict { value, value_ty } => TypeDesc::Dict {
+            value,
+            kind: elem_kind(value_ty),
+        },
+        hir::TypeDesc::Union(members) => TypeDesc::Union(members.clone()),
         hir::TypeDesc::Object { class, fields } => TypeDesc::Object {
             class: class.0,
             fields: fields.clone(),
