@@ -1420,7 +1420,16 @@ impl Checker<'_> {
                 let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
                 self.param_patterns(&mut ctx, &params, &mut body);
                 self.check_stmts(&mut ctx, &c.body.stmts, &mut body);
-                if ctx.pending_setup.is_some() {
+                // (A constructor that throws at once, as an ambient one
+                // does, makes no instance.)
+                let throws = matches!(
+                    c.body.stmts.first(),
+                    Some(ast::Stmt {
+                        kind: ast::StmtKind::Throw(_),
+                        ..
+                    })
+                );
+                if ctx.pending_setup.is_some() && !throws {
                     self.error(
                         codes::SUPER,
                         "the constructor of a derived class must call `super(...)`",

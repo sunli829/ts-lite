@@ -846,6 +846,19 @@ impl<'a> Checker<'a> {
             }
             ast::TypeExpr::Union(members, span) => {
                 let tys: Vec<Ty> = members.iter().map(|m| self.resolve_type(m)).collect();
+                // As in tsc, `never` adds nothing to a union, and `void` in
+                // one (`void | Promise<void>`) is `undefined`.
+                let tys: Vec<Ty> = tys
+                    .into_iter()
+                    .filter(|t| *t != Ty::Never)
+                    .map(|t| if t == Ty::Void { Ty::Undefined } else { t })
+                    .collect();
+                if tys.is_empty() {
+                    return Ty::Never;
+                }
+                if tys.len() == 1 {
+                    return tys[0];
+                }
                 if tys.iter().any(|t| !t.is_value()) {
                     self.error(
                         codes::TYPE_MISMATCH,

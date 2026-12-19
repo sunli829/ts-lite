@@ -418,11 +418,49 @@ impl Checker<'_> {
                         members.ctor = bm.ctor;
                     }
                 }
-                _ => self.error(
-                    codes::NOT_A_CLASS,
-                    format!("`{}` is not an interface", base.name),
-                    base.span,
-                ),
+                // Another type with members (a type alias of an object
+                // type, `Omit<P, "k">`, a class): its members, as in tsc.
+                _ => {
+                    let texpr = if args.is_empty() {
+                        ast::TypeExpr::Named(base.clone())
+                    } else {
+                        ast::TypeExpr::Generic {
+                            name: base.clone(),
+                            args: args.clone(),
+                            span: base.span,
+                        }
+                    };
+                    let ty = self.resolve_type(&texpr);
+                    if ty == Ty::Error {
+                        continue;
+                    }
+                    let Some(bm) = self.members_of(ty) else {
+                        self.error(
+                            codes::NOT_A_CLASS,
+                            format!("`{}` is not an interface", base.name),
+                            base.span,
+                        );
+                        continue;
+                    };
+                    for f in bm.fields {
+                        if !members.fields.iter().any(|g| g.0 == f.0) {
+                            members.fields.push(f);
+                        }
+                    }
+                    for m in bm.methods {
+                        if !members.methods.iter().any(|g| g.0 == m.0) {
+                            if bm.rest_methods.contains(&m.0) {
+                                members.rest_methods.insert(m.0.clone());
+                            }
+                            members.methods.push(m);
+                        }
+                    }
+                    for g in bm.generic {
+                        if !members.generic.iter().any(|x| x.0 == g.0) {
+                            members.generic.push(g);
+                        }
+                    }
+                }
             }
         }
         let sigs_list = self.ifaces[idx].sigs.clone();

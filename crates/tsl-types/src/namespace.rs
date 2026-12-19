@@ -69,6 +69,37 @@ fn item_name_span(item: &ast::Item) -> Option<tsl_diagnostics::Span> {
 impl Checker<'_> {
     /// Looks `name` up in the module scope, from the current namespace
     /// outwards.
+    /// What module `target` re-exports as `name` (`export { name } from`,
+    /// `export * from`), followed through further re-exports: for names
+    /// looked up before the re-exports are linked (types referring to
+    /// them, `typeof import("m").f`).
+    fn reexported(&self, target: &str, name: &str, depth: u32) -> Option<Binding> {
+        if depth == 0 {
+            return None;
+        }
+        for d in &self.ts_exports {
+            if d.ns != target {
+                continue;
+            }
+            let Some(src) = &d.module_ns else { continue };
+            let local = match &d.all {
+                None => match d.names.iter().find(|n| n.exported.name == name) {
+                    Some(n) => n.local.name.as_str(),
+                    None => continue,
+                },
+                Some(None) => name,
+                Some(Some(_)) => continue,
+            };
+            let found = self
+                .resolve_export(src, local)
+                .or_else(|| self.reexported(src, local, depth - 1));
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+
     pub(crate) fn module_get(&self, name: &str) -> Option<Binding> {
         // The compiler's own references to the prelude (`prelude_ident`).
         if let Some(rest) = name.strip_prefix(PRELUDE_REF) {
@@ -132,7 +163,9 @@ impl Checker<'_> {
                     let mut cur = self.module.namespaces[i].clone();
                     let mut parts = tail.split('.').peekable();
                     while let Some(seg) = parts.next() {
-                        let b = self.resolve_export(&cur, seg)?;
+                        let b = self
+                            .resolve_export(&cur, seg)
+                            .or_else(|| self.reexported(&cur, seg, 8))?;
                         if parts.peek().is_none() {
                             return Some(b);
                         }

@@ -1,0 +1,5 @@
+console.log: 1 a true x 2 undefined
+console.log: 2
+console.log: s
+console.log: `new Dog` is declared but not provided by the host
+console.log: 2

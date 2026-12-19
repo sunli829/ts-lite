@@ -242,6 +242,15 @@ impl Checker<'_> {
                 return e;
             }
         }
+        // A function whose result is a subtype of the expected one with the
+        // same representation (`() => Promise<void>` as `() => void |
+        // Promise<void>`): the same function.
+        if let (Some((hp, hr)), Some((wp, wr))) = (e.ty.signature(), target.signature()) {
+            if hp == wp && hr != wr && self.same_repr_subtype(hr, wr) {
+                e.ty = target;
+                return e;
+            }
+        }
         // A function with properties as a function: its function.
         if target.non_null().signature().is_some() && e.ty.signature().is_none() {
             if let Some(f) = self.call_member(e.clone()) {

@@ -183,3 +183,29 @@ const s: string = b.v;
     let errs = check(&dir, "const s: string = origin.x;", &project);
     assert_eq!(errs.len(), 1, "{errs:?}");
 }
+
+#[test]
+fn reexports_in_import_types() {
+    let decls = r#"
+declare module "inner" {
+  function createHash(a: string): number;
+  interface Opts { x: number }
+}
+declare module "outer" {
+  export { createHash } from "inner";
+  export type * from "inner";
+}
+declare const h: typeof import("outer").createHash;
+"#;
+    let dir = tree("reexports", &[("types/g.d.ts", decls)]);
+    let project = Project {
+        paths: vec![],
+        global_files: vec![format!("{dir}/types/g.d.ts")],
+    };
+    let main = r#"
+import { createHash, type Opts } from "outer";
+const n: number = createHash("x") + h("y");
+const o: Opts = { x: 1 };
+"#;
+    assert_eq!(check(&dir, main, &project), Vec::<String>::new());
+}

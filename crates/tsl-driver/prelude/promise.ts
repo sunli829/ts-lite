@@ -755,6 +755,17 @@ interface PromiseRejectedResult {
 type PromiseSettledResult<T> = PromiseFulfilledResult<T> | PromiseRejectedResult;
 
 /**
+ * A value that can be awaited.
+ *
+ * @remarks
+ * Only promises are awaited in ts-lite (see {@link Awaited}), so this is
+ * `Promise<T>` rather than any object with a `then` method.
+ *
+ * @template T - The type of the value.
+ */
+type PromiseLike<T> = Promise<T>;
+
+/**
  * The type a value of type `T` has after `await`: the fulfillment type of a
  * promise, recursively (`Awaited<Promise<Promise<number>>>` is `number`);
  * other types unchanged.

@@ -2462,6 +2462,14 @@ impl Lowerer {
             self.not_implemented("declared fields with an initializer", p.span);
             return false;
         }
+        // `#private;` in a declaration file only says the class has private
+        // fields (tsc emits it): nothing to declare.
+        if self.ambient_class
+            && p.type_annotation.is_none()
+            && matches!(&p.key, o::PropertyKey::PrivateIdentifier(id) if id.name == "private")
+        {
+            return true;
+        }
         let definite = p.definite || p.declare || self.ambient_class;
         let Some(name) = self.property_key(&p.key) else {
             return false;

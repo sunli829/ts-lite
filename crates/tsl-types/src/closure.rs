@@ -1157,7 +1157,12 @@ impl Checker<'_> {
             Mode::Async => {
                 let declared = match &lam.ret {
                     Some(t) => Some(self.resolve_type(t)),
-                    None => expected_ret.filter(|t| self.promise_elem(*t).is_some()),
+                    // (Of an expected `Promise<T> | U`, the promise.)
+                    None => expected_ret.and_then(|t| {
+                        t.members()
+                            .into_iter()
+                            .find(|m| self.promise_elem(*m).is_some())
+                    }),
                 };
                 let declared_elem = match declared {
                     Some(Ty::Error) => return error_expr(span),
