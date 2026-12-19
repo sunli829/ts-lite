@@ -57,6 +57,11 @@ pub fn resolve_rel(base_file: &Path, rel: &str) -> String {
     }
 }
 
+/// Parses a JSON document.
+pub(crate) fn parse_json(src: &str) -> Result<JsonVal, String> {
+    JsonParser::new(src).parse_root()
+}
+
 pub fn parse_config(src: &str) -> Result<ProjectConfig, String> {
     let val = JsonParser::new(src).parse_root()?;
     let JsonVal::Obj(map) = val else {
@@ -114,7 +119,7 @@ fn expect_str_array(v: JsonVal, key: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-enum JsonVal {
+pub(crate) enum JsonVal {
     Null,
     Bool(bool),
     Num,

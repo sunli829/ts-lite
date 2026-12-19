@@ -43,6 +43,7 @@ pub use send_vm::SendVm;
 pub use tsl_abi;
 pub use tsl_diagnostics::{Diagnostic, Diagnostics, Severity, SourceMap};
 use tsl_driver::ExportInfo;
+pub use tsl_driver::Project;
 pub use tsl_hir::Ty as Type;
 use tsl_hir::{HostKind, HostSig};
 use tsl_interp::Machine;
@@ -121,6 +122,8 @@ pub struct Vm {
     warnings: Diagnostics,
     config: VmConfig,
     timings: LoadTimings,
+    /// Module settings of the project the scripts belong to.
+    project: Project,
 }
 
 /// Stops a VM's execution from any thread ([`Vm::interrupt_handle`]).
@@ -222,10 +225,18 @@ impl Vm {
             warnings: Diagnostics::new(),
             config,
             timings: LoadTimings::default(),
+            project: Project::default(),
         };
         std_core::register(&mut vm);
         vm.builtin_host_count = vm.host_sigs.len();
         vm
+    }
+
+    /// Sets the module settings of the project the scripts belong to (a
+    /// `tsconfig.json`'s `paths` and global declaration files), used by
+    /// [`Vm::check`] and [`Vm::load`].
+    pub fn set_project(&mut self, project: Project) {
+        self.project = project;
     }
 
     /// Statistics of the garbage collector (all zero before a module is
@@ -361,7 +372,7 @@ impl Vm {
             hosts.extend(sigs);
         }
         let file = self.sources.add(name, source);
-        let diagnostics = tsl_driver::check(&mut self.sources, file, &hosts);
+        let diagnostics = tsl_driver::check_project(&mut self.sources, file, &hosts, &self.project);
         let perf_report = tsl_driver::perf_report(&self.sources, file, &diagnostics);
         Ok(CheckResult {
             diagnostics,
@@ -574,7 +585,12 @@ impl Vm {
         let prepare = |diags: &mut Diagnostics| {
             diags.retain(|d| !(d.is_perf() && d.severity == Severity::Info));
         };
-        let compiled = match tsl_driver::compile(&mut self.sources, file, &self.host_sigs) {
+        let compiled = match tsl_driver::compile_project(
+            &mut self.sources,
+            file,
+            &self.host_sigs,
+            &self.project,
+        ) {
             Ok(mut c) => {
                 prepare(&mut c.warnings);
                 if c.warnings.has_errors() {

@@ -2,6 +2,7 @@
 
 mod config;
 mod doc;
+mod tsconfig;
 
 use std::{io::Write, process::ExitCode};
 
@@ -10,7 +11,7 @@ use ts_lite::{generate_rust_bindings, CompiledModule, Error, Type, Vm};
 const USAGE: &str = "\
 usage: tsl run [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--jit-report] [--time] [--gc-stw] [--gc-verify] [--heap-dump] [file.ts|file.tslc] [args...]
        tsl build [--config <tslite.json>] [--no-jit] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [-o <out.tslc>] [file.ts]
-       tsl check [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--perf-report] [--perf-verbose] [file.ts]
+       tsl check [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--decl <host.d.ts>]... [--tsconfig <tsconfig.json>] [--perf-report] [--perf-verbose] [file.ts]
        tsl bindgen [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]... [--name <StructName>] [-o <out.rs>] [file.ts]
        tsl dts [--config <tslite.json>] [--no-std] [--ext <module>]... [--ext-dir <dir>]...
        tsl doc [--no-std] [--no-prelude] [--exclude <pattern>]... [--title <title>] [--theme <theme>] [--custom-css <file>] [-o <dir>] [file.ts|dir]...
@@ -48,6 +49,7 @@ struct Cli {
     heap_dump: bool,
     perf: Perf,
     decls: Vec<String>,
+    tsconfig: Option<String>,
     exts: Vec<String>,
     ext_dirs: Vec<String>,
     name: Option<String>,
@@ -87,6 +89,7 @@ impl Cli {
                     "--perf-report" => cli.perf.report = true,
                     "--perf-verbose" => cli.perf.verbose = true,
                     "--decl" => cli.decls.push(value(&arg)?),
+                    "--tsconfig" => cli.tsconfig = Some(value(&arg)?),
                     "--ext" => cli.exts.push(value(&arg)?),
                     "--ext-dir" => cli.ext_dirs.push(value(&arg)?),
                     "--name" => cli.name = Some(value(&arg)?),
@@ -253,7 +256,7 @@ fn real_main() -> ExitCode {
                 .unwrap_or_else(|| default_struct_name(path));
             bindgen_cmd(path, &source, &struct_name, cli.out.as_deref(), &settings)
         }
-        _ => check(path, &source, &settings, cli.perf),
+        _ => check(path, &source, &settings, cli.tsconfig.as_deref(), cli.perf),
     }
 }
 
@@ -525,7 +528,13 @@ struct Perf {
 
 /// Checks a script against the host functions of `tsl run` and those in
 /// the declaration files.
-fn check(path: &str, source: &str, settings: &Settings, perf: Perf) -> ExitCode {
+fn check(
+    path: &str,
+    source: &str,
+    settings: &Settings,
+    tsconfig: Option<&str>,
+    perf: Perf,
+) -> ExitCode {
     let decls = &settings.decls;
     let mut vm = match settings.vm(false, vec!["tsl".to_string(), path.to_string()]) {
         Ok(vm) => vm,
@@ -534,6 +543,15 @@ fn check(path: &str, source: &str, settings: &Settings, perf: Perf) -> ExitCode 
             return ExitCode::FAILURE;
         }
     };
+    if let Some(t) = tsconfig {
+        match tsconfig::load(t) {
+            Ok(project) => vm.set_project(project),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let mut texts = Vec::new();
     for d in decls {
         match std::fs::read_to_string(d) {

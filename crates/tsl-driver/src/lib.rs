@@ -23,6 +23,20 @@ pub struct Compiled {
     pub warnings: Diagnostics,
 }
 
+/// A project's module settings (a `tsconfig.json`'s, see `tsl check
+/// --tsconfig`): where bare module names resolve and which declaration
+/// files are global.
+#[derive(Debug, Clone, Default)]
+pub struct Project {
+    /// `compilerOptions.paths`: a pattern with at most one `*` and the
+    /// files it maps to (paths with the same `*`), as tsc resolves them:
+    /// an exact pattern first, else the one with the longest prefix.
+    pub paths: Vec<(String, Vec<String>)>,
+    /// Declaration files whose declarations are global (a `tsconfig.json`'s
+    /// `files`), and those they name in `/// <reference path="..." />`.
+    pub global_files: Vec<String>,
+}
+
 /// Core prelude modules compiled with every program, in dependency order.
 const CORE_PRELUDES: &[(&str, &str)] = &[
     ("<prelude:errors>", include_str!("../prelude/errors.ts")),
@@ -170,6 +184,7 @@ fn uses_bigint(text: &str) -> bool {
 fn parse_with_prelude(
     sources: &mut SourceMap,
     file: FileId,
+    project: &Project,
 ) -> (tsl_syntax::ast::Module, Diagnostics) {
     let mut diags = Diagnostics::new();
     let (mut module, user_diags) = tsl_syntax::parse(file, &sources.file(file).text);
@@ -181,9 +196,11 @@ fn parse_with_prelude(
         files: vec![file],
         virtual_files: Vec::new(),
         virtual_modules: Vec::new(),
+        paths: project.paths.clone(),
     };
     let root = sources.file(file).name.clone();
     loader.resolve_imports(sources, &mut module, &root, &mut diags);
+    let globals = loader.load_globals(sources, &project.global_files, &mut diags);
 
     let mut prelude_files = Vec::new();
     let mut prelude_mods = Vec::new();
@@ -228,7 +245,7 @@ fn parse_with_prelude(
     merged.prelude_files = prelude_files;
     merged.prelude_files.extend(loader.virtual_files);
     merged.virtual_modules = loader.virtual_modules;
-    for m in mods.chain(loader.modules).chain([module]) {
+    for m in mods.chain(loader.modules).chain(globals).chain([module]) {
         let offset = merged.items.len();
         merged
             .stmt_ns
@@ -255,6 +272,8 @@ struct Loader {
     virtual_files: Vec<FileId>,
     /// `(internal_ns, logical_name)` for each loaded virtual TypeScript module.
     virtual_modules: Vec<(String, String)>,
+    /// The project's `paths` (see [`Project::paths`]).
+    paths: Vec<(String, Vec<String>)>,
 }
 
 impl Loader {
@@ -275,8 +294,13 @@ impl Loader {
                 _ => continue,
             };
             let (target, is_virtual) = if source.starts_with("./") || source.starts_with("../") {
-                (resolve_path(path, source), false)
-            } else if !source.starts_with("host:") && !source.starts_with("native:") {
+                let p = resolve_path(path, source);
+                (existing_module(&p).unwrap_or(p), false)
+            } else if source.starts_with("host:") || source.starts_with("native:") {
+                continue;
+            } else if let Some(p) = self.mapped(source) {
+                (p, false)
+            } else {
                 let found = (0..sources.len())
                     .map(|i| FileId(i as u32))
                     .find(|f| sources.file(*f).name == source);
@@ -284,8 +308,6 @@ impl Loader {
                     Some(f) => (sources.file(f).name.clone(), true),
                     None => continue,
                 }
-            } else {
-                continue;
             };
             if let Some((_, ns)) = self.loaded.iter().find(|(p, _)| *p == target) {
                 *module_ns = Some(ns.clone());
@@ -317,6 +339,130 @@ impl Loader {
             self.modules.push(m);
         }
     }
+}
+
+impl Loader {
+    /// The file a bare module name maps to by the project's `paths`, if
+    /// one exists: an exact pattern first, else the longest prefix.
+    fn mapped(&self, spec: &str) -> Option<String> {
+        let mut matches: Vec<(usize, &str, &Vec<String>)> = Vec::new();
+        for (pattern, targets) in &self.paths {
+            match pattern.split_once('*') {
+                None if pattern == spec => matches.push((usize::MAX, "", targets)),
+                None => {}
+                Some((pre, suf)) => {
+                    if let Some(sub) = spec.strip_prefix(pre).and_then(|r| r.strip_suffix(suf)) {
+                        matches.push((pre.len(), sub, targets));
+                    }
+                }
+            }
+        }
+        matches.sort_by(|a, b| b.0.cmp(&a.0));
+        matches.into_iter().find_map(|(_, sub, targets)| {
+            targets
+                .iter()
+                .find_map(|t| existing_module(&t.replacen('*', sub, 1)))
+        })
+    }
+
+    /// Loads the global declaration files (and those they reference) and
+    /// what they import; their declarations are in the global scope, as
+    /// the root module's.
+    fn load_globals(
+        &mut self,
+        sources: &mut SourceMap,
+        files: &[String],
+        diags: &mut Diagnostics,
+    ) -> Vec<tsl_syntax::ast::Module> {
+        let mut queue: Vec<String> = files.iter().map(|f| f.replace('\\', "/")).collect();
+        let mut seen: Vec<String> = Vec::new();
+        let mut out = Vec::new();
+        while let Some(path) = queue.pop() {
+            if seen.contains(&path) {
+                continue;
+            }
+            seen.push(path.clone());
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) => {
+                    diags.push(Diagnostic::error(
+                        tsl_diagnostics::codes::UNKNOWN_MODULE,
+                        format!("cannot read the declaration file `{path}`: {e}"),
+                    ));
+                    continue;
+                }
+            };
+            for r in references(&text) {
+                queue.push(resolve_file(&path, &r));
+            }
+            let id = sources.add(path.clone(), text);
+            self.files.push(id);
+            let text = sources.file(id).text.clone();
+            let (mut m, more) = tsl_syntax::parse(id, &text);
+            diags.extend(more);
+            self.resolve_imports(sources, &mut m, &path, diags);
+            out.push(m);
+        }
+        out
+    }
+}
+
+/// The paths in a file's `/// <reference path="..." />` directives.
+fn references(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim_start)
+        .take_while(|l| l.is_empty() || l.starts_with("//"))
+        .filter_map(|l| {
+            let rest = l
+                .strip_prefix("///")?
+                .trim_start()
+                .strip_prefix("<reference")?;
+            let at = rest.find("path=")? + 5;
+            let quote = rest[at..].chars().next()?;
+            let body = &rest[at + 1..];
+            Some(body[..body.find(quote)?].to_string())
+        })
+        .collect()
+}
+
+/// The path of the file `spec` (relative, as written) next to `from`.
+fn resolve_file(from: &str, spec: &str) -> String {
+    let from = from.replace('\\', "/");
+    let dir = from.rfind('/').map_or("", |i| &from[..=i]);
+    let joined = format!("{dir}{spec}");
+    let mut parts: Vec<&str> = Vec::new();
+    for p in joined.split('/') {
+        match p {
+            "." => {}
+            ".." if parts.last().is_some_and(|l| *l != ".." && !l.is_empty()) => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
+}
+
+/// The module file `path` names, as tsc looks for it: itself, or with the
+/// extension `.ts` (as [`resolve_path`] adds) replaced by `.tsx` or
+/// `.d.ts`, or the `index` file of the directory of that name.
+fn existing_module(path: &str) -> Option<String> {
+    let is_file = |p: &str| std::path::Path::new(p).is_file();
+    if is_file(path) {
+        return Some(path.to_string());
+    }
+    let stem = path.strip_suffix(".ts").unwrap_or(path);
+    [
+        ".ts",
+        ".tsx",
+        ".d.ts",
+        "/index.ts",
+        "/index.tsx",
+        "/index.d.ts",
+    ]
+    .iter()
+    .map(|ext| format!("{stem}{ext}"))
+    .find(|p| is_file(p))
 }
 
 /// The path of `spec` (`./x`, `../y/z`) imported from the file `from`,
@@ -923,7 +1069,17 @@ pub fn math_host(op: tsl_hir::MathOp) -> (&'static str, usize) {
 
 /// Parses and type checks a file without generating code.
 pub fn check(sources: &mut SourceMap, file: FileId, hosts: &[HostSig]) -> Diagnostics {
-    let (module, mut diags) = parse_with_prelude(sources, file);
+    check_project(sources, file, hosts, &Project::default())
+}
+
+/// Type-checks a file of a project (see [`Project`]).
+pub fn check_project(
+    sources: &mut SourceMap,
+    file: FileId,
+    hosts: &[HostSig],
+    project: &Project,
+) -> Diagnostics {
+    let (module, mut diags) = parse_with_prelude(sources, file, project);
     if diags.has_errors() {
         return diags;
     }
@@ -946,7 +1102,17 @@ pub fn compile(
     file: FileId,
     hosts: &[HostSig],
 ) -> Result<Compiled, Diagnostics> {
-    let (module, mut diags) = parse_with_prelude(sources, file);
+    compile_project(sources, file, hosts, &Project::default())
+}
+
+/// Compiles a file of a project (see [`Project`]) to bytecode.
+pub fn compile_project(
+    sources: &mut SourceMap,
+    file: FileId,
+    hosts: &[HostSig],
+    project: &Project,
+) -> Result<Compiled, Diagnostics> {
+    let (module, mut diags) = parse_with_prelude(sources, file, project);
     if diags.has_errors() {
         return Err(diags);
     }
