@@ -112,6 +112,7 @@ declare module "lib" {
 }
 interface Loose { id: number; [key: string]: unknown }
 declare const loose: Loose;
+declare function untyped(x: any, ...rest: any[]): any;
 "#;
     let dir = tree(
         "ambient",
@@ -139,6 +140,7 @@ const k: number = util.twice(2) + util.pi;
 const p: Point = { x: add(1, 2), y: 0 };
 const img: string = logo;
 const id: number = loose.id;
+const u: unknown = untyped(1, "a", [2]);
 "#;
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
     let errs = check(

@@ -3028,6 +3028,9 @@ impl Lowerer {
             o::TSType::TSVoidKeyword(k) => keyword("void", k.span),
             o::TSType::TSNeverKeyword(k) => keyword("never", k.span),
             o::TSType::TSNullKeyword(k) => keyword("null", k.span),
+            // (In declaration files `any` is `unknown` for now: any value
+            // is accepted, and results are narrowed before use.)
+            o::TSType::TSAnyKeyword(k) if self.ambient_file => keyword("unknown", k.span),
             o::TSType::TSAnyKeyword(k) => keyword("any", k.span),
             o::TSType::TSUnknownKeyword(k) => keyword("unknown", k.span),
             o::TSType::TSObjectKeyword(k) => keyword("object", k.span),
