@@ -115,6 +115,7 @@ impl Checker<'_> {
         }
         methods.push(("#hasInstance".to_string(), vec![Ty::Unknown], Ty::Bool));
         let members = Members {
+            overloads: Default::default(),
             fields: Vec::new(),
             methods,
             rest_methods: Default::default(),
@@ -249,6 +250,7 @@ impl Checker<'_> {
         }
 
         self.ifaces[iface_idx].members = Members {
+            overloads: Default::default(),
             fields: Vec::new(),
             methods,
             rest_methods: Default::default(),

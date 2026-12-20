@@ -134,7 +134,7 @@ impl Checker<'_> {
     /// Checks `args` against a candidate overload's `(params, has_rest)`,
     /// reusing any expressions already checked in `checked`. Returns the
     /// updated `checked` vector (indexed by AST argument position) on success.
-    fn check_overload_args(
+    pub(crate) fn check_overload_args(
         &mut self,
         ctx: &mut FnCtx,
         params: &[Ty],
@@ -230,7 +230,12 @@ impl Checker<'_> {
 
     /// Converts an implementation's return value to the selected overload's
     /// return type, checking at run time when narrowing is required.
-    fn convert_overload_ret(&mut self, call: hir::Expr, impl_ret: Ty, ov_ret: Ty) -> hir::Expr {
+    pub(crate) fn convert_overload_ret(
+        &mut self,
+        call: hir::Expr,
+        impl_ret: Ty,
+        ov_ret: Ty,
+    ) -> hir::Expr {
         if impl_ret == ov_ret || impl_ret == Ty::Error || ov_ret == Ty::Error {
             return call;
         }

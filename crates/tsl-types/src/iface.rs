@@ -42,6 +42,12 @@ pub(crate) struct Members {
     /// Construct signature (`new (...) => Ret`), when this interface
     /// describes a class / constructor value.
     pub ctor: Option<CtorSig>,
+    /// Overloaded methods (several signatures of one name): their
+    /// signatures (parameter types, return type), in order. The method in
+    /// `methods` then has the dispatch signature: each parameter the union
+    /// of the signatures' (`undefined` where one has fewer), the result the
+    /// union of theirs.
+    pub overloads: HashMap<String, Vec<(Vec<Ty>, Ty)>>,
 }
 
 pub(crate) struct IfaceInfo {
@@ -508,6 +514,18 @@ impl Checker<'_> {
                     }
                     match members.methods.iter_mut().find(|m| m.0 == name.name) {
                         Some(m) if m.1 == ps && m.2 == r => {}
+                        // Another signature: an overload (rest parameters
+                        // excepted).
+                        Some(m) if !has_rest && !members.rest_methods.contains(&name.name) => {
+                            let sigs = members
+                                .overloads
+                                .entry(name.name.clone())
+                                .or_insert_with(|| vec![(m.1.clone(), m.2)]);
+                            sigs.push((ps, r));
+                            let (dp, dr) = dispatch_sig(sigs);
+                            m.1 = dp;
+                            m.2 = dr;
+                        }
                         Some(_) => self.duplicate_member(&name),
                         None => {
                             if has_rest {
@@ -579,6 +597,9 @@ impl Checker<'_> {
                             if bm.rest_methods.contains(&m.0) {
                                 members.rest_methods.insert(m.0.clone());
                             }
+                            if let Some(o) = bm.overloads.get(&m.0) {
+                                members.overloads.insert(m.0.clone(), o.clone());
+                            }
                             members.methods.push(m);
                         }
                     }
@@ -624,6 +645,9 @@ impl Checker<'_> {
                         if !members.methods.iter().any(|g| g.0 == m.0) {
                             if bm.rest_methods.contains(&m.0) {
                                 members.rest_methods.insert(m.0.clone());
+                            }
+                            if let Some(o) = bm.overloads.get(&m.0) {
+                                members.overloads.insert(m.0.clone(), o.clone());
                             }
                             members.methods.push(m);
                         }
@@ -679,6 +703,7 @@ impl Checker<'_> {
                     }
                 }
                 Some(Members {
+                    overloads: Default::default(),
                     fields: direct,
                     methods,
                     rest_methods: Default::default(),
@@ -1152,6 +1177,19 @@ impl Checker<'_> {
             return Some(error_expr(span));
         };
         let (_, params, ret) = members.methods[i].clone();
+        if let Some(sigs) = members.overloads.get(&method.name).cloned() {
+            let iface = self.iface_id(obj.ty);
+            return Some(self.iface_overload_call(
+                ctx,
+                obj,
+                (iface, i as u32),
+                &method.name,
+                (&params, ret),
+                &sigs,
+                args,
+                span,
+            ));
+        }
         let has_rest = members.rest_methods.contains(&method.name);
         let iface = self.iface_id(obj.ty);
         let mut all = vec![obj];
@@ -1172,6 +1210,70 @@ impl Checker<'_> {
             ret,
             span,
         ))
+    }
+
+    /// A call of overloaded interface method `slot` (with the dispatch
+    /// signature `dispatch`): the first of `sigs` the arguments match, its
+    /// arguments converted to the dispatch parameters (omitted ones
+    /// `undefined`) and the result converted to its return type.
+    #[allow(clippy::too_many_arguments)]
+    fn iface_overload_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        (iface, slot): (hir::IfaceId, u32),
+        name: &str,
+        (params, ret): (&[Ty], Ty),
+        sigs: &[(Vec<Ty>, Ty)],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        for (ps, r) in sigs {
+            let mark = self.diags.len();
+            let Some(checked) = self.check_overload_args(ctx, ps, false, args, Vec::new()) else {
+                self.diags.truncate(mark);
+                continue;
+            };
+            let mut all = vec![obj];
+            for (k, &p) in params.iter().enumerate() {
+                let e = match checked.get(k).cloned().flatten() {
+                    Some(e) => self.coerce(e, p),
+                    None => mk(ExprKind::Const(hir::Const::Undefined), p, span),
+                };
+                all.push(e);
+            }
+            let call = mk(
+                ExprKind::CallIface {
+                    iface,
+                    method: slot,
+                    args: all,
+                },
+                ret,
+                span,
+            );
+            return self.convert_overload_ret(call, ret, *r);
+        }
+        for a in args {
+            let mark = self.diags.len();
+            self.check_expr(ctx, a, None);
+            self.diags.truncate(mark);
+        }
+        let list: Vec<String> = sigs
+            .iter()
+            .map(|(ps, r)| {
+                let ps: Vec<String> = ps.iter().map(|t| t.to_string()).collect();
+                format!("`{name}({}): {r}`", ps.join(", "))
+            })
+            .collect();
+        self.diags.push(
+            Diagnostic::error(
+                codes::TYPE_MISMATCH,
+                format!("no overload of `{name}` matches this call"),
+            )
+            .with_span(span)
+            .with_note(format!("the overloads are {}", list.join(", "))),
+        );
+        error_expr(span)
     }
 
     /// The anonymous class used for object literals of object type `shape`.
@@ -2385,4 +2487,20 @@ fn add_call_base(members: &mut Members, ty: Ty) -> bool {
             .push((ast::CALL_MEMBER.to_string(), ty, true));
     }
     true
+}
+
+/// The dispatch signature of overloaded interface method signatures `sigs`
+/// (see `Members::overloads`).
+fn dispatch_sig(sigs: &[(Vec<Ty>, Ty)]) -> (Vec<Ty>, Ty) {
+    let n = sigs.iter().map(|s| s.0.len()).max().unwrap_or(0);
+    let params = (0..n)
+        .map(|i| {
+            Ty::union(
+                sigs.iter()
+                    .map(|s| s.0.get(i).copied().unwrap_or(Ty::Undefined)),
+            )
+        })
+        .collect();
+    let ret = Ty::union(sigs.iter().map(|s| s.1));
+    (params, ret)
 }
