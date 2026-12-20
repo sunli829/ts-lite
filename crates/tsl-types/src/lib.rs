@@ -1949,7 +1949,31 @@ impl<'a> Checker<'a> {
         if self.imported_locals.contains(&q) {
             return None;
         }
-        self.module_scope.get(&q).copied()
+        if let Some(&b) = self.module_scope.get(&q) {
+            return Some(b);
+        }
+        // A member of the namespace merged with the `export =` value
+        // (`namespace path { interface ParsedPath ... }`, `export = path`).
+        let local = self
+            .module
+            .default_exports
+            .iter()
+            .find(|(ns, _)| ns == target)
+            .map(|(_, n)| n.clone())?;
+        let dq = if target.is_empty() {
+            local
+        } else {
+            format!("{target}.{local}")
+        };
+        let i = self.module_scope.get(&dq).and_then(|&b| match b {
+            Binding::Namespace(i) => Some(i),
+            b => self.merged_ns(b),
+        })?;
+        let ns = self.module.namespaces[i].clone();
+        if ns == target {
+            return None;
+        }
+        self.resolve_export(&ns, name)
     }
 
     /// Links module exports, re-exports, and imports to a fixpoint (first

@@ -118,6 +118,10 @@ declare class Phase {
   static level: number;
   readonly NONE: 0;
 }
+interface Tagged extends Phase {
+  tag: string;
+}
+declare const tagged: Tagged;
 declare class Failure extends Error {
   constructor(message?: string);
   readonly name: string;
@@ -155,6 +159,8 @@ const none: 0 = Phase.NONE;
 Phase.level = 2;
 const f: Error = new Failure("x");
 const code: number = new Failure().code + new Phase().NONE;
+const tag: string = tagged.tag;
+const tagNone: 0 = tagged.NONE;
 "#;
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
     let errs = check(
@@ -238,6 +244,9 @@ declare module "@x/path" {
   const path: path.PlatformPath;
   export = path;
 }
+declare module "pathx" {
+  export type { PlatformPath } from "@x/path";
+}
 declare module "bytes" {
   export { Bytes } from "@x/bytes";
   const d: { Bytes: typeof import("bytes").Bytes };
@@ -262,6 +271,8 @@ const s: string = d.atob("x") + d.base("y") + path.sep;
 import bytes, { Bytes } from "bytes";
 const b: Bytes = bytes.Bytes.alloc(1);
 const n: number = Bytes.alloc(2).size + b.size;
+import type { PlatformPath } from "pathx";
+const pp: PlatformPath = path;
 "#;
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
 }

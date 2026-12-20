@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
-use tsl_hir::{self as hir, ExprKind, LocalId, Place, Ty, TyKind};
+use tsl_hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty, TyKind};
 use tsl_syntax::ast;
 
 use crate::{
@@ -232,7 +232,7 @@ impl Checker<'_> {
                 );
                 return Ty::Error;
             };
-            if m.ctor.is_some() || !m.generic.is_empty() {
+            if m.ctor.is_some() {
                 self.error(
                     codes::INTERSECTION,
                     format!("an intersection with `{t}` is not supported yet"),
@@ -259,7 +259,17 @@ impl Checker<'_> {
             for (name, ps, r) in m.methods {
                 has_methods = true;
                 if !merged.methods.iter().any(|x| x.0 == name) {
+                    if let Some(o) = m.overloads.get(&name) {
+                        merged.overloads.insert(name.clone(), o.clone());
+                    }
                     merged.methods.push((name, ps, r));
+                }
+            }
+            // (Generic methods refer to their interfaces' signatures.)
+            for g in m.generic {
+                has_methods = true;
+                if !merged.generic.iter().any(|x| x.0 == g.0) {
+                    merged.generic.push(g);
                 }
             }
             merged.rest_methods.extend(m.rest_methods);
@@ -628,7 +638,7 @@ impl Checker<'_> {
                     if ty == Ty::Error || add_call_base(&mut members, ty) {
                         continue;
                     }
-                    let Some(bm) = self.members_of(ty) else {
+                    let Some(bm) = self.members_of(ty).or_else(|| self.class_members(ty)) else {
                         self.error(
                             codes::NOT_A_CLASS,
                             format!("`{}` is not an interface", base.name),
@@ -686,6 +696,32 @@ impl Checker<'_> {
             ),
             name.span,
         );
+    }
+
+    /// The public instance members of class type `ty`, for an interface
+    /// extending the class (as in TypeScript).
+    fn class_members(&mut self, ty: Ty) -> Option<Members> {
+        let c = self.class_index(ty)?;
+        self.resolve_class(c);
+        let mut m = Members::default();
+        for f in &self.classes[c].fields {
+            if f.access == ast::Access::Public {
+                m.fields.push((f.name.clone(), f.ty, f.readonly));
+            }
+        }
+        let methods: Vec<(String, FuncId)> = self.classes[c]
+            .methods
+            .iter()
+            .filter(|x| x.access == ast::Access::Public)
+            .map(|x| (x.name.clone(), x.func))
+            .collect();
+        for (name, f) in methods {
+            let info = &self.funcs[f.0 as usize];
+            if let Some(r) = info.ret {
+                m.methods.push((name, info.params.clone(), r));
+            }
+        }
+        Some(m)
     }
 
     /// The members of an interface-like type.
