@@ -259,6 +259,9 @@ impl Checker<'_> {
 
     /// The lookup namespace of interface `idx`'s code.
     pub(crate) fn iface_ns(&self, idx: usize) -> String {
+        if let Some(ns) = self.anon_iface_ns.get(&idx) {
+            return ns.clone();
+        }
         let root = self.ifaces[idx].template.unwrap_or(idx);
         let ns = ns_of(&self.ifaces[idx].name);
         if self.prelude_ifaces.contains(&root) {

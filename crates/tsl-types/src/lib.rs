@@ -414,6 +414,9 @@ struct Checker<'a> {
     recursive_aliases: HashMap<usize, usize>,
     /// Union aliases that refer to themselves: their reserved types.
     recursive_unions: HashMap<usize, Ty>,
+    /// The namespaces anonymous interfaces (object types with methods) are
+    /// written in.
+    anon_iface_ns: HashMap<usize, String>,
     /// The same for instances of generic aliases (`type S<T> = T | S<T>[]`).
     recursive_generic_unions: HashMap<(usize, Vec<Ty>), Ty>,
     /// Interface-like types accessed dynamically (`hir::IfaceId` order).
@@ -753,6 +756,7 @@ impl<'a> Checker<'a> {
             resolving_aliases: Vec::new(),
             recursive_aliases: HashMap::new(),
             recursive_unions: HashMap::new(),
+            anon_iface_ns: HashMap::new(),
             recursive_generic_unions: HashMap::new(),
             used_ifaces: Vec::new(),
             shape_classes: HashMap::new(),

@@ -149,6 +149,8 @@ impl Checker<'_> {
             generic_instances: Vec::new(),
         });
         let _ = span;
+        // (Its member types resolve where it is written.)
+        self.anon_iface_ns.insert(idx, self.ns.clone());
         self.resolve_interface(idx);
         ty
     }
