@@ -524,7 +524,6 @@ impl Checker<'_> {
             self.call_expected = saved_expected;
             let (ov_env, pre_checked) = if !ov.type_params.is_empty() {
                 let ov_sig = GenericSig {
-                    name,
                     type_params: &ov.type_params,
                     params: &ov.params,
                     ret: Some(&ov.ret),

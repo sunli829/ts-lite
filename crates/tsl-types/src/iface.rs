@@ -1952,7 +1952,6 @@ impl Checker<'_> {
         };
         let outer = self.ifaces[decl].type_args.clone();
         let sig = crate::generics::GenericSig {
-            name: &name,
             type_params: &type_params,
             params: &params,
             ret: Some(&ret),

@@ -235,7 +235,7 @@
 | `x as T` / `<T>x` | 只在编译期起作用，运行时不检查；可以向下转型 | 同样不生成指令（design.md 11.14），但只允许不改变值的转换：恒等、类的向上转型、对象到接口、字面量到其基础类型或更宽的字面量联合、引用值放入引用的联合。向下转型（联合到成员、父类到子类、`unknown` 到具体类型、`string` 到字面量）是编译错误，改用 `instanceof` / `typeof` 等收窄；改变表示的转换（数值之间、原始值装箱为 `unknown` 或含原始值的联合）也是编译错误，数值用 `i32(x)` 等，其余赋给对应类型的变量 |
 | 收窄后的字段与模块变量 `if (this.x !== null) { f(); this.x.length }` | 收窄跨函数调用仍成立（`f` 把 `this.x` 改为 `null` 时运行时 `TypeError`，类型系统不报） | 收窄规则相同；收窄后的读取保留一次检查，`f` 改了它时抛 `TypeError`。检查与读取之间没有调用、赋值、`await`、`yield` 且不跨循环时省掉检查 |
 | 抛出非 `Error` 的值 | 原样抛出，`catch` 得到原值 | 编译错误：只能抛出 `Error` 及其子类的实例（design.md 11.14） |
-| `const u: U = JSON.parse(s)`（期望类型为 `U`） | 返回 `any`，不检查 | `JSON.parse` 是前导库中的泛型 `parse<T>(text): T`，`T` 由期望类型推断（通用的泛型推断规则），按 `U` 直接解析并检查，不符抛 `TypeError`；推断不出 `T` 时是编译错误（TSL2012），需写出类型实参。`T` 为 `unknown` 时得到的值只能经 `reflect` 模块读取 |
+| `const u: U = JSON.parse(s)`（期望类型为 `U`） | 返回 `any`，不检查 | `JSON.parse` 是前导库中的泛型 `parse<T>(text): T`，`T` 由期望类型推断（通用的泛型推断规则），按 `U` 直接解析并检查，不符抛 `TypeError`；推断不出时 `T` 为 `unknown`（同 TS 的推断规则）。`T` 为 `unknown` 时得到的值只能经 `reflect` 模块读取 |
 | `JSON.parse` 的 `reviver` 参数 | 支持 | 不支持（design.md 11.14） |
 | `JSON.parse<T>(s)` | 没有类型参数（返回 `any`） | 见 4.4 |
 | 重载函数的调用结果 | 类型为所选签名的返回类型，运行时不检查 | 实现的返回值按所选签名的返回类型在运行时检查，不符抛 `TypeError` |
@@ -268,7 +268,6 @@
 | 没有写入的空数组（`const a = [];` 之后没有 `push` 等） | 只在读取它的值时报错（`a.length` 可以） | 总是报错，需写出类型 |
 | 给带默认值的参数显式传 `undefined` | 使用默认值 | 编译错误（参数类型不含 `undefined`），省略该实参即可 |
 | `unknown` 转为接口或对象类型（C7a 起；含 `U[]`、`U \| null`、元组等含有它们的类型，赋值、传参、`as` 都算） | 允许（用 `as`） | 编译错误：装箱的值没有固定布局，不复制就无法成为结构体。JSON 用 `JSON.parse<U>(s)` 或写在期望 `U` 的位置；类实例用 `instanceof` 收窄后使用 |
-| 推断不出的类型参数（既不能从实参、也不能从期望类型推断，且没有默认值） | 取约束或 `unknown` | 编译错误，需写出类型实参（单态化需要具体类型） |
 | 把元组当作数组（C7a 起：赋给 `T[]`、传给数组参数，或调用 `push` / `pop` / `shift` / `unshift` / `splice` / `sort` / `reverse` / `fill` / `copyWithin`） | 允许（元组就是数组） | 编译错误：元组是定长结构体；用 `[...t]` 显式复制成数组。不修改元组的方法（`map`、`filter`、`join`、`includes`、`slice`、`reduce` 等）可以直接调用，结果与 JS 相同 |
 
 ### 4.2 比 TS 更宽松 🔓
@@ -297,14 +296,14 @@
 - `Iterable<T>`：前导库接口 `{ [Symbol.iterator](): Generator<T> }`（TS 返回 `Iterator<T>`）；数组、字符串、元组、`Map` / `Set`、生成器与带 `[Symbol.iterator]` 的类都满足它（作泛型约束、`extends` 与 `infer`）。既可作泛型约束（`<I extends Iterable<T>>`，按实际类型单态化，零开销），也可作普通类型（参数、字段、返回值、函数类型、数组元素；经接口动态分派，`for...of` 走生成器）。字符串与数组是接口值：按前导库给它们原型的方法（`X.prototype.m = ...`，含 `[Symbol.iterator]`）结构匹配接口，转换不分配；接口值为字符串时 `typeof` 为 `"string"`、`===` 比较内容，同 JS。`length` 可经接口读写（如 `{ length: number }`）；每种数组类型各有一张接口表（`Dog[]` 与 `Cat[]` 可用作同一接口，各用各的 `join`；`readonly T[]` 与 `T[]` 共用）。与 TS 不同：`number` / `boolean` 不是接口值；编译器直接实现的数组方法（如 `push`）不参与匹配。条件类型中数组按元素判断（`number[] extends readonly unknown[]` 为真）。
 - `ReadonlyArray<T>` 是 `readonly T[]` 的别名（TS 中是接口）。`readonly T[]` 是独立的类型（运行时与数组相同）：下标写入、`length` 赋值与会修改数组的方法（`push` / `pop` / `shift` / `unshift` / `splice` / `sort` / `reverse` / `fill` / `copyWithin`）报错，`T[]` 可赋给它，反之不行（同 TS）。**数组的协变与 TS 不同**：TS 允许 `Dog[]` 赋给 `Animal[]`（不严密：之后可经 `Animal[]` 放进别的动物）；ts-lite 只允许赋给 `readonly Animal[]`（元素为引用、表示相同时零成本），可变的 `Animal[]` 报错并提示改用 `readonly`。泛型调用中回调返回的类型参数在推断时参考期望类型：`const xs: Animal[] = dogs.map((d) => d)` 推断 `U` 为 `Animal`（TS 推断为 `Dog`，再靠数组协变赋值），结果相同。前导库数组方法中不修改数组的都收 `readonly T[]`，回调的第三个参数为 `readonly T[]`（TS 对可变数组为 `T[]`）。`ReadonlyMap<K, V>` / `ReadonlySet<T>` 是前导库接口，`Map` / `Set` 按结构满足；迭代方法返回 `Generator`（TS 为 `MapIterator` 等），`forEach` 回调的第三个参数是 `Map` / `Set`（TS 为 `ReadonlyMap` / `ReadonlySet`：接口方法须与类的方法签名一致）。接口值可以 `for...of`、展开与 `Array.from`（经 `[Symbol.iterator]()` 或 `next()`）。`Set` 补上 `entries()`。
 - `Iterator<T, TReturn, TNext>` / `IterableIterator` / `AsyncIterator` / `AsyncIterableIterator` / `AsyncIterable<T>` 是前导库接口；`TReturn` / `TNext` 的缺省值与 `Generator` 相同（`void` / `undefined`，TS 为 `any`），`[Symbol.iterator]()` / `[Symbol.asyncIterator]()` 返回 `Generator` / `AsyncGenerator`（TS 为 `Iterator` 等）。`AsyncIterable<T>` 与 `Iterable<T>` 一样按迭代协议匹配（作约束、`extends` 与 `infer`）。数组的 `keys()` / `values()` / `entries()` 返回 `Generator`（TS 为 `ArrayIterator`）。类方法的参数可以比所实现接口的方法少（与 TS 相同，如 `next(): IteratorResult<T>` 实现 `Iterator<T>`）。
-- `object` 类型（非原始值：对象、数组、函数，不含 `null` / `undefined`、`bigint`、`symbol`）：表示与 `unknown` 相同，读成员前须先收窄（`instanceof` 等）；`Array.isArray(x: object)` 不把 `x` 收窄成数组（同 `unknown`，元素表示未知），TS 收窄为 `any[]`。作约束 `T extends object` 与条件类型 `T extends object ? … : …` 同 TS。`NoInfer<T>` 同 TS（推断不出类型参数时仍是编译错误，见 4.1）。
+- `object` 类型（非原始值：对象、数组、函数，不含 `null` / `undefined`、`bigint`、`symbol`）：表示与 `unknown` 相同，读成员前须先收窄（`instanceof` 等）；`Array.isArray(x: object)` 不把 `x` 收窄成数组（同 `unknown`，元素表示未知），TS 收窄为 `any[]`。作约束 `T extends object` 与条件类型 `T extends object ? … : …` 同 TS。`NoInfer<T>` 同 TS。
 - `Array.from` / `of` / `isArray` 写在前导库中：`from(src, f?)` 接受任意可迭代值或类数组 `{ length: n }`（后者传给 `f` 的值为 `undefined`）；结果的元素类型由 `f` 或源的元素类型决定（类数组且无 `f` 时为 `undefined[]`，TS 为 `unknown[]`）。
 
 ### 4.4 TS 中没有的扩展 ➕
 
 - 内建类型 `i32`、`i64`、`u8`、`f32`、`f64`（`number` 即 `f64`），以及转换函数 `i32(x)`、`i64(x)`、`u8(x)`、`f32(x)`、`f64(x)`。
 - 整数字面量按上下文定型（`let i: i32 = 0`、传给 `i64` 参数的 `1`）。
-- `JSON.parse<T>(s)`：按类型 `T` 直接解析成结构体（数值、布尔、字符串、数组、无方法的对象类型与接口、它们的联合（含 `null` / `undefined`）、`unknown`（只能经 `reflect` 读取），可以递归）；类型不符抛 `TypeError: JSON.parse: expected ..., got ... at $.path`，缺少必需属性也抛 `TypeError`，未知属性忽略。不写类型参数时由期望类型推断（`const u: U = JSON.parse(s)`），推断不出时是编译错误。也支持 `Record<string, T>`（按出现顺序逐键）与一般联合（按 JSON 值的种类取第一个同类成员：数值、布尔、字符串、数组、对象；两个对象成员时取前者，不按属性挑选）。其他目标类型（带方法的接口、函数等）调用时抛 `TypeError`（消息为 ``JSON.parse: cannot parse into `T`: …``，与 Go 的 `json.Unmarshal` 一样在运行时报告，原先是编译错误）：`JSON.parse<T>` 是前导库中的普通函数，经通用的类型反射原语取得 `T` 的运行时描述，解析由运行时库完成，编译器不认识它。
+- `JSON.parse<T>(s)`：按类型 `T` 直接解析成结构体（数值、布尔、字符串、数组、无方法的对象类型与接口、它们的联合（含 `null` / `undefined`）、`unknown`（只能经 `reflect` 读取），可以递归）；类型不符抛 `TypeError: JSON.parse: expected ..., got ... at $.path`，缺少必需属性也抛 `TypeError`，未知属性忽略。不写类型参数时由期望类型推断（`const u: U = JSON.parse(s)`），推断不出时 `T` 为 `unknown`。也支持 `Record<string, T>`（按出现顺序逐键）与一般联合（按 JSON 值的种类取第一个同类成员：数值、布尔、字符串、数组、对象；两个对象成员时取前者，不按属性挑选）。其他目标类型（带方法的接口、函数等）调用时抛 `TypeError`（消息为 ``JSON.parse: cannot parse into `T`: …``，与 Go 的 `json.Unmarshal` 一样在运行时报告，原先是编译错误）：`JSON.parse<T>` 是前导库中的普通函数，经通用的类型反射原语取得 `T` 的运行时描述，解析由运行时库完成，编译器不认识它。
 - 值层面的映射表达式 `{ [P in keyof x]: e }`（可带 `as` 子句，如 `{ [K in keyof o as Exclude<K, "id">]: o[K] }`）：结果类型即对应的映射类型——`x` 为对象时得对象，为元组时得元组（`P` 是下标），为数组时得数组；`x` 须为变量，数组不能带 `as`。用于不经 `as` 写出元组精确的函数（如 `Promise.all`）。TypeScript 没有这种语法（`tsc` 报语法错误）。
 - 每个模块自动包含 prelude 中的 `Error`、`TypeError`、`RangeError`、`SyntaxError`、`ReferenceError`、`EvalError`、`URIError`（可以用同名声明遮蔽，见 3.5）。
 

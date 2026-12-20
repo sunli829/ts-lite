@@ -10,14 +10,6 @@ error[TSL2001]: type `number` does not satisfy the constraint `string` of `T`
 8 | needs(1);
   | ^^^^^^^^
 
-error[TSL2012]: cannot infer the type argument `T` of `noInfer`
-  --> generics.ts:12:1
-   |
-12 | noInfer();
-   | ^^^^^^^^^
-   |
-   = help: write the type arguments explicitly: `noInfer<...>(...)`
-
 error[TSL2012]: generic type `Box` needs type arguments
   --> generics.ts:16:10
    |

@@ -19,7 +19,6 @@ use crate::{
 /// parameters, and the bindings of the type parameters around it (those of
 /// a generic class instance, for its methods).
 pub(crate) struct GenericSig<'d> {
-    pub name: &'d str,
     pub type_params: &'d [ast::TypeParam],
     pub params: &'d [ast::Param],
     pub ret: Option<&'d ast::TypeExpr>,
@@ -561,18 +560,11 @@ impl Checker<'_> {
                     tys.push(t);
                 }
                 None => {
-                    self.diags.push(
-                        Diagnostic::error(
-                            codes::CANNOT_INFER,
-                            format!("cannot infer the type argument `{name}` of `{}`", sig.name),
-                        )
-                        .with_span(span)
-                        .with_help(format!(
-                            "write the type arguments explicitly: `{}<...>(...)`",
-                            sig.name
-                        )),
-                    );
-                    return None;
+                    // No inference candidates: the constraint, or
+                    // `unknown` (as in TypeScript).
+                    let mut env = sig.outer.clone();
+                    env.extend(param_names.iter().cloned().zip(tys.iter().copied()));
+                    tys.push(self.uninferred(&env, p));
                 }
             }
         }
@@ -681,7 +673,6 @@ impl Checker<'_> {
             return self.generic_fn_overload_call(ctx, template, type_args, args, span);
         }
         let sig = GenericSig {
-            name: &decl.name.name,
             type_params: &decl.type_params,
             params: &decl.params,
             ret: decl.ret.as_ref(),
@@ -957,6 +948,18 @@ impl Checker<'_> {
         }
     }
 
+    /// A type argument with no inference candidates: its constraint, or
+    /// `unknown` (as in TypeScript).
+    fn uninferred(&mut self, env: &[(String, Ty)], p: &ast::TypeParam) -> Ty {
+        match &p.constraint {
+            Some(c) => {
+                let env = env.to_vec();
+                self.with_type_env(&env, |this| this.resolve_type(c))
+            }
+            None => Ty::Unknown,
+        }
+    }
+
     /// Unifies the generic interface `Template<args>` against `ty`, which
     /// is not one of its instances (an object literal's type), through the
     /// properties the interface declares: their types give its type
@@ -1179,21 +1182,13 @@ impl Checker<'_> {
                     tys.push(t);
                 }
                 None => {
-                    self.diags.push(
-                        Diagnostic::error(
-                            codes::CANNOT_INFER,
-                            format!(
-                                "cannot infer the type argument `{}` of `{}`",
-                                p.name.name, decl.name.name
-                            ),
-                        )
-                        .with_span(span)
-                        .with_help(format!(
-                            "write the type arguments explicitly: `new {}<...>(...)`",
-                            decl.name.name
-                        )),
-                    );
-                    return None;
+                    let env: Vec<(String, Ty)> = decl
+                        .type_params
+                        .iter()
+                        .map(|q| q.name.name.clone())
+                        .zip(tys.iter().copied())
+                        .collect();
+                    tys.push(self.uninferred(&env, p));
                 }
             }
         }

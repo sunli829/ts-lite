@@ -5620,7 +5620,6 @@ impl Checker<'_> {
         let m = &decl.methods[g.mi];
         self.check_access(ctx, g.access, g.owner, &m.name.name, span);
         let sig = crate::generics::GenericSig {
-            name: &m.name.name,
             type_params: &m.type_params,
             params: &m.params,
             ret: m.ret.as_ref(),

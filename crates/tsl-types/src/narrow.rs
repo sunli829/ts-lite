@@ -718,7 +718,6 @@ impl Checker<'_> {
                             return None;
                         }
                         let sig = crate::generics::GenericSig {
-                            name: &decl.name.name,
                             type_params: &decl.type_params,
                             params: &decl.params,
                             ret: decl.ret.as_ref(),
