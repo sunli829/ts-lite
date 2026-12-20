@@ -468,6 +468,7 @@ impl Checker<'_> {
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {
             self.unify_te(ret, expected, &vars, &mut contextual);
         }
+        let mut retry = Vec::new();
         for (i, a) in args.iter().enumerate() {
             if i >= rest_tuple_from || !deferred(self, ctx, a, i) {
                 continue;
@@ -520,11 +521,25 @@ impl Checker<'_> {
                     }
                 }
             }
+            let unbound = param_te.is_some_and(|t| mentions_unbound(t, &vars, &bindings));
             let e = match (&a.kind, plain) {
+                // Parameter types not all known yet: checked for inference
+                // only, and again once the type arguments are known.
+                (ast::ExprKind::Lambda(lam), Some((ps, r))) if unbound => {
+                    retry.push(i);
+                    self.speculate(|c| c.check_lambda_with(ctx, lam, Some(ps), r))
+                        .0
+                }
                 (ast::ExprKind::Lambda(lam), Some((ps, r))) => {
                     self.check_lambda_with(ctx, lam, Some(ps), r)
                 }
-                (ast::ExprKind::Lambda(lam), None) => self.check_lambda_with(ctx, lam, None, None),
+                // No context yet: checked for inference only, and again
+                // once the type arguments are known.
+                (ast::ExprKind::Lambda(lam), None) => {
+                    retry.push(i);
+                    self.speculate(|c| c.check_lambda_with(ctx, lam, None, None))
+                        .0
+                }
                 // A generic function: instantiated for the known parameter
                 // types (an unknown return type does not constrain it).
                 (_, expected) => {
@@ -567,6 +582,30 @@ impl Checker<'_> {
                     tys.push(self.uninferred(&env, p));
                 }
             }
+        }
+        // The lambdas checked without context: checked with the parameter
+        // types now known (e.g. `mount(() => ...)` for `(props: P) => R`,
+        // `P` its constraint).
+        let full: HashMap<String, Ty> = param_names
+            .iter()
+            .cloned()
+            .zip(tys.iter().copied())
+            .collect();
+        for i in retry {
+            let ast::ExprKind::Lambda(lam) = &args[i].kind else {
+                continue;
+            };
+            let mut env = sig.outer.clone();
+            env.extend(full.iter().map(|(k, &v)| (k.clone(), v)));
+            let sig_now = self
+                .arg_type_expr(sig.params, i + offset)
+                .map(|t| self.with_type_env(&env, |this| this.resolve_type(t)))
+                .and_then(|t| t.non_null().signature())
+                .map(|(ps, r)| (ps, Some(r)));
+            checked[i] = Some(match sig_now {
+                Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), r),
+                None => self.check_lambda_with(ctx, lam, None, None),
+            });
         }
         Some((tys, checked))
     }
