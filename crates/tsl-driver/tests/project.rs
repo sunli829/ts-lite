@@ -364,3 +364,28 @@ fn skip_lib_check() {
     // Errors in the program itself are still reported.
     assert_eq!(check(&dir, "const s: string = fine;\n", &project).len(), 1);
 }
+
+#[test]
+fn typeof_imported_function_in_signatures() {
+    let dir = tree(
+        "typeof_imported_fn",
+        &[(
+            "types/t.d.ts",
+            "export declare function open(entry: string): Promise<number>;\n",
+        )],
+    );
+    let project = Project {
+        paths: vec![("t".into(), vec![format!("{dir}/types/t.d.ts")])],
+        ..Default::default()
+    };
+    // `App` is resolved while functions are declared, before imported
+    // functions are otherwise linked.
+    let main = r#"
+import { open } from "t";
+type App = Awaited<ReturnType<typeof open>>;
+function twice(app: App): number {
+  return app * 2;
+}
+"#;
+    assert_eq!(check(&dir, main, &project), Vec::<String>::new());
+}

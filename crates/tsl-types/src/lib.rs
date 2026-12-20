@@ -2075,7 +2075,7 @@ impl<'a> Checker<'a> {
     /// Links module exports, re-exports, and imports to a fixpoint (first
     /// for types, then for functions and variables); `last` reports missing
     /// names.
-    fn link_modules(&mut self, last: bool) {
+    pub(crate) fn link_modules(&mut self, last: bool) {
         loop {
             let mut progress = false;
             progress |= self.link_exports_pass(false);

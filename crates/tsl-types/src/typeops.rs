@@ -430,7 +430,12 @@ impl Checker<'_> {
             ast::TypeExpr::TypeOf(name) if self.typeof_locals.contains_key(&name.name) => {
                 self.typeof_locals[&name.name]
             }
-            ast::TypeExpr::TypeOf(name) => match self.module_get(&name.name) {
+            ast::TypeExpr::TypeOf(name) => match self.module_get(&name.name).or_else(|| {
+                // (An imported function or variable named before the
+                // imports of values are linked: linked now.)
+                self.link_modules(false);
+                self.module_get(&name.name)
+            }) {
                 Some(Binding::Global { id, .. }) => match self.globals[id.0 as usize]
                     .ty
                     .or_else(|| self.global_type_on_demand(id))
