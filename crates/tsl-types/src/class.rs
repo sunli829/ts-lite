@@ -430,6 +430,15 @@ impl Checker<'_> {
         }
         let mut seen: HashMap<String, Span> = HashMap::new();
         let mut add_field = |this: &mut Self, f: FieldInfo, fields: &mut Vec<FieldInfo>| {
+            // An inherited field declared again with its type (as tsc
+            // allows): the inherited one.
+            if !seen.contains_key(&f.name)
+                && fields
+                    .iter()
+                    .any(|g| g.name == f.name && g.owner != idx && g.ty == f.ty && f.init.is_none())
+            {
+                return;
+            }
             if fields.iter().any(|g| g.name == f.name) || seen.contains_key(&f.name) {
                 this.error(
                     codes::DUPLICATE,

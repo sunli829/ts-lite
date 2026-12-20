@@ -113,6 +113,16 @@ declare module "lib" {
 interface Loose { id: number; [key: string]: unknown }
 declare const loose: Loose;
 declare function untyped(x: any, ...rest: any[]): any;
+declare class Phase {
+  static readonly NONE: 0;
+  static level: number;
+  readonly NONE: 0;
+}
+declare class Failure extends Error {
+  constructor(message?: string);
+  readonly name: string;
+  readonly code: number;
+}
 "#;
     let dir = tree(
         "ambient",
@@ -141,6 +151,10 @@ const p: Point = { x: add(1, 2), y: 0 };
 const img: string = logo;
 const id: number = loose.id;
 const u: unknown = untyped(1, "a", [2]);
+const none: 0 = Phase.NONE;
+Phase.level = 2;
+const f: Error = new Failure("x");
+const code: number = new Failure().code + new Phase().NONE;
 "#;
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
     let errs = check(

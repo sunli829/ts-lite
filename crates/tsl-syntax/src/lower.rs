@@ -2692,6 +2692,65 @@ impl Lowerer {
             .type_annotation
             .as_ref()
             .and_then(|t| self.type_expr(&t.type_annotation));
+        // A static field of a declared class: a static getter (and setter)
+        // that the host provides (it throws otherwise), as a static field
+        // would need a value when the class is initialized.
+        if self.ambient_class && p.r#static && p.value.is_none() {
+            let span = self.span(p.span);
+            let acc = access(p.accessibility);
+            let getter = format!("get#{}", name.name);
+            cb.methods.push(MethodDecl {
+                name: Ident {
+                    name: getter.clone(),
+                    span: name.span,
+                },
+                type_params: Vec::new(),
+                params: Vec::new(),
+                ret: ty.clone(),
+                overloads: Vec::new(),
+                body: Some(self.ambient_body(&name.name, span)),
+                is_static: true,
+                access: acc,
+                generator: false,
+                is_async: false,
+                span,
+                decorators: Vec::new(),
+            });
+            if !p.readonly {
+                cb.methods.push(MethodDecl {
+                    name: Ident {
+                        name: format!("set#{}", name.name),
+                        span: name.span,
+                    },
+                    type_params: Vec::new(),
+                    params: vec![Param {
+                        name: Ident {
+                            name: "#v".into(),
+                            span: name.span,
+                        },
+                        ty,
+                        optional: false,
+                        default: None,
+                        rest: false,
+                        pattern: None,
+                        span,
+                    }],
+                    ret: Some(TypeExpr::Named(Ident {
+                        name: "void".into(),
+                        span,
+                    })),
+                    overloads: Vec::new(),
+                    body: Some(self.ambient_body(&name.name, span)),
+                    is_static: true,
+                    access: acc,
+                    generator: false,
+                    is_async: false,
+                    span,
+                    decorators: Vec::new(),
+                });
+            }
+            return true;
+        }
         let init = match &p.value {
             Some(v) => match self.expr(v) {
                 Some(e) => Some(e),
