@@ -267,7 +267,10 @@ impl Checker<'_> {
         mut checked: Vec<Option<hir::Expr>>,
     ) -> Vec<Option<hir::Expr>> {
         let params = self.funcs[id.0 as usize].params.clone();
-        if checked.len() != args.len() || args.len() > params.len() {
+        // (Arguments for a rest parameter are its elements.)
+        let rest = self.param_decls(id).last().is_some_and(|p| p.rest) && !params.is_empty();
+        let fixed = if rest { params.len() - 1 } else { params.len() };
+        if checked.len() != args.len() || (!rest && args.len() > params.len()) {
             return checked;
         }
         for (i, a) in args.iter().enumerate() {
@@ -277,8 +280,13 @@ impl Checker<'_> {
             let Some(e) = &checked[i] else {
                 continue;
             };
+            let param = if i < fixed {
+                params[i]
+            } else {
+                params[fixed].elem().unwrap_or(Ty::Error)
+            };
             let mark = self.diags.len();
-            let _ = self.coerce(e.clone(), params[i]);
+            let _ = self.coerce(e.clone(), param);
             let failed = self
                 .diags
                 .iter()
