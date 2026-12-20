@@ -2101,23 +2101,31 @@ impl Checker<'_> {
         let Some((tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {
             return error_expr(span);
         };
-        let tys = self.with_defaults(&type_params, tys, &outer);
-        let Some(env) = self.with_type_env(&outer, |this| {
-            this.type_arguments(&type_params, &tys, &name, span)
+        // (The signature's types resolve where the interface is declared.)
+        let decl_ns = self.iface_ns(decl);
+        let tys = self.with_ns(decl_ns.clone(), |this| {
+            this.with_defaults(&type_params, tys, &outer)
+        });
+        let Some(env) = self.with_ns(decl_ns.clone(), |this| {
+            this.with_type_env(&outer, |this| {
+                this.type_arguments(&type_params, &tys, &name, span)
+            })
         }) else {
             return error_expr(span);
         };
         let mut full = outer;
         full.extend(env);
-        let (ptys, rty) = self.with_type_env(&full, |this| {
-            let ps: Vec<Ty> = params
-                .iter()
-                .map(|p| match &p.ty {
-                    Some(t) => this.resolve_type(t),
-                    None => Ty::Error,
-                })
-                .collect();
-            (ps, this.resolve_type(&ret))
+        let (ptys, rty) = self.with_ns(decl_ns, |this| {
+            this.with_type_env(&full, |this| {
+                let ps: Vec<Ty> = params
+                    .iter()
+                    .map(|p| match &p.ty {
+                        Some(t) => this.resolve_type(t),
+                        None => Ty::Error,
+                    })
+                    .collect();
+                (ps, this.resolve_type(&ret))
+            })
         });
         let Some(owner) = self.ifaces.iter().position(|i| i.ty == obj.ty) else {
             return error_expr(span);
