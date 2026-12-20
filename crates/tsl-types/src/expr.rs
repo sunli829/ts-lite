@@ -47,6 +47,10 @@ impl Checker<'_> {
         target: Ty,
     ) -> hir::Expr {
         let x = self.check_expr_for(ctx, e, target);
+        let x = match self.adapt_fewer_params(ctx, x, target) {
+            Ok(adapted) => return adapted,
+            Err(x) => x,
+        };
         let mark = self.diags.len();
         let y = self.coerce(x, target);
         if self
@@ -58,6 +62,117 @@ impl Checker<'_> {
             self.note_literal_layout(ctx, e, target);
         }
         y
+    }
+
+    /// A function value (maybe `undefined`) taking fewer parameters than
+    /// the function type `target` expects (`onPress={props.onPress}` with
+    /// `() => void` for `(e: PressEvent) => void`): a function taking them
+    /// all and passing on the first ones (`undefined` stays `undefined`),
+    /// as JavaScript allows.
+    fn adapt_fewer_params(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: hir::Expr,
+        target: Ty,
+    ) -> Result<hir::Expr, hir::Expr> {
+        let Some((want, want_ret)) = target.non_null().signature() else {
+            return Err(x);
+        };
+        let Some((have, have_ret)) = x.ty.non_null().signature() else {
+            return Err(x);
+        };
+        let nullable = x.ty.is_nullable();
+        if have.len() >= want.len()
+            || x.ty.non_null().has_rest()
+            || target.non_null().has_rest()
+            || have[..] != want[..have.len()]
+            || !(have_ret == want_ret || want_ret == Ty::Void)
+            || (nullable && !target.is_nullable())
+            || x.ty.non_null().is_union()
+            || target.non_null().is_union()
+        {
+            return Err(x);
+        }
+        let span = x.span;
+        let mut stmts = Vec::new();
+        let tmp = self.bind_temp(ctx, x, &mut stmts);
+        let ex = |kind| ast::Expr { kind, span };
+        let arg = |i: usize| ast::Ident {
+            name: format!("#arg{i}"),
+            span,
+        };
+        let callee = if nullable {
+            ex(ast::ExprKind::NonNull(Box::new(tmp.clone())))
+        } else {
+            tmp.clone()
+        };
+        let call = ex(ast::ExprKind::Call {
+            optional: false,
+            callee: Box::new(callee),
+            type_args: Vec::new(),
+            args: (0..have.len())
+                .map(|i| ex(ast::ExprKind::Ident(arg(i))))
+                .collect(),
+        });
+        let body = if want_ret == Ty::Void && have_ret != Ty::Void {
+            ast::LambdaBody::Block(ast::Block {
+                stmts: vec![ast::Stmt {
+                    kind: ast::StmtKind::Expr(call),
+                    span,
+                }],
+                span,
+            })
+        } else {
+            ast::LambdaBody::Expr(Box::new(call))
+        };
+        let lam = ex(ast::ExprKind::Lambda(Box::new(ast::Lambda {
+            name: None,
+            params: (0..want.len())
+                .map(|i| ast::Param {
+                    name: arg(i),
+                    ty: None,
+                    optional: false,
+                    default: None,
+                    rest: false,
+                    pattern: None,
+                    span,
+                })
+                .collect(),
+            ret: None,
+            body,
+            is_arrow: true,
+            is_async: false,
+            is_generator: false,
+            span,
+        })));
+        let adapter = if nullable {
+            let undef = ex(ast::ExprKind::Ident(ast::Ident {
+                name: "undefined".into(),
+                span,
+            }));
+            ex(ast::ExprKind::Cond {
+                cond: Box::new(ex(ast::ExprKind::Binary {
+                    op: ast::BinaryOp::Eq,
+                    lhs: Box::new(tmp),
+                    rhs: Box::new(undef.clone()),
+                })),
+                then: Box::new(undef),
+                else_: Box::new(lam),
+            })
+        } else {
+            lam
+        };
+        let value = self.check_expr(ctx, &adapter, Some(target));
+        let value = self.coerce(value, target);
+        let ty = value.ty;
+        Ok(mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        ))
     }
 
     /// Checks `e` as a value of type `target` (not yet converted to it).
