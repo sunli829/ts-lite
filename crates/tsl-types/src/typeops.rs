@@ -10,7 +10,7 @@
 //! ...
 
 use tsl_diagnostics::{codes, Span};
-use tsl_hir::{Const, Lit, Ty, TyKind};
+use tsl_hir::{Const, FuncId, Lit, Ty, TyKind};
 use tsl_syntax::ast;
 
 use crate::{Binding, Checker};
@@ -303,6 +303,38 @@ impl Checker<'_> {
             .collect()
     }
 
+    /// The instance of generic function `f` for its type parameters'
+    /// constraints (or `unknown`), for `typeof f`.
+    fn typeof_generic_instance(&mut self, f: FuncId, span: Span) -> Option<FuncId> {
+        let crate::FuncSource::Function(item) = self.funcs[f.0 as usize].source else {
+            return None;
+        };
+        let module = self.module;
+        let ast::Item::Function(decl) = &module.items[item] else {
+            return None;
+        };
+        let ns = self.item_ns(item);
+        let mut env: Vec<(String, Ty)> = Vec::new();
+        for p in &decl.type_params {
+            let t = match &p.constraint {
+                Some(c) => {
+                    let e = env.clone();
+                    self.with_ns(ns.clone(), |this| {
+                        this.with_type_env(&e, |this| this.resolve_type(c))
+                    })
+                }
+                None => Ty::Unknown,
+            };
+            env.push((p.name.name.clone(), t));
+        }
+        let tys = env.into_iter().map(|(_, t)| t).collect();
+        let inst = self.instantiate_fn(f, tys, span)?;
+        if self.funcs[inst.0 as usize].ret.is_none() {
+            self.ensure_checked(inst, Some(span));
+        }
+        Some(inst)
+    }
+
     /// `typeof a.b` where `a.b` is not a declaration: the type of property
     /// `b` of the value `a`, or of the default export of module namespace
     /// `a` (an `export =` value, as `typeof import("path").basename`).
@@ -411,6 +443,13 @@ impl Checker<'_> {
                     }
                 },
                 Some(Binding::Func(f)) => {
+                    // A generic function: its instance for its type
+                    // parameters' constraints (or `unknown`).
+                    let f = if self.funcs[f.0 as usize].type_params.is_empty() {
+                        f
+                    } else {
+                        self.typeof_generic_instance(f, name.span).unwrap_or(f)
+                    };
                     let info = &self.funcs[f.0 as usize];
                     match info.ret {
                         Some(r) if info.type_params.is_empty() => Ty::func(info.params.clone(), r),
