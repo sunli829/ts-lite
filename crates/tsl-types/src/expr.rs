@@ -1120,7 +1120,138 @@ impl Checker<'_> {
             }
         }
         let x = self.ident(ctx, id);
+        let x = self.rest_adapter(ctx, id, x, expected);
         self.fewer_params(ctx, id, x, expected)
+    }
+
+    /// A function without a rest parameter where one with a rest parameter
+    /// is expected (`setTimeout(resolve, 10)` for `(...args: unknown[]) =>
+    /// void`): a function taking the rest and passing its first elements
+    /// (`undefined` when missing), as JavaScript calls it.
+    fn rest_adapter(
+        &mut self,
+        ctx: &mut FnCtx,
+        id: &ast::Ident,
+        x: hir::Expr,
+        expected: Option<Ty>,
+    ) -> hir::Expr {
+        let Some(want_ty) = expected.map(|t| t.non_null()).filter(|t| t.has_rest()) else {
+            return x;
+        };
+        let (Some((want, want_ret)), Some((have, have_ret))) =
+            (want_ty.signature(), x.ty.signature())
+        else {
+            return x;
+        };
+        if x.ty.has_rest() || want.is_empty() {
+            return x;
+        }
+        let fixed = want.len() - 1;
+        let elem = want[fixed].elem().unwrap_or(Ty::Unknown);
+        let maybe = Ty::union([elem, Ty::Undefined]);
+        let fits = have.len() >= fixed
+            && have[..fixed] == want[..fixed]
+            && have[fixed..]
+                .iter()
+                .all(|&t| t == Ty::Unknown || maybe.within(t) || t == maybe);
+        if !fits || !(want_ret == Ty::Void || have_ret == want_ret) {
+            return x;
+        }
+        let span = id.span;
+        let immutable = matches!(
+            self.resolve_name(ctx, &id.name),
+            Some(
+                Binding::Func(_)
+                    | Binding::Local { mutable: false, .. }
+                    | Binding::Global { mutable: false, .. }
+            )
+        );
+        let mut stmts = Vec::new();
+        let callee = if immutable {
+            ast::Expr {
+                kind: ast::ExprKind::Ident(id.clone()),
+                span,
+            }
+        } else {
+            self.bind_temp(ctx, x, &mut stmts)
+        };
+        let e = |kind| ast::Expr { kind, span };
+        let ident = |name: String| ast::Ident { name, span };
+        let args: Vec<ast::Expr> = (0..have.len())
+            .map(|i| {
+                if i < fixed {
+                    e(ast::ExprKind::Ident(ident(format!("#arg{i}"))))
+                } else {
+                    // `#rest.at(k)`
+                    e(ast::ExprKind::Call {
+                        optional: false,
+                        callee: Box::new(e(ast::ExprKind::Member {
+                            object: Box::new(e(ast::ExprKind::Ident(ident("#rest".into())))),
+                            property: ident("at".into()),
+                            optional: false,
+                        })),
+                        type_args: Vec::new(),
+                        args: vec![e(ast::ExprKind::Number {
+                            value: (i - fixed) as f64,
+                            is_int: true,
+                        })],
+                    })
+                }
+            })
+            .collect();
+        let call = e(ast::ExprKind::Call {
+            optional: false,
+            callee: Box::new(callee),
+            type_args: Vec::new(),
+            args,
+        });
+        let body = if want_ret == Ty::Void && have_ret != Ty::Void {
+            ast::LambdaBody::Block(ast::Block {
+                stmts: vec![ast::Stmt {
+                    kind: ast::StmtKind::Expr(call),
+                    span,
+                }],
+                span,
+            })
+        } else {
+            ast::LambdaBody::Expr(Box::new(call))
+        };
+        let param = |name: String, rest: bool| ast::Param {
+            name: ident(name),
+            ty: None,
+            optional: false,
+            default: None,
+            rest,
+            pattern: None,
+            span,
+        };
+        let mut params: Vec<ast::Param> = (0..fixed)
+            .map(|i| param(format!("#arg{i}"), false))
+            .collect();
+        params.push(param("#rest".into(), true));
+        let lam = ast::Lambda {
+            name: None,
+            params,
+            ret: None,
+            body,
+            is_arrow: true,
+            is_async: false,
+            is_generator: false,
+            span,
+        };
+        let value = self.check_lambda_with(ctx, &lam, Some(want), Some(want_ret));
+        if stmts.is_empty() {
+            return value;
+        }
+        let ty = value.ty;
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        )
     }
 
     /// Checks a comma expression `a, b, c`.

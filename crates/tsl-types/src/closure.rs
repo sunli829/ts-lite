@@ -597,6 +597,35 @@ impl Checker<'_> {
                 }
             })
         });
+        // A lambda with fewer parameters where a function with a rest
+        // parameter is expected (`setTimeout(() => f(), 10)` for
+        // `(...args: unknown[]) => void`): it takes (and ignores) the rest.
+        let rest_expected = expected.is_some_and(|t| {
+            t.members()
+                .into_iter()
+                .filter(|m| m.signature().is_some())
+                .any(Ty::has_rest)
+        });
+        if let (Some((ps, r)), true) = (&sig, rest_expected) {
+            if !ps.is_empty() && lam.params.len() < ps.len() && !lam.params.iter().any(|p| p.rest) {
+                // The fixed parameters, then the rest's elements for the
+                // lambda's other parameters, then the rest itself.
+                let fixed = ps.len() - 1;
+                let rest_ty = ps[fixed];
+                let elem = rest_ty.elem().unwrap_or(Ty::Unknown);
+                let mut tys: Vec<Ty> = ps[..fixed].to_vec();
+                for _ in fixed..lam.params.len() {
+                    tys.push(Ty::union([elem, Ty::Undefined]));
+                }
+                let mut padded = lam.clone();
+                for i in lam.params.len()..tys.len() {
+                    padded.params.push(unused_param(i, lam.span, false));
+                }
+                padded.params.push(unused_param(tys.len(), lam.span, true));
+                tys.push(rest_ty);
+                return self.check_lambda_with(ctx, &padded, Some(tys), Some(*r));
+            }
+        }
         match sig {
             Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), Some(r)),
             None => self.check_lambda_with(ctx, lam, None, None),
@@ -1506,4 +1535,20 @@ struct ClosureSpec<'a> {
     /// An async, generator, or async generator closure.
     resumable: Option<ClosureResumable>,
     span: Span,
+}
+
+/// A parameter added to a lambda that declares fewer than its type has.
+fn unused_param(i: usize, span: Span, rest: bool) -> ast::Param {
+    ast::Param {
+        name: ast::Ident {
+            name: format!("#unused{i}"),
+            span,
+        },
+        ty: None,
+        optional: false,
+        default: None,
+        rest,
+        pattern: None,
+        span,
+    }
 }
