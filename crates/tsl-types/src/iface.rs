@@ -1956,6 +1956,7 @@ impl Checker<'_> {
             params: &params,
             ret: Some(&ret),
             outer: outer.clone(),
+            ns: self.iface_ns(decl),
         };
         let Some((tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {
             return error_expr(span);

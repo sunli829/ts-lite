@@ -266,6 +266,7 @@ impl Checker<'_> {
                 params: &decl.params,
                 ret: decl.ret.as_ref(),
                 outer: Vec::new(),
+                ns: self.item_ns(item),
             };
             let Some((tys, checked)) =
                 self.infer_call_with_first(ctx, &sig, obj.ty, &[], args, span)

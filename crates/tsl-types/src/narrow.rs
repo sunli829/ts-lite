@@ -722,6 +722,7 @@ impl Checker<'_> {
                             params: &decl.params,
                             ret: decl.ret.as_ref(),
                             outer: Vec::new(),
+                            ns: self.item_ns(item),
                         };
                         let (inst, _) = self.speculate(|c| {
                             c.infer_call(ctx, &sig, type_args, args, span)

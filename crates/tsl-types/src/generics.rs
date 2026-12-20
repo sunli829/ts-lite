@@ -23,6 +23,9 @@ pub(crate) struct GenericSig<'d> {
     pub params: &'d [ast::Param],
     pub ret: Option<&'d ast::TypeExpr>,
     pub outer: Vec<(String, Ty)>,
+    /// The namespace the signature is declared in (its types resolve
+    /// there).
+    pub ns: String,
 }
 
 pub(crate) fn type_list(tys: &[Ty]) -> String {
@@ -303,7 +306,9 @@ impl Checker<'_> {
         let vars: HashSet<String> = param_names.iter().cloned().collect();
         let offset = if let Some(ft) = first_ty {
             if let Some(p0) = self.arg_type_expr(sig.params, 0) {
-                self.unify_te(p0, ft, &vars, &mut bindings);
+                self.with_ns(sig.ns.clone(), |this| {
+                    this.unify_te(p0, ft, &vars, &mut bindings)
+                });
             }
             1
         } else {
@@ -371,7 +376,9 @@ impl Checker<'_> {
                     .filter(|p| p.rest)
                     .and_then(|p| p.ty.as_ref())
                 {
-                    self.unify_te(te, e.ty, &vars, &mut bindings);
+                    self.with_ns(sig.ns.clone(), |this| {
+                        this.unify_te(te, e.ty, &vars, &mut bindings)
+                    });
                 }
                 continue;
             }
@@ -421,7 +428,9 @@ impl Checker<'_> {
                     self.speculate(|c| {
                         for (item, el) in items.iter().zip(elems) {
                             let ty = c.check_expr(ctx, item, None).ty;
-                            c.unify_te(el.ty(), ty, &vars, &mut bindings);
+                            c.with_ns(sig.ns.clone(), |c| {
+                                c.unify_te(el.ty(), ty, &vars, &mut bindings)
+                            });
                         }
                     });
                     continue;
@@ -431,14 +440,18 @@ impl Checker<'_> {
                 // A parameter that does not use the type parameters is
                 // checked against its declared type, as usual.
                 Some(te) if !mentions_unbound(te, &vars, &HashMap::new()) => {
-                    let t = self.with_type_env(&sig.outer, |this| this.resolve_type(te));
+                    let t = self.with_ns(sig.ns.clone(), |this| {
+                        this.with_type_env(&sig.outer, |this| this.resolve_type(te))
+                    });
                     self.check_expr_coerce(ctx, a, t)
                 }
                 _ => self.check_expr(ctx, a, None),
             };
             let mut e = e;
             if let Some(p) = param_te {
-                self.unify_te(p, e.ty, &vars, &mut bindings);
+                self.with_ns(sig.ns.clone(), |this| {
+                    this.unify_te(p, e.ty, &vars, &mut bindings)
+                });
                 // A function with fewer parameters than the callback type
                 // (`xs.map(show)`): adapted once the types are known.
                 // (also a namespace member `N.f`, as its qualified name).
@@ -448,9 +461,9 @@ impl Checker<'_> {
                 };
                 if let ast::ExprKind::Ident(id) = &named.as_ref().unwrap_or(a).kind {
                     let fewer = |t: Ty, n: usize| t.signature().is_some_and(|(ps, _)| ps.len() < n);
-                    if let Some((ps, Some(r))) =
-                        self.partial_signature(p, &vars, &bindings, &sig.outer)
-                    {
+                    if let Some((ps, Some(r))) = self.with_ns(sig.ns.clone(), |this| {
+                        this.partial_signature(p, &vars, &bindings, &sig.outer)
+                    }) {
                         if fewer(e.ty, ps.len()) {
                             e = self.fewer_params(ctx, id, e, Some(Ty::func(ps, r)));
                         }
@@ -466,7 +479,9 @@ impl Checker<'_> {
         // converted; a `Dog[]` would not convert to `Animal[]`).
         let mut contextual = HashMap::new();
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {
-            self.unify_te(ret, expected, &vars, &mut contextual);
+            self.with_ns(sig.ns.clone(), |this| {
+                this.unify_te(ret, expected, &vars, &mut contextual)
+            });
         }
         let mut retry = Vec::new();
         for (i, a) in args.iter().enumerate() {
@@ -481,17 +496,23 @@ impl Checker<'_> {
                 // those it gives first.
                 if mentions_unbound(te, &vars, &bindings) {
                     let (e, _) = self.speculate(|c| c.check_expr(ctx, a, None));
-                    self.unify_te(te, e.ty, &vars, &mut bindings);
+                    self.with_ns(sig.ns.clone(), |this| {
+                        this.unify_te(te, e.ty, &vars, &mut bindings)
+                    });
                 }
                 let e = if mentions_unbound(te, &vars, &bindings) {
                     self.check_expr(ctx, a, None)
                 } else {
                     let mut env = sig.outer.clone();
                     env.extend(bindings.iter().map(|(k, &v)| (k.clone(), v)));
-                    let t = self.with_type_env(&env, |this| this.resolve_type(te));
+                    let t = self.with_ns(sig.ns.clone(), |this| {
+                        this.with_type_env(&env, |this| this.resolve_type(te))
+                    });
                     self.check_expr_coerce(ctx, a, t)
                 };
-                self.unify_te(te, e.ty, &vars, &mut bindings);
+                self.with_ns(sig.ns.clone(), |this| {
+                    this.unify_te(te, e.ty, &vars, &mut bindings)
+                });
                 checked[i] = Some(e);
                 continue;
             }
@@ -502,10 +523,16 @@ impl Checker<'_> {
                 }
             }
             let param_te = self.arg_type_expr(sig.params, i + offset);
-            let plain =
-                param_te.and_then(|t| self.partial_signature(t, &vars, &bindings, &sig.outer));
-            let in_context =
-                param_te.and_then(|t| self.partial_signature(t, &vars, &with_context, &sig.outer));
+            let plain = param_te.and_then(|t| {
+                self.with_ns(sig.ns.clone(), |this| {
+                    this.partial_signature(t, &vars, &bindings, &sig.outer)
+                })
+            });
+            let in_context = param_te.and_then(|t| {
+                self.with_ns(sig.ns.clone(), |this| {
+                    this.partial_signature(t, &vars, &with_context, &sig.outer)
+                })
+            });
             // A lambda checked with the contextual types when they fit it
             // (otherwise the mismatch is reported where the result is
             // used, as without them).
@@ -514,7 +541,9 @@ impl Checker<'_> {
                     let (e, diags) = self.speculate(|c| c.check_lambda_with(ctx, lam, Some(ps), r));
                     if diags.is_empty() {
                         if let Some(p) = param_te {
-                            self.unify_te(p, e.ty, &vars, &mut bindings);
+                            self.with_ns(sig.ns.clone(), |this| {
+                                this.unify_te(p, e.ty, &vars, &mut bindings)
+                            });
                         }
                         checked[i] = Some(e);
                         continue;
@@ -548,7 +577,9 @@ impl Checker<'_> {
                 }
             };
             if let Some(p) = self.arg_type_expr(sig.params, i + offset) {
-                self.unify_te(p, e.ty, &vars, &mut bindings);
+                self.with_ns(sig.ns.clone(), |this| {
+                    this.unify_te(p, e.ty, &vars, &mut bindings)
+                });
             }
             checked[i] = Some(e);
         }
@@ -557,7 +588,9 @@ impl Checker<'_> {
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {
             if param_names.iter().any(|n| !bindings.contains_key(n)) {
                 let mut from_ret = HashMap::new();
-                self.unify_te(ret, expected, &vars, &mut from_ret);
+                self.with_ns(sig.ns.clone(), |this| {
+                    this.unify_te(ret, expected, &vars, &mut from_ret)
+                });
                 for (k, v) in from_ret {
                     bindings.entry(k).or_insert(v);
                 }
@@ -571,7 +604,9 @@ impl Checker<'_> {
                     let mut env = sig.outer.clone();
                     env.extend(param_names.iter().cloned().zip(tys.iter().copied()));
                     let d = p.default.as_ref().expect("a default");
-                    let t = self.with_type_env(&env, |this| this.resolve_type(d));
+                    let t = self.with_ns(sig.ns.clone(), |this| {
+                        this.with_type_env(&env, |this| this.resolve_type(d))
+                    });
                     tys.push(t);
                 }
                 None => {
@@ -579,7 +614,7 @@ impl Checker<'_> {
                     // `unknown` (as in TypeScript).
                     let mut env = sig.outer.clone();
                     env.extend(param_names.iter().cloned().zip(tys.iter().copied()));
-                    tys.push(self.uninferred(&env, p));
+                    tys.push(self.with_ns(sig.ns.clone(), |this| this.uninferred(&env, p)));
                 }
             }
         }
@@ -599,7 +634,11 @@ impl Checker<'_> {
             env.extend(full.iter().map(|(k, &v)| (k.clone(), v)));
             let sig_now = self
                 .arg_type_expr(sig.params, i + offset)
-                .map(|t| self.with_type_env(&env, |this| this.resolve_type(t)))
+                .map(|t| {
+                    self.with_ns(sig.ns.clone(), |this| {
+                        this.with_type_env(&env, |this| this.resolve_type(t))
+                    })
+                })
                 .and_then(|t| t.non_null().signature())
                 .map(|(ps, r)| (ps, Some(r)));
             checked[i] = Some(match sig_now {
@@ -716,6 +755,7 @@ impl Checker<'_> {
             params: &decl.params,
             ret: decl.ret.as_ref(),
             outer: Vec::new(),
+            ns: self.item_ns(item),
         };
         let Some((tys, checked)) = self.infer_call(ctx, &sig, type_args, args, span) else {
             return crate::expr::error_expr(span);

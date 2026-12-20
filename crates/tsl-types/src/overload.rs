@@ -528,6 +528,7 @@ impl Checker<'_> {
                     params: &ov.params,
                     ret: Some(&ov.ret),
                     outer: outer.to_vec(),
+                    ns: ns.to_string(),
                 };
                 let inferred = match first {
                     Some(t) => self.infer_call_with_first(ctx, &ov_sig, t, type_args, args, span),

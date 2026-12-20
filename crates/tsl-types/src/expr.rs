@@ -5624,6 +5624,7 @@ impl Checker<'_> {
             params: &m.params,
             ret: m.ret.as_ref(),
             outer: self.classes[g.owner].type_args.clone(),
+            ns: self.class_ns(g.owner),
         };
         self.infer_call(ctx, &sig, type_args, args, span)
     }
