@@ -244,11 +244,24 @@ impl Checker<'_> {
         }
         // A function whose result is a subtype of the expected one with the
         // same representation (`() => Promise<void>` as `() => void |
-        // Promise<void>`): the same function.
+        // Promise<void>`), or any function where one returning `void` is
+        // expected (its result is not used, as in TypeScript): the same
+        // function.
         if let (Some((hp, hr)), Some((wp, wr))) = (e.ty.signature(), target.signature()) {
-            if hp == wp && hr != wr && self.same_repr_subtype(hr, wr) {
+            if hp == wp && hr != wr && (wr == Ty::Void || self.same_repr_subtype(hr, wr)) {
                 e.ty = target;
                 return e;
+            }
+        }
+        // (Also as such a member of a union: `(() => void) | undefined`.)
+        if let (Some((hp, hr)), true) = (e.ty.signature(), target.is_union()) {
+            let member = target.members().into_iter().find(|m| {
+                m.signature()
+                    .is_some_and(|(wp, wr)| hp == wp && wr == Ty::Void && hr != wr)
+            });
+            if let Some(m) = member {
+                e.ty = m;
+                return self.coerce(e, target);
             }
         }
         // A function with properties as a function: its function.
