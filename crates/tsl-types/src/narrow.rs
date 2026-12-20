@@ -387,6 +387,8 @@ impl Checker<'_> {
     /// Facts that hold when `cond` is true and when it is false.
     pub(crate) fn cond_facts(&mut self, ctx: &mut FnCtx, cond: &ast::Expr) -> (Facts, Facts) {
         use ast::ExprKind as E;
+        // `(x = e)` tests `x` once assigned (`while ((m = re.exec(s)))`).
+        let cond = assigned_var(cond);
         match &cond.kind {
             E::Unary {
                 op: ast::UnaryOp::Not,
@@ -420,6 +422,7 @@ impl Checker<'_> {
                 (Vec::new(), f1.into_iter().chain(f2).collect())
             }
             E::Binary { op, lhs, rhs } if op.is_equality() => {
+                let (lhs, rhs) = (assigned_var(lhs), assigned_var(rhs));
                 let loose = op.strict() != *op;
                 let eq = op.strict() == ast::BinaryOp::Eq;
                 let facts = if let Some(lit) = nullish_literal(rhs) {
@@ -1624,5 +1627,15 @@ fn innermost_optional(e: &ast::Expr) -> Option<usize> {
     match innermost_optional(child) {
         Some(d) => Some(d + 1),
         None => optional.then_some(0),
+    }
+}
+
+/// The variable a plain assignment `(x = e)` assigns, or the expression.
+fn assigned_var(e: &ast::Expr) -> &ast::Expr {
+    match &e.kind {
+        ast::ExprKind::Assign {
+            op: None, target, ..
+        } if matches!(target.kind, ast::ExprKind::Ident(_)) => target,
+        _ => e,
     }
 }

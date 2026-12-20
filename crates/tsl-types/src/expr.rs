@@ -2058,6 +2058,94 @@ impl Checker<'_> {
                 return self.member_access(ctx, obj, &name, span);
             }
         }
+        // `o[k]` with `k` a union of string literals naming properties of
+        // `o` (`variants[props.variant]`): the property `k` names (a union
+        // of their types).
+        if (obj.ty.is_structural() || self.class_index(obj.ty).is_some())
+            && obj.ty.elem().is_none()
+            && obj.ty.dict_value().is_none()
+            && crate::typeops::tuple_elems(obj.ty).is_none()
+        {
+            // (Checked against the union of its property names.)
+            let mut names: Vec<String> = Vec::new();
+            if let Some(m) = self.members_of(obj.ty) {
+                names.extend(m.fields.iter().map(|f| f.0.clone()));
+                names.extend(
+                    m.methods
+                        .iter()
+                        .filter_map(|f| f.0.strip_prefix("get#").map(str::to_string)),
+                );
+            } else if let Some(c) = self.class_index(obj.ty) {
+                names.extend(self.classes[c].fields.iter().map(|f| f.name.clone()));
+            }
+            names.retain(|n| !n.starts_with('#'));
+            let key_ty = (names.len() > 1)
+                .then(|| Ty::literal(Ty::Str, names.iter().map(|n| Lit::Str(n.clone())).collect()));
+            let probe = key_ty.map(|kt| {
+                self.speculate(|c| {
+                    let x = c.check_expr(ctx, index, Some(kt));
+                    c.coerce(x, kt).ty
+                })
+            });
+            let keys: Option<Vec<String>> = probe
+                .filter(|(_, diags)| !diags.has_errors())
+                .and_then(|(t, _)| t.literals())
+                .and_then(|(base, values)| {
+                    (base == Ty::Str)
+                        .then(|| {
+                            values
+                                .into_iter()
+                                .map(|v| match v {
+                                    Lit::Str(s) => Some(s),
+                                    _ => None,
+                                })
+                                .collect::<Option<Vec<String>>>()
+                        })
+                        .flatten()
+                });
+            if let (Some(keys), Some(kt)) = (keys.filter(|ks| ks.len() > 1), key_ty) {
+                {
+                    let idx = self.check_expr_coerce(ctx, index, kt);
+                    let mut stmts = Vec::new();
+                    let o = self.bind_temp(ctx, obj, &mut stmts);
+                    let i = self.bind_temp(ctx, idx, &mut stmts);
+                    let ex = |kind| ast::Expr { kind, span };
+                    let prop = |k: &str| {
+                        ex(ast::ExprKind::Member {
+                            object: Box::new(o.clone()),
+                            property: ast::Ident {
+                                name: k.to_string(),
+                                span,
+                            },
+                            optional: false,
+                        })
+                    };
+                    let (last, rest) = keys.split_last().expect("several keys");
+                    let mut chain = prop(last);
+                    for k in rest.iter().rev() {
+                        chain = ex(ast::ExprKind::Cond {
+                            cond: Box::new(ex(ast::ExprKind::Binary {
+                                op: ast::BinaryOp::Eq,
+                                lhs: Box::new(i.clone()),
+                                rhs: Box::new(ex(ast::ExprKind::Str(k.clone()))),
+                            })),
+                            then: Box::new(prop(k)),
+                            else_: Box::new(chain),
+                        });
+                    }
+                    let value = self.check_expr(ctx, &chain, None);
+                    let ty = value.ty;
+                    return mk(
+                        ExprKind::Seq {
+                            stmts,
+                            value: Box::new(value),
+                        },
+                        ty,
+                        span,
+                    );
+                }
+            }
+        }
         // `t[i]` on a tuple with an index known only at run time: the
         // element at `i` (a union of the element types), a `RangeError`
         // out of bounds as for arrays.
