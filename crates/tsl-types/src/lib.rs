@@ -3927,9 +3927,34 @@ impl<'a> Checker<'a> {
         let ast::ExprKind::Ident(id) = &e.kind else {
             return;
         };
-        let span = match self.lookup(ctx, &id.name) {
+        let binding = self.lookup(ctx, &id.name).or_else(|| {
+            ctx.captures
+                .iter()
+                .position(|c| c.name == id.name)
+                .map(|i| Binding::Captured(i as u32))
+        });
+        let span = match binding {
             Some(Binding::Local { id, .. }) => ctx.literal_locals.get(&id).copied(),
             Some(Binding::Global { id, .. }) => self.literal_globals.get(&id).copied(),
+            // A local of an enclosing function, through the captures.
+            Some(Binding::Captured(i)) => {
+                let mut source = ctx.captures.get(i as usize).map(|c| c.source.clone());
+                let mut level = self.outer.len();
+                let mut found = None;
+                while let (Some(src), Some(l)) = (source.take(), level.checked_sub(1)) {
+                    level = l;
+                    let outer = &self.outer[l];
+                    match src {
+                        closure::CaptureSource::Local(id) => {
+                            found = outer.literal_locals.get(&id).copied();
+                        }
+                        closure::CaptureSource::Capture(j) => {
+                            source = outer.captures.get(j as usize).map(|c| c.source.clone());
+                        }
+                    }
+                }
+                found
+            }
             _ => None,
         };
         let Some(span) = span else {

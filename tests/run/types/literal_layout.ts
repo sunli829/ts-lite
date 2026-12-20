@@ -19,3 +19,10 @@ function run(): void {
   console.log(openApp("d", { ...wide, storage: { k: "v" } }));
 }
 run();
+function nested(): void {
+  const box = { width: 120, height: 32 } as const;
+  const show = (name: string) => openApp(name, box);
+  const twice = () => [1, 2].map((i) => openApp(`n${i}`, box));
+  console.log(show("e"), twice().join(" | "));
+}
+nested();
