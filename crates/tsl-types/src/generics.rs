@@ -1210,6 +1210,7 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         template: usize,
         args: &[ast::Expr],
+        expected: Option<Ty>,
         span: Span,
     ) -> Option<Vec<Ty>> {
         let decl = self.class_decl(template).clone();
@@ -1267,6 +1268,18 @@ impl Checker<'_> {
             let (e, _) = self.speculate(|c| c.check_expr(ctx, a, None));
             if let Some(t) = p_ty {
                 self.unify_te(t, e.ty, &vars, &mut bindings);
+            }
+        }
+        // The others from an expected instance of the class (`const m:
+        // Map<string, number> = new Map()`), as in TypeScript.
+        if let Some(exp) = expected {
+            let inst = exp.members().into_iter().find_map(|m| {
+                let c = self.class_index(m)?;
+                (self.classes[c].template == Some(template))
+                    .then(|| self.classes[c].type_args.clone())
+            });
+            for (name, t) in inst.unwrap_or_default() {
+                bindings.entry(name).or_insert(t);
             }
         }
         let mut tys = Vec::new();

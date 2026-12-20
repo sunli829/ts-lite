@@ -387,8 +387,23 @@ impl Checker<'_> {
     /// Facts that hold when `cond` is true and when it is false.
     pub(crate) fn cond_facts(&mut self, ctx: &mut FnCtx, cond: &ast::Expr) -> (Facts, Facts) {
         use ast::ExprKind as E;
-        // `(x = e)` tests `x` once assigned (`while ((m = re.exec(s)))`).
+        // `(x = e)` tests `x` once assigned (`while ((m = re.exec(s)))`):
+        // what was known of `x` before does not hold (`else if ((m = ...))`).
+        let assigned = !std::ptr::eq(assigned_var(cond), cond);
         let cond = assigned_var(cond);
+        if assigned {
+            if let ast::ExprKind::Ident(id) = &cond.kind {
+                match self.lookup(ctx, &id.name) {
+                    Some(Binding::Local { id, .. }) => {
+                        ctx.narrow.remove(&NKey::Local(id));
+                    }
+                    Some(Binding::Global { id, .. }) => {
+                        ctx.narrow.remove(&NKey::Global(id));
+                    }
+                    _ => {}
+                }
+            }
+        }
         match &cond.kind {
             E::Unary {
                 op: ast::UnaryOp::Not,

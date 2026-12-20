@@ -1542,7 +1542,7 @@ impl Checker<'_> {
         {
             return self.new_array(ctx, type_args, args, expected, span);
         }
-        let new = self.new_object(ctx, class, type_args, args, span);
+        let new = self.new_object(ctx, class, type_args, args, expected, span);
         self.stage_captures(ctx, new)
     }
 
@@ -5243,6 +5243,7 @@ impl Checker<'_> {
         class: &ast::Ident,
         type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
+        expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
         if let Some(Binding::HostClass(h)) = self.lookup(ctx, &class.name) {
@@ -5314,7 +5315,7 @@ impl Checker<'_> {
         };
         if !self.classes[c].type_params.is_empty() {
             let tys = if type_args.is_empty() {
-                self.infer_class_args(ctx, c, args, span)
+                self.infer_class_args(ctx, c, args, expected, span)
             } else {
                 Some(type_args.iter().map(|t| self.resolve_type(t)).collect())
             };

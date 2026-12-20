@@ -135,9 +135,59 @@ struct Walker {
     depth: usize,
     nested: HashSet<String>,
     assigned: HashSet<String>,
+    /// Inside nested functions: the names their scopes declare, which
+    /// hide the enclosing function's variables of those names.
+    scopes: Vec<HashSet<String>>,
 }
 
 impl Walker {
+    /// Whether `name` is a variable of the nested function being walked.
+    fn shadowed(&self, name: &str) -> bool {
+        self.scopes.iter().any(|s| s.contains(name))
+    }
+
+    /// Declares `name` in the innermost scope of a nested function.
+    fn declare(&mut self, name: &str) {
+        if let Some(s) = self.scopes.last_mut() {
+            s.insert(name.to_string());
+        }
+    }
+
+    /// Runs `f` in a new scope (inside nested functions only).
+    fn scoped(&mut self, f: impl FnOnce(&mut Self)) {
+        let nested = self.depth > 0;
+        if nested {
+            self.scopes.push(HashSet::new());
+        }
+        f(self);
+        if nested {
+            self.scopes.pop();
+        }
+    }
+
+    /// A nested function with parameters `params`.
+    fn function(&mut self, params: &[ast::Param], f: impl FnOnce(&mut Self)) {
+        self.depth += 1;
+        let mut names = HashSet::new();
+        for p in params {
+            names.insert(p.name.name.clone());
+            if let Some(pat) = &p.pattern {
+                let mut ns = Vec::new();
+                crate::generator::pattern_names(pat, &mut ns);
+                names.extend(ns.into_iter().map(|n| n.name));
+            }
+        }
+        self.scopes.push(names);
+        for p in params {
+            if let Some(d) = &p.default {
+                self.expr(d);
+            }
+        }
+        f(self);
+        self.scopes.pop();
+        self.depth -= 1;
+    }
+
     fn stmts(&mut self, stmts: &[ast::Stmt]) {
         for s in stmts {
             self.stmt(s);
@@ -148,6 +198,7 @@ impl Walker {
         use ast::StmtKind as S;
         match &s.kind {
             S::Let { init, name, .. } => {
+                self.declare(&name.name);
                 if let Some(e) = init {
                     // `const t = setInterval(() => clearInterval(t))`: the
                     // variable is assigned after the closure captures it.
@@ -185,31 +236,49 @@ impl Walker {
                 cond,
                 update,
                 body,
-            } => {
+            } => self.scoped(|w| {
                 if let Some(i) = init {
-                    self.stmt(i);
+                    w.stmt(i);
                 }
                 if let Some(c) = cond {
-                    self.expr(c);
+                    w.expr(c);
                 }
                 if let Some(u) = update {
-                    self.expr(u);
+                    w.expr(u);
                 }
-                self.stmt(body);
-            }
-            S::Block(b) => self.stmts(&b.stmts),
+                w.stmt(body);
+            }),
+            S::Block(b) => self.scoped(|w| w.stmts(&b.stmts)),
             S::Labeled { body, .. } => self.stmt(body),
-            S::ForOf { iterable, body, .. } => {
+            S::ForOf {
+                name,
+                iterable,
+                body,
+                ..
+            } => {
                 self.expr(iterable);
-                self.stmt(body);
+                self.scoped(|w| {
+                    w.declare(&name.name);
+                    w.stmt(body);
+                });
             }
-            S::ForIn { object, body, .. } => {
+            S::ForIn {
+                name, object, body, ..
+            } => {
                 self.expr(object);
-                self.stmt(body);
+                self.scoped(|w| {
+                    w.declare(&name.name);
+                    w.stmt(body);
+                });
             }
             S::LetPattern { init, pattern, .. } => {
                 self.expr(init);
                 self.pattern(pattern, false);
+                let mut ns = Vec::new();
+                crate::generator::pattern_names(pattern, &mut ns);
+                for n in ns {
+                    self.declare(&n.name);
+                }
             }
             S::Switch { disc, cases } => {
                 self.expr(disc);
@@ -221,9 +290,8 @@ impl Walker {
                 }
             }
             S::Function(f) => {
-                self.depth += 1;
-                self.stmts(&f.body.stmts);
-                self.depth -= 1;
+                self.declare(&f.name.name);
+                self.function(&f.params, |w| w.stmts(&f.body.stmts));
             }
             S::Throw(e) => self.expr(e),
             S::Try {
@@ -231,12 +299,17 @@ impl Walker {
                 catch,
                 finally,
             } => {
-                self.stmts(&body.stmts);
+                self.scoped(|w| w.stmts(&body.stmts));
                 if let Some(c) = catch {
-                    self.stmts(&c.body.stmts);
+                    self.scoped(|w| {
+                        if let Some((p, _)) = &c.param {
+                            w.declare(&p.name);
+                        }
+                        w.stmts(&c.body.stmts);
+                    });
                 }
                 if let Some(b) = finally {
-                    self.stmts(&b.stmts);
+                    self.scoped(|w| w.stmts(&b.stmts));
                 }
             }
             // The class's methods are nested functions.
@@ -285,6 +358,9 @@ impl Walker {
 
     fn target(&mut self, t: &ast::Expr) {
         if let ast::ExprKind::Ident(id) = &t.kind {
+            if self.shadowed(&id.name) {
+                return;
+            }
             self.assigned.insert(id.name.clone());
             if self.depth > 0 {
                 self.nested.insert(id.name.clone());
@@ -298,7 +374,7 @@ impl Walker {
         use ast::ExprKind as E;
         match &e.kind {
             E::Ident(id) => {
-                if self.depth > 0 {
+                if self.depth > 0 && !self.shadowed(&id.name) {
                     self.nested.insert(id.name.clone());
                 }
             }
@@ -308,12 +384,10 @@ impl Walker {
             }
             E::Update { target, .. } => self.target(target),
             E::Lambda(l) => {
-                self.depth += 1;
-                match &l.body {
-                    ast::LambdaBody::Expr(x) => self.expr(x),
-                    ast::LambdaBody::Block(b) => self.stmts(&b.stmts),
-                }
-                self.depth -= 1;
+                self.function(&l.params, |w| match &l.body {
+                    ast::LambdaBody::Expr(x) => w.expr(x),
+                    ast::LambdaBody::Block(b) => w.stmts(&b.stmts),
+                });
             }
             E::Template { exprs, .. } => exprs.iter().for_each(|x| self.expr(x)),
             E::Unary { expr, .. } => self.expr(expr),
