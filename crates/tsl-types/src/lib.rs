@@ -228,7 +228,71 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
 }
 
 pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnostics) {
+    let (program, diags, found) = check_with(module, hosts, HashMap::new());
+    // Object literal constants used as an interface they do not convert to
+    // (`const o = { width: 1 }; open(o)` for `width?: number | null`): checked
+    // again created in the layout of that interface, when that removes
+    // errors without adding any (see `literal_layouts`).
+    let hints = literal_layouts(found);
+    if hints.is_empty() || !diags.has_errors() {
+        return (program, diags);
+    }
+    let (program2, diags2, _) = check_with(module, hosts, hints);
+    let before: std::collections::HashSet<_> = diags
+        .iter()
+        .map(|d| (d.code, d.span, d.message.clone()))
+        .collect();
+    let added = diags2.iter().any(|d| {
+        d.severity == tsl_diagnostics::Severity::Error
+            && !before.contains(&(d.code, d.span, d.message.clone()))
+    });
+    if added
+        || diags2
+            .iter()
+            .filter(|d| d.severity == tsl_diagnostics::Severity::Error)
+            .count()
+            >= diags
+                .iter()
+                .filter(|d| d.severity == tsl_diagnostics::Severity::Error)
+                .count()
+    {
+        return (program, diags);
+    }
+    (program2, diags2)
+}
+
+/// The layout of each object literal constant from what it was used as:
+/// one interface (constants used as several are left as they are).
+fn literal_layouts(found: Vec<(Span, String)>) -> HashMap<Span, String> {
+    let mut out: HashMap<Span, Option<String>> = HashMap::new();
+    for (span, name) in found {
+        match out.get_mut(&span) {
+            None => {
+                out.insert(span, Some(name));
+            }
+            Some(Some(n)) if *n == name => {}
+            Some(slot) => *slot = None,
+        }
+    }
+    out.into_iter().filter_map(|(s, n)| Some((s, n?))).collect()
+}
+
+/// The object literal an initializer is (through `as const`).
+fn object_literal_init(init: &ast::Expr) -> Option<&ast::Expr> {
+    match &init.kind {
+        ast::ExprKind::Object(_) | ast::ExprKind::ObjectComputed(_) => Some(init),
+        ast::ExprKind::ConstAssert(inner) => object_literal_init(inner),
+        _ => None,
+    }
+}
+
+fn check_with(
+    module: &ast::Module,
+    hosts: &[HostSig],
+    hints: HashMap<Span, String>,
+) -> (hir::Program, Diagnostics, Vec<(Span, String)>) {
     let mut c = Checker::new(module, hosts);
+    c.layout_hints = hints;
     c.collect();
     c.check_field_initializers();
     c.check_implements();
@@ -258,7 +322,8 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     diags.sort();
     // Instances of generics may report the same problem more than once.
     diags.dedup();
-    (c.finish(), diags)
+    let found = std::mem::take(&mut c.found_layouts);
+    (c.finish(), diags, found)
 }
 
 /// The importer name of the prelude, for `HostSig::allowed_importers`.
@@ -423,6 +488,15 @@ struct Checker<'a> {
     type_scope: HashMap<String, Binding>,
     /// Set while looking a name up as a type (see `type_get`).
     type_lookup: std::cell::Cell<bool>,
+    /// Object literal constants given the layout of the interface they are
+    /// used as (see `literal_layouts`): the statement's span and the
+    /// interface's qualified name.
+    layout_hints: HashMap<Span, String>,
+    /// The layouts the object literal constants of this check would need
+    /// (from the values that did not convert where they are used).
+    found_layouts: Vec<(Span, String)>,
+    /// Module-level object literal constants: their statements' spans.
+    literal_globals: HashMap<GlobalId, Span>,
     /// The same for instances of generic aliases (`type S<T> = T | S<T>[]`).
     recursive_generic_unions: HashMap<(usize, Vec<Ty>), Ty>,
     /// Interface-like types accessed dynamically (`hir::IfaceId` order).
@@ -672,6 +746,9 @@ struct FnCtx {
     /// Compile-time constant values of `const` locals (for computed property
     /// keys).
     const_locals: HashMap<LocalId, hir::Const>,
+    /// `const` locals initialized with an object literal: their statements'
+    /// spans (see `literal_layouts`).
+    literal_locals: HashMap<LocalId, Span>,
     /// In a version of a function for a number of rest arguments: the rest
     /// parameter's name and that number (see `restspec`).
     rest_spec: Option<(String, usize)>,
@@ -713,6 +790,7 @@ impl FnCtx {
             local_predicates: HashMap::new(),
             local_overloads: HashMap::new(),
             const_locals: HashMap::new(),
+            literal_locals: HashMap::new(),
             rest_spec: None,
         }
     }
@@ -765,6 +843,9 @@ impl<'a> Checker<'a> {
             anon_iface_ns: HashMap::new(),
             type_scope: HashMap::new(),
             type_lookup: std::cell::Cell::new(false),
+            layout_hints: HashMap::new(),
+            found_layouts: Vec::new(),
+            literal_globals: HashMap::new(),
             recursive_generic_unions: HashMap::new(),
             used_ifaces: Vec::new(),
             shape_classes: HashMap::new(),
@@ -1126,6 +1207,7 @@ impl<'a> Checker<'a> {
         }
         self.link_modules(false);
         let mut annotated: Vec<(GlobalId, usize, &ast::TypeExpr)> = Vec::new();
+        let mut hinted: Vec<(GlobalId, String)> = Vec::new();
         for (index, item) in module.items.iter().enumerate() {
             self.ns = self.item_ns(index);
             match item {
@@ -1214,6 +1296,15 @@ impl<'a> Checker<'a> {
                         }
                     }
                     self.let_globals.insert(index, id);
+                    if *kind == ast::LetKind::Const
+                        && ty.is_none()
+                        && init.as_ref().and_then(object_literal_init).is_some()
+                    {
+                        self.literal_globals.insert(id, *span);
+                        if let Some(name) = self.layout_hints.get(span).cloned() {
+                            hinted.push((id, name));
+                        }
+                    }
                     self.globals.push(GlobalInfo {
                         name: name.name.clone(),
                         ty,
@@ -1241,6 +1332,11 @@ impl<'a> Checker<'a> {
             self.declare_module_name(&q, Binding::Func(FuncId(id as u32)));
         }
         self.link_modules(true);
+        for (id, name) in hinted {
+            if let Some(t) = self.resolve_layout_name(&name) {
+                self.globals[id.0 as usize].ty = Some(t);
+            }
+        }
         for (id, index, t) in annotated {
             if self.globals[id.0 as usize].ty.is_none() {
                 self.ns = self.item_ns(index);
@@ -2650,6 +2746,14 @@ impl<'a> Checker<'a> {
                 declared = self.self_referring_type(ctx, name, init);
                 self.globals[id.0 as usize].ty = declared;
             }
+            // (An object literal constant in the layout of an interface: the
+            // literal itself, without `as const`.)
+            let init = match self.literal_globals.get(&id) {
+                Some(s) if self.layout_hints.contains_key(s) => {
+                    object_literal_init(init).unwrap_or(init)
+                }
+                _ => init,
+            };
             let value = match declared {
                 Some(t) => {
                     let e = self.check_expr_for(ctx, init, t);
@@ -3742,6 +3846,18 @@ impl<'a> Checker<'a> {
                 return;
             }
         }
+        // An object literal constant created in the layout of the interface
+        // it is used as (see `literal_layouts`).
+        let literal = (*kind == ast::LetKind::Const && ty.is_none())
+            .then(|| object_literal_init(init))
+            .flatten();
+        let mut init = init;
+        if let (Some(lit), None) = (literal, declared) {
+            if let Some(t) = self.layout_hint(stmt.span) {
+                declared = Some(t);
+                init = lit;
+            }
+        }
         let mut init_ty = None;
         let value = match declared {
             Some(t) => {
@@ -3758,6 +3874,9 @@ impl<'a> Checker<'a> {
             }
         };
         let local = ctx.add_local(&name.name, value.ty);
+        if literal.is_some() {
+            ctx.literal_locals.insert(local, stmt.span);
+        }
         if let (Some(at), true) = (evolving, ctx.probing) {
             ctx.evolving.push((evolve::Slot::Local(local), at));
         }
@@ -3779,6 +3898,60 @@ impl<'a> Checker<'a> {
         }
         self.declare_let(ctx, *kind, name, local);
         out.push(hir::Stmt::Let { local, init: value });
+    }
+
+    /// The interface type an object literal constant's statement `span` is
+    /// to be created as (see `literal_layouts`).
+    fn layout_hint(&mut self, span: Span) -> Option<Ty> {
+        let name = self.layout_hints.get(&span)?.clone();
+        self.resolve_layout_name(&name)
+    }
+
+    /// An interface by its qualified name (`#m1.OpenOptions`).
+    fn resolve_layout_name(&mut self, name: &str) -> Option<Ty> {
+        let saved = std::mem::take(&mut self.ns);
+        let b = self.type_get(name);
+        self.ns = saved;
+        match b? {
+            Binding::Interface(i) if self.ifaces[i].type_params.is_empty() => {
+                Some(self.ifaces[i].ty)
+            }
+            _ => None,
+        }
+    }
+
+    /// `value` (the identifier `e`) did not convert to `target`: when it is
+    /// an object literal constant and `target` (or one member of it) a named
+    /// interface, the layout that constant would need.
+    pub(crate) fn note_literal_layout(&mut self, ctx: &FnCtx, e: &ast::Expr, target: Ty) {
+        let ast::ExprKind::Ident(id) = &e.kind else {
+            return;
+        };
+        let span = match self.lookup(ctx, &id.name) {
+            Some(Binding::Local { id, .. }) => ctx.literal_locals.get(&id).copied(),
+            Some(Binding::Global { id, .. }) => self.literal_globals.get(&id).copied(),
+            _ => None,
+        };
+        let Some(span) = span else {
+            return;
+        };
+        let named: Vec<usize> = target
+            .members()
+            .into_iter()
+            .filter_map(|m| {
+                self.ifaces.iter().position(|i| {
+                    i.ty == m
+                        && i.template.is_none()
+                        && i.type_params.is_empty()
+                        && !i.name.starts_with('{')
+                        && !i.name.contains(" & ")
+                })
+            })
+            .collect();
+        if let [i] = named[..] {
+            let name = self.ifaces[i].name.clone();
+            self.found_layouts.push((span, name));
+        }
     }
 
     /// Checks `if (c) then else else_`, merging the narrowing of both branches.

@@ -1,0 +1,4 @@
+console.log: a 600 500 macos undefined
+console.log: b 600 500 macos undefined
+console.log: c 1200 800 undefined undefined
+console.log: d 1200 800 undefined {"k":"v"}

@@ -47,7 +47,17 @@ impl Checker<'_> {
         target: Ty,
     ) -> hir::Expr {
         let x = self.check_expr_for(ctx, e, target);
-        self.coerce(x, target)
+        let mark = self.diags.len();
+        let y = self.coerce(x, target);
+        if self
+            .diags
+            .iter()
+            .skip(mark)
+            .any(|d| d.severity == tsl_diagnostics::Severity::Error)
+        {
+            self.note_literal_layout(ctx, e, target);
+        }
+        y
     }
 
     /// Checks `e` as a value of type `target` (not yet converted to it).
