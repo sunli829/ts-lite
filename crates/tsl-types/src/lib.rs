@@ -1231,13 +1231,6 @@ impl<'a> Checker<'a> {
                 ast::Item::Stmt(_) => {}
             }
         }
-        for (id, index, t) in annotated {
-            if self.globals[id.0 as usize].ty.is_none() {
-                self.ns = self.item_ns(index);
-                let ty = self.resolve_type(t);
-                self.globals[id.0 as usize].ty = Some(ty);
-            }
-        }
         self.ns = String::new();
         for (q, item) in std::mem::take(&mut self.native_imports) {
             let id = self
@@ -1248,6 +1241,14 @@ impl<'a> Checker<'a> {
             self.declare_module_name(&q, Binding::Func(FuncId(id as u32)));
         }
         self.link_modules(true);
+        for (id, index, t) in annotated {
+            if self.globals[id.0 as usize].ty.is_none() {
+                self.ns = self.item_ns(index);
+                let ty = self.resolve_type(t);
+                self.globals[id.0 as usize].ty = Some(ty);
+            }
+        }
+        self.ns = String::new();
         self.check_ns_merge_clashes();
         for c in 0..self.classes.len() {
             self.resolve_class(c);
@@ -1978,14 +1979,16 @@ impl<'a> Checker<'a> {
                 (None, None) => {
                     for n in &d.names {
                         let key = (d.ns.clone(), n.exported.name.clone());
-                        if self.module_exports.contains_key(&key) {
-                            continue;
-                        }
                         let q = if d.ns.is_empty() {
                             n.local.name.clone()
                         } else {
                             format!("{}.{}", d.ns, n.local.name)
                         };
+                        if self.module_exports.contains_key(&key) {
+                            let now = self.module_scope.get(&q).copied();
+                            progress |= self.upgrade_export(&key, now);
+                            continue;
+                        }
                         match self.module_scope.get(&q).copied() {
                             Some(b) => {
                                 self.module_exports.insert(key, b);
@@ -2062,6 +2065,8 @@ impl<'a> Checker<'a> {
                     for n in &d.names {
                         let key = (d.ns.clone(), n.exported.name.clone());
                         if self.module_exports.contains_key(&key) {
+                            let now = self.resolve_export(&target, &n.local.name);
+                            progress |= self.upgrade_export(&key, now);
                             continue;
                         }
                         match self.resolve_export(&target, &n.local.name) {
@@ -2082,6 +2087,31 @@ impl<'a> Checker<'a> {
             }
         }
         progress
+    }
+
+    /// An export linked to a type whose name has since been given to a
+    /// value too (`interface Buffer` and `var Buffer`): the value, with the
+    /// type in `type_scope`. Whether it changed.
+    fn upgrade_export(&mut self, key: &(String, String), now: Option<Binding>) -> bool {
+        let (Some(old), Some(now)) = (self.module_exports.get(key).copied(), now) else {
+            return false;
+        };
+        let type_only = matches!(old, Binding::Interface(_) | Binding::Alias(_));
+        let value_only = matches!(
+            now,
+            Binding::Global { .. } | Binding::Func(_) | Binding::Host(_)
+        );
+        if !type_only || !value_only {
+            return false;
+        }
+        let tk = if key.0.is_empty() {
+            key.1.clone()
+        } else {
+            format!("{}.{}", key.0, key.1)
+        };
+        self.type_scope.entry(tk).or_insert(old);
+        self.module_exports.insert(key.clone(), now);
+        true
     }
 
     /// Declares the names imported from TS files (types after the first

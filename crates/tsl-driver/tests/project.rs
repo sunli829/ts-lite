@@ -238,6 +238,17 @@ declare module "@x/path" {
   const path: path.PlatformPath;
   export = path;
 }
+declare module "bytes" {
+  export { Bytes } from "@x/bytes";
+  const d: { Bytes: typeof import("bytes").Bytes };
+  export default d;
+}
+declare module "@x/bytes" {
+  interface Bytes { size: number }
+  interface BytesConstructor { alloc(n: number): Bytes }
+  var Bytes: BytesConstructor;
+  export { Bytes };
+}
 "#;
     let dir = tree("typeof_imports", &[("types/g.d.ts", decls)]);
     let project = Project {
@@ -248,6 +259,9 @@ declare module "@x/path" {
 import d from "buffer";
 import path from "@x/path";
 const s: string = d.atob("x") + d.base("y") + path.sep;
+import bytes, { Bytes } from "bytes";
+const b: Bytes = bytes.Bytes.alloc(1);
+const n: number = Bytes.alloc(2).size + b.size;
 "#;
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
 }
