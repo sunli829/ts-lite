@@ -1,7 +1,7 @@
 //! A project's `tsconfig.json` (`tsl check --tsconfig`): the module
 //! settings tsc resolves imports with. Read are `extends` (a relative
-//! path), `compilerOptions.baseUrl`, `paths` and `jsxImportSource`, and
-//! `files`. The file may
+//! path), `compilerOptions.baseUrl`, `paths`, `jsxImportSource` and
+//! `skipLibCheck`, and `files`. The file may
 //! have comments and trailing commas, as tsc allows.
 
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ pub fn load(path: &str) -> Result<ts_lite::Project, String> {
         paths: settings.paths.unwrap_or_default(),
         global_files: settings.files.unwrap_or_default(),
         jsx_import_source: settings.jsx_import_source,
+        skip_lib_check: settings.skip_lib_check.unwrap_or(false),
     })
 }
 
@@ -25,6 +26,7 @@ struct Settings {
     paths: Option<Vec<(String, Vec<String>)>>,
     files: Option<Vec<String>>,
     jsx_import_source: Option<String>,
+    skip_lib_check: Option<bool>,
 }
 
 fn read(path: &Path, out: &mut Settings, depth: usize) -> Result<(), String> {
@@ -72,6 +74,11 @@ fn read(path: &Path, out: &mut Settings, depth: usize) -> Result<(), String> {
     if out.jsx_import_source.is_none() {
         if let Some(JsonVal::Str(s)) = options.and_then(|o| o.get("jsxImportSource")) {
             out.jsx_import_source = Some(s.clone());
+        }
+    }
+    if out.skip_lib_check.is_none() {
+        if let Some(JsonVal::Bool(b)) = options.and_then(|o| o.get("skipLibCheck")) {
+            out.skip_lib_check = Some(*b);
         }
     }
     if let Some(JsonVal::Str(parent)) = root.get("extends") {

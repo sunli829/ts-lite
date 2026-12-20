@@ -310,6 +310,7 @@
 ## 5. 工具与环境
 
 - 不使用 tsc 与 Node.js；类型检查、诊断由 ts-lite 自己完成，错误码为 `TSLxxxx`（不是 tsc 的 `TSxxxx`）。
+- `tsl check --tsconfig` / `tsl run --tsconfig` 读 tsconfig 的 `extends`、`files`、`compilerOptions.baseUrl` / `paths` / `jsxImportSource` / `skipLibCheck`，其余选项忽略（按 `--strict` 处理）。`skipLibCheck` 只作用于 `tsl check`（不报告声明文件里的错误）；`tsl run` 仍报告并拒绝运行。相对导入的 `.json` 文件即模块（同 `resolveJsonModule`）。
 - 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），有 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 与 `globalThis`（C6a 起），没有其他宿主全局 API；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行另提供 `print(s: string)`）。
 - 第一版不提供动态特性（`any`、动态对象、`bind` / `call` / `apply` 等，design.md 11.14），反射用 `reflect` 模块。字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。
 - 在 VS Code 中编辑时需关闭内置的 TypeScript 检查，否则 `i32` 等扩展类型会被报为错误（`design.md` 1.4）。

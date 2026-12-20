@@ -343,3 +343,24 @@ const o: Opts = { x: 1 };
 "#;
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
 }
+
+#[test]
+fn skip_lib_check() {
+    let dir = tree(
+        "skip_lib_check",
+        &[(
+            "types/g.d.ts",
+            "declare const broken: Missing;\ndeclare const fine: number;\n",
+        )],
+    );
+    let mut project = Project {
+        global_files: vec![format!("{dir}/types/g.d.ts")],
+        ..Default::default()
+    };
+    let main = "const n: number = fine;\n";
+    assert_eq!(check(&dir, main, &project).len(), 1);
+    project.skip_lib_check = true;
+    assert_eq!(check(&dir, main, &project), Vec::<String>::new());
+    // Errors in the program itself are still reported.
+    assert_eq!(check(&dir, "const s: string = fine;\n", &project).len(), 1);
+}

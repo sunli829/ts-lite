@@ -39,6 +39,9 @@ pub struct Project {
     /// gives the type of JSX elements (`JSX.Element`); without it, the
     /// global `JSX` namespace's.
     pub jsx_import_source: Option<String>,
+    /// `compilerOptions.skipLibCheck`: errors in declaration files are not
+    /// reported by `check_project` (their declarations are still used).
+    pub skip_lib_check: bool,
 }
 
 /// Core prelude modules compiled with every program, in dependency order.
@@ -1172,6 +1175,12 @@ pub fn check_project(
     let (_, type_diags) = tsl_types::check(&module, &all);
     diags.extend(type_diags);
     apply_allows(sources, &mut diags);
+    if project.skip_lib_check {
+        diags.retain(|d| {
+            !d.span
+                .is_some_and(|s| sources.file(s.file).name.ends_with(".d.ts"))
+        });
+    }
     diags
 }
 
