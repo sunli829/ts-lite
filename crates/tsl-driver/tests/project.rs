@@ -150,6 +150,51 @@ const id: number = loose.id;
 }
 
 #[test]
+fn class_interface_merging() {
+    let decls = r#"
+interface PathMethods {
+  moveTo(x: number, y: number): void;
+}
+interface Path extends PathMethods {
+  closePath(): void;
+}
+export declare class Context {
+  #private;
+  readonly width: number;
+}
+export interface Context extends Path {
+  lineWidth: number;
+  arc(x: number, y: number, r: number): void;
+  arc(x: number, y: number, r: number, ccw: boolean): void;
+}
+"#;
+    let dir = tree("class_iface", &[("types/c.d.ts", decls)]);
+    let project = Project {
+        paths: vec![("c".into(), vec![format!("{dir}/types/c.d.ts")])],
+        ..Default::default()
+    };
+    let main = r#"
+import type { Context } from "c";
+function draw(cx: Context): number {
+  cx.moveTo(0, 0);
+  cx.arc(1, 2, 3);
+  cx.arc(1, 2, 3, true);
+  cx.closePath();
+  cx.lineWidth = 2;
+  return cx.width + cx.lineWidth;
+}
+"#;
+    assert_eq!(check(&dir, main, &project), Vec::<String>::new());
+    let errs = check(
+        &dir,
+        "import type { Context } from \"c\";
+function f(cx: Context): void { cx.moveTo(\"a\", 0); cx.lineTo(1, 2); }",
+        &project,
+    );
+    assert_eq!(errs.len(), 2, "{errs:?}");
+}
+
+#[test]
 fn import_types() {
     let dir = tree(
         "import-types",

@@ -4,6 +4,8 @@
 //! unsupported by design get `TSL1xxx` codes, features that are planned but
 //! not implemented yet get [`codes::NOT_IMPLEMENTED`].
 
+use std::collections::{HashMap, HashSet};
+
 use oxc_ast::ast as o;
 use oxc_span::GetSpan;
 use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, Span};
@@ -397,6 +399,115 @@ impl Lowerer {
         }
     }
 
+    /// A declared class and an interface of the same name (`declare class
+    /// C {}` with `interface C extends Base {}`): the interface's members,
+    /// with those of its bases declared in this file, become members of
+    /// the class (fields, and methods not provided by the host), as
+    /// TypeScript merges the declarations; the interface is hidden.
+    fn merge_class_interfaces(&mut self, items: &mut [Item]) {
+        let ifaces: HashMap<String, usize> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(k, it)| match it {
+                Item::Interface(i) => Some((i.name.name.clone(), k)),
+                _ => None,
+            })
+            .collect();
+        let classes: Vec<(usize, usize)> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(k, it)| match it {
+                Item::Class(c) => ifaces.get(&c.name.name).map(|&i| (k, i)),
+                _ => None,
+            })
+            .collect();
+        for (ck, ik) in classes {
+            let mut sigs = Vec::new();
+            let mut seen = HashSet::new();
+            collect_iface_sigs(items, &ifaces, ik, &mut seen, &mut sigs);
+            let Item::Class(c) = &mut items[ck] else {
+                unreachable!()
+            };
+            let has = |c: &ClassDecl, n: &str| {
+                c.fields.iter().any(|f| f.name.name == n && !f.is_static)
+                    || c.methods.iter().any(|m| m.name.name == n && !m.is_static)
+            };
+            let mut methods: Vec<(Ident, Vec<OverloadSig>)> = Vec::new();
+            for sig in sigs {
+                match sig {
+                    MemberSig::Property {
+                        name,
+                        ty,
+                        readonly,
+                        optional,
+                    } if name.name != CALL_MEMBER && !has(c, &name.name) => {
+                        let span = name.span;
+                        c.fields.push(FieldDecl {
+                            name,
+                            ty: Some(ty),
+                            init: None,
+                            is_static: false,
+                            readonly,
+                            optional,
+                            definite: true,
+                            access: Access::Public,
+                            span,
+                        });
+                    }
+                    MemberSig::Method {
+                        name,
+                        type_params,
+                        params,
+                        ret,
+                    } if !has(c, &name.name) => {
+                        let span = name.span;
+                        let sig = OverloadSig {
+                            type_params,
+                            params,
+                            ret,
+                            span,
+                        };
+                        match methods.iter_mut().find(|m| m.0.name == name.name) {
+                            Some(m) => m.1.push(sig),
+                            None => methods.push((name, vec![sig])),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (name, mut sigs) in methods {
+                let span = name.span;
+                let body = Some(self.ambient_body(&name.name, span));
+                let (type_params, params, ret, overloads) = if sigs.len() == 1 {
+                    let s = sigs.pop().expect("one signature");
+                    (s.type_params, s.params, Some(s.ret), Vec::new())
+                } else {
+                    let (params, ret) = Self::ambient_overload_impl(span);
+                    (Vec::new(), params, Some(ret), sigs)
+                };
+                c.methods.push(MethodDecl {
+                    name,
+                    type_params,
+                    params,
+                    ret,
+                    overloads,
+                    body,
+                    is_static: false,
+                    access: Access::Public,
+                    generator: false,
+                    is_async: false,
+                    decorators: Vec::new(),
+                    span,
+                });
+            }
+            if let Item::Interface(i) = &mut items[ik] {
+                i.name.name = format!("#merged#{}", i.name.name.replace('.', "#"));
+                i.extends.clear();
+                i.members.clear();
+            }
+        }
+    }
+
     /// The parameters and return type of the implementation of ambient
     /// overloads: `(...args: unknown[]): never`.
     fn ambient_overload_impl(span: Span) -> (Vec<Param>, TypeExpr) {
@@ -594,6 +705,9 @@ impl Lowerer {
             }));
         }
         self.unimplemented_overloads();
+        if self.ambient_file {
+            self.merge_class_interfaces(&mut items);
+        }
         self.link_proto_aliases(&mut items);
         let names = std::mem::take(&mut self.export_names);
         for item in &mut items {
@@ -5657,4 +5771,35 @@ struct ClassMembers {
     ctor: Option<CtorDecl>,
     /// `static { ... }` blocks with the number of fields declared before each.
     static_blocks: Vec<(usize, Block)>,
+}
+
+/// The members of interface item `k` and of its bases declared in `items`
+/// (non-generic references only), the interface's own first.
+fn collect_iface_sigs(
+    items: &[Item],
+    ifaces: &HashMap<String, usize>,
+    k: usize,
+    seen: &mut HashSet<usize>,
+    out: &mut Vec<MemberSig>,
+) {
+    if !seen.insert(k) {
+        return;
+    }
+    let Item::Interface(i) = &items[k] else {
+        return;
+    };
+    out.extend(i.members.iter().cloned());
+    let prefix = i.name.name.rsplit_once('.').map(|(p, _)| p);
+    for (base, args) in &i.extends {
+        if !args.is_empty() {
+            continue;
+        }
+        let qualified = prefix.map(|p| format!("{p}.{}", base.name));
+        let found = qualified
+            .and_then(|q| ifaces.get(&q))
+            .or_else(|| ifaces.get(&base.name));
+        if let Some(&b) = found {
+            collect_iface_sigs(items, ifaces, b, seen, out);
+        }
+    }
 }
