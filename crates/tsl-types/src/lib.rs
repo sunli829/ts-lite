@@ -417,6 +417,12 @@ struct Checker<'a> {
     /// The namespaces anonymous interfaces (object types with methods) are
     /// written in.
     anon_iface_ns: HashMap<usize, String>,
+    /// Types that share their name with a value (`interface Buffer` and
+    /// `var Buffer`, `type Easing` and `const Easing`), by the key of the
+    /// value in `module_scope`.
+    type_scope: HashMap<String, Binding>,
+    /// Set while looking a name up as a type (see `type_get`).
+    type_lookup: std::cell::Cell<bool>,
     /// The same for instances of generic aliases (`type S<T> = T | S<T>[]`).
     recursive_generic_unions: HashMap<(usize, Vec<Ty>), Ty>,
     /// Interface-like types accessed dynamically (`hir::IfaceId` order).
@@ -757,6 +763,8 @@ impl<'a> Checker<'a> {
             recursive_aliases: HashMap::new(),
             recursive_unions: HashMap::new(),
             anon_iface_ns: HashMap::new(),
+            type_scope: HashMap::new(),
+            type_lookup: std::cell::Cell::new(false),
             recursive_generic_unions: HashMap::new(),
             used_ifaces: Vec::new(),
             shape_classes: HashMap::new(),
@@ -1003,7 +1011,7 @@ impl<'a> Checker<'a> {
             },
             other
                 if matches!(
-                    self.module_get(other),
+                    self.type_get(other),
                     Some(
                         Binding::Class(_)
                             | Binding::Interface(_)
@@ -1013,7 +1021,7 @@ impl<'a> Checker<'a> {
                     )
                 ) =>
             {
-                match self.module_get(other) {
+                match self.type_get(other) {
                     Some(Binding::HostClass(h)) => self.hosts[h.0 as usize].ret,
                     Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => {
                         if all_defaulted(&self.classes[c].type_params) {
@@ -1903,6 +1911,16 @@ impl<'a> Checker<'a> {
 
     /// Looks up export `name` from module namespace `target`.
     pub(crate) fn resolve_export(&self, target: &str, name: &str) -> Option<Binding> {
+        if self.type_lookup.get() {
+            let key = if target.is_empty() {
+                name.to_string()
+            } else {
+                format!("{target}.{name}")
+            };
+            if let Some(&b) = self.type_scope.get(&key) {
+                return Some(b);
+            }
+        }
         if let Some(&b) = self
             .module_exports
             .get(&(target.to_string(), name.to_string()))
@@ -2110,6 +2128,23 @@ impl<'a> Checker<'a> {
                 let qname = qualify(&local.name);
                 let key = (d.ns.clone(), qname.clone());
                 if self.linked_imports.contains(&key) {
+                    // Linked to a type whose module has since declared a
+                    // value of that name: the value, with the type.
+                    let now = self.resolve_export(&target, &imported);
+                    let mine = self.module_scope.get(&qname).copied();
+                    if let (Some(v), Some(t)) = (now, mine) {
+                        if matches!(t, Binding::Interface(_) | Binding::Alias(_))
+                            && matches!(
+                                v,
+                                Binding::Global { .. } | Binding::Func(_) | Binding::Host(_)
+                            )
+                            && !self.type_scope.contains_key(&qname)
+                        {
+                            self.type_scope.insert(qname.clone(), t);
+                            self.module_scope.insert(qname.clone(), v);
+                            progress = true;
+                        }
+                    }
                     continue;
                 }
                 match self.resolve_export(&target, &imported) {
@@ -2119,6 +2154,15 @@ impl<'a> Checker<'a> {
                             name: qname.clone(),
                             span: local.span,
                         };
+                        // (With the type of that name, if it is another.)
+                        let ty_key = if target.is_empty() {
+                            imported.clone()
+                        } else {
+                            format!("{target}.{imported}")
+                        };
+                        if let Some(&t) = self.type_scope.get(&ty_key) {
+                            self.type_scope.insert(qname.clone(), t);
+                        }
                         self.imported_locals.insert(qname);
                         self.declare_module_name(&name, b);
                         progress = true;
@@ -2159,6 +2203,28 @@ impl<'a> Checker<'a> {
                     self.module_scope.insert(key, old.expect("checked above"));
                     self.prelude_names.remove(&name.name);
                 }
+                return;
+            }
+        }
+        // A type and a value of one name (as TypeScript allows): the type
+        // goes to `type_scope`.
+        let type_only = |b: &Binding| matches!(b, Binding::Interface(_) | Binding::Alias(_));
+        let value_only = |b: &Binding| {
+            matches!(
+                b,
+                Binding::Global { .. } | Binding::Func(_) | Binding::Host(_)
+            )
+        };
+        if let Some(old) = self.module_scope.get(&name.name).copied() {
+            if type_only(&old) && value_only(&binding) && !self.type_scope.contains_key(&name.name)
+            {
+                self.type_scope.insert(name.name.clone(), old);
+                self.module_scope.insert(name.name.clone(), binding);
+                return;
+            }
+            if value_only(&old) && type_only(&binding) && !self.type_scope.contains_key(&name.name)
+            {
+                self.type_scope.insert(name.name.clone(), binding);
                 return;
             }
         }

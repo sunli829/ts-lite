@@ -100,6 +100,26 @@ impl Checker<'_> {
         None
     }
 
+    /// A module-level name: in `type_scope` first when looking up a type
+    /// (`type_get`).
+    fn scope_get(&self, key: &str) -> Option<&Binding> {
+        if self.type_lookup.get() {
+            if let Some(b) = self.type_scope.get(key) {
+                return Some(b);
+            }
+        }
+        self.module_scope.get(key)
+    }
+
+    /// `name` as a type: as [`Self::module_get`], but a type that shares its
+    /// name with a value (`interface Buffer` and `var Buffer`) is found.
+    pub(crate) fn type_get(&self, name: &str) -> Option<Binding> {
+        self.type_lookup.set(true);
+        let b = self.module_get(name);
+        self.type_lookup.set(false);
+        b
+    }
+
     pub(crate) fn module_get(&self, name: &str) -> Option<Binding> {
         // The compiler's own references to the prelude (`prelude_ident`).
         if let Some(rest) = name.strip_prefix(PRELUDE_REF) {
@@ -120,13 +140,13 @@ impl Checker<'_> {
         }
         let (prelude, mut ns) = self.split_ns();
         while !ns.is_empty() {
-            if let Some(b) = self.module_scope.get(&format!("{ns}.{name}")) {
+            if let Some(b) = self.scope_get(&format!("{ns}.{name}")) {
                 return Some(*b);
             }
             ns = ns.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
         }
         if prelude {
-            if let Some(b) = self.module_scope.get(&format!("{PRELUDE_NS}.{name}")) {
+            if let Some(b) = self.scope_get(&format!("{PRELUDE_NS}.{name}")) {
                 return Some(*b);
             }
         }
@@ -149,7 +169,7 @@ impl Checker<'_> {
                     return Some(b);
                 }
             }
-            if let Some(b) = self.module_scope.get(name) {
+            if let Some(b) = self.scope_get(name) {
                 return Some(*b);
             }
             // Resolve through namespace aliases (`M.Type`, `B.sub.Type`,
@@ -189,7 +209,7 @@ impl Checker<'_> {
             }
             return None;
         }
-        let b = self.module_scope.get(name).copied();
+        let b = self.scope_get(name).copied();
         // Prelude code never sees user declarations (only its own and the
         // host's globals), so built-in names it relies on stay built in.
         if prelude && !self.prelude_names.contains(name) && !matches!(b, Some(Binding::Host(_))) {

@@ -1417,7 +1417,7 @@ impl Checker<'_> {
         span: Span,
     ) -> Ty {
         let tys: Vec<Ty> = args.iter().map(|a| self.resolve_type(a)).collect();
-        let result = match self.module_get(&name.name) {
+        let result = match self.type_get(&name.name) {
             Some(Binding::Class(c)) if !self.classes[c].type_params.is_empty() => self
                 .instantiate_class(c, tys, span)
                 .map(|i| self.classes[i].ty),

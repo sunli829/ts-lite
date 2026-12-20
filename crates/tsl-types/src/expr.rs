@@ -829,7 +829,9 @@ impl Checker<'_> {
             ctx.effects += 1;
         }
         self.literal_ctx = saved;
-        if !keep {
+        // (A type assertion's literal type is not widened, as in
+        // TypeScript: `{ a: "a" as E }` has `a: E`.)
+        if !keep && !matches!(e.kind, ast::ExprKind::As { .. }) {
             x.ty = x.ty.widened();
         }
         x
