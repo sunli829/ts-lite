@@ -17,7 +17,7 @@ error[TSL2010]: type `{ present: number }` has no property `missing`
   |         ^^^^^^^
 
 error[TSL2001]: expected `string`, found `number`
- --> destructuring.ts:8:1
+ --> destructuring.ts:8:8
   |
 8 | [s] = [1];
-  | ^^^
+  |        ^

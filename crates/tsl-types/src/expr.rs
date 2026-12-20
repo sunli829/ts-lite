@@ -840,8 +840,13 @@ impl Checker<'_> {
         }
         self.literal_ctx = saved;
         // (A type assertion's literal type is not widened, as in
-        // TypeScript: `{ a: "a" as E }` has `a: E`.)
-        if !keep && !matches!(e.kind, ast::ExprKind::As { .. }) {
+        // TypeScript: `{ a: "a" as E }` has `a: E`; nor is `x as const`.)
+        if !keep
+            && !matches!(
+                e.kind,
+                ast::ExprKind::As { .. } | ast::ExprKind::ConstAssert(_)
+            )
+        {
             x.ty = x.ty.widened();
         }
         x
@@ -3970,7 +3975,11 @@ impl Checker<'_> {
                     .collect();
                 self.object_literal(ctx, &wrapped, expected, span)
             }
-            _ => self.check_expr(ctx, inner, expected),
+            // (A scalar keeps its literal type, as in TypeScript.)
+            _ => {
+                self.keep_literals = true;
+                self.check_expr(ctx, inner, expected)
+            }
         }
     }
 

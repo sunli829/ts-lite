@@ -315,6 +315,7 @@ impl Checker<'_> {
             0
         };
         let mut checked: Vec<Option<hir::Expr>> = vec![None; args.len()];
+        let mut fn_retry: Vec<usize> = Vec::new();
         // A rest parameter whose type is a type parameter (`...args: T`
         // with `T extends unknown[]`): a tuple of the arguments' types, as in
         // TypeScript; `finish_call` builds it.
@@ -445,7 +446,14 @@ impl Checker<'_> {
                     });
                     self.check_expr_coerce(ctx, a, t)
                 }
-                _ => self.check_expr(ctx, a, None),
+                _ => {
+                    // (A function by name may take fewer parameters than
+                    // the parameter type has once known: adapted below.)
+                    if matches!(a.kind, ast::ExprKind::Ident(_)) {
+                        fn_retry.push(i);
+                    }
+                    self.check_expr(ctx, a, None)
+                }
             };
             let mut e = e;
             if let Some(p) = param_te {
@@ -626,6 +634,22 @@ impl Checker<'_> {
             .cloned()
             .zip(tys.iter().copied())
             .collect();
+        for i in fn_retry {
+            let (ast::ExprKind::Ident(id), Some(e)) = (&args[i].kind, checked[i].clone()) else {
+                continue;
+            };
+            if e.ty.signature().is_none() {
+                continue;
+            }
+            let mut env = sig.outer.clone();
+            env.extend(full.iter().map(|(k, &v)| (k.clone(), v)));
+            let want = self.arg_type_expr(sig.params, i + offset).map(|t| {
+                self.with_ns(sig.ns.clone(), |this| {
+                    this.with_type_env(&env, |this| this.resolve_type(t))
+                })
+            });
+            checked[i] = Some(self.fewer_params(ctx, id, e, want));
+        }
         for i in retry {
             let ast::ExprKind::Lambda(lam) = &args[i].kind else {
                 continue;

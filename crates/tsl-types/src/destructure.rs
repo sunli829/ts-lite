@@ -149,6 +149,9 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let mut stmts = Vec::new();
+        if let Some(x) = self.assign_array_literal(ctx, pattern, value, span) {
+            return x;
+        }
         let (src, ty) = self.pattern_temp(ctx, value, None, &mut stmts);
         self.destructure(ctx, Mode::Assign, pattern, &src, ty, &mut stmts);
         let value = self.check_expr(ctx, &src, None);
@@ -160,6 +163,83 @@ impl Checker<'_> {
             ty,
             span,
         }
+    }
+
+    /// `[a, b] = [x, y]` with variables: each value checked against its
+    /// variable's type (as TypeScript types the literal by the pattern:
+    /// `[outcome, note] = ["abort", "low"]` for `outcome: Outcome`), all
+    /// evaluated before any is assigned.
+    fn assign_array_literal(
+        &mut self,
+        ctx: &mut FnCtx,
+        pattern: &ast::Pattern,
+        value: &ast::Expr,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let (
+            ast::Pattern::Array {
+                elems, rest: None, ..
+            },
+            ast::ExprKind::Array(items),
+        ) = (pattern, &value.kind)
+        else {
+            return None;
+        };
+        if elems.len() != items.len()
+            || items
+                .iter()
+                .any(|x| matches!(x.kind, ast::ExprKind::Spread(_)))
+        {
+            return None;
+        }
+        let mut targets = Vec::new();
+        for el in elems {
+            let Some(ast::PatElem {
+                pattern: ast::Pattern::Target(t),
+                default: None,
+            }) = el
+            else {
+                return None;
+            };
+            let ast::ExprKind::Ident(id) = &t.kind else {
+                return None;
+            };
+            let ty = match self.resolve_name(ctx, &id.name)? {
+                Binding::Local { id, .. } => ctx.locals[id.0 as usize].ty,
+                Binding::Global { id, .. } => self.globals[id.0 as usize].ty?,
+                Binding::Captured(i) => ctx.captures[i as usize].ty,
+                _ => return None,
+            };
+            targets.push((t, ty));
+        }
+        let mut stmts = Vec::new();
+        let mut temps = Vec::new();
+        for (item, (_, ty)) in items.iter().zip(&targets) {
+            let v = self.check_expr_coerce(ctx, item, *ty);
+            temps.push(self.bind_temp(ctx, v, &mut stmts));
+        }
+        for ((target, _), tmp) in targets.iter().zip(&temps) {
+            let assign = e(
+                ast::ExprKind::Assign {
+                    op: None,
+                    target: Box::new((*target).clone()),
+                    value: Box::new(tmp.clone()),
+                },
+                span,
+            );
+            let x = self.check_expr(ctx, &assign, None);
+            stmts.push(hir::Stmt::Expr(x));
+        }
+        let value = self.check_expr(ctx, &e(ast::ExprKind::Array(temps), span), None);
+        let ty = value.ty;
+        Some(hir::Expr {
+            kind: ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        })
     }
 
     /// Destructures the parameters with patterns (at the start of a body).

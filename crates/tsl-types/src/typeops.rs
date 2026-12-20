@@ -72,7 +72,13 @@ pub(crate) fn common_type(a: Ty, b: Ty) -> Ty {
 /// The element type of a tuple read as an array: the common type of its
 /// elements.
 pub(crate) fn tuple_union(ty: Ty) -> Option<Ty> {
-    tuple_elems(ty)?.into_iter().reduce(common_type)
+    let elems = tuple_elems(ty)?;
+    // Literals stay a union of literals (`["a", "b"] as const` iterates
+    // `"a" | "b"`, as in TypeScript).
+    if !elems.is_empty() && elems.iter().all(|t| t.is_literal()) {
+        return Some(Ty::union(elems));
+    }
+    elems.into_iter().reduce(common_type)
 }
 
 /// The element types of a tuple type (an object type whose fields are
