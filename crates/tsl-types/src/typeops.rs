@@ -303,6 +303,29 @@ impl Checker<'_> {
             .collect()
     }
 
+    /// `typeof a.b` where `a.b` is not a declaration: the type of property
+    /// `b` of the value `a`, or of the default export of module namespace
+    /// `a` (an `export =` value, as `typeof import("path").basename`).
+    fn typeof_property(&mut self, name: &str, missing: bool) -> Option<Ty> {
+        let (head, member) = name.rsplit_once('.')?;
+        let value_ty = |this: &mut Self, b: Option<Binding>| match b {
+            Some(Binding::Global { id, .. }) => this.globals[id.0 as usize]
+                .ty
+                .or_else(|| this.global_type_on_demand(id)),
+            _ => None,
+        };
+        let mut obj = value_ty(self, self.module_get(head));
+        if obj.is_none() && missing {
+            obj = value_ty(self, self.module_get(&format!("{head}.default")));
+        }
+        let m = self.members_of(obj?)?;
+        if let Some(f) = m.fields.iter().find(|f| f.0 == member) {
+            return Some(f.1);
+        }
+        let (_, ps, r) = m.methods.iter().find(|x| x.0 == member)?;
+        Some(Ty::func(ps.clone(), *r))
+    }
+
     /// Resolves the type forms added in M7.7.
     pub(crate) fn resolve_type_op(&mut self, t: &ast::TypeExpr) -> Ty {
         match t {
@@ -402,7 +425,10 @@ impl Checker<'_> {
                     }
                 }
                 Some(Binding::Class(c)) => self.class_typeof(c, name.span),
-                _ => {
+                other => {
+                    if let Some(t) = self.typeof_property(&name.name, other.is_none()) {
+                        return t;
+                    }
                     self.error(
                         codes::NOT_IMPLEMENTED,
                         format!(

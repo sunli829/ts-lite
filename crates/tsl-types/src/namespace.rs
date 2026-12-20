@@ -414,11 +414,16 @@ impl Checker<'_> {
         };
         // Only the namespace declared with this very name (not a module
         // namespace import `import * as f from ...`).
+        // A variable merges with a namespace that declares only types (as
+        // in TypeScript, where such a namespace is no value).
+        let type_only_with_var = matches!(binding, Binding::Global { .. })
+            && self.first_ns_value_span(&name.name).is_none();
         if self.module.namespaces[i] != name.name
-            || !matches!(
-                binding,
-                Binding::Func(_) | Binding::Class(_) | Binding::Enum(_)
-            )
+            || !(type_only_with_var
+                || matches!(
+                    binding,
+                    Binding::Func(_) | Binding::Class(_) | Binding::Enum(_)
+                ))
         {
             return false;
         }

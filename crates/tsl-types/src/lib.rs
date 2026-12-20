@@ -1113,6 +1113,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.link_modules(false);
+        let mut annotated: Vec<(GlobalId, usize, &ast::TypeExpr)> = Vec::new();
         for (index, item) in module.items.iter().enumerate() {
             self.ns = self.item_ns(index);
             match item {
@@ -1180,8 +1181,13 @@ impl<'a> Checker<'a> {
                         },
                     span,
                 }) => {
-                    let ty = ty.as_ref().map(|t| self.resolve_type(t));
+                    // (Declared types are resolved once every declaration
+                    // is known: `typeof` may name a later one.)
                     let id = GlobalId(self.globals.len() as u32);
+                    if let Some(t) = ty {
+                        annotated.push((id, index, t));
+                    }
+                    let ty = None;
                     if *kind == ast::LetKind::Const {
                         if let Some(ast::Expr {
                             kind: ast::ExprKind::Lambda(lam),
@@ -1211,6 +1217,13 @@ impl<'a> Checker<'a> {
                     );
                 }
                 ast::Item::Stmt(_) => {}
+            }
+        }
+        for (id, index, t) in annotated {
+            if self.globals[id.0 as usize].ty.is_none() {
+                self.ns = self.item_ns(index);
+                let ty = self.resolve_type(t);
+                self.globals[id.0 as usize].ty = Some(ty);
             }
         }
         self.ns = String::new();
@@ -3263,6 +3276,25 @@ impl<'a> Checker<'a> {
     pub(crate) fn global_type_on_demand(&mut self, id: GlobalId) -> Option<Ty> {
         let span = self.globals[id.0 as usize].span;
         let module = self.module;
+        // A declared type not resolved yet (named by `typeof` in an
+        // earlier declaration).
+        let declared = module.items.iter().enumerate().find_map(|(k, i)| match i {
+            ast::Item::Stmt(ast::Stmt {
+                kind: ast::StmtKind::Let { ty: Some(t), .. },
+                span: s,
+            }) if *s == span => Some((k, t)),
+            _ => None,
+        });
+        if let Some((k, t)) = declared {
+            if !self.typeof_pending.insert(id) {
+                return None;
+            }
+            let ns = self.item_ns(k);
+            let ty = self.with_ns(ns, |this| this.resolve_type(t));
+            self.typeof_pending.remove(&id);
+            self.globals[id.0 as usize].ty = Some(ty);
+            return Some(ty).filter(|t| *t != Ty::Error);
+        }
         let (init, kind) = module.items.iter().find_map(|i| match i {
             ast::Item::Stmt(ast::Stmt {
                 kind:

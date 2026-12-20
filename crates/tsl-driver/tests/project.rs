@@ -195,6 +195,48 @@ function f(cx: Context): void { cx.moveTo(\"a\", 0); cx.lineTo(1, 2); }",
 }
 
 #[test]
+fn typeof_imports() {
+    // `typeof import("m").x` naming a declaration that comes later, a
+    // property of an `export =` value, and a variable merged with a
+    // namespace of types.
+    let decls = r#"
+declare module "buffer" {
+  export { atob } from "@x/plain";
+  const d: {
+    atob: typeof import("buffer").atob;
+    base: typeof import("@x/path").basename;
+  };
+  export default d;
+}
+declare module "@x/plain" {
+  function atob(s: string): string;
+  export { atob };
+}
+declare module "@x/path" {
+  namespace path {
+    interface PlatformPath {
+      basename(p: string): string;
+      sep: string;
+    }
+  }
+  const path: path.PlatformPath;
+  export = path;
+}
+"#;
+    let dir = tree("typeof_imports", &[("types/g.d.ts", decls)]);
+    let project = Project {
+        global_files: vec![format!("{dir}/types/g.d.ts")],
+        ..Default::default()
+    };
+    let main = r#"
+import d from "buffer";
+import path from "@x/path";
+const s: string = d.atob("x") + d.base("y") + path.sep;
+"#;
+    assert_eq!(check(&dir, main, &project), Vec::<String>::new());
+}
+
+#[test]
 fn import_types() {
     let dir = tree(
         "import-types",
