@@ -364,7 +364,16 @@ impl Loader {
             }
             self.loaded.push((target.clone(), ns.clone()));
             *module_ns = Some(ns.clone());
-            let text = sources.file(file).text.clone();
+            let mut text = sources.file(file).text.clone();
+            // A JSON file is a module whose default export is its value
+            // (tsc's `resolveJsonModule`).
+            if target.ends_with(".json") {
+                text = format!(
+                    "export default {};
+",
+                    text.trim_end()
+                );
+            }
             let (mut m, more) = tsl_syntax::parse_file(
                 file,
                 &target,
@@ -508,13 +517,13 @@ fn resolve_file(from: &str, spec: &str) -> String {
     parts.join("/")
 }
 
-/// The module file `path` names, as tsc looks for it: itself, or with the
-/// extension `.ts` (as [`resolve_path`] adds) replaced by `.tsx` or
-/// `.d.ts`, or the `index` file of the directory of that name.
+/// The module file `path` names, as tsc looks for it: itself (a TS or JSON
+/// file), or with the extension `.ts` (as [`resolve_path`] adds) replaced
+/// by `.tsx` or `.d.ts`, or the `index` file of the directory of that name.
 fn existing_module(path: &str) -> Option<String> {
     let is_file = |p: &str| std::path::Path::new(p).is_file();
     // Other files (assets) are modules only by ambient declarations.
-    if [".ts", ".tsx", ".mts", ".cts"]
+    if [".ts", ".tsx", ".mts", ".cts", ".json"]
         .iter()
         .any(|e| path.ends_with(e))
         && is_file(path)
