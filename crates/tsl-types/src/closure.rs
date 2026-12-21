@@ -637,10 +637,15 @@ impl Checker<'_> {
             Place::Capture(index)
         };
         let e = mk(ExprKind::Load(place), c.ty, span);
-        if !c.boxed {
-            if let Some(t) = self.narrowed(ctx, &crate::narrow::NKey::Capture(index)) {
-                return self.narrow_expr(e, t);
-            }
+        let boxed = c.boxed;
+        if let Some(t) = self.narrowed(ctx, &crate::narrow::NKey::Capture(index)) {
+            // (A boxed variable other closures may assign is checked when
+            // read, as a module variable is.)
+            return if boxed {
+                self.narrow_checked(e, t)
+            } else {
+                self.narrow_expr(e, t)
+            };
         }
         e
     }

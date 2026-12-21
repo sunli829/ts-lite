@@ -1677,7 +1677,7 @@ impl Checker<'_> {
         let then = self.check_expr(ctx, then, expected);
         ctx.narrow = saved.clone();
         self.apply_facts(ctx, &f);
-        let hint = if then.ty.is_numeric() {
+        let hint = if then.ty.is_numeric() && !(keep && wants_literal(expected)) {
             Some(then.ty.repr())
         } else {
             expected
@@ -2609,6 +2609,9 @@ impl Checker<'_> {
                     {
                         self.narrow_expr(e, t)
                     }
+                    // (Closures may assign it: checked when read, as a module
+                    // variable is.)
+                    Some(t) => self.narrow_checked(e, t),
                     _ => e,
                 }
             }

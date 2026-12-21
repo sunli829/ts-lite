@@ -339,19 +339,17 @@ impl Checker<'_> {
                 _ => None,
             },
             ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
-                // (A boxed variable no nested function assigns: closures only
-                // read it, so its narrowing here holds.)
-                Binding::Local { id: l, .. }
-                    if !ctx.locals[l.0 as usize].boxed
-                        || !ctx.closure_assigned.contains(&id.name) =>
-                {
+                // (A boxed variable closures assign is read with a check,
+                // see `ident`.)
+                Binding::Local { id: l, .. } => {
                     let key = NKey::Local(l);
                     let ty = self
                         .narrowed(ctx, &key)
                         .unwrap_or(ctx.locals[l.0 as usize].ty);
                     Some((key, ty))
                 }
-                Binding::Captured(i) if !ctx.captures[i as usize].boxed => {
+                // (Boxed: read with a check, see `read_capture`.)
+                Binding::Captured(i) => {
                     let key = NKey::Capture(i);
                     let ty = self
                         .narrowed(ctx, &key)
