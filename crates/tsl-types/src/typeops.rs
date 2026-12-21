@@ -461,6 +461,12 @@ impl Checker<'_> {
                     } else {
                         self.typeof_generic_instance(f, name.span).unwrap_or(f)
                     };
+                    // (Its result inferred first when not declared.)
+                    if self.funcs[f.0 as usize].ret.is_none()
+                        && self.funcs[f.0 as usize].type_params.is_empty()
+                    {
+                        self.ensure_checked(f, Some(name.span));
+                    }
                     let info = &self.funcs[f.0 as usize];
                     match info.ret {
                         Some(r) if info.type_params.is_empty() => Ty::func(info.params.clone(), r),

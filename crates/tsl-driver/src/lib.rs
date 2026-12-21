@@ -261,6 +261,7 @@ fn parse_with_prelude(
     merged.prelude_files = prelude_files;
     merged.prelude_files.extend(loader.virtual_files);
     merged.virtual_modules = loader.virtual_modules;
+    merged.global_files = globals.iter().map(|m| m.file).collect();
     for m in mods.chain(loader.modules).chain(globals).chain([module]) {
         let offset = merged.items.len();
         merged

@@ -2477,6 +2477,17 @@ impl<'a> Checker<'a> {
                 return;
             }
         }
+        // A module's own declaration hides a global declaration file's (as
+        // in a TypeScript module: `const URL = "..."`).
+        if let Some(old) = self.module_scope.get(&name.name).copied() {
+            let globals = &self.module.global_files;
+            if !globals.contains(&name.span.file)
+                && self.binding_file(old).is_some_and(|f| globals.contains(&f))
+            {
+                self.module_scope.insert(name.name.clone(), binding);
+                return;
+            }
+        }
         if self.module_scope.contains_key(&name.name) && !shadows_host {
             self.error(
                 codes::DUPLICATE,

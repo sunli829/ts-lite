@@ -422,3 +422,20 @@ fn directory_imports() {
     let sub = format!("{dir}/sub");
     assert_eq!(check(&sub, main, &Project::default()), Vec::<String>::new());
 }
+
+#[test]
+fn module_declarations_hide_globals() {
+    let dir = tree(
+        "module_hides_globals",
+        &[(
+            "types/g.d.ts",
+            "declare class Thing {\n  constructor(s: string);\n}\n",
+        )],
+    );
+    let project = Project {
+        global_files: vec![format!("{dir}/types/g.d.ts")],
+        ..Default::default()
+    };
+    let main = "export {};\nconst Thing = \"https://example.com\";\nconst t: string = Thing;\n";
+    assert_eq!(check(&dir, main, &project), Vec::<String>::new());
+}

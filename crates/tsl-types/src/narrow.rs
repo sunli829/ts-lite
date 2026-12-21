@@ -1620,6 +1620,10 @@ fn is_falsy_able(t: Ty) -> bool {
 
 /// The result of `typeof` for a value of a (non-union) type.
 pub(crate) fn typeof_tag(t: Ty) -> &'static str {
+    // (A literal type: as its base, `"a"` is a string.)
+    if let Some((base, _)) = t.literals() {
+        return typeof_tag(base);
+    }
     if t.is_numeric() {
         return "number";
     }

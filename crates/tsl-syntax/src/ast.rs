@@ -22,6 +22,9 @@ pub struct Module {
     pub default_exports: Vec<(String, String)>,
     /// The files of the prelude (set by the driver).
     pub prelude_files: Vec<FileId>,
+    /// The global declaration files (a project's `files`): a module's own
+    /// top-level declarations hide theirs.
+    pub global_files: Vec<FileId>,
     /// Virtual TypeScript modules loaded by the driver: `(internal_ns,
     /// logical_name)`. Used by the type checker to enforce private native
     /// module visibility.
