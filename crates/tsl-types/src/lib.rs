@@ -4791,6 +4791,7 @@ impl<'a> Checker<'a> {
         self.forget_assigned(ctx, std::slice::from_ref(stmt));
         let entry = ctx.narrow.clone();
         let body = self.check_block(ctx, &body.stmts);
+        let body_state = (!leaves(&body)).then(|| ctx.narrow.clone());
         ctx.narrow = entry.clone();
         let catch = catch
             .as_ref()
@@ -4826,7 +4827,12 @@ impl<'a> Checker<'a> {
                 ctx.scopes.pop();
                 (local, stmts)
             });
-        ctx.narrow = entry;
+        // (A `catch` that always leaves: what the body established holds
+        // after the statement, `try { x = f(); } catch { return; }`.)
+        ctx.narrow = match (&catch, &body_state, finally) {
+            (Some((_, stmts)), Some(state), None) if leaves(stmts) => state.clone(),
+            _ => entry,
+        };
         let finally = finally.as_ref().map(|b| self.check_block(ctx, &b.stmts));
         out.push(hir::Stmt::Try {
             body,
