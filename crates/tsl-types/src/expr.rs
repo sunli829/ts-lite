@@ -269,6 +269,78 @@ impl Checker<'_> {
         ))
     }
 
+    /// Method `name` of `obj` as a function value: a closure calling it on
+    /// `obj` (evaluated once), as `obj.name.bind(obj)`.
+    #[allow(clippy::too_many_arguments)]
+    fn bound_iface_method(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        name: &ast::Ident,
+        params: Vec<Ty>,
+        ret: Ty,
+        rest: bool,
+        span: Span,
+    ) -> hir::Expr {
+        let mut stmts = Vec::new();
+        let tmp = self.bind_temp(ctx, obj, &mut stmts);
+        let ex = |kind| ast::Expr { kind, span };
+        let arg = |i: usize| ast::Ident {
+            name: format!("#arg{i}"),
+            span,
+        };
+        let n = params.len();
+        let call = ex(ast::ExprKind::Call {
+            optional: false,
+            callee: Box::new(ex(ast::ExprKind::Member {
+                object: Box::new(tmp),
+                property: name.clone(),
+                optional: false,
+            })),
+            type_args: Vec::new(),
+            args: (0..n)
+                .map(|i| {
+                    let a = ex(ast::ExprKind::Ident(arg(i)));
+                    if rest && i + 1 == n {
+                        ex(ast::ExprKind::Spread(Box::new(a)))
+                    } else {
+                        a
+                    }
+                })
+                .collect(),
+        });
+        let lam = ast::Lambda {
+            name: None,
+            params: (0..n)
+                .map(|i| ast::Param {
+                    name: arg(i),
+                    ty: None,
+                    optional: false,
+                    default: None,
+                    rest: rest && i + 1 == n,
+                    pattern: None,
+                    span,
+                })
+                .collect(),
+            ret: None,
+            body: ast::LambdaBody::Expr(Box::new(call)),
+            is_arrow: true,
+            is_async: false,
+            is_generator: false,
+            span,
+        };
+        let value = self.check_lambda_with(ctx, &lam, Some(params), Some(ret));
+        let ty = value.ty;
+        mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        )
+    }
+
     /// Checks `e` as a value of type `target` (not yet converted to it).
     pub(crate) fn check_expr_for(
         &mut self,
@@ -2063,6 +2135,19 @@ impl Checker<'_> {
                     }
                 }
                 if obj.ty.is_structural() {
+                    // A method as a value (`login.set`): bound to the object.
+                    if let Some(m) = self.members_of(obj.ty) {
+                        if let Some((_, params, ret)) =
+                            m.methods.iter().find(|x| x.0 == property.name).cloned()
+                        {
+                            if !m.overloads.contains_key(&property.name) {
+                                let rest = m.rest_methods.contains(&property.name);
+                                return self.bound_iface_method(
+                                    ctx, obj, property, params, ret, rest, span,
+                                );
+                            }
+                        }
+                    }
                     if let Some(e) = self.iface_field_read(obj, property, span) {
                         return e;
                     }

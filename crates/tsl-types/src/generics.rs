@@ -649,12 +649,14 @@ impl Checker<'_> {
         }
         // (An inferred `void` is `undefined`, the value a function without
         // a result gives: `then(f, () => {})`.)
-        // (Not when a lambda declares its result `void`: a function giving
-        // nothing is no function giving `undefined`.)
-        let declares_void = args
-            .iter()
-            .any(|a| matches!(&a.kind, ast::ExprKind::Lambda(l) if l.ret.is_some()));
-        if type_args.is_empty() && !declares_void {
+        // (Only for lambdas checked again below: not when a function value
+        // or a lambda declaring its result gives `void`, a function giving
+        // nothing being no function giving `undefined`.)
+        let fixed_fn = args.iter().zip(&checked).any(|(a, c)| match &a.kind {
+            ast::ExprKind::Lambda(l) => l.ret.is_some(),
+            _ => c.as_ref().is_some_and(|e| e.ty.signature().is_some()),
+        });
+        if type_args.is_empty() && !retry.is_empty() && !fixed_fn {
             for t in &mut tys {
                 if *t == Ty::Void {
                     *t = Ty::Undefined;
