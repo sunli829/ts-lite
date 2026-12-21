@@ -1047,6 +1047,7 @@ impl Checker<'_> {
         let saved = std::mem::replace(&mut self.literal_ctx, keep || keep_unions);
         let missing_ok = std::mem::take(&mut self.missing_ok);
         self.index_missing_ok = missing_ok && matches!(e.kind, ast::ExprKind::Index { .. });
+        self.ident_missing_ok = missing_ok && matches!(e.kind, ast::ExprKind::Ident(_));
         let mut x = self.check_expr_inner(ctx, e, expected);
         if crate::hirwalk::expr_has_effect(&x) {
             ctx.effects += 1;
@@ -1113,7 +1114,12 @@ impl Checker<'_> {
         if let Some(e) = self.strip_global_this(ctx, e) {
             return self.check_expr(ctx, &e, expected);
         }
-        if let Some(e) = self.array_fill(ctx, e) {
+        // (`new Array(n).fill(v)` takes its element type from the expected
+        // type, as calls do.)
+        let saved = std::mem::replace(&mut self.call_expected, expected.map(|t| (span, t)));
+        let filled = self.array_fill(ctx, e);
+        self.call_expected = saved;
+        if let Some(e) = filled {
             return e;
         }
         let ast_expr = e;
@@ -2515,14 +2521,14 @@ impl Checker<'_> {
                             mk(ExprKind::NonNull(Box::new(read)), Ty::Str, span)
                         }
                     }
-                    t if t.elem().is_some() => mk(
+                    t if t.elem().is_some() => checked_elem(mk(
                         ExprKind::Load(Place::Elem {
                             array: Box::new(obj),
                             index: Box::new(idx),
                         }),
                         t.elem().unwrap(),
                         span,
-                    ),
+                    )),
                     Ty::Str => mk(
                         ExprKind::StrIndex {
                             string: Box::new(obj),
@@ -2610,7 +2616,9 @@ impl Checker<'_> {
                         self.narrow_expr(e, t)
                     }
                     // (Closures may assign it: checked when read, as a module
-                    // variable is.)
+                    // variable is; read as declared where `undefined` is
+                    // expected, `v ?? d`.)
+                    Some(_) if std::mem::take(&mut self.ident_missing_ok) => e,
                     Some(t) => self.narrow_checked(e, t),
                     _ => e,
                 }
@@ -4204,9 +4212,18 @@ impl Checker<'_> {
             if let Place::Local(l) = &place {
                 ctx.narrow.remove(&NKey::Unassigned(*l));
             }
+            // (A local closures assign keeps no narrowing from an
+            // assignment: any call may change it.)
+            let closure_assigned = matches!(&place, Place::Local(_))
+                && matches!(&target.kind, ast::ExprKind::Ident(id) if ctx.closure_assigned.contains(&id.name));
             if let Some(key) = key {
                 ctx.narrow.remove(&key);
-                if ty.is_union() && vt != ty && vt.is_value() && vt != Ty::Error {
+                if ty.is_union()
+                    && vt != ty
+                    && vt.is_value()
+                    && vt != Ty::Error
+                    && !closure_assigned
+                {
                     ctx.narrow.insert(key, vt);
                 }
             }
@@ -6538,4 +6555,17 @@ pub(crate) fn is_array_mutator(name: &str) -> bool {
             | "fill"
             | "copyWithin"
     )
+}
+
+/// A read of an array element of a reference type that cannot be
+/// `undefined`: checked, as a slot of `new Array(n)` not assigned yet holds
+/// none (a `TypeError`, as for `!`).
+pub(crate) fn checked_elem(read: hir::Expr) -> hir::Expr {
+    let t = read.ty;
+    if t.is_reference() && !t.is_nullable() && !t.is_dynamic() {
+        let span = read.span;
+        mk(ExprKind::NonNull(Box::new(read)), t, span)
+    } else {
+        read
+    }
 }

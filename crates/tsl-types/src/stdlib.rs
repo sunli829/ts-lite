@@ -392,11 +392,23 @@ impl Checker<'_> {
                     t if t.is_numeric() => self.literal(0.0, true, Some(t), span),
                     Ty::Bool => mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span),
                     Ty::Unknown => mk(ExprKind::Const(Const::Undefined), Ty::Unknown, span),
+                    // Elements that may be `undefined` (or `null`): that value.
+                    t if t.members().contains(&Ty::Undefined) => {
+                        mk(ExprKind::Const(Const::Undefined), t, span)
+                    }
+                    t if t.members().contains(&Ty::Null) => {
+                        mk(ExprKind::Const(Const::Null), t, span)
+                    }
+                    // References (`string[]`, objects): slots not assigned yet
+                    // (read with a check, see `checked_elem`).
+                    t if t.is_reference() && !t.is_dynamic() => {
+                        mk(ExprKind::Const(Const::Undefined), t, span)
+                    }
                     t => {
                         self.diags.push(
                             tsl_diagnostics::Diagnostic::error(
                                 codes::NOT_IMPLEMENTED,
-                                format!("`new Array<{t}>(n)` is not supported (ts-lite arrays have no holes)"),
+                                format!("`new Array<{t}>(n)` is not supported"),
                             )
                             .with_span(span)
                             .with_help("use `new Array<T>(n).fill(value)` or `Array.from({ length: n }, f)`"),
@@ -471,6 +483,34 @@ impl Checker<'_> {
             )
         {
             return None;
+        }
+        // (Without type arguments, the elements are those of the expected
+        // array type: `const t: (number | undefined)[] = new
+        // Array(n).fill(undefined)`.)
+        if type_args.is_empty() {
+            let elem = self
+                .call_expected
+                .filter(|(s, _)| *s == e.span)
+                .and_then(|(_, t)| {
+                    let mut arrays = t.members().into_iter().filter_map(|m| m.elem());
+                    match (arrays.next(), arrays.next()) {
+                        (Some(a), None) => Some(a),
+                        _ => None,
+                    }
+                });
+            if let Some(elem) = elem {
+                self.call_expected = None;
+                let count = self.check_expr(ctx, n, None);
+                let count = self.coerce(count, Ty::F64);
+                let value = self.check_expr_coerce(ctx, v, elem);
+                return Some(self.call_prelude_static_hir(
+                    crate::prelude::PreludeClass::Array,
+                    "newFilled",
+                    &[elem],
+                    vec![count, value],
+                    e.span,
+                ));
+            }
         }
         Some(self.call_prelude_static_ast(
             ctx,

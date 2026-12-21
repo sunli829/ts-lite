@@ -505,6 +505,9 @@ struct Checker<'a> {
     missing_ok: bool,
     /// For the index expression being checked: set when `missing_ok` was.
     index_missing_ok: bool,
+    /// For the identifier being checked: set when `missing_ok` was (a
+    /// variable closures assign is then read as declared, unchecked).
+    ident_missing_ok: bool,
     /// Set for an inferred function result: a fresh union of literals is
     /// kept (see `check_expr`).
     keep_literal_unions: bool,
@@ -867,6 +870,7 @@ impl<'a> Checker<'a> {
             pattern_globals: HashMap::new(),
             missing_ok: false,
             index_missing_ok: false,
+            ident_missing_ok: false,
             keep_literal_unions: false,
             match_missing_ok: false,
             recursive_generic_unions: HashMap::new(),
@@ -3970,8 +3974,9 @@ impl<'a> Checker<'a> {
         if let (Some(at), true) = (evolving, ctx.probing) {
             ctx.evolving.push((evolve::Slot::Local(local), at));
         }
-        if let Some(it) = init_ty {
-            // `let x: T | null = new T()` narrows `x` to `T`.
+        if let Some(it) = init_ty.filter(|_| !ctx.closure_assigned.contains(&name.name)) {
+            // `let x: T | null = new T()` narrows `x` to `T` (unless closures
+            // assign it: it may have changed by any call).
             if value.ty.is_union() && it != value.ty && it.is_value() && it != Ty::Error {
                 ctx.narrow.insert(narrow::NKey::Local(local), it);
             }
@@ -4847,13 +4852,13 @@ impl<'a> Checker<'a> {
                 Ty::Str,
             )
         } else {
-            mk(
+            crate::expr::checked_elem(mk(
                 ExprKind::Load(Place::Elem {
                     array: Box::new(load_tmp()),
                     index: Box::new(load_idx()),
                 }),
                 elem_ty,
-            )
+            ))
         };
         let step = if is_str {
             mk(

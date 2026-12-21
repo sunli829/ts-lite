@@ -642,7 +642,11 @@ impl Checker<'_> {
             // (A boxed variable other closures may assign is checked when
             // read, as a module variable is.)
             return if boxed {
-                self.narrow_checked(e, t)
+                if std::mem::take(&mut self.ident_missing_ok) {
+                    e
+                } else {
+                    self.narrow_checked(e, t)
+                }
             } else {
                 self.narrow_expr(e, t)
             };

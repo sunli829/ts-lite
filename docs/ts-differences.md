@@ -99,7 +99,7 @@
 | 下标是非整数的 `number` | 读到 `undefined` | 抛 `RangeError` |
 | 最大长度 | 2^32 - 1 | 2^30；超出（`push`、写在 `length` 处、给 `length` 赋值等）抛 `RangeError: Invalid array length` |
 | `==` 比较 | 按引用 | 按引用（相同） |
-| `new Array<T>(n)`（C6a 起） | `n` 个空洞（读到 `undefined`） | 数值 / 布尔元素填零值（`0` / `false`）；其他元素类型编译错误（`TSL0900`），用 `new Array<T>(n).fill(v)`（直接填 `v`）或 `Array.from({ length: n }, f)` |
+| `new Array<T>(n)`（C6a 起） | `n` 个空洞（读到 `undefined`） | 长度为 `n`、保留 `n` 个位置：元素类型含 `undefined`（或 `null`）时填 `undefined`（或 `null`），与 JS 读到的相同；引用类型（字符串、对象等）的位置在赋值前为“未赋值”，读取（下标、`for...of`、数组方法）抛 `TypeError`，因此这类数组的每次元素读取多一次检查；数值 / 布尔元素填零值（`0` / `false`）。`new Array(n).fill(v)` 的元素类型取自期望类型 |
 
 数组方法（标准库 S3）：
 
