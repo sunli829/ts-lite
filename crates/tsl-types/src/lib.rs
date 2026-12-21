@@ -5165,6 +5165,28 @@ impl<'a> Checker<'a> {
             self.error(codes::BAD_JUMP, "`return` outside of a function", span);
             return;
         }
+        // A promise returned from an async function: its value (as
+        // `return await p`; the function's promise follows it in JavaScript).
+        let awaited;
+        let value = match value {
+            Some(v)
+                if ctx
+                    .resumable
+                    .is_some_and(|r| r.mode == generator::Mode::Async)
+                    && !matches!(v.kind, ast::ExprKind::Await(_))
+                    && {
+                        let (t, _) = self.speculate(|c| c.check_expr(ctx, v, None).ty);
+                        self.promise_elem(t).is_some()
+                    } =>
+            {
+                awaited = ast::Expr {
+                    kind: ast::ExprKind::Await(Box::new(v.clone())),
+                    span: v.span,
+                };
+                Some(&awaited)
+            }
+            v => v,
+        };
         match (&ctx.ret, value) {
             (RetMode::Known(Ty::Void), Some(v)) => {
                 let e = self.check_expr(ctx, v, None);
