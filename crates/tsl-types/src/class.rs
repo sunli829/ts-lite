@@ -1313,6 +1313,7 @@ impl Checker<'_> {
         if let Some(c) = &decl.ctor {
             let params: Vec<ast::Param> = c.params.iter().map(|p| p.param.clone()).collect();
             ctx.boxed_names = crate::closure::boxed_names(&params, &c.body.stmts);
+            ctx.closure_assigned = crate::closure::closure_assigned(&c.body.stmts);
         }
         let param_tys = self.funcs[func.0 as usize].params.clone();
         let mut params = vec![hir::LocalId(0)];

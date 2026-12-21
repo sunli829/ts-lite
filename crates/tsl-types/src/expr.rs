@@ -2601,7 +2601,12 @@ impl Checker<'_> {
                     );
                 }
                 match self.narrowed(ctx, &NKey::Local(local)) {
-                    Some(t) if !ctx.locals[local.0 as usize].boxed => self.narrow_expr(e, t),
+                    Some(t)
+                        if !ctx.locals[local.0 as usize].boxed
+                            || !ctx.closure_assigned.contains(&id.name) =>
+                    {
+                        self.narrow_expr(e, t)
+                    }
                     _ => e,
                 }
             }

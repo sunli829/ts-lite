@@ -776,6 +776,7 @@ impl Checker<'_> {
         let (mut ctx, params, body, ret_ty) = loop {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
             ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
+            ctx.closure_assigned = closure::closure_assigned(&fbody.stmts);
             let mut params: Vec<LocalId> = if this_class.is_some() {
                 vec![LocalId(0)]
             } else {

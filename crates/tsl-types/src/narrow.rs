@@ -325,7 +325,10 @@ impl Checker<'_> {
                 op: None, target, ..
             } => match &target.kind {
                 ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
-                    Binding::Local { id: l, .. } if !ctx.locals[l.0 as usize].boxed => {
+                    Binding::Local { id: l, .. }
+                        if !ctx.locals[l.0 as usize].boxed
+                            || !ctx.closure_assigned.contains(&id.name) =>
+                    {
                         Some((NKey::Local(l), ctx.locals[l.0 as usize].ty))
                     }
                     Binding::Global { id: g, .. } => {
@@ -336,7 +339,12 @@ impl Checker<'_> {
                 _ => None,
             },
             ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name)? {
-                Binding::Local { id: l, .. } if !ctx.locals[l.0 as usize].boxed => {
+                // (A boxed variable no nested function assigns: closures only
+                // read it, so its narrowing here holds.)
+                Binding::Local { id: l, .. }
+                    if !ctx.locals[l.0 as usize].boxed
+                        || !ctx.closure_assigned.contains(&id.name) =>
+                {
                     let key = NKey::Local(l);
                     let ty = self
                         .narrowed(ctx, &key)

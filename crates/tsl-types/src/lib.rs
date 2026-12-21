@@ -714,6 +714,8 @@ struct FnCtx {
     captures: Vec<closure::CaptureInfo>,
     /// Names of locals that must be boxed (see `closure::boxed_names`).
     boxed_names: HashSet<String>,
+    /// Names nested functions assign (see `closure::closure_assigned`).
+    closure_assigned: HashSet<String>,
     /// The function's own name and type, for recursion.
     self_name: Option<(String, Option<Ty>)>,
     /// Whether the closure referred to itself by `self_name`.
@@ -783,6 +785,7 @@ impl FnCtx {
             lexical_this: false,
             captures: Vec::new(),
             boxed_names: HashSet::new(),
+            closure_assigned: HashSet::new(),
             self_name: None,
             self_used: false,
             narrow: HashMap::new(),
@@ -2417,6 +2420,7 @@ impl<'a> Checker<'a> {
             })
             .collect();
         ctx.boxed_names = closure::boxed_names(&[], &top);
+        ctx.closure_assigned = closure::closure_assigned(&top);
         // Top-level `await` makes the module a state machine (see
         // `generator`).
         self.begin_resumable(
@@ -3338,6 +3342,7 @@ impl<'a> Checker<'a> {
         let (ctx, params, body, ret) = loop {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
             ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
+            ctx.closure_assigned = closure::closure_assigned(&fbody.stmts);
             let mut params: Vec<LocalId> = if this_class.is_some() {
                 vec![LocalId(0)]
             } else {

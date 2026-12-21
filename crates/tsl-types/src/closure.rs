@@ -51,6 +51,21 @@ pub(crate) fn boxed_names(_params: &[ast::Param], body: &[ast::Stmt]) -> HashSet
     w.nested.intersection(&w.assigned).cloned().collect()
 }
 
+/// Names a nested function in `body` assigns (a variable read by closures
+/// alone keeps the narrowing of the function it belongs to).
+pub(crate) fn closure_assigned(body: &[ast::Stmt]) -> HashSet<String> {
+    let mut w = Walker::default();
+    w.stmts(body);
+    w.nested_assigned
+}
+
+/// [`closure_assigned`] of an expression body.
+pub(crate) fn closure_assigned_expr(e: &ast::Expr) -> HashSet<String> {
+    let mut w = Walker::default();
+    w.expr(e);
+    w.nested_assigned
+}
+
 pub(crate) fn boxed_names_expr(e: &ast::Expr) -> HashSet<String> {
     let mut w = Walker::default();
     w.expr(e);
@@ -135,6 +150,8 @@ struct Walker {
     depth: usize,
     nested: HashSet<String>,
     assigned: HashSet<String>,
+    /// Names assigned inside nested functions.
+    nested_assigned: HashSet<String>,
     /// Inside nested functions: the names their scopes declare, which
     /// hide the enclosing function's variables of those names.
     scopes: Vec<HashSet<String>>,
@@ -362,6 +379,9 @@ impl Walker {
                 return;
             }
             self.assigned.insert(id.name.clone());
+            if self.depth > 0 {
+                self.nested_assigned.insert(id.name.clone());
+            }
             if self.depth > 0 {
                 self.nested.insert(id.name.clone());
             }
@@ -893,6 +913,10 @@ impl Checker<'_> {
         let (child, params, body, ret) = loop {
             let mut child = FnCtx::new(ret_mode, false, self.globals.len());
             child.boxed_names = spec.boxed.clone();
+            child.closure_assigned = match spec.expr {
+                Some(e) => closure_assigned_expr(e),
+                None => closure_assigned(spec.stmts),
+            };
             child.is_lambda = true;
             child.lexical_this = spec.lexical_this;
             child.class_scope = ctx.class_scope;
