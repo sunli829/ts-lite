@@ -652,8 +652,19 @@ impl Checker<'_> {
                     .collect(),
             );
         }
-        self.members_of(ty)
-            .map(|m| m.fields.iter().map(|f| f.0.clone()).collect())
+        // (With the properties read through accessors: a property is one
+        // when a getter of its name exists anywhere, see `accessor_names`.)
+        self.members_of(ty).map(|m| {
+            let mut names: Vec<String> = m.fields.iter().map(|f| f.0.clone()).collect();
+            for (n, _, _) in &m.methods {
+                if let Some(p) = n.strip_prefix("get#") {
+                    if !names.iter().any(|x| x == p) {
+                        names.push(p.to_string());
+                    }
+                }
+            }
+            names
+        })
     }
 
     /// An array literal with spread elements: a new array, then each part

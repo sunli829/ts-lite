@@ -3908,8 +3908,12 @@ impl<'a> Checker<'a> {
             if let (Some(at), true) = (evolving, ctx.probing) {
                 ctx.evolving.push((evolve::Slot::Local(local), at));
             }
-            ctx.narrow
-                .insert(narrow::NKey::Unassigned(local), Ty::Never);
+            // (A type with `undefined` starts as `undefined`, as in
+            // TypeScript: `let x: string | undefined; x ?? d`.)
+            if !t.members().contains(&Ty::Undefined) {
+                ctx.narrow
+                    .insert(narrow::NKey::Unassigned(local), Ty::Never);
+            }
             self.declare_let(ctx, *kind, name, local);
             out.push(hir::Stmt::Let {
                 local,
