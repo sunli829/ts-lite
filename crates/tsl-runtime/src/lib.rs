@@ -21,7 +21,7 @@ pub use array::{
     MAX_ARRAY_LENGTH, PRIM_REF,
 };
 pub use dict::{dict_delete, dict_get, dict_value_prim};
-pub use dynobj::{dyn_shape, dyn_slots, Shapes};
+pub use dynobj::{dyn_shape, dyn_slots, DynProp, Shapes, GETTER_KEY, HIDDEN_KEY, SETTER_KEY};
 
 /// A raw 64-bit register value. Its meaning depends on the static type.
 pub type Raw = u64;
@@ -246,7 +246,23 @@ pub struct Heap {
     single_chars: Box<[Raw; 257]>,
     /// A reused buffer for building strings ([`Heap::concat`]).
     scratch: StrBuilder,
+    /// Dynamic areas (design doc 11.17): per object with properties beyond
+    /// its layout, an ephemeron keyed by it whose value is a dynamic object
+    /// holding them (see [`Heap::ext_area`]). An entry whose key was
+    /// collected reads as absent (its ephemeron's key is cleared before
+    /// the address can be reused) and is pruned later.
+    ext: std::collections::HashMap<Raw, Raw>,
+    /// The size of `ext` after it was last pruned.
+    ext_pruned: usize,
+    /// Per GC type id, whether it is a class type (see
+    /// [`Heap::register_class`]): their objects' `aux` is free and holds
+    /// [`EXT_BIT`].
+    class_types: Vec<bool>,
 }
+
+/// The bit of a class instance's `aux` set when it may have a dynamic area
+/// (a hint: [`Heap::ext_area`] is the truth).
+pub const EXT_BIT: u32 = 1 << 31;
 
 /// Drops the Rust value of a collected host object.
 ///
@@ -355,6 +371,9 @@ impl Heap {
             array_types: 0..0,
             single_chars: Box::new([0; 257]),
             scratch: StrBuilder::new(),
+            ext: std::collections::HashMap::new(),
+            ext_pruned: 0,
+            class_types: Vec::new(),
         };
         heap.alloc_single_chars();
         heap
@@ -391,7 +410,13 @@ impl Heap {
         } else {
             tsl_gc::Trace::Fields(ptr_offsets.into())
         };
-        self.gc.register_type(trace)
+        let id = self.gc.register_type(trace);
+        let i = id.0 as usize;
+        if self.class_types.len() <= i {
+            self.class_types.resize(i + 1, false);
+        }
+        self.class_types[i] = true;
+        id
     }
 
     /// Registers `n` array types, traced as arrays: an array of one has
@@ -523,22 +548,90 @@ impl Heap {
 
     /// Collects garbage fully; `roots` must mark every live reference.
     pub fn collect(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
-        let single = &self.single_chars;
+        let (single, ext) = (&self.single_chars, &self.ext);
         self.gc.collect(|m| {
-            // SAFETY: the single-character strings live as long as the heap.
+            // SAFETY: the single-character strings live as long as the heap;
+            // the dynamic areas' ephemerons are live (their keys are weak).
             single.iter().for_each(|&s| unsafe { m.mark(s) });
+            ext.values().for_each(|&e| unsafe { m.mark(e) });
             roots(m)
-        })
+        });
+        self.prune_ext();
     }
 
     /// Does some collection work at a safepoint (see [`tsl_gc::Heap::step`]).
     pub fn step(&mut self, mut roots: impl FnMut(&mut Marker<'_>)) {
-        let single = &self.single_chars;
+        let (single, ext) = (&self.single_chars, &self.ext);
         self.gc.step(|m| {
-            // SAFETY: the single-character strings live as long as the heap.
+            // SAFETY: as in `collect`.
             single.iter().for_each(|&s| unsafe { m.mark(s) });
+            ext.values().for_each(|&e| unsafe { m.mark(e) });
             roots(m)
         })
+    }
+
+    /// Drops the dynamic areas of collected objects.
+    fn prune_ext(&mut self) {
+        // SAFETY: the table's ephemerons are live (marked as roots).
+        self.ext
+            .retain(|&k, &mut ep| unsafe { Heap::ephemeron_key(ep) } == k);
+        self.ext_pruned = self.ext.len();
+    }
+
+    /// The dynamic area of `obj` (a dynamic object holding its properties
+    /// beyond its layout), if it has one.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live object of this heap.
+    pub unsafe fn ext_area(&self, obj: Raw) -> Option<Raw> {
+        if self.ext.is_empty() {
+            return None;
+        }
+        // SAFETY: guaranteed by the caller.
+        let t = unsafe { type_id_of(obj) } as usize;
+        if self.class_types.get(t) == Some(&true) && unsafe { aux_of(obj) } & EXT_BIT == 0 {
+            return None;
+        }
+        let &ep = self.ext.get(&obj)?;
+        // SAFETY: the table holds live ephemerons; a collected key reads
+        // as cleared (the address may have been reused since).
+        unsafe { (Heap::ephemeron_key(ep) == obj).then(|| Heap::ephemeron_val(ep)) }
+    }
+
+    /// Whether some object may have a dynamic area (reflection on any
+    /// object needs to look only then).
+    pub fn has_ext_areas(&self) -> bool {
+        !self.ext.is_empty()
+    }
+
+    /// The dynamic area of `obj`, made when it has none; `None` for values
+    /// that cannot have properties (primitives, strings).
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a valid reference value of this heap.
+    pub unsafe fn ext_area_or_new(&mut self, obj: Raw) -> Option<Raw> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            if !self.is_weak_target(obj) || self.is_dyn(obj) {
+                return None;
+            }
+            if let Some(d) = self.ext_area(obj) {
+                return Some(d);
+            }
+            if self.ext.len() >= 2 * self.ext_pruned + 16 {
+                self.prune_ext();
+            }
+            let d = self.alloc_dyn(&[], &[]);
+            let ep = self.alloc_ephemeron(obj, d).ok()?;
+            self.ext.insert(obj, ep);
+            let t = type_id_of(obj) as usize;
+            if self.class_types.get(t) == Some(&true) {
+                (*(obj as *mut tsl_gc::ObjHeader)).aux |= EXT_BIT;
+            }
+            Some(d)
+        }
     }
 
     /// Whether incremental marking is in progress (the write barrier is
@@ -772,5 +865,114 @@ mod tests {
         assert_eq!(heap.stats().bytes_in_use, 16 + string::SHARED_BYTES);
         // SAFETY: `a` was kept alive.
         assert_eq!(unsafe { str_ref(a) }, "héllo");
+    }
+    fn ext_heap() -> Heap {
+        Heap::new(GcConfig {
+            gc_percent: 100,
+            min_heap: 0,
+            incremental: true,
+            memory_limit: 0,
+            verify: true,
+        })
+    }
+
+    /// The value of data property `key` of `obj`'s dynamic area, as a
+    /// string.
+    unsafe fn ext_str(heap: &Heap, obj: Raw, key: &str) -> Option<String> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let d = heap.ext_area(obj)?;
+            heap.dyn_slot_value(d, key).map(|v| str_ref(v).to_string())
+        }
+    }
+
+    #[test]
+    fn dynamic_areas_live_and_die_with_their_objects() {
+        let mut heap = ext_heap();
+        let class = heap.register_class(&[8]);
+        let kept = heap.alloc_object(class, 16);
+        let lost = heap.alloc_object(class, 16);
+        let plain = heap.alloc_object(class, 16);
+        // SAFETY: all values come from `heap` and are rooted while used.
+        unsafe {
+            assert!(heap.ext_area(kept).is_none());
+            assert!(!heap.has_ext_areas());
+            for (obj, text) in [(kept, "kept"), (lost, "lost")] {
+                let d = heap.ext_area_or_new(obj).unwrap();
+                let v = heap.alloc_str(text);
+                heap.dyn_put(d, "code", v).unwrap();
+            }
+            assert_eq!(aux_of(kept) & EXT_BIT, EXT_BIT);
+            assert_eq!(aux_of(plain), 0);
+            assert!(heap.ext_area(plain).is_none());
+            heap.collect(|m| {
+                m.mark(kept);
+                m.mark(plain);
+            });
+            assert_eq!(ext_str(&heap, kept, "code").as_deref(), Some("kept"));
+            // The collected object's entry is gone.
+            assert_eq!(heap.ext.len(), 1);
+            // A property added after a collection, in a young value.
+            let d = heap.ext_area(kept).unwrap();
+            let v = heap.alloc_str("again");
+            heap.dyn_put(d, "other", v).unwrap();
+            heap.dyn_put(d, "code", v).unwrap();
+            heap.collect(|m| m.mark(kept));
+            assert_eq!(ext_str(&heap, kept, "code").as_deref(), Some("again"));
+            assert_eq!(ext_str(&heap, kept, "other").as_deref(), Some("again"));
+            let props: Vec<String> = heap
+                .dyn_props(heap.ext_area(kept).unwrap(), false)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            assert_eq!(props, ["code", "other"]);
+            assert!(heap.dyn_delete(heap.ext_area(kept).unwrap(), "code"));
+            assert_eq!(ext_str(&heap, kept, "code"), None);
+            assert_eq!(ext_str(&heap, kept, "other").as_deref(), Some("again"));
+        }
+    }
+
+    #[test]
+    fn dynamic_areas_survive_incremental_and_minor_collections() {
+        let mut heap = ext_heap();
+        let class = heap.register_class(&[8]);
+        let objs: Vec<Raw> = (0..200).map(|_| heap.alloc_object(class, 16)).collect();
+        // SAFETY: all values come from `heap`; `objs` are rooted.
+        unsafe {
+            for (i, &o) in objs.iter().enumerate() {
+                let d = heap.ext_area_or_new(o).unwrap();
+                let v = heap.alloc_str(format!("v{i}"));
+                heap.dyn_put(d, "k", v).unwrap();
+                // Garbage, so that steps collect.
+                for _ in 0..50 {
+                    heap.alloc_str(format!("garbage{i}"));
+                }
+                if heap.should_collect() {
+                    heap.step(|m| objs.iter().for_each(|&o| m.mark(o)));
+                }
+            }
+            for _ in 0..20 {
+                heap.step(|m| objs.iter().for_each(|&o| m.mark(o)));
+            }
+            heap.collect(|m| objs.iter().for_each(|&o| m.mark(o)));
+            for (i, &o) in objs.iter().enumerate() {
+                assert_eq!(ext_str(&heap, o, "k"), Some(format!("v{i}")));
+            }
+        }
+    }
+
+    #[test]
+    fn values_without_properties_get_no_dynamic_area() {
+        let mut heap = ext_heap();
+        let s = heap.alloc_str("text");
+        let n = heap.alloc_prim(0, 1.5f64.to_bits());
+        // SAFETY: the values come from `heap`.
+        unsafe {
+            assert!(heap.ext_area_or_new(s).is_none());
+            assert!(heap.ext_area_or_new(n).is_none());
+            assert!(heap.ext_area_or_new(NULL).is_none());
+            let d = heap.alloc_dyn(&[], &[]);
+            assert!(heap.ext_area_or_new(d).is_none());
+        }
     }
 }

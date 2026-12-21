@@ -11,6 +11,15 @@
 //! got the same properties in the same order share a shape: adding a
 //! property follows a transition. Deleting one moves the object to the
 //! shape of its remaining properties.
+//!
+//! An accessor property `x` has slots `#get:x` and `#set:x` holding its
+//! getter and setter, so that inline caches of `x`, which only ever see
+//! data slots, miss it. `#hidden:x` marks property `x` as not enumerable.
+//!
+//! Every other object (class instances, object literals, arrays,
+//! functions) can get properties beyond its layout: they are kept in a
+//! dynamic object of its own, its *dynamic area* (design doc 11.17; see
+//! [`Heap::ext_area`]).
 
 use std::collections::HashMap;
 
@@ -18,6 +27,22 @@ use crate::{array::PRIM_REF, ElemLayout, Heap, Raw};
 
 /// Size of a dynamic object.
 pub(crate) const DYN_SIZE: usize = 16;
+
+/// Slot name prefix of the getter of an accessor property.
+pub const GETTER_KEY: &str = "#get:";
+/// Slot name prefix of the setter of an accessor property.
+pub const SETTER_KEY: &str = "#set:";
+/// Slot name prefix marking a property as not enumerable.
+pub const HIDDEN_KEY: &str = "#hidden:";
+
+/// A property of a dynamic object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynProp {
+    /// A data property: its slot.
+    Data(u32),
+    /// An accessor property: the slots of its getter and setter.
+    Accessor { get: Option<u32>, set: Option<u32> },
+}
 
 #[derive(Debug, Default)]
 struct Shape {
@@ -72,6 +97,41 @@ impl Shapes {
     /// The property names of `shape`, in slot order.
     pub fn keys(&self, shape: u32) -> &[String] {
         &self.list[shape as usize].keys
+    }
+
+    /// Property `key` of objects of `shape`.
+    pub fn prop(&self, shape: u32, key: &str) -> Option<DynProp> {
+        if let Some(slot) = self.slot(shape, key) {
+            return Some(DynProp::Data(slot));
+        }
+        let get = self.slot(shape, &format!("{GETTER_KEY}{key}"));
+        let set = self.slot(shape, &format!("{SETTER_KEY}{key}"));
+        (get.is_some() || set.is_some()).then_some(DynProp::Accessor { get, set })
+    }
+
+    /// The properties of objects of `shape` in the order they were added
+    /// (with `hidden`, also those that are not enumerable).
+    pub fn props(&self, shape: u32, hidden: bool) -> Vec<(String, DynProp)> {
+        let mut out: Vec<(String, DynProp)> = Vec::new();
+        for k in self.keys(shape) {
+            if k.starts_with(HIDDEN_KEY) {
+                continue;
+            }
+            let name = k
+                .strip_prefix(GETTER_KEY)
+                .or_else(|| k.strip_prefix(SETTER_KEY))
+                .unwrap_or(k);
+            if out.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            if !hidden && self.slot(shape, &format!("{HIDDEN_KEY}{name}")).is_some() {
+                continue;
+            }
+            if let Some(p) = self.prop(shape, name) {
+                out.push((name.to_string(), p));
+            }
+        }
+        out
     }
 }
 
@@ -129,4 +189,100 @@ pub unsafe fn dyn_shape(obj: Raw) -> u32 {
 pub unsafe fn dyn_slots(obj: Raw) -> Raw {
     // SAFETY: guaranteed by the caller.
     unsafe { *((obj as *const u8).add(8) as *const u64) }
+}
+
+impl Heap {
+    /// The properties of dynamic object `obj` in the order they were added
+    /// (with `hidden`, also those that are not enumerable).
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live dynamic object of this heap.
+    pub unsafe fn dyn_props(&self, obj: Raw, hidden: bool) -> Vec<(String, DynProp)> {
+        // SAFETY: guaranteed by the caller.
+        self.shapes.props(unsafe { dyn_shape(obj) }, hidden)
+    }
+
+    /// The value of slot `key` of dynamic object `obj` (a data property,
+    /// or an accessor's `#get:` / `#set:` slot), if it has it.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live dynamic object of this heap.
+    pub unsafe fn dyn_slot_value(&self, obj: Raw, key: &str) -> Option<Raw> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let slot = self.shapes.slot(dyn_shape(obj), key)?;
+            crate::array_get(dyn_slots(obj), slot as i64)
+        }
+    }
+
+    /// Sets slot `key` of dynamic object `obj` to `value` (an `any`
+    /// value), adding it when missing.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live dynamic object of this heap and `value` a valid
+    /// reference value.
+    pub unsafe fn dyn_put(
+        &mut self,
+        obj: Raw,
+        key: &str,
+        value: Raw,
+    ) -> Result<(), crate::RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let shape = dyn_shape(obj);
+            let slots = dyn_slots(obj);
+            match self.shapes.slot(shape, key) {
+                Some(slot) => {
+                    crate::array::array_set_barriered(self, slots, slot, value);
+                }
+                None => {
+                    let next = self.shapes.add(shape, key);
+                    self.array_push(slots, value)?;
+                    (*(obj as *mut tsl_gc::ObjHeader)).aux = next;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Removes property `key` (data or accessor, and its enumerability)
+    /// of dynamic object `obj`; whether it had it.
+    ///
+    /// # Safety
+    ///
+    /// `obj` must be a live dynamic object of this heap.
+    pub unsafe fn dyn_delete(&mut self, obj: Raw, key: &str) -> bool {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let shape = dyn_shape(obj);
+            let gone = [
+                key.to_string(),
+                format!("{GETTER_KEY}{key}"),
+                format!("{SETTER_KEY}{key}"),
+                format!("{HIDDEN_KEY}{key}"),
+            ];
+            let keys = self.shapes.keys(shape).to_vec();
+            if !keys.iter().any(|k| gone.contains(k)) {
+                return false;
+            }
+            let slots = dyn_slots(obj);
+            let mut next = 0;
+            let mut kept = 0u32;
+            for (i, k) in keys.iter().enumerate() {
+                if gone.contains(k) {
+                    continue;
+                }
+                next = self.shapes.add(next, k);
+                let v = crate::array_get(slots, i as i64).unwrap_or(0);
+                crate::array::array_set_barriered(self, slots, kept, v);
+                kept += 1;
+            }
+            crate::array::array_truncate(slots, kept);
+            (*(obj as *mut tsl_gc::ObjHeader)).aux = next;
+            true
+        }
+    }
 }

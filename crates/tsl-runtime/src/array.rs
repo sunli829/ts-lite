@@ -279,6 +279,23 @@ pub unsafe fn array_set(arr: Raw, i: i64, v: Raw) -> bool {
     }
 }
 
+/// Sets element `i` (< length) of an array of references, with the write
+/// barrier.
+///
+/// # Safety
+///
+/// `arr` must be a live array of references of `heap` with more than `i`
+/// elements, and `v` a valid reference value.
+pub(crate) unsafe fn array_set_barriered(heap: &mut Heap, arr: Raw, i: u32, v: Raw) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        debug_assert!(i < array_len(arr));
+        let buf = (*obj(arr)).buffer;
+        heap.write_barrier(buf, v);
+        write(slot(arr, i), (*obj(arr)).elem_size, v);
+    }
+}
+
 /// Removes and returns the last element, or `None` when empty.
 ///
 /// # Safety
