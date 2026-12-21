@@ -123,6 +123,75 @@ impl Checker<'_> {
         }
     }
 
+    /// [`Self::adapt_fewer_params`] with unions: a function for the one
+    /// function member of union `target`, or a union `x` with one function
+    /// member (`boolean | (() => boolean)` for `boolean | (() => boolean |
+    /// undefined)`): the function adapted when the value is one, the
+    /// other members as they are.
+    fn adapt_union_function(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: hir::Expr,
+        target: Ty,
+    ) -> Result<hir::Expr, hir::Expr> {
+        let fns = |t: Ty| -> Vec<Ty> {
+            t.members()
+                .into_iter()
+                .filter(|m| m.signature().is_some())
+                .collect()
+        };
+        let (fx, ft) = (fns(x.ty), fns(target));
+        let ([f], [g]) = (&fx[..], &ft[..]) else {
+            return Err(x);
+        };
+        let (f, g) = (*f, *g);
+        if f == g {
+            return Err(x);
+        }
+        if !x.ty.is_union() {
+            return match self.adapt_fewer_params(ctx, x, g) {
+                Ok(a) => Ok(self.coerce(a, target)),
+                Err(x) => Err(x),
+            };
+        }
+        let (_, direct) = self.speculate(|c| c.coerce(x.clone(), target));
+        if !direct.has_errors() {
+            return Err(x);
+        }
+        let rest = Ty::union(x.ty.members().into_iter().filter(|m| *m != f));
+        if !self.can_coerce_to(rest, target) {
+            return Err(x);
+        }
+        let span = x.span;
+        let mut stmts = Vec::new();
+        let tmp = self.bind_temp(ctx, x, &mut stmts);
+        let load = self.check_expr(ctx, &tmp, None);
+        let test = self.null_compare(load.clone(), hir::TypeTest::Function, true, span);
+        let fv = self.narrow_expr(load.clone(), f);
+        let then = match self.adapt_fewer_params(ctx, fv, g) {
+            Ok(a) => self.coerce(a, target),
+            Err(fv) => self.coerce(fv, target),
+        };
+        let r = self.narrow_expr(load, rest);
+        let else_ = self.coerce(r, target);
+        Ok(mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(mk(
+                    ExprKind::Cond {
+                        cond: Box::new(test),
+                        then: Box::new(then),
+                        else_: Box::new(else_),
+                    },
+                    target,
+                    span,
+                )),
+            },
+            target,
+            span,
+        ))
+    }
+
     /// A function value (maybe `undefined`) taking fewer parameters than
     /// the function type `target` expects (`onPress={props.onPress}` with
     /// `() => void` for `(e: PressEvent) => void`): a function taking them
@@ -134,6 +203,9 @@ impl Checker<'_> {
         x: hir::Expr,
         target: Ty,
     ) -> Result<hir::Expr, hir::Expr> {
+        if target.non_null().is_union() || x.ty.non_null().is_union() {
+            return self.adapt_union_function(ctx, x, target);
+        }
         let Some((want, want_ret)) = target.non_null().signature() else {
             return Err(x);
         };
@@ -3466,6 +3538,14 @@ impl Checker<'_> {
                 b.ty = t;
                 return Ok((a, b, t));
             }
+            // (Also with `null` / `undefined` on one side: `Kind` and
+            // `Kind | undefined` give `Kind | undefined`.)
+            if wa.non_null() == wb.non_null() {
+                let t = Ty::union([a.ty, b.ty]);
+                let a = self.coerce(a, t);
+                let b = self.coerce(b, t);
+                return Ok((a, b, t));
+            }
             a.ty = wa;
             b.ty = wb;
             return self.unify(a, b);
@@ -5267,7 +5347,7 @@ impl Checker<'_> {
         let Some(op) = op else {
             let v = self.check_expr_for(ctx, value, ty);
             let vt = v.ty;
-            let value = self.coerce(v, ty);
+            let value = self.coerce_value(ctx, v, ty);
             let key = match &place {
                 Place::Local(l) => Some(NKey::Local(*l)),
                 Place::Global(g) => Some(NKey::Global(*g)),
@@ -5282,13 +5362,11 @@ impl Checker<'_> {
                 && matches!(&target.kind, ast::ExprKind::Ident(id) if ctx.closure_assigned.contains(&id.name));
             if let Some(key) = key {
                 ctx.narrow.remove(&key);
-                if ty.is_union()
-                    && vt != ty
-                    && vt.is_value()
-                    && vt != Ty::Error
-                    && !closure_assigned
+                if let Some(n) = self
+                    .declared_narrowing(vt, ty)
+                    .filter(|_| !closure_assigned)
                 {
-                    ctx.narrow.insert(key, vt);
+                    ctx.narrow.insert(key, n);
                 }
             }
             return mk(

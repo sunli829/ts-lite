@@ -135,6 +135,36 @@ impl Checker<'_> {
         }
     }
 
+    /// The type a variable declared with union type `declared` has after
+    /// its initializer of type `it`: `it` (`let x: T | null = new T()`), or
+    /// for a function adapted to a member of another signature (`() =>
+    /// boolean` for `(() => boolean | undefined) | undefined`) that member,
+    /// as TypeScript narrows to the members the value is assignable to.
+    pub(crate) fn declared_narrowing(&mut self, it: Ty, declared: Ty) -> Option<Ty> {
+        if !declared.is_union() || it == declared || !it.is_value() || it == Ty::Error {
+            return None;
+        }
+        // (Each member of a union: `true | (() => boolean)` likewise.)
+        let all = declared.members();
+        let mut out = Vec::new();
+        for m in it.members() {
+            if m.signature().is_none() || all.contains(&m) {
+                out.push(m);
+                continue;
+            }
+            let fits: Vec<Ty> = all
+                .iter()
+                .copied()
+                .filter(|d| d.signature().is_some() && self.can_coerce_to(m, *d))
+                .collect();
+            match fits[..] {
+                [d] => out.push(d),
+                _ => return None,
+            }
+        }
+        Some(Ty::union(out)).filter(|n| *n != declared)
+    }
+
     /// The interface types a checked cast to `to` tests for (also as
     /// elements, or with `null` / `undefined`) are accessed dynamically.
     fn register_cast_target(&mut self, to: Ty) {

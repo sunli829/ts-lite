@@ -238,13 +238,11 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
         return (program, diags);
     }
     let (program2, diags2, _) = check_with(module, hosts, hints);
-    let before: std::collections::HashSet<_> = diags
-        .iter()
-        .map(|d| (d.code, d.span, d.message.clone()))
-        .collect();
+    // (By code and place: the same problem may read differently, the
+    // members of union types being listed in the order created.)
+    let before: std::collections::HashSet<_> = diags.iter().map(|d| (d.code, d.span)).collect();
     let added = diags2.iter().any(|d| {
-        d.severity == tsl_diagnostics::Severity::Error
-            && !before.contains(&(d.code, d.span, d.message.clone()))
+        d.severity == tsl_diagnostics::Severity::Error && !before.contains(&(d.code, d.span))
     });
     if added
         || diags2
@@ -2959,8 +2957,8 @@ impl<'a> Checker<'a> {
                     let e = self.check_expr_for(ctx, init, t);
                     let it = e.ty;
                     let e = self.coerce_value(ctx, e, t);
-                    if t.is_union() && it != t && it.is_value() && it != Ty::Error {
-                        ctx.narrow.insert(narrow::NKey::Global(id), it);
+                    if let Some(n) = self.declared_narrowing(it, t) {
+                        ctx.narrow.insert(narrow::NKey::Global(id), n);
                     }
                     e
                 }
@@ -4115,8 +4113,8 @@ impl<'a> Checker<'a> {
         if let Some(it) = init_ty.filter(|_| !ctx.closure_assigned.contains(&name.name)) {
             // `let x: T | null = new T()` narrows `x` to `T` (unless closures
             // assign it: it may have changed by any call).
-            if value.ty.is_union() && it != value.ty && it.is_value() && it != Ty::Error {
-                ctx.narrow.insert(narrow::NKey::Local(local), it);
+            if let Some(n) = self.declared_narrowing(it, value.ty) {
+                ctx.narrow.insert(narrow::NKey::Local(local), n);
             }
         }
         if *kind == ast::LetKind::Const {

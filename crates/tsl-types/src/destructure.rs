@@ -567,13 +567,29 @@ impl Checker<'_> {
                         );
                         return;
                     };
-                    let remaining = fields
+                    let names: Vec<String> = fields
                         .into_iter()
                         .filter(|f| !props.iter().any(|(k, _)| &k.name == f))
-                        .map(|f| (ident(&f, span), member(src, &f, span)))
+                        .collect();
+                    let remaining = names
+                        .iter()
+                        .map(|f| (ident(f, span), member(src, f, span)))
                         .collect();
                     let object = e(ast::ExprKind::Object(remaining), span);
-                    self.destructure_part(ctx, mode, rest, &object, out);
+                    // (Of the properties' own types: `number | "auto"` stays.)
+                    let types = self.fields_of(src_ty).unwrap_or_default();
+                    let typed: Option<Vec<(String, Ty)>> = names
+                        .iter()
+                        .map(|n| types.iter().find(|f| f.0 == *n).map(|f| (n.clone(), f.1)))
+                        .collect();
+                    match typed {
+                        Some(fs) if !fs.is_empty() => {
+                            let value = self.check_expr_coerce(ctx, &object, Ty::object(fs));
+                            let tmp = self.bind_temp(ctx, value, out);
+                            self.destructure_part(ctx, mode, rest, &tmp, out);
+                        }
+                        _ => self.destructure_part(ctx, mode, rest, &object, out),
+                    }
                 }
             }
         }
