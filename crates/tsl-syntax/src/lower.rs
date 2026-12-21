@@ -4537,6 +4537,42 @@ impl Lowerer {
             o::Expression::FunctionExpression(f) => self.lower_function_expr(f, span)?,
             o::Expression::ClassExpression(c) => self.lower_class_expr(c)?,
             o::Expression::NullLiteral(_) => ExprKind::Null,
+            // `import("./m")`: a promise of the module's namespace object, the
+            // module loaded with the program (a hidden namespace import).
+            o::Expression::ImportExpression(i)
+                if i.options.is_none()
+                    && i.phase.is_none()
+                    && matches!(&i.source, o::Expression::StringLiteral(s) if s.value.as_str().is_some()) =>
+            {
+                let o::Expression::StringLiteral(src) = &i.source else {
+                    unreachable!("a string")
+                };
+                let source = src.value.as_str().unwrap_or_default().to_string();
+                let alias = self.import_alias(&source, src.span);
+                let ident = |name: &str| Ident {
+                    name: name.to_string(),
+                    span,
+                };
+                ExprKind::Call {
+                    optional: false,
+                    callee: Box::new(Expr {
+                        kind: ExprKind::Member {
+                            object: Box::new(Expr {
+                                kind: ExprKind::Ident(ident("Promise")),
+                                span,
+                            }),
+                            property: ident("resolve"),
+                            optional: false,
+                        },
+                        span,
+                    }),
+                    type_args: Vec::new(),
+                    args: vec![Expr {
+                        kind: ExprKind::Ident(ident(&alias)),
+                        span,
+                    }],
+                }
+            }
             o::Expression::TSNonNullExpression(n) => ExprKind::NonNull(self.boxed(&n.expression)?),
             // `x as const` preserves tuple shape on array literals.
             o::Expression::TSAsExpression(a)

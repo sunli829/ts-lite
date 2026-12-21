@@ -1495,8 +1495,12 @@ impl Checker<'_> {
             }
         }
         if let Some(Binding::Namespace(i)) = self.resolve_name(ctx, &id.name) {
-            if !self.module.namespaces[i].starts_with('#') {
+            let ns = self.module.namespaces[i].clone();
+            if !ns.starts_with('#') {
                 return self.namespace_value(ctx, i, expected, span);
+            }
+            if ns.starts_with("#m") {
+                return self.module_namespace_value(ctx, &ns, expected, span);
             }
         }
         let x = self.ident(ctx, id);

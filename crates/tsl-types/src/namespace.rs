@@ -403,6 +403,77 @@ impl Checker<'_> {
         self.check_expr(ctx, &obj, expected)
     }
 
+    /// Module namespace `ns` (`import * as m`, `import("./m")`) used as a
+    /// value: an object of the values the module gives (its top-level
+    /// variables, functions and classes, its export aliases and default),
+    /// only those an expected object type has.
+    pub(crate) fn module_namespace_value(
+        &mut self,
+        ctx: &mut FnCtx,
+        ns: &str,
+        expected: Option<tsl_hir::Ty>,
+        span: Span,
+    ) -> hir::Expr {
+        let prefix = format!("{ns}.");
+        let mut members: Vec<String> = self
+            .module_scope
+            .keys()
+            .filter_map(|k| k.strip_prefix(&prefix))
+            .filter(|m| !m.contains('.') && !m.starts_with('#'))
+            .map(str::to_string)
+            .collect();
+        for (t, n) in self.module_exports.keys() {
+            if t == ns && !members.contains(n) {
+                members.push(n.clone());
+            }
+        }
+        if self.module.default_exports.iter().any(|(t, _)| t == ns)
+            && !members.iter().any(|m| m == "default")
+        {
+            members.push("default".into());
+        }
+        members.sort();
+        let wanted: Option<Vec<String>> =
+            expected
+                .and_then(|t| self.members_of(t.non_null()))
+                .map(|ms| {
+                    ms.fields
+                        .iter()
+                        .map(|f| f.0.clone())
+                        .chain(ms.methods.iter().map(|m| m.0.clone()))
+                        .collect()
+                });
+        let mut props = Vec::new();
+        for m in members {
+            if wanted.as_ref().is_some_and(|w| !w.contains(&m)) {
+                continue;
+            }
+            let q = format!("{prefix}{m}");
+            // Values only (generic functions and enums are none).
+            let value = match self.module_get(&q) {
+                Some(Binding::Global { .. } | Binding::Class(_) | Binding::Host(_)) => true,
+                Some(Binding::Func(f)) => self.funcs[f.0 as usize].type_params.is_empty(),
+                _ => false,
+            };
+            if !value {
+                continue;
+            }
+            let ident = |name: String| ast::Ident { name, span };
+            props.push((
+                ident(m),
+                ast::Expr {
+                    kind: ast::ExprKind::Ident(ident(q)),
+                    span,
+                },
+            ));
+        }
+        let obj = ast::Expr {
+            kind: ast::ExprKind::Object(props),
+            span,
+        };
+        self.check_expr(ctx, &obj, expected)
+    }
+
     /// Whether namespace `ns` (or a nested one) declares any value.
     fn ns_instantiated(&self, ns: &str) -> bool {
         let module = self.module;
