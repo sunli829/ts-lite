@@ -201,6 +201,7 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         I::JsonStringify
         | I::Inspect
         | I::AnyKeys
+        | I::OwnKeys
         | I::AnyHas
         | I::AnyDefine
         | I::AnyDelete

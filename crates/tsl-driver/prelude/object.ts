@@ -1,6 +1,25 @@
 // The `Object` functions (S5, C7f, design doc 11.14 D4).
 
-import { define as __objectDefine } from "native:object";
+import { define as __objectDefine, ownKeys as __ownKeys } from "native:object";
+
+/**
+ * `{ ...src }` for a value of a type without known properties (`object`,
+ * `unknown`; design doc 11.17): the own enumerable properties of `src`
+ * copied into `target`, except `skip` (those written after the spread).
+ * Declared fields are written converted to their types (a value of another
+ * type throws a `TypeError`), other properties go to the dynamic area.
+ */
+function __spreadInto(target: any, src: unknown, skip: string[]): void {
+  if (src === null || src === undefined) {
+    return;
+  }
+  const from: any = src;
+  for (const key of __ownKeys(src)) {
+    if (!skip.includes(key)) {
+      target[key] = from[key];
+    }
+  }
+}
 
 /**
  * A property's description for `Object.defineProperty`: a data property

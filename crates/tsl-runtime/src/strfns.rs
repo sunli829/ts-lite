@@ -712,6 +712,7 @@ impl Heap {
                 I::JsonStringify
                 | I::JsonParse
                 | I::AnyKeys
+                | I::OwnKeys
                 | I::AnyHas
                 | I::AnyDefine
                 | I::AnyDelete

@@ -74,6 +74,7 @@ pub(crate) enum PreludeFn {
     AnyCompare,
     AnyElems,
     NoSetter,
+    SpreadInto,
 }
 
 impl PreludeFn {
@@ -84,6 +85,7 @@ impl PreludeFn {
             Self::AnyCompare => "__anyCompare",
             Self::AnyElems => "__anyElems",
             Self::NoSetter => "__noSetter",
+            Self::SpreadInto => "__spreadInto",
         }
     }
 }

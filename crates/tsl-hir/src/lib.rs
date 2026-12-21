@@ -798,6 +798,11 @@ pub enum Intrinsic {
     /// from the object's dynamic area; whether the object no longer has
     /// it (`false` for a declared field).
     AnyDelete,
+    /// `OwnKeys(obj)` (`native:object`): the names of the own enumerable
+    /// properties an object spread copies (`{ ...o }`): declared fields,
+    /// an object literal's getters and methods, the properties of its
+    /// dynamic area, a dictionary's keys; none for other values.
+    OwnKeys,
     /// `Date.now()`: milliseconds since the Unix epoch; `performance.now()`:
     /// milliseconds (with a fraction) since the process started (S6).
     DateNow,
@@ -898,6 +903,7 @@ impl Intrinsic {
                 | NumToFixed
                 | JsonStringify
                 | AnyKeys
+                | OwnKeys
                 | Inspect
                 | RegexExec
                 | RegexExecParts
@@ -913,7 +919,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 76] = {
+    pub const ALL: [Intrinsic; 77] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -956,6 +962,7 @@ impl Intrinsic {
             AnyHas,
             AnyDefine,
             AnyDelete,
+            OwnKeys,
             DateNow,
             PerfNow,
             Inspect,

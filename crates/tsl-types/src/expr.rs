@@ -2269,11 +2269,44 @@ impl Checker<'_> {
             return self.build_dict_literal(ctx, &entries, expected, span);
         }
         let mut stmts = Vec::new();
-        let Some(plain) = self.expand_object_spread(ctx, props, expected, &mut stmts) else {
+        let mut dynamic = Vec::new();
+        let Some(plain) = self.expand_object_spread(ctx, props, expected, &mut stmts, &mut dynamic)
+        else {
             return error_expr(span);
         };
         let value = self.object_literal(ctx, &plain, expected, span);
         let ty = value.ty;
+        // The spreads of values of unknown properties: copied into the
+        // object once created (declared fields converted when written).
+        let value = if dynamic.is_empty() || ty == Ty::Error {
+            value
+        } else {
+            let obj = self.bind_temp(ctx, value, &mut stmts);
+            let target = self.check_expr(ctx, &obj, None);
+            for d in dynamic {
+                let src = self.check_expr(ctx, &d.src, None);
+                let skip = mk(
+                    ExprKind::ArrayLit(
+                        d.skip
+                            .iter()
+                            .map(|k| mk(ExprKind::Const(hir::Const::Str(k.clone())), Ty::Str, span))
+                            .collect(),
+                    ),
+                    Ty::array(Ty::Str),
+                    span,
+                );
+                let target = self.coerce(target.clone(), Ty::Any);
+                let src = self.coerce(src, Ty::Unknown);
+                let call = self.call_prelude_fn_hir(
+                    crate::prelude::PreludeFn::SpreadInto,
+                    &[],
+                    vec![target, src, skip],
+                    span,
+                );
+                stmts.push(hir::Stmt::Expr(call));
+            }
+            self.check_expr(ctx, &obj, None)
+        };
         mk(
             ExprKind::Seq {
                 stmts,

@@ -1058,12 +1058,17 @@ impl Checker<'_> {
         props: &[(ast::Ident, ast::Expr)],
         expected: Option<Ty>,
         out: &mut Vec<hir::Stmt>,
+        dynamic: &mut Vec<DynSpread>,
     ) -> Option<Vec<(ast::Ident, ast::Expr)>> {
         let mut plain: Vec<(ast::Ident, ast::Expr)> = Vec::new();
+        // (The names written, in order: those after a spread of unknown
+        // properties are not copied from it.)
+        let mut written: Vec<String> = Vec::new();
         for (key, value) in props {
             if key.name != "..." {
                 plain.retain(|(k, _)| k.name != key.name);
                 plain.push((key.clone(), value.clone()));
+                written.push(key.name.clone());
                 continue;
             }
             // Object literals spread (`...(c ? {} : { s: "solid" })`) take
@@ -1101,6 +1106,30 @@ impl Checker<'_> {
                 .into_iter()
                 .filter(|m| !m.is_nullish())
                 .collect();
+            // A value of a type without known properties (`object`,
+            // `unknown`, maybe with `{}`): its own properties copied at run
+            // time, into the new object's dynamic area (design doc 11.17).
+            let unknown = |m: &Ty| m.is_dynamic() || *m == Ty::AnyObject;
+            if objs.iter().any(unknown)
+                && objs
+                    .iter()
+                    .all(|m| unknown(m) || self.static_fields(*m).is_some_and(|f| f.is_empty()))
+            {
+                self.perf(
+                    codes::PERF_OPEN_IFACE,
+                    format!(
+                        "spreading a value of type `{ty}`: its properties are copied by name at run time"
+                    ),
+                    value.span,
+                    "give the value an object type",
+                );
+                dynamic.push(DynSpread {
+                    src,
+                    after: written.len(),
+                    skip: Vec::new(),
+                });
+                continue;
+            }
             let per: Option<Vec<Vec<(String, Ty)>>> = objs
                 .iter()
                 .map(|m| {
@@ -1276,8 +1305,22 @@ impl Checker<'_> {
                 };
                 plain.retain(|(k, _)| k.name != f);
                 plain.push((ident(&f, sp), read));
+                written.push(f.clone());
             }
+        }
+        for d in dynamic.iter_mut() {
+            d.skip = written[d.after..].to_vec();
+            d.skip.dedup();
         }
         Some(plain)
     }
+}
+
+/// A spread of a value of a type without known properties (see
+/// `expand_object_spread`): `src` (its temporary) copied into the new
+/// object at run time, except the names `skip` written after it.
+pub(crate) struct DynSpread {
+    pub(crate) src: ast::Expr,
+    after: usize,
+    pub(crate) skip: Vec<String>,
 }

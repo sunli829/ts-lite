@@ -1242,6 +1242,67 @@ pub(crate) unsafe fn program_intrinsic(
                 };
                 r.map(|()| 0)
             }
+            Intrinsic::OwnKeys => {
+                let raw = a[0];
+                let mut keys: Vec<String> = Vec::new();
+                // The enumerable properties of a dynamic area (accessors by
+                // their names, not those marked hidden).
+                let area_keys = |heap: &mut Heap, d: Raw, keys: &mut Vec<String>| {
+                    let all = heap.shapes().keys(tsl_runtime::dyn_shape(d)).to_vec();
+                    for k in &all {
+                        if k.starts_with(tsl_runtime::HIDDEN_KEY) {
+                            continue;
+                        }
+                        let name = k
+                            .strip_prefix(tsl_runtime::GETTER_KEY)
+                            .or_else(|| k.strip_prefix(tsl_runtime::SETTER_KEY))
+                            .unwrap_or(k);
+                        let hidden = format!("{}{name}", tsl_runtime::HIDDEN_KEY);
+                        if !all.contains(&hidden) && !keys.iter().any(|x| x == name) {
+                            keys.push(name.to_string());
+                        }
+                    }
+                };
+                if let ValueKind::Object(t) = heap.kind_of(raw) {
+                    if heap.is_dyn(raw) {
+                        area_keys(heap, raw, &mut keys);
+                    } else if heap.is_dict(raw) {
+                        let ks = heap.dict_keys(raw);
+                        for i in 0..array_len(ks) as i64 {
+                            keys.push(str_ref(array_get(ks, i).unwrap_or(0)).to_string());
+                        }
+                    } else if t >= first_class && ((t - first_class) as usize) < prog.classes.len()
+                    {
+                        for (name, ..) in &prog.classes[(t - first_class) as usize].fields {
+                            // (An object literal's getter `get#x#fn` and
+                            // method `m#fn`: own properties `x`, `m`.)
+                            let own = match name.strip_suffix("#fn") {
+                                Some(m) if m.starts_with("set#") => None,
+                                Some(m) => Some(m.strip_prefix("get#").unwrap_or(m)),
+                                None if tsl_bytecode::is_hidden_field(name) => None,
+                                None => Some(name.as_str()),
+                            };
+                            if let Some(n) = own.filter(|n| !keys.iter().any(|k| k == n)) {
+                                keys.push(n.to_string());
+                            }
+                        }
+                        if let Some(d) = heap.ext_area(raw) {
+                            area_keys(heap, d, &mut keys);
+                        }
+                    }
+                }
+                let layout = tsl_runtime::ElemLayout {
+                    size: 8,
+                    is_ref: true,
+                    prim: PRIM_REF,
+                };
+                let arr = heap.alloc_array(layout, keys.len() as u32);
+                for (i, k) in keys.into_iter().enumerate() {
+                    let s = heap.alloc_str(k);
+                    tsl_runtime::array_set(arr, i as i64, s);
+                }
+                Ok(arr)
+            }
             Intrinsic::AnyDelete => {
                 let (obj, key) = (a[0], str_ref(a[1]).into_owned());
                 match heap.kind_of(obj) {
