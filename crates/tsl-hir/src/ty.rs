@@ -595,6 +595,52 @@ impl Ty {
         }
     }
 
+    /// The element types of a tuple type `[A, B]` (an object type whose
+    /// fields are exactly `"0"` .. `"n-1"`, `n > 0`).
+    pub fn tuple_fields(self) -> Option<Vec<Ty>> {
+        let TyKind::Object(fields) = self.kind() else {
+            return None;
+        };
+        let n = fields.len();
+        if n == 0 {
+            return None;
+        }
+        let mut out = vec![Ty::Error; n];
+        for (name, t) in fields {
+            let i: usize = name.parse().ok()?;
+            if i >= n || name != i.to_string() {
+                return None;
+            }
+            out[i] = t;
+        }
+        Some(out)
+    }
+
+    /// The array type a tuple type is stored as at run time: a tuple whose
+    /// elements share one representation (all references, or all of one
+    /// numeric type or `boolean`) is an array of the union of its element
+    /// types, so that it is also used as an array without a copy (as in
+    /// JavaScript, where a tuple is an array). Other tuples are objects
+    /// with fields `0`, `1`, ...
+    pub fn tuple_array(self) -> Option<Ty> {
+        let elems = self.tuple_fields()?;
+        if elems
+            .iter()
+            .any(|e| matches!(*e, Ty::Error | Ty::Never | Ty::Void))
+        {
+            return None;
+        }
+        let first = elems[0];
+        let shared = if first.is_reference() {
+            elems.iter().all(|e| e.is_reference())
+        } else {
+            elems
+                .iter()
+                .all(|e| !e.is_reference() && e.repr() == first.repr())
+        };
+        shared.then(|| Ty::array(Ty::union(elems)))
+    }
+
     /// Whether this is a numeric type (or numeric literal type).
     pub fn is_numeric(self) -> bool {
         matches!(self.repr(), Ty::F64 | Ty::F32 | Ty::I32 | Ty::I64 | Ty::U8)

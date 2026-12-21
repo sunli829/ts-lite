@@ -287,6 +287,13 @@ impl Checker<'_> {
         };
         let desc = if ty == Ty::Unknown || ty == Ty::Any {
             hir::TypeDesc::Unknown
+        } else if let Some(arr) = ty.tuple_array() {
+            // (A tuple stored as an array.)
+            let elem = arr.elem().expect("array type");
+            hir::TypeDesc::Array {
+                elem: self.type_desc(elem),
+                elem_ty: elem,
+            }
         } else if ty.is_nullable() {
             let inner = ty.non_null();
             if inner == Ty::Never {

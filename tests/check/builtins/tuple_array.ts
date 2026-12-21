@@ -1,5 +1,7 @@
-// A tuple is a fixed-length struct: methods that modify it, and using it
-// where an array is expected, are errors.
+// A tuple has a fixed length: methods that change it are errors. A tuple of
+// elements of one representation is an array (used as one without a copy)
+// when the array allows only values its elements allow; other tuples are
+// structs.
 const t: [number, string] = [1, "a"];
 t.push(2);
 t.sort();
@@ -9,6 +11,8 @@ function f(ys: number[]): number {
 }
 const n: [number, number] = [1, 2];
 f(n);
+const ws: (number | string)[] = n;
 // Allowed: methods that do not modify it, and an explicit copy.
 const ys: (number | string)[] = [...t];
-console.log(t.map((x) => String(x)), n.reduce((a, b) => a + b, 0), f([...n]), ys);
+const rs: readonly (number | string)[] = [...n];
+console.log(t.map((x) => String(x)), n.reduce((a, b) => a + b, 0), f([...n]), ys, ws, rs);

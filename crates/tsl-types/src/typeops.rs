@@ -116,22 +116,7 @@ pub(crate) fn tuple_elems(ty: Ty) -> Option<Vec<Ty>> {
     if ty == Ty::array(Ty::Never) {
         return Some(Vec::new());
     }
-    let TyKind::Object(fields) = ty.kind() else {
-        return None;
-    };
-    let n = fields.len();
-    if n == 0 {
-        return None;
-    }
-    let mut out = vec![Ty::Error; n];
-    for (name, t) in fields {
-        let i: usize = name.parse().ok()?;
-        if i >= n || name != i.to_string() {
-            return None;
-        }
-        out[i] = t;
-    }
-    Some(out)
+    ty.tuple_fields()
 }
 
 impl Checker<'_> {

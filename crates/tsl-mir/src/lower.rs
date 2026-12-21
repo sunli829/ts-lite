@@ -417,6 +417,9 @@ fn cast_target_in(prog: &hir::Program, t: Ty, seen: &mut Vec<Ty>) -> Option<Cast
                 undefined: t.members().contains(&Ty::Undefined),
             }
         }
+        t if t.tuple_array().is_some() => {
+            return cast_target_in(prog, t.tuple_array().expect("tuple"), seen);
+        }
         t if t.is_structural() => CastTarget::Iface(
             prog.ifaces.iter().position(|i| i.ty == t)? as u32,
             t.to_string(),
@@ -1077,6 +1080,16 @@ impl<'a> FnBuilder<'a> {
             }
         }
         self.switch_to(after);
+    }
+
+    /// The array type of the tuples of class `class` when they are stored
+    /// as arrays (see [`Ty::tuple_array`]).
+    fn tuple_class_array(&self, class: u32) -> Option<Ty> {
+        let c = &self._prog.classes[class as usize];
+        if c.kind != hir::ClassKind::Tuple {
+            return None;
+        }
+        Ty::object(c.fields.iter().map(|f| (f.name.clone(), f.ty)).collect()).tuple_array()
     }
 
     fn konst(&mut self, value: Const, ty: MTy) -> Var {
@@ -1829,6 +1842,29 @@ impl<'a> FnBuilder<'a> {
             ExprKind::ObjectLit { class, fields } => {
                 let refs: Vec<&hir::Expr> = fields.iter().map(|(_, e)| e).collect();
                 let vs = self.operands(&refs);
+                if let Some(arr) = self.tuple_class_array(class.0) {
+                    // A tuple stored as an array: its elements in order.
+                    let c = &self._prog.classes[class.0 as usize];
+                    let mut items: Vec<(usize, Var)> = fields
+                        .iter()
+                        .zip(vs)
+                        .map(|((field, _), v)| {
+                            let name = &c.fields[*field as usize].name;
+                            (name.parse().expect("tuple field"), v)
+                        })
+                        .collect();
+                    items.sort_by_key(|(i, _)| *i);
+                    let dst = self.new_var(MTy::Ref);
+                    let elem = elem_kind(arr.elem().expect("array type"));
+                    let ty = self.strings.array_type(arr);
+                    self.emit(Inst::ArrayNew {
+                        dst,
+                        elem,
+                        items: items.into_iter().map(|(_, v)| v).collect(),
+                        ty,
+                    });
+                    return Some(dst);
+                }
                 let dst = self.new_var(MTy::Ref);
                 self.emit(Inst::NewObject {
                     dst,
@@ -1919,6 +1955,21 @@ impl<'a> FnBuilder<'a> {
                 member,
             } => {
                 let object = self.expr(object).expect("object value");
+                let it = &self._prog.ifaces[iface.0 as usize];
+                if let Some(arr) = it.ty.tuple_array() {
+                    // An element of a tuple stored as an array.
+                    let i: i32 = it.fields[*member as usize]
+                        .name
+                        .parse()
+                        .expect("tuple field");
+                    let index = self.konst(Const::I32(i), MTy::I32);
+                    return PlaceRef::Elem {
+                        array: object,
+                        index,
+                        elem: elem_kind(arr.elem().expect("array type")),
+                        ty: m,
+                    };
+                }
                 PlaceRef::IfaceField {
                     object,
                     iface: iface.0,

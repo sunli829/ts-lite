@@ -878,6 +878,37 @@ impl Checker<'_> {
                 return self.coerce(e, target);
             }
         }
+        // A tuple stored as an array (see `Ty::tuple_array`) as an array:
+        // the same array (a change through either is seen through the
+        // other, as in JavaScript), when the array cannot be given values
+        // the tuple's elements do not allow: they all have its element
+        // type, or it is `readonly`.
+        if let (Some(_), Some(elems), Some(te)) = (
+            e.ty.tuple_array(),
+            e.ty.tuple_fields(),
+            target.non_null().elem(),
+        ) {
+            let arr = target.non_null();
+            let fits = match arr.kind() {
+                tsl_hir::TyKind::Array(_) => elems.iter().all(|&x| x == te),
+                tsl_hir::TyKind::ReadonlyArray(_) => elems
+                    .iter()
+                    .all(|&x| x == te || self.same_repr_subtype(x, te)),
+                _ => false,
+            };
+            if fits {
+                let span = e.span;
+                let e = mk(
+                    ExprKind::Seq {
+                        stmts: Vec::new(),
+                        value: Box::new(e),
+                    },
+                    arr,
+                    span,
+                );
+                return self.coerce(e, target);
+            }
+        }
         // A function with properties as a function: its function.
         if target.non_null().signature().is_some() && e.ty.signature().is_none() {
             if let Some(f) = self.call_member(e.clone()) {
@@ -1117,12 +1148,25 @@ impl Checker<'_> {
                 e.ty
             ));
         }
-        if crate::typeops::tuple_elems(e.ty).is_some_and(|es| !es.is_empty())
-            && target.non_null().elem().is_some()
-        {
-            d = d.with_help(
-                "a tuple is a fixed-length struct, not an array; copy it into one with `[...t]`",
-            );
+        if crate::typeops::tuple_elems(e.ty).is_some_and(|es| !es.is_empty()) {
+            if let Some(te) = target.non_null().elem() {
+                d = d.with_help(if e.ty.tuple_array().is_some() {
+                    let te = if te.is_union() {
+                        format!("({te})")
+                    } else {
+                        te.to_string()
+                    };
+                    format!(
+                        "the array would be the tuple itself, and could be given values its elements do not \
+                         allow; take a `readonly {te}[]` if it is only read, or copy \
+                         it with `[...t]`"
+                    )
+                } else {
+                    "a tuple of elements of different representations is a fixed-length struct, \
+                     not an array; copy it into one with `[...t]`"
+                        .to_string()
+                });
+            }
         }
         if let (Some(fe), Some(te)) = (e.ty.elem(), target.elem()) {
             if e.ty.is_readonly_array() && !target.is_readonly_array() {

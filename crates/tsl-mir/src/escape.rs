@@ -3,6 +3,8 @@
 //! Eliminates heap allocations that never escape the current function:
 //! - [`Inst::NewObject`] (class instances, object literals, tuples, iterator
 //!   results) → one scalar [`Var`] per read field.
+//! - [`Inst::ArrayNew`] (fixed-length arrays such as tuples, read and written
+//!   only at constant indices in bounds) → one scalar [`Var`] per element read.
 //! - [`Inst::NewClosure`] (after closure specialization / inlining leaves only
 //!   [`Inst::CaptureGet`] uses) → one scalar [`Var`] per read capture.
 //! - [`Inst::BoxNew`] (mutable capture cells whose closures were inlined and
@@ -52,10 +54,24 @@ pub(crate) fn scalar_replace_function(f: &mut Function, classes: &[ClassLayout])
 
 #[derive(Clone)]
 enum AllocKind {
-    Object { class: u32 },
-    Closure { captures: Vec<Var> },
-    Box { is_ref: bool },
-    BoxPrim { kind: PrimKind, src: Var },
+    Object {
+        class: u32,
+    },
+    Closure {
+        captures: Vec<Var>,
+    },
+    /// An array (`items` its elements) used only at constant indices.
+    Array {
+        items: Vec<Var>,
+        elem: ElemKind,
+    },
+    Box {
+        is_ref: bool,
+    },
+    BoxPrim {
+        kind: PrimKind,
+        src: Var,
+    },
 }
 
 struct Candidate {
@@ -75,7 +91,8 @@ struct Candidate {
     /// For `Box`: whether `BoxSet` occurs in `block` after `inst_idx` before
     /// any `BoxGet`.
     box_def_init: bool,
-    /// For `Closure`: capture indices read by `CaptureGet`.
+    /// For `Closure`: capture indices read by `CaptureGet`; for `Array`:
+    /// element indices read by `ArrayGet`.
     read_captures: HashSet<u32>,
     /// For `Box`: whether `BoxGet` reads the cell, and its unified `MTy`.
     box_read: bool,
@@ -98,6 +115,13 @@ enum Replacement {
         /// `(scalar_var, original_capture_src)` in ascending index order.
         init_order: Vec<(Var, Var)>,
     },
+    Array {
+        /// `element_index -> scalar_var` (of the elements read).
+        elems: HashMap<u32, Var>,
+        init_order: Vec<(Var, Var)>,
+        len: i32,
+        elem: ElemKind,
+    },
     Box {
         var: Option<(Var, MTy, bool)>,
     },
@@ -118,6 +142,21 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
     let mut copies: Vec<(Var, Var)> = Vec::new();
 
     collect_candidates(f, &defs, &mut cands, &mut owner, &mut alloc_at, &mut copies);
+    // Constant `i32` variables (array indices).
+    let mut consts: HashMap<u32, i32> = HashMap::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if let Inst::Const {
+                dst,
+                value: Const::I32(k),
+            } = inst
+            {
+                if defs[dst.0 as usize] == 1 {
+                    consts.insert(dst.0, *k);
+                }
+            }
+        }
+    }
 
     if cands.is_empty() {
         return false;
@@ -133,7 +172,7 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
     reject_live_before_alloc(f, &alloc_at, &mut cands);
 
     // 4. Inspect every use of every variable across the function.
-    classify_uses(f, classes, &owner, &mut cands);
+    classify_uses(f, classes, &owner, &consts, &mut cands);
 
     // 5. Definite-initialization analysis in `b_alloc` after `i_alloc`:
     //    - Tracks which fields/boxes are written before any read (allowing us
@@ -151,7 +190,7 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
     let repls = allocate_replacements(f, &cands);
 
     // 7. Rewrite every block in a single pass.
-    rewrite(f, classes, &owner, &alloc_at, &repls);
+    rewrite(f, classes, &owner, &consts, &alloc_at, &repls);
 
     true
 }
@@ -177,6 +216,15 @@ fn collect_candidates(
                     *dst,
                     AllocKind::Closure {
                         captures: captures.clone(),
+                    },
+                )),
+                Inst::ArrayNew {
+                    dst, items, elem, ..
+                } if defs[dst.0 as usize] == 1 => Some((
+                    *dst,
+                    AllocKind::Array {
+                        items: items.clone(),
+                        elem: *elem,
                     },
                 )),
                 Inst::BoxNew { dst, is_ref } if defs[dst.0 as usize] == 1 => {
@@ -298,6 +346,7 @@ fn classify_uses(
     f: &Function,
     classes: &[ClassLayout],
     owner: &[Option<usize>],
+    consts: &HashMap<u32, i32>,
     cands: &mut [Candidate],
 ) {
     for block in &f.blocks {
@@ -307,7 +356,7 @@ fn classify_uses(
             }
         });
         for inst in &block.insts {
-            classify_inst(f, classes, owner, cands, inst);
+            classify_inst(f, classes, owner, consts, cands, inst);
         }
     }
 }
@@ -436,6 +485,24 @@ fn allocate_replacements(f: &mut Function, cands: &[Candidate]) -> Vec<Option<Re
                     class: *class,
                 }
             }
+            AllocKind::Array { items, elem } => {
+                let mut idxs: Vec<u32> = c.read_captures.iter().copied().collect();
+                idxs.sort_unstable();
+                let mut elems = HashMap::with_capacity(idxs.len());
+                let mut init_order = Vec::with_capacity(idxs.len());
+                for idx in idxs {
+                    let src = items[idx as usize];
+                    let var = fresh_var(f, f.vars[src.0 as usize]);
+                    elems.insert(idx, var);
+                    init_order.push((var, src));
+                }
+                Replacement::Array {
+                    elems,
+                    init_order,
+                    len: items.len() as i32,
+                    elem: *elem,
+                }
+            }
             AllocKind::Closure { captures } => {
                 let mut idxs: Vec<u32> = c.read_captures.iter().copied().collect();
                 idxs.sort_unstable();
@@ -478,6 +545,7 @@ fn rewrite(
     f: &mut Function,
     classes: &[ClassLayout],
     owner: &[Option<usize>],
+    consts: &HashMap<u32, i32>,
     alloc_at: &HashMap<(usize, usize), usize>,
     repls: &[Option<Replacement>],
 ) {
@@ -496,7 +564,7 @@ fn rewrite(
                 }
             }
 
-            rewrite_inst(classes, owner, repls, inst, &mut out);
+            rewrite_inst(classes, owner, consts, repls, inst, &mut out);
             out_locs.resize(out.len(), loc);
         }
         block.insts = out;
@@ -509,10 +577,77 @@ fn classify_inst(
     f: &Function,
     classes: &[ClassLayout],
     owner: &[Option<usize>],
+    consts: &HashMap<u32, i32>,
     cands: &mut [Candidate],
     inst: &Inst,
 ) {
+    // The constant index of an element of array candidate `cid`, in bounds.
+    let const_index = |cands: &[Candidate], cid: usize, index: Var| -> Option<u32> {
+        let AllocKind::Array { items, .. } = &cands[cid].kind else {
+            return None;
+        };
+        let k = *consts.get(&index.0)?;
+        (k >= 0 && (k as usize) < items.len()).then_some(k as u32)
+    };
     match inst {
+        Inst::ArrayGet {
+            dst, array, index, ..
+        } if owner[array.0 as usize].is_some() => {
+            let cid = owner[array.0 as usize].expect("owner");
+            if owner[index.0 as usize].is_some() {
+                cands[cid].escaped = true;
+            }
+            if !cands[cid].escaped {
+                let ok = match (const_index(cands, cid, *index), &cands[cid].kind) {
+                    (Some(k), AllocKind::Array { items, .. }) => {
+                        mty_compatible(f.vars[items[k as usize].0 as usize], f.vars[dst.0 as usize])
+                    }
+                    _ => false,
+                };
+                if ok {
+                    let k = const_index(cands, cid, *index).expect("index");
+                    cands[cid].read_captures.insert(k);
+                } else {
+                    cands[cid].escaped = true;
+                }
+            }
+        }
+        Inst::ArraySet {
+            array,
+            index,
+            value,
+            elem: set_elem,
+            ..
+        } if owner[array.0 as usize].is_some() => {
+            let cid = owner[array.0 as usize].expect("owner");
+            if let Some(vcid) = owner[value.0 as usize] {
+                cands[vcid].escaped = true;
+            }
+            if owner[index.0 as usize].is_some() {
+                cands[cid].escaped = true;
+            }
+            if !cands[cid].escaped {
+                let ok = match (const_index(cands, cid, *index), &cands[cid].kind) {
+                    (Some(k), AllocKind::Array { items, elem }) => {
+                        *elem == *set_elem
+                            && mty_compatible(
+                                f.vars[items[k as usize].0 as usize],
+                                f.vars[value.0 as usize],
+                            )
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    cands[cid].escaped = true;
+                }
+            }
+        }
+        Inst::ArrayLen { array, .. } if owner[array.0 as usize].is_some() => {
+            let cid = owner[array.0 as usize].expect("owner");
+            if !matches!(cands[cid].kind, AllocKind::Array { .. }) {
+                cands[cid].escaped = true;
+            }
+        }
         Inst::Copy { dst, src } => {
             if let Some(cid) = owner[src.0 as usize] {
                 if owner[dst.0 as usize] != Some(cid) {
@@ -756,7 +891,7 @@ fn emit_alloc_init(repl: &Replacement, out: &mut Vec<Inst>) {
                 });
             }
         }
-        Replacement::Closure { init_order, .. } => {
+        Replacement::Closure { init_order, .. } | Replacement::Array { init_order, .. } => {
             for &(var, src) in init_order {
                 out.push(Inst::Copy { dst: var, src });
             }
@@ -784,11 +919,54 @@ fn emit_alloc_init(repl: &Replacement, out: &mut Vec<Inst>) {
 fn rewrite_inst(
     classes: &[ClassLayout],
     owner: &[Option<usize>],
+    consts: &HashMap<u32, i32>,
     repls: &[Option<Replacement>],
     inst: Inst,
     out: &mut Vec<Inst>,
 ) {
+    let replaced = |v: Var| owner[v.0 as usize].and_then(|cid| repls[cid].as_ref());
     match inst {
+        Inst::ArrayGet {
+            dst, array, index, ..
+        } if replaced(array).is_some() => {
+            if let Some(Replacement::Array { elems, .. }) = replaced(array) {
+                let k = consts[&index.0] as u32;
+                out.push(Inst::Copy {
+                    dst,
+                    src: elems[&k],
+                });
+            }
+        }
+        Inst::ArraySet {
+            array,
+            index,
+            value,
+            ..
+        } if replaced(array).is_some() => {
+            if let Some(Replacement::Array { elems, elem, .. }) = replaced(array) {
+                let k = consts[&index.0] as u32;
+                if let Some(&dst) = elems.get(&k) {
+                    if *elem == ElemKind::U8 {
+                        out.push(Inst::Convert {
+                            dst,
+                            op: ConvOp::WrapU8,
+                            src: value,
+                        });
+                    } else {
+                        out.push(Inst::Copy { dst, src: value });
+                    }
+                }
+                // Otherwise an element never read: the store is dropped.
+            }
+        }
+        Inst::ArrayLen { dst, array } if replaced(array).is_some() => {
+            if let Some(Replacement::Array { len, .. }) = replaced(array) {
+                out.push(Inst::Const {
+                    dst,
+                    value: Const::I32(*len),
+                });
+            }
+        }
         Inst::Copy { src, .. } if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) => {
             // Drop internal alias copy.
         }
