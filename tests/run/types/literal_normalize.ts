@@ -45,4 +45,25 @@ const pick = () => (on ? { height: 1, width: 2 } : undefined);
 console.log(show(pick()));
 on = false;
 console.log(show(pick()));
+
+// Nested conditional expressions of such literals, spread.
+function box(multi: boolean, pointer: boolean, edge: number) {
+  const b = on
+    ? multi ? { minHeight: 3, paddingTop: 1, paddingBottom: 1 } : { height: 3 }
+    : multi
+      ? pointer ? { minHeight: 30 - edge, paddingTop: 7, paddingBottom: 7 } : { minHeight: 30, paddingTop: 13, paddingBottom: 13 }
+      : { height: 30 - edge };
+  const s = { flex: 1, ...b };
+  return `${s.flex} ${s.height} ${s.minHeight} ${s.paddingTop}`;
+}
+console.log(box(true, true, 2), box(false, true, 2), box(true, false, 0));
+
+// An object literal satisfying a dictionary keeps its own properties.
+interface Geometry { width: number; height: number }
+const geometries = {
+  pointer: { width: 28, height: 16 },
+  small: { width: 34, height: 20 },
+} satisfies Record<string, Geometry>;
+const geometry = (size: "pointer" | "small"): Geometry => geometries[size];
+console.log(geometry("small").width, geometries.pointer.height);
 export {};

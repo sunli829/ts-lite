@@ -1453,6 +1453,26 @@ impl Checker<'_> {
             ast::ExprKind::As { expr, ty } => self.check_as(ctx, expr, ty, span),
             ast::ExprKind::Satisfies { expr, ty } => {
                 let target = self.resolve_type_in(ctx, ty);
+                // An object literal satisfying a dictionary (`{ a: {..} }
+                // satisfies Record<string, G>`): an object of its own
+                // properties, each of the dictionary's value type (as in
+                // TypeScript, where `satisfies` only gives the context).
+                let context = match (&expr.kind, target.dict_value()) {
+                    (ast::ExprKind::Object(props), Some(v))
+                        if target.non_null() == target
+                            && !props.iter().any(|(k, _)| k.name == "...") =>
+                    {
+                        Some(Ty::object(
+                            props.iter().map(|(k, _)| (k.name.clone(), v)).collect(),
+                        ))
+                    }
+                    _ => None,
+                };
+                // (Each property checked against the value type: what
+                // satisfying the dictionary requires.)
+                if let Some(c) = context {
+                    return self.check_expr_coerce(ctx, expr, c);
+                }
                 let x = self.check_expr(ctx, expr, Some(target));
                 // Only checked: the expression keeps its own type.
                 let _ = self.coerce(x.clone(), target);
@@ -2160,12 +2180,18 @@ impl Checker<'_> {
     /// again with it), of object types `at` / `bt` with different
     /// properties, those in both of one type.
     fn normalized_literals(&mut self, a: &ast::Expr, b: &ast::Expr, at: Ty, bt: Ty) -> Option<Ty> {
-        let simple = |e: &ast::Expr| match &e.kind {
-            ast::ExprKind::Object(props) => props
-                .iter()
-                .all(|(k, v)| k.name != "..." && crate::defaults::simple_operand(v)),
-            _ => false,
-        };
+        // (Also conditional expressions of such literals, nested.)
+        fn simple(e: &ast::Expr) -> bool {
+            match &e.kind {
+                ast::ExprKind::Object(props) => props
+                    .iter()
+                    .all(|(k, v)| k.name != "..." && crate::defaults::simple_operand(v)),
+                ast::ExprKind::Cond { cond, then, else_ } => {
+                    crate::defaults::simple_operand(cond) && simple(then) && simple(else_)
+                }
+                _ => false,
+            }
+        }
         if !simple(a) || !simple(b) {
             return None;
         }
