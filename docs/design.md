@@ -1807,7 +1807,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 警告沿用现有设施（`Checker::perf`、`@tsl-allow` / `@tsl-allow-file`、`--perf-report`、`Vm::warnings()`），目前只有 `TSL-P1001`（字典），P2 码按上表新增。语料（nsh examples / website demos）的 P2 数量作为“规范代码零警告”的度量。
 
-**从动态区读出的值**是装箱的，读成静态类型时做一次类型测试（`CastTarget`，同检查型 `as`）：不符抛 `TypeError`；属性不存在时，可选属性为 `undefined`，必有属性抛 `TypeError`。这是与 tsc 唯一的语义差异（tsc 不检查），换来静态类型始终如实。
+**从动态区读出的值**是装箱的，读成静态类型时做一次类型测试（`CastTarget`，同检查型 `as`）：不符抛 `TypeError`；属性不存在时，可选属性为 `undefined`，必有属性抛 `TypeError`。这是与 tsc 唯一的语义差异（tsc 不检查），换来静态类型始终如实；只在 `as` 声明的类型与实际值不符时才与 node 不同（node 带着错误的值继续运行）。（2026-12-21 已确认）
 
 #### 3. 接口访问遇到缺字段的对象
 
