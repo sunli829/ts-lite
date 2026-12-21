@@ -142,7 +142,7 @@ impl Inst {
             | Inst::ArrayPop { .. }
             | Inst::NewObject { .. }
             | Inst::InstanceOf { .. }
-            | Inst::IfaceGet { .. }
+            | Inst::IfaceGet { open: false, .. }
             | Inst::BoxNew { .. }
             | Inst::NewClosure { .. }
             | Inst::BoxPrim { .. }
@@ -156,10 +156,12 @@ impl Inst {
             | Inst::DictDelete { .. }
             | Inst::DictHas { .. }
             | Inst::DictKeys { .. } => RUNTIME,
-            Inst::IfaceSet { .. } => Effects {
+            Inst::IfaceSet { open: false, .. } => Effects {
                 writes_fields: true,
                 ..RUNTIME
             },
+            // (An object without the itable: by name, through accessors.)
+            Inst::IfaceGet { open: true, .. } | Inst::IfaceSet { open: true, .. } => CALL,
             Inst::Call { .. }
             | Inst::CallHost { .. }
             | Inst::CallVirtual { .. }

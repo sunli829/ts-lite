@@ -3838,6 +3838,30 @@ impl Checker<'_> {
         if !converted && same_value(&x, &y) {
             return y;
         }
+        // A class instance as an object type with optional properties the
+        // class does not declare (`err as { code?: string }`): they are
+        // read from the object's dynamic area (design doc 11.17).
+        if let Some(missing) = self.open_conversion(from, target) {
+            let list = missing
+                .iter()
+                .map(|n| format!("`{n}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.perf(
+                codes::PERF_DYN_PROP,
+                format!(
+                    "`{from}` does not declare {list} of `{target}`; read by name from the object at run time"
+                ),
+                span,
+                "declare the properties in the class, or narrow to a class that has them",
+            );
+            if !self.opened_ifaces.contains(&target) {
+                self.opened_ifaces.push(target);
+            }
+            let mut x = x;
+            x.ty = target;
+            return x;
+        }
         let mut diag = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("cannot convert `{from}` to `{target}` with `as`"),
@@ -3855,6 +3879,50 @@ impl Checker<'_> {
         }
         self.diags.push(diag);
         error_expr(span)
+    }
+
+    /// The optional properties of object type `target` that class type
+    /// `from` does not declare, when it matches `target` otherwise (as in
+    /// TypeScript, where such a class is assignable to `target`); `None`
+    /// when it does not match or declares them all.
+    fn open_conversion(&mut self, from: Ty, target: Ty) -> Option<Vec<String>> {
+        let class = self.class_index(from)?;
+        if !target.is_structural() || self.classes[class].is_abstract {
+            return None;
+        }
+        let mut rest = self.members_of(target)?;
+        let mut missing = Vec::new();
+        let declares = |c: &Self, n: &str| {
+            c.classes[class].field(n).is_some()
+                || c.classes[class].method(n).is_some()
+                || c.classes[class]
+                    .method(&crate::accessor::getter(n))
+                    .is_some()
+        };
+        rest.fields.retain(|(n, t, _)| {
+            if declares(self, n) || !t.members().contains(&Ty::Undefined) {
+                return true;
+            }
+            missing.push(n.clone());
+            false
+        });
+        rest.methods.retain(|(n, _, r)| {
+            let Some(prop) = n.strip_prefix("get#").or_else(|| n.strip_prefix("set#")) else {
+                return true;
+            };
+            if declares(self, prop) || !r.members().contains(&Ty::Undefined) {
+                return true;
+            }
+            if n.starts_with("get#") && r.non_null().signature().is_none() {
+                missing.push(prop.to_string());
+                return false;
+            }
+            true
+        });
+        if missing.is_empty() || self.class_mismatch(class, &rest).is_some() {
+            return None;
+        }
+        Some(missing)
     }
 
     /// Whether a value of type `src` may also be a `target` (a checked

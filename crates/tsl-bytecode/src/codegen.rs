@@ -55,6 +55,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         n_ifaces,
         itables,
         itable_index,
+        ifaces: prog.ifaces.clone(),
         array_types: prog.array_types.iter().map(|t| t.name.clone()).collect(),
         classes: prog
             .classes
@@ -1242,6 +1243,7 @@ impl Emitter<'_> {
                 object,
                 iface,
                 member,
+                ..
             } => code.push(push_ext(
                 ext,
                 ExtOp::IGet {
@@ -1257,6 +1259,7 @@ impl Emitter<'_> {
                 iface,
                 member,
                 value,
+                ..
             } => code.push(push_ext(
                 ext,
                 ExtOp::ISet {

@@ -290,6 +290,11 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
         classes,
         n_ifaces: prog.ifaces.len() as u32,
         itables,
+        ifaces: prog
+            .ifaces
+            .iter()
+            .map(|i| iface_meta(prog, i, &mut strings.casts))
+            .collect(),
         array_types: std::mem::take(&mut strings.array_types),
         globals: prog
             .globals
@@ -406,6 +411,45 @@ fn dyn_param(prog: &hir::Program, t: Ty, casts: &mut Vec<CastTarget>) -> DynPara
     match cast_target_of(prog, t) {
         Some(c) => DynParam::Cast(intern_cast(casts, c)),
         None => DynParam::Unsupported,
+    }
+}
+
+/// How a value of type `t` becomes `any`.
+fn dyn_ret(t: Ty) -> DynRet {
+    match t {
+        t if t.is_numeric() || t.repr() == Ty::Bool => DynRet::Prim(prim_kind(t)),
+        t if !t.is_reference() => DynRet::Void,
+        _ => DynRet::Ref,
+    }
+}
+
+/// Interface `i`'s members by name (see [`crate::IfaceMeta`]).
+fn iface_meta(
+    prog: &hir::Program,
+    i: &hir::Iface,
+    casts: &mut Vec<CastTarget>,
+) -> crate::IfaceMeta {
+    crate::IfaceMeta {
+        fields: i
+            .fields
+            .iter()
+            .map(|f| crate::IfaceFieldMeta {
+                name: f.name.clone(),
+                cast: dyn_param(prog, f.ty, casts),
+                boxed: dyn_ret(f.ty),
+            })
+            .collect(),
+        methods: i
+            .methods
+            .iter()
+            .zip(&i.method_sigs)
+            .map(|(n, (ps, r))| crate::IfaceMethodMeta {
+                name: n.clone(),
+                params: ps.iter().map(|&p| dyn_ret(p)).collect(),
+                ret: (*r != Ty::Void).then(|| dyn_param(prog, *r, casts)),
+            })
+            .collect(),
+        open: i.open,
     }
 }
 
@@ -1920,11 +1964,13 @@ impl<'a> FnBuilder<'a> {
                 ty,
             } => {
                 let dst = self.new_var(ty);
+                let open = self._prog.ifaces[iface as usize].open;
                 self.emit(Inst::IfaceGet {
                     dst,
                     object,
                     iface,
                     member,
+                    open,
                 });
                 dst
             }
@@ -2051,6 +2097,7 @@ impl<'a> FnBuilder<'a> {
                 iface,
                 member,
                 value: v,
+                open: self._prog.ifaces[iface as usize].open,
             }),
         }
     }

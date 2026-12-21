@@ -632,17 +632,21 @@ pub enum Inst {
     },
     /// Reads field `member` of interface `iface` through the itable of the
     /// object's class.
+    /// `open`: the interface is open (`IfaceMeta::open`), so the read may
+    /// run a getter of an object without the itable.
     IfaceGet {
         dst: Var,
         object: Var,
         iface: u32,
         member: u32,
+        open: bool,
     },
     IfaceSet {
         object: Var,
         iface: u32,
         member: u32,
         value: Var,
+        open: bool,
     },
     /// Calls method `method` of interface `iface` on `args[0]`.
     CallIface {
@@ -989,6 +993,36 @@ pub struct ITable {
     pub methods: Vec<FuncId>,
 }
 
+/// An interface as values without an itable for it are used through it
+/// (an open interface, see `hir::Iface::open`): its members by name.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct IfaceMeta {
+    pub fields: Vec<IfaceFieldMeta>,
+    pub methods: Vec<IfaceMethodMeta>,
+    pub open: bool,
+}
+
+/// A field of an [`IfaceMeta`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct IfaceFieldMeta {
+    pub name: String,
+    /// How a property read by name becomes the field's type.
+    pub cast: DynParam,
+    /// How a value of the field's type becomes `any` (to be written).
+    pub boxed: DynRet,
+}
+
+/// A method of an [`IfaceMeta`]; `get#x` / `set#x` read and write
+/// property `x`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct IfaceMethodMeta {
+    pub name: String,
+    /// How each argument (without `this`) becomes `any`.
+    pub params: Vec<DynRet>,
+    /// How the result becomes the return type (`None`: `void`).
+    pub ret: Option<DynParam>,
+}
+
 /// The memory layout and dispatch table of a class.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClassLayout {
@@ -1038,6 +1072,9 @@ pub struct Program {
     pub classes: Vec<ClassLayout>,
     pub n_ifaces: u32,
     pub itables: Vec<ITable>,
+    /// By interface (see [`IfaceMeta`]).
+    #[serde(default)]
+    pub ifaces: Vec<IfaceMeta>,
     /// The array types of the program (each array knows its type, see
     /// [`Inst::ArrayNew`]).
     #[serde(default)]

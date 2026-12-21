@@ -1248,6 +1248,62 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         }};
     }
 
+    // The value of `$call`, a call of a function of `native` that may run
+    // TypeScript code and leaves errors pending (with the environment such
+    // functions need); a pending error is thrown.
+    macro_rules! in_native {
+        ($call:expr) => {{
+            // SAFETY: `ctx` is the machine's context.
+            let fbase = unsafe { (*ctx).fstack_top };
+            let mut env = Env {
+                prog,
+                heap: &mut *heap,
+                ptr_globals,
+                strings,
+                hosts,
+                data: &mut *data,
+                pins,
+                limits: &mut *limits,
+                seg: Outer {
+                    regs: &regs[..],
+                    frames: &frames,
+                    cur: Some((cur, base, pc)),
+                    fbase,
+                    entered_at,
+                    parent: outer,
+                },
+                class_types,
+                first_class,
+                closure_types,
+                closure_range,
+                native,
+                gc_stress,
+                error: None,
+                thrown: 0,
+            };
+            let r = in_env(ctx, &mut env, globals, || {
+                // SAFETY: the environment is set for this call.
+                #[allow(unused_unsafe)]
+                unsafe {
+                    $call
+                }
+            });
+            // SAFETY: as above.
+            let c = unsafe { &mut *ctx };
+            let code_p = std::mem::take(&mut c.pending);
+            c.trace_len = 0;
+            let (thrown, error) = (env.thrown, env.error.take());
+            match code_p {
+                0 => r,
+                tsl_runtime::native::pending::THROWN => throw_value!(thrown),
+                tsl_runtime::native::pending::ERROR | tsl_runtime::native::pending::INTERRUPTED => {
+                    fail!(error.expect("a recorded error"))
+                }
+                code_p => fail!(tsl_runtime::native::pending_error(code_p)),
+            }
+        }};
+    }
+
     loop {
         debug_assert!(pc < code.len());
         // SAFETY: bytecode always terminates with Ret/RetVoid/Throw/Unreachable
@@ -1762,7 +1818,17 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 } => {
                     // SAFETY: interface registers hold live objects.
                     match unsafe { iface_read(prog, heap, first_class, r!(o), iface, member) } {
-                        Ok(v) => set!(d, v),
+                        Ok(Some(v)) => set!(d, v),
+                        Ok(None) => {
+                            let obj = r!(o);
+                            let v = in_native!(native::iface_get_dyn(
+                                ctx,
+                                obj,
+                                iface as u32,
+                                member as u32
+                            ));
+                            set!(d, v);
+                        }
                         Err(e) => fail!(e),
                     }
                 }
@@ -1776,8 +1842,16 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     let r = unsafe {
                         iface_write(prog, heap, first_class, r!(o), iface, member, r!(v))
                     };
-                    if let Err(e) = r {
-                        fail!(e);
+                    match r {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            let (obj, val) = (r!(o), r!(v));
+                            in_native!({
+                                native::iface_set_dyn(ctx, obj, iface as u32, member as u32, val);
+                                0
+                            });
+                        }
+                        Err(e) => fail!(e),
                     }
                 }
                 ExtOp::ICall {
@@ -1788,7 +1862,24 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 } => {
                     let receiver = r!(func.arg_pool[args as usize]);
                     let Some(t) = itable(prog, heap, receiver, first_class, iface) else {
-                        fail!(no_itable());
+                        let n = prog
+                            .ifaces
+                            .get(iface as usize)
+                            .and_then(|m| m.methods.get(method as usize))
+                            .map_or(1, |m| m.params.len() + 1);
+                        let argv: Vec<Raw> = (0..n)
+                            .map(|i| r!(func.arg_pool[args as usize + i]))
+                            .collect();
+                        let r = in_native!(native::call_iface_dyn(
+                            ctx,
+                            iface as u32,
+                            method as u32,
+                            &argv
+                        ));
+                        if d != NO_REG {
+                            set!(d, r);
+                        }
+                        continue;
                     };
                     let callee = t.methods[method as usize];
                     invoke!(d, callee, args)
@@ -2696,7 +2787,8 @@ fn is_closure_type(closures: (u32, u32), t: u32) -> bool {
 }
 
 /// Reads member `member` of interface `iface` from `obj` (the interpreter's
-/// and native code's interface field read).
+/// and native code's interface field read); `None` when the object's class
+/// has no itable for it (see `native::iface_get_dyn`).
 ///
 /// # Safety
 ///
@@ -2708,8 +2800,11 @@ unsafe fn iface_read(
     obj: Raw,
     iface: u16,
     member: u16,
-) -> Result<Raw, RuntimeError> {
-    let t = itable(prog, heap, obj, first_class, iface).ok_or_else(no_itable)?;
+) -> Result<Option<Raw>, RuntimeError> {
+    // (No itable: an object an `as` gave the type, read by name.)
+    let Some(t) = itable(prog, heap, obj, first_class, iface) else {
+        return Ok(None);
+    };
     let (off, size, check_init, is_ref) = t.fields[member as usize];
     // SAFETY: the itable gives a field of the object's class.
     let v = unsafe {
@@ -2726,10 +2821,12 @@ unsafe fn iface_read(
     if check_init && v == 0 {
         return Err(RuntimeError::uninit_field());
     }
-    Ok(v)
+    Ok(Some(v))
 }
 
-/// Writes `v` to member `member` of interface `iface` of `obj`.
+/// Writes `v` to member `member` of interface `iface` of `obj`; `false`
+/// when the object's class has no itable for it (see
+/// `native::iface_set_dyn`).
 ///
 /// # Safety
 ///
@@ -2743,8 +2840,10 @@ unsafe fn iface_write(
     iface: u16,
     member: u16,
     v: Raw,
-) -> Result<(), RuntimeError> {
-    let t = itable(prog, heap, obj, first_class, iface).ok_or_else(no_itable)?;
+) -> Result<bool, RuntimeError> {
+    let Some(t) = itable(prog, heap, obj, first_class, iface) else {
+        return Ok(false);
+    };
     let (off, size, _, is_ref) = t.fields[member as usize];
     // SAFETY: as above.
     unsafe {
@@ -2759,7 +2858,7 @@ unsafe fn iface_write(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Whether `v` passes `test`; closures have GC type ids in `closures`.

@@ -1048,6 +1048,9 @@ pub struct Program {
     /// `itable_index[class * n_ifaces + iface]`: index into `itables`, or
     /// `u32::MAX` when the class does not implement the interface.
     pub itable_index: Vec<u32>,
+    /// By interface: its members by name (see `tsl_mir::IfaceMeta`).
+    #[serde(default)]
+    pub ifaces: Vec<tsl_mir::IfaceMeta>,
     /// The names of the array types, each with a type id of its own (see
     /// `tsl_mir::Program::array_types`).
     #[serde(default)]

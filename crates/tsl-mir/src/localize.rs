@@ -488,6 +488,7 @@ mod tests {
             errors: None,
             classes: vec![],
             n_ifaces: 0,
+            ifaces: Vec::new(),
             itables: vec![],
             array_types: Vec::new(),
             globals: vec![],

@@ -1777,6 +1777,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             object,
             iface,
             member,
+            ..
         } => {
             let o = c.get(*object);
             let i = c.i32c(*iface as i64);
@@ -1790,6 +1791,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             iface,
             member,
             value,
+            ..
         } => {
             let o = c.get(*object);
             let i = c.i32c(*iface as i64);
@@ -2529,7 +2531,9 @@ fn plan_loop_buf_hoisting(
                     | Inst::CallIface { .. }
                     | Inst::CallClosure { .. }
                     | Inst::CallHost { .. }
-                    | Inst::DynCall { .. } => {
+                    | Inst::DynCall { .. }
+                    | Inst::IfaceGet { open: true, .. }
+                    | Inst::IfaceSet { open: true, .. } => {
                         safe = false;
                         break;
                     }

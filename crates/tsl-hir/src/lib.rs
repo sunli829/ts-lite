@@ -35,6 +35,14 @@ pub struct Iface {
     pub ty: Ty,
     pub fields: Vec<Field>,
     pub methods: Vec<String>,
+    /// By method: its parameter types (without `this`) and return type,
+    /// for values without an itable (members reached by name).
+    pub method_sigs: Vec<(Vec<Ty>, Ty)>,
+    /// Values whose class has no itable for it may be used through it
+    /// (an `as` gave an object the type without all of its members,
+    /// design doc 11.17): its members are then reached by name, and a
+    /// single implementing class does not make its calls direct.
+    pub open: bool,
 }
 
 /// How values of `class` implement `iface`: the class field index of

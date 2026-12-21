@@ -1,0 +1,6 @@
+console.log: ENOENT
+console.log: nope ENOENT
+console.log: undefined
+console.log: TypeError: cannot convert a number to `string`
+console.log: A:a t | B:b undefined
+console.log: B:bb late

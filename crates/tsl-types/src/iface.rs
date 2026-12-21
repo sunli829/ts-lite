@@ -2211,6 +2211,13 @@ impl Checker<'_> {
         let mut ifaces = Vec::new();
         let mut itables = Vec::new();
         let used = self.used_ifaces.clone();
+        // Open interfaces: those an `as` gave to objects without all of
+        // their members, and those such values convert to.
+        let opened = self.opened_ifaces.clone();
+        let open: Vec<bool> = used
+            .iter()
+            .map(|&u| opened.iter().any(|&t| t == u || self.can_coerce_to(t, u)))
+            .collect();
         for (k, ty) in used.iter().enumerate() {
             let members = self.members_of(*ty).unwrap_or_default();
             let insts = self
@@ -2220,6 +2227,13 @@ impl Checker<'_> {
                 .map(|i| i.generic_instances.clone())
                 .unwrap_or_default();
             ifaces.push(hir::Iface {
+                method_sigs: members
+                    .methods
+                    .iter()
+                    .map(|(_, ps, r)| (ps.clone(), *r))
+                    .chain(insts.iter().map(|(_, _, ps, r)| (ps.clone(), *r)))
+                    .collect(),
+                open: open[k],
                 ty: *ty,
                 fields: members
                     .fields

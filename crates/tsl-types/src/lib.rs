@@ -519,6 +519,9 @@ struct Checker<'a> {
     recursive_generic_unions: HashMap<(usize, Vec<Ty>), Ty>,
     /// Interface-like types accessed dynamically (`hir::IfaceId` order).
     used_ifaces: Vec<Ty>,
+    /// Interface types an `as` gave to objects without all of their
+    /// members (design doc 11.17; see `hir::Iface::open`).
+    opened_ifaces: Vec<Ty>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
     /// Static types described for the runtime library
@@ -883,6 +886,7 @@ impl<'a> Checker<'a> {
             match_missing_ok: false,
             recursive_generic_unions: HashMap::new(),
             used_ifaces: Vec::new(),
+            opened_ifaces: Vec::new(),
             shape_classes: HashMap::new(),
             types: Vec::new(),
             type_descs: HashMap::new(),

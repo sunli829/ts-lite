@@ -37,8 +37,11 @@ pub fn devirtualize_interfaces(prog: &mut Program) -> bool {
                             .and_then(|v| known_class.get(v).copied())
                             .and_then(|cls| itable_map.get(&(cls, *iface)).copied())
                             .or_else(|| {
+                                // (Not for an open interface: objects without
+                                // the itable reach it too.)
                                 let i = *iface as usize;
-                                (count[i] == 1).then(|| only[i].expect("itable"))
+                                let open = prog.ifaces.get(i).is_some_and(|m| m.open);
+                                (count[i] == 1 && !open).then(|| only[i].expect("itable"))
                             });
                         if let Some(ti) = target_itable {
                             let t = &prog.itables[ti];
@@ -71,6 +74,7 @@ pub fn devirtualize_interfaces(prog: &mut Program) -> bool {
                         object,
                         iface,
                         member,
+                        ..
                     } => {
                         if let Some(cls) = known_class.get(object).copied() {
                             if let Some(&ti) = itable_map.get(&(cls, *iface)) {
@@ -95,6 +99,7 @@ pub fn devirtualize_interfaces(prog: &mut Program) -> bool {
                         iface,
                         member,
                         value,
+                        ..
                     } => {
                         if let Some(cls) = known_class.get(object).copied() {
                             if let Some(&ti) = itable_map.get(&(cls, *iface)) {

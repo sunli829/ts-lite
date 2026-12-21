@@ -364,7 +364,8 @@ unsafe extern "C" fn iface_get(ctx: *mut VmCtx, obj: u64, iface: u32, member: u3
             iface as u16,
             member as u16,
         ) {
-            Ok(v) => v,
+            Ok(Some(v)) => v,
+            Ok(None) => iface_get_dyn(ctx, obj, iface, member),
             Err(err) => {
                 raise(ctx, err);
                 0
@@ -385,8 +386,10 @@ unsafe extern "C" fn iface_set(ctx: *mut VmCtx, obj: u64, iface: u32, member: u3
             member as u16,
             v,
         );
-        if let Err(err) = r {
-            raise(ctx, err);
+        match r {
+            Ok(true) => {}
+            Ok(false) => iface_set_dyn(ctx, obj, iface, member, v),
+            Err(err) => raise(ctx, err),
         }
     }
 }
@@ -650,8 +653,7 @@ unsafe extern "C" fn call_iface(
         let e = env(ctx);
         let args = std::slice::from_raw_parts(args, n as usize);
         let Some(t) = itable(e.prog, e.heap, args[0], e.first_class, iface as u16) else {
-            raise(ctx, no_itable());
-            return 0;
+            return call_iface_dyn(ctx, iface, method, args);
         };
         let callee = t.methods[method as usize];
         call_func(ctx, callee, args)
@@ -1095,6 +1097,20 @@ unsafe fn dyn_prop(ctx: *mut VmCtx, obj: u64, key: u64) -> u64 {
             };
         }
         let name = tsl_runtime::str_ref(key).into_owned();
+        dyn_prop_named(ctx, obj, &name)
+    }
+}
+
+/// Property `name` of `obj` as JavaScript reads it (see [`dyn_prop`]).
+///
+/// # Safety
+///
+/// As for [`dyn_call`].
+unsafe fn dyn_prop_named(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        let name = name.to_string();
         let kind = e.heap.kind_of(obj);
         if let ValueKind::Object(t) = kind {
             if !e.heap.is_dyn(obj)
@@ -1153,7 +1169,6 @@ unsafe fn dyn_prop(ctx: *mut VmCtx, obj: u64, key: u64) -> u64 {
 unsafe fn dyn_assign(ctx: *mut VmCtx, obj: u64, key: u64, value: u64) -> u64 {
     unsafe {
         let e = env(ctx);
-        let prog: &Program = e.prog;
         if e.heap.kind_of(key) != ValueKind::Str {
             raise(
                 ctx,
@@ -1165,7 +1180,20 @@ unsafe fn dyn_assign(ctx: *mut VmCtx, obj: u64, key: u64, value: u64) -> u64 {
             return 0;
         }
         let name = tsl_runtime::str_ref(key).into_owned();
-        match crate::dynamic::dyn_set(e.heap, prog, e.first_class, obj, &name, value) {
+        dyn_assign_named(ctx, obj, &name, value)
+    }
+}
+
+/// `obj[name] = value` (see [`dyn_assign`]); gives `value`.
+///
+/// # Safety
+///
+/// As for [`dyn_call`].
+unsafe fn dyn_assign_named(ctx: *mut VmCtx, obj: u64, name: &str, value: u64) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        match crate::dynamic::dyn_set(e.heap, prog, e.first_class, obj, name, value) {
             Ok(crate::dynamic::SetOutcome::Done) => value,
             Ok(crate::dynamic::SetOutcome::Setter(f)) => {
                 dyn_call(ctx, None, &[f, value]);
@@ -1180,6 +1208,152 @@ unsafe fn dyn_assign(ctx: *mut VmCtx, obj: u64, key: u64, value: u64) -> u64 {
                 0
             }
         }
+    }
+}
+
+/// `v` (an `any` value) converted as `p` says. Errors are left pending.
+///
+/// # Safety
+///
+/// As for [`dyn_call`].
+unsafe fn from_any(ctx: *mut VmCtx, v: u64, p: &tsl_mir::DynParam, what: &str) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        match p {
+            tsl_mir::DynParam::Any => v,
+            tsl_mir::DynParam::Cast(i) => {
+                match crate::dynamic::checked_cast(
+                    e.heap,
+                    prog,
+                    e.first_class,
+                    v,
+                    &prog.casts[*i as usize],
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        raise(ctx, err);
+                        0
+                    }
+                }
+            }
+            tsl_mir::DynParam::Unsupported => {
+                raise(
+                    ctx,
+                    RuntimeError::new(
+                        ErrorKind::TypeError,
+                        format!("`{what}` cannot be read by name (its type)"),
+                    ),
+                );
+                0
+            }
+        }
+    }
+}
+
+/// `v` (a value of the representation `r` describes) as `any`.
+fn to_any(heap: &mut tsl_runtime::Heap, r: tsl_mir::DynRet, v: u64) -> u64 {
+    match r {
+        tsl_mir::DynRet::Void => 0,
+        tsl_mir::DynRet::Prim(k) => heap.alloc_prim(k.tag(), v),
+        tsl_mir::DynRet::Ref => v,
+    }
+}
+
+/// Reads field `member` of interface `iface` from `obj`, whose class has
+/// no itable for it (design doc 11.17): the property of that name (a
+/// field, an accessor or a property of the object's dynamic area), checked
+/// to be of the field's type. Errors are left pending.
+///
+/// # Safety
+///
+/// As for [`dyn_call`]; `obj` is a live object.
+pub(crate) unsafe fn iface_get_dyn(ctx: *mut VmCtx, obj: u64, iface: u32, member: u32) -> u64 {
+    unsafe {
+        let prog: &Program = env(ctx).prog;
+        let Some(f) = prog
+            .ifaces
+            .get(iface as usize)
+            .and_then(|m| m.fields.get(member as usize))
+        else {
+            raise(ctx, no_itable());
+            return 0;
+        };
+        let v = dyn_prop_named(ctx, obj, &f.name);
+        if (*ctx).pending != 0 {
+            return 0;
+        }
+        from_any(ctx, v, &f.cast, &f.name)
+    }
+}
+
+/// Writes `v` (a value of the field's type) to field `member` of
+/// interface `iface` of `obj`, whose class has no itable for it: to the
+/// property of that name. Errors are left pending.
+///
+/// # Safety
+///
+/// As for [`iface_get_dyn`].
+pub(crate) unsafe fn iface_set_dyn(ctx: *mut VmCtx, obj: u64, iface: u32, member: u32, v: u64) {
+    unsafe {
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        let Some(f) = prog
+            .ifaces
+            .get(iface as usize)
+            .and_then(|m| m.fields.get(member as usize))
+        else {
+            raise(ctx, no_itable());
+            return;
+        };
+        let v = to_any(e.heap, f.boxed, v);
+        dyn_assign_named(ctx, obj, &f.name, v);
+    }
+}
+
+/// Calls method `method` of interface `iface` on `args[0]`, whose class
+/// has no itable for it: the method or function-valued property of that
+/// name (`get#x` / `set#x` read and write property `x`), the arguments as
+/// `any` and the result checked to be of the return type. Errors are left
+/// pending.
+///
+/// # Safety
+///
+/// As for [`iface_get_dyn`]; `args` are values of the parameter types.
+pub(crate) unsafe fn call_iface_dyn(ctx: *mut VmCtx, iface: u32, method: u32, args: &[u64]) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        let Some(m) = prog
+            .ifaces
+            .get(iface as usize)
+            .and_then(|i| i.methods.get(method as usize))
+        else {
+            raise(ctx, no_itable());
+            return 0;
+        };
+        let convert = |ctx: *mut VmCtx, r: u64, what: &str| match &m.ret {
+            _ if (*ctx).pending != 0 => 0,
+            Some(p) => from_any(ctx, r, p, what),
+            None => 0,
+        };
+        if let Some(prop) = m.name.strip_prefix("get#") {
+            let v = dyn_prop_named(ctx, args[0], prop);
+            return convert(ctx, v, prop);
+        }
+        let mut all = Vec::with_capacity(args.len());
+        all.push(args[0]);
+        for (a, &p) in args[1..].iter().zip(&m.params) {
+            all.push(to_any(e.heap, p, *a));
+        }
+        if let Some(prop) = m.name.strip_prefix("set#") {
+            if let Some(&v) = all.get(1) {
+                dyn_assign_named(ctx, args[0], prop, v);
+            }
+            return 0;
+        }
+        let r = dyn_call(ctx, Some(&m.name), &all);
+        convert(ctx, r, &m.name)
     }
 }
 
