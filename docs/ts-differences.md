@@ -21,7 +21,7 @@
 | `Proxy`、`Reflect`、`Object.defineProperty` | TSL1007 | getter/setter 或显式包装类 |
 | 隐式 `any`（参数、属性未标注类型） | TSL1008 | 写出类型 |
 | 运行时修改原型（`X.prototype.y = ...`、`Object.setPrototypeOf`、`__proto__`；包括给 `String` / `Array` 等内建类型加方法——只有前导库能这样定义内建方法） | TSL1010 | 继承、组合，或函数类型的字段；扩展内建类型写成以该值为参数的普通函数 |
-| 交叉类型中的类、联合与带构造签名的接口（`C & Named`、`(A \| B) & C`） | TSL1012 | 对象类型与接口的交叉已支持（合并成员，只有属性时为对象类型，有方法时为接口）；原始类型与对象类型的交叉（品牌类型 `string & { __brand: "Id" }`）即该原始类型（读品牌属性不支持）；不同原始类型的交叉为 `never` |
+| 交叉类型中带方法的类型与类、联合与带构造签名的接口（`C & Greets`、`(A \| B) & C`） | TSL1012 | 类与只含属性的对象类型 / 接口的交叉（`Error & { code?: string }`）已支持：即该类加上类未声明的属性，这些属性在运行时按名字读取并按类型检查（`TSL-P2003`，design.md 11.17），值可当作该类使用，类的值在额外属性都可选时可直接赋给它；对象类型与接口的交叉已支持（合并成员，只有属性时为对象类型，有方法时为接口）；原始类型与对象类型的交叉（品牌类型 `string & { __brand: "Id" }`）即该原始类型（读品牌属性不支持）；不同原始类型的交叉为 `never` |
 | `Object.assign` | （TSL2003，不存在） | 合并：展开 `{ ...a, ...b }`（新对象，类型为合并后的对象类型）；复制到已有对象：逐字段赋值或 `for (const k in src) target[k] = src[k]`（按字段展开，零开销）。对象不会长出新字段，`T & U` 的结果类型无法如实表达 |
 | `with` | （语法错误） | — |
 
@@ -228,7 +228,7 @@
 | 标签模板 ``tag`...` `` | 字符串数组按调用点缓存且冻结，带 `raw` | 每次调用新建 `TemplateStringsArray`（带 `raw: string[]`，可隐式赋给 `string[]` / `readonly string[]`，支持类型参数 ``tag<T>`...` ``）；``String.raw`...` `` 直接作为标签也支持 |
 | 读字典 `d[k]`（`Record<K, T>`） | 类型为 `T`（缺失时运行时为 `undefined`） | 类型为 `T \| undefined`（相当于开启 `noUncheckedIndexedAccess`）；需要 `?? 默认值` 或先检查 |
 | 字典的键类型 | `string`、`number`、`symbol` | `string`、`number`（含 `i32` 等整数与 `string \| number`，运行时统一转为字符串键） |
-| `in` 运算符 | 任何对象 | 字典按键查找；字段静态已知的对象（类实例、对象类型、接口）按字段名比较（字面量键在编译期得出结果）；对象的联合只支持字面量键 |
+| `in` 运算符 | 任何对象 | 字典按键查找；字段静态已知的对象（类实例、对象类型、接口）按字段名比较（字面量键在编译期得出结果）；类未声明的属性（`"code" in error`）在运行时按名字查找（子类的字段、访问器与对象的动态区，`TSL-P2003`），为真的分支把值收窄为 `C & { code: unknown }`（同 TS）；对象的联合只支持字面量键 |
 | `any` 类型 | 关闭类型检查 | 支持（design.md 11.17，E2 起）：读写属性、索引、调用方法与函数、运算符（`+` 按运行时种类拼接或相加，比较按 JS 规则，其余按数值）、`+=` / `++`、`for...of`（字符串与数组）、`??` / 条件表达式与其他类型混合（结果为 `any`）都在运行时进行，每处给出 `TSL-P2001`…`TSL-P2006` 警告（`// @tsl-allow` 可放行）。不同：`any` 赋给具体类型时在运行时检查，不符抛 `TypeError`（TS 不检查）；经 `any` 写类的字段时按字段的类型检查，不符抛 `TypeError`（如把字符串写入 `number` 字段）；不存在的属性写入对象的动态区。尚不支持：`any` 上的展开实参、`for...in` / `Object.keys` 等反射操作（E5）、`for...of` 遍历 `Map` / `Set` / 迭代器 |
 | `unknown` 的值 | 可以 `as` 成任何类型，或收窄后使用 | 只能经 `typeof`、`instanceof`、`=== null` / `=== undefined` 等收窄后使用（`===` / `!==` 可直接与其他值比较）；不收窄而读取属性、长度，调用方法与函数，比较或打印，用公开模块 `reflect`（`getField`、`lengthOf`、`fieldNames`、`hasField`、`callMethod0`…`callMethod4`、`call0`…`call6`、`deepEqual`、`inspect`），方法名可以是任意字符串，在运行时查找 |
 | `path.format(parsed)` 传入 `ParsedPath` | 允许 | 参数类型只是 `FormatInputPathObject`：接口联合上类型不同的公共字段不能读，`ParsedPath` 的字段类型又与之不同；写 `path.format({ ...parsed })` |

@@ -1,17 +1,17 @@
 error[TSL2010]: property `age` is missing in an object of type `{ age: number; name: string }`
-  --> intersection.ts:12:25
+  --> intersection.ts:13:25
    |
-12 | const missing: Person = { name: "a" };
+13 | const missing: Person = { name: "a" };
    |                         ^^^^^^^^^^^^^
 
 error[TSL1012]: an intersection with `C` is not supported yet
-  --> intersection.ts:16:18
+  --> intersection.ts:21:20
    |
-16 | type WithClass = C & Named;
-   |                  ^^^^^^^^^
+21 | type WithMethods = C & Greets;
+   |                    ^^^^^^^^^^
 
 error[TSL2001]: expected `never`, found `string`
-  --> intersection.ts:18:29
+  --> intersection.ts:23:29
    |
-18 | const nothing: Impossible = "s";
+23 | const nothing: Impossible = "s";
    |                             ^^^

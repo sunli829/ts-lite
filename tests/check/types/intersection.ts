@@ -1,6 +1,7 @@
-// Intersection types: object types and interfaces merge; a class or a
-// union in an intersection is not supported yet; distinct primitives have
-// no common value.
+// Intersection types: object types and interfaces merge; a class with
+// object types of properties is the class with extra properties (read by
+// name, design doc 11.17); a class with methods or a union is not
+// supported yet; distinct primitives have no common value.
 interface Named {
   name: string;
 }
@@ -14,5 +15,9 @@ class C {
   x = 1;
 }
 type WithClass = C & Named;
+interface Greets {
+  greet(): string;
+}
+type WithMethods = C & Greets;
 type Impossible = string & number;
 const nothing: Impossible = "s";

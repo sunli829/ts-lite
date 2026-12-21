@@ -595,6 +595,21 @@ impl Checker<'_> {
                 e.ty = target;
                 return e;
             }
+            // Parameters of supertypes with the same representation (as in
+            // TypeScript, parameters are contravariant): `(e: Error & {
+            // code?: string }) => void` as `(e: Error) => void`.
+            if hp != wp
+                && hp.len() == wp.len()
+                && e.ty.has_rest() == target.has_rest()
+                && wp
+                    .iter()
+                    .zip(&hp)
+                    .all(|(&w, &h)| self.same_repr_subtype(w, h))
+                && (hr == wr || wr == Ty::Void || self.same_repr_subtype(hr, wr))
+            {
+                e.ty = target;
+                return e;
+            }
         }
         // (Also as such a member of a union: `(() => void) | undefined`.)
         if let (Some((hp, hr)), true) = (e.ty.signature(), target.is_union()) {
@@ -3450,6 +3465,28 @@ impl Checker<'_> {
                         span,
                     );
                 }
+                // A property a class does not declare: a subclass or the
+                // object's dynamic area may have it (design doc 11.17).
+                if self.class_index(dict.ty).is_some()
+                    && self.type_has_prop(dict.ty, k) != crate::narrow::PropPresence::Always
+                {
+                    self.perf(
+                        codes::PERF_DYN_PROP,
+                        format!(
+                            "`{}` does not declare `{k}`; looked up by name at run time",
+                            dict.ty.without_ext()
+                        ),
+                        span,
+                        "declare the property in the class",
+                    );
+                    let any_obj = self.coerce(dict, Ty::Unknown);
+                    return self.intrinsic(
+                        tsl_hir::Intrinsic::AnyHas,
+                        vec![any_obj, key],
+                        Ty::Bool,
+                        span,
+                    );
+                }
                 if self.class_index(dict.ty).is_some() || self.members_of(dict.ty).is_some() {
                     let found =
                         self.type_has_prop(dict.ty, k) == crate::narrow::PropPresence::Always;
@@ -6131,9 +6168,24 @@ impl Checker<'_> {
             }
         }
         match (self.class_index(from), self.class_index(to)) {
-            (Some(a), Some(b)) => a != b && self.is_subclass(a, b),
+            (Some(a), Some(b)) => {
+                (a != b || from != to) && self.is_subclass(a, b) && Self::ext_within(from, to)
+            }
             _ => false,
         }
+    }
+
+    /// Whether the extra properties of `to` (a `C & { ... }` type) are
+    /// those of `from` or optional (`undefined` when absent), so that a
+    /// value of `from` is one of `to`.
+    pub(crate) fn ext_within(from: Ty, to: Ty) -> bool {
+        let Some((_, want)) = to.ext_parts() else {
+            return true;
+        };
+        let have = from.ext_parts().map(|p| p.1).unwrap_or_default();
+        want.iter().all(|(n, t)| {
+            have.iter().any(|(m, u)| m == n && u == t) || t.members().contains(&Ty::Undefined)
+        })
     }
 
     /// Whether every value of `from` is a value of `to` with the same
@@ -6334,6 +6386,12 @@ impl Checker<'_> {
             self.check_access(ctx, m.access, m.owner, &property.name, property.span);
             return self.bound_method(obj, class, &m, span);
         }
+        // A property of `C & { p?: T }` the class does not declare.
+        if let Some((_, extra)) = obj.ty.ext_parts() {
+            if let Some(&(_, t)) = extra.iter().find(|f| f.0 == property.name) {
+                return self.ext_read(obj, &property.name, t, span);
+            }
+        }
         if self.classes[class]
             .generic_methods
             .iter()
@@ -6352,6 +6410,28 @@ impl Checker<'_> {
             );
         }
         error_expr(span)
+    }
+
+    /// Property `name` of type `ty` that the class of `obj` does not declare
+    /// (`(e as Error & { code?: string }).code`, `"code" in e`): read by
+    /// name from the object and checked to be a `ty` (P2003, design doc
+    /// 11.17).
+    pub(crate) fn ext_read(&mut self, obj: hir::Expr, name: &str, ty: Ty, span: Span) -> hir::Expr {
+        self.perf(
+            codes::PERF_DYN_PROP,
+            format!(
+                "property `{name}` is not declared by `{}`; read by name at run time",
+                obj.ty.without_ext()
+            ),
+            span,
+            "declare the property in the class",
+        );
+        let key = Self::str_const(name, span);
+        let read = self.any_prim(hir::InstPrim::ReflectProp, vec![obj, key], span);
+        if ty.is_dynamic() {
+            return self.coerce(read, ty);
+        }
+        self.narrow_expr(read, ty)
     }
 
     /// `Class.member` for static fields; `None` if `object` is not a class.

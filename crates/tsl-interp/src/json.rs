@@ -1165,13 +1165,21 @@ pub(crate) unsafe fn program_intrinsic(
                     {
                         let cls = &prog.classes[(t - first_class) as usize];
                         let fn_field = format!("{key}#fn");
+                        let getter = format!("get#{key}");
                         cls.fields.iter().any(|(name, ..)| {
                             (!tsl_bytecode::is_hidden_field(name) && name.as_str() == key.as_ref())
                                 || name == &fn_field
                         }) || cls
                             .methods
                             .iter()
-                            .any(|(name, _)| name.as_str() == key.as_ref())
+                            .any(|(name, _)| name.as_str() == key.as_ref() || *name == getter)
+                            || heap.ext_area(raw).is_some_and(|d| {
+                                // (A property of its dynamic area, design doc
+                                // 11.17.)
+                                heap.shapes()
+                                    .prop(tsl_runtime::dyn_shape(d), &key)
+                                    .is_some()
+                            })
                     } else {
                         false
                     }

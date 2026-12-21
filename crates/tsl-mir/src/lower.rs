@@ -368,7 +368,9 @@ fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
 
 /// The checked conversion from `any` to `t`, if supported.
 fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
-    let t = t.widened();
+    // (`C & { p?: T }` is a `C`: its extra properties are checked when
+    // read.)
+    let t = t.widened().without_ext();
     Some(match t {
         Ty::Str => CastTarget::Str,
         Ty::Null => CastTarget::Null,
@@ -557,7 +559,7 @@ impl<'a> FnBuilder<'a> {
     /// static type `recv`, if no subclass overrides it (the call is then
     /// direct, and the method may be inlined).
     fn devirtualize(&self, recv: Ty, slot: u32) -> Option<FuncId> {
-        let recv = recv.non_null();
+        let recv = recv.non_null().without_ext();
         let c = self._prog.classes.iter().position(|k| k.ty == recv)? as u32;
         let f = *self.classes[c as usize].vtable.get(slot as usize)?;
         let descends = |mut d: u32| loop {

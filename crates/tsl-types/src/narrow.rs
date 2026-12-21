@@ -552,6 +552,16 @@ impl Checker<'_> {
                 let Some((key, ty)) = self.path_of(ctx, rhs) else {
                     return (Vec::new(), Vec::new());
                 };
+                // A class instance with a property its class does not
+                // declare: `C & { prop: unknown }`, as in TypeScript.
+                if !ty.is_union()
+                    && self.class_index(ty).is_some()
+                    && self.type_has_prop(ty, prop) == PropPresence::Never
+                {
+                    let (base, mut extra) = ty.ext_parts().unwrap_or((ty, Vec::new()));
+                    extra.push((prop.clone(), Ty::Unknown));
+                    return (vec![(key, Ty::ext(base, extra))], Vec::new());
+                }
                 if !ty.is_union() {
                     return (Vec::new(), Vec::new());
                 }
@@ -683,6 +693,15 @@ impl Checker<'_> {
     pub(crate) fn type_has_prop(&mut self, ty: Ty, prop: &str) -> PropPresence {
         if ty.is_dynamic() || ty.dict_value().is_some() {
             return PropPresence::Maybe;
+        }
+        if let Some((_, extra)) = ty.ext_parts() {
+            if let Some((_, t)) = extra.iter().find(|f| f.0 == prop) {
+                return if t.members().contains(&Ty::Undefined) {
+                    PropPresence::Maybe
+                } else {
+                    PropPresence::Always
+                };
+            }
         }
         if let Some(c) = self.class_index(ty) {
             if self.classes[c].field(prop).is_some()

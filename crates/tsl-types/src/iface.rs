@@ -202,6 +202,13 @@ impl Checker<'_> {
                 return *prim;
             }
         }
+        // A class with object types (`Error & { code?: string }`): the class
+        // with the properties it does not declare (design doc 11.17).
+        if let [class] = other.as_slice() {
+            if let Some(e) = self.class_ext(*class, &structural) {
+                return e;
+            }
+        }
         if !other.is_empty() {
             // Distinct primitives have no common value; classes and unions
             // are not merged.
@@ -296,6 +303,48 @@ impl Checker<'_> {
             generic_instances: Vec::new(),
         });
         ty
+    }
+
+    /// `class & objs` (see [`tsl_hir::TyKind::Ext`]): the properties of
+    /// object types `objs` that the class does not declare; `None` when an
+    /// object type has methods or other members, or the class declares a
+    /// property with another type.
+    fn class_ext(&mut self, class: Ty, objs: &[Ty]) -> Option<Ty> {
+        let (base, mut extra) = match class.ext_parts() {
+            Some((b, f)) => (b, f),
+            None => (class, Vec::new()),
+        };
+        let c = self.class_index(base)?;
+        for &o in objs {
+            let m = self.members_of(o)?;
+            if !m.methods.is_empty() || !m.generic.is_empty() || m.ctor.is_some() {
+                return None;
+            }
+            for (name, ty, _) in m.fields {
+                if let Some((_, f)) = self.classes[c].field(&name) {
+                    if f.ty == ty || self.same_repr_subtype(f.ty, ty) {
+                        continue;
+                    }
+                    return None;
+                }
+                if self.classes[c].method(&name).is_some()
+                    || self.classes[c]
+                        .method(&crate::accessor::getter(&name))
+                        .is_some()
+                {
+                    return None;
+                }
+                match extra.iter().find(|f| f.0 == name) {
+                    Some(f) if f.1 == ty => {}
+                    Some(_) => return None,
+                    None => extra.push((name, ty)),
+                }
+            }
+        }
+        if extra.is_empty() {
+            return Some(base);
+        }
+        Some(Ty::ext(base, extra))
     }
 
     pub(crate) fn resolve_alias(&mut self, name: &ast::Ident, item: usize) -> Ty {

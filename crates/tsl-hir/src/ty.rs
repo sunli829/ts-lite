@@ -73,6 +73,11 @@ pub enum TyKind {
     /// are resolved at run time, and it converts to other types with a
     /// check (design doc 11.17). Represented as `unknown`.
     Any,
+    /// `C & { p?: T, ... }`: an instance of class `C` (the first, which
+    /// it is used as) with properties the class does not declare, read
+    /// and written by name in the object (its dynamic area, design doc
+    /// 11.17) and checked against their types. Properties sorted by name.
+    Ext(Ty, Vec<(String, Ty)>),
     /// `object`: any non-primitive value (not `null` / `undefined`); the
     /// representation of `unknown`, and like it must be narrowed before
     /// use.
@@ -301,6 +306,28 @@ impl Ty {
     pub fn object(mut fields: Vec<(String, Ty)>) -> Ty {
         fields.sort_by(|a, b| a.0.cmp(&b.0));
         Ty::intern(TyKind::Object(fields))
+    }
+
+    /// `base & { fields }` for class type `base` (see [`TyKind::Ext`]).
+    pub fn ext(base: Ty, mut fields: Vec<(String, Ty)>) -> Ty {
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        Ty::intern(TyKind::Ext(base, fields))
+    }
+
+    /// The class type and extra properties of a [`TyKind::Ext`] type.
+    pub fn ext_parts(self) -> Option<(Ty, Vec<(String, Ty)>)> {
+        match self.kind() {
+            TyKind::Ext(base, fields) => Some((base, fields)),
+            _ => None,
+        }
+    }
+
+    /// The class type of a [`TyKind::Ext`] type, or the type itself.
+    pub fn without_ext(self) -> Ty {
+        match self.kind() {
+            TyKind::Ext(base, _) => base,
+            _ => self,
+        }
     }
 
     /// The handle as a number, for passing a type through code that does
@@ -549,6 +576,7 @@ impl Ty {
     pub fn class(self) -> Option<ClassUid> {
         match self.kind() {
             TyKind::Class(c) => Some(c),
+            TyKind::Ext(base, _) => base.class(),
             _ => None,
         }
     }
@@ -593,6 +621,7 @@ impl Ty {
                     | TyKind::MatchIndices(_)
                     | TyKind::Dict(_)
                     | TyKind::Class(_)
+                    | TyKind::Ext(..)
                     | TyKind::Interface(_)
                     | TyKind::Object(_)
                     | TyKind::Func(..)
@@ -680,6 +709,7 @@ impl fmt::Display for Ty {
                     interner().read().expect("type interner").class_names[c.0 as usize].clone();
                 f.write_str(&name)
             }
+            TyKind::Ext(base, fields) => write!(f, "{base} & {}", Ty::object(fields)),
             TyKind::Func(params, ret, rest) => {
                 f.write_str("(")?;
                 for (i, p) in params.iter().enumerate() {
@@ -780,6 +810,7 @@ enum SerTy {
     Class(String),
     Interface(String),
     Object(Vec<(String, Ty)>),
+    Ext(Ty, Vec<(String, Ty)>),
     Func(Vec<Ty>, Ty, bool),
     Null,
     Undefined,
@@ -819,6 +850,7 @@ impl serde::Serialize for Ty {
                 SerTy::Interface(name)
             }
             TyKind::Object(fields) => SerTy::Object(fields),
+            TyKind::Ext(base, fields) => SerTy::Ext(base, fields),
             TyKind::Func(params, ret, rest) => SerTy::Func(params, ret, rest),
             TyKind::Null => SerTy::Null,
             TyKind::Undefined => SerTy::Undefined,
@@ -853,6 +885,7 @@ impl<'de> serde::Deserialize<'de> for Ty {
             SerTy::Class(name) => Ty::new_class(&name),
             SerTy::Interface(name) => Ty::new_interface(&name),
             SerTy::Object(fields) => Ty::object(fields),
+            SerTy::Ext(base, fields) => Ty::ext(base, fields),
             SerTy::Func(params, ret, rest) => Ty::func_rest(params, ret, rest),
             SerTy::Null => Ty::Null,
             SerTy::Undefined => Ty::Undefined,
