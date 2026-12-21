@@ -613,6 +613,10 @@ struct Checker<'a> {
     /// Functions filling in omitted arguments, by (function, number of
     /// arguments given).
     default_fillers: HashMap<(FuncId, usize, FuncId), FuncId>,
+    /// Fillers whose last given argument may be `undefined`, which gives
+    /// that parameter its default value (`f(o?.x)` for `x = 1`), by key
+    /// as for `default_fillers`.
+    maybe_fillers: HashMap<(FuncId, usize, FuncId), FuncId>,
     /// Counter for the names of temporaries (see `destructure`).
     temps: u32,
     /// Names of all accessor properties (`get x()` / `set x(v)`).
@@ -926,6 +930,7 @@ impl<'a> Checker<'a> {
             typeof_pending: HashSet::new(),
             fn_instances: HashMap::new(),
             default_fillers: HashMap::new(),
+            maybe_fillers: HashMap::new(),
             temps: 0,
             accessor_names: HashSet::new(),
             field_accessor_thunks: HashMap::new(),
@@ -5219,7 +5224,10 @@ impl<'a> Checker<'a> {
     /// With an inferred return type: a `return` of type `t` where `prev`
     /// was inferred so far.
     fn widen_ret(&mut self, ctx: &mut FnCtx, prev: Ty, t: Ty) {
-        let new = typeops::common_type(prev, t);
+        // (Object types with different properties: one, see
+        // `normalized_objects`.)
+        let new =
+            typeops::normalized_objects(prev, t).unwrap_or_else(|| typeops::common_type(prev, t));
         if new != prev {
             ctx.ret = RetMode::Infer(Some(new));
             ctx.ret_widened = true;
@@ -5354,7 +5362,20 @@ impl<'a> Checker<'a> {
                         e
                     }
                     Some(t) => {
-                        let e = self.check_expr_for(ctx, v, t);
+                        // (An object type returned before says nothing of
+                        // the other properties of an object literal
+                        // returned now.)
+                        let extra = match (&v.kind, t.kind()) {
+                            (ast::ExprKind::Object(props), hir::TyKind::Object(fields)) => props
+                                .iter()
+                                .any(|(k, _)| !fields.iter().any(|f| f.0 == k.name)),
+                            _ => false,
+                        };
+                        let e = if extra {
+                            self.check_expr(ctx, v, None)
+                        } else {
+                            self.check_expr_for(ctx, v, t)
+                        };
                         let mark = self.diags.len();
                         let y = self.coerce(e.clone(), t);
                         if self.diags.len() == mark || e.ty == Ty::Void {

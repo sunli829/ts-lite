@@ -645,6 +645,49 @@ impl Checker<'_> {
                 };
                 (t, f)
             }
+            E::Chain(x) => {
+                // `if (o?.p)`: the objects of the `?.` links are not `null`
+                // / `undefined` (innermost first), and the chain is then
+                // tested as a plain one (`o.p`), as in TypeScript.
+                let mut plain = (**x).clone();
+                let mut objects = Vec::new();
+                let mut link = &mut plain;
+                while let Some((object, flag)) = chain_link_mut(link) {
+                    if let Some(f) = flag {
+                        if *f {
+                            *f = false;
+                            objects.push(object.clone());
+                        }
+                    }
+                    link = object;
+                }
+                // (Objects were cloned before the inner flags were
+                // cleared: clear them in the clones too.)
+                for o in &mut objects {
+                    let mut l = o;
+                    while let Some((object, flag)) = chain_link_mut(l) {
+                        if let Some(f) = flag {
+                            *f = false;
+                        }
+                        l = object;
+                    }
+                }
+                let saved = ctx.narrow.clone();
+                let mut facts = Vec::new();
+                for o in objects.iter().rev() {
+                    if let Some((key, ty)) = self.path_of(ctx, o) {
+                        if ty.is_nullable() {
+                            let f = vec![(key, ty.non_null())];
+                            self.apply_facts(ctx, &f);
+                            facts.extend(f);
+                        }
+                    }
+                }
+                let (t, _) = self.cond_facts(ctx, &plain);
+                ctx.narrow = saved;
+                facts.extend(t);
+                (facts, Vec::new())
+            }
             E::Ident(_) | E::Member { .. } => {
                 // `if (x.done)` / `if (!x.done)` on a boolean-discriminated
                 // union.

@@ -761,14 +761,30 @@ impl Checker<'_> {
                         .filter(|m| !m.is_nullish())
                         .collect();
                     // (Or of an object type among the members.)
+                    // A nullable value whose `null` / `undefined` the target
+                    // has: its other part so (references either way).
                     let mut e = e;
-                    if !e.ty.is_nullable() && (target.is_nullable() || rest.len() > 1) {
+                    let nullish = e.ty.nullish_part();
+                    let nullish_ok = !e.ty.is_nullable()
+                        || nullish
+                            .members()
+                            .iter()
+                            .all(|m| target.members().contains(m));
+                    if nullish_ok && (target.is_nullable() || rest.len() > 1) {
+                        let full = e.ty;
+                        e.ty = full.non_null();
                         for s in rest.into_iter().filter(|s| s.is_structural()) {
                             match self.implicit_open(e, s) {
-                                Ok(e) => return self.coerce(e, target),
+                                Ok(mut e) => {
+                                    if full.is_nullable() {
+                                        e.ty = Ty::union([s, nullish]);
+                                    }
+                                    return self.coerce(e, target);
+                                }
                                 Err(back) => e = back,
                             }
                         }
+                        e.ty = full;
                     }
                     self.diags.push(
                         Diagnostic::error(
@@ -1891,6 +1907,7 @@ impl Checker<'_> {
         let saved = ctx.narrow.clone();
         self.apply_facts(ctx, &t);
         self.keep_literals = keep;
+        let (then_ast, else_ast) = (then, else_);
         let then = self.check_expr(ctx, then, expected);
         ctx.narrow = saved.clone();
         self.apply_facts(ctx, &f);
@@ -1901,8 +1918,33 @@ impl Checker<'_> {
         };
         self.keep_literals = keep;
         let else_ = self.check_expr(ctx, else_, hint);
-        ctx.narrow = saved;
         let (at, bt) = (then.ty, else_.ty);
+        // Object literals with different properties (`c ? { x: 1 } : {}`):
+        // one object type with the properties of both, those missing in one
+        // `T | undefined`, as TypeScript's normalization of object literal
+        // unions reads them; both built with that layout.
+        if let (None, Some(n)) = (
+            expected,
+            self.normalized_literals(then_ast, else_ast, at, bt),
+        ) {
+            ctx.narrow = saved.clone();
+            self.apply_facts(ctx, &t);
+            let a = self.check_expr_coerce(ctx, then_ast, n);
+            ctx.narrow = saved.clone();
+            self.apply_facts(ctx, &f);
+            let b = self.check_expr_coerce(ctx, else_ast, n);
+            ctx.narrow = saved;
+            return mk(
+                ExprKind::Cond {
+                    cond: Box::new(cond),
+                    then: Box::new(a),
+                    else_: Box::new(b),
+                },
+                n,
+                span,
+            );
+        }
+        ctx.narrow = saved;
         let unified = match self.unify(then.clone(), else_.clone()) {
             Ok(v) => Ok(v),
             Err(e) if at.is_value() && bt.is_value() => {
@@ -1949,6 +1991,33 @@ impl Checker<'_> {
                 error_expr(span)
             }
         }
+    }
+
+    /// The normalized type of conditional branches `a` / `b` (see
+    /// `check_cond_expr`): both object literals of simple values (checked
+    /// again with it), of object types `at` / `bt` with different
+    /// properties, those in both of one type.
+    fn normalized_literals(&mut self, a: &ast::Expr, b: &ast::Expr, at: Ty, bt: Ty) -> Option<Ty> {
+        let simple = |e: &ast::Expr| match &e.kind {
+            ast::ExprKind::Object(props) => props
+                .iter()
+                .all(|(k, v)| k.name != "..." && crate::defaults::simple_operand(v)),
+            _ => false,
+        };
+        if !simple(a) || !simple(b) {
+            return None;
+        }
+        let n = crate::typeops::normalized_objects(at, bt)?;
+        // (Not for the same properties of other types.)
+        let names = |t: Ty| {
+            let mut v: Vec<String> = match t.kind() {
+                tsl_hir::TyKind::Object(f) => f.into_iter().map(|x| x.0).collect(),
+                _ => Vec::new(),
+            };
+            v.sort();
+            v
+        };
+        (names(at) != names(bt)).then_some(n)
     }
 
     /// Checks an array literal whose expected type is a tuple (as an object

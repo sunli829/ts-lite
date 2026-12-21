@@ -69,6 +69,35 @@ pub(crate) fn common_type(a: Ty, b: Ty) -> Ty {
     }
 }
 
+/// Object types `a` and `b` (not tuples) with different properties as one,
+/// as TypeScript's normalization of object literal unions reads them: the
+/// properties of both, those missing in one `T | undefined`; a property in
+/// both has one type, or one of them is the other with `undefined`.
+pub(crate) fn normalized_objects(a: Ty, b: Ty) -> Option<Ty> {
+    let (TyKind::Object(fa), TyKind::Object(fb)) = (a.kind(), b.kind()) else {
+        return None;
+    };
+    if a == b || tuple_elems(a).is_some() || tuple_elems(b).is_some() {
+        return None;
+    }
+    let mut out: Vec<(String, Ty)> = Vec::new();
+    for (n, t) in fa.iter() {
+        match fb.iter().find(|x| x.0 == *n) {
+            Some((_, u)) if u == t => out.push((n.clone(), *t)),
+            Some((_, u)) if Ty::union([*u, Ty::Undefined]) == *t => out.push((n.clone(), *t)),
+            Some((_, u)) if Ty::union([*t, Ty::Undefined]) == *u => out.push((n.clone(), *u)),
+            Some(_) => return None,
+            None => out.push((n.clone(), Ty::union([*t, Ty::Undefined]))),
+        }
+    }
+    for (n, u) in fb.iter() {
+        if !fa.iter().any(|x| x.0 == *n) {
+            out.push((n.clone(), Ty::union([*u, Ty::Undefined])));
+        }
+    }
+    Some(Ty::object(out))
+}
+
 /// The element type of a tuple read as an array: the common type of its
 /// elements.
 pub(crate) fn tuple_union(ty: Ty) -> Option<Ty> {
