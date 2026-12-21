@@ -32,6 +32,26 @@ fn numeric_literal(e: &ast::Expr) -> Option<(f64, bool)> {
     }
 }
 
+/// Whether `to` is `from` with literal types in place of their bases (also
+/// as array elements): an `as` that only narrows literals.
+fn literal_narrowing(from: Ty, to: Ty) -> bool {
+    if from == to {
+        return false;
+    }
+    if to.within(from) {
+        return true;
+    }
+    match (from.elem(), to.elem()) {
+        (Some(a), Some(b))
+            if (from == Ty::array(a) && (to == Ty::array(b) || to == Ty::readonly_array(b)))
+                || (from == Ty::readonly_array(a) && to == Ty::readonly_array(b)) =>
+        {
+            a == b || literal_narrowing(a, b)
+        }
+        _ => false,
+    }
+}
+
 /// Whether an expected type has literal types (an expression checked for
 /// it keeps its literal type).
 pub(crate) fn wants_literal(expected: Option<Ty>) -> bool {
@@ -3716,6 +3736,14 @@ impl Checker<'_> {
             return x;
         }
         let from = x.ty;
+        // To literal types of the value's (`m[2] as "class" | "interface"`,
+        // `Object.keys(o) as K[]`): the same representation, the values
+        // are not checked (as in TypeScript).
+        if literal_narrowing(from, target) {
+            let mut x = x;
+            x.ty = target;
+            return x;
+        }
         let mark = self.diags.len();
         let y = self.coerce(x.clone(), target);
         let converted = self

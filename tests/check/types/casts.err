@@ -56,14 +56,6 @@ error[TSL2001]: cannot convert `number[]` to `[number, number]` with `as`
    |
    = help: an array is not a tuple; build the tuple from its elements, e.g. `[a[0], a[1]]`
 
-error[TSL2001]: cannot convert `string` to `"a" | "b"` with `as`
-  --> casts.ts:16:16
-   |
-16 | const narrow = str as "a" | "b";
-   |                ^^^^^^^^^^^^^^^^
-   |
-   = note: `as` only changes the static type; it never checks or converts the value
-
 error[TSL2001]: cannot convert `number | string` to `string` with `as`
   --> casts.ts:17:16
    |
