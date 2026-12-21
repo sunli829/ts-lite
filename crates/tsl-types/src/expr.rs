@@ -51,6 +51,10 @@ impl Checker<'_> {
             Ok(adapted) => return adapted,
             Err(x) => x,
         };
+        let x = match self.convert_fresh_array(ctx, e, x, target) {
+            Ok(converted) => return converted,
+            Err(x) => x,
+        };
         let mark = self.diags.len();
         let y = self.coerce(x, target);
         if self
@@ -163,6 +167,96 @@ impl Checker<'_> {
             lam
         };
         let value = self.check_expr(ctx, &adapter, Some(target));
+        let value = self.coerce(value, target);
+        let ty = value.ty;
+        Ok(mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        ))
+    }
+
+    /// A new array (not a variable's or a property's: a call's result, a
+    /// literal) whose elements convert to those of the array type `target`
+    /// but are represented differently (object literals for `Touchdown[]`):
+    /// a new array of the converted elements, as nothing else refers to
+    /// the first one.
+    fn convert_fresh_array(
+        &mut self,
+        ctx: &mut FnCtx,
+        e: &ast::Expr,
+        x: hir::Expr,
+        target: Ty,
+    ) -> Result<hir::Expr, hir::Expr> {
+        use ast::ExprKind as E;
+        if matches!(
+            e.kind,
+            E::Ident(_) | E::Member { .. } | E::Index { .. } | E::This | E::Chain(_)
+        ) {
+            return Err(x);
+        }
+        let Some(from) = x.ty.elem().filter(|_| !x.ty.is_union()) else {
+            return Err(x);
+        };
+        let arrays: Vec<Ty> = target
+            .members()
+            .into_iter()
+            .filter(|m| m.elem().is_some())
+            .collect();
+        let [want] = arrays[..] else {
+            return Err(x);
+        };
+        let to = want.elem().expect("an array");
+        if from == to
+            || x.ty.within(want)
+            || !from.is_structural()
+            || to.is_union()
+            || !self.can_coerce_to(from, to)
+        {
+            return Err(x);
+        }
+        let span = x.span;
+        let mut stmts = Vec::new();
+        let tmp = self.bind_temp(ctx, x, &mut stmts);
+        let ex = |kind| ast::Expr { kind, span };
+        let item = ast::Ident {
+            name: "#item".into(),
+            span,
+        };
+        let map = ex(E::Call {
+            optional: false,
+            callee: Box::new(ex(E::Member {
+                object: Box::new(tmp),
+                property: ast::Ident {
+                    name: "map".into(),
+                    span,
+                },
+                optional: false,
+            })),
+            type_args: Vec::new(),
+            args: vec![ex(E::Lambda(Box::new(ast::Lambda {
+                name: None,
+                params: vec![ast::Param {
+                    name: item.clone(),
+                    ty: None,
+                    optional: false,
+                    default: None,
+                    rest: false,
+                    pattern: None,
+                    span,
+                }],
+                ret: None,
+                body: ast::LambdaBody::Expr(Box::new(ex(E::Ident(item)))),
+                is_arrow: true,
+                is_async: false,
+                is_generator: false,
+                span,
+            })))],
+        });
+        let value = self.check_expr(ctx, &map, Some(want));
         let value = self.coerce(value, target);
         let ty = value.ty;
         Ok(mk(

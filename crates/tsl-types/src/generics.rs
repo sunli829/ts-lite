@@ -492,6 +492,8 @@ impl Checker<'_> {
             });
         }
         let mut retry = Vec::new();
+        // (The type parameters the lambdas' results give, below.)
+        let bound_before: HashSet<String> = bindings.keys().cloned().collect();
         for (i, a) in args.iter().enumerate() {
             if i >= rest_tuple_from || !deferred(self, ctx, a, i) {
                 continue;
@@ -596,6 +598,9 @@ impl Checker<'_> {
         // Array.from(..., () => ({ ... }))`): the named type, so that the
         // literals are created as it.
         for (k, &c) in &contextual {
+            if bound_before.contains(k) {
+                continue;
+            }
             let Some(&b) = bindings.get(k) else {
                 continue;
             };
