@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
-use tsl_hir::{self as hir, ExprKind, FuncId, Ty};
+use tsl_hir::{self as hir, ExprKind, FuncId, Lit, Ty, TyKind};
 use tsl_syntax::ast;
 
 use crate::{
@@ -452,7 +452,39 @@ impl Checker<'_> {
                     if matches!(a.kind, ast::ExprKind::Ident(_)) {
                         fn_retry.push(i);
                     }
-                    self.check_expr(ctx, a, None)
+                    // A literal for a type parameter constrained to
+                    // literals (`token<K extends keyof Tokens>(name: K)`):
+                    // checked against the constraint, so `K` is the
+                    // literal's type, as in TypeScript.
+                    let literal_bound = match (param_te, &a.kind) {
+                        (Some(ast::TypeExpr::Named(id)), ast::ExprKind::Str(_)) => sig
+                            .type_params
+                            .iter()
+                            .find(|p| p.name.name == id.name)
+                            .and_then(|p| p.constraint.as_ref())
+                            .filter(|c| !mentions_unbound(c, &vars, &HashMap::new()))
+                            .map(|c| {
+                                self.with_ns(sig.ns.clone(), |this| {
+                                    this.with_type_env(&sig.outer, |this| this.resolve_type(c))
+                                })
+                            })
+                            .filter(|t| t.members().iter().all(|m| m.is_literal())),
+                        _ => None,
+                    };
+                    match literal_bound {
+                        Some(bound) => {
+                            let (e, diags) = self.speculate(|c| c.check_expr(ctx, a, Some(bound)));
+                            let ok = !diags
+                                .iter()
+                                .any(|d| d.severity == tsl_diagnostics::Severity::Error);
+                            if ok && e.ty.is_literal() {
+                                self.check_expr(ctx, a, Some(bound))
+                            } else {
+                                self.check_expr(ctx, a, None)
+                            }
+                        }
+                        None => self.check_expr(ctx, a, None),
+                    }
                 }
             };
             let mut e = e;
@@ -1033,6 +1065,20 @@ impl Checker<'_> {
             {
                 if let Some(val) = ty.dict_value() {
                     self.unify_te(&args[1], val, vars, bindings);
+                } else if let TyKind::Object(fields) = ty.kind() {
+                    // An object type: its keys (as literals, as in
+                    // TypeScript: `tokens({ a: 1 })` for `Record<K, V>`
+                    // has `K` = `"a"`) and its values.
+                    if !fields.is_empty() {
+                        let keys = Ty::literal(
+                            Ty::Str,
+                            fields.iter().map(|f| Lit::Str(f.0.clone())).collect(),
+                        );
+                        self.unify_te(&args[0], keys, vars, bindings);
+                        for (_, t) in fields {
+                            self.unify_te(&args[1], t, vars, bindings);
+                        }
+                    }
                 }
             }
             ast::TypeExpr::Func { params, ret, .. } => {

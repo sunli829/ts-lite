@@ -677,6 +677,11 @@ struct Checker<'a> {
     pub(crate) prelude_names: HashSet<String>,
     /// Interfaces declared by the prelude (see `namespace::PRELUDE_NS`).
     pub(crate) prelude_ifaces: HashSet<usize>,
+    /// Interfaces declared in global declaration files (see
+    /// `declare_interface`).
+    pub(crate) global_file_ifaces: HashSet<usize>,
+    /// Set while `implicit_open` must not apply (see `check_expr_coerce`).
+    pub(crate) no_implicit_open: bool,
     /// Functions, classes and enums merged with a namespace of the same
     /// name (`function f() {}` + `namespace f { ... }`): the namespace's
     /// index in `Module::namespaces`.
@@ -951,6 +956,8 @@ impl<'a> Checker<'a> {
             module_scope: HashMap::new(),
             prelude_names: HashSet::new(),
             prelude_ifaces: HashSet::new(),
+            global_file_ifaces: HashSet::new(),
+            no_implicit_open: false,
             ns_merges: Vec::new(),
             init: None,
             next_label: 0,

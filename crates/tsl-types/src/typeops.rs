@@ -431,7 +431,9 @@ impl Checker<'_> {
                     && self.members_of(t).is_some_and(|m| {
                         m.ctor.is_none()
                             && m.generic.is_empty()
-                            && m.methods.iter().all(|f| f.0.starts_with("get#"))
+                            && m.methods
+                                .iter()
+                                .all(|f| f.0.starts_with("get#") || f.0.starts_with("set#"))
                     });
                 match self.fields_of(t) {
                     Some(fields) if props_only && !fields.is_empty() => {
@@ -756,7 +758,26 @@ impl Checker<'_> {
                 return v;
             }
         }
-        if let Some(names) = self.key_names(index) {
+        // (Also a type parameter bound to string literals: `Tokens[K]`.)
+        let names = self.key_names(index).or_else(|| {
+            let idx = self.resolve_type(index);
+            let mut out = Vec::new();
+            for m in idx.members() {
+                match m.literals() {
+                    Some((base, ls)) if base == Ty::Str => {
+                        for l in ls {
+                            match l {
+                                Lit::Str(s) => out.push(s),
+                                _ => return None,
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        });
+        if let Some(names) = names {
             let Some(fields) = self.fields_of(obj) else {
                 self.error(
                     codes::TYPE_MISMATCH,

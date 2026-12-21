@@ -75,6 +75,32 @@ impl Checker<'_> {
             Ok(converted) => return converted,
             Err(x) => x,
         };
+        // An object literal constant that does not fit `target` is created
+        // in `target`'s layout instead (`note_literal_layout`), before its
+        // missing properties are read by name (`implicit_open`).
+        if matches!(e.kind, ast::ExprKind::Ident(_)) {
+            let opened = self.opened_ifaces.len();
+            let (_, diags) = self.speculate(|c| {
+                c.no_implicit_open = true;
+                let r = c.coerce(x.clone(), target);
+                c.no_implicit_open = false;
+                r
+            });
+            self.opened_ifaces.truncate(opened);
+            if diags
+                .iter()
+                .any(|d| d.severity == tsl_diagnostics::Severity::Error)
+            {
+                let layouts = self.found_layouts.len();
+                self.note_literal_layout(ctx, e, target);
+                if self.found_layouts.len() > layouts {
+                    self.no_implicit_open = true;
+                    let y = self.coerce(x, target);
+                    self.no_implicit_open = false;
+                    return y;
+                }
+            }
+        }
         let mark = self.diags.len();
         let y = self.coerce(x, target);
         if self
@@ -728,6 +754,21 @@ impl Checker<'_> {
             return match self.coerce_to_union(e, target) {
                 Ok(e) => e,
                 Err(e) => {
+                    // An object as the object type of `S | undefined`.
+                    let rest: Vec<Ty> = target
+                        .members()
+                        .into_iter()
+                        .filter(|m| !m.is_nullish())
+                        .collect();
+                    let e = match rest[..] {
+                        [s] if !e.ty.is_union() && target.is_nullable() => {
+                            match self.implicit_open(e, s) {
+                                Ok(e) => return self.coerce(e, target),
+                                Err(e) => e,
+                            }
+                        }
+                        _ => e,
+                    };
                     self.diags.push(
                         Diagnostic::error(
                             codes::TYPE_MISMATCH,
@@ -795,6 +836,10 @@ impl Checker<'_> {
                     return e;
                 }
                 Some(reason) => {
+                    let e = match self.implicit_open(e, target) {
+                        Ok(e) => return e,
+                        Err(e) => e,
+                    };
                     self.diags.push(
                         Diagnostic::error(
                             codes::TYPE_MISMATCH,
@@ -3955,6 +4000,176 @@ impl Checker<'_> {
     /// `from` does not declare, when it matches `target` otherwise (as in
     /// TypeScript, where such a class is assignable to `target`); `None`
     /// when it does not match or declares them all.
+    /// A value of object type `from` used where object type or interface
+    /// `target` is expected, `target` having optional properties `from`
+    /// lacks (`{ stiffness: number }` for `{ stiffness?: number; mass?:
+    /// number }`, as TypeScript allows): the value as it is, the missing
+    /// properties read by name at run time (P2005, design doc 11.17).
+    /// Properties holding such objects are checked the same way. `None`
+    /// (and nothing reported) when it does not fit.
+    pub(crate) fn implicit_open(
+        &mut self,
+        e: hir::Expr,
+        target: Ty,
+    ) -> Result<hir::Expr, hir::Expr> {
+        if self.no_implicit_open {
+            return Err(e);
+        }
+        let mut missing = Vec::new();
+        let mut opened = Vec::new();
+        if !self.open_fit(e.ty, target, &mut missing, &mut opened, 0) || opened.is_empty() {
+            return Err(e);
+        }
+        let mut list = missing
+            .iter()
+            .take(4)
+            .map(|n| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if missing.len() > 4 {
+            list.push_str(&format!(" and {} more", missing.len() - 4));
+        }
+        let what = if missing.is_empty() {
+            format!("an object of type `{}`", e.ty)
+        } else {
+            format!("an object without {list}")
+        };
+        self.perf(
+            codes::PERF_OPEN_IFACE,
+            format!("{what} used as `{target}`: its properties are read by name at run time"),
+            e.span,
+            "build the object with all of its properties",
+        );
+        for t in opened {
+            if !self.opened_ifaces.contains(&t) {
+                self.opened_ifaces.push(t);
+            }
+        }
+        let mut e = e;
+        e.ty = target;
+        Ok(e)
+    }
+
+    /// Whether a value of type `from` can be used as `target` as it is,
+    /// reading properties of object types it lacks by name (see
+    /// `implicit_open`): those properties go to `missing`, the target
+    /// types read that way to `opened`.
+    fn open_fit(
+        &mut self,
+        from: Ty,
+        target: Ty,
+        missing: &mut Vec<String>,
+        opened: &mut Vec<Ty>,
+        depth: u32,
+    ) -> bool {
+        if from == target || self.same_repr_subtype(from, target) {
+            return true;
+        }
+        if depth > 8 {
+            return false;
+        }
+        // `S | undefined` (an optional property) holding an `S`.
+        if target.is_nullable() && !from.is_nullable() {
+            let rest: Vec<Ty> = target
+                .members()
+                .into_iter()
+                .filter(|m| !m.is_nullish())
+                .collect();
+            return rest.len() == 1 && self.open_fit(from, rest[0], missing, opened, depth + 1);
+        }
+        if !matches!(from.kind(), tsl_hir::TyKind::Object(_)) || !target.is_structural() {
+            return false;
+        }
+        if self.structural_mismatch(from, target) == Some(None) {
+            return true;
+        }
+        let (Some(have), Some(want)) = (self.members_of(from), self.members_of(target)) else {
+            return false;
+        };
+        if want.ctor.is_some() || !want.generic.is_empty() {
+            return false;
+        }
+        let mut lacks = Vec::new();
+        for (n, u, _) in &want.fields {
+            let g = crate::accessor::getter(n);
+            let have_ty = have
+                .fields
+                .iter()
+                .find(|f| f.0 == *n)
+                .map(|f| f.1)
+                .or_else(|| have.methods.iter().find(|m| m.0 == g).map(|m| m.2));
+            match have_ty {
+                Some(t) => {
+                    if !self.open_fit(t, *u, missing, opened, depth + 1) {
+                        return false;
+                    }
+                }
+                None if u.members().contains(&Ty::Undefined) => lacks.push(n.clone()),
+                None => return false,
+            }
+        }
+        for (n, params, ret) in &want.methods {
+            if have
+                .methods
+                .iter()
+                .any(|m| m.0 == *n && m.1 == *params && m.2 == *ret)
+            {
+                continue;
+            }
+            let Some(prop) = n.strip_prefix("get#").or_else(|| n.strip_prefix("set#")) else {
+                return false;
+            };
+            let getter = n.starts_with("get#");
+            let want_ty = if getter {
+                *ret
+            } else {
+                match params.first() {
+                    Some(&p) => p,
+                    None => return false,
+                }
+            };
+            // A property `from` has (as a field or an accessor): its value
+            // fits (written values are checked when written).
+            let have_ty = have
+                .fields
+                .iter()
+                .find(|f| f.0 == prop)
+                .map(|f| f.1)
+                .or_else(|| {
+                    let g = crate::accessor::getter(prop);
+                    have.methods.iter().find(|m| m.0 == g).map(|m| m.2)
+                });
+            if let Some(t) = have_ty {
+                if getter && !self.open_fit(t, want_ty, missing, opened, depth + 1) {
+                    return false;
+                }
+                continue;
+            }
+            if !want_ty.members().contains(&Ty::Undefined) {
+                return false;
+            }
+            if !lacks.iter().any(|l| l == prop) {
+                lacks.push(prop.to_string());
+            }
+        }
+        // (Without an itable for `target`, all of its properties are read
+        // by name: values of types that can be checked.)
+        let readable = want.fields.iter().all(|f| self.castable(f.1))
+            && want
+                .methods
+                .iter()
+                .filter(|m| m.0.starts_with("get#"))
+                .all(|m| self.castable(m.2));
+        if !readable {
+            return false;
+        }
+        missing.extend(lacks);
+        if !opened.contains(&target) {
+            opened.push(target);
+        }
+        true
+    }
+
     fn open_conversion(&mut self, from: Ty, target: Ty) -> Option<Vec<String>> {
         // An object type whose properties the target has (`{} as T`): the
         // target's other properties, required ones included.

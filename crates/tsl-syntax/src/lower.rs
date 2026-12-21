@@ -55,6 +55,8 @@ pub(crate) struct Lowerer {
     ambient_fns: Vec<(Ident, bool, OverloadSig)>,
     /// See `Module::ambient_modules`.
     ambient_modules: Vec<(String, String)>,
+    /// See `Module::augmentations`.
+    augmentations: Vec<(String, String)>,
     /// Import types (`import("m").T`) are references through a hidden
     /// namespace import of the module: the module namespace importing,
     /// the specifier, the alias and the span of the first use.
@@ -322,6 +324,7 @@ impl Lowerer {
             ambient_class: false,
             ambient_fns: Vec::new(),
             ambient_modules: Vec::new(),
+            augmentations: Vec::new(),
             import_types: Vec::new(),
             this_type: None,
             jsx_import_source: None,
@@ -732,6 +735,7 @@ impl Lowerer {
             global_files: Vec::new(),
             virtual_modules: Vec::new(),
             ambient_modules: std::mem::take(&mut self.ambient_modules),
+            augmentations: std::mem::take(&mut self.augmentations),
         }
     }
 
@@ -743,16 +747,36 @@ impl Lowerer {
             self.not_implemented("module names with lone surrogates", m.id.span);
             return;
         };
-        if !self.ns.is_empty() {
+        // (At the top level of an imported module file, a module
+        // augmentation.)
+        let module_top = self.ns.starts_with("#m") && !self.ns.contains('.') && self.module_file;
+        if !self.ns.is_empty() && !module_top {
             self.not_implemented("ambient modules inside a namespace or module", m.span);
             return;
         }
         let Some(body) = &m.body else { return };
-        let ns = format!("#ma{}x{}", self.file.0, self.ambient_modules.len());
+        let ns = format!(
+            "#ma{}x{}",
+            self.file.0,
+            self.ambient_modules.len() + self.augmentations.len()
+        );
         // In a module file, `declare module "x"` augments module `x` (its
-        // declarations are not merged into it yet); in a script, it
-        // declares `x`.
-        if !self.module_file {
+        // interfaces merge with `x`'s, through a hidden import of `x` the
+        // driver resolves); in a script, it declares `x`.
+        if self.module_file {
+            self.augmentations.push((name.to_string(), ns.clone()));
+            let span = self.span(m.id.span);
+            items.push(Item::Import(ImportDecl {
+                source: name.to_string(),
+                source_span: span,
+                names: Vec::new(),
+                default: None,
+                namespace: None,
+                ns: String::new(),
+                module_ns: None,
+                span,
+            }));
+        } else {
             self.ambient_modules.push((name.to_string(), ns.clone()));
         }
         self.namespaces.push(ns.clone());

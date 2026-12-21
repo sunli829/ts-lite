@@ -164,6 +164,14 @@ pub(crate) unsafe fn checked_cast(
         {
             Ok(v)
         }
+        // An open interface (design doc 11.17): any object, its properties
+        // read by name and checked when read.
+        CastTarget::Iface(i, _)
+            if matches!(kind, ValueKind::Object(_))
+                && prog.ifaces.get(*i as usize).is_some_and(|m| m.open) =>
+        {
+            Ok(v)
+        }
         CastTarget::OrNullish { null: true, .. } if v == NULL => Ok(v),
         CastTarget::OrNullish {
             undefined: true, ..

@@ -257,9 +257,16 @@ impl Checker<'_> {
         if from == to || from == Ty::Never || to == Ty::Unknown {
             return true;
         }
+        // (Warnings about dynamic paths do not count; interfaces opened by
+        // the trial conversion stay closed.)
+        let opened = self.opened_ifaces.len();
         let (_, diags) = self
             .speculate(|c| c.coerce(mk(ExprKind::Const(Const::Null), from, Span::default()), to));
-        diags.is_empty()
+        self.opened_ifaces.truncate(opened);
+        let ok = !diags
+            .iter()
+            .any(|d| d.severity == tsl_diagnostics::Severity::Error);
+        ok
     }
 
     /// The index of the description of `ty` in `hir::Program::types`

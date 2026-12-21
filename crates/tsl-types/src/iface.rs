@@ -78,9 +78,37 @@ fn error_expr(span: Span) -> hir::Expr {
 
 impl Checker<'_> {
     pub(crate) fn declare_interface(&mut self, d: &ast::InterfaceDecl) {
+        // Declaration merging: another declaration of an interface of this
+        // name in the same scope adds its members (as in TypeScript; also
+        // `declare module "x" { interface I { ... } }` in a module, which
+        // the driver names as `x`'s `I`).
+        let existing = self
+            .type_scope
+            .get(&d.name.name)
+            .or_else(|| self.module_scope.get(&d.name.name))
+            .copied();
+        if let Some(Binding::Interface(i)) = existing {
+            let namespaced = d.name.name.contains('.') || d.name.name.starts_with('#');
+            let same_scope = namespaced
+                || self.global_file_ifaces.contains(&i)
+                    == self.module.global_files.contains(&d.name.span.file);
+            if same_scope
+                && self.in_prelude(d.name.span) == self.prelude_ifaces.contains(&i)
+                && matches!(self.ifaces[i].state, ResolveState::Pending)
+                && self.ifaces[i].type_params.len() == d.type_params.len()
+                && self.ifaces[i].template.is_none()
+            {
+                self.ifaces[i].sigs.extend(d.members.iter().cloned());
+                self.ifaces[i].extends.extend(d.extends.iter().cloned());
+                return;
+            }
+        }
         let idx = self.ifaces.len();
         if self.in_prelude(d.name.span) {
             self.prelude_ifaces.insert(idx);
+        }
+        if self.module.global_files.contains(&d.name.span.file) {
+            self.global_file_ifaces.insert(idx);
         }
         self.ifaces.push(IfaceInfo {
             name: d.name.name.clone(),

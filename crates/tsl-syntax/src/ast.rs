@@ -33,6 +33,11 @@ pub struct Module {
     /// (a pattern with one `*` for wildcard modules) and the namespace its
     /// declarations are in. The driver resolves imports of the name to it.
     pub ambient_modules: Vec<(String, String)>,
+    /// Module augmentations (`declare module "name" { ... }` in a module
+    /// file): the module name and the namespace the declarations are in.
+    /// The driver gives their interfaces to the module (see
+    /// `Item::Interface`; they merge with its declarations).
+    pub augmentations: Vec<(String, String)>,
 }
 
 impl Module {

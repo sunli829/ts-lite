@@ -306,6 +306,41 @@ impl Loader {
         path: &str,
         diags: &mut Diagnostics,
     ) {
+        self.resolve_import_items(sources, module, path, diags);
+        // Module augmentations: their interfaces become the augmented
+        // module's (merged with its declarations of those names).
+        for (spec, aug_ns) in module.augmentations.clone() {
+            let target = module.items.iter().find_map(|i| match i {
+                tsl_syntax::ast::Item::Import(d) if d.source == spec => d.module_ns.clone(),
+                _ => None,
+            });
+            let Some(target) = target else { continue };
+            let prefix = format!("{aug_ns}.");
+            for item in &mut module.items {
+                if let tsl_syntax::ast::Item::Interface(d) = item {
+                    // (`#mK.` first in an imported module.)
+                    let rest = d.name.name.split_once(&prefix).map(|(_, r)| r.to_string());
+                    if let Some(rest) = rest {
+                        if !rest.contains('.') {
+                            d.name.name = if target.is_empty() {
+                                rest
+                            } else {
+                                format!("{target}.{rest}")
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn resolve_import_items(
+        &mut self,
+        sources: &mut SourceMap,
+        module: &mut tsl_syntax::ast::Module,
+        path: &str,
+        diags: &mut Diagnostics,
+    ) {
         for item in &mut module.items {
             let (source, module_ns) = match item {
                 tsl_syntax::ast::Item::Import(d) => (d.source.as_str(), &mut d.module_ns),
