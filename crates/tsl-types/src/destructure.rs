@@ -126,6 +126,32 @@ impl Checker<'_> {
         (name_expr(&name, span), ty)
     }
 
+    /// The tuple of the unions of the elements of a union of tuples of
+    /// one length, when each of them converts to it.
+    fn joined_tuple(&mut self, ty: Ty) -> Option<Ty> {
+        if !ty.is_union() {
+            return None;
+        }
+        let rows: Vec<Vec<Ty>> = ty
+            .members()
+            .into_iter()
+            .map(crate::typeops::tuple_elems)
+            .collect::<Option<Vec<_>>>()?;
+        let n = rows.first()?.len();
+        if n == 0 || rows.iter().any(|r| r.len() != n) {
+            return None;
+        }
+        let joined = crate::typeops::tuple_type(
+            (0..n)
+                .map(|k| Ty::union(rows.iter().map(|r| r[k])))
+                .collect(),
+        );
+        ty.members()
+            .into_iter()
+            .all(|m| self.can_coerce_to(m, joined))
+            .then_some(joined)
+    }
+
     /// `const <pattern> = init` (or `let` / `var`).
     pub(crate) fn check_let_pattern(
         &mut self,
@@ -286,6 +312,15 @@ impl Checker<'_> {
             ast::Pattern::Target(target) => self.bind(ctx, mode, target, src, out),
             ast::Pattern::Array { elems, rest, span } => {
                 let span = *span;
+                // A union of tuples of one length (rows `as const`): as the
+                // tuple of the unions of their elements.
+                if let Some(joined) = self.joined_tuple(src_ty) {
+                    let v = self.check_expr(ctx, src, None);
+                    let v = self.coerce(v, joined);
+                    let tmp = self.bind_temp(ctx, v, out);
+                    self.destructure(ctx, mode, pattern, &tmp, joined, out);
+                    return;
+                }
                 // A tuple: its elements are fields; apply `el.default` when the
                 // element may be `undefined` (e.g. optional tuple elements).
                 if let Some(tys) = crate::typeops::tuple_elems(src_ty) {
