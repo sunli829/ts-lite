@@ -285,7 +285,10 @@ class Promise<T> {
    * from `f` flattens the chain automatically.
    *
    * @template R - Type returned by the fulfillment handler.
+   * @template E - Type returned by the rejection handler.
    * @param f - Callback invoked with the fulfilled value.
+   * @param g - Callback invoked with the rejection error (without it, the
+   * returned promise rejects with it).
    * @returns A new promise of the awaited value of `f`.
    *
    * @example
@@ -297,15 +300,19 @@ class Promise<T> {
    * console.log(result); // 30
    * ```
    */
-  then<R>(f: (value: T) => R): Promise<Awaited<R>> {
-    const p = new Promise<Awaited<R>>();
+  then<R, E = R>(f: (value: T) => R, g?: (reason: Error) => E): Promise<Awaited<R> | Awaited<E>> {
+    const p = new Promise<Awaited<R> | Awaited<E>>();
     this.onSettled((): void => {
-      if (this.state === 2) {
-        p.fail(this.reason!);
-        return;
-      }
       try {
-        Promise.settle(p, f(this.value));
+        if (this.state === 2) {
+          if (g === undefined) {
+            p.fail(this.reason!);
+          } else {
+            Promise.settle<Awaited<R> | Awaited<E>>(p, g(this.reason!));
+          }
+          return;
+        }
+        Promise.settle<Awaited<R> | Awaited<E>>(p, f(this.value));
       } catch (e) {
         p.fail(e);
       }
