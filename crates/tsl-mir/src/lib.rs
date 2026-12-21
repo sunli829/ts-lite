@@ -287,6 +287,11 @@ pub enum CastTarget {
     /// An object whose class implements interface (or object type) `0`
     /// (an index into the program's interfaces), named `1`.
     Iface(u32, String),
+    /// A string with one of these values (a string literal type).
+    StrIn(Vec<String>),
+    /// A value of one of the targets (none of them `OrNullish`); the
+    /// result is a union value (primitives boxed).
+    Union(Vec<CastTarget>),
 }
 
 /// A runtime type test on a union value.

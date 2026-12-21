@@ -913,17 +913,26 @@ impl Checker<'_> {
             }
             if let Some(prop) = name.strip_prefix("set#") {
                 if let Some((_, f)) = self.classes[class].field(prop) {
-                    if !f.readonly && params.first().copied() == Some(f.ty) {
+                    // (A `readonly` field too, as in TypeScript, where
+                    // `readonly` does not affect assignability; writes
+                    // through the interface change it, as in JavaScript.)
+                    if params.first().copied() == Some(f.ty) {
                         continue;
-                    }
-                    if f.readonly {
-                        return Some(format!("field `{prop}` is read-only"));
                     }
                     return Some(format!(
                         "field `{prop}` has type `{}`, but `{}` is required",
                         f.ty,
                         params.first().copied().unwrap_or(Ty::Error)
                     ));
+                }
+                // A getter without a setter (as TypeScript allows): writes
+                // through the interface throw a `TypeError`, as in
+                // JavaScript's strict mode.
+                if self.classes[class]
+                    .method(&crate::accessor::getter(prop))
+                    .is_some()
+                {
+                    continue;
                 }
                 return Some(format!(
                     "property `{prop}` is read-only or missing a setter"
@@ -1910,6 +1919,32 @@ impl Checker<'_> {
                     values.push((name.name.clone(), e));
                 }
             }
+            // Optional properties of the target the literal omits:
+            // `undefined` (as for literals without accessors).
+            let given = |values: &Vec<(String, hir::Expr)>, n: &str| {
+                values
+                    .iter()
+                    .any(|(v, _)| v == n || *v == format!("get#{n}#fn"))
+            };
+            let optional: Vec<(String, Ty)> = members
+                .fields
+                .iter()
+                .map(|(n, t, _)| (n.clone(), *t))
+                .chain(members.methods.iter().filter_map(|(n, ps, r)| {
+                    let p = n.strip_prefix("get#")?;
+                    // (A function-typed property, not an optional method,
+                    // when it has a setter.)
+                    let prop = r.non_null().signature().is_none()
+                        || members.methods.iter().any(|m| m.0 == format!("set#{p}"));
+                    (ps.is_empty() && prop).then(|| (p.to_string(), *r))
+                }))
+                .filter(|(_, t)| t.members().contains(&Ty::Undefined))
+                .collect();
+            for (n, t) in optional {
+                if !given(&values, &n) {
+                    values.push((n, mk(ExprKind::Const(hir::Const::Undefined), t, span)));
+                }
+            }
             if values.iter().any(|(_, e)| e.ty == Ty::Error) {
                 return error_expr(span);
             }
@@ -2353,9 +2388,13 @@ impl Checker<'_> {
                             self.opt_method_getter_thunk(class, prop, *ret)
                         }
                     } else if let Some(prop) = n.strip_prefix("set#") {
-                        let (fi, f) = self.classes[class].field(prop).expect("matched field");
-                        let fty = f.ty;
-                        self.make_field_accessor_thunk(class, prop, fi, fty, true)
+                        match self.classes[class].field(prop) {
+                            Some((fi, f)) => {
+                                let fty = f.ty;
+                                self.make_field_accessor_thunk(class, prop, fi, fty, true)
+                            }
+                            None => self.no_setter_thunk(class, prop, params),
+                        }
                     } else {
                         unreachable!("matched method `{n}`")
                     };
@@ -2558,6 +2597,64 @@ impl Checker<'_> {
     /// Synthesizes (and caches) a getter thunk for an optional interface method
     /// `f?(...): R` on `class`: returns a bound closure if `class` implements
     /// method `f`, or `undefined` if omitted.
+    /// The itable entry of interface setter `set#prop` for a class with
+    /// only a getter of `prop`: it throws a `TypeError`.
+    fn no_setter_thunk(&mut self, class: usize, prop: &str, params: &[Ty]) -> hir::FuncId {
+        let key = (class, format!("set#{prop}"), Ty::Void);
+        if let Some(&id) = self.opt_method_thunks.get(&key) {
+            return id;
+        }
+        let class_ty = self.classes[class].ty;
+        let span = Span::default();
+        let mut locals = vec![hir::Local {
+            name: "this".into(),
+            ty: class_ty,
+            boxed: false,
+        }];
+        locals.extend(params.iter().enumerate().map(|(i, &ty)| hir::Local {
+            name: format!("#p{i}"),
+            ty,
+            boxed: false,
+        }));
+        // (As JavaScript names it: `x of #<C>`, literals' classes `Object`.)
+        let cname = &self.classes[class].name;
+        let cname = cname.rsplit('.').next().unwrap_or(cname);
+        let cname = if cname.starts_with('#') || cname.is_empty() {
+            "Object"
+        } else {
+            cname
+        };
+        let what = format!("{prop} of #<{cname}>");
+        let name_arg = mk(ExprKind::Const(hir::Const::Str(what)), Ty::Str, span);
+        let fail = self.call_prelude_fn_hir(
+            crate::prelude::PreludeFn::NoSetter,
+            &[],
+            vec![name_arg],
+            span,
+        );
+        let name = format!("{}.noset#{prop}", self.classes[class].name);
+        let param_ids: Vec<LocalId> = (0..locals.len() as u32).map(LocalId).collect();
+        let id = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: params.to_vec(),
+            ret: Some(Ty::Void),
+            hir: Some(hir::Function {
+                name,
+                params: param_ids,
+                ret: Ty::Void,
+                locals,
+                body: vec![hir::Stmt::Expr(fail)],
+                span,
+                captures: None,
+            }),
+            this_class: Some(class),
+            class_scope: Some(class),
+        });
+        self.opt_method_thunks.insert(key, id);
+        id
+    }
+
     fn opt_method_getter_thunk(&mut self, class: usize, prop: &str, ret_ty: Ty) -> hir::FuncId {
         let key = (class, prop.to_string(), ret_ty);
         if let Some(&id) = self.opt_method_thunks.get(&key) {

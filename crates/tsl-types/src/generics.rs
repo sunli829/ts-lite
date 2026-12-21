@@ -1023,14 +1023,44 @@ impl Checker<'_> {
                         concrete.push(self.resolve_type(p));
                     }
                 }
+                let rem: Vec<Ty> = ty
+                    .members()
+                    .into_iter()
+                    .filter(|m| !concrete.contains(m))
+                    .collect();
                 if var_parts.len() == 1 {
-                    let rem: Vec<Ty> = ty
-                        .members()
-                        .into_iter()
-                        .filter(|m| !concrete.contains(m))
-                        .collect();
                     if !rem.is_empty() {
                         self.unify_te(var_parts[0], Ty::union(rem), vars, bindings);
+                    }
+                } else if var_parts.len() > 1 {
+                    // `T | (() => T)`: members of the shape of a part that is
+                    // not the bare type parameter (functions, arrays) go to
+                    // it, the others to the bare one (as in TypeScript, which
+                    // infers from the other parts first).
+                    let bare: Vec<&&ast::TypeExpr> = var_parts
+                        .iter()
+                        .filter(
+                            |p| matches!(p, ast::TypeExpr::Named(id) if vars.contains(&id.name)),
+                        )
+                        .collect();
+                    if let [bare] = bare[..] {
+                        let mut rest = Vec::new();
+                        for m in rem {
+                            let shaped = var_parts.iter().find(|p| match p {
+                                ast::TypeExpr::Func { .. } => m.signature().is_some(),
+                                ast::TypeExpr::Array(..) | ast::TypeExpr::ReadonlyArray(..) => {
+                                    m.elem().is_some()
+                                }
+                                _ => false,
+                            });
+                            match shaped {
+                                Some(p) => self.unify_te(p, m, vars, bindings),
+                                None => rest.push(m),
+                            }
+                        }
+                        if !rest.is_empty() {
+                            self.unify_te(bare, Ty::union(rest), vars, bindings);
+                        }
                     }
                 }
             }
@@ -1104,6 +1134,29 @@ impl Checker<'_> {
                     }
                 } else if let Some(Binding::Interface(i)) = self.module_get(&name.name) {
                     self.unify_iface_props(i, args, ty, vars, bindings);
+                } else if let Some(Binding::Alias(item)) = self.module_get(&name.name) {
+                    // A generic alias (`Live<T>` = `T | (() => T)`): its
+                    // body unified with its own parameters, whose types
+                    // are then unified with the arguments.
+                    let module = self.module;
+                    if let ast::Item::TypeAlias {
+                        ty: body,
+                        type_params,
+                        ..
+                    } = &module.items[item]
+                    {
+                        if type_params.len() == args.len() && !type_params.is_empty() {
+                            let inner_vars: HashSet<String> =
+                                type_params.iter().map(|p| p.name.name.clone()).collect();
+                            let mut inner = HashMap::new();
+                            self.unify_te(body, ty, &inner_vars, &mut inner);
+                            for (p, a) in type_params.iter().zip(args) {
+                                if let Some(&t) = inner.get(&p.name.name) {
+                                    self.unify_te(a, t, vars, bindings);
+                                }
+                            }
+                        }
+                    }
                 }
             }
             ast::TypeExpr::Object(members, _) => {

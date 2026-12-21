@@ -139,7 +139,13 @@ impl Checker<'_> {
     /// elements, or with `null` / `undefined`) are accessed dynamically.
     fn register_cast_target(&mut self, to: Ty) {
         let t = to.non_null();
-        if t.is_union() || t.is_dynamic() {
+        if t.is_union() {
+            for m in t.members() {
+                self.register_cast_target(m);
+            }
+            return;
+        }
+        if t.is_dynamic() {
             return;
         }
         if let Some(e) = t.elem() {
@@ -707,6 +713,12 @@ impl Checker<'_> {
             if self.classes[c].field(prop).is_some()
                 || self.classes[c].method(prop).is_some()
                 || self.classes[c]
+                    .method(&crate::accessor::getter(prop))
+                    .is_some()
+                || self.classes[c]
+                    .method(&crate::accessor::setter(prop))
+                    .is_some()
+                || self.classes[c]
                     .generic_methods
                     .iter()
                     .any(|g| g.name == prop)
@@ -716,7 +728,12 @@ impl Checker<'_> {
             return PropPresence::Never;
         }
         if let Some(m) = self.members_of(ty) {
-            if m.methods.iter().any(|f| f.0 == prop) || m.generic.iter().any(|f| f.0 == prop) {
+            let (g, s) = (crate::accessor::getter(prop), crate::accessor::setter(prop));
+            if m.methods
+                .iter()
+                .any(|f| f.0 == prop || f.0 == g || f.0 == s)
+                || m.generic.iter().any(|f| f.0 == prop)
+            {
                 return PropPresence::Always;
             }
             if let Some((_, fty, _)) = m.fields.iter().find(|f| f.0 == prop) {
@@ -1247,9 +1264,20 @@ impl Checker<'_> {
         let tmp = self.temp(ctx, l, &mut stmts);
         let r = self.check_expr(ctx, rhs, expected.or(Some(inner)));
         let present = self.narrow_expr(tmp.clone(), inner);
-        let (a, b, ty) = match self.unify_branches(present, r, span) {
-            Some(v) => v,
-            None => return crate::expr::error_expr(span),
+        // Both converting to the expected type: of that type (literal
+        // types kept, `s?.d ?? t.d` for `"a" | "b" | undefined`).
+        let to_expected = expected.filter(|&t| {
+            t != Ty::Error
+                && !t.is_dynamic()
+                && self.can_coerce_to(present.ty, t)
+                && self.can_coerce_to(r.ty, t)
+        });
+        let (a, b, ty) = match to_expected {
+            Some(t) if present.ty != r.ty => (self.coerce(present, t), self.coerce(r, t), t),
+            _ => match self.unify_branches(present, r, span) {
+                Some(v) => v,
+                None => return crate::expr::error_expr(span),
+            },
         };
         let test = self.null_compare(tmp, TypeTest::Nullish, true, span);
         mk(

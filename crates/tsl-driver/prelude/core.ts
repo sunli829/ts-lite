@@ -59,6 +59,11 @@ function __anyAdd(a: unknown, b: unknown): unknown {
 
 /** The elements `for...of` visits in an `any` value (design doc 11.17):
  * the characters of a string or the elements of an array. */
+/** Writes through an interface to a property with only a getter. */
+function __noSetter(name: string): void {
+  throw new TypeError(`Cannot set property ${name} which has only a getter`);
+}
+
 function __anyElems(x: any): any[] {
   const out: any[] = [];
   if (typeof x === "string") {

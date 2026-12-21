@@ -760,15 +760,16 @@ impl Checker<'_> {
                         .into_iter()
                         .filter(|m| !m.is_nullish())
                         .collect();
-                    let e = match rest[..] {
-                        [s] if !e.ty.is_union() && target.is_nullable() => {
+                    // (Or of an object type among the members.)
+                    let mut e = e;
+                    if !e.ty.is_nullable() && (target.is_nullable() || rest.len() > 1) {
+                        for s in rest.into_iter().filter(|s| s.is_structural()) {
                             match self.implicit_open(e, s) {
                                 Ok(e) => return self.coerce(e, target),
-                                Err(e) => e,
+                                Err(back) => e = back,
                             }
                         }
-                        _ => e,
-                    };
+                    }
                     self.diags.push(
                         Diagnostic::error(
                             codes::TYPE_MISMATCH,
@@ -804,6 +805,10 @@ impl Checker<'_> {
             return e;
         }
         if e.ty.is_union() || e.ty.is_nullish() {
+            let e = match self.implicit_open(e, target) {
+                Ok(e) => return e,
+                Err(e) => e,
+            };
             self.union_mismatch(&e, target);
             return error_expr(e.span);
         }
@@ -4068,6 +4073,11 @@ impl Checker<'_> {
         if depth > 8 {
             return false;
         }
+        // A property's value of another type (`number` for `number |
+        // string`): read by name, so converted when read.
+        if depth > 0 && from.members().iter().all(|m| !m.is_structural()) {
+            return self.can_coerce_to(from, target);
+        }
         // `S | undefined` (an optional property) holding an `S`.
         if target.is_nullable() && !from.is_nullable() {
             let rest: Vec<Ty> = target
@@ -4077,7 +4087,16 @@ impl Checker<'_> {
                 .collect();
             return rest.len() == 1 && self.open_fit(from, rest[0], missing, opened, depth + 1);
         }
-        if !matches!(from.kind(), tsl_hir::TyKind::Object(_)) || !target.is_structural() {
+        // A union of such values: each member fits.
+        if from.is_union() && !target.is_union() {
+            return from
+                .members()
+                .into_iter()
+                .all(|m| !m.is_nullish() && self.open_fit(m, target, missing, opened, depth + 1));
+        }
+        // (An interface value too: its object, whatever its class, read by
+        // name where the target's itable is missing.)
+        if !from.is_structural() || !target.is_structural() {
             return false;
         }
         if self.structural_mismatch(from, target) == Some(None) {
@@ -4263,16 +4282,18 @@ impl Checker<'_> {
                 || self.class_index(t).is_some()
                 || t.is_structural()
         };
-        if t.is_nullish() || simple(t) {
+        if t.is_nullish() || simple(t) || t.is_literal() {
             return true;
         }
         if let Some(e) = t.elem() {
             return e.is_dynamic() || self.castable(e);
         }
-        t.is_nullable()
+        // (A union of such types; see `cast_target_of` in `tsl-mir`.)
+        t.is_union()
             && !t.is_dynamic()
-            && t.non_null().members().len() == 1
-            && simple(t.non_null())
+            && t.members()
+                .into_iter()
+                .all(|m| !m.is_union() && self.castable(m))
     }
 
     /// A binary operator with an `any` operand (design doc 1.2.2, P2).
@@ -5945,17 +5966,30 @@ impl Checker<'_> {
         span: Span,
         mut access: impl FnMut(&mut Self, &mut FnCtx, hir::Expr) -> hir::Expr,
     ) -> Result<hir::Expr, hir::Expr> {
-        let members = obj.ty.members();
+        let mut members = obj.ty.members();
         if members.len() < 2 {
             return Err(obj);
         }
-        let Some(classes) = members
+        // (One member may be an interface or object type: the last branch,
+        // taken when the object is none of the classes; an instance of one
+        // of them is read as such, which gives the same property.)
+        let plain: Vec<Ty> = members
             .iter()
-            .map(|m| self.class_index(*m))
-            .collect::<Option<Vec<usize>>>()
-        else {
-            return Err(obj);
-        };
+            .copied()
+            .filter(|m| self.class_index(*m).is_none())
+            .collect();
+        match plain[..] {
+            [] => {}
+            [p] if p.is_structural() => {
+                members.retain(|m| *m != p);
+                members.push(p);
+            }
+            _ => return Err(obj),
+        }
+        let classes: Vec<usize> = members
+            .iter()
+            .map(|m| self.class_index(*m).unwrap_or(usize::MAX))
+            .collect();
         let mut stmts = Vec::new();
         let ((u, branches), branch_diags) = self.speculate(|c| {
             let u = c.temp(ctx, obj.clone(), &mut stmts);

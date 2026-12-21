@@ -1000,7 +1000,48 @@ impl Checker<'_> {
                 continue;
             }
             let (src, ty) = self.pattern_temp(ctx, value, None, out);
-            let Some(fields) = self.static_fields(ty) else {
+            // Each property of the value's type (of any member of a union;
+            // `undefined` / `null` spread nothing), read when the value has
+            // it (else `undefined`).
+            let objs: Vec<Ty> = ty
+                .members()
+                .into_iter()
+                .filter(|m| !m.is_nullish())
+                .collect();
+            let per: Option<Vec<Vec<(String, Ty)>>> = objs
+                .iter()
+                .map(|m| {
+                    let names = self.static_fields(*m)?;
+                    let types = self.fields_of(*m).unwrap_or_default();
+                    Some(
+                        names
+                            .into_iter()
+                            .filter_map(|n| {
+                                let t = types
+                                    .iter()
+                                    .find(|f| f.0 == n)
+                                    .map(|f| f.1)
+                                    .unwrap_or(Ty::Undefined);
+                                // Accessors and methods of a literal's
+                                // shape (`get#x#fn`, `m#fn`): the getter's
+                                // value, the method; setters copy nothing.
+                                match n.strip_suffix("#fn") {
+                                    Some(s) if s.starts_with("set#") => None,
+                                    Some(s) => match s.strip_prefix("get#") {
+                                        Some(p) => {
+                                            let ret = t.signature().map(|(_, r)| r)?;
+                                            Some((p.to_string(), ret))
+                                        }
+                                        None => Some((s.to_string(), t)),
+                                    },
+                                    None => Some((n, t)),
+                                }
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            let (Some(per), false) = (per, objs.is_empty()) else {
                 if ty != Ty::Error {
                     self.error(
                         codes::NOT_IMPLEMENTED,
@@ -1010,9 +1051,119 @@ impl Checker<'_> {
                 }
                 return None;
             };
-            for f in fields {
+            let nullable = objs.len() < ty.members().len();
+            let mut names: Vec<String> = Vec::new();
+            for fs in &per {
+                for (f, _) in fs {
+                    if !names.contains(f) {
+                        names.push(f.clone());
+                    }
+                }
+            }
+            let sp = value.span;
+            let undef = || e(ast::ExprKind::Ident(ident("undefined", sp)), sp);
+            for f in names {
+                let everywhere = per.iter().all(|fs| fs.iter().any(|(n, _)| *n == f));
+                let optional = per.iter().any(|fs| {
+                    fs.iter()
+                        .any(|(n, t)| *n == f && t.members().contains(&Ty::Undefined))
+                });
+                let read = if everywhere && !nullable {
+                    member(&src, &f, sp)
+                } else if everywhere {
+                    let link = e(
+                        ast::ExprKind::Member {
+                            object: Box::new(src.clone()),
+                            property: ident(&f, sp),
+                            optional: true,
+                        },
+                        sp,
+                    );
+                    e(ast::ExprKind::Chain(Box::new(link)), sp)
+                } else {
+                    let has = e(
+                        ast::ExprKind::Binary {
+                            op: ast::BinaryOp::In,
+                            lhs: Box::new(e(ast::ExprKind::Str(f.clone()), sp)),
+                            rhs: Box::new(src.clone()),
+                        },
+                        sp,
+                    );
+                    let cond = if nullable {
+                        let not_null = e(
+                            ast::ExprKind::Binary {
+                                op: ast::BinaryOp::LooseNe,
+                                lhs: Box::new(src.clone()),
+                                rhs: Box::new(e(ast::ExprKind::Null, sp)),
+                            },
+                            sp,
+                        );
+                        e(
+                            ast::ExprKind::Logical {
+                                op: ast::LogicalOp::And,
+                                lhs: Box::new(not_null),
+                                rhs: Box::new(has),
+                            },
+                            sp,
+                        )
+                    } else {
+                        has
+                    };
+                    e(
+                        ast::ExprKind::Cond {
+                            cond: Box::new(cond),
+                            then: Box::new(member(&src, &f, sp)),
+                            else_: Box::new(undef()),
+                        },
+                        sp,
+                    )
+                };
+                // A property the value may lack (optional, or missing in
+                // some member) keeps an earlier value of that name when it
+                // reads `undefined` (object types do not record whether an
+                // optional property is present).
+                let prior = plain.iter().position(|(k, _)| k.name == f);
+                let read = match prior {
+                    Some(i) if optional || !everywhere || nullable => {
+                        let (_, p) = plain.remove(i);
+                        let has_null = per.iter().any(|fs| {
+                            fs.iter()
+                                .any(|(n, t)| *n == f && t.members().contains(&Ty::Null))
+                        });
+                        if has_null {
+                            // (`null` is a value: only `undefined` keeps
+                            // the earlier one.)
+                            let defined = e(
+                                ast::ExprKind::Binary {
+                                    op: ast::BinaryOp::Ne,
+                                    lhs: Box::new(read.clone()),
+                                    rhs: Box::new(undef()),
+                                },
+                                sp,
+                            );
+                            e(
+                                ast::ExprKind::Cond {
+                                    cond: Box::new(defined),
+                                    then: Box::new(read),
+                                    else_: Box::new(p),
+                                },
+                                sp,
+                            )
+                        } else {
+                            e(
+                                ast::ExprKind::Logical {
+                                    op: ast::LogicalOp::Coalesce,
+                                    lhs: Box::new(read),
+                                    rhs: Box::new(p),
+                                },
+                                sp,
+                            )
+                        }
+                    }
+                    _ => read,
+                };
                 plain.retain(|(k, _)| k.name != f);
-                plain.push((ident(&f, value.span), member(&src, &f, value.span)));
+                plain.push((ident(&f, sp), read));
             }
         }
         Some(plain)

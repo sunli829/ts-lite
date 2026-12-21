@@ -370,7 +370,29 @@ fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
 fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
     // (`C & { p?: T }` is a `C`: its extra properties are checked when
     // read.)
-    let t = t.widened().without_ext();
+    let t = t.without_ext();
+    // String literal types are checked by value (other literals by type).
+    if let hir::TyKind::Literal(Ty::Str, values) = t.kind() {
+        return Some(CastTarget::StrIn(
+            values
+                .into_iter()
+                .filter_map(|v| match v {
+                    hir::Lit::Str(s) => Some(s),
+                    _ => None,
+                })
+                .collect(),
+        ));
+    }
+    if t.is_union() && t.non_null().is_union() {
+        let members = t
+            .members()
+            .into_iter()
+            .map(|m| cast_target_of(prog, m))
+            .collect::<Option<Vec<_>>>()?;
+        return Some(CastTarget::Union(members));
+    }
+    let exact = t;
+    let t = t.widened();
     Some(match t {
         Ty::Str => CastTarget::Str,
         Ty::Null => CastTarget::Null,
@@ -379,7 +401,7 @@ fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
         t if t.is_numeric() || t == Ty::Bool => CastTarget::Prim(prim_kind(t)),
         t if !t.is_reference() => return None,
         t if t.is_nullable() => {
-            let inner = t.non_null();
+            let inner = exact.non_null();
             if inner.is_union() {
                 return None;
             }
@@ -607,7 +629,7 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn cast_target(&self, t: Ty) -> CastTarget {
-        cast_target_of(self._prog, t).expect("a castable type")
+        cast_target_of(self._prog, t).unwrap_or_else(|| panic!("a castable type: {t}"))
     }
 
     fn new(

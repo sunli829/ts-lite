@@ -80,9 +80,22 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
         CastTarget::Array(None) => "any[]".into(),
         CastTarget::Iface(_, name) => name.clone(),
         CastTarget::Array(Some(e)) => match **e {
-            CastTarget::OrNullish { .. } => format!("({})[]", target_name(prog, e)),
+            CastTarget::OrNullish { .. } | CastTarget::Union(_) => {
+                format!("({})[]", target_name(prog, e))
+            }
+            CastTarget::StrIn(ref v) if v.len() > 1 => format!("({})[]", target_name(prog, e)),
             _ => format!("{}[]", target_name(prog, e)),
         },
+        CastTarget::StrIn(values) => values
+            .iter()
+            .map(|v| format!("{v:?}"))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        CastTarget::Union(members) => members
+            .iter()
+            .map(|m| target_name(prog, m))
+            .collect::<Vec<_>>()
+            .join(" | "),
     }
 }
 
@@ -114,6 +127,31 @@ pub(crate) unsafe fn checked_cast(
         CastTarget::Null if v == NULL => Ok(v),
         CastTarget::Undefined if v == UNDEFINED => Ok(v),
         CastTarget::Str if kind == ValueKind::Str => Ok(v),
+        CastTarget::StrIn(values)
+            if kind == ValueKind::Str && {
+                // SAFETY: a live string.
+                let s = unsafe { tsl_runtime::str_ref(v) };
+                values.iter().any(|x| *x == *s)
+            } =>
+        {
+            Ok(v)
+        }
+        CastTarget::Union(members) => {
+            for m in members {
+                // SAFETY: as above.
+                if let Ok(raw) = unsafe { checked_cast(heap, prog, first_class, v, m) } {
+                    return Ok(match m {
+                        // (Primitives of a union are boxed.)
+                        CastTarget::Prim(p) if kind != ValueKind::Prim(p.tag()) => {
+                            heap.alloc_prim(p.tag(), raw)
+                        }
+                        CastTarget::Prim(_) => v,
+                        _ => raw,
+                    });
+                }
+            }
+            Err(fail())
+        }
         CastTarget::Class(c)
             if instance_of(prog, v, first_class, prog.classes.len() as u32, *c) =>
         {
