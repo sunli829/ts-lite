@@ -591,6 +591,22 @@ impl Checker<'_> {
             }
             checked[i] = Some(e);
         }
+        // A type parameter inferred as an object literal's type where the
+        // expected type gives a named type it converts to (`const hs: Hop[] =
+        // Array.from(..., () => ({ ... }))`): the named type, so that the
+        // literals are created as it.
+        for (k, &c) in &contextual {
+            let Some(&b) = bindings.get(k) else {
+                continue;
+            };
+            let anon = |t: Ty| {
+                t.elem().unwrap_or(t).is_structural()
+                    && t.elem().unwrap_or(t) != c.elem().unwrap_or(c)
+            };
+            if b != c && c != Ty::Error && anon(b) && !b.is_union() && self.can_coerce_to(b, c) {
+                bindings.insert(k.clone(), c);
+            }
+        }
         // Type parameters not inferred from the arguments: from the
         // expected type of the call, matched against the return type.
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {

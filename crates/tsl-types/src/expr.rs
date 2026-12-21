@@ -956,17 +956,51 @@ impl Checker<'_> {
             ctx.effects += 1;
         }
         self.literal_ctx = saved;
-        // (A type assertion's literal type is not widened, as in
-        // TypeScript: `{ a: "a" as E }` has `a: E`; nor is `x as const`.)
-        if !keep
-            && !matches!(
-                e.kind,
-                ast::ExprKind::As { .. } | ast::ExprKind::ConstAssert(_)
-            )
-        {
+        // As in TypeScript, fresh literals widen (`"a"`, `cond ? 1 : 2`, a
+        // `const` of a literal): a variable, property or result declared
+        // with a union of literals keeps it (`outcome: Outcome`), and so
+        // does a type assertion (`"a" as E`, `x as const`).
+        // (Single literal types widen as before; a union of several literals
+        // that is not fresh, an enumeration such as `Outcome`, is kept.)
+        let as_like = matches!(
+            e.kind,
+            ast::ExprKind::As { .. } | ast::ExprKind::ConstAssert(_)
+        );
+        let several =
+            x.ty.members()
+                .iter()
+                .any(|m| m.literals().is_some_and(|(_, v)| v.len() > 1));
+        if !keep && !as_like && (!several || self.fresh_literal(ctx, e)) {
             x.ty = x.ty.widened();
         }
         x
+    }
+
+    /// Whether `e` is a fresh literal, whose literal type widens where no
+    /// literal type is expected.
+    fn fresh_literal(&self, ctx: &FnCtx, e: &ast::Expr) -> bool {
+        use ast::ExprKind as E;
+        match &e.kind {
+            E::Number { .. }
+            | E::Str(_)
+            | E::Bool(_)
+            | E::Template { .. }
+            | E::Unary { .. }
+            | E::Binary { .. } => true,
+            E::Cond { then, else_, .. } => {
+                self.fresh_literal(ctx, then) && self.fresh_literal(ctx, else_)
+            }
+            E::Logical { lhs, rhs, .. } => {
+                self.fresh_literal(ctx, lhs) && self.fresh_literal(ctx, rhs)
+            }
+            // A `const` of a literal (`const a = "x"; let b = a`).
+            E::Ident(id) => match self.lookup(ctx, &id.name) {
+                Some(Binding::Local { id, .. }) => ctx.const_locals.contains_key(&id),
+                Some(Binding::Global { id, .. }) => self.const_globals.contains_key(&id),
+                _ => false,
+            },
+            _ => false,
+        }
     }
 
     fn check_expr_inner(
