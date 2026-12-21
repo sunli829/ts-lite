@@ -5363,22 +5363,22 @@ impl<'a> Checker<'a> {
                     }
                     Some(t) => {
                         // (An object type returned before says nothing of
-                        // the other properties of an object literal
-                        // returned now.)
-                        let extra = match (&v.kind, t.kind()) {
-                            (ast::ExprKind::Object(props), hir::TyKind::Object(fields)) => props
-                                .iter()
-                                .any(|(k, _)| !fields.iter().any(|f| f.0 == k.name)),
-                            _ => false,
-                        };
-                        let e = if extra {
+                        // an object literal of other properties returned
+                        // now, also as a branch of a conditional.)
+                        let other = other_literal(v, t);
+                        let e = if other {
                             self.check_expr(ctx, v, None)
                         } else {
                             self.check_expr_for(ctx, v, t)
                         };
                         let mark = self.diags.len();
                         let y = self.coerce(e.clone(), t);
-                        if self.diags.len() == mark || e.ty == Ty::Void {
+                        // (Such a literal widens the type even when it
+                        // would convert: its other properties are read.)
+                        let widens = other
+                            && e.ty != t
+                            && typeops::normalized_objects(t, e.ty).is_some_and(|n| n != t);
+                        if (self.diags.len() == mark || e.ty == Ty::Void) && !widens {
                             y
                         } else {
                             // Another type: the return type is the
@@ -5660,5 +5660,29 @@ pub(crate) fn zero_value(t: Ty, span: Span) -> hir::Expr {
         kind: ExprKind::Const(c),
         ty: t,
         span,
+    }
+}
+
+/// Whether `v` is (or has as a conditional's branch) an object literal
+/// whose properties are not those of object type `t`, required ones
+/// included.
+fn other_literal(v: &ast::Expr, t: Ty) -> bool {
+    match &v.kind {
+        ast::ExprKind::Cond { then, else_, .. } => {
+            other_literal(then, t) || other_literal(else_, t)
+        }
+        ast::ExprKind::Object(props) => {
+            let hir::TyKind::Object(fields) = t.kind() else {
+                return false;
+            };
+            props
+                .iter()
+                .any(|(k, _)| !fields.iter().any(|f| f.0 == k.name))
+                || fields.iter().any(|(n, ft)| {
+                    !ft.members().contains(&Ty::Undefined)
+                        && !props.iter().any(|(k, _)| k.name == *n)
+                })
+        }
+        _ => false,
     }
 }

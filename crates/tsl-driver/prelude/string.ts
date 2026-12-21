@@ -268,3 +268,140 @@ String.prototype[Symbol.iterator] = function* (this: string): Generator<string> 
     yield c;
   }
 };
+
+const __uriHex = "0123456789ABCDEF";
+
+/** `s` with the characters not in `keep` (nor ASCII letters and digits) as `%XX` escapes of their UTF-8 bytes. */
+function __uriEncode(s: string, keep: string): string {
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const c = s.charCodeAt(i);
+    if (
+      (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c < 128 && keep.indexOf(s[i]) >= 0)
+    ) {
+      out += s[i];
+      i++;
+      continue;
+    }
+    let cp = c;
+    if (c >= 0xdc00 && c <= 0xdfff) {
+      throw new URIError("URI malformed");
+    }
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const d = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (d < 0xdc00 || d > 0xdfff) {
+        throw new URIError("URI malformed");
+      }
+      cp = (c - 0xd800) * 0x400 + (d - 0xdc00) + 0x10000;
+      i++;
+    }
+    i++;
+    const bytes: number[] = [];
+    if (cp < 0x80) {
+      bytes.push(cp);
+    } else if (cp < 0x800) {
+      bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 63));
+    } else if (cp < 0x10000) {
+      bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+    } else {
+      bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+    }
+    for (const b of bytes) {
+      out += "%" + __uriHex[b >> 4] + __uriHex[b & 15];
+    }
+  }
+  return out;
+}
+
+function __uriHexDigit(c: number): number {
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 65 && c <= 70) return c - 55;
+  if (c >= 97 && c <= 102) return c - 87;
+  return -1;
+}
+
+/** The byte of the `%XX` escape at `i` of `s` (a `URIError` if there is none). */
+function __uriByte(s: string, i: number): number {
+  if (i + 2 >= s.length) {
+    throw new URIError("URI malformed");
+  }
+  const h = __uriHexDigit(s.charCodeAt(i + 1));
+  const l = __uriHexDigit(s.charCodeAt(i + 2));
+  if (s[i] !== "%" || h < 0 || l < 0) {
+    throw new URIError("URI malformed");
+  }
+  return h * 16 + l;
+}
+
+/** `s` with its `%XX` escapes of UTF-8 sequences decoded, but those of single characters in `reserved`. */
+function __uriDecode(s: string, reserved: string): string {
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] !== "%") {
+      out += s[i];
+      i++;
+      continue;
+    }
+    const start = i;
+    const b = __uriByte(s, i);
+    i += 3;
+    if (b < 0x80) {
+      const ch = String.fromCharCode(b);
+      out += reserved.indexOf(ch) >= 0 ? s.substring(start, i) : ch;
+      continue;
+    }
+    let n = 0;
+    let cp = 0;
+    if ((b & 0xe0) === 0xc0) {
+      n = 1;
+      cp = b & 31;
+    } else if ((b & 0xf0) === 0xe0) {
+      n = 2;
+      cp = b & 15;
+    } else if ((b & 0xf8) === 0xf0) {
+      n = 3;
+      cp = b & 7;
+    } else {
+      throw new URIError("URI malformed");
+    }
+    for (let k = 0; k < n; k++) {
+      const x = __uriByte(s, i);
+      if ((x & 0xc0) !== 0x80) {
+        throw new URIError("URI malformed");
+      }
+      cp = cp * 64 + (x & 63);
+      i += 3;
+    }
+    const min = n === 1 ? 0x80 : n === 2 ? 0x800 : 0x10000;
+    if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+      throw new URIError("URI malformed");
+    }
+    out += String.fromCodePoint(cp);
+  }
+  return out;
+}
+
+/** `uriComponent` with all but `A-Z a-z 0-9 - _ . ! ~ * ' ( )` as `%XX` escapes of their UTF-8 bytes. */
+function encodeURIComponent(uriComponent: string | number | boolean): string {
+  return __uriEncode(`${uriComponent}`, "-_.!~*'()");
+}
+
+/** `uri` with all but letters, digits and `- _ . ! ~ * ' ( ) ; , / ? : @ & = + $ #` as `%XX` escapes. */
+function encodeURI(uri: string): string {
+  return __uriEncode(uri, "-_.!~*'();,/?:@&=+$#");
+}
+
+/** `encodedURIComponent` with its `%XX` escapes decoded (a `URIError` if malformed). */
+function decodeURIComponent(encodedURIComponent: string): string {
+  return __uriDecode(encodedURIComponent, "");
+}
+
+/** `encodedURI` with its `%XX` escapes decoded, but those of `; / ? : @ & = + $ , #`. */
+function decodeURI(encodedURI: string): string {
+  return __uriDecode(encodedURI, ";/?:@&=+$,#");
+}

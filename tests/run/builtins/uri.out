@@ -1,0 +1,5 @@
+a%20b%26c%3Dd%2F%C3%A9%F0%9F%98%80 http://x.com/a%20b?q=%C3%A9#f
+a b&c=d/é😀 a b%3F%23
+true URI malformed
+12 -5 -67153019 31 32 0
+42

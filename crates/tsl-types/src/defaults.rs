@@ -46,6 +46,20 @@ pub(crate) fn simple_operand(e: &ast::Expr) -> bool {
         ast::ExprKind::Cond { cond, then, else_ } => {
             simple_operand(cond) && simple_operand(then) && simple_operand(else_)
         }
+        ast::ExprKind::As { expr, .. }
+        | ast::ExprKind::Satisfies { expr, .. }
+        | ast::ExprKind::ConstAssert(expr)
+        | ast::ExprKind::NonNull(expr)
+        | ast::ExprKind::Unary { expr, .. } => simple_operand(expr),
+        ast::ExprKind::Binary { lhs, rhs, .. } => simple_operand(lhs) && simple_operand(rhs),
+        ast::ExprKind::Template { exprs, .. } => exprs.iter().all(simple_operand),
+        // (Calls of simple operands: no closures to create twice.)
+        ast::ExprKind::Call {
+            callee,
+            args,
+            optional: false,
+            ..
+        } => simple_operand(callee) && args.iter().all(simple_operand),
         _ => false,
     }
 }

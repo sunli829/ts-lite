@@ -1993,6 +1993,96 @@ impl Checker<'_> {
         }
     }
 
+    /// `o[k] = v` with `k` a union of string literals naming properties of
+    /// `o` of one type (`loaded[name] = sound`): `k === "a" ? (o.a = v) :
+    /// ...`, `o` and `k` evaluated once (variables or property reads).
+    fn literal_key_assign(
+        &mut self,
+        ctx: &mut FnCtx,
+        object: &ast::Expr,
+        index: &ast::Expr,
+        value: &ast::Expr,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        if !crate::defaults::simple_operand(object) || !crate::defaults::simple_operand(index) {
+            return None;
+        }
+        let (ot, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
+        if !(ot.is_structural() || self.class_index(ot).is_some())
+            || ot.elem().is_some()
+            || ot.dict_value().is_some()
+            || crate::typeops::tuple_elems(ot).is_some()
+        {
+            return None;
+        }
+        let (it, _) = self.speculate(|c| c.check_expr(ctx, index, None).ty);
+        let (base, values) = it.literals()?;
+        if base != Ty::Str || values.len() < 2 {
+            return None;
+        }
+        let keys: Vec<String> = values
+            .into_iter()
+            .map(|v| match v {
+                Lit::Str(s) => Some(s),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let fields = self.fields_of(ot)?;
+        let tys: Vec<Ty> = keys
+            .iter()
+            .map(|k| fields.iter().find(|f| f.0 == *k).map(|f| f.1))
+            .collect::<Option<_>>()?;
+        let t = tys[0];
+        if tys.iter().any(|x| *x != t) {
+            return None;
+        }
+        let mut stmts = Vec::new();
+        let o = self.check_expr(ctx, object, None);
+        let o = self.bind_temp(ctx, o, &mut stmts);
+        let k = self.check_expr(ctx, index, None);
+        let k = self.bind_temp(ctx, k, &mut stmts);
+        let v = self.check_expr_coerce(ctx, value, t);
+        let v = self.bind_temp(ctx, v, &mut stmts);
+        let ex = |kind| ast::Expr { kind, span };
+        let store = |key: &str| {
+            ex(ast::ExprKind::Assign {
+                op: None,
+                target: Box::new(ex(ast::ExprKind::Member {
+                    object: Box::new(o.clone()),
+                    property: ast::Ident {
+                        name: key.to_string(),
+                        span,
+                    },
+                    optional: false,
+                })),
+                value: Box::new(v.clone()),
+            })
+        };
+        let (last, rest) = keys.split_last()?;
+        let mut chain = store(last);
+        for key in rest.iter().rev() {
+            chain = ex(ast::ExprKind::Cond {
+                cond: Box::new(ex(ast::ExprKind::Binary {
+                    op: ast::BinaryOp::Eq,
+                    lhs: Box::new(k.clone()),
+                    rhs: Box::new(ex(ast::ExprKind::Str(key.clone()))),
+                })),
+                then: Box::new(store(key)),
+                else_: Box::new(chain),
+            });
+        }
+        let value = self.check_expr(ctx, &chain, None);
+        let ty = value.ty;
+        Some(mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        ))
+    }
+
     /// The normalized type of conditional branches `a` / `b` (see
     /// `check_cond_expr`): both object literals of simple values (checked
     /// again with it), of object types `at` / `bt` with different
@@ -2077,7 +2167,7 @@ impl Checker<'_> {
             return self.build_dict_literal(ctx, &entries, expected, span);
         }
         let mut stmts = Vec::new();
-        let Some(plain) = self.expand_object_spread(ctx, props, &mut stmts) else {
+        let Some(plain) = self.expand_object_spread(ctx, props, expected, &mut stmts) else {
             return error_expr(span);
         };
         let value = self.object_literal(ctx, &plain, expected, span);
@@ -2313,6 +2403,7 @@ impl Checker<'_> {
         property: &ast::Ident,
         span: Span,
     ) -> hir::Expr {
+        let obj = str_literal_as_string(obj);
         // Any property of `never` (unreachable code) is `never`, as in
         // TypeScript.
         if obj.ty == Ty::Never {
@@ -2667,6 +2758,7 @@ impl Checker<'_> {
         object_span: Span,
         span: Span,
     ) -> hir::Expr {
+        let obj = str_literal_as_string(obj);
         if self.is_template_strings_array(obj.ty) {
             let arr = self.template_strings_as_array(obj);
             return self.index_access(ctx, arr, index, object_span, span);
@@ -4933,6 +5025,19 @@ impl Checker<'_> {
         if let Some(t) = self.ns_rewrite(ctx, target) {
             return self.assign(ctx, op, &t, value, span);
         }
+        if let (
+            None,
+            ast::ExprKind::Index {
+                object,
+                index,
+                optional: false,
+            },
+        ) = (op, &target.kind)
+        {
+            if let Some(e) = self.literal_key_assign(ctx, object, index, value, span) {
+                return e;
+            }
+        }
         // Mutably captured variable inside a local class (`x = v` / `x += v`).
         if let ast::ExprKind::Ident(id) = &target.kind {
             if self.resolve_name(ctx, &id.name).is_none() {
@@ -5728,6 +5833,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        let obj = str_literal_as_string(obj);
         // A method of `never` (unreachable code): its arguments are checked,
         // the result is `never`.
         if obj.ty == Ty::Never {
@@ -7599,4 +7705,13 @@ pub(crate) fn checked_elem(read: hir::Expr) -> hir::Expr {
     } else {
         read
     }
+}
+
+/// A value of a string literal type (or a union of them) as a `string`,
+/// for its properties and methods (the same representation).
+fn str_literal_as_string(mut e: hir::Expr) -> hir::Expr {
+    if e.ty.is_literal() && e.ty.widened() == Ty::Str {
+        e.ty = Ty::Str;
+    }
+    e
 }

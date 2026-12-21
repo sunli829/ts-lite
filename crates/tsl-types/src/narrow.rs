@@ -467,12 +467,21 @@ impl Checker<'_> {
                 lhs,
                 rhs,
             } => {
-                let (_, f1) = self.cond_facts(ctx, lhs);
+                let (t1, f1) = self.cond_facts(ctx, lhs);
                 let saved = ctx.narrow.clone();
                 self.apply_facts(ctx, &f1);
-                let (_, f2) = self.cond_facts(ctx, rhs);
+                let (t2, f2) = self.cond_facts(ctx, rhs);
                 ctx.narrow = saved;
-                (Vec::new(), f1.into_iter().chain(f2).collect())
+                // True: what either side gives a path (`k === "a" || k ===
+                // "b"`: `"a" | "b"`), for paths both narrow.
+                let t: Facts = t1
+                    .iter()
+                    .filter_map(|(k, a)| {
+                        let (_, b) = t2.iter().rev().find(|(k2, _)| k2 == k)?;
+                        Some((k.clone(), Ty::union([*a, *b])))
+                    })
+                    .collect();
+                (t, f1.into_iter().chain(f2).collect())
             }
             E::Binary { op, lhs, rhs } if op.is_equality() => {
                 let (lhs, rhs) = (assigned_var(lhs), assigned_var(rhs));

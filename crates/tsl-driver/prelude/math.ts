@@ -198,6 +198,29 @@ namespace Math {
     return __math_cbrt(x);
   }
 
+  /** The 32-bit integer product of `a` and `b` (as C's `int32_t` multiplication). */
+  export function imul(a: number, b: number): number {
+    const ah = (a >>> 16) & 0xffff;
+    const al = a & 0xffff;
+    const bh = (b >>> 16) & 0xffff;
+    const bl = b & 0xffff;
+    return (al * bl + (((ah * bl + al * bh) << 16) >>> 0)) | 0;
+  }
+
+  /** The number of leading zero bits of `x` as a 32-bit unsigned integer. */
+  export function clz32(x: number): number {
+    let v = x >>> 0;
+    if (v === 0) {
+      return 32;
+    }
+    let n = 0;
+    while (v < 0x80000000) {
+      v = v * 2;
+      n++;
+    }
+    return n;
+  }
+
   /** `x` rounded to the nearest 32-bit float. */
   export function fround(x: number): number {
     return __math_fround(x);

@@ -986,10 +986,51 @@ impl Checker<'_> {
     /// `...` in the property list): each spread value is copied field by
     /// field (later properties win). Returns the plain property list and
     /// the statements evaluating the spread values.
+    /// The expected type of spread operand `value` (object literals, also
+    /// as branches of conditionals) in an object literal of expected type
+    /// `t`: the properties of `t` the literals give, all optional.
+    fn spread_context(&mut self, value: &ast::Expr, t: Ty) -> Option<Ty> {
+        fn keys(e: &ast::Expr, out: &mut Vec<String>) -> bool {
+            match &e.kind {
+                ast::ExprKind::Cond { then, else_, .. } => keys(then, out) && keys(else_, out),
+                ast::ExprKind::Object(props) => {
+                    for (k, _) in props {
+                        if k.name == "..." {
+                            return false;
+                        }
+                        if !out.contains(&k.name) {
+                            out.push(k.name.clone());
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        let mut names = Vec::new();
+        if !keys(value, &mut names) || names.is_empty() {
+            return None;
+        }
+        let t = t.non_null();
+        if !t.is_structural() {
+            return None;
+        }
+        let fields = self.fields_of(t)?;
+        let props = names
+            .into_iter()
+            .map(|n| {
+                let (_, ft) = fields.iter().find(|f| f.0 == n)?;
+                Some((n, Ty::union([*ft, Ty::Undefined])))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Ty::object(props))
+    }
+
     pub(crate) fn expand_object_spread(
         &mut self,
         ctx: &mut FnCtx,
         props: &[(ast::Ident, ast::Expr)],
+        expected: Option<Ty>,
         out: &mut Vec<hir::Stmt>,
     ) -> Option<Vec<(ast::Ident, ast::Expr)>> {
         let mut plain: Vec<(ast::Ident, ast::Expr)> = Vec::new();
@@ -999,7 +1040,18 @@ impl Checker<'_> {
                 plain.push((key.clone(), value.clone()));
                 continue;
             }
-            let (src, ty) = self.pattern_temp(ctx, value, None, out);
+            // Object literals spread (`...(c ? {} : { s: "solid" })`) take
+            // the properties they give from the enclosing literal's
+            // expected type, as in TypeScript (literal types kept).
+            let context = expected.and_then(|t| self.spread_context(value, t));
+            let (src, ty) = match context {
+                Some(t) => {
+                    let e = self.check_expr_coerce(ctx, value, t);
+                    let ty = e.ty;
+                    (self.bind_temp(ctx, e, out), ty)
+                }
+                None => self.pattern_temp(ctx, value, None, out),
+            };
             // Each property of the value's type (of any member of a union;
             // `undefined` / `null` spread nothing), read when the value has
             // it (else `undefined`).
@@ -1052,10 +1104,17 @@ impl Checker<'_> {
                 return None;
             };
             let nullable = objs.len() < ty.members().len();
+            // (Properties the expected object type does not have are not
+            // copied: as in TypeScript, spread ones are not excess.)
+            let wanted = expected
+                .map(Ty::non_null)
+                .filter(|t| t.is_structural() && t.dict_value().is_none())
+                .and_then(|t| self.fields_of(t));
             let mut names: Vec<String> = Vec::new();
             for fs in &per {
                 for (f, _) in fs {
-                    if !names.contains(f) {
+                    let known = wanted.as_ref().is_none_or(|w| w.iter().any(|x| x.0 == *f));
+                    if known && !names.contains(f) {
                         names.push(f.clone());
                     }
                 }
