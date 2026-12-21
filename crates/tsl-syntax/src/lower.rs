@@ -43,6 +43,8 @@ pub(crate) struct Lowerer {
     class_captures: std::collections::HashMap<u32, Vec<String>>,
     /// Lowering a declaration file (`.d.ts`): every declaration is ambient.
     pub(crate) ambient_file: bool,
+    /// The module's `file:` URL (`import.meta.url`).
+    pub(crate) module_url: String,
     /// Depth of `declare namespace` / `declare module` blocks being lowered.
     declare_depth: u32,
     /// Lowering the members of an ambient class.
@@ -315,6 +317,7 @@ impl Lowerer {
             mapped_keyof: Vec::new(),
             class_captures: std::collections::HashMap::new(),
             ambient_file: false,
+            module_url: String::new(),
             declare_depth: 0,
             ambient_class: false,
             ambient_fns: Vec::new(),
@@ -4537,6 +4540,17 @@ impl Lowerer {
             o::Expression::FunctionExpression(f) => self.lower_function_expr(f, span)?,
             o::Expression::ClassExpression(c) => self.lower_class_expr(c)?,
             o::Expression::NullLiteral(_) => ExprKind::Null,
+            // `import.meta`: the module's `{ url }`.
+            o::Expression::ImportMeta(_) => ExprKind::Object(vec![(
+                Ident {
+                    name: "url".into(),
+                    span,
+                },
+                Expr {
+                    kind: ExprKind::Str(self.module_url.clone()),
+                    span,
+                },
+            )]),
             // `import("./m")`: a promise of the module's namespace object, the
             // module loaded with the program (a hidden namespace import).
             o::Expression::ImportExpression(i)

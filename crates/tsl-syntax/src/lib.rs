@@ -53,12 +53,25 @@ pub fn parse_file(
     }
     let mut lowerer = lower::Lowerer::new(file);
     lowerer.ambient_file = path.ends_with(".d.ts");
+    lowerer.module_url = module_url(path);
     lowerer.jsx_import_source = jsx_import_source.map(str::to_string);
     lowerer.mapped_keyof = mapped_keyof;
     lowerer.enter_module_ns(ns);
     let module = lowerer.module(&ret.program);
     diags.extend(lowerer.diags);
     (module, diags)
+}
+
+/// The `file:` URL of a module's path (`import.meta.url`).
+fn module_url(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    if p.starts_with('/') {
+        format!("file://{p}")
+    } else if p.as_bytes().get(1) == Some(&b':') {
+        format!("file:///{p}")
+    } else {
+        p
+    }
 }
 
 /// oxc's syntax errors as diagnostics of `file`.
