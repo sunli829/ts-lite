@@ -1767,7 +1767,7 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 **决定**
 
 - **`any` = 最小形式 + 只读动态访问**：接收任何值，可收窄、原样传递，赋给具体类型时做检查型转换（同 `as`）；只读访问 `x.a` / `x[k]` / `x?.a`、方法与函数调用、比较、真值、`||` / `??`、算术，结果仍为 `any`，运行时查找只在出现 `any` 处生成（参考 `js-compat-backup` 上 ab5bb08 的读取部分）。不支持写入、`delete` 与添加属性（编译错误，记入 ts-differences）。依据：`chat/local.ts` 读 `JSON.parse` 结果的字段；`children: any` 只需传递。
-- **`as`**：编译期同 tsc（可比较关系，否则 TS2352；`as unknown as T` 允许）。运行时表示相同的转换零成本（`as const`、上转、字符串到字面量联合、`Record` 键的收窄、字面量元素数组；字面量值不检查，同 tsc）；表示不同的向下转型（联合到成员、`unknown` / `any` 到具体类型、到类）做一次类型测试，失败抛 `TypeError`（与 tsc 的差异）；`X & { 额外属性 }` 先按 `X` 检查，额外属性不在值的类上时经只读动态访问读取。参考 80db12a 与 D2 之前的 `CheckedCast`。
+- **`as`**：编译期同 tsc（可比较关系，否则 TS2352；`as unknown as T` 允许）。运行时表示相同的转换零成本（`as const`、上转、字符串到字面量联合、`Record` 键的收窄、字面量元素数组；字面量值不检查，同 tsc）；表示不同的向下转型（联合到成员、`unknown` / `any` 到具体类型、到类）做一次类型测试，失败抛 `TypeError`（与 tsc 的差异）；转为对象类型而值的类型没有其中的属性（`X & { 额外属性 }`、`(err as { code?: string }).code`）为编译错误，不做运行时按名字查找（2026-12-21 决定：nsh 侧为带 `code` 的错误声明类，使用方用 `instanceof` 收窄）。参考 80db12a 与 D2 之前的 `CheckedCast`。
 - **不支持** `Object.defineProperty` 等在运行时给对象增加属性的写法；`X.prototype.m.call(o, …)` 在编译期降为直接调用（通用规则，不按 API 名字特判）。
 - **nsh 的宿主 API 可改为精确类型**（如编辑器的 `resolve` / `nodeRect` / `pageCoordsAtPos` 现返回 `unknown`，使用方再 `as` 成自己的类型）：精确类型如实反映运行时的值时，使用方的 `as` 仍然成立（tsc 对 `as` 用可比较关系），并多数变为零成本。验收：改完后 `tsc --strict` 检查全部 examples 与 website/demos 不新增错误。属于 nsh 侧，暂不动 nsh 仓库。
 
