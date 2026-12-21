@@ -25,3 +25,8 @@ console.log(<Text>
 console.log(<Box title="t">a{1}{true}</Box>);
 const frag: JSX.Element = <>{1}{"x"}{null}</>;
 console.log(frag);
+// A component taking no props, used without attributes or children.
+function Hello(): JSX.Element {
+  return "hello";
+}
+console.log(<Hello />);

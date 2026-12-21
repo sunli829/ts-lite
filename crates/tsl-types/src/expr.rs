@@ -1056,6 +1056,35 @@ impl Checker<'_> {
                     }
                     _ => Some(elem),
                 };
+                // A component taking no props (`function App()`) used without
+                // attributes or children (`<App />`): called without them.
+                let without_props;
+                let inner: &ast::Expr = match &inner.kind {
+                    ast::ExprKind::Call {
+                        callee,
+                        args,
+                        type_args,
+                        optional,
+                    } if matches!(args.as_slice(), [a] if matches!(&a.kind, ast::ExprKind::Object(ps) if ps.is_empty()))
+                        && self
+                            .speculate(|c| c.check_expr(ctx, callee, None).ty)
+                            .0
+                            .signature()
+                            .is_some_and(|(ps, _)| ps.is_empty()) =>
+                    {
+                        without_props = ast::Expr {
+                            kind: ast::ExprKind::Call {
+                                callee: callee.clone(),
+                                args: Vec::new(),
+                                type_args: type_args.clone(),
+                                optional: *optional,
+                            },
+                            span: inner.span,
+                        };
+                        &without_props
+                    }
+                    _ => inner,
+                };
                 let x = self.check_expr(ctx, inner, expected);
                 self.coerce(x, elem)
             }
