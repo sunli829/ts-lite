@@ -2081,6 +2081,11 @@ impl Checker<'_> {
         if let Some(e) = self.static_member(ctx, object, property, span) {
             return e;
         }
+        if let ast::ExprKind::As { expr, ty } = &object.kind {
+            if let Some(e) = self.as_member_read(ctx, expr, ty, property, span) {
+                return e;
+            }
+        }
         let obj = self.check_expr(ctx, object, None);
         let e = self.member_access(ctx, obj, property, span);
         // A narrowed field path (`x.f` after `x.f !== null`).
@@ -2090,6 +2095,67 @@ impl Checker<'_> {
             }
         }
         e
+    }
+
+    /// `(x as T).p` where `x` (an object) is not a `T` statically but may be
+    /// one (`(err as { code?: string }).code`): `p` read from the value
+    /// itself, by name at run time when its type does not have it (absent
+    /// is `undefined`), and checked to be a `T["p"]` (design doc 11.16).
+    fn as_member_read(
+        &mut self,
+        ctx: &mut FnCtx,
+        expr: &ast::Expr,
+        ty: &ast::TypeExpr,
+        property: &ast::Ident,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let target = self.resolve_type_in(ctx, ty);
+        if !matches!(target.kind(), tsl_hir::TyKind::Object(_)) {
+            return None;
+        }
+        let members = self.members_of(target)?;
+        let (_, want, _) = members
+            .fields
+            .iter()
+            .find(|(n, _, _)| *n == property.name)
+            .cloned()?;
+        let x = self.check_expr(ctx, expr, None);
+        if x.ty == Ty::Error {
+            return Some(x);
+        }
+        if x.ty.is_nullable()
+            || !x.ty.is_reference()
+            || x.ty.is_dynamic()
+            || self.can_coerce_to(x.ty, target)
+            || !self.may_overlap(x.ty, target)
+        {
+            let obj = self.as_cast(x, target, span);
+            return Some(self.member_access(ctx, obj, property, span));
+        }
+        if self.type_has_prop(x.ty, &property.name) == crate::narrow::PropPresence::Always {
+            let v = self.member_access(ctx, x, property, span);
+            return Some(self.coerce(v, want));
+        }
+        let host = self
+            .hosts
+            .iter()
+            .position(|h| h.module.as_deref() == Some("reflect") && h.name == "getField")?;
+        let obj = self.coerce(x, Ty::Unknown);
+        let key = mk(
+            ExprKind::Const(Const::Str(property.name.clone())),
+            Ty::Str,
+            property.span,
+        );
+        let key = self.coerce(key, Ty::Unknown);
+        let read = mk(
+            ExprKind::CallHost {
+                host: hir::HostFnId(host as u32),
+                args: vec![obj, key],
+            },
+            Ty::Unknown,
+            span,
+        );
+        Some(self.narrow_checked(read, want))
     }
 
     /// Checks `inner!`.
@@ -3787,6 +3853,8 @@ impl Checker<'_> {
         }
         match (self.class_index(src), self.class_index(target)) {
             (Some(a), Some(b)) => self.is_subclass(b, a),
+            // (A subclass may have the members.)
+            (Some(_), None) => target.is_structural(),
             (_, b) if src.is_structural() => b.is_some() || target.is_structural(),
             _ => false,
         }
