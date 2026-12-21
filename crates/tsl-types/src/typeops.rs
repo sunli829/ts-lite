@@ -465,6 +465,12 @@ impl Checker<'_> {
                     if self.funcs[f.0 as usize].ret.is_none()
                         && self.funcs[f.0 as usize].type_params.is_empty()
                     {
+                        // (While declaring signatures: later, see
+                        // `late_sigs`.)
+                        if let Some(waits) = &mut self.typeof_waits {
+                            waits.push(f);
+                            return Ty::Error;
+                        }
                         self.ensure_checked(f, Some(name.span));
                     }
                     let info = &self.funcs[f.0 as usize];

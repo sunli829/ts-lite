@@ -546,6 +546,14 @@ struct Checker<'a> {
     /// infers the return type from the other `return`s; the body is then
     /// checked again with it.
     rec_guess: HashSet<FuncId>,
+    /// While declaring a function's signature: the functions whose
+    /// result `typeof` needs inferred (their bodies are checked later,
+    /// see `late_sigs`).
+    typeof_waits: Option<Vec<FuncId>>,
+    /// Functions whose signatures name `typeof` of a function without a
+    /// declared result: resolved during module initialization before item
+    /// `ready` (after the module variables those bodies use).
+    late_sigs: Vec<(FuncId, usize, usize)>,
     /// Versions of functions with a rest parameter for a number of
     /// arguments, by function and number (`None`: not possible; see
     /// `restspec`).
@@ -886,6 +894,8 @@ impl<'a> Checker<'a> {
             predicates: HashMap::new(),
             global_predicates: HashMap::new(),
             rec_guess: HashSet::new(),
+            typeof_waits: None,
+            late_sigs: Vec::new(),
             rest_specs: HashMap::new(),
             rest_arity: HashMap::new(),
             native_imports: Vec::new(),
@@ -1261,11 +1271,20 @@ impl<'a> Checker<'a> {
                     }
                 }
                 ast::Item::Function(f) => {
+                    self.typeof_waits = Some(Vec::new());
+                    let mark = self.diags.len();
                     let params = self.param_list_types(&f.params);
                     let ret = f.ret.as_ref().map(|t| self.resolve_type(t));
                     let sigs =
                         self.pending_sigs(&f.params, f.ret.as_ref(), &f.overloads, Vec::new());
                     let id = FuncId(self.funcs.len() as u32);
+                    let waits = self.typeof_waits.take().unwrap_or_default();
+                    if !waits.is_empty() {
+                        // (Reported when resolved again.)
+                        self.diags.truncate(mark);
+                        let ready = self.late_sig_ready(&waits);
+                        self.late_sigs.push((id, index, ready));
+                    }
                     self.register_sigs(id, sigs);
                     self.funcs.push(FuncInfo {
                         name: f.name.name.clone(),
@@ -2527,6 +2546,7 @@ impl<'a> Checker<'a> {
         );
         let mut body = Vec::new();
         self.init_range(&mut ctx, 0, module.items.len(), &mut body);
+        self.resolve_late_sigs(usize::MAX);
         self.ns = String::new();
         let mut f = hir::Function {
             name: "<module>".to_string(),
@@ -2546,6 +2566,65 @@ impl<'a> Checker<'a> {
             f.locals = ctx.locals;
         }
         self.init = Some(f);
+    }
+
+    /// The first item before which the signatures waiting for the results
+    /// of `waits` can be resolved: after the last module variable (without
+    /// a declared type) their bodies use.
+    fn late_sig_ready(&self, waits: &[FuncId]) -> usize {
+        let module = self.module;
+        let mut used = HashSet::new();
+        for &w in waits {
+            if let FuncSource::Function(i) = self.funcs[w.0 as usize].source {
+                if let ast::Item::Function(f) = &module.items[i] {
+                    used.extend(closure::names_used(&f.body.stmts));
+                }
+            }
+        }
+        let mut ready = 0;
+        for (index, item) in module.items.iter().enumerate() {
+            if let ast::Item::Stmt(ast::Stmt {
+                kind: ast::StmtKind::Let { name, ty: None, .. },
+                ..
+            }) = item
+            {
+                let short = name.name.rsplit('.').next().unwrap_or(&name.name);
+                if used.contains(&name.name) || used.contains(short) {
+                    ready = index + 1;
+                }
+            }
+        }
+        ready
+    }
+
+    /// Resolves the signatures waiting (see `late_sigs`) to be resolved
+    /// before item `index` (all of them past the last item).
+    fn resolve_late_sigs(&mut self, index: usize) {
+        if self.late_sigs.is_empty() {
+            return;
+        }
+        let module = self.module;
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late_sigs)
+            .into_iter()
+            .partition(|&(_, _, ready)| ready <= index);
+        self.late_sigs = later;
+        for (id, item, _) in now {
+            let ast::Item::Function(f) = &module.items[item] else {
+                continue;
+            };
+            let ns = self.item_ns(item);
+            self.with_ns(ns, |this| {
+                let params = this.param_list_types(&f.params);
+                let ret = f.ret.as_ref().map(|t| this.resolve_type(t));
+                let sigs = this.pending_sigs(&f.params, f.ret.as_ref(), &f.overloads, Vec::new());
+                this.register_sigs(id, sigs);
+                let info = &mut this.funcs[id.0 as usize];
+                info.params = params;
+                if ret.is_some() {
+                    info.ret = ret;
+                }
+            });
+        }
     }
 
     /// The type of `init` (whose closures refer to the variable it
@@ -2604,6 +2683,7 @@ impl<'a> Checker<'a> {
     fn init_range(&mut self, ctx: &mut FnCtx, start: usize, end: usize, body: &mut Vec<hir::Stmt>) {
         let module = self.module;
         for (index, item) in module.items.iter().enumerate().take(end).skip(start) {
+            self.resolve_late_sigs(index);
             if let ast::Item::Stmt(stmt) = item {
                 if let ast::StmtKind::Using {
                     name,

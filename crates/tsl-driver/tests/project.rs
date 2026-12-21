@@ -439,3 +439,19 @@ fn module_declarations_hide_globals() {
     let main = "export {};\nconst Thing = \"https://example.com\";\nconst t: string = Thing;\n";
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
 }
+
+/// A signature naming `typeof f` of a function without a declared result
+/// whose body uses imports and module variables: resolved once they are
+/// known.
+#[test]
+fn typeof_inferred_function_in_signature() {
+    let dir = tree(
+        "typeof_inferred_sig",
+        &[(
+            "lib.ts",
+            "export class App { texts(): string[] { return [\"a\", \"bb\"]; } }\nexport async function open(path: string): Promise<App> { return new App(); }\n",
+        )],
+    );
+    let main = "import { open } from \"./lib\";\nconst ITEM = \"item\";\nasync function openDemo(desktop = false) {\n  const app = await open(desktop ? ITEM : \"x\");\n  return app;\n}\nasync function count(app: Awaited<ReturnType<typeof openDemo>>) {\n  return app.texts().filter((t) => t.length > 1).length;\n}\nopenDemo().then(async (a) => console.log(await count(a)));\n";
+    assert_eq!(check(&dir, main, &Project::default()), Vec::<String>::new());
+}

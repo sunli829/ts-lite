@@ -72,6 +72,16 @@ pub(crate) fn boxed_names_expr(e: &ast::Expr) -> HashSet<String> {
     w.nested.intersection(&w.assigned).cloned().collect()
 }
 
+/// The names a function body refers to (also in nested functions).
+pub(crate) fn names_used(body: &[ast::Stmt]) -> HashSet<String> {
+    let mut w = Walker {
+        depth: 1,
+        ..Walker::default()
+    };
+    w.stmts(body);
+    w.nested
+}
+
 /// Whether a function inside `e` refers to `name` (a variable used in its
 /// own initializer, e.g. `const t = setInterval(() => clearInterval(t))`).
 pub(crate) fn refers_in_closure(name: &str, e: &ast::Expr) -> bool {
