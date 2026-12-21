@@ -2612,6 +2612,17 @@ impl Checker<'_> {
                     Ok(e) => return e,
                     Err(obj) => obj,
                 };
+                // A property of every member of a union of interfaces and
+                // object types, of different types (`Finish | {
+                // backgroundColor: string }`): read by name, as an object
+                // with that property of their union (P2005).
+                let obj = match self.union_prop_view(obj.ty, &property.name) {
+                    Some(view) => match self.implicit_open(obj, view) {
+                        Ok(o) => return self.member_access(ctx, o, property, span),
+                        Err(obj) => obj,
+                    },
+                    None => obj,
+                };
                 match (obj.ty, property.name.as_str()) {
                     (Ty::Error, _) => error_expr(span),
                     (Ty::Str, "length") => mk(ExprKind::StrLen(Box::new(obj)), Ty::I32, span),

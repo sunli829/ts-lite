@@ -6,3 +6,4 @@ undefined 1,2 undefined undefined b x
 undefined undefined undefined undefined a 4
 undefined s undefined b undefined undefined
 true cannot convert a string to `"a" | "b"`
+undefined undefined 1 red blue 1

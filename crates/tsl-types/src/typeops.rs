@@ -1241,6 +1241,31 @@ impl Checker<'_> {
         (known && kept.len() < members.len() && !kept.is_empty()).then(|| Ty::union(kept))
     }
 
+    /// `{ name: T1 | T2 | ... }` for a union of interfaces and object types
+    /// that all have property `name` (a field or a getter), `Ti` its types.
+    pub(crate) fn union_prop_view(&mut self, ty: Ty, name: &str) -> Option<Ty> {
+        let members = ty.members();
+        if members.len() < 2 {
+            return None;
+        }
+        let getter = crate::accessor::getter(name);
+        let mut tys = Vec::new();
+        for m in members {
+            if !m.is_structural() || m.elem().is_some() || m.dict_value().is_some() {
+                return None;
+            }
+            let ms = self.members_of(m)?;
+            let t = ms
+                .fields
+                .iter()
+                .find(|f| f.0 == name)
+                .map(|f| f.1)
+                .or_else(|| ms.methods.iter().find(|x| x.0 == getter).map(|x| x.2))?;
+            tys.push(t);
+        }
+        Some(Ty::object(vec![(name.to_string(), Ty::union(tys))]))
+    }
+
     /// The common fields of the members of a union of objects (classes or
     /// structural types), as an object type, for reading them.
     pub(crate) fn union_common(&mut self, ty: Ty) -> Option<Ty> {

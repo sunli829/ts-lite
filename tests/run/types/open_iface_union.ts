@@ -36,4 +36,15 @@ try {
 } catch (e) {
   console.log(e instanceof TypeError, (e as Error).message);
 }
+
+// A property of every member of a union of an interface and an object
+// type, of different types: read by name.
+interface Finish { backgroundColor?: string; boxShadow: string }
+const plain: Finish = { boxShadow: "s" };
+function fill(raised: boolean) {
+  const v = raised ? plain : { backgroundColor: "red" };
+  const spread = { ...(raised ? plain : { backgroundColor: "blue" }), opacity: 1 };
+  return `${v.backgroundColor} ${spread.backgroundColor} ${spread.opacity}`;
+}
+console.log(fill(true), fill(false));
 export {};
