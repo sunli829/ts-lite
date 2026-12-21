@@ -1042,7 +1042,9 @@ impl Checker<'_> {
         expected: Option<Ty>,
     ) -> hir::Expr {
         let keep = std::mem::take(&mut self.keep_literals) || wants_literal(expected);
-        let saved = std::mem::replace(&mut self.literal_ctx, keep);
+        let keep_unions = std::mem::take(&mut self.keep_literal_unions);
+        // (Branches keep their literals for a union of them to be kept.)
+        let saved = std::mem::replace(&mut self.literal_ctx, keep || keep_unions);
         let missing_ok = std::mem::take(&mut self.missing_ok);
         self.index_missing_ok = missing_ok && matches!(e.kind, ast::ExprKind::Index { .. });
         let mut x = self.check_expr_inner(ctx, e, expected);
@@ -1064,7 +1066,7 @@ impl Checker<'_> {
             x.ty.members()
                 .iter()
                 .any(|m| m.literals().is_some_and(|(_, v)| v.len() > 1));
-        if !keep && !as_like && (!several || self.fresh_literal(ctx, e)) {
+        if !keep && !as_like && (!several || (!keep_unions && self.fresh_literal(ctx, e))) {
             x.ty = x.ty.widened();
         }
         x

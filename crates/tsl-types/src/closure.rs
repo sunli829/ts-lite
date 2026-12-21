@@ -989,6 +989,9 @@ impl Checker<'_> {
                     }
                     Some(t) => Some(self.check_expr_coerce(ctx, e, t)),
                     None => {
+                        // (A union of literals is the result type, as for
+                        // `return`.)
+                        self.keep_literal_unions = true;
                         let v = self.check_expr(ctx, e, None);
                         if v.ty == Ty::Void {
                             body.push(hir::Stmt::Expr(v));
