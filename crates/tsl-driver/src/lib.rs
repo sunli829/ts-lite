@@ -1007,6 +1007,32 @@ pub fn builtin_hosts() -> Vec<HostSig> {
             I::ArraySetExtra,
         ),
     ]);
+    // `native:object`: properties of objects' dynamic areas (design doc
+    // 11.17), for `Object.defineProperty` and friends (`prelude/
+    // object.ts`).
+    hosts.extend([
+        prim(
+            "native:object",
+            "define",
+            vec![
+                Ty::Unknown,
+                Ty::Str,
+                Ty::Unknown,
+                Ty::Unknown,
+                Ty::Unknown,
+                Ty::I32,
+            ],
+            Ty::Void,
+            I::AnyDefine,
+        ),
+        prim(
+            "native:object",
+            "deleteProperty",
+            vec![Ty::Unknown, Ty::Str],
+            Ty::Bool,
+            I::AnyDelete,
+        ),
+    ]);
     // `native:bytes`: typed loads and stores in a `u8[]` (`prelude/
     // arraybuffer.ts`), private to the prelude.
     let (u, b, i32_, f64_, i64_) = (Ty::Unknown, Ty::Bool, Ty::I32, Ty::F64, Ty::I64);
@@ -1110,7 +1136,7 @@ pub fn builtin_hosts() -> Vec<HostSig> {
 /// The number of built-in host functions bound to intrinsic primitives at
 /// the end of [`builtin_hosts`] after the `native:math` ones (the VM never
 /// calls them: every call compiles to the primitive).
-pub const INTRINSIC_PRIM_HOSTS: usize = 89;
+pub const INTRINSIC_PRIM_HOSTS: usize = 91;
 
 /// The `native:math` name and operand count of `op` (`min`, `max` and
 /// `hypot` take two operands there).

@@ -18,7 +18,7 @@
 | `new Function(...)` | TSL1003 | 同上 |
 | `arguments` | TSL1004 | 剩余参数（`...args: T[]`） |
 | 装饰器 | TSL1006 | 显式调用包装函数 |
-| `Proxy`、`Reflect`、`Object.defineProperty` | TSL1007 | getter/setter 或显式包装类 |
+| `Proxy`、`Reflect` | TSL1007 | getter/setter 或显式包装类（`Object.defineProperty` / `defineProperties` 已支持，见 3.6a 的 `x as T` 一行） |
 | 隐式 `any`（参数、属性未标注类型） | TSL1008 | 写出类型 |
 | 运行时修改原型（`X.prototype.y = ...`、`Object.setPrototypeOf`、`__proto__`；包括给 `String` / `Array` 等内建类型加方法——只有前导库能这样定义内建方法） | TSL1010 | 继承、组合，或函数类型的字段；扩展内建类型写成以该值为参数的普通函数 |
 | 交叉类型中带方法的类型与类、联合与带构造签名的接口（`C & Greets`、`(A \| B) & C`） | TSL1012 | 类与只含属性的对象类型 / 接口的交叉（`Error & { code?: string }`）已支持：即该类加上类未声明的属性，这些属性在运行时按名字读取并按类型检查（`TSL-P2003`，design.md 11.17），值可当作该类使用，类的值在额外属性都可选时可直接赋给它；对象类型与接口的交叉已支持（合并成员，只有属性时为对象类型，有方法时为接口）；原始类型与对象类型的交叉（品牌类型 `string & { __brand: "Id" }`）即该原始类型（读品牌属性不支持）；不同原始类型的交叉为 `never` |
@@ -133,7 +133,7 @@
 |------|-----------|----------------|
 | 字面量类型 `"a" \| "b"`、`1`、`true` | 只接受这些值；`const` 保留、`let` 拓宽；按 `===` / `switch` 收窄 | 相同（2c 起；运行时表示即 `string` / `number` / `boolean`）；类型显示时值按排序列出（`"down" \| "up"`） |
 | 覆盖全部字面量值、没有 `default` 的 `switch` | 之后的代码不可达 | 相同；值不是声明的类型时（经 `as` 断言而来）在 `switch` 末尾抛 `TypeError` |
-| `keyof T` | 键的字面量联合 | `string` |
+| `keyof T` | 键的字面量联合 | 只有属性的对象类型（含泛型实例化后的 `T`）为键的字面量联合；类、接口、有方法的类型等为 `string` |
 | 模板字面量类型 | 匹配模式的字符串 | `string` |
 
 ### 3.4b 生成器
@@ -235,7 +235,7 @@
 | `fs.readFileSync` / `readdirSync` / `promises.readFile` / `readdir`、`child_process.execSync` / `execFileSync`、`dns.resolve` 的结果 | 按重载得到 `string` / `Buffer` 等 | 相同（按选项与记录类型的重载）；选项不是字面量、类型只知道是 `EncodingOptions` 等时得到 `string \| Buffer`（异步版本为 `Promise<string> \| Promise<Buffer>`） |
 | `timers/promises` 的 `setTimeout(delay, value?)` / `setImmediate(value?)` | `setTimeout<T = void>(delay?, value?: T): Promise<T>`（不传 `value` 时 `T` 仍可写成任意类型） | 按是否传 `value` 重载：不传为 `Promise<undefined>`，传入为 `Promise<T>`（不能写出值为 `undefined` 却声称是 `T` 的调用） |
 | 经 `reflect` 的 `call*` / `callMethod*` 调用函数 | — | 实参按被调函数的参数类型在运行时转换；参数是对象类型、接口或字典时不能经反射调用（`TypeError`），这类监听器的参数写 `unknown` 并用 `getField` 读取 |
-| `x as T` / `<T>x` | 只在编译期起作用，运行时不检查；可以向下转型 | 同样不生成指令（design.md 11.14），但只允许不改变值的转换：恒等、类的向上转型、对象到接口、字面量到其基础类型或更宽的字面量联合、引用值放入引用的联合，以及与 TypeScript 相同、不检查值的到字面量的收窄（`str as "a" | "b"`、`Object.keys(o) as K[]`，含数组元素）。类实例转为带有类未声明的可选属性的对象类型（`(err as { code?: string }).code`，与 TS 相同地允许）时，这些属性在运行时按名字读写（对象的动态区，design.md 11.17），给出 `TSL-P2003` 警告；读出的值按声明的类型检查，不符抛 `TypeError`（TS 不检查）；经这类对象使用的接口不再按唯一实现类直接调用。缺少的是必有属性时仍是编译错误。其余向下转型（联合到成员、父类到子类、`unknown` 到具体类型）是编译错误，改用 `instanceof` / `typeof` 等收窄；改变表示的转换（数值之间、原始值装箱为 `unknown` 或含原始值的联合）也是编译错误，数值用 `i32(x)` 等，其余赋给对应类型的变量 |
+| `x as T` / `<T>x` | 只在编译期起作用，运行时不检查；可以向下转型 | 同样不生成指令（design.md 11.14），但只允许不改变值的转换：恒等、类的向上转型、对象到接口、字面量到其基础类型或更宽的字面量联合、引用值放入引用的联合，以及与 TypeScript 相同、不检查值的到字面量的收窄（`str as "a" | "b"`、`Object.keys(o) as K[]`，含数组元素）。类实例转为带有类未声明的可选属性的对象类型（`(err as { code?: string }).code`，与 TS 相同地允许）时，这些属性在运行时按名字读写（对象的动态区，design.md 11.17），给出 `TSL-P2003` 警告；读出的值按声明的类型检查，不符抛 `TypeError`（TS 不检查）；经这类对象使用的接口不再按唯一实现类直接调用。缺少的是类实例的必有属性时仍是编译错误。对象（含 `{}`）转为缺少某些属性的对象类型（`const out = {} as T`、`o as { x: number }`，TS 允许）时，缺少的属性同样在运行时按名字读写（`TSL-P2005`），通常由 `Object.defineProperty` / `defineProperties` 补上：它们把数据属性或 getter / setter 放入对象的动态区（类声明的字段不能重新定义，抛 `TypeError`；TS 中可以），读出的值按类型检查，从未定义的必有属性读取抛 `TypeError`。其余向下转型（联合到成员、父类到子类、`unknown` 到具体类型）是编译错误，改用 `instanceof` / `typeof` 等收窄；改变表示的转换（数值之间、原始值装箱为 `unknown` 或含原始值的联合）也是编译错误，数值用 `i32(x)` 等，其余赋给对应类型的变量 |
 | 收窄后的字段与模块变量 `if (this.x !== null) { f(); this.x.length }` | 收窄跨函数调用仍成立（`f` 把 `this.x` 改为 `null` 时运行时 `TypeError`，类型系统不报） | 收窄规则相同；收窄后的读取保留一次检查，`f` 改了它时抛 `TypeError`。检查与读取之间没有调用、赋值、`await`、`yield` 且不跨循环时省掉检查 |
 | 抛出非 `Error` 的值 | 原样抛出，`catch` 得到原值 | 编译错误：只能抛出 `Error` 及其子类的实例（design.md 11.14） |
 | `const u: U = JSON.parse(s)`（期望类型为 `U`） | 返回 `any`，不检查 | `JSON.parse` 是前导库中的泛型 `parse<T>(text): T`，`T` 由期望类型推断（通用的泛型推断规则），按 `U` 直接解析并检查，不符抛 `TypeError`；推断不出时 `T` 为 `unknown`（同 TS 的推断规则）。`T` 为 `unknown` 时得到的值只能经 `reflect` 模块读取 |
@@ -262,7 +262,7 @@
 | 类的兼容性 | 结构化：形状相同的两个类互相兼容，对象字面量可以赋给类类型 | **名义**：只有子类可以赋给父类；对象字面量不能赋给类类型 |
 | 结构化兼容时属性的类型 | 允许子类型（如属性类型是子类） | 必须**完全相同** |
 | 对象字面量常量赋给可选属性更宽的接口（`const o = { width: 1 }; open(o)`，`width?: number \| null`） | 结构化兼容 | 常量只当作同一个具名接口使用（传参、赋值、展开）时，按该接口的格式创建，与 TS 相同；同一常量当作几种接口使用、或改用接口格式后其他用法（如按 `number` 读 `o.width`）不再成立时，仍按上一行报错 |
-| 函数类型的兼容性 | 参数双变/逆变、返回值协变，可以少写参数 | 参数个数与类型、返回类型都必须完全相同 |
+| 函数类型的兼容性 | 参数双变/逆变、返回值协变，可以少写参数 | 可以少写参数（包装为接受全部参数的函数）；参数可以是期望参数的同表示超类型（`(e: Error & { code?: string }) => void` 当作 `(e: Error) => void`），返回值可以是同表示子类型，期望返回 `void` 时任意；期望参数为 `any` 时可以是任意类型（包装为在运行时检查实参的函数，不符抛 `TypeError`）；其余须完全相同 |
 | 数值类型 | 只有 `number` | 扩展了整数类型，只允许无损的隐式拓宽（`u8 → i32 → i64`、`i32 → f64`、`f32 → f64`），其余必须显式转换 |
 | 数组下标的类型 | 任意 `number` | `i32` 或整数值的 `number`（非整数在运行时报错）；`i64` 下标需显式转换 |
 | 递归函数 | 可以推断返回类型 | 同样推断（C5a 起，第一遍把递归调用当作 `never`，由其他 `return` 得出类型）；每个 `return` 都是递归调用时须写出返回类型 （tsc 对在自身返回表达式中引用自己的函数报 TS7023，ts-lite 照样推断；`const f = (…) => …` 在嵌套回调中调用自己同样适用） |

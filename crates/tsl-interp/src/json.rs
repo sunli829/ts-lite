@@ -1188,6 +1188,86 @@ pub(crate) unsafe fn program_intrinsic(
                 };
                 Ok(found as u64)
             }
+            Intrinsic::AnyDefine => {
+                let (obj, key) = (a[0], str_ref(a[1]).into_owned());
+                let flags = a[5] as u32;
+                let area = match heap.kind_of(obj) {
+                    ValueKind::Object(_) if heap.is_dyn(obj) => Some(obj),
+                    ValueKind::Object(t)
+                        if t >= first_class
+                            && ((t - first_class) as usize) < prog.classes.len()
+                            && prog.classes[(t - first_class) as usize]
+                                .fields
+                                .iter()
+                                .any(|f| f.0 == key) =>
+                    {
+                        return Some(Err(RuntimeError::new(
+                            ErrorKind::TypeError,
+                            format!("cannot redefine property `{key}` declared by the class"),
+                        )));
+                    }
+                    ValueKind::Object(_) | ValueKind::Array => heap.ext_area_or_new(obj),
+                    _ => None,
+                };
+                let Some(d) = area else {
+                    return Some(Err(RuntimeError::new(
+                        ErrorKind::TypeError,
+                        "properties can only be defined on objects",
+                    )));
+                };
+                heap.dyn_delete(d, &key);
+                let put = |heap: &mut Heap, k: String, v: Raw| heap.dyn_put(d, &k, v);
+                let r = if flags & 1 != 0 {
+                    let mut r = Ok(());
+                    if a[3] != tsl_runtime::UNDEFINED {
+                        r = put(heap, format!("{}{key}", tsl_runtime::GETTER_KEY), a[3]);
+                    }
+                    if r.is_ok() && a[4] != tsl_runtime::UNDEFINED {
+                        r = put(heap, format!("{}{key}", tsl_runtime::SETTER_KEY), a[4]);
+                    }
+                    if r.is_ok() && a[3] == tsl_runtime::UNDEFINED && a[4] == tsl_runtime::UNDEFINED
+                    {
+                        // (An accessor without functions reads `undefined`.)
+                        r = put(heap, format!("{}{key}", tsl_runtime::GETTER_KEY), NULL);
+                    }
+                    r
+                } else {
+                    put(heap, key.clone(), a[2])
+                };
+                let r = match r {
+                    Ok(()) if flags & 2 == 0 => {
+                        put(heap, format!("{}{key}", tsl_runtime::HIDDEN_KEY), NULL)
+                    }
+                    r => r,
+                };
+                r.map(|()| 0)
+            }
+            Intrinsic::AnyDelete => {
+                let (obj, key) = (a[0], str_ref(a[1]).into_owned());
+                match heap.kind_of(obj) {
+                    ValueKind::Object(_) if heap.is_dyn(obj) => {
+                        heap.dyn_delete(obj, &key);
+                        Ok(1)
+                    }
+                    ValueKind::Object(t)
+                        if t >= first_class
+                            && ((t - first_class) as usize) < prog.classes.len()
+                            && prog.classes[(t - first_class) as usize]
+                                .fields
+                                .iter()
+                                .any(|f| f.0 == key) =>
+                    {
+                        Ok(0)
+                    }
+                    ValueKind::Object(_) | ValueKind::Array => {
+                        if let Some(d) = heap.ext_area(obj) {
+                            heap.dyn_delete(d, &key);
+                        }
+                        Ok(1)
+                    }
+                    _ => Ok(1),
+                }
+            }
             _ => return None,
         })
     }

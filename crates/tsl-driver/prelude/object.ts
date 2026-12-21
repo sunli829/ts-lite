@@ -1,5 +1,24 @@
 // The `Object` functions (S5, C7f, design doc 11.14 D4).
 
+import { define as __objectDefine } from "native:object";
+
+/**
+ * A property's description for `Object.defineProperty`: a data property
+ * (`value`) or an accessor property (`get` / `set`). `configurable` and
+ * `writable` are accepted and not enforced (see the differences document).
+ */
+interface PropertyDescriptor {
+  configurable?: boolean;
+  enumerable?: boolean;
+  value?: any;
+  writable?: boolean;
+  get?(): any;
+  set?(v: any): void;
+}
+
+/** Property descriptions by name, for `Object.defineProperties`. */
+type PropertyDescriptorMap = Record<string, PropertyDescriptor>;
+
 /**
  * The `Object` functions, written over the static type of their argument:
  * `for...in` over an object with known fields runs the body once per
@@ -69,6 +88,32 @@ namespace Object {
       }
     }
     return out;
+  }
+
+  /**
+   * Defines property `key` of `o` as `desc` describes, outside the
+   * properties its type declares: in the object's dynamic area (design
+   * doc 11.17), read by name where a type without the property was given
+   * to the object (`{} as T`).
+   */
+  export function defineProperty<O>(o: O, key: string | number, desc: PropertyDescriptor): O {
+    const get = desc.get;
+    const set = desc.set;
+    const accessor = get !== undefined || set !== undefined;
+    const flags = (accessor ? 1 : 0) + (desc.enumerable === true ? 2 : 0);
+    __objectDefine(o, typeof key === "number" ? String(key) : key, desc.value, get, set, i32(flags));
+    return o;
+  }
+
+  /** Defines the properties `props` describes (see `defineProperty`). */
+  export function defineProperties<O>(o: O, props: PropertyDescriptorMap): O {
+    for (const key of Object.keys(props)) {
+      const desc = props[key];
+      if (desc !== undefined) {
+        defineProperty(o, key, desc);
+      }
+    }
+    return o;
   }
 
   /** Returns `o`; objects are not frozen (see the differences document). */

@@ -424,8 +424,21 @@ impl Checker<'_> {
                 tuple_type(fixed)
             }
             ast::TypeExpr::KeyOf(inner, _) => {
-                self.resolve_type(inner);
-                Ty::Str
+                let t = self.resolve_type(inner);
+                // The property names of an object type or interface of
+                // properties (as in TypeScript); `string` otherwise.
+                let props_only = t.is_structural()
+                    && self.members_of(t).is_some_and(|m| {
+                        m.ctor.is_none()
+                            && m.generic.is_empty()
+                            && m.methods.iter().all(|f| f.0.starts_with("get#"))
+                    });
+                match self.fields_of(t) {
+                    Some(fields) if props_only && !fields.is_empty() => {
+                        Ty::literal(Ty::Str, fields.into_iter().map(|f| Lit::Str(f.0)).collect())
+                    }
+                    _ => Ty::Str,
+                }
             }
             ast::TypeExpr::TypeOf(name) if self.typeof_locals.contains_key(&name.name) => {
                 self.typeof_locals[&name.name]

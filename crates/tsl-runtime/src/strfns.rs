@@ -713,6 +713,8 @@ impl Heap {
                 | I::JsonParse
                 | I::AnyKeys
                 | I::AnyHas
+                | I::AnyDefine
+                | I::AnyDelete
                 | I::Inspect
                 | I::ReflectDeepEqual => {
                     return Err(RuntimeError::new(

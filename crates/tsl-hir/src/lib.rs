@@ -788,6 +788,16 @@ pub enum Intrinsic {
     AnyKeys,
     /// `"prop" in obj` on union / `any` values (returns boolean 0/1).
     AnyHas,
+    /// `AnyDefine(obj, key, value, get, set, flags)` (`native:object`):
+    /// defines property `key` in the object's dynamic area (design doc
+    /// 11.17), replacing what it had: an accessor property with getter /
+    /// setter `get` / `set` (functions or `undefined`) when `flags & 1`,
+    /// else a data property of `value`; enumerable when `flags & 2`.
+    AnyDefine,
+    /// `AnyDelete(obj, key)` (`native:object`): removes property `key`
+    /// from the object's dynamic area; whether the object no longer has
+    /// it (`false` for a declared field).
+    AnyDelete,
     /// `Date.now()`: milliseconds since the Unix epoch; `performance.now()`:
     /// milliseconds (with a fraction) since the process started (S6).
     DateNow,
@@ -903,7 +913,7 @@ impl Intrinsic {
     }
 
     /// All functions, indexed by `op as usize`.
-    pub const ALL: [Intrinsic; 74] = {
+    pub const ALL: [Intrinsic; 76] = {
         use Intrinsic::*;
         [
             StrCharAt,
@@ -944,6 +954,8 @@ impl Intrinsic {
             JsonParse,
             AnyKeys,
             AnyHas,
+            AnyDefine,
+            AnyDelete,
             DateNow,
             PerfNow,
             Inspect,

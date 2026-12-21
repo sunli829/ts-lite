@@ -1143,7 +1143,11 @@ unsafe fn dyn_prop_named(ctx: *mut VmCtx, obj: u64, name: &str) -> u64 {
                     Some(g) => {
                         let f = tsl_runtime::array_get(tsl_runtime::dyn_slots(d), g as i64)
                             .unwrap_or(0);
-                        dyn_call(ctx, None, &[f])
+                        if is_nullish(f) {
+                            0
+                        } else {
+                            dyn_call(ctx, None, &[f])
+                        }
                     }
                     None => 0,
                 };

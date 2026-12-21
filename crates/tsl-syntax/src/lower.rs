@@ -5795,12 +5795,6 @@ impl Lowerer {
         };
         match (obj.name.as_str(), m.property.name.as_str()) {
             ("Object", "setPrototypeOf") => self.prototype(m.span),
-            ("Object", "defineProperty") | ("Object", "defineProperties") => self.unsupported(
-                codes::REFLECTION,
-                "`Object.defineProperty` is not supported",
-                "declare the property in the class, or use a getter/setter",
-                m.span,
-            ),
             _ => return false,
         }
         true

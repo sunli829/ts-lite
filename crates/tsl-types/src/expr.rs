@@ -123,11 +123,17 @@ impl Checker<'_> {
             && have_ret != Ty::Void
             && !self.same_repr_subtype(have_ret, want_ret)
             && self.can_coerce_to(have_ret, want_ret);
+        // Parameters expected as `any` taking another type (`(n: number) =>
+        // void` for `(v: any) => void`, as TypeScript allows): converted
+        // (checked at run time).
+        let from_any = have.len() <= want.len()
+            && have.iter().zip(&want).any(|(h, w)| h != w)
+            && have.iter().zip(&want).all(|(h, w)| h == w || *w == Ty::Any);
         if have.len() > want.len()
-            || (have.len() == want.len() && !converts)
+            || (have.len() == want.len() && !converts && !from_any)
             || x.ty.non_null().has_rest()
             || target.non_null().has_rest()
-            || have[..] != want[..have.len()]
+            || (have[..] != want[..have.len()] && !from_any)
             || !(have_ret == want_ret || want_ret == Ty::Void || converts)
             || (nullable && !target.is_nullable())
             || x.ty.non_null().is_union()
@@ -1783,7 +1789,19 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let target = self.resolve_type_in(ctx, ty);
-        let x = self.check_expr(ctx, expr, Some(target));
+        // An object literal without all of the target's properties (`{} as
+        // T`): checked as it is, then given the type (design doc 11.17).
+        let x = if matches!(expr.kind, ast::ExprKind::Object(_)) && target.is_structural() {
+            let (x, diags) = self.speculate(|c| c.check_expr(ctx, expr, Some(target)));
+            if diags.iter().any(|d| d.severity == Severity::Error) {
+                self.check_expr(ctx, expr, None)
+            } else {
+                self.diags.extend(diags);
+                x
+            }
+        } else {
+            self.check_expr(ctx, expr, Some(target))
+        };
         if let (Some(_), Some(elems)) = (x.ty.elem(), crate::typeops::tuple_elems(target)) {
             if elems.is_empty() && x.ty == Ty::array(Ty::Never) {
                 return x;
@@ -3879,19 +3897,34 @@ impl Checker<'_> {
         // class does not declare (`err as { code?: string }`): they are
         // read from the object's dynamic area (design doc 11.17).
         if let Some(missing) = self.open_conversion(from, target) {
-            let list = missing
+            let mut list = missing
                 .iter()
+                .take(4)
                 .map(|n| format!("`{n}`"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            self.perf(
-                codes::PERF_DYN_PROP,
-                format!(
-                    "`{from}` does not declare {list} of `{target}`; read by name from the object at run time"
-                ),
-                span,
-                "declare the properties in the class, or narrow to a class that has them",
-            );
+            if missing.len() > 4 {
+                list.push_str(&format!(" and {} more", missing.len() - 4));
+            }
+            if from.class().is_some() {
+                self.perf(
+                    codes::PERF_DYN_PROP,
+                    format!(
+                        "`{from}` does not declare {list} of `{target}`; read by name from the object at run time"
+                    ),
+                    span,
+                    "declare the properties in the class, or narrow to a class that has them",
+                );
+            } else {
+                self.perf(
+                    codes::PERF_OPEN_IFACE,
+                    format!(
+                        "an object without {list} used as `{target}`: its properties are read by name at run time"
+                    ),
+                    span,
+                    "build the object with all of its properties",
+                );
+            }
             if !self.opened_ifaces.contains(&target) {
                 self.opened_ifaces.push(target);
             }
@@ -3923,6 +3956,32 @@ impl Checker<'_> {
     /// TypeScript, where such a class is assignable to `target`); `None`
     /// when it does not match or declares them all.
     fn open_conversion(&mut self, from: Ty, target: Ty) -> Option<Vec<String>> {
+        // An object type whose properties the target has (`{} as T`): the
+        // target's other properties, required ones included.
+        if matches!(from.kind(), tsl_hir::TyKind::Object(_)) && target.is_structural() {
+            let have = self.members_of(from)?;
+            let want = self.members_of(target)?;
+            let fits = have.fields.iter().all(|(n, t, _)| {
+                want.fields
+                    .iter()
+                    .any(|(m, u, _)| m == n && (u == t || self.same_repr_subtype(*u, *t)))
+            });
+            if !fits {
+                return None;
+            }
+            let missing: Vec<String> = want
+                .fields
+                .iter()
+                .filter(|(n, _, _)| !have.fields.iter().any(|f| f.0 == *n))
+                .map(|f| f.0.clone())
+                .chain(
+                    want.methods
+                        .iter()
+                        .map(|m| m.0.strip_prefix("get#").unwrap_or(&m.0).to_string()),
+                )
+                .collect();
+            return (!missing.is_empty()).then_some(missing);
+        }
         let class = self.class_index(from)?;
         if !target.is_structural() || self.classes[class].is_abstract {
             return None;
@@ -4716,6 +4775,59 @@ impl Checker<'_> {
                         "give the value a type",
                     );
                     return self.any_prim(hir::InstPrim::ReflectSet, vec![obj, key, value], span);
+                }
+            }
+        }
+        // `c.p = value` where `c` is a `C & { p: T }` and `C` does not
+        // declare `p`: written by name into the object's dynamic area
+        // (P2003, design doc 11.17).
+        if op.is_none() {
+            if let ast::ExprKind::Member {
+                object,
+                property,
+                optional: false,
+            } = &target.kind
+            {
+                let ext = self.path_of(ctx, object).and_then(|(_, t)| {
+                    let (base, props) = t.ext_parts()?;
+                    let c = self.class_index(base)?;
+                    if self.classes[c].field(&property.name).is_some() {
+                        return None;
+                    }
+                    props
+                        .iter()
+                        .find(|(n, _)| *n == property.name)
+                        .map(|(_, pt)| (base, *pt))
+                });
+                if let Some((base, pt)) = ext {
+                    let obj = self.check_expr(ctx, object, None);
+                    let value = self.check_expr_for(ctx, value, pt);
+                    let value = self.coerce_value(ctx, value, pt);
+                    self.perf(
+                        codes::PERF_DYN_PROP,
+                        format!(
+                            "property `{}` is not declared by `{base}`; written by name at run time",
+                            property.name
+                        ),
+                        span,
+                        "declare the property in the class",
+                    );
+                    let mut stmts = Vec::new();
+                    let tmp = self.bind_temp(ctx, value, &mut stmts);
+                    let tmp_v = self.check_expr(ctx, &tmp, None);
+                    let key = Self::str_const(&property.name, property.span);
+                    let set = self.any_prim(hir::InstPrim::ReflectSet, vec![obj, key, tmp_v], span);
+                    stmts.push(hir::Stmt::Expr(set));
+                    let result = self.check_expr(ctx, &tmp, None);
+                    let ty = result.ty;
+                    return mk(
+                        ExprKind::Seq {
+                            stmts,
+                            value: Box::new(result),
+                        },
+                        ty,
+                        span,
+                    );
                 }
             }
         }

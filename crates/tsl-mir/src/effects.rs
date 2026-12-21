@@ -198,7 +198,13 @@ pub fn intrinsic_effects(op: Intrinsic) -> Effects {
         | I::BytesElemIndex
         | I::BytesElemSlot => CHECK,
         // Converting to text or from JSON may call `toString` / `toJSON`.
-        I::JsonStringify | I::Inspect | I::AnyKeys | I::AnyHas | I::ReflectDeepEqual => CALL,
+        I::JsonStringify
+        | I::Inspect
+        | I::AnyKeys
+        | I::AnyHas
+        | I::AnyDefine
+        | I::AnyDelete
+        | I::ReflectDeepEqual => CALL,
         _ => RUNTIME,
     }
 }

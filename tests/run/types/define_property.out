@@ -1,0 +1,7 @@
+console.log: black white
+console.log: white black
+console.log: 5
+console.log: 20
+console.log: 21 42
+console.log: AB
+console.log: true
