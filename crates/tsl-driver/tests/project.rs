@@ -389,3 +389,24 @@ function twice(app: App): number {
 "#;
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
 }
+
+#[test]
+fn imports_hide_globals() {
+    let dir = tree(
+        "imports_hide_globals",
+        &[
+            ("types/g.d.ts", "declare var proc: { pid: number };\n"),
+            (
+                "types/proc.d.ts",
+                "declare const p: { run(cmd: string): string };\nexport default p;\n",
+            ),
+        ],
+    );
+    let project = Project {
+        paths: vec![("proc".into(), vec![format!("{dir}/types/proc.d.ts")])],
+        global_files: vec![format!("{dir}/types/g.d.ts")],
+        ..Default::default()
+    };
+    let main = "import proc from \"proc\";\nconst out: string = proc.run(\"ls\");\n";
+    assert_eq!(check(&dir, main, &project), Vec::<String>::new());
+}

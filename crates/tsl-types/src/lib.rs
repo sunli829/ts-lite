@@ -2279,6 +2279,27 @@ impl<'a> Checker<'a> {
         progress
     }
 
+    /// The file declaring a module variable, function or class.
+    fn binding_file(&self, b: Binding) -> Option<tsl_diagnostics::FileId> {
+        let module = self.module;
+        let item_file = |item: usize| {
+            module
+                .items
+                .get(item)
+                .and_then(namespace::item_name_span_pub)
+                .map(|s| s.file)
+        };
+        match b {
+            Binding::Global { id, .. } => Some(self.globals[id.0 as usize].span.file),
+            Binding::Func(f) => match self.funcs[f.0 as usize].source {
+                FuncSource::Function(item) => item_file(item),
+                _ => None,
+            },
+            Binding::Class(c) => item_file(self.classes[c].item),
+            _ => None,
+        }
+    }
+
     /// An export linked to a type whose name has since been given to a
     /// value too (`interface Buffer` and `var Buffer`): the value, with the
     /// type in `type_scope`. Whether it changed.
@@ -2382,6 +2403,14 @@ impl<'a> Checker<'a> {
                         };
                         if let Some(&t) = self.type_scope.get(&ty_key) {
                             self.type_scope.insert(qname.clone(), t);
+                        }
+                        // An import hides a global of another file of that name
+                        // (`import process from "process"` with a global
+                        // `process`), as in a TypeScript module.
+                        if let Some(old) = self.module_scope.get(&qname).copied() {
+                            if self.binding_file(old).is_some_and(|f| f != local.span.file) {
+                                self.module_scope.remove(&qname);
+                            }
                         }
                         self.imported_locals.insert(qname);
                         self.declare_module_name(&name, b);

@@ -667,3 +667,8 @@ impl Checker<'_> {
         Some(ast::Expr { kind, span: e.span })
     }
 }
+
+/// [`item_name_span`], for other modules of the crate.
+pub(crate) fn item_name_span_pub(item: &ast::Item) -> Option<tsl_diagnostics::Span> {
+    item_name_span(item)
+}
