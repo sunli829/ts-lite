@@ -334,7 +334,7 @@ impl Walker {
                 self.nested.extend(uses.iter().cloned());
                 self.assigned.extend(assigns.iter().cloned());
             }
-            S::LocalGenericFn { .. } => {}
+            S::LocalGenericFn { .. } | S::LocalType { .. } => {}
             S::Break(_) | S::Continue(_) | S::Empty => {}
         }
     }

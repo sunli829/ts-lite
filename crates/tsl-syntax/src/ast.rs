@@ -635,6 +635,12 @@ pub enum StmtKind {
         name: Ident,
         qualified: String,
     },
+    /// A type alias declared inside a block or function: hoisted to a module
+    /// item named `qualified`, visible here as `name`.
+    LocalType {
+        name: Ident,
+        qualified: String,
+    },
     Throw(Expr),
     Try {
         body: Block,

@@ -2364,6 +2364,36 @@ impl Lowerer {
         StmtKind::LocalGenericFn { name, qualified }
     }
 
+    /// Hoists a type alias declared inside a function or block into
+    /// `self.hoisted` and returns a `LocalType` statement binding it.
+    fn local_type(&mut self, item: Item) -> StmtKind {
+        let Item::TypeAlias {
+            name,
+            type_params,
+            ty,
+            span,
+        } = item
+        else {
+            unreachable!("a type alias")
+        };
+        self.local_count += 1;
+        let qualified = if self.ns.is_empty() {
+            format!("#type#{}#{}", self.local_count, name.name)
+        } else {
+            format!("{}.#type#{}#{}", self.ns, self.local_count, name.name)
+        };
+        self.hoisted.push(Item::TypeAlias {
+            name: Ident {
+                name: qualified.clone(),
+                span: name.span,
+            },
+            type_params,
+            ty,
+            span,
+        });
+        StmtKind::LocalType { name, qualified }
+    }
+
     /// A class declared inside a function or block: hoisted to a module
     /// item in this function body's own namespace.
     fn local_class(&mut self, c: &o::Class<'_>, name: Option<Ident>) -> Option<StmtKind> {
@@ -3738,6 +3768,11 @@ impl Lowerer {
             },
             o::Statement::ForInStatement(s) => match self.lower_for_in(s) {
                 Some(k) => k,
+                None => return,
+            },
+            // A local type alias: hoisted (see `local_type`).
+            o::Statement::TSTypeAliasDeclaration(d) => match self.type_alias(d) {
+                Some(item) => self.local_type(item),
                 None => return,
             },
             other => {

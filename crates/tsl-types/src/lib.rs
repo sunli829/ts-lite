@@ -1794,7 +1794,7 @@ impl<'a> Checker<'a> {
                     }
                     S::Labeled { body, .. } => scan_stmts(std::slice::from_ref(body), names),
                     S::Function(f) => scan_stmts(&f.body.stmts, names),
-                    S::LocalClass { .. } | S::LocalGenericFn { .. } => {}
+                    S::LocalClass { .. } | S::LocalGenericFn { .. } | S::LocalType { .. } => {}
                 }
             }
         }
@@ -3819,6 +3819,11 @@ impl<'a> Checker<'a> {
             ast::StmtKind::LocalGenericFn { name, qualified } => {
                 if let Some(b) = self.module_scope.get(qualified).copied() {
                     self.declare_local(ctx, name, b);
+                }
+            }
+            ast::StmtKind::LocalType { name, qualified } => {
+                if let Some(b) = self.module_scope.get(qualified).copied() {
+                    self.local_types.push((name.name.clone(), b));
                 }
             }
             ast::StmtKind::Switch { disc, cases } => {

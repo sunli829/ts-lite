@@ -110,7 +110,7 @@ fn stmt(s: &mut ast::Stmt, name: &str, found: &mut bool) {
             }
         }
         // Their own `this`.
-        S::Function(_) | S::LocalClass { .. } | S::LocalGenericFn { .. } => {}
+        S::Function(_) | S::LocalClass { .. } | S::LocalGenericFn { .. } | S::LocalType { .. } => {}
         S::Break(_) | S::Continue(_) | S::Empty => {}
     }
 }
