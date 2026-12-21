@@ -4219,6 +4219,16 @@ impl Lowerer {
             _ => unreachable!(),
         };
         for decl in &d.declarations {
+            if let (o::BindingPattern::ObjectPattern(op), Some(init)) = (&decl.id, &decl.init) {
+                if op
+                    .properties
+                    .iter()
+                    .any(|p| self.static_property_key(&p.key).is_none())
+                {
+                    self.computed_key_pattern(kind, op, init, out);
+                    continue;
+                }
+            }
             let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
                 let Some(pattern) = self.binding_pattern(&decl.id) else {
                     continue;
@@ -4432,6 +4442,144 @@ impl Lowerer {
                 }
             },
         }
+    }
+
+    /// `const { [k]: v, a, ...rest } = init` (computed keys, a dictionary
+    /// as the source): `v` and `a` read from it and `rest` a copy without
+    /// the keys, as plain declarations.
+    fn computed_key_pattern(
+        &mut self,
+        kind: LetKind,
+        op: &o::ObjectPattern<'_>,
+        init: &o::Expression<'_>,
+        out: &mut Vec<Stmt>,
+    ) {
+        let span = self.span(op.span);
+        let ex = |kind| Expr { kind, span };
+        let name_of = |p: &o::BindingPattern<'_>| match p {
+            o::BindingPattern::BindingIdentifier(id) => Some(id.name.to_string()),
+            _ => None,
+        };
+        let Some(init) = self.expr(init) else {
+            return;
+        };
+        let decl = |name: String, init: Expr| Stmt {
+            kind: StmtKind::Let {
+                kind,
+                name: Ident { name, span },
+                ty: None,
+                init: Some(init),
+            },
+            span,
+        };
+        self.local_count += 1;
+        let src = format!("#pick{}x{}", self.file.0, self.local_count);
+        let mut stmts = vec![Stmt {
+            kind: StmtKind::Let {
+                kind: LetKind::Const,
+                name: Ident {
+                    name: src.clone(),
+                    span,
+                },
+                ty: None,
+                init: Some(init),
+            },
+            span,
+        }];
+        let src_ref = || Expr {
+            kind: ExprKind::Ident(Ident {
+                name: src.clone(),
+                span,
+            }),
+            span,
+        };
+        let mut keys = Vec::new();
+        for p in &op.properties {
+            let Some(name) = name_of(&p.value) else {
+                self.not_implemented("computed member names with this pattern", p.span);
+                return;
+            };
+            let key = if self.static_property_key(&p.key).is_none() {
+                {
+                    let Some(k) = p.key.as_expression().and_then(|e| self.expr(e)) else {
+                        return;
+                    };
+                    self.local_count += 1;
+                    let kname = format!("#key{}x{}", self.file.0, self.local_count);
+                    stmts.push(Stmt {
+                        kind: StmtKind::Let {
+                            kind: LetKind::Const,
+                            name: Ident {
+                                name: kname.clone(),
+                                span,
+                            },
+                            ty: None,
+                            init: Some(k),
+                        },
+                        span,
+                    });
+                    let key = ex(ExprKind::Ident(Ident { name: kname, span }));
+                    keys.push(key.clone());
+                    stmts.push(decl(
+                        name,
+                        ex(ExprKind::Index {
+                            object: Box::new(src_ref()),
+                            index: Box::new(key),
+                            optional: false,
+                        }),
+                    ));
+                    continue;
+                }
+            } else {
+                let Some(k) = self.property_key(&p.key) else {
+                    return;
+                };
+                k
+            };
+            keys.push(ex(ExprKind::Str(key.name.clone())));
+            stmts.push(decl(
+                name,
+                ex(ExprKind::Member {
+                    object: Box::new(src_ref()),
+                    property: key,
+                    optional: false,
+                }),
+            ));
+        }
+        if let Some(r) = &op.rest {
+            let Some(rest) = name_of(&r.argument) else {
+                self.not_implemented("this rest pattern", r.span);
+                return;
+            };
+            // A copy, then the keys deleted.
+            stmts.push(decl(
+                rest.clone(),
+                ex(ExprKind::Object(vec![(
+                    Ident {
+                        name: "...".into(),
+                        span,
+                    },
+                    src_ref(),
+                )])),
+            ));
+            for k in keys {
+                stmts.push(Stmt {
+                    kind: StmtKind::Expr(ex(ExprKind::Unary {
+                        op: UnaryOp::Delete,
+                        expr: Box::new(ex(ExprKind::Index {
+                            object: Box::new(ex(ExprKind::Ident(Ident {
+                                name: rest.clone(),
+                                span,
+                            }))),
+                            index: Box::new(k),
+                            optional: false,
+                        })),
+                    })),
+                    span,
+                });
+            }
+        }
+        out.extend(stmts);
     }
 
     /// `const <pattern> = name;`
