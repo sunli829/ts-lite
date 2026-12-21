@@ -1256,7 +1256,10 @@ impl Checker<'_> {
                     .iter()
                     .any(|x| matches!(x.kind, ast::ExprKind::Spread(_))) =>
             {
-                self.spread_array(ctx, items, expected, span)
+                match self.tuple_spread_literal(ctx, items, expected, span) {
+                    Some(x) => x,
+                    None => self.spread_array(ctx, items, expected, span),
+                }
             }
             ast::ExprKind::Array(items)
                 if expected
@@ -4373,6 +4376,83 @@ impl Checker<'_> {
                 self.check_expr(ctx, inner, expected)
             }
         }
+    }
+
+    /// `[a, ...t]` with tuples spread where a tuple is expected (`[...bezier]`
+    /// for `Bezier`): the tuple of their elements.
+    fn tuple_spread_literal(
+        &mut self,
+        ctx: &mut FnCtx,
+        items: &[ast::Expr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        // Tuples spread where a tuple is expected (`[...bezier]`
+        // for `Bezier`): their elements, so the result is a tuple.
+        let tuple_expected = expected.is_some_and(|t| {
+            t.members()
+                .into_iter()
+                .any(|m| crate::typeops::tuple_elems(m).is_some_and(|es| !es.is_empty()))
+        });
+        let spreads_tuples = tuple_expected
+            && items
+                .iter()
+                .any(|x| matches!(x.kind, ast::ExprKind::Spread(_)))
+            && items.iter().all(|x| match &x.kind {
+                ast::ExprKind::Spread(inner) => {
+                    let (t, _) = self.speculate(|c| c.check_expr(ctx, inner, None).ty);
+                    crate::typeops::tuple_elems(t).is_some()
+                }
+                _ => true,
+            });
+        if spreads_tuples {
+            let mut stmts = Vec::new();
+            let mut expanded = Vec::new();
+            let mut ok = true;
+            for item in items {
+                let ast::ExprKind::Spread(inner) = &item.kind else {
+                    expanded.push(item.clone());
+                    continue;
+                };
+                let v = self.check_expr(ctx, inner, None);
+                let Some(n) = crate::typeops::tuple_elems(v.ty).map(|es| es.len()) else {
+                    ok = false;
+                    break;
+                };
+                let tmp = self.bind_temp(ctx, v, &mut stmts);
+                for k in 0..n {
+                    expanded.push(ast::Expr {
+                        kind: ast::ExprKind::Index {
+                            object: Box::new(tmp.clone()),
+                            index: Box::new(ast::Expr {
+                                kind: ast::ExprKind::Number {
+                                    value: k as f64,
+                                    is_int: true,
+                                },
+                                span: item.span,
+                            }),
+                            optional: false,
+                        },
+                        span: item.span,
+                    });
+                }
+            }
+            if ok || !stmts.is_empty() {
+                let value = self.check_tuple_literal(ctx, &expanded, expected, span);
+                let ty = value.ty;
+                return Some(mk(
+                    ExprKind::Seq {
+                        stmts,
+                        value: Box::new(value),
+                    },
+                    ty,
+                    span,
+                ));
+            }
+            // (Checked again as written.)
+            let _ = stmts;
+        }
+        None
     }
 
     fn array_literal(
