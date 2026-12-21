@@ -68,6 +68,15 @@ impl Checker<'_> {
         y
     }
 
+    /// `x` converted to `target`, adapting function values (see
+    /// `adapt_fewer_params`).
+    pub(crate) fn coerce_value(&mut self, ctx: &mut FnCtx, x: hir::Expr, target: Ty) -> hir::Expr {
+        match self.adapt_fewer_params(ctx, x, target) {
+            Ok(adapted) => adapted,
+            Err(x) => self.coerce(x, target),
+        }
+    }
+
     /// A function value (maybe `undefined`) taking fewer parameters than
     /// the function type `target` expects (`onPress={props.onPress}` with
     /// `() => void` for `(e: PressEvent) => void`): a function taking them
@@ -86,11 +95,20 @@ impl Checker<'_> {
             return Err(x);
         };
         let nullable = x.ty.is_nullable();
-        if have.len() >= want.len()
+        // A result converting to the expected one with another
+        // representation (`boolean` for `boolean | undefined`): returned
+        // converted.
+        let converts = have_ret != want_ret
+            && want_ret != Ty::Void
+            && have_ret != Ty::Void
+            && !self.same_repr_subtype(have_ret, want_ret)
+            && self.can_coerce_to(have_ret, want_ret);
+        if have.len() > want.len()
+            || (have.len() == want.len() && !converts)
             || x.ty.non_null().has_rest()
             || target.non_null().has_rest()
             || have[..] != want[..have.len()]
-            || !(have_ret == want_ret || want_ret == Ty::Void)
+            || !(have_ret == want_ret || want_ret == Ty::Void || converts)
             || (nullable && !target.is_nullable())
             || x.ty.non_null().is_union()
             || target.non_null().is_union()

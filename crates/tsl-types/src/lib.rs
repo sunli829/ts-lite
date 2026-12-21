@@ -2869,7 +2869,7 @@ impl<'a> Checker<'a> {
                 Some(t) => {
                     let e = self.check_expr_for(ctx, init, t);
                     let it = e.ty;
-                    let e = self.coerce(e, t);
+                    let e = self.coerce_value(ctx, e, t);
                     if t.is_union() && it != t && it.is_value() && it != Ty::Error {
                         ctx.narrow.insert(narrow::NKey::Global(id), it);
                     }
@@ -4006,7 +4006,7 @@ impl<'a> Checker<'a> {
             Some(t) => {
                 let e = self.check_expr_for(ctx, init, t);
                 init_ty = Some(e.ty);
-                self.coerce(e, t)
+                self.coerce_value(ctx, e, t)
             }
             None => {
                 // (Not for temporaries, e.g. of destructuring.)
