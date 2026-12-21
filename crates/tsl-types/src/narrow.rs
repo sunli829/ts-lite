@@ -135,6 +135,20 @@ impl Checker<'_> {
         }
     }
 
+    /// The interface types a checked cast to `to` tests for (also as
+    /// elements, or with `null` / `undefined`) are accessed dynamically.
+    fn register_cast_target(&mut self, to: Ty) {
+        let t = to.non_null();
+        if t.is_union() || t.is_dynamic() {
+            return;
+        }
+        if let Some(e) = t.elem() {
+            self.register_cast_target(e);
+        } else if t.is_structural() && self.class_index(t).is_none() {
+            self.iface_id(t);
+        }
+    }
+
     /// Gives `e` (whose static type is a union, or nullable) the narrowed
     /// type `to`.
     pub(crate) fn narrow_expr(&mut self, e: hir::Expr, to: Ty) -> hir::Expr {
@@ -143,6 +157,7 @@ impl Checker<'_> {
         }
         let span = e.span;
         if e.ty.is_dynamic() && !to.is_dynamic() && to != Ty::Never {
+            self.register_cast_target(to);
             return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
         }
         // (Narrowed to nothing: the code is unreachable, there is nothing to
@@ -164,6 +179,16 @@ impl Checker<'_> {
     /// change (fields and module variables), unlike locals. Removing
     /// `null` / `undefined` is a `!`; other narrowing a checked cast.
     pub(crate) fn narrow_checked(&mut self, e: hir::Expr, to: Ty) -> hir::Expr {
+        // (`unknown` to a type a value cannot be tested for, as `as` reports.)
+        if e.ty.is_dynamic() && !to.is_dynamic() && to != Ty::Error && !self.castable(to) {
+            let span = e.span;
+            self.error(
+                codes::TYPE_MISMATCH,
+                format!("cannot convert `{}` to `{to}`", e.ty),
+                span,
+            );
+            return crate::expr::error_expr(span);
+        }
         if e.ty == to || to == Ty::Error || e.ty.is_dynamic() {
             return self.narrow_expr(e, to);
         }
@@ -173,6 +198,7 @@ impl Checker<'_> {
             return self.narrow_expr(mk(ExprKind::NonNull(Box::new(e)), ty, span), to);
         }
         if e.ty.is_reference() && self.castable(to) {
+            self.register_cast_target(to);
             return mk(ExprKind::CheckedCast(Box::new(e)), to, span);
         }
         self.narrow_expr(e, to)
