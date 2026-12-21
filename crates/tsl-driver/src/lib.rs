@@ -314,7 +314,10 @@ impl Loader {
                 },
                 _ => continue,
             };
-            let relative = source.starts_with("./") || source.starts_with("../");
+            let relative = source.starts_with("./")
+                || source.starts_with("../")
+                || source == "."
+                || source == "..";
             let file_target = if relative {
                 Some(existing_module(&resolve_path(path, source)))
             } else if source.starts_with("host:") || source.starts_with("native:") {

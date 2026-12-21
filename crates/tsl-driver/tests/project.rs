@@ -410,3 +410,15 @@ fn imports_hide_globals() {
     let main = "import proc from \"proc\";\nconst out: string = proc.run(\"ls\");\n";
     assert_eq!(check(&dir, main, &project), Vec::<String>::new());
 }
+
+#[test]
+fn directory_imports() {
+    let dir = tree(
+        "directory_imports",
+        &[("index.ts", "export const answer: number = 42;\n")],
+    );
+    std::fs::create_dir_all(format!("{dir}/sub")).unwrap();
+    let main = "import { answer } from \"..\";\nimport { answer as again } from \"../\";\nconst n: number = answer + again;\n";
+    let sub = format!("{dir}/sub");
+    assert_eq!(check(&sub, main, &Project::default()), Vec::<String>::new());
+}
