@@ -497,6 +497,9 @@ struct Checker<'a> {
     found_layouts: Vec<(Span, String)>,
     /// Module-level object literal constants: their statements' spans.
     literal_globals: HashMap<GlobalId, Span>,
+    /// Top-level `const` destructuring (item index): the module variables
+    /// of its names, given their values once destructured.
+    pattern_globals: HashMap<usize, Vec<(String, GlobalId)>>,
     /// Set by `check_maybe_missing` for the expression it checks: a read
     /// there may give `undefined` (see `match_missing_ok`).
     missing_ok: bool,
@@ -858,6 +861,7 @@ impl<'a> Checker<'a> {
             layout_hints: HashMap::new(),
             found_layouts: Vec::new(),
             literal_globals: HashMap::new(),
+            pattern_globals: HashMap::new(),
             missing_ok: false,
             index_missing_ok: false,
             match_missing_ok: false,
@@ -1333,6 +1337,49 @@ impl<'a> Checker<'a> {
                             mutable: *kind != ast::LetKind::Const,
                         },
                     );
+                }
+                // `const [a, b] = t;`: module variables `a` and `b`.
+                ast::Item::Stmt(ast::Stmt {
+                    kind:
+                        ast::StmtKind::LetPattern {
+                            kind: ast::LetKind::Const,
+                            pattern,
+                            ..
+                        },
+                    span,
+                }) => {
+                    let mut names = Vec::new();
+                    generator::pattern_names(pattern, &mut names);
+                    let ns = module
+                        .stmt_ns
+                        .iter()
+                        .find(|(k, _)| *k == index)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_default();
+                    let mut globals = Vec::new();
+                    for n in names {
+                        let id = GlobalId(self.globals.len() as u32);
+                        self.globals.push(GlobalInfo {
+                            name: n.name.clone(),
+                            ty: None,
+                            span: *span,
+                            maybe_unset: false,
+                        });
+                        let qualified = ast::Ident {
+                            name: if ns.is_empty() {
+                                n.name.clone()
+                            } else {
+                                format!("{ns}.{}", n.name)
+                            },
+                            span: n.span,
+                        };
+                        self.declare_module_name(
+                            &qualified,
+                            Binding::Global { id, mutable: false },
+                        );
+                        globals.push((n.name.clone(), id));
+                    }
+                    self.pattern_globals.insert(index, globals);
                 }
                 ast::Item::Stmt(_) => {}
             }
@@ -2797,6 +2844,28 @@ impl<'a> Checker<'a> {
             });
         } else {
             self.check_stmt(ctx, stmt, body);
+            // (Top-level `const` destructuring: its module variables.)
+            for (name, id) in self
+                .pattern_globals
+                .get(&index)
+                .cloned()
+                .unwrap_or_default()
+            {
+                let Some(Binding::Local { id: local, .. }) = self.lookup(ctx, &name) else {
+                    continue;
+                };
+                let ty = ctx.locals[local.0 as usize].ty;
+                self.globals[id.0 as usize].ty = Some(ty);
+                ctx.declared_globals[id.0 as usize] = true;
+                body.push(hir::Stmt::InitGlobal {
+                    global: id,
+                    init: hir::Expr {
+                        kind: ExprKind::Load(hir::Place::Local(local)),
+                        ty,
+                        span: stmt.span,
+                    },
+                });
+            }
         }
     }
 
