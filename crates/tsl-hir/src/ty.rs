@@ -69,6 +69,10 @@ pub enum TyKind {
     Dict(Ty),
     /// `unknown`: any value; must be narrowed or cast before use.
     Unknown,
+    /// `any`: any value, used as it is: its members, calls and operators
+    /// are resolved at run time, and it converts to other types with a
+    /// check (design doc 11.17). Represented as `unknown`.
+    Any,
     /// `object`: any non-primitive value (not `null` / `undefined`); the
     /// representation of `unknown`, and like it must be narrowed before
     /// use.
@@ -130,7 +134,7 @@ impl fmt::Display for Lit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ClassUid(pub u32);
 
-const PRIMITIVES: [TyKind; 14] = [
+const PRIMITIVES: [TyKind; 15] = [
     TyKind::F64,
     TyKind::F32,
     TyKind::I32,
@@ -145,6 +149,7 @@ const PRIMITIVES: [TyKind; 14] = [
     TyKind::Unknown,
     TyKind::Undefined,
     TyKind::AnyObject,
+    TyKind::Any,
 ];
 
 struct Interner {
@@ -189,6 +194,7 @@ impl Ty {
     pub const Unknown: Ty = Ty(11);
     pub const Undefined: Ty = Ty(12);
     pub const AnyObject: Ty = Ty(13);
+    pub const Any: Ty = Ty(14);
 
     /// Interns a type.
     pub fn intern(kind: TyKind) -> Ty {
@@ -439,7 +445,10 @@ impl Ty {
         if flat.contains(&Ty::Error) {
             return Ty::Error;
         }
-        // As in TypeScript, `unknown` absorbs the other members.
+        // As in TypeScript, `any` and `unknown` absorb the other members.
+        if flat.contains(&Ty::Any) {
+            return Ty::Any;
+        }
         if flat.contains(&Ty::Unknown) {
             return Ty::Unknown;
         }
@@ -467,7 +476,7 @@ impl Ty {
 
     /// Whether `null` or `undefined` is a value of this type.
     pub fn is_nullable(self) -> bool {
-        self == Ty::Unknown || self.members().iter().any(|t| t.is_nullish())
+        self == Ty::Unknown || self == Ty::Any || self.members().iter().any(|t| t.is_nullish())
     }
 
     /// Whether this is `null` or `undefined`.
@@ -510,7 +519,7 @@ impl Ty {
     /// `unknown` or `object`: a boxed value of any (non-primitive) type
     /// (read through narrowing or reflection).
     pub fn is_dynamic(self) -> bool {
-        self == Ty::Unknown || self == Ty::AnyObject
+        self == Ty::Unknown || self == Ty::AnyObject || self == Ty::Any
     }
 
     /// The type without `remove`'s members.
@@ -641,6 +650,7 @@ impl fmt::Display for Ty {
             TyKind::Error => f.write_str("{error}"),
             TyKind::Dict(v) => write!(f, "Record<string, {v}>"),
             TyKind::Unknown => f.write_str("unknown"),
+            TyKind::Any => f.write_str("any"),
             TyKind::AnyObject => f.write_str("object"),
             TyKind::MatchArray(true) => f.write_str("RegExpExecArray"),
             TyKind::MatchArray(false) => f.write_str("RegExpMatchArray"),
@@ -775,6 +785,7 @@ enum SerTy {
     Undefined,
     Dict(Ty),
     Unknown,
+    Any,
     AnyObject,
     Union(Vec<Ty>),
     Literal(Ty, Vec<Lit>),
@@ -813,6 +824,7 @@ impl serde::Serialize for Ty {
             TyKind::Undefined => SerTy::Undefined,
             TyKind::Dict(v) => SerTy::Dict(v),
             TyKind::Unknown => SerTy::Unknown,
+            TyKind::Any => SerTy::Any,
             TyKind::AnyObject => SerTy::AnyObject,
             TyKind::Union(members) => SerTy::Union(members),
             TyKind::Literal(base, values) => SerTy::Literal(base, values),
@@ -846,6 +858,7 @@ impl<'de> serde::Deserialize<'de> for Ty {
             SerTy::Undefined => Ty::Undefined,
             SerTy::Dict(v) => Ty::intern(TyKind::Dict(v)),
             SerTy::Unknown => Ty::Unknown,
+            SerTy::Any => Ty::Any,
             SerTy::AnyObject => Ty::AnyObject,
             SerTy::Union(members) => Ty::union(members),
             SerTy::Literal(base, values) => Ty::literal(base, values),

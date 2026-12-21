@@ -1,41 +1,68 @@
-error[TSL1011]: the `any` type is not supported; use a concrete type, or `unknown` and narrow it
- --> any.ts:2:27
-  |
-2 | function f(u: unknown, a: any): void {
-  |                           ^^^
-
 error[TSL2001]: a value of type `unknown` cannot be used as `number`
- --> any.ts:3:21
+ --> any.ts:4:21
   |
-3 |   const n: number = u;
+4 |   const n: number = u;
   |                     ^
   |
   = help: narrow it first, e.g. with `typeof` or `instanceof`
 
 error[TSL2004]: operator `+` cannot be applied to `unknown`
- --> any.ts:4:13
+ --> any.ts:5:13
   |
-4 |   const m = u + 1;
+5 |   const m = u + 1;
   |             ^
   |
   = help: narrow the value first, e.g. with `typeof`
 
 error[TSL2010]: `length` cannot be read from `unknown`
- --> any.ts:5:15
+ --> any.ts:6:15
   |
-5 |   const l = u.length;
+6 |   const l = u.length;
   |               ^^^^^^
   |
   = help: narrow the value first, e.g. with `typeof` or `instanceof`
 
-error[TSL1011]: the `any` type is not supported; use a concrete type, or `unknown` and narrow it
- --> any.ts:6:13
-  |
-6 |   const xs: any[] = [];
-  |             ^^^
-
-error[TSL1011]: the `any` type is not supported; use a concrete type, or `unknown` and narrow it
-  --> any.ts:11:22
+warning[TSL-P2003]: `any` value checked and converted to `number` at run time
+  --> any.ts:11:21
    |
-11 | type T = Map<string, any>;
-   |                      ^^^
+11 |   const k: number = a;
+   |                     ^
+   |
+   = note: cost: P2, about 5-20x slower than typed code
+   = help: give the value a type
+
+warning[TSL-P2001]: property `name` of an `any` value read at run time
+  --> any.ts:12:13
+   |
+12 |   const p = a.name;
+   |             ^^^^^^
+   |
+   = note: cost: P2, about 5-20x slower than typed code
+   = help: give the value a type
+
+warning[TSL-P2001]: property of an `any` value written at run time
+  --> any.ts:13:3
+   |
+13 |   a.count = 1;
+   |   ^^^^^^^^^^^
+   |
+   = note: cost: P2, about 5-20x slower than typed code
+   = help: give the value a type
+
+warning[TSL-P2002]: method `run` of an `any` value called at run time
+  --> any.ts:14:3
+   |
+14 |   a.run(2);
+   |   ^^^^^^^^
+   |
+   = note: cost: P2, about 5-20x slower than typed code
+   = help: give the value a type
+
+warning[TSL-P2006]: operator `+` on an `any` value at run time
+  --> any.ts:15:13
+   |
+15 |   const s = a + 1;
+   |             ^^^^^
+   |
+   = note: cost: P2, about 5-20x slower than typed code
+   = help: give the value a type

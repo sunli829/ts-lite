@@ -1093,6 +1093,7 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Binary { .. }
             | ExprKind::Unary { .. }
             | ExprKind::Intrinsic { .. }
+            | ExprKind::InstPrim { .. }
             | ExprKind::Math { .. }
             | ExprKind::Compare { .. }
             | ExprKind::Logical { .. }
@@ -1181,6 +1182,7 @@ impl<'a> FnBuilder<'a> {
                 let v = self.expr(expr).expect("operand value");
                 Some(self.unary(*op, e.ty, v))
             }
+            ExprKind::InstPrim { op, args } => Some(self.inst_prim(*op, args)),
             ExprKind::Intrinsic { op, args } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);
@@ -1969,11 +1971,20 @@ impl<'a> FnBuilder<'a> {
                 });
                 dst
             }
-            hir::InstPrim::ReflectApply | hir::InstPrim::ReflectCall => {
+            hir::InstPrim::ReflectApply
+            | hir::InstPrim::ReflectCall
+            | hir::InstPrim::ReflectProp
+            | hir::InstPrim::ReflectSet => {
                 let vs = self.operands(&refs);
-                // `ReflectCall(o, name, args...)` calls method `name` of `o`.
-                let name = (op == hir::InstPrim::ReflectCall)
-                    .then(|| self.strings.intern(crate::DYN_METHOD_NAME));
+                // `ReflectCall(o, name, args...)` calls method `name` of `o`;
+                // `ReflectProp(o, key)` may call a getter, `ReflectSet(o,
+                // key, value)` a setter.
+                let name = match op {
+                    hir::InstPrim::ReflectCall => Some(self.strings.intern(crate::DYN_METHOD_NAME)),
+                    hir::InstPrim::ReflectProp => Some(self.strings.intern(crate::DYN_GET_NAME)),
+                    hir::InstPrim::ReflectSet => Some(self.strings.intern(crate::DYN_SET_NAME)),
+                    _ => None,
+                };
                 let dst = self.new_var(MTy::Ref);
                 self.emit(Inst::DynCall {
                     dst,
@@ -2258,7 +2269,7 @@ fn may_assign_local(e: &hir::Expr) -> bool {
         ExprKind::Math { op, args } => {
             *op == hir::MathOp::Random || args.iter().any(may_assign_local)
         }
-        ExprKind::Intrinsic { .. } => true,
+        ExprKind::Intrinsic { .. } | ExprKind::InstPrim { .. } => true,
         ExprKind::Unary { expr, .. } | ExprKind::Convert(expr) | ExprKind::StrLen(expr) => {
             may_assign_local(expr)
         }

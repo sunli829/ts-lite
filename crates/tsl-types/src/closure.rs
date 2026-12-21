@@ -1586,6 +1586,19 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        if callee.ty == Ty::Any {
+            // A call of an `any` value: the function's parameters checked
+            // at run time (P2002).
+            self.perf(
+                codes::PERF_ANY_CALL,
+                "`any` value called at run time".into(),
+                span,
+                "give the value a type",
+            );
+            let mut all = vec![callee];
+            all.extend(self.any_args(ctx, args));
+            return self.any_prim(hir::InstPrim::ReflectApply, all, span);
+        }
         if callee.ty.is_dynamic() {
             return self.report_uncallable(ctx, callee, args, span);
         }

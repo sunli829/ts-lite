@@ -404,4 +404,21 @@ pub mod codes {
     // Performance warnings (design doc 1.2.4).
     /// A dictionary access (P1).
     pub const PERF_DICT: &str = "TSL-P1001";
+    /// Dynamic paths (design doc 11.17), each P2: a property of an `any`
+    /// value read or written.
+    pub const PERF_ANY_ACCESS: &str = "TSL-P2001";
+    /// A call through `any`.
+    pub const PERF_ANY_CALL: &str = "TSL-P2002";
+    /// A property the value's type does not have, read through `as`, an
+    /// intersection or `in` (from the value's dynamic area), or a checked
+    /// conversion of an `any` value.
+    pub const PERF_DYN_PROP: &str = "TSL-P2003";
+    /// A property added, defined or deleted at run time
+    /// (`Object.defineProperty`, `delete`).
+    pub const PERF_DYN_DEFINE: &str = "TSL-P2004";
+    /// An interface whose fields are served from dynamic areas (an object
+    /// lacking them used as it).
+    pub const PERF_OPEN_IFACE: &str = "TSL-P2005";
+    /// An operator on `any` values.
+    pub const PERF_ANY_OP: &str = "TSL-P2006";
 }

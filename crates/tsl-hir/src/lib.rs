@@ -259,6 +259,12 @@ pub enum InstPrim {
     ReflectLength,
     ReflectCall,
     ReflectApply,
+    /// `ReflectProp(o, key)`: the property as JavaScript reads it (an
+    /// accessor property calls its getter; design doc 11.17).
+    ReflectProp,
+    /// `ReflectSet(o, key, value)`: `o[key] = value` on `any` values;
+    /// gives `value`.
+    ReflectSet,
 }
 
 /// What a host entry is.
@@ -1157,6 +1163,12 @@ pub enum ExprKind {
     /// A standard library function of the runtime; may allocate and fail.
     Intrinsic {
         op: Intrinsic,
+        args: Vec<Expr>,
+    },
+    /// A primitive MIR lowers to its own instruction (operations on `any`
+    /// values: `InstPrim::ReflectProp` etc.); may call and fail.
+    InstPrim {
+        op: InstPrim,
         args: Vec<Expr>,
     },
     /// Converts an `any` value to the expression's type, checking at run

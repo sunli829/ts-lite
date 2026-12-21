@@ -1264,6 +1264,10 @@ impl Checker<'_> {
             Ok(v) => Some(v),
             Err(_) if at.is_value() && bt.is_value() => {
                 let u = Ty::union([at, bt]);
+                if u == Ty::Unknown || u == Ty::Any {
+                    let (a, b) = (self.coerce(a, u), self.coerce(b, u));
+                    return Some((a, b, u));
+                }
                 match (self.coerce_to_union(a, u), self.coerce_to_union(b, u)) {
                     (Ok(a), Ok(b)) => Some((a, b, u)),
                     _ => {

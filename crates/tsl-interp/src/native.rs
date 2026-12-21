@@ -897,6 +897,12 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
             rest.extend_from_slice(&args[2..]);
             return dyn_call(ctx, Some(&method), &rest);
         }
+        if name == Some(tsl_mir::DYN_GET_NAME) && args.len() == 2 {
+            return dyn_prop(ctx, args[0], args[1]);
+        }
+        if name == Some(tsl_mir::DYN_SET_NAME) && args.len() == 3 {
+            return dyn_assign(ctx, args[0], args[1], args[2]);
+        }
         let e = env(ctx);
         let prog: &Program = e.prog;
         let callee = args[0];
@@ -905,9 +911,22 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
             raise(ctx, RuntimeError::new(ErrorKind::TypeError, m));
             0
         };
-        // A method of a dynamic object is a function-valued property.
+        // A function-valued property of the value's dynamic area (design
+        // doc 11.17), when its class has no such member.
         let mut callee = callee;
         let mut kind = kind;
+        if let (Some(n), ValueKind::Object(_) | ValueKind::Array) = (name, kind) {
+            if !e.heap.is_dyn(callee) && !class_has_member(prog, e.first_class, kind, n) {
+                if let Some(f) = crate::dynamic::ext_data(e.heap, callee, n) {
+                    if matches!(e.heap.kind_of(f), ValueKind::Object(t) if is_closure_type(e.closure_range, t))
+                    {
+                        callee = f;
+                        kind = e.heap.kind_of(f);
+                    }
+                }
+            }
+        }
+        // A method of a dynamic object is a function-valued property.
         if let (Some(n), ValueKind::Object(_)) = (name, kind) {
             if e.heap.is_dyn(callee) {
                 match crate::dynamic::dyn_get(e.heap, prog, e.first_class, callee, n, u32::MAX) {
@@ -1037,6 +1056,130 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
             tsl_mir::DynRet::Ref => r,
         };
         safepoint(ctx, boxed)
+    }
+}
+
+/// Whether the class of a value of `kind` has a method or field `n`.
+fn class_has_member(prog: &Program, first_class: u32, kind: ValueKind, n: &str) -> bool {
+    let ValueKind::Object(t) = kind else {
+        return false;
+    };
+    if t < first_class || t - first_class >= prog.classes.len() as u32 {
+        return false;
+    }
+    let class = &prog.classes[(t - first_class) as usize];
+    let fn_field = format!("{n}#fn");
+    class.methods.iter().any(|m| m.0 == n)
+        || class.fields.iter().any(|f| f.0 == n || f.0 == fn_field)
+}
+
+/// `obj[key]` on `any` values as JavaScript reads it (design doc 11.17):
+/// array elements, fields, getters of classes, properties of dynamic
+/// objects and of dynamic areas (an accessor calls its getter). Errors
+/// are left pending.
+///
+/// # Safety
+///
+/// As for [`dyn_call`].
+unsafe fn dyn_prop(ctx: *mut VmCtx, obj: u64, key: u64) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        if e.heap.kind_of(key) != ValueKind::Str {
+            return match crate::dynamic::dyn_index(e.heap, prog, e.first_class, obj, key) {
+                Ok(v) => v,
+                Err(err) => {
+                    raise(ctx, err);
+                    0
+                }
+            };
+        }
+        let name = tsl_runtime::str_ref(key).into_owned();
+        let kind = e.heap.kind_of(obj);
+        if let ValueKind::Object(t) = kind {
+            if !e.heap.is_dyn(obj)
+                && t >= e.first_class
+                && t - e.first_class < prog.classes.len() as u32
+            {
+                let class = &prog.classes[(t - e.first_class) as usize];
+                let getter = format!("get#{name}");
+                if !class.fields.iter().any(|f| f.0 == name)
+                    && class.methods.iter().any(|m| m.0 == getter)
+                {
+                    return dyn_call(ctx, Some(&getter), &[obj]);
+                }
+            }
+        }
+        let area = if !is_nullish(obj) && e.heap.is_dyn(obj) {
+            Some(obj)
+        } else if matches!(kind, ValueKind::Object(_) | ValueKind::Array)
+            && !class_has_member(prog, e.first_class, kind, &name)
+        {
+            e.heap.ext_area(obj)
+        } else {
+            None
+        };
+        if let Some(d) = area {
+            if let Some(tsl_runtime::DynProp::Accessor { get, .. }) =
+                e.heap.shapes().prop(tsl_runtime::dyn_shape(d), &name)
+            {
+                return match get {
+                    Some(g) => {
+                        let f = tsl_runtime::array_get(tsl_runtime::dyn_slots(d), g as i64)
+                            .unwrap_or(0);
+                        dyn_call(ctx, None, &[f])
+                    }
+                    None => 0,
+                };
+            }
+        }
+        let e = env(ctx);
+        match crate::dynamic::dyn_get(e.heap, prog, e.first_class, obj, &name, u32::MAX) {
+            Ok(v) => v,
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
+        }
+    }
+}
+
+/// `obj[key] = value` on `any` values (see `dynamic::dyn_set`); gives
+/// `value`. Errors are left pending.
+///
+/// # Safety
+///
+/// As for [`dyn_call`].
+unsafe fn dyn_assign(ctx: *mut VmCtx, obj: u64, key: u64, value: u64) -> u64 {
+    unsafe {
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        if e.heap.kind_of(key) != ValueKind::Str {
+            raise(
+                ctx,
+                RuntimeError::new(
+                    ErrorKind::TypeError,
+                    "elements cannot be set through `any` (yet)",
+                ),
+            );
+            return 0;
+        }
+        let name = tsl_runtime::str_ref(key).into_owned();
+        match crate::dynamic::dyn_set(e.heap, prog, e.first_class, obj, &name, value) {
+            Ok(crate::dynamic::SetOutcome::Done) => value,
+            Ok(crate::dynamic::SetOutcome::Setter(f)) => {
+                dyn_call(ctx, None, &[f, value]);
+                value
+            }
+            Ok(crate::dynamic::SetOutcome::Method(m)) => {
+                dyn_call(ctx, Some(&m), &[obj, value]);
+                value
+            }
+            Err(err) => {
+                raise(ctx, err);
+                0
+            }
+        }
     }
 }
 

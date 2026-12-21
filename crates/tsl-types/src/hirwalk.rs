@@ -65,7 +65,8 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         | E::CallIface { args: xs, .. }
         | E::Closure { captures: xs, .. }
         | E::Math { args: xs, .. }
-        | E::Intrinsic { args: xs, .. } => xs.iter_mut().collect(),
+        | E::Intrinsic { args: xs, .. }
+        | E::InstPrim { args: xs, .. } => xs.iter_mut().collect(),
         E::Assign { place, value } | E::CompoundAssign { place, value, .. } => {
             let mut v = place_exprs_mut(place);
             v.push(&mut **value);
@@ -148,7 +149,8 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         | E::CallIface { args: xs, .. }
         | E::Closure { captures: xs, .. }
         | E::Math { args: xs, .. }
-        | E::Intrinsic { args: xs, .. } => xs.iter().collect(),
+        | E::Intrinsic { args: xs, .. }
+        | E::InstPrim { args: xs, .. } => xs.iter().collect(),
         E::Assign { place, value } | E::CompoundAssign { place, value, .. } => {
             let mut v = place_exprs(place);
             v.push(&**value);
@@ -316,6 +318,7 @@ pub(crate) fn expr_has_effect(e: &hir::Expr) -> bool {
             | ExprKind::CallIface { .. }
             | ExprKind::CallClosure { .. }
             | ExprKind::Intrinsic { .. }
+            | ExprKind::InstPrim { .. }
             | ExprKind::DictSet { .. }
             | ExprKind::DictDelete { .. }
             | ExprKind::ArrayPush { .. }

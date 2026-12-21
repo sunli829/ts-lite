@@ -297,7 +297,8 @@ pub(crate) unsafe fn dyn_get(
                 }
             }
             let Some(i) = class_field(heap, class, t, name, ic) else {
-                return Ok(0);
+                // SAFETY: a live object.
+                return Ok(unsafe { ext_data(heap, obj, name) }.unwrap_or(0));
             };
             let (_, off, elem, _) = &class.fields[i];
             let off = *off as u16;
@@ -317,7 +318,151 @@ pub(crate) unsafe fn dyn_get(
                 })
             }
         }
+        // SAFETY: a live object.
+        ValueKind::Object(_) | ValueKind::Array => {
+            Ok(unsafe { ext_data(heap, obj, name) }.unwrap_or(0))
+        }
         _ => Ok(0),
+    }
+}
+
+/// Data property `name` of the dynamic area of `obj` (design doc 11.17),
+/// if it has one (an accessor property is not data: see `dyn_prop`).
+///
+/// # Safety
+///
+/// `obj` must be a live object of `heap`.
+pub(crate) unsafe fn ext_data(heap: &Heap, obj: Raw, name: &str) -> Option<Raw> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let d = heap.ext_area(obj)?;
+        heap.dyn_slot_value(d, name)
+    }
+}
+
+/// What remains to do for `dyn_set`: nothing, or calling a setter.
+pub(crate) enum SetOutcome {
+    Done,
+    /// A setter function (a closure taking the value).
+    Setter(Raw),
+    /// A setter method of the object's class (`set#name`).
+    Method(String),
+}
+
+/// `obj.name = value` on an `any` value: a field of a class instance by
+/// name (the value checked and converted to the field's type), a property
+/// of a dynamic object or of the object's dynamic area (design doc 11.17),
+/// an entry of a dictionary; strings and primitives cannot have
+/// properties.
+///
+/// # Safety
+///
+/// `obj` and `value` must be 0 or live objects of `heap`.
+pub(crate) unsafe fn dyn_set(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    obj: Raw,
+    name: &str,
+    value: Raw,
+) -> Result<SetOutcome, RuntimeError> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let kind = heap.kind_of(obj);
+        let type_error = |m: String| Err(RuntimeError::new(ErrorKind::TypeError, m));
+        match kind {
+            ValueKind::Undefined | ValueKind::Null | ValueKind::Str | ValueKind::Prim(_) => {
+                return type_error(format!(
+                    "cannot set property `{name}` of {}",
+                    describe(kind)
+                ));
+            }
+            _ => {}
+        }
+        if heap.is_dict(obj) {
+            let key = heap.alloc_str(name);
+            let v = match tsl_runtime::dict_value_prim(obj) {
+                PRIM_REF => value,
+                tag => checked_cast(
+                    heap,
+                    prog,
+                    first_class,
+                    value,
+                    &CastTarget::Prim(PrimKind::ALL[tag as usize]),
+                )?,
+            };
+            heap.dict_set(obj, key, v);
+            return Ok(SetOutcome::Done);
+        }
+        let area = if heap.is_dyn(obj) {
+            obj
+        } else {
+            if let ValueKind::Object(t) = kind {
+                if t >= first_class && t - first_class < prog.classes.len() as u32 {
+                    let class = &prog.classes[(t - first_class) as usize];
+                    if let Some((_, off, elem, param)) = class.fields.iter().find(|f| f.0 == name) {
+                        let raw = match param {
+                            tsl_mir::DynParam::Any => value,
+                            tsl_mir::DynParam::Cast(i) => checked_cast(
+                                heap,
+                                prog,
+                                first_class,
+                                value,
+                                &prog.casts[*i as usize],
+                            )?,
+                            tsl_mir::DynParam::Unsupported => {
+                                return type_error(format!(
+                                    "field `{name}` of class `{}` cannot be set by reflection",
+                                    class.name
+                                ));
+                            }
+                        };
+                        let off = *off as u16;
+                        match elem {
+                            ElemKind::U8 | ElemKind::Bool => {
+                                crate::set_field::<u8>(obj, off, raw as u8)
+                            }
+                            ElemKind::I32 | ElemKind::F32 => {
+                                crate::set_field::<u32>(obj, off, raw as u32)
+                            }
+                            ElemKind::I64 | ElemKind::F64 => crate::set_field::<u64>(obj, off, raw),
+                            ElemKind::Ref | ElemKind::NullableRef => {
+                                heap.write_barrier(obj, raw);
+                                tsl_runtime::write_ref_field(obj, off, raw);
+                            }
+                        }
+                        return Ok(SetOutcome::Done);
+                    }
+                    let setter = format!("set#{name}");
+                    if class.methods.iter().any(|m| m.0 == setter) {
+                        return Ok(SetOutcome::Method(setter));
+                    }
+                }
+            }
+            match heap.ext_area_or_new(obj) {
+                Some(d) => d,
+                None => {
+                    return type_error(format!(
+                        "cannot set property `{name}` of {}",
+                        describe(kind)
+                    ))
+                }
+            }
+        };
+        let shape = tsl_runtime::dyn_shape(area);
+        match heap.shapes().prop(shape, name) {
+            Some(tsl_runtime::DynProp::Accessor { set: Some(s), .. }) => {
+                let f = array_get(tsl_runtime::dyn_slots(area), s as i64).unwrap_or(0);
+                Ok(SetOutcome::Setter(f))
+            }
+            Some(tsl_runtime::DynProp::Accessor { set: None, .. }) => type_error(format!(
+                "cannot set property `{name}`, which has only a getter"
+            )),
+            _ => {
+                heap.dyn_put(area, name, value)?;
+                Ok(SetOutcome::Done)
+            }
+        }
     }
 }
 

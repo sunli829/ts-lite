@@ -278,7 +278,7 @@ impl Checker<'_> {
             name: ty.to_string(),
             why,
         };
-        let desc = if ty == Ty::Unknown {
+        let desc = if ty == Ty::Unknown || ty == Ty::Any {
             hir::TypeDesc::Unknown
         } else if ty.is_nullable() {
             let inner = ty.non_null();

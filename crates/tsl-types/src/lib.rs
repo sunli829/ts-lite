@@ -1101,14 +1101,7 @@ impl<'a> Checker<'a> {
             "never" => Ty::Never,
             "null" => Ty::Null,
             "undefined" => Ty::Undefined,
-            "any" => {
-                self.error(
-                    codes::ANY,
-                    "the `any` type is not supported; use a concrete type, or `unknown` and narrow it",
-                    id.span,
-                );
-                Ty::Unknown
-            }
+            "any" => Ty::Any,
             "unknown" => Ty::Unknown,
             "object" => Ty::AnyObject,
             "symbol" => match self.prelude_get("__symbol").as_ref() {
@@ -4609,6 +4602,21 @@ impl<'a> Checker<'a> {
             self.check_for_of_generator(ctx, stmt, it, kind, name, body, labels, out);
             return;
         }
+        // `any`: its elements (a string's characters or an array's
+        // elements, found at run time) as `any` values.
+        let it = match it.ty {
+            Ty::Any => {
+                let span = it.span;
+                self.perf(
+                    codes::PERF_ANY_ACCESS,
+                    "`for...of` over an `any` value".into(),
+                    span,
+                    "give the value a type",
+                );
+                self.call_prelude_fn_hir(crate::prelude::PreludeFn::AnyElems, &[], vec![it], span)
+            }
+            _ => it,
+        };
         // `never` (unreachable code): no elements.
         let it = if it.ty == Ty::Never {
             let span = it.span;

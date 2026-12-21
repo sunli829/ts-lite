@@ -202,6 +202,13 @@ pub enum DynRet {
 /// The `name` of an `Inst::DynCall` whose method name is its first
 /// argument, a string known only at run time (`reflect.callMethod`).
 pub const DYN_METHOD_NAME: &str = "#method";
+/// The name of a `DynCall` reading property `args[1]` of `args[0]` as
+/// JavaScript does (an accessor property calls its getter; design doc
+/// 11.17).
+pub const DYN_GET_NAME: &str = "#get";
+/// The name of a `DynCall` assigning `args[2]` to property `args[1]` of
+/// `args[0]` (`o[key] = value` on `any` values); gives `args[2]`.
+pub const DYN_SET_NAME: &str = "#set";
 
 /// A function's signature for calls through `any`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

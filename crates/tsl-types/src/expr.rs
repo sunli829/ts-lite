@@ -1825,7 +1825,7 @@ impl Checker<'_> {
             Err(e) if at.is_value() && bt.is_value() => {
                 // Different types: the result is their union.
                 let u = Ty::union([at, bt]);
-                if u == Ty::Unknown {
+                if u == Ty::Unknown || u == Ty::Any {
                     let (a, b) = (self.coerce(then, u), self.coerce(else_, u));
                     return mk(
                         ExprKind::Cond {
@@ -2092,6 +2092,52 @@ impl Checker<'_> {
         e
     }
 
+    /// A dynamic operation on `any` values (design doc 11.17): `op` with
+    /// the arguments converted to `any`; the result is `any`.
+    pub(crate) fn any_prim(
+        &mut self,
+        op: hir::InstPrim,
+        args: Vec<hir::Expr>,
+        span: Span,
+    ) -> hir::Expr {
+        let args = args.into_iter().map(|a| self.coerce(a, Ty::Any)).collect();
+        mk(ExprKind::InstPrim { op, args }, Ty::Any, span)
+    }
+
+    /// A string constant (a property name) as an expression.
+    pub(crate) fn str_const(name: &str, span: Span) -> hir::Expr {
+        mk(ExprKind::Const(Const::Str(name.to_string())), Ty::Str, span)
+    }
+
+    /// The arguments of a call through `any`, each as it is (spread
+    /// arguments are not supported).
+    pub(crate) fn any_args(&mut self, ctx: &mut FnCtx, args: &[ast::Expr]) -> Vec<hir::Expr> {
+        args.iter()
+            .map(|a| {
+                if let ast::ExprKind::Spread(_) = &a.kind {
+                    self.error(
+                        codes::NOT_IMPLEMENTED,
+                        "spread arguments in a call through `any` are not supported",
+                        a.span,
+                    );
+                }
+                self.check_expr(ctx, a, None)
+            })
+            .collect()
+    }
+
+    /// `obj.name` of an `any` value: read at run time (P2001).
+    pub(crate) fn any_member(&mut self, obj: hir::Expr, name: &str, span: Span) -> hir::Expr {
+        self.perf(
+            codes::PERF_ANY_ACCESS,
+            format!("property `{name}` of an `any` value read at run time"),
+            span,
+            "give the value a type",
+        );
+        let key = Self::str_const(name, span);
+        self.any_prim(hir::InstPrim::ReflectProp, vec![obj, key], span)
+    }
+
     /// Checks `inner!`.
     fn check_non_null(&mut self, ctx: &mut FnCtx, inner: &ast::Expr, span: Span) -> hir::Expr {
         let x = match self.pop_non_null(ctx, inner) {
@@ -2119,6 +2165,9 @@ impl Checker<'_> {
         // TypeScript.
         if obj.ty == Ty::Never {
             return obj;
+        }
+        if obj.ty == Ty::Any {
+            return self.any_member(obj, &property.name, span);
         }
         if obj.ty.is_dynamic() {
             self.diags.push(
@@ -2279,6 +2328,17 @@ impl Checker<'_> {
                 return self.narrow_expr(checked, v);
             }
             return got;
+        }
+        if obj.ty == Ty::Any {
+            // `x[k]` of an `any` value: read at run time (P2001).
+            let key = self.check_expr(ctx, index, None);
+            self.perf(
+                codes::PERF_ANY_ACCESS,
+                "element or property of an `any` value read at run time".into(),
+                span,
+                "give the value a type",
+            );
+            return self.any_prim(hir::InstPrim::ReflectProp, vec![obj, key], span);
         }
         if obj.ty.is_dynamic() {
             self.diags.push(
@@ -3517,6 +3577,18 @@ impl Checker<'_> {
         if l.ty.is_dynamic() || r.ty.is_dynamic() {
             return self.dynamic_binary(op, l, r, span);
         }
+        self.numeric_binary_hir(op, l, r, span)
+    }
+
+    /// A binary operator on checked operands of static types (after
+    /// strings, `never` and dynamic operands are handled).
+    fn numeric_binary_hir(
+        &mut self,
+        op: ast::BinaryOp,
+        l: hir::Expr,
+        r: hir::Expr,
+        span: Span,
+    ) -> hir::Expr {
         let (l, r, ty) = match self.unify(l, r) {
             Ok(v) => v,
             Err((a, b)) => {
@@ -3605,6 +3677,17 @@ impl Checker<'_> {
     /// Converts an `unknown` value to a static type (an error: it must be
     /// narrowed).
     pub(crate) fn cast_dynamic(&mut self, e: hir::Expr, target: Ty) -> hir::Expr {
+        // An `any` value converts with a check at run time (design doc
+        // 11.17).
+        if e.ty == Ty::Any && (self.castable(target) || target.non_null().is_structural()) {
+            self.perf(
+                codes::PERF_DYN_PROP,
+                format!("`any` value checked and converted to `{target}` at run time"),
+                e.span,
+                "give the value a type",
+            );
+            return self.narrow_expr(e, target);
+        }
         if has_structural(target) {
             // A dynamic object has no fixed layout: it cannot become an
             // interface or object type without a copy (design doc 3.9).
@@ -3882,6 +3965,9 @@ impl Checker<'_> {
                 span,
             );
         }
+        if l.ty == Ty::Any || r.ty == Ty::Any {
+            return self.any_binary(op, l, r, span);
+        }
         if l.ty.is_dynamic() || r.ty.is_dynamic() {
             let u = if l.ty.is_dynamic() { &l } else { &r };
             self.diags.push(
@@ -3895,6 +3981,54 @@ impl Checker<'_> {
             return error_expr(span);
         }
         unreachable!("dynamic_binary without an `unknown` operand")
+    }
+
+    /// A binary operator with an `any` operand (design doc 11.17, P2006):
+    /// `+` by the operands' kinds at run time, comparisons as JavaScript
+    /// orders values, other arithmetic on the operands as numbers.
+    fn any_binary(
+        &mut self,
+        op: ast::BinaryOp,
+        l: hir::Expr,
+        r: hir::Expr,
+        span: Span,
+    ) -> hir::Expr {
+        use ast::BinaryOp as B;
+
+        use crate::prelude::PreludeFn;
+        self.perf(
+            codes::PERF_ANY_OP,
+            format!("operator `{}` on an `any` value at run time", op.as_str()),
+            span,
+            "give the value a type",
+        );
+        let any = |c: &mut Self, x: hir::Expr| c.coerce(x, Ty::Unknown);
+        match op {
+            B::Add => {
+                let (l, r) = (any(self, l), any(self, r));
+                let v = self.call_prelude_fn_hir(PreludeFn::AnyAdd, &[], vec![l, r], span);
+                let mut v = v;
+                v.ty = Ty::Any;
+                v
+            }
+            B::Lt | B::Gt | B::Le | B::Ge => {
+                let (l, r) = (any(self, l), any(self, r));
+                let c = self.call_prelude_fn_hir(PreludeFn::AnyCompare, &[], vec![l, r], span);
+                let zero = mk(ExprKind::Const(Const::F64(0.0)), Ty::F64, span);
+                self.numeric_binary_hir(op, c, zero, span)
+            }
+            _ => {
+                let num = |c: &mut Self, x: hir::Expr| {
+                    if x.ty.is_dynamic() {
+                        c.call_prelude_fn_hir(PreludeFn::ToNumber, &[], vec![x], span)
+                    } else {
+                        x
+                    }
+                };
+                let (l, r) = (num(self, l), num(self, r));
+                self.numeric_binary_hir(op, l, r, span)
+            }
+        }
     }
 
     pub(crate) fn bad_operands(&mut self, op: ast::BinaryOp, a: Ty, b: Ty, span: Span) {
@@ -3913,6 +4047,120 @@ impl Checker<'_> {
             );
         }
         self.diags.push(d);
+    }
+
+    /// `t op= v` and `t++` where `t` is an `any` place or a property of an
+    /// `any` value: read, combined and written back as `any` (design doc
+    /// 11.17); the receiver and key are evaluated once. `None` for other
+    /// targets.
+    fn any_compound(
+        &mut self,
+        ctx: &mut FnCtx,
+        target: &ast::Expr,
+        write: Write,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        use crate::prelude::PreludeFn;
+        if matches!(write, Write::Assign(None, _)) {
+            return None;
+        }
+        let mut stmts = Vec::new();
+        let is_any = |c: &mut Self, ctx: &mut FnCtx, x: &ast::Expr| {
+            c.path_of(ctx, x).is_some_and(|(_, t)| t == Ty::Any)
+        };
+        let target = match &target.kind {
+            ast::ExprKind::Member {
+                object,
+                property,
+                optional: false,
+            } if is_any(self, ctx, object) => {
+                let o = self.check_expr(ctx, object, None);
+                let o = self.bind_temp(ctx, o, &mut stmts);
+                e(
+                    ast::ExprKind::Member {
+                        object: Box::new(o),
+                        property: property.clone(),
+                        optional: false,
+                    },
+                    target.span,
+                )
+            }
+            ast::ExprKind::Index {
+                object,
+                index,
+                optional: false,
+            } if is_any(self, ctx, object) => {
+                let o = self.check_expr(ctx, object, None);
+                let o = self.bind_temp(ctx, o, &mut stmts);
+                let k = self.check_expr(ctx, index, None);
+                let k = self.bind_temp(ctx, k, &mut stmts);
+                e(
+                    ast::ExprKind::Index {
+                        object: Box::new(o),
+                        index: Box::new(k),
+                        optional: false,
+                    },
+                    target.span,
+                )
+            }
+            _ if is_any(self, ctx, target) => target.clone(),
+            _ => return None,
+        };
+        let value = match write {
+            Write::Assign(Some(op), v) => {
+                let rhs = e(
+                    ast::ExprKind::Binary {
+                        op,
+                        lhs: Box::new(target.clone()),
+                        rhs: Box::new(v.clone()),
+                    },
+                    span,
+                );
+                self.assign(ctx, None, &target, &rhs, span)
+            }
+            Write::Assign(None, _) => unreachable!(),
+            Write::Update { increment, prefix } => {
+                let cur = self.check_expr(ctx, &target, None);
+                let old = self.call_prelude_fn_hir(PreludeFn::ToNumber, &[], vec![cur], span);
+                let old = self.bind_temp(ctx, old, &mut stmts);
+                let one = e(
+                    ast::ExprKind::Number {
+                        value: 1.0,
+                        is_int: false,
+                    },
+                    span,
+                );
+                let next = e(
+                    ast::ExprKind::Binary {
+                        op: if increment {
+                            ast::BinaryOp::Add
+                        } else {
+                            ast::BinaryOp::Sub
+                        },
+                        lhs: Box::new(old.clone()),
+                        rhs: Box::new(one),
+                    },
+                    span,
+                );
+                let next = self.check_expr(ctx, &next, None);
+                let next = self.bind_temp(ctx, next, &mut stmts);
+                let set = self.assign(ctx, None, &target, &next, span);
+                stmts.push(hir::Stmt::Expr(set));
+                self.check_expr(ctx, if prefix { &next } else { &old }, None)
+            }
+        };
+        if stmts.is_empty() {
+            return Some(value);
+        }
+        let ty = value.ty;
+        Some(mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        ))
     }
 
     /// `x++`, `--x`, ...
@@ -4009,6 +4257,9 @@ impl Checker<'_> {
             }
         }
         let write = Write::Update { increment, prefix };
+        if let Some(e) = self.any_compound(ctx, target, write, span) {
+            return e;
+        }
         if let Some(e) = self.index_op_write(ctx, target, write, span) {
             return e;
         }
@@ -4279,6 +4530,9 @@ impl Checker<'_> {
                 }
             }
         }
+        if let Some(e) = self.any_compound(ctx, target, Write::Assign(op, value), span) {
+            return e;
+        }
         if let Some(e) = self.index_op_write(ctx, target, Write::Assign(op, value), span) {
             return e;
         }
@@ -4323,6 +4577,40 @@ impl Checker<'_> {
                         v,
                         span,
                     );
+                }
+            }
+        }
+        // `a.name = value` / `a[k] = value` on an `any` value: written at
+        // run time (P2001; design doc 11.17).
+        if op.is_none() {
+            let parts = match &target.kind {
+                ast::ExprKind::Member {
+                    object,
+                    property,
+                    optional: false,
+                } => Some((object, Err(property))),
+                ast::ExprKind::Index {
+                    object,
+                    index,
+                    optional: false,
+                } => Some((object, Ok(index))),
+                _ => None,
+            };
+            if let Some((object, key)) = parts {
+                if self.path_of(ctx, object).is_some_and(|(_, t)| t == Ty::Any) {
+                    let obj = self.check_expr(ctx, object, None);
+                    let key = match key {
+                        Err(p) => Self::str_const(&p.name, p.span),
+                        Ok(i) => self.check_expr(ctx, i, None),
+                    };
+                    let value = self.check_expr(ctx, value, None);
+                    self.perf(
+                        codes::PERF_ANY_ACCESS,
+                        "property of an `any` value written at run time".into(),
+                        span,
+                        "give the value a type",
+                    );
+                    return self.any_prim(hir::InstPrim::ReflectSet, vec![obj, key, value], span);
                 }
             }
         }
@@ -4951,6 +5239,22 @@ impl Checker<'_> {
                 self.check_expr(ctx, a, None);
             }
             return error_expr(span);
+        }
+        if obj.ty == Ty::Any {
+            // `x.m(args)` on an `any` value: the method found at run time
+            // (P2002).
+            self.perf(
+                codes::PERF_ANY_CALL,
+                format!(
+                    "method `{}` of an `any` value called at run time",
+                    method.name
+                ),
+                span,
+                "give the value a type",
+            );
+            let mut all = vec![obj, Self::str_const(&method.name, method.span)];
+            all.extend(self.any_args(ctx, args));
+            return self.any_prim(hir::InstPrim::ReflectCall, all, span);
         }
         if obj.ty.is_dynamic() {
             return self.report_uncallable(ctx, obj, args, span);
