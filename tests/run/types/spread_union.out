@@ -1,5 +1,5 @@
-1 10 blue | 5 undefined red
-a 2
-1 6 4 4
-{"b":1,"c":2} 1 {"a":5} g c5
-top bottom
+console.log: 1 10 blue | 5 undefined red
+console.log: a 2
+console.log: 1 6 4 4
+console.log: {"b":1,"c":2} 1 {"a":5} g c5
+console.log: top bottom

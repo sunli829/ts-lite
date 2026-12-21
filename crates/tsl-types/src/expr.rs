@@ -823,6 +823,10 @@ impl Checker<'_> {
             return self.cast_dynamic(e, target);
         }
         if target.is_union() || target.is_nullish() {
+            // A union whose members are members of `target` or references
+            // to subtypes of its reference members (`VS | IS | undefined`
+            // for `VS | undefined`, `IS` extending `VS`): as it is, the
+            // representation being the same.
             return match self.coerce_to_union(e, target) {
                 Ok(e) => e,
                 Err(e) => {
@@ -4553,6 +4557,12 @@ impl Checker<'_> {
 
     /// Whether an `any` value can be checked and converted to `t`.
     pub(crate) fn castable(&self, t: Ty) -> bool {
+        self.castable_in(t, &mut Vec::new())
+    }
+
+    /// [`Self::castable`]; `seen` the array types being checked (a
+    /// recursive type, `type R = (T | R)[]`, is not castable).
+    fn castable_in(&self, t: Ty, seen: &mut Vec<Ty>) -> bool {
         let simple = |t: Ty| {
             t.is_numeric()
                 || t == Ty::Bool
@@ -4564,14 +4574,20 @@ impl Checker<'_> {
             return true;
         }
         if let Some(e) = t.elem() {
-            return e.is_dynamic() || self.castable(e);
+            if seen.contains(&t) {
+                return false;
+            }
+            seen.push(t);
+            let ok = e.is_dynamic() || self.castable_in(e, seen);
+            seen.pop();
+            return ok;
         }
         // (A union of such types; see `cast_target_of` in `tsl-mir`.)
         t.is_union()
             && !t.is_dynamic()
             && t.members()
                 .into_iter()
-                .all(|m| !m.is_union() && self.castable(m))
+                .all(|m| !m.is_union() && self.castable_in(m, seen))
     }
 
     /// A binary operator with an `any` operand (design doc 1.2.2, P2).

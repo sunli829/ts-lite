@@ -1,9 +1,9 @@
-undefined s undefined b undefined undefined
-undefined s undefined b undefined undefined
-undefined undefined 2 undefined undefined undefined
-undefined undefined undefined undefined a 3
-undefined 1,2 undefined undefined b x
-undefined undefined undefined undefined a 4
-undefined s undefined b undefined undefined
-true cannot convert a string to `"a" | "b"`
-undefined undefined 1 red blue 1
+console.log: undefined s undefined b undefined undefined
+console.log: undefined s undefined b undefined undefined
+console.log: undefined undefined 2 undefined undefined undefined
+console.log: undefined undefined undefined undefined a 3
+console.log: undefined 1,2 undefined undefined b x
+console.log: undefined undefined undefined undefined a 4
+console.log: undefined s undefined b undefined undefined
+console.log: true cannot convert a string to `"a" | "b"`
+console.log: undefined undefined 1 red blue 1

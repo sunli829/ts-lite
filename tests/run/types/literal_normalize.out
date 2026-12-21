@@ -1,13 +1,13 @@
-2 b -1 -
-bottom top
-6 2
-10 2
-11 3
-s
-{"flex":1,"z":0}
-x 1
-y undefined
-1 2 undefined
--
-1 undefined 28 7 1 28 undefined undefined 1 undefined 30 13
-34 16
+console.log: 2 b -1 -
+console.log: bottom top
+console.log: 6 2
+console.log: 10 2
+console.log: 11 3
+console.log: s
+console.log: {"flex":1,"z":0}
+console.log: x 1
+console.log: y undefined
+console.log: 1 2 undefined
+console.log: -
+console.log: 1 undefined 28 7 1 28 undefined undefined 1 undefined 30 13
+console.log: 34 16

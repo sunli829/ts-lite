@@ -368,6 +368,12 @@ fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
 
 /// The checked conversion from `any` to `t`, if supported.
 fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
+    cast_target_in(prog, t, &mut Vec::new())
+}
+
+/// [`cast_target_of`]; `seen` the array types being converted (a
+/// recursive type, `type R = (T | R)[]`, has none).
+fn cast_target_in(prog: &hir::Program, t: Ty, seen: &mut Vec<Ty>) -> Option<CastTarget> {
     // (`C & { p?: T }` is a `C`: its extra properties are checked when
     // read.)
     let t = t.without_ext();
@@ -387,7 +393,7 @@ fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
         let members = t
             .members()
             .into_iter()
-            .map(|m| cast_target_of(prog, m))
+            .map(|m| cast_target_in(prog, m, seen))
             .collect::<Option<Vec<_>>>()?;
         return Some(CastTarget::Union(members));
     }
@@ -406,7 +412,7 @@ fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
                 return None;
             }
             CastTarget::OrNullish {
-                inner: Box::new(cast_target_of(prog, inner)?),
+                inner: Box::new(cast_target_in(prog, inner, seen)?),
                 null: t.members().contains(&Ty::Null),
                 undefined: t.members().contains(&Ty::Undefined),
             }
@@ -420,7 +426,13 @@ fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
             if e.is_dynamic() {
                 CastTarget::Array(None)
             } else {
-                CastTarget::Array(Some(Box::new(cast_target_of(prog, e)?)))
+                if seen.contains(&t) {
+                    return None;
+                }
+                seen.push(t);
+                let inner = cast_target_in(prog, e, seen);
+                seen.pop();
+                CastTarget::Array(Some(Box::new(inner?)))
             }
         }
         t => CastTarget::Class(prog.classes.iter().position(|c| c.ty == t)? as u32),

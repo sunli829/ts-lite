@@ -86,9 +86,35 @@ impl Checker<'_> {
                     || members.iter().any(|t| m.lit_within(*t))
                     || (m.is_reference()
                         && !m.is_nullish()
-                        && members.iter().any(|t| self.upcasts_to(*m, *t)))
+                        && members.iter().any(|t| {
+                            self.upcasts_to(*m, *t)
+                                || (t.is_structural()
+                                    && self.structural_mismatch(*m, *t) == Some(None))
+                        }))
                     || (to_object && self.is_non_primitive(*m))
             }) {
+                for m in e.ty.members() {
+                    if crate::proto::is_builtin_impl(m) {
+                        for t in members.iter().filter(|t| t.is_structural()) {
+                            if self.structural_mismatch(m, *t) == Some(None) {
+                                self.note_builtin_impl(m, *t, e.span);
+                            }
+                        }
+                    }
+                }
+                // (Wrapped: an expression whose lowering depends on its
+                // type, a checked cast, keeps it.)
+                if !matches!(e.kind, ExprKind::Load(_) | ExprKind::Const(_)) {
+                    let span = e.span;
+                    return Ok(mk(
+                        ExprKind::Seq {
+                            stmts: Vec::new(),
+                            value: Box::new(e),
+                        },
+                        target,
+                        span,
+                    ));
+                }
                 let mut e = e;
                 e.ty = target;
                 return Ok(e);
@@ -762,16 +788,39 @@ impl Checker<'_> {
                 let Some((key, ty)) = self.path_of(ctx, cond) else {
                     return (Vec::new(), Vec::new());
                 };
-                if ty.is_nullable() && !ty.non_null().members().iter().any(|m| is_falsy_able(*m)) {
-                    (
-                        vec![(key.clone(), ty.non_null())],
-                        vec![(key, ty.nullish_part())],
-                    )
-                } else if ty.is_nullable() {
-                    (vec![(key, ty.non_null())], Vec::new())
-                } else {
-                    (Vec::new(), Vec::new())
+                // (Literal members always falsy, `false`, `0`, `""`, are not
+                // in the true branch; as in TypeScript.)
+                let inner = ty.non_null().members();
+                let falsy_lits: Vec<Ty> = inner
+                    .iter()
+                    .copied()
+                    .filter(|m| m.literals().is_some_and(|(_, vs)| vs.iter().all(lit_falsy)))
+                    .collect();
+                if !ty.is_nullable() && falsy_lits.is_empty() {
+                    return (Vec::new(), Vec::new());
                 }
+                let truthy = Ty::union(inner.iter().copied().filter(|m| !falsy_lits.contains(m)));
+                let maybe_falsy = inner.iter().any(|m| {
+                    is_falsy_able(*m)
+                        || m.literals().is_some_and(|(_, vs)| {
+                            vs.iter().any(lit_falsy) && !falsy_lits.contains(m)
+                        })
+                });
+                let falsy = Ty::union(
+                    ty.nullish_part()
+                        .members()
+                        .into_iter()
+                        .filter(|m| m.is_nullish())
+                        .chain(falsy_lits.iter().copied()),
+                );
+                (
+                    vec![(key.clone(), truthy)],
+                    if maybe_falsy {
+                        Vec::new()
+                    } else {
+                        vec![(key, falsy)]
+                    },
+                )
             }
             _ => (Vec::new(), Vec::new()),
         }
@@ -1743,6 +1792,18 @@ pub(crate) fn nullish_literal(e: &ast::Expr) -> Option<Ty> {
         ast::ExprKind::Null => Some(Ty::Null),
         ast::ExprKind::Ident(id) if id.name == "undefined" => Some(Ty::Undefined),
         _ => None,
+    }
+}
+
+/// Whether a literal value is falsy (`false`, `0`, `""`).
+fn lit_falsy(v: &hir::Lit) -> bool {
+    match v {
+        hir::Lit::Bool(b) => !b,
+        hir::Lit::Num(bits) => {
+            let x = f64::from_bits(*bits);
+            x == 0.0 || x.is_nan()
+        }
+        hir::Lit::Str(s) => s.is_empty(),
     }
 }
 

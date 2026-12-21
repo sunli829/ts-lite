@@ -1006,9 +1006,19 @@ impl Checker<'_> {
     /// as branches of conditionals) in an object literal of expected type
     /// `t`: the properties of `t` the literals give, all optional.
     fn spread_context(&mut self, value: &ast::Expr, t: Ty) -> Option<Ty> {
+        // (A branch of a conditional expression that is no literal, a call:
+        // no properties named, the literal branches given the context.)
         fn keys(e: &ast::Expr, out: &mut Vec<String>) -> bool {
             match &e.kind {
-                ast::ExprKind::Cond { then, else_, .. } => keys(then, out) && keys(else_, out),
+                ast::ExprKind::Cond { then, else_, .. } => {
+                    let leaf = |x: &ast::Expr| {
+                        matches!(
+                            x.kind,
+                            ast::ExprKind::Object(_) | ast::ExprKind::Cond { .. }
+                        )
+                    };
+                    (!leaf(then) || keys(then, out)) && (!leaf(else_) || keys(else_, out))
+                }
                 ast::ExprKind::Object(props) => {
                     for (k, _) in props {
                         if k.name == "..." {
@@ -1062,7 +1072,22 @@ impl Checker<'_> {
             let context = expected.and_then(|t| self.spread_context(value, t));
             let (src, ty) = match context {
                 Some(t) => {
-                    let e = self.check_expr_coerce(ctx, value, t);
+                    // (Converted when all are literals; with a call among
+                    // them only checked with the context, their types kept.)
+                    fn literals(e: &ast::Expr) -> bool {
+                        match &e.kind {
+                            ast::ExprKind::Object(_) => true,
+                            ast::ExprKind::Cond { then, else_, .. } => {
+                                literals(then) && literals(else_)
+                            }
+                            _ => false,
+                        }
+                    }
+                    let e = if literals(value) {
+                        self.check_expr_coerce(ctx, value, t)
+                    } else {
+                        self.check_expr(ctx, value, Some(t))
+                    };
                     let ty = e.ty;
                     (self.bind_temp(ctx, e, out), ty)
                 }
@@ -1122,9 +1147,21 @@ impl Checker<'_> {
             let nullable = objs.len() < ty.members().len();
             // (Properties the expected object type does not have are not
             // copied: as in TypeScript, spread ones are not excess.)
+            // (Of a union, its one object type: `ViewStyle` of `false |
+            // ViewStyle | ViewStyle[] | null`.)
             let wanted = expected
-                .map(Ty::non_null)
-                .filter(|t| t.is_structural() && t.dict_value().is_none())
+                .and_then(|t| {
+                    let objs: Vec<Ty> = t
+                        .members()
+                        .into_iter()
+                        .filter(|m| m.is_structural() && m.elem().is_none())
+                        .collect();
+                    match objs[..] {
+                        [o] => Some(o),
+                        _ => None,
+                    }
+                })
+                .filter(|t| t.dict_value().is_none())
                 .and_then(|t| self.fields_of(t));
             let mut names: Vec<String> = Vec::new();
             for fs in &per {
