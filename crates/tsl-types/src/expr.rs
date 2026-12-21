@@ -75,6 +75,10 @@ impl Checker<'_> {
             Ok(converted) => return converted,
             Err(x) => x,
         };
+        let x = match self.normalized_to_member(ctx, x, target) {
+            Ok(converted) => return converted,
+            Err(x) => x,
+        };
         // An object literal constant that does not fit `target` is created
         // in `target`'s layout instead (`note_literal_layout`), before its
         // missing properties are read by name (`implicit_open`).
@@ -121,6 +125,154 @@ impl Checker<'_> {
             Ok(adapted) => adapted,
             Err(x) => self.coerce(x, target),
         }
+    }
+
+    /// A value of a normalized object type (`{ x: number | undefined; y:
+    /// number | undefined }`, from `c ? { x: 1 } : { y: 2 }`) used as a
+    /// union of object types it does not convert to (`{ x: number } | {
+    /// y: number }`): the first member whose required properties the value
+    /// has (not `undefined`) at run time, created from it, as TypeScript's
+    /// union of the literals' types converts member by member.
+    fn normalized_to_member(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: hir::Expr,
+        target: Ty,
+    ) -> Result<hir::Expr, hir::Expr> {
+        let tsl_hir::TyKind::Object(have) = x.ty.kind() else {
+            return Err(x);
+        };
+        if !target.is_union()
+            || crate::typeops::tuple_elems(x.ty).is_some()
+            || !have
+                .iter()
+                .any(|(_, t)| t.members().contains(&Ty::Undefined))
+            || self.can_coerce_to(x.ty, target)
+        {
+            return Err(x);
+        }
+        // (Members with the value's properties only, each required one of
+        // them maybe present in the value.)
+        let mut plans: Vec<(Ty, Vec<(String, bool)>)> = Vec::new();
+        for m in target.members() {
+            if !m.is_structural() || m.elem().is_some() || m.dict_value().is_some() {
+                continue;
+            }
+            let Some(want) = self.fields_of(m) else {
+                continue;
+            };
+            let Some(ms) = self.members_of(m) else {
+                continue;
+            };
+            if !ms.methods.is_empty() || want.is_empty() {
+                continue;
+            }
+            let mut props = Vec::new();
+            let fits = want.iter().all(|(n, t)| {
+                let required = !t.members().contains(&Ty::Undefined);
+                match have.iter().find(|h| h.0 == *n) {
+                    Some((_, h)) => {
+                        let inner = if required { h.non_null() } else { *h };
+                        props.push((n.clone(), required));
+                        self.can_coerce_to(inner, *t)
+                    }
+                    None => !required,
+                }
+            });
+            if fits && props.iter().any(|p| p.1) {
+                plans.push((m, props));
+            }
+        }
+        if plans.is_empty() {
+            return Err(x);
+        }
+        let span = x.span;
+        let ex = |kind| ast::Expr { kind, span };
+        let mut stmts = Vec::new();
+        let tmp = self.bind_temp(ctx, x, &mut stmts);
+        let read = |n: &str| {
+            ex(ast::ExprKind::Member {
+                object: Box::new(tmp.clone()),
+                property: ast::Ident {
+                    name: n.to_string(),
+                    span,
+                },
+                optional: false,
+            })
+        };
+        let undef = || {
+            ex(ast::ExprKind::Ident(ast::Ident {
+                name: "undefined".into(),
+                span,
+            }))
+        };
+        // The members' objects, the last one taken when no other is.
+        let mut chain: Option<hir::Expr> = None;
+        for (i, (m, props)) in plans.iter().enumerate().rev() {
+            let object = ex(ast::ExprKind::Object(
+                props
+                    .iter()
+                    .map(|(n, required)| {
+                        let v = if *required {
+                            ex(ast::ExprKind::NonNull(Box::new(read(n))))
+                        } else {
+                            read(n)
+                        };
+                        (
+                            ast::Ident {
+                                name: n.clone(),
+                                span,
+                            },
+                            v,
+                        )
+                    })
+                    .collect(),
+            ));
+            let built = self.check_expr_coerce(ctx, &object, *m);
+            let built = self.coerce(built, target);
+            chain = Some(match chain {
+                None if i == plans.len() - 1 => built,
+                None => built,
+                Some(rest) => {
+                    let test = props
+                        .iter()
+                        .filter(|p| p.1)
+                        .map(|(n, _)| {
+                            ex(ast::ExprKind::Binary {
+                                op: ast::BinaryOp::Ne,
+                                lhs: Box::new(read(n)),
+                                rhs: Box::new(undef()),
+                            })
+                        })
+                        .reduce(|a, b| {
+                            ex(ast::ExprKind::Logical {
+                                op: ast::LogicalOp::And,
+                                lhs: Box::new(a),
+                                rhs: Box::new(b),
+                            })
+                        })
+                        .expect("a required property");
+                    let cond = self.check_cond(ctx, &test);
+                    mk(
+                        ExprKind::Cond {
+                            cond: Box::new(cond),
+                            then: Box::new(built),
+                            else_: Box::new(rest),
+                        },
+                        target,
+                        span,
+                    )
+                }
+            });
+        }
+        Ok(mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(chain.expect("a member")),
+            },
+            target,
+            span,
+        ))
     }
 
     /// [`Self::adapt_fewer_params`] with unions: a function for the one
@@ -2893,7 +3045,103 @@ impl Checker<'_> {
                 return self.check_expr(ctx, &expr, expected);
             }
         }
+        if let Some(e) = self.literal_key_object(ctx, entries, expected, span) {
+            return e;
+        }
         self.build_dict_literal(ctx, entries, expected, span)
+    }
+
+    /// An object literal with computed keys of string literal union types
+    /// (`{ opacity: [0, 1], [axis]: [d, 0] }`, `axis: "translateX" |
+    /// "translateY"`) where the expected type has one object type declaring
+    /// all of those names optional: the object of the other properties as
+    /// that type, then each such property assigned by its key's value (see
+    /// `literal_key_assign`), as TypeScript allows.
+    fn literal_key_object(
+        &mut self,
+        ctx: &mut FnCtx,
+        entries: &[ast::ObjEntry],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let objs: Vec<Ty> = expected?
+            .members()
+            .into_iter()
+            .filter(|m| m.is_structural() && m.elem().is_none() && m.dict_value().is_none())
+            .collect();
+        let [target] = objs[..] else {
+            return None;
+        };
+        let fields = self.fields_of(target)?;
+        let mut plain: Vec<(ast::Ident, ast::Expr)> = Vec::new();
+        let mut computed: Vec<(&ast::Expr, &ast::Expr, Ty)> = Vec::new();
+        for en in entries {
+            match en {
+                ast::ObjEntry::Named(k, v) => plain.push((k.clone(), v.clone())),
+                ast::ObjEntry::Spread(v) => plain.push((
+                    ast::Ident {
+                        name: "...".into(),
+                        span: v.span,
+                    },
+                    v.clone(),
+                )),
+                ast::ObjEntry::Computed(k, v) => {
+                    if let Some(name) = self.static_prop_key(ctx, k) {
+                        plain.push((ast::Ident { name, span: k.span }, v.clone()));
+                        continue;
+                    }
+                    if !crate::defaults::simple_operand(k) {
+                        return None;
+                    }
+                    let (kt, _) = self.speculate(|c| c.check_expr(ctx, k, None).ty);
+                    let (base, values) = kt.literals()?;
+                    if base != Ty::Str {
+                        return None;
+                    }
+                    let mut ft = None;
+                    for v in values {
+                        let tsl_hir::Lit::Str(name) = v else {
+                            return None;
+                        };
+                        let (_, t) = fields.iter().find(|f| f.0 == name)?;
+                        if !t.members().contains(&Ty::Undefined) || ft.is_some_and(|f| f != *t) {
+                            return None;
+                        }
+                        ft = Some(*t);
+                    }
+                    computed.push((k, v, ft?));
+                }
+            }
+        }
+        if computed.is_empty() {
+            return None;
+        }
+        let mut stmts = Vec::new();
+        let object = ast::Expr {
+            kind: ast::ExprKind::Object(plain),
+            span,
+        };
+        let obj = self.check_expr_coerce(ctx, &object, target);
+        if obj.ty == Ty::Error {
+            return Some(obj);
+        }
+        let tmp = self.bind_temp(ctx, obj, &mut stmts);
+        for (k, v, ft) in computed {
+            let value = self.check_expr_coerce(ctx, v, ft);
+            let value = self.bind_temp(ctx, value, &mut stmts);
+            let set = self.literal_key_assign(ctx, &tmp, k, &value, span)?;
+            stmts.push(hir::Stmt::Expr(set));
+        }
+        let value = self.check_expr(ctx, &tmp, None);
+        let ty = value.ty;
+        Some(mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        ))
     }
 
     pub(crate) fn index_access(
