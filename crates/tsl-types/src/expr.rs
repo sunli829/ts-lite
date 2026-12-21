@@ -345,6 +345,20 @@ impl Checker<'_> {
         if rhs.ty == Ty::Error {
             return error_expr(span);
         }
+        // `x && f()` with `f` giving nothing: `undefined` once it ran (as in
+        // JavaScript).
+        let rhs = if rhs.ty == Ty::Void {
+            mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(rhs)],
+                    value: Box::new(mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span)),
+                },
+                Ty::Undefined,
+                span,
+            )
+        } else {
+            rhs
+        };
         if lhs.ty == Ty::Bool && rhs.ty == Ty::Bool {
             return logical_bool(and, lhs, rhs, span);
         }

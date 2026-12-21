@@ -647,6 +647,20 @@ impl Checker<'_> {
                 }
             }
         }
+        // (An inferred `void` is `undefined`, the value a function without
+        // a result gives: `then(f, () => {})`.)
+        // (Not when a lambda declares its result `void`: a function giving
+        // nothing is no function giving `undefined`.)
+        let declares_void = args
+            .iter()
+            .any(|a| matches!(&a.kind, ast::ExprKind::Lambda(l) if l.ret.is_some()));
+        if type_args.is_empty() && !declares_void {
+            for t in &mut tys {
+                if *t == Ty::Void {
+                    *t = Ty::Undefined;
+                }
+            }
+        }
         // The lambdas checked without context: checked with the parameter
         // types now known (e.g. `mount(() => ...)` for `(props: P) => R`,
         // `P` its constraint).

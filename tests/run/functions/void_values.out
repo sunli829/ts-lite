@@ -1,0 +1,4 @@
+console.log: true
+console.log: undefined
+console.log: undefined
+console.log: false
