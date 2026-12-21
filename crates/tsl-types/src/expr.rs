@@ -949,6 +949,8 @@ impl Checker<'_> {
     ) -> hir::Expr {
         let keep = std::mem::take(&mut self.keep_literals) || wants_literal(expected);
         let saved = std::mem::replace(&mut self.literal_ctx, keep);
+        let missing_ok = std::mem::take(&mut self.missing_ok);
+        self.index_missing_ok = missing_ok && matches!(e.kind, ast::ExprKind::Index { .. });
         let mut x = self.check_expr_inner(ctx, e, expected);
         if crate::hirwalk::expr_has_effect(&x) {
             ctx.effects += 1;
@@ -1185,11 +1187,15 @@ impl Checker<'_> {
                 object, property, ..
             } => self.check_member_expr(ctx, ast_expr, object, property, span),
             ast::ExprKind::Index { object, index, .. } => {
+                let missing_ok = std::mem::take(&mut self.index_missing_ok);
                 if let Some(e) = self.enum_index(ctx, e) {
                     return self.check_expr(ctx, &e, expected);
                 }
                 let obj = self.check_expr(ctx, object, None);
-                self.index_expr(ctx, obj, object.span, index, span)
+                self.match_missing_ok = missing_ok;
+                let x = self.index_expr(ctx, obj, object.span, index, span);
+                self.match_missing_ok = false;
+                x
             }
             ast::ExprKind::Null => mk(ExprKind::Const(hir::Const::Null), Ty::Null, span),
             ast::ExprKind::NonNull(inner) => self.check_non_null(ctx, inner, span),
@@ -2004,7 +2010,10 @@ impl Checker<'_> {
                 }
                 x
             }
-            _ => self.check_expr(ctx, e, expected),
+            _ => {
+                self.missing_ok = true;
+                self.check_expr(ctx, e, expected)
+            }
         }
     }
 
@@ -2318,9 +2327,32 @@ impl Checker<'_> {
         }
         {
             {
+                let missing_ok = std::mem::take(&mut self.match_missing_ok);
+                let first =
+                    matches!(index.kind, ast::ExprKind::Number { value, .. } if value == 0.0);
                 let idx = self.check_index(ctx, index);
                 match obj.ty {
                     Ty::Error => error_expr(span),
+                    // A group of a regular expression match: a `string` (the
+                    // whole match `m[0]` always is; a group that did not take
+                    // part throws a `TypeError`, as an index out of bounds
+                    // does), or `string | undefined` where that is expected
+                    // (`m[2] ?? ""`, `if (m[2])`).
+                    t if matches!(t.kind(), tsl_hir::TyKind::MatchArray(_)) => {
+                        let read = mk(
+                            ExprKind::Load(Place::Elem {
+                                array: Box::new(obj),
+                                index: Box::new(idx),
+                            }),
+                            t.elem().unwrap_or(Ty::Error),
+                            span,
+                        );
+                        if missing_ok && !first {
+                            read
+                        } else {
+                            mk(ExprKind::NonNull(Box::new(read)), Ty::Str, span)
+                        }
+                    }
                     t if t.elem().is_some() => mk(
                         ExprKind::Load(Place::Elem {
                             array: Box::new(obj),

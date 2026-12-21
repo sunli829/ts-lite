@@ -75,7 +75,7 @@
 
 | 场景 | JS / TS 的行为 | ts-lite 的行为 |
 |------|----------------|----------------|
-| 匹配结果 `RegExpMatchArray` / `RegExpExecArray` 的元素 | TS 声明为 `string`，未参与匹配的分组运行时为 `undefined` | 类型为 `string \| undefined`（如实描述值，见 design.md 的兼容原则），使用前需检查或写 `m[1]!`；因此匹配结果是 `(string \| undefined)[]` 的子类型而不是 `string[]` 的，不能直接赋给 `string[]` |
+| 匹配结果 `RegExpMatchArray` / `RegExpExecArray` 的元素 | TS 声明为 `string`，未参与匹配的分组运行时为 `undefined` | 下标读取按 `string` 检查：`m[0]`（整个匹配）总有值；分组 `m[k]` 未参与匹配时抛 `TypeError`（同数组越界抛 `RangeError`），而在预期可能为 `undefined` 的位置（`m[2] ?? ""`、`if (m[2])`、`m[2] === undefined`、`m[2]?.length`、赋给含 `undefined` 的类型）得到 `string \| undefined`、不抛错。整体当作数组用（遍历、数组方法、赋给 `string[]`）时元素仍为 `string \| undefined` |
 | `s.match(/.../g)`（标志在字面量或 `new RegExp(p, "g")` 中写明） | `RegExpMatchArray \| null` | `string[] \| null`（全局匹配的结果只有匹配到的字符串）；写明不带 `g` 时为 `RegExpExecArray \| null`；标志在编译期未知时同 TS |
 | `m.groups` | 原型为 `null` 的对象，`console.log` 显示 `[Object: null prototype] {...}` | 字典 `Record<string, string \| undefined>`；单独 `console.log(m.groups)` 时没有 `[Object: null prototype]` 前缀（打印整个匹配结果时有） |
 | `split` 以正则分隔且分组未参与匹配 | 结果中为 `undefined` | 结果中为 `""`（`split` 的类型是 `string[]`） |

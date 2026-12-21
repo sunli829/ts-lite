@@ -497,6 +497,15 @@ struct Checker<'a> {
     found_layouts: Vec<(Span, String)>,
     /// Module-level object literal constants: their statements' spans.
     literal_globals: HashMap<GlobalId, Span>,
+    /// Set by `check_maybe_missing` for the expression it checks: a read
+    /// there may give `undefined` (see `match_missing_ok`).
+    missing_ok: bool,
+    /// For the index expression being checked: set when `missing_ok` was.
+    index_missing_ok: bool,
+    /// For the index access being checked: a group of a regular expression
+    /// match read where `undefined` is expected gives `string | undefined`
+    /// (elsewhere a missing group throws a `TypeError`).
+    match_missing_ok: bool,
     /// The same for instances of generic aliases (`type S<T> = T | S<T>[]`).
     recursive_generic_unions: HashMap<(usize, Vec<Ty>), Ty>,
     /// Interface-like types accessed dynamically (`hir::IfaceId` order).
@@ -846,6 +855,9 @@ impl<'a> Checker<'a> {
             layout_hints: HashMap::new(),
             found_layouts: Vec::new(),
             literal_globals: HashMap::new(),
+            missing_ok: false,
+            index_missing_ok: false,
+            match_missing_ok: false,
             recursive_generic_unions: HashMap::new(),
             used_ifaces: Vec::new(),
             shape_classes: HashMap::new(),
