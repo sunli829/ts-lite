@@ -122,6 +122,128 @@ impl Checker<'_> {
         y
     }
 
+    /// `<El ref={x} />` with `x` a variable or a field that does not hold a
+    /// function: the element's props with `ref: (node) => { x = node; }`
+    /// (as nsh's JSX, which gives the node to the variable; a function is
+    /// passed as it is, called with the node).
+    fn jsx_ref_assign(&mut self, ctx: &mut FnCtx, call: &ast::Expr) -> Option<ast::Expr> {
+        let target = crate::closure::jsx_ref_target(call)?;
+        let ast::ExprKind::Call {
+            callee,
+            args,
+            type_args,
+            optional,
+        } = &call.kind
+        else {
+            return None;
+        };
+        let arg = &args[0];
+        let ast::ExprKind::Object(props) = &arg.kind else {
+            return None;
+        };
+        let i = props.iter().position(|(k, _)| k.name == "ref")?;
+        let assignable = match &target.kind {
+            ast::ExprKind::Ident(id) => match self.resolve_name(ctx, &id.name) {
+                Some(
+                    Binding::Local { mutable: true, .. } | Binding::Global { mutable: true, .. },
+                ) => true,
+                Some(Binding::Captured(c)) => ctx.captures[c as usize].mutable,
+                _ => false,
+            },
+            _ => true,
+        };
+        if !assignable {
+            return None;
+        }
+        let (t, _) = self.speculate(|c| c.check_expr(ctx, target, None).ty);
+        if t == Ty::Error || t.is_dynamic() || t.members().iter().any(|m| self.callable_ty(*m)) {
+            return None;
+        }
+        let span = target.span;
+        let node = ast::Ident {
+            name: "#node".into(),
+            span,
+        };
+        let assign = ast::Expr {
+            kind: ast::ExprKind::Assign {
+                op: None,
+                target: Box::new(target.clone()),
+                value: Box::new(ast::Expr {
+                    kind: ast::ExprKind::Ident(node.clone()),
+                    span,
+                }),
+            },
+            span,
+        };
+        let lambda = ast::Expr {
+            kind: ast::ExprKind::Lambda(Box::new(ast::Lambda {
+                name: None,
+                params: vec![ast::Param {
+                    name: node,
+                    ty: None,
+                    optional: false,
+                    default: None,
+                    rest: false,
+                    pattern: None,
+                    span,
+                }],
+                ret: None,
+                body: ast::LambdaBody::Block(ast::Block {
+                    stmts: vec![ast::Stmt {
+                        kind: ast::StmtKind::Expr(assign),
+                        span,
+                    }],
+                    span,
+                }),
+                is_arrow: true,
+                is_async: false,
+                is_generator: false,
+                span,
+            })),
+            span,
+        };
+        let mut props = props.clone();
+        props[i].1 = lambda;
+        Some(ast::Expr {
+            kind: ast::ExprKind::Call {
+                callee: callee.clone(),
+                args: vec![ast::Expr {
+                    kind: ast::ExprKind::Object(props),
+                    span: arg.span,
+                }],
+                type_args: type_args.clone(),
+                optional: *optional,
+            },
+            span: call.span,
+        })
+    }
+
+    /// A read of a `let x!: T;` variable (holding `T | undefined`): as `T`,
+    /// `x!` (a `TypeError` before it is assigned) unless known assigned.
+    pub(crate) fn definite_read(&mut self, x: hir::Expr, t: Ty) -> hir::Expr {
+        if !x.ty.members().contains(&Ty::Undefined) {
+            return x;
+        }
+        let span = x.span;
+        let ty = x.ty;
+        let to = ty.without(Ty::Undefined);
+        let to = if to.members().is_empty() { t } else { to };
+        self.narrow_expr(mk(ExprKind::NonNull(Box::new(x)), ty, span), to)
+    }
+
+    /// Whether values of type `t` can be called (functions, functions with
+    /// properties).
+    fn callable_ty(&mut self, t: Ty) -> bool {
+        if t.signature().is_some() {
+            return true;
+        }
+        if let Some(class) = self.class_index(t) {
+            return self.classes[class].field(ast::CALL_MEMBER).is_some();
+        }
+        self.members_of(t)
+            .is_some_and(|m| m.fields.iter().any(|f| f.0 == ast::CALL_MEMBER))
+    }
+
     /// A value with methods (a class instance, an interface value, a
     /// `Signal<boolean>`) where an object type of function properties is
     /// expected (`{ set: (v: boolean) => void }`): a new object of its
@@ -1900,6 +2022,14 @@ impl Checker<'_> {
                         &without_props
                     }
                     _ => inner,
+                };
+                let with_ref;
+                let inner: &ast::Expr = match self.jsx_ref_assign(ctx, inner) {
+                    Some(e) => {
+                        with_ref = e;
+                        &with_ref
+                    }
+                    None => inner,
                 };
                 let x = self.check_expr(ctx, inner, expected);
                 self.coerce(x, elem)
@@ -3773,7 +3903,7 @@ impl Checker<'_> {
                         span,
                     );
                 }
-                match self.narrowed(ctx, &NKey::Local(local)) {
+                let x = match self.narrowed(ctx, &NKey::Local(local)) {
                     Some(t)
                         if !ctx.locals[local.0 as usize].boxed
                             || !ctx.closure_assigned.contains(&id.name) =>
@@ -3786,6 +3916,10 @@ impl Checker<'_> {
                     Some(_) if std::mem::take(&mut self.ident_missing_ok) => e,
                     Some(t) => self.narrow_checked(e, t),
                     _ => e,
+                };
+                match ctx.definite.get(&local) {
+                    Some(&t) => self.definite_read(x, t),
+                    None => x,
                 }
             }
             Some(Binding::Captured(i)) => self.read_capture(ctx, i, span),

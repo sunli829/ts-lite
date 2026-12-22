@@ -4332,10 +4332,18 @@ impl Lowerer {
             if id.name.as_str() == "arguments" {
                 self.arguments(id.span);
             }
-            let ty = decl
+            let mut ty = decl
                 .type_annotation
                 .as_ref()
                 .and_then(|t| self.type_expr(&t.type_annotation));
+            if let (true, Some(t), None, LetKind::Let) = (decl.definite, &ty, &decl.init, kind) {
+                // `let x!: T;`
+                ty = Some(TypeExpr::Generic {
+                    name: self.ident(crate::ast::DEFINITE_TYPE, decl.span),
+                    args: vec![t.clone()],
+                    span: self.span(decl.span),
+                });
+            }
             let init = match &decl.init {
                 Some(e) => match self.expr(e) {
                     Some(e) => Some(e),

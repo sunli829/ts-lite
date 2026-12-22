@@ -792,6 +792,8 @@ struct FnCtx {
     /// `const` locals initialized with an object literal: their statements'
     /// spans (see `literal_layouts`).
     literal_locals: HashMap<LocalId, Span>,
+    /// `let x!: T;` locals (holding `T | undefined`): their `T`.
+    definite: HashMap<LocalId, Ty>,
     /// In a version of a function for a number of rest arguments: the rest
     /// parameter's name and that number (see `restspec`).
     rest_spec: Option<(String, usize)>,
@@ -835,6 +837,7 @@ impl FnCtx {
             local_overloads: HashMap::new(),
             const_locals: HashMap::new(),
             literal_locals: HashMap::new(),
+            definite: HashMap::new(),
             rest_spec: None,
         }
     }
@@ -993,6 +996,11 @@ impl<'a> Checker<'a> {
                 id
             }
             ast::TypeExpr::Array(elem, _) => return self.array_type(elem),
+            ast::TypeExpr::Generic { name, args, .. }
+                if name.name == ast::DEFINITE_TYPE && args.len() == 1 =>
+            {
+                return self.resolve_type(&args[0]);
+            }
             ast::TypeExpr::ReadonlyArray(elem, _) => {
                 return match self.array_type(elem).elem() {
                     Some(e) => Ty::readonly_array(e),
@@ -3742,7 +3750,8 @@ impl<'a> Checker<'a> {
                 for (name, b) in scope {
                     match b {
                         Binding::Local { id, .. } => {
-                            locals.insert(name.clone(), c.locals[id.0 as usize].ty);
+                            let ty = c.locals[id.0 as usize].ty;
+                            locals.insert(name.clone(), c.definite.get(id).copied().unwrap_or(ty));
                         }
                         _ => {
                             locals.remove(name);
@@ -4080,6 +4089,21 @@ impl<'a> Checker<'a> {
                 self.needs_type_or_value(name);
                 return;
             };
+            if let Some(ast::TypeExpr::Generic { name: d, .. }) = ty {
+                if d.name == ast::DEFINITE_TYPE && !t.members().contains(&Ty::Undefined) {
+                    // `let x!: T;`: `undefined` until assigned, read as `T`
+                    // (checked when not known to be assigned).
+                    let held = Ty::union([t, Ty::Undefined]);
+                    let local = ctx.add_local(&name.name, held);
+                    ctx.definite.insert(local, t);
+                    self.declare_let(ctx, *kind, name, local);
+                    out.push(hir::Stmt::Let {
+                        local,
+                        init: zero_value(held, name.span),
+                    });
+                    return;
+                }
+            }
             let local = ctx.add_local(&name.name, t);
             if let (Some(at), true) = (evolving, ctx.probing) {
                 ctx.evolving.push((evolve::Slot::Local(local), at));

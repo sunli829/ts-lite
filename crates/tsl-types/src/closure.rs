@@ -30,6 +30,8 @@ pub(crate) struct CaptureInfo {
     pub ty: Ty,
     pub boxed: bool,
     pub mutable: bool,
+    /// A `let x!: T;` variable: its `T` (see `FnCtx::definite`).
+    pub definite: Option<Ty>,
 }
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
@@ -153,6 +155,34 @@ pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
     let rest: Vec<usize> = (0..stmts.len()).filter(|i| !order.contains(i)).collect();
     order.extend(rest);
     Some(order)
+}
+
+/// The target of `ref={v}` in a JSX element's call (`v` a name or a
+/// field), which may be assigned the element's node.
+pub(crate) fn jsx_ref_target(call: &ast::Expr) -> Option<&ast::Expr> {
+    let ast::ExprKind::Call { args, .. } = &call.kind else {
+        return None;
+    };
+    let [arg] = args.as_slice() else {
+        return None;
+    };
+    let ast::ExprKind::Object(props) = &arg.kind else {
+        return None;
+    };
+    let (_, v) = props.iter().find(|(k, _)| k.name == "ref")?;
+    matches!(
+        v.kind,
+        ast::ExprKind::Ident(_)
+            | ast::ExprKind::Member {
+                optional: false,
+                ..
+            }
+            | ast::ExprKind::Index {
+                optional: false,
+                ..
+            }
+    )
+    .then_some(v)
 }
 
 #[derive(Default)]
@@ -483,9 +513,16 @@ impl Walker {
             | E::As { expr: x, .. }
             | E::Satisfies { expr: x, .. }
             | E::ConstAssert(x)
-            | E::Jsx(x, _)
             | E::Instantiation { expr: x, .. }
             | E::Spread(x) => self.expr(x),
+            E::Jsx(x, _) => {
+                self.expr(x);
+                // (`ref={v}` may be assigned the node by a function, see
+                // `jsx_ref_assign`.)
+                if let Some(t) = jsx_ref_target(x) {
+                    self.function(&[], |w| w.target(t));
+                }
+            }
             E::Comma(items) => items.iter().for_each(|x| self.expr(x)),
             E::Await(x) => self.expr(x),
             E::BigInt(_) => {}
@@ -542,13 +579,14 @@ impl Checker<'_> {
             return None;
         }
         let level = self.outer.len().checked_sub(1)?;
-        let (source, ty, boxed, mutable) = self.capture_from(level, name)?;
+        let (source, ty, boxed, mutable, definite) = self.capture_from(level, name)?;
         ctx.captures.push(CaptureInfo {
             name: name.to_string(),
             source,
             ty,
             boxed,
             mutable,
+            definite,
         });
         Some(ctx.captures.len() as u32 - 1)
     }
@@ -557,7 +595,7 @@ impl Checker<'_> {
         &mut self,
         level: usize,
         name: &str,
-    ) -> Option<(CaptureSource, Ty, bool, bool)> {
+    ) -> Option<(CaptureSource, Ty, bool, bool, Option<Ty>)> {
         let c = &self.outer[level];
         if name == "this" {
             if !c.is_lambda {
@@ -567,6 +605,7 @@ impl Checker<'_> {
                     self.classes[class].ty,
                     false,
                     false,
+                    None,
                 ));
             }
             if !c.lexical_this {
@@ -586,7 +625,8 @@ impl Checker<'_> {
                     } else {
                         l.ty
                     };
-                    return Some((CaptureSource::Local(*id), ty, l.boxed, *mutable));
+                    let definite = c.definite.get(id).copied();
+                    return Some((CaptureSource::Local(*id), ty, l.boxed, *mutable, definite));
                 }
                 if scope.contains_key(name) {
                     return None;
@@ -598,7 +638,7 @@ impl Checker<'_> {
                     // (A use from a nested closure: as a direct one, the
                     // return type guessed for it must be checked again.)
                     self.outer[level].self_used = true;
-                    return Some((CaptureSource::Local(LocalId(0)), ty, false, false));
+                    return Some((CaptureSource::Local(LocalId(0)), ty, false, false, None));
                 }
             }
             if !c.is_lambda {
@@ -615,12 +655,18 @@ impl Checker<'_> {
             } else {
                 x.ty
             };
-            return Some((CaptureSource::Capture(i as u32), ty, x.boxed, x.mutable));
+            return Some((
+                CaptureSource::Capture(i as u32),
+                ty,
+                x.boxed,
+                x.mutable,
+                x.definite,
+            ));
         }
         if level == 0 {
             return None;
         }
-        let (src, ty, boxed, mutable) = self.capture_from(level - 1, name)?;
+        let (src, ty, boxed, mutable, definite) = self.capture_from(level - 1, name)?;
         let c = &mut self.outer[level];
         c.captures.push(CaptureInfo {
             name: name.to_string(),
@@ -628,12 +674,14 @@ impl Checker<'_> {
             ty,
             boxed,
             mutable,
+            definite,
         });
         Some((
             CaptureSource::Capture(c.captures.len() as u32 - 1),
             ty,
             boxed,
             mutable,
+            definite,
         ))
     }
 
@@ -648,20 +696,24 @@ impl Checker<'_> {
         };
         let e = mk(ExprKind::Load(place), c.ty, span);
         let boxed = c.boxed;
-        if let Some(t) = self.narrowed(ctx, &crate::narrow::NKey::Capture(index)) {
+        let definite = c.definite;
+        let x = match self.narrowed(ctx, &crate::narrow::NKey::Capture(index)) {
             // (A boxed variable other closures may assign is checked when
             // read, as a module variable is.)
-            return if boxed {
+            Some(t) if boxed => {
                 if std::mem::take(&mut self.ident_missing_ok) {
                     e
                 } else {
                     self.narrow_checked(e, t)
                 }
-            } else {
-                self.narrow_expr(e, t)
-            };
+            }
+            Some(t) => self.narrow_expr(e, t),
+            None => e,
+        };
+        match definite {
+            Some(t) => self.definite_read(x, t),
+            None => x,
         }
-        e
     }
 
     /// The place of a captured variable for assignment.

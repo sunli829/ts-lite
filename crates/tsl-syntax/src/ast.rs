@@ -173,6 +173,11 @@ pub const PRELUDE_REF: &str = "#prelude.";
 /// intersected with an object type).
 pub const CALL_MEMBER: &str = "#call";
 
+/// The type of `let x!: T;` (a definite assignment assertion): `#definite<T>`,
+/// `T` (a local variable holds `T | undefined`, checked when read before an
+/// assignment is known).
+pub const DEFINITE_TYPE: &str = "#definite";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ident {
     pub name: String,
