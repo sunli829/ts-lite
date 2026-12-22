@@ -429,7 +429,7 @@ GC 只有单线程增量标记一种实现，没有对应的 feature（后台并
 | 一般联合 / `unknown` | 见 3.3 | 16 |
 | 函数类型 | `GcRef<Closure>`（函数指针 + 捕获环境） | 8 |
 | 接口类型 | 胖指针：`(data: GcRef, itable: *const ITable)` | 16 |
-| 元组 `[A, B]` | 不可逃逸时拆成标量；否则堆上定长结构体 | — |
+| 元组 `[A, B]` | 元素表示相同（全是引用，或全是同一数值/布尔类型）时是数组（当作数组不复制，见 11.18）；否则堆上定长结构体；不可逃逸时都拆成标量 | — |
 | 对象字面量类型 `{x: number}` | 匿名结构体（等价于编译器生成的类） | 8 |
 
 ### 3.2 对象布局
@@ -1844,8 +1844,21 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 | E3 | `as` / 交叉类型 / `in` 引入的缺失属性经动态区读取（重做已撤销的 263a0d4 为通用形式），P2003。**已完成**（nsh-support 2df68ee、5517f43）：类实例 `as` 到带类未声明的可选属性的对象类型时保留原值并把该接口标为开放（E4 的按名取用随之实现，见下行）；`C & { p?: T }` 为新的类型种类 `TyKind::Ext`（`class()` 返回基类，类的静态行为全部沿用；额外属性经 `#get` 按名读取后做检查型转换；MIR 的检查型转换与去虚化按基类处理），类的值在额外属性都可选时隐式转换为它；`"p" in c`（类未声明 `p`）改为运行时查找（`AnyHas` 加查访问器与动态区），为真的分支收窄为 `C & { p: unknown }`；另加通用规则：参数为同表示超类型的函数值可用于参数更窄的函数类型（参数逆变）。语料 279→282 个文件通过，不同错误 124→111 |
 | E4 | 接口无表时按名取用、开放接口集、`devirt` 与效果分类的局部处理、开放接口的检查型转换，P2005。**部分完成**（2df68ee）：`IGet` / `ISet` / `ICall` 无表时经 `native::iface_get_dyn` / `iface_set_dyn` / `call_iface_dyn` 按名取用（解释器与 JIT helper 共用），MIR `Program::ifaces`（`IfaceMeta`：成员名、转换与装箱方式、`open`）；开放接口集 = 被 `as` 打开的接口及其可转换到的已用接口；开放接口不做单实现去虚化，其 `IfaceGet` / `IfaceSet` 效果按调用计。后续（010d2c6）：P2005——对象类型的值 `as` 到缺属性的对象类型（`{} as T`），以及隐式地赋给 / 传给带它缺少的可选属性的对象类型或接口（含属性中嵌套的对象，逐层判定；目标的属性类型都须可做检查型转换），原值照用、目标标为开放；运行时开放接口的检查型转换接受任何对象。对象字面量常量仍优先按目标布局创建（`note_literal_layout`）。再后（nsh-support 6e3fce7）：隐式开放推广到接口值与对象 / 接口的联合（每个成员都须合适）及目标是含对象类型成员的联合；嵌套属性的值类型只须可赋给目标属性（`number` 对 `number \| string`），因按名读取时再转换；`CastTarget` 增加 `Union`（成员逐个尝试，原始值装箱）与 `StrIn`（字符串字面量按值检查），`castable` 随之接受这类联合与字面量。未做：开放接口的收窄（无表对象做结构检查）、接口值 `as` 到带可选属性的对象类型 |
 | E5 | `Object.defineProperty(ies)`、`delete`，反射类操作看见动态区，P2004。**部分完成**（831acf2、010d2c6）：前导库 `Object.defineProperty` / `defineProperties`（`PropertyDescriptor` 同 lib.d.ts）经宿主原语 `native:object` `define`（`Intrinsic::AnyDefine`）把数据属性或 getter / setter 放入动态区（槽 `#get:` / `#set:` / `#hidden:`；类声明的字段不能重定义，抛 `TypeError`），`deleteProperty`（`AnyDelete`）删除；`C & { p }` 上未声明属性的写入经 `ReflectSet`；期望参数为 `any` 的函数类型接受参数为其他类型的函数（包装为检查实参的函数）。为 nsh theme.ts 顺带补齐的通用能力：只有属性的对象类型的 `keyof` 为键的字面量联合、`Record<K, V>` 参数从对象的键推断 `K`、约束为字面量联合的类型参数保留字面量实参、`T[K]`（`K` 绑定为字符串字面量）、同作用域接口声明合并与模块增补（`declare module "m" { interface I }`）。nsh-gallery-ui/theme.ts 原样通过，语料 282→285。未做：`delete` 运算符、`Object.keys` / 展开 / `JSON.stringify` / `inspect` 看见动态区、P2004 警告（调用在前导库中，警告被抑制） |
-| E6 | 语料与 nsh 回归：撤回 nsh 侧 theme.ts 的改写与错误类方案，nsh 代码原样检查；更新 ts-differences。**部分完成**：nsh ts-lite-compat worktree 中 theme.ts 的改写已撤回（该 worktree 无其他改动），原样检查无错误。共享模块（nsh-gallery-ui，经 index.tsx）的错误 85 → 51（6e3fce7：getter 字面量补可选属性、展开联合 / getter 对象、接口值隐式开放、只读 getter 的可赋性）→ 16 → 8 → 6（4036e58 / 09933d4 / f6f8b91 / 1e4e2f8 / ee27b39 / 27dd333：可选链收窄、默认参数传 `undefined`、对象字面量规范化、字面量联合作键、展开的期望类型、URI 函数与 `Math.imul`、联合中的函数适配、剩余解构保留属性类型、字面量常量布局重建按代码与位置比较诊断、`satisfies` 保留字面量自身类型、嵌套条件的字面量规范化、接口与对象类型联合的属性按名字读、联合中的接口子类型、递归数组类型不可检查、真值收窄去掉恒假字面量）。语料 297/531。展开 `object` / `unknown` 类型的值已实现（f504cbd，经确认）：`native:object` 的 `ownKeys` 列出自有可枚举属性，前导库 `__spreadInto` 经 `any` 写入（声明的字段按类型检查，其余进动态区），跳过展开之后写的同名属性，P2005 警告。剩余：popup.tsx 的 transform / keyframes（4）、emoji.tsx 的 `Object.fromEntries` 与 `If` 重载（2） |
+| E6 | 语料与 nsh 回归：撤回 nsh 侧 theme.ts 的改写与错误类方案，nsh 代码原样检查；更新 ts-differences。**部分完成**：nsh ts-lite-compat worktree 中 theme.ts 的改写已撤回（该 worktree 无其他改动），原样检查无错误。共享模块（nsh-gallery-ui，经 index.tsx）的错误 85 → 51（6e3fce7：getter 字面量补可选属性、展开联合 / getter 对象、接口值隐式开放、只读 getter 的可赋性）→ 16 → 8 → 6（4036e58 / 09933d4 / f6f8b91 / 1e4e2f8 / ee27b39 / 27dd333：可选链收窄、默认参数传 `undefined`、对象字面量规范化、字面量联合作键、展开的期望类型、URI 函数与 `Math.imul`、联合中的函数适配、剩余解构保留属性类型、字面量常量布局重建按代码与位置比较诊断、`satisfies` 保留字面量自身类型、嵌套条件的字面量规范化、接口与对象类型联合的属性按名字读、联合中的接口子类型、递归数组类型不可检查、真值收窄去掉恒假字面量）。语料 297/531。展开 `object` / `unknown` 类型的值已实现（f504cbd，经确认）：`native:object` 的 `ownKeys` 列出自有可枚举属性，前导库 `__spreadInto` 经 `any` 写入（声明的字段按类型检查，其余进动态区），跳过展开之后写的同名属性，P2005 警告。之后 6 → 2：数组按 TS 协变、写入在运行时检查（11.18，184b1d6 / a029936），popup.tsx 的 transform（元组当 `TransformStep[]`）通过。剩余：emoji.tsx 的 `Object.fromEntries` 与 `If` 重载（2） |
 
+
+
+### 11.18 数组协变与写入检查（2026-12-22，已实现）
+
+动机：TS 允许 `Dog[]` 当 `Animal[]`、元组当数组（nsh 中如 `MotionTransform` 元组赋给 `TransformStep[]`），两者都是同一个数组。ts-lite 原先只允许只读协变、元组是结构体，这类代码要求改写。共享后若经宽类型写入别的值（`xs[0] = cat`），再按窄类型读（`t[0]` 是 `Dog`）：TS/JS 读到错类型的对象，ts-lite 按固定偏移取字段会读错内存，所以共享必须配检查。
+
+**元组的表示**：`Ty::tuple_array`——元素表示相同（全是引用，或全是同一种数值 / 布尔）的元组运行时是数组（元素类型为各元素类型的联合）。MIR 中元组类（`ClassKind::Tuple`）的字面量降为 `ArrayNew`，元组接口字段 `IfaceField` 降为常量下标的 `ArrayGet` / `ArraySet`（有越界检查），`CastTarget` 与 `JSON.parse<T>` 的类型描述按数组处理；表示不同的元组仍是结构体。逃逸分析新增定长数组：只在常量下标读写、读 `length` 的不逃逸数组拆成标量（`escape.rs` 的 `AllocKind::Array`），元组在循环中的性能不变。
+
+**数组的真实类型与写入检查**：数组头里本来就有它的数组类型号（`Inst::ArrayNew` / `ArrayTag`）。元素各位置类型不同的元组有自己的数组类型（`Strings::array_type_of`，名字如 `[Dog, Cat]`），带逐位置的检查。`ArrayType::check` / `index_checks` 是写入值须满足的 `CastTarget`（引用元素才有）。新指令 `Inst::ArrayStoreCheck { array, index, value, ty }`（`ty` 为写入处的静态数组类型）放在下标写入与 `push` 之前；前导库的 `unshift` / `splice` / `fill` / `sort` / `reverse` 等都是泛型 TS，单态化后经同一路径。运行时（`tsl-interp` 的 `array_store_check`，解释器与 JIT helper 共用）先比较数组的类型号与 `ty`：相同、或数组还没有类型时直接通过，否则按真实元素类型（元组按下标，超出部分按联合）检查值，要求不转换、表示相同，不符抛 ``TypeError: cannot store a `Cat` in a `Dog[]` (used as `Animal[]`)``。只有元素类型可能有更窄真实类型的写入处才插入检查（`needs_store_check`：联合、接口 / 对象类型、有子类的类、`unknown` / `object`）；数值、布尔、字符串、叶子类、数组、函数、字典元素的写入不检查。
+
+**检查器**：`array_view` 决定数组或同表示元组能否当作某个数组类型（含联合中的数组成员）使用而不复制：元素须是目标元素类型的同表示子类型（子类、联合成员、结构匹配的接口 / 对象类型，或经按名读取的开放接口，P2005）。可变目标还要求目标元素类型受检查（`store_target`）、源元素可检查（`castable`，并为其中的对象类型登记接口）；只读目标不需要检查。`upcasts_to` 对只按类判断的数组协变同样放开（`store_covariant`），`note_array_upcast` 为接口表登记子类型数组。表示不同（`string[]` 当 `(string | number)[]`、`[number, string]` 当数组）仍报错，提示用 `[...t]` 复制。
+
+与 TS 的差异：TS 静默写入错类型的值，ts-lite 在写入时抛 `TypeError`；修改长度或顺序的方法直接对元组调用仍是编译错误。JIT 中检查是 helper 调用（快路径也在 helper 内），以后可内联类型号比较。
 
 ## 12. 主要风险与对策
 
