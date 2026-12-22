@@ -844,38 +844,53 @@ impl Checker<'_> {
         // A function whose result is a subtype of the expected one with the
         // same representation (`() => Promise<void>` as `() => void |
         // Promise<void>`), or any function where one returning `void` is
-        // expected (its result is not used, as in TypeScript): the same
-        // function.
-        if let (Some((hp, hr)), Some((wp, wr))) = (e.ty.signature(), target.signature()) {
-            if hp == wp && hr != wr && (wr == Ty::Void || self.same_repr_subtype(hr, wr)) {
-                e.ty = target;
-                return e;
-            }
-            // Parameters of supertypes with the same representation (as in
-            // TypeScript, parameters are contravariant): `(e: Error & {
-            // code?: string }) => void` as `(e: Error) => void`.
-            if hp != wp
-                && hp.len() == wp.len()
-                && e.ty.has_rest() == target.has_rest()
-                && wp
-                    .iter()
-                    .zip(&hp)
-                    .all(|(&w, &h)| self.same_repr_subtype(w, h))
-                && (hr == wr || wr == Ty::Void || self.same_repr_subtype(hr, wr))
-            {
-                e.ty = target;
-                return e;
-            }
-        }
-        // (Also as such a member of a union: `(() => void) | undefined`.)
-        if let (Some((hp, hr)), true) = (e.ty.signature(), target.is_union()) {
-            let member = target.members().into_iter().find(|m| {
-                m.signature()
-                    .is_some_and(|(wp, wr)| hp == wp && wr == Ty::Void && hr != wr)
-            });
-            if let Some(m) = member {
+        // expected (its result is not used, as in TypeScript), and whose
+        // parameters are supertypes of the expected ones with the same
+        // representation (parameters are contravariant, as in TypeScript:
+        // `(e: { offset: { y: number } }) => void` as `(e: ScrollEvent) =>
+        // void`): the same function. (Also as such a member of a union:
+        // `(() => void) | undefined`.)
+        // (A function that may be `undefined` likewise.)
+        let fty = e.ty.non_null();
+        if fty.signature().is_some() {
+            let members = if target.signature().is_some() {
+                vec![target]
+            } else if target.is_union() {
+                target.members()
+            } else {
+                Vec::new()
+            };
+            for m in members {
+                let mut opened = Vec::new();
+                if !self.fn_retypes(fty, m, &mut opened) {
+                    continue;
+                }
+                let m = if fty == e.ty {
+                    m
+                } else {
+                    let t = Ty::union([m, e.ty.nullish_part()]);
+                    if !self.same_repr_subtype(t, target) {
+                        continue;
+                    }
+                    t
+                };
+                if !opened.is_empty() {
+                    self.perf(
+                        codes::PERF_OPEN_IFACE,
+                        format!(
+                            "`{}` used as `{}`: the properties of its parameters are read by name at run time",
+                            e.ty, m
+                        ),
+                        e.span,
+                        "give the parameters the types the function is called with",
+                    );
+                }
                 e.ty = m;
-                return self.coerce(e, target);
+                return if m == target {
+                    e
+                } else {
+                    self.coerce(e, target)
+                };
             }
         }
         // An array, or a tuple stored as an array (see `Ty::tuple_array`),
@@ -2201,14 +2216,28 @@ impl Checker<'_> {
         let (t, f) = self.cond_facts(ctx, c);
         let cond = self.check_cond(ctx, c);
         let saved = ctx.narrow.clone();
+        // An empty array in one branch (`wide ? xs.map(f) : []`): an array
+        // of the other branch's type, as TypeScript's `never[]` joins it.
+        let empty =
+            |x: &ast::Expr| matches!(&x.kind, ast::ExprKind::Array(items) if items.is_empty());
+        let then_expected = if expected.is_none() && empty(then) && !empty(else_) {
+            self.apply_facts(ctx, &f);
+            let (other, _) = self.speculate(|c| c.check_expr(ctx, else_, None));
+            ctx.narrow = saved.clone();
+            Some(other.ty).filter(|t| t.elem().is_some())
+        } else {
+            expected
+        };
         self.apply_facts(ctx, &t);
         self.keep_literals = keep;
         let (then_ast, else_ast) = (then, else_);
-        let then = self.check_expr(ctx, then, expected);
+        let then = self.check_expr(ctx, then, then_expected);
         ctx.narrow = saved.clone();
         self.apply_facts(ctx, &f);
         let hint = if then.ty.is_numeric() && !(keep && wants_literal(expected)) {
             Some(then.ty.repr())
+        } else if expected.is_none() && empty(else_) && then.ty.elem().is_some() {
+            Some(then.ty)
         } else {
             expected
         };
@@ -7258,6 +7287,27 @@ impl Checker<'_> {
     /// representation, used as it is.
     /// (Or as an object type whose properties are read by name, added to
     /// `opened`; see `implicit_open`.)
+    /// Whether a function of type `from` may be used as one of type `to`
+    /// as it is: the same parameters or supertypes of `to`'s with the
+    /// same representation (see `elem_upcasts`), and the same result, a
+    /// subtype with the same representation, or any where `to` returns
+    /// `void`.
+    fn fn_retypes(&mut self, from: Ty, to: Ty, opened: &mut Vec<Ty>) -> bool {
+        let (Some((hp, hr)), Some((wp, wr))) = (from.signature(), to.signature()) else {
+            return false;
+        };
+        if from == to
+            || hp.len() != wp.len()
+            || from.has_rest() != to.has_rest()
+            || !(hr == wr || wr == Ty::Void || self.same_repr_subtype(hr, wr))
+        {
+            return false;
+        }
+        wp.iter()
+            .zip(&hp)
+            .all(|(&w, &h)| w == h || self.elem_upcasts(w, h, opened))
+    }
+
     fn elem_upcasts(&mut self, x: Ty, te: Ty, opened: &mut Vec<Ty>) -> bool {
         if self.same_repr_subtype(x, te) {
             return true;
