@@ -701,8 +701,12 @@ impl Checker<'_> {
         // converted; a `Dog[]` would not convert to `Animal[]`).
         let mut contextual = HashMap::new();
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {
+            // (With the type parameters of a generic method's class.)
+            let outer = sig.outer.clone();
             self.with_ns(sig.ns.clone(), |this| {
-                this.unify_te(ret, expected, &vars, &mut contextual)
+                this.with_type_env(&outer, |this| {
+                    this.unify_te(ret, expected, &vars, &mut contextual)
+                })
             });
         }
         let mut retry = Vec::new();
@@ -878,8 +882,12 @@ impl Checker<'_> {
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {
             if param_names.iter().any(|n| !bindings.contains_key(n)) {
                 let mut from_ret = HashMap::new();
+                // (With the type parameters of a generic method's class.)
+                let outer = sig.outer.clone();
                 self.with_ns(sig.ns.clone(), |this| {
-                    this.unify_te(ret, expected, &vars, &mut from_ret)
+                    this.with_type_env(&outer, |this| {
+                        this.unify_te(ret, expected, &vars, &mut from_ret)
+                    })
                 });
                 for (k, v) in from_ret {
                     bindings.entry(k).or_insert(v);

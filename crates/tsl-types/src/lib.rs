@@ -506,6 +506,10 @@ struct Checker<'a> {
     /// For the identifier being checked: set when `missing_ok` was (a
     /// variable closures assign is then read as declared, unchecked).
     ident_missing_ok: bool,
+    /// For the property or index read being checked: set when
+    /// `missing_ok` was (a dictionary entry is then `T | undefined`,
+    /// elsewhere `T`, a `TypeError` when missing).
+    dict_missing_ok: bool,
     /// Set for an inferred function result: a fresh union of literals is
     /// kept (see `check_expr`).
     keep_literal_unions: bool,
@@ -905,6 +909,7 @@ impl<'a> Checker<'a> {
             missing_ok: false,
             index_missing_ok: false,
             ident_missing_ok: false,
+            dict_missing_ok: false,
             keep_literal_unions: false,
             infer_literals: false,
             match_missing_ok: false,
@@ -2672,6 +2677,27 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The value type `T` of a dictionary entry read `d.k` / `d[k]` (`d` a
+    /// path), when `T` does not include `undefined`.
+    fn dict_entry_value(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<Ty> {
+        let object = match &e.kind {
+            ast::ExprKind::Member {
+                object,
+                optional: false,
+                ..
+            }
+            | ast::ExprKind::Index {
+                object,
+                optional: false,
+                ..
+            } => object,
+            _ => return None,
+        };
+        let (_, t) = self.path_of(ctx, object)?;
+        t.dict_value()
+            .filter(|v| !v.members().contains(&Ty::Undefined))
+    }
+
     /// The type of `init` (whose closures refer to the variable it
     /// initializes) from a first pass, or `None` if it has errors.
     fn self_referring_type(
@@ -4183,6 +4209,26 @@ impl<'a> Checker<'a> {
                     ty: t,
                     span: stmt.span,
                 }));
+                return;
+            }
+        }
+        // A variable initialized with a dictionary entry (`const e = d[k];
+        // if (e === undefined) ...`): holds `T | undefined` and is read as
+        // a `T` (checked) unless narrowed or where `undefined` is expected,
+        // as a `let x!: T` is.
+        if declared.is_none() && evolving.is_none() && *kind != ast::LetKind::Var {
+            if let Some(v) = self.dict_entry_value(ctx, init) {
+                let value = self.check_maybe_missing(ctx, init, None);
+                if value.ty.members().contains(&Ty::Undefined) && value.ty != Ty::Error {
+                    let local = ctx.add_local(&name.name, value.ty);
+                    ctx.definite.insert(local, v);
+                    self.declare_let(ctx, *kind, name, local);
+                    out.push(hir::Stmt::Let { local, init: value });
+                    return;
+                }
+                let local = ctx.add_local(&name.name, value.ty);
+                self.declare_let(ctx, *kind, name, local);
+                out.push(hir::Stmt::Let { local, init: value });
                 return;
             }
         }

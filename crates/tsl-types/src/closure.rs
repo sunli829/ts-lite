@@ -858,11 +858,12 @@ impl Checker<'_> {
         let e = mk(ExprKind::Load(place), c.ty, span);
         let boxed = c.boxed;
         let definite = c.definite;
+        let missing_ok = std::mem::take(&mut self.ident_missing_ok);
         let x = match self.narrowed(ctx, &crate::narrow::NKey::Capture(index)) {
             // (A boxed variable other closures may assign is checked when
             // read, as a module variable is.)
             Some(t) if boxed => {
-                if std::mem::take(&mut self.ident_missing_ok) {
+                if missing_ok {
                     e
                 } else {
                     self.narrow_checked(e, t)
@@ -872,8 +873,8 @@ impl Checker<'_> {
             None => e,
         };
         match definite {
-            Some(t) => self.definite_read(x, t),
-            None => x,
+            Some(t) if !missing_ok => self.definite_read(x, t),
+            _ => x,
         }
     }
 

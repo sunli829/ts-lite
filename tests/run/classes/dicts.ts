@@ -15,10 +15,11 @@ print(line + keys.length);
 const ages: { [name: string]: number } = { ann: 31, bob: 27 };
 ages.cy = 40;
 ages["bob"] = 28;
-print("" + ages.ann + " " + ages["bob"] + " " + ages.cy + " " + ages.zed);
+// (A missing entry: `undefined` where it is expected, else a `TypeError`.)
+print("" + ages.ann + " " + ages["bob"] + " " + ages.cy + " " + (ages.zed ?? "undefined"));
 print("" + ("ann" in ages) + " " + ("zed" in ages) + " " + delete ages.ann + " " + ("ann" in ages));
 print("" + delete ages["nobody"] + " " + Object.keys(ages).length);
-const a = ages.ann;
+const a: number | undefined = ages.ann;
 print(a === undefined ? "ann is gone" : "ann is " + a);
 
 // Values keep their types: strings, objects, booleans.
@@ -30,7 +31,7 @@ items.y = new Item("second");
 const y = items.y;
 print(y === undefined ? "none" : y.name);
 const flags: Record<string, boolean> = { on: true, off: false };
-print("" + flags.on + " " + flags.off + " " + flags.other);
+print("" + flags.on + " " + flags.off + " " + (flags.other ?? "undefined"));
 
 // Many entries: growth, deletes and garbage.
 const big: Record<string, number> = {};
@@ -44,4 +45,9 @@ let sum: number = 0;
 for (const k of Object.keys(big)) {
   sum += big[k] ?? 0;
 }
-print("" + Object.keys(big).length + " " + sum + " " + big.k999 + " " + big.k0);
+print("" + Object.keys(big).length + " " + sum + " " + big.k999 + " " + (big.k0 ?? "undefined"));
+try {
+  print("" + big.k0);
+} catch (e) {
+  print("missing: " + (e instanceof TypeError));
+}

@@ -1833,6 +1833,11 @@ impl Checker<'_> {
         let missing_ok = std::mem::take(&mut self.missing_ok);
         self.index_missing_ok = missing_ok && matches!(e.kind, ast::ExprKind::Index { .. });
         self.ident_missing_ok = missing_ok && matches!(e.kind, ast::ExprKind::Ident(_));
+        self.dict_missing_ok = missing_ok
+            && matches!(
+                e.kind,
+                ast::ExprKind::Member { .. } | ast::ExprKind::Index { .. }
+            );
         let mut x = self.check_expr_inner(ctx, e, expected);
         if crate::hirwalk::expr_has_effect(&x) {
             ctx.effects += 1;
@@ -2234,13 +2239,16 @@ impl Checker<'_> {
             } => self.check_member_expr(ctx, ast_expr, object, property, span),
             ast::ExprKind::Index { object, index, .. } => {
                 let missing_ok = std::mem::take(&mut self.index_missing_ok);
+                self.dict_missing_ok = false;
                 if let Some(e) = self.enum_index(ctx, e) {
                     return self.check_expr(ctx, &e, expected);
                 }
                 let obj = self.check_expr(ctx, object, None);
                 self.match_missing_ok = missing_ok;
+                self.dict_missing_ok = missing_ok;
                 let x = self.index_expr(ctx, obj, object.span, index, span);
                 self.match_missing_ok = false;
+                self.dict_missing_ok = false;
                 // A narrowed tuple element (`r[0]` after `r[0] !== null`).
                 if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, e) {
                     if let Some(t) = self.narrowed(ctx, &key) {
@@ -3103,11 +3111,14 @@ impl Checker<'_> {
         if let Some(n) = Self::rest_length(ctx, object, &property.name) {
             return mk(ExprKind::Const(Const::I32(n as i32)), Ty::I32, span);
         }
+        let missing_ok = std::mem::take(&mut self.dict_missing_ok);
         if let Some(e) = self.static_member(ctx, object, property, span) {
             return e;
         }
         let obj = self.check_expr(ctx, object, None);
+        self.dict_missing_ok = missing_ok;
         let e = self.member_access(ctx, obj, property, span);
+        self.dict_missing_ok = false;
         // A narrowed field path (`x.f` after `x.f !== null`).
         if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, ast_expr) {
             if let Some(t) = self.narrowed(ctx, &key) {
@@ -3212,7 +3223,8 @@ impl Checker<'_> {
                 Ty::Str,
                 property.span,
             );
-            return self.dict_get(obj, key, v, span);
+            let missing_ok = std::mem::take(&mut self.dict_missing_ok);
+            return self.dict_read(obj, key, v, missing_ok, span);
         }
         {
             {
@@ -3357,14 +3369,9 @@ impl Checker<'_> {
                 }
                 _ => false,
             };
+            let missing_ok = std::mem::take(&mut self.dict_missing_ok);
             let key = self.check_dict_key(ctx, index);
-            let got = self.dict_get(obj, key, v, span);
-            if iter_key {
-                let ty = got.ty;
-                let checked = mk(ExprKind::NonNull(Box::new(got)), ty, span);
-                return self.narrow_expr(checked, v);
-            }
-            return got;
+            return self.dict_read(obj, key, v, missing_ok && !iter_key, span);
         }
         if obj.ty == Ty::Any {
             // `x[k]` of an `any` value: read at run time (P2001).
@@ -3953,6 +3960,7 @@ impl Checker<'_> {
         let span = id.span;
         match self.resolve_name(ctx, &id.name) {
             Some(Binding::Local { id: local, .. }) => {
+                let missing_ok = std::mem::take(&mut self.ident_missing_ok);
                 let ty = ctx.locals[local.0 as usize].ty;
                 let e = mk(ExprKind::Load(Place::Local(local)), ty, span);
                 if ctx.narrow.contains_key(&NKey::Unassigned(local)) {
@@ -3972,13 +3980,15 @@ impl Checker<'_> {
                     // (Closures may assign it: checked when read, as a module
                     // variable is; read as declared where `undefined` is
                     // expected, `v ?? d`.)
-                    Some(_) if std::mem::take(&mut self.ident_missing_ok) => e,
+                    Some(_) if missing_ok => e,
                     Some(t) => self.narrow_checked(e, t),
                     _ => e,
                 };
+                // (Where `undefined` is expected, `x === undefined`, a
+                // definite variable is read as it is.)
                 match ctx.definite.get(&local) {
-                    Some(&t) => self.definite_read(x, t),
-                    None => x,
+                    Some(&t) if !missing_ok => self.definite_read(x, t),
+                    _ => x,
                 }
             }
             Some(Binding::Captured(i)) => self.read_capture(ctx, i, span),
@@ -4989,6 +4999,27 @@ impl Checker<'_> {
         )
     }
 
+    /// A read of `dict[key]`: `T` as in TypeScript, a `TypeError` when the
+    /// entry is missing (`T` values are never `undefined`); `T |
+    /// undefined` where `undefined` is expected (`missing_ok`: `d[k] ?? x`,
+    /// `if (d[k])`, `d[k] === undefined`, `d[k]?.p`).
+    pub(crate) fn dict_read(
+        &mut self,
+        dict: hir::Expr,
+        key: hir::Expr,
+        value: Ty,
+        missing_ok: bool,
+        span: Span,
+    ) -> hir::Expr {
+        let got = self.dict_get(dict, key, value, span);
+        if missing_ok || value.members().contains(&Ty::Undefined) {
+            return got;
+        }
+        let ty = got.ty;
+        let checked = mk(ExprKind::NonNull(Box::new(got)), ty, span);
+        self.narrow_expr(checked, value)
+    }
+
     /// Reports a call of a value that is not a function (a dynamic value;
     /// the arguments are still checked).
     pub(crate) fn report_uncallable(
@@ -5817,9 +5848,10 @@ impl Checker<'_> {
                 }
             }
         }
-        if self.definite_target(ctx, target) {
+        if self.definite_target(ctx, target) || self.dict_entry_target(ctx, target) {
             // `x++` on a `let x!: T` variable (`T | undefined` until
-            // assigned): `x = x! + 1`.
+            // assigned): `x = x! + 1`; on a dictionary entry `d[k]`: `d[k]
+            // = d[k] + 1` (a `TypeError` when missing).
             let mut stmts = Vec::new();
             let cur = self.check_expr(ctx, target, None);
             let ty = cur.ty;
@@ -6153,7 +6185,9 @@ impl Checker<'_> {
                 }
             }
         }
-        if let Some(bop) = op.filter(|_| self.definite_target(ctx, target)) {
+        if let Some(bop) =
+            op.filter(|_| self.definite_target(ctx, target) || self.dict_entry_target(ctx, target))
+        {
             // `x op= v` on a `let x!: T` variable (`T | undefined` until
             // assigned): `x = x! op v`.
             let next = e(
@@ -6336,6 +6370,14 @@ impl Checker<'_> {
                 // (A captured variable: read checked when boxed, see
                 // `read_capture`.)
                 Place::Capture(i) | Place::CaptureBox(i) => Some(NKey::Capture(*i)),
+                // `this.p = v` narrows `this.p` (as `this.p !== undefined`
+                // does).
+                // (Not in the steps of a generator or async function: its
+                // fields change while it is suspended.)
+                Place::Field { .. } | Place::IfaceField { .. } if ctx.resumable.is_none() => self
+                    .path_of(ctx, target)
+                    .map(|(k, _)| k)
+                    .filter(|k| matches!(k, NKey::Field(..))),
                 _ => None,
             };
             if let Place::Local(l) = &place {
@@ -6345,6 +6387,7 @@ impl Checker<'_> {
             // assignment: any call may change it.)
             let closure_assigned = matches!(&place, Place::Local(_))
                 && matches!(&target.kind, ast::ExprKind::Ident(id) if ctx.closure_assigned.contains(&id.name));
+            let mut narrowed = None;
             if let Some(key) = key {
                 ctx.narrow.remove(&key);
                 if let Some(n) = self
@@ -6352,9 +6395,10 @@ impl Checker<'_> {
                     .filter(|_| !closure_assigned)
                 {
                     ctx.narrow.insert(key, n);
+                    narrowed = Some(n);
                 }
             }
-            return mk(
+            let assign = mk(
                 ExprKind::Assign {
                     place,
                     value: Box::new(value),
@@ -6362,6 +6406,12 @@ impl Checker<'_> {
                 ty,
                 span,
             );
+            // (Its value has the assigned value's type, as in TypeScript:
+            // `m.set(k, (v = { ... }))` with `v: V | undefined`.)
+            return match narrowed {
+                Some(n) => self.narrow_expr(assign, n),
+                None => assign,
+            };
         };
         if ty == Ty::Error {
             self.check_expr(ctx, value, None);
@@ -6411,6 +6461,33 @@ impl Checker<'_> {
             Some(Binding::Captured(i)) => ctx.captures[i as usize].definite.is_some(),
             _ => false,
         }
+    }
+
+    /// Whether `target` is an entry of a dictionary named by a path,
+    /// `d.k` or `d[k]` with `k` a name or a literal (evaluated again
+    /// without effects: `d[k] += v` is `d[k] = d[k] + v`).
+    fn dict_entry_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> bool {
+        let object = match &target.kind {
+            ast::ExprKind::Member {
+                object,
+                optional: false,
+                ..
+            } => object,
+            ast::ExprKind::Index {
+                object,
+                index,
+                optional: false,
+            } if matches!(
+                index.kind,
+                ast::ExprKind::Ident(_) | ast::ExprKind::Str(_) | ast::ExprKind::Number { .. }
+            ) =>
+            {
+                object
+            }
+            _ => return false,
+        };
+        self.path_of(ctx, object)
+            .is_some_and(|(_, t)| t.dict_value().is_some())
     }
 
     /// Checks an index: an integer (converted to `i32`) or a `number`.

@@ -1,9 +1,3 @@
-error[TSL2004]: operator `+` cannot be applied to `number | undefined` and `number | undefined`
- --> dicts.ts:3:19
-  |
-3 | const n: number = d.a + 1;
-  |                   ^^^^^^^
-
 error[TSL0900]: dictionary keys other than `string` or `number` are not implemented yet
  --> dicts.ts:4:10
   |

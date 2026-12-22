@@ -1508,8 +1508,9 @@ impl Checker<'_> {
             return crate::expr::error_expr(span);
         }
         if !l.ty.is_nullable() {
-            // Never null: the right-hand side is not evaluated.
-            self.check_expr(ctx, rhs, None);
+            // Never null: the right-hand side is not evaluated (checked as a
+            // value of the left side's type: `(a[i] ??= []).push(x)`).
+            self.check_expr(ctx, rhs, expected.or(Some(l.ty)));
             return l;
         }
         let inner = l.ty.non_null();
@@ -1666,7 +1667,9 @@ impl Checker<'_> {
             let (subject, optional) = chain_link_mut(link).expect("optional link");
             *subject = name;
             *optional.expect("optional link") = false;
-            let value = this.optional_chain(ctx, &rest, None, maybe_missing);
+            // (After `?.`, `undefined` is a result: a missing dictionary
+            // entry or element at the end gives it as in TypeScript.)
+            let value = this.optional_chain(ctx, &rest, None, true);
             let ty = value.ty;
             mk(
                 ExprKind::Seq {

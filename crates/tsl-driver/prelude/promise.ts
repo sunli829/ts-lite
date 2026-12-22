@@ -343,7 +343,8 @@ class Promise<T> {
    * rejects with the newly thrown error.
    *
    * @param f - Callback invoked with the rejection error.
-   * @returns A new `Promise<T>` resolved with either the original value or the recovery value.
+   * @returns A new promise resolved with either the original value or the
+   * recovery value (once it settles, when it is a promise).
    *
    * @example
    * Providing a fallback value on failure:
@@ -356,15 +357,15 @@ class Promise<T> {
    * console.log(value); // 0
    * ```
    */
-  catch(f: (reason: Error) => T): Promise<T> {
-    const p = new Promise<T>();
+  catch<R>(f: (reason: Error) => R): Promise<T | Awaited<R>> {
+    const p = new Promise<T | Awaited<R>>();
     this.onSettled((): void => {
       if (this.state !== 2) {
         p.fulfill(this.value);
         return;
       }
       try {
-        p.fulfill(f(this.reason!));
+        Promise.settle<T | Awaited<R>>(p, f(this.reason!));
       } catch (e) {
         p.fail(e);
       }
