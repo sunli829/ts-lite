@@ -442,6 +442,11 @@ impl Heap {
         self.array_types.start + i
     }
 
+    /// The type id of array type 0 (the others follow).
+    pub fn array_types_base(&self) -> u32 {
+        self.array_types.start
+    }
+
     /// The index among [`Heap::register_array_types`] of type id `t`.
     pub fn array_type_index(&self, t: u32) -> Option<u32> {
         self.array_types

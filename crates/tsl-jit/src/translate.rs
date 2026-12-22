@@ -1634,9 +1634,28 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let a = c.get(*array);
             let i = c.get(*index);
             let v = c.get(*value);
+            // Fast path: a plain array or one of exactly this element type
+            // accepts any value of it; otherwise the helper checks the value.
+            let tid = c.b.ins().load(types::I32, mem(), a, 0);
+            let base =
+                c.b.ins()
+                    .load(types::I32, mem(), ctx, ctx_offset::ARRAY_TYPES);
+            let own = c.b.ins().iadd_imm_u(base, *ty as i64);
+            let is_own = c.b.ins().icmp(IntCC::Equal, tid, own);
+            let is_plain =
+                c.b.ins()
+                    .icmp_imm_u(IntCC::Equal, tid, tsl_runtime::ARRAY_TY as i64);
+            let fast = c.b.ins().bor(is_own, is_plain);
+            let slow = c.b.create_block();
+            let done = c.b.create_block();
+            c.b.set_cold_block(slow);
+            c.b.ins().brif(fast, done, NO_ARGS, slow, NO_ARGS);
+            c.b.switch_to_block(slow);
             let ty = c.i32c(*ty as i64);
             c.rt(Helper::ArrayStoreCheck, &[ctx, a, i, v, ty]);
             c.check_pending();
+            c.b.ins().jump(done, NO_ARGS);
+            c.b.switch_to_block(done);
         }
         Inst::ArrayLen { dst, array } => {
             let a = c.get(*array);

@@ -152,6 +152,8 @@ pub(crate) unsafe fn array_store_check(
                 describe(kind).to_string()
             }
         }
+        // SAFETY: a live string.
+        ValueKind::Str => format!("{:?}", &*unsafe { tsl_runtime::str_ref(v) }),
         _ => describe(kind).to_string(),
     };
     let name = &prog.array_types[k as usize];

@@ -69,7 +69,9 @@ fn untyped_array_rows(
 /// must be checked ([`Inst::ArrayStoreCheck`]): `t` is a union, an object
 /// type or interface, a class with subclasses, or `unknown` / `object`.
 fn needs_store_check(prog: &hir::Program, t: Ty) -> bool {
-    if !t.is_reference() || t.repr() == Ty::Str || t.is_nullish() {
+    // (Strings too: an array of string literals, `"a"[]`, may be used as
+    // one of `string`.)
+    if !t.is_reference() || t.is_nullish() {
         return false;
     }
     match t.kind() {
@@ -560,7 +562,8 @@ impl Strings {
             return i;
         }
         let i = self.array_types.len() as u32;
-        let name = if elem.is_union() {
+        // (Also a literal type of several values, `"a" | "b"`.)
+        let name = if elem.is_union() || elem.literals().is_some_and(|(_, v)| v.len() > 1) {
             format!("({elem})[]")
         } else {
             format!("{elem}[]")

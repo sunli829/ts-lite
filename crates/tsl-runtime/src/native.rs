@@ -68,7 +68,9 @@ pub struct VmCtx {
     pub vt_stride: u32,
     pub n_ifaces: u32,
     pub it_stride: u32,
-    pub _pad3: u32,
+    /// GC type id of array type 0 ([`crate::Heap::array_type_id`]), for
+    /// inline array store checks.
+    pub array_types: u32,
     /// Per function `[code, signature code]`: the code with the function's
     /// own calling convention and its signature code (0 when not compiled);
     /// a call site calls the code directly when the signature code equals
@@ -131,7 +133,7 @@ impl Default for VmCtx {
             vt_stride: 0,
             n_ifaces: 0,
             it_stride: 0,
-            _pad3: 0,
+            array_types: 0,
             direct: std::ptr::null(),
             alloc_runs: std::ptr::null_mut(),
             ics: std::ptr::null_mut(),
@@ -170,6 +172,7 @@ pub mod ctx_offset {
     pub const VT_STRIDE: i32 = 120;
     pub const N_IFACES: i32 = 124;
     pub const IT_STRIDE: i32 = 128;
+    pub const ARRAY_TYPES: i32 = 132;
     pub const DIRECT: i32 = 136;
     pub const ALLOC_RUNS: i32 = 144;
     pub const ICS: i32 = 152;
@@ -204,6 +207,7 @@ pub mod ctx_offset {
         assert!(offset_of!(VmCtx, vt_stride) == VT_STRIDE as usize);
         assert!(offset_of!(VmCtx, n_ifaces) == N_IFACES as usize);
         assert!(offset_of!(VmCtx, it_stride) == IT_STRIDE as usize);
+        assert!(offset_of!(VmCtx, array_types) == ARRAY_TYPES as usize);
         assert!(offset_of!(VmCtx, direct) == DIRECT as usize);
         assert!(offset_of!(VmCtx, alloc_runs) == ALLOC_RUNS as usize);
         assert!(offset_of!(VmCtx, ics) == ICS as usize);

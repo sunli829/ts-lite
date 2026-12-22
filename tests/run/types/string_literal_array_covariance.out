@@ -1,0 +1,7 @@
+console.log: true tabular-nums
+console.log: TypeError: cannot store "small-caps" in a `"tabular-nums"[]` (used as `("small-caps" | "tabular-nums")[]`)
+console.log: TypeError: cannot store "x" in a `"tabular-nums"[]` (used as `string[]`)
+console.log: ok
+console.log: ok
+console.log: 1000 4 [ 'tabular-nums', 'tabular-nums' ]
+console.log: [ 'tabular-nums' ]

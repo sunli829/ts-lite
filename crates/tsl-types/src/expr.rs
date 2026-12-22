@@ -7466,7 +7466,6 @@ impl Checker<'_> {
     /// dictionaries.
     fn store_target(&self, te: Ty) -> bool {
         te.is_reference()
-            && te.repr() != Ty::Str
             && !te.is_nullish()
             && !matches!(
                 te.kind(),
@@ -7483,8 +7482,9 @@ impl Checker<'_> {
     /// supertype with the same representation): writes through it are
     /// checked at run time against `fe` (see
     /// `tsl_mir::Inst::ArrayStoreCheck`), so `fe` must be checkable, and
-    /// `te` a type whose arrays are checked (not numbers, strings,
-    /// arrays, functions or dictionaries).
+    /// `te` a type whose arrays are checked (not numbers, arrays,
+    /// functions or dictionaries; strings are, as an array of string
+    /// literals may be used as one of `string`).
     pub(crate) fn store_covariant(&self, fe: Ty, te: Ty) -> bool {
         self.store_target(te)
             && !fe.is_dynamic()

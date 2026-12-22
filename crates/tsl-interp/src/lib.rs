@@ -632,6 +632,7 @@ impl Machine {
             vt_stride: dispatch.2,
             n_ifaces: prog.n_ifaces,
             it_stride: dispatch.3,
+            array_types: heap.array_types_base(),
             direct: native.as_ref().map_or(std::ptr::null(), |n| n.direct_ptr()),
             alloc_runs: heap.runs_ptr(),
             ics: heap.ics_ptr(),
