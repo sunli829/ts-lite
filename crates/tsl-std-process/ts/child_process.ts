@@ -107,9 +107,9 @@ function encodeEnv(env?: Record<string, string>): string[] {
 }
 
 class ChildStdinStream extends Writable {
-  _childId: i32;
+  _childId: number;
 
-  constructor(childId: i32) {
+  constructor(childId: number) {
     super();
     this._childId = childId;
   }
@@ -174,7 +174,7 @@ export class ChildProcess extends EventEmitter {
   stdout: Readable;
   /** Readable stream receiving chunks from the child process's standard error. */
   stderr: Readable;
-  _id: i32;
+  _id: number;
   _stdoutDone: boolean = false;
   _stderrDone: boolean = false;
   _exited: boolean = false;
@@ -186,7 +186,7 @@ export class ChildProcess extends EventEmitter {
    * @param id - Internal host handle ID.
    * @param pid - Operating system PID of the spawned process.
    */
-  constructor(id: i32, pid: number) {
+  constructor(id: number, pid: number) {
     super();
     this._id = id;
     this.pid = pid;

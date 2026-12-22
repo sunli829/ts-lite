@@ -11,8 +11,8 @@ class Box<T> {
   }
 }
 
-const b = new Box<i32>(20);
-const s = b.map((x: i32): string => "n" + x);
+const b = new Box<number>(20);
+const s = b.map((x: number): string => "n" + x);
 print(s.value);
 print("" + b.map((x) => x * 2).map((x) => x + 1).value);
 print(b.pair<string>("x") + " " + b.pair(true));
@@ -37,7 +37,7 @@ const ps: Printer[] = [new Printer(), new Loud()];
 for (const p of ps) {
   print(p.twice(1) + " " + p.twice("a"));
 }
-print("" + Printer.wrap<i32>(3).length + " " + Printer.wrap("q")[1]);
+print("" + Printer.wrap<number>(3).length + " " + Printer.wrap("q")[1]);
 
 // A subclass declared after the method was instantiated.
 class Quiet extends Printer {

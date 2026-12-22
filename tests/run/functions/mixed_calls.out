@@ -23,7 +23,7 @@ unwinding 0
 unwinding 1
 unwinding 2
 unwinding 3
-RangeError: integer division by zero
+RangeError: bottom reached
     at nativeDive (mixed_calls.ts:136)
     at interpDive (mixed_calls.ts:142)
     at nativeDive (mixed_calls.ts:138)

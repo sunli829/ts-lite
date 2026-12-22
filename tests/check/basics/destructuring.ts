@@ -1,7 +1,7 @@
 const [a, b] = 5;
-const d: Record<string, i32> = {};
+const d: Record<string, number> = {};
 const { ...rest } = d;
-const n: i32 = 3;
+const n: number = 3;
 const arr = [...n];
 const { missing } = { present: 1 };
 let s = "";

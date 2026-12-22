@@ -1,9 +1,9 @@
 // Calls that become direct (devirtualized) must behave like virtual calls.
 
 class Base {
-  constructor(public v: i32) {}
+  constructor(public v: number) {}
   // Never overridden: called directly.
-  get(): i32 {
+  get(): number {
     return this.v;
   }
   // Overridden below: stays virtual on `Base` receivers.
@@ -21,7 +21,7 @@ class Mid extends Base {
 }
 class Leaf extends Mid {
   // Overrides only at the bottom of the hierarchy.
-  get(): i32 {
+  get(): number {
     return this.v * 100;
   }
 }
@@ -38,18 +38,18 @@ print(plain.name() + " " + plain.get());
 
 // An interface with a single implementing class.
 interface Counter {
-  next(): i32;
+  next(): number;
 }
 class Seq implements Counter {
-  constructor(private n: i32) {}
-  next(): i32 {
+  constructor(private n: number) {}
+  next(): number {
     this.n++;
     return this.n;
   }
 }
-function drain(c: Counter, k: i32): i32 {
-  let t: i32 = 0;
-  for (let i: i32 = 0; i < k; i++) {
+function drain(c: Counter, k: number): number {
+  let t: number = 0;
+  for (let i: number = 0; i < k; i++) {
     t += c.next();
   }
   return t;

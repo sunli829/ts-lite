@@ -15,4 +15,4 @@ function k(): void {
     c = 2;
   };
 }
-const wrong: (a: i32) => void = (a: i32, b: i32) => {};
+const wrong: (a: number) => void = (a: number, b: number) => {};

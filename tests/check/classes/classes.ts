@@ -1,7 +1,7 @@
 abstract class Animal {
   abstract speak(): string;
-  private secret: i32 = 1;
-  protected age: i32 = 0;
+  private secret: number = 1;
+  protected age: number = 0;
 }
 
 class Dog extends Animal {

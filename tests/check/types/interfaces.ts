@@ -16,7 +16,7 @@ class K {
 }
 const d: K = { x: 1 };
 interface R {
-  readonly id: i32;
+  readonly id: number;
 }
 const r: R = { id: 1 };
 r.id = 2;

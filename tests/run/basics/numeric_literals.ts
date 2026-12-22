@@ -8,8 +8,8 @@ const frac = 0.000_001;
 print(bits + " " + perm + " " + mask + " " + big + " " + frac);
 print(0b1111_0000 + " " + 0O17 + " " + 0B11 + " " + 0XAB);
 
-const small: i32 = 0b0111_1111;
-const neg: i32 = -0x10;
+const small: number = 0b0111_1111;
+const neg: number = -0x10;
 print(small + " " + neg);
 
 let p = 2;

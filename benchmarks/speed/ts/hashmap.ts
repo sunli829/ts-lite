@@ -1,34 +1,34 @@
 // Hash map insert, lookup, update, and delete on 50,000 string keys.
-const n: i32 = 50000;
+const n: number = 50000;
 const keys: string[] = [];
-for (let i: i32 = 0; i < n; i++) {
+for (let i: number = 0; i < n; i++) {
   keys.push("key_" + i);
 }
 
-const map = new Map<string, i32>();
-for (let i: i32 = 0; i < n; i++) {
+const map = new Map<string, number>();
+for (let i: number = 0; i < n; i++) {
   map.set(keys[i], i * 3);
 }
 
-let sum: i32 = 0;
-for (let round: i32 = 0; round < 4; round++) {
-  for (let i: i32 = 0; i < n; i++) {
+let sum: number = 0;
+for (let round: number = 0; round < 4; round++) {
+  for (let i: number = 0; i < n; i++) {
     const k = keys[i];
     const v = map.get(k);
     if (v !== undefined) {
-      const next: i32 = (v + round + 1) & 0x3fffffff;
+      const next: number = (v + round + 1) & 0x3fffffff;
       map.set(k, next);
       sum = (sum + next) & 0x3fffffff;
     }
   }
 }
 
-for (let i: i32 = 0; i < n; i += 3) {
+for (let i: number = 0; i < n; i += 3) {
   map.delete(keys[i]);
 }
 
-let remaining: i32 = 0;
-for (let i: i32 = 0; i < n; i++) {
+let remaining: number = 0;
+for (let i: number = 0; i < n; i++) {
   if (map.has(keys[i])) {
     remaining++;
   }

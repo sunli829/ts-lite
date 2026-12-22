@@ -166,16 +166,16 @@ export interface _HttpMeta {
 /** @internal */
 export function _unpackMetaAndBody(packed: u8[]): { meta: _HttpMeta; body: Buffer } {
   const metaLen =
-    i32(f64(packed[0])) |
-    (i32(f64(packed[1])) << 8) |
-    (i32(f64(packed[2])) << 16) |
-    (i32(f64(packed[3])) << 24);
+    f64((packed[0])) |
+    (f64((packed[1])) << 8) |
+    (f64((packed[2])) << 16) |
+    (f64((packed[3])) << 24);
   const metaBytes: u8[] = [];
-  for (let i: i32 = 0; i < metaLen; i++) {
+  for (let i: number = 0; i < metaLen; i++) {
     metaBytes.push(packed[4 + i]);
   }
   const bodyBytes: u8[] = [];
-  for (let i: i32 = 4 + metaLen; i < packed.length; i++) {
+  for (let i: number = 4 + metaLen; i < packed.length; i++) {
     bodyBytes.push(packed[i]);
   }
   const metaText = new Buffer(metaBytes).toString("utf8");
@@ -367,7 +367,7 @@ export class ServerResponse extends EventEmitter {
   headersSent: boolean = false;
   /** `true` once {@link end} has been called. */
   writableEnded: boolean = false;
-  _reqId: i32;
+  _reqId: number;
   _headers: Record<string, string> = {};
 
   /**
@@ -375,7 +375,7 @@ export class ServerResponse extends EventEmitter {
    *
    * @param reqId - Internal request handle assigned by the host HTTP engine.
    */
-  constructor(reqId: i32) {
+  constructor(reqId: number) {
     super();
     this._reqId = reqId;
   }
@@ -522,7 +522,7 @@ export class ServerResponse extends EventEmitter {
     this.headersSent = true;
     _net.httpRespondHead(
       this._reqId,
-      i32(this.statusCode),
+      f64(this.statusCode),
       _recordToHeadersJson(this._headers)
     );
   }
@@ -629,7 +629,7 @@ export class ServerResponse extends EventEmitter {
  * `"error"`, and `"close"` events.
  */
 export class Server extends EventEmitter {
-  _id: i32 = -1;
+  _id: number = -1;
   _closed: boolean = false;
   _mode: string;
   _cert: string;
@@ -711,7 +711,7 @@ export class Server extends EventEmitter {
     if (cb !== undefined) {
       this.once("listening", cb);
     }
-    this._id = _net.httpServerListen(host, i32(p), this._mode, this._cert, this._key);
+    this._id = _net.httpServerListen(host, f64(p), this._mode, this._cert, this._key);
     this.listening = true;
     this._closed = false;
     Promise.resolve(undefined).then(() => {
@@ -740,7 +740,7 @@ export class Server extends EventEmitter {
           rawHdrs.push(hp[i][1]);
         }
         req.rawHeaders = rawHdrs;
-        const res = new ServerResponse(i32(Math.trunc(meta.req_id ?? 0)));
+        const res = new ServerResponse(f64(Math.trunc(meta.req_id ?? 0)));
         this.emit("request", req, res);
         req._deliver(unpacked.body);
       } catch (e) {

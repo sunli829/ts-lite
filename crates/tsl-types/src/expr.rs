@@ -1098,6 +1098,13 @@ impl Checker<'_> {
                 return e;
             }
         }
+        // A `number` of user code where the prelude or an extension takes an
+        // integer (`xs.slice(n)`, `bytes[i] = v`): converted as JavaScript
+        // does (user code has only `number`, design doc 1.3).
+        if is_internal_numeric(target) && e.ty == Ty::F64 && !self.in_prelude(e.span) {
+            let span = e.span;
+            return mk(ExprKind::Convert(Box::new(e)), target, span);
+        }
         // A function whose result is a subtype of the expected one with the
         // same representation (`() => Promise<void>` as `() => void |
         // Promise<void>`), or any function where one returning `void` is
@@ -1849,6 +1856,18 @@ impl Checker<'_> {
         };
         if !keep && !as_like && widen {
             x.ty = x.ty.widened();
+        }
+        // An integer of the prelude or an extension (`xs.length`, a byte of
+        // a `Uint8Array`) in user code: a `number`, user code having only
+        // `number` (design doc 1.3). (Not the checker's own temporaries, nor
+        // where an integer is asked for.)
+        if is_internal_numeric(x.ty)
+            && !expected.is_some_and(is_internal_numeric)
+            && !matches!(&e.kind, ast::ExprKind::Ident(id) if id.name.starts_with('#'))
+            && !self.in_prelude(e.span)
+        {
+            let span = x.span;
+            x = mk(ExprKind::Convert(Box::new(x)), Ty::F64, span);
         }
         x
     }
@@ -7652,12 +7671,15 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        // (Only the prelude and extensions have them: user code has only
+        // `number`, design doc 1.3.)
+        let internal = self.in_prelude(name.span);
         let target = match name.name.as_str() {
-            "i32" => Ty::I32,
-            "i64" => Ty::I64,
-            "u8" => Ty::U8,
-            "f32" => Ty::F32,
-            "f64" => Ty::F64,
+            "i32" if internal => Ty::I32,
+            "i64" if internal => Ty::I64,
+            "u8" if internal => Ty::U8,
+            "f32" if internal => Ty::F32,
+            "f64" if internal => Ty::F64,
             _ => {
                 self.error(
                     codes::UNRESOLVED_NAME,
@@ -9099,6 +9121,12 @@ fn tuple_targets(expected: Option<Ty>, n: usize) -> Vec<Ty> {
 }
 
 /// Whether `ty` has a union of several literals of one base (`Outcome`).
+/// The numeric types only the prelude and extensions write (`i32`, `i64`,
+/// `u8`, `f32`): user code has only `number` (design doc 1.3).
+pub(crate) fn is_internal_numeric(t: Ty) -> bool {
+    matches!(t, Ty::I32 | Ty::I64 | Ty::U8 | Ty::F32)
+}
+
 fn several_literals(ty: Ty) -> bool {
     ty.members()
         .iter()

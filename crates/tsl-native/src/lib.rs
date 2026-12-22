@@ -243,6 +243,31 @@ pub trait TsValue: Sized {
     fn from_raw(cx: &mut HostCx<'_>, raw: Raw) -> Self;
 }
 
+/// `ToInt32`: truncates toward zero and wraps modulo 2^32; NaN and
+/// infinities give 0.
+fn to_int32(v: f64) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let t = v.trunc();
+    if t >= i32::MIN as f64 && t <= i32::MAX as f64 {
+        return t as i32;
+    }
+    t.rem_euclid(4_294_967_296.0) as u32 as i32
+}
+
+/// Truncates toward zero and wraps modulo 2^64; NaN and infinities give 0.
+fn to_int64(v: f64) -> i64 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let t = v.trunc();
+    if t >= -9_223_372_036_854_775_808.0 && t < 9_223_372_036_854_775_808.0 {
+        return t as i64;
+    }
+    t.rem_euclid(18_446_744_073_709_551_616.0) as u64 as i64
+}
+
 macro_rules! prim {
     ($t:ty, $name:literal, $kind:literal, $size:literal, |$v:ident| $to:expr, |$r:ident| $from:expr) => {
         impl TsValue for $t {
@@ -266,16 +291,22 @@ macro_rules! prim {
 }
 
 prim!(f64, "number", 0, 8, |v| v.to_bits(), |r| f64::from_bits(r));
+// Rust numeric types other than `u8` cross as TypeScript `number`.
 prim!(
     f32,
-    "f32",
-    1,
-    4,
-    |v| v.to_bits() as Raw,
-    |r| f32::from_bits(r as u32)
+    "number",
+    0,
+    8,
+    |v| (v as f64).to_bits(),
+    |r| f64::from_bits(r) as f32
 );
-prim!(i32, "i32", 2, 4, |v| v as u32 as Raw, |r| r as u32 as i32);
-prim!(i64, "i64", 3, 8, |v| v as Raw, |r| r as i64);
+prim!(i32, "number", 0, 8, |v| (v as f64).to_bits(), |r| to_int32(
+    f64::from_bits(r)
+));
+prim!(i64, "number", 0, 8, |v| (v as f64).to_bits(), |r| to_int64(
+    f64::from_bits(r)
+));
+// `u8` stays a byte so that byte arrays keep their compact layout.
 prim!(u8, "u8", 4, 1, |v| v as Raw, |r| r as u8);
 prim!(bool, "boolean", 5, 1, |v| v as Raw, |r| r != 0);
 
@@ -498,9 +529,6 @@ impl<T: HostResult, E: Into<HostError>> HostResult for Result<T, E> {
 pub trait ArrayElem: TsValue + Copy {}
 
 impl ArrayElem for u8 {}
-impl ArrayElem for i32 {}
-impl ArrayElem for i64 {}
-impl ArrayElem for f32 {}
 impl ArrayElem for f64 {}
 impl ArrayElem for bool {}
 

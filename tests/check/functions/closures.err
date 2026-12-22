@@ -36,8 +36,8 @@ error[TSL3001]: cannot assign to `c` because it is a constant
 15 |     c = 2;
    |     ^
 
-error[TSL2001]: expected `(i32) => void`, found `(i32, i32) => void`
-  --> closures.ts:18:33
+error[TSL2001]: expected `(number) => void`, found `(number, number) => void`
+  --> closures.ts:18:36
    |
-18 | const wrong: (a: i32) => void = (a: i32, b: i32) => {};
-   |                                 ^^^^^^^^^^^^^^^^^^^^^^
+18 | const wrong: (a: number) => void = (a: number, b: number) => {};
+   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

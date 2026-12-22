@@ -344,7 +344,7 @@ export const stderr: ProcessWriteStream = {
 export function exit(code?: number): void {
   const c = code !== undefined ? Math.trunc(code) : exitCode;
   exitCode = c;
-  _proc.exit(i32(c));
+  _proc.exit(f64(c));
 }
 
 class ProcessModule {
@@ -366,7 +366,7 @@ class ProcessModule {
   }
   set exitCode(v: number) {
     exitCode = Math.trunc(v);
-    _proc.setExitCode(i32(exitCode));
+    _proc.setExitCode(f64(exitCode));
   }
   getEnv(key: string): string | undefined {
     return getEnv(key);

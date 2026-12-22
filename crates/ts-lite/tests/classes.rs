@@ -74,19 +74,19 @@ fn bank_module(drops: Rc<Cell<u32>>) -> HostModule {
 fn host_objects_are_created_and_used_from_typescript() {
     let src = r#"
 import { Account, Bank, richest } from "host:bank";
-function open(name: string, start: i64): Account { return new Account(name, start); }
+function open(name: string, start: number): Account { return new Account(name, start); }
 export function run(): string {
-  const a = open("ann", i64(100));
-  const b = new Account("bob", i64(50));
-  a.deposit(i64(25));
-  let out = a.owner() + " " + a.deposit(i64(0)) + " " + b.owner() + " " + a.richer(b);
+  const a = open("ann", 100);
+  const b = new Account("bob", 50);
+  a.deposit(25);
+  let out = a.owner() + " " + a.deposit(0) + " " + b.owner() + " " + a.richer(b);
   try {
-    b.withdraw(i64(80));
+    b.withdraw(80);
   } catch (e) {
     out += " [" + e.message + "]";
   }
   try {
-    new Account("eve", i64(-1));
+    new Account("eve", -1);
   } catch (e) {
     if (e instanceof RangeError) {
       out += " [range: " + e.message + "]";
@@ -95,18 +95,18 @@ export function run(): string {
   const bank = new Bank();
   bank.add(a);
   out += " total " + bank.add(b);
-  const all: Account[] = [b, a, new Account("cy", i64(1))];
+  const all: Account[] = [b, a, new Account("cy", 1)];
   const top = richest(all);
   out += " top " + (top === null ? "none" : top.owner());
   const none = richest([]);
   out += " " + (none === null) + " " + (top === a) + " " + typeof a;
   return out;
 }
-export function garbage(n: i32): i32 {
-  let k: i32 = 0;
-  for (let i: i32 = 0; i < n; i++) {
-    const t = new Account("tmp", i64(i));
-    k += i32(t.deposit(i64(1)));
+export function garbage(n: number): number {
+  let k: number = 0;
+  for (let i: number = 0; i < n; i++) {
+    const t = new Account("tmp", (i));
+    k += (t.deposit(1));
   }
   return k;
 }
@@ -148,17 +148,17 @@ fn host_classes_are_checked() {
         }
     };
     let e = compile(
-        r#"import { Account } from "host:bank"; const a = new Account("x", i64(1)); a.close();"#,
+        r#"import { Account } from "host:bank"; const a = new Account("x", 1); a.close();"#,
     );
     assert!(
         e.contains("TSL2010") && e.contains("has no method `close`"),
         "{e}"
     );
-    let e = compile(r#"import { Account } from "host:bank"; const a = new Account(1, i64(1));"#);
+    let e = compile(r#"import { Account } from "host:bank"; const a = new Account(1, 1);"#);
     assert!(e.contains("TSL2001"), "{e}");
     let e = compile(r#"import { Account } from "host:bank"; const a: Account = "x";"#);
     assert!(e.contains("TSL2001"), "{e}");
-    let e = compile(r#"import { Account } from "host:bank"; const a = Account("x", i64(1));"#);
+    let e = compile(r#"import { Account } from "host:bank"; const a = Account("x", 1);"#);
     assert!(e.contains("TSL2005"), "{e}");
 }
 
@@ -170,8 +170,8 @@ fn host_classes_appear_in_declarations() {
     let dts = vm.host_declarations();
     assert!(
         dts.contains(
-            "  export class Account {\n    constructor(arg0: string, arg1: i64);\n    \
-             deposit(arg0: i64): i64;\n"
+            "  export class Account {\n    constructor(arg0: string, arg1: number);\n    \
+             deposit(arg0: number): number;\n"
         ),
         "{dts}"
     );
@@ -198,16 +198,16 @@ fn class_declarations_round_trip_through_the_checker() {
     let ok = check(
         &mut sources,
         r#"import { Account, Bank, richest } from "host:bank";
-const a = new Account("x", i64(1));
+const a = new Account("x", 1);
 const b: Bank = new Bank();
-const n: i64 = b.add(a) + a.deposit(i64(2));
+const n: number = b.add(a) + a.deposit(2);
 const r: Account | null = richest([a]);
 const s: string = a.owner();"#,
     );
     assert_eq!(ok, "");
     let bad = check(
         &mut sources,
-        r#"import { Account } from "host:bank"; const a = new Account("x", i64(1)); a.fly();"#,
+        r#"import { Account } from "host:bank"; const a = new Account("x", 1); a.fly();"#,
     );
     assert!(bad.contains("TSL2010"), "{bad}");
 }

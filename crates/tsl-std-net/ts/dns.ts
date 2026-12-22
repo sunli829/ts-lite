@@ -128,7 +128,7 @@ export async function _lookupOneAsync(
       family = Math.trunc(options.family);
     }
   }
-  const flat = await _net.dnsLookup(hostname, i32(family));
+  const flat = await _net.dnsLookup(hostname, f64(family));
   return { address: flat[0], family: Number(flat[1]) };
 }
 
@@ -138,7 +138,7 @@ export async function _lookupAllAsync(
   family?: number
 ): Promise<LookupAddress[]> {
   const fam = family !== undefined ? Math.trunc(family) : 0;
-  const flat = await _net.dnsLookup(hostname, i32(fam));
+  const flat = await _net.dnsLookup(hostname, f64(fam));
   const out: LookupAddress[] = [];
   for (let i = 0; i + 1 < flat.length; i += 2) {
     out.push({ address: flat[i], family: Number(flat[i + 1]) });

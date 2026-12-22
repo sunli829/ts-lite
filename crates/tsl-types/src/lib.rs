@@ -1117,12 +1117,17 @@ impl<'a> Checker<'a> {
                 return self.resolve_generic(name, args, *span);
             }
         };
+        // (The integer types and `f32` / `f64` are the prelude's and the
+        // extensions' only: user code has only `number`, design doc 1.3.)
+        let internal = matches!(id.name.as_str(), "f64" | "f32" | "i32" | "i64" | "u8")
+            && self.in_prelude(id.span);
         match id.name.as_str() {
-            "number" | "f64" => Ty::F64,
-            "f32" => Ty::F32,
-            "i32" => Ty::I32,
-            "i64" => Ty::I64,
-            "u8" => Ty::U8,
+            "number" => Ty::F64,
+            "f64" if internal => Ty::F64,
+            "f32" if internal => Ty::F32,
+            "i32" if internal => Ty::I32,
+            "i64" if internal => Ty::I64,
+            "u8" if internal => Ty::U8,
             "boolean" => Ty::Bool,
             "string" => Ty::Str,
             "void" => Ty::Void,

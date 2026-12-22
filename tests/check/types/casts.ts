@@ -3,7 +3,7 @@
 class A {}
 class B extends A {}
 const x: number = 1.5;
-const i = x as i32;
+const i = x as number;
 const s = "s" as A;
 const t = 1 satisfies string;
 const u: unknown = 1;

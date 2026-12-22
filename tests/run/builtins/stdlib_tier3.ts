@@ -76,7 +76,7 @@ const has2 = 2 in numRec;
 delete numRec[1];
 const has1 = Object.hasOwn(numRec, 1);
 const has3 = Object.hasOwn(numRec, 3);
-const idxSig: { [k: number]: i32 } = { [10]: 100 };
+const idxSig: { [k: number]: number } = { [10]: 100 };
 const mixedRec: Record<string | number, number> = { a: 1, 2: 20 };
 console.log(
   "rec:" +

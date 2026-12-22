@@ -11,7 +11,7 @@
 //! .unwrap();
 //! vm.load(
 //!     "main.ts",
-//!     "export function add(a: i32, b: i32): i32 { return a + b; }",
+//!     "export function add(a: number, b: number): number { return a + b; }",
 //! )
 //! .unwrap();
 //! let add = vm.get_func::<(i32, i32), i32>("add").unwrap();
@@ -1155,6 +1155,7 @@ fn declarations(decls: &[HostDecl<'_>], builtins: usize) -> String {
 
 /// Element types of arrays that host functions can borrow as `&[T]` /
 /// `&mut [T]` (with the macros): their array elements have `T`'s layout.
+/// Rust integers other than `u8` cross as `number` and are not borrowable.
 pub trait ArrayElem: TsValue + Copy + sealed::Sealed {}
 
 mod sealed {
@@ -1170,7 +1171,7 @@ macro_rules! array_elem {
     };
 }
 
-array_elem!(u8, i32, i64, f32, f64, bool);
+array_elem!(u8, f64, bool);
 
 #[doc(hidden)]
 pub mod __private {

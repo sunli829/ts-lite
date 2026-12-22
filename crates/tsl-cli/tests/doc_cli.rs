@@ -41,7 +41,7 @@ export function greet(name: string, opts?: GreetOptions): string {
 
     std::fs::write(
         proj.join("internal_util.ts"),
-        "/** Secret helper. */\nexport function helper(): i32 { return 1; }\n",
+        "/** Secret helper. */\nexport function helper(): number { return 1; }\n",
     )
     .unwrap();
 

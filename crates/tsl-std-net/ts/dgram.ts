@@ -88,7 +88,7 @@ export type UdpSendCallback = (err: Error | null, bytes: number) => void;
  */
 export class Socket extends EventEmitter {
   _type: string;
-  _id: i32 = -1;
+  _id: number = -1;
   _closed: boolean = false;
   _addr: UdpAddressInfo | null = null;
 
@@ -149,7 +149,7 @@ export class Socket extends EventEmitter {
     if (cb !== undefined) {
       this.once("listening", cb);
     }
-    const id = _net.udpBind(host, i32(p));
+    const id = _net.udpBind(host, f64(p));
     this._id = id;
     const info = _net.udpAddr(id);
     this._addr = {
@@ -172,8 +172,8 @@ export class Socket extends EventEmitter {
         .then((packed: u8[]) => {
           if (packed.length === 0 || this._closed) return;
           // Split at first '\n' (byte 10)
-          let nl: i32 = -1;
-          for (let i: i32 = 0; i < packed.length; i++) {
+          let nl: number = -1;
+          for (let i: number = 0; i < packed.length; i++) {
             if (f64(packed[i]) === 10) {
               nl = i;
               break;
@@ -181,11 +181,11 @@ export class Socket extends EventEmitter {
           }
           if (nl < 0) return;
           const hdrBytes: u8[] = [];
-          for (let i: i32 = 0; i < nl; i++) hdrBytes.push(packed[i]);
+          for (let i: number = 0; i < nl; i++) hdrBytes.push(packed[i]);
           const hdr = new Buffer(hdrBytes).toString("utf8");
           const parts = hdr.split("|");
           const payload: u8[] = [];
-          for (let i: i32 = nl + 1; i < packed.length; i++) {
+          for (let i: number = nl + 1; i < packed.length; i++) {
             payload.push(packed[i]);
           }
           const msg = new Buffer(payload);
@@ -246,7 +246,7 @@ export class Socket extends EventEmitter {
     if (this._id < 0) {
       // Auto-bind ephemeral port like Node.js dgram.
       const defaultHost = this._type === "udp6" ? "::" : "0.0.0.0";
-      this._id = _net.udpBind(defaultHost, i32(0));
+      this._id = _net.udpBind(defaultHost, 0);
       const info = _net.udpAddr(this._id);
       this._addr = {
         address: info[0],
@@ -264,8 +264,8 @@ export class Socket extends EventEmitter {
       msg instanceof Buffer ? msg.toBytes() : Buffer.from(msg, "utf8")._raw();
     const onDone = cb;
     _net
-      .udpSend(this._id, bytes, i32(Math.trunc(port)), targetHost)
-      .then((n: i32) => {
+      .udpSend(this._id, bytes, f64(Math.trunc(port)), targetHost)
+      .then((n: number) => {
         if (onDone !== undefined) onDone!(null, f64(n));
       })
       .catch((err: Error) => {

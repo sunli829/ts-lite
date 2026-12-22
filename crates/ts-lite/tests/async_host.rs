@@ -70,7 +70,7 @@ async function main(): Promise<void> {
   // Both calls run concurrently; the faster one finishes first.
   const a = slowDouble(10, 3);
   const b = slowDouble(1, 1);
-  b.then((v: i32): void => log("b first " + v));
+  b.then((v: number): void => log("b first " + v));
   const x = await a;
   log("a " + x);
   log(await readText("notes.txt"));
@@ -141,11 +141,11 @@ fn declarations_show_promises() {
     let vm = vm_with_host(Rc::new(RefCell::new(Vec::new())));
     let decl = vm.host_declarations();
     assert!(
-        decl.contains("export function slowDouble(arg0: i32, arg1: i32): Promise<i32>;"),
+        decl.contains("export function slowDouble(arg0: number, arg1: number): Promise<number>;"),
         "{decl}"
     );
     assert!(
-        decl.contains("export function sleep(arg0: i32): Promise<void>;"),
+        decl.contains("export function sleep(arg0: number): Promise<void>;"),
         "{decl}"
     );
 }

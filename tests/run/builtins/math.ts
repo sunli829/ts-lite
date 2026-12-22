@@ -16,7 +16,7 @@ print("loop " + Math.floor(inLoop));
 print("" + isNaN(NaN) + " " + isNaN(1) + " " + isFinite(Infinity) + " " + isFinite(1e308));
 print("" + Number.isInteger(5) + " " + Number.isInteger(5.5) + " " + Number.isInteger(Infinity) + " " + Number.isSafeInteger(2 ** 53));
 print("" + Number.MAX_SAFE_INTEGER + " " + Number.EPSILON + " " + Number.isNaN(0 / 0));
-const n: i32 = 7;
+const n: number = 7;
 print("" + Math.max(n, 3.5) + " " + Math.floor(n / 2));
 
 // `Math` functions as values (the prelude's `namespace Math`).

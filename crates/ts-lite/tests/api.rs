@@ -3,12 +3,12 @@
 use ts_lite::{Error, RuntimeError, Type, Vm};
 
 const SRC: &str = r#"
-export function add(a: i32, b: i32): i32 { return a + b; }
-export function scale(x: number, k: f32): number { return x * k; }
+export function add(a: number, b: number): number { return a + b; }
+export function scale(x: number, k: number): number { return x * k; }
 export function greet(name: string): string { return "hello, " + name; }
-export function isBig(n: i64): boolean { return n > i64(1000); }
+export function isBig(n: number): boolean { return n > 1000; }
 export function nothing(): void {}
-function hidden(): i32 { return 1; }
+function hidden(): number { return 1; }
 "#;
 
 fn vm() -> Vm {
@@ -41,9 +41,9 @@ fn calls_exported_functions_with_typed_signatures() {
 #[test]
 fn rejects_wrong_signatures_and_unknown_names() {
     let vm = vm();
-    match vm.get_func::<(f64, f64), f64>("add") {
+    match vm.get_func::<(String, f64), f64>("add") {
         Err(Error::Signature(msg)) => {
-            assert!(msg.contains("(i32, i32) => i32"), "{msg}");
+            assert!(msg.contains("(number, number) => number"), "{msg}");
         }
         other => panic!("expected a signature error, got {:?}", other.err()),
     }
@@ -86,10 +86,10 @@ fn host_functions_receive_and_return_values() {
 #[test]
 fn compile_errors_are_rendered() {
     let mut vm = Vm::new();
-    match vm.load("bad.ts", "let x: i32 = 1.5;") {
+    match vm.load("bad.ts", "let x: number = \"a\";") {
         Err(Error::Compile { rendered, .. }) => {
             assert!(rendered.contains("error[TSL2001]"), "{rendered}");
-            assert!(rendered.contains("bad.ts:1:14"), "{rendered}");
+            assert!(rendered.contains("bad.ts:1:17"), "{rendered}");
         }
         other => panic!("expected a compile error, got {:?}", other.err()),
     }
@@ -118,7 +118,7 @@ fn deep_recursion_with_references_reports_range_error() {
     vm.load(
         "deep.ts",
         r#"
-export function down(s: string, n: i32): i32 {
+export function down(s: string, n: number): number {
   const a = s + "x";
   const b: string[] = [a, s];
   return down(b[1], n + 1);
@@ -152,10 +152,10 @@ fn garbage_is_collected_and_memory_stays_bounded() {
     vm.load(
         "churn.ts",
         r#"
-export function churn(n: i32): i32 {
+export function churn(n: number): number {
   let keep = "";
-  let total: i32 = 0;
-  for (let i: i32 = 0; i < n; i++) {
+  let total: number = 0;
+  for (let i: number = 0; i < n; i++) {
     const s = "value " + i + " " + i * 2;
     total += s.length;
     if (i % 10000 == 0) {
@@ -185,7 +185,7 @@ fn array_runtime_errors() {
         r#"
 export function popEmpty(): string { const e: string[] = []; return e.pop()!; }
 export function fractional(): number { const a = [1, 2]; return a[0.5]; }
-export function negative(i: i32): number { const a = [1, 2]; return a[i]; }
+export function negative(i: number): number { const a = [1, 2]; return a[i]; }
 "#,
     )
     .unwrap();
@@ -218,15 +218,18 @@ export function negative(i: i32): number { const a = [1, 2]; return a[i]; }
 #[test]
 fn jit_compiles_functions_and_matches_the_interpreter() {
     let src = r#"
-export function fib(n: i32): i32 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+export function fib(n: number): number { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
 export function hypot(x: number, y: number): number { return (x * x + y * y) ** 0.5; }
-export function label(n: i32): string { return "n=" + n; }
-export function div(a: i32, b: i32): i32 { return a / b; }
-export function apply(n: i32): i32 { const f = (x: i32): i32 => x + n; return f(1); }
-function safeDiv(a: i32, b: i32): i32 {
+export function label(n: number): string { return "n=" + n; }
+export function div(a: number, b: number): number {
+  if (b === 0) throw new RangeError("division by zero");
+  return a / b;
+}
+export function apply(n: number): number { const f = (x: number): number => x + n; return f(1); }
+function safeDiv(a: number, b: number): number {
   try { return div(a, b); } catch (e) { return -1; }
 }
-export function viaInterp(a: i32, b: i32): i32 { return safeDiv(a, b) * 10; }
+export function viaInterp(a: number, b: number): number { return safeDiv(a, b) * 10; }
 export function trace(): string {
   try { div(1, 0); } catch (e) { return e.stack; }
   return "";
@@ -288,10 +291,10 @@ export function trace(): string {
     assert_eq!(jit.2, "n=7");
     assert_eq!(jit.3, i32::MIN);
     assert_eq!(jit.5, 42);
-    assert_eq!(jit.6, (30, -10));
+    assert_eq!(jit.6, (35, -10));
     assert_eq!(
         jit.7,
-        "RangeError: integer division by zero\n    at div (jit.ts:5)\n    at trace (jit.ts:12)"
+        "RangeError: division by zero\n    at div (jit.ts:6)\n    at trace (jit.ts:15)"
     );
 }
 
@@ -299,16 +302,16 @@ export function trace(): string {
 #[test]
 fn lazy_jit_compiles_functions_on_first_call() {
     let src = r#"
-export function fib(n: i32): i32 { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
-export function twice(n: i32): i32 { return double(n); }
-function double(n: i32): i32 {
-  let r: i32 = 0;
-  for (let i: i32 = 0; i < 2; i++) r += n;
+export function fib(n: number): number { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+export function twice(n: number): number { return double(n); }
+function double(n: number): number {
+  let r: number = 0;
+  for (let i: number = 0; i < 2; i++) r += n;
   return r;
 }
-export function never(): i32 { return 0; }
-export function small(n: i32): i32 { return triple(n) + 1; }
-function triple(n: i32): i32 { return n * 3; }
+export function never(): number { return 0; }
+export function small(n: number): number { return triple(n) + 1; }
+function triple(n: number): number { return n * 3; }
 "#;
     // Without tiering: every function is compiled on its first call.
     let mut vm = Vm::with_config(ts_lite::VmConfig {
@@ -345,13 +348,13 @@ function triple(n: i32): i32 { return n * 3; }
 #[test]
 fn tiered_jit_interprets_until_functions_are_called_often() {
     let src = r#"
-export function add(a: i32, b: i32): i32 { return a + b + 1; }
-export function sum(n: i32): i32 {
-  let s: i32 = 0;
-  for (let i: i32 = 0; i < n; i++) s += i;
+export function add(a: number, b: number): number { return a + b + 1; }
+export function sum(n: number): number {
+  let s: number = 0;
+  for (let i: number = 0; i < n; i++) s += i;
   return s;
 }
-const once: i32 = add(1, 2);
+const once: number = add(1, 2);
 "#;
     let mut vm = Vm::with_config(ts_lite::VmConfig {
         jit_tier_calls: 3,
@@ -388,13 +391,13 @@ const once: i32 = add(1, 2);
 #[test]
 fn async_work_runs_when_microtasks_run() {
     let src = r#"
-let result: i32 = 0;
-async function work(n: i32): Promise<void> {
+let result: number = 0;
+async function work(n: number): Promise<void> {
   const v = await Promise.resolve(n);
   result = v * 2;
 }
-export function start(n: i32): void { work(n); }
-export function get(): i32 { return result; }
+export function start(n: number): void { work(n); }
+export function get(): number { return result; }
 "#;
     let mut vm = Vm::new();
     vm.load("async.ts", src).unwrap();
@@ -413,20 +416,20 @@ fn reexported_and_aliased_host_exports() {
     vm.add_source(
         "lib.ts",
         r#"
-function add(a: i32, b: i32): i32 { return a + b; }
+function add(a: number, b: number): number { return a + b; }
 export { add as sum };
-export function triple(x: i32): i32 { return x * 3; }
+export function triple(x: number): number { return x * 3; }
 "#,
     )
     .unwrap();
     vm.load(
         "main.ts",
         r#"
-function inc(x: i32): i32 { return x + 1; }
+function inc(x: number): number { return x + 1; }
 export { inc as bump };
 export { sum as total } from "./lib";
 export * from "./lib";
-export default function (x: i32): i32 { return x * 2; }
+export default function (x: number): number { return x * 2; }
 "#,
     )
     .unwrap();

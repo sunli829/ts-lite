@@ -55,15 +55,15 @@ const SRC: &str = r#"
 import { forEach, map, onEvent } from "host:iter";
 
 class Oops extends Error {
-  constructor(public code: i32) {
+  constructor(public code: number) {
     super("oops " + code);
   }
 }
 
-export function nested(): i32 {
-  let total: i32 = 0;
-  forEach([1, 2, 3], (x: i32): void => {
-    forEach([10, 20], (y: i32): void => {
+export function nested(): number {
+  let total: number = 0;
+  forEach([1, 2, 3], (x: number): void => {
+    forEach([10, 20], (y: number): void => {
       total += x * y;
     });
   });
@@ -77,7 +77,7 @@ export function shout(): string {
 
 export function failing(): string {
   try {
-    forEach([1, 2, 3], (x: i32): void => {
+    forEach([1, 2, 3], (x: number): void => {
       if (x == 2) {
         throw new Oops(x);
       }
@@ -89,13 +89,13 @@ export function failing(): string {
 }
 
 let seen = "";
-onEvent((name: string): i32 => {
+onEvent((name: string): number => {
   seen += name + ";";
   return name.length;
 });
-onEvent((name: string): i32 => {
+onEvent((name: string): number => {
   let s = "";
-  for (let i: i32 = 0; i < 50; i++) {
+  for (let i: number = 0; i < 50; i++) {
     s += name;
   }
   return s.length;

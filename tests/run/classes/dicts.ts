@@ -1,6 +1,6 @@
 // Dictionaries: `Record<string, T>` and index signatures.
 
-const counts: Record<string, i32> = {};
+const counts: Record<string, number> = {};
 const words = ["b", "a", "b", "c", "b", "a"];
 for (const w of words) {
   counts[w] = (counts[w] ?? 0) + 1;
@@ -33,14 +33,14 @@ const flags: Record<string, boolean> = { on: true, off: false };
 print("" + flags.on + " " + flags.off + " " + flags.other);
 
 // Many entries: growth, deletes and garbage.
-const big: Record<string, i32> = {};
-for (let i: i32 = 0; i < 1000; i++) {
+const big: Record<string, number> = {};
+for (let i: number = 0; i < 1000; i++) {
   big["k" + i] = i;
   if (i % 3 == 0) {
     delete big["k" + (i / 2)];
   }
 }
-let sum: i32 = 0;
+let sum: number = 0;
 for (const k of Object.keys(big)) {
   sum += big[k] ?? 0;
 }

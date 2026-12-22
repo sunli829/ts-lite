@@ -1,11 +1,10 @@
 caught boom (Error)
-RangeError: integer division by zero
 index: index 5 is out of range for an array of length 2
 from level1: deep
 TypeError: deep
-    at level3 (exceptions.ts:26)
-    at level2 (exceptions.ts:29)
-    at <module> (exceptions.ts:41)
+    at level3 (exceptions.ts:18)
+    at level2 (exceptions.ts:21)
+    at <module> (exceptions.ts:33)
 ok caught tftcf
 b0f0f1b2f2f3
 inner-finally outer-caught RangeError
@@ -14,4 +13,4 @@ catch without a binding
 from a closure
 second after first
 uncaught ValidationError: invalid final
-    at <module> (exceptions.ts:137)
+    at <module> (exceptions.ts:129)

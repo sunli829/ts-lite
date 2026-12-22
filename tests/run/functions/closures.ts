@@ -3,11 +3,11 @@ const add = (a: number, b: number): number => a + b;
 print("add " + add(2, 3));
 
 // Parameter and return types from context.
-const twice: (x: i32) => i32 = (x) => x * 2;
+const twice: (x: number) => number = (x) => x * 2;
 print("twice " + twice(21));
 
 // Mutable captured variables are shared through a box.
-function makeCounter(start: i32): () => i32 {
+function makeCounter(start: number): () => number {
   let n = start;
   return () => {
     n += 1;
@@ -111,7 +111,7 @@ class Button {
 const btn = new Button(() => "clicked");
 interface Handler {
   name: string;
-  run: (x: i32) => i32;
+  run: (x: number) => number;
 }
 const h: Handler = { name: "h", run: (x) => x + 1 };
 print(`${btn.onClick()} ${h.name} ${h.run(41)}`);
@@ -128,8 +128,8 @@ for (const g of getters) {
 print("per-iteration " + gs);
 
 // Many closures survive collections.
-const fns: (() => i32)[] = [];
-for (let i: i32 = 0; i < 500; i++) {
+const fns: (() => number)[] = [];
+for (let i: number = 0; i < 500; i++) {
   const v = i;
   fns.push(() => v * 2);
 }

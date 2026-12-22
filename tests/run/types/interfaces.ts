@@ -64,12 +64,12 @@ class Vec2 {
 }
 print("vec2 " + len2(new Vec2(3, 4)));
 
-type Pair = { first: string; second: i32 };
+type Pair = { first: string; second: number };
 const pairs: Pair[] = [
   { first: "a", second: 1 },
   { first: "b", second: 2 },
 ];
-let total: i32 = 0;
+let total: number = 0;
 for (const pr of pairs) {
   total += pr.second;
 }

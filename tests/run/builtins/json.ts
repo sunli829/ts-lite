@@ -8,7 +8,7 @@ class Address {
 class User {
   #secret = 1;
   tags: string[] = ["a", "b"];
-  constructor(public name: string, public age: i32, public active: boolean, public address: Address | null) {}
+  constructor(public name: string, public age: number, public active: boolean, public address: Address | null) {}
 }
 const u = new User("Ann \"A\"\n", 30, true, new Address("Paris", 75001));
 print(JSON.stringify(u));

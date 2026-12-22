@@ -100,57 +100,64 @@ impl TsValue for f64 {
     }
 }
 
+/// TypeScript `number`, rounded to `f32` when read.
 impl TsValue for f32 {
-    const PRIM: Option<u8> = Some(1);
-    const ELEM_SIZE: u8 = 4;
-
-    fn ts_type() -> Type {
-        Type::F32
-    }
-
-    fn to_raw(self, _: &mut Heap) -> Raw {
-        self.to_bits() as Raw
-    }
-
-    fn from_raw(raw: Raw) -> Self {
-        f32::from_bits(raw as u32)
-    }
-}
-
-impl TsValue for i32 {
-    const PRIM: Option<u8> = Some(2);
-    const ELEM_SIZE: u8 = 4;
-
-    fn ts_type() -> Type {
-        Type::I32
-    }
-
-    fn to_raw(self, _: &mut Heap) -> Raw {
-        self as u32 as Raw
-    }
-
-    fn from_raw(raw: Raw) -> Self {
-        raw as u32 as i32
-    }
-}
-
-impl TsValue for i64 {
-    const PRIM: Option<u8> = Some(3);
+    const PRIM: Option<u8> = Some(0);
     const ELEM_SIZE: u8 = 8;
 
     fn ts_type() -> Type {
-        Type::I64
+        Type::F64
     }
 
     fn to_raw(self, _: &mut Heap) -> Raw {
-        self as Raw
+        (self as f64).to_bits()
     }
 
     fn from_raw(raw: Raw) -> Self {
-        raw as i64
+        f64::from_bits(raw) as f32
     }
 }
 
+/// TypeScript `number`, converted at the boundary (`ToInt32`-style
+/// truncation and wrapping for integers).
+impl TsValue for i32 {
+    const PRIM: Option<u8> = Some(0);
+    const ELEM_SIZE: u8 = 8;
+
+    fn ts_type() -> Type {
+        Type::F64
+    }
+
+    fn to_raw(self, _: &mut Heap) -> Raw {
+        (self as f64).to_bits()
+    }
+
+    fn from_raw(raw: Raw) -> Self {
+        tsl_runtime::num::f64_to_i32(f64::from_bits(raw))
+    }
+}
+
+/// TypeScript `number`, converted at the boundary (`ToInt32`-style
+/// truncation and wrapping for integers).
+impl TsValue for i64 {
+    const PRIM: Option<u8> = Some(0);
+    const ELEM_SIZE: u8 = 8;
+
+    fn ts_type() -> Type {
+        Type::F64
+    }
+
+    fn to_raw(self, _: &mut Heap) -> Raw {
+        (self as f64).to_bits()
+    }
+
+    fn from_raw(raw: Raw) -> Self {
+        tsl_runtime::num::f64_to_i64(f64::from_bits(raw))
+    }
+}
+
+/// A byte: `u8` stays a compact byte type so that byte arrays (`Vec<u8>`,
+/// `&[u8]`) keep their layout; TypeScript code passes numbers to it.
 impl TsValue for u8 {
     const PRIM: Option<u8> = Some(4);
     const ELEM_SIZE: u8 = 1;

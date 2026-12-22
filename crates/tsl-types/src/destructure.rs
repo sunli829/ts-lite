@@ -428,7 +428,7 @@ impl Checker<'_> {
                                 ast::StmtKind::Let {
                                     kind: ast::LetKind::Let,
                                     name: ident(&i, span),
-                                    ty: Some(ast::TypeExpr::Named(ident("i32", span))),
+                                    ty: Some(ast::TypeExpr::Internal(Ty::I32.to_raw(), span)),
                                     init: Some(number(elems.len(), span)),
                                 },
                                 span,

@@ -1,7 +1,7 @@
 // Classes: fields, methods, constructors, inheritance, virtual dispatch,
 // super calls, static members, instanceof, access through objects.
 abstract class Shape {
-  static count: i32 = 0;
+  static count: number = 0;
   readonly name: string;
 
   constructor(name: string) {
@@ -58,15 +58,15 @@ print(`instanceof: ${shapes[1] instanceof Rect} ${shapes[1] instanceof Square} $
 
 // Field initializers, private members, counters, objects in fields.
 class Counter {
-  private n: i32 = 0;
-  step: i32;
+  private n: number = 0;
+  step: number;
   log: string[] = [];
 
-  constructor(step: i32) {
+  constructor(step: number) {
     this.step = step;
   }
 
-  tick(): i32 {
+  tick(): number {
     this.n += this.step;
     this.log.push("n=" + this.n);
     return this.n;
@@ -86,14 +86,14 @@ print(`counter ${c.tick()} log ${c.log.length}: ${c.log[0]} ${c.log[3]}`);
 
 // A linked list of objects survives collections.
 class Node {
-  constructor(public value: i32, public next: Node[]) {}
+  constructor(public value: number, public next: Node[]) {}
 }
 let head = new Node(0, []);
-for (let i: i32 = 1; i <= 1000; i++) {
+for (let i: number = 1; i <= 1000; i++) {
   head = new Node(i, [head]);
   const garbage = new Node(-1, []);
 }
-let sum: i64 = 0;
+let sum: number = 0;
 let cur = head;
 while (cur.next.length > 0) {
   sum += cur.value;
@@ -109,10 +109,10 @@ print(`identity ${a == b} ${a == new Circle(2)}`);
 // Mixed-size fields keep their values.
 class Mixed {
   flag = true;
-  byte: u8 = 200;
-  small: i32 = -7;
-  big: i64 = i64(1) << 40;
-  ratio: f32 = f32(0.5);
+  byte: number = 200;
+  small: number = -7;
+  big: number = 1 << 40;
+  ratio: number = 0.5;
   label = "mixed";
 }
 const m = new Mixed();

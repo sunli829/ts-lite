@@ -58,7 +58,7 @@ function createBodies(): Body[] {
   let px = 0.0;
   let py = 0.0;
   let pz = 0.0;
-  for (let i: i32 = 0; i < bodies.length; i++) {
+  for (let i: number = 0; i < bodies.length; i++) {
     const b = bodies[i];
     px += b.vx * b.mass;
     py += b.vy * b.mass;
@@ -71,10 +71,10 @@ function createBodies(): Body[] {
 }
 
 function advance(bodies: Body[], dt: number): void {
-  const n: i32 = bodies.length;
-  for (let i: i32 = 0; i < n; i++) {
+  const n: number = bodies.length;
+  for (let i: number = 0; i < n; i++) {
     const bi = bodies[i];
-    for (let j: i32 = i + 1; j < n; j++) {
+    for (let j: number = i + 1; j < n; j++) {
       const bj = bodies[j];
       const dx = bi.x - bj.x;
       const dy = bi.y - bj.y;
@@ -89,7 +89,7 @@ function advance(bodies: Body[], dt: number): void {
       bj.vz += dz * bi.mass * mag;
     }
   }
-  for (let i: i32 = 0; i < n; i++) {
+  for (let i: number = 0; i < n; i++) {
     const b = bodies[i];
     b.x += dt * b.vx;
     b.y += dt * b.vy;
@@ -99,11 +99,11 @@ function advance(bodies: Body[], dt: number): void {
 
 function energy(bodies: Body[]): number {
   let e = 0.0;
-  const n: i32 = bodies.length;
-  for (let i: i32 = 0; i < n; i++) {
+  const n: number = bodies.length;
+  for (let i: number = 0; i < n; i++) {
     const bi = bodies[i];
     e += 0.5 * bi.mass * (bi.vx * bi.vx + bi.vy * bi.vy + bi.vz * bi.vz);
-    for (let j: i32 = i + 1; j < n; j++) {
+    for (let j: number = i + 1; j < n; j++) {
       const bj = bodies[j];
       const dx = bi.x - bj.x;
       const dy = bi.y - bj.y;
@@ -116,7 +116,7 @@ function energy(bodies: Body[]): number {
 
 const bodies = createBodies();
 print(energy(bodies).toFixed(9));
-for (let i: i32 = 0; i < 1000000; i++) {
+for (let i: number = 0; i < 1000000; i++) {
   advance(bodies, 0.01);
 }
 print(energy(bodies).toFixed(9));

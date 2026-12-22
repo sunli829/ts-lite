@@ -57,9 +57,9 @@ function* pairs(xs: number[][]): Generator<number> {
     yield a * b + t;
   }
 }
-function* counter(): Generator<i32> {
-  let c: i32 = 0;
-  const bump = (): i32 => ++c;
+function* counter(): Generator<number> {
+  let c: number = 0;
+  const bump = (): number => ++c;
   yield bump();
   yield bump();
   yield c * 10;

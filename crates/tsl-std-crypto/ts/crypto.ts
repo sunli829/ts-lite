@@ -187,8 +187,8 @@ function toBytes(data: BinaryLike | KeyObject | null | undefined, encoding?: str
 interface ExtractedKey {
   bytes: u8[];
   format: string;
-  padding: i32;
-  saltLength: i32;
+  padding: number;
+  saltLength: number;
   dsaEncoding: string;
   oaepHash: string;
   oaepLabel: u8[];
@@ -197,8 +197,8 @@ interface ExtractedKey {
 function extractKeyInput(key: KeyInput): ExtractedKey {
   let bytes: u8[] = [];
   let format = "pem";
-  let padding: i32 = i32(0);
-  let saltLength: i32 = i32(-2);
+  let padding: number = 0;
+  let saltLength: number = -2;
   let dsaEncoding = "der";
   let oaepHash = "sha1";
   let oaepLabel: u8[] = [];
@@ -223,8 +223,8 @@ function extractKeyInput(key: KeyInput): ExtractedKey {
       bytes = Buffer.from(inner, "utf8")._raw();
     }
     if (key.format !== undefined) format = key.format;
-    if (key.padding !== undefined) padding = i32(Math.trunc(key.padding));
-    if (key.saltLength !== undefined) saltLength = i32(Math.trunc(key.saltLength));
+    if (key.padding !== undefined) padding = f64(Math.trunc(key.padding));
+    if (key.saltLength !== undefined) saltLength = f64(Math.trunc(key.saltLength));
     if (key.dsaEncoding !== undefined) dsaEncoding = key.dsaEncoding;
     if (key.oaepHash !== undefined) oaepHash = key.oaepHash;
     if (key.oaepLabel !== undefined) oaepLabel = toBytes(key.oaepLabel, "utf8");
@@ -488,7 +488,7 @@ export class Hash {
   _alg: string;
   _chunks: u8[];
   _finalized: boolean;
-  _outputLength: i32;
+  _outputLength: number;
 
   /**
    * Creates a new `Hash` instance for `algorithm`.
@@ -502,8 +502,8 @@ export class Hash {
     this._finalized = false;
     this._outputLength =
       options !== undefined && options.outputLength !== undefined
-        ? i32(Math.trunc(options.outputLength))
-        : i32(-1);
+        ? f64(Math.trunc(options.outputLength))
+        : -1;
   }
 
   /**
@@ -519,7 +519,7 @@ export class Hash {
       throw new Error("Digest already called");
     }
     const bs = toBytes(data, inputEncoding);
-    for (let i: i32 = 0; i < bs.length; i++) {
+    for (let i: number = 0; i < bs.length; i++) {
       this._chunks.push(bs[i]);
     }
     return this;
@@ -545,7 +545,7 @@ export class Hash {
     if (options === undefined || options.outputLength === undefined) {
       h._outputLength = this._outputLength;
     }
-    for (let i: i32 = 0; i < this._chunks.length; i++) {
+    for (let i: number = 0; i < this._chunks.length; i++) {
       h._chunks.push(this._chunks[i]);
     }
     return h;
@@ -621,7 +621,7 @@ export class Hmac {
       throw new Error("Digest already called");
     }
     const bs = toBytes(data, inputEncoding);
-    for (let i: i32 = 0; i < bs.length; i++) {
+    for (let i: number = 0; i < bs.length; i++) {
       this._chunks.push(bs[i]);
     }
     return this;
@@ -678,7 +678,7 @@ export class Cipheriv {
   _tag: Buffer | null;
   _finalized: boolean;
   _autoPadding: boolean;
-  _authTagLength: i32;
+  _authTagLength: number;
 
   /**
    * Creates a new `Cipheriv` instance.
@@ -704,8 +704,8 @@ export class Cipheriv {
     this._autoPadding = true;
     this._authTagLength =
       options !== undefined && options.authTagLength !== undefined
-        ? i32(Math.trunc(options.authTagLength))
-        : i32(0);
+        ? f64(Math.trunc(options.authTagLength))
+        : 0;
   }
 
   /**
@@ -742,7 +742,7 @@ export class Cipheriv {
    */
   setAAD(buffer: BinaryLike, _options?: SetAADOptions): Cipheriv {
     const bs = toBytes(buffer, "utf8");
-    for (let i: i32 = 0; i < bs.length; i++) {
+    for (let i: number = 0; i < bs.length; i++) {
       this._aad.push(bs[i]);
     }
     return this;
@@ -761,7 +761,7 @@ export class Cipheriv {
       throw new Error("Cipher already finalized");
     }
     const bs = toBytes(data, inputEncoding);
-    for (let i: i32 = 0; i < bs.length; i++) {
+    for (let i: number = 0; i < bs.length; i++) {
       this._buf.push(bs[i]);
     }
     return Buffer.alloc(0);
@@ -789,16 +789,16 @@ export class Cipheriv {
       this._autoPadding,
       this._authTagLength
     );
-    const tagLen = i32(f64(packed[0]));
+    const tagLen = f64((packed[0]));
     if (tagLen > 0) {
       const t: u8[] = [];
-      for (let i: i32 = 0; i < tagLen; i++) {
+      for (let i: number = 0; i < tagLen; i++) {
         t.push(packed[1 + i]);
       }
       this._tag = new Buffer(t);
     }
     const ct: u8[] = [];
-    for (let i: i32 = 1 + tagLen; i < packed.length; i++) {
+    for (let i: number = 1 + tagLen; i < packed.length; i++) {
       ct.push(packed[i]);
     }
     return new Buffer(ct);
@@ -893,7 +893,7 @@ export class Decipheriv {
    */
   setAAD(buffer: BinaryLike, _options?: SetAADOptions): Decipheriv {
     const bs = toBytes(buffer, "utf8");
-    for (let i: i32 = 0; i < bs.length; i++) {
+    for (let i: number = 0; i < bs.length; i++) {
       this._aad.push(bs[i]);
     }
     return this;
@@ -926,7 +926,7 @@ export class Decipheriv {
       throw new Error("Decipher already finalized");
     }
     const bs = toBytes(data, inputEncoding);
-    for (let i: i32 = 0; i < bs.length; i++) {
+    for (let i: number = 0; i < bs.length; i++) {
       this._buf.push(bs[i]);
     }
     return Buffer.alloc(0);
@@ -993,7 +993,7 @@ export class Sign {
    */
   update(data: BinaryLike, inputEncoding?: string): Sign {
     const bs = toBytes(data, inputEncoding);
-    for (let i: i32 = 0; i < bs.length; i++) {
+    for (let i: number = 0; i < bs.length; i++) {
       this._buf.push(bs[i]);
     }
     return this;
@@ -1057,7 +1057,7 @@ export class Verify {
    */
   update(data: BinaryLike, inputEncoding?: string): Verify {
     const bs = toBytes(data, inputEncoding);
-    for (let i: i32 = 0; i < bs.length; i++) {
+    for (let i: number = 0; i < bs.length; i++) {
       this._buf.push(bs[i]);
     }
     return this;
@@ -1091,7 +1091,7 @@ export class Verify {
  * Elliptic Curve Diffie-Hellman (ECDH) key exchange utility, created via {@link createECDH}.
  */
 export class ECDH {
-  _id: i32;
+  _id: number;
 
   /**
    * Initializes an ECDH context for the named elliptic curve.
@@ -1260,7 +1260,7 @@ export function createHmac(algorithm: string, key: BinaryLike | KeyObject): Hmac
  * @returns Raw digest `Buffer`.
  */
 export function hashBuffer(algorithm: string, data: BinaryLike): Buffer {
-  return new Buffer(_crypto.hash(algorithm, toBytes(data, "utf8"), i32(-1)));
+  return new Buffer(_crypto.hash(algorithm, toBytes(data, "utf8"), -1));
 }
 
 /**
@@ -1544,7 +1544,7 @@ export function publicEncrypt(key: KeyInput, buffer: BinaryLike): Buffer {
       k.bytes,
       k.format,
       toBytes(buffer, "utf8"),
-      i32(Math.trunc(pad)),
+      f64(Math.trunc(pad)),
       k.oaepHash,
       k.oaepLabel
     )
@@ -1578,7 +1578,7 @@ export function privateDecrypt(key: KeyInput, buffer: BinaryLike): Buffer {
       k.bytes,
       k.format,
       toBytes(buffer, "utf8"),
-      i32(Math.trunc(pad)),
+      f64(Math.trunc(pad)),
       k.oaepHash,
       k.oaepLabel
     )
@@ -1645,16 +1645,16 @@ export function diffieHellman(options: DiffieHellmanOptions): Buffer {
 
 function splitPackedKeyPair(packed: u8[]): { pubBytes: u8[]; privBytes: u8[] } {
   const pubLen =
-    i32(f64(packed[0])) |
-    (i32(f64(packed[1])) << 8) |
-    (i32(f64(packed[2])) << 16) |
-    (i32(f64(packed[3])) << 24);
+    f64((packed[0])) |
+    (f64((packed[1])) << 8) |
+    (f64((packed[2])) << 16) |
+    (f64((packed[3])) << 24);
   const pubBytes: u8[] = [];
-  for (let i: i32 = 0; i < pubLen; i++) {
+  for (let i: number = 0; i < pubLen; i++) {
     pubBytes.push(packed[4 + i]);
   }
   const privBytes: u8[] = [];
-  for (let i: i32 = 4 + pubLen; i < packed.length; i++) {
+  for (let i: number = 4 + pubLen; i < packed.length; i++) {
     privBytes.push(packed[i]);
   }
   return { pubBytes, privBytes };
@@ -1689,13 +1689,13 @@ function unpackKeyPairObjects(packed: u8[]): KeyPairResult {
  * ```
  */
 export function generateKeyPairSync(type: string, options?: KeyPairOptions): KeyPairResult {
-  let modLen: i32 = i32(2048);
+  let modLen: number = 2048;
   let curve = "";
   let pubType = "spki";
   let privType = "pkcs8";
 
   if (options !== undefined) {
-    if (options.modulusLength !== undefined) modLen = i32(Math.trunc(options.modulusLength));
+    if (options.modulusLength !== undefined) modLen = f64(Math.trunc(options.modulusLength));
     if (options.namedCurve !== undefined) curve = options.namedCurve;
     if (options.publicKeyEncoding !== undefined) {
       const pubEnc = options.publicKeyEncoding;
@@ -1780,13 +1780,13 @@ export async function generateKeyPair(
   type: string,
   options?: KeyPairOptions
 ): Promise<KeyPairResult> {
-  let modLen: i32 = i32(2048);
+  let modLen: number = 2048;
   let curve = "";
   let pubType = "spki";
   let privType = "pkcs8";
 
   if (options !== undefined) {
-    if (options.modulusLength !== undefined) modLen = i32(Math.trunc(options.modulusLength));
+    if (options.modulusLength !== undefined) modLen = f64(Math.trunc(options.modulusLength));
     if (options.namedCurve !== undefined) curve = options.namedCurve;
     if (options.publicKeyEncoding !== undefined) {
       const pubEnc = options.publicKeyEncoding;
@@ -1868,7 +1868,7 @@ export async function generateKey(type: string, options: GenerateKeyOptions): Pr
  * ```
  */
 export function randomBytes(size: number): Buffer {
-  return new Buffer(_crypto.randomBytes(i32(Math.trunc(size))));
+  return new Buffer(_crypto.randomBytes(f64(Math.trunc(size))));
 }
 
 /**
@@ -1890,9 +1890,9 @@ export function randomBytes(size: number): Buffer {
 export function randomFillSync(buffer: Buffer, offset?: number, size?: number): Buffer {
   const off = offset !== undefined ? Math.trunc(offset) : 0;
   const len = size !== undefined ? Math.trunc(size) : buffer.length - off;
-  const rnd = _crypto.randomBytes(i32(len));
-  for (let i: i32 = 0; i < rnd.length && off + f64(i) < buffer.length; i++) {
-    buffer[i32(off) + i] = f64(rnd[i]);
+  const rnd = _crypto.randomBytes(f64(len));
+  for (let i: number = 0; i < rnd.length && off + f64(i) < buffer.length; i++) {
+    buffer[f64(off) + i] = f64(rnd[i]);
   }
   return buffer;
 }
@@ -1999,8 +1999,8 @@ export function pbkdf2Sync(
     _crypto.pbkdf2Sync(
       toBytes(password, "utf8"),
       toBytes(salt, "utf8"),
-      i32(Math.trunc(iterations)),
-      i32(Math.trunc(keylen)),
+      f64(Math.trunc(iterations)),
+      f64(Math.trunc(keylen)),
       digest
     )
   );
@@ -2035,8 +2035,8 @@ export async function pbkdf2(
   const out = await _crypto.pbkdf2Async(
     toBytes(password, "utf8"),
     toBytes(salt, "utf8"),
-    i32(Math.trunc(iterations)),
-    i32(Math.trunc(keylen)),
+    f64(Math.trunc(iterations)),
+    f64(Math.trunc(keylen)),
     digest
   );
   return new Buffer(out);
@@ -2079,7 +2079,7 @@ export function hkdfSync(
       toBytes(ikm, "utf8"),
       toBytes(salt, "utf8"),
       toBytes(info, "utf8"),
-      i32(Math.trunc(keylen))
+      f64(Math.trunc(keylen))
     )
   );
 }
@@ -2114,23 +2114,23 @@ export async function hkdf(
     toBytes(ikm, "utf8"),
     toBytes(salt, "utf8"),
     toBytes(info, "utf8"),
-    i32(Math.trunc(keylen))
+    f64(Math.trunc(keylen))
   );
   return new Buffer(out);
 }
 
-function resolveScrypt(options?: ScryptOptions): { n: number; r: i32; p: i32; maxmem: number } {
+function resolveScrypt(options?: ScryptOptions): { n: number; r: number; p: number; maxmem: number } {
   let n = 16384;
-  let r: i32 = i32(8);
-  let p: i32 = i32(1);
+  let r: number = 8;
+  let p: number = 1;
   let maxmem = 32 * 1024 * 1024;
   if (options !== undefined) {
     if (options.N !== undefined) n = options.N;
     if (options.cost !== undefined) n = options.cost;
-    if (options.r !== undefined) r = i32(Math.trunc(options.r));
-    if (options.blockSize !== undefined) r = i32(Math.trunc(options.blockSize));
-    if (options.p !== undefined) p = i32(Math.trunc(options.p));
-    if (options.parallelization !== undefined) p = i32(Math.trunc(options.parallelization));
+    if (options.r !== undefined) r = f64(Math.trunc(options.r));
+    if (options.blockSize !== undefined) r = f64(Math.trunc(options.blockSize));
+    if (options.p !== undefined) p = f64(Math.trunc(options.p));
+    if (options.parallelization !== undefined) p = f64(Math.trunc(options.parallelization));
     if (options.maxmem !== undefined) maxmem = options.maxmem;
   }
   return { n, r, p, maxmem };
@@ -2169,7 +2169,7 @@ export function scryptSync(
     _crypto.scryptSync(
       toBytes(password, "utf8"),
       toBytes(salt, "utf8"),
-      i32(Math.trunc(keylen)),
+      f64(Math.trunc(keylen)),
       opts.n,
       opts.r,
       opts.p,
@@ -2211,7 +2211,7 @@ export async function scrypt(
   const out = await _crypto.scryptAsync(
     toBytes(password, "utf8"),
     toBytes(salt, "utf8"),
-    i32(Math.trunc(keylen)),
+    f64(Math.trunc(keylen)),
     opts.n,
     opts.r,
     opts.p,

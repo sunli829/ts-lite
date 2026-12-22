@@ -9,16 +9,16 @@ import { URL } from "url";
 
 interface Item {
   name: string;
-  count: i32;
+  count: number;
 }
 
 class Boxed<T> {
   constructor(public value: T) {}
 }
 
-let asyncSum: i32 = 0;
+let asyncSum: number = 0;
 
-async function computeAsync(n: i32): Promise<i32> {
+async function computeAsync(n: number): Promise<number> {
   return n * 3 + 1;
 }
 
@@ -31,9 +31,9 @@ export function processItems(json: string, prefix: string): string[] {
   const items = JSON.parse<Item[]>(json);
   const out: string[] = [];
   const re = /^([a-z]+)-(\d+)$/;
-  for (let i: i32 = 0; i < items.length; i++) {
+  for (let i: number = 0; i < items.length; i++) {
     const it = items[i];
-    const b = new Boxed<i32>(it.count * 2);
+    const b = new Boxed<number>(it.count * 2);
     const m = re.exec(it.name);
     const tag = m !== null ? `${m[1]}#${m[2]}` : it.name;
     out.push(`${prefix}:${tag}=${b.value}`);
@@ -47,15 +47,15 @@ export function urlAndBuffer(raw: string): string {
   return `${u.hostname}|${hex}`;
 }
 
-export function getAsyncSum(): i32 {
+export function getAsyncSum(): number {
   return asyncSum;
 }
 
-export function maybeDouble(x: OptionOrNull): i32 | null {
+export function maybeDouble(x: OptionOrNull): number | null {
   if (x === null) return null;
   return x * 2;
 }
-type OptionOrNull = i32 | null;
+type OptionOrNull = number | null;
 "#;
 
 #[test]
@@ -143,7 +143,7 @@ fn invalid_or_mismatched_tslc_binaries_are_rejected() {
 
     let mut compiler = Vm::new();
     let compiled = compiler
-        .compile("tiny.ts", "export function f(): i32 { return 7; }")
+        .compile("tiny.ts", "export function f(): number { return 7; }")
         .unwrap();
     let mut bytes = compiled.to_bytes().unwrap();
 

@@ -40,12 +40,12 @@ function num(v: unknown): number {
 }
 export function transform(p: Record<string, unknown>): Record<string, unknown> {
   const inner = p["nested"];
-  const score: i32 = i32(num(getField(inner, "score"))) + 5;
+  const score: number = (num(getField(inner, "score"))) + 5;
   const nested: Record<string, unknown> = {
     tagName: str(getField(inner, "tagName")) + "_ok",
     score,
   };
-  const nums: i32[] = [10, 20, 30];
+  const nums: number[] = [10, 20, 30];
   return {
     xPos: num(p["xPos"]) * 2.0,
     label_text: str(p["label_text"]) + "!",
@@ -94,7 +94,7 @@ export function transform(p: Record<string, unknown>): Record<string, unknown> {
 
 #[test]
 fn exec_mode_controls_jit_and_errors_without_mir() {
-    let src = "export function sum(n: i32): i32 { let s: i32 = 0; for (let i: i32 = 0; i < n; i++) s += i; return s; }";
+    let src = "export function sum(n: number): number { let s: number = 0; for (let i: number = 0; i < n; i++) s += i; return s; }";
 
     // Interpreter mode compiles zero native functions.
     let mut interp_vm = Vm::with_config(VmConfig {
@@ -131,9 +131,9 @@ fn exec_mode_controls_jit_and_errors_without_mir() {
 #[test]
 fn send_vm_and_shared_compiled_module_across_threads() {
     let src = r#"
-export function compute(x: i32): i32 {
-  let acc: i32 = 0;
-  for (let i: i32 = 0; i < x; i++) {
+export function compute(x: number): number {
+  let acc: number = 0;
+  for (let i: number = 0; i < x; i++) {
     acc += hostAdd(i, 1);
   }
   return acc;
@@ -185,8 +185,8 @@ export function compute(x: i32): i32 {
 #[test]
 fn bindgen_generates_typed_rust_wrapper() {
     let src = r#"
-export function addNums(a: i32, b: i32): i32 { return a + b; }
-export function greetUser(name: string, items: i32[]): string { return name + ":" + items.length; }
+export function addNums(a: number, b: number): number { return a + b; }
+export function greetUser(name: string, items: number[]): string { return name + ":" + items.length; }
 export function maybeTag(ok: boolean): string | null { return ok ? "yes" : null; }
 export function noop(): void {}
 "#;
@@ -194,10 +194,10 @@ export function noop(): void {}
     let compiled = vm.compile("calc.ts", src).unwrap();
     let rs = generate_rust_bindings("CalcModule", &compiled);
     assert!(rs.contains("pub struct CalcModule"));
-    assert!(rs.contains("add_nums: ts_lite::TypedFunc<(i32, i32), i32>"));
-    assert!(rs.contains("greet_user: ts_lite::TypedFunc<(String, Vec<i32>), String>"));
+    assert!(rs.contains("add_nums: ts_lite::TypedFunc<(f64, f64), f64>"));
+    assert!(rs.contains("greet_user: ts_lite::TypedFunc<(String, Vec<f64>), String>"));
     assert!(rs.contains("maybe_tag: ts_lite::TypedFunc<(bool,), Option<String>>"));
     assert!(rs.contains("noop: ts_lite::TypedFunc<(), ()>"));
     assert!(rs.contains("pub fn bind(vm: &ts_lite::Vm) -> ts_lite::Result<Self>"));
-    assert!(rs.contains("pub fn add_nums(&self, vm: &mut ts_lite::Vm, arg0: i32, arg1: i32) -> ts_lite::Result<i32>"));
+    assert!(rs.contains("pub fn add_nums(&self, vm: &mut ts_lite::Vm, arg0: f64, arg1: f64) -> ts_lite::Result<f64>"));
 }

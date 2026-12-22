@@ -4,7 +4,7 @@ error[TSL2001]: a value of type `number` cannot be destructured as an array
 1 | const [a, b] = 5;
   |       ^^^^^^
 
-error[TSL2001]: a value of type `i32` cannot be spread into an array
+error[TSL2001]: a value of type `number` cannot be spread into an array
  --> destructuring.ts:5:14
   |
 5 | const arr = [...n];

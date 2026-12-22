@@ -105,13 +105,13 @@ declare module "host:text" {
   /**
    * Number of bytes of `s`.
    */
-  export function byteLen(s: string): i32;
+  export function byteLen(s: string): number;
   /**
    * Repeats `s` `count` times.
    *
    * Fails for a negative count.
    */
-  export function repeatText(s: string, count: i32): string;
+  export function repeatText(s: string, count: number): string;
   export function join(words: string[], sep: string): string;
   export function firstOrNull(xs: number[]): number | null;
   export function prefix(s: string): string;
@@ -140,7 +140,7 @@ fn declarations_round_trip_through_the_checker() {
     let ok = check(
         &mut sources,
         r#"import { byteLen, join, firstOrNull } from "host:text";
-const n: i32 = byteLen("abc") + join(["a"], ",").length;
+const n: number = byteLen("abc") + join(["a"], ",").length;
 const f: number | null = firstOrNull([1.5]);"#,
     );
     assert_eq!(ok, "");
@@ -259,9 +259,9 @@ export function run(): string {
 mod pixels {
     /// Brightens every pixel by `by`, in place.
     #[ts_fn]
-    pub fn brighten(pixels: &mut [u8], by: i32) {
+    pub fn brighten(pixels: &mut [f64], by: f64) {
         for p in pixels.iter_mut() {
-            *p = (*p as i32 + by).clamp(0, 255) as u8;
+            *p = (*p + by).clamp(0.0, 255.0);
         }
     }
 
@@ -285,7 +285,7 @@ fn array_arguments_are_borrowed() {
     let src = r#"
 import { brighten, mean, countTrue } from "host:pixels";
 export function run(): string {
-  const px: u8[] = [u8(10), u8(250), u8(0)];
+  const px: number[] = [10, 250, 0];
   brighten(px, 10);
   const empty: number[] = [];
   return px[0] + "," + px[1] + "," + px[2] + " " + mean([1, 2, 6]) + " " + mean(empty) +

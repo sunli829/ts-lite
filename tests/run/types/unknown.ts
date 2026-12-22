@@ -5,7 +5,7 @@ import { getField, lengthOf, fieldNames, hasField, callMethod1, call1, deepEqual
 class Point {
   constructor(
     public x: number,
-    public y: i32,
+    public y: number,
     public label: string,
   ) {}
 }
@@ -13,7 +13,7 @@ class Point {
 class Point3 extends Point {
   constructor(
     x: number,
-    y: i32,
+    y: number,
     public z: boolean,
   ) {
     super(x, y, "p3");
@@ -48,7 +48,7 @@ function describe(v: unknown): string {
   return "other " + typeof v;
 }
 
-const values: unknown[] = [1.5, i32(7), "abc", true, null, undefined, new Point(1, 2, "a"), new Point3(1, 2, true), [1, 2], (x: number): number => x];
+const values: unknown[] = [1.5, 7, "abc", true, null, undefined, new Point(1, 2, "a"), new Point3(1, 2, true), [1, 2], (x: number): number => x];
 for (const v of values) {
   print(describe(v));
 }
@@ -65,8 +65,8 @@ print(fieldNames(p).join(",") + " " + hasField(p, "z") + " " + hasField(p, "w"))
 const arr: unknown = [1, 2, 3];
 print("" + lengthOf(arr) + " " + getField(arr, 1) + " " + lengthOf("hello"));
 class Counter {
-  count: i32 = 0;
-  add(by: i32): i32 {
+  count: number = 0;
+  add(by: number): number {
     this.count += by;
     return this.count;
   }

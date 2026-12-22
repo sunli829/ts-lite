@@ -1,8 +1,8 @@
 // Default parameter values, rest parameters and spread arguments.
 
-function greet(name: string, greeting: string = "hello", times: i32 = 1): string {
+function greet(name: string, greeting: string = "hello", times: number = 1): string {
   let s = "";
-  for (let i: i32 = 0; i < times; i++) {
+  for (let i: number = 0; i < times; i++) {
     s += greeting + " " + name + ";";
   }
   return s;
@@ -18,24 +18,24 @@ function area(w: number, h = w, scale = 1): number {
 print("" + area(3) + " " + area(3, 4) + " " + area(3, 4, 2));
 
 // Optional and default parameters mixed.
-function label(x: i32, unit?: string, sep: string = ":"): string {
+function label(x: number, unit?: string, sep: string = ":"): string {
   return "" + x + sep + (unit ?? "none");
 }
 print(label(1) + " " + label(2, "kg") + " " + label(3, "m", "="));
 
 // Rest parameters.
-function sum(...xs: i32[]): i32 {
-  let t: i32 = 0;
+function sum(...xs: number[]): number {
+  let t: number = 0;
   for (const x of xs) {
     t += x;
   }
   return t;
 }
-const nums: i32[] = [4, 5, 6];
+const nums: number[] = [4, 5, 6];
 print("" + sum() + " " + sum(1) + " " + sum(1, 2, 3) + " " + sum(...nums));
 function joinWith(sep: string, ...parts: string[]): string {
   let s = "";
-  for (let i: i32 = 0; i < parts.length; i++) {
+  for (let i: number = 0; i < parts.length; i++) {
     if (i > 0) {
       s += sep;
     }
@@ -47,27 +47,27 @@ print(joinWith("-", "a", "b", "c") + " " + joinWith("+"));
 function firstOr<T>(fallback: T, ...items: T[]): T {
   return items.length > 0 ? items[0] : fallback;
 }
-print(firstOr("z") + " " + firstOr("z", "y") + " " + firstOr(i32(0), ...nums));
+print(firstOr("z") + " " + firstOr("z", "y") + " " + firstOr(0, ...nums));
 
 // Methods, constructors, overrides, super, static.
 class Counter {
-  count: i32;
-  constructor(start: i32 = 10, public step: i32 = 1) {
+  count: number;
+  constructor(start: number = 10, public step: number = 1) {
     this.count = start;
   }
-  add(n: i32 = this.step): i32 {
+  add(n: number = this.step): number {
     this.count += n;
     return this.count;
   }
-  static make(start: i32 = 100): Counter {
+  static make(start: number = 100): Counter {
     return new Counter(start);
   }
 }
 class Doubler extends Counter {
-  add(n: i32 = 2): i32 {
+  add(n: number = 2): number {
     return super.add(n * 2);
   }
-  addTwice(): i32 {
+  addTwice(): number {
     super.add();
     return super.add();
   }
@@ -81,7 +81,7 @@ for (const k of cs) {
 print("" + new Doubler(0).addTwice() + " " + Counter.make().count + " " + Counter.make(7).count);
 
 // `this` parameters are type annotations only.
-function plain(this: void, x: i32): i32 {
+function plain(this: void, x: number): number {
   return x + 1;
 }
 print("" + plain(1));

@@ -45,9 +45,9 @@ import {
 import { Greeter, brightenCopy, asyncFail, vmArgs, bumpCounter } from "ext:example";
 
 export function run(): string {
-  const px: u8[] = [u8(1), u8(250)];
+  const px: number[] = [1, 250];
   brighten(px, 10);
-  const px2 = brightenCopy([u8(2), u8(252)], 5);
+  const px2 = brightenCopy([2, 252], 5);
   let err = "";
   try {
     safeDiv(1, 0);
@@ -65,7 +65,7 @@ export function run(): string {
   return shout("hi") + " " + mean([1, 2, 6]) + " " + px[0] + "," + px[1] + " " +
     px2[0] + "," + px2[1] + " " +
     safeDiv(7, 2) + " " + err + " " + (n ?? -1) + " " + (none ?? -1) + " " +
-    sumBy([1, 2, 3], (x: i32): i32 => x * x) + " " +
+    sumBy([1, 2, 3], (x: number): number => x * x) + " " +
     g.greet("world") + " " + args.join("/") + " " + c1 + "," + c2;
 }
 
@@ -85,7 +85,7 @@ export function testHostClass(): string {
   a.merge(b);
   const doubled = doubleAccumulator(a);
   // Allocate temporary host objects so gc_stress finalizes them via `drop_host_box`.
-  for (let i: i32 = 0; i < 20; i++) {
+  for (let i: number = 0; i < 20; i++) {
     const tmp = new Accumulator(i);
     tmp.add(1);
   }
@@ -112,14 +112,14 @@ export function asyncResult(): string { return asyncOut; }
 
 export function callbackThrows(): string {
   try {
-    sumBy([1], (x: i32): i32 => { throw new TypeError("bad " + x); });
+    sumBy([1], (x: number): number => { throw new TypeError("bad " + x); });
     return "no error";
   } catch (e) {
     return e.name + ": " + e.message;
   }
 }
 
-export function panics(): i32 { return boom(); }
+export function panics(): number { return boom(); }
 "#;
 
 fn run_extension_suite(register: impl Fn(&mut Vm) -> ts_lite::Result<String>) {
@@ -190,18 +190,18 @@ fn native_modules_have_declarations() {
         "{dts}"
     );
     assert!(
-        dts.contains("export function sumBy(xs: i32[], f: (a0: i32) => i32): i32;"),
+        dts.contains("export function sumBy(xs: number[], f: (a0: number) => number): number;"),
         "{dts}"
     );
     assert!(
-        dts.contains("export function asyncShout(s: string, delayMs: i32): Promise<string>;"),
+        dts.contains("export function asyncShout(s: string, delayMs: number): Promise<string>;"),
         "{dts}"
     );
     assert!(dts.contains("export class Accumulator {"), "{dts}");
-    assert!(dts.contains("constructor(initial: i32);"), "{dts}");
-    assert!(dts.contains("merge(other: Accumulator): i32;"), "{dts}");
+    assert!(dts.contains("constructor(initial: number);"), "{dts}");
+    assert!(dts.contains("merge(other: Accumulator): number;"), "{dts}");
     assert!(
-        dts.contains("export function doubleAccumulator(acc: Accumulator): i32;"),
+        dts.contains("export function doubleAccumulator(acc: Accumulator): number;"),
         "{dts}"
     );
 }

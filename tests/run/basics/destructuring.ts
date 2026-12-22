@@ -61,8 +61,8 @@ try {
 }
 
 // Spread.
-const left: i32[] = [1, 2];
-const right: i32[] = [5];
+const left: number[] = [1, 2];
+const right: number[] = [5];
 const all = [0, ...left, 3, ...right];
 print("" + all.length + " " + all[1] + all[3] + all[4]);
 const moved: Point = { ...pt, x: 9 };

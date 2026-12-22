@@ -333,9 +333,9 @@ export class FileHandle {
     const len =
       length !== undefined ? Math.trunc(length) : Math.max(0, buffer.length - off);
     const pos = position !== undefined && position !== null ? position : -1;
-    const data = await _fs.readAsync(i32(Math.trunc(this.fd)), i32(len), pos);
-    for (let i: i32 = 0; i < data.length && off + f64(i) < buffer.length; i++) {
-      buffer[i32(off) + i] = f64(data[i]);
+    const data = await _fs.readAsync(f64(Math.trunc(this.fd)), f64(len), pos);
+    for (let i: number = 0; i < data.length && off + f64(i) < buffer.length; i++) {
+      buffer[f64(off) + i] = f64(data[i]);
     }
     return { bytesRead: f64(data.length), buffer };
   }
@@ -375,7 +375,7 @@ export class FileHandle {
     if (typeof data === "string") {
       const buf = Buffer.from(data, "utf8");
       const pos = offset !== undefined ? offset : -1;
-      const n = await _fs.writeAsync(i32(Math.trunc(this.fd)), buf._raw(), pos);
+      const n = await _fs.writeAsync(f64(Math.trunc(this.fd)), buf._raw(), pos);
       return { bytesWritten: f64(n), buffer: buf };
     }
     const off = offset !== undefined ? Math.trunc(offset) : 0;
@@ -383,7 +383,7 @@ export class FileHandle {
       length !== undefined ? Math.trunc(length) : Math.max(0, data.length - off);
     const pos = position !== undefined && position !== null ? position : -1;
     const slice = data.subarray(off, off + len);
-    const n = await _fs.writeAsync(i32(Math.trunc(this.fd)), slice._raw(), pos);
+    const n = await _fs.writeAsync(f64(Math.trunc(this.fd)), slice._raw(), pos);
     return { bytesWritten: f64(n), buffer: data };
   }
 
@@ -393,7 +393,7 @@ export class FileHandle {
    * @returns A promise resolving to a {@link Stats} instance.
    */
   async stat(): Promise<Stats> {
-    return new Stats(await _fs.fstatAsync(i32(Math.trunc(this.fd))));
+    return new Stats(await _fs.fstatAsync(f64(Math.trunc(this.fd))));
   }
 
   /**
@@ -430,7 +430,7 @@ export class FileHandle {
   async close(): Promise<void> {
     if (this._closed) return;
     this._closed = true;
-    await _fs.closeAsync(i32(Math.trunc(this.fd)));
+    await _fs.closeAsync(f64(Math.trunc(this.fd)));
   }
 }
 
@@ -442,7 +442,7 @@ export class FileHandle {
  * release OS watcher resources.
  */
 export class FSWatcher extends EventEmitter {
-  _id: i32;
+  _id: number;
   _closed: boolean = false;
 
   /**
@@ -479,7 +479,7 @@ export class FSWatcher extends EventEmitter {
     if (this._closed) return;
     this._closed = true;
     const id = this._id;
-    this._id = i32(-1);
+    this._id = -1;
     if (id > 0) {
       _fs.watchClose(id);
     }
@@ -499,8 +499,8 @@ export class ReadStream extends Readable {
   path: string;
   /** Total number of bytes read so far. */
   bytesRead: number = 0;
-  _fd: i32 = i32(-1);
-  _chunkSize: i32;
+  _fd: number = -1;
+  _chunkSize: number;
   _pos: number;
   _end: number;
   _started: boolean = false;
@@ -514,7 +514,7 @@ export class ReadStream extends Readable {
   constructor(path: string, options?: ReadStreamOptions) {
     super();
     this.path = path;
-    this._chunkSize = i32(
+    this._chunkSize = f64(
       options !== undefined && options.highWaterMark !== undefined
         ? Math.trunc(options.highWaterMark)
         : 65536
@@ -541,14 +541,14 @@ export class ReadStream extends Readable {
           if (rem <= 0) break;
           if (rem < toRead) toRead = rem;
         }
-        const chunk = await _fs.readAsync(this._fd, i32(Math.trunc(toRead)), this._pos);
+        const chunk = await _fs.readAsync(this._fd, f64(Math.trunc(toRead)), this._pos);
         if (chunk.length === 0) break;
         this._pos += f64(chunk.length);
         this.bytesRead += f64(chunk.length);
         this.push(new Buffer(chunk));
       }
       const fd = this._fd;
-      this._fd = i32(-1);
+      this._fd = -1;
       if (fd >= 0) {
         await _fs.closeAsync(fd);
       }
@@ -557,7 +557,7 @@ export class ReadStream extends Readable {
     } catch (e) {
       if (this._fd >= 0) {
         const fd = this._fd;
-        this._fd = i32(-1);
+        this._fd = -1;
         try {
           await _fs.closeAsync(fd);
         } catch (_e2) {}
@@ -578,7 +578,7 @@ export class WriteStream extends Writable {
   path: string;
   /** Total number of bytes written so far. */
   bytesWritten: number = 0;
-  _fd: i32;
+  _fd: number;
   _closed: boolean = false;
 
   /**
@@ -604,7 +604,7 @@ export class WriteStream extends Writable {
         : Buffer.from(String(chunk), encoding !== "" ? encoding : "utf8")._raw();
     _fs
       .writeAsync(this._fd, bytes, -1)
-      .then((n: i32) => {
+      .then((n: number) => {
         this.bytesWritten += f64(n);
         callback(null);
       })
@@ -620,7 +620,7 @@ export class WriteStream extends Writable {
     }
     this._closed = true;
     const fd = this._fd;
-    this._fd = i32(-1);
+    this._fd = -1;
     _fs
       .closeAsync(fd)
       .then(() => {
@@ -1022,7 +1022,7 @@ export function mkdtempSync(prefix: string): string {
  * ```
  */
 export function accessSync(path: string, mode?: number): void {
-  _fs.accessSync(path, i32(mode !== undefined ? Math.trunc(mode) : 0));
+  _fs.accessSync(path, f64(mode !== undefined ? Math.trunc(mode) : 0));
 }
 
 /**
@@ -1097,7 +1097,7 @@ export function linkSync(existingPath: string, newPath: string): void {
  * ```
  */
 export function chmodSync(path: string, mode: number): void {
-  _fs.chmodSync(path, i32(Math.trunc(mode)));
+  _fs.chmodSync(path, f64(Math.trunc(mode)));
 }
 
 /**
@@ -1162,9 +1162,9 @@ export function readSync(
   const len =
     length !== undefined ? Math.trunc(length) : Math.max(0, buffer.length - off);
   const pos = position !== undefined && position !== null ? position : -1;
-  const data = _fs.readSync(i32(Math.trunc(fd)), i32(len), pos);
-  for (let i: i32 = 0; i < data.length && off + f64(i) < buffer.length; i++) {
-    buffer[i32(off) + i] = f64(data[i]);
+  const data = _fs.readSync(f64(Math.trunc(fd)), f64(len), pos);
+  for (let i: number = 0; i < data.length && off + f64(i) < buffer.length; i++) {
+    buffer[f64(off) + i] = f64(data[i]);
   }
   return f64(data.length);
 }
@@ -1189,14 +1189,14 @@ export function writeSync(
   if (typeof data === "string") {
     const pos = offset !== undefined ? offset : -1;
     const bytes = Buffer.from(data, "utf8")._raw();
-    return f64(_fs.writeSync(i32(Math.trunc(fd)), bytes, pos));
+    return f64(_fs.writeSync(f64(Math.trunc(fd)), bytes, pos));
   }
   const off = offset !== undefined ? Math.trunc(offset) : 0;
   const len =
     length !== undefined ? Math.trunc(length) : Math.max(0, data.length - off);
   const pos = position !== undefined && position !== null ? position : -1;
   const slice = data.subarray(off, off + len)._raw();
-  return f64(_fs.writeSync(i32(Math.trunc(fd)), slice, pos));
+  return f64(_fs.writeSync(f64(Math.trunc(fd)), slice, pos));
 }
 
 /**
@@ -1206,7 +1206,7 @@ export function writeSync(
  * @returns A {@link Stats} object.
  */
 export function fstatSync(fd: number): Stats {
-  return new Stats(_fs.fstatSync(i32(Math.trunc(fd))));
+  return new Stats(_fs.fstatSync(f64(Math.trunc(fd))));
 }
 
 /**
@@ -1215,7 +1215,7 @@ export function fstatSync(fd: number): Stats {
  * @param fd - Numeric file descriptor to close.
  */
 export function closeSync(fd: number): void {
-  _fs.closeSync(i32(Math.trunc(fd)));
+  _fs.closeSync(f64(Math.trunc(fd)));
 }
 
 /**
@@ -1424,7 +1424,7 @@ export async function _mkdtempAsync(prefix: string): Promise<string> {
 
 /** @internal Backing async helper for {@link FsPromises.access}. */
 export async function _accessAsync(path: string, mode?: number): Promise<void> {
-  await _fs.accessAsync(path, i32(mode !== undefined ? Math.trunc(mode) : 0));
+  await _fs.accessAsync(path, f64(mode !== undefined ? Math.trunc(mode) : 0));
 }
 
 /** @internal Backing async helper for {@link FsPromises.truncate}. */
@@ -1449,7 +1449,7 @@ export async function _linkAsync(existingPath: string, newPath: string): Promise
 
 /** @internal Backing async helper for {@link FsPromises.chmod}. */
 export async function _chmodAsync(path: string, mode: number): Promise<void> {
-  await _fs.chmodAsync(path, i32(Math.trunc(mode)));
+  await _fs.chmodAsync(path, f64(Math.trunc(mode)));
 }
 
 /** @internal Backing async helper for {@link FsPromises.utimes}. */

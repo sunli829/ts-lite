@@ -1,7 +1,7 @@
 function id<T>(x: T): T {
   return x;
 }
-id<i32, i32>(1);
+id<number, number>(1);
 function needs<T extends string>(x: T): T {
   return x;
 }

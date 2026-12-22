@@ -55,7 +55,7 @@ d = "down";
 print(d + " " + flag);
 
 // Tuples.
-function divmod(a: i32, b: i32): [i32, i32] {
+function divmod(a: number, b: number): [number, number] {
   return [a / b, a % b];
 }
 const qr = divmod(17, 5);

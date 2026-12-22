@@ -6,10 +6,10 @@ export function fib(n: number): number {
   return fib(n - 1) + fib(n - 2);
 }
 
-function fibI32(n: i32): i32 {
-  let a: i32 = 0;
-  let b: i32 = 1;
-  for (let i: i32 = 0; i < n; i++) {
+function fibLoop(n: number): number {
+  let a: number = 0;
+  let b: number = 1;
+  for (let i: number = 0; i < n; i++) {
     const t = a + b;
     a = b;
     b = t;
@@ -17,9 +17,9 @@ function fibI32(n: i32): i32 {
   return a;
 }
 
-function fibI64(n: i32): i64 {
-  let a: i64 = 0;
-  let b: i64 = 1;
+function fibWhile(n: number): number {
+  let a: number = 0;
+  let b: number = 1;
   let i = 0;
   while (i < n) {
     const t = a + b;
@@ -31,6 +31,6 @@ function fibI64(n: i32): i64 {
 }
 
 print("fib(20) = " + fib(20));
-print("fibI32(30) = " + fibI32(30));
-print("fibI32(50) wraps: " + fibI32(50));
-print("fibI64(90) = " + fibI64(90));
+print("fibLoop(30) = " + fibLoop(30));
+print("fibLoop(50): " + fibLoop(50));
+print("fibWhile(90) = " + fibWhile(90));

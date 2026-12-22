@@ -30,7 +30,7 @@ use crate::{Args, HostCx, HostError, HostRef, Result, Ret, TsValue, Type, Vm};
 ///     "iter.ts",
 ///     r#"
 /// import { sumBy } from "host:iter";
-/// export function run(): i32 { return sumBy([1, 2, 3], (x: i32): i32 => x * 10); }
+/// export function run(): number { return sumBy([1, 2, 3], (x: number): number => x * 10); }
 /// "#,
 /// )
 /// .unwrap();

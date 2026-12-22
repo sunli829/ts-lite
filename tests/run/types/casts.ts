@@ -16,7 +16,7 @@ interface Named {
   name: string;
 }
 
-function pick(i: i32): Animal {
+function pick(i: number): Animal {
   if (i == 0) {
     return new Dog("rex");
   }
@@ -32,7 +32,7 @@ const named = d as Named;
 print(a.name + " " + maybe + " " + lit + " " + named.name);
 
 // Downcasts: narrowing instead of `as`.
-for (let i: i32 = 0; i < 2; i++) {
+for (let i: number = 0; i < 2; i++) {
   const p = pick(i);
   if (p instanceof Dog) {
     print(p.bark());
@@ -40,7 +40,7 @@ for (let i: i32 = 0; i < 2; i++) {
     print(p.name + " is not a dog");
   }
 }
-function text(): string | i32 {
+function text(): string | number {
   return "text";
 }
 const u = text();

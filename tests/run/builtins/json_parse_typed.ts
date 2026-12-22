@@ -1,5 +1,5 @@
 interface Item { name: string; price: number; tags?: string[] }
-interface Order { id: i32; items: Item[]; note: string | null; paid: boolean }
+interface Order { id: number; items: Item[]; note: string | null; paid: boolean }
 const o = JSON.parse<Order>('{"id": 7, "items": [{"name": "a", "price": 1.5}, {"name": "b", "price": 2, "tags": ["x","y"], "extra": {"k": [1,2]}}], "note": null, "paid": true}');
 console.log(o.id + 1, o.items.length, o.items[0].name, o.items[1].price * 2, o.note, o.paid);
 console.log(o.items[0].tags, o.items[1].tags);
@@ -29,7 +29,7 @@ interface HasFn { cb: () => void }
 try { JSON.parse<WithMethod>("{}"); } catch (e) { if (e instanceof Error) console.log(e.name + ": " + e.message); }
 try { JSON.parse<HasFn[]>("[]"); } catch (e) { if (e instanceof Error) console.log(e.name + ": " + e.message); }
 // Primitives straight from the parser.
-console.log(JSON.parse<number>("2.5") * 2, JSON.parse<i32>("7") + 1, JSON.parse<boolean>("false"));
+console.log(JSON.parse<number>("2.5") * 2, JSON.parse<number>("7") + 1, JSON.parse<boolean>("false"));
 
 // Unions: a value is read as the first member of its JSON kind.
 const u = JSON.parse<(string | number | boolean | Item | number[])[]>('["a", 1, true, {"name": "n", "price": 2}, [3]]');

@@ -118,7 +118,7 @@ export function isIPv6(input: string): boolean {
  * - `"close"`: emitted with `(hadError: boolean)` once the socket is fully closed.
  */
 export class Socket extends EventEmitter {
-  _id: i32 = -1;
+  _id: number = -1;
   _destroyed: boolean = false;
   _ended: boolean = false;
   _writeFinished: boolean = false;
@@ -143,14 +143,14 @@ export class Socket extends EventEmitter {
    *
    * @param existingId - Optional internal connection identifier for accepted sockets.
    */
-  constructor(existingId?: i32) {
+  constructor(existingId?: number) {
     super();
     if (existingId !== undefined && existingId >= 0) {
       this._attach(existingId);
     }
   }
 
-  private _attach(id: i32): void {
+  private _attach(id: number): void {
     this._id = id;
     try {
       const info = _net.tcpConnInfo(id);
@@ -270,8 +270,8 @@ export class Socket extends EventEmitter {
       this.once("connect", cb);
     }
     _net
-      .tcpConnect(host, i32(Math.trunc(port)))
-      .then((id: i32) => {
+      .tcpConnect(host, f64(Math.trunc(port)))
+      .then((id: number) => {
         if (this._destroyed) {
           _net.tcpClose(id);
           return;
@@ -470,7 +470,7 @@ export class Socket extends EventEmitter {
  * - `"close"`: emitted asynchronously once {@link close} shuts down the listener.
  */
 export class Server extends EventEmitter {
-  _id: i32 = -1;
+  _id: number = -1;
   _closed: boolean = false;
   _listening: boolean = false;
   _addr: AddressInfo | null = null;
@@ -535,7 +535,7 @@ export class Server extends EventEmitter {
       this.once("listening", cb);
     }
     try {
-      const id = _net.tcpListen(host, i32(p));
+      const id = _net.tcpListen(host, f64(p));
       this._id = id;
       this._closed = false;
       this._listening = true;
@@ -562,7 +562,7 @@ export class Server extends EventEmitter {
       if (this._closed || this._id < 0) return;
       _net
         .tcpAccept(this._id)
-        .then((cid: i32) => {
+        .then((cid: number) => {
           if (cid < 0 || this._closed) return;
           const sock = new Socket(cid);
           sock.allowHalfOpen = this.allowHalfOpen;

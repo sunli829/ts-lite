@@ -46,11 +46,8 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| `i32` / `i64` / `u8` 运算溢出 | （JS 没有整数类型） | 按二进制补码回绕 |
-| 整数类型的 `/` | 浮点除法 | 向零截断的整数除法；除数为 0 抛 `RangeError` |
-| 整数类型的 `%` | — | 取余，符号跟随被除数（与 JS 的 `%` 一致）；除数为 0 抛 `RangeError` |
-| `number` 的除零 | `Infinity` / `NaN` | 相同（只有整数类型才抛错） |
-| `i32(x)` 等转换函数 | （不存在） | 向零截断后按 2^32 / 2^64 取模回绕，`NaN` 与无穷为 0（等同 `ToInt32`）；`u8(x)` 取低 8 位 |
+| 数值类型 | 只有 `number`（双精度浮点） | 相同：用户代码只有 `number`，`/`、`%`、溢出、除零与位运算均同 JS。原有的 `i32` / `i64` / `u8` / `f32` / `f64` 类型与同名转换函数（2026-12-22 起）只在前导库与扩展模块内部可用，用户代码中是“找不到类型 / 函数”；编译器可在内部用整数表示可证明为整数的值，不改变结果 |
+| 宿主函数的整数参数 | — | Rust 侧的 `i32` / `i64` / `f32` 在边界上即 `number`（传入时按 `ToInt32` 等截断回绕）；`u8` 仍是字节类型，`u8[]` / `&[u8]` 参数可以直接传数值数组字面量，`number[]` 变量不能传给它 |
 
 ### 3.2 字符串
 
@@ -234,7 +231,7 @@
 | 函数内的类使用外层变量 | 闭包，共享变量 | 相同（不可变变量按值捕获，被重新赋值的外层变量通过共享堆单元读写） |
 | 标签模板 ``tag`...` `` | 字符串数组按调用点缓存且冻结，带 `raw` | 每次调用新建 `TemplateStringsArray`（带 `raw: string[]`，可隐式赋给 `string[]` / `readonly string[]`，支持类型参数 ``tag<T>`...` ``）；``String.raw`...` `` 直接作为标签也支持 |
 | 读字典 `d[k]`（`Record<K, T>`） | 类型为 `T`（缺失时运行时为 `undefined`） | 类型为 `T \| undefined`（相当于开启 `noUncheckedIndexedAccess`）；需要 `?? 默认值` 或先检查 |
-| 字典的键类型 | `string`、`number`、`symbol` | `string`、`number`（含 `i32` 等整数与 `string \| number`，运行时统一转为字符串键） |
+| 字典的键类型 | `string`、`number`、`symbol` | `string`、`number`（含 `string \| number`，运行时统一转为字符串键） |
 | `in` 运算符 | 任何对象 | 字典按键查找；字段静态已知的对象（类实例、对象类型、接口）按字段名比较（字面量键在编译期得出结果）；类未声明的属性（`"code" in error`）在运行时按名字查找（子类的字段、访问器与对象的动态区，`TSL-P2003`），为真的分支把值收窄为 `C & { code: unknown }`（同 TS）；对象的联合只支持字面量键 |
 | `any` 类型 | 关闭类型检查 | 支持（design.md 11.17，E2 起）：读写属性、索引、调用方法与函数、运算符（`+` 按运行时种类拼接或相加，比较按 JS 规则，其余按数值）、`+=` / `++`、`for...of`（字符串与数组）、`??` / 条件表达式与其他类型混合（结果为 `any`）都在运行时进行，每处给出 `TSL-P2001`…`TSL-P2006` 警告（`// @tsl-allow` 可放行）。不同：`any` 赋给具体类型时在运行时检查，不符抛 `TypeError`（TS 不检查）；经 `any` 写类的字段时按字段的类型检查，不符抛 `TypeError`（如把字符串写入 `number` 字段）；不存在的属性写入对象的动态区。尚不支持：`any` 上的展开实参、`for...in` / `Object.keys` 等反射操作（E5）、`for...of` 遍历 `Map` / `Set` / 迭代器 |
 | `unknown` 的值 | 可以 `as` 成任何类型，或收窄后使用 | 只能经 `typeof`、`instanceof`、`=== null` / `=== undefined` 等收窄后使用（`===` / `!==` 可直接与其他值比较）；不收窄而读取属性、长度，调用方法与函数，比较或打印，用公开模块 `reflect`（`getField`、`lengthOf`、`fieldNames`、`hasField`、`callMethod0`…`callMethod4`、`call0`…`call6`、`deepEqual`、`inspect`），方法名可以是任意字符串，在运行时查找 |
@@ -242,7 +239,7 @@
 | `fs.readFileSync` / `readdirSync` / `promises.readFile` / `readdir`、`child_process.execSync` / `execFileSync`、`dns.resolve` 的结果 | 按重载得到 `string` / `Buffer` 等 | 相同（按选项与记录类型的重载）；选项不是字面量、类型只知道是 `EncodingOptions` 等时得到 `string \| Buffer`（异步版本为 `Promise<string> \| Promise<Buffer>`） |
 | `timers/promises` 的 `setTimeout(delay, value?)` / `setImmediate(value?)` | `setTimeout<T = void>(delay?, value?: T): Promise<T>`（不传 `value` 时 `T` 仍可写成任意类型） | 按是否传 `value` 重载：不传为 `Promise<undefined>`，传入为 `Promise<T>`（不能写出值为 `undefined` 却声称是 `T` 的调用） |
 | 经 `reflect` 的 `call*` / `callMethod*` 调用函数 | — | 实参按被调函数的参数类型在运行时转换；参数是对象类型、接口或字典时不能经反射调用（`TypeError`），这类监听器的参数写 `unknown` 并用 `getField` 读取 |
-| `x as T` / `<T>x` | 只在编译期起作用，运行时不检查；可以向下转型 | 不改变值的转换不生成指令（design.md 11.14），允许：恒等、类的向上转型、对象到接口、字面量到其基础类型或更宽的字面量联合、引用值放入引用的联合，以及与 TypeScript 相同、不检查值的到字面量的收窄（`str as "a" | "b"`、`Object.keys(o) as K[]`，含数组元素）。类实例转为带有类未声明的可选属性的对象类型（`(err as { code?: string }).code`，与 TS 相同地允许）时，这些属性在运行时按名字读写（对象的动态区，design.md 11.17），给出 `TSL-P2003` 警告；读出的值按声明的类型检查，不符抛 `TypeError`（TS 不检查）；经这类对象使用的接口不再按唯一实现类直接调用。缺少的是类实例的必有属性时仍是编译错误。对象（含 `{}`）转为缺少某些属性的对象类型（`const out = {} as T`、`o as { x: number }`，TS 允许）时，缺少的属性同样在运行时按名字读写（`TSL-P2005`），通常由 `Object.defineProperty` / `defineProperties` 补上：它们把数据属性或 getter / setter 放入对象的动态区（类声明的字段不能重新定义，抛 `TypeError`；TS 中可以），读出的值按类型检查，从未定义的必有属性读取抛 `TypeError`。不经 `as` 时同理：对象、接口值或它们的联合（含属性里嵌套的对象）赋给或传给带有它缺少的可选属性的对象类型或接口（`const b: { x: number; y?: number } = a`、`Finish` 当作 `ViewStyle`，TS 允许），或目标是含这类成员的联合时，原值照用，目标的属性在运行时按名字读取（`TSL-P2005`），因此属性的类型可以更窄（`number` 读作 `number \| string`）；读出的值按目标属性的类型检查（含联合与字符串字面量类型，`"a" \| "b"` 的属性读到别的字符串抛 `TypeError`）。字典（`Record<string, V>`）转为属性类型为 `V`（或可由它转换）的对象类型（`Object.fromEntries(...) as Record<Id, string>`，TS 允许）时，所有属性同样按名字从字典读写（`TSL-P2005`），缺少的键读取时按类型检查。接口与对象类型的联合读各成员都有、但类型不同的属性（`(c ? finish : { backgroundColor: "red" }).backgroundColor`）时同样按名字读取（`TSL-P2005`）。属性类型是递归的数组类型（`type R<T> = readonly (T \| R<T>)[]`）时无法在运行时检查，这类按名字的读取是编译错误。向下转型（联合到成员或更小的联合、父类到子类、`unknown` 到可在运行时检查的类型：`style.height as number`、`data as string`、`animal as Dog`）在运行时检查，值不属于目标类型时抛 `TypeError`（如 ``cannot convert a string to `number` ``；TS 不检查，`undefined as number` 照用）；`unknown` 到对象类型或接口仍是编译错误（见下文）；改变表示的转换（数值之间、原始值装箱为 `unknown` 或含原始值的联合）也是编译错误，数值用 `i32(x)` 等，其余赋给对应类型的变量 |
+| `x as T` / `<T>x` | 只在编译期起作用，运行时不检查；可以向下转型 | 不改变值的转换不生成指令（design.md 11.14），允许：恒等、类的向上转型、对象到接口、字面量到其基础类型或更宽的字面量联合、引用值放入引用的联合，以及与 TypeScript 相同、不检查值的到字面量的收窄（`str as "a" | "b"`、`Object.keys(o) as K[]`，含数组元素）。类实例转为带有类未声明的可选属性的对象类型（`(err as { code?: string }).code`，与 TS 相同地允许）时，这些属性在运行时按名字读写（对象的动态区，design.md 11.17），给出 `TSL-P2003` 警告；读出的值按声明的类型检查，不符抛 `TypeError`（TS 不检查）；经这类对象使用的接口不再按唯一实现类直接调用。缺少的是类实例的必有属性时仍是编译错误。对象（含 `{}`）转为缺少某些属性的对象类型（`const out = {} as T`、`o as { x: number }`，TS 允许）时，缺少的属性同样在运行时按名字读写（`TSL-P2005`），通常由 `Object.defineProperty` / `defineProperties` 补上：它们把数据属性或 getter / setter 放入对象的动态区（类声明的字段不能重新定义，抛 `TypeError`；TS 中可以），读出的值按类型检查，从未定义的必有属性读取抛 `TypeError`。不经 `as` 时同理：对象、接口值或它们的联合（含属性里嵌套的对象）赋给或传给带有它缺少的可选属性的对象类型或接口（`const b: { x: number; y?: number } = a`、`Finish` 当作 `ViewStyle`，TS 允许），或目标是含这类成员的联合时，原值照用，目标的属性在运行时按名字读取（`TSL-P2005`），因此属性的类型可以更窄（`number` 读作 `number \| string`）；读出的值按目标属性的类型检查（含联合与字符串字面量类型，`"a" \| "b"` 的属性读到别的字符串抛 `TypeError`）。字典（`Record<string, V>`）转为属性类型为 `V`（或可由它转换）的对象类型（`Object.fromEntries(...) as Record<Id, string>`，TS 允许）时，所有属性同样按名字从字典读写（`TSL-P2005`），缺少的键读取时按类型检查。接口与对象类型的联合读各成员都有、但类型不同的属性（`(c ? finish : { backgroundColor: "red" }).backgroundColor`）时同样按名字读取（`TSL-P2005`）。属性类型是递归的数组类型（`type R<T> = readonly (T \| R<T>)[]`）时无法在运行时检查，这类按名字的读取是编译错误。向下转型（联合到成员或更小的联合、父类到子类、`unknown` 到可在运行时检查的类型：`style.height as number`、`data as string`、`animal as Dog`）在运行时检查，值不属于目标类型时抛 `TypeError`（如 ``cannot convert a string to `number` ``；TS 不检查，`undefined as number` 照用）；`unknown` 到对象类型或接口仍是编译错误（见下文）；改变表示的转换（原始值装箱为 `unknown` 或含原始值的联合）也是编译错误，赋给对应类型的变量即可 |
 | 函数传给 `(...args: any[]) => void`（`setTimeout(resolve, ms)`） | 参数类型不检查，`(v: undefined) => void` 收到什么都照用 | 允许；剩余实参按函数各参数的类型在运行时检查后传入，不符抛 `TypeError`（`setTimeout` 不传额外实参时不会发生） |
 | 有方法的值（类实例、接口值、`Signal<T>`）当作只含函数属性的对象类型（`{ set: (v: boolean) => void }`） | 原值照用 | 允许；转换为新对象，属性为原值的方法（已绑定 `this`），因此与原值不是同一个对象（`===` 为 `false`），之后给属性赋值也不影响原值 |
 | 收窄后的字段与模块变量 `if (this.x !== null) { f(); this.x.length }` | 收窄跨函数调用仍成立（`f` 把 `this.x` 改为 `null` 时运行时 `TypeError`，类型系统不报） | 收窄规则相同；收窄后的读取保留一次检查，`f` 改了它时抛 `TypeError`。检查与读取之间没有调用、赋值、`await`、`yield` 且不跨循环时省掉检查 |
@@ -256,7 +253,7 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| 运行时错误 | 各引擎自己的错误类型与消息 | `RangeError` / `TypeError`，消息文本由 ts-lite 定义（如 `integer division by zero`） |
+| 运行时错误 | 各引擎自己的错误类型与消息 | `RangeError` / `TypeError`，消息文本由 ts-lite 定义（如 `index 5 is out of range for an array of length 2`） |
 | `error.stack` 的格式 | 各引擎不同 | `"Name: message"` 后接每行 `    at 函数名 (文件名:行号)`（文件名不含目录、没有列号；模块顶层显示为 `<module>`） |
 | `new Error(msg, { cause })`（ES2022） | 只有传了 `cause` 才有该属性 | `cause` 字段总在，未传时为 `undefined`；`console.log` 打印为 `Error: msg {` / `  [cause]: …` / `}`（同 node，未抛出的错误没有调用栈） |
 | 调用栈溢出 | `RangeError: Maximum call stack size exceeded` | `RangeError: maximum call stack size exceeded`。解释执行时上限 100 000 层；JIT 编译的函数按线程剩余的机器栈（留出 128 KiB；`tsl` 命令的线程栈为 256 MiB，嵌入时取决于宿主线程）、存放引用变量的影子栈和记录帧的帧栈（各 65 536 个槽位）判断，原生代码与解释执行的函数交替递归时最多嵌套 10 000 次重入，所以同一个程序的最大递归深度在两种模式下不同。溢出时 `stack` 只保留最内层 64 个原生帧 |
@@ -272,12 +269,10 @@
 | 结构化兼容时属性的类型 | 允许子类型（如属性类型是子类） | 必须**完全相同** |
 | 对象字面量常量赋给可选属性更宽的接口（`const o = { width: 1 }; open(o)`，`width?: number \| null`） | 结构化兼容 | 常量只当作同一个具名接口使用（传参、赋值、展开）时，按该接口的格式创建，与 TS 相同；同一常量当作几种接口使用、或改用接口格式后其他用法（如按 `number` 读 `o.width`）不再成立时，仍按上一行报错 |
 | 函数类型的兼容性 | 参数双变/逆变、返回值协变，可以少写参数 | 可以少写参数（包装为接受全部参数的函数）；参数可以是期望参数的同表示超类型（`(e: Error & { code?: string }) => void` 当作 `(e: Error) => void`），返回值可以是同表示子类型，期望返回 `void` 时任意；期望参数为 `any` 时可以是任意类型（包装为在运行时检查实参的函数，不符抛 `TypeError`）；其余须完全相同 |
-| 数值类型 | 只有 `number` | 扩展了整数类型，只允许无损的隐式拓宽（`u8 → i32 → i64`、`i32 → f64`、`f32 → f64`），其余必须显式转换 |
-| 数组下标的类型 | 任意 `number` | `i32` 或整数值的 `number`（非整数在运行时报错）；`i64` 下标需显式转换 |
+| 数组下标的类型 | 任意 `number` | 整数值的 `number`（非整数在运行时报错） |
 | 递归函数 | 可以推断返回类型 | 同样推断（C5a 起，第一遍把递归调用当作 `never`，由其他 `return` 得出类型）；每个 `return` 都是递归调用时须写出返回类型 （tsc 对在自身返回表达式中引用自己的函数报 TS7023，ts-lite 照样推断；`const f = (…) => …` 在嵌套回调中调用自己同样适用） |
 | 引用自身的类型别名 | 支持（对象类型、联合、数组等） | 对象类型的别名（`type Tree = { kids: Tree[] }`）按同名接口处理，结构兼容性不变；联合别名（`type Json = string \| … \| Json[] \| { [k: string]: Json }`、`type List = null \| { tail: List }`）是递归类型，错误信息中写作别名名字，上下文类型、收窄、泛型推断与 `JSON.parse<Json>` 均同 TS。别名本身是数组（`type A = A[]`、`type R<T> = readonly (T | R<T>)[]`）也支持。尚不支持：别名本身是函数或元组、以不同类型参数引用自身的泛型别名（`type T<A> = A \| T<A[]>`，TSL2023；以相同参数引用自身的 `type Tree<T> = T \| Tree<T>[]` 支持，按实例各是一个递归类型，写作 `Tree<number>`）；`type A = string \| A` 同 TS 报错。与其他类型合成新联合时展开成员（`Json \| undefined` 显示为成员列表） |
 | 与 `null` 比较一个不可空的值 | 部分情况报错 | 总是报错 |
-| `**` 用于整数类型 | — | 报错（先转成 `number`） |
 | 没有写入的空数组（`const a = [];` 之后没有 `push` 等） | 只在读取它的值时报错（`a.length` 可以） | 总是报错，需写出类型 |
 | 给带默认值的参数显式传 `undefined` | 使用默认值 | 编译错误（参数类型不含 `undefined`），省略该实参即可 |
 | `unknown` 转为接口或对象类型（C7a 起；含 `U[]`、`U \| null`、元组等含有它们的类型，赋值、传参、`as` 都算） | 允许（用 `as`） | 编译错误：装箱的值没有固定布局，不复制就无法成为结构体。JSON 用 `JSON.parse<U>(s)` 或写在期望 `U` 的位置；类实例用 `instanceof` 收窄后使用 |
@@ -324,8 +319,6 @@
 
 ### 4.4 TS 中没有的扩展 ➕
 
-- 内建类型 `i32`、`i64`、`u8`、`f32`、`f64`（`number` 即 `f64`），以及转换函数 `i32(x)`、`i64(x)`、`u8(x)`、`f32(x)`、`f64(x)`。
-- 整数字面量按上下文定型（`let i: i32 = 0`、传给 `i64` 参数的 `1`）。
 - `JSON.parse<T>(s)`：按类型 `T` 直接解析成结构体（数值、布尔、字符串、数组、无方法的对象类型与接口、它们的联合（含 `null` / `undefined`）、`unknown`（只能经 `reflect` 读取），可以递归）；类型不符抛 `TypeError: JSON.parse: expected ..., got ... at $.path`，缺少必需属性也抛 `TypeError`，未知属性忽略。不写类型参数时由期望类型推断（`const u: U = JSON.parse(s)`），推断不出时 `T` 为 `unknown`。也支持 `Record<string, T>`（按出现顺序逐键）与一般联合（按 JSON 值的种类取第一个同类成员：数值、布尔、字符串、数组、对象；两个对象成员时取前者，不按属性挑选）。其他目标类型（带方法的接口、函数等）调用时抛 `TypeError`（消息为 ``JSON.parse: cannot parse into `T`: …``，与 Go 的 `json.Unmarshal` 一样在运行时报告，原先是编译错误）：`JSON.parse<T>` 是前导库中的普通函数，经通用的类型反射原语取得 `T` 的运行时描述，解析由运行时库完成，编译器不认识它。
 - 值层面的映射表达式 `{ [P in keyof x]: e }`（可带 `as` 子句，如 `{ [K in keyof o as Exclude<K, "id">]: o[K] }`）：结果类型即对应的映射类型——`x` 为对象时得对象，为元组时得元组（`P` 是下标），为数组时得数组；`x` 须为变量，数组不能带 `as`。用于不经 `as` 写出元组精确的函数（如 `Promise.all`）。TypeScript 没有这种语法（`tsc` 报语法错误）。
 - 每个模块自动包含 prelude 中的 `Error`、`TypeError`、`RangeError`、`SyntaxError`、`ReferenceError`、`EvalError`、`URIError`（可以用同名声明遮蔽，见 3.5）。
@@ -336,5 +329,4 @@
 - `tsl check --tsconfig` / `tsl run --tsconfig` 读 tsconfig 的 `extends`、`files`、`compilerOptions.baseUrl` / `paths` / `jsxImportSource` / `skipLibCheck`，其余选项忽略（按 `--strict` 处理）。`skipLibCheck` 只作用于 `tsl check`（不报告声明文件里的错误）；`tsl run` 仍报告并拒绝运行。相对导入的 `.json` 文件即模块（同 `resolveJsonModule`）。
 - 有 `console`（`log` / `info` / `debug` 写标准输出，`error` / `warn` 写标准错误，可由宿主重定向），有 `setTimeout` / `setInterval` / `clearTimeout` / `clearInterval` 与 `globalThis`（C6a 起），没有其他宿主全局 API；宿主通过 Rust 注册函数提供能力（测试与 `tsl` 命令行另提供 `print(s: string)`）。
 - `any` 与对象的动态区走动态路径（design.md 11.17），每处给出 `TSL-P2xxx` 警告；`bind` / `call` / `apply` 等其余动态特性不提供（design.md 11.14），反射用 `reflect` 模块。字典操作有 `TSL-P1xxx` 信息（`tsl check --perf-verbose` 才显示）；TS 没有这类警告。可用注释 `// @tsl-allow CODE`（下一行）或 `// @tsl-allow-file CODE`（整个文件）放行。
-- 在 VS Code 中编辑时需关闭内置的 TypeScript 检查，否则 `i32` 等扩展类型会被报为错误（`design.md` 1.4）。
 - 标准库（内置核心模块 + 可选 `tsl-std-*` crate）采用强类型接口与显式方法重载（没有 `any`）：例如 `crypto` 的 `Hash.digest()` / `Hmac.digest()` / `Sign.sign()` / `ECDH.*` 已通过类方法重载区分无编码（`Buffer`）与带编码（`string`）返回，`generateKeyPairSync`/`generateKeyPair` 固定返回 `{ publicKey: KeyObject; privateKey: KeyObject }`（导出 PEM 使用 `generateKeyPairPemSync` 或 `KeyObject.exportPem`/`exportDer`），`Cipheriv`/`Decipheriv` 的 `update`/`final` 固定返回 `Buffer`；`dns/promises` 的 `lookup` 固定返回 `Promise<LookupAddress>`（查询全部地址用 `lookupAll`），`resolveMx`/`Srv`/`Soa`/`Caa` 返回具名记录接口；`http` 的 `ServerResponse.writeHead` 通过方法重载支持 `(status, headers?)` 与 `(status, statusMessage, headers?)`；`stream/web` 的 `UnderlyingSink` 用 `write`/`writeAsync` 区分同步与异步回调（联合不允许包含 `void`）。

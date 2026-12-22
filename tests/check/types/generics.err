@@ -1,8 +1,8 @@
 error[TSL2006]: `id` takes 1 type argument but 2 were given
  --> generics.ts:4:1
   |
-4 | id<i32, i32>(1);
-  | ^^^^^^^^^^^^^^^
+4 | id<number, number>(1);
+  | ^^^^^^^^^^^^^^^^^^^^^
 
 error[TSL2001]: type `number` does not satisfy the constraint `string` of `T`
  --> generics.ts:8:1

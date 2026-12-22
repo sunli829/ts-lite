@@ -131,25 +131,25 @@ function toBytes(data: string | Buffer): u8[] {
   return Buffer.from(data, "utf8")._raw();
 }
 
-function resolveLevel(options?: ZlibOptions): i32 {
+function resolveLevel(options?: ZlibOptions): number {
   if (options !== undefined && options.level !== undefined) {
-    return i32(Math.trunc(options.level));
+    return f64(Math.trunc(options.level));
   }
-  return i32(-1);
+  return -1;
 }
 
-function resolveBrotliQuality(options?: BrotliOptions): i32 {
+function resolveBrotliQuality(options?: BrotliOptions): number {
   if (options !== undefined && options.quality !== undefined) {
-    return i32(Math.trunc(options.quality));
+    return f64(Math.trunc(options.quality));
   }
-  return i32(-1);
+  return -1;
 }
 
-function resolveBrotliLgwin(options?: BrotliOptions): i32 {
+function resolveBrotliLgwin(options?: BrotliOptions): number {
   if (options !== undefined && options.lgwin !== undefined) {
-    return i32(Math.trunc(options.lgwin));
+    return f64(Math.trunc(options.lgwin));
   }
-  return i32(22);
+  return 22;
 }
 
 /**
@@ -378,7 +378,7 @@ export function crc32(data: string | Buffer, value?: number): number {
  */
 export function gzip(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
-    .gzipAsync(toBytes(data), i32(-1))
+    .gzipAsync(toBytes(data), -1)
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -434,7 +434,7 @@ export function gunzip(data: Buffer, callback: ZlibCallback): void {
  */
 export function deflate(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
-    .deflateAsync(toBytes(data), i32(-1))
+    .deflateAsync(toBytes(data), -1)
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -476,7 +476,7 @@ export function inflate(data: Buffer, callback: ZlibCallback): void {
  */
 export function deflateRaw(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
-    .deflateRawAsync(toBytes(data), i32(-1))
+    .deflateRawAsync(toBytes(data), -1)
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })
@@ -540,7 +540,7 @@ export function unzip(data: Buffer, callback: ZlibCallback): void {
  */
 export function brotliCompress(data: string | Buffer, callback: ZlibCallback): void {
   _zlib
-    .brotliCompressAsync(toBytes(data), i32(-1), i32(22))
+    .brotliCompressAsync(toBytes(data), -1, 22)
     .then((bytes: u8[]) => {
       callback(null, new Buffer(bytes));
     })

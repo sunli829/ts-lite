@@ -14,10 +14,10 @@ function scale(v: Vec2, k: number): Vec2 {
   return new Vec2(v.x * k, v.y * k);
 }
 
-function run(n: i32): number {
+function run(n: number): number {
   let acc = 0.0;
-  for (let i: i32 = 0; i < n; i++) {
-    const f = f64(i & 255);
+  for (let i: number = 0; i < n; i++) {
+    const f = (i & 255);
     const a = new Vec2(f, f * 0.5);
     const b = new Vec2(1.25, 2.5);
     const c = scale(add(a, b), 0.5);
