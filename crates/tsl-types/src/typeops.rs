@@ -1381,7 +1381,26 @@ impl Checker<'_> {
                 kept.push(*m);
             }
         }
+        if known && kept.is_empty() && !equal {
+            // (Every member excluded: `never`, as in TypeScript.)
+            return Some(Ty::Never);
+        }
         (known && kept.len() < members.len() && !kept.is_empty()).then(|| Ty::union(kept))
+    }
+
+    /// `ty` where `ty.name !== value`: `discriminate` for a union, `never`
+    /// for a lone member whose `name` is just `value`.
+    pub(crate) fn discriminate_out(&mut self, ty: Ty, name: &str, value: &Const) -> Option<Ty> {
+        if ty == Ty::Never {
+            return Some(Ty::Never);
+        }
+        if ty.is_union() {
+            return self.discriminate(ty, name, value, false);
+        }
+        match self.discriminants.get(&(ty, name.to_string())) {
+            Some(values) if values.len() == 1 && values[0] == *value => Some(Ty::Never),
+            _ => None,
+        }
     }
 
     /// `{ name: T1 | T2 | ... }` for a union of interfaces and object types

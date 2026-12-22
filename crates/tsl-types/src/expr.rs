@@ -3805,7 +3805,10 @@ impl Checker<'_> {
             },
             Some(b @ (Binding::Func(_) | Binding::Host(_))) => self.function_value(b, span),
             Some(Binding::Global { id: global, .. }) => {
-                if ctx.is_init && !ctx.declared_globals[global.0 as usize] {
+                if ctx.is_init
+                    && !ctx.declared_globals[global.0 as usize]
+                    && self.typeof_pending.is_empty()
+                {
                     self.error(
                         codes::UNINITIALIZED,
                         format!("`{}` is used before its declaration", id.name),
@@ -3813,7 +3816,16 @@ impl Checker<'_> {
                     );
                     return error_expr(span);
                 }
-                match self.globals[global.0 as usize].ty {
+                // (While the type of another global is found on demand, for
+                // `typeof`: the globals its initializer reads too.)
+                let known = self.globals[global.0 as usize].ty.or_else(|| {
+                    if self.typeof_pending.is_empty() {
+                        None
+                    } else {
+                        self.global_type_on_demand(global)
+                    }
+                });
+                match known {
                     Some(ty) => {
                         let mut e = mk(ExprKind::Load(Place::Global(global)), ty, span);
                         if self.globals[global.0 as usize].maybe_unset {
@@ -7416,11 +7428,16 @@ impl Checker<'_> {
         // `number` 4294967297 rather than requiring the literal to fit.
         let x = self.check_expr(ctx, &args[0], None);
         // `Number(b)` on a bigint: its value as a `number`.
-        let x = if self.is_bigint(x.ty) && target.is_numeric() {
+        let mut x = if self.is_bigint(x.ty) && target.is_numeric() {
             self.bigint_call("toNumber", vec![x], span)
         } else {
             x
         };
+        // (A literal type as its base, the same representation: `"10" |
+        // "25"` converts as a `string`.)
+        if x.ty.non_null() == x.ty && x.ty.widened() != x.ty && !x.ty.widened().is_union() {
+            x.ty = x.ty.widened();
+        }
         match (x.ty, target) {
             (Ty::Error, _) => error_expr(span),
             (from, to) if from == to => x,

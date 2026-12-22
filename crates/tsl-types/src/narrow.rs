@@ -654,14 +654,26 @@ impl Checker<'_> {
                 ) = (&lhs.kind, &rhs.kind)
                 {
                     self.typeof_facts(ctx, expr, s)
-                } else if let Some(f) = self.literal_facts(ctx, lhs, rhs) {
-                    f
-                } else if let Some(f) = self.literal_facts(ctx, rhs, lhs) {
-                    f
-                } else if let Some(f) = self.discriminant_facts(ctx, lhs, rhs) {
-                    f
                 } else {
-                    self.discriminant_facts(ctx, rhs, lhs).unwrap_or_default()
+                    let lit = match self.literal_facts(ctx, lhs, rhs) {
+                        Some(f) => Some(f),
+                        None => self.literal_facts(ctx, rhs, lhs),
+                    };
+                    let disc = match self.discriminant_facts(ctx, lhs, rhs) {
+                        Some(f) => Some(f),
+                        None => self.discriminant_facts(ctx, rhs, lhs),
+                    };
+                    match (lit, disc) {
+                        // (`x.kind === "b"` on a member `x` left by
+                        // narrowing: the field's facts and `x`'s.)
+                        (Some(mut l), Some(d)) => {
+                            l.0.extend(d.0);
+                            l.1.extend(d.1);
+                            l
+                        }
+                        (Some(f), None) | (None, Some(f)) => f,
+                        (None, None) => Default::default(),
+                    }
                 };
                 if eq {
                     facts
@@ -1193,14 +1205,7 @@ impl Checker<'_> {
                 .then(|| (vec![(key.clone(), one)], vec![(key, ty)]));
         };
         let yes = if set.1.contains(&lit) { one } else { Ty::Never };
-        let rest: Vec<hir::Lit> = set.1.into_iter().filter(|l| *l != lit).collect();
-        let no = Ty::union(members.into_iter().map(|m| {
-            if m.literals().is_some_and(|(b, _)| b == base) {
-                Ty::literal(base, rest.clone())
-            } else {
-                m
-            }
-        }));
+        let no = without_lits(ty, &[lit]);
         Some((vec![(key.clone(), yes)], vec![(key, no)]))
     }
 
@@ -1237,8 +1242,18 @@ impl Checker<'_> {
         let nullish = ty.nullish_part();
         let ty = if chained { ty.non_null() } else { ty };
         if !ty.is_union() {
-            // (Equal: not null.)
-            return (chained && ty != Ty::Never).then(|| (vec![(key, ty)], Vec::new()));
+            // (Equal: not null. Unequal for the one value a member left by
+            // narrowing has: `never`.)
+            let no = match self.discriminate_out(ty, &property.name, &c) {
+                Some(Ty::Never) if !chained => vec![(key.clone(), Ty::Never)],
+                _ => Vec::new(),
+            };
+            let yes = if chained && ty != Ty::Never {
+                vec![(key, ty)]
+            } else {
+                Vec::new()
+            };
+            return (!yes.is_empty() || !no.is_empty()).then_some((yes, no));
         }
         let yes = self.discriminate(ty, &property.name, &c, true);
         let no = self.discriminate(ty, &property.name, &c, false).map(|t| {
@@ -1911,6 +1926,27 @@ pub(crate) fn assigned_paths(stmts: &[ast::Stmt]) -> (HashSet<String>, HashSet<S
 }
 
 /// The type of a `null` or `undefined` literal.
+/// `ty` without the literal values `lits` (`never` when nothing is left).
+pub(crate) fn without_lits(ty: Ty, lits: &[hir::Lit]) -> Ty {
+    let kept: Vec<Ty> = ty
+        .members()
+        .into_iter()
+        .filter_map(|m| match m.literals() {
+            Some((base, values)) => {
+                let rest: Vec<hir::Lit> =
+                    values.into_iter().filter(|l| !lits.contains(l)).collect();
+                (!rest.is_empty()).then(|| Ty::literal(base, rest))
+            }
+            None => Some(m),
+        })
+        .collect();
+    if kept.is_empty() {
+        Ty::Never
+    } else {
+        Ty::union(kept)
+    }
+}
+
 pub(crate) fn nullish_literal(e: &ast::Expr) -> Option<Ty> {
     match &e.kind {
         ast::ExprKind::Null => Some(Ty::Null),

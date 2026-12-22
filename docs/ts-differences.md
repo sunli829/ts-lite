@@ -244,7 +244,7 @@
 | 函数传给 `(...args: any[]) => void`（`setTimeout(resolve, ms)`） | 参数类型不检查，`(v: undefined) => void` 收到什么都照用 | 允许；剩余实参按函数各参数的类型在运行时检查后传入，不符抛 `TypeError`（`setTimeout` 不传额外实参时不会发生） |
 | 有方法的值（类实例、接口值、`Signal<T>`）当作只含函数属性的对象类型（`{ set: (v: boolean) => void }`） | 原值照用 | 允许；转换为新对象，属性为原值的方法（已绑定 `this`），因此与原值不是同一个对象（`===` 为 `false`），之后给属性赋值也不影响原值 |
 | 收窄后的字段与模块变量 `if (this.x !== null) { f(); this.x.length }` | 收窄跨函数调用仍成立（`f` 把 `this.x` 改为 `null` 时运行时 `TypeError`，类型系统不报） | 收窄规则相同；收窄后的读取保留一次检查，`f` 改了它时抛 `TypeError`。检查与读取之间没有调用、赋值、`await`、`yield` 且不跨循环时省掉检查 |
-| 抛出非 `Error` 的值 | 原样抛出，`catch` 得到原值 | 编译错误：只能抛出 `Error` 及其子类的实例（design.md 11.14） |
+| 抛出非 `Error` 的值 | 原样抛出，`catch` 得到原值 | 编译错误：只能抛出 `Error` 及其子类的实例（design.md 11.14）；收窄为 `never` 的值（`switch` 穷尽后的 `default: throw x`、`if (!(e instanceof Error)) throw e`）允许抛出（不会执行到） |
 | `const u: U = JSON.parse(s)`（期望类型为 `U`） | 返回 `any`，不检查 | `JSON.parse` 是前导库中的泛型 `parse<T>(text): T`，`T` 由期望类型推断（通用的泛型推断规则），按 `U` 直接解析并检查，不符抛 `TypeError`；推断不出时 `T` 为 `unknown`（同 TS 的推断规则）。`T` 为 `unknown` 时得到的值只能经 `reflect` 模块读取 |
 | `JSON.parse` 的 `reviver` 参数 | 支持 | 不支持（design.md 11.14） |
 | `JSON.parse<T>(s)` | 没有类型参数（返回 `any`） | 见 4.4 |

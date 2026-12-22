@@ -3212,26 +3212,57 @@ impl<'a> Checker<'a> {
             hir::Const::Bool(b) => Some(hir::Lit::Bool(*b)),
             _ => None,
         };
-        let mut entered: Vec<Option<hir::Const>> = Vec::new();
+        // (The `default` clause is entered with the values no case has:
+        // the members left, `never` when the cases cover them all, as in
+        // TypeScript.)
+        let tests: Vec<Option<hir::Const>> = cases
+            .iter()
+            .filter_map(|c| c.test.as_ref())
+            .map(|t| self.const_of(ctx, t))
+            .collect();
+        let all_tests: Option<Vec<hir::Const>> = tests.into_iter().collect();
+        let or_never = |t: Ty| if t.members().is_empty() { Ty::Never } else { t };
+        let disc_rest = disc_path.as_ref().and_then(|(_, ty, prop)| {
+            let mut rem = *ty;
+            for v in all_tests.as_ref()? {
+                rem = self.discriminate_out(rem, prop, v).unwrap_or(rem);
+            }
+            Some(rem)
+        });
+        let lit_rest = lit_path.as_ref().and_then(|(_, ty)| {
+            let lits: Vec<hir::Lit> = all_tests
+                .as_ref()?
+                .iter()
+                .map(lit_of)
+                .collect::<Option<_>>()?;
+            Some(narrow::without_lits(*ty, &lits))
+        });
+        // (Each case entering a clause: `None` for `default`.)
+        let mut entered: Vec<Option<Option<hir::Const>>> = Vec::new();
         // if (#case <= k) { clause k }
         for (k, c) in cases.iter().enumerate() {
-            entered.push(match &c.test {
-                Some(t) => self.const_of(ctx, t),
-                None => None,
-            });
+            entered.push(c.test.as_ref().map(|t| self.const_of(ctx, t)));
             let narrowing = disc_path.as_ref().and_then(|(key, ty, prop)| {
                 let mut members = Vec::new();
                 for v in &entered {
-                    let v = v.as_ref()?;
-                    let t = self.discriminate(*ty, prop, v, true)?;
+                    let Some(v) = v else {
+                        members.push(disc_rest?);
+                        continue;
+                    };
+                    let t = self.discriminate(*ty, prop, v.as_ref()?, true)?;
                     members.push(t);
                 }
-                Some((key.clone(), Ty::union(members)))
+                let members: Vec<Ty> = members.into_iter().filter(|t| *t != Ty::Never).collect();
+                Some((key.clone(), or_never(Ty::union(members))))
             });
             let narrowing = narrowing.or_else(|| {
                 let (key, ty) = lit_path.as_ref()?;
                 let mut members = Vec::new();
                 for v in &entered {
+                    let Some(v) = v else {
+                        members.push(lit_rest?);
+                        continue;
+                    };
                     let l = lit_of(v.as_ref()?)?;
                     if ty
                         .members()
@@ -3241,7 +3272,8 @@ impl<'a> Checker<'a> {
                         members.push(Ty::lit(l));
                     }
                 }
-                Some((key.clone(), Ty::union(members)))
+                let members: Vec<Ty> = members.into_iter().filter(|t| *t != Ty::Never).collect();
+                Some((key.clone(), or_never(Ty::union(members))))
             });
             let saved = narrowing
                 .as_ref()
@@ -3975,6 +4007,12 @@ impl<'a> Checker<'a> {
                     _ => x.ty == Ty::Error,
                 };
                 if is_error {
+                    out.push(hir::Stmt::Throw(x));
+                } else if let (Ty::Never, Some(err)) = (x.ty, self.error_class()) {
+                    // (A value narrowed to nothing, `if (!(e instanceof
+                    // Error)) throw e;`: unreachable, thrown as an error.)
+                    let t = self.classes[err].ty;
+                    let x = self.coerce(x, t);
                     out.push(hir::Stmt::Throw(x));
                 } else {
                     // Only errors can be thrown (design doc 11.14).
@@ -4986,6 +5024,25 @@ impl<'a> Checker<'a> {
                 ctx.scopes.pop();
                 (local, stmts)
             });
+        let catch_state = match &catch {
+            Some((_, stmts)) => (!leaves(stmts)).then(|| ctx.narrow.clone()),
+            None => None,
+        };
+        // Variables assigned on every way out of the statement: by the body
+        // when it completes, and by the `catch` when it does (without one,
+        // the statement completes only when the body does; a `finally`
+        // rethrows).
+        let assigned_after: Vec<narrow::NKey> = entry
+            .keys()
+            .filter(|k| matches!(k, narrow::NKey::Unassigned(_)))
+            .filter(|k| {
+                let by_body = body_state.as_ref().is_none_or(|s| !s.contains_key(*k));
+                let by_catch =
+                    catch.is_none() || catch_state.as_ref().is_none_or(|s| !s.contains_key(*k));
+                by_body && by_catch && (body_state.is_some() || catch_state.is_some())
+            })
+            .cloned()
+            .collect();
         // (A `catch` that always leaves: what the body established holds
         // after the statement, `try { x = f(); } catch { return; }`.)
         ctx.narrow = match (&catch, &body_state, finally) {
@@ -4993,6 +5050,9 @@ impl<'a> Checker<'a> {
             _ => entry,
         };
         let finally = finally.as_ref().map(|b| self.check_block(ctx, &b.stmts));
+        for k in assigned_after {
+            ctx.narrow.remove(&k);
+        }
         out.push(hir::Stmt::Try {
             body,
             catch,

@@ -724,7 +724,26 @@ impl Checker<'_> {
                     // getters or methods is registered only for the check.)
                     let ns = sig.ns.clone();
                     self.speculate(|c| {
-                        let e = c.check_expr(ctx, a, None);
+                        let mut e = c.check_expr(ctx, a, None);
+                        // (A property that needs the parameter type, e.g. an
+                        // IIFE returning `[]`, makes the literal an error
+                        // without it: inferred from the others.)
+                        if let (Ty::Error, ast::ExprKind::Object(props)) = (e.ty, &a.kind) {
+                            let kept: Vec<(ast::Ident, ast::Expr)> = props
+                                .iter()
+                                .filter(|(k, v)| {
+                                    k.name == "..." || c.check_expr(ctx, v, None).ty != Ty::Error
+                                })
+                                .cloned()
+                                .collect();
+                            if kept.len() < props.len() {
+                                let reduced = ast::Expr {
+                                    kind: ast::ExprKind::Object(kept),
+                                    ..a.clone()
+                                };
+                                e = c.check_expr(ctx, &reduced, None);
+                            }
+                        }
                         c.with_ns(ns, |this| this.unify_te(te, e.ty, &vars, &mut bindings));
                     });
                 }
