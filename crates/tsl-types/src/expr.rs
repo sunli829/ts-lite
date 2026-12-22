@@ -783,13 +783,25 @@ impl Checker<'_> {
         if ty.is_dynamic() {
             return ty;
         }
-        Ty::union(ty.members().into_iter().filter(|m| {
-            m.is_nullish()
-                || *m == Ty::Bool
-                || *m == Ty::Str
+        // (`boolean` gives `false`, and a literal type its falsy values, as
+        // in TypeScript.)
+        Ty::union(ty.members().into_iter().filter_map(|m| {
+            if m == Ty::Bool {
+                return Some(Ty::lit(hir::Lit::Bool(false)));
+            }
+            if let Some((base, values)) = m.literals() {
+                let falsy: Vec<hir::Lit> = values
+                    .into_iter()
+                    .filter(crate::narrow::lit_falsy)
+                    .collect();
+                return (!falsy.is_empty()).then(|| Ty::literal(base, falsy));
+            }
+            (m.is_nullish()
+                || m == Ty::Str
                 || m.is_numeric()
                 || m.is_dynamic()
-                || self.is_bigint(*m)
+                || self.is_bigint(m))
+            .then_some(m)
         }))
     }
 
@@ -1573,18 +1585,8 @@ impl Checker<'_> {
             e.kind,
             ast::ExprKind::As { .. } | ast::ExprKind::ConstAssert(_)
         );
-        let several =
-            x.ty.members()
-                .iter()
-                .any(|m| m.literals().is_some_and(|(_, v)| v.len() > 1));
-        // (Nor does a declared union of literals and other types that is not
-        // fresh: a property `lineHeight: number | "auto"` read or spread.)
-        let mixed = x.ty.is_union()
-            && x.ty.members().iter().any(|m| m.is_literal())
-            && x.ty
-                .members()
-                .iter()
-                .any(|m| !m.is_literal() && !m.is_nullish());
+        let several = several_literals(x.ty);
+        let mixed = keeps_declared_literals(x.ty) && !several;
         let widen = if several {
             !keep_unions && self.fresh_literal(ctx, e)
         } else {
@@ -3024,7 +3026,9 @@ impl Checker<'_> {
                 let saved = std::mem::replace(&mut self.literal_ctx, keep);
                 let mut x = self.optional_chain(ctx, inner, expected, true);
                 self.literal_ctx = saved;
-                if !keep {
+                // (A chain is never fresh: a declared union of literals, or of
+                // literals and other types, is kept as in `check_expr`.)
+                if !keep && !keeps_declared_literals(x.ty) {
                     x.ty = x.ty.widened();
                 }
                 x
@@ -3988,7 +3992,10 @@ impl Checker<'_> {
             }
             // (Also with `null` / `undefined` on one side: `Kind` and
             // `Kind | undefined` give `Kind | undefined`.)
-            if wa.non_null() == wb.non_null() {
+            // (And `undefined` with `Kind | undefined`: `kind &&
+            // voices[kind]`.)
+            let only_nullish = |t: Ty| t.non_null() == Ty::Never;
+            if wa.non_null() == wb.non_null() || only_nullish(wa) || only_nullish(wb) {
                 let t = Ty::union([a.ty, b.ty]);
                 let a = self.coerce(a, t);
                 let b = self.coerce(b, t);
@@ -8522,4 +8529,25 @@ fn tuple_targets(expected: Option<Ty>, n: usize) -> Vec<Ty> {
     } else {
         sized
     }
+}
+
+/// Whether `ty` has a union of several literals of one base (`Outcome`).
+fn several_literals(ty: Ty) -> bool {
+    ty.members()
+        .iter()
+        .any(|m| m.literals().is_some_and(|(_, v)| v.len() > 1))
+}
+
+/// Whether a value of type `ty` that is not a fresh literal keeps its
+/// literal types where none is expected: a union of several literals, or a
+/// declared union of literals and other types (a property
+/// `lineHeight: number | "auto"` read or spread).
+fn keeps_declared_literals(ty: Ty) -> bool {
+    several_literals(ty)
+        || (ty.is_union()
+            && ty.members().iter().any(|m| m.is_literal())
+            && ty
+                .members()
+                .iter()
+                .any(|m| !m.is_literal() && !m.is_nullish()))
 }

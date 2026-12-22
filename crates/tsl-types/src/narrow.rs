@@ -1150,10 +1150,17 @@ impl Checker<'_> {
         let (key, ty) = self.path_of(ctx, e)?;
         let base = lit.base();
         let members = ty.members();
-        let set = members
-            .iter()
-            .find_map(|m| m.literals().filter(|(b, _)| *b == base))?;
         let one = Ty::lit(lit.clone());
+        let Some(set) = members
+            .iter()
+            .find_map(|m| m.literals().filter(|(b, _)| *b == base))
+        else {
+            // `s === "linux"` on a `string`: the literal when equal (as in
+            // TypeScript); unchanged otherwise.
+            return members
+                .contains(&base)
+                .then(|| (vec![(key.clone(), one)], vec![(key, ty)]));
+        };
         let yes = if set.1.contains(&lit) { one } else { Ty::Never };
         let rest: Vec<hir::Lit> = set.1.into_iter().filter(|l| *l != lit).collect();
         let no = Ty::union(members.into_iter().map(|m| {
@@ -1455,6 +1462,9 @@ impl Checker<'_> {
         }
         let mut stmts = Vec::new();
         let tmp = self.temp(ctx, l, &mut stmts);
+        // (A literal default for a union of literals keeps its literal type:
+        // `tone ?? "faint"`, as in TypeScript.)
+        self.keep_literals = crate::expr::wants_literal(Some(inner));
         let r = self.check_expr(ctx, rhs, expected.or(Some(inner)));
         let present = self.narrow_expr(tmp.clone(), inner);
         // Both converting to the expected type: of that type (literal
@@ -1858,7 +1868,7 @@ pub(crate) fn nullish_literal(e: &ast::Expr) -> Option<Ty> {
 }
 
 /// Whether a literal value is falsy (`false`, `0`, `""`).
-fn lit_falsy(v: &hir::Lit) -> bool {
+pub(crate) fn lit_falsy(v: &hir::Lit) -> bool {
     match v {
         hir::Lit::Bool(b) => !b,
         hir::Lit::Num(bits) => {
