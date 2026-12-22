@@ -210,7 +210,8 @@
 
 | 场景 | JS 的行为 | ts-lite 的行为 |
 |------|-----------|----------------|
-| 函数体内的函数声明 | 提升到作用域开头，可以先调用后声明 | 同样提升（C5a 起），但引用了同一块中 `let` / `const` / 类声明的函数不提升，必须先声明后使用（其捕获的变量在创建闭包时必须已存在） |
+| 函数体内的函数声明 | 提升到作用域开头，可以先调用后声明 | 同样提升（C5a 起）；引用了同一块中 `let` / `const` / 类声明的函数提升到第一个引用它的语句之前（它引用的这些声明都在该语句之前时；其捕获的变量在创建闭包时必须已存在），否则留在原处：在它之前的闭包可以引用它，但在声明执行前调用抛 `TypeError`（TS 中为所引用变量的 `ReferenceError`） |
+| 闭包引用同一块中后声明的 `const` / `let` | 允许（`const run = () => shell(); const shell = ...`），声明执行前调用抛 `ReferenceError` | 同样允许：变量在引用处之前按其声明的类型（注解，或探查初始化式得到）先行声明，在声明处赋值；声明执行前读取抛 `TypeError`。类型在引用处推断不出（初始化式用到更后面才声明且无法同样先行声明的名字）时报错 |
 | 展开实参的求值顺序（`f(a(), ...b())`） | 从左到右 | 展开的操作数先于其他实参求值 |
 | `数组 as [A, B]` | 只在编译期起作用 | 编译错误（design.md 11.14）：数组不是元组，需写 `[a[0], a[1]]` |
 | 元组按变量下标读取 `t[i]`（2c 起） | 元素类型的联合；越界得到 `undefined` | 类型相同；越界抛 `RangeError`（与数组的越界读一致） |
@@ -310,6 +311,8 @@
 - 带 getter 的对象字面量（`{ get value() { ... } }`）作泛型实参时，按 getter 的返回类型推断类型参数（同 tsc）。
 - 数组类型的联合（`RecursiveArray<T> | T[]`）可以展开、`for...of` 遍历，元素类型为各元素类型的联合（同 tsc）；要求元素表示相同（引用、或联合中装箱的值），不复制。`number[] | string[]` 这类元素表示不同的联合不能直接遍历或展开（tsc 允许），需先转换。
 - 条件表达式一个分支为空数组字面量时（`wide ? xs.map(f) : []`），空数组取另一分支的数组类型（同 tsc 的 `never[]` 合并）。
+- 期望类型为 `unknown` / `any` 时（含嵌在这样的数组、对象字面量中，如 `expect(x).toEqual({ files: [] })`），空数组字面量为 `unknown[]`（tsc 为 `never[]`）。
+- 数组字面量（含其中展开的数组）的期望类型是只有一个数组成员的联合时（`style={[a, ...(Array.isArray(s) ? s : [s])]}`，`StyleProp` 为 `T | RecursiveArray<T> | ...`），按该数组成员检查。
 
 - `Iterable<T>`：前导库接口 `{ [Symbol.iterator](): Generator<T> }`（TS 返回 `Iterator<T>`）；数组、字符串、元组、`Map` / `Set`、生成器与带 `[Symbol.iterator]` 的类都满足它（作泛型约束、`extends` 与 `infer`）。既可作泛型约束（`<I extends Iterable<T>>`，按实际类型单态化，零开销），也可作普通类型（参数、字段、返回值、函数类型、数组元素；经接口动态分派，`for...of` 走生成器）。字符串与数组是接口值：按前导库给它们原型的方法（`X.prototype.m = ...`，含 `[Symbol.iterator]`）结构匹配接口，转换不分配；接口值为字符串时 `typeof` 为 `"string"`、`===` 比较内容，同 JS。`length` 可经接口读写（如 `{ length: number }`）；每种数组类型各有一张接口表（`Dog[]` 与 `Cat[]` 可用作同一接口，各用各的 `join`；`readonly T[]` 与 `T[]` 共用）。与 TS 不同：`number` / `boolean` 不是接口值；编译器直接实现的数组方法（如 `push`）不参与匹配。条件类型中数组按元素判断（`number[] extends readonly unknown[]` 为真）。
 - `ReadonlyArray<T>` 是 `readonly T[]` 的别名（TS 中是接口）。`readonly T[]` 是独立的类型（运行时与数组相同）：下标写入、`length` 赋值与会修改数组的方法（`push` / `pop` / `shift` / `unshift` / `splice` / `sort` / `reverse` / `fill` / `copyWithin`）报错，`T[]` 可赋给它，反之不行（同 TS）。**数组的协变**：同 TS，`Dog[]` 可赋给 `Animal[]`（元素为同表示的超类型：基类、接口/对象类型、联合、`unknown` / `object`），是同一个数组。TS 在此不严密（之后可经 `Animal[]` 放进一只 `Cat`，再按 `Dog` 读出）；ts-lite 的数组记得自己的真实类型，经别的类型写入（下标赋值、`push`、`splice`、`unshift`、`fill` 等）时检查值是否属于真实元素类型（元组逐位置），不属于则抛 `TypeError`（如 ``cannot store a `Cat` in a `Dog[]` (used as `Animal[]`)``），TS 中则静默写入。字符串字面量数组同样可当作更宽的字符串数组（`"tabular-nums"[]` 当作 `("tabular-nums" | "small-caps")[]` 或 `string[]`），经宽类型写入不在字面量内的字符串时抛 `TypeError`（``cannot store "x" in a `"tabular-nums"[]` (used as `string[]`)``）。只有元素类型可能有更窄的真实类型（基类、接口/对象类型、联合、`unknown` / `object`、字符串）的写入处才检查，真实类型相同或是普通数组时只多一次整数比较（JIT 内联）；数值、布尔、叶子类数组的写入不检查。表示不同的元素（`string[]` 当 `(string | number)[]`）仍报错。泛型调用中回调返回的类型参数在推断时参考期望类型：`const xs: Animal[] = dogs.map((d) => d)` 推断 `U` 为 `Animal`（TS 推断为 `Dog`，再靠数组协变赋值），结果相同。前导库数组方法中不修改数组的都收 `readonly T[]`，回调的第三个参数为 `readonly T[]`（TS 对可变数组为 `T[]`）。`ReadonlyMap<K, V>` / `ReadonlySet<T>` 是前导库接口，`Map` / `Set` 按结构满足；迭代方法返回 `Generator`（TS 为 `MapIterator` 等），`forEach` 回调的第三个参数是 `Map` / `Set`（TS 为 `ReadonlyMap` / `ReadonlySet`：接口方法须与类的方法签名一致）。接口值可以 `for...of`、展开与 `Array.from`（经 `[Symbol.iterator]()` 或 `next()`）。`Set` 补上 `entries()`。

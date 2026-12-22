@@ -746,7 +746,10 @@ impl Checker<'_> {
         // The element type: from the expected type, or the common type of
         // the items (the element types of spread items).
         let mut stmts = Vec::new();
-        let elem_ty = match expected.and_then(|t| t.elem()) {
+        let elem_ty = match expected
+            .map(crate::expr::one_array_of)
+            .and_then(|t| t.elem())
+        {
             Some(t) => t,
             None => {
                 let mut common: Option<Ty> = None;

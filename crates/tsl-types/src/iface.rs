@@ -2104,7 +2104,14 @@ impl Checker<'_> {
                         values.push((format!("{}#fn", name.name), e));
                         continue;
                     }
-                    let e = self.check_expr(ctx, v, None);
+                    // (Inside an `unknown` value, `[]` is an `unknown[]`:
+                    // `expect(x).toEqual({ files: [] })`.)
+                    let inner = expected
+                        .filter(|t| matches!(*t, Ty::Unknown | Ty::Any))
+                        .filter(|_| {
+                            matches!(v.kind, ast::ExprKind::Array(_) | ast::ExprKind::Object(_))
+                        });
+                    let e = self.check_expr(ctx, v, inner);
                     self.check_storable(&e, v.span);
                     values.push((name.name.clone(), e));
                 }

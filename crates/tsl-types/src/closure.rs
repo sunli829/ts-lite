@@ -95,8 +95,10 @@ pub(crate) fn refers_in_closure(name: &str, e: &ast::Expr) -> bool {
 /// The order in which to check a statement list so that function
 /// declarations are hoisted as in JavaScript (`None`: as written). A
 /// function declaration moves to the front of its block unless it refers
-/// to a variable or class declared in the block (it then stays in place:
-/// its captures must exist when the closure is created); hoisted functions
+/// to a variable or class declared in the block (its captures must exist
+/// when the closure is created): it then moves to just before the first
+/// statement referring to it when what it refers to of the block is
+/// declared before that, and otherwise stays in place. Hoisted functions
 /// are ordered so that one referring to another comes after it.
 pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
     let funcs: Vec<usize> = (0..stmts.len())
@@ -106,23 +108,27 @@ pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
     if funcs.iter().enumerate().all(|(k, &i)| k == i) {
         return None;
     }
-    let mut declared: HashSet<String> = HashSet::new();
-    for s in stmts {
+    // Where each variable, class and function of the block is declared.
+    let mut decl_of: HashMap<String, usize> = HashMap::new();
+    for (i, s) in stmts.iter().enumerate() {
         match &s.kind {
             ast::StmtKind::Let { name, .. }
             | ast::StmtKind::LocalClass { name, .. }
             | ast::StmtKind::LocalGenericFn { name, .. } => {
-                declared.insert(name.name.clone());
+                decl_of.entry(name.name.clone()).or_insert(i);
             }
             ast::StmtKind::LetPattern { pattern, .. } => {
                 let mut names = Vec::new();
                 crate::generator::pattern_names(pattern, &mut names);
-                declared.extend(names.into_iter().map(|n| n.name));
+                for n in names {
+                    decl_of.entry(n.name).or_insert(i);
+                }
             }
             _ => {}
         }
     }
-    let mut left: Vec<(usize, String, HashSet<String>)> = Vec::new();
+    let declared: HashSet<String> = decl_of.keys().cloned().collect();
+    let mut all: Vec<(usize, String, HashSet<String>)> = Vec::new();
     for &i in &funcs {
         let ast::StmtKind::Function(f) = &stmts[i].kind else {
             unreachable!("a function declaration")
@@ -132,13 +138,32 @@ pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
             ..Walker::default()
         };
         w.stmts(&f.body.stmts);
-        if w.nested.is_disjoint(&declared) {
-            left.push((i, f.name.name.clone(), w.nested));
+        decl_of.entry(f.name.name.clone()).or_insert(i);
+        all.push((i, f.name.name.clone(), w.nested));
+    }
+    let mut left: Vec<(usize, String, HashSet<String>)> = all
+        .iter()
+        .filter(|(_, _, refs)| refs.is_disjoint(&declared))
+        .cloned()
+        .collect();
+    // A function referring to one that stays in place stays as well (it
+    // would be checked before the other is declared).
+    loop {
+        let staying: HashSet<String> = all
+            .iter()
+            .filter(|(i, ..)| !left.iter().any(|(k, ..)| k == i))
+            .map(|(_, name, _)| name.clone())
+            .collect();
+        let before = left.len();
+        left.retain(|(_, _, refs)| refs.is_disjoint(&staying));
+        if left.len() == before {
+            break;
         }
     }
-    if left.is_empty() {
-        return None;
-    }
+    let staying: Vec<(usize, String, HashSet<String>)> = all
+        .into_iter()
+        .filter(|(i, ..)| !left.iter().any(|(k, ..)| k == i))
+        .collect();
     // Functions another one refers to first (as written in a cycle).
     let mut order: Vec<usize> = Vec::new();
     while !left.is_empty() {
@@ -154,7 +179,119 @@ pub(crate) fn hoist_order(stmts: &[ast::Stmt]) -> Option<Vec<usize>> {
     }
     let rest: Vec<usize> = (0..stmts.len()).filter(|i| !order.contains(i)).collect();
     order.extend(rest);
+    // The others: before the first statement referring to them, when what
+    // they refer to of the block is declared before it (`effect(() =>
+    // refresh()); function refresh() { … }`).
+    if !staying.is_empty() {
+        let uses: Vec<HashSet<String>> = stmts
+            .iter()
+            .map(|s| {
+                let mut w = Walker {
+                    depth: 1,
+                    ..Walker::default()
+                };
+                w.stmt(s);
+                w.nested
+            })
+            .collect();
+        let pos = |order: &[usize], i: usize| order.iter().position(|&x| x == i).expect("in order");
+        loop {
+            let mut moved = false;
+            for (k, name, refs) in &staying {
+                let at = pos(&order, *k);
+                let Some(first) = (0..at).find(|&p| uses[order[p]].contains(name)) else {
+                    continue;
+                };
+                let ready = refs.iter().all(|r| match decl_of.get(r) {
+                    Some(&d) if d != *k => pos(&order, d) < first,
+                    _ => true,
+                });
+                if ready {
+                    let x = order.remove(at);
+                    order.insert(first, x);
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+    if order.iter().enumerate().all(|(k, &i)| k == i) {
+        return None;
+    }
     Some(order)
+}
+
+/// Forward references in a statement list: declarations a nested
+/// function in an earlier statement refers to (`const run = () =>
+/// shell(); const shell = () => …`).
+pub(crate) struct ForwardRefs {
+    /// `(index of the first statement referring to it, index of the
+    /// declaration)`.
+    pub first: Vec<(usize, usize)>,
+    /// For each statement, the names nested functions in it refer to.
+    pub refs: Vec<HashSet<String>>,
+    /// The index of each variable or function declaration, by name.
+    pub decls: HashMap<String, usize>,
+}
+
+impl ForwardRefs {
+    /// The declarations to declare before statement `i`: those first
+    /// referred to there, and (for their types) the later declarations
+    /// they refer to, in the order written.
+    pub fn before(&self, i: usize) -> Vec<usize> {
+        let mut set: Vec<usize> = self
+            .first
+            .iter()
+            .filter(|(at, _)| *at == i)
+            .map(|&(_, j)| j)
+            .collect();
+        let mut k = 0;
+        while k < set.len() {
+            for name in &self.refs[set[k]] {
+                if let Some(&d) = self.decls.get(name) {
+                    if d > i && !set.contains(&d) {
+                        set.push(d);
+                    }
+                }
+            }
+            k += 1;
+        }
+        set.sort_unstable();
+        set
+    }
+}
+
+/// The [`ForwardRefs`] of `stmts`.
+pub(crate) fn forward_refs(stmts: &[ast::Stmt]) -> ForwardRefs {
+    let mut refs: Vec<HashSet<String>> = Vec::with_capacity(stmts.len());
+    let mut first = Vec::new();
+    let mut decls = HashMap::new();
+    for (j, s) in stmts.iter().enumerate() {
+        let name = match &s.kind {
+            ast::StmtKind::Let {
+                kind: ast::LetKind::Const | ast::LetKind::Let,
+                name,
+                init: Some(_),
+                ..
+            } => Some(&name.name),
+            ast::StmtKind::Function(f) if !f.is_async && !f.generator && f.overloads.is_empty() => {
+                Some(&f.name.name)
+            }
+            _ => None,
+        };
+        if let Some(name) = name {
+            decls.entry(name.clone()).or_insert(j);
+            if let Some(i) = refs.iter().position(|r| r.contains(name)) {
+                first.push((i, j));
+            }
+        }
+        let mut w = Walker::default();
+        w.stmt(s);
+        refs.push(w.nested);
+    }
+    ForwardRefs { first, refs, decls }
 }
 
 /// The target of `ref={v}` in a JSX element's call (`v` a name or a
@@ -195,6 +332,9 @@ struct Walker {
     /// Inside nested functions: the names their scopes declare, which
     /// hide the enclosing function's variables of those names.
     scopes: Vec<HashSet<String>>,
+    /// For each statement list being walked: the names nested functions
+    /// in its statements walked so far refer to.
+    earlier: Vec<HashSet<String>>,
 }
 
 impl Walker {
@@ -246,8 +386,27 @@ impl Walker {
     }
 
     fn stmts(&mut self, stmts: &[ast::Stmt]) {
-        for s in stmts {
-            self.stmt(s);
+        // (In the order they are checked in, hoisted functions first.)
+        let order: Vec<usize> = hoist_order(stmts).unwrap_or_else(|| (0..stmts.len()).collect());
+        self.earlier.push(HashSet::new());
+        for i in order {
+            let outer = std::mem::take(&mut self.nested);
+            self.stmt(&stmts[i]);
+            let added = std::mem::replace(&mut self.nested, outer);
+            if let Some(e) = self.earlier.last_mut() {
+                e.extend(added.iter().cloned());
+            }
+            self.nested.extend(added);
+        }
+        self.earlier.pop();
+    }
+
+    /// A variable or function declared after a nested function in an
+    /// earlier statement of its list referring to it: assigned after that
+    /// function captured it (see `Checker::forward_decls`).
+    fn declared_late(&mut self, name: &str) {
+        if self.earlier.last().is_some_and(|e| e.contains(name)) {
+            self.assigned.insert(name.to_string());
         }
     }
 
@@ -255,6 +414,7 @@ impl Walker {
         use ast::StmtKind as S;
         match &s.kind {
             S::Let { init, name, .. } => {
+                self.declared_late(&name.name);
                 self.declare(&name.name);
                 if let Some(e) = init {
                     // `const t = setInterval(() => clearInterval(t))`: the
@@ -347,6 +507,7 @@ impl Walker {
                 }
             }
             S::Function(f) => {
+                self.declared_late(&f.name.name);
                 self.declare(&f.name.name);
                 self.function(&f.params, |w| w.stmts(&f.body.stmts));
             }

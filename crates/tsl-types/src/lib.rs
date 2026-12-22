@@ -612,6 +612,9 @@ struct Checker<'a> {
     typeof_locals: HashMap<String, Ty>,
     /// Module variables whose type is being inferred for `typeof`.
     typeof_pending: HashSet<GlobalId>,
+    /// The types of module variables found before their declarations are
+    /// checked (see `global_type_on_demand`).
+    on_demand_types: HashMap<GlobalId, Ty>,
     fn_instances: HashMap<(FuncId, Vec<Ty>), FuncId>,
     /// Functions filling in omitted arguments, by (function, number of
     /// arguments given).
@@ -784,6 +787,10 @@ struct FnCtx {
     ret_widened: bool,
     /// Type predicates on `const` local arrow/function values.
     local_predicates: HashMap<LocalId, ResolvedPredicate>,
+    /// Variables and functions declared before their declaration for a
+    /// nested function in an earlier statement (see `forward_declare`), by
+    /// declaration span.
+    forward: HashMap<Span, LocalId>,
     /// Overload signatures of nested function declarations.
     local_overloads: HashMap<LocalId, Vec<overload::Overload>>,
     /// Compile-time constant values of `const` locals (for computed property
@@ -834,6 +841,7 @@ impl FnCtx {
             evolved: HashMap::new(),
             ret_widened: false,
             local_predicates: HashMap::new(),
+            forward: HashMap::new(),
             local_overloads: HashMap::new(),
             const_locals: HashMap::new(),
             literal_locals: HashMap::new(),
@@ -935,6 +943,7 @@ impl<'a> Checker<'a> {
             resolving_generic_aliases: Vec::new(),
             typeof_locals: HashMap::new(),
             typeof_pending: HashSet::new(),
+            on_demand_types: HashMap::new(),
             fn_instances: HashMap::new(),
             default_fillers: HashMap::new(),
             maybe_fillers: HashMap::new(),
@@ -2341,6 +2350,7 @@ impl<'a> Checker<'a> {
                 _ => None,
             },
             Binding::Class(c) => item_file(self.classes[c].item),
+            Binding::Alias(item) => item_file(item),
             _ => None,
         }
     }
@@ -2530,6 +2540,15 @@ impl<'a> Checker<'a> {
                 && self.binding_file(old).is_some_and(|f| globals.contains(&f))
             {
                 self.module_scope.insert(name.name.clone(), binding);
+                return;
+            }
+            // (And the other way round: the global declaration comes later.)
+            if globals.contains(&name.span.file)
+                && (self.imported_locals.contains(&name.name)
+                    || self
+                        .binding_file(old)
+                        .is_some_and(|f| !globals.contains(&f)))
+            {
                 return;
             }
         }
@@ -3774,7 +3793,9 @@ impl<'a> Checker<'a> {
     /// The type of module variable `id` declared without a type, for
     /// `typeof`, before its initializer is checked: its initializer's type,
     /// found by a probe (`None` when it has none, or refers to itself).
-    pub(crate) fn global_type_on_demand(&mut self, id: GlobalId) -> Option<Ty> {
+    /// `const_only`: for `const` declarations only (whose type is that of
+    /// the initializer, unlike an evolving `let`).
+    pub(crate) fn global_type_on_demand(&mut self, id: GlobalId, const_only: bool) -> Option<Ty> {
         let span = self.globals[id.0 as usize].span;
         let module = self.module;
         // A declared type not resolved yet (named by `typeof` in an
@@ -3809,8 +3830,19 @@ impl<'a> Checker<'a> {
             }) if *s == span => Some((e, *kind)),
             _ => None,
         })?;
+        if const_only && kind != ast::LetKind::Const {
+            return None;
+        }
+        if let Some(&t) = self.on_demand_types.get(&id) {
+            return Some(t);
+        }
         if !self.typeof_pending.insert(id) {
             return None;
+        }
+        // (Imported functions it calls linked first: it may be needed while
+        // signatures are declared.)
+        if self.typeof_pending.len() == 1 {
+            self.link_modules(false);
         }
         let before = self.diags.len();
         let mut ctx = FnCtx::new(RetMode::Known(Ty::Void), true, self.globals.len());
@@ -3819,9 +3851,14 @@ impl<'a> Checker<'a> {
             this.keep_literals = kind == ast::LetKind::Const;
             ty = Some(this.check_expr(ctx, init, None).ty);
         });
+        // (Not known when its initializer has errors here: a part of its
+        // type may be missing.)
+        let failed = self.has_errors_since(before);
         self.diags.truncate(before);
         self.typeof_pending.remove(&id);
-        ty.filter(|t| *t != Ty::Error)
+        let ty = ty.filter(|t| *t != Ty::Error && !failed)?;
+        self.on_demand_types.insert(id, ty);
+        Some(ty)
     }
 
     fn lookup(&self, ctx: &FnCtx, name: &str) -> Option<Binding> {

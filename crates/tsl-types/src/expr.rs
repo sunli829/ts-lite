@@ -4010,12 +4010,16 @@ impl Checker<'_> {
                     return error_expr(span);
                 }
                 // (While the type of another global is found on demand, for
-                // `typeof`: the globals its initializer reads too.)
+                // `typeof`: the globals its initializer reads too; in a
+                // function checked before a constant's declaration: the
+                // constant.)
                 let known = self.globals[global.0 as usize].ty.or_else(|| {
-                    if self.typeof_pending.is_empty() {
-                        None
+                    if !self.typeof_pending.is_empty() {
+                        self.global_type_on_demand(global, false)
+                    } else if !ctx.is_init {
+                        self.global_type_on_demand(global, true)
                     } else {
-                        self.global_type_on_demand(global)
+                        None
                     }
                 });
                 match known {
@@ -5813,6 +5817,55 @@ impl Checker<'_> {
                 }
             }
         }
+        if self.definite_target(ctx, target) {
+            // `x++` on a `let x!: T` variable (`T | undefined` until
+            // assigned): `x = x! + 1`.
+            let mut stmts = Vec::new();
+            let cur = self.check_expr(ctx, target, None);
+            let ty = cur.ty;
+            if !ty.is_numeric() {
+                if ty != Ty::Error {
+                    self.error(
+                        codes::BAD_OPERANDS,
+                        format!("`++`/`--` needs a numeric variable, found `{ty}`"),
+                        target.span,
+                    );
+                }
+                return error_expr(span);
+            }
+            let old = self.bind_temp(ctx, cur, &mut stmts);
+            let next = e(
+                ast::ExprKind::Binary {
+                    op: if increment {
+                        ast::BinaryOp::Add
+                    } else {
+                        ast::BinaryOp::Sub
+                    },
+                    lhs: Box::new(old.clone()),
+                    rhs: Box::new(e(
+                        ast::ExprKind::Number {
+                            value: 1.0,
+                            is_int: true,
+                        },
+                        span,
+                    )),
+                },
+                span,
+            );
+            let next = self.check_expr_coerce(ctx, &next, ty);
+            let next = self.bind_temp(ctx, next, &mut stmts);
+            let set = self.assign(ctx, None, target, &next, span);
+            stmts.push(hir::Stmt::Expr(set));
+            let res = self.check_expr(ctx, if prefix { &next } else { &old }, None);
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(res),
+                },
+                ty,
+                span,
+            );
+        }
         let write = Write::Update { increment, prefix };
         if let Some(e) = self.any_compound(ctx, target, write, span) {
             return e;
@@ -6100,6 +6153,19 @@ impl Checker<'_> {
                 }
             }
         }
+        if let Some(bop) = op.filter(|_| self.definite_target(ctx, target)) {
+            // `x op= v` on a `let x!: T` variable (`T | undefined` until
+            // assigned): `x = x! op v`.
+            let next = e(
+                ast::ExprKind::Binary {
+                    op: bop,
+                    lhs: Box::new(target.clone()),
+                    rhs: Box::new(value.clone()),
+                },
+                span,
+            );
+            return self.assign(ctx, None, target, &next, span);
+        }
         if let Some(e) = self.any_compound(ctx, target, Write::Assign(op, value), span) {
             return e;
         }
@@ -6332,6 +6398,19 @@ impl Checker<'_> {
             ty,
             span,
         )
+    }
+
+    /// Whether `target` names a `let x!: T` variable of this function or a
+    /// capture of one (see `FnCtx::definite`).
+    fn definite_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> bool {
+        let ast::ExprKind::Ident(id) = &target.kind else {
+            return false;
+        };
+        match self.resolve_name(ctx, &id.name) {
+            Some(Binding::Local { id, .. }) => ctx.definite.contains_key(&id),
+            Some(Binding::Captured(i)) => ctx.captures[i as usize].definite.is_some(),
+            _ => false,
+        }
     }
 
     /// Checks an index: an integer (converted to `i32`) or a `number`.
@@ -6610,15 +6689,7 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        // `T[] | null` (an optional parameter), `string | T[]`: the one
-        // array type of a union.
-        let expected = expected.map(|t| {
-            let mut arrays = t.members().into_iter().filter(|m| m.elem().is_some());
-            match (arrays.next(), arrays.next()) {
-                (Some(a), None) if t.is_union() => a,
-                _ => t,
-            }
-        });
+        let expected = expected.map(one_array_of);
         if expected == Some(Ty::Error) {
             // The annotation was already reported.
             for item in items {
@@ -6630,6 +6701,11 @@ impl Checker<'_> {
         if items.is_empty() {
             return match expected_elem {
                 Some(e) => mk(ExprKind::ArrayLit(Vec::new()), Ty::array(e), span),
+                // Where any value goes (`expect(xs).toEqual([])`; `never[]`
+                // in TypeScript): an `unknown[]` (read back as `unknown[]`).
+                None if matches!(expected, Some(Ty::Unknown | Ty::Any)) => {
+                    mk(ExprKind::ArrayLit(Vec::new()), Ty::array(Ty::Unknown), span)
+                }
                 None => {
                     self.diags.push(
                         Diagnostic::error(
@@ -6657,8 +6733,16 @@ impl Checker<'_> {
                 // hint, then convert everything to the common type (as in
                 // TypeScript, `[1, "a"]` is a `(number | string)[]`).
                 let mut ty: Option<Ty> = None;
+                // (Inside an `unknown` value, `[]` is an `unknown[]`.)
+                let open = expected.filter(|t| matches!(*t, Ty::Unknown | Ty::Any));
                 for item in items {
-                    let x = self.check_expr(ctx, item, ty.filter(|t| t.is_numeric()));
+                    let hint = ty.filter(|t| t.is_numeric()).or(open.filter(|_| {
+                        matches!(
+                            item.kind,
+                            ast::ExprKind::Array(_) | ast::ExprKind::Object(_)
+                        )
+                    }));
+                    let x = self.check_expr(ctx, item, hint);
                     ty = Some(match ty {
                         None => x.ty,
                         Some(t) => crate::typeops::common_type(t, x.ty),
@@ -9145,4 +9229,15 @@ fn keeps_declared_literals(ty: Ty) -> bool {
                 .members()
                 .iter()
                 .any(|m| !m.is_literal() && !m.is_nullish()))
+}
+
+/// The one array type of union `t` (`T[] | null` for an optional parameter,
+/// `string | T[]`, `T | RecursiveArray<T>`), else `t`: what an array
+/// literal written for `t` is.
+pub(crate) fn one_array_of(t: Ty) -> Ty {
+    let mut arrays = t.members().into_iter().filter(|m| m.elem().is_some());
+    match (arrays.next(), arrays.next()) {
+        (Some(a), None) if t.is_union() => a,
+        _ => t,
+    }
 }

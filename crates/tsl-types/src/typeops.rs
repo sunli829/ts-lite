@@ -406,7 +406,7 @@ impl Checker<'_> {
         let value_ty = |this: &mut Self, b: Option<Binding>| match b {
             Some(Binding::Global { id, .. }) => this.globals[id.0 as usize]
                 .ty
-                .or_else(|| this.global_type_on_demand(id)),
+                .or_else(|| this.global_type_on_demand(id, false)),
             _ => None,
         };
         let mut obj = value_ty(self, self.module_get(head));
@@ -514,7 +514,7 @@ impl Checker<'_> {
             }) {
                 Some(Binding::Global { id, .. }) => match self.globals[id.0 as usize]
                     .ty
-                    .or_else(|| self.global_type_on_demand(id))
+                    .or_else(|| self.global_type_on_demand(id, false))
                 {
                     Some(t) => t,
                     None => {
