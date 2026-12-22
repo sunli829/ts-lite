@@ -99,6 +99,76 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
     }
 }
 
+/// Checks the write of `v` at `index` of array `arr` through a site of
+/// array type `ty` (`tsl_mir::Inst::ArrayStoreCheck`): when the array has
+/// another type (a `Dog[]` used as an `Animal[]`), `v` must be a value of
+/// its element type (of its element at `index` for a tuple), with the same
+/// representation.
+///
+/// # Safety
+///
+/// `arr` must be a live array of `heap`, `v` 0 or a live object of it.
+pub(crate) unsafe fn array_store_check(
+    heap: &mut Heap,
+    prog: &Program,
+    first_class: u32,
+    arr: Raw,
+    index: i64,
+    v: Raw,
+    ty: u32,
+) -> Result<(), RuntimeError> {
+    // SAFETY: guaranteed by the caller.
+    let tid = unsafe { tsl_runtime::type_id_of(arr) };
+    if tid == tsl_runtime::ARRAY_TY || tid == heap.array_type_id(ty) {
+        return Ok(());
+    }
+    let Some(k) = heap.array_type_index(tid) else {
+        return Ok(());
+    };
+    let Some((elem, by_index)) = prog.array_checks.get(k as usize) else {
+        return Ok(());
+    };
+    let check = usize::try_from(index)
+        .ok()
+        .and_then(|i| by_index.get(i).copied())
+        .unwrap_or(*elem);
+    let Some(t) = check else {
+        return Ok(());
+    };
+    // SAFETY: as above.
+    if unsafe { checked_cast(heap, prog, first_class, v, &prog.casts[t as usize]) } == Ok(v) {
+        return Ok(());
+    }
+    // SAFETY: as above.
+    let kind = unsafe { heap.kind_of(v) };
+    let what = match kind {
+        ValueKind::Object(t)
+            if t >= first_class && ((t - first_class) as usize) < prog.classes.len() =>
+        {
+            let class = &prog.classes[(t - first_class) as usize];
+            if class.kind == ClassKind::Plain {
+                format!("a `{}`", class.name)
+            } else {
+                describe(kind).to_string()
+            }
+        }
+        _ => describe(kind).to_string(),
+    };
+    let name = &prog.array_types[k as usize];
+    let at = if by_index.is_empty() {
+        String::new()
+    } else {
+        format!(" at index {index}")
+    };
+    Err(RuntimeError::new(
+        ErrorKind::TypeError,
+        format!(
+            "cannot store {what} in a `{name}`{at} (used as `{}`)",
+            prog.array_types[ty as usize]
+        ),
+    ))
+}
+
 /// Converts `v` (an `any` value) to `target`.
 ///
 /// # Safety

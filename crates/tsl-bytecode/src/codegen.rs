@@ -57,6 +57,11 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         itable_index,
         ifaces: prog.ifaces.clone(),
         array_types: prog.array_types.iter().map(|t| t.name.clone()).collect(),
+        array_checks: prog
+            .array_types
+            .iter()
+            .map(|t| (t.check, t.index_checks.clone()))
+            .collect(),
         classes: prog
             .classes
             .iter()
@@ -529,6 +534,7 @@ impl Emitter<'_> {
             | Inst::StrCharLen { .. }
             | Inst::ArrayNew { .. }
             | Inst::ArrayTag { .. }
+            | Inst::ArrayStoreCheck { .. }
             | Inst::ArrayLen { .. }
             | Inst::ArrayGet { .. }
             | Inst::ArraySet { .. }
@@ -810,6 +816,20 @@ impl Emitter<'_> {
                 ext,
                 ExtOp::ArrTag {
                     a: reg(*array),
+                    ty: *ty,
+                },
+            )),
+            Inst::ArrayStoreCheck {
+                array,
+                index,
+                value,
+                ty,
+            } => code.push(push_ext(
+                ext,
+                ExtOp::ArrStoreCheck {
+                    a: reg(*array),
+                    i: reg(*index),
+                    v: reg(*value),
                     ty: *ty,
                 },
             )),

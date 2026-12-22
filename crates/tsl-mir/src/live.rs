@@ -112,6 +112,7 @@ impl Inst {
             | CaptureSet { .. }
             | CheckNonNull { .. }
             | ArrayTag { .. }
+            | ArrayStoreCheck { .. }
             | DictSet { .. } => None,
         }
     }
@@ -176,6 +177,7 @@ impl Inst {
             | CaptureSet { .. }
             | CheckNonNull { .. }
             | ArrayTag { .. }
+            | ArrayStoreCheck { .. }
             | DictSet { .. } => None,
         }
     }
@@ -229,6 +231,12 @@ impl Inst {
                 f(*index);
             }
             ArraySet {
+                array,
+                index,
+                value,
+                ..
+            }
+            | ArrayStoreCheck {
                 array,
                 index,
                 value,
@@ -332,6 +340,12 @@ impl Inst {
                 f(index);
             }
             ArraySet {
+                array,
+                index,
+                value,
+                ..
+            }
+            | ArrayStoreCheck {
                 array,
                 index,
                 value,

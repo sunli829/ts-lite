@@ -28,4 +28,4 @@ error[TSL2001]: expected `(number | string)[]`, found `[number, number]`
 14 | const ws: (number | string)[] = n;
    |                                 ^
    |
-   = help: the array would be the tuple itself, and could be given values its elements do not allow; take a `readonly (number | string)[]` if it is only read, or copy it with `[...t]`
+   = help: a tuple used as an array is the same array: its elements must be values of `number | string` with the same representation; copy it into an array with `[...t]`

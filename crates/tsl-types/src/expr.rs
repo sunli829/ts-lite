@@ -1,7 +1,7 @@
 //! Expression checking.
 
 use tsl_diagnostics::{codes, Diagnostic, Severity, Span};
-use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Lit, Place, Ty, UnOp};
+use tsl_hir::{self as hir, BinOp, CmpOp, Const, ExprKind, Lit, Place, Ty, TyKind, UnOp};
 use tsl_syntax::ast;
 
 use crate::{
@@ -878,36 +878,46 @@ impl Checker<'_> {
                 return self.coerce(e, target);
             }
         }
-        // A tuple stored as an array (see `Ty::tuple_array`) as an array:
-        // the same array (a change through either is seen through the
-        // other, as in JavaScript), when the array cannot be given values
-        // the tuple's elements do not allow: they all have its element
-        // type, or it is `readonly`.
-        if let (Some(_), Some(elems), Some(te)) = (
-            e.ty.tuple_array(),
-            e.ty.tuple_fields(),
-            target.non_null().elem(),
-        ) {
-            let arr = target.non_null();
-            let fits = match arr.kind() {
-                tsl_hir::TyKind::Array(_) => elems.iter().all(|&x| x == te),
-                tsl_hir::TyKind::ReadonlyArray(_) => elems
-                    .iter()
-                    .all(|&x| x == te || self.same_repr_subtype(x, te)),
-                _ => false,
+        // An array, or a tuple stored as an array (see `Ty::tuple_array`),
+        // as an array of supertypes of its elements (also a member of a
+        // union): the same array (a change through either is seen through
+        // the other, as in JavaScript); see `array_view`.
+        if let Some((arr, opened)) = self.array_view(e.ty, target) {
+            let span = e.span;
+            // (The array type of the values, for the itables of `arr`'s
+            // interfaces.)
+            let own = match e.ty.tuple_fields() {
+                Some(es) if es.iter().all(|&x| x == es[0]) => Ty::array(es[0]),
+                Some(_) => e.ty.tuple_array().expect("tuple stored as an array"),
+                None => e.ty,
             };
-            if fits {
-                let span = e.span;
-                let e = mk(
-                    ExprKind::Seq {
-                        stmts: Vec::new(),
-                        value: Box::new(e),
-                    },
-                    arr,
+            self.note_array_upcast(own, arr);
+            if !opened.is_empty() {
+                self.perf(
+                    codes::PERF_OPEN_IFACE,
+                    format!(
+                        "the elements of `{}` used as `{}`: their properties are read by name at run time",
+                        e.ty,
+                        arr.elem().expect("array type")
+                    ),
                     span,
+                    "build the elements with all of their properties",
                 );
-                return self.coerce(e, target);
+                for t in opened {
+                    if !self.opened_ifaces.contains(&t) {
+                        self.opened_ifaces.push(t);
+                    }
+                }
             }
+            let e = mk(
+                ExprKind::Seq {
+                    stmts: Vec::new(),
+                    value: Box::new(e),
+                },
+                arr,
+                span,
+            );
+            return self.coerce(e, target);
         }
         // A function with properties as a function: its function.
         if target.non_null().signature().is_some() && e.ty.signature().is_none() {
@@ -1151,15 +1161,9 @@ impl Checker<'_> {
         if crate::typeops::tuple_elems(e.ty).is_some_and(|es| !es.is_empty()) {
             if let Some(te) = target.non_null().elem() {
                 d = d.with_help(if e.ty.tuple_array().is_some() {
-                    let te = if te.is_union() {
-                        format!("({te})")
-                    } else {
-                        te.to_string()
-                    };
                     format!(
-                        "the array would be the tuple itself, and could be given values its elements do not \
-                         allow; take a `readonly {te}[]` if it is only read, or copy \
-                         it with `[...t]`"
+                        "a tuple used as an array is the same array: its elements must be values of \
+                         `{te}` with the same representation; copy it into an array with `[...t]`"
                     )
                 } else {
                     "a tuple of elements of different representations is a fixed-length struct, \
@@ -7159,12 +7163,157 @@ impl Checker<'_> {
                 return from != to && self.same_repr_subtype(fe, te);
             }
         }
+        // An array as an array of supertypes (as in TypeScript): writes
+        // through it are checked against the array's own element type
+        // (`tsl_mir::Inst::ArrayStoreCheck`).
+        if let hir::TyKind::Array(te) = to.kind() {
+            if let Some(fe) = from.elem() {
+                return from != to && fe != te && self.store_covariant(fe, te);
+            }
+        }
         match (self.class_index(from), self.class_index(to)) {
             (Some(a), Some(b)) => {
                 (a != b || from != to) && self.is_subclass(a, b) && Self::ext_within(from, to)
             }
             _ => false,
         }
+    }
+
+    /// The array type (`target` or one of its members) that a value of
+    /// `from`, an array or a tuple stored as an array, is used as without a
+    /// copy: its elements are of supertypes with the same representation
+    /// (subclasses, members of unions, object types of interfaces); for a
+    /// mutable array, values written through it are checked against the
+    /// elements' own types at run time (`tsl_mir::Inst::ArrayStoreCheck`).
+    ///
+    /// Also the interfaces (object types) its elements are used as with
+    /// their properties read by name (design doc 11.17), to open.
+    pub(crate) fn array_view(&mut self, from: Ty, target: Ty) -> Option<(Ty, Vec<Ty>)> {
+        let elems = match from.kind() {
+            TyKind::Object(_) => {
+                from.tuple_array()?;
+                from.tuple_fields()?
+            }
+            TyKind::Array(_) | TyKind::MatchArray(_) | TyKind::MatchIndices(_) => {
+                vec![from.elem().expect("array type")]
+            }
+            _ => return None,
+        };
+        let candidates: Vec<Ty> = target
+            .members()
+            .into_iter()
+            .filter(|&t| {
+                t != from && matches!(t.kind(), TyKind::Array(_) | TyKind::ReadonlyArray(_))
+            })
+            .collect();
+        'arrays: for arr in candidates {
+            let te = arr.elem().expect("array type");
+            let readonly = arr.is_readonly_array();
+            if !readonly && !elems.iter().all(|&x| x == te) && !self.store_target(te) {
+                continue;
+            }
+            let mut opened = Vec::new();
+            for &x in &elems {
+                if x == te {
+                    continue;
+                }
+                if !self.elem_upcasts(x, te, &mut opened)
+                    || (!readonly && (x.is_dynamic() || !self.castable(x)))
+                {
+                    continue 'arrays;
+                }
+            }
+            // (The interfaces of the elements' checks.)
+            if !readonly {
+                for &x in &elems {
+                    for m in x.members() {
+                        if m.is_structural() {
+                            self.iface_id(m);
+                        }
+                    }
+                }
+            }
+            return Some((arr, opened));
+        }
+        None
+    }
+
+    /// Whether every value of `x` is one of `te` with the same
+    /// representation, used as it is.
+    /// (Or as an object type whose properties are read by name, added to
+    /// `opened`; see `implicit_open`.)
+    fn elem_upcasts(&mut self, x: Ty, te: Ty, opened: &mut Vec<Ty>) -> bool {
+        if self.same_repr_subtype(x, te) {
+            return true;
+        }
+        let targets = te.members();
+        if !targets.iter().all(|t| t.is_reference()) {
+            return false;
+        }
+        for m in x.members() {
+            let fits = targets.iter().any(|&t| {
+                t == m
+                    || m.lit_within(t)
+                    || self.upcasts_to(m, t)
+                    || (t.is_structural()
+                        && m.is_reference()
+                        && !m.is_nullish()
+                        && !crate::proto::is_builtin_impl(m)
+                        && self.structural_mismatch(m, t) == Some(None))
+            });
+            if fits {
+                continue;
+            }
+            if self.no_implicit_open || !m.is_structural() {
+                return false;
+            }
+            let found = targets.iter().find_map(|&t| {
+                if !t.is_structural() {
+                    return None;
+                }
+                let mut missing = Vec::new();
+                let mut more = Vec::new();
+                (self.open_fit(m, t, &mut missing, &mut more, 0) && missing.is_empty())
+                    .then_some(more)
+            });
+            match found {
+                Some(more) => opened.extend(more),
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether writes to arrays of `te` are checked at run time (see
+    /// `tsl_mir::Inst::ArrayStoreCheck`), so that an array of subtypes
+    /// may be used as one: not numbers, strings, arrays, functions or
+    /// dictionaries.
+    fn store_target(&self, te: Ty) -> bool {
+        te.is_reference()
+            && te.repr() != Ty::Str
+            && !te.is_nullish()
+            && !matches!(
+                te.kind(),
+                TyKind::Array(_)
+                    | TyKind::ReadonlyArray(_)
+                    | TyKind::MatchArray(_)
+                    | TyKind::MatchIndices(_)
+                    | TyKind::Dict(_)
+                    | TyKind::Func(..)
+            )
+    }
+
+    /// Whether an array of `fe` may be used as an array of `te` (a
+    /// supertype with the same representation): writes through it are
+    /// checked at run time against `fe` (see
+    /// `tsl_mir::Inst::ArrayStoreCheck`), so `fe` must be checkable, and
+    /// `te` a type whose arrays are checked (not numbers, strings,
+    /// arrays, functions or dictionaries).
+    pub(crate) fn store_covariant(&self, fe: Ty, te: Ty) -> bool {
+        self.store_target(te)
+            && !fe.is_dynamic()
+            && self.same_repr_subtype(fe, te)
+            && self.castable(fe)
     }
 
     /// Whether the extra properties of `to` (a `C & { ... }` type) are

@@ -114,6 +114,8 @@ impl Inst {
                     NONE
                 }
             }
+            // (Checking a value against a union may box it.)
+            Inst::ArrayStoreCheck { .. } => RUNTIME,
             // A checked write may append (and grow the array).
             Inst::ArraySet { checked, .. } => {
                 if *checked {

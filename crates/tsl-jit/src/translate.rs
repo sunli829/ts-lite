@@ -1625,6 +1625,19 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let ty = c.i32c(*ty as i64);
             c.rt(Helper::ArrayTag, &[ctx, a, ty]);
         }
+        Inst::ArrayStoreCheck {
+            array,
+            index,
+            value,
+            ty,
+        } => {
+            let a = c.get(*array);
+            let i = c.get(*index);
+            let v = c.get(*value);
+            let ty = c.i32c(*ty as i64);
+            c.rt(Helper::ArrayStoreCheck, &[ctx, a, i, v, ty]);
+            c.check_pending();
+        }
         Inst::ArrayLen { dst, array } => {
             let a = c.get(*array);
             let len = c.b.ins().load(types::I32, mem(), a, AUX);

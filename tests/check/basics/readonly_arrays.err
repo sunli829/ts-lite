@@ -36,10 +36,8 @@ error[TSL2001]: expected `number[]`, found `readonly number[]`
   |
   = help: a `readonly` array cannot be changed; copy it with `[...a]`
 
-error[TSL2001]: expected `Animal[]`, found `Dog[]`
-  --> readonly_arrays.ts:10:22
+error[TSL2001]: expected `(number | string)[]`, found `string[]`
+  --> readonly_arrays.ts:14:36
    |
-10 | const as: Animal[] = dogs;
-   |                      ^^^^
-   |
-   = help: an array of `Animal` could be given other `Animal` values; take a `readonly Animal[]` if it is only read
+14 | const mixed: (string | number)[] = words;
+   |                                    ^^^^^

@@ -275,6 +275,23 @@ unsafe extern "C" fn array_tag(ctx: *mut VmCtx, arr: u64, ty: u32) {
     }
 }
 
+unsafe extern "C" fn array_store_check(ctx: *mut VmCtx, arr: u64, index: i32, v: u64, ty: u32) {
+    unsafe {
+        let e = env(ctx);
+        if let Err(err) = crate::dynamic::array_store_check(
+            e.heap,
+            e.prog,
+            e.first_class,
+            arr,
+            index as i64,
+            v,
+            ty,
+        ) {
+            raise(ctx, err);
+        }
+    }
+}
+
 unsafe extern "C" fn array_index_fail(ctx: *mut VmCtx, arr: u64, index: i64) {
     unsafe { raise(ctx, array_index_error(arr, index)) }
 }
@@ -1518,6 +1535,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::IndexFail => index_fail as *const u8,
                 Helper::ArrayNew => array_new as *const u8,
                 Helper::ArrayTag => array_tag as *const u8,
+                Helper::ArrayStoreCheck => array_store_check as *const u8,
                 Helper::ArrayIndexFail => array_index_fail as *const u8,
                 Helper::ArraySetSlow => array_set_slow as *const u8,
                 Helper::ArrayPush => array_push as *const u8,

@@ -863,6 +863,14 @@ pub enum ExtOp {
         a: Reg,
         ty: u32,
     },
+    /// Checks the write of `v` at index `i` of array `a` through a site of
+    /// array type `ty` (`tsl_mir::Inst::ArrayStoreCheck`).
+    ArrStoreCheck {
+        a: Reg,
+        i: Reg,
+        v: Reg,
+        ty: u32,
+    },
     Call {
         d: Reg,
         func: u32,
@@ -1055,6 +1063,11 @@ pub struct Program {
     /// `tsl_mir::Program::array_types`).
     #[serde(default)]
     pub array_types: Vec<String>,
+    /// By array type: the checks of values written to its arrays through
+    /// sites of other types (see `tsl_mir::ArrayType::check`), and of its
+    /// elements by index (tuples).
+    #[serde(default)]
+    pub array_checks: Vec<(Option<u32>, Vec<Option<u32>>)>,
     /// 64-bit constants as raw bits.
     pub consts: Vec<u64>,
     pub strings: Vec<String>,

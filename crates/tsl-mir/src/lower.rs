@@ -64,6 +64,32 @@ fn untyped_array_rows(
     itables
 }
 
+/// Whether an array of elements of type `t` may be an array of a narrower
+/// element type (a `Dog[]` used as an `Animal[]`), so that writes to it
+/// must be checked ([`Inst::ArrayStoreCheck`]): `t` is a union, an object
+/// type or interface, a class with subclasses, or `unknown` / `object`.
+fn needs_store_check(prog: &hir::Program, t: Ty) -> bool {
+    if !t.is_reference() || t.repr() == Ty::Str || t.is_nullish() {
+        return false;
+    }
+    match t.kind() {
+        hir::TyKind::Array(_)
+        | hir::TyKind::ReadonlyArray(_)
+        | hir::TyKind::MatchArray(_)
+        | hir::TyKind::MatchIndices(_)
+        | hir::TyKind::Dict(_)
+        | hir::TyKind::Func(..) => false,
+        hir::TyKind::Class(_) | hir::TyKind::Ext(..) => {
+            let base = t.without_ext();
+            prog.classes.iter().any(|c| {
+                c.parent
+                    .is_some_and(|p| prog.classes[p.0 as usize].ty == base)
+            })
+        }
+        _ => true,
+    }
+}
+
 fn elem_kind(ty: Ty) -> ElemKind {
     match ty.repr() {
         Ty::U8 => ElemKind::U8,
@@ -191,6 +217,9 @@ enum PlaceRef {
         index: Var,
         elem: ElemKind,
         ty: MTy,
+        /// The array type of the site, when writes must be checked (see
+        /// [`Inst::ArrayStoreCheck`]).
+        check: Option<u32>,
     },
 }
 
@@ -268,6 +297,7 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
         })
         .collect();
     let itables = untyped_array_rows(itables, classes.len() as u32, &strings.array_types);
+    strings.array_checks(prog);
     let errors = prog.errors.and_then(|e| {
         let base = &prog.classes[e.error.0 as usize];
         let offset = |name: &str| {
@@ -512,9 +542,13 @@ struct Strings {
     n_ics: u32,
     /// Property names of dynamic object literals.
     key_lists: Vec<Vec<StrId>>,
-    /// See [`Program::array_types`], by element type.
+    /// See [`Program::array_types`], by element type (or tuple type, for
+    /// tuples stored as arrays whose elements have different types).
     array_types: Vec<crate::ArrayType>,
     array_index: HashMap<Ty, u32>,
+    tuple_index: HashMap<Ty, u32>,
+    /// By array type: its element type, or its tuple type.
+    array_tys: Vec<Ty>,
 }
 
 impl Strings {
@@ -534,9 +568,70 @@ impl Strings {
         self.array_types.push(crate::ArrayType {
             name,
             elem: elem_kind(elem),
+            check: None,
+            index_checks: Vec::new(),
         });
+        self.array_tys.push(elem);
         self.array_index.insert(elem, i);
         i
+    }
+
+    /// The array type of the values of `t`: an array type, or a tuple type
+    /// stored as an array (see [`Ty::tuple_array`]), which has a type of
+    /// its own when its elements have different types (to check writes
+    /// to each through an array of their union, see
+    /// [`Inst::ArrayStoreCheck`]).
+    fn array_type_of(&mut self, t: Ty) -> u32 {
+        let Some(arr) = t.tuple_array() else {
+            return self.array_type(t);
+        };
+        let elems = t.tuple_fields().expect("tuple");
+        if elems.iter().all(|&e| e == elems[0]) {
+            return self.array_type(Ty::array(elems[0]));
+        }
+        if let Some(&i) = self.tuple_index.get(&t) {
+            return i;
+        }
+        let i = self.array_types.len() as u32;
+        self.array_types.push(crate::ArrayType {
+            name: format!(
+                "[{}]",
+                elems
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            elem: elem_kind(arr.elem().expect("array type")),
+            check: None,
+            index_checks: Vec::new(),
+        });
+        self.array_tys.push(t);
+        self.tuple_index.insert(t, i);
+        i
+    }
+
+    /// Sets the checks of writes to arrays of each type through sites of
+    /// another type (see [`crate::ArrayType::check`]).
+    fn array_checks(&mut self, prog: &hir::Program) {
+        let check = |casts: &mut Vec<CastTarget>, t: Ty| {
+            if !t.is_reference() || t.is_dynamic() {
+                return None;
+            }
+            cast_target_of(prog, t).map(|c| intern_cast(casts, c))
+        };
+        for i in 0..self.array_types.len() {
+            let t = self.array_tys[i];
+            let (elem, index) = match t.tuple_fields() {
+                Some(elems) => (
+                    Ty::union(elems.iter().copied()),
+                    elems.iter().map(|&e| check(&mut self.casts, e)).collect(),
+                ),
+                None => (t, Vec::new()),
+            };
+            self.array_types[i].check = check(&mut self.casts, elem);
+            self.array_types[i].index_checks = index;
+        }
     }
 
     fn intern(&mut self, s: &str) -> StrId {
@@ -1080,6 +1175,16 @@ impl<'a> FnBuilder<'a> {
             }
         }
         self.switch_to(after);
+    }
+
+    /// The array type of a site of (array or tuple) type `site` whose
+    /// writes must be checked (see [`Inst::ArrayStoreCheck`]).
+    fn store_check(&mut self, site: Ty) -> Option<u32> {
+        let elem = match site.kind() {
+            hir::TyKind::Array(e) => e,
+            _ => return None,
+        };
+        needs_store_check(self._prog, elem).then(|| self.strings.array_type_of(site))
     }
 
     /// The array type of the tuples of class `class` when they are stored
@@ -1662,7 +1767,21 @@ impl<'a> FnBuilder<'a> {
                         array: vs[0],
                     });
                 }
+                let check = self.store_check(array.ty);
                 for &v in &vs[1..] {
+                    if let Some(ty) = check {
+                        let index = self.new_var(MTy::I32);
+                        self.emit(Inst::ArrayLen {
+                            dst: index,
+                            array: vs[0],
+                        });
+                        self.emit(Inst::ArrayStoreCheck {
+                            array: vs[0],
+                            index,
+                            value: v,
+                            ty,
+                        });
+                    }
                     self.emit(Inst::ArrayPush {
                         dst: Some(len),
                         array: vs[0],
@@ -1856,7 +1975,9 @@ impl<'a> FnBuilder<'a> {
                     items.sort_by_key(|(i, _)| *i);
                     let dst = self.new_var(MTy::Ref);
                     let elem = elem_kind(arr.elem().expect("array type"));
-                    let ty = self.strings.array_type(arr);
+                    let shape =
+                        Ty::object(c.fields.iter().map(|f| (f.name.clone(), f.ty)).collect());
+                    let ty = self.strings.array_type_of(shape);
                     self.emit(Inst::ArrayNew {
                         dst,
                         elem,
@@ -1928,11 +2049,13 @@ impl<'a> FnBuilder<'a> {
             Place::Elem { array, index } => {
                 let vs = self.operands(&[array, index]);
                 let index = self.index(vs[1]);
+                let check = self.store_check(array.ty);
                 PlaceRef::Elem {
                     array: vs[0],
                     index,
                     elem: elem_kind(ty),
                     ty: m,
+                    check,
                 }
             }
             Place::Field {
@@ -1963,11 +2086,14 @@ impl<'a> FnBuilder<'a> {
                         .parse()
                         .expect("tuple field");
                     let index = self.konst(Const::I32(i), MTy::I32);
+                    let check = needs_store_check(self._prog, ty)
+                        .then(|| self.strings.array_type_of(it.ty));
                     return PlaceRef::Elem {
                         array: object,
                         index,
                         elem: elem_kind(arr.elem().expect("array type")),
                         ty: m,
+                        check,
                     };
                 }
                 PlaceRef::IfaceField {
@@ -2004,6 +2130,7 @@ impl<'a> FnBuilder<'a> {
                 index,
                 elem,
                 ty,
+                ..
             } => {
                 let dst = self.new_var(ty);
                 self.emit(Inst::ArrayGet {
@@ -2149,14 +2276,28 @@ impl<'a> FnBuilder<'a> {
             PlaceRef::Local(dst) => self.copy_to_local(dst, v),
             PlaceRef::Global(global, _) => self.emit(Inst::GlobalSet { global, src: v }),
             PlaceRef::Elem {
-                array, index, elem, ..
-            } => self.emit(Inst::ArraySet {
                 array,
                 index,
-                value: v,
                 elem,
-                checked: true,
-            }),
+                check,
+                ..
+            } => {
+                if let Some(ty) = check {
+                    self.emit(Inst::ArrayStoreCheck {
+                        array,
+                        index,
+                        value: v,
+                        ty,
+                    });
+                }
+                self.emit(Inst::ArraySet {
+                    array,
+                    index,
+                    value: v,
+                    elem,
+                    checked: true,
+                })
+            }
             PlaceRef::Field {
                 object,
                 offset,

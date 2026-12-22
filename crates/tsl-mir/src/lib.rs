@@ -570,6 +570,17 @@ pub enum Inst {
         array: Var,
         ty: u32,
     },
+    /// Before `value` is written at `index` of `array` (`index` its length
+    /// for an append) through a site of array type `ty`: when the array
+    /// has another type (a `Dog[]` used as an `Animal[]`), `value` must be
+    /// a value of its element type (of its element at `index` for a tuple),
+    /// otherwise a `TypeError`.
+    ArrayStoreCheck {
+        array: Var,
+        index: Var,
+        value: Var,
+        ty: u32,
+    },
     ArrayLen {
         dst: Var,
         array: Var,
@@ -969,6 +980,15 @@ pub struct ArrayType {
     /// The type, for messages (`number[]`).
     pub name: String,
     pub elem: ElemKind,
+    /// The check ([`Program::casts`]) of values written to arrays of this
+    /// type through sites of another type ([`Inst::ArrayStoreCheck`]);
+    /// `None` when there is nothing to check.
+    #[serde(default)]
+    pub check: Option<u32>,
+    /// For a tuple type stored as an array: the checks of its elements by
+    /// index (`check` beyond them).
+    #[serde(default)]
+    pub index_checks: Vec<Option<u32>>,
 }
 
 /// Rows of the itable index after those of the classes, before one row per

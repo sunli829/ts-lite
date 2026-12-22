@@ -312,6 +312,10 @@ helpers! {
     /// Gives an array a type unless it has one: `(ctx, array, array type)`
     /// (`tsl_mir::Inst::ArrayTag`).
     ArrayTag = "tsl_array_tag"(Ptr, Ptr, I32) -> Void;
+    /// Checks a write to an array through a site of another array type:
+    /// `(ctx, array, index, value, site array type)`
+    /// (`tsl_mir::Inst::ArrayStoreCheck`).
+    ArrayStoreCheck = "tsl_array_store_check"(Ptr, Ptr, I32, Ptr, I32) -> Void;
     /// Records an out-of-range error: `(ctx, array, index)`.
     ArrayIndexFail = "tsl_array_index_fail"(Ptr, Ptr, Ptr) -> Void;
     /// A write outside `0..length`: appends at `length`, fails otherwise.

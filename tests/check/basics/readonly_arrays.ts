@@ -8,3 +8,7 @@ ro.length = 0;
 const m: number[] = ro;
 const dogs: Dog[] = [new Dog("a")];
 const as: Animal[] = dogs;
+// (An array of subclasses is an array of their base class, writes through
+// it checked at run time; numbers have another representation.)
+const words: string[] = ["a"];
+const mixed: (string | number)[] = words;
