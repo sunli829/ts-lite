@@ -378,6 +378,68 @@ impl Checker<'_> {
 
     // ----- conditions -----
 
+    /// How to tell apart at run time the members of the union of object
+    /// types that variable `x` holds: each member's test (`None` for the
+    /// last, which it is when it is no other) and the facts when it holds.
+    /// By a discriminant (`x.tag === "path"`, see `discriminated_members`),
+    /// or else by whether its value is one of each member's object type
+    /// (members with more properties first, so `{ a; b }` is not taken
+    /// for `{ a }`).
+    pub(crate) fn member_split(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: &ast::Expr,
+    ) -> Option<Vec<(Option<hir::Expr>, Facts)>> {
+        let (key, ty) = self.path_of(ctx, x)?;
+        let members = ty.members();
+        if members.len() < 2 {
+            return None;
+        }
+        let mut out = Vec::new();
+        if let Some((name, split)) = self.discriminated_members(ty) {
+            let n = split.len();
+            for (i, (m, values)) in split.into_iter().enumerate() {
+                let test = (i + 1 < n).then(|| {
+                    let t = Self::discriminant_test(x, &name, &values);
+                    self.check_expr(ctx, &t, Some(Ty::Bool))
+                });
+                out.push((test, vec![(key.clone(), m)]));
+            }
+            return Some(out);
+        }
+        if members
+            .iter()
+            .any(|m| !m.is_structural() || m.elem().is_some() || m.dict_value().is_some())
+        {
+            return None;
+        }
+        let mut sized = Vec::new();
+        for m in members {
+            let n = self.fields_of(m)?.len();
+            sized.push((m, n));
+        }
+        sized.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let n = sized.len();
+        for (i, (m, _)) in sized.into_iter().enumerate() {
+            let test = if i + 1 < n {
+                let id = self.iface_id(m);
+                let v = self.check_expr(ctx, x, None);
+                Some(crate::expr::mk(
+                    hir::ExprKind::TypeTest {
+                        expr: Box::new(v),
+                        test: hir::TypeTest::Iface(id),
+                    },
+                    Ty::Bool,
+                    x.span,
+                ))
+            } else {
+                None
+            };
+            out.push((test, vec![(key.clone(), m)]));
+        }
+        Some(out)
+    }
+
     /// The path an expression denotes, with its current (narrowed) type.
     pub(crate) fn path_of(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<(NKey, Ty)> {
         match &e.kind {

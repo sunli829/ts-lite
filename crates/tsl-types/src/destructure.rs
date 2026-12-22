@@ -559,6 +559,57 @@ impl Checker<'_> {
                         self.destructure_part(ctx, mode, rest, &name_expr(&rname, span), out);
                         return;
                     }
+                    // Of a union of object types: the rest of the member it
+                    // is (`tag === "path" ? { d } : { cx, cy, r }`), see
+                    // `member_split`.
+                    if self.static_fields(src_ty).is_none() {
+                        if let Some(split) = self.member_split(ctx, src) {
+                            let saved = ctx.narrow.clone();
+                            let mut parts = Vec::new();
+                            let mut types = Vec::new();
+                            for (test, facts) in split {
+                                let m = facts[0].1;
+                                let fields = self.fields_of(m).unwrap_or_default();
+                                let fs: Vec<(String, Ty)> = fields
+                                    .into_iter()
+                                    .filter(|f| !props.iter().any(|(k, _)| k.name == f.0))
+                                    .collect();
+                                let object = e(
+                                    ast::ExprKind::Object(
+                                        fs.iter()
+                                            .map(|f| (ident(&f.0, span), member(src, &f.0, span)))
+                                            .collect(),
+                                    ),
+                                    span,
+                                );
+                                self.apply_facts(ctx, &facts);
+                                let ty = Ty::object(fs);
+                                let value = self.check_expr_coerce(ctx, &object, ty);
+                                ctx.narrow = saved.clone();
+                                types.push(ty);
+                                parts.push((test, value));
+                            }
+                            let union = Ty::union(types);
+                            let (_, last) = parts.pop().expect("members");
+                            let last = self.coerce(last, union);
+                            let value =
+                                parts.into_iter().rev().fold(last, |else_, (test, then)| {
+                                    let then = self.coerce(then, union);
+                                    hir::Expr {
+                                        kind: ExprKind::Cond {
+                                            cond: Box::new(test.expect("a member's test")),
+                                            then: Box::new(then),
+                                            else_: Box::new(else_),
+                                        },
+                                        ty: union,
+                                        span,
+                                    }
+                                });
+                            let tmp = self.bind_temp(ctx, value, out);
+                            self.destructure_part(ctx, mode, rest, &tmp, out);
+                            return;
+                        }
+                    }
                     let Some(fields) = self.static_fields(src_ty) else {
                         self.error(
                             codes::NOT_IMPLEMENTED,

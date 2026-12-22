@@ -707,6 +707,29 @@ impl Checker<'_> {
     /// supporting numeric indices on arrays/tuples/strings and string keys on
     /// dictionaries/objects.
     fn resolve_index_type(&mut self, obj: Ty, index: &ast::TypeExpr, span: Span) -> Ty {
+        // `O[keyof O]` of a union of object types: the types of all of
+        // their properties (what `Object.values` gives, as TypeScript's
+        // `{ [k: string]: T }` overload infers), not only of the common
+        // ones.
+        if let (TyKind::Union(members), ast::TypeExpr::KeyOf(of, _)) = (obj.kind(), index) {
+            if self.resolve_type(of) == obj {
+                let mut out = Vec::new();
+                for m in members {
+                    match self.fields_of(m) {
+                        Some(fs) if m.elem().is_none() && m.dict_value().is_none() => {
+                            out.extend(fs.into_iter().map(|f| f.1))
+                        }
+                        _ => {
+                            out.clear();
+                            break;
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return Ty::union(out);
+                }
+            }
+        }
         if let TyKind::Union(members) = obj.kind() {
             let mut out = Vec::new();
             for m in members {
@@ -1190,6 +1213,103 @@ impl Checker<'_> {
                 resolved != Ty::Error && self.extends_ty(ty, resolved)
             }
         }
+    }
+
+    /// A union of object types told apart by a property declared with
+    /// literal types (`{ tag: "path"; d: string } | { tag: "circle"; r:
+    /// number }`): the property and each member with its values, those
+    /// with one value first (the last member is then known when the others
+    /// are not, see `discriminate`).
+    pub(crate) fn discriminated_members(
+        &mut self,
+        ty: Ty,
+    ) -> Option<(String, Vec<(Ty, Vec<Const>)>)> {
+        let TyKind::Union(members) = ty.kind() else {
+            return None;
+        };
+        if members
+            .iter()
+            .any(|m| !m.is_structural() && self.class_index(*m).is_none())
+        {
+            return None;
+        }
+        let mut names: Vec<String> = self
+            .discriminants
+            .keys()
+            .filter(|(t, _)| *t == members[0])
+            .map(|(_, n)| n.clone())
+            .collect();
+        names.sort();
+        'names: for name in names {
+            let mut split: Vec<(Ty, Vec<Const>)> = Vec::new();
+            for &m in &members {
+                let Some(values) = self.discriminants.get(&(m, name.clone())) else {
+                    continue 'names;
+                };
+                if split
+                    .iter()
+                    .any(|(_, vs)| vs.iter().any(|v| values.contains(v)))
+                {
+                    continue 'names;
+                }
+                split.push((m, values.clone()));
+            }
+            split.sort_by_key(|(_, vs)| vs.len() > 1);
+            return Some((name, split));
+        }
+        None
+    }
+
+    /// `x.name === v1 || x.name === v2 ...`.
+    pub(crate) fn discriminant_test(x: &ast::Expr, name: &str, values: &[Const]) -> ast::Expr {
+        let span = x.span;
+        let e = |kind| ast::Expr { kind, span };
+        values
+            .iter()
+            .map(|v| {
+                let lit = match v {
+                    Const::Str(s) => ast::ExprKind::Str(s.clone()),
+                    Const::Bool(b) => ast::ExprKind::Bool(*b),
+                    Const::Null => ast::ExprKind::Null,
+                    Const::Undefined => ast::ExprKind::Ident(ast::Ident {
+                        name: "undefined".into(),
+                        span,
+                    }),
+                    Const::F64(n) => ast::ExprKind::Number {
+                        value: *n,
+                        is_int: n.fract() == 0.0,
+                    },
+                    Const::F32(n) => ast::ExprKind::Number {
+                        value: *n as f64,
+                        is_int: n.fract() == 0.0,
+                    },
+                    Const::I32(n) => ast::ExprKind::Number {
+                        value: *n as f64,
+                        is_int: true,
+                    },
+                    Const::I64(n) => ast::ExprKind::Number {
+                        value: *n as f64,
+                        is_int: true,
+                    },
+                    Const::U8(n) => ast::ExprKind::Number {
+                        value: *n as f64,
+                        is_int: true,
+                    },
+                };
+                e(ast::ExprKind::Binary {
+                    op: ast::BinaryOp::Eq,
+                    lhs: Box::new(crate::destructure::member(x, name, span)),
+                    rhs: Box::new(e(lit)),
+                })
+            })
+            .reduce(|a, b| {
+                e(ast::ExprKind::Logical {
+                    op: ast::LogicalOp::Or,
+                    lhs: Box::new(a),
+                    rhs: Box::new(b),
+                })
+            })
+            .unwrap_or_else(|| e(ast::ExprKind::Bool(false)))
     }
 
     /// The members of the union `ty` whose property `name` may equal

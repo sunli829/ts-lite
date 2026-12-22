@@ -4457,6 +4457,41 @@ impl<'a> Checker<'a> {
                 self.bind_temp(ctx, keys_hir, out)
             }
             None => {
+                // Over a union of object types: over the member it is
+                // (`if (o.tag === "path") for (k in o) ... else ...`), see
+                // `member_split`.
+                if labels.is_empty() {
+                    if let Some(split) = self.member_split(ctx, object) {
+                        let for_in = ast::Stmt {
+                            kind: ast::StmtKind::ForIn {
+                                kind: kind.clone(),
+                                name: name.clone(),
+                                object: object.clone(),
+                                body: Box::new(body.clone()),
+                            },
+                            span: stmt.span,
+                        };
+                        let saved = ctx.narrow.clone();
+                        let mut parts = Vec::new();
+                        for (test, facts) in split {
+                            self.apply_facts(ctx, &facts);
+                            let mut stmts = Vec::new();
+                            self.check_stmt(ctx, &for_in, &mut stmts);
+                            ctx.narrow = saved.clone();
+                            parts.push((test, stmts));
+                        }
+                        let (_, last) = parts.pop().expect("members");
+                        let chain = parts.into_iter().rev().fold(last, |else_, (test, then)| {
+                            vec![hir::Stmt::If {
+                                cond: test.expect("a member's test"),
+                                then,
+                                else_,
+                            }]
+                        });
+                        out.push(hir::Stmt::Block(chain));
+                        return;
+                    }
+                }
                 if t != Ty::Error {
                     self.error(
                         codes::NOT_IMPLEMENTED,
