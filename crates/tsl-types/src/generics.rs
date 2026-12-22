@@ -437,6 +437,26 @@ impl Checker<'_> {
                     continue;
                 }
             }
+            // A call or an array literal for a parameter whose type has a
+            // tuple in it (`fromEntries(groups.map((g) => [g.id, g.label]))`
+            // for `[string, V][]`): its type without the tuple's context
+            // (`string[][]`) infers the type parameters, and it is checked
+            // against the parameter type once known (`finish_call`), which
+            // gives its arrays the tuple's shape, as TypeScript's contextual
+            // typing does.
+            if let Some(te) = param_te.filter(|te| {
+                mentions_unbound(te, &vars, &HashMap::new())
+                    && deep_tuple(te)
+                    && matches!(a.kind, ast::ExprKind::Call { .. } | ast::ExprKind::Array(_))
+            }) {
+                let (e, diags) = self.speculate(|c| c.check_expr(ctx, a, None));
+                if !diags.has_errors() && e.ty != Ty::Error {
+                    self.with_ns(sig.ns.clone(), |this| {
+                        this.unify_te(te, e.ty, &vars, &mut bindings)
+                    });
+                    continue;
+                }
+            }
             let e = match param_te {
                 // A parameter that does not use the type parameters is
                 // checked against its declared type, as usual.
@@ -1065,6 +1085,23 @@ impl Checker<'_> {
                 }
             }
             ast::TypeExpr::Tuple(elems, _) => {
+                // (An array for a tuple: each element its element type, for
+                // an argument checked again against the tuple, see
+                // `deep_tuple`.)
+                if let (Some(el), None) = (ty.elem(), crate::typeops::tuple_elems(ty)) {
+                    for e in elems {
+                        match e {
+                            ast::TupleElem::Required(inner) => {
+                                self.unify_te(inner, el, vars, bindings)
+                            }
+                            ast::TupleElem::Optional(inner) => {
+                                self.unify_te(inner, el.non_null(), vars, bindings)
+                            }
+                            ast::TupleElem::Rest(_) => {}
+                        }
+                    }
+                    return;
+                }
                 if let Some(ts) = crate::typeops::tuple_elems(ty) {
                     if ts.len() == elems.len()
                         && elems.iter().all(|e| !matches!(e, ast::TupleElem::Rest(_)))
@@ -1786,6 +1823,17 @@ fn mentions_unbound(
 /// Whether a constraint has a tuple type (at the top or as a member of a
 /// union): a type parameter with it is inferred as a tuple from an array
 /// literal.
+/// Whether type expression `te` has a tuple type in it (`[string, V][]`).
+fn deep_tuple(te: &ast::TypeExpr) -> bool {
+    match te {
+        ast::TypeExpr::Tuple(..) => true,
+        ast::TypeExpr::Union(members, _) => members.iter().any(deep_tuple),
+        ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => deep_tuple(e),
+        ast::TypeExpr::Generic { args, .. } => args.iter().any(deep_tuple),
+        _ => false,
+    }
+}
+
 fn has_tuple(te: &ast::TypeExpr) -> bool {
     match te {
         ast::TypeExpr::Tuple(..) => true,

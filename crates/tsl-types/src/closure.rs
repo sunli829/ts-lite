@@ -700,14 +700,34 @@ impl Checker<'_> {
     ) -> hir::Expr {
         // `F | null` (an optional parameter) types the lambda as `F`; so does
         // any union with exactly one function member (as in tsc, the
-        // contextual signature comes from the function members).
+        // contextual signature comes from the function members), or with
+        // one taking as many parameters as the lambda requires (tsc drops
+        // the others: `(() => E) | ((v: () => T) => E)` for `(v) => ...`).
+        let required = lam
+            .params
+            .iter()
+            .filter(|p| !p.optional && p.default.is_none() && !p.rest)
+            .count();
         let sig = expected.and_then(|t| {
             t.non_null().signature().or_else(|| {
-                let mut sigs = t.members().into_iter().filter_map(Ty::signature);
-                match (sigs.next(), sigs.next()) {
-                    (Some(s), None) => Some(s),
+                let members: Vec<Ty> = t
+                    .members()
+                    .into_iter()
+                    .filter(|m| m.signature().is_some())
+                    .collect();
+                let one = |ms: Vec<Ty>| match ms.as_slice() {
+                    [m] => m.signature(),
                     _ => None,
-                }
+                };
+                one(members.clone()).or_else(|| {
+                    one(members
+                        .into_iter()
+                        .filter(|m| {
+                            m.has_rest()
+                                || m.signature().is_some_and(|(ps, _)| ps.len() >= required)
+                        })
+                        .collect())
+                })
             })
         });
         // A lambda with fewer parameters where a function with a rest

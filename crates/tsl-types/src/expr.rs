@@ -4827,6 +4827,22 @@ impl Checker<'_> {
                 .collect();
             return (!missing.is_empty()).then_some(missing);
         }
+        // A dictionary as an object type of properties of its values' type
+        // (`Object.fromEntries(..) as Record<Id, string>`): every property
+        // is read by name, from the dictionary.
+        if let Some(v) = from.dict_value() {
+            if !target.is_structural() {
+                return None;
+            }
+            let want = self.members_of(target)?;
+            if !want.methods.is_empty() || want.fields.is_empty() {
+                return None;
+            }
+            let fits = want.fields.iter().all(|(_, u, _)| {
+                *u == v || self.same_repr_subtype(v, *u) || self.can_coerce_to(v, *u)
+            });
+            return fits.then(|| want.fields.iter().map(|f| f.0.clone()).collect());
+        }
         let class = self.class_index(from)?;
         if !target.is_structural() || self.classes[class].is_abstract {
             return None;

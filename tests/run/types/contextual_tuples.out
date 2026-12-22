@@ -1,0 +1,4 @@
+console.log: { a: 'A', b: 'B' } B
+console.log: [ 1, 1 ]
+console.log: A B
+console.log: function function
