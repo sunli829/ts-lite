@@ -777,7 +777,7 @@ impl Checker<'_> {
 
     /// The public instance members of class type `ty`, for an interface
     /// extending the class (as in TypeScript).
-    fn class_members(&mut self, ty: Ty) -> Option<Members> {
+    pub(crate) fn class_members(&mut self, ty: Ty) -> Option<Members> {
         let c = self.class_index(ty)?;
         self.resolve_class(c);
         let mut m = Members::default();

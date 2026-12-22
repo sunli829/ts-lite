@@ -7384,9 +7384,11 @@ impl Checker<'_> {
                 if !t.is_structural() {
                     return None;
                 }
+                // (Optional properties the elements lack read by name as
+                // `undefined`, as for one object, see `implicit_open`.)
                 let mut missing = Vec::new();
                 let mut more = Vec::new();
-                (self.open_fit(m, t, &mut missing, &mut more, 0) && missing.is_empty())
+                (self.open_fit(m, t, &mut missing, &mut more, 0) && !more.is_empty())
                     .then_some(more)
             });
             match found {

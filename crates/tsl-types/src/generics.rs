@@ -557,9 +557,12 @@ impl Checker<'_> {
                 // known (contextually typed, as in TypeScript), inferring
                 // those it gives first.
                 if mentions_unbound(te, &vars, &bindings) {
-                    let (e, _) = self.speculate(|c| c.check_expr(ctx, a, None));
-                    self.with_ns(sig.ns.clone(), |this| {
-                        this.unify_te(te, e.ty, &vars, &mut bindings)
+                    // (Matched while the literal's type exists: one with
+                    // getters or methods is registered only for the check.)
+                    let ns = sig.ns.clone();
+                    self.speculate(|c| {
+                        let e = c.check_expr(ctx, a, None);
+                        c.with_ns(ns, |this| this.unify_te(te, e.ty, &vars, &mut bindings));
                     });
                 }
                 let e = if mentions_unbound(te, &vars, &bindings) {
@@ -1210,12 +1213,16 @@ impl Checker<'_> {
                 }
             }
             ast::TypeExpr::Object(members, _) => {
-                if let Some(m) = self.members_of(ty) {
+                // (Also a class: an object literal with getters or methods.)
+                let m = self.members_of(ty).or_else(|| self.class_members(ty));
+                if let Some(m) = m {
                     for sig in members {
                         match sig {
                             ast::MemberSig::Property { name, ty: pt, .. } => {
-                                if let Some(f) = m.fields.iter().find(|f| f.0 == name.name) {
-                                    self.unify_te(pt, f.1, vars, bindings);
+                                // (A property read through a getter too, see
+                                // `accessor_names`.)
+                                if let Some(t) = prop_read_type(&m, &name.name) {
+                                    self.unify_te(pt, t, vars, bindings);
                                 }
                             }
                             ast::MemberSig::Ctor { params, ret, .. } => {
@@ -1265,7 +1272,7 @@ impl Checker<'_> {
         {
             return;
         }
-        let Some(m) = self.members_of(ty) else {
+        let Some(m) = self.members_of(ty).or_else(|| self.class_members(ty)) else {
             return;
         };
         let info = &self.ifaces[template];
@@ -1291,13 +1298,13 @@ impl Checker<'_> {
                     ..
                 } = sig
                 {
-                    if let Some(f) = m.fields.iter().find(|f| f.0 == name.name) {
+                    if let Some(ft) = prop_read_type(&m, &name.name) {
                         // (`undefined` for an optional property is no
                         // candidate.)
                         let t = if *optional {
-                            Ty::union(f.1.members().into_iter().filter(|t| *t != Ty::Undefined))
+                            Ty::union(ft.members().into_iter().filter(|t| *t != Ty::Undefined))
                         } else {
-                            f.1
+                            ft
                         };
                         if t != Ty::Never {
                             this.unify_te(pt, t, &params, &mut inner);
@@ -1877,4 +1884,24 @@ fn recursive_shape(ty: &ast::TypeExpr) -> bool {
         }
         _ => false,
     }
+}
+
+/// The type property `name` of a type with members `m` is read as: a
+/// field, or the result of its getter (a getter method, see
+/// `accessor_names`, or an object literal's `get name() { ... }`).
+fn prop_read_type(m: &crate::iface::Members, name: &str) -> Option<Ty> {
+    let g = crate::accessor::getter(name);
+    let lit_getter = format!("get#{name}#fn");
+    m.fields
+        .iter()
+        .find(|f| f.0 == name)
+        .map(|f| f.1)
+        .or_else(|| m.methods.iter().find(|x| x.0 == g).map(|x| x.2))
+        .or_else(|| {
+            m.fields
+                .iter()
+                .find(|f| f.0 == lit_getter)
+                .and_then(|f| f.1.signature())
+                .map(|(_, r)| r)
+        })
 }
