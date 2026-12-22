@@ -295,6 +295,12 @@ impl Checker<'_> {
         if ty == Ty::Str {
             return Some(Ty::Str);
         }
+        if let Some(u) = Self::union_array_elem(ty) {
+            let elems: Vec<Ty> = ty.members().iter().filter_map(|m| m.elem()).collect();
+            if elems.iter().all(|&e| self.elem_repr_within(e, u)) {
+                return Some(u);
+            }
+        }
         if let Some(t) = self.generator_elem(ty) {
             return Some(t);
         }
@@ -1273,6 +1279,32 @@ impl Checker<'_> {
             return self.check_expr(ctx, x, None);
         }
         let v = self.check_expr(ctx, x, None);
+        if v.ty.non_null() != v.ty && self.promise_elem(v.ty.non_null()).is_some() {
+            // `await p?.f()` (a promise, `null` or `undefined`): the value
+            // when not a promise, as in JavaScript.
+            let mut stmts = Vec::new();
+            let tmp = self.bind_temp(ctx, v, &mut stmts);
+            let e = |kind| ast::Expr { kind, span };
+            let cond = e(ast::ExprKind::Cond {
+                cond: Box::new(e(ast::ExprKind::Binary {
+                    op: ast::BinaryOp::LooseEq,
+                    lhs: Box::new(tmp.clone()),
+                    rhs: Box::new(e(ast::ExprKind::Null)),
+                })),
+                then: Box::new(tmp.clone()),
+                else_: Box::new(e(ast::ExprKind::Await(Box::new(tmp)))),
+            });
+            let r = self.check_expr(ctx, &cond, None);
+            let ty = r.ty;
+            return hir::Expr {
+                kind: hir::ExprKind::Seq {
+                    stmts,
+                    value: Box::new(r),
+                },
+                ty,
+                span,
+            };
+        }
         let Some(t) = self.promise_elem(v.ty) else {
             return v;
         };

@@ -1264,6 +1264,14 @@ impl Checker<'_> {
                             && b.non_null().widened() == ty.non_null().widened()))
                 {
                     *b = Ty::union([*b, ty]);
+                } else if literals(*b) && ty.non_null() == b.non_null().widened() {
+                    // (A literal candidate and one of its base: the base, as
+                    // in TypeScript: `options: [0, 8], value: n` is `number`.)
+                    *b = if b.non_null() == *b {
+                        ty
+                    } else {
+                        Ty::union([ty, b.nullish_part()])
+                    };
                 }
             }
             ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => {

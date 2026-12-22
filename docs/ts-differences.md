@@ -313,6 +313,7 @@
 - 期望类型是含元组成员的联合时（`[number, number] | undefined`、可辨识联合中某成员的属性），数组字面量按该元组构造；有多个同长度的元组成员时（`["stock", "In stock"] | ["sale", "On sale"]`）取第一个能匹配的（同 tsc）。元素表示相同、按数组存储的元组的联合可以下标读取，已知下标处的类型为各成员该位置元素的联合（同 tsc）。
 - 缺少可选属性的对象组成的数组可用作对象类型的数组（`{ value: string }[]` 当 `readonly { value: string; count?: number }[]`），缺的属性按名字读取为 `undefined`，给出 P2005 性能警告（与单个对象相同）。
 - 带 getter 的对象字面量（`{ get value() { ... } }`）作泛型实参时，按 getter 的返回类型推断类型参数（同 tsc）。
+- 数组类型的联合（`RecursiveArray<T> | T[]`）可以展开、`for...of` 遍历，元素类型为各元素类型的联合（同 tsc）；要求元素表示相同（引用、或联合中装箱的值），不复制。`number[] | string[]` 这类元素表示不同的联合不能直接遍历或展开（tsc 允许），需先转换。
 - 条件表达式一个分支为空数组字面量时（`wide ? xs.map(f) : []`），空数组取另一分支的数组类型（同 tsc 的 `never[]` 合并）。
 
 - `Iterable<T>`：前导库接口 `{ [Symbol.iterator](): Generator<T> }`（TS 返回 `Iterator<T>`）；数组、字符串、元组、`Map` / `Set`、生成器与带 `[Symbol.iterator]` 的类都满足它（作泛型约束、`extends` 与 `infer`）。既可作泛型约束（`<I extends Iterable<T>>`，按实际类型单态化，零开销），也可作普通类型（参数、字段、返回值、函数类型、数组元素；经接口动态分派，`for...of` 走生成器）。字符串与数组是接口值：按前导库给它们原型的方法（`X.prototype.m = ...`，含 `[Symbol.iterator]`）结构匹配接口，转换不分配；接口值为字符串时 `typeof` 为 `"string"`、`===` 比较内容，同 JS。`length` 可经接口读写（如 `{ length: number }`）；每种数组类型各有一张接口表（`Dog[]` 与 `Cat[]` 可用作同一接口，各用各的 `join`；`readonly T[]` 与 `T[]` 共用）。与 TS 不同：`number` / `boolean` 不是接口值；编译器直接实现的数组方法（如 `push`）不参与匹配。条件类型中数组按元素判断（`number[] extends readonly unknown[]` 为真）。

@@ -4664,6 +4664,7 @@ impl<'a> Checker<'a> {
         let it = self.check_expr(ctx, iterable, None);
         let it = self.template_strings_as_array(it);
         let it = self.tuple_as_array(ctx, it);
+        let it = self.union_arrays_as_array(it);
         // A class or interface with `[Symbol.iterator]()`: iterate
         // over what it returns.
         {

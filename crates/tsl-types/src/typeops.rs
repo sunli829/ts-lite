@@ -74,6 +74,13 @@ pub(crate) fn common_type(a: Ty, b: Ty) -> Ty {
 /// properties of both, those missing in one `T | undefined`; a property in
 /// both has one type, or one of them is the other with `undefined`.
 pub(crate) fn normalized_objects(a: Ty, b: Ty) -> Option<Ty> {
+    normalized_objects_with(a, b, false)
+}
+
+/// [`normalized_objects`], with literal types of one base in a property
+/// joined (`{ value: "all" }` and `{ value: "losers" }`: `"all" |
+/// "losers"`), for the items of an array literal.
+pub(crate) fn normalized_objects_with(a: Ty, b: Ty, join_literals: bool) -> Option<Ty> {
     let (TyKind::Object(fa), TyKind::Object(fb)) = (a.kind(), b.kind()) else {
         return None;
     };
@@ -86,6 +93,14 @@ pub(crate) fn normalized_objects(a: Ty, b: Ty) -> Option<Ty> {
             Some((_, u)) if u == t => out.push((n.clone(), *t)),
             Some((_, u)) if Ty::union([*u, Ty::Undefined]) == *t => out.push((n.clone(), *t)),
             Some((_, u)) if Ty::union([*t, Ty::Undefined]) == *u => out.push((n.clone(), *u)),
+            Some((_, u))
+                if join_literals
+                    && u.members().iter().all(|m| m.is_literal())
+                    && t.members().iter().all(|m| m.is_literal())
+                    && u.widened() == t.widened() =>
+            {
+                out.push((n.clone(), Ty::union([*t, *u])))
+            }
             Some(_) => return None,
             None => out.push((n.clone(), Ty::union([*t, Ty::Undefined]))),
         }

@@ -611,7 +611,10 @@ impl Checker<'_> {
         // (With a result converted, parameters taking the expected ones
         // converted too: `(e: { locationX: number }) => boolean` for `(e:
         // Ev) => boolean | undefined`.)
-        let contra = converts
+        // (Fewer parameters taking wider types, `clearTimeout(id?: number)`
+        // for `(value: number, key: number, set: Set<number>) => void`: the
+        // arguments converted, as when called directly.)
+        let contra = (converts || have.len() < want.len())
             && have.len() <= want.len()
             && have
                 .iter()
@@ -1026,6 +1029,10 @@ impl Checker<'_> {
         Ty::union(ty.members().into_iter().filter_map(|m| {
             if m == Ty::Bool {
                 return Some(Ty::lit(hir::Lit::Bool(false)));
+            }
+            // (`string` gives `""`.)
+            if m == Ty::Str {
+                return Some(Ty::lit(hir::Lit::Str(String::new())));
             }
             if let Some((base, values)) = m.literals() {
                 let falsy: Vec<hir::Lit> = values
@@ -2636,8 +2643,8 @@ impl Checker<'_> {
                     );
                 }
                 match (
-                    self.coerce_to_union(then, u),
-                    self.coerce_to_union(else_, u),
+                    self.coerce_to_union(then.clone(), u),
+                    self.coerce_to_union(else_.clone(), u),
                 ) {
                     (Ok(a), Ok(b)) => Ok((a, b, u)),
                     _ => Err(e),
@@ -2655,6 +2662,39 @@ impl Checker<'_> {
                 ty,
                 span,
             ),
+            // A `void` branch and a value where no value is used (`() => (c
+            // ? save() : nav.pop())` for a `() => void`): `void`, the value
+            // discarded.
+            Err((a, b))
+                if (a == Ty::Void || b == Ty::Void)
+                    && matches!(expected, None | Some(Ty::Void))
+                    && a != Ty::Error
+                    && b != Ty::Error =>
+            {
+                let discard = |x: hir::Expr| {
+                    if x.ty == Ty::Void {
+                        return x;
+                    }
+                    let span = x.span;
+                    mk(
+                        ExprKind::Seq {
+                            stmts: vec![hir::Stmt::Expr(x)],
+                            value: Box::new(mk(ExprKind::Const(Const::Undefined), Ty::Void, span)),
+                        },
+                        Ty::Void,
+                        span,
+                    )
+                };
+                mk(
+                    ExprKind::Cond {
+                        cond: Box::new(cond),
+                        then: Box::new(discard(then)),
+                        else_: Box::new(discard(else_)),
+                    },
+                    Ty::Void,
+                    span,
+                )
+            }
             Err((a, b)) => {
                 self.error(
                     codes::TYPE_MISMATCH,
@@ -6298,6 +6338,54 @@ impl Checker<'_> {
     /// A tuple read as an array (to iterate or spread it): a new array of
     /// its elements, of their common type. Other values are returned as
     /// they are.
+    /// The element type of a union of array types (`readonly A[] | B[]`):
+    /// `A | B`.
+    pub(crate) fn union_array_elem(ty: Ty) -> Option<Ty> {
+        let members = ty.members();
+        if members.len() < 2 {
+            return None;
+        }
+        let elems: Option<Vec<Ty>> = members.iter().map(|m| m.elem()).collect();
+        Some(Ty::union(elems?))
+    }
+
+    /// A union of array types whose elements have one representation as
+    /// one read-only array of the union of their element types (for
+    /// iterating and spreading it, as in TypeScript).
+    pub(crate) fn union_arrays_as_array(&mut self, value: hir::Expr) -> hir::Expr {
+        let Some(u) = Self::union_array_elem(value.ty) else {
+            return value;
+        };
+        let elems: Vec<Ty> = value.ty.members().iter().filter_map(|m| m.elem()).collect();
+        if !elems.iter().all(|&e| self.elem_repr_within(e, u)) {
+            return value;
+        }
+        let mut value = value;
+        value.ty = Ty::readonly_array(u);
+        value
+    }
+
+    /// Whether array elements of type `e` can be read as elements of type
+    /// `u` (a union containing it) as they are: the same values (in a union,
+    /// references as they are, numbers and booleans boxed).
+    pub(crate) fn elem_repr_within(&self, e: Ty, u: Ty) -> bool {
+        if e == u {
+            return true;
+        }
+        let um = u.members();
+        if um.len() < 2 {
+            return self.same_repr_subtype(e, u);
+        }
+        let em = e.members();
+        let boxed = em.len() >= 2;
+        em.iter().all(|&m| {
+            (m.is_reference() || boxed)
+                && um
+                    .iter()
+                    .any(|&t| t == m || m.lit_within(t) || self.upcasts_to(m, t))
+        })
+    }
+
     pub(crate) fn tuple_as_array(&mut self, ctx: &mut FnCtx, value: hir::Expr) -> hir::Expr {
         let (Some(elems), Some(elem)) = (
             crate::typeops::tuple_elems(value.ty),
@@ -6599,15 +6687,51 @@ impl Checker<'_> {
         if items.len() < 2 {
             return None;
         }
+        // (Getters, `get count() { ... }`, are properties of their result
+        // types.)
         let simple = |e: &ast::Expr| match &e.kind {
-            ast::ExprKind::Object(props) => props
-                .iter()
-                .all(|(k, v)| k.name != "..." && crate::defaults::simple_operand(v)),
+            ast::ExprKind::Object(props) => props.iter().all(|(k, v)| {
+                k.name.starts_with("get#")
+                    || (k.name != "..."
+                        && !k.name.starts_with("set#")
+                        && crate::defaults::simple_operand(v))
+            }),
             _ => false,
         };
         if !items.iter().all(simple) {
             return None;
         }
+        // (A literal with getters is of a class of its own: its fields.)
+        let fields_of = |t: Ty| match t.kind() {
+            tsl_hir::TyKind::Object(fields) => Some(fields),
+            _ => self.class_index(t).map(|c| {
+                self.classes[c]
+                    .fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.ty))
+                    .collect()
+            }),
+        };
+        let getters_as_fields = |t: Ty| match fields_of(t) {
+            Some(fields) => Ty::object(
+                fields
+                    .into_iter()
+                    .map(|(n, ft)| {
+                        match (
+                            n.strip_prefix("get#").and_then(|p| p.strip_suffix("#fn")),
+                            ft.signature(),
+                        ) {
+                            // (Taking `this` or nothing.)
+                            (Some(p), Some((ps, r))) if ps.len() <= 1 => (p.to_string(), r),
+                            _ => (n, ft),
+                        }
+                    })
+                    .collect(),
+            ),
+            _ => t,
+        };
+        let getters = checked.iter().any(|x| getters_as_fields(x.ty) != x.ty);
+        let checked: Vec<Ty> = checked.iter().map(|x| getters_as_fields(x.ty)).collect();
         let names = |t: Ty| {
             let mut v: Vec<String> = match t.kind() {
                 tsl_hir::TyKind::Object(f) => f.into_iter().map(|x| x.0).collect(),
@@ -6616,14 +6740,14 @@ impl Checker<'_> {
             v.sort();
             v
         };
-        let first = checked.first()?.ty;
-        if checked.iter().all(|x| names(x.ty) == names(first)) {
+        let first = *checked.first()?;
+        if !getters && checked.iter().all(|&x| names(x) == names(first)) {
             return None;
         }
         let mut acc = first;
-        for x in &checked[1..] {
-            if x.ty != acc {
-                acc = crate::typeops::normalized_objects(acc, x.ty)?;
+        for &x in &checked[1..] {
+            if x != acc {
+                acc = crate::typeops::normalized_objects_with(acc, x, true)?;
             }
         }
         Some(acc)
@@ -6946,7 +7070,7 @@ impl Checker<'_> {
                 .collect();
             if let Some(elems) = elems {
                 let u = Ty::union(elems.iter().copied());
-                if elems.iter().all(|&e| self.same_repr_subtype(e, u)) {
+                if elems.iter().all(|&e| self.elem_repr_within(e, u)) {
                     obj.ty = Ty::readonly_array(u);
                 }
             }
