@@ -3485,6 +3485,23 @@ impl Checker<'_> {
                         Ty::Str,
                         span,
                     ),
+                    // A union of tuples stored as arrays whose elements have
+                    // one representation (`["a", "b"] | ["c", "d"]`): read as
+                    // an array, the element at a known index the union of
+                    // theirs.
+                    t if self.tuple_union_elem(t, index).is_some() => {
+                        let (ty, arr) = self.tuple_union_elem(t, index).expect("checked");
+                        let mut obj = obj;
+                        obj.ty = arr;
+                        checked_elem(mk(
+                            ExprKind::Load(Place::Elem {
+                                array: Box::new(obj),
+                                index: Box::new(idx),
+                            }),
+                            ty,
+                            span,
+                        ))
+                    }
                     t => {
                         self.error(
                             codes::NOT_INDEXABLE,
@@ -7408,6 +7425,39 @@ impl Checker<'_> {
             }
         }
         true
+    }
+
+    /// The type of `t[index]` for a union `t` of tuples stored as arrays
+    /// whose elements all have one representation: at a literal index in
+    /// all of them, the union of their elements there; otherwise the union
+    /// of all of their elements. With the array type `t` is read as.
+    fn tuple_union_elem(&mut self, t: Ty, index: &ast::Expr) -> Option<(Ty, Ty)> {
+        if !t.is_union() {
+            return None;
+        }
+        let members = t.members();
+        let mut all = Vec::new();
+        for &m in &members {
+            m.tuple_array()?;
+            all.extend(m.tuple_fields()?);
+        }
+        let u = Ty::union(all.iter().copied());
+        if !all.iter().all(|&e| self.same_repr_subtype(e, u)) {
+            return None;
+        }
+        if let ast::ExprKind::Number { value, .. } = index.kind {
+            let k = value as usize;
+            if value >= 0.0 && value.fract() == 0.0 {
+                let at: Option<Vec<Ty>> = members
+                    .iter()
+                    .map(|m| m.tuple_fields().and_then(|es| es.get(k).copied()))
+                    .collect();
+                if let Some(at) = at {
+                    return Some((Ty::union(at), Ty::readonly_array(u)));
+                }
+            }
+        }
+        Some((u, Ty::readonly_array(u)))
     }
 
     /// Whether writes to arrays of `te` are checked at run time (see
