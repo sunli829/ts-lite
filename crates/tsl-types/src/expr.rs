@@ -1577,7 +1577,20 @@ impl Checker<'_> {
             x.ty.members()
                 .iter()
                 .any(|m| m.literals().is_some_and(|(_, v)| v.len() > 1));
-        if !keep && !as_like && (!several || (!keep_unions && self.fresh_literal(ctx, e))) {
+        // (Nor does a declared union of literals and other types that is not
+        // fresh: a property `lineHeight: number | "auto"` read or spread.)
+        let mixed = x.ty.is_union()
+            && x.ty.members().iter().any(|m| m.is_literal())
+            && x.ty
+                .members()
+                .iter()
+                .any(|m| !m.is_literal() && !m.is_nullish());
+        let widen = if several {
+            !keep_unions && self.fresh_literal(ctx, e)
+        } else {
+            !mixed || self.fresh_literal(ctx, e)
+        };
+        if !keep && !as_like && widen {
             x.ty = x.ty.widened();
         }
         x
