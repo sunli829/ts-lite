@@ -971,23 +971,27 @@ fn replace_var_in_term(term: &mut Terminator, from: Var, to: Var) {
 /// if so the loop runs with an `I32` counter, otherwise an unchanged copy of
 /// the loop runs. Handles `for (let i = 0; i < n; i++)` with a parameter `n`,
 /// `for (let j = i * 2; j <= n; j += i)` and similar (design doc 1.3).
-pub fn version_int_loops(prog: &mut Program) -> bool {
+///
+/// Returns whether anything changed and, by function, the blocks of the
+/// fallback copies.
+pub fn version_int_loops(prog: &mut Program) -> (bool, Vec<HashSet<usize>>) {
     let mut changed = false;
+    let mut out = Vec::with_capacity(prog.funcs.len());
     for f in &mut prog.funcs {
-        let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
-        if size > MAX_VERSIONED_FUNC_INSTS {
-            continue;
-        }
         // Blocks of fallback copies: their loops are not versioned again.
         let mut cold = HashSet::new();
-        for _ in 0..8 {
-            if !version_one_loop(f, &mut cold) {
-                break;
+        let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+        if size <= MAX_VERSIONED_FUNC_INSTS {
+            for _ in 0..8 {
+                if !version_one_loop(f, &mut cold) {
+                    break;
+                }
+                changed = true;
             }
-            changed = true;
         }
+        out.push(cold);
     }
-    changed
+    (changed, out)
 }
 
 /// Functions larger than this are not versioned (code size).

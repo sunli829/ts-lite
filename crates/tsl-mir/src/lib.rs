@@ -19,6 +19,7 @@ mod licm;
 pub mod live;
 mod localize;
 mod lower;
+mod param_version;
 
 pub use bce::{eliminate_bounds_checks, eliminate_bounds_checks_dataflow};
 pub use cfg::{merge_blocks, simplify_branches};
@@ -32,6 +33,7 @@ pub use int_range::{narrow_int_loops, version_int_loops};
 pub use licm::hoist_loop_invariants;
 pub use localize::localize_dynamic_values;
 pub use lower::{lower_program, lower_program_with_sources};
+pub use param_version::{version_int_params, IntVersion};
 pub use tsl_hir::{eval_math, ClassKind, Intrinsic, MathOp, TypedArrayKind};
 
 /// Machine-level type of a [`Var`].

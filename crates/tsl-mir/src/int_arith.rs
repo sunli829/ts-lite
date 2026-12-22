@@ -11,12 +11,25 @@
 //! over all its definitions; no `-0`). Each definition of such a variable
 //! `x` gets a twin definition of an `I64` shadow `sx` computed with integer
 //! instructions, and uses that want an integer (`ToInt32(x)` for `|`, `&`,
-//! `>>`, …; `ToInt64(x)`) read the shadow instead. Floating-point
-//! definitions nobody reads any more are then removed.
+//! `>>`, …; `ToInt64(x)`), array indices (`ToIndex(x)`) and comparisons of
+//! two such values read the shadow instead. A variable taking part in that
+//! integer computation whose every read sees a tracked value is read from
+//! its shadow everywhere (converted back where a `number` is wanted), so its
+//! floating-point definitions become dead and are removed.
+//!
+//! A successful array access `a[ToIndex(x)]` also narrows the range of `x`
+//! (when already known to be an integer) to valid indices.
+//!
+//! A call whose arguments for the integer parameters of the callee's
+//! integer version ([`crate::version_int_params`]) are known `i32` integers
+//! calls that version.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use crate::{BinOp, Const, ConvOp, Function, Inst, MTy, Program, UnOp, Var};
+use crate::{BinOp, Const, ConvOp, FuncId, Function, Inst, IntVersion, MTy, Program, UnOp, Var};
+
+/// Largest valid array index (lengths are `i32`).
+const MAX_INDEX: f64 = (i32::MAX - 1) as f64;
 
 /// Largest magnitude of a tracked value: `f64` represents every integer up
 /// to it exactly.
@@ -52,10 +65,10 @@ impl Range {
 
 /// Rewrites integral `F64` arithmetic to `I64` in every function. Returns
 /// whether anything changed.
-pub fn integer_arithmetic(prog: &mut Program) -> bool {
+pub fn integer_arithmetic(prog: &mut Program, versions: &HashMap<FuncId, IntVersion>) -> bool {
     let mut changed = false;
     for f in &mut prog.funcs {
-        changed |= function(f);
+        changed |= function(f, versions);
     }
     changed
 }
@@ -137,6 +150,10 @@ struct Defs {
     var: Vec<Var>,
     /// `(block, instruction)` -> definition id.
     at: HashMap<(usize, usize), usize>,
+    /// `(block, instruction)` of an array access whose index is
+    /// `ToIndex(x)` -> the id of a pseudo-definition of `x` after it (the
+    /// same value, now known to be a valid index).
+    refine: HashMap<(usize, usize), usize>,
     /// Variable -> its definition ids.
     of_var: HashMap<Var, Vec<usize>>,
     /// Number of 64-bit words of a set of definitions.
@@ -167,13 +184,37 @@ impl Defs {
             }
         }
         let n_entry = var.len();
+        let mut refine = HashMap::new();
         for (bi, b) in f.blocks.iter().enumerate() {
+            // `ToIndex` results of this block -> their sources.
+            let mut index_of: HashMap<Var, Var> = HashMap::new();
             for (ii, inst) in b.insts.iter().enumerate() {
-                if let Some(d) = inst.def() {
+                let def = inst.def();
+                if let Some(d) = def {
                     if f.vars[d.0 as usize] == MTy::F64 {
                         at.insert((bi, ii), var.len());
                         of_var.entry(d).or_default().push(var.len());
                         var.push(d);
+                    }
+                }
+                let index = match inst {
+                    Inst::ArrayGet { index, .. } | Inst::ArraySet { index, .. } => Some(*index),
+                    _ => None,
+                };
+                if let Some(&x) = index.and_then(|t| index_of.get(&t)) {
+                    if def != Some(x) {
+                        refine.insert((bi, ii), var.len());
+                        of_var.entry(x).or_default().push(var.len());
+                        var.push(x);
+                    }
+                }
+                if let Some(d) = def {
+                    index_of.remove(&d);
+                    index_of.retain(|_, x| *x != d);
+                }
+                if let Inst::ToIndex { dst, src } = *inst {
+                    if f.vars[src.0 as usize] == MTy::F64 {
+                        index_of.insert(dst, src);
                     }
                 }
             }
@@ -190,6 +231,7 @@ impl Defs {
             Defs {
                 var,
                 at,
+                refine,
                 of_var,
                 words,
                 n_entry,
@@ -219,7 +261,7 @@ impl Defs {
             let mut s = ins[b].clone();
             let mut all = s.clone();
             for ii in 0..f.blocks[b].insts.len() {
-                if let Some(&d) = self.at.get(&(b, ii)) {
+                for d in self.defs_at(b, ii) {
                     self.assign(&mut s, d);
                     put(&mut all, d);
                 }
@@ -252,6 +294,15 @@ impl Defs {
         ins
     }
 
+    /// The definitions at instruction `ii` of block `b`, in order.
+    fn defs_at(&self, b: usize, ii: usize) -> impl Iterator<Item = usize> + '_ {
+        self.at
+            .get(&(b, ii))
+            .into_iter()
+            .chain(self.refine.get(&(b, ii)))
+            .copied()
+    }
+
     /// The join of the ranges of the definitions of `v` in `s`.
     fn range(&self, s: &Set, v: Var, ranges: &[Range]) -> Range {
         let Some(ds) = self.of_var.get(&v) else {
@@ -263,7 +314,7 @@ impl Defs {
     }
 }
 
-fn function(f: &mut Function) -> bool {
+fn function(f: &mut Function, versions: &HashMap<FuncId, IntVersion>) -> bool {
     let Some((defs, entry)) = Defs::new(f) else {
         return false;
     };
@@ -291,19 +342,31 @@ fn function(f: &mut Function) -> bool {
             for (bi, b) in f.blocks.iter().enumerate() {
                 let mut s = ins[bi].clone();
                 for (ii, inst) in b.insts.iter().enumerate() {
-                    let Some(&d) = defs.at.get(&(bi, ii)) else {
-                        continue;
-                    };
-                    if ranges[d] != Range::Top {
-                        let r = |v: Var| defs.range(&s, v, &ranges);
-                        let new = ranges[d].join(transfer(inst, &r, &f.vars));
-                        if new != ranges[d] {
-                            changes[d] = changes[d].saturating_add(1);
-                            ranges[d] = if changes[d] > 4 { Range::Top } else { new };
-                            changed = true;
+                    for d in defs.defs_at(bi, ii) {
+                        if ranges[d] != Range::Top {
+                            let range = if defs.at.get(&(bi, ii)) == Some(&d) {
+                                let r = |v: Var| defs.range(&s, v, &ranges);
+                                transfer(inst, &r, &f.vars)
+                            } else {
+                                // A valid index: the same value in
+                                // `0..=MAX_INDEX`.
+                                match defs.range(&s, defs.var[d], &ranges) {
+                                    Range::Int(a, b) if a.max(0.0) <= b.min(MAX_INDEX) => {
+                                        Range::Int(a.max(0.0), b.min(MAX_INDEX))
+                                    }
+                                    Range::Int(..) | Range::Bottom => Range::Bottom,
+                                    Range::Top => Range::Top,
+                                }
+                            };
+                            let new = ranges[d].join(range);
+                            if new != ranges[d] {
+                                changes[d] = changes[d].saturating_add(1);
+                                ranges[d] = if changes[d] > 4 { Range::Top } else { new };
+                                changed = true;
+                            }
                         }
+                        defs.assign(&mut s, d);
                     }
-                    defs.assign(&mut s, d);
                 }
             }
             if !changed {
@@ -313,7 +376,8 @@ fn function(f: &mut Function) -> bool {
     }
 
     // Rewrite, walking the blocks with the reaching definitions again.
-    let is_int = |s: &Set, v: Var| matches!(defs.range(s, v, &ranges), Range::Int(..));
+    let range_of = |s: &Set, v: Var| defs.range(s, v, &ranges);
+    let is_int = |s: &Set, v: Var| matches!(range_of(s, v), Range::Int(..));
     let mut shadow: HashMap<Var, Var> = HashMap::new();
     for (d, r) in ranges.iter().enumerate() {
         if matches!(r, Range::Int(..)) && !shadow.contains_key(&defs.var[d]) {
@@ -325,8 +389,166 @@ fn function(f: &mut Function) -> bool {
     if shadow.is_empty() {
         return false;
     }
+    let in_i32 = |s: &Set, v: Var| {
+        matches!(range_of(s, v),
+            Range::Int(a, b) if a >= f64::from(i32::MIN) && b <= f64::from(i32::MAX))
+    };
+    // `inst` as an integer use reading shadows (after instructions it
+    // needs, writing new `I32` variables from `alloc`), if it is one.
+    let int_use =
+        |s: &Set, inst: &Inst, alloc: &mut dyn FnMut() -> Var| -> Option<(Vec<Inst>, Inst)> {
+            if let Inst::Call { dst, func, args } = inst {
+                let v = versions.get(func)?;
+                if !v.params.iter().all(|&k| in_i32(s, args[k])) {
+                    return None;
+                }
+                let mut pre = Vec::new();
+                let mut args = args.clone();
+                for &k in &v.params {
+                    let q = alloc();
+                    pre.push(Inst::Convert {
+                        dst: q,
+                        op: ConvOp::I64ToI32,
+                        src: shadow[&args[k]],
+                    });
+                    args[k] = q;
+                }
+                return Some((
+                    pre,
+                    Inst::Call {
+                        dst: *dst,
+                        func: v.func,
+                        args,
+                    },
+                ));
+            }
+            let inst = match *inst {
+                Inst::Convert {
+                    dst,
+                    op: ConvOp::F64ToI32,
+                    src,
+                } if is_int(s, src) => Some(Inst::Convert {
+                    dst,
+                    op: ConvOp::I64ToI32,
+                    src: shadow[&src],
+                }),
+                Inst::Convert {
+                    dst,
+                    op: ConvOp::F64ToI64,
+                    src,
+                } if is_int(s, src) => Some(Inst::Copy {
+                    dst,
+                    src: shadow[&src],
+                }),
+                Inst::ToIndex { dst, src } if in_i32(s, src) => Some(Inst::Convert {
+                    dst,
+                    op: ConvOp::I64ToI32,
+                    src: shadow[&src],
+                }),
+                Inst::Compare {
+                    dst,
+                    op,
+                    ty: MTy::F64,
+                    lhs,
+                    rhs,
+                } if is_int(s, lhs) && is_int(s, rhs) => Some(Inst::Compare {
+                    dst,
+                    op,
+                    ty: MTy::I64,
+                    lhs: shadow[&lhs],
+                    rhs: shadow[&rhs],
+                }),
+                _ => None,
+            };
+            inst.map(|i| (Vec::new(), i))
+        };
+
+    // Variables of the integer computation (read by integer uses, or by
+    // tracked definitions of such variables), and variables read somewhere
+    // without a tracked value.
+    let mut needed: HashSet<Var> = HashSet::new();
+    let mut untracked_read: HashSet<Var> = HashSet::new();
+    for (bi, b) in f.blocks.iter().enumerate() {
+        let mut s = ins[bi].clone();
+        for (ii, inst) in b.insts.iter().enumerate() {
+            if int_use(&s, inst, &mut || Var(0)).is_some() {
+                // (Of a call, only the integer arguments.)
+                let int_args: Option<Vec<Var>> = match inst {
+                    Inst::Call { func, args, .. } => {
+                        Some(versions[func].params.iter().map(|&k| args[k]).collect())
+                    }
+                    _ => None,
+                };
+                inst.uses(|v| {
+                    if shadow.contains_key(&v) && int_args.as_ref().is_none_or(|a| a.contains(&v)) {
+                        needed.insert(v);
+                    }
+                });
+            }
+            inst.uses(|v| {
+                if shadow.contains_key(&v) && !is_int(&s, v) {
+                    untracked_read.insert(v);
+                }
+            });
+            for d in defs.defs_at(bi, ii) {
+                defs.assign(&mut s, d);
+            }
+        }
+        b.term.uses(|v| {
+            if shadow.contains_key(&v) && !is_int(&s, v) {
+                untracked_read.insert(v);
+            }
+        });
+    }
+    loop {
+        let before = needed.len();
+        for (&(bi, ii), &d) in &defs.at {
+            if matches!(ranges[d], Range::Int(..)) && needed.contains(&defs.var[d]) {
+                f.blocks[bi].insts[ii].uses(|v| {
+                    if shadow.contains_key(&v) {
+                        needed.insert(v);
+                    }
+                });
+            }
+        }
+        if needed.len() == before {
+            break;
+        }
+    }
+    // Read from the shadow everywhere.
+    let all_int: HashSet<Var> = needed
+        .iter()
+        .filter(|v| !untracked_read.contains(v))
+        .copied()
+        .collect();
+
     let mut wanted = false;
     let mut blocks = std::mem::take(&mut f.blocks);
+    let vars = &mut f.vars;
+    // Replaces reads of all-integer variables with conversions of their
+    // shadows, returned as `(variable, number)` pairs.
+    let convert = |v: &mut Var, conv: &mut Vec<(Var, Var)>, vars: &mut Vec<MTy>| {
+        if !all_int.contains(v) {
+            return;
+        }
+        let xf = match conv.iter().find(|(x, _)| x == v) {
+            Some(&(_, xf)) => xf,
+            None => {
+                let xf = Var(vars.len() as u32);
+                vars.push(MTy::F64);
+                conv.push((*v, xf));
+                xf
+            }
+        };
+        *v = xf;
+    };
+    let conversions = |conv: Vec<(Var, Var)>| {
+        conv.into_iter().map(|(x, xf)| Inst::Convert {
+            dst: xf,
+            op: ConvOp::I64ToF64,
+            src: shadow[&x],
+        })
+    };
     for (bi, b) in blocks.iter_mut().enumerate() {
         let mut s = ins[bi].clone();
         let old = std::mem::take(&mut b.insts);
@@ -336,37 +558,34 @@ fn function(f: &mut Function) -> bool {
         let mut locs = Vec::with_capacity(old_locs.len());
         for (ii, inst) in old.into_iter().enumerate() {
             let loc = old_locs.get(ii).copied().unwrap_or(crate::SourceLoc::NONE);
-            // Integer uses read the shadow.
-            let inst = match inst {
-                Inst::Convert {
-                    dst,
-                    op: ConvOp::F64ToI32,
-                    src,
-                } if is_int(&s, src) => {
-                    wanted = true;
-                    Inst::Convert {
-                        dst,
-                        op: ConvOp::I64ToI32,
-                        src: shadow[&src],
-                    }
-                }
-                Inst::Convert {
-                    dst,
-                    op: ConvOp::F64ToI64,
-                    src,
-                } if is_int(&s, src) => {
-                    wanted = true;
-                    Inst::Copy {
-                        dst,
-                        src: shadow[&src],
-                    }
-                }
-                other => other,
-            };
-            let def = defs.at.get(&(bi, ii)).copied();
-            let twin = def
+            let own = defs.at.get(&(bi, ii)).copied();
+            let twin = own
                 .filter(|&d| matches!(ranges[d], Range::Int(..)))
                 .map(|d| twin_of(&inst, shadow[&defs.var[d]], &shadow));
+            let mut inst = match int_use(&s, &inst, &mut || {
+                vars.push(MTy::I32);
+                Var(vars.len() as u32 - 1)
+            }) {
+                Some((pre, i)) => {
+                    wanted = true;
+                    for p in pre {
+                        insts.push(p);
+                        if keep_locs {
+                            locs.push(loc);
+                        }
+                    }
+                    i
+                }
+                None => inst,
+            };
+            let mut conv = Vec::new();
+            inst.uses_mut(|v| convert(v, &mut conv, vars));
+            for c in conversions(conv) {
+                insts.push(c);
+                if keep_locs {
+                    locs.push(loc);
+                }
+            }
             insts.push(inst);
             if keep_locs {
                 locs.push(loc);
@@ -377,8 +596,16 @@ fn function(f: &mut Function) -> bool {
                     locs.push(loc);
                 }
             }
-            if let Some(d) = def {
+            for d in defs.defs_at(bi, ii) {
                 defs.assign(&mut s, d);
+            }
+        }
+        let mut conv = Vec::new();
+        b.term.uses_mut(|v| convert(v, &mut conv, vars));
+        for c in conversions(conv) {
+            insts.push(c);
+            if keep_locs {
+                locs.push(b.term_loc);
             }
         }
         b.insts = insts;

@@ -200,11 +200,8 @@ namespace Math {
 
   /** The 32-bit integer product of `a` and `b` (as C's `int32_t` multiplication). */
   export function imul(a: number, b: number): number {
-    const ah = (a >>> 16) & 0xffff;
-    const al = a & 0xffff;
-    const bh = (b >>> 16) & 0xffff;
-    const bl = b & 0xffff;
-    return (al * bl + (((ah * bl + al * bh) << 16) >>> 0)) | 0;
+    // `i32` multiplication wraps modulo 2^32.
+    return f64(i32(a) * i32(b));
   }
 
   /** The number of leading zero bits of `x` as a 32-bit unsigned integer. */

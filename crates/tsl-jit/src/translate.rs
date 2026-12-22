@@ -2428,6 +2428,26 @@ fn convert(c: &mut Ctx<'_, '_>, op: ConvOp, src_ty: MTy, x: Value) -> Value {
 /// helper.
 fn float_to_int(c: &mut Ctx<'_, '_>, x: Value, ty: types::Type) -> Value {
     let h = c.h;
+    if ty == types::I32 {
+        // The saturating conversion is `ToInt32` unless it saturated
+        // (`i32::MIN` or `i32::MAX`, where `r ^ (r >> 31)` is `i32::MAX`);
+        // NaN becomes 0 either way.
+        let r = c.b.ins().fcvt_to_sint_sat(types::I32, x);
+        let sign = c.b.ins().sshr_imm_u(r, 31);
+        let m = c.b.ins().bxor(r, sign);
+        let sat = c.b.ins().icmp_imm_s(IntCC::Equal, m, i64::from(i32::MAX));
+        let slow = c.b.create_block();
+        let join = c.b.create_block();
+        let out = c.b.append_block_param(join, ty);
+        c.b.ins()
+            .brif(sat, slow, NO_ARGS, join, &[BlockArg::Value(r)]);
+        c.b.set_cold_block(slow);
+        c.b.switch_to_block(slow);
+        let v = c.call_helper(h.f64_to_i32, &[x]);
+        c.b.ins().jump(join, &[BlockArg::Value(v)]);
+        c.b.switch_to_block(join);
+        return out;
+    }
     let ax = c.b.ins().fabs(x);
     let limit = c.b.ins().f64const(9_223_372_036_854_775_808.0_f64);
     // False for NaN.
