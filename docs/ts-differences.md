@@ -165,6 +165,7 @@
 | `bigint` 的性能 | 引擎内置 | 前导库中的 TS 实现（10^7 进制），大数除法较慢 |
 | 联合类型中的 `bigint` 比较 | 按值 | `bigint \| null` 等联合中的 `===` 按引用比较（两边都是 `bigint` 时按值） |
 | `"" + sym` | 抛 `TypeError` | 编译错误；用 `sym.toString()` |
+| `number` 的 `toLocaleString(locales?, options?)` | 按区域设置与 `Intl` 选项格式化 | 总是按 `en-US` 格式（千位 `,` 分组，小数点后至多 `maximumFractionDigits`（默认 3）、至少 `minimumFractionDigits`（默认 0）位）；`locales` 接受但不使用，`options` 只支持这两项 |
 | `bigint` 值的方法 | 只有 `toString` / `toLocaleString` / `valueOf` | 另有实现运算符的 `add`、`sub`、`cmp`、`eq`、`inc` 等（前导库用 `@operator` 声明，不对用户开放该装饰器） |
 
 ### 3.4e 二进制数据（`ArrayBuffer`、`DataView`、类型化数组）
