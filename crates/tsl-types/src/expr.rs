@@ -1812,12 +1812,9 @@ impl Checker<'_> {
                     None => self.spread_array(ctx, items, expected, span),
                 }
             }
-            ast::ExprKind::Array(items)
-                if expected
-                    .and_then(crate::typeops::tuple_elems)
-                    .is_some_and(|e| !e.is_empty()) =>
-            {
-                self.check_tuple_literal(ctx, items, expected, span)
+            ast::ExprKind::Array(items) if tuple_target(expected, items.len()).is_some() => {
+                let t = tuple_target(expected, items.len());
+                self.check_tuple_literal(ctx, items, t, span)
             }
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Object(props) if props.iter().any(|(k, _)| k.name == "...") => {
@@ -8434,4 +8431,28 @@ fn str_literal_as_string(mut e: hir::Expr) -> hir::Expr {
         e.ty = Ty::Str;
     }
     e
+}
+
+/// The tuple type an array literal of `n` elements is built as where
+/// `expected` is expected: a tuple type, or the tuple member of a union
+/// (`[number, number] | undefined`; the one of `n` elements when several).
+fn tuple_target(expected: Option<Ty>, n: usize) -> Option<Ty> {
+    let t = expected?;
+    let nonempty = |m: Ty| crate::typeops::tuple_elems(m).is_some_and(|es| !es.is_empty());
+    if crate::typeops::tuple_elems(t).is_some() {
+        return nonempty(t).then_some(t);
+    }
+    let tuples: Vec<Ty> = t.members().into_iter().filter(|&m| nonempty(m)).collect();
+    if tuples.is_empty() || t.members().iter().any(|m| m.elem().is_some()) {
+        return None;
+    }
+    let sized: Vec<Ty> = tuples
+        .iter()
+        .copied()
+        .filter(|&m| crate::typeops::tuple_elems(m).is_some_and(|es| es.len() == n))
+        .collect();
+    match (&sized[..], &tuples[..]) {
+        ([one], _) | ([], [one]) => Some(*one),
+        _ => None,
+    }
 }
