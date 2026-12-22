@@ -1812,9 +1812,23 @@ impl Checker<'_> {
                     None => self.spread_array(ctx, items, expected, span),
                 }
             }
-            ast::ExprKind::Array(items) if tuple_target(expected, items.len()).is_some() => {
-                let t = tuple_target(expected, items.len());
-                self.check_tuple_literal(ctx, items, t, span)
+            ast::ExprKind::Array(items) if !tuple_targets(expected, items.len()).is_empty() => {
+                // (Of several tuples of its length, the first it is one of:
+                // `["stock", "In stock"] | ["sale", "On sale"]`.)
+                let ts = tuple_targets(expected, items.len());
+                let t = if ts.len() == 1 {
+                    ts[0]
+                } else {
+                    ts.iter()
+                        .copied()
+                        .find(|&t| {
+                            let (_, d) = self
+                                .speculate(|c| c.check_tuple_literal(ctx, items, Some(t), span));
+                            !d.has_errors()
+                        })
+                        .unwrap_or(ts[0])
+                };
+                self.check_tuple_literal(ctx, items, Some(t), span)
             }
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Object(props) if props.iter().any(|(k, _)| k.name == "...") => {
@@ -8433,26 +8447,29 @@ fn str_literal_as_string(mut e: hir::Expr) -> hir::Expr {
     e
 }
 
-/// The tuple type an array literal of `n` elements is built as where
-/// `expected` is expected: a tuple type, or the tuple member of a union
-/// (`[number, number] | undefined`; the one of `n` elements when several).
-fn tuple_target(expected: Option<Ty>, n: usize) -> Option<Ty> {
-    let t = expected?;
+/// The tuple types an array literal of `n` elements may be built as where
+/// `expected` is expected: a tuple type, or the tuple members of a union
+/// (`[number, number] | undefined`; those of `n` elements when any).
+fn tuple_targets(expected: Option<Ty>, n: usize) -> Vec<Ty> {
+    let Some(t) = expected else {
+        return Vec::new();
+    };
     let nonempty = |m: Ty| crate::typeops::tuple_elems(m).is_some_and(|es| !es.is_empty());
     if crate::typeops::tuple_elems(t).is_some() {
-        return nonempty(t).then_some(t);
+        return if nonempty(t) { vec![t] } else { Vec::new() };
     }
     let tuples: Vec<Ty> = t.members().into_iter().filter(|&m| nonempty(m)).collect();
     if tuples.is_empty() || t.members().iter().any(|m| m.elem().is_some()) {
-        return None;
+        return Vec::new();
     }
     let sized: Vec<Ty> = tuples
         .iter()
         .copied()
         .filter(|&m| crate::typeops::tuple_elems(m).is_some_and(|es| es.len() == n))
         .collect();
-    match (&sized[..], &tuples[..]) {
-        ([one], _) | ([], [one]) => Some(*one),
-        _ => None,
+    if sized.is_empty() && tuples.len() == 1 {
+        tuples
+    } else {
+        sized
     }
 }

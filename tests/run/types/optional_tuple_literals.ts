@@ -13,3 +13,11 @@ function plot(p: { xScale?: Scale }): string {
   return s && s.type === "linear" && s.domain ? `${s.domain[0]}..${s.domain[1]}` : "-";
 }
 console.log(a, b, plot({ xScale: { type: "linear", domain: [0, hi()] } }));
+// Of a union of tuples of one length, the one the literal is.
+type Tag = ["stock", "In stock"] | ["shipping", "Free shipping"] | ["sale", "On sale"];
+const tags: Tag[] = [
+  ["shipping", "Free shipping"],
+  ["sale", "On sale"],
+];
+const one: Tag = ["stock", "In stock"];
+console.log(tags.map((t) => t[1]).join("; "), one[0]);
