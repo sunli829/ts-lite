@@ -15,8 +15,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
-    cfg, live, BinOp, BlockId, CmpOp, Const, ConvOp, Function, Inst, MTy, Program, SourceLoc,
-    Terminator, Var,
+    cfg, live, BinOp, Block, BlockId, CmpOp, Const, ConvOp, Function, Inst, MTy, MathOp, Program,
+    SourceLoc, Terminator, Var,
 };
 
 /// Narrows provably `i32`-safe `F64` loop induction variables across `prog`.
@@ -964,10 +964,768 @@ fn replace_var_in_term(term: &mut Terminator, from: Var, to: Var) {
     });
 }
 
+/// Narrows `F64` loop induction variables that [`narrow_int_loops`] cannot
+/// prove `i32`-safe at compile time, by versioning the loop: guards in the
+/// preheader check at run time that the initial value and step are `i32`
+/// integers and that the (loop-invariant) limit keeps every value in range;
+/// if so the loop runs with an `I32` counter, otherwise an unchanged copy of
+/// the loop runs. Handles `for (let i = 0; i < n; i++)` with a parameter `n`,
+/// `for (let j = i * 2; j <= n; j += i)` and similar (design doc 1.3).
+pub fn version_int_loops(prog: &mut Program) -> bool {
+    let mut changed = false;
+    for f in &mut prog.funcs {
+        let size: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+        if size > MAX_VERSIONED_FUNC_INSTS {
+            continue;
+        }
+        // Blocks of fallback copies: their loops are not versioned again.
+        let mut cold = HashSet::new();
+        for _ in 0..8 {
+            if !version_one_loop(f, &mut cold) {
+                break;
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Functions larger than this are not versioned (code size).
+const MAX_VERSIONED_FUNC_INSTS: usize = 20_000;
+/// Loops larger than this are not versioned (code size).
+const MAX_VERSIONED_LOOP_INSTS: usize = 400;
+
+/// The step of a versioned loop.
+#[derive(Clone, Copy)]
+enum VStep {
+    /// A constant (positive for ascending loops).
+    Const(i32),
+    /// A loop-invariant `F64` variable; `neg`: the latch subtracts it.
+    Var(Var, bool),
+}
+
+/// The latch update `idx = idx +/- step` of a versioned loop.
+struct VLatch {
+    bin_idx: usize,
+    copy_idx: Option<usize>,
+    step: VStep,
+}
+
+fn defined_in(f: &Function, blocks: &HashSet<usize>, v: Var) -> bool {
+    blocks.iter().any(|&bi| {
+        f.blocks[bi].insts.iter().any(|i| i.def() == Some(v))
+            || f.blocks[bi].handler.is_some_and(|(_, c)| c == v)
+    })
+}
+
+fn resolve_versioned_latch(
+    f: &Function,
+    latch: usize,
+    idx: Var,
+    loop_blocks: &HashSet<usize>,
+    defs: &[u32],
+    uses: &[u32],
+    single_def_const: &HashMap<Var, f64>,
+) -> Option<VLatch> {
+    if let Some(p) = resolve_latch_step(f, latch, idx, defs, uses, single_def_const) {
+        return Some(VLatch {
+            bin_idx: p.bin_idx,
+            copy_idx: p.copy_idx,
+            step: VStep::Const(p.step),
+        });
+    }
+    let insts = &f.blocks[latch].insts;
+    let def_idx = insts.iter().position(|i| i.def() == Some(idx))?;
+    if insts[def_idx + 1..].iter().any(|i| i.def() == Some(idx)) {
+        return None;
+    }
+    for inst in &insts[def_idx + 1..] {
+        let mut used = false;
+        inst.uses(|v| used |= v == idx);
+        if used {
+            return None;
+        }
+    }
+    let (bin_idx, copy_idx) = match insts[def_idx] {
+        Inst::Binary { dst, .. } if dst == idx => (def_idx, None),
+        Inst::Copy { dst, src } if dst == idx => {
+            if defs[src.0 as usize] != 1 || uses[src.0 as usize] != 1 {
+                return None;
+            }
+            let b = insts[..def_idx]
+                .iter()
+                .rposition(|i| i.def() == Some(src))?;
+            if insts[b + 1..def_idx].iter().any(|i| i.def() == Some(idx)) {
+                return None;
+            }
+            (b, Some(def_idx))
+        }
+        _ => return None,
+    };
+    let Inst::Binary {
+        op,
+        ty: MTy::F64,
+        lhs,
+        rhs,
+        ..
+    } = insts[bin_idx]
+    else {
+        return None;
+    };
+    let (s, neg) = match op {
+        BinOp::Add if lhs == idx && rhs != idx => (rhs, false),
+        BinOp::Add if rhs == idx && lhs != idx => (lhs, false),
+        BinOp::Sub if lhs == idx && rhs != idx => (rhs, true),
+        _ => return None,
+    };
+    if f.vars[s.0 as usize] != MTy::F64 || defined_in(f, loop_blocks, s) {
+        return None;
+    }
+    Some(VLatch {
+        bin_idx,
+        copy_idx,
+        step: VStep::Var(s, neg),
+    })
+}
+
+/// Builds the guards and transformations of one versioned loop.
+/// Whether `x` is not `-0` before instruction `at` of block `b`: its last
+/// definition there is a conversion from an integer, a constant other than
+/// `-0` or a sum with such an operand (`a + b` is `-0` only when both are,
+/// `a - b` only when `a` is).
+fn not_neg_zero(f: &Function, b: usize, at: usize, x: Var, depth: u32) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let insts = &f.blocks[b].insts[..at];
+    let Some(k) = insts.iter().rposition(|i| i.def() == Some(x)) else {
+        // A constant defined once in the function.
+        if cfg::def_counts(f)[x.0 as usize] != 1 || f.params.contains(&x) {
+            return false;
+        }
+        return f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(i, Inst::Const { dst, value: Const::F64(c) }
+                if *dst == x && !(*c == 0.0 && c.is_sign_negative()))
+        });
+    };
+    match &insts[k] {
+        Inst::Const {
+            value: Const::F64(c),
+            ..
+        } => !(*c == 0.0 && c.is_sign_negative()),
+        Inst::Convert {
+            op: ConvOp::I32ToF64 | ConvOp::U32ToF64 | ConvOp::I64ToF64,
+            ..
+        } => true,
+        Inst::Binary {
+            op: BinOp::Add,
+            ty: MTy::F64,
+            lhs,
+            rhs,
+            ..
+        } => not_neg_zero(f, b, k, *lhs, depth - 1) || not_neg_zero(f, b, k, *rhs, depth - 1),
+        Inst::Binary {
+            op: BinOp::Sub,
+            ty: MTy::F64,
+            lhs,
+            ..
+        } => not_neg_zero(f, b, k, *lhs, depth - 1),
+        Inst::Copy { src, .. } => not_neg_zero(f, b, k, *src, depth - 1),
+        _ => false,
+    }
+}
+
+struct Guards<'a> {
+    f: &'a mut Function,
+    /// Guard blocks so far: each is `(insts, cond)`.
+    steps: Vec<(Vec<Inst>, Var)>,
+}
+
+impl Guards<'_> {
+    fn var(&mut self, ty: MTy) -> Var {
+        let v = Var(self.f.vars.len() as u32);
+        self.f.vars.push(ty);
+        v
+    }
+
+    fn f64_const(&mut self, out: &mut Vec<Inst>, x: f64) -> Var {
+        let v = self.var(MTy::F64);
+        out.push(Inst::Const {
+            dst: v,
+            value: Const::F64(x),
+        });
+        v
+    }
+
+    /// `t = ToInt32(x)` with a guard that `x` is exactly `t` (an `i32`
+    /// integer, and not `-0` when `no_neg_zero`). Returns `t`.
+    fn exact_i32(&mut self, x: Var, no_neg_zero: bool) -> Var {
+        let mut insts = Vec::new();
+        let t = self.var(MTy::I32);
+        let back = self.var(MTy::F64);
+        let ok = self.var(MTy::Bool);
+        insts.push(Inst::Convert {
+            dst: t,
+            op: ConvOp::F64ToI32,
+            src: x,
+        });
+        insts.push(Inst::Convert {
+            dst: back,
+            op: ConvOp::I32ToF64,
+            src: t,
+        });
+        insts.push(Inst::Compare {
+            dst: ok,
+            op: CmpOp::Eq,
+            ty: MTy::F64,
+            lhs: back,
+            rhs: x,
+        });
+        self.steps.push((insts, ok));
+        if no_neg_zero {
+            // `1 / x` is `-Infinity` only for `-0`.
+            let mut insts = Vec::new();
+            let one = self.f64_const(&mut insts, 1.0);
+            let ninf = self.f64_const(&mut insts, f64::NEG_INFINITY);
+            let r = self.var(MTy::F64);
+            let ok = self.var(MTy::Bool);
+            insts.push(Inst::Binary {
+                dst: r,
+                op: BinOp::Div,
+                ty: MTy::F64,
+                lhs: one,
+                rhs: x,
+            });
+            insts.push(Inst::Compare {
+                dst: ok,
+                op: CmpOp::Ne,
+                ty: MTy::F64,
+                lhs: r,
+                rhs: ninf,
+            });
+            self.steps.push((insts, ok));
+        }
+        t
+    }
+
+    /// A guard `lhs op rhs` on `I32` values.
+    fn i32_cmp_const(&mut self, lhs: Var, op: CmpOp, c: i32) {
+        let mut insts = Vec::new();
+        let k = self.var(MTy::I32);
+        let ok = self.var(MTy::Bool);
+        insts.push(Inst::Const {
+            dst: k,
+            value: Const::I32(c),
+        });
+        insts.push(Inst::Compare {
+            dst: ok,
+            op,
+            ty: MTy::I32,
+            lhs,
+            rhs: k,
+        });
+        self.steps.push((insts, ok));
+    }
+}
+
+fn version_one_loop(f: &mut Function, cold: &mut HashSet<usize>) -> bool {
+    let n_blocks = f.blocks.len();
+    let n_vars = f.vars.len();
+    if n_blocks < 2 || n_vars == 0 {
+        return false;
+    }
+    let preds = cfg::preds(f, false);
+    let dom = cfg::dominators(n_blocks, &preds);
+    let liv = live::liveness(f);
+    let defs = cfg::def_counts(f);
+    let mut uses = vec![0u32; n_vars];
+    let mut single_def_const: HashMap<Var, f64> = HashMap::new();
+    let mut single_def_i32_conv: HashMap<Var, Var> = HashMap::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if let Some(d) = inst.def() {
+                match *inst {
+                    Inst::Const {
+                        value: Const::F64(x),
+                        ..
+                    } => {
+                        single_def_const.insert(d, x);
+                    }
+                    Inst::Convert {
+                        op: ConvOp::I32ToF64,
+                        src,
+                        ..
+                    } => {
+                        single_def_i32_conv.insert(d, src);
+                    }
+                    _ => {}
+                }
+            }
+            inst.uses(|v| uses[v.0 as usize] += 1);
+        }
+        block.term.uses(|v| uses[v.0 as usize] += 1);
+    }
+
+    // Inner loops first: an outer counter is then still an invariant `F64`
+    // variable inside the inner loop (usable as its step or limit).
+    for head in (0..n_blocks).rev() {
+        if cold.contains(&head) || preds[head].len() != 2 {
+            continue;
+        }
+        let (p0, p1) = (preds[head][0], preds[head][1]);
+        let (pre, latch) = if cfg::dominates(&dom, head, p1) && !cfg::dominates(&dom, head, p0) {
+            (p0, p1)
+        } else if cfg::dominates(&dom, head, p0) && !cfg::dominates(&dom, head, p1) {
+            (p1, p0)
+        } else {
+            continue;
+        };
+        if f.blocks[pre].term != Terminator::Jump(BlockId(head as u32))
+            || f.blocks[latch].term != Terminator::Jump(BlockId(head as u32))
+        {
+            continue;
+        }
+        let loop_blocks = natural_loop(&preds, head, latch);
+        if !loop_blocks
+            .iter()
+            .all(|&b| b == head || preds[b].iter().all(|p| loop_blocks.contains(p)))
+        {
+            continue;
+        }
+        let loop_size: usize = loop_blocks.iter().map(|&b| f.blocks[b].insts.len()).sum();
+        if loop_size > MAX_VERSIONED_LOOP_INSTS {
+            continue;
+        }
+        let Terminator::Branch { cond, then, else_ } = f.blocks[head].term else {
+            continue;
+        };
+        if !loop_blocks.contains(&(then.0 as usize)) || loop_blocks.contains(&(else_.0 as usize)) {
+            continue;
+        }
+        let Some((cmp_idx, raw_op, raw_lhs, raw_rhs)) = parse_header_cmp(f, head, cond) else {
+            continue;
+        };
+        let Some(orientations) = cmp_orientations(raw_op, raw_lhs, raw_rhs) else {
+            continue;
+        };
+        for (idx, limit, inclusive, ascending) in orientations {
+            if idx == limit
+                || f.vars[idx.0 as usize] != MTy::F64
+                || f.vars[limit.0 as usize] != MTy::F64
+                || !defined_only_in_latch(f, &loop_blocks, latch, idx)
+            {
+                continue;
+            }
+            if loop_blocks.iter().any(|&bi| {
+                f.blocks[bi]
+                    .handler
+                    .is_some_and(|(h, _)| liv.live_in[h.0 as usize].contains(idx))
+            }) {
+                continue;
+            }
+            let Some(vl) = resolve_versioned_latch(
+                f,
+                latch,
+                idx,
+                &loop_blocks,
+                &defs,
+                &uses,
+                &single_def_const,
+            ) else {
+                continue;
+            };
+            if let VStep::Const(k) = vl.step {
+                if (ascending && k <= 0) || (!ascending && k >= 0) {
+                    continue;
+                }
+            }
+            // The limit: exact as in `narrow_int_loops` (constant step only),
+            // otherwise a loop-invariant variable checked by a guard.
+            let exact_limit = match vl.step {
+                VStep::Const(k) => resolve_limit(
+                    f,
+                    head,
+                    cmp_idx,
+                    limit,
+                    &loop_blocks,
+                    &defs,
+                    &single_def_const,
+                    &single_def_i32_conv,
+                    k,
+                    inclusive,
+                ),
+                VStep::Var(..) => None,
+            };
+            if exact_limit.is_none() && defined_in(f, &loop_blocks, limit) {
+                continue;
+            }
+            let init = resolve_init(f, pre, idx, &defs, &single_def_const, &single_def_i32_conv);
+            // Narrowed even without index uses: the counter's `f64` uses
+            // are then integers in `i32` range (see `int_arith`).
+            apply_versioning(
+                f,
+                cold,
+                VLoop {
+                    pre,
+                    head,
+                    latch,
+                    cmp_idx,
+                    cond,
+                    idx,
+                    limit,
+                    ascending,
+                    inclusive,
+                    loop_blocks,
+                    latch_pat: vl,
+                    init,
+                    exact_limit,
+                },
+                &liv,
+            );
+            return true;
+        }
+    }
+    false
+}
+
+struct VLoop {
+    pre: usize,
+    head: usize,
+    latch: usize,
+    cmp_idx: usize,
+    cond: Var,
+    idx: Var,
+    limit: Var,
+    ascending: bool,
+    inclusive: bool,
+    loop_blocks: HashSet<usize>,
+    latch_pat: VLatch,
+    init: Option<InitKind>,
+    exact_limit: Option<LimitKind>,
+}
+
+fn apply_versioning(f: &mut Function, cold: &mut HashSet<usize>, l: VLoop, liv: &live::Liveness) {
+    let head_loc = f.blocks[l.head].term_loc;
+    let pre_handler = f.blocks[l.pre].handler;
+    let i_i32 = Var(f.vars.len() as u32);
+    f.vars.push(MTy::I32);
+
+    // Exit edges where `idx` is live (before any block is added).
+    let mut sorted_loop: Vec<usize> = l.loop_blocks.iter().copied().collect();
+    sorted_loop.sort_unstable();
+    let mut live_edges = Vec::new();
+    for &bi in &sorted_loop {
+        let succs: Vec<usize> = match f.blocks[bi].term {
+            Terminator::Jump(t) => vec![t.0 as usize],
+            Terminator::Branch { then, else_, .. } => vec![then.0 as usize, else_.0 as usize],
+            _ => vec![],
+        };
+        for s in succs {
+            if !l.loop_blocks.contains(&s) && liv.live_in[s].contains(l.idx) {
+                live_edges.push((bi, s));
+            }
+        }
+    }
+
+    let mut g = Guards {
+        f,
+        steps: Vec::new(),
+    };
+    // Initial value.
+    let init_insts = match l.init {
+        Some(InitKind::Const(c)) => vec![Inst::Const {
+            dst: i_i32,
+            value: Const::I32(c),
+        }],
+        Some(InitKind::I32Var(v)) => vec![Inst::Copy { dst: i_i32, src: v }],
+        None => {
+            let n = g.f.blocks[l.pre].insts.len();
+            let maybe_neg_zero = !not_neg_zero(g.f, l.pre, n, l.idx, 4);
+            let t = g.exact_i32(l.idx, maybe_neg_zero);
+            vec![Inst::Copy { dst: i_i32, src: t }]
+        }
+    };
+    // Step: a variable step must be an `i32` integer of the loop's direction.
+    let mut step_i32 = None;
+    let max_step_f64 = match l.latch_pat.step {
+        VStep::Const(k) => {
+            let mut insts = Vec::new();
+            let v = g.f64_const(&mut insts, f64::from(k.unsigned_abs()));
+            // No guard: the constant is attached to the first guard block.
+            g.steps.push((insts, Var(u32::MAX)));
+            v
+        }
+        VStep::Var(s, neg) => {
+            let t = g.exact_i32(s, false);
+            // Effective step `+t` (or `-t`): positive when ascending.
+            let positive = l.ascending != neg;
+            if positive {
+                g.i32_cmp_const(t, CmpOp::Ge, 1);
+            } else {
+                g.i32_cmp_const(t, CmpOp::Le, -1);
+            }
+            step_i32 = Some(t);
+            if positive {
+                s
+            } else {
+                // `|s|` = `-s`.
+                let mut insts = Vec::new();
+                let zero = g.f64_const(&mut insts, 0.0);
+                let a = g.var(MTy::F64);
+                insts.push(Inst::Binary {
+                    dst: a,
+                    op: BinOp::Sub,
+                    ty: MTy::F64,
+                    lhs: zero,
+                    rhs: s,
+                });
+                g.steps.push((insts, Var(u32::MAX)));
+                a
+            }
+        }
+    };
+    // Limit: every value stays in `i32` (the last value is at most one step
+    // past the limit).
+    let mut guarded_limit = None;
+    if l.exact_limit.is_none() {
+        let mut insts = Vec::new();
+        let bound = g.var(MTy::F64);
+        let ok = g.var(MTy::Bool);
+        if l.ascending {
+            // limit + |step| <= i32::MAX
+            insts.push(Inst::Binary {
+                dst: bound,
+                op: BinOp::Add,
+                ty: MTy::F64,
+                lhs: l.limit,
+                rhs: max_step_f64,
+            });
+            let k = g.f64_const(&mut insts, f64::from(i32::MAX));
+            insts.push(Inst::Compare {
+                dst: ok,
+                op: CmpOp::Le,
+                ty: MTy::F64,
+                lhs: bound,
+                rhs: k,
+            });
+        } else {
+            // limit - |step| >= i32::MIN
+            insts.push(Inst::Binary {
+                dst: bound,
+                op: BinOp::Sub,
+                ty: MTy::F64,
+                lhs: l.limit,
+                rhs: max_step_f64,
+            });
+            let k = g.f64_const(&mut insts, f64::from(i32::MIN));
+            insts.push(Inst::Compare {
+                dst: ok,
+                op: CmpOp::Ge,
+                ty: MTy::F64,
+                lhs: bound,
+                rhs: k,
+            });
+        }
+        g.steps.push((insts, ok));
+        // The other side of `i32` range, so that the rounded limit converts
+        // exactly; then an `I32` limit: for an integer `i`, `i < n` is
+        // `i < ceil(n)`, `i <= n` is `i <= floor(n)`, `i > n` is
+        // `i > floor(n)` and `i >= n` is `i >= ceil(n)`.
+        let mut insts = Vec::new();
+        let ok = g.var(MTy::Bool);
+        let (k, op) = if l.ascending {
+            (f64::from(i32::MIN), CmpOp::Ge)
+        } else {
+            (f64::from(i32::MAX), CmpOp::Le)
+        };
+        let k = g.f64_const(&mut insts, k);
+        insts.push(Inst::Compare {
+            dst: ok,
+            op,
+            ty: MTy::F64,
+            lhs: l.limit,
+            rhs: k,
+        });
+        g.steps.push((insts, ok));
+        let mut insts = Vec::new();
+        let rounded = g.var(MTy::F64);
+        let lim = g.var(MTy::I32);
+        let round = if l.ascending != l.inclusive {
+            MathOp::Ceil
+        } else {
+            MathOp::Floor
+        };
+        insts.push(Inst::Math {
+            dst: rounded,
+            op: round,
+            a: l.limit,
+            b: l.limit,
+        });
+        insts.push(Inst::Convert {
+            dst: lim,
+            op: ConvOp::F64ToI32,
+            src: rounded,
+        });
+        g.steps.push((insts, Var(u32::MAX)));
+        guarded_limit = Some(lim);
+    }
+    let steps = std::mem::take(&mut g.steps);
+    let f = g.f;
+
+    // Fallback: an unchanged copy of the loop.
+    let has_guard = steps.iter().any(|(_, c)| c.0 != u32::MAX);
+    let mut map: HashMap<usize, usize> = HashMap::new();
+    if has_guard {
+        let base = f.blocks.len();
+        for (k, &bi) in sorted_loop.iter().enumerate() {
+            map.insert(bi, base + k);
+        }
+        for &bi in &sorted_loop {
+            let mut b = f.blocks[bi].clone();
+            remap_block(&mut b, &map);
+            f.blocks.push(b);
+            cold.insert(map[&bi]);
+        }
+    }
+
+    // Guard chain: pre -> g1 -> ... -> head, each failing to the copy.
+    let mut pending: Vec<Inst> = Vec::new();
+    let mut cur = l.pre;
+    for (insts, ok) in steps {
+        pending.extend(insts);
+        if ok.0 == u32::MAX {
+            continue;
+        }
+        push_insts(f, cur, std::mem::take(&mut pending));
+        let next = f.blocks.len();
+        f.blocks.push(Block {
+            insts: Vec::new(),
+            locs: Vec::new(),
+            term: Terminator::Jump(BlockId(l.head as u32)),
+            term_loc: head_loc,
+            handler: pre_handler,
+        });
+        f.blocks[cur].term = Terminator::Branch {
+            cond: ok,
+            then: BlockId(next as u32),
+            else_: BlockId(map[&l.head] as u32),
+        };
+        cur = next;
+    }
+    pending.extend(init_insts);
+    push_insts(f, cur, pending);
+
+    // Header compare.
+    if let Some(k) = l.exact_limit.or(guarded_limit.map(LimitKind::I32Var)) {
+        let cmp_op = match (l.ascending, l.inclusive) {
+            (true, false) => CmpOp::Lt,
+            (true, true) => CmpOp::Le,
+            (false, false) => CmpOp::Gt,
+            (false, true) => CmpOp::Ge,
+        };
+        rewrite_header_cmp(f, l.head, l.cmp_idx, l.cond, cmp_op, i_i32, k);
+    }
+    // Latch.
+    match (l.latch_pat.step, step_i32) {
+        (VStep::Const(k), _) => rewrite_latch(
+            f,
+            l.latch,
+            &LatchPattern {
+                bin_idx: l.latch_pat.bin_idx,
+                copy_idx: l.latch_pat.copy_idx,
+                step: k,
+            },
+            i_i32,
+        ),
+        (VStep::Var(_, neg), Some(t)) => {
+            let insts = &mut f.blocks[l.latch].insts;
+            insts[l.latch_pat.bin_idx] = Inst::Binary {
+                dst: i_i32,
+                op: if neg { BinOp::Sub } else { BinOp::Add },
+                ty: MTy::I32,
+                lhs: i_i32,
+                rhs: t,
+            };
+            if let Some(c) = l.latch_pat.copy_idx {
+                // The copy into the old variable is dead; keep the slot.
+                insts[c] = Inst::Copy {
+                    dst: i_i32,
+                    src: i_i32,
+                };
+            }
+        }
+        (VStep::Var(..), None) => unreachable!("variable step without a guard"),
+    }
+    // Other uses.
+    rewrite_idx_uses(f, l.loop_blocks, l.idx, i_i32);
+    // Exits where `idx` is live: materialize it on the edge.
+    for (bi, s) in live_edges {
+        let land = f.blocks.len();
+        f.blocks.push(Block {
+            insts: vec![Inst::Convert {
+                dst: l.idx,
+                op: ConvOp::I32ToF64,
+                src: i_i32,
+            }],
+            locs: Vec::new(),
+            term: Terminator::Jump(BlockId(s as u32)),
+            term_loc: f.blocks[bi].term_loc,
+            handler: f.blocks[bi].handler,
+        });
+        let to = BlockId(s as u32);
+        let land = BlockId(land as u32);
+        match &mut f.blocks[bi].term {
+            Terminator::Jump(t) if *t == to => *t = land,
+            Terminator::Branch { then, else_, .. } => {
+                if *then == to {
+                    *then = land;
+                }
+                if *else_ == to {
+                    *else_ = land;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Appends `insts` to block `b` (keeping `locs` parallel).
+fn push_insts(f: &mut Function, b: usize, insts: Vec<Inst>) {
+    let block = &mut f.blocks[b];
+    let loc = block.term_loc;
+    let keep_locs = !block.locs.is_empty() || block.insts.is_empty();
+    for inst in insts {
+        block.insts.push(inst);
+        if keep_locs {
+            block.locs.push(loc);
+        }
+    }
+}
+
+/// Retargets the block references of `b` through `map`.
+fn remap_block(b: &mut Block, map: &HashMap<usize, usize>) {
+    let re = |t: &mut BlockId| {
+        if let Some(&n) = map.get(&(t.0 as usize)) {
+            *t = BlockId(n as u32);
+        }
+    };
+    match &mut b.term {
+        Terminator::Jump(t) => re(t),
+        Terminator::Branch { then, else_, .. } => {
+            re(then);
+            re(else_);
+        }
+        _ => {}
+    }
+    if let Some((h, _)) = &mut b.handler {
+        re(h);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Block, DynRet, DynSig, ElemKind, FuncId, PrimKind};
+    use crate::{DynRet, DynSig, ElemKind, FuncId, PrimKind};
 
     fn make_prog(f: Function) -> Program {
         Program {

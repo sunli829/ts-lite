@@ -1294,7 +1294,12 @@ pub fn compile_project(
     tsl_mir::localize_dynamic_values(&mut mir);
     tsl_mir::fold_constants(&mut mir);
     tsl_mir::hoist_loop_invariants(&mut mir);
-    if tsl_mir::narrow_int_loops(&mut mir) {
+    // `i++` lowers to `t = i; u = t + 1; i = u`: copy propagation leaves
+    // `i = i + 1`, the form the narrowing passes recognize.
+    tsl_mir::propagate_copies(&mut mir);
+    let narrowed = tsl_mir::narrow_int_loops(&mut mir);
+    let versioned = tsl_mir::version_int_loops(&mut mir);
+    if tsl_mir::integer_arithmetic(&mut mir) || versioned || narrowed {
         tsl_mir::fold_constants(&mut mir);
     }
     tsl_mir::eliminate_bounds_checks(&mut mir);

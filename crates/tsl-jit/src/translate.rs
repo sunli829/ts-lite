@@ -854,6 +854,26 @@ impl Ctx<'_, '_> {
         self.b.block_params(join)[0]
     }
 
+    /// `x` (an `F64`) as an `I32` and whether it is exactly that integer
+    /// (`None`: always, `x` was converted from that `I32`).
+    fn exact_i32(&mut self, x: Value) -> (Value, Option<Value>) {
+        if let ir::ValueDef::Result(inst, 0) = self.b.func.dfg.value_def(x) {
+            if let ir::InstructionData::Unary {
+                opcode: ir::Opcode::FcvtFromSint,
+                arg,
+            } = self.b.func.dfg.insts[inst]
+            {
+                if self.b.func.dfg.value_type(arg) == types::I32 {
+                    return (arg, None);
+                }
+            }
+        }
+        let i = self.b.ins().fcvt_to_sint_sat(types::I32, x);
+        let back = self.b.ins().fcvt_from_sint(types::F64, i);
+        let exact = self.b.ins().fcmp(FloatCC::Equal, back, x);
+        (i, Some(exact))
+    }
+
     /// A string index as an `I32` and as an `F64` (for the runtime). An
     /// `F64` index that is not an `I32` integer becomes -1 (out of
     /// bounds), leaving the error to the runtime.
@@ -1356,11 +1376,12 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             // An integer in `0..len`, or the runtime reports the error.
             let x = c.get(args[0]);
             let len = c.get(args[1]);
-            let i = c.b.ins().fcvt_to_sint_sat(types::I32, x);
-            let back = c.b.ins().fcvt_from_sint(types::F64, i);
-            let exact = c.b.ins().fcmp(FloatCC::Equal, back, x);
+            let (i, exact) = c.exact_i32(x);
             let inside = c.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
-            let ok = c.b.ins().band(exact, inside);
+            let ok = match exact {
+                Some(e) => c.b.ins().band(e, inside),
+                None => inside,
+            };
             let err = c.b.create_block();
             let next = c.b.create_block();
             c.b.ins().brif(ok, next, NO_ARGS, err, NO_ARGS);
@@ -1385,11 +1406,12 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             // An integer in `0..len`, or -1.
             let x = c.get(args[0]);
             let len = c.get(args[1]);
-            let i = c.b.ins().fcvt_to_sint_sat(types::I32, x);
-            let back = c.b.ins().fcvt_from_sint(types::F64, i);
-            let exact = c.b.ins().fcmp(FloatCC::Equal, back, x);
+            let (i, exact) = c.exact_i32(x);
             let inside = c.b.ins().icmp(IntCC::UnsignedLessThan, i, len);
-            let ok = c.b.ins().band(exact, inside);
+            let ok = match exact {
+                Some(e) => c.b.ins().band(e, inside),
+                None => inside,
+            };
             let none = c.i32c(-1);
             let v = c.b.ins().select(ok, i, none);
             c.set(*d, v);
@@ -1591,18 +1613,14 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             c.set(*dst, r);
         }
         Inst::ToIndex { dst, src } => {
+            // An `i32` integer converts there and back unchanged (NaN and
+            // values out of range do not).
             let x = c.get(*src);
-            let t = c.b.ins().trunc(x);
-            let whole = c.b.ins().fcmp(FloatCC::Equal, x, t);
-            let lo = c.b.ins().f64const(i32::MIN as f64);
-            let hi = c.b.ins().f64const(i32::MAX as f64);
-            let above = c.b.ins().fcmp(FloatCC::GreaterThanOrEqual, x, lo);
-            let below = c.b.ins().fcmp(FloatCC::LessThanOrEqual, x, hi);
-            let ok = c.b.ins().band(whole, above);
-            let ok = c.b.ins().band(ok, below);
-            let bad = c.b.ins().bxor_imm_u(ok, 1);
-            c.fail_call(bad, Helper::IndexFail, &[ctx, x]);
-            let r = c.b.ins().fcvt_to_sint(types::I32, x);
+            let (r, exact) = c.exact_i32(x);
+            if let Some(e) = exact {
+                let bad = c.b.ins().bxor_imm_u(e, 1);
+                c.fail_call(bad, Helper::IndexFail, &[ctx, x]);
+            }
             c.set(*dst, r);
         }
         Inst::ArrayNew {
