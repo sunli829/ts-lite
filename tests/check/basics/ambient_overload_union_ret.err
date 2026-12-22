@@ -1,0 +1,15 @@
+error[TSL2001]: expected `boolean`, found `string | { k: number }`
+ --> ambient_overload_union_ret.ts:6:20
+  |
+6 | const a: boolean = f(1);
+  |                    ^^^^
+  |
+  = help: narrow the value first, e.g. with `typeof` or `instanceof`
+
+error[TSL2001]: expected `boolean`, found `number | string`
+ --> ambient_overload_union_ret.ts:9:20
+  |
+9 | const b: boolean = g("x");
+  |                    ^^^^^^
+  |
+  = help: narrow the value first, e.g. with `typeof` or `instanceof`

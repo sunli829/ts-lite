@@ -944,15 +944,23 @@ impl Checker<'_> {
         // a generic function narrowed by `typeof` to no member) where a
         // value of a concrete type is expected: evaluated, then a
         // placeholder of that type.
+        // (Of a union, a placeholder of its first member: the result of a
+        // call of ambient overloads, whose implementation returns `never`.)
         if e.ty == Ty::Never {
-            if target.is_union() || target.is_dynamic() || target == Ty::Void {
+            if target.is_dynamic() || target == Ty::Void || target == Ty::Never {
                 return e;
             }
             let span = e.span;
+            let value = if target.is_union() {
+                let first = target.members()[0];
+                self.coerce(crate::zero_value(first, span), target)
+            } else {
+                crate::zero_value(target, span)
+            };
             return mk(
                 ExprKind::Seq {
                     stmts: vec![hir::Stmt::Expr(e)],
-                    value: Box::new(crate::zero_value(target, span)),
+                    value: Box::new(value),
                 },
                 target,
                 span,
@@ -4266,6 +4274,14 @@ impl Checker<'_> {
             self.no_overlap(op, l.ty, r.ty, span);
             l.ty = l.ty.widened();
             r.ty = r.ty.widened();
+        } else {
+            // (Values of literal types, `"a" | "b"` declared so, are of
+            // their base: `label + tone` concatenates.)
+            for x in [&mut l, &mut r] {
+                if x.ty.is_literal() {
+                    x.ty = x.ty.repr();
+                }
+            }
         }
         // Equality of two compile-time constant strings (also `typeof x ===
         // "number"` with `x` of a static type): decided now.
@@ -6430,6 +6446,24 @@ impl Checker<'_> {
                 return e;
             }
             return error_expr(span);
+        }
+        // A union of arrays (or tuples stored as arrays) whose elements
+        // have one representation (`["a", "b"] | ["c", "d"]`): read as an
+        // array of the union of their elements.
+        let mut obj = obj;
+        if obj.ty.is_union() && !is_array_mutator(&method.name) {
+            let elems: Option<Vec<Ty>> = obj
+                .ty
+                .members()
+                .into_iter()
+                .map(|m| m.elem().or_else(|| m.tuple_array().and_then(|a| a.elem())))
+                .collect();
+            if let Some(elems) = elems {
+                let u = Ty::union(elems.iter().copied());
+                if elems.iter().all(|&e| self.same_repr_subtype(e, u)) {
+                    obj.ty = Ty::readonly_array(u);
+                }
+            }
         }
         if obj.ty.is_readonly_array() && is_array_mutator(&method.name) {
             let (name, ty) = (&method.name, obj.ty);

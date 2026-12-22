@@ -1026,7 +1026,15 @@ impl Checker<'_> {
                 }
             }
             ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => {
-                if let Some(el) = ty.elem() {
+                // (A tuple for an array: the union of its elements, as in
+                // TypeScript: `each(["a", "b"] as const)` for `readonly
+                // T[]` has `T` = `"a" | "b"`.)
+                let el = ty.elem().or_else(|| {
+                    crate::typeops::tuple_elems(ty)
+                        .filter(|es| !es.is_empty())
+                        .map(Ty::union)
+                });
+                if let Some(el) = el {
                     self.unify_te(e, el, vars, bindings);
                 }
             }
@@ -1123,7 +1131,12 @@ impl Checker<'_> {
             ast::TypeExpr::Generic { name, args, .. }
                 if self.is_builtin_type(name, "Array") && args.len() == 1 =>
             {
-                if let Some(el) = ty.elem() {
+                let el = ty.elem().or_else(|| {
+                    crate::typeops::tuple_elems(ty)
+                        .filter(|es| !es.is_empty())
+                        .map(Ty::union)
+                });
+                if let Some(el) = el {
                     self.unify_te(&args[0], el, vars, bindings);
                 }
             }
