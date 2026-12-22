@@ -2392,6 +2392,18 @@ impl Checker<'_> {
     /// `o[k] = v` with `k` a union of string literals naming properties of
     /// `o` of one type (`loaded[name] = sound`): `k === "a" ? (o.a = v) :
     /// ...`, `o` and `k` evaluated once (variables or property reads).
+    /// The type of a computed key `k` with its literal types kept (`c ?
+    /// "paddingLeft" : "paddingRight"`), checked without effects.
+    fn key_literal_type(&mut self, ctx: &mut FnCtx, k: &ast::Expr) -> Ty {
+        let (t, _) = self.speculate(|c| {
+            let saved = std::mem::replace(&mut c.infer_literals, true);
+            let t = c.check_expr(ctx, k, None).ty;
+            c.infer_literals = saved;
+            t
+        });
+        t
+    }
+
     fn literal_key_assign(
         &mut self,
         ctx: &mut FnCtx,
@@ -2411,7 +2423,7 @@ impl Checker<'_> {
         {
             return None;
         }
-        let (it, _) = self.speculate(|c| c.check_expr(ctx, index, None).ty);
+        let it = self.key_literal_type(ctx, index);
         let (base, values) = it.literals()?;
         if base != Ty::Str || values.len() < 2 {
             return None;
@@ -3243,7 +3255,7 @@ impl Checker<'_> {
                     if !crate::defaults::simple_operand(k) {
                         return None;
                     }
-                    let (kt, _) = self.speculate(|c| c.check_expr(ctx, k, None).ty);
+                    let kt = self.key_literal_type(ctx, k);
                     let (base, values) = kt.literals()?;
                     if base != Ty::Str {
                         return None;
@@ -4723,12 +4735,36 @@ impl Checker<'_> {
             x.ty = target;
             return x;
         }
+        // A downcast (`height as number` for `number | string | undefined`,
+        // `data as string` for `unknown`, `animal as Dog`): checked at run
+        // time, a `TypeError` when the value is not of the type (TypeScript
+        // does not check).
+        let downcast = from.is_dynamic()
+            || target.members().iter().all(|&t| {
+                from.members().iter().any(|&m| {
+                    t == m
+                        || t.lit_within(m)
+                        || self.same_repr_subtype(t, m)
+                        || self.upcasts_to(t, m)
+                })
+            });
+        if downcast && !target.is_dynamic() {
+            let (y, d) = self.speculate(|c| c.narrow_checked(x.clone(), target));
+            let checked = |e: &hir::Expr| match &e.kind {
+                ExprKind::CheckedCast(_) | ExprKind::NonNull(_) => true,
+                ExprKind::UnboxValue(inner) => matches!(inner.kind, ExprKind::NonNull(_)),
+                _ => false,
+            };
+            if !d.has_errors() && y.ty == target && checked(&y) {
+                return y;
+            }
+        }
         let mut diag = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("cannot convert `{from}` to `{target}` with `as`"),
         )
         .with_span(span)
-        .with_note("`as` only changes the static type; it never checks or converts the value");
+        .with_note("`as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)");
         if !converted {
             diag = diag.with_help(format!(
                 "the conversion changes the value's representation; write it out instead of `as`                  (e.g. `{target}(x)` for numbers), or assign to a `{target}` variable"
@@ -5879,6 +5915,9 @@ impl Checker<'_> {
             let key = match &place {
                 Place::Local(l) => Some(NKey::Local(*l)),
                 Place::Global(g) => Some(NKey::Global(*g)),
+                // (A captured variable: read checked when boxed, see
+                // `read_capture`.)
+                Place::Capture(i) | Place::CaptureBox(i) => Some(NKey::Capture(*i)),
                 _ => None,
             };
             if let Place::Local(l) = &place {

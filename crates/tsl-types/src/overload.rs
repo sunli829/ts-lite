@@ -512,6 +512,9 @@ impl Checker<'_> {
         ns: &str,
     ) -> Option<(Vec<(String, Ty)>, Ty, Vec<Option<hir::Expr>>)> {
         let saved_expected = self.call_expected;
+        // (The errors of the last overload tried, reported with the
+        // mismatch, as TypeScript does.)
+        let mut last: Vec<Diagnostic> = Vec::new();
         for ov in overloads {
             // Check explicit type argument arity against this overload.
             if !type_args.is_empty() {
@@ -548,11 +551,11 @@ impl Checker<'_> {
                     None => self.infer_call(ctx, &ov_sig, type_args, args, span),
                 };
                 let Some((ov_tys, checked)) = inferred else {
-                    self.diags.truncate(mark);
+                    keep_errors(&mut last, self.diags.split_off(mark));
                     continue;
                 };
                 let Some(env) = self.type_arguments(&ov.type_params, &ov_tys, name, span) else {
-                    self.diags.truncate(mark);
+                    keep_errors(&mut last, self.diags.split_off(mark));
                     continue;
                 };
                 (env, checked)
@@ -565,7 +568,7 @@ impl Checker<'_> {
                 .skip(mark)
                 .any(|d| d.severity == Severity::Error)
             {
-                self.diags.truncate(mark);
+                keep_errors(&mut last, self.diags.split_off(mark));
                 continue;
             }
             let mut full_env = outer.to_vec();
@@ -583,7 +586,7 @@ impl Checker<'_> {
                 Some(t) => match ov_params.split_first() {
                     Some((&p0, rest)) if self.can_coerce_to(t, p0) => rest.to_vec(),
                     _ => {
-                        self.diags.truncate(mark);
+                        keep_errors(&mut last, self.diags.split_off(mark));
                         continue;
                     }
                 },
@@ -592,7 +595,7 @@ impl Checker<'_> {
             let Some(checked) =
                 self.check_overload_args(ctx, &ov_params, ov_has_rest, args, pre_checked)
             else {
-                self.diags.truncate(mark);
+                keep_errors(&mut last, self.diags.split_off(mark));
                 continue;
             };
             if self
@@ -601,7 +604,7 @@ impl Checker<'_> {
                 .skip(mark)
                 .any(|d| d.severity == Severity::Error)
             {
-                self.diags.truncate(mark);
+                keep_errors(&mut last, self.diags.split_off(mark));
                 continue;
             }
             return Some((ov_env, ov_ret, checked));
@@ -619,6 +622,11 @@ impl Checker<'_> {
             )
             .with_span(span),
         );
+        for d in last {
+            if d.severity == Severity::Error {
+                self.diags.push(d);
+            }
+        }
         None
     }
 
@@ -867,5 +875,12 @@ impl Checker<'_> {
             None => OverloadTarget::Direct,
         };
         self.emit_concrete_overload(ctx, target, func, &g.name, args, checked, ov_ret, span)
+    }
+}
+
+/// Keeps `found` as the errors of the last overload tried that had any.
+fn keep_errors(last: &mut Vec<Diagnostic>, found: Vec<Diagnostic>) {
+    if found.iter().any(|d| d.severity == Severity::Error) {
+        *last = found;
     }
 }

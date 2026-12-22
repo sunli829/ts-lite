@@ -108,20 +108,34 @@ Array.prototype.map = function <T, U>(
   return out;
 };
 
-/** The elements for which `predicate` is true. */
-Array.prototype.filter = function <T>(
+/**
+ * The elements for which `predicate` is true (of type `S` when it is a type
+ * predicate `value is S`).
+ */
+function __arrayFilter<T, S extends T>(
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => value is S,
+): S[];
+function __arrayFilter<T>(
   this: readonly T[],
   predicate: (value: T, index: number, array: readonly T[]) => boolean,
-): T[] {
-  const out: T[] = [];
+): T[];
+function __arrayFilter<T, S = T>(
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => boolean,
+): S[] {
+  const out: S[] = [];
   const len = this.length;
   for (let i: i32 = 0; i < len && i < this.length; i++) {
-    if (predicate(this[i], i, this)) {
-      out.push(this[i]);
+    const x = this[i];
+    if (predicate(x, i, this)) {
+      out.push(x as S);
     }
   }
   return out;
-};
+}
+
+Array.prototype.filter = __arrayFilter;
 
 /**
  * The elements combined by `callbackfn` from the first to the last,

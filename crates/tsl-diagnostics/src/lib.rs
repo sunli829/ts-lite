@@ -145,6 +145,11 @@ impl Diagnostics {
         self.items.iter_mut()
     }
 
+    /// Removes and returns the diagnostics after the first `len`.
+    pub fn split_off(&mut self, len: usize) -> Vec<Diagnostic> {
+        self.items.split_off(len.min(self.items.len()))
+    }
+
     /// Drops the diagnostics after the first `len`.
     pub fn truncate(&mut self, len: usize) {
         self.items.truncate(len);

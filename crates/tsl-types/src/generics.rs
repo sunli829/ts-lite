@@ -317,6 +317,28 @@ impl Checker<'_> {
         // (The type parameters the receiver gives, `T` of `this: readonly
         // T[]`: fixed, as a class's would be, so the arguments are checked
         // against them: `modes.includes("dark")` keeps the literal.)
+        // A type predicate lambda (`(x): x is string => ...`) for a predicate
+        // function type (`(value: T) => value is S`): `S` is its type.
+        for (i, a) in args.iter().enumerate() {
+            let (ast::ExprKind::Lambda(lam), Some(ast::TypeExpr::Func { ret, .. })) =
+                (&a.kind, self.arg_type_expr(sig.params, i + offset))
+            else {
+                continue;
+            };
+            let (Some(ast::TypeExpr::Predicate(have)), ast::TypeExpr::Predicate(want)) =
+                (&lam.ret, &**ret)
+            else {
+                continue;
+            };
+            if let (Some(h), Some(ast::TypeExpr::Named(id))) = (&have.ty, &want.ty) {
+                if vars.contains(&id.name) && !bindings.contains_key(&id.name) {
+                    let t = self.resolve_type(h);
+                    if t != Ty::Error {
+                        bindings.insert(id.name.clone(), t);
+                    }
+                }
+            }
+        }
         let mut fixed = bindings.clone();
         // Type parameters with a primitive constraint (`T extends string`)
         // are inferred from the arguments' literal types (a union of them),

@@ -1212,21 +1212,42 @@ impl Checker<'_> {
         member: &ast::Expr,
         value: &ast::Expr,
     ) -> Option<(Facts, Facts)> {
-        let ast::ExprKind::Member {
-            object,
-            property,
-            optional: false,
-        } = &member.kind
-        else {
-            return None;
+        // (`x?.kind === "a"`: `x` is not null when equal, as in TypeScript.)
+        let (object, property, chained) = match &member.kind {
+            ast::ExprKind::Member {
+                object,
+                property,
+                optional: false,
+            } => (object, property, false),
+            ast::ExprKind::Chain(inner) => match &inner.kind {
+                ast::ExprKind::Member {
+                    object,
+                    property,
+                    optional: true,
+                } => (object, property, true),
+                _ => return None,
+            },
+            _ => return None,
         };
         let c = self.const_of(ctx, value)?;
-        let (key, ty) = self.path_of(ctx, object)?;
-        if !ty.is_union() {
+        if chained && matches!(c, hir::Const::Null | hir::Const::Undefined) {
             return None;
         }
+        let (key, ty) = self.path_of(ctx, object)?;
+        let nullish = ty.nullish_part();
+        let ty = if chained { ty.non_null() } else { ty };
+        if !ty.is_union() {
+            // (Equal: not null.)
+            return (chained && ty != Ty::Never).then(|| (vec![(key, ty)], Vec::new()));
+        }
         let yes = self.discriminate(ty, &property.name, &c, true);
-        let no = self.discriminate(ty, &property.name, &c, false);
+        let no = self.discriminate(ty, &property.name, &c, false).map(|t| {
+            if chained {
+                Ty::union([t, nullish])
+            } else {
+                t
+            }
+        });
         if yes.is_none() && no.is_none() {
             return None;
         }

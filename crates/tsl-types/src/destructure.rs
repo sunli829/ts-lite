@@ -1088,10 +1088,16 @@ impl Checker<'_> {
         if !keys(value, &mut names) || names.is_empty() {
             return None;
         }
-        let t = t.non_null();
-        if !t.is_structural() {
+        // (Of a union, its one object type: `ViewStyle` of `false |
+        // ViewStyle | ViewStyle[] | null`.)
+        let objs: Vec<Ty> = t
+            .members()
+            .into_iter()
+            .filter(|m| m.is_structural() && m.elem().is_none())
+            .collect();
+        let [t] = objs[..] else {
             return None;
-        }
+        };
         let fields = self.fields_of(t)?;
         let props = names
             .into_iter()
@@ -1122,6 +1128,43 @@ impl Checker<'_> {
                 written.push(key.name.clone());
                 continue;
             }
+            // `...(c && o)` spreads `o` or a falsy value (no properties: a
+            // falsy string is empty): the same as `...(c ? o : undefined)`.
+            fn and_to_cond(x: &ast::Expr) -> Option<ast::Expr> {
+                match &x.kind {
+                    ast::ExprKind::Logical {
+                        op: ast::LogicalOp::And,
+                        lhs,
+                        rhs,
+                    } => Some(e(
+                        ast::ExprKind::Cond {
+                            cond: lhs.clone(),
+                            then: Box::new(and_to_cond(rhs).unwrap_or_else(|| (**rhs).clone())),
+                            else_: Box::new(e(
+                                ast::ExprKind::Ident(ident("undefined", x.span)),
+                                x.span,
+                            )),
+                        },
+                        x.span,
+                    )),
+                    ast::ExprKind::Cond { cond, then, else_ } => {
+                        let (t, f) = (and_to_cond(then), and_to_cond(else_));
+                        (t.is_some() || f.is_some()).then(|| {
+                            e(
+                                ast::ExprKind::Cond {
+                                    cond: cond.clone(),
+                                    then: Box::new(t.unwrap_or_else(|| (**then).clone())),
+                                    else_: Box::new(f.unwrap_or_else(|| (**else_).clone())),
+                                },
+                                x.span,
+                            )
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            let rewritten = and_to_cond(value);
+            let value = rewritten.as_ref().unwrap_or(value);
             // Object literals spread (`...(c ? {} : { s: "solid" })`) take
             // the properties they give from the enclosing literal's
             // expected type, as in TypeScript (literal types kept).

@@ -1,66 +1,39 @@
 error[TSL2001]: cannot convert `number` to `i32` with `as`
- --> casts.ts:5:11
+ --> casts.ts:6:11
   |
-5 | const i = x as i32;
+6 | const i = x as i32;
   |           ^^^^^^^^
   |
-  = note: `as` only changes the static type; it never checks or converts the value
+  = note: `as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)
   = help: convert numbers explicitly, e.g. `i32(x)`
 
 error[TSL2001]: cannot convert `string` to `A` with `as`
- --> casts.ts:6:11
-  |
-6 | const s = "s" as A;
-  |           ^^^^^^^^
-  |
-  = note: `as` only changes the static type; it never checks or converts the value
-
-error[TSL2001]: expected `string`, found `number`
  --> casts.ts:7:11
   |
-7 | const t = 1 satisfies string;
+7 | const s = "s" as A;
+  |           ^^^^^^^^
+  |
+  = note: `as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)
+
+error[TSL2001]: expected `string`, found `number`
+ --> casts.ts:8:11
+  |
+8 | const t = 1 satisfies string;
   |           ^
 
-error[TSL2001]: cannot convert `A` to `B` with `as`
- --> casts.ts:8:14
-  |
-8 | const down = new A() as B;
-  |              ^^^^^^^^^^^^
-  |
-  = note: `as` only changes the static type; it never checks or converts the value
-  = help: narrow the value instead, e.g. with `instanceof` or `typeof`
-
-error[TSL2001]: cannot convert `unknown` to `number` with `as`
-  --> casts.ts:10:11
-   |
-10 | const n = u as number;
-   |           ^^^^^^^^^^^
-   |
-   = note: `as` only changes the static type; it never checks or converts the value
-   = help: narrow the value instead, e.g. with `instanceof` or `typeof`
-
 error[TSL2001]: cannot convert `number` to `unknown` with `as`
-  --> casts.ts:11:15
+  --> casts.ts:10:15
    |
-11 | const boxed = x as unknown;
+10 | const boxed = x as unknown;
    |               ^^^^^^^^^^^^
    |
-   = note: `as` only changes the static type; it never checks or converts the value
+   = note: `as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)
    = help: the conversion changes the value's representation; write it out instead of `as`                  (e.g. `unknown(x)` for numbers), or assign to a `unknown` variable
 
 error[TSL2001]: cannot convert `number[]` to `[number, number]` with `as`
-  --> casts.ts:13:13
+  --> casts.ts:12:13
    |
-13 | const tup = arr as [number, number];
+12 | const tup = arr as [number, number];
    |             ^^^^^^^^^^^^^^^^^^^^^^^
    |
    = help: an array is not a tuple; build the tuple from its elements, e.g. `[a[0], a[1]]`
-
-error[TSL2001]: cannot convert `number | string` to `string` with `as`
-  --> casts.ts:17:16
-   |
-17 | const choice = (Math.random() > 2 ? "a" : 1) as string;
-   |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   |
-   = note: `as` only changes the static type; it never checks or converts the value
-   = help: narrow the value instead, e.g. with `instanceof` or `typeof`

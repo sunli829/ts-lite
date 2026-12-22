@@ -4,7 +4,7 @@ error[TSL2001]: cannot convert `string` to `number` with `as`
 1 | const s = <number>"text";
   |           ^^^^^^^^^^^^^^
   |
-  = note: `as` only changes the static type; it never checks or converts the value
+  = note: `as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)
 
 error[TSL2010]: property `age` is missing in an object of type `Person`
  --> type_features.ts:5:25
