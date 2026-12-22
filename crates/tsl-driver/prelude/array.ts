@@ -132,6 +132,11 @@ function __arrayReduce<T>(
   this: readonly T[],
   callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T,
 ): T;
+function __arrayReduce<T>(
+  this: readonly T[],
+  callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T,
+  initialValue: T,
+): T;
 function __arrayReduce<T, U>(
   this: readonly T[],
   callbackfn: (previousValue: U, currentValue: T, currentIndex: number, array: readonly T[]) => U,
@@ -168,6 +173,11 @@ Array.prototype.reduce = __arrayReduce;
 function __arrayReduceRight<T>(
   this: readonly T[],
   callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T,
+): T;
+function __arrayReduceRight<T>(
+  this: readonly T[],
+  callbackfn: (previousValue: T, currentValue: T, currentIndex: number, array: readonly T[]) => T,
+  initialValue: T,
 ): T;
 function __arrayReduceRight<T, U>(
   this: readonly T[],

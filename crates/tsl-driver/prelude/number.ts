@@ -128,6 +128,42 @@ Number.prototype.toFixed = function (this: number, fractionDigits: number = 0): 
   return __number_toFixed(this, fractionDigits);
 };
 
+/**
+ * The number formatted for people, always as `en-US` does (`locales` is
+ * accepted but not used): digits grouped by thousands with `,`, at most
+ * `maximumFractionDigits` (3) and at least `minimumFractionDigits` (0)
+ * digits after the point.
+ */
+Number.prototype.toLocaleString = function (
+  this: number,
+  locales?: string | readonly string[],
+  options?: { minimumFractionDigits?: number; maximumFractionDigits?: number },
+): string {
+  if (this !== this) {
+    return "NaN";
+  }
+  if (this === Infinity || this === -Infinity) {
+    return this < 0 ? "-∞" : "∞";
+  }
+  const min = options?.minimumFractionDigits ?? 0;
+  const max = Math.max(options?.maximumFractionDigits ?? Math.max(3, min), min);
+  const text = Math.abs(this).toFixed(max);
+  const dot = text.indexOf(".");
+  let int = dot < 0 ? text : text.slice(0, dot);
+  let frac = dot < 0 ? "" : text.slice(dot + 1);
+  while (frac.length > min && frac.endsWith("0")) {
+    frac = frac.slice(0, frac.length - 1);
+  }
+  let grouped = "";
+  while (int.length > 3) {
+    grouped = "," + int.slice(int.length - 3) + grouped;
+    int = int.slice(0, int.length - 3);
+  }
+  grouped = int + grouped;
+  const sign = this < 0 ? "-" : "";
+  return sign + grouped + (frac.length > 0 ? "." + frac : "");
+};
+
 /** The number itself. */
 Number.prototype.valueOf = function (this: number): number {
   return this;

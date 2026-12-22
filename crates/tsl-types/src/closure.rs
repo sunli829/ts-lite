@@ -774,6 +774,12 @@ impl Checker<'_> {
         expected_params: Option<Vec<Ty>>,
         expected_ret: Option<Ty>,
     ) -> hir::Expr {
+        // (A lambda's body widens its literals as usual.)
+        if std::mem::take(&mut self.infer_literals) {
+            let e = self.check_lambda_with(ctx, lam, expected_params, expected_ret);
+            self.infer_literals = true;
+            return e;
+        }
         // A lambda may declare fewer parameters than its type has (as in
         // `xs.map((x) => ...)`): the others are unused.
         if let Some(ps) = &expected_params {
@@ -1153,13 +1159,20 @@ impl Checker<'_> {
             };
             (child, ret, f)
         };
+        // (A parameter without a type, reported (or tried speculatively, its
+        // result unused): the function is not compiled.)
+        let function = if spec.param_tys.contains(&Ty::Error) {
+            None
+        } else {
+            Some(function)
+        };
         let fty = Ty::func_rest(spec.param_tys.clone(), ret, rest);
         let func = FuncId(self.funcs.len() as u32);
         self.push_synth_func(crate::SynthFunc {
             name: spec.name.clone(),
             params: spec.param_tys.clone(),
             ret: Some(ret),
-            hir: Some(function),
+            hir: function,
             this_class: None,
             class_scope: ctx.class_scope,
         });

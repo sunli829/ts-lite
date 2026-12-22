@@ -536,6 +536,33 @@ impl Checker<'_> {
                 let ty = self.narrowed(ctx, &key).unwrap_or(field_ty);
                 Some((key, ty))
             }
+            // A tuple element by a constant index (`r[0]`): as a field.
+            ast::ExprKind::Index {
+                object,
+                index,
+                optional: false,
+            } => {
+                let ast::ExprKind::Number { value, .. } = &index.kind else {
+                    return None;
+                };
+                if value.fract() != 0.0 || *value < 0.0 {
+                    return None;
+                }
+                let (_, owner) = self.path_of(ctx, object)?;
+                crate::typeops::tuple_elems(owner)?;
+                let member = ast::Expr {
+                    kind: ast::ExprKind::Member {
+                        object: object.clone(),
+                        property: ast::Ident {
+                            name: (*value as u64).to_string(),
+                            span: index.span,
+                        },
+                        optional: false,
+                    },
+                    span: e.span,
+                };
+                self.path_of(ctx, &member)
+            }
             _ => None,
         }
     }
@@ -815,7 +842,11 @@ impl Checker<'_> {
                 facts.extend(t);
                 (facts, Vec::new())
             }
-            E::Ident(_) | E::Member { .. } => {
+            E::Ident(_)
+            | E::Member { .. }
+            | E::Index {
+                optional: false, ..
+            } => {
                 // `if (x.done)` / `if (!x.done)` on a boolean-discriminated
                 // union.
                 if let E::Member {

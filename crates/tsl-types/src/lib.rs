@@ -509,6 +509,11 @@ struct Checker<'a> {
     /// Set for an inferred function result: a fresh union of literals is
     /// kept (see `check_expr`).
     keep_literal_unions: bool,
+    /// Set while an argument is checked to infer a type parameter whose
+    /// constraint is primitive (`T extends string`): literal types are kept
+    /// (also inside object and array literals, not in lambda bodies), as
+    /// TypeScript infers `T` as a union of literals there.
+    infer_literals: bool,
     /// For the index access being checked: a group of a regular expression
     /// match read where `undefined` is expected gives `string | undefined`
     /// (elsewhere a missing group throws a `TypeError`).
@@ -890,6 +895,7 @@ impl<'a> Checker<'a> {
             index_missing_ok: false,
             ident_missing_ok: false,
             keep_literal_unions: false,
+            infer_literals: false,
             match_missing_ok: false,
             recursive_generic_unions: HashMap::new(),
             used_ifaces: Vec::new(),

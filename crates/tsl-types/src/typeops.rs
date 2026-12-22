@@ -312,15 +312,43 @@ impl Checker<'_> {
                 );
             }
         }
-        let values = literal_values(te)?;
-        values
-            .into_iter()
-            .map(|v| match v {
-                Const::Str(s) => Some(s),
-                Const::F64(n) if n.fract() == 0.0 => Some((n as i64).to_string()),
-                _ => None,
-            })
-            .collect()
+        if let Some(values) = literal_values(te) {
+            return values
+                .into_iter()
+                .map(|v| match v {
+                    Const::Str(s) => Some(s),
+                    Const::F64(n) if n.fract() == 0.0 => Some((n as i64).to_string()),
+                    _ => None,
+                })
+                .collect();
+        }
+        // Otherwise the literals of the type it stands for (`K[number]` with
+        // `K` bound to `("label" | "hint")[]`).
+        if !matches!(te, ast::TypeExpr::Index { .. } | ast::TypeExpr::Named(_)) {
+            return None;
+        }
+        let (t, diags) = self.speculate(|c| c.resolve_type(te));
+        if diags.has_errors() || t == Ty::Error {
+            return None;
+        }
+        let mut out = Vec::new();
+        for m in t.members() {
+            let (_, values) = m.literals()?;
+            for v in values {
+                out.push(match v {
+                    tsl_hir::Lit::Str(s) => s.to_string(),
+                    tsl_hir::Lit::Num(bits) => {
+                        let n = f64::from_bits(bits);
+                        if n.fract() != 0.0 {
+                            return None;
+                        }
+                        (n as i64).to_string()
+                    }
+                    tsl_hir::Lit::Bool(_) => return None,
+                });
+            }
+        }
+        Some(out)
     }
 
     /// The instance of generic function `f` for its type parameters'
@@ -1616,10 +1644,18 @@ impl Checker<'_> {
                 }
                 let t = self.resolve_type(&args[0]);
                 let u = self.resolve_type(&args[1]);
-                let members = match t.kind() {
-                    TyKind::Union(m) => m,
-                    _ => vec![t],
-                };
+                // (A union of literals of one base is one type: each literal
+                // on its own, `Exclude<"a" | "b" | "c", "c">`.)
+                let members: Vec<Ty> = t
+                    .members()
+                    .into_iter()
+                    .flat_map(|m| match m.literals() {
+                        Some((_, values)) if values.len() > 1 => {
+                            values.into_iter().map(Ty::lit).collect()
+                        }
+                        _ => vec![m],
+                    })
+                    .collect();
                 let keep_extending = name.name == "Extract";
                 let kept: Vec<Ty> = members
                     .into_iter()

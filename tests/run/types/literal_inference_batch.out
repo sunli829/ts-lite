@@ -1,0 +1,6 @@
+console.log: small default
+console.log: [ 'a', 'c' ] a
+console.log: undefined small
+console.log: A – B none none
+console.log: 9.5
+console.log: ✓ 1,234,567.891 -9,876.5

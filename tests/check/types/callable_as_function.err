@@ -1,0 +1,5 @@
+error[TSL2001]: expected `number`, found `string`
+  --> callable_as_function.ts:17:23
+   |
+17 |   const bad: number = untracked(word);
+   |                       ^^^^^^^^^^^^^^^

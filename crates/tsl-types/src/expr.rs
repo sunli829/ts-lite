@@ -358,6 +358,26 @@ impl Checker<'_> {
         if target.non_null().is_union() || x.ty.non_null().is_union() {
             return self.adapt_union_function(ctx, x, target);
         }
+        // A function with properties (a `Signal<string>` for `() =>
+        // unknown`): its function adapted.
+        let x = if x.ty.signature().is_none()
+            && !x.ty.is_nullable()
+            && target.non_null().signature().is_some()
+        {
+            match self.call_member(x.clone()) {
+                Some(f) if f.ty.signature().is_some() && f.ty != target.non_null() => {
+                    let (_, d) = self.speculate(|c| c.coerce(x.clone(), target));
+                    if d.has_errors() {
+                        f
+                    } else {
+                        return Err(x);
+                    }
+                }
+                _ => x,
+            }
+        } else {
+            x
+        };
         let Some((want, want_ret)) = target.non_null().signature() else {
             return Err(x);
         };
@@ -1040,11 +1060,20 @@ impl Checker<'_> {
                     span,
                 );
             }
-            if e.ty == Ty::Void {
-                self.error(codes::TYPE_MISMATCH, "`void` is not a value", e.span);
-                return error_expr(e.span);
-            }
             let span = e.span;
+            if e.ty == Ty::Void {
+                // (`undefined` once it ran, as TypeScript lets `void` be
+                // `unknown`: `onSelect: () => sig.set(v)` for `() => unknown`.)
+                let undef = mk(
+                    ExprKind::Seq {
+                        stmts: vec![hir::Stmt::Expr(e)],
+                        value: Box::new(mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span)),
+                    },
+                    Ty::Undefined,
+                    span,
+                );
+                return self.coerce(undef, target);
+            }
             return mk(ExprKind::BoxValue(Box::new(e)), target, span);
         }
         if e.ty.is_dynamic() {
@@ -1563,7 +1592,9 @@ impl Checker<'_> {
         e: &ast::Expr,
         expected: Option<Ty>,
     ) -> hir::Expr {
-        let keep = std::mem::take(&mut self.keep_literals) || wants_literal(expected);
+        let keep = std::mem::take(&mut self.keep_literals)
+            || wants_literal(expected)
+            || self.infer_literals;
         let keep_unions = std::mem::take(&mut self.keep_literal_unions);
         // (Branches keep their literals for a union of them to be kept.)
         let saved = std::mem::replace(&mut self.literal_ctx, keep || keep_unions);
@@ -1919,6 +1950,12 @@ impl Checker<'_> {
                 self.match_missing_ok = missing_ok;
                 let x = self.index_expr(ctx, obj, object.span, index, span);
                 self.match_missing_ok = false;
+                // A narrowed tuple element (`r[0]` after `r[0] !== null`).
+                if let Some((key @ NKey::Field(..), _)) = self.path_of(ctx, e) {
+                    if let Some(t) = self.narrowed(ctx, &key) {
+                        return self.narrow_path_read(ctx, &key, x, t);
+                    }
+                }
                 x
             }
             ast::ExprKind::Null => mk(ExprKind::Const(hir::Const::Null), Ty::Null, span),

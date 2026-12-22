@@ -317,7 +317,60 @@ impl Checker<'_> {
         // (The type parameters the receiver gives, `T` of `this: readonly
         // T[]`: fixed, as a class's would be, so the arguments are checked
         // against them: `modes.includes("dark")` keeps the literal.)
-        let fixed = bindings.clone();
+        let mut fixed = bindings.clone();
+        // Type parameters with a primitive constraint (`T extends string`)
+        // are inferred from the arguments' literal types (a union of them),
+        // as in TypeScript: probed first, then fixed for the arguments.
+        let constraints: HashMap<String, Ty> = sig
+            .type_params
+            .iter()
+            .filter(|p| !fixed.contains_key(&p.name.name))
+            .filter_map(|p| {
+                let c = p.constraint.as_ref()?;
+                if mentions_unbound(c, &vars, &HashMap::new()) {
+                    return None;
+                }
+                let t = self.with_ns(sig.ns.clone(), |this| {
+                    this.with_type_env(&sig.outer, |this| this.resolve_type(c))
+                });
+                t.members()
+                    .iter()
+                    .all(|m| m.is_literal() || matches!(*m, Ty::Str | Ty::F64 | Ty::Bool))
+                    .then(|| (p.name.name.clone(), t))
+            })
+            .collect();
+        let lit_vars: HashSet<String> = constraints.keys().cloned().collect();
+        if !lit_vars.is_empty() {
+            let mut found = HashMap::new();
+            for (i, a) in args.iter().enumerate() {
+                let Some(te) = self.arg_type_expr(sig.params, i + offset) else {
+                    continue;
+                };
+                if matches!(a.kind, ast::ExprKind::Spread(_) | ast::ExprKind::Lambda(_))
+                    || !mentions_unbound(te, &lit_vars, &HashMap::new())
+                {
+                    continue;
+                }
+                let ns = sig.ns.clone();
+                self.speculate(|c| {
+                    c.infer_literals = true;
+                    let e = c.check_expr(ctx, a, None);
+                    c.infer_literals = false;
+                    c.with_ns(ns, |c| c.unify_te(te, e.ty, &lit_vars, &mut found));
+                });
+            }
+            for (k, t) in found {
+                // (Only literals within the constraint: others are reported
+                // as usual.)
+                if t != Ty::Error
+                    && t.members().iter().all(|m| m.is_literal() || m.is_nullish())
+                    && self.extends_ty(t, constraints[&k])
+                {
+                    bindings.insert(k.clone(), t);
+                    fixed.insert(k, t);
+                }
+            }
+        }
         let mut checked: Vec<Option<hir::Expr>> = vec![None; args.len()];
         let mut fn_retry: Vec<usize> = Vec::new();
         // A rest parameter whose type is a type parameter (`...args: T`
@@ -510,19 +563,87 @@ impl Checker<'_> {
                             .filter(|t| t.members().iter().all(|m| m.is_literal())),
                         _ => None,
                     };
-                    match literal_bound {
-                        Some(bound) => {
-                            let (e, diags) = self.speculate(|c| c.check_expr(ctx, a, Some(bound)));
-                            let ok = !diags
-                                .iter()
-                                .any(|d| d.severity == tsl_diagnostics::Severity::Error);
-                            if ok && e.ty.is_literal() {
-                                self.check_expr(ctx, a, Some(bound))
-                            } else {
-                                self.check_expr(ctx, a, None)
-                            }
+                    // An array literal for a type parameter constrained to an
+                    // array of literals (`K extends readonly (keyof T)[]` in
+                    // `split(props, ["label", "hint"])`): its elements keep
+                    // their literal types, as in TypeScript.
+                    // (So does one for `K[]` with `K extends keyof T`.)
+                    fn param_of(te: Option<&ast::TypeExpr>) -> Option<(&ast::Ident, bool)> {
+                        match te {
+                            Some(ast::TypeExpr::Named(id)) => Some((id, false)),
+                            Some(
+                                ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _),
+                            ) => match &**e {
+                                ast::TypeExpr::Named(id) => Some((id, true)),
+                                _ => None,
+                            },
+                            _ => None,
                         }
-                        None => self.check_expr(ctx, a, None),
+                    }
+                    let mut keyof_unbound = false;
+                    let literal_array = match (param_of(param_te), &a.kind) {
+                        (Some((id, elem_param)), ast::ExprKind::Array(_)) => sig
+                            .type_params
+                            .iter()
+                            .find(|p| p.name.name == id.name)
+                            .and_then(|p| p.constraint.as_ref())
+                            .filter(|c| {
+                                // (`keyof T` with `T` still unknown, from an
+                                // object literal checked later: keys.)
+                                let keyof =
+                                    |t: &ast::TypeExpr| matches!(t, ast::TypeExpr::KeyOf(..));
+                                let syntactic = match c {
+                                    ast::TypeExpr::Array(e, _)
+                                    | ast::TypeExpr::ReadonlyArray(e, _) => !elem_param && keyof(e),
+                                    t => elem_param && keyof(t),
+                                };
+                                if syntactic && mentions_unbound(c, &vars, &bindings) {
+                                    keyof_unbound = true;
+                                }
+                                keyof_unbound || !mentions_unbound(c, &vars, &bindings)
+                            })
+                            .filter(|_| !keyof_unbound)
+                            .map(|c| {
+                                let mut env = sig.outer.clone();
+                                env.extend(bindings.iter().map(|(k, &v)| (k.clone(), v)));
+                                self.with_ns(sig.ns.clone(), |this| {
+                                    this.with_type_env(&env, |this| this.resolve_type(c))
+                                })
+                            })
+                            .is_some_and(|t| {
+                                let lits = |t: Ty| {
+                                    let m = t.members();
+                                    !m.is_empty() && m.iter().all(|m| m.is_literal())
+                                };
+                                if elem_param {
+                                    lits(t)
+                                } else {
+                                    t.elem().is_some_and(lits)
+                                }
+                            }),
+                        _ => false,
+                    } || keyof_unbound;
+                    if literal_array {
+                        self.infer_literals = true;
+                        let e = self.check_expr(ctx, a, None);
+                        self.infer_literals = false;
+                        e
+                    } else {
+                        match literal_bound {
+                            Some(bound) => {
+                                let (e, diags) =
+                                    self.speculate(|c| c.check_expr(ctx, a, Some(bound)));
+                                let ok = !diags
+                                    .iter()
+                                    .any(|d| d.severity == tsl_diagnostics::Severity::Error);
+                                if ok && e.ty.is_literal() {
+                                    self.check_expr(ctx, a, Some(bound))
+                                } else {
+                                    self.check_expr(ctx, a, None)
+                                }
+                            }
+                            None => self.check_expr(ctx, a, None),
+                        }
                     }
                 }
             };
@@ -1042,8 +1163,20 @@ impl Checker<'_> {
             ast::TypeExpr::Named(id) if vars.contains(&id.name) => {
                 // `null` / `undefined` candidates join the others (as in
                 // TypeScript: `first(xs, null)` is `T | null`).
+                // So do literal candidates of one base (`"small"` and
+                // `"large"`: their union, as in TypeScript).
+                let literals = |t: Ty| {
+                    let m = t.non_null().members();
+                    !m.is_empty() && m.iter().all(|m| m.is_literal())
+                };
                 let b = bindings.entry(id.name.clone()).or_insert(ty);
-                if *b != ty && (b.is_nullish() || ty.is_nullish()) {
+                if *b != ty
+                    && (b.is_nullish()
+                        || ty.is_nullish()
+                        || (literals(*b)
+                            && literals(ty)
+                            && b.non_null().widened() == ty.non_null().widened()))
+                {
                     *b = Ty::union([*b, ty]);
                 }
             }
@@ -1184,7 +1317,13 @@ impl Checker<'_> {
                 }
             }
             ast::TypeExpr::Func { params, ret, .. } => {
-                if let Some((ps, r)) = ty.signature() {
+                // (A function with properties, `Signal<T>`: its function.)
+                let sig = ty.signature().or_else(|| {
+                    let m = self.members_of(ty)?;
+                    let f = m.fields.iter().find(|f| f.0 == ast::CALL_MEMBER)?;
+                    f.1.signature()
+                });
+                if let Some((ps, r)) = sig {
                     for (p, t) in params.iter().zip(ps) {
                         self.unify_te(p, t, vars, bindings);
                     }
