@@ -1,0 +1,7 @@
+console.log: starter undefined
+console.log: team true
+console.log: [ true, false ]
+console.log: [ { day: 0, dir: 'down' }, { day: 1, dir: 'up' } ] { day: 1, dir: 'up' }
+console.log: end start fn 0
+console.log: high low undefined 0.5
+console.log: b

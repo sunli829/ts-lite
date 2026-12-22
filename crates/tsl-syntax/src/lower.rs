@@ -2259,6 +2259,9 @@ impl Lowerer {
     /// `const name = <T>(...) => ...` or `const name = function<T>(...) { ...
     /// }`.
     fn has_generic_fn_binding(&self, d: &o::VariableDeclaration<'_>) -> bool {
+        if self.ambient_generic_fn_type(d).is_some() {
+            return true;
+        }
         let [decl] = d.declarations.as_slice() else {
             return false;
         };
@@ -2277,11 +2280,58 @@ impl Lowerer {
         }
     }
 
+    /// An ambient `const name: <T>(...) => R` (`declare const Plot: <T =
+    /// any>(props: PlotProps<T>) => JSX.Element`): the name and its generic
+    /// function type, declared as the ambient function `name<T>(...): R`.
+    fn ambient_generic_fn_type<'b>(
+        &self,
+        d: &'b o::VariableDeclaration<'b>,
+    ) -> Option<(&'b o::BindingIdentifier<'b>, &'b o::TSFunctionType<'b>)> {
+        let [decl] = d.declarations.as_slice() else {
+            return None;
+        };
+        if d.kind != o::VariableDeclarationKind::Const
+            || decl.init.is_some()
+            || !self.is_ambient(d.declare)
+        {
+            return None;
+        }
+        let o::BindingPattern::BindingIdentifier(id) = &decl.id else {
+            return None;
+        };
+        let mut t = &decl.type_annotation.as_ref()?.type_annotation;
+        while let o::TSType::TSParenthesizedType(p) = t {
+            t = &p.type_annotation;
+        }
+        match t {
+            o::TSType::TSFunctionType(f)
+                if f.type_parameters.is_some() && f.this_param.is_none() =>
+            {
+                Some((id, f))
+            }
+            _ => None,
+        }
+    }
+
     fn lower_generic_fn_binding(
         &mut self,
         d: &o::VariableDeclaration<'_>,
         exported: bool,
     ) -> Option<FnDecl> {
+        if let Some((id, f)) = self.ambient_generic_fn_type(d) {
+            let name = self.ident(id.name.as_str(), id.span);
+            let type_params = self.type_params(f.type_parameters.as_deref())?;
+            let params = self.params(&f.params)?;
+            let ret = self.type_expr(&f.return_type.type_annotation)?;
+            let sig = OverloadSig {
+                type_params,
+                params,
+                ret,
+                span: self.span(f.span),
+            };
+            self.ambient_fns.push((name, exported, sig));
+            return None;
+        }
         let [decl] = d.declarations.as_slice() else {
             return None;
         };
@@ -4917,19 +4967,24 @@ impl Lowerer {
         if let Some(children) = self.jsx_children(&el.children, span)? {
             entries.push(ObjEntry::Named(self.ident("children", el.span), children));
         }
-        let props = if spread {
-            ExprKind::ObjectComputed(entries)
-        } else {
-            ExprKind::Object(
-                entries
-                    .into_iter()
-                    .map(|e| match e {
-                        ObjEntry::Named(n, v) => (n, v),
-                        _ => unreachable!("no spreads"),
-                    })
-                    .collect(),
-            )
-        };
+        // (Spreads as in object literals, `...` entries.)
+        let _ = spread;
+        let props = ExprKind::Object(
+            entries
+                .into_iter()
+                .map(|e| match e {
+                    ObjEntry::Named(n, v) => (n, v),
+                    ObjEntry::Spread(v) => (
+                        Ident {
+                            name: "...".into(),
+                            span: v.span,
+                        },
+                        v,
+                    ),
+                    ObjEntry::Computed(..) => unreachable!("no computed keys in JSX"),
+                })
+                .collect(),
+        );
         let call = Expr {
             kind: ExprKind::Call {
                 optional: false,

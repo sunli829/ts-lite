@@ -1934,6 +1934,37 @@ impl Checker<'_> {
                 args,
                 ..
             } => {
+                // An arrow function called at once (`(() => { ... })()`)
+                // returns the expected type, as TypeScript types its result
+                // in context.
+                if let (ast::ExprKind::Lambda(lam), Some(t), true) =
+                    (&callee.kind, expected, args.is_empty())
+                {
+                    if lam.params.is_empty()
+                        && lam.ret.is_none()
+                        && !lam.is_async
+                        && !lam.is_generator
+                        && type_args.is_empty()
+                        && t.is_value()
+                        && !t.is_dynamic()
+                    {
+                        let mut lam = (**lam).clone();
+                        lam.ret = Some(ast::TypeExpr::Internal(t.to_raw(), callee.span));
+                        let call = ast::Expr {
+                            kind: ast::ExprKind::Call {
+                                optional: false,
+                                callee: Box::new(ast::Expr {
+                                    kind: ast::ExprKind::Lambda(Box::new(lam)),
+                                    span: callee.span,
+                                }),
+                                type_args: Vec::new(),
+                                args: Vec::new(),
+                            },
+                            span,
+                        };
+                        return self.check_expr(ctx, &call, None);
+                    }
+                }
                 let saved = std::mem::replace(&mut self.call_expected, expected.map(|t| (span, t)));
                 let e = self.call_spread(ctx, callee, type_args, args, span);
                 self.call_expected = saved;
@@ -6385,6 +6416,18 @@ impl Checker<'_> {
                 if t == Ty::Error {
                     return error_expr(span);
                 }
+                // Object literals with different properties (`[{ id: "a" },
+                // { id: "b", locked: true }]`): of one object type, those
+                // missing in some `T | undefined`, as TypeScript normalizes
+                // them (checked again with it).
+                if let Some(n) = self.normalized_array_items(items, &out) {
+                    out = items
+                        .iter()
+                        .map(|item| self.check_expr_coerce(ctx, item, n))
+                        .collect();
+                    let elem = Ty::array(n);
+                    return mk(ExprKind::ArrayLit(out), elem, span);
+                }
                 if !t.is_value() {
                     self.error(
                         codes::TYPE_MISMATCH,
@@ -6402,6 +6445,42 @@ impl Checker<'_> {
             return error_expr(span);
         }
         mk(ExprKind::ArrayLit(out), Ty::array(elem), span)
+    }
+
+    /// The normalized type of array items that are object literals of
+    /// simple values with different properties (see `array_literal`).
+    fn normalized_array_items(&self, items: &[ast::Expr], checked: &[hir::Expr]) -> Option<Ty> {
+        if items.len() < 2 {
+            return None;
+        }
+        let simple = |e: &ast::Expr| match &e.kind {
+            ast::ExprKind::Object(props) => props
+                .iter()
+                .all(|(k, v)| k.name != "..." && crate::defaults::simple_operand(v)),
+            _ => false,
+        };
+        if !items.iter().all(simple) {
+            return None;
+        }
+        let names = |t: Ty| {
+            let mut v: Vec<String> = match t.kind() {
+                tsl_hir::TyKind::Object(f) => f.into_iter().map(|x| x.0).collect(),
+                _ => Vec::new(),
+            };
+            v.sort();
+            v
+        };
+        let first = checked.first()?.ty;
+        if checked.iter().all(|x| names(x.ty) == names(first)) {
+            return None;
+        }
+        let mut acc = first;
+        for x in &checked[1..] {
+            if x.ty != acc {
+                acc = crate::typeops::normalized_objects(acc, x.ty)?;
+            }
+        }
+        Some(acc)
     }
 
     /// Union `t` without the members that are references to subclasses of

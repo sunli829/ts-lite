@@ -1,0 +1,5 @@
+error[TSL2001]: expected `(({ end: number; name: string }, number) => string) | null | undefined`, found `(number, number) => string`
+  --> ambient_generic_const.ts:15:37
+   |
+15 |   return Plot({ data: steps, label: (d: number) => String(d) });
+   |                                     ^^^^^^^^^^^^^^^^^^^^^^^^

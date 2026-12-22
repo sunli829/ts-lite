@@ -706,6 +706,7 @@ impl Checker<'_> {
             });
         }
         let mut retry = Vec::new();
+        let mut obj_retry: Vec<usize> = Vec::new();
         // (The type parameters the lambdas' results give, below.)
         let bound_before: HashSet<String> = bindings.keys().cloned().collect();
         for (i, a) in args.iter().enumerate() {
@@ -728,7 +729,31 @@ impl Checker<'_> {
                     });
                 }
                 let e = if mentions_unbound(te, &vars, &bindings) {
-                    self.check_expr(ctx, a, None)
+                    // (Checked again once the type arguments are known;
+                    // meanwhile with the others their defaults or
+                    // constraints, `(_, i) => ...` given parameter types.)
+                    obj_retry.push(i);
+                    let mut env = sig.outer.clone();
+                    env.extend(bindings.iter().map(|(k, &v)| (k.clone(), v)));
+                    for (name, p) in param_names.iter().zip(sig.type_params) {
+                        if env.iter().any(|(k, _)| k == name) {
+                            continue;
+                        }
+                        let t = self.with_ns(sig.ns.clone(), |this| match &p.default {
+                            Some(d) => this.with_type_env(&env, |this| this.resolve_type(d)),
+                            None => this.uninferred(&env, p),
+                        });
+                        env.push((name.clone(), t));
+                    }
+                    let t = self.with_ns(sig.ns.clone(), |this| {
+                        this.with_type_env(&env, |this| this.resolve_type(te))
+                    });
+                    let (e, d) = self.speculate(|c| c.check_expr_coerce(ctx, a, t));
+                    if t != Ty::Error && !d.has_errors() {
+                        e
+                    } else {
+                        self.check_expr(ctx, a, None)
+                    }
                 } else {
                     let mut env = sig.outer.clone();
                     env.extend(bindings.iter().map(|(k, &v)| (k.clone(), v)));
@@ -888,6 +913,26 @@ impl Checker<'_> {
             .cloned()
             .zip(tys.iter().copied())
             .collect();
+        // Object literals checked while their parameter type still had type
+        // parameters (`Bar({ value: "end" })`, `T` its default): checked
+        // again with the parameter type now known, when they fit it.
+        for i in obj_retry {
+            let Some(te) = self.arg_type_expr(sig.params, i + offset) else {
+                continue;
+            };
+            let mut env = sig.outer.clone();
+            env.extend(full.iter().map(|(k, &v)| (k.clone(), v)));
+            let want = self.with_ns(sig.ns.clone(), |this| {
+                this.with_type_env(&env, |this| this.resolve_type(te))
+            });
+            if want == Ty::Error || checked[i].as_ref().is_some_and(|e| e.ty == want) {
+                continue;
+            }
+            let (e, d) = self.speculate(|c| c.check_expr_coerce(ctx, &args[i], want));
+            if !d.has_errors() {
+                checked[i] = Some(e);
+            }
+        }
         for i in fn_retry {
             let (ast::ExprKind::Ident(id), Some(e)) = (&args[i].kind, checked[i].clone()) else {
                 continue;
@@ -1248,24 +1293,24 @@ impl Checker<'_> {
                             |p| matches!(p, ast::TypeExpr::Named(id) if vars.contains(&id.name)),
                         )
                         .collect();
-                    if let [bare] = bare[..] {
-                        let mut rest = Vec::new();
-                        for m in rem {
-                            let shaped = var_parts.iter().find(|p| match p {
-                                ast::TypeExpr::Func { .. } => m.signature().is_some(),
-                                ast::TypeExpr::Array(..) | ast::TypeExpr::ReadonlyArray(..) => {
-                                    m.elem().is_some()
-                                }
-                                _ => false,
-                            });
-                            match shaped {
-                                Some(p) => self.unify_te(p, m, vars, bindings),
-                                None => rest.push(m),
+                    // (Without a bare one, `keyof T | ((d: T) => string)`:
+                    // the shaped members only.)
+                    let mut rest = Vec::new();
+                    for m in rem {
+                        let shaped = var_parts.iter().find(|p| match p {
+                            ast::TypeExpr::Func { .. } => m.signature().is_some(),
+                            ast::TypeExpr::Array(..) | ast::TypeExpr::ReadonlyArray(..) => {
+                                m.elem().is_some()
                             }
+                            _ => false,
+                        });
+                        match shaped {
+                            Some(p) => self.unify_te(p, m, vars, bindings),
+                            None => rest.push(m),
                         }
-                        if !rest.is_empty() {
-                            self.unify_te(bare, Ty::union(rest), vars, bindings);
-                        }
+                    }
+                    if let ([bare], false) = (&bare[..], rest.is_empty()) {
+                        self.unify_te(bare, Ty::union(rest), vars, bindings);
                     }
                 }
             }
