@@ -244,7 +244,35 @@ impl Checker<'_> {
                 .iter()
                 .all(|t| !t.is_reference() || t.repr() == Ty::Str);
             if all_prims {
-                return Ty::Never;
+                // The values in all of them (`keyof P & string`: the string
+                // keys); distinct primitives have none.
+                let meet = |a: Ty, b: Ty| {
+                    let mut out = Vec::new();
+                    for m in a.members() {
+                        for x in b.members() {
+                            if m == x || m.lit_within(x) {
+                                out.push(m);
+                            } else if x.lit_within(m) {
+                                out.push(x);
+                            } else if let (Some((mb, mv)), Some((xb, xv))) =
+                                (m.literals(), x.literals())
+                            {
+                                let common: Vec<_> =
+                                    mv.into_iter().filter(|v| xv.contains(v)).collect();
+                                if mb == xb && !common.is_empty() {
+                                    out.push(Ty::literal(mb, common));
+                                }
+                            }
+                        }
+                    }
+                    Ty::union(out)
+                };
+                let common = other[1..].iter().fold(other[0], |acc, t| meet(acc, *t));
+                return if common.members().is_empty() {
+                    Ty::Never
+                } else {
+                    common
+                };
             }
             self.error(
                 codes::INTERSECTION,

@@ -20,3 +20,15 @@ const tries: (() => unknown)[] = [() => h({ height: "x" }), () => u(5), () => pa
 for (const f of tries) {
   try { console.log(f()); } catch (e) { console.log(String(e)); }
 }
+
+// A function taking `undefined` given `any` rest arguments: each checked
+// when passed (TypeScript does not check).
+function later(handler: (...args: any[]) => void, ...args: any[]): void {
+  handler(...args);
+}
+const takesNothing = (v: undefined) => console.log("nothing", v);
+try {
+  later(takesNothing, 7);
+} catch (e) {
+  console.log(String(e));
+}

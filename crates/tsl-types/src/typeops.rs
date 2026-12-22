@@ -403,7 +403,11 @@ impl Checker<'_> {
             return Some(f.1);
         }
         let (_, ps, r) = m.methods.iter().find(|x| x.0 == member)?;
-        Some(Ty::func(ps.clone(), *r))
+        Some(Ty::func_rest(
+            ps.clone(),
+            *r,
+            m.rest_methods.contains(member),
+        ))
     }
 
     /// Resolves the type forms added in M7.7.
@@ -530,9 +534,15 @@ impl Checker<'_> {
                         }
                         self.ensure_checked(f, Some(name.span));
                     }
+                    // (A rest parameter kept, as for the function's value.)
+                    let decls = self.param_decls(f);
                     let info = &self.funcs[f.0 as usize];
+                    let rest =
+                        decls.len() == info.params.len() && decls.last().is_some_and(|p| p.rest);
                     match info.ret {
-                        Some(r) if info.type_params.is_empty() => Ty::func(info.params.clone(), r),
+                        Some(r) if info.type_params.is_empty() => {
+                            Ty::func_rest(info.params.clone(), r, rest)
+                        }
                         _ => {
                             self.error(
                                 codes::NEEDS_RETURN_TYPE,

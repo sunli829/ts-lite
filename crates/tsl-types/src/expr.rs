@@ -79,6 +79,10 @@ impl Checker<'_> {
             Ok(converted) => return converted,
             Err(x) => x,
         };
+        let x = match self.methods_as_fields(ctx, x, target) {
+            Ok(converted) => return converted,
+            Err(x) => x,
+        };
         // An object literal constant that does not fit `target` is created
         // in `target`'s layout instead (`note_literal_layout`), before its
         // missing properties are read by name (`implicit_open`).
@@ -116,6 +120,75 @@ impl Checker<'_> {
             self.note_literal_layout(ctx, e, target);
         }
         y
+    }
+
+    /// A value with methods (a class instance, an interface value, a
+    /// `Signal<boolean>`) where an object type of function properties is
+    /// expected (`{ set: (v: boolean) => void }`): a new object of its
+    /// methods, bound (`{ set: x.set }`).
+    fn methods_as_fields(
+        &mut self,
+        ctx: &mut FnCtx,
+        x: hir::Expr,
+        target: Ty,
+    ) -> Result<hir::Expr, hir::Expr> {
+        let want = target.non_null();
+        let TyKind::Object(fields) = want.kind() else {
+            return Err(x);
+        };
+        if fields.is_empty()
+            || x.ty.is_nullable()
+            || x.ty.is_union()
+            || x.ty.is_dynamic()
+            || matches!(x.ty.kind(), TyKind::Object(_))
+            || fields
+                .iter()
+                .any(|(_, t)| t.non_null().signature().is_none())
+        {
+            return Err(x);
+        }
+        if self.can_coerce_to(x.ty, target) {
+            return Err(x);
+        }
+        let span = x.span;
+        let mut stmts = Vec::new();
+        let tmp = self.bind_temp(ctx, x.clone(), &mut stmts);
+        let props: Vec<(ast::Ident, ast::Expr)> = fields
+            .iter()
+            .map(|(n, _)| {
+                let id = ast::Ident {
+                    name: n.clone(),
+                    span,
+                };
+                let read = ast::Expr {
+                    kind: ast::ExprKind::Member {
+                        object: Box::new(tmp.clone()),
+                        property: id.clone(),
+                        optional: false,
+                    },
+                    span,
+                };
+                (id, read)
+            })
+            .collect();
+        let object = ast::Expr {
+            kind: ast::ExprKind::Object(props),
+            span,
+        };
+        let (value, d) = self.speculate(|c| c.check_expr_coerce(ctx, &object, want));
+        if d.has_errors() {
+            return Err(x);
+        }
+        let ty = value.ty;
+        let value = mk(
+            ExprKind::Seq {
+                stmts,
+                value: Box::new(value),
+            },
+            ty,
+            span,
+        );
+        Ok(self.coerce(value, target))
     }
 
     /// `x` converted to `target`, adapting function values (see
@@ -293,6 +366,20 @@ impl Checker<'_> {
                 .collect()
         };
         let (fx, ft) = (fns(x.ty), fns(target));
+        // A function with properties (`Signal<boolean>` for `boolean | (()
+        // => boolean | undefined)`): its function, as the union's function.
+        if let ([], [g]) = (&fx[..], &ft[..]) {
+            if !x.ty.is_union() && !self.can_coerce_to(x.ty, target) {
+                if let Some(f) = self.call_member(x.clone()) {
+                    let g = *g;
+                    let a = match self.adapt_fewer_params(ctx, f, g) {
+                        Ok(a) | Err(a) => a,
+                    };
+                    return Ok(self.coerce(a, target));
+                }
+            }
+            return Err(x);
+        }
         let ([f], [g]) = (&fx[..], &ft[..]) else {
             return Err(x);
         };
@@ -399,11 +486,20 @@ impl Checker<'_> {
         let from_any = have.len() <= want.len()
             && have.iter().zip(&want).any(|(h, w)| h != w)
             && have.iter().zip(&want).all(|(h, w)| h == w || *w == Ty::Any);
+        // (With a result converted, parameters taking the expected ones
+        // converted too: `(e: { locationX: number }) => boolean` for `(e:
+        // Ev) => boolean | undefined`.)
+        let contra = converts
+            && have.len() <= want.len()
+            && have
+                .iter()
+                .zip(&want)
+                .all(|(h, w)| h == w || self.can_coerce_to(*w, *h));
         if have.len() > want.len()
             || (have.len() == want.len() && !converts && !from_any)
             || x.ty.non_null().has_rest()
             || target.non_null().has_rest()
-            || (have[..] != want[..have.len()] && !from_any)
+            || (have[..] != want[..have.len()] && !from_any && !contra)
             || !(have_ret == want_ret || want_ret == Ty::Void || converts)
             || (nullable && !target.is_nullable())
             || x.ty.non_null().is_union()
@@ -1617,11 +1713,10 @@ impl Checker<'_> {
             ast::ExprKind::As { .. } | ast::ExprKind::ConstAssert(_)
         );
         let several = several_literals(x.ty);
-        let mixed = keeps_declared_literals(x.ty) && !several;
         let widen = if several {
             !keep_unions && self.fresh_literal(ctx, e)
         } else {
-            !mixed || self.fresh_literal(ctx, e)
+            self.fresh_literal(ctx, e)
         };
         if !keep && !as_like && widen {
             x.ty = x.ty.widened();
@@ -1646,10 +1741,19 @@ impl Checker<'_> {
             E::Logical { lhs, rhs, .. } => {
                 self.fresh_literal(ctx, lhs) && self.fresh_literal(ctx, rhs)
             }
-            // A `const` of a literal (`const a = "x"; let b = a`).
+            // A `const` of a literal (`const a = "x"; let b = a`), or a
+            // variable declared without literal types narrowed to one (`s
+            // === "linux"`: the literal compared with, as in TypeScript).
             E::Ident(id) => match self.lookup(ctx, &id.name) {
-                Some(Binding::Local { id, .. }) => ctx.const_locals.contains_key(&id),
-                Some(Binding::Global { id, .. }) => self.const_globals.contains_key(&id),
+                Some(Binding::Local { id, .. }) => {
+                    let declared = ctx.locals[id.0 as usize].ty;
+                    ctx.const_locals.contains_key(&id) || declared.widened() == declared
+                }
+                Some(Binding::Global { id, .. }) => {
+                    let declared = self.globals[id.0 as usize].ty;
+                    self.const_globals.contains_key(&id)
+                        || declared.is_some_and(|d| d.widened() == d)
+                }
                 _ => false,
             },
             _ => false,
@@ -2040,11 +2144,15 @@ impl Checker<'_> {
         let fixed = want.len() - 1;
         let elem = want[fixed].elem().unwrap_or(Ty::Unknown);
         let maybe = Ty::union([elem, Ty::Undefined]);
+        // (Rest arguments of unknown types, `(...args: any[]) => void`:
+        // passed with `as`, checked at run time where the function takes a
+        // narrower type, `setTimeout(resolve, ms)`.)
+        let checked = |t: Ty| elem.is_dynamic() && !(t == Ty::Unknown || maybe.within(t));
         let fits = have.len() >= fixed
             && have[..fixed] == want[..fixed]
             && have[fixed..]
                 .iter()
-                .all(|&t| t == Ty::Unknown || maybe.within(t) || t == maybe);
+                .all(|&t| t == Ty::Unknown || maybe.within(t) || t == maybe || elem.is_dynamic());
         if !fits || !(want_ret == Ty::Void || have_ret == want_ret) {
             return x;
         }
@@ -2074,7 +2182,7 @@ impl Checker<'_> {
                     e(ast::ExprKind::Ident(ident(format!("#arg{i}"))))
                 } else {
                     // `#rest.at(k)`
-                    e(ast::ExprKind::Call {
+                    let at = e(ast::ExprKind::Call {
                         optional: false,
                         callee: Box::new(e(ast::ExprKind::Member {
                             object: Box::new(e(ast::ExprKind::Ident(ident("#rest".into())))),
@@ -2086,7 +2194,15 @@ impl Checker<'_> {
                             value: (i - fixed) as f64,
                             is_int: true,
                         })],
-                    })
+                    });
+                    if checked(have[i]) {
+                        e(ast::ExprKind::As {
+                            expr: Box::new(at),
+                            ty: ast::TypeExpr::Internal(have[i].to_raw(), span),
+                        })
+                    } else {
+                        at
+                    }
                 }
             })
             .collect();
@@ -6091,10 +6207,15 @@ impl Checker<'_> {
                     .collect();
                 self.object_literal(ctx, &props, expected, span)
             }
-            ast::ExprKind::Object(props) if !props.iter().any(|(k, _)| k.name == "...") => {
+            ast::ExprKind::Object(props) => {
+                // (Spread values as they are: their properties keep their
+                // types, `{ ...frame(), width: 88 } as const`.)
                 let wrapped: Vec<(ast::Ident, ast::Expr)> = props
                     .iter()
                     .map(|(k, v)| {
+                        if k.name == "..." {
+                            return (k.clone(), v.clone());
+                        }
                         (
                             k.clone(),
                             ast::Expr {
@@ -6104,6 +6225,13 @@ impl Checker<'_> {
                         )
                     })
                     .collect();
+                if props.iter().any(|(k, _)| k.name == "...") {
+                    let object = ast::Expr {
+                        kind: ast::ExprKind::Object(wrapped),
+                        span,
+                    };
+                    return self.check_expr(ctx, &object, expected);
+                }
                 self.object_literal(ctx, &wrapped, expected, span)
             }
             // (A scalar keeps its literal type, as in TypeScript.)
