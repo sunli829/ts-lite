@@ -314,6 +314,10 @@ impl Checker<'_> {
         } else {
             0
         };
+        // (The type parameters the receiver gives, `T` of `this: readonly
+        // T[]`: fixed, as a class's would be, so the arguments are checked
+        // against them: `modes.includes("dark")` keeps the literal.)
+        let fixed = bindings.clone();
         let mut checked: Vec<Option<hir::Expr>> = vec![None; args.len()];
         let mut fn_retry: Vec<usize> = Vec::new();
         // A rest parameter whose type is a type parameter (`...args: T`
@@ -464,6 +468,21 @@ impl Checker<'_> {
                     let t = self.with_ns(sig.ns.clone(), |this| {
                         this.with_type_env(&sig.outer, |this| this.resolve_type(te))
                     });
+                    self.check_expr_coerce(ctx, a, t)
+                }
+                Some(te) if !fixed.is_empty() && !mentions_unbound(te, &vars, &fixed) => {
+                    let mut env = sig.outer.clone();
+                    env.extend(fixed.iter().map(|(k, &v)| (k.clone(), v)));
+                    let t = self.with_ns(sig.ns.clone(), |this| {
+                        this.with_type_env(&env, |this| this.resolve_type(te))
+                    });
+                    // (`x?: T` also takes `undefined`.)
+                    let optional = sig.params.get(i + offset).is_some_and(|p| p.optional);
+                    let t = if optional {
+                        Ty::union([t, Ty::Undefined])
+                    } else {
+                        t
+                    };
                     self.check_expr_coerce(ctx, a, t)
                 }
                 _ => {

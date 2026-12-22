@@ -6278,6 +6278,14 @@ impl Checker<'_> {
             }
             return error_expr(span);
         }
+        // A tuple stored as an array: read as an array of the union of its
+        // elements (literal types kept: `(["a", "b"] as const).map(...)`).
+        if let Some(arr) = obj.ty.tuple_array() {
+            let mut obj = obj;
+            obj.ty = Ty::readonly_array(arr.elem().expect("array type"));
+            return self.method_call_on(ctx, obj, method, type_args, args, span);
+        }
+        let elem_union = Ty::union(obj.ty.tuple_fields().unwrap_or_default());
         let span0 = obj.span;
         let mut stmts = Vec::new();
         let t = self.bind_temp(ctx, obj, &mut stmts);
@@ -6291,7 +6299,8 @@ impl Checker<'_> {
                 })
             })
             .collect();
-        let array = self.check_expr(ctx, &ex(ast::ExprKind::Array(items)), None);
+        let expected = (elem_union != Ty::Never).then(|| Ty::array(elem_union));
+        let array = self.check_expr(ctx, &ex(ast::ExprKind::Array(items)), expected);
         let value = self.method_call_on(ctx, array, method, type_args, args, span);
         let ty = value.ty;
         mk(
