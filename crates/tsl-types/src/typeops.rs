@@ -1517,6 +1517,30 @@ impl Checker<'_> {
             if t == Ty::Error {
                 return Ty::Error;
             }
+            // (Over a union, of each member, as TypeScript's homomorphic
+            // mapped types: `Partial<A | B>` is `Partial<A> | Partial<B>`;
+            // `null` / `undefined` stay.)
+            if t.is_union() {
+                let mut out = Vec::new();
+                for m in t.members() {
+                    if m.is_nullish() {
+                        out.push(m);
+                        continue;
+                    }
+                    match this.fields_of(m) {
+                        Some(fields) => out.push(Ty::object(
+                            fields.into_iter().map(|(n, ft)| (n, f(ft))).collect(),
+                        )),
+                        None => {
+                            out.clear();
+                            break;
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    return Ty::union(out);
+                }
+            }
             match this.fields_of(t) {
                 Some(fields) => Ty::object(fields.into_iter().map(|(n, ft)| (n, f(ft))).collect()),
                 None => {

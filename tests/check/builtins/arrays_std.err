@@ -11,15 +11,3 @@ error[TSL2010]: type `number[]` has no method `nope`
   |              ^^^^
   |
   = note: only the language built-ins are available; the standard library is planned for the next stage
-
-error[TSL2001]: no overload of `Array.prototype.filter` matches this call
- --> arrays_std.ts:4:11
-  |
-4 | const c = xs.filter((x) => x);
-  |           ^^^^^^^^^^^^^^^^^^^
-
-error[TSL2001]: expected `boolean`, found `number`
- --> arrays_std.ts:4:28
-  |
-4 | const c = xs.filter((x) => x);
-  |                            ^

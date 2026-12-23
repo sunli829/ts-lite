@@ -896,12 +896,17 @@ impl Checker<'_> {
                 let ret_ok = if name == "#new" {
                     self.covariant_ctor_ret(have_ret, *ret)
                 } else {
-                    have_ret == *ret
+                    have_ret == *ret || self.same_repr_subtype(have_ret, *ret)
                 };
                 // As in TypeScript, a method may take fewer parameters (the
-                // itable entry drops the rest, see `fewer_params_thunk`).
+                // itable entry drops the rest, see `fewer_params_thunk`),
+                // and supertypes of the expected ones with the same
+                // representation (`unknown` for `Record<string, unknown>`).
                 let params_ok = have_params.len() <= params.len()
-                    && have_params[..] == params[..have_params.len()];
+                    && have_params
+                        .iter()
+                        .zip(params.iter())
+                        .all(|(&h, &w)| h == w || (name != "#new" && self.same_repr_subtype(w, h)));
                 if !params_ok || !ret_ok {
                     return Some(format!("method `{name}` has a different signature"));
                 }
@@ -1022,11 +1027,21 @@ impl Checker<'_> {
         }
         for (name, params, ret) in &want.methods {
             match have.methods.iter().find(|m| &m.0 == name) {
-                Some(m) if &m.1 == params => {
+                // (Parameters may be supertypes of the expected ones with
+                // the same representation, and the result a subtype.)
+                Some(m)
+                    if &m.1 == params
+                        || (name != "#new"
+                            && m.1.len() == params.len()
+                            && m.1
+                                .iter()
+                                .zip(params)
+                                .all(|(&h, &w)| h == w || self.same_repr_subtype(w, h))) =>
+                {
                     let ret_ok = if name == "#new" {
                         self.covariant_ctor_ret(m.2, *ret)
                     } else {
-                        m.2 == *ret
+                        m.2 == *ret || self.same_repr_subtype(m.2, *ret)
                     };
                     if !ret_ok {
                         return Some(format!("method `{name}` has a different signature"));
@@ -1378,10 +1393,11 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        let mut last = Vec::new();
         for (ps, r) in sigs {
             let mark = self.diags.len();
             let Some(checked) = self.check_overload_args(ctx, ps, false, args, Vec::new()) else {
-                self.diags.truncate(mark);
+                crate::overload::keep_errors(&mut last, self.diags.split_off(mark));
                 continue;
             };
             let mut all = vec![obj];
@@ -1423,6 +1439,11 @@ impl Checker<'_> {
             .with_span(span)
             .with_note(format!("the overloads are {}", list.join(", "))),
         );
+        for d in last {
+            if d.severity == tsl_diagnostics::Severity::Error {
+                self.diags.push(d);
+            }
+        }
         error_expr(span)
     }
 
@@ -1574,7 +1595,50 @@ impl Checker<'_> {
     /// fill (all its properties are fields, and all required fields are
     /// given). `None` when there is no such member, or more than one.
     fn literal_target(&mut self, t: Ty, props: &[(ast::Ident, ast::Expr)]) -> Option<Ty> {
-        let mut found = None;
+        match self.literal_fits(t, props)[..] {
+            [m] => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Of the object types an object literal with the properties `props`
+    /// fits by its property names (see `literal_fits`), the first it can be
+    /// created as without errors (`{ state: "done" }` for `Partial<Search>
+    /// | Partial<Weather>`: either, as in TypeScript).
+    fn first_literal_target(
+        &mut self,
+        ctx: &mut FnCtx,
+        t: Ty,
+        props: &[(ast::Ident, ast::Expr)],
+        span: Span,
+    ) -> Option<Ty> {
+        let fits = self.literal_fits(t, props);
+        if fits.len() < 2 {
+            return None;
+        }
+        for m in fits {
+            let mut ok = false;
+            self.probe(ctx, Some(span), |this, ctx| {
+                let before = this.diags.len();
+                let e = this.object_literal_inner(ctx, props, Some(m), span);
+                ok = e.ty != Ty::Error
+                    && !this
+                        .diags
+                        .iter()
+                        .skip(before)
+                        .any(|d| d.severity == tsl_diagnostics::Severity::Error);
+            });
+            if ok {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    /// The object types of union `t` an object literal with the properties
+    /// `props` fits by its property names and discriminants.
+    fn literal_fits(&mut self, t: Ty, props: &[(ast::Ident, ast::Expr)]) -> Vec<Ty> {
+        let mut found = Vec::new();
         for m in t.members() {
             if !m.is_structural() {
                 continue;
@@ -1622,10 +1686,7 @@ impl Checker<'_> {
                 lit.is_none_or(|c| allowed.contains(&c))
             });
             if fits && disc_ok {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(m);
+                found.push(m);
             }
         }
         found
@@ -1830,7 +1891,9 @@ impl Checker<'_> {
                 return error_expr(span);
             }
             Some(t) if t.is_structural() => Some(t),
-            Some(t) if t.is_union() => self.literal_target(t, props),
+            Some(t) if t.is_union() => self
+                .literal_target(t, props)
+                .or_else(|| self.first_literal_target(ctx, t, props, span)),
             Some(t) if self.class_index(t).is_some() => {
                 self.diags.push(
                     Diagnostic::error(

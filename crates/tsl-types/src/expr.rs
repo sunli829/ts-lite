@@ -1056,6 +1056,13 @@ impl Checker<'_> {
                 let span = e.span;
                 mk(ExprKind::Convert(Box::new(e)), Ty::Bool, span)
             }
+            // A literal type (`true` read from a `Record<string, true>`,
+            // which may be `undefined`): as its base.
+            t if t.repr() != t => {
+                let mut e = e;
+                e.ty = t.repr();
+                self.truthy(e)
+            }
             t => {
                 self.error(
                     codes::TYPE_MISMATCH,
@@ -2148,7 +2155,10 @@ impl Checker<'_> {
             }
             ast::ExprKind::Array(items) => self.array_literal(ctx, items, expected, span),
             ast::ExprKind::Object(props) if props.iter().any(|(k, _)| k.name == "...") => {
-                self.check_object_spread(ctx, props, expected, span)
+                match self.union_spread(ctx, props, expected, span) {
+                    Some(e) => e,
+                    None => self.check_object_spread(ctx, props, expected, span),
+                }
             }
             ast::ExprKind::ObjectComputed(entries) => {
                 self.check_object_computed(ctx, entries, expected, span)
@@ -2881,6 +2891,100 @@ impl Checker<'_> {
     }
 
     /// Checks an object literal with spread entries (`{ ...a, b: 1 }`).
+    /// An object literal spreading a value of a union of object types
+    /// (`{ ...tool, state: "done" }` for `tool: Search | Weather`): as in
+    /// TypeScript, the union of the literal for each of them (`{ ...Search,
+    /// state: "done" } | { ...Weather, state: "done" }`), the one for the
+    /// value's type at run time. (Spreads of paths only: the value is read
+    /// again to test its type.)
+    fn union_spread(
+        &mut self,
+        ctx: &mut FnCtx,
+        props: &[(ast::Ident, ast::Expr)],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Option<hir::Expr> {
+        let (v, key, ty) = props
+            .iter()
+            .filter(|(k, _)| k.name == "...")
+            .find_map(|(_, v)| {
+                let (key, ty) = self.path_of(ctx, v)?;
+                let ms = ty.members();
+                (ms.len() > 1
+                    && ms.iter().all(|&m| {
+                        m.is_structural()
+                            && m.elem().is_none()
+                            && m.dict_value().is_none()
+                            && m.signature().is_none()
+                            && self.fields_of(m).is_some()
+                    }))
+                .then_some((v, key, ty))
+            })?;
+        let mut members: Vec<(Ty, usize)> = ty
+            .members()
+            .into_iter()
+            .map(|m| (m, self.fields_of(m).map_or(0, |f| f.len())))
+            .collect();
+        members.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+        let mark = self.diags.len();
+        let saved = ctx.narrow.get(&key).copied();
+        let n = members.len();
+        let mut branches = Vec::new();
+        for (i, &(m, _)) in members.iter().enumerate() {
+            let test = (i + 1 < n).then(|| {
+                let id = self.iface_id(m);
+                let x = self.check_expr(ctx, v, None);
+                mk(
+                    ExprKind::TypeTest {
+                        expr: Box::new(x),
+                        test: hir::TypeTest::Iface(id),
+                    },
+                    Ty::Bool,
+                    v.span,
+                )
+            });
+            ctx.narrow.insert(key.clone(), m);
+            let obj = ast::Expr {
+                kind: ast::ExprKind::Object(props.to_vec()),
+                span,
+            };
+            let e = self.check_expr(ctx, &obj, expected);
+            match saved {
+                Some(t) => ctx.narrow.insert(key.clone(), t),
+                None => ctx.narrow.remove(&key),
+            };
+            branches.push((test, e));
+        }
+        if self
+            .diags
+            .iter()
+            .skip(mark)
+            .any(|d| d.severity == Severity::Error)
+        {
+            self.diags.truncate(mark);
+            return None;
+        }
+        let u = match expected {
+            Some(t) if branches.iter().all(|(_, e)| e.ty == t) => t,
+            _ => Ty::union(branches.iter().map(|(_, e)| e.ty)),
+        };
+        let (_, last) = branches.pop()?;
+        let mut acc = self.coerce(last, u);
+        while let Some((test, e)) = branches.pop() {
+            let then = self.coerce(e, u);
+            acc = mk(
+                ExprKind::Cond {
+                    cond: Box::new(test.expect("a test for each but the last")),
+                    then: Box::new(then),
+                    else_: Box::new(acc),
+                },
+                u,
+                span,
+            );
+        }
+        Some(acc)
+    }
+
     fn check_object_spread(
         &mut self,
         ctx: &mut FnCtx,
@@ -5116,6 +5220,90 @@ impl Checker<'_> {
     /// (identity, a literal to its base, a class upcast, an object to an
     /// interface, a reference into a union of references). Downcasts are
     /// written as narrowing; conversions as calls (`i32(x)`).
+    /// A function as one returning a narrower type (`item as () => User`
+    /// for `() => Row`, `User` a member of `Row`), with the same parameters
+    /// or subtypes of them with the same representation: a function calling
+    /// it whose result is checked at run time (the narrowing `as` of the
+    /// result, a `TypeError` when it is not of the type).
+    fn fn_downcast(&mut self, x: &hir::Expr, target: Ty, span: Span) -> Option<hir::Expr> {
+        let (hp, hr) = x.ty.signature()?;
+        let (wp, wr) = target.signature()?;
+        if hp.len() != wp.len()
+            || x.ty.has_rest() != target.has_rest()
+            || hr == wr
+            || !wp
+                .iter()
+                .zip(&hp)
+                .all(|(&w, &h)| w == h || self.same_repr_subtype(w, h))
+        {
+            return None;
+        }
+        let mut locals = vec![hir::Local {
+            name: "<closure>".into(),
+            ty: target,
+            boxed: false,
+        }];
+        let mut args = Vec::new();
+        for (i, (&w, &h)) in wp.iter().zip(&hp).enumerate() {
+            locals.push(hir::Local {
+                name: format!("<arg{i}>"),
+                ty: w,
+                boxed: false,
+            });
+            let mut a = mk(
+                ExprKind::Load(Place::Local(hir::LocalId(i as u32 + 1))),
+                w,
+                span,
+            );
+            a.ty = h;
+            args.push(a);
+        }
+        let call = mk(
+            ExprKind::CallClosure {
+                callee: Box::new(mk(ExprKind::Load(Place::Capture(0)), x.ty, span)),
+                args,
+            },
+            hr,
+            span,
+        );
+        let (y, d) = self.speculate(|c| c.narrow_checked(call.clone(), wr));
+        let checked = matches!(y.kind, ExprKind::CheckedCast(_) | ExprKind::NonNull(_))
+            || matches!(&y.kind, ExprKind::UnboxValue(inner) if matches!(inner.kind, ExprKind::NonNull(_)));
+        if d.has_errors() || y.ty != wr || !checked {
+            return None;
+        }
+        let body = crate::return_call(y, wr);
+        let name = "<as>".to_string();
+        let w = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: wp.clone(),
+            ret: Some(wr),
+            hir: Some(hir::Function {
+                name,
+                params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+                ret: wr,
+                locals,
+                body,
+                span,
+                captures: Some(vec![hir::Capture {
+                    ty: x.ty,
+                    boxed: false,
+                }]),
+            }),
+            this_class: None,
+            class_scope: None,
+        });
+        Some(mk(
+            ExprKind::Closure {
+                func: w,
+                captures: vec![x.clone()],
+            },
+            target,
+            span,
+        ))
+    }
+
     fn as_cast(&mut self, x: hir::Expr, target: Ty, span: Span) -> hir::Expr {
         if x.ty == Ty::Error || target == Ty::Error {
             return error_expr(span);
@@ -5205,6 +5393,9 @@ impl Checker<'_> {
             if !d.has_errors() && y.ty == target && checked(&y) {
                 return y;
             }
+        }
+        if let Some(w) = self.fn_downcast(&x, target, span) {
+            return w;
         }
         let mut diag = Diagnostic::error(
             codes::TYPE_MISMATCH,
@@ -8120,13 +8311,33 @@ impl Checker<'_> {
             TyKind::Array(_) | TyKind::MatchArray(_) | TyKind::MatchIndices(_) => {
                 vec![from.elem().expect("array type")]
             }
+            // A union of arrays and tuples stored as arrays (`["a", "b"] |
+            // ["c", "d"]`): as a read-only array of all their elements.
+            _ if from.is_union() => {
+                let mut all = Vec::new();
+                for m in from.members() {
+                    match m.kind() {
+                        TyKind::Array(_) | TyKind::ReadonlyArray(_) => {
+                            all.push(m.elem().expect("array type"))
+                        }
+                        TyKind::Object(_) if m.tuple_array().is_some() => {
+                            all.extend(m.tuple_fields()?)
+                        }
+                        _ => return None,
+                    }
+                }
+                all
+            }
             _ => return None,
         };
+        let union_of_arrays = from.is_union();
         let candidates: Vec<Ty> = target
             .members()
             .into_iter()
             .filter(|&t| {
-                t != from && matches!(t.kind(), TyKind::Array(_) | TyKind::ReadonlyArray(_))
+                t != from
+                    && matches!(t.kind(), TyKind::Array(_) | TyKind::ReadonlyArray(_))
+                    && (!union_of_arrays || t.is_readonly_array())
             })
             .collect();
         'arrays: for arr in candidates {
@@ -8314,6 +8525,13 @@ impl Checker<'_> {
     pub(crate) fn same_repr_subtype(&self, from: Ty, to: Ty) -> bool {
         if from == to || from.lit_within(to) {
             return true;
+        }
+        // References are `unknown` / `any` values as they are (see `coerce`).
+        if matches!(to, Ty::Unknown | Ty::Any) {
+            return from
+                .members()
+                .iter()
+                .all(|m| m.is_reference() || m.is_dynamic());
         }
         let to_members = to.members();
         if !to_members.iter().all(|t| t.is_reference()) {

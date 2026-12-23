@@ -6,6 +6,12 @@ error[TSL2001]: no overload of `send` matches this call
   |
   = note: the overloads are `send(number): number`, `send(string, number): string`
 
+error[TSL2001]: expected `number`, found `boolean`
+ --> iface_overloads.ts:7:11
+  |
+7 |   em.send(true);
+  |           ^^^^
+
 error[TSL2001]: expected `number`, found `string`
  --> iface_overloads.ts:8:21
   |
@@ -19,3 +25,9 @@ error[TSL2001]: no overload of `send` matches this call
   |   ^^^^^^^^^^^^
   |
   = note: the overloads are `send(number): number`, `send(string, number): string`
+
+error[TSL2001]: expected `number`, found `string`
+ --> iface_overloads.ts:9:11
+  |
+9 |   em.send("a");
+  |           ^^^

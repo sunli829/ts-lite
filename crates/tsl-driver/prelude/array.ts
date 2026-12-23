@@ -116,13 +116,13 @@ function __arrayFilter<T, S extends T>(
   this: readonly T[],
   predicate: (value: T, index: number, array: readonly T[]) => value is S,
 ): S[];
-function __arrayFilter<T>(
+function __arrayFilter<T, R>(
   this: readonly T[],
-  predicate: (value: T, index: number, array: readonly T[]) => boolean,
+  predicate: (value: T, index: number, array: readonly T[]) => R,
 ): T[];
-function __arrayFilter<T, S = T>(
+function __arrayFilter<T, S = T, R = boolean>(
   this: readonly T[],
-  predicate: (value: T, index: number, array: readonly T[]) => boolean,
+  predicate: (value: T, index: number, array: readonly T[]) => R,
 ): S[] {
   const out: S[] = [];
   const len = this.length;
@@ -229,9 +229,9 @@ function __arrayReduceRight<T, U = T>(
 Array.prototype.reduceRight = __arrayReduceRight;
 
 /** The first element for which `predicate` is true. */
-Array.prototype.find = function <T>(
+Array.prototype.find = function <T, R>(
   this: readonly T[],
-  predicate: (value: T, index: number, array: readonly T[]) => boolean,
+  predicate: (value: T, index: number, array: readonly T[]) => R,
 ): T | undefined {
   const len = this.length;
   for (let i: i32 = 0; i < len && i < this.length; i++) {
@@ -243,9 +243,9 @@ Array.prototype.find = function <T>(
 };
 
 /** The index of the first element for which `predicate` is true (`-1`: none). */
-Array.prototype.findIndex = function <T>(
+Array.prototype.findIndex = function <T, R>(
   this: readonly T[],
-  predicate: (value: T, index: number, array: readonly T[]) => boolean,
+  predicate: (value: T, index: number, array: readonly T[]) => R,
 ): number {
   const len = this.length;
   for (let i: i32 = 0; i < len && i < this.length; i++) {
@@ -257,9 +257,9 @@ Array.prototype.findIndex = function <T>(
 };
 
 /** The last element for which `predicate` is true. */
-Array.prototype.findLast = function <T>(
+Array.prototype.findLast = function <T, R>(
   this: readonly T[],
-  predicate: (value: T, index: number, array: readonly T[]) => boolean,
+  predicate: (value: T, index: number, array: readonly T[]) => R,
 ): T | undefined {
   for (let i: i32 = this.length - 1; i >= 0; i--) {
     if (i >= this.length) {
@@ -273,9 +273,9 @@ Array.prototype.findLast = function <T>(
 };
 
 /** The index of the last element for which `predicate` is true (`-1`: none). */
-Array.prototype.findLastIndex = function <T>(
+Array.prototype.findLastIndex = function <T, R>(
   this: readonly T[],
-  predicate: (value: T, index: number, array: readonly T[]) => boolean,
+  predicate: (value: T, index: number, array: readonly T[]) => R,
 ): number {
   for (let i: i32 = this.length - 1; i >= 0; i--) {
     if (i >= this.length) {
@@ -289,9 +289,9 @@ Array.prototype.findLastIndex = function <T>(
 };
 
 /** Whether `predicate` is true for some element. */
-Array.prototype.some = function <T>(
+Array.prototype.some = function <T, R>(
   this: readonly T[],
-  predicate: (value: T, index: number, array: readonly T[]) => boolean,
+  predicate: (value: T, index: number, array: readonly T[]) => R,
 ): boolean {
   const len = this.length;
   for (let i: i32 = 0; i < len && i < this.length; i++) {
@@ -303,9 +303,9 @@ Array.prototype.some = function <T>(
 };
 
 /** Whether `predicate` is true for every element. */
-Array.prototype.every = function <T>(
+Array.prototype.every = function <T, R>(
   this: readonly T[],
-  predicate: (value: T, index: number, array: readonly T[]) => boolean,
+  predicate: (value: T, index: number, array: readonly T[]) => R,
 ): boolean {
   const len = this.length;
   for (let i: i32 = 0; i < len && i < this.length; i++) {

@@ -1,0 +1,12 @@
+type Search = { id: string; kind: "search"; query: string; state: "pending" | "done" | "cancelled" };
+type Weather = { id: string; kind: "weather"; city: string; state: "pending" | "done" | "cancelled" };
+type Tool = Search | Weather;
+let tools: Tool[] = [{ id: "a", kind: "search", query: "q", state: "pending" }, { id: "b", kind: "weather", city: "X", state: "done" }];
+const setTool = (id: string, change: Partial<Tool>) => { tools = tools.map((t) => (t.id === id ? ({ ...t, ...change } as Tool) : t)); };
+setTool("a", { state: "done" });
+console.log(JSON.stringify(tools));
+tools = tools.map((t) => (t.state === "done" ? t : ({ ...t, state: "cancelled" } as Tool)));
+console.log(JSON.stringify(tools));
+const step = { tool: { id: "c", kind: "search" as const, query: "z", state: "done" as const } };
+tools = [...tools, { ...step.tool, state: "pending" }];
+console.log(JSON.stringify(tools));

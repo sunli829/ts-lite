@@ -237,26 +237,67 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     if hints.is_empty() || !diags.has_errors() {
         return (program, diags);
     }
-    let (program2, diags2, _) = check_with(module, hosts, hints);
-    // (By code and place: the same problem may read differently, the
-    // members of union types being listed in the order created.)
-    let before: std::collections::HashSet<_> = diags.iter().map(|d| (d.code, d.span)).collect();
-    let added = diags2.iter().any(|d| {
-        d.severity == tsl_diagnostics::Severity::Error && !before.contains(&(d.code, d.span))
-    });
-    if added
-        || diags2
+    let (program2, diags2, _) = check_with(module, hosts, hints.clone());
+    if layouts_help(&diags, &diags2) {
+        return (program2, diags2);
+    }
+    // Then the layouts of the files where they removed errors without
+    // adding any (one constant's layout adding errors does not keep another
+    // file's from removing some).
+    use std::collections::{HashMap as Map, HashSet};
+    let errors = |d: &Diagnostics| {
+        let mut per: Map<tsl_diagnostics::FileId, usize> = Map::new();
+        for x in d
             .iter()
-            .filter(|d| d.severity == tsl_diagnostics::Severity::Error)
-            .count()
-            >= diags
-                .iter()
-                .filter(|d| d.severity == tsl_diagnostics::Severity::Error)
-                .count()
-    {
+            .filter(|x| x.severity == tsl_diagnostics::Severity::Error)
+        {
+            if let Some(s) = x.span {
+                *per.entry(s.file).or_default() += 1;
+            }
+        }
+        per
+    };
+    let before: HashSet<_> = diags.iter().map(|d| (d.code, d.span)).collect();
+    let added: HashSet<_> = diags2
+        .iter()
+        .filter(|d| {
+            d.severity == tsl_diagnostics::Severity::Error && !before.contains(&(d.code, d.span))
+        })
+        .filter_map(|d| d.span.map(|s| s.file))
+        .collect();
+    let (e1, e2) = (errors(&diags), errors(&diags2));
+    let kept: HashMap<Span, String> = hints
+        .iter()
+        .filter(|(s, _)| {
+            !added.contains(&s.file)
+                && e2.get(&s.file).copied().unwrap_or(0) < e1.get(&s.file).copied().unwrap_or(0)
+        })
+        .map(|(s, n)| (*s, n.clone()))
+        .collect();
+    if kept.is_empty() || kept.len() == hints.len() {
         return (program, diags);
     }
-    (program2, diags2)
+    let (program3, diags3, _) = check_with(module, hosts, kept);
+    if layouts_help(&diags, &diags3) {
+        return (program3, diags3);
+    }
+    (program, diags)
+}
+
+/// Whether the diagnostics of a check with literal layouts (`after`) have
+/// fewer errors than those without (`before`) and none at a new place.
+fn layouts_help(before: &Diagnostics, after: &Diagnostics) -> bool {
+    // (By code and place: the same problem may read differently, the
+    // members of union types being listed in the order created.)
+    let places: std::collections::HashSet<_> = before.iter().map(|d| (d.code, d.span)).collect();
+    let errors = |d: &Diagnostics| {
+        d.iter()
+            .filter(|d| d.severity == tsl_diagnostics::Severity::Error)
+            .count()
+    };
+    !after.iter().any(|d| {
+        d.severity == tsl_diagnostics::Severity::Error && !places.contains(&(d.code, d.span))
+    }) && errors(after) < errors(before)
 }
 
 /// The layout of each object literal constant from what it was used as:

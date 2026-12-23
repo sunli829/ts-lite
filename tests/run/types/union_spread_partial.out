@@ -1,0 +1,3 @@
+console.log: [{"id":"a","kind":"search","query":"q","state":"done"},{"id":"b","kind":"weather","city":"X","state":"done"}]
+console.log: [{"id":"a","kind":"search","query":"q","state":"done"},{"id":"b","kind":"weather","city":"X","state":"done"}]
+console.log: [{"id":"a","kind":"search","query":"q","state":"done"},{"id":"b","kind":"weather","city":"X","state":"done"},{"id":"c","kind":"search","query":"z","state":"pending"}]

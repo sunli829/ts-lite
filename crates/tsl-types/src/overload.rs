@@ -222,7 +222,8 @@ impl Checker<'_> {
             .skip(mark)
             .any(|d| d.severity == Severity::Error)
         {
-            self.diags.truncate(mark);
+            // (The errors are left for the caller: it reports the last
+            // overload's with the mismatch.)
             return None;
         }
         Some(checked)
@@ -259,7 +260,9 @@ impl Checker<'_> {
     /// `EncodingOptions`) are checked again from the source against the
     /// implementation's parameter (as in TypeScript, the implementation only
     /// has to be compatible with its overloads). Lambdas keep the signature's
-    /// contextual types.
+    /// contextual types unless they do not convert (a lambda returning
+    /// `boolean` for a signature's `=> boolean` and an implementation's
+    /// `=> unknown`: checked again with the implementation's).
     fn recheck_for_impl(
         &mut self,
         id: FuncId,
@@ -274,7 +277,7 @@ impl Checker<'_> {
             return checked;
         }
         for (i, a) in args.iter().enumerate() {
-            if matches!(a.kind, ast::ExprKind::Lambda(_) | ast::ExprKind::Spread(_)) {
+            if matches!(a.kind, ast::ExprKind::Spread(_)) {
                 continue;
             }
             let Some(e) = &checked[i] else {
@@ -396,6 +399,7 @@ impl Checker<'_> {
         span: Span,
     ) -> hir::Expr {
         let sigs = self.overloads[&id].clone();
+        let mut last: Vec<Diagnostic> = Vec::new();
         for sig in &sigs {
             let literal_mismatch = args.iter().zip(&sig.literals).any(|(a, lits)| {
                 lits.as_ref()
@@ -408,7 +412,7 @@ impl Checker<'_> {
             let Some(checked) =
                 self.check_overload_args(ctx, &sig.params, sig.has_rest, args, Vec::new())
             else {
-                self.diags.truncate(mark);
+                keep_errors(&mut last, self.diags.split_off(mark));
                 continue;
             };
             return self
@@ -434,6 +438,11 @@ impl Checker<'_> {
             .with_span(span)
             .with_note(format!("the overloads are {}", list.join(", "))),
         );
+        for d in last {
+            if d.severity == Severity::Error {
+                self.diags.push(d);
+            }
+        }
         error_expr(span)
     }
 
@@ -449,6 +458,7 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> hir::Expr {
+        let mut last: Vec<Diagnostic> = Vec::new();
         for sig in &sigs {
             let literal_mismatch = args.iter().zip(&sig.literals).any(|(a, lits)| {
                 lits.as_ref()
@@ -462,7 +472,7 @@ impl Checker<'_> {
                 .check_overload_args(ctx, &sig.params, sig.has_rest, args, Vec::new())
                 .is_none()
             {
-                self.diags.truncate(mark);
+                keep_errors(&mut last, self.diags.split_off(mark));
                 continue;
             }
             let call = self.call_value(ctx, callee, args, span);
@@ -489,6 +499,11 @@ impl Checker<'_> {
             .with_span(span)
             .with_note(format!("the overloads are {}", list.join(", "))),
         );
+        for d in last {
+            if d.severity == Severity::Error {
+                self.diags.push(d);
+            }
+        }
         error_expr(span)
     }
 
@@ -879,7 +894,7 @@ impl Checker<'_> {
 }
 
 /// Keeps `found` as the errors of the last overload tried that had any.
-fn keep_errors(last: &mut Vec<Diagnostic>, found: Vec<Diagnostic>) {
+pub(crate) fn keep_errors(last: &mut Vec<Diagnostic>, found: Vec<Diagnostic>) {
     if found.iter().any(|d| d.severity == Severity::Error) {
         *last = found;
     }

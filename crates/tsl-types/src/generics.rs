@@ -1286,10 +1286,21 @@ impl Checker<'_> {
                 // (A tuple for an array: the union of its elements, as in
                 // TypeScript: `each(["a", "b"] as const)` for `readonly
                 // T[]` has `T` = `"a" | "b"`.)
-                let el = ty.elem().or_else(|| {
-                    crate::typeops::tuple_elems(ty)
-                        .filter(|es| !es.is_empty())
-                        .map(Ty::union)
+                // (A union of arrays and tuples: the union of all their
+                // elements, `["a", "b"] | ["c", "d"]`.)
+                let one = |t: Ty| {
+                    t.elem().or_else(|| {
+                        crate::typeops::tuple_elems(t)
+                            .filter(|es| !es.is_empty())
+                            .map(Ty::union)
+                    })
+                };
+                let el = one(ty).or_else(|| {
+                    let ms = ty.members();
+                    let els: Option<Vec<Ty>> = (ty.is_union() && ms.len() > 1)
+                        .then(|| ms.iter().map(|&m| one(m)).collect())
+                        .flatten();
+                    els.map(Ty::union)
                 });
                 if let Some(el) = el {
                     self.unify_te(e, el, vars, bindings);
@@ -1388,10 +1399,21 @@ impl Checker<'_> {
             ast::TypeExpr::Generic { name, args, .. }
                 if self.is_builtin_type(name, "Array") && args.len() == 1 =>
             {
-                let el = ty.elem().or_else(|| {
-                    crate::typeops::tuple_elems(ty)
-                        .filter(|es| !es.is_empty())
-                        .map(Ty::union)
+                // (A union of arrays and tuples: the union of all their
+                // elements, `["a", "b"] | ["c", "d"]`.)
+                let one = |t: Ty| {
+                    t.elem().or_else(|| {
+                        crate::typeops::tuple_elems(t)
+                            .filter(|es| !es.is_empty())
+                            .map(Ty::union)
+                    })
+                };
+                let el = one(ty).or_else(|| {
+                    let ms = ty.members();
+                    let els: Option<Vec<Ty>> = (ty.is_union() && ms.len() > 1)
+                        .then(|| ms.iter().map(|&m| one(m)).collect())
+                        .flatten();
+                    els.map(Ty::union)
                 });
                 if let Some(el) = el {
                     self.unify_te(&args[0], el, vars, bindings);
