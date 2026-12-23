@@ -629,6 +629,10 @@ struct Checker<'a> {
     /// Interface types an `as` gave to objects without all of their
     /// members (design doc 11.17; see `hir::Iface::open`).
     opened_ifaces: Vec<Ty>,
+    /// Interfaces opened by synthesized functions that are cached
+    /// (`any_to_callable`): a speculation's undo of `opened_ifaces` keeps
+    /// them, as the cached function stays.
+    sticky_opened: HashSet<Ty>,
     /// Anonymous classes of object literal shapes.
     shape_classes: HashMap<Ty, usize>,
     /// Static types described for the runtime library
@@ -1059,6 +1063,7 @@ impl<'a> Checker<'a> {
             recursive_generic_unions: HashMap::new(),
             used_ifaces: Vec::new(),
             opened_ifaces: Vec::new(),
+            sticky_opened: HashSet::new(),
             shape_classes: HashMap::new(),
             types: Vec::new(),
             type_descs: HashMap::new(),
@@ -5920,8 +5925,11 @@ impl<'a> Checker<'a> {
             (RetMode::Known(Ty::Void), Some(v)) => {
                 let e = self.check_expr(ctx, v, None);
                 // (`undefined` too, as TypeScript allows: `return void f()`.)
-                if !matches!(e.ty, Ty::Void | Ty::Undefined | Ty::Error | Ty::Never)
-                    && !ctx.void_from_context
+                // (`any` too: it is assignable to everything.)
+                if !matches!(
+                    e.ty,
+                    Ty::Void | Ty::Undefined | Ty::Error | Ty::Never | Ty::Any
+                ) && !ctx.void_from_context
                 {
                     self.error(
                         codes::TYPE_MISMATCH,

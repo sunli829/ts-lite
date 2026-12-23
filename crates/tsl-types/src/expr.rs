@@ -118,7 +118,12 @@ impl Checker<'_> {
                 c.no_implicit_open = false;
                 r
             });
-            self.opened_ifaces.truncate(opened);
+            let kept: Vec<Ty> = self
+                .opened_ifaces
+                .drain(opened..)
+                .filter(|t| self.sticky_opened.contains(t))
+                .collect();
+            self.opened_ifaces.extend(kept);
             if diags
                 .iter()
                 .any(|d| d.severity == tsl_diagnostics::Severity::Error)
@@ -5788,6 +5793,7 @@ impl Checker<'_> {
             class_scope: None,
         });
         self.any_casts.insert(target, id);
+        let opened_before = self.opened_ifaces.len();
         let value = || mk(ExprKind::Load(Place::Local(hir::LocalId(0))), Ty::Any, span);
         let adapter = self.any_fn_adapter(value(), fty);
         let result = if rest == Ty::Never {
@@ -5837,6 +5843,9 @@ impl Checker<'_> {
             span,
             captures: None,
         });
+        let opened: Vec<Ty> =
+            self.opened_ifaces[opened_before.min(self.opened_ifaces.len())..].to_vec();
+        self.sticky_opened.extend(opened);
         Some(id)
     }
 
@@ -5853,7 +5862,7 @@ impl Checker<'_> {
             || x.ty.has_rest()
             || !rest_ty.elem().is_some_and(|e| e.is_dynamic())
             || hp.len() < fixed
-            || !(hr == wr || wr == Ty::Void || self.same_repr_subtype(hr, wr))
+            || !(hr == wr || wr == Ty::Void || wr.is_dynamic() || self.same_repr_subtype(hr, wr))
             || !wp[..fixed]
                 .iter()
                 .zip(&hp)
@@ -5918,11 +5927,20 @@ impl Checker<'_> {
             hr,
             span,
         );
+        // (A result as `unknown` / `any`: converted; `void` as `undefined`.)
         let body = if wr == Ty::Void {
             vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
-        } else {
+        } else if hr == wr || self.same_repr_subtype(hr, wr) {
             call.ty = wr;
             vec![hir::Stmt::Return(Some(call))]
+        } else if hr == Ty::Void {
+            let u = mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span);
+            vec![
+                hir::Stmt::Expr(call),
+                hir::Stmt::Return(Some(self.coerce(u, wr))),
+            ]
+        } else {
+            vec![hir::Stmt::Return(Some(self.coerce(call, wr)))]
         };
         let name = "<rest any parameters>".to_string();
         let w = hir::FuncId(self.funcs.len() as u32);
