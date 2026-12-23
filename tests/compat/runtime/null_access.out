@@ -1,0 +1,33 @@
+field read true Cannot read properties of undefined (reading 'x')
+field write true Cannot set properties of undefined (setting 'y')
+method call true Cannot read properties of undefined (reading 'sum')
+string length true Cannot read properties of undefined (reading 'length')
+string method true Cannot read properties of undefined (reading 'toUpperCase')
+string index true Cannot read properties of undefined (reading '0')
+array length true Cannot read properties of undefined (reading 'length')
+array element true Cannot read properties of undefined (reading '1')
+array element write true Cannot set properties of undefined (setting '0')
+array push true Cannot read properties of undefined (reading 'push')
+array method true Cannot read properties of undefined (reading 'indexOf')
+interface field true Cannot read properties of undefined (reading 'name')
+non-null assertion true Cannot read properties of null (reading 'x')
+compound true Cannot read properties of undefined (reading 'x')
+index key true Cannot set properties of undefined (setting '1')
+fractional key true Cannot read properties of undefined (reading '1.5')
+boolean field true Cannot read properties of undefined (reading 'on')
+number field true Cannot read properties of undefined (reading 'count')
+boolean field write true Cannot set properties of undefined (setting 'on')
+0
+loop, no iterations ok
+loop, iterations true Cannot read properties of undefined (reading 'count')
+3
+loop, present ok
+step 0 1
+step 1 2
+loop element true Cannot read properties of undefined (reading 'count')
+first of two true Cannot read properties of undefined (reading 'count')
+second of two true Cannot read properties of null (reading 'count')
+method receiver true Cannot read properties of undefined (reading 'sum')
+3 5 2 n
+present ok
+uncaught TypeError: Cannot read properties of null (reading 'length')

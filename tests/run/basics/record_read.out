@@ -7,7 +7,7 @@ console.log: missing: true
 console.log: undefined
 console.log: Mira
 console.log: 7 2 11 ab
-console.log: missing: true
+console.log: NaN
 console.log: 2
 console.log: 1
 console.log: model 5

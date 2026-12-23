@@ -365,8 +365,8 @@ impl Checker<'_> {
         id
     }
 
-    /// `new Array<T>(...)`: with one numeric argument, `n` elements (zero,
-    /// `false`, or `undefined` for `any`; ts-lite has no holes); otherwise
+    /// `new Array<T>(...)`: with one numeric argument, `n` elements, all
+    /// `undefined` (ts-lite has no holes); otherwise
     /// an array of the arguments. `new Array(n).fill(v)` is rewritten
     /// before (see `array_fill`).
     pub(crate) fn new_array(
@@ -403,8 +403,12 @@ impl Checker<'_> {
             let x = self.check_expr(ctx, n, None);
             if x.ty.is_numeric() {
                 let zero = match elem {
+                    // (Slots not assigned yet are `undefined`, in the
+                    // element's representation.)
+                    t if t.repr() == Ty::F64 || t.repr() == Ty::Bool => {
+                        mk(ExprKind::Const(Const::Undefined), t, span)
+                    }
                     t if t.is_numeric() => self.literal(0.0, true, Some(t), span),
-                    Ty::Bool => mk(ExprKind::Const(Const::Bool(false)), Ty::Bool, span),
                     Ty::Unknown => mk(ExprKind::Const(Const::Undefined), Ty::Unknown, span),
                     // Elements that may be `undefined` (or `null`): that value.
                     t if t.members().contains(&Ty::Undefined) => {

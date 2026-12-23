@@ -195,6 +195,24 @@ pub(crate) unsafe fn checked_cast(
             ),
         )
     };
+    if tsl_runtime::is_nullish(v) {
+        // Every slot but an integer one holds `undefined` and `null` (as
+        // in JavaScript, where the conversion does nothing).
+        match target {
+            CastTarget::Prim(p) => {
+                if let Some(m) = tsl_runtime::missing_value(p.tag(), v == NULL) {
+                    return Ok(m);
+                }
+            }
+            CastTarget::Str
+            | CastTarget::Class(_)
+            | CastTarget::Array(_)
+            | CastTarget::Iface(..) => {
+                return Ok(v);
+            }
+            _ => {}
+        }
+    }
     match target {
         CastTarget::Null if v == NULL => Ok(v),
         CastTarget::Undefined if v == UNDEFINED => Ok(v),

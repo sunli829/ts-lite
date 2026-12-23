@@ -12,5 +12,4 @@ v 11
 [a][é][世][!]
 counts 0,6 calls=2
 identity true false flags true false
-uncaught RangeError: index 8 is out of range for an array of length 8
-    at <module> (arrays.ts:112)
+index undefined

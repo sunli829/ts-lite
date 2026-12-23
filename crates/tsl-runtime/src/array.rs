@@ -46,7 +46,7 @@ pub const PRIM_REF: u8 = 0xff;
 /// # Safety
 ///
 /// `arr` must be a live array of a [`Heap`].
-pub(crate) unsafe fn layout_of(arr: Raw) -> ElemLayout {
+pub unsafe fn layout_of(arr: Raw) -> ElemLayout {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let a = &*obj(arr);
@@ -90,12 +90,16 @@ fn obj(arr: Raw) -> *mut ArrayObj {
 pub const ARRAY_TY: u32 = 1;
 
 /// Gives array `arr` type id `tid` (one of
-/// [`crate::Heap::register_array_types`]) unless it has one.
+/// [`crate::Heap::register_array_types`]) unless it has one. Nothing for
+/// `undefined` / `null` (a missing array, e.g. a dictionary entry).
 ///
 /// # Safety
 ///
-/// `arr` must be a live array.
+/// `arr` must be a live array, `undefined` or `null`.
 pub unsafe fn set_array_type(arr: Raw, tid: u32) {
+    if crate::is_nullish(arr) {
+        return;
+    }
     // SAFETY: guaranteed by the caller; all array type ids are traced
     // alike.
     unsafe {
@@ -110,6 +114,10 @@ pub unsafe fn set_array_type(arr: Raw, tid: u32) {
 /// it, the sum of two lengths or indices is an `i32` (bounds-check
 /// elimination relies on this).
 pub const MAX_ARRAY_LENGTH: u32 = 1 << 30;
+
+/// Writes past the end of an array fill the gap with `undefined` up to
+/// this index (16M elements); further is a `RangeError`.
+pub const MAX_SPARSE_INDEX: u32 = 1 << 24;
 
 /// The error for a length beyond [`MAX_ARRAY_LENGTH`].
 fn invalid_length() -> RuntimeError {
@@ -486,10 +494,10 @@ impl Heap {
     }
 
     /// Assigns `len` to the `length` of `target` (an interface value: an
-    /// array or a string). An array is shortened; it has no holes, so a
-    /// greater length is a `RangeError`, as is one that is not a valid
-    /// array length. A string's length is read-only (`TypeError`, as in
-    /// strict mode).
+    /// array or a string). An array is shortened, or grown with `undefined`
+    /// (up to [`MAX_SPARSE_INDEX`]); a length that is not a valid array
+    /// length is a `RangeError`. A string's length is read-only (`TypeError`,
+    /// as in strict mode).
     ///
     /// # Safety
     ///
@@ -510,14 +518,21 @@ impl Heap {
                 return Err(invalid_length());
             }
             let len = len as u32;
-            if len > array_len(target) {
-                return Err(RuntimeError::new(
-                    ErrorKind::RangeError,
-                    format!(
-                        "Cannot grow an array of length {} to {len} (arrays have no holes)",
-                        array_len(target)
-                    ),
-                ));
+            let old = array_len(target);
+            if len > old {
+                // (Grown: `undefined` in the new slots; see `array_set_grow`.)
+                if len > MAX_SPARSE_INDEX {
+                    return Err(RuntimeError::new(
+                        ErrorKind::RangeError,
+                        format!("Cannot grow an array of length {old} to {len}"),
+                    ));
+                }
+                let hole = crate::missing_elem(layout_of(target).prim).unwrap_or(0);
+                self.array_reserve(target, len);
+                for _ in old..len {
+                    self.array_push(target, hole)?;
+                }
+                return Ok(());
             }
             array_truncate(target, len);
             Ok(())
@@ -623,6 +638,37 @@ impl Heap {
                 self.gc.write_barrier(buf, v);
             }
             array_set(arr, i, v)
+        }
+    }
+
+    /// `arr[i] = v` at or past the end (`i >= length`): appends, first
+    /// filling the slots between with `undefined` (in the element's
+    /// representation, 0 for the integer types), as holes read in
+    /// JavaScript. `false` for a negative index or one at or above
+    /// [`MAX_SPARSE_INDEX`] (an engine would switch to a dictionary there).
+    ///
+    /// # Safety
+    ///
+    /// `arr` must be a live array of this heap and `v` a value of its
+    /// element type.
+    pub unsafe fn array_set_grow(
+        &mut self,
+        arr: Raw,
+        i: i64,
+        v: Raw,
+    ) -> Result<bool, RuntimeError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe {
+            let len = array_len(arr) as i64;
+            if i < len || i >= MAX_SPARSE_INDEX as i64 {
+                return Ok(false);
+            }
+            let hole = crate::missing_elem(layout_of(arr).prim).unwrap_or(0);
+            for _ in len..i {
+                self.array_push(arr, hole)?;
+            }
+            self.array_push(arr, v)?;
+            Ok(true)
         }
     }
 

@@ -803,8 +803,6 @@ struct FnCtx {
     /// `const` locals initialized with an object literal: their statements'
     /// spans (see `literal_layouts`).
     literal_locals: HashMap<LocalId, Span>,
-    /// `let x!: T;` locals (holding `T | undefined`): their `T`.
-    definite: HashMap<LocalId, Ty>,
     /// In a version of a function for a number of rest arguments: the rest
     /// parameter's name and that number (see `restspec`).
     rest_spec: Option<(String, usize)>,
@@ -849,7 +847,6 @@ impl FnCtx {
             local_overloads: HashMap::new(),
             const_locals: HashMap::new(),
             literal_locals: HashMap::new(),
-            definite: HashMap::new(),
             rest_spec: None,
         }
     }
@@ -2677,27 +2674,6 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The value type `T` of a dictionary entry read `d.k` / `d[k]` (`d` a
-    /// path), when `T` does not include `undefined`.
-    fn dict_entry_value(&mut self, ctx: &mut FnCtx, e: &ast::Expr) -> Option<Ty> {
-        let object = match &e.kind {
-            ast::ExprKind::Member {
-                object,
-                optional: false,
-                ..
-            }
-            | ast::ExprKind::Index {
-                object,
-                optional: false,
-                ..
-            } => object,
-            _ => return None,
-        };
-        let (_, t) = self.path_of(ctx, object)?;
-        t.dict_value()
-            .filter(|v| !v.members().contains(&Ty::Undefined))
-    }
-
     /// The type of `init` (whose closures refer to the variable it
     /// initializes) from a first pass, or `None` if it has errors.
     fn self_referring_type(
@@ -2986,7 +2962,7 @@ impl<'a> Checker<'a> {
                 }
             }
             let Some(init) = init else {
-                // `let x: T;`: a zero value until assigned.
+                // `let x: T;`: `undefined` until assigned.
                 match declared {
                     Some(t) => {
                         if t.is_reference() && !t.is_nullable() {
@@ -2995,7 +2971,7 @@ impl<'a> Checker<'a> {
                         ctx.declared_globals[id.0 as usize] = true;
                         body.push(hir::Stmt::InitGlobal {
                             global: id,
-                            init: zero_value(t, name.span),
+                            init: self.missing_value(t, name.span),
                         });
                     }
                     None => self.needs_type_or_value(name),
@@ -3383,49 +3359,30 @@ impl<'a> Checker<'a> {
         }
         // Cases for every member of a discriminated union, without a
         // `default`: as in TypeScript, the end of the switch is not reached
-        // unless a clause leaves it (it throws, for a value that does not
-        // have its declared type).
+        // unless a clause leaves it (for the types; a value outside its type
+        // continues after the switch, as in JavaScript).
         if entry == n {
             let tests: Vec<Option<hir::Const>> = cases
                 .iter()
                 .map(|c| c.test.as_ref().and_then(|t| self.const_of(ctx, t)))
                 .collect();
-            let exhaustive_on = match (&disc_path, &lit_path) {
-                (Some((_, ty, prop)), _) => {
-                    let exhaustive = ty.members().iter().all(|m| {
-                        self.discriminants
-                            .get(&(*m, prop.clone()))
-                            .is_some_and(|vs| vs.iter().all(|v| tests.contains(&Some(v.clone()))))
-                    });
-                    exhaustive.then(|| {
-                        format!(
-                            "no case of the switch matches `{prop}` (the value does not have its                              declared type)"
-                        )
-                    })
-                }
+            let exhaustive = match (&disc_path, &lit_path) {
+                (Some((_, ty, prop)), _) => ty.members().iter().all(|m| {
+                    self.discriminants
+                        .get(&(*m, prop.clone()))
+                        .is_some_and(|vs| vs.iter().all(|v| tests.contains(&Some(v.clone()))))
+                }),
                 (None, Some((_, ty))) => {
                     let lits: Vec<hir::Lit> = tests.iter().flatten().filter_map(lit_of).collect();
-                    let exhaustive = ty.members().iter().all(|m| {
+                    ty.members().iter().all(|m| {
                         m.literals()
                             .is_some_and(|(_, vs)| vs.iter().all(|v| lits.contains(v)))
-                    });
-                    exhaustive.then(|| {
-                        "no case of the switch matches the value (it does not have its declared                          type)"
-                            .to_string()
                     })
                 }
-                _ => None,
+                _ => false,
             };
-            if let Some(message) = exhaustive_on {
-                let fail = ast::Stmt {
-                    kind: ast::StmtKind::Throw(e(ast::ExprKind::New {
-                        class: crate::namespace::prelude_ident("TypeError", span),
-                        type_args: Vec::new(),
-                        args: vec![e(ast::ExprKind::Str(message))],
-                    })),
-                    span,
-                };
-                self.check_stmt(ctx, &fail, &mut body);
+            if exhaustive {
+                body.push(hir::Stmt::Exhausted);
             }
         }
         ctx.scopes.pop();
@@ -3801,7 +3758,7 @@ impl<'a> Checker<'a> {
                     match b {
                         Binding::Local { id, .. } => {
                             let ty = c.locals[id.0 as usize].ty;
-                            locals.insert(name.clone(), c.definite.get(id).copied().unwrap_or(ty));
+                            locals.insert(name.clone(), ty);
                         }
                         _ => {
                             locals.remove(name);
@@ -4157,35 +4114,24 @@ impl<'a> Checker<'a> {
                 self.needs_type_or_value(name);
                 return;
             };
-            if let Some(ast::TypeExpr::Generic { name: d, .. }) = ty {
-                if d.name == ast::DEFINITE_TYPE && !t.members().contains(&Ty::Undefined) {
-                    // `let x!: T;`: `undefined` until assigned, read as `T`
-                    // (checked when not known to be assigned).
-                    let held = Ty::union([t, Ty::Undefined]);
-                    let local = ctx.add_local(&name.name, held);
-                    ctx.definite.insert(local, t);
-                    self.declare_let(ctx, *kind, name, local);
-                    out.push(hir::Stmt::Let {
-                        local,
-                        init: zero_value(held, name.span),
-                    });
-                    return;
-                }
-            }
+            // (`let x!: T;`: `undefined` until assigned, read as `T`, as in
+            // TypeScript.)
+            let definite = matches!(ty, Some(ast::TypeExpr::Generic { name: d, .. })
+                if d.name == ast::DEFINITE_TYPE);
             let local = ctx.add_local(&name.name, t);
             if let (Some(at), true) = (evolving, ctx.probing) {
                 ctx.evolving.push((evolve::Slot::Local(local), at));
             }
             // (A type with `undefined` starts as `undefined`, as in
             // TypeScript: `let x: string | undefined; x ?? d`.)
-            if !t.members().contains(&Ty::Undefined) {
+            if !t.members().contains(&Ty::Undefined) && !definite {
                 ctx.narrow
                     .insert(narrow::NKey::Unassigned(local), Ty::Never);
             }
             self.declare_let(ctx, *kind, name, local);
             out.push(hir::Stmt::Let {
                 local,
-                init: zero_value(t, name.span),
+                init: self.missing_value(t, name.span),
             });
             return;
         };
@@ -4198,7 +4144,7 @@ impl<'a> Checker<'a> {
                 self.declare_let(ctx, *kind, name, local);
                 out.push(hir::Stmt::Let {
                     local,
-                    init: zero_value(t, name.span),
+                    init: self.missing_value(t, name.span),
                 });
                 let value = self.check_expr_coerce(ctx, init, t);
                 out.push(hir::Stmt::Expr(hir::Expr {
@@ -4209,26 +4155,6 @@ impl<'a> Checker<'a> {
                     ty: t,
                     span: stmt.span,
                 }));
-                return;
-            }
-        }
-        // A variable initialized with a dictionary entry (`const e = d[k];
-        // if (e === undefined) ...`): holds `T | undefined` and is read as
-        // a `T` (checked) unless narrowed or where `undefined` is expected,
-        // as a `let x!: T` is.
-        if declared.is_none() && evolving.is_none() && *kind != ast::LetKind::Var {
-            if let Some(v) = self.dict_entry_value(ctx, init) {
-                let value = self.check_maybe_missing(ctx, init, None);
-                if value.ty.members().contains(&Ty::Undefined) && value.ty != Ty::Error {
-                    let local = ctx.add_local(&name.name, value.ty);
-                    ctx.definite.insert(local, v);
-                    self.declare_let(ctx, *kind, name, local);
-                    out.push(hir::Stmt::Let { local, init: value });
-                    return;
-                }
-                let local = ctx.add_local(&name.name, value.ty);
-                self.declare_let(ctx, *kind, name, local);
-                out.push(hir::Stmt::Let { local, init: value });
                 return;
             }
         }
@@ -5750,7 +5676,7 @@ fn stmt_terminates(s: &hir::Stmt) -> bool {
             infinite && !breaks_to(body, *label)
         }
         hir::Stmt::Expr(e) => e.ty == Ty::Never,
-        hir::Stmt::Throw(_) => true,
+        hir::Stmt::Throw(_) | hir::Stmt::Exhausted => true,
         hir::Stmt::Try {
             body,
             catch,

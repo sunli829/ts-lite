@@ -47,7 +47,11 @@ fn prim(k: u8, raw: Raw, out: &mut String) {
         2 => number(raw as u32 as i32 as f64, out),
         3 => number(raw as i64 as f64, out),
         4 => number((raw as u8) as f64, out),
-        _ => out.push_str(if raw & 1 != 0 { "true" } else { "false" }),
+        _ => out.push_str(match raw as u8 {
+            0 => "false",
+            1 => "true",
+            _ => "null",
+        }),
     }
 }
 
@@ -893,6 +897,8 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     .p
                     .heap
                     .alloc_object(tsl_runtime::GcTypeId(self.first_class + class), meta.size);
+                // SAFETY: a new object of the class.
+                unsafe { crate::init_fields(obj, &meta.init) };
                 // Bit `f` of `seen` (or `seen_more[f]` past 64 properties):
                 // property `f` was present.
                 let mut seen = 0u64;

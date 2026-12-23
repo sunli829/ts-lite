@@ -46,8 +46,4 @@ for (const k of Object.keys(big)) {
   sum += big[k] ?? 0;
 }
 print("" + Object.keys(big).length + " " + sum + " " + big.k999 + " " + (big.k0 ?? "undefined"));
-try {
-  print("" + big.k0);
-} catch (e) {
-  print("missing: " + (e instanceof TypeError));
-}
+print("" + big.k0);

@@ -25,7 +25,7 @@ use tsl_mir::{
     UnOp,
 };
 use tsl_runtime::{
-    native::{ctx_offset, fail, pending, type_test as tt, Helper},
+    native::{ctx_offset, pending, type_test as tt, Helper},
     string, NULL, UNDEFINED,
 };
 
@@ -115,9 +115,61 @@ struct Ctx<'a, 'b> {
     /// Loop-invariant array buffer pointers hoisted into preheader variables:
     /// `(block_index, array_var) -> Cranelift Variable holding `arr.buffer``.
     hoisted_buf: HashMap<(usize, mir::Var), Variable>,
+    /// The `boolean` variables that are always 0 or 1 ([`mir::plain_bools`]).
+    plain: Vec<bool>,
 }
 
 impl Ctx<'_, '_> {
+    /// The truth of boolean `v`: its low bit (`undefined` / `null` in a
+    /// boolean slot are 2 / 4), or the value itself when it is 0 or 1.
+    fn truth(&mut self, v: mir::Var) -> Value {
+        let x = self.get(v);
+        if self.plain[v.0 as usize] {
+            x
+        } else {
+            self.b.ins().band_imm_u(x, 1)
+        }
+    }
+
+    /// `a === b` on `number`s: `undefined` equals `undefined` and `null`
+    /// equals `null` (unordered operands, the uncommon case, are compared
+    /// by their bits).
+    fn f64_equal(&mut self, a: Value, b: Value) -> Value {
+        let eq = self.b.ins().fcmp(FloatCC::Equal, a, b);
+        let uno = self.b.ins().fcmp(FloatCC::Unordered, a, b);
+        let slow = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I8);
+        self.b
+            .ins()
+            .brif(uno, slow, NO_ARGS, join, &[BlockArg::Value(eq)]);
+        self.b.set_cold_block(slow);
+        self.b.switch_to_block(slow);
+        let x = self.b.ins().bitcast(types::I64, MemFlagsData::new(), a);
+        let y = self.b.ins().bitcast(types::I64, MemFlagsData::new(), b);
+        let same = self.b.ins().icmp(IntCC::Equal, x, y);
+        let off = self
+            .b
+            .ins()
+            .iadd_imm_s(x, -(tsl_runtime::UNDEFINED_F64 as i64));
+        let missing = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, off, 2);
+        let r = self.b.ins().band(same, missing);
+        self.b.ins().jump(join, &[BlockArg::Value(r)]);
+        self.b.switch_to_block(join);
+        self.b.block_params(join)[0]
+    }
+
+    /// Whether raw primitive `raw` of kind `k` is `undefined` and whether
+    /// it is `null` in the primitive's representation (`None` for the
+    /// integer kinds, which cannot be).
+    fn prim_missing(&mut self, k: PrimKind, raw: Value) -> Option<(Value, Value)> {
+        let u = tsl_runtime::missing_value(k.tag(), false)?;
+        let n = tsl_runtime::missing_value(k.tag(), true)?;
+        let is_u = self.b.ins().icmp_imm_s(IntCC::Equal, raw, u as i64);
+        let is_n = self.b.ins().icmp_imm_s(IntCC::Equal, raw, n as i64);
+        Some((is_u, is_n))
+    }
+
     fn ty(&self, v: mir::Var) -> MTy {
         self.f.vars[v.0 as usize]
     }
@@ -341,16 +393,24 @@ impl Ctx<'_, '_> {
             .load(types::I32, mem(), ctx, ctx_offset::FIRST_CLASS);
         let tid = self.b.ins().iadd_imm_s(first, class as i64);
         let tid = self.b.ins().uextend(types::I64, tid);
-        // Header: type id, then `aux` = 0; then zeroed fields (skipping words
-        // immediately overwritten by constructor field stores).
+        // Header: type id, then `aux` = 0; then the fields' initial values
+        // (skipping words immediately overwritten by constructor field
+        // stores).
         self.b.ins().store(mem(), tid, next, 0);
         let mut zero = None;
         for (k, at) in (8..size.div_ceil(8) * 8).step_by(8).enumerate() {
             if k < 32 && (skip_zero & (1u32 << k)) != 0 {
                 continue;
             }
-            let z = *zero.get_or_insert_with(|| self.b.ins().iconst(types::I64, 0));
-            self.b.ins().store(mem(), z, next, at as i32);
+            let init = self.h.class_init[class as usize]
+                .iter()
+                .find(|(o, _)| *o == at)
+                .map(|&(_, w)| w);
+            let v = match init {
+                Some(w) => self.b.ins().iconst(types::I64, w as i64),
+                None => *zero.get_or_insert_with(|| self.b.ins().iconst(types::I64, 0)),
+            };
+            self.b.ins().store(mem(), v, next, at as i32);
         }
         self.b.ins().jump(join, &[BlockArg::Value(next)]);
 
@@ -823,6 +883,14 @@ impl Ctx<'_, '_> {
             .ins()
             .brif(same, join, &[BlockArg::Value(yes)], lengths, NO_ARGS);
 
+        // (`null` or `undefined` equals only itself.)
+        self.b.switch_to_block(lengths);
+        let lo = self.b.ins().umin(a, b);
+        let nullish = self.is_nullish(lo);
+        let lengths = self.b.create_block();
+        self.b
+            .ins()
+            .brif(nullish, join, &[BlockArg::Value(no)], lengths, NO_ARGS);
         self.b.switch_to_block(lengths);
         let la = self.b.ins().load(types::I32, mem(), a, AUX);
         let lb = self.b.ins().load(types::I32, mem(), b, AUX);
@@ -1097,6 +1165,7 @@ pub(crate) fn function(
         cur_block: 0,
         cur_loc: func_loc,
         hoisted_buf,
+        plain: mir::plain_bools(f),
     };
 
     // Stack overflow checks (a leaf's frame and the helpers it may call to
@@ -1167,7 +1236,7 @@ pub(crate) fn function(
                 if (then.0 as usize) <= bi || (else_.0 as usize) <= bi {
                     c.tick();
                 }
-                let v = c.get(*cond);
+                let v = c.truth(*cond);
                 c.b.ins().brif(
                     v,
                     c.blocks[then.0 as usize],
@@ -1430,32 +1499,29 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             }
         }
         Inst::Math { dst, op, a, b } => {
-            use mir::MathOp as M;
             let x = c.get(*a);
             let y = c.get(*b);
-            let r = match op {
-                M::Sqrt => c.b.ins().sqrt(x),
-                M::Floor => c.b.ins().floor(x),
-                M::Ceil => c.b.ins().ceil(x),
-                M::Trunc => c.b.ins().trunc(x),
-                M::Abs => c.b.ins().fabs(x),
-                // NaN-propagating, -0 below +0: as in JavaScript.
-                M::Min => c.b.ins().fmin(x, y),
-                M::Max => c.b.ins().fmax(x, y),
-                _ => {
-                    let k = c.i32c(*op as i64);
-                    c.rt1(Helper::Math, &[k, x, y])
-                }
-            };
+            let r = math(c, *op, x, y);
             c.set(*dst, r);
         }
         Inst::Unary { dst, op, ty, src } => {
-            let x = c.get(*src);
             let r = match (op, ty) {
-                (UnOp::Neg, MTy::F64 | MTy::F32) => c.b.ins().fneg(x),
-                (UnOp::Neg, _) => c.b.ins().ineg(x),
-                (UnOp::BitNot, _) => c.b.ins().bnot(x),
-                (UnOp::Not, _) => c.b.ins().bxor_imm_u(x, 1),
+                (UnOp::Not, _) => {
+                    let x = c.truth(*src);
+                    c.b.ins().bxor_imm_u(x, 1)
+                }
+                (UnOp::Neg, MTy::F64 | MTy::F32) => {
+                    let x = c.get(*src);
+                    c.b.ins().fneg(x)
+                }
+                (UnOp::Neg, _) => {
+                    let x = c.get(*src);
+                    c.b.ins().ineg(x)
+                }
+                (UnOp::BitNot, _) => {
+                    let x = c.get(*src);
+                    c.b.ins().bnot(x)
+                }
             };
             c.set(*dst, r);
         }
@@ -1616,11 +1682,15 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             // An `i32` integer converts there and back unchanged (NaN and
             // values out of range do not).
             let x = c.get(*src);
+            // (Not an `i32` integer: -1, out of bounds.)
             let (r, exact) = c.exact_i32(x);
-            if let Some(e) = exact {
-                let bad = c.b.ins().bxor_imm_u(e, 1);
-                c.fail_call(bad, Helper::IndexFail, &[ctx, x]);
-            }
+            let r = match exact {
+                Some(e) => {
+                    let none = c.i32c(-1);
+                    c.b.ins().select(e, r, none)
+                }
+                None => r,
+            };
             c.set(*dst, r);
         }
         Inst::ArrayNew {
@@ -1689,14 +1759,52 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
         } => {
             let a = c.get(*array);
             let i = c.get(*index);
-            if *checked {
-                let oob = c.out_of_bounds(a, i);
-                let wide = c.b.ins().sextend(types::I64, i);
-                c.fail_call(oob, Helper::ArrayIndexFail, &[ctx, a, wide]);
+            let missing = match elem {
+                ElemKind::Ref | ElemKind::NullableRef => Some(tsl_runtime::UNDEFINED),
+                ElemKind::F64 => Some(tsl_runtime::UNDEFINED_F64),
+                ElemKind::Bool => Some(tsl_runtime::UNDEFINED_BOOL),
+                _ => None,
+            };
+            match (*checked, missing) {
+                (false, _) => {
+                    let (_, addr) = c.elem_addr_for(*array, a, i, *elem);
+                    let v = c.load_elem(*elem, addr, BODY);
+                    c.set(*dst, v);
+                }
+                (true, None) => {
+                    let oob = c.out_of_bounds(a, i);
+                    let wide = c.b.ins().sextend(types::I64, i);
+                    c.fail_call(oob, Helper::ArrayIndexFail, &[ctx, a, wide]);
+                    let (_, addr) = c.elem_addr_for(*array, a, i, *elem);
+                    let v = c.load_elem(*elem, addr, BODY);
+                    c.set(*dst, v);
+                }
+                // Out of bounds: `undefined` in the element's representation.
+                (true, Some(bits)) => {
+                    let oob = c.out_of_bounds(a, i);
+                    let load = c.b.create_block();
+                    let absent = c.b.create_block();
+                    let join = c.b.create_block();
+                    c.b.ins().brif(oob, absent, NO_ARGS, load, NO_ARGS);
+                    c.b.switch_to_block(load);
+                    let (_, addr) = c.elem_addr_for(*array, a, i, *elem);
+                    let v = c.load_elem(*elem, addr, BODY);
+                    let ty = c.b.func.dfg.value_type(v);
+                    c.b.append_block_param(join, ty);
+                    c.b.ins().jump(join, &[ir::BlockArg::Value(v)]);
+                    c.b.set_cold_block(absent);
+                    c.b.switch_to_block(absent);
+                    let m = if ty == types::F64 {
+                        c.b.ins().f64const(f64::from_bits(bits))
+                    } else {
+                        c.b.ins().iconst(ty, bits as i64)
+                    };
+                    c.b.ins().jump(join, &[ir::BlockArg::Value(m)]);
+                    c.b.switch_to_block(join);
+                    let v = c.b.block_params(join)[0];
+                    c.set(*dst, v);
+                }
             }
-            let (_, addr) = c.elem_addr_for(*array, a, i, *elem);
-            let v = c.load_elem(*elem, addr, BODY);
-            c.set(*dst, v);
         }
         Inst::ArraySet {
             array,
@@ -1795,11 +1903,6 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
         } => {
             let o = c.get(*object);
             let v = c.load_elem(*elem, o, *offset as i32);
-            if *elem == ElemKind::Ref {
-                let is_null = c.b.ins().icmp_imm_s(IntCC::Equal, v, 0);
-                let what = c.i32c(fail::UNINIT_FIELD as i64);
-                c.fail_call(is_null, Helper::Fail, &[ctx, what]);
-            }
             c.set(*dst, v);
         }
         Inst::FieldSet {
@@ -1854,9 +1957,36 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             let b = c.box_new(*is_ref);
             c.set(*dst, b);
         }
-        Inst::BoxGet { dst, boxed } | Inst::UnboxPrim { dst, src: boxed } => {
+        Inst::BoxGet { dst, boxed } => {
             let b = c.get(*boxed);
             let raw = c.b.ins().load(types::I64, mem(), b, BODY);
+            c.set_raw(*dst, raw);
+        }
+        Inst::UnboxPrim { dst, src } => {
+            // `undefined` / `null` become those values in the primitive's
+            // representation (0 for the integer kinds).
+            let k = c.ty(*dst).prim().expect("a primitive");
+            let u = tsl_runtime::missing_value(k.tag(), false).unwrap_or(0);
+            let n = tsl_runtime::missing_value(k.tag(), true).unwrap_or(0);
+            let b = c.get(*src);
+            let nullish = c.is_nullish(b);
+            let present = c.b.create_block();
+            let missing = c.b.create_block();
+            let join = c.b.create_block();
+            c.b.append_block_param(join, types::I64);
+            c.b.ins().brif(nullish, missing, NO_ARGS, present, NO_ARGS);
+            c.b.set_cold_block(missing);
+            c.b.switch_to_block(missing);
+            let is_null = c.b.ins().icmp_imm_s(IntCC::Equal, b, NULL as i64);
+            let uv = c.b.ins().iconst(types::I64, u as i64);
+            let nv = c.b.ins().iconst(types::I64, n as i64);
+            let m = c.b.ins().select(is_null, nv, uv);
+            c.b.ins().jump(join, &[BlockArg::Value(m)]);
+            c.b.switch_to_block(present);
+            let raw = c.b.ins().load(types::I64, mem(), b, BODY);
+            c.b.ins().jump(join, &[BlockArg::Value(raw)]);
+            c.b.switch_to_block(join);
+            let raw = c.b.block_params(join)[0];
             c.set_raw(*dst, raw);
         }
         Inst::BoxSet { boxed, value } => {
@@ -1870,8 +2000,52 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
         }
         Inst::BoxPrim { dst, kind, src } => {
             let raw = c.get_raw(*src);
-            let b = c.box_prim(*kind, raw);
+            let b = match c.prim_missing(*kind, raw) {
+                // `undefined` / `null` box to themselves.
+                Some((is_u, is_n)) => {
+                    let miss = c.b.ins().bor(is_u, is_n);
+                    let missing = c.b.create_block();
+                    let present = c.b.create_block();
+                    let join = c.b.create_block();
+                    c.b.append_block_param(join, types::I64);
+                    c.b.ins().brif(miss, missing, NO_ARGS, present, NO_ARGS);
+                    c.b.set_cold_block(missing);
+                    c.b.switch_to_block(missing);
+                    let uv = c.b.ins().iconst(types::I64, UNDEFINED as i64);
+                    let nv = c.b.ins().iconst(types::I64, NULL as i64);
+                    let m = c.b.ins().select(is_n, nv, uv);
+                    c.b.ins().jump(join, &[BlockArg::Value(m)]);
+                    c.b.switch_to_block(present);
+                    let b = c.box_prim(*kind, raw);
+                    c.b.ins().jump(join, &[BlockArg::Value(b)]);
+                    c.b.switch_to_block(join);
+                    c.b.block_params(join)[0]
+                }
+                None => c.box_prim(*kind, raw),
+            };
             c.set(*dst, b);
+        }
+        Inst::TypeTest { dst, src, test } if c.ty(*src).prim().is_some() => {
+            let k = c.ty(*src).prim().expect("a primitive");
+            let raw = c.get_raw(*src);
+            let r = match (c.prim_missing(k, raw), *test) {
+                (Some((is_u, _)), TypeTest::Undefined) => is_u,
+                (Some((_, is_n)), TypeTest::Null) => is_n,
+                (Some((is_u, is_n)), TypeTest::Nullish) => c.b.ins().bor(is_u, is_n),
+                (Some((is_u, is_n)), t) if t.on_prim(k) => {
+                    let miss = c.b.ins().bor(is_u, is_n);
+                    c.b.ins().bxor_imm_u(miss, 1)
+                }
+                (_, test) => c.b.ins().iconst(types::I8, test.on_prim(k) as i64),
+            };
+            c.set(*dst, r);
+        }
+        Inst::TypeOf { dst, src } if c.ty(*src).prim().is_some() => {
+            let k = c.ty(*src).prim().expect("a primitive");
+            let raw = c.get_raw(*src);
+            let kc = c.i32c(k.tag() as i64);
+            let s = c.rt1(Helper::TypeOfPrim, &[ctx, kc, raw]);
+            c.set(*dst, s);
         }
         Inst::TypeTest {
             dst,
@@ -1893,6 +2067,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                     unreachable!("tested inline")
                 }
                 TypeTest::Prim(k) => (tt::PRIM, k.tag() as i64),
+                TypeTest::Number => (tt::NUMBER, 0),
                 TypeTest::Str => (tt::STR, 0),
                 TypeTest::Array => (tt::ARRAY, 0),
                 TypeTest::Function => (tt::FUNCTION, 0),
@@ -2050,11 +2225,40 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
             c.check_pending();
             c.set(*dst, r);
         }
-        Inst::CheckNonNull { src } => {
+        Inst::CheckNonNull { src, op, key } => {
+            use tsl_runtime::null_use as null_key;
             let v = c.get(*src);
             let is_null = c.is_nullish(v);
-            let what = c.i32c(fail::NULL as i64);
-            c.fail_call(is_null, Helper::Fail, &[ctx, what]);
+            let op = match op {
+                mir::NullOp::Use => tsl_runtime::null_use::USE,
+                mir::NullOp::Read => tsl_runtime::null_use::READ,
+                mir::NullOp::Write => tsl_runtime::null_use::WRITE,
+                mir::NullOp::Call => tsl_runtime::null_use::CALL,
+            };
+            let err = c.b.create_block();
+            let ok = c.b.create_block();
+            c.b.ins().brif(is_null, err, NO_ARGS, ok, NO_ARGS);
+            c.b.set_cold_block(err);
+            c.b.switch_to_block(err);
+            let (k, name, index) = match *key {
+                mir::NullKey::None => (null_key::KEY_NONE, 0, None),
+                mir::NullKey::Name(s) => (null_key::KEY_NAME, s.0, None),
+                mir::NullKey::Index(i) => (null_key::KEY_INDEX_F64, 0, Some(i)),
+            };
+            let index = match index {
+                Some(i) if c.f.vars[i.0 as usize] == MTy::F64 => c.get(i),
+                Some(i) => {
+                    let x = c.get(i);
+                    c.b.ins().fcvt_from_sint(types::F64, x)
+                }
+                None => c.b.ins().f64const(0.0),
+            };
+            let what = c.i32c((op | (k << 2)) as i64);
+            let name = c.i32c(name as i64);
+            c.rt(Helper::NullFail, &[ctx, v, what, name, index]);
+            let loc = c.i32c(c.cur_loc as i64);
+            c.b.ins().jump(c.err, &[ir::BlockArg::Value(loc)]);
+            c.b.switch_to_block(ok);
         }
         Inst::CallVirtual { dst, slot, args } => {
             // vtables[class * vt_stride + slot]
@@ -2249,6 +2453,14 @@ fn compare(c: &mut Ctx<'_, '_>, op: CmpOp, ty: MTy, a: Value, b: Value) -> Value
         CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
     };
     match ty {
+        MTy::F64 if matches!(op, CmpOp::Eq | CmpOp::Ne) => {
+            let eq = c.f64_equal(a, b);
+            if op == CmpOp::Eq {
+                eq
+            } else {
+                c.b.ins().bxor_imm_u(eq, 1)
+            }
+        }
         MTy::F64 | MTy::F32 => {
             let cc = match op {
                 CmpOp::Eq => FloatCC::Equal,
@@ -2277,6 +2489,45 @@ fn compare(c: &mut Ctx<'_, '_>, op: CmpOp, ty: MTy, a: Value, b: Value) -> Value
     }
 }
 
+/// `Math.*` on `x` (and `y`).
+fn math(c: &mut Ctx<'_, '_>, op: mir::MathOp, x: Value, y: Value) -> Value {
+    use mir::MathOp as M;
+    match op {
+        M::Sqrt => c.b.ins().sqrt(x),
+        M::Floor => c.b.ins().floor(x),
+        M::Ceil => c.b.ins().ceil(x),
+        M::Trunc => c.b.ins().trunc(x),
+        // (`+ 0` makes a NaN quiet, so that the payload of `undefined` in a
+        // `number` slot does not pass through.)
+        M::Abs => {
+            let a = c.b.ins().fabs(x);
+            let zero = c.b.ins().f64const(0.0);
+            c.b.ins().fadd(a, zero)
+        }
+        // NaN-propagating, -0 below +0: as in JavaScript.
+        M::Min => c.b.ins().fmin(x, y),
+        M::Max => c.b.ins().fmax(x, y),
+        _ => {
+            let k = c.i32c(op as i64);
+            c.rt1(Helper::Math, &[k, x, y])
+        }
+    }
+}
+
+/// `a op b` on `f64`s.
+fn f64_arith(c: &mut Ctx<'_, '_>, op: BinOp, a: Value, b: Value) -> Value {
+    let h = c.h;
+    match op {
+        BinOp::Add => c.b.ins().fadd(a, b),
+        BinOp::Sub => c.b.ins().fsub(a, b),
+        BinOp::Mul => c.b.ins().fmul(a, b),
+        BinOp::Div => c.b.ins().fdiv(a, b),
+        BinOp::Rem => c.call_helper(h.fmod, &[a, b]),
+        BinOp::Pow => c.call_helper(h.pow, &[a, b]),
+        _ => unreachable!("not an f64 operation"),
+    }
+}
+
 fn binary(
     c: &mut Ctx<'_, '_>,
     op: BinOp,
@@ -2288,25 +2539,22 @@ fn binary(
 ) -> Value {
     let float = matches!(ty, MTy::F64 | MTy::F32);
     let h = c.h;
+    if ty == MTy::F64 {
+        // `2.0 * x` and `x * 2.0` are bit-identical to `x + x` in IEEE-754
+        // binary64 and avoid materializing `2.0` inside tight loops.
+        let two = |v: mir::Var| matches!(c.known_const.get(&v), Some(Const::F64(v)) if *v == 2.0);
+        return match op {
+            BinOp::Mul if two(lhs) => c.b.ins().fadd(b, b),
+            BinOp::Mul if two(rhs) => c.b.ins().fadd(a, a),
+            _ => f64_arith(c, op, a, b),
+        };
+    }
     match op {
         BinOp::Add if float => c.b.ins().fadd(a, b),
         BinOp::Sub if float => c.b.ins().fsub(a, b),
-        BinOp::Mul if ty == MTy::F64 => {
-            // `2.0 * x` and `x * 2.0` are bit-identical to `x + x` in IEEE-754
-            // binary64 and avoid materializing `2.0` inside tight loops.
-            if matches!(c.known_const.get(&lhs), Some(Const::F64(v)) if *v == 2.0) {
-                c.b.ins().fadd(b, b)
-            } else if matches!(c.known_const.get(&rhs), Some(Const::F64(v)) if *v == 2.0) {
-                c.b.ins().fadd(a, a)
-            } else {
-                c.b.ins().fmul(a, b)
-            }
-        }
         BinOp::Mul if float => c.b.ins().fmul(a, b),
         BinOp::Div if float => c.b.ins().fdiv(a, b),
-        BinOp::Rem if ty == MTy::F64 => c.call_helper(h.fmod, &[a, b]),
         BinOp::Rem if ty == MTy::F32 => c.call_helper(h.fmodf, &[a, b]),
-        BinOp::Pow if ty == MTy::F64 => c.call_helper(h.pow, &[a, b]),
         BinOp::Pow if ty == MTy::F32 => {
             let a64 = c.b.ins().fpromote(types::F64, a);
             let b64 = c.b.ins().fpromote(types::F64, b);
@@ -2395,6 +2643,13 @@ fn convert(c: &mut Ctx<'_, '_>, op: ConvOp, src_ty: MTy, x: Value) -> Value {
         ConvOp::BoolToI32 => c.b.ins().uextend(types::I32, x),
         ConvOp::I32ToBool | ConvOp::I64ToBool => c.b.ins().icmp_imm_s(IntCC::NotEqual, x, 0),
         ConvOp::RefToBool => c.is_object(x),
+        ConvOp::NullSafeAddr => {
+            let object = c.is_object(x);
+            let stand_in =
+                c.b.ins()
+                    .iconst(types::I64, tsl_runtime::NULL_SAFE_OBJECT.as_ptr() as i64);
+            c.b.ins().select(object, x, stand_in)
+        }
         ConvOp::F64ToBool | ConvOp::F32ToBool => {
             let z = if op == ConvOp::F64ToBool {
                 c.b.ins().f64const(0.0)
@@ -2404,9 +2659,21 @@ fn convert(c: &mut Ctx<'_, '_>, op: ConvOp, src_ty: MTy, x: Value) -> Value {
             // Ordered "not equal": false for NaN.
             c.b.ins().fcmp(FloatCC::OrderedNotEqual, x, z)
         }
+        // Not empty; `null` and `undefined` are falsy.
         ConvOp::StrToBool => {
+            let present = c.b.create_block();
+            let join = c.b.create_block();
+            c.b.append_block_param(join, types::I8);
+            let no = c.b.ins().iconst(types::I8, 0);
+            let nullish = c.is_nullish(x);
+            c.b.ins()
+                .brif(nullish, join, &[BlockArg::Value(no)], present, NO_ARGS);
+            c.b.switch_to_block(present);
             let len = c.b.ins().load(types::I32, mem(), x, AUX);
-            c.b.ins().icmp_imm_s(IntCC::NotEqual, len, 0)
+            let t = c.b.ins().icmp_imm_s(IntCC::NotEqual, len, 0);
+            c.b.ins().jump(join, &[BlockArg::Value(t)]);
+            c.b.switch_to_block(join);
+            c.b.block_params(join)[0]
         }
         ConvOp::UnionToBool => {
             let r = c.rt1(Helper::UnionTruthy, &[ctx, x]);
@@ -2807,18 +3074,15 @@ fn is_no_fail_inst(f: &mir::Function, inst: &Inst) -> bool {
 /// Whether the collector may run during a call of helper `h` (it may
 /// allocate or call TypeScript code).
 fn helper_may_collect(h: Helper) -> bool {
-    !matches!(
-        h,
-        Helper::StrCmp
-            | Helper::HashStr
-            | Helper::ParseInt
-            | Helper::StrCodeUnit
-            | Helper::Fail
-            | Helper::ArrayIndexFail
-            | Helper::Tick
-            | Helper::Shade
-            | Helper::Math
-    )
+    h.takes_ctx()
+        && !matches!(
+            h,
+            Helper::StrCodeUnit
+                | Helper::NullFail
+                | Helper::ArrayIndexFail
+                | Helper::Tick
+                | Helper::Shade
+        )
 }
 
 /// Whether `f` is a leaf function that can never set `VmCtx::pending`.

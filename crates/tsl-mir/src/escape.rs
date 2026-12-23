@@ -82,9 +82,10 @@ struct Candidate {
     escaped: bool,
     /// For `Object`: offsets read by `FieldGet` -> `(ElemKind, MTy)`.
     read_fields: HashMap<u32, (ElemKind, MTy)>,
-    /// For `Object`: offsets read with `ElemKind::Ref` (must be definitely
-    /// initialized to preserve `UNINIT_FIELD` semantics).
-    read_ref_offsets: HashSet<u32>,
+    /// For `Object`: offsets of `number` / `boolean` fields read (must be
+    /// definitely initialized: their initial value, `undefined`, has no
+    /// constant of their machine type; see [`zero_const`]).
+    read_prim_offsets: HashSet<u32>,
     /// For `Object`: offsets definitely written in `block` after `inst_idx`
     /// before any read (need no zero-init `Const`, preserving single-def!).
     def_init_offsets: HashSet<u32>,
@@ -178,8 +179,8 @@ fn sra_round(f: &mut Function, classes: &[ClassLayout]) -> bool {
     //    - Tracks which fields/boxes are written before any read (allowing us
     //      to omit redundant zero-init `Const`s and preserve single-def chains
     //      for nested allocations in subsequent rounds).
-    //    - Rejects `NewObject` if any `ElemKind::Ref` field can be read before
-    //      being written (preserving `UNINIT_FIELD` `TypeError`).
+    //    - Rejects `NewObject` if any `number` / `boolean` field can be read
+    //      before being written (it would be `undefined`).
     definite_init(f, &owner, &mut cands);
 
     if cands.iter().all(|c| c.escaped) {
@@ -254,7 +255,7 @@ fn collect_candidates(
                     aliases: vec![dst],
                     escaped: false,
                     read_fields: HashMap::new(),
-                    read_ref_offsets: HashSet::new(),
+                    read_prim_offsets: HashSet::new(),
                     def_init_offsets: HashSet::new(),
                     box_def_init: false,
                     read_captures: HashSet::new(),
@@ -395,9 +396,9 @@ fn definite_init(f: &Function, owner: &[Option<usize>], cands: &mut [Candidate])
                         cand.def_init_offsets.insert(off);
                     }
                 }
-                if !cand.read_ref_offsets.is_empty() {
+                if !cand.read_prim_offsets.is_empty() {
                     let mut ok = true;
-                    for &off in &cand.read_ref_offsets {
+                    for &off in &cand.read_prim_offsets {
                         if read_before_write.contains(&off) {
                             ok = false;
                             break;
@@ -729,7 +730,14 @@ fn classify_inst(
                     AllocKind::Object { class } => {
                         fold_object_typetest(classes, class, *test).is_some()
                     }
-                    AllocKind::BoxPrim { .. } => true,
+                    AllocKind::BoxPrim { kind, .. } => {
+                        // (Tested on the primitive, which may be `undefined`
+                        // / `null`.)
+                        if kind.holds_missing() {
+                            cands[cid].prim_read = true;
+                        }
+                        true
+                    }
                     _ => false,
                 };
                 if !ok {
@@ -741,7 +749,11 @@ fn classify_inst(
             if let Some(cid) = owner[src.0 as usize] {
                 match (&cands[cid].kind, op) {
                     (AllocKind::Object { .. }, ConvOp::RefToBool | ConvOp::UnionToBool) => {}
-                    (AllocKind::BoxPrim { .. }, ConvOp::RefToBool) => {}
+                    (AllocKind::BoxPrim { kind, .. }, ConvOp::RefToBool) => {
+                        if kind.holds_missing() {
+                            cands[cid].prim_read = true;
+                        }
+                    }
                     (AllocKind::BoxPrim { .. }, ConvOp::UnionToBool) => {
                         cands[cid].prim_read = true;
                     }
@@ -860,8 +872,8 @@ fn read_object_field(
         .any(|&(o, e)| o == offset && e == elem)
         && elem_matches_mty(elem, dst_ty);
     if valid_field {
-        if elem == ElemKind::Ref {
-            cand.read_ref_offsets.insert(offset);
+        if matches!(elem, ElemKind::F64 | ElemKind::Bool) {
+            cand.read_prim_offsets.insert(offset);
         }
         let entry = cand
             .read_fields
@@ -970,7 +982,7 @@ fn rewrite_inst(
         Inst::Copy { src, .. } if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) => {
             // Drop internal alias copy.
         }
-        Inst::CheckNonNull { src }
+        Inst::CheckNonNull { src, .. }
             if owner[src.0 as usize].is_some_and(|cid| repls[cid].is_some()) =>
         {
             // Non-escaping allocation is never null.
@@ -1030,6 +1042,13 @@ fn rewrite_inst(
                 Replacement::Object { class, .. } => {
                     fold_object_typetest(classes, *class, test).unwrap()
                 }
+                Replacement::BoxPrim {
+                    kind,
+                    var: Some((v, _)),
+                } if kind.holds_missing() => {
+                    out.push(Inst::TypeTest { dst, src: *v, test });
+                    return;
+                }
                 Replacement::BoxPrim { kind, .. } => test.on_prim(*kind),
                 _ => unreachable!(),
             };
@@ -1043,6 +1062,17 @@ fn rewrite_inst(
         {
             let cid = owner[src.0 as usize].unwrap();
             match (repls[cid].as_ref().unwrap(), op) {
+                (
+                    Replacement::BoxPrim {
+                        kind,
+                        var: Some((v, _)),
+                    },
+                    ConvOp::RefToBool,
+                ) if kind.holds_missing() => out.push(Inst::TypeTest {
+                    dst,
+                    src: *v,
+                    test: TypeTest::Prim(*kind),
+                }),
                 (Replacement::Object { .. }, ConvOp::RefToBool | ConvOp::UnionToBool)
                 | (Replacement::BoxPrim { .. }, ConvOp::RefToBool) => {
                     out.push(Inst::Const {
@@ -1135,6 +1165,9 @@ fn fresh_var(f: &mut Function, ty: MTy) -> Var {
     v
 }
 
+/// The initial value of a field of type `ty` read before it is written
+/// (references: `undefined`; `number` and `boolean` fields read before
+/// written are not replaced).
 fn zero_const(ty: MTy) -> Const {
     match ty {
         MTy::Bool => Const::Bool(false),
@@ -1205,6 +1238,7 @@ fn fold_object_typetest(classes: &[ClassLayout], class: u32, test: TypeTest) -> 
         | TypeTest::Undefined
         | TypeTest::Nullish
         | TypeTest::Prim(_)
+        | TypeTest::Number
         | TypeTest::Str
         | TypeTest::Array => Some(false),
         TypeTest::Class(c) => Some(is_subclass(classes, class, c)),

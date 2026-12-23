@@ -1,0 +1,16 @@
+before undefined undefined undefined undefined undefined
+after 1 true x undefined number
+undefined true -1
+circle 1 square 2
+1 -1 0
+undefined 4
+TypeError fs[0] is not a function
+callback is not a function
+undefined undefined
+2 1 undefined true
+{ a: [ 0, 1 ], b: [ 0 ] } undefined undefined
+undefined n true dflt
+undefined undefined [ undefined, undefined ]
+undefined undefined undefined undefined NaN
+1 true a number 2
+undefined 2

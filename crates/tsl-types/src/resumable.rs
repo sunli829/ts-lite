@@ -471,7 +471,7 @@ impl Lower<'_> {
                 catch: None,
                 finally: None,
             } => self.seq(body),
-            Stmt::Break(_) | Stmt::Continue(_) => unreachable!("no suspension"),
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Exhausted => unreachable!("no suspension"),
         }
     }
 
@@ -628,6 +628,7 @@ impl Lower<'_> {
                 None => Stmt::Continue(l),
             },
             Stmt::Return(v) => self.ret(v),
+            Stmt::Exhausted => Stmt::Exhausted,
             Stmt::If { cond, then, else_ } => Stmt::If {
                 cond,
                 then: self.jumps_all(then),
@@ -1354,7 +1355,7 @@ pub(crate) fn try_lower_sync_async(f: &mut hir::Function, glue: &Glue) -> bool {
 /// Conservatively reports whether `s` could possibly throw a runtime exception.
 fn stmt_may_throw(s: &Stmt) -> bool {
     match s {
-        Stmt::Break(_) | Stmt::Continue(_) => false,
+        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Exhausted => false,
         Stmt::Let { init, .. } => expr_may_throw(init),
         Stmt::Expr(e) => expr_may_throw(e),
         Stmt::Return(e) => e.as_ref().is_some_and(expr_may_throw),

@@ -178,15 +178,11 @@ impl Checker<'_> {
         };
         // (`undefined` until the declaration runs, as `let x!: T`: a call
         // before it is a `TypeError`.)
-        let held = Ty::union([ty, Ty::Undefined]);
-        let local = ctx.add_local(&name.name, held);
-        ctx.definite.insert(local, ty);
+        let local = ctx.add_local(&name.name, ty);
         self.declare_let(ctx, kind, name, local);
         ctx.forward.insert(decl.span, local);
-        out.push(crate::hir::Stmt::Let {
-            local,
-            init: crate::zero_value(held, name.span),
-        });
+        let init = self.missing_value(ty, name.span);
+        out.push(crate::hir::Stmt::Let { local, init });
     }
 
     /// Checks declaration `decl` declared before it as `local` (see

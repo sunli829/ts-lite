@@ -19,6 +19,7 @@ mod licm;
 pub mod live;
 mod localize;
 mod lower;
+mod nullcheck;
 mod param_version;
 
 pub use bce::{eliminate_bounds_checks, eliminate_bounds_checks_dataflow};
@@ -33,18 +34,22 @@ pub use int_range::{narrow_int_loops, version_int_loops};
 pub use licm::hoist_loop_invariants;
 pub use localize::localize_dynamic_values;
 pub use lower::{lower_program, lower_program_with_sources};
+pub use nullcheck::{derefs, insert_null_checks, plain_bools};
 pub use param_version::{version_int_params, IntVersion};
 pub use tsl_hir::{eval_math, ClassKind, Intrinsic, MathOp, TypedArrayKind};
 
 /// Machine-level type of a [`Var`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MTy {
-    /// `boolean`, stored as 0 / 1.
+    /// `boolean`: 0 / 1, or 2 / 4 for `undefined` / `null`
+    /// (`tsl_runtime::UNDEFINED_BOOL`); true when the low bit is set.
     Bool,
     /// `i32`, and `u8` (kept in range by explicit wrapping).
     I32,
     I64,
     F32,
+    /// `number`, with `undefined` and `null` as two signaling NaNs
+    /// (`tsl_runtime::UNDEFINED_F64`).
     F64,
     /// A reference to a runtime string.
     Str,
@@ -56,6 +61,19 @@ impl MTy {
     /// Whether values of this type are heap references (GC roots).
     pub fn is_ref(self) -> bool {
         matches!(self, MTy::Str | MTy::Ref)
+    }
+
+    /// The primitive kind whose values this type holds (`I32` for `u8`
+    /// too); `None` for references.
+    pub fn prim(self) -> Option<PrimKind> {
+        match self {
+            MTy::Bool => Some(PrimKind::Bool),
+            MTy::I32 => Some(PrimKind::I32),
+            MTy::I64 => Some(PrimKind::I64),
+            MTy::F32 => Some(PrimKind::F32),
+            MTy::F64 => Some(PrimKind::F64),
+            MTy::Str | MTy::Ref => None,
+        }
     }
 }
 
@@ -165,6 +183,12 @@ impl PrimKind {
             PrimKind::I64 => MTy::I64,
             PrimKind::Bool => MTy::Bool,
         }
+    }
+
+    /// Whether the representation also holds `undefined` and `null`
+    /// (`number` and `boolean`; then a box of it may be either).
+    pub fn holds_missing(self) -> bool {
+        matches!(self, PrimKind::F64 | PrimKind::Bool)
     }
 
     /// The runtime tag of a boxed primitive of this kind (and of an array
@@ -306,6 +330,8 @@ pub enum TypeTest {
     /// `null` or `undefined`.
     Nullish,
     Prim(PrimKind),
+    /// A number of any kind (`typeof` is "number").
+    Number,
     Str,
     Array,
     Function,
@@ -316,10 +342,12 @@ pub enum TypeTest {
 }
 
 impl TypeTest {
-    /// The result of the test on a boxed primitive of kind `kind`.
+    /// The result of the test on a primitive of kind `kind` that is
+    /// present (not `undefined` / `null`), boxed or not.
     pub fn on_prim(self, kind: PrimKind) -> bool {
         match self {
             TypeTest::Prim(k) => k == kind,
+            TypeTest::Number => kind != PrimKind::Bool,
             TypeTest::Null
             | TypeTest::Undefined
             | TypeTest::Nullish
@@ -331,6 +359,28 @@ impl TypeTest {
             | TypeTest::Iface(_) => false,
         }
     }
+}
+
+/// What a [`Inst::CheckNonNull`] guards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum NullOp {
+    /// Any other use ("Cannot read properties of undefined").
+    Use,
+    /// Reading the property named by the key (also before calling a method).
+    Read,
+    /// Writing the property named by the key.
+    Write,
+    /// Calling the function value whose source text is the key.
+    Call,
+}
+
+/// The property a [`Inst::CheckNonNull`] names in its message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum NullKey {
+    None,
+    Name(StrId),
+    /// An element index (an `I32` or `F64` variable).
+    Index(Var),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -368,6 +418,10 @@ pub enum CmpOp {
     Ge,
 }
 
+/// The size of the stand-in object of [`ConvOp::NullSafeAddr`]: fields
+/// read through it end within it.
+pub const NULL_SAFE_BYTES: u32 = 1024;
+
 /// Value conversions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConvOp {
@@ -389,6 +443,11 @@ pub enum ConvOp {
     F32ToI64,
     /// A reference is truthy when it is not null.
     RefToBool,
+    /// The address of an object (an `i64`, not a reference the collector
+    /// sees), or for `undefined` / `null` that of a zeroed stand-in object
+    /// of [`NULL_SAFE_BYTES`] bytes: the object of field reads moved out of
+    /// a loop ahead of their null check ([`crate::hoist_loop_invariants`]).
+    NullSafeAddr,
     /// Truthiness of a union value (by its runtime type).
     UnionToBool,
     /// Formats a union value (`null` for null).
@@ -554,7 +613,8 @@ pub enum Inst {
         string: Var,
         index: Var,
     },
-    /// Converts a `number` index to `i32`; a non-integer is a `RangeError`.
+    /// Converts a `number` index to `i32`: -1 (out of bounds) unless it is
+    /// an integer in the `i32` range.
     ToIndex {
         dst: Var,
         src: Var,
@@ -570,6 +630,7 @@ pub enum Inst {
     /// Gives `array`, made by the runtime or the host, its type `ty` (an
     /// index into [`Program::array_types`]) unless it has one: arrays know
     /// their exact type (for interface calls), as objects know their class.
+    /// Nothing for `undefined` / `null`.
     ArrayTag {
         array: Var,
         ty: u32,
@@ -719,17 +780,20 @@ pub enum Inst {
         kind: PrimKind,
         src: Var,
     },
-    /// Reads the value of a boxed primitive.
+    /// Reads the value of a boxed primitive of `dst`'s type; `undefined`
+    /// / `null` give those values in its representation.
     UnboxPrim {
         dst: Var,
         src: Var,
     },
+    /// A type test on a union value, or on a primitive (which may be
+    /// `undefined` / `null` in its representation).
     TypeTest {
         dst: Var,
         src: Var,
         test: TypeTest,
     },
-    /// `typeof` of a union value.
+    /// `typeof` of a union value or of a primitive (as for `TypeTest`).
     TypeOf {
         dst: Var,
         src: Var,
@@ -741,9 +805,12 @@ pub enum Inst {
         rhs: Var,
         equal: bool,
     },
-    /// Fails with a `TypeError` when `src` is null.
+    /// Fails with a `TypeError` when `src` is `null` or `undefined`; the
+    /// message says what the value was used for, as JavaScript's do.
     CheckNonNull {
         src: Var,
+        op: NullOp,
+        key: NullKey,
     },
     /// Converts an `any` value to `Program::casts[target]`; fails with a
     /// `TypeError`.
@@ -955,9 +1022,10 @@ pub struct Function {
     /// loc).
     #[serde(default)]
     pub source: SourceLoc,
-    /// Which variables never hold `null` / `undefined` (from their source
-    /// types; `this`, and parameters and locals of non-nullable reference
-    /// types). Shorter than `vars` when the rest are not known to be.
+    /// Which variables never hold `null` / `undefined` wherever they are
+    /// read (every assignment makes a fresh object or a checked value; see
+    /// `insert_null_checks`). Shorter than `vars` when the rest are not
+    /// known to be.
     #[serde(default)]
     pub non_null: Vec<bool>,
 }
@@ -1073,6 +1141,31 @@ pub struct ClassLayout {
     pub methods: Vec<(String, u32)>,
     pub vtable: Vec<FuncId>,
 }
+
+impl ClassLayout {
+    /// The non-zero 8-byte words (byte offset, value) of a new object:
+    /// its fields start as `undefined`, which is not 0 in a `number` or
+    /// `boolean` field (`tsl_runtime::UNDEFINED_F64`, `UNDEFINED_BOOL`).
+    pub fn initial_words(&self) -> Vec<(u32, u64)> {
+        let mut words: Vec<(u32, u64)> = Vec::new();
+        for &(off, elem) in &self.fields {
+            let (at, bits) = match elem {
+                ElemKind::F64 => (off, UNDEFINED_F64_BITS),
+                ElemKind::Bool => (off & !7, 2u64 << ((off & 7) * 8)),
+                _ => continue,
+            };
+            match words.iter_mut().find(|(o, _)| *o == at) {
+                Some((_, w)) => *w |= bits,
+                None => words.push((at, bits)),
+            }
+        }
+        words.sort_unstable();
+        words
+    }
+}
+
+/// `undefined` in a `number` slot (`tsl_runtime::UNDEFINED_F64`).
+pub const UNDEFINED_F64_BITS: u64 = 0x7FF0_0000_0000_0001;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HostSig {

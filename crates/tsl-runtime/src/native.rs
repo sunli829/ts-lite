@@ -270,6 +270,19 @@ macro_rules! helpers {
                 }
             }
 
+            /// Whether the first parameter is the [`VmCtx`]. The others
+            /// neither fail nor allocate.
+            pub fn takes_ctx(self) -> bool {
+                !matches!(
+                    self,
+                    Helper::StrToF64
+                        | Helper::StrCmp
+                        | Helper::HashStr
+                        | Helper::ParseInt
+                        | Helper::Math
+                )
+            }
+
             pub fn ret(self) -> Option<Arg> {
                 match self {
                     $(Helper::$name => helpers!(@ret $r),)*
@@ -329,8 +342,11 @@ helpers! {
     /// Fails with a `TypeError` on an empty array (see `RuntimeError::nullish`).
     ArrayPop = "tsl_array_pop"(Ptr, Ptr) -> Ptr;
     NewObject = "tsl_new_object"(Ptr, I32) -> Ptr;
-    /// Records a [`fail`] error.
-    Fail = "tsl_fail"(Ptr, I32) -> Void;
+    /// Records the `TypeError` of using `null` / `undefined` as an object:
+    /// `(ctx, value, what, name, index)`; `what` is a `null_use` code in
+    /// the low 2 bits and a `tsl_bytecode::null_key` above them (a name is a
+    /// string index, an index is passed as `f64`).
+    NullFail = "tsl_null_fail"(Ptr, Ptr, I32, I32, F64) -> Void;
     /// `(ctx, object, class) -> bool`
     InstanceOf = "tsl_instance_of"(Ptr, Ptr, I32) -> I32;
     /// `(ctx, object, iface, member) -> raw`
@@ -348,6 +364,8 @@ helpers! {
     Shade = "tsl_shade"(Ptr, Ptr) -> Void;
     /// `(ctx, prim kind, raw) -> boxed primitive`
     BoxPrim = "tsl_box_prim"(Ptr, I32, Ptr) -> Ptr;
+    /// `(ctx, prim tag, raw) -> string`: `typeof` of a primitive.
+    TypeOfPrim = "tsl_typeof_prim"(Ptr, I32, Ptr) -> Ptr;
     /// `(ctx, value, test, class) -> bool`; see [`type_test`].
     TypeTest = "tsl_type_test"(Ptr, Ptr, I32, I32) -> I32;
     TypeOf = "tsl_type_of"(Ptr, Ptr) -> Ptr;
@@ -398,12 +416,6 @@ helpers! {
     DynIndex = "tsl_dyn_index"(Ptr, Ptr, Ptr) -> Ptr;
 }
 
-/// Errors recorded by [`Helper::Fail`].
-pub mod fail {
-    pub const UNINIT_FIELD: u32 = 0;
-    pub const NULL: u32 = 1;
-}
-
 /// Codes of [`Helper::TypeTest`] (the class or primitive kind is passed
 /// separately).
 pub mod type_test {
@@ -414,6 +426,7 @@ pub mod type_test {
     pub const CLASS: u32 = 5;
     pub const OBJECT: u32 = 6;
     pub const IFACE: u32 = 7;
+    pub const NUMBER: u32 = 8;
 }
 
 /// Addresses of the runtime helpers, indexed by [`Helper`].

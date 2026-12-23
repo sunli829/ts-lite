@@ -1,0 +1,8 @@
+{ value: 1, done: false } { value: 'done', done: true } { value: undefined, done: true } { value: undefined, done: true }
+got undefined
+{ value: 'early', done: true } { value: undefined, done: true } { value: 'late', done: true }
+cleanup
+{ value: 'mid', done: true } { value: 'again', done: true } { value: undefined, done: true }
+cleanup
+[ 1 ] { value: undefined, done: true }
+{ value: 1, done: false } { value: 'fin', done: true } { value: undefined, done: true }

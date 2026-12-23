@@ -20,7 +20,7 @@ console.log: falsy
 console.log: missing
 console.log: undefined none x
 console.log: 2
-console.log: true
+console.log: 0
 console.log: undefined 5 undefined 7 undefined g
 console.log: undefined 2 undefined none
 console.log: undefined 5 undefined

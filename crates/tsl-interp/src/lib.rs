@@ -1305,6 +1305,24 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
         }};
     }
 
+    // The object of an array or field instruction (`Op::checks_null`):
+    // `undefined` / `null` fails as the null check fused into it would.
+    macro_rules! obj {
+        ($o:expr) => {{
+            let __v = r!($o);
+            if is_nullish(__v) {
+                fail!(fused_null_error(
+                    prog,
+                    func,
+                    (pc - 1) as u32,
+                    __v,
+                    &regs[base..]
+                ));
+            }
+            __v
+        }};
+    }
+
     loop {
         debug_assert!(pc < code.len());
         // SAFETY: bytecode always terminates with Ret/RetVoid/Throw/Unreachable
@@ -1393,7 +1411,9 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             }
             Op::NegF32 { d, s } => set_f32!(d, -f32_!(s)),
 
-            Op::NotBool { d, s } => set_bool!(d, r!(s) == 0),
+            // (A boolean is true when its low bit is set: `undefined` and
+            // `null` in a boolean slot are even.)
+            Op::NotBool { d, s } => set_bool!(d, r!(s) & 1 == 0),
 
             Op::EqI32 { d, a, b } => set_bool!(d, i32_!(a) == i32_!(b)),
             Op::NeI32 { d, a, b } => set_bool!(d, i32_!(a) != i32_!(b)),
@@ -1403,8 +1423,8 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
             Op::NeI64 { d, a, b } => set_bool!(d, i64_!(a) != i64_!(b)),
             Op::LtI64 { d, a, b } => set_bool!(d, i64_!(a) < i64_!(b)),
             Op::LeI64 { d, a, b } => set_bool!(d, i64_!(a) <= i64_!(b)),
-            Op::EqF64 { d, a, b } => set_bool!(d, f64_!(a) == f64_!(b)),
-            Op::NeF64 { d, a, b } => set_bool!(d, f64_!(a) != f64_!(b)),
+            Op::EqF64 { d, a, b } => set_bool!(d, num::f64_eq(f64_!(a), f64_!(b))),
+            Op::NeF64 { d, a, b } => set_bool!(d, !num::f64_eq(f64_!(a), f64_!(b))),
             Op::LtF64 { d, a, b } => set_bool!(d, f64_!(a) < f64_!(b)),
             Op::LeF64 { d, a, b } => set_bool!(d, f64_!(a) <= f64_!(b)),
             Op::EqF32 { d, a, b } => set_bool!(d, f32_!(a) == f32_!(b)),
@@ -1458,64 +1478,59 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 Err(e) => fail!(e),
             },
             Op::ToIndex { d, s } => {
-                let x = f64_!(s);
-                if x.fract() != 0.0 || !(i32::MIN as f64..=i32::MAX as f64).contains(&x) {
-                    fail!(RuntimeError::range(format!(
-                        "index {} is not a valid integer index",
-                        num::f64_to_string(x)
-                    )));
-                }
-                set_i32!(d, x as i32);
+                set_i32!(d, tsl_runtime::num::f64_to_index(f64_!(s)));
             }
             // SAFETY (array ops): reference registers hold live objects of
             // `heap`; the type checker guarantees they are arrays.
-            Op::ArrLen { d, a } => set_i32!(d, unsafe { array_len(r!(a)) } as i32),
+            Op::ArrLen { d, a } => set_i32!(d, unsafe { array_len(obj!(a)) } as i32),
             Op::ArrGet { d, a, i } => {
                 let index = i32_!(i) as i64;
-                match unsafe { array_get(r!(a), index) } {
+                match unsafe { array_get(obj!(a), index) } {
                     Some(v) => set!(d, v),
-                    None => fail!(array_index_error(r!(a), index)),
+                    None => match unsafe { missing_elem_of(r!(a)) } {
+                        Some(v) => set!(d, v),
+                        None => fail!(array_index_error(r!(a), index)),
+                    },
                 }
             }
             Op::ArrGetU8Fast { d, a, i } => {
-                set!(d, unsafe { array_get_u8_unchecked(r!(a), i32_!(i) as u32) });
+                set!(d, unsafe {
+                    array_get_u8_unchecked(obj!(a), i32_!(i) as u32)
+                });
             }
             Op::ArrGetI32Fast { d, a, i } => {
                 set!(d, unsafe {
-                    array_get_u32_unchecked(r!(a), i32_!(i) as u32)
+                    array_get_u32_unchecked(obj!(a), i32_!(i) as u32)
                 });
             }
             Op::ArrGetF64Fast { d, a, i } => {
                 set!(d, unsafe {
-                    array_get_u64_unchecked(r!(a), i32_!(i) as u32)
+                    array_get_u64_unchecked(obj!(a), i32_!(i) as u32)
                 });
             }
             Op::ArrGetRefFast { d, a, i } => {
-                set!(d, unsafe { array_get_unchecked(r!(a), i32_!(i) as u32) });
+                set!(d, unsafe { array_get_unchecked(obj!(a), i32_!(i) as u32) });
             }
             Op::ArrSet { a, i, v } => {
                 let index = i32_!(i) as i64;
-                let arr = r!(a);
+                let arr = obj!(a);
                 let value = r!(v);
                 if !unsafe { heap.array_set_shaded(arr, index, value) } {
-                    if index == unsafe { array_len(arr) } as i64 {
-                        if let Err(e) = unsafe { heap.array_push(arr, value) } {
-                            fail!(e);
-                        }
-                        safepoint!();
-                    } else {
-                        fail!(array_index_error(arr, index));
+                    match unsafe { heap.array_set_grow(arr, index, value) } {
+                        Ok(true) => safepoint!(),
+                        Ok(false) => fail!(array_index_error(arr, index)),
+                        Err(e) => fail!(e),
                     }
                 }
             }
             Op::ArrSetU8Fast { a, i, v } => {
-                unsafe { array_set_u8_unchecked(r!(a), i32_!(i) as u32, r!(v)) };
+                unsafe { array_set_u8_unchecked(obj!(a), i32_!(i) as u32, r!(v)) };
             }
             Op::ArrSetI32Fast { a, i, v } => {
-                unsafe { array_set_u32_unchecked(r!(a), i32_!(i) as u32, r!(v)) };
+                unsafe { array_set_u32_unchecked(obj!(a), i32_!(i) as u32, r!(v)) };
             }
             Op::ArrSetF64Fast { a, i, v } => {
-                unsafe { array_set_u64_unchecked(r!(a), i32_!(i) as u32, r!(v)) };
+                unsafe { array_set_u64_unchecked(obj!(a), i32_!(i) as u32, r!(v)) };
             }
             Op::BytesGet { d, b, o, kind } => {
                 let (op, little) = tsl_bytecode::bytes_op(kind);
@@ -1545,7 +1560,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 set_i32!(d, k.unwrap_or(-1));
             }
             Op::ArrSetRefFast { a, i, v } => {
-                unsafe { heap.array_set_unchecked_shaded(r!(a), i32_!(i) as u32, r!(v)) };
+                unsafe { heap.array_set_unchecked_shaded(obj!(a), i32_!(i) as u32, r!(v)) };
             }
             Op::ArrPush { d, a, v } => {
                 let len = match unsafe { heap.array_push(r!(a), r!(v)) } {
@@ -1557,9 +1572,13 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 }
                 safepoint!();
             }
+            // (An empty array gives `undefined`.)
             Op::ArrPop { d, a } => match unsafe { array_pop(r!(a)) } {
                 Some(v) => set!(d, v),
-                None => fail!(RuntimeError::nullish()),
+                None => match unsafe { missing_elem_of(r!(a)) } {
+                    Some(m) => set!(d, m),
+                    None => fail!(RuntimeError::nullish()),
+                },
             },
             Op::StrIndexF64 { d, s, i } => match unsafe { heap.str_index(r!(s), f64_!(i)) } {
                 Ok(c) => {
@@ -1599,28 +1618,24 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     unsafe { *class_types.get_unchecked(class as usize) },
                     c.size,
                 );
+                if !c.init.is_empty() {
+                    unsafe { init_fields(obj, &c.init) };
+                }
                 set!(d, obj);
                 safepoint!();
             }
             // SAFETY (field ops): reference registers hold live objects of
             // `heap`, and the compiler only emits offsets inside the
             // object's class layout.
-            Op::FGet8 { d, o, off } => set!(d, unsafe { field::<u8>(r!(o), off) } as Raw),
-            Op::FGet32 { d, o, off } => set!(d, unsafe { field::<u32>(r!(o), off) } as Raw),
-            Op::FGet64 { d, o, off } => set!(d, unsafe { field::<u64>(r!(o), off) }),
-            Op::FGetRef { d, o, off } => {
-                let v = unsafe { read_ref_field(r!(o), off) };
-                if v == 0 {
-                    fail!(RuntimeError::uninit_field());
-                }
-                set!(d, v);
-            }
-            Op::FGetRefNull { d, o, off } => set!(d, unsafe { read_ref_field(r!(o), off) }),
-            Op::FSet8 { o, off, v } => unsafe { set_field::<u8>(r!(o), off, r!(v) as u8) },
-            Op::FSet32 { o, off, v } => unsafe { set_field::<u32>(r!(o), off, r!(v) as u32) },
-            Op::FSet64 { o, off, v } => unsafe { set_field::<u64>(r!(o), off, r!(v)) },
+            Op::FGet8 { d, o, off } => set!(d, unsafe { field::<u8>(obj!(o), off) } as Raw),
+            Op::FGet32 { d, o, off } => set!(d, unsafe { field::<u32>(obj!(o), off) } as Raw),
+            Op::FGet64 { d, o, off } => set!(d, unsafe { field::<u64>(obj!(o), off) }),
+            Op::FGetRef { d, o, off } => set!(d, unsafe { read_ref_field(obj!(o), off) }),
+            Op::FSet8 { o, off, v } => unsafe { set_field::<u8>(obj!(o), off, r!(v) as u8) },
+            Op::FSet32 { o, off, v } => unsafe { set_field::<u32>(obj!(o), off, r!(v) as u32) },
+            Op::FSet64 { o, off, v } => unsafe { set_field::<u64>(obj!(o), off, r!(v)) },
             Op::FSetRef { o, off, v } => {
-                let obj = r!(o);
+                let obj = obj!(o);
                 let val = r!(v);
                 // SAFETY: the object and the stored value are live (or `null` /
                 // `undefined`).
@@ -1667,14 +1682,19 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 safepoint!();
             }
             // SAFETY (union ops): union registers hold 0 or live objects.
-            Op::UnboxPrim { d, s } => set!(d, unsafe { field::<u64>(r!(s), 8) }),
-            Op::TypeOf { d, s } => {
-                let tag = typeof_tag(
-                    prog,
-                    first_class,
-                    unsafe { heap.kind_of(r!(s)) },
-                    closure_range,
-                );
+            Op::UnboxPrim { d, s, kind } => {
+                set!(d, unsafe { tsl_runtime::unbox_prim(kind.tag(), r!(s)) })
+            }
+            Op::TypeOf { d, s, prim } => {
+                let tag = match prim {
+                    Some(k) => prim_typeof(k, r!(s)),
+                    None => typeof_tag(
+                        prog,
+                        first_class,
+                        unsafe { heap.kind_of(r!(s)) },
+                        closure_range,
+                    ),
+                };
                 let st = heap.alloc_str(tag);
                 set!(d, st);
                 safepoint!();
@@ -1717,9 +1737,27 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 set!(d, ks);
                 safepoint!();
             }
-            Op::CheckNonNull { s } => {
-                if is_nullish(r!(s)) {
-                    fail!(RuntimeError::nullish());
+            Op::NullTest { d, s, test } => {
+                let v = r!(s);
+                set_bool!(
+                    d,
+                    match test {
+                        0 => v == tsl_runtime::UNDEFINED,
+                        1 => v == tsl_runtime::NULL,
+                        _ => is_nullish(v),
+                    }
+                )
+            }
+            Op::CheckNonNull { s, what, aux } => {
+                let v = r!(s);
+                if is_nullish(v) {
+                    // (`aux` is a register only for the index keys.)
+                    let index = if what >> 2 == tsl_runtime::null_use::KEY_NAME {
+                        0
+                    } else {
+                        r!(aux)
+                    };
+                    fail!(null_use_error(prog, v, what, aux, index));
                 }
             }
 
@@ -1918,10 +1956,14 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                     set!(d, obj);
                     safepoint!();
                 }
-                ExtOp::TypeTest { d, s, test } => {
-                    // SAFETY: tested registers hold 0 or live objects.
-                    let ok =
-                        unsafe { type_test(prog, heap, first_class, closure_range, r!(s), test) };
+                ExtOp::TypeTest { d, s, test, prim } => {
+                    let ok = match prim {
+                        Some(k) => prim_type_test(k, r!(s), test),
+                        // SAFETY: tested registers hold 0 or live objects.
+                        None => unsafe {
+                            type_test(prog, heap, first_class, closure_range, r!(s), test)
+                        },
+                    };
                     set_bool!(d, ok);
                 }
                 ExtOp::CheckedCast { d, s, t } => {
@@ -2101,7 +2143,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 pc = t as usize
             }
             Op::JmpIf { c, t } => {
-                if r!(c) != 0 {
+                if r!(c) & 1 != 0 {
                     if (t as usize) < pc {
                         tick!();
                     }
@@ -2109,7 +2151,7 @@ pub(crate) fn run(st: State<'_>, entry: u32, args: &[Raw]) -> Result<Option<Raw>
                 }
             }
             Op::JmpIfNot { c, t } => {
-                if r!(c) == 0 {
+                if r!(c) & 1 == 0 {
                     if (t as usize) < pc {
                         tick!();
                     }
@@ -2455,6 +2497,22 @@ pub(crate) fn call_host_fn(
     }
 }
 
+const _: () = assert!(tsl_mir::UNDEFINED_F64_BITS == tsl_runtime::UNDEFINED_F64);
+
+/// Gives the fields of new object `obj` their initial values (`init`: the
+/// class's [`tsl_bytecode::Class::init`]).
+///
+/// # Safety
+///
+/// `obj` must be a new object of the class.
+#[inline(never)]
+pub(crate) unsafe fn init_fields(obj: Raw, init: &[(u32, u64)]) {
+    for &(off, w) in init {
+        // SAFETY: guaranteed by the caller.
+        unsafe { *((obj as *mut u8).add(off as usize) as *mut u64) = w };
+    }
+}
+
 /// Creates a TypeScript error object for a runtime error.
 fn make_error(
     heap: &mut Heap,
@@ -2548,6 +2606,29 @@ fn error_of_object(info: &tsl_bytecode::ErrorInfo, exc: Raw) -> RuntimeError {
 
 /// JavaScript's `typeof` of a value of `kind`; closures have GC type ids in
 /// `closures`.
+/// `typeof` of a primitive of kind `k` (raw `raw`).
+#[inline(never)]
+pub(crate) fn prim_typeof(k: PrimKind, raw: u64) -> &'static str {
+    match tsl_runtime::prim_missing(k.tag(), raw) {
+        Some(tsl_runtime::UNDEFINED) => "undefined",
+        Some(_) => "object",
+        None if k == PrimKind::Bool => "boolean",
+        None => "number",
+    }
+}
+
+/// A type test on a primitive of kind `k` (raw `raw`).
+#[inline(never)]
+pub(crate) fn prim_type_test(k: PrimKind, raw: u64, test: TypeTest) -> bool {
+    match (tsl_runtime::prim_missing(k.tag(), raw), test) {
+        (None, test) => test.on_prim(k),
+        (Some(m), TypeTest::Undefined) => m == tsl_runtime::UNDEFINED,
+        (Some(m), TypeTest::Null) => m == tsl_runtime::NULL,
+        (Some(_), TypeTest::Nullish) => true,
+        (Some(_), _) => false,
+    }
+}
+
 fn typeof_tag(
     prog: &Program,
     first_class: u32,
@@ -2704,6 +2785,10 @@ pub(crate) unsafe fn array_to_string(heap: &Heap, v: Raw, seen: &mut Vec<Raw>) -
                 out.push(',');
             }
             let x = array_get(v, i).unwrap_or(0);
+            if p != tsl_runtime::PRIM_REF && tsl_runtime::prim_missing(p, x).is_some() {
+                // (`undefined` and `null` join as nothing.)
+                continue;
+            }
             match p {
                 tsl_runtime::PRIM_REF => match heap.kind_of(x) {
                     ValueKind::Undefined | ValueKind::Null => {}
@@ -2715,7 +2800,7 @@ pub(crate) unsafe fn array_to_string(heap: &Heap, v: Raw, seen: &mut Vec<Raw>) -
                 2 => out.push_str(&(x as u32 as i32).to_string()),
                 3 => out.push_str(&(x as i64).to_string()),
                 4 => out.push_str(&(x as u8).to_string()),
-                _ => out.push_str(if x & 1 != 0 { "true" } else { "false" }),
+                _ => out.push_str(tsl_runtime::bool_text(x)),
             }
         }
         seen.pop();
@@ -2824,7 +2909,7 @@ unsafe fn iface_read(
     let Some(t) = itable(prog, heap, obj, first_class, iface) else {
         return Ok(None);
     };
-    let (off, size, check_init, is_ref) = t.fields[member as usize];
+    let (off, size, is_ref) = t.fields[member as usize];
     // SAFETY: the itable gives a field of the object's class.
     let v = unsafe {
         if is_ref {
@@ -2837,9 +2922,6 @@ unsafe fn iface_read(
             }
         }
     };
-    if check_init && v == 0 {
-        return Err(RuntimeError::uninit_field());
-    }
     Ok(Some(v))
 }
 
@@ -2863,7 +2945,7 @@ unsafe fn iface_write(
     let Some(t) = itable(prog, heap, obj, first_class, iface) else {
         return Ok(false);
     };
-    let (off, size, _, is_ref) = t.fields[member as usize];
+    let (off, size, is_ref) = t.fields[member as usize];
     // SAFETY: as above.
     unsafe {
         if is_ref {
@@ -2902,6 +2984,7 @@ unsafe fn type_test(
         TypeTest::Undefined => kind == ValueKind::Undefined,
         TypeTest::Nullish => is_nullish(v),
         TypeTest::Prim(p) => kind == ValueKind::Prim(p.tag()),
+        TypeTest::Number => matches!(kind, ValueKind::Prim(t) if t != BOOL_TAG),
         TypeTest::Str => kind == ValueKind::Str,
         TypeTest::Array => kind == ValueKind::Array,
         TypeTest::Function => matches!(kind, ValueKind::Object(t) if is_closure(t)),
@@ -3031,6 +3114,58 @@ fn collect(
     }
 }
 
+/// The error of an array or field instruction at `pc` whose object is
+/// `undefined` / `null` `v` (a null check fused into it, see `obj!`);
+/// `regs` are the frame's registers.
+#[cold]
+#[inline(never)]
+fn fused_null_error(
+    prog: &Program,
+    func: &tsl_bytecode::Function,
+    pc: u32,
+    v: Raw,
+    regs: &[Raw],
+) -> RuntimeError {
+    let i = func.null_sites.partition_point(|s| s.0 < pc);
+    let (_, what, aux) = func.null_sites.get(i).copied().unwrap_or((pc, 0, 0));
+    let index = if what >> 2 == tsl_runtime::null_use::KEY_NAME {
+        0
+    } else {
+        regs[aux as usize]
+    };
+    null_use_error(prog, v, what, aux, index)
+}
+
+/// The error of a read or call of `undefined` / `null` value `v`
+/// (`tsl_bytecode::Op::CheckNonNull`; `index` is the value of register
+/// `aux` for the index keys).
+#[cold]
+#[inline(never)]
+fn null_use_error(prog: &Program, v: Raw, what: u8, aux: u32, index: Raw) -> RuntimeError {
+    use tsl_runtime::null_use as null_key;
+    let key = match what >> 2 {
+        null_key::KEY_NAME => Some(prog.strings[aux as usize].clone()),
+        null_key::KEY_INDEX_I32 => Some((index as i32).to_string()),
+        null_key::KEY_INDEX_F64 => Some(num::f64_to_string(f64::from_bits(index))),
+        _ => None,
+    };
+    RuntimeError::null_use(v, what & 3, key.as_deref())
+}
+
+/// The missing element of array `arr` (a read past its end), if its
+/// elements can hold one.
+///
+/// # Safety
+///
+/// `arr` must be a live array.
+#[cold]
+#[inline(never)]
+unsafe fn missing_elem_of(arr: Raw) -> Option<Raw> {
+    // SAFETY: guaranteed by the caller.
+    tsl_runtime::missing_elem(unsafe { tsl_runtime::layout_of(arr) }.prim)
+}
+
+#[cold]
 fn array_index_error(arr: Raw, index: i64) -> RuntimeError {
     // SAFETY: reference registers hold live arrays.
     let len = unsafe { array_len(arr) };
@@ -3062,6 +3197,7 @@ fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
         ConvOp::WrapU8 => v & 0xff,
         ConvOp::BoolToI32 => v,
         ConvOp::RefToBool => !is_nullish(v) as u64,
+        ConvOp::NullSafeAddr => tsl_runtime::null_safe_addr(v),
         // SAFETY: union registers hold 0 or live objects of `heap`.
         ConvOp::UnionToStr => unsafe { union_to_str(heap, v) },
         // SAFETY: union registers hold 0 or live objects of `heap`.
@@ -3077,13 +3213,13 @@ fn convert(op: ConvOp, v: Raw, heap: &mut Heap) -> Raw {
             (x != 0.0 && !x.is_nan()) as u64
         }
         // SAFETY: string registers hold references from `heap`.
-        ConvOp::StrToBool => (unsafe { str_len(v) } != 0) as u64,
+        ConvOp::StrToBool => (unsafe { tsl_runtime::string::str_truthy(v) }) as u64,
         ConvOp::BoolToStr => heap.prim_string(PrimKind::Bool.tag() as u64 + 1, v),
         ConvOp::I32ToStr => heap.prim_string(PrimKind::I32.tag() as u64 + 1, v),
         ConvOp::I64ToStr => heap.prim_string(PrimKind::I64.tag() as u64 + 1, v),
         ConvOp::F32ToStr => heap.prim_string(PrimKind::F32.tag() as u64 + 1, v),
         ConvOp::F64ToStr => heap.prim_string(PrimKind::F64.tag() as u64 + 1, v),
         // SAFETY: string registers hold references from `heap`.
-        ConvOp::StrToF64 => num::str_to_f64(&unsafe { str_ref(v) }).to_bits(),
+        ConvOp::StrToF64 => unsafe { tsl_runtime::string::str_number(v) }.to_bits(),
     }
 }

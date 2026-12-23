@@ -1,5 +1,6 @@
-// Variables closures assign are narrowed, and checked when read; a
-// conditional of literals keeps them for a literal union target.
+// Variables closures assign are narrowed; a conditional of literals keeps
+// them for a literal union target. (A `null` read as a number counts as NaN,
+// not 0 as in JavaScript: docs/ts-differences.md.)
 function make(): (x: number) => number {
   let handle: 0 | 1 | null = null;
   return (x: number) => {

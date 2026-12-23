@@ -13,5 +13,4 @@ true
 part5,part6,part7,part8,part9,part10,par ,part6,part7,part8,p 20
 item-0;item-500;item-1000;item-1500; last=item-1999
 comparison: true true false
-uncaught RangeError: string index 5 is out of range for a string of length 5
-    at <module> (strings.ts:52)
+out of range: undefined

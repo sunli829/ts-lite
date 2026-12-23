@@ -1,5 +1,5 @@
-// Dictionary reads are `T` (as in TypeScript), a `TypeError` when the entry
-// is missing; `T | undefined` where `undefined` is expected.
+// Dictionary reads are `T` (as in TypeScript); a missing entry is
+// `undefined`, as in JavaScript.
 type Person = { name: string };
 const people: Record<string, Person> = { mira: { name: "Mira" } };
 const n: Record<string, number> = { a: 1 };
@@ -34,11 +34,8 @@ n[key] *= 10;
 const t: Record<string, string> = { x: "a" };
 t.x += "b";
 console.log(n.c, n.d, n.a, t.x);
-try {
-  n.zz += 1;
-} catch (e) {
-  console.log("missing:", e instanceof TypeError);
-}
+n.zz += 1;
+console.log(n.zz);
 
 // Assignments narrow fields; an assignment's value has the assigned type.
 class Cache {

@@ -30,8 +30,6 @@ pub(crate) struct CaptureInfo {
     pub ty: Ty,
     pub boxed: bool,
     pub mutable: bool,
-    /// A `let x!: T;` variable: its `T` (see `FnCtx::definite`).
-    pub definite: Option<Ty>,
 }
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
@@ -740,14 +738,13 @@ impl Checker<'_> {
             return None;
         }
         let level = self.outer.len().checked_sub(1)?;
-        let (source, ty, boxed, mutable, definite) = self.capture_from(level, name)?;
+        let (source, ty, boxed, mutable) = self.capture_from(level, name)?;
         ctx.captures.push(CaptureInfo {
             name: name.to_string(),
             source,
             ty,
             boxed,
             mutable,
-            definite,
         });
         Some(ctx.captures.len() as u32 - 1)
     }
@@ -756,7 +753,7 @@ impl Checker<'_> {
         &mut self,
         level: usize,
         name: &str,
-    ) -> Option<(CaptureSource, Ty, bool, bool, Option<Ty>)> {
+    ) -> Option<(CaptureSource, Ty, bool, bool)> {
         let c = &self.outer[level];
         if name == "this" {
             if !c.is_lambda {
@@ -766,7 +763,6 @@ impl Checker<'_> {
                     self.classes[class].ty,
                     false,
                     false,
-                    None,
                 ));
             }
             if !c.lexical_this {
@@ -786,8 +782,7 @@ impl Checker<'_> {
                     } else {
                         l.ty
                     };
-                    let definite = c.definite.get(id).copied();
-                    return Some((CaptureSource::Local(*id), ty, l.boxed, *mutable, definite));
+                    return Some((CaptureSource::Local(*id), ty, l.boxed, *mutable));
                 }
                 if scope.contains_key(name) {
                     return None;
@@ -799,7 +794,7 @@ impl Checker<'_> {
                     // (A use from a nested closure: as a direct one, the
                     // return type guessed for it must be checked again.)
                     self.outer[level].self_used = true;
-                    return Some((CaptureSource::Local(LocalId(0)), ty, false, false, None));
+                    return Some((CaptureSource::Local(LocalId(0)), ty, false, false));
                 }
             }
             if !c.is_lambda {
@@ -816,18 +811,12 @@ impl Checker<'_> {
             } else {
                 x.ty
             };
-            return Some((
-                CaptureSource::Capture(i as u32),
-                ty,
-                x.boxed,
-                x.mutable,
-                x.definite,
-            ));
+            return Some((CaptureSource::Capture(i as u32), ty, x.boxed, x.mutable));
         }
         if level == 0 {
             return None;
         }
-        let (src, ty, boxed, mutable, definite) = self.capture_from(level - 1, name)?;
+        let (src, ty, boxed, mutable) = self.capture_from(level - 1, name)?;
         let c = &mut self.outer[level];
         c.captures.push(CaptureInfo {
             name: name.to_string(),
@@ -835,14 +824,12 @@ impl Checker<'_> {
             ty,
             boxed,
             mutable,
-            definite,
         });
         Some((
             CaptureSource::Capture(c.captures.len() as u32 - 1),
             ty,
             boxed,
             mutable,
-            definite,
         ))
     }
 
@@ -857,9 +844,8 @@ impl Checker<'_> {
         };
         let e = mk(ExprKind::Load(place), c.ty, span);
         let boxed = c.boxed;
-        let definite = c.definite;
         let missing_ok = std::mem::take(&mut self.ident_missing_ok);
-        let x = match self.narrowed(ctx, &crate::narrow::NKey::Capture(index)) {
+        match self.narrowed(ctx, &crate::narrow::NKey::Capture(index)) {
             // (A boxed variable other closures may assign is checked when
             // read, as a module variable is.)
             Some(t) if boxed => {
@@ -871,10 +857,6 @@ impl Checker<'_> {
             }
             Some(t) => self.narrow_expr(e, t),
             None => e,
-        };
-        match definite {
-            Some(t) if !missing_ok => self.definite_read(x, t),
-            _ => x,
         }
     }
 
@@ -1879,6 +1861,8 @@ impl Checker<'_> {
         } else {
             self.check_args(ctx, "the function", &params, args, span)
         };
+        let text = self.callee_text(ctx, &callee);
+        let callee = crate::expr::deref(callee, hir::Access::Call(text));
         mk(
             ExprKind::CallClosure {
                 callee: Box::new(callee),
@@ -1887,6 +1871,57 @@ impl Checker<'_> {
             ret,
             span,
         )
+    }
+
+    /// The source text of a called function value, as JavaScript's "is not
+    /// a function" message shows it: `f`, `o.f`, `this.f`, otherwise
+    /// `(intermediate value)`.
+    fn callee_text(&mut self, ctx: &FnCtx, e: &hir::Expr) -> String {
+        let name = match &e.kind {
+            ExprKind::Load(Place::Local(l)) => ctx.locals[l.0 as usize].name.clone(),
+            ExprKind::Load(Place::Global(g)) => self.globals[g.0 as usize].name.clone(),
+            ExprKind::Load(Place::Capture(i) | Place::CaptureBox(i)) => ctx
+                .captures
+                .get(*i as usize)
+                .map_or_else(String::new, |c| c.name.clone()),
+            ExprKind::Load(Place::Field {
+                object,
+                class,
+                field,
+            }) => format!(
+                "{}.{}",
+                self.callee_text(ctx, object),
+                self.classes[class.0 as usize].fields[*field as usize].name
+            ),
+            ExprKind::Load(Place::IfaceField { object, member, .. }) => {
+                let field = self
+                    .members_of(object.ty)
+                    .and_then(|m| m.fields.get(*member as usize).map(|f| f.0.clone()));
+                match field {
+                    Some(f) => format!("{}.{f}", self.callee_text(ctx, object)),
+                    None => String::new(),
+                }
+            }
+            ExprKind::Load(Place::Elem { array, index }) => {
+                let index = match &index.kind {
+                    ExprKind::Const(hir::Const::I32(n)) => n.to_string(),
+                    ExprKind::Const(hir::Const::F64(n)) if n.fract() == 0.0 => {
+                        (*n as i64).to_string()
+                    }
+                    _ => self.callee_text(ctx, index),
+                };
+                format!("{}[{index}]", self.callee_text(ctx, array))
+            }
+            ExprKind::Deref { expr, .. } | ExprKind::NonNull(expr) | ExprKind::Convert(expr) => {
+                return self.callee_text(ctx, expr);
+            }
+            _ => String::new(),
+        };
+        if name.is_empty() || name.starts_with('<') || name.starts_with('#') {
+            "(intermediate value)".into()
+        } else {
+            name
+        }
     }
 }
 

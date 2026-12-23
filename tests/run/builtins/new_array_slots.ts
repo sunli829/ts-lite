@@ -1,5 +1,5 @@
-// `new Array(n)` reserves n slots: filled with undefined where elements
-// may be undefined; references not assigned yet throw when read.
+// `new Array(n)` reserves n slots, all `undefined` (as holes read in
+// JavaScript).
 const lines = ["a", "bb", "ccc"];
 const out: string[] = new Array(lines.length);
 for (let i = 0; i < lines.length; i++) out[i] = lines[i].toUpperCase();

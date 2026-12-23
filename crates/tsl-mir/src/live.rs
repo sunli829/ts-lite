@@ -4,7 +4,7 @@
 //! once they are dead, so that the collector does not keep their objects
 //! alive (design doc 6.2).
 
-use crate::{Block, Function, Inst, Terminator, Var};
+use crate::{Block, Function, Inst, NullKey, Terminator, Var};
 
 /// A set of variables of one function.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,9 +201,14 @@ impl Inst {
             | UnboxPrim { src, .. }
             | TypeTest { src, .. }
             | TypeOf { src, .. }
-            | CheckNonNull { src }
             | ArrayTag { array: src, .. }
             | CheckedCast { src, .. } => f(*src),
+            CheckNonNull { src, key, .. } => {
+                f(*src);
+                if let NullKey::Index(i) = key {
+                    f(*i);
+                }
+            }
             Binary { lhs, rhs, .. } | Compare { lhs, rhs, .. } | ValueEq { lhs, rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
@@ -310,9 +315,14 @@ impl Inst {
             | UnboxPrim { src, .. }
             | TypeTest { src, .. }
             | TypeOf { src, .. }
-            | CheckNonNull { src }
             | ArrayTag { array: src, .. }
             | CheckedCast { src, .. } => f(src),
+            CheckNonNull { src, key, .. } => {
+                f(src);
+                if let NullKey::Index(i) = key {
+                    f(i);
+                }
+            }
             Binary { lhs, rhs, .. } | Compare { lhs, rhs, .. } | ValueEq { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);

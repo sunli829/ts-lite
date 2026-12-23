@@ -495,12 +495,6 @@ pub enum Op {
         o: Reg,
         off: u16,
     },
-    /// Nullable reference field load (without failing when zero).
-    FGetRefNull {
-        d: Reg,
-        o: Reg,
-        off: u16,
-    },
     FSet8 {
         o: Reg,
         off: u16,
@@ -577,13 +571,17 @@ pub enum Op {
         s: Reg,
         kind: PrimKind,
     },
+    /// The primitive of `kind` in a union value (`tsl_runtime::unbox_prim`).
     UnboxPrim {
         d: Reg,
         s: Reg,
+        kind: PrimKind,
     },
+    /// `typeof` of a union value, or of a primitive of `prim`.
     TypeOf {
         d: Reg,
         s: Reg,
+        prim: Option<PrimKind>,
     },
     ValueEq {
         d: Reg,
@@ -591,8 +589,20 @@ pub enum Op {
         b: Reg,
         equal: bool,
     },
+    /// `d` = whether reference `s` is `undefined` (`test` 0), `null` (1)
+    /// or either (2): `TypeTest` of those on a reference.
+    NullTest {
+        d: Reg,
+        s: Reg,
+        test: u8,
+    },
+    /// Fails when `s` is `null` or `undefined`. `what` is the
+    /// [`tsl_runtime::null_use`] code (use and key kind); `aux` is the
+    /// key's string index or register.
     CheckNonNull {
         s: Reg,
+        what: u8,
+        aux: u32,
     },
     DictGet {
         d: Reg,
@@ -915,10 +925,12 @@ pub enum ExtOp {
         args: u32,
         n: u16,
     },
+    /// A test on a union value, or on a primitive of `prim`.
     TypeTest {
         d: Reg,
         s: Reg,
         test: TypeTest,
+        prim: Option<PrimKind>,
     },
     CheckedCast {
         d: Reg,
@@ -980,6 +992,43 @@ pub struct Function {
     /// Run-length encoded `(pc, SourceLoc)` table sorted by `pc`.
     #[serde(default)]
     pub line_table: Vec<(u32, SourceLoc)>,
+    /// Null checks fused into the array or field instruction that follows
+    /// them, sorted by `pc`: `(pc, what, aux)` as the operands of the
+    /// [`Op::CheckNonNull`] it stands for (see [`Op::checks_null`]).
+    #[serde(default)]
+    pub null_sites: Vec<(u32, u8, u32)>,
+}
+
+impl Op {
+    /// Whether the instruction fails (as a [`Op::CheckNonNull`] of that
+    /// register would) when the object it reads or writes, register `r`,
+    /// is `undefined` / `null`: the array and field instructions, into
+    /// which the code generator fuses a check of their object
+    /// ([`Function::null_sites`]).
+    pub fn checks_null(&self, r: Reg) -> bool {
+        match *self {
+            Op::ArrLen { a, .. }
+            | Op::ArrGet { a, .. }
+            | Op::ArrGetU8Fast { a, .. }
+            | Op::ArrGetI32Fast { a, .. }
+            | Op::ArrGetF64Fast { a, .. }
+            | Op::ArrGetRefFast { a, .. }
+            | Op::ArrSet { a, .. }
+            | Op::ArrSetU8Fast { a, .. }
+            | Op::ArrSetI32Fast { a, .. }
+            | Op::ArrSetF64Fast { a, .. }
+            | Op::ArrSetRefFast { a, .. } => a == r,
+            Op::FGet8 { o, .. }
+            | Op::FGet32 { o, .. }
+            | Op::FGet64 { o, .. }
+            | Op::FGetRef { o, .. }
+            | Op::FSet8 { o, .. }
+            | Op::FSet32 { o, .. }
+            | Op::FSet64 { o, .. }
+            | Op::FSetRef { o, .. } => o == r,
+            _ => false,
+        }
+    }
 }
 
 impl Function {
@@ -1008,10 +1057,9 @@ pub struct Handler {
 /// How a class implements an interface.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ITable {
-    /// Offset, size in bytes and "must not be null" of each field.
-    /// Offset, size, whether it is a non-null reference (checked when
-    /// read), whether it is a reference (for the write barrier).
-    pub fields: Vec<(u16, u8, bool, bool)>,
+    /// Offset, size in bytes, and whether it is a reference (for the
+    /// write barrier), of each field.
+    pub fields: Vec<(u16, u8, bool)>,
     pub methods: Vec<u32>,
 }
 
@@ -1036,6 +1084,9 @@ pub struct Class {
     pub fields: Vec<(String, u32, tsl_mir::ElemKind, tsl_mir::DynParam)>,
     /// Method names and vtable slots (for dynamic calls).
     pub methods: Vec<(String, u32)>,
+    /// The non-zero words of a new object
+    /// ([`tsl_mir::ClassLayout::initial_words`]).
+    pub init: Vec<(u32, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

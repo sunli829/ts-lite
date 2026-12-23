@@ -55,7 +55,8 @@ pub(crate) fn children_mut(e: &mut hir::Expr) -> Vec<&mut hir::Expr> {
         | E::DictKeys(x)
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
-        | E::NonNull(x) => vec![&mut **x],
+        | E::NonNull(x)
+        | E::Deref { expr: x, .. } => vec![&mut **x],
         E::Concat(xs)
         | E::Call { args: xs, .. }
         | E::CallHost { args: xs, .. }
@@ -139,7 +140,8 @@ pub(crate) fn children(e: &hir::Expr) -> Vec<&hir::Expr> {
         | E::DictKeys(x)
         | E::TypeTest { expr: x, .. }
         | E::TypeOf(x)
-        | E::NonNull(x) => vec![&**x],
+        | E::NonNull(x)
+        | E::Deref { expr: x, .. } => vec![&**x],
         E::Concat(xs)
         | E::Call { args: xs, .. }
         | E::CallHost { args: xs, .. }
@@ -226,7 +228,7 @@ pub(crate) fn stmt_parts_mut(s: &mut hir::Stmt) -> (Vec<&mut hir::Stmt>, Vec<&mu
                 .collect(),
         ),
         S::Labeled { body, .. } | S::Block(body) => (body.iter_mut().collect(), Vec::new()),
-        S::Break(_) | S::Continue(_) => (Vec::new(), Vec::new()),
+        S::Break(_) | S::Continue(_) | S::Exhausted => (Vec::new(), Vec::new()),
         S::Try {
             body,
             catch,
@@ -264,7 +266,7 @@ pub(crate) fn stmt_parts(s: &hir::Stmt) -> (Vec<&hir::Stmt>, Vec<&hir::Expr>) {
                 .collect(),
         ),
         S::Labeled { body, .. } | S::Block(body) => (body.iter().collect(), Vec::new()),
-        S::Break(_) | S::Continue(_) => (Vec::new(), Vec::new()),
+        S::Break(_) | S::Continue(_) | S::Exhausted => (Vec::new(), Vec::new()),
         S::Try {
             body,
             catch,

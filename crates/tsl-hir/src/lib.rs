@@ -417,6 +417,10 @@ pub enum Stmt {
     },
     Break(LabelId),
     Continue(LabelId),
+    /// The end of a `switch` with a case for every member of the union of
+    /// its subject: unreachable for the types (as in TypeScript); at run
+    /// time (a value outside its type) execution continues after it.
+    Exhausted,
     Block(Vec<Stmt>),
     /// Throws an `Error` object.
     Throw(Expr),
@@ -470,6 +474,8 @@ pub enum TypeTest {
     Nullish,
     /// A (boxed) value of a primitive type: numbers and booleans.
     Prim(Ty),
+    /// A (boxed) number of any representation (`typeof` is "number").
+    Number,
     Str,
     Array,
     Function,
@@ -522,6 +528,18 @@ pub enum Place {
     /// captured by closures and declared again on each loop iteration,
     /// which makes a new box: see [`ExprKind::CellLet`]).
     CaptureCell(u32),
+}
+
+/// What a value that must not be `null` / `undefined` is used for (see
+/// [`ExprKind::Deref`]), naming the property as JavaScript's messages do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Access {
+    /// Reading property (or calling method) `.0`.
+    Read(String),
+    /// Writing property `.0`.
+    Write(String),
+    /// Calling the function value written as `.0` (`f`, `o.f`).
+    Call(String),
 }
 
 /// The operator of a compound assignment.
@@ -635,8 +653,19 @@ thread_local! {
 }
 
 /// Evaluates a `Math` function with JavaScript semantics (`b` is ignored
-/// by functions of one operand, both by `random`).
+/// by functions of one operand, both by `random`). A NaN result is the
+/// plain NaN, never `undefined` / `null` in a `number` slot (NaN payloads
+/// that some functions, such as `abs`, would pass through).
 pub fn eval_math(op: MathOp, a: f64, b: f64) -> f64 {
+    let r = eval_math_raw(op, a, b);
+    if r.is_nan() {
+        f64::NAN
+    } else {
+        r
+    }
+}
+
+fn eval_math_raw(op: MathOp, a: f64, b: f64) -> f64 {
     use MathOp::*;
     match op {
         Sqrt => a.sqrt(),
@@ -1245,6 +1274,13 @@ pub enum ExprKind {
     /// `expr!`: fails with a `TypeError` when the value is `null` or
     /// `undefined`.
     NonNull(Box<Expr>),
+    /// The value of `expr`, about to be used as `access` says: fails with
+    /// JavaScript's `TypeError` when it is `null` or `undefined`
+    /// ("Cannot read properties of undefined (reading 'x')").
+    Deref {
+        expr: Box<Expr>,
+        access: Access,
+    },
     /// Runs the statements, then evaluates `value`.
     Seq {
         stmts: Vec<Stmt>,

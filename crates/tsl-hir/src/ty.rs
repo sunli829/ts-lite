@@ -675,6 +675,13 @@ impl Ty {
             )
     }
 
+    /// Whether a slot of this type can also hold `undefined` and `null` at
+    /// run time (TypeScript's types are not sound: `xs[i]`, `x!`, ...):
+    /// every type but the integer extensions and `f32`.
+    pub fn holds_missing(self) -> bool {
+        self.is_reference() || matches!(self.repr(), Ty::F64 | Ty::Bool)
+    }
+
     /// Whether values of this type can be stored in variables, passed and
     /// returned.
     pub fn is_value(self) -> bool {

@@ -34,12 +34,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         itable_index[(t.class * n_ifaces + t.iface) as usize] = itables.len() as u32;
         let mut fields = Vec::new();
         for &(off, elem) in &t.fields {
-            fields.push((
-                field_offset("<itable>", off)?,
-                elem.size(),
-                elem == ElemKind::Ref,
-                elem.is_ref(),
-            ));
+            fields.push((field_offset("<itable>", off)?, elem.size(), elem.is_ref()));
         }
         itables.push(crate::ITable {
             fields,
@@ -80,6 +75,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
                     .map(|((n, (off, k)), cast)| (n.clone(), *off, *k, cast.clone()))
                     .collect(),
                 methods: c.methods.clone(),
+                init: c.initial_words(),
             })
             .collect(),
         consts,
@@ -125,6 +121,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
     let reg = |v: mir::Var| -> Reg { alloc.map[v.0 as usize] };
     let const_bools = single_const_bools(f);
     let mut line_table: Vec<(u32, mir::SourceLoc)> = Vec::new();
+    let mut null_sites: Vec<(u32, u8, u32)> = Vec::new();
     let mut record_loc = |pc: u32, loc: mir::SourceLoc| {
         if line_table.last().is_none_or(|&(_, prev)| prev != loc) {
             line_table.push((pc, loc));
@@ -184,6 +181,25 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
             if em.code.len() as u32 > inst_pc {
                 record_loc(inst_pc, inst_loc);
             }
+            // A null check followed by the one array or field instruction
+            // that uses its object: the instruction checks (see
+            // `Op::checks_null`).
+            if let (Inst::CheckNonNull { src, .. }, true) =
+                (inst, ii < end_inst && em.code.len() as u32 > inst_pc)
+            {
+                let next_pc = em.code.len();
+                let check = em.code[next_pc - 1];
+                em.gen_inst(&block.insts[ii])?;
+                ii += 1;
+                let fusable =
+                    em.code.len() == next_pc + 1 && em.code[next_pc].checks_null(reg(*src));
+                if let (Op::CheckNonNull { what, aux, .. }, true) = (check, fusable) {
+                    em.code.remove(next_pc - 1);
+                    null_sites.push((next_pc as u32 - 1, what, aux));
+                } else if em.code.len() > next_pc {
+                    record_loc(next_pc as u32, block.loc_at(ii - 1));
+                }
+            }
         }
         let next = bi + 1;
         let term_pc = em.code.len() as u32;
@@ -201,6 +217,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
         block_end[bi] = em.code.len() as u32;
     }
     let handlers = merge_handlers(f, &alloc.map, &block_start, &block_end);
+    debug_assert!(null_sites.is_sorted_by_key(|s| s.0));
     let is_target = patch_jumps(&mut em.code, &handlers, fixups, &block_start);
     fuse_loop_backedges(&mut em.code, &is_target);
     Ok(Function {
@@ -217,6 +234,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
         handlers,
         source: f.source,
         line_table,
+        null_sites,
     })
 }
 
@@ -922,8 +940,7 @@ impl Emitter<'_> {
             } => {
                 let (d, o, off) = (reg(*dst), reg(*object), field_offset(&f.name, *offset)?);
                 code.push(match elem {
-                    ElemKind::Ref => Op::FGetRef { d, o, off },
-                    ElemKind::NullableRef => Op::FGetRefNull { d, o, off },
+                    ElemKind::Ref | ElemKind::NullableRef => Op::FGetRef { d, o, off },
                     e => match e.size() {
                         1 => Op::FGet8 { d, o, off },
                         4 => Op::FGet32 { d, o, off },
@@ -1017,6 +1034,7 @@ impl Emitter<'_> {
             Inst::UnboxPrim { dst, src } => code.push(Op::UnboxPrim {
                 d: reg(*dst),
                 s: reg(*src),
+                kind: f.vars[dst.0 as usize].prim().expect("a primitive"),
             }),
             _ => unreachable!("not an object instruction"),
         }
@@ -1155,17 +1173,33 @@ impl Emitter<'_> {
             Op::Ext { idx }
         };
         match inst {
+            Inst::TypeTest {
+                dst,
+                src,
+                test:
+                    test @ (mir::TypeTest::Undefined | mir::TypeTest::Null | mir::TypeTest::Nullish),
+            } if f.vars[src.0 as usize].prim().is_none() => code.push(Op::NullTest {
+                d: reg(*dst),
+                s: reg(*src),
+                test: match test {
+                    mir::TypeTest::Undefined => 0,
+                    mir::TypeTest::Null => 1,
+                    _ => 2,
+                },
+            }),
             Inst::TypeTest { dst, src, test } => code.push(push_ext(
                 ext,
                 ExtOp::TypeTest {
                     d: reg(*dst),
                     s: reg(*src),
                     test: *test,
+                    prim: f.vars[src.0 as usize].prim(),
                 },
             )),
             Inst::TypeOf { dst, src } => code.push(Op::TypeOf {
                 d: reg(*dst),
                 s: reg(*src),
+                prim: f.vars[src.0 as usize].prim(),
             }),
             Inst::ValueEq {
                 dst,
@@ -1178,7 +1212,28 @@ impl Emitter<'_> {
                 b: reg(*rhs),
                 equal: *equal,
             }),
-            Inst::CheckNonNull { src } => code.push(Op::CheckNonNull { s: reg(*src) }),
+            Inst::CheckNonNull { src, op, key } => {
+                use tsl_runtime::null_use as null_key;
+                let op = match op {
+                    mir::NullOp::Use => tsl_runtime::null_use::USE,
+                    mir::NullOp::Read => tsl_runtime::null_use::READ,
+                    mir::NullOp::Write => tsl_runtime::null_use::WRITE,
+                    mir::NullOp::Call => tsl_runtime::null_use::CALL,
+                };
+                let (k, aux) = match *key {
+                    mir::NullKey::None => (null_key::KEY_NONE, 0),
+                    mir::NullKey::Name(s) => (null_key::KEY_NAME, s.0),
+                    mir::NullKey::Index(i) => match f.vars[i.0 as usize] {
+                        mir::MTy::F64 => (null_key::KEY_INDEX_F64, reg(i) as u32),
+                        _ => (null_key::KEY_INDEX_I32, reg(i) as u32),
+                    },
+                };
+                code.push(Op::CheckNonNull {
+                    s: reg(*src),
+                    what: op | (k << 2),
+                    aux,
+                })
+            }
             Inst::CheckedCast { dst, src, target } => code.push(push_ext(
                 ext,
                 ExtOp::CheckedCast {

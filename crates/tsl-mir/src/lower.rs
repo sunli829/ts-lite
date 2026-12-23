@@ -192,8 +192,11 @@ fn prim_kind(ty: Ty) -> PrimKind {
 enum PlaceRef {
     Local(Var),
     Global(u32, MTy),
+    /// (`key` names the place in the `TypeError` when `object` is `null`
+    /// or `undefined`; the same for the others.)
     Field {
         object: Var,
+        key: NullKey,
         offset: u32,
         elem: ElemKind,
         ty: MTy,
@@ -210,12 +213,14 @@ enum PlaceRef {
     },
     IfaceField {
         object: Var,
+        key: NullKey,
         iface: u32,
         member: u32,
         ty: MTy,
     },
     Elem {
         array: Var,
+        key: NullKey,
         index: Var,
         elem: ElemKind,
         ty: MTy,
@@ -223,6 +228,23 @@ enum PlaceRef {
         /// [`Inst::ArrayStoreCheck`]).
         check: Option<u32>,
     },
+}
+
+impl PlaceRef {
+    /// The object a read or write of the place dereferences, and how its
+    /// message names the place.
+    fn deref(&self) -> Option<(Var, NullKey)> {
+        match *self {
+            PlaceRef::Field { object, key, .. } | PlaceRef::IfaceField { object, key, .. } => {
+                Some((object, key))
+            }
+            PlaceRef::Elem { array, key, .. } => Some((array, key)),
+            PlaceRef::Local(_)
+            | PlaceRef::Global(..)
+            | PlaceRef::Boxed { .. }
+            | PlaceRef::CaptureSlot { .. } => None,
+        }
+    }
 }
 
 fn span_to_loc(sources: Option<&SourceMap>, span: Span) -> SourceLoc {
@@ -712,6 +734,39 @@ impl<'a> FnBuilder<'a> {
             .then_some(f)
     }
 
+    /// The name of the method in vtable slot `slot` of the class of `recv`.
+    fn method_name(&self, recv: Ty, slot: u32) -> String {
+        let name = self
+            ._prog
+            .class_of(recv.non_null())
+            .and_then(|c| self._prog.class(c).vtable.get(slot as usize))
+            .map(|f| self._prog.func(*f).name.as_str())
+            .unwrap_or("");
+        name.rsplit('.').next().unwrap_or(name).to_string()
+    }
+
+    /// Checks the arguments of a runtime or host function whose static
+    /// types are references that are not `null` or `undefined`: the
+    /// function reads them (a string's units, an array's elements).
+    fn check_runtime_args(&mut self, exprs: &[&hir::Expr], args: &[Var]) {
+        for (e, &v) in exprs.iter().zip(args) {
+            if e.ty.is_reference() && !e.ty.is_nullable() && !e.ty.is_dynamic() {
+                self.emit(Inst::CheckNonNull {
+                    src: v,
+                    op: NullOp::Use,
+                    key: NullKey::None,
+                });
+            }
+        }
+    }
+
+    /// Fails with JavaScript's `TypeError` when `v` is `null` or
+    /// `undefined`, naming property `name`.
+    fn deref_named(&mut self, v: Var, op: NullOp, name: &str) {
+        let key = NullKey::Name(self.strings.intern(name));
+        self.emit(Inst::CheckNonNull { src: v, op, key });
+    }
+
     /// Branches on condition `cond`: `&&`, `||` and `!` become control flow
     /// instead of computing a boolean.
     fn branch_on(&mut self, cond: &hir::Expr, then: BlockId, else_: BlockId) {
@@ -792,23 +847,32 @@ impl<'a> FnBuilder<'a> {
                 let v = b.new_var(value_ty);
                 b.locals.push(v);
             }
-            // (The checker sees that locals are assigned before they are
-            // read, and that values have their types.)
-            if !l.boxed
-                && l.ty.is_reference()
-                && !l.ty.is_nullable()
-                && !l.ty.is_dynamic()
-                && !l.ty.is_nullish()
-            {
-                let v = b.locals[i];
-                if b.non_null.len() <= v.0 as usize {
-                    b.non_null.resize(v.0 as usize + 1, false);
-                }
-                b.non_null[v.0 as usize] = true;
-            }
+        }
+        // (A method's receiver: calls check it.)
+        if f.captures.is_none()
+            && f.params.first().is_some_and(|p| {
+                let l = &f.locals[p.0 as usize];
+                l.name == "this" && !l.boxed && l.ty.is_reference()
+            })
+        {
+            b.non_null = vec![true];
         }
         b.cur = b.new_block();
         b
+    }
+
+    /// Whether block `b` may be reached: the entry, or the target of a jump
+    /// or a handler (unreached blocks end in `Unreachable`).
+    fn may_reach(&self, b: BlockId) -> bool {
+        b == BlockId(0)
+            || self.blocks.iter().any(|pb| {
+                pb.handler.is_some_and(|(h, _)| h == b)
+                    || match pb.term {
+                        Some(Terminator::Jump(t)) => t == b,
+                        Some(Terminator::Branch { then, else_, .. }) => then == b || else_ == b,
+                        _ => false,
+                    }
+            })
     }
 
     fn build(mut self, f: &hir::Function) -> Function {
@@ -817,11 +881,12 @@ impl<'a> FnBuilder<'a> {
             self.emit(Inst::BoxSet { boxed: boxv, value });
         }
         self.stmts(&f.body);
-        if self.blocks[self.cur.0 as usize].term.is_none() {
-            let term = if mty(f.ret).is_none() {
-                Terminator::Return(None)
-            } else {
-                Terminator::Unreachable
+        if self.blocks[self.cur.0 as usize].term.is_none() && self.may_reach(self.cur) {
+            // Falling off the end returns `undefined` (reached by a value
+            // outside its type, e.g. past an exhaustive `switch`).
+            let term = match mty(f.ret) {
+                None => Terminator::Return(None),
+                Some(t) => Terminator::Return(Some(self.missing(t))),
             };
             self.terminate(term);
         }
@@ -1053,6 +1118,8 @@ impl<'a> FnBuilder<'a> {
                 self.jump(exit);
                 self.switch_to(exit);
             }
+            // (Execution continues after the `switch`.)
+            hir::Stmt::Exhausted => {}
             hir::Stmt::Break(label) => {
                 let (target, _, depth) = self.jumps[label];
                 self.run_finallies(depth);
@@ -1206,6 +1273,21 @@ impl<'a> FnBuilder<'a> {
         dst
     }
 
+    /// `undefined` in the representation of `ty` (0 for the integer
+    /// types, which cannot hold it).
+    fn missing(&mut self, ty: MTy) -> Var {
+        let undefined = self.konst(Const::Undefined, MTy::Ref);
+        if ty.is_ref() {
+            return undefined;
+        }
+        let dst = self.new_var(ty);
+        self.emit(Inst::UnboxPrim {
+            dst,
+            src: undefined,
+        });
+        dst
+    }
+
     /// Lowers operands left to right. A variable read is copied when a
     /// later operand has side effects that could change it.
     fn operands(&mut self, exprs: &[&hir::Expr]) -> Vec<Var> {
@@ -1272,7 +1354,12 @@ impl<'a> FnBuilder<'a> {
                     self.konst(Const::Str(id), MTy::Str)
                 }
                 hir::Const::Null => self.konst(Const::Null, MTy::Ref),
-                hir::Const::Undefined => self.konst(Const::Undefined, MTy::Ref),
+                // (`undefined` typed as a number or boolean: the missing
+                // value in that representation.)
+                hir::Const::Undefined => match mty(e.ty) {
+                    Some(t @ (MTy::F64 | MTy::Bool)) => self.missing(t),
+                    _ => self.konst(Const::Undefined, MTy::Ref),
+                },
             }),
             ExprKind::Load(Place::Local(l)) if !self.boxed[l.0 as usize] => {
                 Some(self.locals[l.0 as usize])
@@ -1303,7 +1390,8 @@ impl<'a> FnBuilder<'a> {
             | ExprKind::TypeTest { .. }
             | ExprKind::TypeOf(..)
             | ExprKind::ValueEq { .. }
-            | ExprKind::NonNull(..) => self.operator_expr(e),
+            | ExprKind::NonNull(..)
+            | ExprKind::Deref { .. } => self.operator_expr(e),
             ExprKind::Assign { .. } | ExprKind::CompoundAssign { .. } | ExprKind::Update { .. } => {
                 self.assign_expr(e)
             }
@@ -1387,6 +1475,7 @@ impl<'a> FnBuilder<'a> {
             ExprKind::Intrinsic { op, args } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);
+                self.check_runtime_args(&refs, &args);
                 let dst = ty.map(|t| self.new_var(t));
                 self.emit(Inst::Intrinsic { dst, op: *op, args });
                 dst
@@ -1467,6 +1556,7 @@ impl<'a> FnBuilder<'a> {
                     hir::TypeTest::Undefined => TypeTest::Undefined,
                     hir::TypeTest::Nullish => TypeTest::Nullish,
                     hir::TypeTest::Prim(t) => TypeTest::Prim(prim_kind(t)),
+                    hir::TypeTest::Number => TypeTest::Number,
                     hir::TypeTest::Str => TypeTest::Str,
                     hir::TypeTest::Array => TypeTest::Array,
                     hir::TypeTest::Function => TypeTest::Function,
@@ -1512,9 +1602,22 @@ impl<'a> FnBuilder<'a> {
                 });
                 Some(dst)
             }
-            ExprKind::NonNull(inner) => {
-                let src = self.expr(inner).expect("value");
-                self.emit(Inst::CheckNonNull { src });
+            // As in TypeScript, `x!` only changes the static type: a later
+            // use of the value as an object fails if it is `null`.
+            ExprKind::NonNull(inner) => self.expr(inner),
+            ExprKind::Deref { expr, access } => {
+                // (No value, or not a reference: unreachable code.)
+                let src = self.expr(expr)?;
+                if !self.vars[src.0 as usize].is_ref() {
+                    return Some(src);
+                }
+                let (op, name) = match access {
+                    hir::Access::Read(n) => (NullOp::Read, n),
+                    hir::Access::Write(n) => (NullOp::Write, n),
+                    hir::Access::Call(n) => (NullOp::Call, n),
+                };
+                let key = NullKey::Name(self.strings.intern(name));
+                self.emit(Inst::CheckNonNull { src, op, key });
                 Some(src)
             }
             _ => unreachable!("not an operator expression"),
@@ -1646,6 +1749,7 @@ impl<'a> FnBuilder<'a> {
             ExprKind::CallHost { host, args } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);
+                self.check_runtime_args(&refs, &args);
                 let dst = ty.map(|t| self.new_var(t));
                 self.emit(Inst::CallHost {
                     dst,
@@ -1674,6 +1778,8 @@ impl<'a> FnBuilder<'a> {
                 let target = self.devirtualize(args[0].ty, *slot);
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);
+                let name = self.method_name(refs[0].ty, *slot);
+                self.deref_named(args[0], NullOp::Read, &name);
                 let dst = ty.map(|t| self.new_var(t));
                 match target {
                     Some(func) => self.emit(Inst::Call { dst, func, args }),
@@ -1700,6 +1806,8 @@ impl<'a> FnBuilder<'a> {
             } => {
                 let refs: Vec<&hir::Expr> = args.iter().collect();
                 let args = self.operands(&refs);
+                let name = self._prog.ifaces[iface.0 as usize].methods[*method as usize].clone();
+                self.deref_named(args[0], NullOp::Read, &name);
                 let dst = ty.map(|t| self.new_var(t));
                 self.emit(Inst::CallIface {
                     dst,
@@ -1754,6 +1862,7 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::ArrayLen(a) => {
                 let array = self.expr(a).expect("array value");
+                self.deref_named(array, NullOp::Read, "length");
                 let dst = self.new_var(MTy::I32);
                 self.emit(Inst::ArrayLen { dst, array });
                 Some(dst)
@@ -1763,6 +1872,7 @@ impl<'a> FnBuilder<'a> {
                 let mut refs: Vec<&hir::Expr> = vec![array];
                 refs.extend(values.iter());
                 let vs = self.operands(&refs);
+                self.deref_named(vs[0], NullOp::Read, "push");
                 let len = self.new_var(MTy::I32);
                 if vs.len() == 1 {
                     self.emit(Inst::ArrayLen {
@@ -1850,12 +1960,18 @@ impl<'a> FnBuilder<'a> {
             ExprKind::ArrayPop(a) => {
                 let elem = elem_kind(a.ty.elem().expect("array type"));
                 let array = self.expr(a).expect("array value");
+                self.deref_named(array, NullOp::Read, "pop");
                 let dst = self.new_var(ty.expect("element value"));
                 self.emit(Inst::ArrayPop { dst, array, elem });
                 Some(dst)
             }
             ExprKind::StrIndex { string, index } => {
                 let vs = self.operands(&[string, index]);
+                self.emit(Inst::CheckNonNull {
+                    src: vs[0],
+                    op: NullOp::Read,
+                    key: NullKey::Index(vs[1]),
+                });
                 let dst = self.new_var(MTy::Str);
                 self.emit(Inst::StrIndex {
                     dst,
@@ -2011,6 +2127,7 @@ impl<'a> FnBuilder<'a> {
 
     fn str_len(&mut self, s: &hir::Expr) -> Var {
         let string = self.expr(s).expect("string value");
+        self.deref_named(string, NullOp::Read, "length");
         let dst = self.new_var(MTy::I32);
         self.emit(Inst::StrLen { dst, string });
         dst
@@ -2056,6 +2173,7 @@ impl<'a> FnBuilder<'a> {
                 PlaceRef::Elem {
                     array: vs[0],
                     index,
+                    key: NullKey::Index(vs[1]),
                     elem: elem_kind(ty),
                     ty: m,
                     check,
@@ -2067,9 +2185,14 @@ impl<'a> FnBuilder<'a> {
                 field,
             } => {
                 let object = self.expr(object).expect("object value");
+                let name = self._prog.classes[class.0 as usize].fields[*field as usize]
+                    .name
+                    .clone();
+                let key = NullKey::Name(self.strings.intern(&name));
                 let (offset, elem) = self.classes[class.0 as usize].fields[*field as usize];
                 PlaceRef::Field {
                     object,
+                    key,
                     offset,
                     elem,
                     ty: m,
@@ -2089,18 +2212,28 @@ impl<'a> FnBuilder<'a> {
                         .parse()
                         .expect("tuple field");
                     let index = self.konst(Const::I32(i), MTy::I32);
+                    let key = NullKey::Name(
+                        self.strings
+                            .intern(&it.fields[*member as usize].name.clone()),
+                    );
                     let check = needs_store_check(self._prog, ty)
                         .then(|| self.strings.array_type_of(it.ty));
                     return PlaceRef::Elem {
                         array: object,
                         index,
+                        key,
                         elem: elem_kind(arr.elem().expect("array type")),
                         ty: m,
                         check,
                     };
                 }
+                let name = self._prog.ifaces[iface.0 as usize].fields[*member as usize]
+                    .name
+                    .clone();
+                let key = NullKey::Name(self.strings.intern(&name));
                 PlaceRef::IfaceField {
                     object,
+                    key,
                     iface: iface.0,
                     member: *member,
                     ty: m,
@@ -2121,6 +2254,13 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn load(&mut self, p: &PlaceRef) -> Var {
+        if let Some((src, key)) = p.deref() {
+            self.emit(Inst::CheckNonNull {
+                src,
+                op: NullOp::Read,
+                key,
+            });
+        }
         match *p {
             PlaceRef::Local(v) => v,
             PlaceRef::Global(g, ty) => {
@@ -2150,6 +2290,7 @@ impl<'a> FnBuilder<'a> {
                 offset,
                 elem,
                 ty,
+                ..
             } => {
                 let dst = self.new_var(ty);
                 self.emit(Inst::FieldGet {
@@ -2179,6 +2320,7 @@ impl<'a> FnBuilder<'a> {
                 iface,
                 member,
                 ty,
+                ..
             } => {
                 let dst = self.new_var(ty);
                 let open = self._prog.ifaces[iface as usize].open;
@@ -2275,6 +2417,13 @@ impl<'a> FnBuilder<'a> {
     }
 
     fn store(&mut self, p: &PlaceRef, v: Var) {
+        if let Some((src, key)) = p.deref() {
+            self.emit(Inst::CheckNonNull {
+                src,
+                op: NullOp::Write,
+                key,
+            });
+        }
         match *p {
             PlaceRef::Local(dst) => self.copy_to_local(dst, v),
             PlaceRef::Global(global, _) => self.emit(Inst::GlobalSet { global, src: v }),
@@ -2517,6 +2666,7 @@ fn may_assign_local(e: &hir::Expr) -> bool {
         | ExprKind::TypeOf(e)
         | ExprKind::TypeTest { expr: e, .. } => may_assign_local(e),
         ExprKind::ValueEq { lhs, rhs, .. } => may_assign_local(lhs) || may_assign_local(rhs),
+        ExprKind::Deref { expr, .. } => may_assign_local(expr),
         ExprKind::NonNull(_) | ExprKind::Seq { .. } => true,
         ExprKind::CallClosure { .. } => true,
         ExprKind::Load(Place::Elem { array, index }) => {

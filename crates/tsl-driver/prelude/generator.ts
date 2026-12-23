@@ -186,7 +186,7 @@ interface AsyncIterableIterator<T, TReturn = void, TNext = undefined> {
  * runs up to the first `yield` (any argument passed to the very first `next()`
  * is ignored because no `yield` expression is suspended yet). Once a generator
  * completes or throws an uncaught error, {@link done} becomes `true` and
- * subsequent calls to {@link next} return `{ value: this.ret, done: true }`
+ * subsequent calls to {@link next} return `{ value: undefined, done: true }`
  * without re-entering the body.
  *
  * @template T - Type of values yielded by the generator.
@@ -215,6 +215,9 @@ class Generator<T, TReturn = void, TNext = undefined> {
   value!: T;
   /** Final return value once the generator has completed. */
   ret!: TReturn;
+  /** Never assigned: `undefined`, the value of the results after the one
+   * that completes the generator (as in JavaScript). */
+  private readonly none!: TReturn;
   /** Value passed into the generator by the most recent {@link next} call. */
   sent: TNext | undefined = undefined;
   /** `true` once the generator has finished executing or been closed. */
@@ -258,7 +261,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    * On the first invocation, execution begins at the top of the generator body
    * and `v` is ignored. On subsequent invocations, `v` becomes the result of
    * the paused `yield` expression. If the generator has already finished,
-   * returns `{ value: this.ret, done: true }` without resuming.
+   * returns `{ value: undefined, done: true }` without resuming.
    *
    * @param v - Optional value delivered as the result of the suspended `yield` expression.
    * @returns An {@link IteratorResult} containing the yielded or returned value and `done` flag.
@@ -278,7 +281,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    */
   next(v?: TNext): IteratorResult<T, TReturn> {
     if (this.done) {
-      return { value: this.ret, done: true };
+      return { value: this.none, done: true };
     }
     this.mode = 0;
     this.sent = v;
@@ -293,7 +296,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    *
    * @remarks
    * If the generator has not started yet or is already finished, it is marked
-   * {@link done} immediately and `{ value: this.ret, done: true }` is returned
+   * {@link done} immediately and `{ value: v, done: true }` is returned
    * without entering the body. If an active `finally` block itself executes a
    * `yield`, `return()` returns `{ value, done: false }` and the generator
    * stays open until the `finally` block completes.
@@ -318,9 +321,7 @@ class Generator<T, TReturn = void, TNext = undefined> {
    * ```
    */
   return(v?: TReturn): IteratorResult<T, TReturn> {
-    if (v !== undefined) {
-      this.ret = v;
-    }
+    this.ret = v!;
     if (this.done || !this.started) {
       this.done = true;
       return { value: this.ret, done: true };
@@ -433,6 +434,9 @@ class AsyncGenerator<T, TReturn = void, TNext = undefined> {
   /** Value passed into the generator by the active {@link next} request. */
   sent: TNext | undefined = undefined;
   private ret!: TReturn;
+  /** Never assigned: `undefined`, the value of the results after the one
+   * that completes the generator (as in JavaScript). */
+  private readonly none!: TReturn;
   private done: boolean = false;
   private running: boolean = false;
   private current: Promise<IteratorResult<T, TReturn>> | null = null;
@@ -475,7 +479,7 @@ class AsyncGenerator<T, TReturn = void, TNext = undefined> {
   next(v?: TNext): Promise<IteratorResult<T, TReturn>> {
     const p = new Promise<IteratorResult<T, TReturn>>();
     if (this.done && !this.running) {
-      p.fulfill({ value: this.ret, done: true });
+      p.fulfill({ value: this.none, done: true });
       return p;
     }
     this.queue.push(new __AsyncGenReq<T, TReturn, TNext>(p, v));
@@ -495,7 +499,7 @@ class AsyncGenerator<T, TReturn = void, TNext = undefined> {
     const req = this.queue[this.qHead];
     this.qHead++;
     if (this.done) {
-      req.promise.fulfill({ value: this.ret, done: true });
+      req.promise.fulfill({ value: this.none, done: true });
       this.pump();
       return;
     }

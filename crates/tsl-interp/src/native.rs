@@ -9,10 +9,9 @@ use std::ffi::c_void;
 
 use tsl_bytecode::{PrimKind, Program, TypeTest};
 use tsl_runtime::{
-    array_len, array_pop, array_set, aux_of, is_nullish,
-    native::{fail as fail_code, pending, type_test as tt, Helper, HelperTable, NativeCode, VmCtx},
-    num, str_cmp, str_ref, type_id_of, ElemLayout, ErrorKind, GcTypeId, Heap, Raw, RuntimeError,
-    ValueKind,
+    array_pop, array_set, aux_of, is_nullish,
+    native::{pending, type_test as tt, Helper, HelperTable, NativeCode, VmCtx},
+    num, str_cmp, type_id_of, ElemLayout, ErrorKind, GcTypeId, Heap, Raw, RuntimeError, ValueKind,
 };
 
 use crate::{
@@ -167,7 +166,7 @@ unsafe extern "C" fn union_truthy_h(ctx: *mut VmCtx, v: u64) -> u32 {
 }
 
 unsafe extern "C" fn str_to_f64(s: u64) -> f64 {
-    num::str_to_f64(&unsafe { str_ref(s) })
+    unsafe { tsl_runtime::string::str_number(s) }
 }
 
 unsafe extern "C" fn str_cmp_h(a: u64, b: u64) -> i32 {
@@ -301,14 +300,12 @@ unsafe extern "C" fn array_set_slow(ctx: *mut VmCtx, arr: u64, index: i64, v: u6
         if env(ctx).heap.array_set_shaded(arr, index, v) {
             return;
         }
-        if index == array_len(arr) as i64 {
-            if let Err(e) = env(ctx).heap.array_push(arr, v) {
-                raise(ctx, e);
-                return;
+        match env(ctx).heap.array_set_grow(arr, index, v) {
+            Ok(true) => {
+                safepoint(ctx, 0);
             }
-            safepoint(ctx, 0);
-        } else {
-            raise(ctx, array_index_error(arr, index));
+            Ok(false) => raise(ctx, array_index_error(arr, index)),
+            Err(e) => raise(ctx, e),
         }
     }
 }
@@ -331,10 +328,14 @@ unsafe extern "C" fn array_pop_h(ctx: *mut VmCtx, arr: u64) -> u64 {
     unsafe {
         match array_pop(arr) {
             Some(v) => v,
-            None => {
-                raise(ctx, RuntimeError::nullish());
-                0
-            }
+            // (An empty array gives `undefined`.)
+            None => match tsl_runtime::missing_elem(tsl_runtime::layout_of(arr).prim) {
+                Some(m) => m,
+                None => {
+                    raise(ctx, RuntimeError::nullish());
+                    0
+                }
+            },
         }
     }
 }
@@ -342,19 +343,28 @@ unsafe extern "C" fn array_pop_h(ctx: *mut VmCtx, arr: u64) -> u64 {
 unsafe extern "C" fn new_object(ctx: *mut VmCtx, class: u32) -> u64 {
     unsafe {
         let e = env(ctx);
-        let size = e.prog.classes[class as usize].size;
-        let obj = e.heap.alloc_object(e.class_types[class as usize], size);
+        let c = &e.prog.classes[class as usize];
+        let obj = e.heap.alloc_object(e.class_types[class as usize], c.size);
+        crate::init_fields(obj, &c.init);
         safepoint(ctx, obj)
     }
 }
 
-unsafe extern "C" fn fail(ctx: *mut VmCtx, what: u32) {
-    let error = match what {
-        fail_code::UNINIT_FIELD => RuntimeError::uninit_field(),
-        fail_code::NULL => RuntimeError::nullish(),
-        _ => RuntimeError::new(ErrorKind::InternalError, "internal error"),
-    };
-    unsafe { raise(ctx, error) }
+unsafe extern "C" fn null_fail(ctx: *mut VmCtx, value: u64, what: u32, name: u32, index: f64) {
+    use tsl_runtime::null_use as null_key;
+    unsafe {
+        let key = match (what >> 2) as u8 {
+            null_key::KEY_NAME => Some(env(ctx).prog.strings[name as usize].clone()),
+            null_key::KEY_INDEX_I32 | null_key::KEY_INDEX_F64 => {
+                Some(tsl_runtime::num::f64_to_string(index))
+            }
+            _ => None,
+        };
+        raise(
+            ctx,
+            RuntimeError::null_use(value, (what & 3) as u8, key.as_deref()),
+        )
+    }
 }
 
 unsafe extern "C" fn instance_of_h(ctx: *mut VmCtx, obj: u64, class: u32) -> u32 {
@@ -463,9 +473,18 @@ unsafe extern "C" fn box_prim(ctx: *mut VmCtx, kind: u32, v: u64) -> u64 {
     }
 }
 
+unsafe extern "C" fn typeof_prim(ctx: *mut VmCtx, kind: u32, v: u64) -> u64 {
+    unsafe {
+        let tag = crate::prim_typeof(PrimKind::ALL[kind as usize], v);
+        let s = env(ctx).heap.alloc_str(tag);
+        safepoint(ctx, s)
+    }
+}
+
 unsafe extern "C" fn type_test(ctx: *mut VmCtx, v: u64, test: u32, arg: u32) -> u32 {
     let test = match test {
         tt::PRIM => TypeTest::Prim(PrimKind::ALL[arg as usize]),
+        tt::NUMBER => TypeTest::Number,
         tt::STR => TypeTest::Str,
         tt::ARRAY => TypeTest::Array,
         tt::FUNCTION => TypeTest::Function,
@@ -1541,7 +1560,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::ArrayPush => array_push as *const u8,
                 Helper::ArrayPop => array_pop_h as *const u8,
                 Helper::NewObject => new_object as *const u8,
-                Helper::Fail => fail as *const u8,
+                Helper::NullFail => null_fail as *const u8,
                 Helper::InstanceOf => instance_of_h as *const u8,
                 Helper::IfaceGet => iface_get as *const u8,
                 Helper::IfaceSet => iface_set as *const u8,
@@ -1550,6 +1569,7 @@ pub fn helper_table() -> HelperTable {
                 Helper::Intrinsic => intrinsic as *const u8,
                 Helper::BoxNew => box_new as *const u8,
                 Helper::BoxPrim => box_prim as *const u8,
+                Helper::TypeOfPrim => typeof_prim as *const u8,
                 Helper::TypeTest => type_test as *const u8,
                 Helper::TypeOf => type_of as *const u8,
                 Helper::ValueEq => value_eq_h as *const u8,

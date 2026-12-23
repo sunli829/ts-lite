@@ -178,7 +178,7 @@ export function churn(n: number): number {
 }
 
 #[test]
-fn array_runtime_errors() {
+fn array_reads_past_the_end() {
     let mut vm = Vm::new();
     vm.load(
         "arr.ts",
@@ -189,28 +189,14 @@ export function negative(i: number): number { const a = [1, 2]; return a[i]; }
 "#,
     )
     .unwrap();
+    // (Reads past the end give `undefined`, as in JavaScript; a host
+    // `String` sees its text and an `f64` the NaN that holds it.)
     let pop = vm.get_func::<(), String>("popEmpty").unwrap();
-    match pop.call(&mut vm, ()) {
-        Err(Error::Runtime(e)) => assert_eq!(e.message, RuntimeError::nullish().message),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(pop.call(&mut vm, ()).unwrap(), "undefined");
     let frac = vm.get_func::<(), f64>("fractional").unwrap();
-    match frac.call(&mut vm, ()) {
-        Err(Error::Runtime(e)) => {
-            assert_eq!(e.message, "index 0.5 is not a valid integer index")
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(frac.call(&mut vm, ()).unwrap().is_nan());
     let neg = vm.get_func::<(i32,), f64>("negative").unwrap();
-    match neg.call(&mut vm, (-1,)) {
-        Err(Error::Runtime(e)) => {
-            assert_eq!(
-                e.message,
-                "index -1 is out of range for an array of length 2"
-            )
-        }
-        other => panic!("{other:?}"),
-    }
+    assert!(neg.call(&mut vm, (-1,)).unwrap().is_nan());
     assert_eq!(neg.call(&mut vm, (1,)).unwrap(), 2.0);
 }
 

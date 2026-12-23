@@ -3,8 +3,32 @@
 /// Formats a `number` the way JavaScript's `Number.prototype.toString`
 /// does.
 pub fn f64_to_string(v: f64) -> String {
+    if let Some(text) = missing_f64_text(v) {
+        return text.into();
+    }
     let mut buf = ryu_js::Buffer::new();
     buf.format(v).to_string()
+}
+
+/// `a === b` on `number` slots: as for doubles, except that `undefined`
+/// equals `undefined` and `null` equals `null` ([`crate::UNDEFINED_F64`]).
+#[inline]
+pub fn f64_eq(a: f64, b: f64) -> bool {
+    a == b || (a.is_nan() && a.to_bits() == b.to_bits() && missing_f64_text(a).is_some())
+}
+
+/// `"undefined"` / `"null"` for those values in a `number` slot
+/// ([`crate::UNDEFINED_F64`], [`crate::NULL_F64`]).
+#[inline]
+pub fn missing_f64_text(v: f64) -> Option<&'static str> {
+    if !v.is_nan() {
+        return None;
+    }
+    match v.to_bits() {
+        crate::UNDEFINED_F64 => Some("undefined"),
+        crate::NULL_F64 => Some("null"),
+        _ => None,
+    }
 }
 
 const DIGITS_2: &[u8; 200] = b"0001020304050607080910111213141516171819\
@@ -59,9 +83,23 @@ pub fn push_f64(buf: &mut Vec<u8>, v: f64) {
     // Integers below 2^53 print as their digits (`-0` as "0").
     if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
         push_i64(buf, v as i64);
+    } else if let Some(text) = missing_f64_text(v) {
+        buf.extend_from_slice(text.as_bytes());
     } else {
         let mut b = ryu_js::Buffer::new();
         buf.extend_from_slice(b.format(v).as_bytes());
+    }
+}
+
+/// An element index from a `number`: -1 (out of bounds) unless it is an
+/// integer in the `i32` range (a non-integer key is not an element in
+/// JavaScript either).
+#[inline]
+pub fn f64_to_index(x: f64) -> i32 {
+    if x.fract() == 0.0 && (i32::MIN as f64..=i32::MAX as f64).contains(&x) {
+        x as i32
+    } else {
+        -1
     }
 }
 

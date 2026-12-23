@@ -7,6 +7,11 @@
 //!   `gc_stress`); all must print the same.
 //! * `tests/check/**/*.ts` (and `.tsx`): the program must fail to compile; the
 //!   rendered diagnostics must equal `*.err`.
+//! * `tests/compat/**/*.ts`: plain TypeScript run as it is; what it prints with
+//!   `console.log` (plus `uncaught Name: message` for an uncaught error) must
+//!   equal `*.out`, which `tests/compat/bless.mjs` writes from the official
+//!   compiler and Node.js (never from ts-lite: `TSL_BLESS` does not write
+//!   them).
 //! * Any subdirectory named `modules/` holds helper modules imported by cases
 //!   in its parent directory and is not executed as standalone test cases.
 //!
@@ -78,6 +83,11 @@ fn file_name(path: &Path) -> String {
 type CaseResult = Result<String, String>;
 
 fn run_case(path: &Path) -> CaseResult {
+    run_modes(path, false)
+}
+
+/// Runs a case in every mode; `compat`: as a compatibility case.
+fn run_modes(path: &Path, compat: bool) -> CaseResult {
     // The interpreter alone, then with native code, then with every other
     // function compiled (so that native and interpreted frames alternate);
     // some also with a collection after every allocation. All must print
@@ -106,6 +116,7 @@ fn run_case(path: &Path) -> CaseResult {
     for (name, jit, gc_stress, jit_lazy, jit_select) in modes {
         let out = run_with(
             path,
+            compat,
             VmConfig {
                 jit,
                 gc_stress,
@@ -135,7 +146,7 @@ fn run_case(path: &Path) -> CaseResult {
     Ok(first.unwrap())
 }
 
-fn run_with(path: &Path, config: VmConfig) -> CaseResult {
+fn run_with(path: &Path, compat: bool, config: VmConfig) -> CaseResult {
     let source = fs::read_to_string(path).expect("read test");
     let out = Rc::new(RefCell::new(String::new()));
     let sink = out.clone();
@@ -150,11 +161,16 @@ fn run_with(path: &Path, config: VmConfig) -> CaseResult {
     let sink = out.clone();
     vm.set_console(move |err, s| {
         let mut o = sink.borrow_mut();
-        o.push_str(if err {
-            "console.error: "
-        } else {
-            "console.log: "
-        });
+        if !compat {
+            o.push_str(if err {
+                "console.error: "
+            } else {
+                "console.log: "
+            });
+        } else if err {
+            // (Node writes `console.error` to the standard error.)
+            return;
+        }
         o.push_str(s);
         o.push('\n');
     });
@@ -165,6 +181,12 @@ fn run_with(path: &Path, config: VmConfig) -> CaseResult {
         Ok(()) => {}
         Err(Error::Compile { rendered, .. }) => {
             return Err(format!("it failed to compile:\n{rendered}"));
+        }
+        Err(e) if compat => {
+            // The error only, without the stack (as `bless.mjs` writes).
+            let e = e.to_string();
+            let first = e.lines().next().unwrap_or("");
+            out.borrow_mut().push_str(&format!("uncaught {first}\n"));
         }
         Err(e) => out.borrow_mut().push_str(&format!("uncaught {e}\n")),
     }
@@ -218,7 +240,7 @@ fn diff(expected: &str, actual: &str) -> String {
 const STACK_SIZE: usize = 256 << 20;
 
 fn compare(kind: &str, ext: &str, f: fn(&Path) -> CaseResult) {
-    let bless = std::env::var_os("TSL_BLESS").is_some();
+    let bless = std::env::var_os("TSL_BLESS").is_some() && kind != "compat";
     let filter = std::env::var("TSL_TEST_FILTER").ok();
     let cases: Vec<PathBuf> = cases(kind)
         .into_iter()
@@ -287,6 +309,11 @@ fn check_result(case: &Path, ext: &str, bless: bool, result: CaseResult) -> Opti
 #[test]
 fn run_programs() {
     compare("run", "out", run_case);
+}
+
+#[test]
+fn compat_programs() {
+    compare("compat", "out", |p| run_modes(p, true));
 }
 
 #[test]

@@ -1,5 +1,5 @@
 caught boom (Error)
-index: index 5 is out of range for an array of length 2
+undefined
 from level1: deep
 TypeError: deep
     at level3 (exceptions.ts:18)

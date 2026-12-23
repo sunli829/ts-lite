@@ -57,6 +57,9 @@ pub(crate) struct Helpers {
     pub inline_alloc: bool,
     /// Size and "has reference fields" of each class's objects.
     pub classes: Vec<(u32, bool)>,
+    /// The non-zero words of each class's new objects
+    /// ([`mir::ClassLayout::initial_words`]).
+    pub class_init: Vec<Vec<(u32, u64)>>,
     /// Whether closure function `i` has any reference captures (needs GC scan).
     pub closure_scan: Vec<bool>,
     /// The program's checked cast targets.
@@ -369,6 +372,7 @@ impl Jit {
                 .iter()
                 .map(|c| (c.size, !c.ptr_offsets.is_empty()))
                 .collect(),
+            class_init: prog.classes.iter().map(|c| c.initial_words()).collect(),
             closure_scan: prog
                 .funcs
                 .iter()
@@ -399,12 +403,8 @@ impl Jit {
             let id = module
                 .declare_function(h.symbol(), Linkage::Import, &sig)
                 .map_err(|e| JitError(format!("declaring {}: {e}", h.symbol())))?;
-            if matches!(
-                h,
-                Helper::StrCmp | Helper::HashStr | Helper::ParseInt | Helper::Math
-            ) {
-                // Helpers without the context: they neither fail nor
-                // allocate.
+            if !h.takes_ctx() {
+                // No exit stub: it records the frame in the context.
                 helpers.rt.push(id);
                 continue;
             }

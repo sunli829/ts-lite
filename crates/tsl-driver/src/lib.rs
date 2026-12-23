@@ -1283,6 +1283,7 @@ pub fn compile_project(
         return Err(diags);
     }
     let mut mir = tsl_mir::lower_program_with_sources(&hir, Some(sources));
+    tsl_mir::insert_null_checks(&mut mir);
     tsl_mir::devirtualize_interfaces(&mut mir);
     tsl_mir::eliminate_bounds_checks_dataflow(&mut mir);
     tsl_mir::simplify_branches(&mut mir);
@@ -1309,6 +1310,7 @@ pub fn compile_project(
     }
     tsl_mir::eliminate_bounds_checks(&mut mir);
     tsl_mir::propagate_copies(&mut mir);
+    tsl_mir::insert_null_checks(&mut mir);
     tsl_mir::merge_blocks(&mut mir);
     let bytecode = match tsl_bytecode::generate(&mir) {
         Ok(b) => b,

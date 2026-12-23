@@ -25,12 +25,9 @@ try {
 } catch (e) {
   console.log((e as Error).name, (e as Error).message);
 }
-// Arrays have no holes: a greater length is an error.
-try {
-  a.length = 5;
-} catch (e) {
-  console.log((e as Error).name, (e as Error).message);
-}
+// A greater length adds `undefined` elements.
+a.length = 5;
+console.log(a.length, a[4], a.join(","));
 interface Joinable {
   join(separator: string): string;
 }

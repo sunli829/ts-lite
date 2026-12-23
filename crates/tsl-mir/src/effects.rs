@@ -4,7 +4,7 @@
 //!
 //! The match is exhaustive: a new instruction must be classified here.
 
-use crate::{BinOp, ElemKind, Function, Inst, Intrinsic, MTy, TypeTest, Var};
+use crate::{BinOp, Function, Inst, Intrinsic, MTy, TypeTest, Var};
 
 /// The effects of an instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -76,6 +76,7 @@ impl Inst {
             | Inst::GlobalSet { .. }
             | Inst::StrLen { .. }
             | Inst::StrCodeUnit { .. }
+            | Inst::ToIndex { .. }
             | Inst::ArrayTag { .. }
             | Inst::ArrayLen { .. }
             | Inst::FieldSet { .. }
@@ -99,14 +100,7 @@ impl Inst {
                     NONE
                 }
             }
-            // An uninitialized reference field is a `TypeError`.
-            Inst::FieldGet { elem, .. } => {
-                if *elem == ElemKind::Ref {
-                    CHECK
-                } else {
-                    NONE
-                }
-            }
+            Inst::FieldGet { .. } => NONE,
             Inst::ArrayGet { checked, .. } => {
                 if *checked {
                     CHECK
@@ -138,7 +132,6 @@ impl Inst {
             | Inst::StrIndex { .. }
             | Inst::StrCodePointStr { .. }
             | Inst::StrCharLen { .. }
-            | Inst::ToIndex { .. }
             | Inst::ArrayNew { .. }
             | Inst::ArrayPush { .. }
             | Inst::ArrayPop { .. }

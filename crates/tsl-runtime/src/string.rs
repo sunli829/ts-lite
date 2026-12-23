@@ -388,12 +388,58 @@ impl From<&str> for StrBuilder {
 /// `raw` must be a live string.
 #[inline]
 pub unsafe fn str_len(raw: Raw) -> usize {
+    if let Some(text) = nullish_text(raw) {
+        return text.len();
+    }
     // SAFETY: guaranteed by the caller.
     unsafe { (*(raw as *const tsl_gc::ObjHeader)).aux as usize }
 }
 
+/// The text of `null` / `undefined` where a string is expected (a
+/// `string` slot may hold either, as in JavaScript): the readers of
+/// strings see `String(x)`, i.e. "undefined" / "null". Operations whose
+/// JavaScript results differ (`===`, truthiness, `Number(x)`) test
+/// [`crate::is_nullish`] first.
+#[inline]
+pub fn nullish_text(raw: Raw) -> Option<&'static [u8]> {
+    match raw {
+        crate::UNDEFINED => Some(b"undefined"),
+        crate::NULL => Some(b"null"),
+        _ => None,
+    }
+}
+
+/// `Number(s)` of a string slot (`null` is 0, `undefined` NaN).
+///
+/// # Safety
+///
+/// `raw` must be a live string, `null` or `undefined`.
+pub unsafe fn str_number(raw: Raw) -> f64 {
+    match raw {
+        crate::NULL => 0.0,
+        // SAFETY: guaranteed by the caller.
+        _ => crate::num::str_to_f64(&unsafe { str_ref(raw) }),
+    }
+}
+
+/// The truthiness of a string slot: not empty (`null` and `undefined` are
+/// falsy).
+///
+/// # Safety
+///
+/// `raw` must be a live string, `null` or `undefined`.
+pub unsafe fn str_truthy(raw: Raw) -> bool {
+    // SAFETY: guaranteed by the caller.
+    !crate::is_nullish(raw) && unsafe { str_len(raw) } != 0
+}
+
+/// The type of a string object (`u32::MAX`, no string type, for `null` and
+/// `undefined`).
 #[inline]
 unsafe fn type_of(raw: Raw) -> u32 {
+    if crate::is_nullish(raw) {
+        return u32::MAX;
+    }
     // SAFETY: guaranteed by the caller.
     unsafe { (*(raw as *const tsl_gc::ObjHeader)).type_id }
 }
@@ -413,6 +459,9 @@ unsafe fn ref_at(raw: Raw, off: usize) -> Raw {
 /// have been collected.
 #[inline]
 pub unsafe fn flat_units<'a>(raw: Raw) -> Option<Units<'a>> {
+    if let Some(text) = nullish_text(raw) {
+        return Some(Units::One(text));
+    }
     // SAFETY: guaranteed by the caller.
     unsafe {
         if type_of(raw) == STR_ONE_TY {
@@ -660,7 +709,9 @@ impl Heap {
                 return self.str_concat(parts[0], rest);
             }
             if let ([p], 0) = (parts, kind(0)) {
-                return Ok(*p);
+                if !crate::is_nullish(*p) {
+                    return Ok(*p);
+                }
             }
             // Fast stack-buffer path for small one-byte + integer/bool concats.
             if let Some(raw) = self.concat_fast_one(parts, kinds) {
@@ -832,7 +883,10 @@ impl Heap {
                         pos += crate::num::write_i64_buf(&mut buf[pos..], v as i64);
                     } else {
                         let mut b = ryu_js::Buffer::new();
-                        let s = b.format(v).as_bytes();
+                        let s = match crate::num::missing_f64_text(v) {
+                            Some(text) => text.as_bytes(),
+                            None => b.format(v).as_bytes(),
+                        };
                         if pos + s.len() > buf.len() {
                             return None;
                         }
@@ -842,7 +896,7 @@ impl Heap {
                 }
                 // boolean.
                 6 => {
-                    let s: &[u8] = if p as u8 != 0 { b"true" } else { b"false" };
+                    let s = crate::bool_text(p).as_bytes();
                     if pos + s.len() > buf.len() {
                         return None;
                     }
@@ -869,7 +923,7 @@ fn push_prim(out: &mut Vec<u8>, kind: u64, p: Raw) {
         3 => crate::num::push_i64(out, p as u32 as i32 as i64),
         4 => crate::num::push_i64(out, p as i64),
         5 => crate::num::push_i64(out, p as u8 as i64),
-        _ => out.extend_from_slice(if p as u8 != 0 { b"true" } else { b"false" }),
+        _ => out.extend_from_slice(crate::bool_text(p).as_bytes()),
     }
 }
 
@@ -884,6 +938,9 @@ pub unsafe fn str_eq(a: Raw, b: Raw) -> bool {
     unsafe {
         if a == b {
             return true;
+        }
+        if crate::is_nullish(a) || crate::is_nullish(b) {
+            return false;
         }
         let la = str_len(a);
         if la != str_len(b) {
@@ -943,8 +1000,8 @@ fn index_error(index: f64, len: usize) -> crate::RuntimeError {
 }
 
 impl Heap {
-    /// `s[index]`: the code unit at `index`, as a string; a non-integer or
-    /// out-of-range index is a `RangeError`.
+    /// `s[index]`: the code unit at `index`, as a string; `undefined` for a
+    /// non-integer or out-of-range index (as in JavaScript).
     ///
     /// # Safety
     ///
@@ -954,7 +1011,7 @@ impl Heap {
         unsafe {
             let len = str_len(raw);
             if index.fract() != 0.0 || !(0.0..len as f64).contains(&index) {
-                return Err(index_error(index, len));
+                return Ok(crate::UNDEFINED);
             }
             let u = self.units(raw).at(index as usize);
             Ok(self.unit_string(u))

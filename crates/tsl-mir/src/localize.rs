@@ -13,7 +13,7 @@
 
 use crate::{
     live, CastTarget, CmpOp, Const, ConvOp, Function, Inst, MTy, PrimKind, Program, SourceLoc,
-    StrId, Var,
+    StrId, TypeTest, Var,
 };
 
 /// Unboxes local `any` / union variables that provably hold a single
@@ -407,12 +407,22 @@ fn rewrite_localized(
                         rhs,
                     });
                 }
+                // (A `number` or `boolean` may be `undefined` / `null` in
+                // its representation: tested on the primitive.)
+                Inst::TypeTest { dst, src, test }
+                    if loc_kind(src).is_some_and(PrimKind::holds_missing) =>
+                {
+                    new_insts.push(Inst::TypeTest { dst, src, test });
+                }
                 Inst::TypeTest { dst, src, test } if loc_kind(src).is_some() => {
                     let k = loc_kind(src).unwrap();
                     new_insts.push(Inst::Const {
                         dst,
                         value: Const::Bool(test.on_prim(k)),
                     });
+                }
+                Inst::TypeOf { dst, src } if loc_kind(src).is_some_and(PrimKind::holds_missing) => {
+                    new_insts.push(Inst::TypeOf { dst, src });
                 }
                 Inst::TypeOf { dst, src } if loc_kind(src).is_some() => {
                     let k = loc_kind(src).unwrap();
@@ -425,6 +435,11 @@ fn rewrite_localized(
                 Inst::Convert { dst, op, src } if loc_kind(src).is_some() => {
                     let k = loc_kind(src).unwrap();
                     match op {
+                        ConvOp::RefToBool if k.holds_missing() => new_insts.push(Inst::TypeTest {
+                            dst,
+                            src,
+                            test: TypeTest::Prim(k),
+                        }),
                         ConvOp::RefToBool => new_insts.push(Inst::Const {
                             dst,
                             value: Const::Bool(true),
@@ -465,7 +480,7 @@ fn rewrite_localized(
                         _ => unreachable!("non-union convert banned above"),
                     }
                 }
-                Inst::CheckNonNull { src } if loc_kind(src).is_some() => {
+                Inst::CheckNonNull { src, .. } if loc_kind(src).is_some() => {
                     // Boxed primitives are guaranteed non-null; drop the check.
                 }
                 other => new_insts.push(other),

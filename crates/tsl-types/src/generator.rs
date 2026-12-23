@@ -909,10 +909,13 @@ impl Checker<'_> {
             ),
             assign(sent, name_expr("undefined", span), span),
         ];
-        if !next_ty.members().contains(&Ty::Undefined)
-            && !next_ty.is_dynamic()
-            && next_ty != Ty::Unknown
-        {
+        // (Resumed without a value: `undefined`, as in JavaScript, in the
+        // representation of `TNext`; the extension types, which cannot hold
+        // it, throw.)
+        let holds = next_ty.members().contains(&Ty::Undefined)
+            || next_ty.is_dynamic()
+            || next_ty == Ty::Unknown;
+        if !holds && !next_ty.holds_missing() {
             let cond = e(
                 ast::ExprKind::Binary {
                     op: ast::BinaryOp::Eq,
@@ -944,7 +947,10 @@ impl Checker<'_> {
         let mut stmts = Vec::new();
         ctx.scopes.push(HashMap::new());
         self.check_stmts(ctx, &ast_stmts, &mut stmts);
-        let val = self.check_expr(ctx, &name_expr(&nv, span), None);
+        let mut val = self.check_expr(ctx, &name_expr(&nv, span), None);
+        if !holds {
+            val = self.narrow_expr(val, next_ty);
+        }
         ctx.scopes.pop();
         let ty = val.ty;
         hir::Expr {

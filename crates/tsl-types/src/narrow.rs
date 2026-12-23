@@ -213,6 +213,21 @@ impl Checker<'_> {
 
     /// Gives `e` (whose static type is a union, or nullable) the narrowed
     /// type `to`.
+    /// `undefined` in the representation of `t`: the value of a variable
+    /// declared without one (`let x: number;`). The extension types, which
+    /// cannot hold it, get their zero.
+    pub(crate) fn missing_value(&mut self, t: Ty, span: Span) -> hir::Expr {
+        if t.is_reference() || !t.holds_missing() {
+            return crate::zero_value(t, span);
+        }
+        let undefined = mk(
+            ExprKind::Const(hir::Const::Undefined),
+            Ty::union([t, Ty::Undefined]),
+            span,
+        );
+        self.narrow_expr(undefined, t)
+    }
+
     pub(crate) fn narrow_expr(&mut self, e: hir::Expr, to: Ty) -> hir::Expr {
         if e.ty == to || to == Ty::Error {
             return e;
@@ -1386,7 +1401,9 @@ impl Checker<'_> {
         let loose = op.strict() != op;
         let equal = op.strict() == ast::BinaryOp::Eq;
         let matches = |t: Ty| if loose { t.is_nullish() } else { t == lit };
-        if x.ty.is_dynamic() || x.ty.members().into_iter().any(matches) {
+        // (A slot of a type without `null` / `undefined` may still hold
+        // them: tested at run time too.)
+        if x.ty.is_dynamic() || x.ty.holds_missing() || x.ty.members().into_iter().any(matches) {
             let test = match (loose, lit) {
                 (true, _) => TypeTest::Nullish,
                 (false, Ty::Null) => TypeTest::Null,
@@ -1395,7 +1412,7 @@ impl Checker<'_> {
             return self.null_compare(x, test, equal, span);
         }
         // Decided by the type (TypeScript allows the comparison): a `void`
-        // result is `undefined`, other values are never null or undefined.
+        // result is `undefined`, integers are never null or undefined.
         let result = (x.ty == Ty::Void && matches(Ty::Undefined)) == equal;
         mk(
             ExprKind::Seq {
@@ -1461,7 +1478,9 @@ impl Checker<'_> {
                 span,
             );
         }
-        if e.ty.is_union() || e.ty.is_dynamic() || self.holds_strings(e.ty) {
+        // (A slot may hold `undefined` / `null` whatever its type.)
+        if e.ty.is_union() || e.ty.is_dynamic() || e.ty.holds_missing() || self.holds_strings(e.ty)
+        {
             return mk(ExprKind::TypeOf(Box::new(e)), Ty::Str, span);
         }
         let tag = self.typeof_tag_of(e.ty).to_string();
@@ -1507,7 +1526,7 @@ impl Checker<'_> {
         if l.ty == Ty::Error {
             return crate::expr::error_expr(span);
         }
-        if !l.ty.is_nullable() {
+        if !l.ty.is_nullable() && !l.ty.holds_missing() {
             // Never null: the right-hand side is not evaluated (checked as a
             // value of the left side's type: `(a[i] ??= []).push(x)`).
             self.check_expr(ctx, rhs, expected.or(Some(l.ty)));
@@ -1692,23 +1711,45 @@ impl Checker<'_> {
         span: Span,
         access: impl FnOnce(&mut Self, &mut FnCtx, hir::Expr) -> hir::Expr,
     ) -> hir::Expr {
-        if !object.ty.is_nullable() {
+        // (A slot of a type without `null` / `undefined` may still hold
+        // them: the chain short-circuits then too, to `undefined` in the
+        // representation of the result, whose type stays as TypeScript's.)
+        let nullable = object.ty.is_nullable();
+        if !nullable && !object.ty.holds_missing() {
             return access(self, ctx, object);
         }
         let inner = object.ty.non_null();
         let mut stmts = Vec::new();
         let tmp = self.temp(ctx, object, &mut stmts);
         let present = self.narrow_expr(tmp.clone(), inner);
-        let value = access(self, ctx, present);
+        let mut value = access(self, ctx, present);
         if value.ty == Ty::Error {
             return value;
         }
+        if !nullable && value.ty.is_integer() && value.ty.widens_to(Ty::F64) {
+            // (An integer result such as `s.length` is a `number`, which
+            // can be `undefined`.)
+            value = self.coerce(value, Ty::F64);
+        }
         let result_ty = if value.ty == Ty::Void {
             Ty::Void
-        } else {
+        } else if nullable {
             Ty::union([value.ty, Ty::Undefined])
+        } else if value.ty.holds_missing() {
+            value.ty
+        } else {
+            // (An integer result cannot be `undefined`.)
+            let ty = value.ty;
+            return mk(
+                ExprKind::Seq {
+                    stmts,
+                    value: Box::new(value),
+                },
+                ty,
+                span,
+            );
         };
-        let value = if result_ty == Ty::Void {
+        let value = if result_ty == Ty::Void || !nullable {
             value
         } else {
             match self.coerce_to_union(value, result_ty) {
@@ -1725,8 +1766,15 @@ impl Checker<'_> {
                 Ty::Void,
                 span,
             )
-        } else {
+        } else if nullable {
             mk(ExprKind::Const(hir::Const::Undefined), result_ty, span)
+        } else {
+            let undefined = mk(
+                ExprKind::Const(hir::Const::Undefined),
+                Ty::union([result_ty, Ty::Undefined]),
+                span,
+            );
+            self.narrow_expr(undefined, result_ty)
         };
         let test = self.null_compare(tmp, TypeTest::Nullish, true, span);
         mk(

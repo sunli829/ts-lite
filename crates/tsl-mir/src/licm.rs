@@ -4,12 +4,17 @@
 //! loop to the loop's preheader (the one block outside the loop that
 //! enters it, ending with a jump to the header), so that it runs once:
 //! constants, copies, `+` / `-` / `*`, module variable reads when the loop
-//! does not assign the variable, and field reads of an object that is
-//! never `null` (see [`Function::non_null`]) when the loop writes no field
-//! at that offset. Only instructions that cannot fail are moved (a loop
-//! may run no iteration), and only when the loop calls no code (which
+//! does not assign the variable, and field reads when the loop writes no
+//! field at that offset. Only instructions that cannot fail are moved (a
+//! loop may run no iteration), and only when the loop calls no code (which
 //! could assign fields and variables). A moved instruction must be the
 //! only definition of its variable.
+//!
+//! A field read of an object that may be `undefined` / `null` (any
+//! reference may be, see [`crate::insert_null_checks`]) moves ahead of the
+//! null check that guards it in the loop: the moved read goes through
+//! [`ConvOp::NullSafeAddr`], which stands a zeroed object in for a missing
+//! one, and its value is used only where the check has passed.
 //!
 //! This mostly helps the interpreter: the field reads of a typed array
 //! (`__bytes`, `__offset`, `__len`) and the loop bound in a module
@@ -20,7 +25,7 @@ use std::collections::HashSet;
 
 use crate::{
     cfg::{def_counts, dominates, dominators, preds},
-    BinOp, Function, Inst, Program, Terminator, Var,
+    BinOp, ConvOp, Function, Inst, MTy, Program, Terminator, Var, NULL_SAFE_BYTES,
 };
 
 /// Moves loop-invariant instructions to loop preheaders; whether anything
@@ -120,6 +125,8 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
         }
     }
     let mut moved = false;
+    // The `NullSafeAddr` of each object whose reads moved, in `pre`.
+    let mut addrs: std::collections::HashMap<Var, Var> = std::collections::HashMap::new();
     loop {
         let mut progress = false;
         for &b in &blocks {
@@ -138,12 +145,12 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
                             matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
                         }
                         Inst::GlobalGet { global, .. } => !calls && !global_sets.contains(global),
-                        // (Not a reference field read before it is
-                        // initialized, which throws.)
                         Inst::FieldGet { object, offset, .. } => {
                             !calls
                                 && !field_sets.contains(offset)
-                                && f.is_non_null(*object)
+                                && (f.is_non_null(*object)
+                                    || (f.vars[object.0 as usize] == MTy::Ref
+                                        && offset + 8 <= NULL_SAFE_BYTES))
                                 && !inst.effects(f).may_fail
                         }
                         _ => false,
@@ -153,7 +160,7 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
                     continue;
                 }
                 let block = &mut f.blocks[b];
-                let inst = block.insts.remove(i);
+                let mut inst = block.insts.remove(i);
                 let loc = if i < block.locs.len() {
                     block.locs.remove(i)
                 } else {
@@ -161,6 +168,29 @@ fn hoist_loop(f: &mut Function, body: &HashSet<usize>, pre: usize, defs: &[u32])
                 };
                 if let Some(d) = inst.def() {
                     in_loop.remove(&d);
+                }
+                if let Inst::FieldGet { object, .. } = &mut inst {
+                    if !f.is_non_null(*object) {
+                        let src = *object;
+                        *object = match addrs.get(&src) {
+                            Some(&a) => a,
+                            None => {
+                                let a = Var(f.vars.len() as u32);
+                                f.vars.push(MTy::I64);
+                                let pre_block = &mut f.blocks[pre];
+                                if pre_block.locs.len() == pre_block.insts.len() {
+                                    pre_block.locs.push(crate::SourceLoc::NONE);
+                                }
+                                pre_block.insts.push(Inst::Convert {
+                                    dst: a,
+                                    op: ConvOp::NullSafeAddr,
+                                    src,
+                                });
+                                addrs.insert(src, a);
+                                a
+                            }
+                        };
+                    }
                 }
                 let pre_block = &mut f.blocks[pre];
                 if pre_block.locs.len() == pre_block.insts.len() {

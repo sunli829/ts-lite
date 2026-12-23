@@ -1,0 +1,5 @@
+false true true null null null object 5
+NaN false false NaN NaN NaN undefined 7 undefined
+NaN NaN NaN NaN false
+[ 1, null, 3, undefined ] [1,null,3,null] true 3
+false true true false false false

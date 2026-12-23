@@ -4,4 +4,4 @@ console.log: 1 x z
 console.log: 0 1
 console.log: 1 a
 console.log: 2 true
-console.log: out of bounds: RangeError
+console.log: undefined

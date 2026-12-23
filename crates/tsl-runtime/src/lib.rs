@@ -17,8 +17,8 @@ mod dynobj;
 pub use array::{
     array_get, array_get_u32_unchecked, array_get_u64_unchecked, array_get_u8_unchecked,
     array_get_unchecked, array_len, array_pop, array_prim, array_set, array_set_u32_unchecked,
-    array_set_u64_unchecked, array_set_u8_unchecked, set_array_type, ElemLayout, ARRAY_TY,
-    MAX_ARRAY_LENGTH, PRIM_REF,
+    array_set_u64_unchecked, array_set_u8_unchecked, layout_of, set_array_type, ElemLayout,
+    ARRAY_TY, MAX_ARRAY_LENGTH, PRIM_REF,
 };
 pub use dict::{dict_delete, dict_get, dict_value_prim};
 pub use dynobj::{dyn_shape, dyn_slots, DynProp, Shapes, GETTER_KEY, HIDDEN_KEY, SETTER_KEY};
@@ -33,6 +33,109 @@ pub const UNDEFINED: Raw = 0;
 /// `null` as a reference: a small constant that is never an object
 /// address (below [`tsl_gc::MIN_ADDRESS`]).
 pub const NULL: Raw = 8;
+
+/// `undefined` in a `number` slot (an element read out of bounds, a missing
+/// dictionary entry, ...): a signaling NaN. Arithmetic never makes it (a
+/// signaling NaN operand gives a quiet NaN), so it stays distinct from the
+/// NaN that `undefined + 1` gives; formatting, boxing, `typeof` and the
+/// nullish tests recognize it.
+pub const UNDEFINED_F64: u64 = 0x7FF0_0000_0000_0001;
+
+/// `null` in a `number` slot (see [`UNDEFINED_F64`]).
+pub const NULL_F64: u64 = 0x7FF0_0000_0000_0002;
+
+/// The zeroed stand-in object of `tsl_mir::ConvOp::NullSafeAddr` (1024
+/// bytes, `tsl_mir::NULL_SAFE_BYTES`).
+pub static NULL_SAFE_OBJECT: [u64; 128] = [0; 128];
+
+/// `tsl_mir::ConvOp::NullSafeAddr`: `v`, or the address of
+/// [`NULL_SAFE_OBJECT`] for `undefined` / `null`.
+#[inline]
+pub fn null_safe_addr(v: Raw) -> Raw {
+    if is_nullish(v) {
+        NULL_SAFE_OBJECT.as_ptr() as Raw
+    } else {
+        v
+    }
+}
+
+/// `undefined` and `null` in a `boolean` slot (0 and 1 are `false` and
+/// `true`): even, so that a boolean is truthy exactly when its low bit is
+/// set.
+pub const UNDEFINED_BOOL: u64 = 2;
+pub const NULL_BOOL: u64 = 4;
+
+/// The primitive tags (`tsl_mir::PrimKind::tag`) whose slots hold
+/// `undefined` and `null` too.
+pub const PRIM_F64: u8 = 0;
+pub const PRIM_BOOL: u8 = 5;
+
+/// `undefined` (or `null`) in the representation of a slot of primitive
+/// tag `prim` ([`ElemLayout::prim`]; [`PRIM_REF`] for references); `None`
+/// for the integer types (ts-lite extensions), which cannot hold it.
+pub fn missing_value(prim: u8, null: bool) -> Option<Raw> {
+    match (prim, null) {
+        (PRIM_REF, false) => Some(UNDEFINED),
+        (PRIM_REF, true) => Some(NULL),
+        (PRIM_F64, false) => Some(UNDEFINED_F64),
+        (PRIM_F64, true) => Some(NULL_F64),
+        (PRIM_BOOL, false) => Some(UNDEFINED_BOOL),
+        (PRIM_BOOL, true) => Some(NULL_BOOL),
+        _ => None,
+    }
+}
+
+/// The value an element read out of bounds gives for an element of
+/// primitive tag `prim`: `undefined` in the slot's representation; `None`
+/// for the integer types, whose reads fail.
+pub fn missing_elem(prim: u8) -> Option<Raw> {
+    missing_value(prim, false)
+}
+
+/// [`UNDEFINED`] or [`NULL`] when `raw`, a primitive of tag `prim`, is
+/// that value in the primitive's representation.
+#[inline]
+pub fn prim_missing(prim: u8, raw: Raw) -> Option<Raw> {
+    match (prim, raw) {
+        (PRIM_F64, UNDEFINED_F64) | (PRIM_BOOL, UNDEFINED_BOOL) => Some(UNDEFINED),
+        (PRIM_F64, NULL_F64) | (PRIM_BOOL, NULL_BOOL) => Some(NULL),
+        _ => None,
+    }
+}
+
+/// The primitive of tag `prim` a union value holds: the boxed value, or
+/// `undefined` / `null` in the primitive's representation (0 for the
+/// integer types).
+///
+/// # Safety
+///
+/// `raw` must be nullish or a live box of a primitive of tag `prim`.
+#[inline]
+pub unsafe fn unbox_prim(prim: u8, raw: Raw) -> Raw {
+    if is_nullish(raw) {
+        return missing_of(prim, raw);
+    }
+    // SAFETY: guaranteed by the caller.
+    unsafe { *((raw as *const u8).add(8) as *const Raw) }
+}
+
+/// The missing value of tag `prim` for `undefined` / `null` value `raw`
+/// (0 for the integer types).
+#[cold]
+#[inline(never)]
+fn missing_of(prim: u8, raw: Raw) -> Raw {
+    missing_value(prim, raw == NULL).unwrap_or(0)
+}
+
+/// `String(b)` of a boolean slot.
+pub fn bool_text(raw: Raw) -> &'static str {
+    match raw as u8 {
+        0 => "false",
+        2 => "undefined",
+        4 => "null",
+        _ => "true",
+    }
+}
 
 /// Byte size of a reference stored in a class field or reference array slot.
 pub const REF_SIZE: u8 = 8;
@@ -65,6 +168,25 @@ pub unsafe fn write_ref_field(obj: Raw, off: u16, v: Raw) {
 #[inline]
 pub fn is_nullish(v: Raw) -> bool {
     v <= NULL
+}
+
+/// What a `null` / `undefined` value was used for (`tsl_mir::NullOp`), in
+/// [`RuntimeError::null_use`].
+///
+/// Checks encode the use in the low 2 bits of a byte and the kind of key
+/// naming the property above them (`KEY_*`).
+pub mod null_use {
+    pub const USE: u8 = 0;
+    pub const READ: u8 = 1;
+    pub const WRITE: u8 = 2;
+    pub const CALL: u8 = 3;
+    pub const KEY_NONE: u8 = 0;
+    /// A string index of the program.
+    pub const KEY_NAME: u8 = 1;
+    /// An element index in an `i32` (the interpreter's register).
+    pub const KEY_INDEX_I32: u8 = 2;
+    /// An element index in an `f64`.
+    pub const KEY_INDEX_F64: u8 = 3;
 }
 
 /// Kinds of runtime errors, named after the TypeScript errors they become.
@@ -142,12 +264,23 @@ impl RuntimeError {
         )
     }
 
-    /// A field read before the constructor initialized it.
-    pub fn uninit_field() -> Self {
-        Self::new(
-            ErrorKind::TypeError,
-            "a field was read before it was initialized",
-        )
+    /// Using `value` (`null` or `undefined`) as an object, with
+    /// JavaScript's message: `op` is a [`null_use`] code, `key` the
+    /// property read or written, if known.
+    pub fn null_use(value: Raw, op: u8, key: Option<&str>) -> Self {
+        let what = if value == NULL { "null" } else { "undefined" };
+        let message = match (op, key) {
+            (null_use::READ, Some(k)) => {
+                format!("Cannot read properties of {what} (reading '{k}')")
+            }
+            (null_use::WRITE, Some(k)) => {
+                format!("Cannot set properties of {what} (setting '{k}')")
+            }
+            (null_use::WRITE, None) => format!("Cannot set properties of {what}"),
+            (null_use::CALL, Some(k)) => format!("{k} is not a function"),
+            _ => format!("Cannot read properties of {what}"),
+        };
+        Self::new(ErrorKind::TypeError, message)
     }
 
     pub fn host(message: impl Into<String>) -> Self {
@@ -514,7 +647,12 @@ impl Heap {
     }
 
     /// Boxes a primitive value (`kind` in `PrimKind` order) for a union.
+    /// `undefined` / `null` in a `number` or `boolean` slot become those
+    /// values.
     pub fn alloc_prim(&mut self, kind: u8, raw: Raw) -> Raw {
+        if let Some(missing) = prim_missing(kind, raw) {
+            return missing;
+        }
         let obj = self.gc.alloc(self.prim_tys[kind as usize], 16, 0).as_ptr() as Raw;
         // SAFETY: the box has an 8-byte slot after its header.
         unsafe { *((obj as *mut u8).add(8) as *mut Raw) = raw };

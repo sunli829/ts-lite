@@ -218,19 +218,6 @@ impl Checker<'_> {
         })
     }
 
-    /// A read of a `let x!: T;` variable (holding `T | undefined`): as `T`,
-    /// `x!` (a `TypeError` before it is assigned) unless known assigned.
-    pub(crate) fn definite_read(&mut self, x: hir::Expr, t: Ty) -> hir::Expr {
-        if !x.ty.members().contains(&Ty::Undefined) {
-            return x;
-        }
-        let span = x.span;
-        let ty = x.ty;
-        let to = ty.without(Ty::Undefined);
-        let to = if to.members().is_empty() { t } else { to };
-        self.narrow_expr(mk(ExprKind::NonNull(Box::new(x)), ty, span), to)
-    }
-
     /// Whether values of type `t` can be called (functions, functions with
     /// properties).
     fn callable_ty(&mut self, t: Ty) -> bool {
@@ -3201,7 +3188,15 @@ impl Checker<'_> {
         // Any property of `never` (unreachable code) is `never`, as in
         // TypeScript.
         if obj.ty == Ty::Never {
-            return obj;
+            let span = obj.span;
+            return mk(
+                ExprKind::Deref {
+                    expr: Box::new(obj),
+                    access: hir::Access::Read(property.name.clone()),
+                },
+                Ty::Never,
+                span,
+            );
         }
         if obj.ty == Ty::Any {
             return self.any_member(obj, &property.name, span);
@@ -3984,12 +3979,7 @@ impl Checker<'_> {
                     Some(t) => self.narrow_checked(e, t),
                     _ => e,
                 };
-                // (Where `undefined` is expected, `x === undefined`, a
-                // definite variable is read as it is.)
-                match ctx.definite.get(&local) {
-                    Some(&t) if !missing_ok => self.definite_read(x, t),
-                    _ => x,
-                }
+                x
             }
             Some(Binding::Captured(i)) => self.read_capture(ctx, i, span),
             Some(Binding::SelfFn) => match self.self_type(ctx) {
@@ -4495,11 +4485,9 @@ impl Checker<'_> {
                 .copied()
                 .filter(|&m| self.typeof_tag_of(m) == tag)
                 .collect();
-            if matched.is_empty() {
-                return constant(x, false);
-            }
-            if matched.len() == members.len() {
-                return constant(x, true);
+            if matched.is_empty() || matched.len() == members.len() {
+                let all = !matched.is_empty();
+                return self.static_typeof_test(x, all, tag, span);
             }
             let test = match matched[..] {
                 [Ty::Str] => Some(hir::TypeTest::Str),
@@ -4518,6 +4506,28 @@ impl Checker<'_> {
                 );
             }
         }
+        if !x.ty.is_union() && !x.ty.is_dynamic() && !self.holds_strings(x.ty) {
+            let all = self.typeof_tag_of(x.ty) == tag;
+            return self.static_typeof_test(x, all, tag, span);
+        }
+        // (The tags a type test gives exactly, without making the string.)
+        let test = match tag {
+            "number" => Some(hir::TypeTest::Number),
+            "string" => Some(hir::TypeTest::Str),
+            "boolean" => Some(hir::TypeTest::Prim(Ty::Bool)),
+            "undefined" => Some(hir::TypeTest::Undefined),
+            _ => None,
+        };
+        if let Some(test) = test {
+            return mk(
+                ExprKind::TypeTest {
+                    expr: Box::new(x),
+                    test,
+                },
+                Ty::Bool,
+                span,
+            );
+        }
         let tag_of = self.type_of(x, span);
         let lit = mk(ExprKind::Const(Const::Str(tag.into())), Ty::Str, span);
         if let Some(t) = const_str(&tag_of) {
@@ -4532,6 +4542,48 @@ impl Checker<'_> {
             Ty::Bool,
             span,
         )
+    }
+
+    /// `typeof x === tag` where the type of `x` gives the tag (`all`: every
+    /// value of the type has it; otherwise none has): still `undefined` /
+    /// `null` when the slot holds them.
+    fn static_typeof_test(&mut self, x: hir::Expr, all: bool, tag: &str, span: Span) -> hir::Expr {
+        let missing = x.ty.holds_missing();
+        let test = |x: hir::Expr, test: hir::TypeTest| {
+            mk(
+                ExprKind::TypeTest {
+                    expr: Box::new(x),
+                    test,
+                },
+                Ty::Bool,
+                span,
+            )
+        };
+        let not = |e: hir::Expr| {
+            mk(
+                ExprKind::Unary {
+                    op: hir::UnOp::Not,
+                    expr: Box::new(e),
+                },
+                Ty::Bool,
+                span,
+            )
+        };
+        match (missing, all, tag) {
+            (true, _, "undefined") => test(x, hir::TypeTest::Undefined),
+            // (`typeof null` is "object".)
+            (true, true, "object") => not(test(x, hir::TypeTest::Undefined)),
+            (true, true, _) => not(test(x, hir::TypeTest::Nullish)),
+            (true, false, "object") => test(x, hir::TypeTest::Null),
+            _ => mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(x)],
+                    value: Box::new(mk(ExprKind::Const(Const::Bool(all)), Ty::Bool, span)),
+                },
+                Ty::Bool,
+                span,
+            ),
+        }
     }
 
     fn binary(
@@ -4989,14 +5041,22 @@ impl Checker<'_> {
     /// value type such as `number` cannot hold `undefined`).
     fn dict_get(&mut self, dict: hir::Expr, key: hir::Expr, value: Ty, span: Span) -> hir::Expr {
         self.perf(codes::PERF_DICT, "dictionary lookup".into(), span, "");
-        mk(
+        // The runtime gives `T | undefined`; the type is `T`, as in
+        // TypeScript without `noUncheckedIndexedAccess` (a missing entry is
+        // `undefined` in the representation of `T`). The extension types
+        // (`i32`, ...) cannot hold it and keep `T | undefined`.
+        let get = mk(
             ExprKind::DictGet {
                 dict: Box::new(dict),
                 key: Box::new(key),
             },
             Ty::union([value, Ty::Undefined]),
             span,
-        )
+        );
+        if !value.holds_missing() {
+            return get;
+        }
+        self.narrow_expr(get, value)
     }
 
     /// A read of `dict[key]`: `T` as in TypeScript, a `TypeError` when the
@@ -5848,7 +5908,7 @@ impl Checker<'_> {
                 }
             }
         }
-        if self.definite_target(ctx, target) || self.dict_entry_target(ctx, target) {
+        if self.dict_entry_target(ctx, target) {
             // `x++` on a `let x!: T` variable (`T | undefined` until
             // assigned): `x = x! + 1`; on a dictionary entry `d[k]`: `d[k]
             // = d[k] + 1` (a `TypeError` when missing).
@@ -6185,9 +6245,7 @@ impl Checker<'_> {
                 }
             }
         }
-        if let Some(bop) =
-            op.filter(|_| self.definite_target(ctx, target) || self.dict_entry_target(ctx, target))
-        {
+        if let Some(bop) = op.filter(|_| self.dict_entry_target(ctx, target)) {
             // `x op= v` on a `let x!: T` variable (`T | undefined` until
             // assigned): `x = x! op v`.
             let next = e(
@@ -6448,19 +6506,6 @@ impl Checker<'_> {
             ty,
             span,
         )
-    }
-
-    /// Whether `target` names a `let x!: T` variable of this function or a
-    /// capture of one (see `FnCtx::definite`).
-    fn definite_target(&mut self, ctx: &mut FnCtx, target: &ast::Expr) -> bool {
-        let ast::ExprKind::Ident(id) = &target.kind else {
-            return false;
-        };
-        match self.resolve_name(ctx, &id.name) {
-            Some(Binding::Local { id, .. }) => ctx.definite.contains_key(&id),
-            Some(Binding::Captured(i)) => ctx.captures[i as usize].definite.is_some(),
-            _ => false,
-        }
     }
 
     /// Whether `target` is an entry of a dictionary named by a path,
@@ -7216,6 +7261,7 @@ impl Checker<'_> {
             }
             return error_expr(span);
         }
+        let obj = deref(obj, hir::Access::Read(method.name.clone()));
         if let Some(class) = self.class_index(obj.ty) {
             if self.is_template_strings_array(obj.ty)
                 && self.classes[class].method(&method.name).is_none()
@@ -9232,17 +9278,10 @@ pub(crate) fn is_array_mutator(name: &str) -> bool {
     )
 }
 
-/// A read of an array element of a reference type that cannot be
-/// `undefined`: checked, as a slot of `new Array(n)` not assigned yet holds
-/// none (a `TypeError`, as for `!`).
+/// A read of an array element: as it is (a slot out of range or not
+/// assigned yet is `undefined`, as in JavaScript, whatever the type).
 pub(crate) fn checked_elem(read: hir::Expr) -> hir::Expr {
-    let t = read.ty;
-    if t.is_reference() && !t.is_nullable() && !t.is_dynamic() {
-        let span = read.span;
-        mk(ExprKind::NonNull(Box::new(read)), t, span)
-    } else {
-        read
-    }
+    read
 }
 
 /// A value of a string literal type (or a union of them) as a `string`,
@@ -9317,4 +9356,34 @@ pub(crate) fn one_array_of(t: Ty) -> Ty {
         (Some(a), None) if t.is_union() => a,
         _ => t,
     }
+}
+
+/// `obj` about to be used as `access` says: a `TypeError` at run time when
+/// it is `null` or `undefined` (whatever its static type, as in
+/// JavaScript). Values that are never (literals, new objects) are left as
+/// they are.
+pub(crate) fn deref(obj: hir::Expr, access: hir::Access) -> hir::Expr {
+    let fresh = matches!(
+        obj.kind,
+        ExprKind::New { .. }
+            | ExprKind::ArrayLit(_)
+            | ExprKind::ObjectLit { .. }
+            | ExprKind::Concat(_)
+            | ExprKind::Closure { .. }
+            | ExprKind::DictNew(_)
+            | ExprKind::Const(hir::Const::Str(_))
+            | ExprKind::Deref { .. }
+    );
+    if fresh || !obj.ty.is_reference() || obj.ty.is_nullish() {
+        return obj;
+    }
+    let (ty, span) = (obj.ty, obj.span);
+    mk(
+        ExprKind::Deref {
+            expr: Box::new(obj),
+            access,
+        },
+        ty,
+        span,
+    )
 }
