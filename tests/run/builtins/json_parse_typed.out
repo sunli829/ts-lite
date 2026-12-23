@@ -6,9 +6,9 @@ console.log: [ 1, null, 3 ] hi
 console.log: 42
 console.log: TypeError: JSON.parse: expected a number, got a string at $.id
 console.log: TypeError: JSON.parse: expected a string, got a number at $.items[0].name
-console.log: TypeError: JSON.parse: missing property 'note' at $
 console.log: SyntaxError: Unexpected end of JSON input
 console.log: TypeError: JSON.parse: expected an object, got an array at $
+console.log: undefined true
 console.log: 1
 console.log: 750
 console.log: TypeError: JSON.parse: cannot parse into `WithMethod`: `WithMethod` has method `f`

@@ -58,7 +58,6 @@ import {
   set32 as __bytesSet32,
   setFloat32 as __bytesSetFloat32,
   setFloat64 as __bytesSetFloat64,
-  elemIndex as __bytesElemIndex,
   elemSlot as __bytesElemSlot,
 } from "native:bytes";
 
@@ -449,10 +448,16 @@ abstract class __TypedArray<Self, E> extends __ArrayBufferView {
     }
   }
 
-  /** Element `index`; a `RangeError` when out of range. */
+  /** Element `index`; `undefined` when out of range or not an integer (as
+   * in JavaScript). */
   @__operator("[]")
   __index(index: number): E {
-    return this.__get(__bytesElemIndex(index, this.__len));
+    const i = __bytesElemSlot(index, this.__len);
+    if (i < 0) {
+      let missing!: E;
+      return missing;
+    }
+    return this.__get(i);
   }
 
   /** Stores `value` at `index` (ignored when out of range). */

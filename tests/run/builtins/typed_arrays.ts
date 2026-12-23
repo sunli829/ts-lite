@@ -1,5 +1,4 @@
-// Typed arrays (output checked against tsc + node; reading out of range is a
-// RangeError here, undefined in JavaScript).
+// Typed arrays (output checked against tsc + node).
 const a = new Uint8Array([1, 2, 300, -1]);
 console.log(a.length, a[0], a[2], a[3], a.join("-"), a.BYTES_PER_ELEMENT, Uint8Array.BYTES_PER_ELEMENT);
 a[1] = 513; a[9] = 5; a[0] += 10; a[0]++;

@@ -10,9 +10,12 @@ const t = JSON.parse<{ a: (number | null)[]; s: string }>('{"s": "hi", "a": [1, 
 console.log(t.a, t.s);
 const n = JSON.parse<number | undefined>("42");
 console.log(n);
-for (const bad of ['{"id": "7", "items": [], "note": null, "paid": true}', '{"id": 1, "items": [{"name": 3, "price": 1}], "note": null, "paid": true}', '{"id": 1, "items": [], "paid": true}', '{"id": 1,', '[1]']) {
+for (const bad of ['{"id": "7", "items": [], "note": null, "paid": true}', '{"id": 1, "items": [{"name": 3, "price": 1}], "note": null, "paid": true}', '{"id": 1,', '[1]']) {
   try { JSON.parse<Order>(bad); } catch (e) { console.log((e as Error).name + ": " + (e as Error).message); }
 }
+// A missing property is `undefined`, as in JavaScript.
+const partial = JSON.parse<Order>('{"id": 1, "items": [], "paid": true}');
+console.log(partial.note, partial.note === undefined);
 const a = JSON.parse<{ q: number }>(`{"q": 1}`);
 console.log(a.q);
 

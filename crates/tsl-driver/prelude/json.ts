@@ -285,8 +285,14 @@ class JSON {
     } else if (__jsonNeedsWriter(value, [])) {
       text = __jsonWrite("", value, null, allow, __jsonGap(space), "", []);
     } else {
-      return __jsonStringify(value, space, allow);
+      text = __jsonStringify(value, space, allow);
     }
-    return text === undefined ? __jsonStringify(undefined, space, null) : text;
+    // (Nothing to write, `undefined` or a function: `undefined`, as in
+    // JavaScript, though typed `string` as in TypeScript.)
+    if (text === undefined || text === "undefined") {
+      let missing!: string;
+      return missing;
+    }
+    return text;
   }
 }

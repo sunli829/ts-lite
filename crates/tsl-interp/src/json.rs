@@ -897,12 +897,10 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     .p
                     .heap
                     .alloc_object(tsl_runtime::GcTypeId(self.first_class + class), meta.size);
-                // SAFETY: a new object of the class.
+                // SAFETY: a new object of the class. (Its fields start as
+                // `undefined`: a missing property reads as `undefined`, as
+                // in JavaScript.)
                 unsafe { crate::init_fields(obj, &meta.init) };
-                // Bit `f` of `seen` (or `seen_more[f]` past 64 properties):
-                // property `f` was present.
-                let mut seen = 0u64;
-                let mut seen_more = vec![false; fields.len().saturating_sub(64)];
                 self.p.ws();
                 if self.p.peek() == Some('}') {
                     self.p.i += 1;
@@ -928,11 +926,6 @@ impl<'p> TypedParser<'_, '_, 'p> {
                                 };
                                 // SAFETY: the offset is inside the object.
                                 unsafe { write_field(obj, *off, *ek, v) };
-                                if f < 64 {
-                                    seen |= 1 << f;
-                                } else {
-                                    seen_more[f - 64] = true;
-                                }
                             }
                             // Unknown properties are ignored.
                             None => {
@@ -948,23 +941,6 @@ impl<'p> TypedParser<'_, '_, 'p> {
                             }
                             _ => return self.p.fail(),
                         }
-                    }
-                }
-                for (f, (name, fty)) in fields.iter().enumerate() {
-                    let optional = matches!(
-                        self.prog.types[*fty as usize],
-                        TypeDesc::OrNullish {
-                            undefined: true,
-                            ..
-                        }
-                    );
-                    let present = if f < 64 {
-                        seen & (1 << f) != 0
-                    } else {
-                        seen_more[f - 64]
-                    };
-                    if !present && !optional {
-                        return Err(self.type_error(format!("missing property '{name}'")));
                     }
                 }
                 Ok(obj)

@@ -16,7 +16,8 @@ console.log: 3,7,8
 console.log: 7,8,8
 console.log: 8,8,7
 console.log: true 12 8,8,7
-console.log: RangeError: index 5 is out of range for a typed array of length 3
+console.log: undefined
+console.log: no error
 console.log: RangeError: start offset of Uint16Array should be a multiple of 2
 console.log: RangeError: byte length of Uint32Array should be a multiple of 4
 console.log: RangeError: Invalid typed array length: 20

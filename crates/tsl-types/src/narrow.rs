@@ -242,6 +242,7 @@ impl Checker<'_> {
         if !to.is_union()
             && to != Ty::Never
             && !to.is_nullish()
+            && to != Ty::Void
             && is_boxed_in_union(to)
             && e.ty.is_union()
         {

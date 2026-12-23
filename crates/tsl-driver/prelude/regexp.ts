@@ -616,8 +616,10 @@ class RegExp {
       }
       for (let i = 2; i < r.length; i += 2) {
         if (r[i] < 0) {
-          // A group that did not participate: `undefined` in JavaScript.
-          out.push("");
+          // A group that did not participate: `undefined` (as in
+          // JavaScript, though typed `string`).
+          let missing!: string;
+          out.push(missing);
         } else {
           out.push(s.substring(r[i], r[i + 1]));
         }
