@@ -324,7 +324,7 @@
 
 ### 4.4 TS 中没有的扩展 ➕
 
-- `JSON.parse<T>(s)`：按类型 `T` 直接解析成结构体（数值、布尔、字符串、数组、无方法的对象类型与接口、它们的联合（含 `null` / `undefined`）、`unknown`（只能经 `reflect` 读取），可以递归）；类型不符抛 `TypeError: JSON.parse: expected ..., got ... at $.path`，缺少的属性为 `undefined`（同 JS），未知属性忽略。不写类型参数时由期望类型推断（`const u: U = JSON.parse(s)`），推断不出时 `T` 为 `unknown`。也支持 `Record<string, T>`（按出现顺序逐键）与一般联合（按 JSON 值的种类取第一个同类成员：数值、布尔、字符串、数组、对象；两个对象成员时取前者，不按属性挑选）。其他目标类型（带方法的接口、函数等）调用时抛 `TypeError`（消息为 ``JSON.parse: cannot parse into `T`: …``，与 Go 的 `json.Unmarshal` 一样在运行时报告，原先是编译错误）：`JSON.parse<T>` 是前导库中的普通函数，经通用的类型反射原语取得 `T` 的运行时描述，解析由运行时库完成，编译器不认识它。
+- `JSON.parse<T>(s)`：按类型 `T` 直接解析成结构体（数值、布尔、字符串、字符串字面量类型（`"a" | "b"`，不在其中抛 `TypeError`）、数组、无方法的对象类型与接口、它们的联合（含 `null` / `undefined`）、`unknown`（只能经 `reflect` 读取），可以递归）；类型不符抛 `TypeError: JSON.parse: expected ..., got ... at $.path`，缺少的属性为 `undefined`（同 JS），未知属性忽略。不写类型参数时由期望类型推断（`const u: U = JSON.parse(s)`），推断不出时 `T` 为 `unknown`。也支持 `Record<string, T>`（按出现顺序逐键）与一般联合（按 JSON 值的种类取第一个同类成员：数值、布尔、字符串、数组、对象；两个对象成员时取前者，不按属性挑选）。其他目标类型（带方法的接口、函数等）调用时抛 `TypeError`（消息为 ``JSON.parse: cannot parse into `T`: …``，与 Go 的 `json.Unmarshal` 一样在运行时报告，原先是编译错误）：`JSON.parse<T>` 是前导库中的普通函数，经通用的类型反射原语取得 `T` 的运行时描述，解析由运行时库完成，编译器不认识它。
 - 值层面的映射表达式 `{ [P in keyof x]: e }`（可带 `as` 子句，如 `{ [K in keyof o as Exclude<K, "id">]: o[K] }`）：结果类型即对应的映射类型——`x` 为对象时得对象，为元组时得元组（`P` 是下标），为数组时得数组；`x` 须为变量，数组不能带 `as`。用于不经 `as` 写出元组精确的函数（如 `Promise.all`）。TypeScript 没有这种语法（`tsc` 报语法错误）。
 - 每个模块自动包含 prelude 中的 `Error`、`TypeError`、`RangeError`、`SyntaxError`、`ReferenceError`、`EvalError`、`URIError`（可以用同名声明遮蔽，见 3.5）。
 

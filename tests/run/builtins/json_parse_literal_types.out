@@ -1,0 +1,4 @@
+console.log: macos desktop 15.1
+console.log: off
+console.log: JSON.parse: expected "ios" or "macos", got "linux" at $.os
+console.log: 2 a 2

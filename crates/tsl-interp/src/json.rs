@@ -626,6 +626,10 @@ fn type_name(types: &[TypeDesc], ty: &TypeDesc) -> String {
         TypeDesc::Prim(PrimKind::Bool) => "a boolean".into(),
         TypeDesc::Prim(_) => "a number".into(),
         TypeDesc::Str => "a string".into(),
+        TypeDesc::StrIn(values) => {
+            let quoted: Vec<String> = values.iter().map(|v| format!("{v:?}")).collect();
+            quoted.join(" or ")
+        }
         TypeDesc::OrNullish { inner, null, .. } => {
             let inner = type_name(types, &types[*inner as usize]);
             if *null {
@@ -669,7 +673,7 @@ fn unparsable(types: &[TypeDesc], t: u32) -> Option<(&str, &str)> {
             TypeDesc::Dict { value, .. } => stack.push(*value),
             TypeDesc::Union(members) => stack.extend(members),
             TypeDesc::Object { fields, .. } => stack.extend(fields.iter().map(|f| f.1)),
-            TypeDesc::Unknown | TypeDesc::Prim(_) | TypeDesc::Str => {}
+            TypeDesc::Unknown | TypeDesc::Prim(_) | TypeDesc::Str | TypeDesc::StrIn(_) => {}
         }
     }
     None
@@ -777,6 +781,20 @@ impl<'p> TypedParser<'_, '_, 'p> {
                     self.mismatch(ty)
                 }
             }
+            TypeDesc::StrIn(values) => {
+                if c != Some('"') {
+                    return self.mismatch(ty);
+                }
+                let s = self.p.string()?;
+                let text = s.units().to_string_lossy();
+                if !values.contains(&text) {
+                    return Err(self.type_error(format!(
+                        "expected {}, got {text:?}",
+                        type_name(&self.prog.types, ty)
+                    )));
+                }
+                Ok(self.p.heap.alloc_built(&s))
+            }
             TypeDesc::OrNullish { inner, null, .. } => {
                 if *null && c == Some('n') && self.p.rest_starts_with("null") {
                     self.p.i += 4;
@@ -790,7 +808,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 let fits = |m: &&u32| match (&types[**m as usize], c) {
                     (TypeDesc::Prim(PrimKind::Bool), Some('t' | 'f')) => true,
                     (TypeDesc::Prim(k), Some('-' | '0'..='9')) => *k != PrimKind::Bool,
-                    (TypeDesc::Str, Some('"')) => true,
+                    (TypeDesc::Str | TypeDesc::StrIn(_), Some('"')) => true,
                     (TypeDesc::Array { .. }, Some('[')) => true,
                     (TypeDesc::Object { .. } | TypeDesc::Dict { .. }, Some('{')) => true,
                     (TypeDesc::Unknown, _) => true,

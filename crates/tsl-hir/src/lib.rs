@@ -85,6 +85,8 @@ pub enum TypeDesc {
     Unknown,
     /// A number type, `boolean` or `string`.
     Value(Ty),
+    /// String literal types (`"a" | "b"`): a string, one of these.
+    StrIn(Vec<String>),
     /// `inner`, or `null` / `undefined` where allowed (a union value).
     OrNullish {
         inner: u32,

@@ -391,6 +391,7 @@ fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
         hir::TypeDesc::Unknown => TypeDesc::Unknown,
         hir::TypeDesc::Value(t) if t.repr() == Ty::Str => TypeDesc::Str,
         hir::TypeDesc::Value(t) => TypeDesc::Prim(prim_kind(*t)),
+        hir::TypeDesc::StrIn(values) => TypeDesc::StrIn(values.clone()),
         &hir::TypeDesc::OrNullish {
             inner,
             null,

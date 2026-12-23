@@ -256,6 +256,8 @@ pub enum TypeDesc {
     Unknown,
     Prim(PrimKind),
     Str,
+    /// A string, one of these (string literal types).
+    StrIn(Vec<String>),
     OrNullish {
         inner: u32,
         null: bool,

@@ -316,6 +316,15 @@ impl Checker<'_> {
                 | hir::TyKind::U8
                 | hir::TyKind::Bool
                 | hir::TyKind::Str => hir::TypeDesc::Value(ty),
+                hir::TyKind::Literal(base, values) if base == Ty::Str => hir::TypeDesc::StrIn(
+                    values
+                        .into_iter()
+                        .filter_map(|v| match v {
+                            hir::Lit::Str(s) => Some(s),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
                 hir::TyKind::Array(elem) => hir::TypeDesc::Array {
                     elem: self.type_desc(elem),
                     elem_ty: elem,
@@ -358,7 +367,7 @@ impl Checker<'_> {
                     }
                 }
                 _ => other(
-                    "only numbers, booleans, strings, arrays, records, object types, interfaces and their unions are described".into(),
+                    "only numbers, booleans, strings, string literal types, arrays, records, object types, interfaces and their unions are described".into(),
                 ),
             }
         };
