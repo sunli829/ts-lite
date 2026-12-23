@@ -15,7 +15,9 @@ what a better fix looks like. Remove an entry when it is fixed.
     `desktop.ts`, `components.ts` the UI sets' components); `src/lib.rs`
     compiles the app with ts-lite + `NshJsx` and turns the host module
     `native:nsh` into `nsh_core::Op`s; `src/payload.rs` encodes event
-    payloads; `src/ui_sets.rs` + `src/json_host.rs` serve UI sets.
+    payloads; `src/ui_sets.rs` + `src/json_host.rs` serve UI sets;
+    `src/stubs.rs` makes the public modules from nsh's declarations;
+    `src/assets.rs` the modules of imported assets.
   - Tests: `tests/counter.rs`, `tests/examples.rs` (keyboard-capture, a
     fixture with `nsh/base`'s `Button` and `Input`).
   - `nsh-engine` feature `tsl`: `BundleCode::TsLite { path, source }`,
@@ -64,28 +66,53 @@ what a better fix looks like. Remove an entry when it is fixed.
 - **`merge` reads keys once**: a function source's keys are those of its
   first value. Fix: a proxy-like dynamic object.
 - **`Window` is the mobile one** (returns its children); no desktop windows.
+- **Public modules are the runtime plus nsh's declarations.** `nsh` and
+  `nsh/desktop` are each `export *` of the implementation (`nsh:impl`,
+  `nsh/desktop:impl`: `runtime/nsh.ts`, `desktop.ts`) and of a declarations
+  module (`nsh:decl.d.ts`, ...): nsh's generated `index.d.ts` /
+  `desktop.d.ts` minus the names the implementation exports (which it
+  imports back from it). Named `.d.ts`, the declarations are ambient: a
+  `declare const` is `undefined` and a `declare function` throws "declared
+  but not provided by the host", so apps type-check against the whole API
+  and fail only where they reach what is missing. Statements are split by
+  the generated files' layout (column 0). The `.d.ts` files are copies in
+  `runtime/decl/` (2026-12-01, from `examples/gallery/.nsh`). Fix: generate
+  them with nsh-js's `type_definitions` moved into nsh-core.
+- **Web globals are `any`** in the declarations (`AbortSignal`, `Blob`,
+  `File`): ts-lite has none of nsh's `globals.d.ts` (fetch, streams, ...).
+- **`platform.select` reads its spec by name** (`any`): its keys are any
+  platform names; tsc types it with an index signature, which ts-lite
+  supports only in ambient declarations.
+- **`colorScheme()` follows the environment** (`App::set_environment`,
+  a signal bumped on change); the rest of the environment (size classes,
+  safe area, insets, keyboard, ...) is not exposed yet.
 - **Missing APIs**: timers, `fetch`, `resource`, `List`, `Loading`,
   `ErrorBoundary`, `linkedSignal`, `split`, animations, i18n, chunks, hot
-  updates, extensions, `nsh/mobile`, `nsh/web`, desktop APIs
-  (`currentWindow`, `Menu`, `titleBar`), `platform`, `colorScheme`.
+  updates, extensions, `nsh/mobile`, `nsh/web`, `host` (needs the engine's
+  host bridge), `nativeComponent`, `token`, desktop APIs (`currentWindow`,
+  `Menu`, `titleBar`, `Tray`, `Application`).
 
 ## Assets
 
-- **Asset imports are not supported** (`import icon from "./tray.svg"`:
-  ts-lite parses the file as TypeScript). Blocks tray and gallery.
+- **Asset modules are made at compile time** through ts-lite's
+  `Project::file_modules` hook (`src/assets.rs`): an image is an
+  `ImageAsset` `{ url: "asset:/<path from the entry's directory>", size }`
+  (size read with `imagesize`, SVG from its attributes), audio and video a
+  URL string. No `@2x` scales, no `?url` imports, and the URL is the source
+  path, not the bundle's. Fix: share the bundler's asset table.
 
 ## UI sets (`nsh/base`, `src/ui_sets.rs`, `runtime/components.ts`)
 
-- **The set's module is generated with `any` types**: names come from the
-  set's declarations (so `nsh-tsl` turns on nsh-core's `declarations`
-  feature, which links their text into the binary); every type is
-  `type X<A0 = any, …> = any` and every component `(props: any) => any`.
-  Apps are not type-checked against the components. Fix: ts-lite reads the
-  `.d.ts` nsh generates (needs `declare`, `Omit`, …), or nsh emits
-  ts-lite-checkable declarations.
-- **Values that are not components throw when used**: modules (`Toast`),
-  classes (`RichEditor`), functions (`createRichEditor`), and nsh-js's own
-  values but `Input` (`NavStack`, `NavPage`, `Dialog`, `createNavStack`).
+- **The set's modules are made from its declarations** (nsh-core's
+  `declarations` feature, which links their text into the binary), as for
+  `nsh`: `{set}:impl` has the components (typed with their declared types,
+  rendered by their specs) and `Input`; `{set}:decl.d.ts` the rest, with
+  imports of the names it mentions of `nsh:types` / `nsh` / `nsh/desktop`
+  (by words in the text, as nsh-js does); `{set}` both.
+- **Values that are not components are declarations**: modules (`Toast`),
+  classes (`RichEditor`) and functions are `undefined` or throw when
+  called. nsh-js's own values for a set (`NavStack`, `NavPage`, `Dialog`,
+  `createNavStack`, the re-exports) are not there at all.
 - **Props are decoded from JSON** through a `JsHost` over JSON
   (`json_host.rs`): render-function props, callbacks, class instances and
   animated values do not cross; a node is an object with `id` and `tag`.
