@@ -4383,7 +4383,8 @@ impl Checker<'_> {
                         span,
                     );
                 }
-                let x = match self.narrowed(ctx, &NKey::Local(local)) {
+
+                match self.narrowed(ctx, &NKey::Local(local)) {
                     Some(t)
                         if !ctx.locals[local.0 as usize].boxed
                             || !ctx.closure_assigned.contains(&id.name) =>
@@ -4396,8 +4397,7 @@ impl Checker<'_> {
                     Some(_) if missing_ok => e,
                     Some(t) => self.narrow_checked(e, t),
                     _ => e,
-                };
-                x
+                }
             }
             Some(Binding::Captured(i)) => self.read_capture(ctx, i, span),
             Some(Binding::SelfFn) => match self.self_type(ctx) {

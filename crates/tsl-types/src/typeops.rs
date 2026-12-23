@@ -1307,6 +1307,7 @@ impl Checker<'_> {
     /// number }`): the property and each member with its values, those
     /// with one value first (the last member is then known when the others
     /// are not, see `discriminate`).
+    #[allow(clippy::type_complexity)]
     pub(crate) fn discriminated_members(
         &mut self,
         ty: Ty,

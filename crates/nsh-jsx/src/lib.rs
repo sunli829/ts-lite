@@ -1275,6 +1275,7 @@ impl Compiler<'_> {
 
     /// The statement giving `node` to `ref={e}`; other expressions come
     /// back, to be a prop.
+    #[allow(clippy::result_large_err)]
     fn ref_target(&mut self, e: Expr, node: &str, g: &mut Gen) -> Result<String, Expr> {
         let e = without_wrappers(e);
         match e.kind {

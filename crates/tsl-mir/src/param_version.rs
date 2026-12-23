@@ -111,8 +111,8 @@ fn int_version(f: &Function, ps: &[Var]) -> Function {
     let n = g.blocks.len();
     let old_entry = g.blocks[0].clone();
     g.blocks.push(old_entry);
-    for k in 1..=n {
-        remap(&mut g.blocks[k], &|t| if t == 0 { n } else { t });
+    for block in &mut g.blocks[1..=n] {
+        remap(block, &|t| if t == 0 { n } else { t });
     }
     let term_loc = g.blocks[0].term_loc;
     g.blocks[0] = Block {

@@ -322,7 +322,6 @@ const EXT_LAYOUT: &str = "\u{1}ext:";
 
 /// The layout of each object literal constant from what it was used as:
 /// one interface (constants used as several are left as they are).
-
 fn literal_layouts(found: Vec<(Span, String)>) -> HashMap<Span, String> {
     let mut out: HashMap<Span, Option<String>> = HashMap::new();
     for (span, name) in found {
@@ -2910,7 +2909,7 @@ impl<'a> Checker<'a> {
                 let rest = lam.params.last().is_some_and(|p| p.rest);
                 if let Some(r) = &lam.ret {
                     let ret = self.resolve_type(r);
-                    return Some(Ty::func_rest(params, ret, rest)).filter(|_| ret != Ty::Error);
+                    return (ret != Ty::Error).then(|| Ty::func_rest(params, ret, rest));
                 }
                 // Without a return type: inferred by a first pass in which
                 // its own calls have type `never` (as for a function
@@ -4621,7 +4620,7 @@ impl<'a> Checker<'a> {
             Some(Binding::Global { id, .. }) => self.literal_globals.get(&id).copied(),
             // A local of an enclosing function, through the captures.
             Some(Binding::Captured(i)) => {
-                let mut source = ctx.captures.get(i as usize).map(|c| c.source.clone());
+                let mut source = ctx.captures.get(i as usize).map(|c| c.source);
                 let mut level = self.outer.len();
                 let mut found = None;
                 while let (Some(src), Some(l)) = (source.take(), level.checked_sub(1)) {
@@ -4632,7 +4631,7 @@ impl<'a> Checker<'a> {
                             found = outer.literal_locals.get(&id).copied();
                         }
                         closure::CaptureSource::Capture(j) => {
-                            source = outer.captures.get(j as usize).map(|c| c.source.clone());
+                            source = outer.captures.get(j as usize).map(|c| c.source);
                         }
                     }
                 }
@@ -4986,7 +4985,7 @@ impl<'a> Checker<'a> {
                     if let Some(split) = self.member_split(ctx, object) {
                         let for_in = ast::Stmt {
                             kind: ast::StmtKind::ForIn {
-                                kind: kind.clone(),
+                                kind: *kind,
                                 name: name.clone(),
                                 object: object.clone(),
                                 body: Box::new(body.clone()),

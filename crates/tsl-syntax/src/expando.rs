@@ -54,11 +54,9 @@ pub fn rewrite(m: &mut Module) {
     let mut out: Vec<Item> = Vec::with_capacity(items.len());
     for item in items {
         if let Item::Stmt(s) = &item {
-            if let Some(last) = out.last_mut() {
-                if let Item::Stmt(decl) = last {
-                    if absorb(decl, s) {
-                        continue;
-                    }
+            if let Some(Item::Stmt(decl)) = out.last_mut() {
+                if absorb(decl, s) {
+                    continue;
                 }
             }
         }

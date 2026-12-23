@@ -30,6 +30,7 @@ fn main() {
             runtime: "nsh-rt".into(),
             ..Default::default()
         })]),
+        ..Default::default()
     };
     let mut failed = 0;
     for f in &args[1..] {

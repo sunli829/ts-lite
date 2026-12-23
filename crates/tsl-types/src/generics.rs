@@ -327,9 +327,9 @@ impl Checker<'_> {
             let mut explicit = type_args.iter();
             for (i, p) in sig.type_params.iter().enumerate() {
                 let t = if own.contains(&i) {
-                    match explicit.next() {
-                        Some(t) => self.resolve_type(t),
-                        None => return None,
+                    {
+                        let t = explicit.next()?;
+                        self.resolve_type(t)
                     }
                 } else {
                     *bindings.get(&p.name.name)?

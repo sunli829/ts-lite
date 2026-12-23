@@ -43,7 +43,7 @@ pub use send_vm::SendVm;
 pub use tsl_abi;
 pub use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, Severity, SourceMap, Span};
 use tsl_driver::ExportInfo;
-pub use tsl_driver::{Project, Transforms};
+pub use tsl_driver::{FileModules, Project, Transforms};
 pub use tsl_hir::Ty as Type;
 use tsl_hir::{HostKind, HostSig};
 use tsl_interp::Machine;

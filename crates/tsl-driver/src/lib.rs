@@ -45,6 +45,26 @@ pub struct Project {
     /// The embedder's transforms of each source file's AST (see
     /// [`tsl_syntax::SyntaxTransform`]), in order.
     pub transforms: Transforms,
+    /// The embedder's modules for imported files that are not TypeScript
+    /// (assets: `import icon from "./icon.svg"`), as a bundler gives them.
+    pub file_modules: FileModules,
+}
+
+/// The [`Project::file_modules`]: given an imported file's resolved path,
+/// the TypeScript source of its module, or `None` to read the file as a
+/// module.
+#[derive(Clone, Default)]
+#[allow(clippy::type_complexity)]
+pub struct FileModules(pub Option<std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>);
+
+impl std::fmt::Debug for FileModules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "FileModules(..)"
+        } else {
+            "FileModules(none)"
+        })
+    }
 }
 
 /// The [`Project::transforms`].
@@ -229,6 +249,7 @@ fn parse_with_prelude(
         ambient: module.ambient_modules.clone(),
         jsx_import_source: project.jsx_import_source.clone(),
         transforms: project.transforms.clone(),
+        file_modules: project.file_modules.clone(),
     };
     // The global files first: their ambient modules may be imported.
     let mut globals = loader.load_globals(sources, &project.global_files, &mut diags);
@@ -318,6 +339,8 @@ struct Loader {
     jsx_import_source: Option<String>,
     /// See [`Project::transforms`].
     transforms: Transforms,
+    /// See [`Project::file_modules`].
+    file_modules: FileModules,
 }
 
 impl Loader {
@@ -412,8 +435,13 @@ impl Loader {
             let existing = (0..sources.len())
                 .map(|i| FileId(i as u32))
                 .find(|f| sources.file(*f).name == target);
+            let given = match (&existing, &self.file_modules.0) {
+                (None, Some(f)) => f(&target),
+                _ => None,
+            };
             let file = match existing {
                 Some(f) => f,
+                None if given.is_some() => sources.add(target.clone(), given.unwrap_or_default()),
                 None => match std::fs::read_to_string(&target) {
                     Ok(text) => sources.add(target.clone(), text),
                     // Reported by the checker ("cannot find module").
@@ -470,7 +498,7 @@ impl Loader {
                 }
             }
         }
-        matches.sort_by(|a, b| b.0.cmp(&a.0));
+        matches.sort_by_key(|a| std::cmp::Reverse(a.0));
         matches.into_iter().find_map(|(_, sub, targets)| {
             targets
                 .iter()
