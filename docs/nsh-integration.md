@@ -25,6 +25,18 @@ what a better fix looks like. Remove an entry when it is fixed.
     test `tests/tsl.rs` (the counter example end to end).
   - Run: `cargo test -p nsh-tsl` and
     `cargo test -p nsh-engine --no-default-features --features tsl --test tsl`.
+  - Survey of `examples/*/App.tsx`: `cargo test -p nsh-tsl --test examples
+    survey -- --ignored --nocapture`; one example's errors in full:
+    `NSH_EXAMPLE=tasks/App.tsx cargo test -p nsh-tsl --test examples one --
+    --ignored --nocapture`.
+
+## Status (2026-12-24)
+
+Examples that start: counter, desktop, keyboard-capture, tasks, tray (5 of
+12). hopper compiles and stops at `new Path2D` (canvas); embedded needs
+`nativeComponent`; host-echo the host bridge; extra and gallery node
+modules (`fs/promises`, `process`, ...) and many nsh APIs; post-editor and
+rust-exports `nsh-base` features and Rust modules.
 
 ## Build and packaging
 
@@ -65,6 +77,16 @@ what a better fix looks like. Remove an entry when it is fixed.
   `Op::CreateTemplate`.
 - **`merge` reads keys once**: a function source's keys are those of its
   first value. Fix: a proxy-like dynamic object.
+- **`merge` takes the last part's value that is not `undefined`**, not the
+  last part's value: ts-lite gives an object literal's omitted optional
+  properties as `undefined` fields (they are listed by `for...in`), which
+  would hide an earlier part's prop. So `<C {...a} x={undefined} />` keeps
+  `a.x`. Fix: absent properties in ts-lite (a hole value skipped by
+  `for...in` / `Object.keys` / `in`).
+- **`<List>` is a scroll view of every row** (`rt.ts` `list`): no
+  virtualization, separators, sticky headers, viewability or
+  `onLoadMore`; `keyExtractor` gets index 0. Fix: the core's list element
+  (`Op` list protocol) as nsh-js drives it.
 - **One desktop window** (`runtime/desktop.ts`, `src/desktop.rs`, module
   `native:nsh-desktop`): the root surface is the main window and every
   window command goes to `ROOT_ID` (nsh-js's old main-window model, not
@@ -112,7 +134,10 @@ what a better fix looks like. Remove an entry when it is fixed.
 - **`colorScheme()` follows the environment** (`App::set_environment`,
   a signal bumped on change); the rest of the environment (size classes,
   safe area, insets, keyboard, ...) is not exposed yet.
-- **Missing APIs**: timers, `fetch`, `resource`, `List`, `Loading`,
+- **Canvas is missing**: `Canvas`, `Path2D`, `CanvasRenderingContext2D`
+  are declarations (hopper stops at `new Path2D`). Fix: port nsh-js's
+  canvas recorder (draw commands serialized to the core).
+- **Missing APIs**: timers, `fetch`, `resource`, `Loading`,
   `ErrorBoundary`, `linkedSignal`, `split`, animations, i18n, chunks, hot
   updates, extensions, `nsh/mobile`, `nsh/web`, `host` (needs the engine's
   host bridge), `nativeComponent`, `token`, desktop APIs (`currentWindow`,
@@ -159,7 +184,9 @@ what a better fix looks like. Remove an entry when it is fixed.
 - **`any` to a union with a function member and a non-castable rest**
   (`JSX.Element`: its `Element[]` member's elements include the function
   type) still fails; `any` to a function type, or to a union of one
-  function type and castable members, converts through an adapter.
+  function type and castable members, converts through an adapter. The
+  renderer's `cond` / `each` / `list` return `JSX.Element` so their results
+  need no such conversion.
 - **Generic components are not inferred through `component(c, props)`**
   (`Segmented<T>`, `NavStack<R>`). Fix: the JSX compiler calls the
   component directly inside `untrack`.
@@ -229,7 +256,18 @@ what a better fix looks like. Remove an entry when it is fixed.
   value before the parameter casts; a primitive parameter may then fail its
   cast instead of being `undefined`.
 - **`Object.keys` / `for...in` on a static object** list declared optional
-  fields that are absent (as `undefined`), unlike node.
+  fields that are absent (as `undefined`), unlike node (see `merge`).
+- **Functions read by name from dynamic objects are wrapped**: an open
+  interface's function-typed field read from an object whose class does not
+  hold it (props merged by `merge`) goes through an adapter `(v: any) => T`
+  made for the field's type: each call converts the arguments to `any` and
+  checks the result. Slower than a direct call, and the function read is a
+  new wrapper each time (`p.f === p.f` is false).
+- **Absent optional properties of unchecked types are allowed**: an object
+  converted to a type it lacks optional properties of (`as const` page
+  props spread into `NavPage`, whose `children?: JSX.Element` cannot be
+  checked) reads them as `undefined`; a value of such a type put there
+  dynamically throws when read.
 - **Function parameters are opened when the function becomes `any`**: any
   interface in a parameter of a function converted to `any` is open (read
   by name), since a dynamic call may pass a `JSON.parse` object. Reads
