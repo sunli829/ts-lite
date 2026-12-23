@@ -408,6 +408,16 @@ const forwarded = { get [K in keyof x]() { return x[K]; } };
 - `keyof` 为字面量联合；单态化后 `T[K]` 中的 `K` 是具体字面量，即静态字段访问。
 - 泛型 `Pick` / `Omit`（键为 `K[number]`）、映射类型的键重映射与模板字面量类型。
 
+### 8.3 接入现状（2026-12-24）
+
+先跑通、再优化：允许用动态特性，临时做法记在 `docs/nsh-integration.md`。
+
+- **位置**：ts-lite 侧在 `nsh-support` 分支（`crates/nsh-jsx`：nsh 的 JSX 编译器作为语法变换）；nsh 侧在 nsh 仓库的 `tsl-integration` worktree（基于最新 main），新 crate `nsh-tsl` 与 `nsh-engine` 的 `tsl` 特性（`BundleCode::TsLite`、`Bundle::ts_lite`、ts-lite 版 `Script`）。
+- **运行时写在 TS 中**（`nsh-tsl/runtime/`）：响应式图（Solid 式的 signal / memo / effect 与所有者）、渲染器 `nsh:rt`（`element` / `insert` / `prop` / `each` / `cond` / `merge` / `template` / `clone` …）、`nsh`（`signal` / `computed` / `effect` / `batch` / `untracked` / `cleanup` / `context` / `mount`）与 `nsh/desktop` 的 `Window`（暂为移动端行为）。响应式全部在 TS 中，没有用 Rust 的 `nsh_core::reactive`（8.2.3 的折中，之后再定）。
+- **与核心的接口**：宿主模块 `native:nsh` 的函数（`create` / `createText` / `setText` / `insertNode` / `removeNode` / `listen` / `setProp` / `setDispatcher`）生成 `nsh_core::Op`；属性与样式值暂经 JSON 传递，Rust 侧用核心的 `HostProps` 解码（`HostInput` 的 JSON 实现）。8.2.2 的按属性定型的设置函数尚未做。
+- **`Signal<T>`**：按 8.2.4 支持 expando 函数，表示为带 `#call` 字段的对象（调用与读成员静态分派；经 `any` 时 `typeof` 为 `"function"`、可调用）。
+- **验收**：`nsh-engine` 的 counter 端到端测试（首帧、两个按钮、点击后 `1` 与 `• 1`）在 ts-lite 上通过（`cargo test -p nsh-engine --no-default-features --features tsl --test tsl`）。下一步：依赖 `nsh/base` 等 UI 集的示例、事件载荷、定时器与 `fetch`、gallery。
+
 ---
 
 ## 9. 实施阶段

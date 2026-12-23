@@ -4,6 +4,72 @@ Running list of implementations taken to get nsh running on ts-lite that are
 not the final design. Each entry says what was done, why it is not good, and
 what a better fix looks like. Remove an entry when it is fixed.
 
+## Where things are
+
+- ts-lite side: worktree `conformance-gaps`, branch `nsh-support`
+  (`crates/nsh-jsx`: nsh's JSX compiler as a ts-lite syntax transform).
+- nsh side: worktree `E:/work/nsh/.worktree/tsl-integration`, branch
+  `tsl-integration` (on nsh main `92c6396d6`, 2026-12-24):
+  - `crates/nsh-tsl`: the runtime. TypeScript sources in `runtime/`
+    (`reactive.ts` the graph, `rt.ts` the renderer `nsh:rt`, `nsh.ts`,
+    `desktop.ts`); `src/lib.rs` compiles the app with ts-lite + `NshJsx` and
+    turns the host module `native:nsh` into `nsh_core::Op`s.
+  - `nsh-engine` feature `tsl`: `BundleCode::TsLite { path, source }`,
+    `Bundle::ts_lite`, `src/script_tsl.rs` (a `Script` over `nsh_tsl::App`),
+    test `tests/tsl.rs` (the counter example end to end).
+  - Run: `cargo test -p nsh-tsl` and
+    `cargo test -p nsh-engine --no-default-features --features tsl --test tsl`.
+
+## Build and packaging
+
+- **Absolute-ish path dependency.** `nsh-tsl` depends on ts-lite and nsh-jsx
+  by a relative path into the ts-lite worktree. Fix: publish ts-lite crates
+  or use a git dependency; move nsh-jsx into nsh.
+- **`tsl` and `js-core` exclude each other.** With both, the QuickJS
+  `Script` is used and a ts-lite bundle reports a load error. Fix: make
+  `Script` an enum over both VMs.
+- **The app is compiled on the engine thread at start**, from the entry's
+  path (imports read from disk). Fix: compile in the bundler / CLI and ship
+  ts-lite's compiled module (`CompiledModule` bytes) as the bundle.
+
+## Runtime (`crates/nsh-tsl`)
+
+- **Reactive graph in TypeScript**, not `nsh_core::reactive`. Simple Solid
+  style: no ownership of effects created in event handlers, no error
+  boundaries, `effect` runs after the current flush rather than after
+  rendering. Fix: either keep it in TS and complete it, or bind
+  `nsh_core::reactive::Graph` through a `Host` impl for ts-lite values.
+- **Props and styles cross as JSON** (`JSON.stringify` in `rt.ts`, parsed
+  in Rust and decoded with the core's `HostProps` through a `HostInput` for
+  JSON). Costly, and loses functions, animated values and node references.
+  Structured style values (`transform` lists, shadow layers) are dropped
+  with a warning. Fix: a `HostInput` over ts-lite values (needs a reflection
+  API on `HostCx`: kind, field by name, keys, array items).
+- **Event payloads are not passed**: handlers get `{}`. Fix: encode
+  `EventPayload` (JSON or typed host objects).
+- **No `Release` ops**: nodes are never released to the core (no GC hook on
+  `ViewNode`). Fix: a finalizer / weak table in ts-lite, or explicit release
+  on disposal.
+- **Children reconciliation is naive**: when a dynamic child list changes
+  other than by appending, all old nodes are removed and the new ones
+  inserted. Fix: keyed diff (as `nsh-js`'s `insert`).
+- **No templates**: `template` / `clone` build nodes one by one instead of
+  `Op::CreateTemplate`.
+- **`merge` reads keys once**: a function source's keys are those of its
+  first value. Fix: a proxy-like dynamic object.
+- **`Window` is the mobile one** (returns its children); no desktop windows.
+- **Missing APIs**: timers, `fetch`, `resource`, `List`, `Loading`,
+  `ErrorBoundary`, `linkedSignal`, `split`, animations, i18n, chunks, hot
+  updates, extensions, `nsh/mobile`, `nsh/web`, UI sets (`nsh/base`).
+- **`signal` has one signature** (`signal<T>(value: T, options?)`); the
+  `signal<T = undefined>()` overload is missing.
+
+## ts-lite gaps found (worked around)
+
+- **Inference from an optional generic parameter**: `equalsOf(options)` with
+  `options?: SignalOptions<T>` infers `T` as `unknown` (tsc: from the
+  argument). Worked around with explicit type arguments in `nsh.ts`.
+
 ## JSX transform (`crates/nsh-jsx`)
 
 - **JSX values vs expression containers.** `a=<E/>` and `a={<E/>}`, and a
@@ -22,9 +88,9 @@ what a better fix looks like. Remove an entry when it is fixed.
 
 ## Runtime typing (`nsh:rt`)
 
-- **Draft `rt.d.ts`.** `merge` returns `any`; `template` / `clone` take
-  `unknown`. Fix: give the helpers precise generic signatures once the
-  renderer is in Rust.
+- **Untyped renderer.** `rt.ts` takes and returns `any` for children, props
+  and spread sources, so compiled JSX is checked only where it calls user
+  code. Fix: precise generic signatures (the draft `rt.d.ts` in nsh-jsx).
 - **Generated closures lose narrowing.** Getters the transform wraps around
   props (`get x() { return cond ? a : b }`) are checked out of the narrowed
   context of the original JSX. Today this shows up as checker errors in the
@@ -41,3 +107,10 @@ what a better fix looks like. Remove an entry when it is fixed.
 - **Method calls through `any` on arrays and strings are unsupported**
   (`(v as any).map(...)` throws). Needs dynamic method lookup plus generic
   instantiation at runtime.
+- **Missing arguments of dynamic calls** are padded with the raw `undefined`
+  value before the parameter casts; a primitive parameter may then fail its
+  cast instead of being `undefined`.
+- **`Object.keys` / `for...in` on a static object** list declared optional
+  fields that are absent (as `undefined`), unlike node.
+- **Expando functions** are only recognized when the property assignments
+  of function expressions directly follow `const f = <function>`.
