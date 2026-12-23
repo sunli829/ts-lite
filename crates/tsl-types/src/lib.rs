@@ -381,6 +381,28 @@ fn check_with(
         }
     }
     let mut diags = std::mem::take(&mut c.diags);
+    for d in std::mem::take(&mut c.body_diags) {
+        diags.push(d);
+    }
+    // Uses of a name whose import failed (reported there; some uses are
+    // checked before the imports are reported).
+    if !c.failed_imports.is_empty() {
+        diags.retain(|d| {
+            if !matches!(
+                d.code,
+                codes::UNKNOWN_TYPE
+                    | codes::UNRESOLVED_NAME
+                    | codes::NOT_A_CLASS
+                    | codes::UNINITIALIZED
+            ) {
+                return true;
+            }
+            let (Some(span), Some(name)) = (d.span, d.message.split('`').nth(1)) else {
+                return true;
+            };
+            !c.failed_imports.contains(&(span.file, name.to_string()))
+        });
+    }
     diags.sort();
     // Instances of generics may report the same problem more than once.
     diags.dedup();
@@ -635,6 +657,15 @@ struct Checker<'a> {
     /// infers the return type from the other `return`s; the body is then
     /// checked again with it.
     rec_guess: HashSet<FuncId>,
+    /// Nesting of `speculate`.
+    spec_depth: u32,
+    /// Lambdas whose `void` return type is their context's (see
+    /// `FnCtx::void_from_context`).
+    contextual_void: HashSet<Span>,
+    /// Diagnostics of function bodies checked while speculating: theirs,
+    /// whatever the speculation's outcome (or that of a trial undone by
+    /// truncating the diagnostics), reported with the others at the end.
+    body_diags: Vec<tsl_diagnostics::Diagnostic>,
     /// While declaring a function's signature: the functions whose
     /// result `typeof` needs inferred (their bodies are checked later,
     /// see `late_sigs`).
@@ -754,6 +785,13 @@ struct Checker<'a> {
     /// Qualified names in `module_scope` that came from `import` statements
     /// (not re-exported by `export *` unless explicitly exported).
     imported_locals: HashSet<String>,
+    /// Names whose import failed (reported once, as TypeScript, which
+    /// types them `any`): by file, bound to an error value and type so
+    /// that their uses report nothing more.
+    failed_imports: HashSet<(tsl_diagnostics::FileId, String)>,
+    /// While checking the arguments of a call of an error value (whose
+    /// parameters are unknown): lambdas' parameters typed as errors.
+    error_args: u32,
     bound_methods: accessor::BoundMethods,
     /// Instances of generic methods by (class, method index, type
     /// arguments).
@@ -871,6 +909,9 @@ struct FnCtx {
     /// With an inferred return type: a `return` widened it (see
     /// `inferred_ret`).
     ret_widened: bool,
+    /// With an inferred return type: a `return []` seen before any other
+    /// return (typed by the later returns; see `check_return`).
+    ret_empty_array: Option<Span>,
     /// Type predicates on `const` local arrow/function values.
     local_predicates: HashMap<LocalId, ResolvedPredicate>,
     /// Variables and functions declared before their declaration for a
@@ -892,6 +933,10 @@ struct FnCtx {
     /// The names the function's body assigns (`None`: not known), for
     /// aliased conditions on parameters (see `cond_facts`).
     assigned_names: Option<HashSet<String>>,
+    /// A lambda's `void` return type from its context, not written: its
+    /// `return`s may give values (discarded), as TypeScript allows
+    /// (`(key) => { ...; return false; }` for `(key: string) => void`).
+    void_from_context: bool,
     /// In a version of a function for a number of rest arguments: the rest
     /// parameter's name and that number (see `restspec`).
     rest_spec: Option<(String, usize)>,
@@ -932,12 +977,14 @@ impl FnCtx {
             evolve_uses: Vec::new(),
             evolved: HashMap::new(),
             ret_widened: false,
+            ret_empty_array: None,
             local_predicates: HashMap::new(),
             forward: HashMap::new(),
             local_overloads: HashMap::new(),
             const_locals: HashMap::new(),
             cond_aliases: HashMap::new(),
             assigned_names: None,
+            void_from_context: false,
             literal_locals: HashMap::new(),
             rest_spec: None,
         }
@@ -1021,6 +1068,9 @@ impl<'a> Checker<'a> {
             predicates: HashMap::new(),
             global_predicates: HashMap::new(),
             rec_guess: HashSet::new(),
+            spec_depth: 0,
+            contextual_void: HashSet::new(),
+            body_diags: Vec::new(),
             typeof_waits: None,
             late_sigs: Vec::new(),
             rest_specs: HashMap::new(),
@@ -1066,6 +1116,8 @@ impl<'a> Checker<'a> {
             host_namespaces: Vec::new(),
             module_exports: HashMap::new(),
             imported_locals: HashSet::new(),
+            failed_imports: HashSet::new(),
+            error_args: 0,
             bound_methods: HashMap::new(),
             method_instances: HashMap::new(),
             class_instances: HashMap::new(),
@@ -1303,6 +1355,13 @@ impl<'a> Checker<'a> {
             "RegExpIndicesArray" => {
                 let pair = crate::typeops::tuple_type(vec![Ty::F64, Ty::F64]);
                 Ty::match_indices(Ty::union([pair, Ty::Undefined]))
+            }
+            other
+                if self
+                    .failed_imports
+                    .contains(&(id.span.file, other.to_string())) =>
+            {
+                Ty::Error
             }
             other => {
                 self.error(
@@ -1602,6 +1661,10 @@ impl<'a> Checker<'a> {
     }
 
     fn implicit_any(&mut self, p: &ast::Param) {
+        // (An argument of a call of an error value: reported there.)
+        if self.error_args > 0 {
+            return;
+        }
         self.diags.push(
             Diagnostic::error(
                 codes::IMPLICIT_ANY,
@@ -2002,6 +2065,7 @@ impl<'a> Checker<'a> {
                 format!("cannot find module `{}`", d.source),
                 d.source_span,
             );
+            self.fail_imports(d);
             return;
         };
         // The prelude imports like an extension's wrapper module, as the
@@ -2097,16 +2161,65 @@ impl<'a> Checker<'a> {
                     self.imported_locals.insert(q.name.clone());
                     self.declare_module_name(&q, binding)
                 }
-                None => self.error(
-                    codes::NO_EXPORT,
-                    format!(
-                        "module `{}` has no export named `{}`",
-                        d.source, n.imported.name
-                    ),
-                    n.imported.span,
-                ),
+                None => {
+                    self.error(
+                        codes::NO_EXPORT,
+                        format!(
+                            "module `{}` has no export named `{}`",
+                            d.source, n.imported.name
+                        ),
+                        n.imported.span,
+                    );
+                    let q = qualify(&n.local);
+                    self.fail_import(&q);
+                }
             }
         }
+    }
+
+    /// Binds the names of import `d`, whose module was not found, as
+    /// failed (see `fail_import`).
+    fn fail_imports(&mut self, d: &ast::ImportDecl) {
+        let qualify = |local: &ast::Ident| ast::Ident {
+            name: if d.ns.is_empty() {
+                local.name.clone()
+            } else {
+                format!("{}.{}", d.ns, local.name)
+            },
+            span: local.span,
+        };
+        let locals: Vec<ast::Ident> = d
+            .namespace
+            .iter()
+            .chain(d.default.iter())
+            .chain(d.names.iter().map(|n| &n.local))
+            .map(qualify)
+            .collect();
+        for q in locals {
+            self.fail_import(&q);
+        }
+    }
+
+    /// A name whose import failed (and was reported): a constant of the
+    /// error type, and the error type as a type, so that its uses report
+    /// nothing more (TypeScript types it `any`).
+    fn fail_import(&mut self, q: &ast::Ident) {
+        let bare = q.name.rsplit('.').next().unwrap_or(&q.name).to_string();
+        if !self.failed_imports.insert((q.span.file, bare)) {
+            return;
+        }
+        if self.module_scope.contains_key(&q.name) {
+            return;
+        }
+        let id = GlobalId(self.globals.len() as u32);
+        self.globals.push(GlobalInfo {
+            name: q.name.clone(),
+            ty: Some(Ty::Error),
+            span: q.span,
+            maybe_unset: false,
+        });
+        self.imported_locals.insert(q.name.clone());
+        self.declare_module_name(q, Binding::Global { id, mutable: false });
     }
 
     fn host_ns_id(&mut self, module: &str) -> usize {
@@ -2571,11 +2684,18 @@ impl<'a> Checker<'a> {
                         self.declare_module_name(&name, b);
                         progress = true;
                     }
-                    None if report => self.error(
-                        codes::NO_EXPORT,
-                        format!("module `{}` has no export named `{imported}`", d.source),
-                        local.span,
-                    ),
+                    None if report => {
+                        self.error(
+                            codes::NO_EXPORT,
+                            format!("module `{}` has no export named `{imported}`", d.source),
+                            local.span,
+                        );
+                        let q = ast::Ident {
+                            name: qname,
+                            span: local.span,
+                        };
+                        self.fail_import(&q);
+                    }
                     None => {}
                 }
             }
@@ -2783,7 +2903,7 @@ impl<'a> Checker<'a> {
         // A function whose parameter and return types are all written:
         // its type, as TypeScript takes it (before checking its body).
         if let ast::ExprKind::Lambda(lam) = &init.kind {
-            if !lam.is_async && !lam.is_generator && lam.params.iter().all(|p| p.ty.is_some()) {
+            if !lam.is_generator && lam.params.iter().all(|p| p.ty.is_some()) {
                 let (params, _) = self.closure_param_types(&lam.params, None);
                 let rest = lam.params.last().is_some_and(|p| p.rest);
                 if let Some(r) = &lam.ret {
@@ -2793,7 +2913,14 @@ impl<'a> Checker<'a> {
                 // Without a return type: inferred by a first pass in which
                 // its own calls have type `never` (as for a function
                 // declaration calling itself).
-                let guess = Ty::func_rest(params.clone(), Ty::Never, rest);
+                // (`Promise<never>` for an `async` one: `const step = async ()
+                // => { ...; setTimeout(step, 100); }`.)
+                let never = if lam.is_async {
+                    self.promise_of(Ty::Never, init.span)
+                } else {
+                    Ty::Never
+                };
+                let guess = Ty::func_rest(params.clone(), never, rest);
                 let name = name.clone();
                 let mut ty = None;
                 self.probe(ctx, Some(init.span), |this, ctx| {
@@ -2811,7 +2938,7 @@ impl<'a> Checker<'a> {
                     ctx.scopes.pop();
                 });
                 let ret = ty.and_then(|t| t.signature()).map(|(_, r)| r)?;
-                return (ret != Ty::Error && ret != Ty::Never)
+                return (ret != Ty::Error && ret != Ty::Never && ret != never)
                     .then(|| Ty::func_rest(params, ret, rest));
             }
         }
@@ -3615,6 +3742,12 @@ impl<'a> Checker<'a> {
                     d.notes.push(format!("in `{name}` (the standard library)"));
                 }
             }
+        }
+        // (Not an instance of a generic, which a failed trial may have
+        // made with types of its own.)
+        if self.spec_depth > 0 && site.is_none() && self.funcs[id.0 as usize].type_args.is_empty() {
+            let body = self.diags.split_off(n_diags);
+            self.body_diags.extend(body);
         }
         if !self.rec_guess.is_empty() {
             self.guess_dependents.push((id, ret_before));
@@ -5659,6 +5792,18 @@ impl<'a> Checker<'a> {
         name: &str,
         span: Span,
     ) -> Result<Ty, Ty> {
+        if let (RetMode::Infer(None), Some(at)) = (&ctx.ret, ctx.ret_empty_array) {
+            // Only `return []`: nothing gives its element type.
+            self.diags.push(
+                Diagnostic::error(
+                    codes::CANNOT_INFER,
+                    "cannot infer the element type of an empty array",
+                )
+                .with_span(at)
+                .with_help("add a return type annotation"),
+            );
+            return Ok(Ty::Error);
+        }
         let (ret, inferred) = match ctx.ret {
             RetMode::Known(t) => (t, false),
             RetMode::Infer(t) => (t.unwrap_or(Ty::Void), true),
@@ -5727,7 +5872,9 @@ impl<'a> Checker<'a> {
             (RetMode::Known(Ty::Void), Some(v)) => {
                 let e = self.check_expr(ctx, v, None);
                 // (`undefined` too, as TypeScript allows: `return void f()`.)
-                if !matches!(e.ty, Ty::Void | Ty::Undefined | Ty::Error | Ty::Never) {
+                if !matches!(e.ty, Ty::Void | Ty::Undefined | Ty::Error | Ty::Never)
+                    && !ctx.void_from_context
+                {
                     self.error(
                         codes::TYPE_MISMATCH,
                         format!(
@@ -5802,6 +5949,16 @@ impl<'a> Checker<'a> {
                             self.widen_ret(ctx, t, e.ty);
                             e
                         }
+                    }
+                    None if matches!(&v.kind, ast::ExprKind::Array(items) if items.is_empty()) => {
+                        // `return []` first: typed by the other returns
+                        // (checked again with their type, see
+                        // `finish_ret`; `never[]` in TypeScript, which
+                        // the other array types absorb).
+                        ctx.ret_empty_array.get_or_insert(v.span);
+                        ctx.ret_widened = true;
+                        out.push(hir::Stmt::Return(Some(crate::expr::error_expr(v.span))));
+                        return;
                     }
                     None => {
                         // (As in TypeScript, a union of literals returned is

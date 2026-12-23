@@ -420,14 +420,56 @@ fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
     }
 }
 
-/// The checked conversion from `any` to `t`, if supported.
-fn cast_target_of(prog: &hir::Program, t: Ty) -> Option<CastTarget> {
-    cast_target_in(prog, t, &mut Vec::new())
+/// The checked conversion from `any` to `t`, if supported (`casts` the
+/// program's, where a recursive type's array target goes).
+fn cast_target_of(prog: &hir::Program, t: Ty, casts: &mut Vec<CastTarget>) -> Option<CastTarget> {
+    cast_target_in(prog, t, &mut Vec::new(), casts)
 }
 
-/// [`cast_target_of`]; `seen` the array types being converted (a
-/// recursive type, `type R = (T | R)[]`, has none).
-fn cast_target_in(prog: &hir::Program, t: Ty, seen: &mut Vec<Ty>) -> Option<CastTarget> {
+/// [`cast_target_of`]; `seen` the array and dictionary types being
+/// converted, each with the slot of `casts` its target takes once one of
+/// its elements is of it (a recursive type, `type R = (T | R)[]`: the
+/// element's target refers to it, [`CastTarget::Rec`]).
+fn cast_target_in(
+    prog: &hir::Program,
+    t: Ty,
+    seen: &mut Vec<(Ty, Option<u32>)>,
+    casts: &mut Vec<CastTarget>,
+) -> Option<CastTarget> {
+    // (An array or dictionary type: its target built with its element's,
+    // `wrap` making it of that one.)
+    fn nested(
+        prog: &hir::Program,
+        t: Ty,
+        elem: Ty,
+        seen: &mut Vec<(Ty, Option<u32>)>,
+        casts: &mut Vec<CastTarget>,
+        wrap: fn(Option<Box<CastTarget>>) -> CastTarget,
+    ) -> Option<CastTarget> {
+        if elem.is_dynamic() {
+            return Some(wrap(None));
+        }
+        if let Some(i) = seen.iter().position(|s| s.0 == t) {
+            let slot = match seen[i].1 {
+                Some(slot) => slot,
+                None => {
+                    casts.push(CastTarget::Undefined);
+                    let slot = casts.len() as u32 - 1;
+                    seen[i].1 = Some(slot);
+                    slot
+                }
+            };
+            return Some(CastTarget::Rec(slot));
+        }
+        seen.push((t, None));
+        let inner = cast_target_in(prog, elem, seen, casts);
+        let (_, slot) = seen.pop().expect("pushed");
+        let target = wrap(Some(Box::new(inner?)));
+        if let Some(slot) = slot {
+            casts[slot as usize] = target.clone();
+        }
+        Some(target)
+    }
     // (`C & { p?: T }` is a `C`: its extra properties are checked when
     // read.)
     let t = t.without_ext();
@@ -443,11 +485,12 @@ fn cast_target_in(prog: &hir::Program, t: Ty, seen: &mut Vec<Ty>) -> Option<Cast
                 .collect(),
         ));
     }
+    let t = t.flat();
     if t.is_union() && t.non_null().is_union() {
         let members = t
             .members()
             .into_iter()
-            .map(|m| cast_target_in(prog, m, seen))
+            .map(|m| cast_target_in(prog, m, seen, casts))
             .collect::<Option<Vec<_>>>()?;
         return Some(CastTarget::Union(members));
     }
@@ -466,13 +509,13 @@ fn cast_target_in(prog: &hir::Program, t: Ty, seen: &mut Vec<Ty>) -> Option<Cast
                 return None;
             }
             CastTarget::OrNullish {
-                inner: Box::new(cast_target_in(prog, inner, seen)?),
+                inner: Box::new(cast_target_in(prog, inner, seen, casts)?),
                 null: t.members().contains(&Ty::Null),
                 undefined: t.members().contains(&Ty::Undefined),
             }
         }
         t if t.tuple_array().is_some() => {
-            return cast_target_in(prog, t.tuple_array().expect("tuple"), seen);
+            return cast_target_in(prog, t.tuple_array().expect("tuple"), seen, casts);
         }
         t if t.is_structural() => CastTarget::Iface(
             prog.ifaces.iter().position(|i| i.ty == t)? as u32,
@@ -480,31 +523,11 @@ fn cast_target_in(prog: &hir::Program, t: Ty, seen: &mut Vec<Ty>) -> Option<Cast
         ),
         t if t.elem().is_some() => {
             let e = t.elem().expect("element");
-            if e.is_dynamic() {
-                CastTarget::Array(None)
-            } else {
-                if seen.contains(&t) {
-                    return None;
-                }
-                seen.push(t);
-                let inner = cast_target_in(prog, e, seen);
-                seen.pop();
-                CastTarget::Array(Some(Box::new(inner?)))
-            }
+            return nested(prog, t, e, seen, casts, CastTarget::Array);
         }
         t if t.dict_value().is_some() => {
             let v = t.dict_value().expect("dictionary");
-            if v.is_dynamic() {
-                CastTarget::Dict(None)
-            } else {
-                if seen.contains(&t) {
-                    return None;
-                }
-                seen.push(t);
-                let inner = cast_target_in(prog, v, seen);
-                seen.pop();
-                CastTarget::Dict(Some(Box::new(inner?)))
-            }
+            return nested(prog, t, v, seen, casts, CastTarget::Dict);
         }
         t => CastTarget::Class(prog.classes.iter().position(|c| c.ty == t)? as u32),
     })
@@ -515,7 +538,7 @@ fn dyn_param(prog: &hir::Program, t: Ty, casts: &mut Vec<CastTarget>) -> DynPara
     if t.is_dynamic() {
         return DynParam::Any;
     }
-    match cast_target_of(prog, t) {
+    match cast_target_of(prog, t, casts) {
         Some(c) => DynParam::Cast(intern_cast(casts, c)),
         None => DynParam::Unsupported,
     }
@@ -657,7 +680,7 @@ impl Strings {
             if !t.is_reference() || t.is_dynamic() {
                 return None;
             }
-            cast_target_of(prog, t).map(|c| intern_cast(casts, c))
+            cast_target_of(prog, t, casts).map(|c| intern_cast(casts, c))
         };
         for i in 0..self.array_types.len() {
             let t = self.array_tys[i];
@@ -810,8 +833,9 @@ impl<'a> FnBuilder<'a> {
         }
     }
 
-    fn cast_target(&self, t: Ty) -> CastTarget {
-        cast_target_of(self._prog, t).unwrap_or_else(|| panic!("a castable type: {t}"))
+    fn cast_target(&mut self, t: Ty) -> CastTarget {
+        cast_target_of(self._prog, t, &mut self.strings.casts)
+            .unwrap_or_else(|| panic!("a castable type: {t}"))
     }
 
     fn new(

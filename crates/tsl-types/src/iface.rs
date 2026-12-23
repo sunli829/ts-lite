@@ -66,6 +66,10 @@ pub(crate) struct IfaceInfo {
     /// name, type arguments, parameter types and return type. They follow
     /// `members.methods` in the interface's method list.
     pub generic_instances: Vec<(String, Vec<Ty>, Vec<Ty>, Ty)>,
+    /// The class it extends, directly or through its bases (`interface
+    /// Buffer extends Uint8Array`): its values are taken as instances of
+    /// it, checked when converted to it (see `coerce`).
+    pub class_base: Option<usize>,
 }
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
@@ -121,6 +125,7 @@ impl Checker<'_> {
             type_args: Vec::new(),
             template: None,
             generic_instances: Vec::new(),
+            class_base: None,
         });
         self.declare_module_name(&d.name, Binding::Interface(idx));
     }
@@ -181,6 +186,7 @@ impl Checker<'_> {
             type_args: Vec::new(),
             template: None,
             generic_instances: Vec::new(),
+            class_base: None,
         });
         let _ = span;
         // (Its member types resolve where it is written.)
@@ -357,6 +363,7 @@ impl Checker<'_> {
             type_args: Vec::new(),
             template: None,
             generic_instances: Vec::new(),
+            class_base: None,
         });
         ty
     }
@@ -433,8 +440,12 @@ impl Checker<'_> {
                     type_args: Vec::new(),
                     template: None,
                     generic_instances: Vec::new(),
+                    class_base: None,
                 });
                 self.recursive_aliases.insert(item, idx);
+                // (Its code is the alias's module's, whatever names it.)
+                let ns = self.item_ns(item);
+                self.anon_iface_ns.insert(idx, ns);
                 return ty;
             }
             // A union that refers to itself (`type Json = ... | Json[]`):
@@ -738,6 +749,9 @@ impl Checker<'_> {
                         continue;
                     }
                     self.resolve_interface(b);
+                    if let Some(c) = self.ifaces[b].class_base {
+                        self.ifaces[idx].class_base.get_or_insert(c);
+                    }
                     let bm = self.ifaces[b].members.clone();
                     for f in bm.fields {
                         if !members.fields.iter().any(|g| g.0 == f.0) {
@@ -779,6 +793,9 @@ impl Checker<'_> {
                     let ty = self.resolve_type(&texpr);
                     if ty == Ty::Error || add_call_base(&mut members, ty) {
                         continue;
+                    }
+                    if let Some(c) = self.class_index(ty) {
+                        self.ifaces[idx].class_base.get_or_insert(c);
                     }
                     let Some(bm) = self.members_of(ty).or_else(|| self.class_members(ty)) else {
                         self.error(
@@ -2381,9 +2398,11 @@ impl Checker<'_> {
         full.extend(env);
         let (ptys, rty) = self.with_ns(decl_ns, |this| {
             this.with_type_env(&full, |this| {
+                // (An optional parameter's type with `undefined`.)
                 let ps: Vec<Ty> = params
                     .iter()
                     .map(|p| match &p.ty {
+                        Some(t) if p.optional => Ty::union([this.resolve_type(t), Ty::Undefined]),
                         Some(t) => this.resolve_type(t),
                         None => Ty::Error,
                     })

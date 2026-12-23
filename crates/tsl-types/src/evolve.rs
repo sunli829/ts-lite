@@ -250,6 +250,11 @@ impl Checker<'_> {
             if state == crate::CheckState::Pending && self.funcs[i].state != state {
                 if let Some(span) = self.funcs[i].hir.as_ref().map(|h| h.span) {
                     self.drop_diags(before, Some(span));
+                    self.body_diags.retain(|d| {
+                        d.span.is_none_or(|s| {
+                            s.file != span.file || s.end <= span.start || s.start >= span.end
+                        })
+                    });
                 }
                 let f = &mut self.funcs[i];
                 f.state = crate::CheckState::Pending;

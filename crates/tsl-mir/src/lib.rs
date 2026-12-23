@@ -323,6 +323,9 @@ pub enum CastTarget {
     /// A value of one of the targets (none of them `OrNullish`); the
     /// result is a union value (primitives boxed).
     Union(Vec<CastTarget>),
+    /// The program's cast target `0` (an array or dictionary target, of
+    /// a recursive type's elements: `type R = (T | R)[]`).
+    Rec(u32),
 }
 
 /// A runtime type test on a union value.

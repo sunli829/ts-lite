@@ -153,7 +153,11 @@ impl Checker<'_> {
         if !has_rest && args.len() > fixed {
             return None;
         }
-        if args.len() < fixed && !params[args.len()..fixed].iter().all(|t| t.is_nullable()) {
+        if args.len() < fixed
+            && !params[args.len()..fixed]
+                .iter()
+                .all(|t| t.is_nullable() || t.is_dynamic())
+        {
             return None;
         }
         let mark = self.diags.len();
@@ -532,6 +536,9 @@ impl Checker<'_> {
         // (The errors of the last overload tried, reported with the
         // mismatch, as TypeScript does.)
         let mut last: Vec<Diagnostic> = Vec::new();
+        // (The errors every overload tried gave: an argument's own, `<If
+        // when={c}>{<V bad={1} />}</If>`, reported alone.)
+        let mut common: Option<Vec<Diagnostic>> = None;
         for ov in overloads {
             // Check explicit type argument arity against this overload.
             if !type_args.is_empty() {
@@ -572,11 +579,15 @@ impl Checker<'_> {
                     None => self.infer_call(ctx, &ov_sig, type_args, args, span),
                 };
                 let Some((ov_tys, checked)) = inferred else {
-                    keep_errors(&mut last, self.diags.split_off(mark));
+                    let found = self.diags.split_off(mark);
+                    intersect_errors(&mut common, &found);
+                    keep_errors(&mut last, found);
                     continue;
                 };
                 let Some(env) = self.type_arguments(&ov.type_params, &ov_tys, name, span) else {
-                    keep_errors(&mut last, self.diags.split_off(mark));
+                    let found = self.diags.split_off(mark);
+                    intersect_errors(&mut common, &found);
+                    keep_errors(&mut last, found);
                     continue;
                 };
                 (env, checked)
@@ -589,7 +600,9 @@ impl Checker<'_> {
                 .skip(mark)
                 .any(|d| d.severity == Severity::Error)
             {
-                keep_errors(&mut last, self.diags.split_off(mark));
+                let found = self.diags.split_off(mark);
+                intersect_errors(&mut common, &found);
+                keep_errors(&mut last, found);
                 continue;
             }
             let mut full_env = outer.to_vec();
@@ -607,7 +620,9 @@ impl Checker<'_> {
                 Some(t) => match ov_params.split_first() {
                     Some((&p0, rest)) if self.can_coerce_to(t, p0) => rest.to_vec(),
                     _ => {
-                        keep_errors(&mut last, self.diags.split_off(mark));
+                        let found = self.diags.split_off(mark);
+                        intersect_errors(&mut common, &found);
+                        keep_errors(&mut last, found);
                         continue;
                     }
                 },
@@ -616,7 +631,9 @@ impl Checker<'_> {
             let Some(checked) =
                 self.check_overload_args(ctx, &ov_params, ov_has_rest, args, pre_checked)
             else {
-                keep_errors(&mut last, self.diags.split_off(mark));
+                let found = self.diags.split_off(mark);
+                intersect_errors(&mut common, &found);
+                keep_errors(&mut last, found);
                 continue;
             };
             if self
@@ -625,12 +642,20 @@ impl Checker<'_> {
                 .skip(mark)
                 .any(|d| d.severity == Severity::Error)
             {
-                keep_errors(&mut last, self.diags.split_off(mark));
+                let found = self.diags.split_off(mark);
+                intersect_errors(&mut common, &found);
+                keep_errors(&mut last, found);
                 continue;
             }
             return Some((ov_env, ov_ret, checked));
         }
         self.call_expected = saved_expected;
+        if let Some(c) = common.filter(|c| !c.is_empty()) {
+            for d in c {
+                self.diags.push(d);
+            }
+            return None;
+        }
         for a in args {
             let mark = self.diags.len();
             self.check_expr(ctx, a, None);
@@ -900,6 +925,23 @@ impl Checker<'_> {
 }
 
 /// Keeps `found` as the errors of the last overload tried that had any.
+/// Keeps in `common` the errors of `found` it has (all of them for the
+/// first overload tried).
+pub(crate) fn intersect_errors(common: &mut Option<Vec<Diagnostic>>, found: &[Diagnostic]) {
+    let errors = found.iter().filter(|d| d.severity == Severity::Error);
+    match common {
+        None => *common = Some(errors.cloned().collect()),
+        Some(c) => {
+            let errors: Vec<&Diagnostic> = errors.collect();
+            c.retain(|d| {
+                errors
+                    .iter()
+                    .any(|e| e.span == d.span && e.message == d.message)
+            });
+        }
+    }
+}
+
 pub(crate) fn keep_errors(last: &mut Vec<Diagnostic>, found: Vec<Diagnostic>) {
     if found.iter().any(|d| d.severity == Severity::Error) {
         *last = found;

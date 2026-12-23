@@ -98,6 +98,8 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
             .map(|m| target_name(prog, m))
             .collect::<Vec<_>>()
             .join(" | "),
+        // (A recursive type's elements: named by the array of them.)
+        CastTarget::Rec(_) => "...".into(),
     }
 }
 
@@ -217,6 +219,10 @@ pub(crate) unsafe fn checked_cast(
         }
     }
     match target {
+        // SAFETY: as above.
+        CastTarget::Rec(i) => unsafe {
+            checked_cast(heap, prog, first_class, v, &prog.casts[*i as usize])
+        },
         CastTarget::Null if v == NULL => Ok(v),
         CastTarget::Undefined if v == UNDEFINED => Ok(v),
         CastTarget::Str if kind == ValueKind::Str => Ok(v),

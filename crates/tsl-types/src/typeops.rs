@@ -409,11 +409,28 @@ impl Checker<'_> {
                 .or_else(|| this.global_type_on_demand(id, false)),
             _ => None,
         };
-        let mut obj = value_ty(self, self.module_get(head));
+        // (A local's property, `typeof slice.content`, or a property's,
+        // `typeof a.b.c`, as well.)
+        let mut obj = self.typeof_locals.get(head).copied();
+        if obj.is_none() {
+            obj = value_ty(self, self.module_get(head));
+        }
         if obj.is_none() && missing {
             obj = value_ty(self, self.module_get(&format!("{head}.default")));
         }
-        let m = self.members_of(obj?)?;
+        if obj.is_none() && head.contains('.') {
+            obj = self.typeof_property(head, missing);
+        }
+        let obj = obj?;
+        // (An object type not yet declared as an interface: its fields.)
+        if let Some(t) = self
+            .fields_of(obj)
+            .and_then(|fs| fs.into_iter().find(|f| f.0 == member))
+            .map(|f| f.1)
+        {
+            return Some(t);
+        }
+        let m = self.members_of(obj)?;
         if let Some(f) = m.fields.iter().find(|f| f.0 == member) {
             return Some(f.1);
         }

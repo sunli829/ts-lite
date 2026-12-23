@@ -1011,6 +1011,9 @@ impl Checker<'_> {
                     .is_some_and(|ps| ps.len() == params.len())
             }),
         };
+        if lam.ret.is_none() && ret == Some(Ty::Void) {
+            self.contextual_void.insert(lam.span);
+        }
         let (body_stmts, body_expr): (Vec<ast::Stmt>, Option<&ast::Expr>) = match &lam.body {
             ast::LambdaBody::Block(b) => (b.stmts.clone(), None),
             ast::LambdaBody::Expr(e) => (Vec::new(), Some(e)),
@@ -1163,6 +1166,7 @@ impl Checker<'_> {
                 None => Some(crate::narrow::assigned_paths(spec.stmts).0),
             };
             child.is_lambda = true;
+            child.void_from_context = self.contextual_void.contains(&spec.span);
             child.lexical_this = spec.lexical_this;
             child.class_scope = ctx.class_scope;
             child.this_class = if spec.lexical_this {
@@ -1875,9 +1879,12 @@ impl Checker<'_> {
                     .with_span(callee.span),
                 );
             }
+            let quiet = callee.ty == Ty::Error;
+            self.error_args += quiet as u32;
             for a in args {
                 self.check_expr(ctx, a, None);
             }
+            self.error_args -= quiet as u32;
             return error_expr(span);
         };
         let args = if callee.ty.has_rest() && !params.is_empty() {

@@ -1,0 +1,5 @@
+error[TSL2001]: expected `string`, found `number`
+ --> body_error_in_trial.ts:4:21
+  |
+4 |   const s: string = n;
+  |                     ^

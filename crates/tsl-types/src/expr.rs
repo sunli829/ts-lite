@@ -1114,6 +1114,37 @@ impl Checker<'_> {
             }
             return y;
         }
+        // (A value of such a union whose members are the target's, `Nodes
+        // | undefined` for `Nodes`, `Nodes` itself holding `undefined`.)
+        if e.ty.is_union() {
+            let sf = e.ty.flat();
+            let (a, b) = (sf.members(), target.members());
+            if sf != e.ty && a.iter().all(|m| b.contains(m)) && b.iter().all(|m| a.contains(m)) {
+                let mut e = e;
+                e.ty = target;
+                return e;
+            }
+        }
+        // A value of an interface extending a class (`interface Buffer
+        // extends Uint8Array`) as that class or one of its bases: checked to
+        // be an instance (TypeScript, structural, does not check).
+        if let Some(base) = self
+            .ifaces
+            .iter()
+            .find(|i| i.ty == e.ty)
+            .and_then(|i| i.class_base)
+        {
+            let class_ty = target.members().into_iter().find(|m| {
+                self.class_index(*m)
+                    .is_some_and(|c| self.is_subclass(base, c))
+            });
+            if let Some(ct) = class_ty {
+                self.register_cast_target(ct);
+                let span = e.span;
+                let x = mk(ExprKind::CheckedCast(Box::new(e)), ct, span);
+                return self.coerce(x, target);
+            }
+        }
         // A literal type is its base (the same representation).
         if e.ty.lit_within(target) {
             let mut e = e;
@@ -1557,6 +1588,10 @@ impl Checker<'_> {
         } else {
             e
         };
+        // (A function returning an error's type: that error is reported.)
+        if e.ty.signature().is_some_and(|(_, r)| r == Ty::Error) {
+            return error_expr(e.span);
+        }
         let mut d = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("expected `{target}`, found `{}`", e.ty),
@@ -2844,8 +2879,32 @@ impl Checker<'_> {
                 );
             }
         }
+        // Functions one of which converts to the other (`head ? TableHead :
+        // TableCell`, their props alike): of that type, as TypeScript's
+        // subtype reduction of a conditional's union reads them.
+        let fn_join = |c: &mut Self| -> Option<Ty> {
+            if at == bt || at.signature().is_none() || bt.signature().is_none() {
+                return None;
+            }
+            if c.can_coerce_to(bt, at) {
+                Some(at)
+            } else if c.can_coerce_to(at, bt) {
+                Some(bt)
+            } else {
+                None
+            }
+        };
+        let join = fn_join(self);
         let unified = match self.unify(then.clone(), else_.clone()) {
             Ok(v) => Ok(v),
+            Err(e) if join.is_some() => match join {
+                Some(j) => Ok((
+                    self.coerce(then.clone(), j),
+                    self.coerce(else_.clone(), j),
+                    j,
+                )),
+                None => Err(e),
+            },
             Err(e) if at.is_value() && bt.is_value() => {
                 // Different types: the result is their union.
                 let u = Ty::union([at, bt]);
@@ -4323,6 +4382,12 @@ impl Checker<'_> {
                 }
             },
             Some(b @ (Binding::Func(_) | Binding::Host(_))) => self.function_value(b, span),
+            // (A name whose import failed, reported there.)
+            Some(Binding::Global { id: global, .. })
+                if self.globals[global.0 as usize].ty == Some(Ty::Error) =>
+            {
+                error_expr(span)
+            }
             Some(Binding::Global { id: global, .. }) => {
                 if ctx.is_init
                     && !ctx.declared_globals[global.0 as usize]
@@ -4714,6 +4779,21 @@ impl Checker<'_> {
         // (`"up"` and `"down"`, `10` and `number`), otherwise their bases.
         let (wa, wb) = (a.ty.widened(), b.ty.widened());
         if wa != a.ty || wb != b.ty {
+            // (A union with literal members holding the other value, `S |
+            // false | null` and `S` for `p.s !== undefined ? p.s : {}`: that
+            // union, its `false` not widened.)
+            if b.ty.is_union() && wb != b.ty {
+                if let Ok(a2) = self.coerce_to_union(a.clone(), b.ty) {
+                    let t = b.ty;
+                    return Ok((a2, b, t));
+                }
+            }
+            if a.ty.is_union() && wa != a.ty {
+                if let Ok(b2) = self.coerce_to_union(b.clone(), a.ty) {
+                    let t = a.ty;
+                    return Ok((a, b2, t));
+                }
+            }
             let (mut a, mut b) = (a, b);
             if wa == wb {
                 let t = Ty::union([a.ty, b.ty]);
@@ -5962,6 +6042,12 @@ impl Checker<'_> {
         if depth > 8 {
             return false;
         }
+        // (A union with a recursive alias among its members, `Item | null`
+        // in `Item`'s definition: as the union of their members.)
+        let (ff, tf) = (from.flat(), target.flat());
+        if ff != from || tf != target {
+            return self.open_fit(ff, tf, missing, opened, depth);
+        }
         // `S | undefined` for `T | null | undefined`: `S` for `T`.
         if from.is_nullable() && target.is_nullable() && depth > 0 {
             let covered = from
@@ -6001,7 +6087,11 @@ impl Checker<'_> {
         }
         // A property's value of another type (`number` for `number |
         // string`): read by name, so converted when read.
-        if depth > 0 && from.members().iter().all(|m| !m.is_structural()) {
+        if depth > 0
+            && from != Ty::AnyObject
+            && from.dict_value().is_none()
+            && from.members().iter().all(|m| !m.is_structural())
+        {
             return self.can_coerce_to(from, target);
         }
         // (For a union: each member a member of it, or fitting its one
@@ -6041,7 +6131,7 @@ impl Checker<'_> {
             // (Of `StyleProp<TextStyle>`, `TextStyle | false |
             // RecursiveArray<…>`, the object type, for an object.)
             // (An `object`: the one object type it fits.)
-            if rest.len() > 1 && from == Ty::AnyObject {
+            if rest.len() > 1 && (from == Ty::AnyObject || from.dict_value().is_some()) {
                 return self.open_fit_one(from, &rest, missing, opened, depth + 1);
             }
             if rest.len() > 1 && from.is_structural() && from.elem().is_none() {
@@ -6061,6 +6151,35 @@ impl Checker<'_> {
         // An `object` for an object type whose properties are all optional
         // (`() => object` for `() => InputStyle`, as TypeScript allows): all
         // of them read by name.
+        // (A dictionary too, `{ position: "absolute", ...style }` with
+        // `style: Record<string, number>` for `ViewStyle`: as TypeScript,
+        // which does not hold its values against optional properties, its
+        // entries checked when read.)
+        if from.dict_value().is_some() && target.is_structural() && target.elem().is_none() {
+            let Some(want) = self.members_of(target) else {
+                return false;
+            };
+            let fits = !want.fields.is_empty()
+                && want.methods.iter().all(|m| {
+                    m.0.starts_with("set#")
+                        || (m.0.starts_with("get#")
+                            && m.2.members().contains(&Ty::Undefined)
+                            && self.castable(m.2))
+                })
+                && want
+                    .fields
+                    .clone()
+                    .iter()
+                    .all(|f| f.1.members().contains(&Ty::Undefined) && self.castable(f.1));
+            if !fits {
+                return false;
+            }
+            missing.extend(want.fields.iter().map(|f| f.0.clone()));
+            if !opened.contains(&target) {
+                opened.push(target);
+            }
+            return true;
+        }
         if from == Ty::AnyObject && target.is_structural() && target.elem().is_none() {
             let Some(want) = self.members_of(target) else {
                 return false;
@@ -6385,7 +6504,8 @@ impl Checker<'_> {
     }
 
     /// [`Self::castable`]; `seen` the array types being checked (a
-    /// recursive type, `type R = (T | R)[]`, is not castable).
+    /// recursive type, `type R = (T | R)[]`, is castable when the rest of
+    /// it is: its elements checked against it).
     fn castable_in(&self, t: Ty, seen: &mut Vec<Ty>) -> bool {
         let simple = |t: Ty| {
             t.is_numeric()
@@ -6399,7 +6519,7 @@ impl Checker<'_> {
         }
         if let Some(e) = t.elem() {
             if seen.contains(&t) {
-                return false;
+                return true;
             }
             seen.push(t);
             let ok = e.is_dynamic() || self.castable_in(e, seen);
@@ -6408,7 +6528,7 @@ impl Checker<'_> {
         }
         if let Some(v) = t.dict_value() {
             if seen.contains(&t) {
-                return false;
+                return true;
             }
             seen.push(t);
             let ok = v.is_dynamic() || self.castable_in(v, seen);
@@ -6416,6 +6536,9 @@ impl Checker<'_> {
             return ok;
         }
         // (A union of such types; see `cast_target_of` in `tsl-mir`.)
+        // (Of the members of a recursive alias among its members, `Item |
+        // null` in `Item`'s definition.)
+        let t = t.flat();
         t.is_union()
             && !t.is_dynamic()
             && t.members()
@@ -8141,9 +8264,11 @@ impl Checker<'_> {
             self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
         }
         if obj.ty == Ty::Error {
+            self.error_args += 1;
             for a in args {
                 self.check_expr(ctx, a, None);
             }
+            self.error_args -= 1;
             return error_expr(span);
         }
         if obj.ty == Ty::Any {
@@ -8405,6 +8530,15 @@ impl Checker<'_> {
                     }
                     Err(o) => return self.no_method(ctx, o, method, args, span),
                 }
+            }
+        }
+        // A property of function type of each member (`t.body()` on a
+        // union of `{ value: "A"; body: () => E } | ...`): read, then
+        // called.
+        if obj.ty.is_union() && type_args.is_empty() && !obj.ty.is_nullable() {
+            let (read, diags) = self.speculate(|c| c.member_access(ctx, obj.clone(), method, span));
+            if !diags.has_errors() && read.ty.signature().is_some() {
+                return self.call_value(ctx, read, args, span);
             }
         }
         self.no_method(ctx, obj, method, args, span)
@@ -8781,8 +8915,10 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Vec<hir::Expr> {
-        let optional_tail =
-            args.len() < params.len() && params[args.len()..].iter().all(|t| t.is_nullable());
+        let optional_tail = args.len() < params.len()
+            && params[args.len()..]
+                .iter()
+                .all(|t| t.is_nullable() || t.is_dynamic());
         if params.len() != args.len() && !optional_tail {
             self.error(
                 codes::ARG_COUNT,

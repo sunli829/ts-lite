@@ -305,7 +305,10 @@ impl Checker<'_> {
                 && missing.iter().any(|p| p.default.is_some())
             {
                 callee = self.default_filler(func, given, func);
-            } else if params[given..fixed].iter().all(|t| t.is_nullable()) {
+            } else if params[given..fixed]
+                .iter()
+                .all(|t| t.is_nullable() || t.is_dynamic())
+            {
                 for &t in &params[given..fixed] {
                     out.push(mk(ExprKind::Const(hir::Const::Undefined), t, span));
                 }
@@ -437,6 +440,12 @@ impl Checker<'_> {
         let (t, _) = self.speculate(|c| c.check_expr(ctx, inner, None).ty);
         match t.elem() {
             Some(e) => !self.can_coerce_to(t, array_ty) && self.can_coerce_to(e, elem),
+            // (Another iterable, `...bytes` of a `Uint8Array`, `...set`:
+            // its elements, as in JavaScript.)
+            None if t != Ty::Error && !t.is_dynamic() && t != Ty::Str => {
+                let (e, d) = self.speculate(|c| c.iter_elem(t, inner.span));
+                !d.has_errors() && e.is_some_and(|e| self.can_coerce_to(e, elem))
+            }
             None => false,
         }
     }

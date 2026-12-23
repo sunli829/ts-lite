@@ -306,6 +306,15 @@ impl Checker<'_> {
         out: &mut Vec<hir::Stmt>,
     ) {
         if src_ty == Ty::Error {
+            // (Its names declared, as errors, so that their uses report
+            // nothing more.)
+            if let Mode::Declare(_) = mode {
+                let mut targets = Vec::new();
+                pattern_targets(pattern, &mut targets);
+                for t in targets {
+                    self.bind(ctx, mode, t, src, out);
+                }
+            }
             return;
         }
         match pattern {
@@ -1544,4 +1553,27 @@ pub(crate) struct DynSpread {
     pub(crate) src: ast::Expr,
     after: usize,
     pub(crate) skip: Vec<String>,
+}
+
+/// The names (targets) a pattern declares.
+fn pattern_targets<'a>(p: &'a ast::Pattern, out: &mut Vec<&'a ast::Expr>) {
+    match p {
+        ast::Pattern::Target(t) => out.push(t),
+        ast::Pattern::Array { elems, rest, .. } => {
+            for el in elems.iter().flatten() {
+                pattern_targets(&el.pattern, out);
+            }
+            if let Some(r) = rest {
+                pattern_targets(r, out);
+            }
+        }
+        ast::Pattern::Object { props, rest, .. } => {
+            for (_, el) in props {
+                pattern_targets(&el.pattern, out);
+            }
+            if let Some(r) = rest {
+                pattern_targets(r, out);
+            }
+        }
+    }
 }

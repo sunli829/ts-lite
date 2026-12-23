@@ -228,19 +228,33 @@ function __arrayReduceRight<T, U = T>(
 
 Array.prototype.reduceRight = __arrayReduceRight;
 
-/** The first element for which `predicate` is true. */
-Array.prototype.find = function <T, R>(
+/**
+ * The first element for which `predicate` is true (of type `S` when it is a
+ * type predicate `value is S`).
+ */
+function __arrayFind<T, S extends T>(
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => value is S,
+): S | undefined;
+function __arrayFind<T, R>(
   this: readonly T[],
   predicate: (value: T, index: number, array: readonly T[]) => R,
-): T | undefined {
+): T | undefined;
+function __arrayFind<T, S = T, R = boolean>(
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => R,
+): S | undefined {
   const len = this.length;
   for (let i: i32 = 0; i < len && i < this.length; i++) {
-    if (predicate(this[i], i, this)) {
-      return this[i];
+    const x = this[i];
+    if (predicate(x, i, this)) {
+      return x as S;
     }
   }
   return undefined;
-};
+}
+
+Array.prototype.find = __arrayFind;
 
 /** The index of the first element for which `predicate` is true (`-1`: none). */
 Array.prototype.findIndex = function <T, R>(
@@ -257,20 +271,31 @@ Array.prototype.findIndex = function <T, R>(
 };
 
 /** The last element for which `predicate` is true. */
-Array.prototype.findLast = function <T, R>(
+function __arrayFindLast<T, S extends T>(
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => value is S,
+): S | undefined;
+function __arrayFindLast<T, R>(
   this: readonly T[],
   predicate: (value: T, index: number, array: readonly T[]) => R,
-): T | undefined {
+): T | undefined;
+function __arrayFindLast<T, S = T, R = boolean>(
+  this: readonly T[],
+  predicate: (value: T, index: number, array: readonly T[]) => R,
+): S | undefined {
   for (let i: i32 = this.length - 1; i >= 0; i--) {
     if (i >= this.length) {
       continue;
     }
-    if (predicate(this[i], i, this)) {
-      return this[i];
+    const x = this[i];
+    if (predicate(x, i, this)) {
+      return x as S;
     }
   }
   return undefined;
-};
+}
+
+Array.prototype.findLast = __arrayFindLast;
 
 /** The index of the last element for which `predicate` is true (`-1`: none). */
 Array.prototype.findLastIndex = function <T, R>(

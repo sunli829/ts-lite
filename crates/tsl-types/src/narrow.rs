@@ -215,11 +215,17 @@ impl Checker<'_> {
 
     /// The interface types a checked cast to `to` tests for (also as
     /// elements, or with `null` / `undefined`) are accessed dynamically.
-    fn register_cast_target(&mut self, to: Ty) {
+    pub(crate) fn register_cast_target(&mut self, to: Ty) {
+        self.register_cast_target_in(to, &mut Vec::new());
+    }
+
+    /// [`Self::register_cast_target`]; `seen` the array types entered (a
+    /// recursive type's, `type R = (T | R)[]`, once).
+    fn register_cast_target_in(&mut self, to: Ty, seen: &mut Vec<Ty>) {
         let t = to.non_null();
         if t.is_union() {
             for m in t.members() {
-                self.register_cast_target(m);
+                self.register_cast_target_in(m, seen);
             }
             return;
         }
@@ -227,7 +233,10 @@ impl Checker<'_> {
             return;
         }
         if let Some(e) = t.elem() {
-            self.register_cast_target(e);
+            if !seen.contains(&t) {
+                seen.push(t);
+                self.register_cast_target_in(e, seen);
+            }
         } else if t.is_structural() && self.class_index(t).is_none() {
             self.iface_id(t);
         }
@@ -1082,6 +1091,79 @@ impl Checker<'_> {
         PropPresence::Never
     }
 
+    /// The type predicate `x is T` TypeScript (5.5) infers for `lam`, of
+    /// parameter types `params`: without a return type, its value one
+    /// expression (`(r) => r.name === "demo"`) true exactly when parameter
+    /// `x` is a `T` (narrowed to `T` when true and to the rest of its type
+    /// when false). The parameter's index and `T`.
+    pub(crate) fn inferred_predicate(
+        &mut self,
+        ctx: &mut FnCtx,
+        lam: &ast::Lambda,
+        params: &[Ty],
+    ) -> Option<(usize, Ty)> {
+        if lam.ret.is_some() || lam.is_async || lam.is_generator {
+            return None;
+        }
+        let body = match &lam.body {
+            ast::LambdaBody::Expr(e) => &**e,
+            ast::LambdaBody::Block(b) => match &b.stmts[..] {
+                [ast::Stmt {
+                    kind: ast::StmtKind::Return(Some(e)),
+                    ..
+                }] => e,
+                _ => return None,
+            },
+        };
+        for (i, p) in lam.params.iter().enumerate() {
+            let Some(&pt) = params.get(i) else {
+                break;
+            };
+            if p.rest || p.pattern.is_some() || p.default.is_some() || p.optional || pt == Ty::Error
+            {
+                continue;
+            }
+            let name = p.name.clone();
+            let mut found = None;
+            self.probe(ctx, None, |this, ctx| {
+                ctx.scopes.push(HashMap::new());
+                let local = ctx.add_local(&name.name, pt);
+                this.declare_local(
+                    ctx,
+                    &name,
+                    Binding::Local {
+                        id: local,
+                        mutable: false,
+                    },
+                );
+                let (t, f) = this.cond_facts(ctx, body);
+                let of = |facts: &Facts| {
+                    facts
+                        .iter()
+                        .find(|(k, _)| *k == NKey::Local(local))
+                        .map(|(_, t)| *t)
+                };
+                if let (Some(yes), Some(no)) = (of(&t), of(&f)) {
+                    // (Exactly: the rest when false.)
+                    let all = pt.members();
+                    let (ym, nm) = (yes.members(), no.members());
+                    let exact = yes != pt
+                        && yes != Ty::Never
+                        && ym.iter().all(|m| all.contains(m))
+                        && all.iter().all(|m| ym.contains(m) != nm.contains(m));
+                    if exact {
+                        found = Some(yes);
+                    }
+                }
+                ctx.scopes.pop();
+            });
+            if let Some(t) = found {
+                return Some((i, t));
+            }
+        }
+        None
+    }
+
     /// Resolves a `TypeExpr::Predicate` return type against `params`.
     pub(crate) fn resolve_predicate(
         &mut self,
@@ -1635,7 +1717,21 @@ impl Checker<'_> {
         // (A literal default for a union of literals keeps its literal type:
         // `tone ?? "faint"`, as in TypeScript.)
         self.keep_literals = crate::expr::wants_literal(Some(inner));
-        let r = self.check_expr(ctx, rhs, expected.or(Some(inner)));
+        // (An object literal not of the left side's type, `m ?? { control:
+        // false }` for `Modifiers | undefined` without `altGraph`: its own,
+        // the result their union, as TypeScript gives it no contextual type
+        // but the whole expression's.)
+        let own = expected.is_none() && matches!(rhs.kind, ast::ExprKind::Object(_)) && {
+            let keep = self.keep_literals;
+            let (_, d) = self.speculate(|c| c.check_expr(ctx, rhs, Some(inner)));
+            self.keep_literals = keep;
+            d.has_errors()
+        };
+        let r = if own {
+            self.check_expr(ctx, rhs, None)
+        } else {
+            self.check_expr(ctx, rhs, expected.or(Some(inner)))
+        };
         let present = self.narrow_expr(tmp.clone(), inner);
         // Both converting to the expected type: of that type (literal
         // types kept, `s?.d ?? t.d` for `"a" | "b" | undefined`).
@@ -1771,7 +1867,13 @@ impl Checker<'_> {
             *optional.expect("optional link") = false;
             // (After `?.`, `undefined` is a result: a missing dictionary
             // entry or element at the end gives it as in TypeScript.)
-            let value = this.optional_chain(ctx, &rest, None, true);
+            // (The rest has the expected type without `undefined`: `nodes?.
+            // map(...)` for `N[] | undefined` maps to `N`, as TypeScript's
+            // contextual type of the chain.)
+            let rest_expected = expected
+                .map(|t| t.flat().non_null())
+                .filter(|t| *t != Ty::Never && !t.is_dynamic());
+            let value = this.optional_chain(ctx, &rest, rest_expected, true);
             let ty = value.ty;
             mk(
                 ExprKind::Seq {

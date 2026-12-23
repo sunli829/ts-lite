@@ -370,6 +370,42 @@ impl Checker<'_> {
             else {
                 continue;
             };
+            // (Or a lambda TypeScript infers a predicate for, `(r) => r.name
+            // === "demo"`: of the type of its parameter there.)
+            if let (
+                None,
+                ast::TypeExpr::Predicate(want),
+                Some(ast::TypeExpr::Func { params, .. }),
+            ) = (&lam.ret, &**ret, self.arg_type_expr(sig.params, i + offset))
+            {
+                let Some(ast::TypeExpr::Named(id)) = &want.ty else {
+                    continue;
+                };
+                if !vars.contains(&id.name) || bindings.contains_key(&id.name) {
+                    continue;
+                }
+                let env: Vec<(String, Ty)> =
+                    bindings.iter().map(|(k, v)| (k.clone(), *v)).collect();
+                let pts: Vec<Ty> = params
+                    .iter()
+                    .map(|p| {
+                        if mentions_unbound(p, &vars, &bindings) {
+                            return Ty::Error;
+                        }
+                        self.with_ns(sig.ns.clone(), |this| {
+                            this.with_type_env(&sig.outer, |this| {
+                                this.with_type_env(&env, |this| this.resolve_type(p))
+                            })
+                        })
+                    })
+                    .collect();
+                // (Of the first parameter, `value is S`: a function type's
+                // parameters are not named here.)
+                if let Some((0, t)) = self.inferred_predicate(ctx, lam, &pts) {
+                    bindings.insert(id.name.clone(), t);
+                }
+                continue;
+            }
             let (Some(ast::TypeExpr::Predicate(have)), ast::TypeExpr::Predicate(want)) =
                 (&lam.ret, &**ret)
             else {
@@ -1063,8 +1099,10 @@ impl Checker<'_> {
         if checked.is_empty() {
             return self.check_args(ctx, name, params, args, span);
         }
-        let optional_tail =
-            args.len() < params.len() && params[args.len()..].iter().all(|t| t.is_nullable());
+        let optional_tail = args.len() < params.len()
+            && params[args.len()..]
+                .iter()
+                .all(|t| t.is_nullable() || t.is_dynamic());
         if params.len() != args.len() && !optional_tail {
             self.error(
                 codes::ARG_COUNT,
@@ -1879,7 +1917,11 @@ impl Checker<'_> {
         f: impl FnOnce(&mut Self) -> R,
     ) -> (R, tsl_diagnostics::Diagnostics) {
         let saved = std::mem::take(&mut self.diags);
+        self.spec_depth += 1;
         let r = f(self);
+        self.spec_depth -= 1;
+        // (Function bodies checked meanwhile keep their diagnostics: see
+        // `body_diags`.)
         (r, std::mem::replace(&mut self.diags, saved))
     }
 
@@ -1915,6 +1957,7 @@ impl Checker<'_> {
             type_args: env,
             template: Some(template),
             generic_instances: Vec::new(),
+            class_base: None,
         });
         self.iface_instances.insert((template, args), ty);
         let next_depth = self.inst_depth + 1;
