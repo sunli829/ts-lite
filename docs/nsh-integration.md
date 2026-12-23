@@ -32,13 +32,12 @@ what a better fix looks like. Remove an entry when it is fixed.
 
 ## Status (2026-12-24)
 
-Examples that start: counter, desktop, embedded, host-echo,
-keyboard-capture, rust-exports, tasks, tray (8 of 12). rust-exports runs
+Examples that start: counter, desktop, embedded, extra, host-echo,
+keyboard-capture, rust-exports, tasks, tray (9 of 12). rust-exports runs
 end to end on the engine (`nsh-engine` `tests/tsl.rs`: its module, class,
 callbacks and Rust signal). hopper compiles and stops at `new Path2D`
-(canvas); extra needs node modules (`fs/promises`, `process`) and
-nsh-extra registered; gallery many nsh APIs; post-editor `nsh-base`
-features.
+(canvas); gallery many nsh APIs; post-editor `nsh-base` features and
+its app crate.
 
 ## Build and packaging
 
@@ -200,6 +199,24 @@ features.
 - **`NSH_TSL_DUMP=dir`** writes each set's generated impl and decl there;
   debugging only.
 
+## Runtime modules from nsh-core's registries
+
+- **`fs/promises`, `process`, `os`, `net`, `websocket`** are made from
+  `nsh_core::runtime::registries()` as UI sets are (`RUNTIME_MODULES` in
+  `nsh-tsl`): their functions run in the core, which checks the app's
+  capabilities. The default object (`import fs from "fs/promises"`) is
+  **untyped**: its declared type's overloads do not take the overloaded
+  functions' values on ts-lite. `process` is not a global.
+- **Overloaded `async` functions and members return `Promise<any>`**
+  (`readFile(path, "utf8")`): ts-lite cannot retype the implementation's
+  `Promise<any>` as each overload's promise. Fix: a promise conversion
+  checked when it settles.
+- **Functions in arguments are found at run time** (`typeof a ===
+  "function"`, top-level arguments only) and called back by arity (no
+  spread through `any`, at most five arguments).
+- `nsh`, `nsh/desktop` and `nsh/mobile`'s Rust modules (`Clipboard`,
+  `Storage`, `Image`, `Application`, ...) are not served yet.
+
 ## Class instances, callbacks and Rust signals (`json_host.rs` handles)
 
 - **Instances cross as handles** `{ $instance, $class }` of the app's
@@ -211,9 +228,8 @@ features.
 - **Classes are found by name** across the UI sets (two sets' classes of
   one name clash). An `interface` class's objects are of a generated class
   `X$Impl`, converted to the declared interface.
-- **Functions cross as handles** `{ $callback }` only where a parameter's
-  TS type text is a function type (`(…) =>`); functions inside objects and
-  arrays do not. One function passed twice is two callbacks (Rust's "same
+- **Functions cross as handles** `{ $callback }` when they are arguments
+  themselves; functions inside objects and arrays do not. One function passed twice is two callbacks (Rust's "same
   function" checks fail). `call_now` (inside a synchronous call) is posted
   instead and runs after the call returns; a callback returning a promise
   is not awaited (`settles`). The runtime forgets a function when Rust
