@@ -41,15 +41,18 @@ pub use class::{CtorResult, HostClass, HostRef, IntoHostCtor, IntoHostMethod};
 pub use host::{HostError, HostModule, HostResult, IntoHostFn};
 pub use send_vm::SendVm;
 pub use tsl_abi;
-pub use tsl_diagnostics::{Diagnostic, Diagnostics, Severity, SourceMap};
+pub use tsl_diagnostics::{Diagnostic, Diagnostics, FileId, Severity, SourceMap, Span};
 use tsl_driver::ExportInfo;
-pub use tsl_driver::Project;
+pub use tsl_driver::{Project, Transforms};
 pub use tsl_hir::Ty as Type;
 use tsl_hir::{HostKind, HostSig};
 use tsl_interp::Machine;
 pub use tsl_interp::{ExecMode, HeapTypeStats, HostCx, HostData, HostFn, Options as VmConfig};
 pub use tsl_macros::{ts_class, ts_constructor, ts_fn, ts_module, TsValue};
 pub use tsl_runtime::{ErrorKind, GcConfig, GcStats, Raw, RuntimeError};
+/// The ts-lite AST and parsing, for [`Project::transforms`]
+/// ([`syntax::SyntaxTransform`]).
+pub use tsl_syntax as syntax;
 pub use value::{__derive, Args, Ret, TsValue};
 
 /// Errors returned by the embedding API.

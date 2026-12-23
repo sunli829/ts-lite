@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 tsl-diagnostics.workspace = true
 tsl-driver.workspace = true
+tsl-syntax.workspace = true
 tsl-hir.workspace = true
 tsl-interp.workspace = true
 tsl-jit = { workspace = true, optional = true }

@@ -2908,6 +2908,7 @@ dependencies = [
  "tsl-mir",
  "tsl-native-example",
  "tsl-runtime",
+ "tsl-syntax",
  "url",
 ]
 

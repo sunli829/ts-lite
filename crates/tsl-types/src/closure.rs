@@ -674,6 +674,8 @@ impl Walker {
             | E::ConstAssert(x)
             | E::Instantiation { expr: x, .. }
             | E::Spread(x) => self.expr(x),
+            // (Compiled when parsed, see `tsl_syntax::jsx`.)
+            E::JsxElement(_) => {}
             E::Jsx(x, _) => {
                 self.expr(x);
                 // (`ref={v}` may be assigned the node by a function, see

@@ -199,7 +199,7 @@ fn bodiless_fn_name<'s>(stmt: &'s o::Statement<'_>) -> Option<&'s str> {
 /// spaces, lines are trimmed (but for the start of the first and the end of
 /// the last), blank lines are dropped and the others joined by a space;
 /// entities are decoded. `None` when nothing is left.
-fn jsx_text(raw: &str) -> Option<String> {
+pub fn jsx_text(raw: &str) -> Option<String> {
     let lines: Vec<&str> = raw
         .split("\r\n")
         .flat_map(|l| l.split(['\n', '\r']))
@@ -4930,20 +4930,21 @@ impl Lowerer {
         TypeExpr::Named(self.ident(&name, span))
     }
 
-    /// `<C a={x} {...p}>children</C>`: a call of the component with its
-    /// props, `C({ a: x, ...p, children })`, of type `JSX.Element` (tsc's
-    /// rules for function components; one child is the `children` value,
-    /// several an array of them).
+    /// `<C a={x} {...p}>children</C>` as written (see `crate::jsx` for
+    /// what it becomes).
     fn jsx_element(&mut self, el: &o::JSXElement<'_>) -> Option<Expr> {
         let span = self.span(el.span);
         let open = &el.opening_element;
-        if open.type_arguments.is_some() {
-            self.not_implemented("type arguments of JSX elements", open.span);
-            return None;
-        }
-        let callee = self.jsx_tag(&open.name)?;
-        let mut entries: Vec<ObjEntry> = Vec::new();
-        let mut spread = false;
+        let type_args = match &open.type_arguments {
+            Some(ta) => ta
+                .params
+                .iter()
+                .map(|t| self.type_expr(t))
+                .collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        let name = self.jsx_tag(&open.name)?;
+        let mut attrs = Vec::new();
         for attr in &open.attributes {
             match attr {
                 o::JSXAttributeItem::Attribute(a) => {
@@ -4955,14 +4956,11 @@ impl Lowerer {
                     };
                     let value = match &a.value {
                         // `<C disabled />`
-                        None => Expr {
-                            kind: ExprKind::Bool(true),
-                            span: self.span(a.span),
-                        },
-                        Some(o::JSXAttributeValue::StringLiteral(s)) => Expr {
+                        None => None,
+                        Some(o::JSXAttributeValue::StringLiteral(s)) => Some(Expr {
                             kind: ExprKind::Str(s.value.as_str().unwrap_or_default().to_string()),
                             span: self.span(s.span),
-                        },
+                        }),
                         Some(o::JSXAttributeValue::ExpressionContainer(c)) => match &c.expression {
                             o::JSXExpression::EmptyExpression(e) => {
                                 self.unsupported(
@@ -4973,135 +4971,92 @@ impl Lowerer {
                                 );
                                 return None;
                             }
-                            other => self.expr(other.as_expression()?)?,
+                            other => Some(self.expr(other.as_expression()?)?),
                         },
-                        Some(o::JSXAttributeValue::Element(e)) => self.jsx_element(e)?,
-                        Some(o::JSXAttributeValue::Fragment(f)) => self.jsx_fragment(f)?,
+                        Some(o::JSXAttributeValue::Element(e)) => Some(self.jsx_element(e)?),
+                        Some(o::JSXAttributeValue::Fragment(f)) => Some(self.jsx_fragment(f)?),
                     };
-                    entries.push(ObjEntry::Named(name, value));
+                    attrs.push(JsxAttr::Named {
+                        name,
+                        value,
+                        span: self.span(a.span),
+                    });
                 }
                 o::JSXAttributeItem::SpreadAttribute(s) => {
-                    spread = true;
-                    entries.push(ObjEntry::Spread(self.expr(&s.argument)?));
+                    attrs.push(JsxAttr::Spread(self.expr(&s.argument)?));
                 }
             }
         }
-        if let Some(children) = self.jsx_children(&el.children, span)? {
-            entries.push(ObjEntry::Named(self.ident("children", el.span), children));
-        }
-        // (Spreads as in object literals, `...` entries.)
-        let _ = spread;
-        let props = ExprKind::Object(
-            entries
-                .into_iter()
-                .map(|e| match e {
-                    ObjEntry::Named(n, v) => (n, v),
-                    ObjEntry::Spread(v) => (
-                        Ident {
-                            name: "...".into(),
-                            span: v.span,
-                        },
-                        v,
-                    ),
-                    ObjEntry::Computed(..) => unreachable!("no computed keys in JSX"),
-                })
-                .collect(),
-        );
-        let call = Expr {
-            kind: ExprKind::Call {
-                optional: false,
-                callee: Box::new(callee),
-                type_args: Vec::new(),
-                args: vec![Expr { kind: props, span }],
-            },
-            span,
-        };
-        let ty = self.jsx_element_type(el.span);
+        let children = self.jsx_child_list(&el.children)?;
+        let elem_ty = self.jsx_element_type(el.span);
         Some(Expr {
-            kind: ExprKind::Jsx(Box::new(call), ty),
+            kind: ExprKind::JsxElement(Box::new(JsxElement {
+                name: Some(name),
+                type_args,
+                attrs,
+                children,
+                elem_ty,
+                span,
+            })),
             span,
         })
     }
 
-    /// `<>children</>`: the children (an array of them), as a `JSX.Element`.
+    /// `<>children</>` as written.
     fn jsx_fragment(&mut self, f: &o::JSXFragment<'_>) -> Option<Expr> {
         let span = self.span(f.span);
-        let items = self.jsx_child_list(&f.children)?;
-        let ty = self.jsx_element_type(f.span);
+        let children = self.jsx_child_list(&f.children)?;
+        let elem_ty = self.jsx_element_type(f.span);
         Some(Expr {
-            kind: ExprKind::Jsx(
-                Box::new(Expr {
-                    kind: ExprKind::Array(items),
-                    span,
-                }),
-                ty,
-            ),
+            kind: ExprKind::JsxElement(Box::new(JsxElement {
+                name: None,
+                type_args: Vec::new(),
+                attrs: Vec::new(),
+                children,
+                elem_ty,
+                span,
+            })),
             span,
         })
     }
 
-    /// The `children` prop: none, the one child, or an array of them.
-    fn jsx_children(&mut self, children: &[o::JSXChild<'_>], span: Span) -> Option<Option<Expr>> {
-        let mut items = self.jsx_child_list(children)?;
-        Some(match items.len() {
-            0 => None,
-            1 => items.pop(),
-            _ => Some(Expr {
-                kind: ExprKind::Array(items),
-                span,
-            }),
-        })
-    }
-
-    /// The children of an element or fragment, with JSX text cleaned up as
-    /// in tsc (lines trimmed, blank lines and empty texts dropped).
-    fn jsx_child_list(&mut self, children: &[o::JSXChild<'_>]) -> Option<Vec<Expr>> {
+    /// The children of an element or fragment (empty `{}` left out).
+    fn jsx_child_list(&mut self, children: &[o::JSXChild<'_>]) -> Option<Vec<JsxChild>> {
         let mut items = Vec::new();
         for c in children {
             match c {
-                o::JSXChild::Text(t) => {
-                    if let Some(text) = jsx_text(&t.value) {
-                        items.push(Expr {
-                            kind: ExprKind::Str(text),
-                            span: self.span(t.span),
-                        });
-                    }
-                }
-                o::JSXChild::Element(e) => items.push(self.jsx_element(e)?),
-                o::JSXChild::Fragment(f) => items.push(self.jsx_fragment(f)?),
+                o::JSXChild::Text(t) => items.push(JsxChild::Text {
+                    raw: t.value.to_string(),
+                    span: self.span(t.span),
+                }),
+                o::JSXChild::Element(e) => items.push(JsxChild::Expr(self.jsx_element(e)?)),
+                o::JSXChild::Fragment(f) => items.push(JsxChild::Expr(self.jsx_fragment(f)?)),
                 o::JSXChild::ExpressionContainer(c) => match &c.expression {
                     o::JSXExpression::EmptyExpression(_) => {}
-                    other => items.push(self.expr(other.as_expression()?)?),
+                    other => items.push(JsxChild::Expr(self.expr(other.as_expression()?)?)),
                 },
-                o::JSXChild::Spread(s) => {
-                    self.not_implemented("spread JSX children", s.span);
-                    return None;
-                }
+                o::JSXChild::Spread(s) => items.push(JsxChild::Spread(self.expr(&s.expression)?)),
             }
         }
         Some(items)
     }
 
-    /// The component a JSX tag names: `C`, `ns.C`, `this.C`.
-    fn jsx_tag(&mut self, name: &o::JSXElementName<'_>) -> Option<Expr> {
-        let span = self.span(name.span());
-        let kind = match name {
+    /// The tag of a JSX element: `C`, `div`, `ns.C`, `this.C`, `this`,
+    /// `svg:rect`.
+    fn jsx_tag(&mut self, name: &o::JSXElementName<'_>) -> Option<JsxName> {
+        Some(match name {
             o::JSXElementName::IdentifierReference(i) => {
-                ExprKind::Ident(self.ident(&i.name, i.span))
+                JsxName::Ident(self.ident(&i.name, i.span))
             }
-            o::JSXElementName::MemberExpression(m) => return self.jsx_member(m),
-            o::JSXElementName::ThisExpression(_) => ExprKind::This,
-            // Lower-case tags are intrinsic elements (`JSX.IntrinsicElements`).
-            o::JSXElementName::Identifier(i) => {
-                self.not_implemented("intrinsic JSX elements (lower-case tags)", i.span);
-                return None;
+            o::JSXElementName::Identifier(i) => JsxName::Ident(self.ident(&i.name, i.span)),
+            o::JSXElementName::MemberExpression(m) => {
+                JsxName::Member(Box::new(self.jsx_member(m)?))
             }
-            o::JSXElementName::NamespacedName(n) => {
-                self.not_implemented("namespaced JSX tags", n.span);
-                return None;
-            }
-        };
-        Some(Expr { kind, span })
+            o::JSXElementName::ThisExpression(t) => JsxName::This(self.span(t.span)),
+            o::JSXElementName::NamespacedName(n) => JsxName::Namespaced(
+                self.ident(&format!("{}:{}", n.namespace.name, n.name.name), n.span),
+            ),
+        })
     }
 
     fn jsx_member(&mut self, m: &o::JSXMemberExpression<'_>) -> Option<Expr> {

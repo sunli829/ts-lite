@@ -17,6 +17,7 @@ pub fn load(path: &str) -> Result<ts_lite::Project, String> {
         global_files: settings.files.unwrap_or_default(),
         jsx_import_source: settings.jsx_import_source,
         skip_lib_check: settings.skip_lib_check.unwrap_or(false),
+        ..Default::default()
     })
 }
 

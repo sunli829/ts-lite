@@ -5,12 +5,16 @@
 //! diagnostics.
 
 pub mod ast;
+pub mod jsx;
 mod lower;
+pub mod visit;
 
+pub use lower::jsx_text;
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 use tsl_diagnostics::{codes, Diagnostic, Diagnostics, FileId, Span};
+use visit::VisitMut;
 
 /// Parses a module imported by another one: its declarations are placed in
 /// the namespace `ns` (e.g. `#m1`).
@@ -23,6 +27,138 @@ pub fn parse_in(file: FileId, text: &str, ns: &str) -> (ast::Module, Diagnostics
 /// whose element type comes from `jsx_import_source` (tsconfig
 /// `jsxImportSource`) if given.
 pub fn parse_file(
+    file: FileId,
+    path: &str,
+    text: &str,
+    ns: &str,
+    jsx_import_source: Option<&str>,
+) -> (ast::Module, Diagnostics) {
+    parse_file_with(file, path, text, ns, jsx_import_source, &[])
+}
+
+/// A transform of the embedder (registered with the driver's `Project`),
+/// run on each source file's AST after it is parsed, before the default
+/// JSX transform ([`jsx::desugar`]) compiles the JSX elements it leaves —
+/// as nsh compiles JSX to calls of its renderer. It may build nodes with
+/// [`parse_expr`] / [`parse_in`] and [`set_spans`]; [`visit::VisitMut`]
+/// walks a module.
+pub trait SyntaxTransform: Send + Sync {
+    /// Transforms `module`, parsed from the file at `path` whose text is
+    /// `text`; returns the diagnostics (errors stop the compilation).
+    fn transform(&self, path: &str, text: &str, module: &mut ast::Module) -> Diagnostics;
+}
+
+/// Parses like [`parse_file`], then runs `transforms` on the module (see
+/// [`SyntaxTransform`]).
+pub fn parse_file_with(
+    file: FileId,
+    path: &str,
+    text: &str,
+    ns: &str,
+    jsx_import_source: Option<&str>,
+    transforms: &[std::sync::Arc<dyn SyntaxTransform>],
+) -> (ast::Module, Diagnostics) {
+    let (mut module, mut diags) = parse_only(file, path, text, ns, jsx_import_source);
+    if diags.has_errors() {
+        return (module, diags);
+    }
+    for t in transforms {
+        diags.extend(t.transform(path, text, &mut module));
+        if diags.has_errors() {
+            return (module, diags);
+        }
+    }
+    if path.ends_with(".tsx") {
+        diags.extend(jsx::desugar(&mut module));
+    }
+    (module, diags)
+}
+
+/// Parses `text` as one expression (TSX syntax, JSX left as written) of
+/// `file`, for a [`SyntaxTransform`] building nodes: its spans are offsets
+/// in `text` (shifted by one), to be replaced with [`set_spans`].
+pub fn parse_expr(file: FileId, text: &str) -> Result<ast::Expr, Diagnostics> {
+    let (m, diags) = parse_only(file, "#snippet.tsx", &format!("({text});"), "", None);
+    if diags.has_errors() {
+        return Err(diags);
+    }
+    match m.items.into_iter().next() {
+        Some(ast::Item::Stmt(ast::Stmt {
+            kind: ast::StmtKind::Expr(e),
+            ..
+        })) => Ok(e),
+        _ => {
+            let mut d = Diagnostics::new();
+            d.push(Diagnostic::error(
+                codes::SYNTAX,
+                format!("not an expression: {text}"),
+            ));
+            Err(d)
+        }
+    }
+}
+
+/// Gives every node of `e` (expressions, statements, names, functions)
+/// the span `span`: for nodes a [`SyntaxTransform`] made, whose errors
+/// then point at the code they were made for.
+pub fn set_spans(e: &mut ast::Expr, span: Span) {
+    SetSpans(span).visit_expr(e);
+}
+
+struct SetSpans(Span);
+
+impl visit::VisitMut for SetSpans {
+    fn visit_expr(&mut self, e: &mut ast::Expr) {
+        e.span = self.0;
+        match &mut e.kind {
+            ast::ExprKind::Ident(i)
+            | ast::ExprKind::Member { property: i, .. }
+            | ast::ExprKind::New { class: i, .. }
+            | ast::ExprKind::InstanceOf { class: i, .. } => i.span = self.0,
+            ast::ExprKind::Object(props) => {
+                for (k, _) in props {
+                    k.span = self.0;
+                }
+            }
+            ast::ExprKind::ObjectComputed(entries) => {
+                for entry in entries {
+                    if let ast::ObjEntry::Named(k, _) = entry {
+                        k.span = self.0;
+                    }
+                }
+            }
+            ast::ExprKind::JsxElement(el) => el.span = self.0,
+            _ => {}
+        }
+        visit::walk_expr(self, e);
+    }
+    fn visit_lambda(&mut self, l: &mut ast::Lambda) {
+        l.span = self.0;
+        if let Some(n) = &mut l.name {
+            n.span = self.0;
+        }
+        visit::walk_lambda(self, l);
+    }
+    fn visit_param(&mut self, p: &mut ast::Param) {
+        p.span = self.0;
+        p.name.span = self.0;
+        visit::walk_param(self, p);
+    }
+    fn visit_block(&mut self, b: &mut ast::Block) {
+        b.span = self.0;
+        visit::walk_block(self, b);
+    }
+    fn visit_stmt(&mut self, s: &mut ast::Stmt) {
+        s.span = self.0;
+        if let ast::StmtKind::Let { name, .. } = &mut s.kind {
+            name.span = self.0;
+        }
+        visit::walk_stmt(self, s);
+    }
+}
+
+/// Parses and lowers a file, its JSX left as written.
+fn parse_only(
     file: FileId,
     path: &str,
     text: &str,

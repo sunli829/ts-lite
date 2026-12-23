@@ -2207,6 +2207,8 @@ impl Checker<'_> {
             }
             // A JSX element: the component's result (or a fragment's
             // children) as the JSX element type.
+            // (Compiled when parsed, see `tsl_syntax::jsx`.)
+            ast::ExprKind::JsxElement(_) => error_expr(span),
             ast::ExprKind::Jsx(inner, elem) => {
                 let elem = self.resolve_type(elem);
                 if elem == Ty::Error {

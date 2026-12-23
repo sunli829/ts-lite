@@ -1855,6 +1855,8 @@ impl<'a> Checker<'a> {
                 | E::Instantiation { expr: x, .. }
                 | E::InstanceOf { expr: x, .. }
                 | E::Member { object: x, .. } => scan_expr(x, names),
+                // (Compiled when parsed, see `tsl_syntax::jsx`.)
+                E::JsxElement(_) => {}
                 E::As { expr: x, ty } | E::Satisfies { expr: x, ty } => {
                     scan_expr(x, names);
                     scan_type(ty, names);

@@ -876,8 +876,13 @@ pub enum ExprKind {
     ConstAssert(Box<Expr>),
     /// A JSX element or fragment: the call of the component with its props
     /// (or the array of a fragment's children), whose value is converted to
-    /// the JSX element type given (`JSX.Element`).
+    /// the JSX element type given (`JSX.Element`). (What the default JSX
+    /// transform makes of a [`ExprKind::JsxElement`].)
     Jsx(Box<Expr>, TypeExpr),
+    /// A JSX element or fragment as written. A [`crate::SyntaxTransform`]
+    /// of the embedder may compile it; the ones left become
+    /// [`ExprKind::Jsx`] (tsc's rules for function components).
+    JsxElement(Box<JsxElement>),
     /// `await promise`
     Await(Box<Expr>),
     /// `123n`: the value in decimal.
@@ -1003,6 +1008,61 @@ pub enum ExprKind {
     },
     /// An arrow function or function expression.
     Lambda(Box<Lambda>),
+}
+
+/// A JSX element (`<C a={x}>...</C>`) or fragment (`<>...</>`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JsxElement {
+    /// The tag; `None` for a fragment.
+    pub name: Option<JsxName>,
+    /// `<C<T> ...>`
+    pub type_args: Vec<TypeExpr>,
+    pub attrs: Vec<JsxAttr>,
+    pub children: Vec<JsxChild>,
+    /// The JSX element type (`JSX.Element` of the JSX import source's
+    /// `jsx-runtime` module, else the global `JSX` namespace's).
+    pub elem_ty: TypeExpr,
+    pub span: Span,
+}
+
+/// The tag of a JSX element.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsxName {
+    /// `<C>` or `<div>` (lower-case: an intrinsic element).
+    Ident(Ident),
+    /// `<ns.C>`, `<this.C>`: the expression naming the component.
+    Member(Box<Expr>),
+    /// `<this>`
+    This(Span),
+    /// `<svg:rect>`, as `svg:rect`.
+    Namespaced(Ident),
+}
+
+/// An attribute of a JSX element.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsxAttr {
+    /// `a={x}`, `a="s"` (a string), `a=<E />`, or `a` (`value` is `None`,
+    /// meaning `true`). A namespaced name is written `ns:a`.
+    Named {
+        name: Ident,
+        value: Option<Expr>,
+        span: Span,
+    },
+    /// `{...props}`
+    Spread(Expr),
+}
+
+/// A child of a JSX element or fragment.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsxChild {
+    /// Text as written (entities not decoded, whitespace kept; see
+    /// [`crate::jsx_text`] for its value).
+    Text { raw: String, span: Span },
+    /// `{expr}` (empty ones are left out), or a nested element or
+    /// fragment ([`ExprKind::JsxElement`]).
+    Expr(Expr),
+    /// `{...items}`
+    Spread(Expr),
 }
 
 /// `catch (param: Type) { body }`

@@ -42,6 +42,19 @@ pub struct Project {
     /// `compilerOptions.skipLibCheck`: errors in declaration files are not
     /// reported by `check_project` (their declarations are still used).
     pub skip_lib_check: bool,
+    /// The embedder's transforms of each source file's AST (see
+    /// [`tsl_syntax::SyntaxTransform`]), in order.
+    pub transforms: Transforms,
+}
+
+/// The [`Project::transforms`].
+#[derive(Clone, Default)]
+pub struct Transforms(pub Vec<std::sync::Arc<dyn tsl_syntax::SyntaxTransform>>);
+
+impl std::fmt::Debug for Transforms {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Transforms({})", self.0.len())
+    }
 }
 
 /// Core prelude modules compiled with every program, in dependency order.
@@ -196,8 +209,14 @@ fn parse_with_prelude(
     let mut diags = Diagnostics::new();
     let root = sources.file(file).name.clone();
     let jsx = project.jsx_import_source.as_deref();
-    let (mut module, user_diags) =
-        tsl_syntax::parse_file(file, &root, &sources.file(file).text, "", jsx);
+    let (mut module, user_diags) = tsl_syntax::parse_file_with(
+        file,
+        &root,
+        &sources.file(file).text,
+        "",
+        jsx,
+        &project.transforms.0,
+    );
     diags.extend(user_diags);
     // Imported TS files, dependencies first.
     let mut loader = Loader {
@@ -209,6 +228,7 @@ fn parse_with_prelude(
         paths: project.paths.clone(),
         ambient: module.ambient_modules.clone(),
         jsx_import_source: project.jsx_import_source.clone(),
+        transforms: project.transforms.clone(),
     };
     // The global files first: their ambient modules may be imported.
     let mut globals = loader.load_globals(sources, &project.global_files, &mut diags);
@@ -296,6 +316,8 @@ struct Loader {
     ambient: Vec<(String, String)>,
     /// See [`Project::jsx_import_source`].
     jsx_import_source: Option<String>,
+    /// See [`Project::transforms`].
+    transforms: Transforms,
 }
 
 impl Loader {
@@ -416,12 +438,13 @@ impl Loader {
                     text.trim_end()
                 );
             }
-            let (mut m, more) = tsl_syntax::parse_file(
+            let (mut m, more) = tsl_syntax::parse_file_with(
                 file,
                 &target,
                 &text,
                 &ns,
                 self.jsx_import_source.as_deref(),
+                &self.transforms.0,
             );
             self.ambient.extend(m.ambient_modules.iter().cloned());
             diags.extend(more);
