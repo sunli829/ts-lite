@@ -355,7 +355,7 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 
 **总原则**：泛型与结构化的部分写在 TS 中、由 ts-lite 单态化；Rust 宿主只处理具体类型（数值、字符串、句柄）。不靠 `unknown` 装箱与运行时按名查找。
 
-#### 8.2.1 JSX 归 nsh，ts-lite 提供通用的源变换钩子
+#### 8.2.1 JSX 归 nsh，ts-lite 提供通用的语法变换钩子
 
 nsh 的 JSX 语义属于框架（`crates/nsh-bundler/src/jsx.rs`，Solid 风格）：
 
@@ -363,7 +363,15 @@ nsh 的 JSX 语义属于框架（`crates/nsh-bundler/src/jsx.rs`，Solid 风格�
 - 宿主元素（`View`、`Text` 等）就地编成渲染器调用：静态值 `prop(el, "name", v)`，动态值 `bindProp(el, "name", () => …)`、`insert`；静态子树打包成模板（`template` / `clone`）。
 - `<If>` / `<Each>` 是控制流。
 
-ts-lite 不内置任何 JSX 语义，只提供**通用的源变换钩子**：语法层在 oxc AST 上、降为 ts-lite AST 之前调用嵌入方注册的变换（Rust trait）。nsh 的 JSX 编译器作为钩子运行，输出**带类型的 TS**（现在输出 JS）。它本来就在 oxc AST 上工作（生成带空位的代码再把应用自己的表达式移进去），表达式保留原来的 span，所以 ts-lite 的诊断仍指向原 TSX 位置。前提：两边的 oxc 版本对齐（nsh 现为 0.153，ts-lite 为 0.162）。
+ts-lite 不内置任何框架的 JSX 语义，只提供**通用的语法变换钩子**，作用在 **ts-lite 自己的 AST** 上，接口中没有 oxc 的类型（2026-12-23 决定；nsh 因 rolldown 锁定 oxc 0.153，ts-lite 为 0.162，共享 oxc AST 会把两边的版本绑死）：
+
+- 解析时 JSX 保留为 AST 节点 `ExprKind::JsxElement`（标签、属性、子节点、元素类型；文本保留原文，`tsl_syntax::jsx_text` 给出 tsc 规则下的值）。
+- 嵌入方实现 `tsl_syntax::SyntaxTransform`，注册到 `Project::transforms`；每个源文件解析后、检查前依次调用。
+- 钩子剩下的 JSX 由默认变换 `tsl_syntax::jsx::desugar` 按 tsc 的函数组件规则处理（即现在的行为）。
+- 辅助：`visit::VisitMut` 遍历模块；`parse_expr` 把生成的代码文本解析成节点；`set_spans` 让生成的节点取 JSX 元素的位置。nsh 现有的做法（生成带空位的代码、解析、把应用自己的表达式移进空位）可以照搬，表达式保留原来的位置，诊断仍指向原 TSX。
+- `ts_lite` 再导出 `syntax`（即 `tsl_syntax`）、`Transforms`、`FileId`、`Span`。
+
+nsh 的 JSX 编译器改写为在 ts-lite AST 上工作，输出**带类型的 TS** 节点（现在输出 JS 文本）。
 
 #### 8.2.2 宿主元素的属性按属性定型
 
