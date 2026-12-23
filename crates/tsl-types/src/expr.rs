@@ -1412,6 +1412,14 @@ impl Checker<'_> {
             return error_expr(e.span);
         }
         if target.is_dynamic() {
+            // A function called through `any` gets `any` arguments, which
+            // convert to its parameters' types: their objects may be
+            // dynamic ones (`JSON.parse`'s), read by name.
+            if let Some((params, _)) = e.ty.signature() {
+                for p in params {
+                    self.open_dynamic_target(p, &mut Vec::new());
+                }
+            }
             // Any value becomes `any` / `unknown`; primitives are boxed.
             if e.ty.is_dynamic() || e.ty.is_reference() {
                 // Same representation; wrapped so that the expression keeps
