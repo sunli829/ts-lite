@@ -1397,6 +1397,14 @@ impl Checker<'_> {
                             ast::TypeExpr::Array(..) | ast::TypeExpr::ReadonlyArray(..) => {
                                 m.elem().is_some()
                             }
+                            // (`T | Promise<T>` for a `Promise<X>`: `X`.)
+                            ast::TypeExpr::Generic { name, args, .. } if args.len() == 1 => {
+                                name.name
+                                    .strip_prefix(ast::PRELUDE_REF)
+                                    .unwrap_or(&name.name)
+                                    == "Promise"
+                                    && self.promise_elem(m).is_some()
+                            }
                             _ => false,
                         });
                         // (Or an iteration protocol's, `Iterable<T>`, for

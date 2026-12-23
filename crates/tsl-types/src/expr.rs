@@ -90,6 +90,7 @@ impl Checker<'_> {
         target: Ty,
     ) -> hir::Expr {
         let x = self.check_expr_for(ctx, e, target);
+        self.note_evolving_use(ctx, &x, target);
         let x = match self.adapt_fewer_params(ctx, x, target) {
             Ok(adapted) => return adapted,
             Err(x) => x,
@@ -326,6 +327,7 @@ impl Checker<'_> {
     /// `x` converted to `target`, adapting function values (see
     /// `adapt_fewer_params`).
     pub(crate) fn coerce_value(&mut self, ctx: &mut FnCtx, x: hir::Expr, target: Ty) -> hir::Expr {
+        self.note_evolving_use(ctx, &x, target);
         match self.adapt_fewer_params(ctx, x, target) {
             Ok(adapted) => adapted,
             Err(x) => self.coerce(x, target),
@@ -1102,6 +1104,16 @@ impl Checker<'_> {
         if e.ty == target || e.ty == Ty::Error || target == Ty::Error {
             return e;
         }
+        // (A union with a recursive alias among its members: as the union
+        // of their members, the value then of the type as written.)
+        let flat = target.flat();
+        if flat != target {
+            let mut y = self.coerce(e, flat);
+            if y.ty == flat {
+                y.ty = target;
+            }
+            return y;
+        }
         // A literal type is its base (the same representation).
         if e.ty.lit_within(target) {
             let mut e = e;
@@ -1425,6 +1437,29 @@ impl Checker<'_> {
                         }
                         e.ty = full;
                     }
+                    // A function as the one function type among the
+                    // members (`() => object` for `IS | (() => IS) |
+                    // undefined`), converted to it.
+                    if e.ty.signature().is_some() {
+                        let fns: Vec<Ty> = target
+                            .members()
+                            .into_iter()
+                            .filter(|m| m.signature().is_some())
+                            .collect();
+                        if let [f] = fns[..] {
+                            if self.can_coerce_to(e.ty, f) {
+                                let x = self.coerce(e, f);
+                                return self.coerce(x, target);
+                            }
+                        }
+                    }
+                    // (A union with such an object among its members.)
+                    if e.ty.is_union() {
+                        match self.implicit_open(e, target) {
+                            Ok(e) => return e,
+                            Err(back) => e = back,
+                        }
+                    }
                     self.diags.push(
                         Diagnostic::error(
                             codes::TYPE_MISMATCH,
@@ -1512,6 +1547,16 @@ impl Checker<'_> {
                 }
             }
         }
+        // An array of objects lacking optional properties as a `readonly`
+        // array of the object type (see `open_fit`).
+        let e = if target.is_readonly_array() && e.ty.elem().is_some() {
+            match self.implicit_open(e, target) {
+                Ok(e) => return e,
+                Err(e) => e,
+            }
+        } else {
+            e
+        };
         let mut d = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("expected `{target}`, found `{}`", e.ty),
@@ -1905,6 +1950,7 @@ impl Checker<'_> {
         // (Branches keep their literals for a union of them to be kept.)
         let saved = std::mem::replace(&mut self.literal_ctx, keep || keep_unions);
         let missing_ok = std::mem::take(&mut self.missing_ok);
+        let expected = expected.map(Ty::flat);
         self.index_missing_ok = missing_ok && matches!(e.kind, ast::ExprKind::Index { .. });
         self.ident_missing_ok = missing_ok && matches!(e.kind, ast::ExprKind::Ident(_));
         self.dict_missing_ok = missing_ok
@@ -2775,6 +2821,29 @@ impl Checker<'_> {
             );
         }
         ctx.narrow = saved;
+        // Branches each of the expected type whose union is not (`c ? 0 :
+        // tip` for `number | { topLeft?: number; ... }`, `tip` an object
+        // read by name as the member): each converted to it, as TypeScript
+        // checks each branch against the contextual type.
+        if let Some(exp) = expected.filter(|e| {
+            at != bt && at.is_value() && bt.is_value() && *e != Ty::Void && !e.is_dynamic()
+        }) {
+            if self.can_coerce_to(at, exp)
+                && self.can_coerce_to(bt, exp)
+                && !self.can_coerce_to(Ty::union([at, bt]), exp)
+            {
+                let (a, b) = (self.coerce(then, exp), self.coerce(else_, exp));
+                return mk(
+                    ExprKind::Cond {
+                        cond: Box::new(cond),
+                        then: Box::new(a),
+                        else_: Box::new(b),
+                    },
+                    exp,
+                    span,
+                );
+            }
+        }
         let unified = match self.unify(then.clone(), else_.clone()) {
             Ok(v) => Ok(v),
             Err(e) if at.is_value() && bt.is_value() => {
@@ -3792,8 +3861,9 @@ impl Checker<'_> {
     /// An object literal with computed keys of string literal union types
     /// (`{ opacity: [0, 1], [axis]: [d, 0] }`, `axis: "translateX" |
     /// "translateY"`) where the expected type has one object type declaring
-    /// all of those names optional: the object of the other properties as
-    /// that type, then each such property assigned by its key's value (see
+    /// all of those names (optional, or given by the other properties: `{
+    /// ...p, [axis]: v }`): the object of the other properties as that
+    /// type, then each such property assigned by its key's value (see
     /// `literal_key_assign`), as TypeScript allows.
     fn literal_key_object(
         &mut self,
@@ -3813,6 +3883,9 @@ impl Checker<'_> {
         let fields = self.fields_of(target)?;
         let mut plain: Vec<(ast::Ident, ast::Expr)> = Vec::new();
         let mut computed: Vec<(&ast::Expr, &ast::Expr, Ty)> = Vec::new();
+        // (A key naming required properties: the others give them, `{
+        // ...p, [axis]: v }`.)
+        let mut required = false;
         for en in entries {
             match en {
                 ast::ObjEntry::Named(k, v) => plain.push((k.clone(), v.clone())),
@@ -3842,9 +3915,10 @@ impl Checker<'_> {
                             return None;
                         };
                         let (_, t) = fields.iter().find(|f| f.0 == name)?;
-                        if !t.members().contains(&Ty::Undefined) || ft.is_some_and(|f| f != *t) {
+                        if ft.is_some_and(|f| f != *t) {
                             return None;
                         }
+                        required |= !t.members().contains(&Ty::Undefined);
                         ft = Some(*t);
                     }
                     computed.push((k, v, ft?));
@@ -3859,6 +3933,12 @@ impl Checker<'_> {
             kind: ast::ExprKind::Object(plain),
             span,
         };
+        if required {
+            let (_, d) = self.speculate(|c| c.check_expr_coerce(ctx, &object, target));
+            if d.has_errors() {
+                return None;
+            }
+        }
         let obj = self.check_expr_coerce(ctx, &object, target);
         if obj.ty == Ty::Error {
             return Some(obj);
@@ -3953,7 +4033,15 @@ impl Checker<'_> {
             let probe = key_ty.map(|kt| {
                 self.speculate(|c| {
                     let x = c.check_expr(ctx, index, Some(kt));
-                    c.coerce(x, kt).ty
+                    // (The key's own literals when narrower: `f[k]` with
+                    // `k: "a" | "b"` reads those two.)
+                    let own = x.ty;
+                    let t = c.coerce(x, kt).ty;
+                    if own.lit_within(kt) {
+                        own
+                    } else {
+                        t
+                    }
                 })
             });
             let keys: Option<Vec<String>> = probe
@@ -5103,6 +5191,10 @@ impl Checker<'_> {
         r: hir::Expr,
         span: Span,
     ) -> hir::Expr {
+        // (Each operand may be a string: TypeScript's comparable operands.)
+        let both_strings = [l.ty, r.ty]
+            .iter()
+            .all(|t| t.members().iter().any(|m| m.widened() == Ty::Str));
         let (l, r, ty) = match self.unify(l, r) {
             Ok(v) => v,
             Err((a, b)) => {
@@ -5132,6 +5224,24 @@ impl Checker<'_> {
             let ok = ty.is_numeric()
                 || ty == Ty::Str
                 || (!ordered && (ty == Ty::Bool || ty.is_reference()));
+            // `number | string` operands (`a[key] < b[key]`, TypeScript
+            // allows comparable types): ordered as JavaScript orders them,
+            // strings by their code units when both are, else as numbers.
+            if !ok
+                && ordered
+                && both_strings
+                && ty.is_union()
+                && ty
+                    .members()
+                    .iter()
+                    .all(|m| matches!(m.widened(), Ty::Str | Ty::F64))
+            {
+                use crate::prelude::PreludeFn;
+                let (l, r) = (self.coerce(l, Ty::Unknown), self.coerce(r, Ty::Unknown));
+                let c = self.call_prelude_fn_hir(PreludeFn::AnyCompare, &[], vec![l, r], span);
+                let zero = mk(ExprKind::Const(Const::F64(0.0)), Ty::F64, span);
+                return self.numeric_binary_hir(op, c, zero, span);
+            }
             if !ok {
                 self.bad_operands(op, ty, ty, span);
                 return error_expr(span);
@@ -5202,6 +5312,16 @@ impl Checker<'_> {
             );
             return self.narrow_expr(e, target);
         }
+        // An `object` for an object type with optional properties only:
+        // read by name (see `open_fit`).
+        let e = if e.ty == Ty::AnyObject {
+            match self.implicit_open(e, target) {
+                Ok(e) => return e,
+                Err(e) => e,
+            }
+        } else {
+            e
+        };
         if has_structural(target) {
             // A dynamic object has no fixed layout: it cannot become an
             // interface or object type without a copy (design doc 3.9).
@@ -5636,6 +5756,25 @@ impl Checker<'_> {
             x.ty = target;
             return x;
         }
+        // A union of object types as an object type some of its members
+        // convert to (`row as { title: string }` for `{ week: number } |
+        // { title: string; detail: string }`, as TypeScript allows): the
+        // target read by name, its properties checked when read
+        // (`undefined` for a member without them).
+        if self.union_open(from, target) {
+            self.perf(
+                codes::PERF_OPEN_IFACE,
+                format!("`{from}` used as `{target}`: its properties are read by name at run time"),
+                span,
+                "narrow the value first (`in`, a discriminant)",
+            );
+            if !self.opened_ifaces.contains(&target) {
+                self.opened_ifaces.push(target);
+            }
+            let mut x = x;
+            x.ty = target;
+            return x;
+        }
         let mut diag = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("cannot convert `{from}` to `{target}` with `as`"),
@@ -5655,33 +5794,66 @@ impl Checker<'_> {
         error_expr(span)
     }
 
-    /// Object type (or array of such) `target` when it has the properties
-    /// of object type `from` with narrower types (of their values, checked
-    /// when read): the object types read by name.
+    /// Object type (or array of such, or with `null` / `undefined`)
+    /// `target` when it has properties of object type `from` with narrower
+    /// types (of their values, checked when read; object types and arrays
+    /// of them likewise), or optional ones `from` lacks (`undefined`); the
+    /// object types read by name. (`from` may have other properties.)
     fn struct_narrowing(&mut self, from: Ty, target: Ty) -> Option<Vec<Ty>> {
+        let mut out = Vec::new();
+        self.struct_narrowing_in(from, target, &mut out, &mut Vec::new())?;
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn struct_narrowing_in(
+        &mut self,
+        from: Ty,
+        target: Ty,
+        out: &mut Vec<Ty>,
+        seen: &mut Vec<(Ty, Ty)>,
+    ) -> Option<()> {
+        if from == target {
+            return Some(());
+        }
+        // (`null` / `undefined` pass through.)
+        let (f, t) = (from.non_null(), target.non_null());
+        if (f != from || t != target) && f != Ty::Never && t != Ty::Never {
+            return self.struct_narrowing_in(f, t, out, seen);
+        }
         if let (Some(f), Some(t)) = (from.elem(), target.elem()) {
-            return self.struct_narrowing(f, t);
+            if from.is_readonly_array() && !target.is_readonly_array() {
+                return None;
+            }
+            return self.struct_narrowing_in(f, t, out, seen);
         }
         if from.is_union() || target.is_union() || !from.is_structural() || !target.is_structural()
         {
             return None;
         }
-        if from.elem().is_some() || target.elem().is_some() {
+        if from.elem().is_some()
+            || target.elem().is_some()
+            || from.tuple_array().is_some()
+            || target.tuple_array().is_some()
+        {
             return None;
+        }
+        if seen.contains(&(from, target)) {
+            return Some(());
         }
         let have = self.members_of(from)?;
         let want = self.members_of(target)?;
-        if want.ctor.is_some()
-            || !want.generic.is_empty()
-            || want.fields.len() != have.fields.len()
-            || want.methods.len() != have.methods.len()
-        {
+        if want.ctor.is_some() || !want.generic.is_empty() {
             return None;
         }
         // (Properties, and accessors: the names of a class's somewhere.)
         let mut pairs = Vec::new();
         for (n, u, _) in &want.fields {
-            pairs.push((*u, have.fields.iter().find(|f| f.0 == *n)?.1));
+            match have.fields.iter().find(|f| f.0 == *n) {
+                Some(f) => pairs.push((*u, f.1)),
+                // (Lacking an optional one: read as `undefined`.)
+                None if u.members().contains(&Ty::Undefined) && self.castable(*u) => {}
+                None => return None,
+            }
         }
         for (n, ps, r) in &want.methods {
             let m = have.methods.iter().find(|m| m.0 == *n)?;
@@ -5691,17 +5863,31 @@ impl Checker<'_> {
                 return None;
             }
         }
-        let mut narrower = false;
-        for (u, t) in pairs {
+        seen.push((from, target));
+        let fits = pairs.into_iter().all(|(u, t)| {
             if u == t {
-                continue;
+                return true;
             }
-            if !(u.lit_within(t) || literal_narrowing(t, u)) || !self.castable(u) {
-                return None;
+            // (A narrower union: `string | undefined` of `string | null |
+            // undefined`.)
+            let within = u.members().iter().all(|m| {
+                t.members()
+                    .iter()
+                    .any(|n| m == n || m.lit_within(*n) || literal_narrowing(*n, *m))
+            });
+            if (within || u.lit_within(t) || literal_narrowing(t, u)) && self.castable(u) {
+                return true;
             }
-            narrower = true;
+            self.struct_narrowing_in(t, u, out, seen).is_some()
+        });
+        seen.pop();
+        if !fits {
+            return None;
         }
-        narrower.then(|| vec![target])
+        if !out.contains(&target) {
+            out.push(target);
+        }
+        Some(())
     }
 
     /// The optional properties of object type `target` that class type
@@ -5789,15 +5975,27 @@ impl Checker<'_> {
         }
         // Arrays of such objects (`J[]` for `DocNode[]`), their elements
         // read as the target's (written ones checked, as for any array
-        // used as one of a supertype's).
-        if depth > 0 {
-            if let (Some(a), Some(b)) = (from.elem(), target.non_null().elem()) {
-                if target.non_null().is_union() {
+        // used as one of a supertype's); a `readonly` one passed as such.
+        // (A tuple of them too, and of `string | T[]` the array type.)
+        if depth > 0 || target.is_readonly_array() {
+            let from_arr = from.tuple_array().unwrap_or(from);
+            let tn = target.non_null();
+            let tarr = match tn
+                .members()
+                .into_iter()
+                .filter(|m| m.elem().is_some())
+                .collect::<Vec<_>>()[..]
+            {
+                [t] if tn.is_union() && from_arr.elem().is_some() => t,
+                _ => tn,
+            };
+            if let (Some(a), Some(b)) = (from_arr.elem(), tarr.elem()) {
+                if tarr.is_union() {
                     return false;
                 }
-                let same_kind = !from.is_readonly_array() || target.non_null().is_readonly_array();
+                let same_kind = !from_arr.is_readonly_array() || tarr.is_readonly_array();
                 return same_kind
-                    && a.is_structural()
+                    && a.members().iter().all(|m| m.is_structural())
                     && self.open_fit(a, b, missing, opened, depth + 1);
             }
         }
@@ -5805,6 +6003,33 @@ impl Checker<'_> {
         // string`): read by name, so converted when read.
         if depth > 0 && from.members().iter().all(|m| !m.is_structural()) {
             return self.can_coerce_to(from, target);
+        }
+        // (For a union: each member a member of it, or fitting its one
+        // object type, `false | { borderWidth: number }` for `ViewStyle |
+        // false | null`.)
+        // (Or, for a union of object types, `{ translateX: AV } | { rotate:
+        // AV }` for `{ translateX: number | AN } | { rotate: ... } | ...`,
+        // the one of them it fits.)
+        if from.is_union() && target.is_union() {
+            let to = target.members();
+            return from.members().into_iter().all(|m| {
+                if to.contains(&m) || to.iter().any(|t| m.lit_within(*t)) {
+                    return true;
+                }
+                if m.is_nullish() {
+                    return false;
+                }
+                if target.is_nullable() {
+                    return self.open_fit(m, target, missing, opened, depth + 1);
+                }
+                self.open_fit_one(m, &to, missing, opened, depth + 1)
+            });
+        }
+        if from.is_structural() && !target.is_nullable() && target.is_union() {
+            let to = target.members();
+            if to.iter().all(|t| t.is_structural() && t.elem().is_none()) {
+                return self.open_fit_one(from, &to, missing, opened, depth + 1);
+            }
         }
         // `S | undefined` (an optional property) holding an `S`.
         if target.is_nullable() && !from.is_nullable() {
@@ -5815,6 +6040,10 @@ impl Checker<'_> {
                 .collect();
             // (Of `StyleProp<TextStyle>`, `TextStyle | false |
             // RecursiveArray<…>`, the object type, for an object.)
+            // (An `object`: the one object type it fits.)
+            if rest.len() > 1 && from == Ty::AnyObject {
+                return self.open_fit_one(from, &rest, missing, opened, depth + 1);
+            }
             if rest.len() > 1 && from.is_structural() && from.elem().is_none() {
                 rest.retain(|m| {
                     m.is_structural() && m.elem().is_none() && m.tuple_array().is_none()
@@ -5828,6 +6057,33 @@ impl Checker<'_> {
                 .members()
                 .into_iter()
                 .all(|m| !m.is_nullish() && self.open_fit(m, target, missing, opened, depth + 1));
+        }
+        // An `object` for an object type whose properties are all optional
+        // (`() => object` for `() => InputStyle`, as TypeScript allows): all
+        // of them read by name.
+        if from == Ty::AnyObject && target.is_structural() && target.elem().is_none() {
+            let Some(want) = self.members_of(target) else {
+                return false;
+            };
+            // (Accessor names are a class's somewhere: `get#n` / `set#n`.)
+            let optional = want
+                .fields
+                .iter()
+                .all(|f| f.1.members().contains(&Ty::Undefined) && self.castable(f.1))
+                && want.methods.iter().all(|m| {
+                    m.0.starts_with("set#")
+                        || (m.0.starts_with("get#")
+                            && m.2.members().contains(&Ty::Undefined)
+                            && self.castable(m.2))
+                });
+            if !optional || want.fields.is_empty() {
+                return false;
+            }
+            missing.extend(want.fields.iter().map(|f| f.0.clone()));
+            if !opened.contains(&target) {
+                opened.push(target);
+            }
+            return true;
         }
         // (An interface value too: its object, whatever its class, read by
         // name where the target's itable is missing.)
@@ -5850,6 +6106,39 @@ impl Checker<'_> {
         let fits = self.open_fit_members(from, target, anonymous, missing, opened, depth);
         self.open_fit_assumed.pop();
         fits
+    }
+
+    /// Whether `from` fits exactly one of the object types `to` (see
+    /// `open_fit`).
+    fn open_fit_one(
+        &mut self,
+        from: Ty,
+        to: &[Ty],
+        missing: &mut Vec<String>,
+        opened: &mut Vec<Ty>,
+        depth: u32,
+    ) -> bool {
+        let mut found = None;
+        for &t in to
+            .iter()
+            .filter(|t| t.is_structural() && t.elem().is_none())
+        {
+            let (mut mi, mut op) = (missing.clone(), opened.clone());
+            if self.open_fit(from, t, &mut mi, &mut op, depth) {
+                if found.is_some() {
+                    return false;
+                }
+                found = Some((mi, op));
+            }
+        }
+        match found {
+            Some((mi, op)) => {
+                *missing = mi;
+                *opened = op;
+                true
+            }
+            None => false,
+        }
     }
 
     /// [`Self::open_fit`] of object types `from` and `target`, by their
@@ -5964,6 +6253,30 @@ impl Checker<'_> {
             opened.push(target);
         }
         true
+    }
+
+    /// Whether `from as target` reads `target` by name: `from` a union of
+    /// object types (no `null` / `undefined`), some member converting to
+    /// the object type `target`, whose properties can be checked when read.
+    fn union_open(&mut self, from: Ty, target: Ty) -> bool {
+        if !from.is_union() || from.is_nullable() || !target.is_structural() {
+            return false;
+        }
+        let members = from.members();
+        if !members
+            .iter()
+            .all(|m| m.is_structural() || self.class_index(*m).is_some())
+        {
+            return false;
+        }
+        let Some(want) = self.members_of(target) else {
+            return false;
+        };
+        let readable = want.fields.iter().all(|f| self.castable(f.1))
+            && want.methods.iter().all(|m| {
+                m.0.starts_with("set#") || (m.0.starts_with("get#") && self.castable(m.2))
+            });
+        readable && members.iter().any(|m| self.can_coerce_to(*m, target))
     }
 
     fn open_conversion(&mut self, from: Ty, target: Ty) -> Option<Vec<String>> {
@@ -7051,6 +7364,25 @@ impl Checker<'_> {
         if ty == Ty::Error {
             self.check_expr(ctx, value, None);
             return error_expr(span);
+        }
+        // `x op= v` on a variable narrowed from a nullable declared type
+        // (`let x: number | null`, after `x != null`): `x = x op v`, read
+        // at its narrowed type as in TypeScript.
+        if matches!(&target.kind, ast::ExprKind::Ident(_))
+            && ty.is_nullable()
+            && self
+                .path_of(ctx, target)
+                .is_some_and(|(_, t)| t != ty && !t.is_nullable())
+        {
+            let next = e(
+                ast::ExprKind::Binary {
+                    op,
+                    lhs: Box::new(target.clone()),
+                    rhs: Box::new(value.clone()),
+                },
+                span,
+            );
+            return self.assign(ctx, None, target, &next, span);
         }
         // `b op= v` with `b` of a class implementing `op`.
         if crate::operator::binary_key(op).is_some_and(|k| self.class_op(ty, k, 1).is_some()) {
@@ -8701,7 +9033,10 @@ impl Checker<'_> {
         // (`tsl_mir::Inst::ArrayStoreCheck`).
         if let hir::TyKind::Array(te) = to.kind() {
             if let Some(fe) = from.elem() {
-                return from != to && fe != te && self.store_covariant(fe, te);
+                // (`any[]` as `unknown[]` and back: the same values.)
+                return from != to
+                    && fe != te
+                    && ((fe.is_dynamic() && te.is_dynamic()) || self.store_covariant(fe, te));
             }
         }
         match (self.class_index(from), self.class_index(to)) {
@@ -8952,8 +9287,10 @@ impl Checker<'_> {
                 .iter()
                 .all(|m| m.is_reference() || m.is_dynamic());
         }
+        // (A union stores references as they are, its other values boxed:
+        // `O` is an `O | false | null` as it is.)
         let to_members = to.members();
-        if !to_members.iter().all(|t| t.is_reference()) {
+        if !to_members.iter().any(|t| t.is_reference()) {
             return false;
         }
         from.members().iter().all(|&m| {

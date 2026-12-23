@@ -398,7 +398,9 @@ impl Checker<'_> {
             [ast::Expr {
                 kind: ast::ExprKind::Spread(inner),
                 ..
-            }] => self.check_expr_coerce(ctx, inner, array_ty),
+            }] if !self.spread_copies(ctx, inner, array_ty) => {
+                self.check_expr_coerce(ctx, inner, array_ty)
+            }
             _ if tail
                 .iter()
                 .any(|a| matches!(a.kind, ast::ExprKind::Spread(_))) =>
@@ -416,6 +418,26 @@ impl Checker<'_> {
                 }
                 mk(ExprKind::ArrayLit(items), array_ty, span)
             }
+        }
+    }
+
+    /// Whether `...inner` passed to a rest parameter of type `array_ty`
+    /// is copied element by element: its array does not convert to
+    /// `array_ty` but its elements do (`f(...xs)` with `xs: (1 | 2)[]` and
+    /// `...n: number[]`; a spread makes a new array, as in TypeScript).
+    pub(crate) fn spread_copies(
+        &mut self,
+        ctx: &mut FnCtx,
+        inner: &ast::Expr,
+        array_ty: Ty,
+    ) -> bool {
+        let Some(elem) = array_ty.elem() else {
+            return false;
+        };
+        let (t, _) = self.speculate(|c| c.check_expr(ctx, inner, None).ty);
+        match t.elem() {
+            Some(e) => !self.can_coerce_to(t, array_ty) && self.can_coerce_to(e, elem),
+            None => false,
         }
     }
 

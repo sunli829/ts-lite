@@ -204,7 +204,9 @@ impl Checker<'_> {
                 let elem_ty = rest_ty.elem().unwrap_or(Ty::Error);
                 for (offset, a) in tail.iter().enumerate() {
                     if let ast::ExprKind::Spread(inner) = &a.kind {
-                        let _ = self.check_expr_coerce(ctx, inner, rest_ty);
+                        if !self.spread_copies(ctx, inner, rest_ty) {
+                            let _ = self.check_expr_coerce(ctx, inner, rest_ty);
+                        }
                     } else {
                         let idx = fixed + offset;
                         let e = match checked[idx].take() {

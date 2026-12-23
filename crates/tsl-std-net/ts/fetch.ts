@@ -761,7 +761,7 @@ export class Request {
    * Marks {@link bodyUsed} as `true`; calling any body reader method a second time throws
    * a `TypeError`. Use {@link clone} first if you need to read the body more than once.
    *
-   * @template T - Expected parsed JSON value type.
+   * @template T - Expected parsed JSON value type (`any` by default, as in TypeScript).
    * @returns A promise resolving to the parsed JSON value.
    * @throws {TypeError} If the body has already been consumed.
    * @throws {SyntaxError} If the body is not valid JSON.
@@ -778,7 +778,7 @@ export class Request {
    * console.log(payload.count); // 3
    * ```
    */
-  json<T = unknown>(): Promise<T> {
+  json<T = any>(): Promise<T> {
     return this.text().then((s) => JSON.parse<T>(s));
   }
 
@@ -965,7 +965,7 @@ export class Response {
    * Marks {@link bodyUsed} as `true`. Check `res.ok` before calling `json()` if non-2xx
    * responses may return plain-text or HTML error pages.
    *
-   * @template T - Expected parsed JSON value type.
+   * @template T - Expected parsed JSON value type (`any` by default, as in TypeScript).
    * @returns A promise resolving to the parsed JSON value.
    * @throws {TypeError} If the body has already been consumed.
    * @throws {SyntaxError} If the response body is not valid JSON.
@@ -987,7 +987,7 @@ export class Response {
    * console.log(user.id, user.name);
    * ```
    */
-  json<T = unknown>(): Promise<T> {
+  json<T = any>(): Promise<T> {
     return this.text().then((s) => JSON.parse<T>(s));
   }
 

@@ -174,7 +174,29 @@ impl Checker<'_> {
         let all = declared.members();
         let mut out = Vec::new();
         for m in it.members() {
-            if m.signature().is_none() || all.contains(&m) {
+            if all.contains(&m) {
+                out.push(m);
+                continue;
+            }
+            // (An object for a union of other types and one object type
+            // it converts to, `{ topLeft: number }` for `number | {
+            // topLeft?: number; bottomLeft?: number }`: that member, whose
+            // properties it may lack, as TypeScript narrows to the
+            // declared members.)
+            if m.is_structural() && matches!(m.kind(), tsl_hir::TyKind::Object(_)) {
+                let fits: Vec<Ty> = all
+                    .iter()
+                    .copied()
+                    .filter(|d| d.is_structural() && !d.is_nullish())
+                    .collect();
+                if let [d] = fits[..] {
+                    if self.can_coerce_to(m, d) && !self.can_coerce_to(d, m) {
+                        out.push(d);
+                        continue;
+                    }
+                }
+            }
+            if m.signature().is_none() {
                 out.push(m);
                 continue;
             }
@@ -875,6 +897,67 @@ impl Checker<'_> {
             | E::Index {
                 optional: false, ..
             } => {
+                // `const ok = x !== null && ...; if (ok)`: the facts of the
+                // condition `ok` holds, for the `const` locals it narrows (as
+                // TypeScript's aliased conditions, up to 5 deep).
+                let mut aliased = (Vec::new(), Vec::new());
+                if let E::Ident(id) = &cond.kind {
+                    if let Some(Binding::Local {
+                        id: l,
+                        mutable: false,
+                    }) = self.lookup(ctx, &id.name)
+                    {
+                        if let Some(init) = ctx.cond_aliases.get(&l).cloned() {
+                            if self.alias_depth < 5 {
+                                self.alias_depth += 1;
+                                let (t, f) = self.cond_facts(ctx, &init);
+                                self.alias_depth -= 1;
+                                // (`const` locals, and others the function
+                                // never assigns: parameters.)
+                                let stable = |facts: Facts, ctx: &FnCtx| -> Facts {
+                                    facts
+                                        .into_iter()
+                                        .filter(|(k, _)| match k {
+                                            NKey::Local(x) => ctx.scopes.iter().any(|s| {
+                                                s.iter().any(|(n, b)| match b {
+                                                    Binding::Local { id, mutable } if id == x => {
+                                                        !mutable
+                                                            || ctx
+                                                                .assigned_names
+                                                                .as_ref()
+                                                                .is_some_and(|a| {
+                                                                    !a.contains(n)
+                                                                        && !ctx
+                                                                            .closure_assigned
+                                                                            .contains(n)
+                                                                })
+                                                    }
+                                                    _ => false,
+                                                })
+                                            }),
+                                            _ => false,
+                                        })
+                                        .collect()
+                                };
+                                aliased = (stable(t, ctx), stable(f, ctx));
+                            }
+                        }
+                    }
+                }
+                let (mut t, mut f) = self.cond_facts_path(ctx, cond);
+                t.extend(aliased.0);
+                f.extend(aliased.1);
+                (t, f)
+            }
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// The facts of testing a path (`if (x)`, `if (x.done)`).
+    fn cond_facts_path(&mut self, ctx: &mut FnCtx, cond: &ast::Expr) -> (Facts, Facts) {
+        use ast::ExprKind as E;
+        {
+            {
                 // `if (x.done)` / `if (!x.done)` on a boolean-discriminated
                 // union.
                 if let E::Member {
@@ -943,7 +1026,6 @@ impl Checker<'_> {
                     },
                 )
             }
-            _ => (Vec::new(), Vec::new()),
         }
     }
 

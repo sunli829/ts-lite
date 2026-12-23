@@ -237,6 +237,7 @@ impl Checker<'_> {
         let mut copy = ctx.clone();
         copy.probing = true;
         copy.evolving.clear();
+        copy.evolve_uses.clear();
         let globals: Vec<(Option<Ty>, bool)> =
             self.globals.iter().map(|g| (g.ty, g.maybe_unset)).collect();
         let (temps, before) = (self.temps, self.diags.len());
@@ -261,9 +262,19 @@ impl Checker<'_> {
                 Slot::Local(id) => Some(copy.locals[id.0 as usize].ty),
                 Slot::Global(id) => self.globals[id.0 as usize].ty,
             };
-            if let Some(ty) = ty.filter(|t| *t != Ty::Never && t.elem() != Some(Ty::Never)) {
-                ctx.evolved.insert(at, ty);
+            let Some(mut ty) = ty.filter(|t| *t != Ty::Never && t.elem() != Some(Ty::Never)) else {
+                continue;
+            };
+            // (Used as an array type it does not convert to, `const ds =
+            // []; ds.push({ ... }); f(ds)` with `f(ds: D[])`: that type, so
+            // the values put into it are made as its elements; TypeScript
+            // checks the array's type against it structurally.)
+            if let Some(&(_, used)) = copy.evolve_uses.iter().find(|(s, _)| *s == slot) {
+                if ty.elem().is_some() && !self.can_coerce_to(ty, used) {
+                    ty = used;
+                }
             }
+            ctx.evolved.insert(at, ty);
         }
         for (g, (ty, unset)) in self.globals.iter_mut().zip(globals) {
             g.ty = ty;
@@ -298,6 +309,24 @@ impl Checker<'_> {
             None if ctx.probing && scalar => Some(Ty::Never),
             None if ctx.probing => Some(Ty::array(Ty::Never)),
             None => None,
+        }
+    }
+
+    /// While probing: notes that `x`, if an evolving array, is used as the
+    /// array type `target` (the first such use counts).
+    pub(crate) fn note_evolving_use(&mut self, ctx: &mut FnCtx, x: &crate::hir::Expr, target: Ty) {
+        if !ctx.probing || target.elem().is_none() || x.ty == target {
+            return;
+        }
+        let slot = match &x.kind {
+            crate::hir::ExprKind::Load(crate::hir::Place::Local(id)) => Slot::Local(*id),
+            crate::hir::ExprKind::Load(crate::hir::Place::Global(id)) => Slot::Global(*id),
+            _ => return,
+        };
+        if ctx.evolving.iter().any(|(s, _)| *s == slot)
+            && !ctx.evolve_uses.iter().any(|(s, _)| *s == slot)
+        {
+            ctx.evolve_uses.push((slot, target));
         }
     }
 

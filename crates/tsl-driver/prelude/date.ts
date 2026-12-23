@@ -227,7 +227,7 @@ class Date {
    * exceeding `±8.64e15` ms construct an invalid date whose {@link getTime}
    * returns `NaN`.
    *
-   * @param value - Epoch milliseconds, an ISO 8601 date string, or the year component when `month` is provided.
+   * @param value - Epoch milliseconds, an ISO 8601 date string, a `Date` (copied), or the year component when `month` is provided.
    * @param month - Zero-based month (`0` = January through `11` = December).
    * @param day - Day of the month (`1..31`, defaults to `1`).
    * @param hours - Hours (`0..23`, defaults to `0`).
@@ -246,7 +246,7 @@ class Date {
    * ```
    */
   constructor(
-    value?: number | string,
+    value?: number | string | Date,
     month?: number,
     day?: number,
     hours?: number,
@@ -258,6 +258,8 @@ class Date {
       this.t = __dateNow();
     } else if (typeof value === "string") {
       this.t = __parseDate(value);
+    } else if (value instanceof Date) {
+      this.t = value.t;
     } else if (month === undefined) {
       this.t = __timeClip(value);
     } else {

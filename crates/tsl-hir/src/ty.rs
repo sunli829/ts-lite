@@ -497,6 +497,22 @@ impl Ty {
         }
     }
 
+    /// This union with the members of the recursive aliases among its
+    /// members spread in (`M | null` built while `M` was being defined, in
+    /// `type M = ... | { sub?: (M | null)[] }`); other types as they are.
+    pub fn flat(self) -> Ty {
+        match self.kind() {
+            TyKind::Union(ms)
+                if ms
+                    .iter()
+                    .any(|m| matches!(m.kind(), TyKind::Union(inner) if !inner.is_empty())) =>
+            {
+                Ty::union(ms)
+            }
+            _ => self,
+        }
+    }
+
     pub fn is_union(self) -> bool {
         matches!(self.kind(), TyKind::Union(_))
     }

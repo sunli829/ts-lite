@@ -523,6 +523,8 @@ struct Checker<'a> {
     /// Set for the next `check_expr` (a `const` initializer): its result
     /// keeps a literal type.
     pub(crate) keep_literals: bool,
+    /// Depth of aliased conditions being expanded (see `cond_facts`).
+    pub(crate) alias_depth: u32,
     /// Whether the expression being checked keeps a literal type (the
     /// branches of a conditional and the end of an optional chain keep
     /// theirs).
@@ -861,6 +863,9 @@ struct FnCtx {
     /// While probing: the evolving arrays, with the span of their
     /// initializer.
     evolving: Vec<(evolve::Slot, Span)>,
+    /// While probing: the array types evolving arrays are first used as
+    /// (passed where `T[]` is expected; see `note_evolving_use`).
+    evolve_uses: Vec<(evolve::Slot, Ty)>,
     /// Element types learned by probes, by initializer span.
     evolved: HashMap<Span, Ty>,
     /// With an inferred return type: a `return` widened it (see
@@ -880,6 +885,13 @@ struct FnCtx {
     /// `const` locals initialized with an object literal: their statements'
     /// spans (see `literal_layouts`).
     literal_locals: HashMap<LocalId, Span>,
+    /// `const` locals initialized with a condition (`const ok = x !== null
+    /// && ...`): the condition, whose facts testing the local gives (as
+    /// TypeScript's aliased conditions; see `cond_facts`).
+    cond_aliases: HashMap<LocalId, ast::Expr>,
+    /// The names the function's body assigns (`None`: not known), for
+    /// aliased conditions on parameters (see `cond_facts`).
+    assigned_names: Option<HashSet<String>>,
     /// In a version of a function for a number of rest arguments: the rest
     /// parameter's name and that number (see `restspec`).
     rest_spec: Option<(String, usize)>,
@@ -917,12 +929,15 @@ impl FnCtx {
             resumable: None,
             probing: false,
             evolving: Vec::new(),
+            evolve_uses: Vec::new(),
             evolved: HashMap::new(),
             ret_widened: false,
             local_predicates: HashMap::new(),
             forward: HashMap::new(),
             local_overloads: HashMap::new(),
             const_locals: HashMap::new(),
+            cond_aliases: HashMap::new(),
+            assigned_names: None,
             literal_locals: HashMap::new(),
             rest_spec: None,
         }
@@ -962,6 +977,7 @@ impl<'a> Checker<'a> {
         Self {
             in_loop: false,
             keep_literals: false,
+            alias_depth: 0,
             literal_ctx: false,
             module,
             hosts: hosts.to_vec(),
@@ -3314,13 +3330,16 @@ impl<'a> Checker<'a> {
                 .map(|(key, ty)| (key, ty, property.name.clone())),
             _ => None,
         };
-        // `switch (x)` where `x` has literal types (`"up" | "down"`): in
-        // the same way, `x` is narrowed to the values of the cases.
+        // `switch (x)` where `x` has literal types (`"up" | "down"`), or is
+        // a `string` or `number`: in the same way, `x` is narrowed to the
+        // values of the cases (as `x === "up"` narrows it).
         let lit_path = match disc_path {
             Some(_) => None,
-            None => self
-                .path_of(ctx, disc)
-                .filter(|(_, t)| t.members().iter().any(|m| m.is_literal())),
+            None => self.path_of(ctx, disc).filter(|(_, t)| {
+                t.members()
+                    .iter()
+                    .any(|m| m.is_literal() || matches!(*m, Ty::Str | Ty::F64))
+            }),
         };
         let lit_of = |c: &hir::Const| match c {
             hir::Const::Str(s) => Some(hir::Lit::Str(s.clone())),
@@ -3454,14 +3473,18 @@ impl<'a> Checker<'a> {
                         .get(&(*m, prop.clone()))
                         .is_some_and(|vs| vs.iter().all(|v| tests.contains(&Some(v.clone()))))
                 }),
-                (None, Some((_, ty))) => {
+                // (Or the discriminant's type, `switch (phase())`.)
+                (None, lit) => {
+                    let ty = match lit {
+                        Some((_, ty)) => *ty,
+                        None => ctx.locals[d_local.0 as usize].ty,
+                    };
                     let lits: Vec<hir::Lit> = tests.iter().flatten().filter_map(lit_of).collect();
                     ty.members().iter().all(|m| {
                         m.literals()
                             .is_some_and(|(_, vs)| vs.iter().all(|v| lits.contains(v)))
                     })
                 }
-                _ => false,
             };
             if exhaustive {
                 body.push(hir::Stmt::Exhausted);
@@ -3682,6 +3705,7 @@ impl<'a> Checker<'a> {
             let mut ctx = self.method_ctx(this_class, class_scope, ret_mode);
             ctx.boxed_names = closure::boxed_names(fparams, &fbody.stmts);
             ctx.closure_assigned = closure::closure_assigned(&fbody.stmts);
+            ctx.assigned_names = Some(narrow::assigned_paths(&fbody.stmts).0);
             let mut params: Vec<LocalId> = if this_class.is_some() {
                 vec![LocalId(0)]
             } else {
@@ -4292,6 +4316,18 @@ impl<'a> Checker<'a> {
         if *kind == ast::LetKind::Const {
             if let Some(c) = self.const_of(ctx, init) {
                 ctx.const_locals.insert(local, c);
+            }
+            if matches!(
+                init.kind,
+                ast::ExprKind::Logical { .. }
+                    | ast::ExprKind::Binary { .. }
+                    | ast::ExprKind::Unary {
+                        op: ast::UnaryOp::Not,
+                        ..
+                    }
+                    | ast::ExprKind::InstanceOf { .. }
+            ) {
+                ctx.cond_aliases.insert(local, init.clone());
             }
             if let ast::ExprKind::Lambda(lam) = &init.kind {
                 if let Some(pred) = self.resolve_predicate(&lam.params, lam.ret.as_ref()) {

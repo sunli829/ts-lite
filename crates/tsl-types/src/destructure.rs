@@ -988,6 +988,8 @@ impl Checker<'_> {
                 _ => None,
             }
         });
+        // (The expected value type stays: the values are converted to it.)
+        let fixed = val_ty.is_some();
         let mut stmts = Vec::new();
         // Pre-evaluate spreads and values to determine common value type when
         // no `Record<string, V>` expected type is given.
@@ -1003,14 +1005,16 @@ impl Checker<'_> {
                 ast::ObjEntry::Spread(v) => {
                     let (src, ty) = self.pattern_temp(ctx, v, None, &mut stmts);
                     if let Some(dv) = ty.dict_value() {
-                        val_ty = Some(match val_ty {
-                            Some(cur) => crate::typeops::common_type(cur, dv),
-                            None => dv,
-                        });
+                        if !fixed {
+                            val_ty = Some(match val_ty {
+                                Some(cur) => crate::typeops::common_type(cur, dv),
+                                None => dv,
+                            });
+                        }
                         evals.push(EvalEntry::SpreadDict(src));
                     } else if let Some(fields) = self.static_fields(ty) {
                         if let Some(fmap) = self.fields_of(ty) {
-                            for (_, ft) in fmap {
+                            for (_, ft) in fmap.into_iter().filter(|_| !fixed) {
                                 val_ty = Some(match val_ty {
                                     Some(cur) => crate::typeops::common_type(cur, ft),
                                     None => ft,
@@ -1029,7 +1033,7 @@ impl Checker<'_> {
                 }
                 ast::ObjEntry::Named(k, v) => {
                     let e = self.check_expr(ctx, v, val_ty);
-                    if e.ty != Ty::Error {
+                    if e.ty != Ty::Error && !fixed {
                         val_ty = Some(match val_ty {
                             Some(cur) => crate::typeops::common_type(cur, e.ty),
                             None => e.ty,
@@ -1040,7 +1044,7 @@ impl Checker<'_> {
                 ast::ObjEntry::Computed(k, v) => {
                     let ke = self.check_dict_key(ctx, k);
                     let ve = self.check_expr(ctx, v, val_ty);
-                    if ve.ty != Ty::Error {
+                    if ve.ty != Ty::Error && !fixed {
                         val_ty = Some(match val_ty {
                             Some(cur) => crate::typeops::common_type(cur, ve.ty),
                             None => ve.ty,
@@ -1133,7 +1137,7 @@ impl Checker<'_> {
                     }
                 }
                 EvalEntry::Named(k, ve, sp) => {
-                    let ve = self.coerce(ve, vty);
+                    let ve = self.coerce_value(ctx, ve, vty);
                     stmts.push(hir::Stmt::Expr(hir::Expr {
                         kind: ExprKind::DictSet {
                             dict: Box::new(dref()),
@@ -1149,7 +1153,7 @@ impl Checker<'_> {
                     }));
                 }
                 EvalEntry::Computed(ke, ve, sp) => {
-                    let ve = self.coerce(ve, vty);
+                    let ve = self.coerce_value(ctx, ve, vty);
                     stmts.push(hir::Stmt::Expr(hir::Expr {
                         kind: ExprKind::DictSet {
                             dict: Box::new(dref()),

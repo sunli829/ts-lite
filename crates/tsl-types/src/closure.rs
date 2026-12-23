@@ -1158,6 +1158,10 @@ impl Checker<'_> {
                 Some(e) => closure_assigned_expr(e),
                 None => closure_assigned(spec.stmts),
             };
+            child.assigned_names = match spec.expr {
+                Some(_) => None,
+                None => Some(crate::narrow::assigned_paths(spec.stmts).0),
+            };
             child.is_lambda = true;
             child.lexical_this = spec.lexical_this;
             child.class_scope = ctx.class_scope;

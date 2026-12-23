@@ -48,6 +48,9 @@ pub(crate) enum IntrinsicFn {
     /// compile-time constant: arrays, strings, generators, classes with
     /// `[Symbol.iterator]`).
     IsIterable,
+    /// `__isType<U>(x)`: whether the type of `x` is `U` in this instance of
+    /// a generic body (a compile-time constant), to guard `__sameType`.
+    IsType,
 }
 
 impl IntrinsicFn {
@@ -56,12 +59,13 @@ impl IntrinsicFn {
             "__sameType" => Some(Self::SameType),
             "__isArray" => Some(Self::IsArray),
             "__isIterable" => Some(Self::IsIterable),
+            "__isType" => Some(Self::IsType),
             _ => None,
         }
     }
 
     pub(crate) fn accepts_type_args(self) -> bool {
-        matches!(self, Self::SameType)
+        matches!(self, Self::SameType | Self::IsType)
     }
 }
 
@@ -427,7 +431,7 @@ impl Checker<'_> {
     }
 
     /// Centralized dispatch for atomic compiler intrinsics (`__sameType`,
-    /// `__isArray`, `__isIterable`).
+    /// `__isType`, `__isArray`, `__isIterable`).
     pub(crate) fn dispatch_intrinsic_fn(
         &mut self,
         ctx: &mut FnCtx,
@@ -438,6 +442,31 @@ impl Checker<'_> {
     ) -> hir::Expr {
         match which {
             IntrinsicFn::SameType => self.same_type(ctx, type_args, args, span),
+            IntrinsicFn::IsType => {
+                let ([t], [arg]) = (type_args, args) else {
+                    self.error(
+                        codes::ARG_COUNT,
+                        "`__isType` takes 1 type argument and 1 argument",
+                        span,
+                    );
+                    return crate::expr::error_expr(span);
+                };
+                let target = self.resolve_type_in(ctx, t);
+                let x = self.check_expr(ctx, arg, None);
+                let v = x.ty == target;
+                hir::Expr {
+                    kind: hir::ExprKind::Seq {
+                        stmts: vec![hir::Stmt::Expr(x)],
+                        value: Box::new(hir::Expr {
+                            kind: hir::ExprKind::Const(hir::Const::Bool(v)),
+                            ty: Ty::Bool,
+                            span,
+                        }),
+                    },
+                    ty: Ty::Bool,
+                    span,
+                }
+            }
             IntrinsicFn::IsArray | IntrinsicFn::IsIterable => {
                 let [arg] = args else {
                     self.error(codes::ARG_COUNT, "this intrinsic takes 1 argument", span);

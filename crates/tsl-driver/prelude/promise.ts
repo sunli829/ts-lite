@@ -419,11 +419,12 @@ class Promise<T> {
    */
   static resolve(): Promise<void>;
   /**
-   * Creates a `Promise` already fulfilled with `value`.
+   * Creates a `Promise` already fulfilled with `value`, or `value` itself
+   * when it is a `Promise`.
    *
    * @template T - Type of the fulfilled value.
-   * @param value - Value to wrap in a fulfilled promise.
-   * @returns A fulfilled `Promise<T>`.
+   * @param value - Value to wrap in a fulfilled promise, or a promise.
+   * @returns A fulfilled `Promise<T>`, or `value` if it is a promise.
    *
    * @example
    * ```ts
@@ -431,10 +432,17 @@ class Promise<T> {
    * console.log(await p); // "cached"
    * ```
    */
-  static resolve<T>(value: T): Promise<T>;
-  static resolve<T = undefined>(value?: T): Promise<T> {
+  static resolve<T>(value: T | Promise<T>): Promise<T>;
+  static resolve<T = undefined>(value?: T | Promise<T>): Promise<T> {
     const p = new Promise<T>();
-    if (value !== undefined) {
+    if (value instanceof Promise) {
+      if (__isType<Promise<T>>(value)) {
+        return __sameType<Promise<T>>(value);
+      }
+      // (A `value` of type `unknown`: its promise's type is not known, and
+      // it is wrapped.)
+      p.fulfill(__sameType<T>(value as unknown));
+    } else if (value !== undefined) {
       p.fulfill(value);
     } else {
       p.state = 1;
