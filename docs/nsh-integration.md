@@ -65,7 +65,33 @@ what a better fix looks like. Remove an entry when it is fixed.
   `Op::CreateTemplate`.
 - **`merge` reads keys once**: a function source's keys are those of its
   first value. Fix: a proxy-like dynamic object.
-- **`Window` is the mobile one** (returns its children); no desktop windows.
+- **One desktop window** (`runtime/desktop.ts`, `src/desktop.rs`, module
+  `native:nsh-desktop`): the root surface is the main window and every
+  window command goes to `ROOT_ID` (nsh-js's old main-window model, not
+  its window model v2). `<Window>` returns its children and ignores its
+  props; `Window.open` throws, `Window.get` finds only `"main"`,
+  `windows()` is `[main]`. `state()` / `titleBar()` come from the
+  environment (`state().display` is `null`: displays are not passed);
+  focus / mode / bounds changes are derived in TS by comparing states;
+  `displayChange` and `Application.on` never fire. `setMenuBar` warns;
+  popup menus always target the root and are not closed when their owner
+  goes; menu size limits are local constants; `blob:` icons unresolved.
+  `launchAtLogin()` is `false` and `setLaunchAtLogin()` rejects (the core's
+  login-item action is not reachable). `displays`, `GlobalShortcut` stay
+  declarations. Arguments cross as JSON (rectangles flat).
+- **Navigation is a TS port** (`runtime/navigation.ts`, `nsh:navigation`,
+  re-exported by `nsh/base:impl`): `NavStack` is not generic (ts-lite does
+  not infer `R` through `component(c, props)`): it takes `state: object`,
+  checked with `instanceof`, and gives routes as `any`; entries are a
+  non-generic `Entry { route: any }`. No pop animation update, no popup
+  slide-in or `reduceMotion`, insets (`insetsKey`) not read by anything
+  (`safeAreaInsets` missing), `setRoutes` is O(n²), `onChange` gets a fresh
+  array. Its own spread sends a key only once it had a value (ts-lite fills
+  absent optional fields with `undefined`, so `rt.spread` would reset every
+  declared prop; `hostComponent` has the same problem).
+- **Events without a handler name** (`Dismiss`, `RequestClose`, `Show`,
+  `Window`) are listened to and dispatched by their protocol name
+  (`onDismiss`, ...).
 - **Public modules are the runtime plus nsh's declarations.** `nsh` and
   `nsh/desktop` are each `export *` of the implementation (`nsh:impl`,
   `nsh/desktop:impl`: `runtime/nsh.ts`, `desktop.ts`) and of a declarations
@@ -113,6 +139,10 @@ what a better fix looks like. Remove an entry when it is fixed.
   classes (`RichEditor`) and functions are `undefined` or throw when
   called. nsh-js's own values for a set (`NavStack`, `NavPage`, `Dialog`,
   `createNavStack`, the re-exports) are not there at all.
+- **`decode_prop` misses state styles** (`headerStyle`), part classes
+  (`headerClass`) and nested `ios` / `android` props ("unsupported prop").
+- **`rustComponent` reads `children` and slot getters twice**, building the
+  children twice (the first copy is orphaned).
 - **Props are decoded from JSON** through a `JsHost` over JSON
   (`json_host.rs`): render-function props, callbacks, class instances and
   animated values do not cross; a node is an object with `id` and `tag`.
@@ -126,13 +156,17 @@ what a better fix looks like. Remove an entry when it is fixed.
 
 ## ts-lite gaps found (worked around)
 
-- **`any` to a function type does not convert**, so `any` is not usable
-  where a union with a function member is expected (`{props.children}` of
-  type `any` as `JSX.Element`, which includes `() => Element`). tsc accepts
-  it. One corpus file (`guide-reactivity.tsx`) fails on it since
-  `JSX.Element` resolves fully. Fix: a cast of `any` to a function type
-  that wraps the value in a dynamic-call adapter (checked `typeof` first in
-  a union).
+- **`any` to a union with a function member and a non-castable rest**
+  (`JSX.Element`: its `Element[]` member's elements include the function
+  type) still fails; `any` to a function type, or to a union of one
+  function type and castable members, converts through an adapter.
+- **Generic components are not inferred through `component(c, props)`**
+  (`Segmented<T>`, `NavStack<R>`). Fix: the JSX compiler calls the
+  component directly inside `untrack`.
+- **A function with properties** can only be built inside a function, not
+  at module top level (`Window.open` / `.get`).
+- **One function type cannot be taken out of a union of function types**
+  (no `as`), so `WindowRef.on` takes `any`.
 
 - **Inference from an optional generic parameter**: `equalsOf(options)` with
   `options?: SignalOptions<T>` infers `T` as `unknown` (tsc: from the
