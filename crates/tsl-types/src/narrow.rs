@@ -824,7 +824,9 @@ impl Checker<'_> {
                 if pred.asserts {
                     return (Vec::new(), Vec::new());
                 }
-                let Some(pred_ty) = pred.target else {
+                // (A predicate type that does not resolve, as `__ArrayPart<T>`
+                // for an `any` argument, narrows nothing: `any` stays.)
+                let Some(pred_ty) = pred.target.filter(|t| *t != Ty::Error) else {
                     return (Vec::new(), Vec::new());
                 };
                 let target_expr = if pred.param_index == usize::MAX {
@@ -849,7 +851,7 @@ impl Checker<'_> {
                     } else {
                         Vec::new()
                     }
-                } else if pred_ty == cur_ty && cur_ty != Ty::Unknown {
+                } else if pred_ty == cur_ty && cur_ty != Ty::Unknown && cur_ty != Ty::Any {
                     // The whole type passes the test (in a generic
                     // instance): the false branch is unreachable.
                     vec![(key, Ty::Never)]
@@ -1306,6 +1308,7 @@ impl Checker<'_> {
             return;
         };
         match pred.target {
+            Some(Ty::Error) => {}
             Some(pred_ty) => {
                 if let Some((key, _)) = self.path_of(ctx, arg) {
                     self.apply_facts(ctx, &vec![(key, pred_ty)]);

@@ -1614,6 +1614,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-jsx"
+version = "0.1.0"
+dependencies = [
+ "ts-lite",
+ "tsl-diagnostics",
+ "tsl-syntax",
+]
+
+[[package]]
 name = "ntapi"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

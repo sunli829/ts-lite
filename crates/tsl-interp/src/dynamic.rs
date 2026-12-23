@@ -276,6 +276,24 @@ pub(crate) unsafe fn checked_cast(
             let tag = unsafe { array_prim(v) };
             match elem.as_deref() {
                 None if tag == PRIM_REF => Ok(v),
+                // An array of numbers (or booleans) as `any[]`: a new array
+                // of the boxed elements.
+                None => {
+                    // SAFETY: a live array.
+                    let n = unsafe { array_len(v) } as i64;
+                    let mut items = Vec::with_capacity(n as usize);
+                    for i in 0..n {
+                        // SAFETY: `i` is in bounds.
+                        let x = unsafe { array_get(v, i) }.unwrap_or(0);
+                        items.push(heap.alloc_prim(tag, x));
+                    }
+                    let arr = heap.alloc_array(elem_layout(None), n as u32);
+                    for (i, y) in items.into_iter().enumerate() {
+                        // SAFETY: `arr` was just allocated with this length.
+                        unsafe { tsl_runtime::array_set(arr, i as i64, y) };
+                    }
+                    Ok(arr)
+                }
                 Some(CastTarget::Prim(p)) if tag == p.tag() => Ok(v),
                 // The elements of an `any[]` (boxed, or objects of another
                 // representation, as from `JSON.parse`) convert into a new

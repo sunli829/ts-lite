@@ -48,6 +48,36 @@ impl Module {
             ..Module::default()
         }
     }
+
+    /// The namespace of an imported file's declarations (`#mK`), if it is
+    /// one: its top-level names are `#mK.name`.
+    pub fn module_ns(&self) -> Option<&str> {
+        self.namespaces
+            .first()
+            .map(String::as_str)
+            .filter(|n| n.starts_with("#m") && !n.contains('.'))
+    }
+
+    /// Puts the items of `other` (parsed in the same namespace, as with
+    /// `parse_in(file, text, module_ns)`) before this module's.
+    pub fn prepend(&mut self, other: Module) {
+        let n = other.items.len();
+        for (i, _) in &mut self.stmt_ns {
+            *i += n;
+        }
+        let mut stmt_ns = other.stmt_ns;
+        stmt_ns.append(&mut self.stmt_ns);
+        self.stmt_ns = stmt_ns;
+        let mut items = other.items;
+        items.append(&mut self.items);
+        self.items = items;
+        for ns in other.namespaces {
+            if !self.namespaces.contains(&ns) {
+                self.namespaces.push(ns);
+            }
+        }
+        self.ns_exports.extend(other.ns_exports);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

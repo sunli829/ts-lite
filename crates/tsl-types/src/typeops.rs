@@ -989,6 +989,19 @@ impl Checker<'_> {
             if e == Ty::Error {
                 return Ty::Error;
             }
+            // As in tsc: everything extends `any` and `unknown`; `any`
+            // checked against anything else takes both branches.
+            if e == Ty::Any || e == Ty::Unknown {
+                return self.resolve_type(then);
+            }
+            if checked == Ty::Any {
+                let t = self.resolve_type(then);
+                let f = self.resolve_type(else_);
+                if t == Ty::Error || f == Ty::Error {
+                    return Ty::Error;
+                }
+                return Ty::union([t, f]);
+            }
             return if self.extends_ty(checked, e) {
                 self.resolve_type(then)
             } else {
