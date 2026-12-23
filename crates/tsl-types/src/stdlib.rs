@@ -177,10 +177,11 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         obj: hir::Expr,
         method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> Result<hir::Expr, hir::Expr> {
-        let obj = match self.proto_call(ctx, obj, method, args, span) {
+        let obj = match self.proto_call(ctx, obj, method, type_args, args, span) {
             Ok(e) => return Ok(e),
             Err(obj) => obj,
         };

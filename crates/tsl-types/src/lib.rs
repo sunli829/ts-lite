@@ -228,16 +228,26 @@ pub fn host_sigs(decls: &[ast::Declared]) -> (Vec<HostSig>, Diagnostics) {
 }
 
 pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnostics) {
-    let (program, diags, found) = check_with(module, hosts, HashMap::new());
+    let (program, diags, found) = check_with(module, hosts, HashMap::new(), true);
     // Object literal constants used as an interface they do not convert to
     // (`const o = { width: 1 }; open(o)` for `width?: number | null`): checked
     // again created in the layout of that interface, when that removes
     // errors without adding any (see `literal_layouts`).
+    let noted = !found.is_empty();
     let hints = literal_layouts(found);
-    if hints.is_empty() || !diags.has_errors() {
+    if !noted || !diags.has_errors() {
         return (program, diags);
     }
-    let (program2, diags2, _) = check_with(module, hosts, hints.clone());
+    // (The constants without a layout then read by name what they lack,
+    // the first check having left that to the layouts.)
+    if hints.is_empty() {
+        let (program4, diags4, _) = check_with(module, hosts, HashMap::new(), false);
+        if layouts_help(&diags, &diags4) {
+            return (program4, diags4);
+        }
+        return (program, diags);
+    }
+    let (program2, diags2, _) = check_with(module, hosts, hints.clone(), false);
     if layouts_help(&diags, &diags2) {
         return (program2, diags2);
     }
@@ -274,12 +284,16 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
         })
         .map(|(s, n)| (*s, n.clone()))
         .collect();
-    if kept.is_empty() || kept.len() == hints.len() {
-        return (program, diags);
+    if !kept.is_empty() && kept.len() < hints.len() {
+        let (program3, diags3, _) = check_with(module, hosts, kept, false);
+        if layouts_help(&diags, &diags3) {
+            return (program3, diags3);
+        }
     }
-    let (program3, diags3, _) = check_with(module, hosts, kept);
-    if layouts_help(&diags, &diags3) {
-        return (program3, diags3);
+    // Then none: the constants read by name what they lack.
+    let (program4, diags4, _) = check_with(module, hosts, HashMap::new(), false);
+    if layouts_help(&diags, &diags4) {
+        return (program4, diags4);
     }
     (program, diags)
 }
@@ -300,8 +314,15 @@ fn layouts_help(before: &Diagnostics, after: &Diagnostics) -> bool {
     }) && errors(after) < errors(before)
 }
 
+/// The prefix of a layout given as an interface's name followed (after
+/// `\u{2}`) by the handle of an object type of the constant's other
+/// properties and (after another) the names of the interface's it has,
+/// separated by `\u{3}` (see `extra_fields`).
+const EXT_LAYOUT: &str = "\u{1}ext:";
+
 /// The layout of each object literal constant from what it was used as:
 /// one interface (constants used as several are left as they are).
+
 fn literal_layouts(found: Vec<(Span, String)>) -> HashMap<Span, String> {
     let mut out: HashMap<Span, Option<String>> = HashMap::new();
     for (span, name) in found {
@@ -329,9 +350,11 @@ fn check_with(
     module: &ast::Module,
     hosts: &[HostSig],
     hints: HashMap<Span, String>,
+    note_layouts: bool,
 ) -> (hir::Program, Diagnostics, Vec<(Span, String)>) {
     let mut c = Checker::new(module, hosts);
     c.layout_hints = hints;
+    c.note_layouts = note_layouts;
     c.collect();
     c.check_field_initializers();
     c.check_implements();
@@ -531,6 +554,15 @@ struct Checker<'a> {
     /// used as (see `literal_layouts`): the statement's span and the
     /// interface's qualified name.
     layout_hints: HashMap<Span, String>,
+    /// Whether object literal constants that do not convert note the layout
+    /// they would need (`note_literal_layout`), left unconverted for the
+    /// next check (the first check).
+    note_layouts: bool,
+    /// The pairs of types `open_fit` is checking (assumed to fit inside).
+    open_fit_assumed: Vec<(Ty, Ty)>,
+    /// The constants an object literal constant (by its declaration's
+    /// place) spreads (`{ ...base, nodes: … }`), by name.
+    literal_spreads: HashMap<Span, Vec<String>>,
     /// The layouts the object literal constants of this check would need
     /// (from the values that did not convert where they are used).
     found_layouts: Vec<(Span, String)>,
@@ -554,6 +586,10 @@ struct Checker<'a> {
     /// Set for an inferred function result: a fresh union of literals is
     /// kept (see `check_expr`).
     keep_literal_unions: bool,
+    /// The length of the tuple the next arrow function without an expected
+    /// result type returns when its body is an array literal of that many
+    /// elements (see `infer_call_inner`).
+    tuple_ret_hint: Option<usize>,
     /// Set while an argument is checked to infer a type parameter whose
     /// constraint is primitive (`T extends string`): literal types are kept
     /// (also inside object and array literals, not in lambda bodies), as
@@ -941,6 +977,9 @@ impl<'a> Checker<'a> {
             type_scope: HashMap::new(),
             type_lookup: std::cell::Cell::new(false),
             layout_hints: HashMap::new(),
+            note_layouts: true,
+            open_fit_assumed: Vec::new(),
+            literal_spreads: HashMap::new(),
             found_layouts: Vec::new(),
             literal_globals: HashMap::new(),
             pattern_globals: HashMap::new(),
@@ -949,6 +988,7 @@ impl<'a> Checker<'a> {
             ident_missing_ok: false,
             dict_missing_ok: false,
             keep_literal_unions: false,
+            tuple_ret_hint: None,
             infer_literals: false,
             match_missing_ok: false,
             recursive_generic_unions: HashMap::new(),
@@ -1425,6 +1465,7 @@ impl<'a> Checker<'a> {
                         && init.as_ref().and_then(object_literal_init).is_some()
                     {
                         self.literal_globals.insert(id, *span);
+                        self.note_literal_spreads(*span, init.as_ref());
                         if let Some(name) = self.layout_hints.get(span).cloned() {
                             hinted.push((id, name));
                         }
@@ -3792,6 +3833,16 @@ impl<'a> Checker<'a> {
         if !typeops::has_typeof(t) {
             return self.resolve_type(t);
         }
+        let locals = self.typeof_locals_of(ctx);
+        let saved = std::mem::replace(&mut self.typeof_locals, locals);
+        let ty = self.resolve_type(t);
+        self.typeof_locals = saved;
+        ty
+    }
+
+    /// The local variables `typeof x` may name in a function body (of this
+    /// function or an enclosing one), with their types.
+    pub(crate) fn typeof_locals_of(&self, ctx: &FnCtx) -> HashMap<String, Ty> {
         let mut locals = HashMap::new();
         for c in self.outer.iter().chain([ctx]) {
             for scope in &c.scopes {
@@ -3808,10 +3859,7 @@ impl<'a> Checker<'a> {
                 }
             }
         }
-        let saved = std::mem::replace(&mut self.typeof_locals, locals);
-        let ty = self.resolve_type(t);
-        self.typeof_locals = saved;
-        ty
+        locals
     }
 
     /// The type of module variable `id` declared without a type, for
@@ -4227,8 +4275,9 @@ impl<'a> Checker<'a> {
             }
         };
         let local = ctx.add_local(&name.name, value.ty);
-        if literal.is_some() {
+        if let Some(lit) = literal {
             ctx.literal_locals.insert(local, stmt.span);
+            self.note_literal_spreads(stmt.span, Some(lit));
         }
         if let (Some(at), true) = (evolving, ctx.probing) {
             ctx.evolving.push((evolve::Slot::Local(local), at));
@@ -4263,6 +4312,41 @@ impl<'a> Checker<'a> {
 
     /// An interface by its qualified name (`#m1.OpenOptions`).
     fn resolve_layout_name(&mut self, name: &str) -> Option<Ty> {
+        // An interface's properties and others (`{ ...I, platform: string }`).
+        if let Some(rest) = name.strip_prefix(EXT_LAYOUT) {
+            let (iface, rest) = rest.split_once('\u{2}')?;
+            let (raw, has) = rest.split_once('\u{2}')?;
+            let has: Vec<&str> = has.split('\u{3}').collect();
+            let base = self.resolve_layout_name(iface)?;
+            let extra = Ty::from_raw(raw.parse().ok()?);
+            let hir::TyKind::Object(extra) = extra.kind() else {
+                return None;
+            };
+            let members = self.members_of(base)?;
+            // (Those it has, of values: `nodes: Record<string, string>`
+            // for `nodes?: Record<string, string> | null`.)
+            let given = |n: &str, t: Ty| {
+                if has.contains(&n) && t.non_null() != Ty::Never {
+                    t.non_null()
+                } else {
+                    t
+                }
+            };
+            let mut fields: Vec<(String, Ty)> = members
+                .fields
+                .iter()
+                .map(|f| (f.0.clone(), given(&f.0, f.1)))
+                .collect();
+            for (n, ps, r) in &members.methods {
+                if let Some(p) = n.strip_prefix("get#").filter(|_| ps.is_empty()) {
+                    fields.push((p.to_string(), given(p, *r)));
+                } else if !n.starts_with("set#") {
+                    return None;
+                }
+            }
+            fields.extend(extra);
+            return Some(Ty::object(fields));
+        }
         let saved = std::mem::take(&mut self.ns);
         let b = self.type_get(name);
         self.ns = saved;
@@ -4281,12 +4365,86 @@ impl<'a> Checker<'a> {
         let ast::ExprKind::Ident(id) = &e.kind else {
             return;
         };
-        let binding = self.lookup(ctx, &id.name).or_else(|| {
+        if !self.note_layouts {
+            return;
+        }
+        let Some((own, span)) = self.literal_const(ctx, &id.name) else {
+            return;
+        };
+        let named: Vec<usize> = target
+            .members()
+            .into_iter()
+            .filter_map(|m| {
+                self.ifaces.iter().position(|i| {
+                    i.ty == m
+                        && i.template.is_none()
+                        && i.type_params.is_empty()
+                        && !i.name.starts_with('{')
+                        && !i.name.contains(" & ")
+                })
+            })
+            .collect();
+        if let [i] = named[..] {
+            // (With the properties it has that the interface does not, in
+            // its layout too: `{ platform: "macos", width: 1200 }` for
+            // `OpenOptions` without `platform`.)
+            let iface_ty = self.ifaces[i].ty;
+            let iname = self.ifaces[i].name.clone();
+            let layout = |c: &mut Self, own: Option<Ty>| match own
+                .and_then(|t| c.extra_fields(t, iface_ty).map(|x| (t, x)))
+            {
+                Some((t, x)) => {
+                    // (The properties it has of values, when the interface
+                    // can be read by name; otherwise of the interface's
+                    // types, for it to be one as it is.)
+                    let readable = c.members_of(iface_ty).is_some_and(|m| {
+                        m.fields.iter().all(|f| c.castable(f.1))
+                            && m.methods
+                                .iter()
+                                .filter(|x| x.0.starts_with("get#"))
+                                .all(|x| c.castable(x.2))
+                    });
+                    let has = match t.kind() {
+                        _ if !readable => String::new(),
+                        hir::TyKind::Object(fs) => fs
+                            .into_iter()
+                            .map(|f| f.0)
+                            .collect::<Vec<_>>()
+                            .join("\u{3}"),
+                        _ => String::new(),
+                    };
+                    format!("{EXT_LAYOUT}{iname}\u{2}{}\u{2}{has}", x.to_raw())
+                }
+                None => iname.clone(),
+            };
+            let name = layout(self, own);
+            // (The constants it spreads in the same layout, for what they
+            // give it: `{ ...base, nodes: { … } }`.)
+            for n in self.literal_spreads.get(&span).cloned().unwrap_or_default() {
+                if let Some((o, s)) = self.literal_const(ctx, &n) {
+                    let l = layout(self, o);
+                    self.found_layouts.push((s, l));
+                }
+            }
+            self.found_layouts.push((span, name));
+        }
+    }
+
+    /// The type and place of the object literal constant `name` (as
+    /// `note_literal_layout` sees it).
+    fn literal_const(&self, ctx: &FnCtx, name: &str) -> Option<(Option<Ty>, Span)> {
+        let binding = self.lookup(ctx, name).or_else(|| {
             ctx.captures
                 .iter()
-                .position(|c| c.name == id.name)
+                .position(|c| c.name == name)
                 .map(|i| Binding::Captured(i as u32))
         });
+        let own = match binding {
+            Some(Binding::Local { id, .. }) => Some(ctx.locals[id.0 as usize].ty),
+            Some(Binding::Global { id, .. }) => self.globals[id.0 as usize].ty,
+            Some(Binding::Captured(i)) => ctx.captures.get(i as usize).map(|c| c.ty),
+            _ => None,
+        };
         let span = match binding {
             Some(Binding::Local { id, .. }) => ctx.literal_locals.get(&id).copied(),
             Some(Binding::Global { id, .. }) => self.literal_globals.get(&id).copied(),
@@ -4311,26 +4469,60 @@ impl<'a> Checker<'a> {
             }
             _ => None,
         };
-        let Some(span) = span else {
+        Some((own, span?))
+    }
+
+    /// Notes the constants object literal constant `span` (initialized
+    /// with `init`) spreads, for their layouts (see `note_literal_layout`).
+    fn note_literal_spreads(&mut self, span: Span, init: Option<&ast::Expr>) {
+        let Some(ast::Expr {
+            kind: ast::ExprKind::Object(props),
+            ..
+        }) = init.and_then(object_literal_init)
+        else {
             return;
         };
-        let named: Vec<usize> = target
-            .members()
-            .into_iter()
-            .filter_map(|m| {
-                self.ifaces.iter().position(|i| {
-                    i.ty == m
-                        && i.template.is_none()
-                        && i.type_params.is_empty()
-                        && !i.name.starts_with('{')
-                        && !i.name.contains(" & ")
-                })
+        let names: Vec<String> = props
+            .iter()
+            .filter(|(k, _)| k.name == "...")
+            .filter_map(|(_, v)| match &v.kind {
+                ast::ExprKind::Ident(id) => Some(id.name.clone()),
+                _ => None,
             })
             .collect();
-        if let [i] = named[..] {
-            let name = self.ifaces[i].name.clone();
-            self.found_layouts.push((span, name));
+        if !names.is_empty() {
+            self.literal_spreads.insert(span, names);
         }
+    }
+
+    /// The properties of object literal constant type `own` interface
+    /// `iface` does not have, as an object type (of primitive values, the
+    /// same in every check); `None` when there are none.
+    fn extra_fields(&mut self, own: Ty, iface: Ty) -> Option<Ty> {
+        fn simple(t: Ty) -> bool {
+            t.members().iter().all(|&m| {
+                matches!(m, Ty::Str | Ty::F64 | Ty::Bool)
+                    || m.is_nullish()
+                    || m.is_literal()
+                    || m.elem().is_some_and(simple)
+                    || matches!(m.kind(), hir::TyKind::Object(fs) if fs.iter().all(|(_, f)| simple(*f)))
+            })
+        }
+        let hir::TyKind::Object(fields) = own.kind() else {
+            return None;
+        };
+        let want = self.members_of(iface)?;
+        let extra: Vec<(String, Ty)> = fields
+            .into_iter()
+            .filter(|(n, _)| {
+                // (Or an accessor, the name being one of a class's somewhere.)
+                let getter = accessor::getter(n);
+                !want.fields.iter().any(|f| f.0 == *n)
+                    && !want.methods.iter().any(|m| m.0 == getter)
+            })
+            .map(|(n, t)| (n, t.widened()))
+            .collect();
+        (!extra.is_empty() && extra.iter().all(|(_, t)| simple(*t))).then(|| Ty::object(extra))
     }
 
     /// Checks `if (c) then else else_`, merging the narrowing of both branches.
@@ -4424,6 +4616,12 @@ impl<'a> Checker<'a> {
         let facts = cond.as_ref().map(|c| self.cond_facts(ctx, c));
         let cond = cond.as_ref().map(|c| self.check_cond(ctx, c));
         let entry = ctx.narrow.clone();
+        // (After the body: the condition held, for what the body does not
+        // assign.)
+        if let Some((t, _)) = &facts {
+            self.apply_facts(ctx, t);
+            self.forget_assigned(ctx, std::slice::from_ref(body));
+        }
         let update = update.as_ref().map(|u| self.check_expr(ctx, u, None));
         ctx.narrow = entry.clone();
         if let Some((t, _)) = &facts {
@@ -5492,7 +5690,8 @@ impl<'a> Checker<'a> {
         match (&ctx.ret, value) {
             (RetMode::Known(Ty::Void), Some(v)) => {
                 let e = self.check_expr(ctx, v, None);
-                if !matches!(e.ty, Ty::Void | Ty::Error | Ty::Never) {
+                // (`undefined` too, as TypeScript allows: `return void f()`.)
+                if !matches!(e.ty, Ty::Void | Ty::Undefined | Ty::Error | Ty::Never) {
                     self.error(
                         codes::TYPE_MISMATCH,
                         format!(

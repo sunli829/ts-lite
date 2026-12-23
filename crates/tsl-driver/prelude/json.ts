@@ -199,10 +199,11 @@ class JSON {
    * or return type), ts-lite parses directly into `T` and validates the JSON
    * structure against it.
    *
-   * The type argument is required: ts-lite has no `any`, so the result type
-   * must be known. A `reviver` argument is not supported.
+   * Without a type argument or a context to infer it from, `T` is `any` (as
+   * TypeScript's result): the value read at run time. A `reviver` argument
+   * is not supported.
    *
-   * @template T - Target type to parse into (explicit, or inferred from context).
+   * @template T - Target type to parse into (explicit, or inferred from context; `any` otherwise).
    * @param text - Valid JSON string to parse.
    * @returns The parsed value typed as `T`.
    * @throws {SyntaxError} If `text` is not valid JSON or does not match the expected structure.
@@ -219,7 +220,7 @@ class JSON {
    * ```
    *
    */
-  static parse<T>(text: string): T {
+  static parse<T = any>(text: string): T {
     return __jsonParse<T>(text, __typeOf<T>());
   }
   /**

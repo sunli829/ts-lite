@@ -1,4 +1,4 @@
-error[TSL2006]: `parse` takes 1 type argument but 2 were given
+error[TSL2006]: `parse` takes 0 to 1 type argument but 2 were given
  --> json_parse_typed.ts:1:11
   |
 1 | const e = JSON.parse<number, string>("1");

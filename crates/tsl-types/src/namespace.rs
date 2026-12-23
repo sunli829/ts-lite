@@ -459,6 +459,19 @@ impl Checker<'_> {
                 continue;
             }
             let ident = |name: String| ast::Ident { name, span };
+            // (Not those with errors, reported where they are declared: the
+            // others still read from the namespace.)
+            let read = ast::Expr {
+                kind: ast::ExprKind::Ident(ident(q.clone())),
+                span,
+            };
+            let (x, d) = self.speculate(|c| c.check_expr(ctx, &read, None));
+            let here = d
+                .iter()
+                .any(|e| e.severity == tsl_diagnostics::Severity::Error && e.span == Some(span));
+            if here || x.ty == tsl_hir::Ty::Error {
+                continue;
+            }
             props.push((
                 ident(m),
                 ast::Expr {

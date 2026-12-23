@@ -52,6 +52,29 @@ fn literal_narrowing(from: Ty, to: Ty) -> bool {
     }
 }
 
+/// The strings the values of literal type `t` convert to (integers,
+/// strings and booleans).
+fn literal_texts(t: Ty) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for m in t.members() {
+        let (_, values) = m.literals()?;
+        for v in values {
+            out.push(match v {
+                hir::Lit::Str(s) => s,
+                hir::Lit::Bool(b) => b.to_string(),
+                hir::Lit::Num(bits) => {
+                    let x = f64::from_bits(bits);
+                    if x.fract() != 0.0 || x.abs() >= 1e15 {
+                        return None;
+                    }
+                    format!("{}", x as i64)
+                }
+            });
+        }
+    }
+    Some(out)
+}
+
 /// Whether an expected type has literal types (an expression checked for
 /// it keeps its literal type).
 pub(crate) fn wants_literal(expected: Option<Ty>) -> bool {
@@ -1151,18 +1174,74 @@ impl Checker<'_> {
                 };
             }
         }
+        // An instance of a generic class as an instance of the same class
+        // with type arguments of the same representation that its literal
+        // types are within (`Promise<"granted" | "denied">` as
+        // `Promise<string>`, as TypeScript allows): the same object (its
+        // layout is the same).
+        if let (Some(a), Some(b)) = (self.class_index(e.ty), self.class_index(target)) {
+            let (ca, cb) = (&self.classes[a], &self.classes[b]);
+            if a != b
+                && ca.template.is_some()
+                && ca.template == cb.template
+                && ca.type_args.len() == cb.type_args.len()
+                && ca
+                    .type_args
+                    .iter()
+                    .zip(&cb.type_args)
+                    .all(|((_, x), (_, y))| x == y || x.lit_within(*y))
+            {
+                let mut e = e;
+                e.ty = target;
+                return e;
+            }
+        }
+        // A function taking fewer parameters (`(i: number) => string` as
+        // `(value: number, index: number) => string | null`, as in
+        // TypeScript): a function calling it with the first arguments.
+        if e.ty.signature().is_some() {
+            let members = if target.signature().is_some() {
+                vec![target]
+            } else {
+                target.members()
+            };
+            for m in members {
+                if let Some(w) = self.fewer_params_adapter(&e, m) {
+                    return if m == target {
+                        w
+                    } else {
+                        self.coerce(w, target)
+                    };
+                }
+            }
+        }
         // An array, or a tuple stored as an array (see `Ty::tuple_array`),
         // as an array of supertypes of its elements (also a member of a
         // union): the same array (a change through either is seen through
         // the other, as in JavaScript); see `array_view`.
-        if let Some((arr, opened)) = self.array_view(e.ty, target) {
+        // (`E[] | null` as `T[] | null`: the array as such, `null` as it is.)
+        let nullish = (e.ty.is_nullable()
+            && e.ty.non_null() != Ty::Never
+            && !e.ty.non_null().is_union()
+            && e.ty
+                .nullish_part()
+                .members()
+                .iter()
+                .all(|m| target.members().contains(m)))
+        .then(|| e.ty.nullish_part());
+        let view_from = if nullish.is_some() {
+            e.ty.non_null()
+        } else {
+            e.ty
+        };
+        if let Some((arr, opened)) = self.array_view(view_from, target) {
             let span = e.span;
             // (The array type of the values, for the itables of `arr`'s
             // interfaces.)
-            let own = match e.ty.tuple_fields() {
+            let own = match view_from.tuple_fields() {
                 Some(es) if es.iter().all(|&x| x == es[0]) => Ty::array(es[0]),
-                Some(_) => e.ty.tuple_array().expect("tuple stored as an array"),
-                None => e.ty,
+                Some(_) => view_from.tuple_array().expect("tuple stored as an array"),
+                None => view_from,
             };
             self.note_array_upcast(own, arr);
             if !opened.is_empty() {
@@ -1182,12 +1261,13 @@ impl Checker<'_> {
                     }
                 }
             }
+            let ty = nullish.map_or(arr, |n| Ty::union([arr, n]));
             let e = mk(
                 ExprKind::Seq {
                     stmts: Vec::new(),
                     value: Box::new(e),
                 },
-                arr,
+                ty,
                 span,
             );
             return self.coerce(e, target);
@@ -1578,7 +1658,7 @@ impl Checker<'_> {
                 name: "toString".into(),
                 span,
             };
-            match self.proto_call(ctx, e, &name, &[], span) {
+            match self.proto_call(ctx, e, &name, &[], &[], span) {
                 Ok(call) => return call,
                 Err(e) => e,
             }
@@ -1832,7 +1912,23 @@ impl Checker<'_> {
                 e.kind,
                 ast::ExprKind::Member { .. } | ast::ExprKind::Index { .. }
             );
-        let mut x = self.check_expr_inner(ctx, e, expected);
+        // (Type arguments may name local variables: `signal<keyof typeof
+        // ranges>(...)`.)
+        let typeof_args = match &e.kind {
+            ast::ExprKind::Call { type_args, .. } | ast::ExprKind::New { type_args, .. } => {
+                type_args.iter().any(crate::typeops::has_typeof)
+            }
+            _ => false,
+        };
+        let mut x = if typeof_args {
+            let locals = self.typeof_locals_of(ctx);
+            let saved = std::mem::replace(&mut self.typeof_locals, locals);
+            let x = self.check_expr_inner(ctx, e, expected);
+            self.typeof_locals = saved;
+            x
+        } else {
+            self.check_expr_inner(ctx, e, expected)
+        };
         if crate::hirwalk::expr_has_effect(&x) {
             ctx.effects += 1;
         }
@@ -1955,7 +2051,7 @@ impl Checker<'_> {
                 span,
             ),
             ast::ExprKind::Template { quasis, exprs } => {
-                self.check_template(ctx, quasis, exprs, span)
+                self.check_template(ctx, quasis, exprs, expected, span)
             }
             ast::ExprKind::Ident(id) => self.check_ident_expr(ctx, id, expected, span),
             ast::ExprKind::Comma(items) => self.check_comma(ctx, items, expected, span),
@@ -2265,19 +2361,39 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         quasis: &[String],
         exprs: &[ast::Expr],
+        expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
         let mut parts = Vec::new();
+        // In the context of a literal type, the strings it can be when its
+        // values are of literal types (`` `h${level}` `` of `"h1" | "h2"`
+        // for `level: 1 | 2`), as TypeScript's template literal types.
+        let mut values = wants_literal(expected).then(|| vec![String::new()]);
         for (i, q) in quasis.iter().enumerate() {
             if !q.is_empty() {
                 parts.push(mk(ExprKind::Const(Const::Str(q.clone())), Ty::Str, span));
             }
+            if let Some(vs) = &mut values {
+                vs.iter_mut().for_each(|v| v.push_str(q));
+            }
             if let Some(x) = exprs.get(i) {
                 let x = self.check_expr(ctx, x, None);
+                values = values.and_then(|vs| {
+                    let texts = literal_texts(x.ty)?;
+                    (vs.len() * texts.len() <= 64).then(|| {
+                        vs.iter()
+                            .flat_map(|v| texts.iter().map(move |t| format!("{v}{t}")))
+                            .collect()
+                    })
+                });
                 parts.push(self.stringify(ctx, x));
             }
         }
-        mk(ExprKind::Concat(parts), Ty::Str, span)
+        let ty = match values {
+            Some(vs) => Ty::literal(Ty::Str, vs.into_iter().map(hir::Lit::Str).collect()),
+            None => Ty::Str,
+        };
+        mk(ExprKind::Concat(parts), ty, span)
     }
 
     /// Checks an identifier used as a value.
@@ -2603,7 +2719,8 @@ impl Checker<'_> {
             self.apply_facts(ctx, &f);
             let (other, _) = self.speculate(|c| c.check_expr(ctx, else_, None));
             ctx.narrow = saved.clone();
-            Some(other.ty).filter(|t| t.elem().is_some())
+            // (Of a tuple, `["quote"] as const`, the array of its elements.)
+            Some(other.ty.tuple_array().unwrap_or(other.ty)).filter(|t| t.elem().is_some())
         } else {
             expected
         };
@@ -2615,13 +2732,22 @@ impl Checker<'_> {
         self.apply_facts(ctx, &f);
         let hint = if then.ty.is_numeric() && !(keep && wants_literal(expected)) {
             Some(then.ty.repr())
-        } else if expected.is_none() && empty(else_) && then.ty.elem().is_some() {
-            Some(then.ty)
+        } else if expected.is_none()
+            && empty(else_)
+            && then.ty.tuple_array().unwrap_or(then.ty).elem().is_some()
+        {
+            Some(then.ty.tuple_array().unwrap_or(then.ty))
         } else {
             expected
         };
         self.keep_literals = keep;
         let else_ = self.check_expr(ctx, else_, hint);
+        // (The tuple of the other branch as the array the empty one is.)
+        let (then, else_) = match (then.ty.tuple_array(), else_.ty.tuple_array()) {
+            (Some(a), None) if empty(else_ast) && else_.ty == a => (self.coerce(then, a), else_),
+            (None, Some(b)) if empty(then_ast) && then.ty == b => (then, self.coerce(else_, b)),
+            _ => (then, else_),
+        };
         let (at, bt) = (then.ty, else_.ty);
         // Object literals with different properties (`c ? { x: 1 } : {}`):
         // one object type with the properties of both, those missing in one
@@ -2867,7 +2993,7 @@ impl Checker<'_> {
 
     /// Checks an array literal whose expected type is a tuple (as an object
     /// literal with index keys).
-    fn check_tuple_literal(
+    pub(crate) fn check_tuple_literal(
         &mut self,
         ctx: &mut FnCtx,
         items: &[ast::Expr],
@@ -3609,7 +3735,15 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        let is_dict_target = expected.is_some_and(|t| t.non_null().dict_value().is_some());
+        // (Of a union, `"live" | Record<string, R>`, its dictionary when it
+        // has no other object type.)
+        let is_dict_target = expected.is_some_and(|t| {
+            let ms = t.non_null().members();
+            ms.iter().any(|m| m.dict_value().is_some())
+                && !ms
+                    .iter()
+                    .any(|m| m.dict_value().is_none() && m.is_structural())
+        });
         if !is_dict_target {
             let mut plain: Vec<(ast::Ident, ast::Expr)> = Vec::new();
             let mut all_static = true;
@@ -5225,6 +5359,90 @@ impl Checker<'_> {
     /// or subtypes of them with the same representation: a function calling
     /// it whose result is checked at run time (the narrowing `as` of the
     /// result, a `TypeError` when it is not of the type).
+    /// `x`, a function, as one of type `target` taking more parameters
+    /// (see `coerce`): a closure calling it with the first arguments.
+    fn fewer_params_adapter(&mut self, x: &hir::Expr, target: Ty) -> Option<hir::Expr> {
+        let (hp, hr) = x.ty.signature()?;
+        let (wp, wr) = target.signature()?;
+        if hp.len() >= wp.len()
+            || x.ty.has_rest()
+            || target.has_rest()
+            || !(hr == wr || wr == Ty::Void || self.same_repr_subtype(hr, wr))
+            || !wp
+                .iter()
+                .zip(&hp)
+                .all(|(&w, &h)| w == h || self.same_repr_subtype(w, h))
+        {
+            return None;
+        }
+        let span = x.span;
+        let mut locals = vec![hir::Local {
+            name: "<closure>".into(),
+            ty: target,
+            boxed: false,
+        }];
+        let mut args = Vec::new();
+        for (i, &w) in wp.iter().enumerate() {
+            locals.push(hir::Local {
+                name: format!("<arg{i}>"),
+                ty: w,
+                boxed: false,
+            });
+            if let Some(&h) = hp.get(i) {
+                let mut a = mk(
+                    ExprKind::Load(Place::Local(hir::LocalId(i as u32 + 1))),
+                    w,
+                    span,
+                );
+                a.ty = h;
+                args.push(a);
+            }
+        }
+        let mut call = mk(
+            ExprKind::CallClosure {
+                callee: Box::new(mk(ExprKind::Load(Place::Capture(0)), x.ty, span)),
+                args,
+            },
+            hr,
+            span,
+        );
+        let body = if wr == Ty::Void {
+            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
+        } else {
+            call.ty = wr;
+            vec![hir::Stmt::Return(Some(call))]
+        };
+        let name = "<fewer parameters>".to_string();
+        let w = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: wp.clone(),
+            ret: Some(wr),
+            hir: Some(hir::Function {
+                name,
+                params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+                ret: wr,
+                locals,
+                body,
+                span,
+                captures: Some(vec![hir::Capture {
+                    ty: x.ty,
+                    boxed: false,
+                }]),
+            }),
+            this_class: None,
+            class_scope: None,
+        });
+        Some(mk(
+            ExprKind::Closure {
+                func: w,
+                captures: vec![x.clone()],
+            },
+            target,
+            span,
+        ))
+    }
+
     fn fn_downcast(&mut self, x: &hir::Expr, target: Ty, span: Span) -> Option<hir::Expr> {
         let (hp, hr) = x.ty.signature()?;
         let (wp, wr) = target.signature()?;
@@ -5397,6 +5615,27 @@ impl Checker<'_> {
         if let Some(w) = self.fn_downcast(&x, target, span) {
             return w;
         }
+        // An object type as one with properties of narrower types (`items as
+        // Item<"bold" | "italic">[]` for `Item<"bold" | "italic" | "link">[]`):
+        // the target read by name, its properties checked when read.
+        if let Some(opened) = self.struct_narrowing(from, target) {
+            self.perf(
+                codes::PERF_OPEN_IFACE,
+                format!(
+                    "`{from}` used as `{target}`: its properties are read by name at run time, checked when read"
+                ),
+                span,
+                "build the objects with the narrower types",
+            );
+            for t in opened {
+                if !self.opened_ifaces.contains(&t) {
+                    self.opened_ifaces.push(t);
+                }
+            }
+            let mut x = x;
+            x.ty = target;
+            return x;
+        }
         let mut diag = Diagnostic::error(
             codes::TYPE_MISMATCH,
             format!("cannot convert `{from}` to `{target}` with `as`"),
@@ -5414,6 +5653,55 @@ impl Checker<'_> {
         }
         self.diags.push(diag);
         error_expr(span)
+    }
+
+    /// Object type (or array of such) `target` when it has the properties
+    /// of object type `from` with narrower types (of their values, checked
+    /// when read): the object types read by name.
+    fn struct_narrowing(&mut self, from: Ty, target: Ty) -> Option<Vec<Ty>> {
+        if let (Some(f), Some(t)) = (from.elem(), target.elem()) {
+            return self.struct_narrowing(f, t);
+        }
+        if from.is_union() || target.is_union() || !from.is_structural() || !target.is_structural()
+        {
+            return None;
+        }
+        if from.elem().is_some() || target.elem().is_some() {
+            return None;
+        }
+        let have = self.members_of(from)?;
+        let want = self.members_of(target)?;
+        if want.ctor.is_some()
+            || !want.generic.is_empty()
+            || want.fields.len() != have.fields.len()
+            || want.methods.len() != have.methods.len()
+        {
+            return None;
+        }
+        // (Properties, and accessors: the names of a class's somewhere.)
+        let mut pairs = Vec::new();
+        for (n, u, _) in &want.fields {
+            pairs.push((*u, have.fields.iter().find(|f| f.0 == *n)?.1));
+        }
+        for (n, ps, r) in &want.methods {
+            let m = have.methods.iter().find(|m| m.0 == *n)?;
+            if n.starts_with("get#") && ps.is_empty() && m.1.is_empty() {
+                pairs.push((*r, m.2));
+            } else if !(n.starts_with("set#") && ps.len() == 1 && m.1.len() == 1 && *r == m.2) {
+                return None;
+            }
+        }
+        let mut narrower = false;
+        for (u, t) in pairs {
+            if u == t {
+                continue;
+            }
+            if !(u.lit_within(t) || literal_narrowing(t, u)) || !self.castable(u) {
+                return None;
+            }
+            narrower = true;
+        }
+        narrower.then(|| vec![target])
     }
 
     /// The optional properties of object type `target` that class type
@@ -5488,6 +5776,31 @@ impl Checker<'_> {
         if depth > 8 {
             return false;
         }
+        // `S | undefined` for `T | null | undefined`: `S` for `T`.
+        if from.is_nullable() && target.is_nullable() && depth > 0 {
+            let covered = from
+                .members()
+                .iter()
+                .filter(|m| m.is_nullish())
+                .all(|m| target.members().contains(m));
+            if covered && from.non_null() != from {
+                return self.open_fit(from.non_null(), target, missing, opened, depth);
+            }
+        }
+        // Arrays of such objects (`J[]` for `DocNode[]`), their elements
+        // read as the target's (written ones checked, as for any array
+        // used as one of a supertype's).
+        if depth > 0 {
+            if let (Some(a), Some(b)) = (from.elem(), target.non_null().elem()) {
+                if target.non_null().is_union() {
+                    return false;
+                }
+                let same_kind = !from.is_readonly_array() || target.non_null().is_readonly_array();
+                return same_kind
+                    && a.is_structural()
+                    && self.open_fit(a, b, missing, opened, depth + 1);
+            }
+        }
         // A property's value of another type (`number` for `number |
         // string`): read by name, so converted when read.
         if depth > 0 && from.members().iter().all(|m| !m.is_structural()) {
@@ -5495,11 +5808,18 @@ impl Checker<'_> {
         }
         // `S | undefined` (an optional property) holding an `S`.
         if target.is_nullable() && !from.is_nullable() {
-            let rest: Vec<Ty> = target
+            let mut rest: Vec<Ty> = target
                 .members()
                 .into_iter()
                 .filter(|m| !m.is_nullish())
                 .collect();
+            // (Of `StyleProp<TextStyle>`, `TextStyle | false |
+            // RecursiveArray<…>`, the object type, for an object.)
+            if rest.len() > 1 && from.is_structural() && from.elem().is_none() {
+                rest.retain(|m| {
+                    m.is_structural() && m.elem().is_none() && m.tuple_array().is_none()
+                });
+            }
             return rest.len() == 1 && self.open_fit(from, rest[0], missing, opened, depth + 1);
         }
         // A union of such values: each member fits.
@@ -5511,13 +5831,44 @@ impl Checker<'_> {
         }
         // (An interface value too: its object, whatever its class, read by
         // name where the target's itable is missing.)
-        if !from.is_structural() || !target.is_structural() {
+        // (Or an object literal's class, one with accessors.)
+        let anonymous = self
+            .class_index(from)
+            .is_some_and(|c| self.classes[c].anonymous);
+        if !(from.is_structural() || anonymous) || !target.is_structural() {
             return false;
         }
         if self.structural_mismatch(from, target) == Some(None) {
             return true;
         }
-        let (Some(have), Some(want)) = (self.members_of(from), self.members_of(target)) else {
+        // (Recursive types, `content?: J[]` for `content?: DocNode[]`: fits
+        // when the rest does.)
+        if self.open_fit_assumed.contains(&(from, target)) {
+            return true;
+        }
+        self.open_fit_assumed.push((from, target));
+        let fits = self.open_fit_members(from, target, anonymous, missing, opened, depth);
+        self.open_fit_assumed.pop();
+        fits
+    }
+
+    /// [`Self::open_fit`] of object types `from` and `target`, by their
+    /// members.
+    fn open_fit_members(
+        &mut self,
+        from: Ty,
+        target: Ty,
+        anonymous: bool,
+        missing: &mut Vec<String>,
+        opened: &mut Vec<Ty>,
+        depth: u32,
+    ) -> bool {
+        let have = match self.members_of(from) {
+            Some(m) => Some(m),
+            None if anonymous => self.class_members(from),
+            None => None,
+        };
+        let (Some(have), Some(want)) = (have, self.members_of(target)) else {
             return false;
         };
         if want.ctor.is_some() || !want.generic.is_empty() {
@@ -5531,7 +5882,18 @@ impl Checker<'_> {
                 .iter()
                 .find(|f| f.0 == *n)
                 .map(|f| f.1)
-                .or_else(|| have.methods.iter().find(|m| m.0 == g).map(|m| m.2));
+                .or_else(|| have.methods.iter().find(|m| m.0 == g).map(|m| m.2))
+                // (An object literal's getter: the function in its hidden
+                // field `get#n#fn`.)
+                .or_else(|| {
+                    let lit = format!("{g}#fn");
+                    have.fields
+                        .iter()
+                        .find(|f| f.0 == lit)
+                        .and_then(|f| f.1.signature())
+                        .filter(|(ps, _)| ps.is_empty())
+                        .map(|(_, r)| r)
+                });
             match have_ty {
                 Some(t) => {
                     if !self.open_fit(t, *u, missing, opened, depth + 1) {
@@ -5728,6 +6090,15 @@ impl Checker<'_> {
             }
             seen.push(t);
             let ok = e.is_dynamic() || self.castable_in(e, seen);
+            seen.pop();
+            return ok;
+        }
+        if let Some(v) = t.dict_value() {
+            if seen.contains(&t) {
+                return false;
+            }
+            seen.push(t);
+            let ok = v.is_dynamic() || self.castable_in(v, seen);
             seen.pop();
             return ok;
         }
@@ -6243,6 +6614,21 @@ impl Checker<'_> {
                     },
                     t.elem().unwrap(),
                 )),
+                // A tuple stored as an array at an index not known at
+                // compile time (`next[handle * 2] = x`): an element of the
+                // array, of the union of the tuple's element types.
+                t if t.tuple_array().is_some() => {
+                    let arr = t.tuple_array().expect("tuple stored as an array");
+                    let mut obj = obj;
+                    obj.ty = arr;
+                    Some((
+                        Place::Elem {
+                            array: Box::new(obj),
+                            index: Box::new(idx),
+                        },
+                        arr.elem().expect("array type"),
+                    ))
+                }
                 Ty::Str => {
                     self.error(
                         codes::INVALID_TARGET,
@@ -6728,7 +7114,11 @@ impl Checker<'_> {
 
     /// Checks an index: an integer (converted to `i32`) or a `number`.
     fn check_index(&mut self, ctx: &mut FnCtx, index: &ast::Expr) -> hir::Expr {
-        let idx = self.check_expr(ctx, index, Some(Ty::I32));
+        let mut idx = self.check_expr(ctx, index, Some(Ty::I32));
+        // (A numeric literal type, `0 | 1`: as its base.)
+        if idx.ty.is_literal() && idx.ty.repr().is_numeric() {
+            idx.ty = idx.ty.repr();
+        }
         match idx.ty {
             Ty::F64 | Ty::Error | Ty::I32 => idx,
             Ty::U8 => self.coerce(idx, Ty::I32),
@@ -7406,7 +7796,16 @@ impl Checker<'_> {
             Ok(e) => return e,
             Err(obj) => obj,
         };
-        if let Some(t) = type_args.first().filter(|_| !obj.ty.is_structural()) {
+        // (A generic method of the standard library's: see `proto_call`.)
+        let proto_generic = crate::proto::proto_class(obj.ty).is_some_and(|c| {
+            self.proto_methods
+                .get(&(c.to_string(), method.name.clone()))
+                .is_some_and(|f| !self.funcs[f.0 as usize].type_params.is_empty())
+        });
+        if let Some(t) = type_args
+            .first()
+            .filter(|_| !obj.ty.is_structural() && !proto_generic)
+        {
             self.error(codes::TYPE_MISMATCH, "this method is not generic", t.span());
         }
         if obj.ty == Ty::Error {
@@ -7459,7 +7858,7 @@ impl Checker<'_> {
                 && !is_array_mutator(&method.name)
             {
                 let cooked = self.template_strings_as_array(obj.clone());
-                if let Ok(e) = self.builtin_method(ctx, cooked, method, args, span) {
+                if let Ok(e) = self.builtin_method(ctx, cooked, method, &[], args, span) {
                     return e;
                 }
             }
@@ -7509,6 +7908,14 @@ impl Checker<'_> {
         }
         if let Some(elem) = obj.ty.elem() {
             match method.name.as_str() {
+                // (Spread values go through its rest parameter.)
+                "push"
+                    if args
+                        .iter()
+                        .any(|a| matches!(a.kind, ast::ExprKind::Spread(_))) =>
+                {
+                    return self.push_spread(ctx, obj, elem, args, span);
+                }
                 "push" => {
                     let values = args
                         .iter()
@@ -7532,7 +7939,7 @@ impl Checker<'_> {
                 _ => {}
             }
         }
-        let obj = match self.builtin_method(ctx, obj, method, args, span) {
+        let obj = match self.builtin_method(ctx, obj, method, type_args, args, span) {
             Ok(e) => return e,
             Err(obj) => obj,
         };
@@ -7824,6 +8231,18 @@ impl Checker<'_> {
             .any(|a| matches!(a.kind, ast::ExprKind::Spread(_)))
         {
             return self.call(ctx, callee, type_args, args, span);
+        }
+        // (An array's `push` takes them as they are, see `push_spread`.)
+        if let ast::ExprKind::Member {
+            object, property, ..
+        } = &callee.kind
+        {
+            if property.name == "push" {
+                let (t, _) = self.speculate(|c| c.check_expr(ctx, object, None).ty);
+                if t.elem().is_some() && !t.is_readonly_array() {
+                    return self.call(ctx, callee, type_args, args, span);
+                }
+            }
         }
         let mut stmts = Vec::new();
         let mut new_args = Vec::new();
@@ -9469,7 +9888,7 @@ fn has_structural(t: Ty) -> bool {
 
 /// Whether `converted` is `original` with only its static type changed (no
 /// conversion node; empty `Seq` wrappers only keep a type).
-fn same_value(original: &hir::Expr, converted: &hir::Expr) -> bool {
+pub(crate) fn same_value(original: &hir::Expr, converted: &hir::Expr) -> bool {
     fn strip(e: &hir::Expr) -> &hir::Expr {
         match &e.kind {
             ExprKind::Seq { stmts, value } if stmts.is_empty() => strip(value),

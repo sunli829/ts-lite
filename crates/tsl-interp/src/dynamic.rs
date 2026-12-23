@@ -78,6 +78,8 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
             s
         }
         CastTarget::Array(None) => "any[]".into(),
+        CastTarget::Dict(None) => "Record<string, any>".into(),
+        CastTarget::Dict(Some(v)) => format!("Record<string, {}>", target_name(prog, v)),
         CastTarget::Iface(_, name) => name.clone(),
         CastTarget::Array(Some(e)) => match **e {
             CastTarget::OrNullish { .. } | CastTarget::Union(_) => {
@@ -207,6 +209,7 @@ pub(crate) unsafe fn checked_cast(
             CastTarget::Str
             | CastTarget::Class(_)
             | CastTarget::Array(_)
+            | CastTarget::Dict(_)
             | CastTarget::Iface(..) => {
                 return Ok(v);
             }
@@ -274,6 +277,33 @@ pub(crate) unsafe fn checked_cast(
                             // SAFETY: `i` is in bounds; elements are 0 or
                             // live objects.
                             let x = unsafe { array_get(v, i) }.unwrap_or(0);
+                            (unsafe { checked_cast(heap, prog, first_class, x, t) }) == Ok(x)
+                        })
+                }
+            };
+            if ok {
+                Ok(v)
+            } else {
+                Err(fail())
+            }
+        }
+        // SAFETY: an object of the heap.
+        CastTarget::Dict(value) if unsafe { heap.is_dict(v) } => {
+            // SAFETY: a live dictionary; its arrays are live.
+            let (keys, values) = unsafe { tsl_runtime::dict_entries(v) };
+            let tag = unsafe { array_prim(values) };
+            let ok = match value.as_deref() {
+                None => tag == PRIM_REF,
+                Some(CastTarget::Prim(p)) => tag == p.tag(),
+                Some(t) => {
+                    tag == PRIM_REF
+                        && (0..unsafe { array_len(values) } as i64).all(|i| {
+                            // SAFETY: `i` is in bounds of both arrays;
+                            // elements are 0 or live objects.
+                            if unsafe { array_get(keys, i) }.unwrap_or(0) == 0 {
+                                return true;
+                            }
+                            let x = unsafe { array_get(values, i) }.unwrap_or(0);
                             (unsafe { checked_cast(heap, prog, first_class, x, t) }) == Ok(x)
                         })
                 }

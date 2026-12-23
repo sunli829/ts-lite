@@ -1,0 +1,14 @@
+type Close = { close: number };
+type Span = "1D" | "1W";
+const SPANS: { value: Span; points: number }[] = [{ value: "1D", points: 2 }, { value: "1W", points: 3 }];
+const walk = (n: number): Close[] => Array.from({ length: n }, (_, i) => ({ close: i }));
+const closes = Object.fromEntries(SPANS.map((p) => [p.value, walk(p.points)])) as Record<Span, Close[]>;
+console.log(closes["1W"].length, Object.keys(closes).join());
+type Entry = { name: string; n: number };
+const comps: Entry[] = [{ name: "a", n: 1 }, { name: "b", n: 2 }];
+const byName = new Map(comps.map((d) => [d.name, d]));
+console.log(byName.get("b")!.n);
+const GLYPHS = { pen: ["M1", "M2"], cut: ["M3"] } as const;
+type G = keyof typeof GLYPHS;
+const PATHS = Object.fromEntries(Object.entries(GLYPHS).map(([name, ds]) => [name, ds.map((d) => d.length)])) as Record<G, number[]>;
+console.log(PATHS.pen.join(), PATHS["cut"].length);

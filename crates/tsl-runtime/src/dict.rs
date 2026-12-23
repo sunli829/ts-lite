@@ -246,6 +246,17 @@ pub unsafe fn dict_value_prim(d: Raw) -> u8 {
     unsafe { crate::array_prim(parts(d).1) }
 }
 
+/// The keys (0 for deleted entries) and values arrays of `d`, parallel.
+///
+/// # Safety
+///
+/// `d` must be a live dictionary.
+pub unsafe fn dict_entries(d: Raw) -> (Raw, Raw) {
+    // SAFETY: guaranteed by the caller.
+    let (keys, values, _) = unsafe { parts(d) };
+    (keys, values)
+}
+
 impl Heap {
     /// The keys of `d` in insertion order, as a new `string[]`.
     ///

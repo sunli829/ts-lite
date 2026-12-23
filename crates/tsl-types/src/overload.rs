@@ -538,7 +538,11 @@ impl Checker<'_> {
                     .iter()
                     .filter(|p| p.default.is_none())
                     .count();
-                if type_args.len() < req || type_args.len() > ov.type_params.len() {
+                // (With a receiver, the type parameters it gives take none;
+                // see `infer_call_inner`.)
+                if (type_args.len() < req && first.is_none())
+                    || type_args.len() > ov.type_params.len()
+                {
                     continue;
                 }
             }

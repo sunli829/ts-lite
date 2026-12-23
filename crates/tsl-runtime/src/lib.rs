@@ -20,7 +20,7 @@ pub use array::{
     array_set_u64_unchecked, array_set_u8_unchecked, layout_of, set_array_type, ElemLayout,
     ARRAY_TY, MAX_ARRAY_LENGTH, PRIM_REF,
 };
-pub use dict::{dict_delete, dict_get, dict_value_prim};
+pub use dict::{dict_delete, dict_entries, dict_get, dict_value_prim};
 pub use dynobj::{dyn_shape, dyn_slots, DynProp, Shapes, GETTER_KEY, HIDDEN_KEY, SETTER_KEY};
 
 /// A raw 64-bit register value. Its meaning depends on the static type.

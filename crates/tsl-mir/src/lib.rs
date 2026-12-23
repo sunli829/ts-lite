@@ -312,6 +312,9 @@ pub enum CastTarget {
     /// An array whose elements have the target (`None`: `any`); the array
     /// is not converted, so primitive elements must match exactly.
     Array(Option<Box<CastTarget>>),
+    /// A dictionary (`Record<string, T>`) whose values have the target
+    /// (`None`: `any`), not converted either.
+    Dict(Option<Box<CastTarget>>),
     /// An object whose class implements interface (or object type) `0`
     /// (an index into the program's interfaces), named `1`.
     Iface(u32, String),

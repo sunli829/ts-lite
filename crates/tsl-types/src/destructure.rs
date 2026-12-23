@@ -736,6 +736,95 @@ impl Checker<'_> {
 
     /// An array literal with spread elements: a new array, then each part
     /// pushed in order.
+    /// `array.push(a, ...xs, b)` (`obj` the array, of elements `elem`): the
+    /// arguments evaluated first, then pushed in order, the spread ones one
+    /// by one; the new length.
+    pub(crate) fn push_spread(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        elem: Ty,
+        args: &[ast::Expr],
+        span: Span,
+    ) -> hir::Expr {
+        let mut stmts = Vec::new();
+        let bind = |c: &mut Self, ctx: &mut FnCtx, init: hir::Expr, stmts: &mut Vec<hir::Stmt>| {
+            c.temps += 1;
+            let name = format!("#pushing{}", c.temps);
+            let local = ctx.add_local(&name, init.ty);
+            ctx.scopes.last_mut().expect("scope").insert(
+                name.clone(),
+                Binding::Local {
+                    id: local,
+                    mutable: false,
+                },
+            );
+            stmts.push(hir::Stmt::Let { local, init });
+            name
+        };
+        let array = bind(self, ctx, obj, &mut stmts);
+        let mut parts = Vec::new();
+        for a in args {
+            match &a.kind {
+                // (Checked for an array of the elements, as the context of
+                // what it builds: `...xs.map((x) => ({ .. }))`.)
+                ast::ExprKind::Spread(inner) => {
+                    let v = self.check_expr(ctx, inner, Some(Ty::array(elem)));
+                    let name = bind(self, ctx, v, &mut stmts);
+                    parts.push((true, name_expr(&name, a.span)));
+                }
+                _ => {
+                    let v = self.check_expr_coerce(ctx, a, elem);
+                    let name = bind(self, ctx, v, &mut stmts);
+                    parts.push((false, name_expr(&name, a.span)));
+                }
+            }
+        }
+        let push = |x: ast::Expr| {
+            stmt(
+                ast::StmtKind::Expr(e(
+                    ast::ExprKind::Call {
+                        optional: false,
+                        callee: Box::new(member(&name_expr(&array, span), "push", span)),
+                        type_args: Vec::new(),
+                        args: vec![x],
+                    },
+                    span,
+                )),
+                span,
+            )
+        };
+        for (spread, x) in parts {
+            if spread {
+                self.temps += 1;
+                let each = format!("#x{}", self.temps);
+                let s = stmt(
+                    ast::StmtKind::ForOf {
+                        kind: ast::LetKind::Const,
+                        name: ident(&each, span),
+                        iterable: x,
+                        body: Box::new(push(name_expr(&each, span))),
+                        is_await: false,
+                    },
+                    span,
+                );
+                self.check_stmt(ctx, &s, &mut stmts);
+            } else {
+                self.check_stmt(ctx, &push(x), &mut stmts);
+            }
+        }
+        let length = self.check_expr(ctx, &member(&name_expr(&array, span), "length", span), None);
+        let ty = length.ty;
+        hir::Expr {
+            kind: ExprKind::Seq {
+                stmts,
+                value: Box::new(length),
+            },
+            ty,
+            span,
+        }
+    }
+
     pub(crate) fn spread_array(
         &mut self,
         ctx: &mut FnCtx,
@@ -746,10 +835,10 @@ impl Checker<'_> {
         // The element type: from the expected type, or the common type of
         // the items (the element types of spread items).
         let mut stmts = Vec::new();
-        let elem_ty = match expected
+        let from_expected = expected
             .map(crate::expr::one_array_of)
-            .and_then(|t| t.elem())
-        {
+            .and_then(|t| t.elem());
+        let elem_ty = match from_expected {
             Some(t) => t,
             None => {
                 let mut common: Option<Ty> = None;
@@ -827,13 +916,33 @@ impl Checker<'_> {
         for item in items {
             match &item.kind {
                 ast::ExprKind::Spread(inner) => {
+                    // (Checked for an array of the expected elements, as the
+                    // context of what it builds: `...xs.map((x) => ({ .. }))`.)
+                    let iterable = match from_expected {
+                        Some(_) if !matches!(inner.kind, ast::ExprKind::Ident(_)) => {
+                            let v = self.check_expr(ctx, inner, Some(array_ty));
+                            self.temps += 1;
+                            let tmp = format!("#spreading{}", self.temps);
+                            let l = ctx.add_local(&tmp, v.ty);
+                            ctx.scopes.last_mut().expect("scope").insert(
+                                tmp.clone(),
+                                Binding::Local {
+                                    id: l,
+                                    mutable: false,
+                                },
+                            );
+                            stmts.push(hir::Stmt::Let { local: l, init: v });
+                            name_expr(&tmp, inner.span)
+                        }
+                        _ => (**inner).clone(),
+                    };
                     self.temps += 1;
                     let x = format!("#x{}", self.temps);
                     let each = stmt(
                         ast::StmtKind::ForOf {
                             kind: ast::LetKind::Const,
                             name: ident(&x, span),
-                            iterable: (**inner).clone(),
+                            iterable,
                             body: Box::new(push(name_expr(&x, span))),
                             is_await: false,
                         },
@@ -867,7 +976,18 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
-        let mut val_ty = expected.and_then(|t| t.non_null().dict_value());
+        // (Of a union, `"live" | Record<string, V>`, its one dictionary.)
+        let mut val_ty = expected.and_then(|t| {
+            let dicts: Vec<Ty> = t
+                .members()
+                .into_iter()
+                .filter_map(|m| m.dict_value())
+                .collect();
+            match dicts[..] {
+                [v] => Some(v),
+                _ => None,
+            }
+        });
         let mut stmts = Vec::new();
         // Pre-evaluate spreads and values to determine common value type when
         // no `Record<string, V>` expected type is given.

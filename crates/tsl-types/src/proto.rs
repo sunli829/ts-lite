@@ -17,7 +17,7 @@ use crate::{expr::error_expr, generics::GenericSig, Checker, FnCtx, FuncSource};
 pub(crate) const PROTO_CLASSES: [&str; 4] = ["String", "Number", "Boolean", "Array"];
 
 /// The constructor whose prototype has the methods of values of type `ty`.
-fn proto_class(ty: Ty) -> Option<&'static str> {
+pub(crate) fn proto_class(ty: Ty) -> Option<&'static str> {
     if ty == Ty::Str {
         Some("String")
     } else if ty.is_numeric() {
@@ -202,6 +202,7 @@ impl Checker<'_> {
         ctx: &mut FnCtx,
         obj: hir::Expr,
         method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
         args: &[ast::Expr],
         span: Span,
     ) -> Result<hir::Expr, hir::Expr> {
@@ -231,7 +232,7 @@ impl Checker<'_> {
                 &name,
                 &decl.overloads,
                 &[],
-                &[],
+                type_args,
                 args,
                 span,
                 Some(obj.ty),
@@ -269,7 +270,7 @@ impl Checker<'_> {
                 ns: self.item_ns(item),
             };
             let Some((tys, checked)) =
-                self.infer_call_with_first(ctx, &sig, obj.ty, &[], args, span)
+                self.infer_call_with_first(ctx, &sig, obj.ty, type_args, args, span)
             else {
                 return Ok(error_expr(span));
             };

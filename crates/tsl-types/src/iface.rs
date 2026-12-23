@@ -462,7 +462,22 @@ impl Checker<'_> {
             return self.needs_type_args(name);
         }
         let ns = self.item_ns(item);
+        // (A type declared in a function, hoisted as `#type#N#Name`: its own
+        // name, in its body, is itself.)
+        let own = match &module.items[item] {
+            ast::Item::TypeAlias { name: n, .. } if n.name.contains("#type#") => {
+                n.name.rsplit('#').next().map(str::to_string)
+            }
+            _ => None,
+        };
+        let pushed = own.is_some();
+        if let Some(n) = own {
+            self.local_types.push((n, Binding::Alias(item)));
+        }
         let t = self.with_ns(ns.clone(), |this| this.resolve_type(ty));
+        if pushed {
+            self.local_types.pop();
+        }
         self.resolving_aliases.pop();
         if let Some(&r) = self.recursive_unions.get(&item) {
             let t = if t == Ty::Error {
@@ -511,9 +526,31 @@ impl Checker<'_> {
         }
         let env = self.ifaces[idx].type_args.clone();
         let ns = self.iface_ns(idx);
+        // (The object type of a recursive type declared in a function: its
+        // name is itself, as in `resolve_alias`.)
+        let module = self.module;
+        let own = self
+            .recursive_aliases
+            .iter()
+            .find(|(_, &i)| i == idx)
+            .and_then(|(&item, _)| match &module.items[item] {
+                ast::Item::TypeAlias { name, .. } if name.name.contains("#type#") => name
+                    .name
+                    .rsplit('#')
+                    .next()
+                    .map(|n| (n.to_string(), Binding::Alias(item))),
+                _ => None,
+            });
+        let pushed = own.is_some();
+        if let Some(b) = own {
+            self.local_types.push(b);
+        }
         self.with_ns(ns, |this| {
             this.with_type_env(&env, |this| this.resolve_interface_inner(idx))
         });
+        if pushed {
+            self.local_types.pop();
+        }
     }
 
     fn resolve_interface_inner(&mut self, idx: usize) {
@@ -864,6 +901,21 @@ impl Checker<'_> {
 
     /// Why class `class` does not structurally match `members`, if it
     /// does not.
+    /// Whether a value of type `from` converts to `to` as it is (its static
+    /// type changed: `MenuEntry[] | null` as `{ label: string }[] | null`).
+    pub(crate) fn retypes_to(&mut self, from: Ty, to: Ty) -> bool {
+        if from == Ty::Error || to == Ty::Error || from == Ty::Void || to == Ty::Void {
+            return false;
+        }
+        let x = hir::Expr {
+            kind: ExprKind::Load(hir::Place::Local(hir::LocalId(u32::MAX))),
+            ty: from,
+            span: Span::default(),
+        };
+        let (y, d) = self.speculate(|c| c.coerce(x.clone(), to));
+        !d.has_errors() && y.ty == to && crate::expr::same_value(&x, &y)
+    }
+
     pub(crate) fn class_mismatch(&mut self, class: usize, members: &Members) -> Option<String> {
         if let Some(wc) = &members.ctor {
             if !wc.is_abstract && self.classes[class].method("#new").is_none() {
@@ -896,7 +948,9 @@ impl Checker<'_> {
                 let ret_ok = if name == "#new" {
                     self.covariant_ctor_ret(have_ret, *ret)
                 } else {
-                    have_ret == *ret || self.same_repr_subtype(have_ret, *ret)
+                    have_ret == *ret
+                        || self.same_repr_subtype(have_ret, *ret)
+                        || self.retypes_to(have_ret, *ret)
                 };
                 // As in TypeScript, a method may take fewer parameters (the
                 // itable entry drops the rest, see `fewer_params_thunk`),
@@ -2420,6 +2474,33 @@ impl Checker<'_> {
     pub(crate) fn finish_ifaces(&mut self) -> (Vec<hir::Iface>, Vec<hir::ITable>) {
         let mut ifaces = Vec::new();
         let mut itables = Vec::new();
+        // The object types in the properties of open interfaces (read by
+        // name, so checked at run time against their types: `Close[]`
+        // checks its elements against `Close`'s interface).
+        let mut k = 0;
+        while k < self.opened_ifaces.len() {
+            let t = self.opened_ifaces[k];
+            k += 1;
+            let fields = self.members_of(t).map(|m| m.fields).unwrap_or_default();
+            let mut todo: Vec<Ty> = fields.iter().map(|f| f.1).collect();
+            let mut seen = Vec::new();
+            while let Some(x) = todo.pop() {
+                if seen.contains(&x) {
+                    continue;
+                }
+                seen.push(x);
+                for m in x.members() {
+                    if let Some(e) = m.elem() {
+                        todo.push(e);
+                    } else if let Some(es) = m.tuple_fields().filter(|_| m.tuple_array().is_some())
+                    {
+                        todo.extend(es);
+                    } else if m.is_structural() && m.signature().is_none() && !m.is_nullish() {
+                        self.iface_id(m);
+                    }
+                }
+            }
+        }
         let used = self.used_ifaces.clone();
         // Open interfaces: those an `as` gave to objects without all of
         // their members, and those such values convert to.

@@ -289,10 +289,55 @@ impl Checker<'_> {
         let expected = match self.call_expected {
             Some((s, t)) if s == span => {
                 self.call_expected = None;
+                // (Without `null` / `undefined` an optional parameter adds:
+                // `xs.map(...)` for `entries?: [K, V][] | null`.)
+                let t = if t.is_union() && t.non_null() != Ty::Never {
+                    t.non_null()
+                } else {
+                    t
+                };
                 Some(t).filter(|t| !matches!(*t, Ty::Error | Ty::Void))
             }
             _ => None,
         };
+        // With a receiver (`xs.reduce<number>(..)` for `<T, U>(this: readonly
+        // T[], ..)`), the type arguments are those of the type parameters
+        // it does not give, as a method's own.
+        if let (false, Some(ft), Some(p0)) = (
+            type_args.is_empty(),
+            first_ty,
+            self.arg_type_expr(sig.params, 0),
+        ) {
+            let vars: HashSet<String> = sig
+                .type_params
+                .iter()
+                .map(|p| p.name.name.clone())
+                .collect();
+            let mut bindings = HashMap::new();
+            self.with_ns(sig.ns.clone(), |this| {
+                this.unify_te(p0, ft, &vars, &mut bindings)
+            });
+            let own: Vec<usize> = (0..sig.type_params.len())
+                .filter(|&i| !bindings.contains_key(&sig.type_params[i].name.name))
+                .collect();
+            if type_args.len() > own.len() {
+                return None;
+            }
+            let mut tys = Vec::new();
+            let mut explicit = type_args.iter();
+            for (i, p) in sig.type_params.iter().enumerate() {
+                let t = if own.contains(&i) {
+                    match explicit.next() {
+                        Some(t) => self.resolve_type(t),
+                        None => return None,
+                    }
+                } else {
+                    *bindings.get(&p.name.name)?
+                };
+                tys.push(t);
+            }
+            return Some((tys, Vec::new()));
+        }
         if !type_args.is_empty() {
             let tys = type_args.iter().map(|t| self.resolve_type(t)).collect();
             return Some((tys, Vec::new()));
@@ -528,7 +573,11 @@ impl Checker<'_> {
                     && deep_tuple(te)
                     && matches!(a.kind, ast::ExprKind::Call { .. } | ast::ExprKind::Array(_))
             }) {
+                // (A callback's array literal is the tuple: `[g.id, g.label]`
+                // is `[string, string]`, not `string[]`.)
+                self.tuple_ret_hint = tuple_len(te);
                 let (e, diags) = self.speculate(|c| c.check_expr(ctx, a, None));
+                self.tuple_ret_hint = None;
                 if !diags.has_errors() && e.ty != Ty::Error {
                     self.with_ns(sig.ns.clone(), |this| {
                         this.unify_te(te, e.ty, &vars, &mut bindings)
@@ -1350,6 +1399,18 @@ impl Checker<'_> {
                             }
                             _ => false,
                         });
+                        // (Or an iteration protocol's, `Iterable<T>`, for
+                        // anything iterable: a string.)
+                        let shaped = shaped.copied().or_else(|| {
+                            var_parts.iter().copied().find(|p| match p {
+                                ast::TypeExpr::Generic { name, args, .. } if args.len() == 1 => {
+                                    self.protocol_template(&name.name).is_some_and(|pr| {
+                                        self.protocol_value_elem(m, pr, name.span).is_some()
+                                    })
+                                }
+                                _ => false,
+                            })
+                        });
                         match shaped {
                             Some(p) => self.unify_te(p, m, vars, bindings),
                             None => rest.push(m),
@@ -1463,7 +1524,19 @@ impl Checker<'_> {
                 }
             }
             ast::TypeExpr::Generic { name, args, .. } => {
-                if let Some(inst_args) = self.instance_args_of(&name.name, ty) {
+                // (An iteration protocol, `Iterable<T>`: the element type of
+                // anything iterable, a string's characters included.)
+                let protocol = match args.as_slice() {
+                    [_] if self.instance_args_of(&name.name, ty).is_none() => {
+                        self.protocol_template(&name.name)
+                    }
+                    _ => None,
+                };
+                if let Some(p) = protocol {
+                    if let Some(e) = self.protocol_value_elem(ty, p, name.span) {
+                        self.unify_te(&args[0], e, vars, bindings);
+                    }
+                } else if let Some(inst_args) = self.instance_args_of(&name.name, ty) {
                     for (a, t) in args.iter().zip(inst_args) {
                         self.unify_te(a, t, vars, bindings);
                     }
@@ -1740,7 +1813,11 @@ impl Checker<'_> {
                 continue;
             }
             // Checked again later with the instance's parameter types.
+            // (A callback's array literal for a parameter with a tuple in
+            // it is the tuple: `new Map(xs.map((x) => [x.id, x]))`.)
+            self.tuple_ret_hint = p_ty.as_ref().filter(|t| deep_tuple(t)).and_then(tuple_len);
             let (e, _) = self.speculate(|c| c.check_expr(ctx, a, None));
+            self.tuple_ret_hint = None;
             if let Some(t) = p_ty {
                 self.unify_te(t, e.ty, &vars, &mut bindings);
             }
@@ -2133,6 +2210,21 @@ fn deep_tuple(te: &ast::TypeExpr) -> bool {
         ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => deep_tuple(e),
         ast::TypeExpr::Generic { args, .. } => args.iter().any(deep_tuple),
         _ => false,
+    }
+}
+
+/// The length of the first tuple type in `te` (see `deep_tuple`), when it
+/// has no rest or optional elements.
+fn tuple_len(te: &ast::TypeExpr) -> Option<usize> {
+    match te {
+        ast::TypeExpr::Tuple(elems, _) => elems
+            .iter()
+            .all(|e| matches!(e, ast::TupleElem::Required(_)))
+            .then_some(elems.len()),
+        ast::TypeExpr::Union(members, _) => members.iter().find_map(tuple_len),
+        ast::TypeExpr::Array(e, _) | ast::TypeExpr::ReadonlyArray(e, _) => tuple_len(e),
+        ast::TypeExpr::Generic { args, .. } => args.iter().find_map(tuple_len),
+        _ => None,
     }
 }
 

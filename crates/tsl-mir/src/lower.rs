@@ -492,6 +492,20 @@ fn cast_target_in(prog: &hir::Program, t: Ty, seen: &mut Vec<Ty>) -> Option<Cast
                 CastTarget::Array(Some(Box::new(inner?)))
             }
         }
+        t if t.dict_value().is_some() => {
+            let v = t.dict_value().expect("dictionary");
+            if v.is_dynamic() {
+                CastTarget::Dict(None)
+            } else {
+                if seen.contains(&t) {
+                    return None;
+                }
+                seen.push(t);
+                let inner = cast_target_in(prog, v, seen);
+                seen.pop();
+                CastTarget::Dict(Some(Box::new(inner?)))
+            }
+        }
         t => CastTarget::Class(prog.classes.iter().position(|c| c.ty == t)? as u32),
     })
 }
