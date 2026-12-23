@@ -5413,6 +5413,9 @@ impl Checker<'_> {
                 e.span,
                 "give the value a type",
             );
+            // (Its objects, of no class with an itable for them, as a JSON
+            // object: their properties read by name, checked when read.)
+            self.open_dynamic_target(target, &mut Vec::new());
             return self.narrow_expr(e, target);
         }
         // An `object` for an object type with optional properties only:
@@ -5449,6 +5452,38 @@ impl Checker<'_> {
             .with_help("narrow it first, e.g. with `typeof` or `instanceof`"),
         );
         error_expr(e.span)
+    }
+
+    /// Opens (see `implicit_open`) the object types in `t`, the target of
+    /// a conversion of an `any` value: in it, as array elements,
+    /// dictionary values and union members, and in their properties.
+    fn open_dynamic_target(&mut self, t: Ty, seen: &mut Vec<Ty>) {
+        for m in t.flat().members() {
+            if m.is_nullish() || m.signature().is_some() || seen.contains(&m) {
+                continue;
+            }
+            seen.push(m);
+            if let Some(e) = m.elem() {
+                self.open_dynamic_target(e, seen);
+            } else if let Some(es) = m.tuple_fields() {
+                for x in es {
+                    self.open_dynamic_target(x, seen);
+                }
+            } else if let Some(v) = m.dict_value() {
+                self.open_dynamic_target(v, seen);
+            } else if m.is_structural() {
+                if !self.opened_ifaces.contains(&m) {
+                    self.opened_ifaces.push(m);
+                }
+                let members = self.members_of(m).unwrap_or_default();
+                for f in &members.fields {
+                    self.open_dynamic_target(f.1, seen);
+                }
+                for g in members.methods.iter().filter(|g| g.0.starts_with("get#")) {
+                    self.open_dynamic_target(g.2, seen);
+                }
+            }
+        }
     }
 
     /// Reports a use of the dynamic layer (design doc 1.2.4).

@@ -1326,7 +1326,52 @@ pub(crate) unsafe fn iface_get_dyn(ctx: *mut VmCtx, obj: u64, iface: u32, member
         if let Some(classes) = &f.classes {
             return fn_read(ctx, obj, v, classes, &f.name);
         }
-        from_any(ctx, v, &f.cast, &f.name)
+        let r = from_any(ctx, v, &f.cast, &f.name);
+        keep_converted(ctx, obj, &f.name, &f.cast, v, r);
+        r
+    }
+}
+
+/// After property `name` of `obj` (value `v`) was read by name as `r`
+/// through `cast`: when the conversion made a new object (a dictionary
+/// or array of another representation, from a dynamic object as from
+/// `JSON.parse`), it replaces the property's value, so that later reads
+/// see the same object (and writes to it are kept).
+///
+/// # Safety
+///
+/// As for [`iface_get_dyn`].
+unsafe fn keep_converted(
+    ctx: *mut VmCtx,
+    obj: u64,
+    name: &str,
+    cast: &tsl_mir::DynParam,
+    v: u64,
+    r: u64,
+) {
+    unsafe {
+        if r == v || (*ctx).pending != 0 || tsl_runtime::is_nullish(r) {
+            return;
+        }
+        let e = env(ctx);
+        let prog: &Program = e.prog;
+        let tsl_mir::DynParam::Cast(i) = cast else {
+            return;
+        };
+        let mut t = &prog.casts[*i as usize];
+        while let tsl_mir::CastTarget::Rec(j) = t {
+            t = &prog.casts[*j as usize];
+        }
+        if matches!(t, tsl_mir::CastTarget::Prim(_)) || !e.heap.is_dyn(obj) {
+            return;
+        }
+        let shape = tsl_runtime::dyn_shape(obj);
+        if matches!(
+            e.heap.shapes().prop(shape, name),
+            Some(tsl_runtime::DynProp::Data(_))
+        ) {
+            dyn_assign_named(ctx, obj, name, r);
+        }
     }
 }
 
@@ -1410,7 +1455,11 @@ pub(crate) unsafe fn call_iface_dyn(ctx: *mut VmCtx, iface: u32, method: u32, ar
             if let (Some(classes), 0) = (&m.classes, (*ctx).pending) {
                 return fn_read(ctx, args[0], v, classes, prop);
             }
-            return convert(ctx, v, prop);
+            let r = convert(ctx, v, prop);
+            if let Some(p) = &m.ret {
+                keep_converted(ctx, args[0], prop, p, v, r);
+            }
+            return r;
         }
         let mut all = Vec::with_capacity(args.len());
         all.push(args[0]);

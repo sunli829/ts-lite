@@ -274,24 +274,69 @@ pub(crate) unsafe fn checked_cast(
         CastTarget::Array(elem) if kind == ValueKind::Array => {
             // SAFETY: an array of the heap.
             let tag = unsafe { array_prim(v) };
-            let ok = match elem.as_deref() {
-                None => tag == PRIM_REF,
-                Some(CastTarget::Prim(p)) => tag == p.tag(),
-                Some(t) => {
-                    tag == PRIM_REF
-                        && (0..unsafe { array_len(v) } as i64).all(|i| {
-                            // SAFETY: `i` is in bounds; elements are 0 or
-                            // live objects.
-                            let x = unsafe { array_get(v, i) }.unwrap_or(0);
-                            (unsafe { checked_cast(heap, prog, first_class, x, t) }) == Ok(x)
-                        })
+            match elem.as_deref() {
+                None if tag == PRIM_REF => Ok(v),
+                Some(CastTarget::Prim(p)) if tag == p.tag() => Ok(v),
+                // The elements of an `any[]` (boxed, or objects of another
+                // representation, as from `JSON.parse`) convert into a new
+                // array of the target's representation.
+                Some(t) if tag == PRIM_REF => {
+                    // SAFETY: a live array.
+                    let n = unsafe { array_len(v) } as i64;
+                    let mut items = Vec::with_capacity(n as usize);
+                    let mut same = !matches!(t, CastTarget::Prim(_));
+                    for i in 0..n {
+                        // SAFETY: `i` is in bounds; elements are 0 or live
+                        // objects.
+                        let x = unsafe { array_get(v, i) }.unwrap_or(0);
+                        // SAFETY: as above.
+                        let y = unsafe { checked_cast(heap, prog, first_class, x, t) }
+                            .map_err(|_| fail())?;
+                        same &= y == x;
+                        items.push(y);
+                    }
+                    if same {
+                        return Ok(v);
+                    }
+                    let arr = heap.alloc_array(elem_layout(Some(t)), n as u32);
+                    for (i, y) in items.into_iter().enumerate() {
+                        // SAFETY: `arr` was just allocated with this length.
+                        unsafe { tsl_runtime::array_set(arr, i as i64, y) };
+                    }
+                    Ok(arr)
                 }
-            };
-            if ok {
-                Ok(v)
-            } else {
-                Err(fail())
+                _ => Err(fail()),
             }
+        }
+        // A dynamic object (as from `JSON.parse`) converts into a new
+        // dictionary of its (enumerable data) properties.
+        // SAFETY: an object of the heap.
+        CastTarget::Dict(value) if unsafe { heap.is_dyn(v) } => {
+            // SAFETY: a live dynamic object.
+            let props = unsafe { heap.dyn_props(v, false) };
+            let mut keys = Vec::with_capacity(props.len());
+            let mut values = Vec::with_capacity(props.len());
+            for (name, p) in props {
+                if !matches!(p, tsl_runtime::DynProp::Data(_)) {
+                    return Err(fail());
+                }
+                // SAFETY: as above.
+                let x = unsafe { heap.dyn_slot_value(v, &name) }.unwrap_or(UNDEFINED);
+                let y = match value.as_deref() {
+                    None => x,
+                    // SAFETY: `x` is 0 or a live object.
+                    Some(t) => unsafe { checked_cast(heap, prog, first_class, x, t) }
+                        .map_err(|_| fail())?,
+                };
+                keys.push(heap.alloc_str(&name));
+                values.push(y);
+            }
+            Ok(dict_new(
+                heap,
+                elem_layout(value.as_deref()),
+                &keys,
+                &values,
+            ))
         }
         // SAFETY: an object of the heap.
         CastTarget::Dict(value) if unsafe { heap.is_dict(v) } => {
@@ -347,7 +392,9 @@ pub(crate) unsafe fn checked_cast(
                 CastTarget::Prim(p) if kind != ValueKind::Prim(p.tag()) => {
                     Ok(heap.alloc_prim(p.tag(), raw))
                 }
-                _ => Ok(v),
+                CastTarget::Prim(_) => Ok(v),
+                // (A new object when converted.)
+                _ => Ok(raw),
             }
         }
         _ => Err(fail()),
@@ -695,6 +742,30 @@ pub(crate) unsafe fn dyn_index(
 }
 
 /// A dictionary literal: `keys` are string values.
+/// The element layout of an array (or dictionary) of `elem` values (any
+/// value for `None`).
+fn elem_layout(elem: Option<&CastTarget>) -> tsl_runtime::ElemLayout {
+    match elem {
+        Some(CastTarget::Prim(p)) => {
+            let size = match p {
+                PrimKind::U8 | PrimKind::Bool => 1,
+                PrimKind::I32 | PrimKind::F32 => 4,
+                PrimKind::I64 | PrimKind::F64 => 8,
+            };
+            tsl_runtime::ElemLayout {
+                size,
+                is_ref: false,
+                prim: p.tag(),
+            }
+        }
+        _ => tsl_runtime::ElemLayout {
+            size: 8,
+            is_ref: true,
+            prim: PRIM_REF,
+        },
+    }
+}
+
 pub(crate) fn dict_new(
     heap: &mut Heap,
     layout: tsl_runtime::ElemLayout,
