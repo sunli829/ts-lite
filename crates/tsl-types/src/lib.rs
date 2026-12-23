@@ -677,6 +677,9 @@ struct Checker<'a> {
     /// arguments, by function and number (`None`: not possible; see
     /// `restspec`).
     rest_specs: HashMap<(FuncId, usize), Option<FuncId>>,
+    /// The functions converting an `any` value to a type with function
+    /// members (see `any_to_callable`), by type.
+    any_casts: HashMap<Ty, FuncId>,
     /// The number of rest arguments of such versions.
     rest_arity: HashMap<FuncId, usize>,
     /// Imports of functions of native modules the prelude declares
@@ -1073,6 +1076,7 @@ impl<'a> Checker<'a> {
             typeof_waits: None,
             late_sigs: Vec::new(),
             rest_specs: HashMap::new(),
+            any_casts: HashMap::new(),
             rest_arity: HashMap::new(),
             native_imports: Vec::new(),
             proto_methods: HashMap::new(),

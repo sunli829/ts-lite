@@ -1,0 +1,13 @@
+console.log: fn:str:x
+console.log: str:y
+console.log: obj:z
+console.log: none
+console.log: fn:fn:obj:deep
+console.log: a1
+console.log: 8 5
+console.log: cb hi
+console.log: TypeError: cannot convert a string to `number`
+console.log: key a true
+console.log: 8
+console.log: 42
+console.log: unknown 3

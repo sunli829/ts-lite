@@ -340,23 +340,30 @@ impl Checker<'_> {
                     match self.members_of(ty) {
                         None => other("its members are not known".into()),
                         Some(members) => {
-                            if let Some((m, ..)) = members.methods.first() {
+                            // Properties a class implements with accessors
+                            // (`get#p` / `set#p`) are properties here too.
+                            let mut all = members.fields.clone();
+                            let mut method = None;
+                            for (name, params, ret) in &members.methods {
+                                if let Some(p) = name.strip_prefix("get#").filter(|_| params.is_empty()) {
+                                    if !all.iter().any(|f| f.0 == p) {
+                                        all.push((p.to_owned(), *ret, false));
+                                    }
+                                } else if !name.starts_with("set#") {
+                                    method.get_or_insert(name.clone());
+                                }
+                            }
+                            if let Some(m) = method {
                                 other(format!("`{ty}` has method `{m}`"))
                             } else {
-                                let fields = members
-                                    .fields
+                                let fields = all
                                     .iter()
                                     .map(|(name, fty, _)| (name.clone(), self.type_desc(*fty)))
                                     .collect();
                                 let shape = Ty::object(
-                                    members
-                                        .fields
-                                        .iter()
-                                        .map(|(n, t, _)| (n.clone(), *t))
-                                        .collect(),
+                                    all.iter().map(|(n, t, _)| (n.clone(), *t)).collect(),
                                 );
-                                let order: Vec<String> =
-                                    members.fields.iter().map(|f| f.0.clone()).collect();
+                                let order: Vec<String> = all.iter().map(|f| f.0.clone()).collect();
                                 let class = self.shape_class(shape, &order);
                                 hir::TypeDesc::Object {
                                     class: hir::ClassId(class as u32),

@@ -1266,7 +1266,10 @@ impl Checker<'_> {
                 target.members()
             };
             for m in members {
-                if let Some(w) = self.fewer_params_adapter(&e, m) {
+                if let Some(w) = self
+                    .fewer_params_adapter(&e, m)
+                    .or_else(|| self.dynamic_params_adapter(&e, m))
+                {
                     return if m == target {
                         w
                     } else {
@@ -1415,9 +1418,12 @@ impl Checker<'_> {
             // A function called through `any` gets `any` arguments, which
             // convert to its parameters' types: their objects may be
             // dynamic ones (`JSON.parse`'s), read by name.
-            if let Some((params, _)) = e.ty.signature() {
-                for p in params {
-                    self.open_dynamic_target(p, &mut Vec::new());
+            // (Also a member of a union: an optional callback.)
+            for m in e.ty.members() {
+                if let Some((params, _)) = m.signature() {
+                    for p in params {
+                        self.open_dynamic_target(p, &mut Vec::new());
+                    }
                 }
             }
             // Any value becomes `any` / `unknown`; primitives are boxed.
@@ -5428,6 +5434,27 @@ impl Checker<'_> {
             self.open_dynamic_target(target, &mut Vec::new());
             return self.narrow_expr(e, target);
         }
+        // A function type, or a union with one: through an adapter calling
+        // the value at run time.
+        if e.ty == Ty::Any {
+            if let Some(f) = self.any_to_callable(target) {
+                self.perf(
+                    codes::PERF_DYN_PROP,
+                    format!("`any` value checked and converted to `{target}` at run time"),
+                    e.span,
+                    "give the value a type",
+                );
+                let span = e.span;
+                return mk(
+                    ExprKind::Call {
+                        func: f,
+                        args: vec![e],
+                    },
+                    target,
+                    span,
+                );
+            }
+        }
         // An `object` for an object type with optional properties only:
         // read by name (see `open_fit`).
         let e = if e.ty == Ty::AnyObject {
@@ -5681,6 +5708,256 @@ impl Checker<'_> {
             vec![hir::Stmt::Return(Some(call))]
         };
         let name = "<fewer parameters>".to_string();
+        let w = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: wp.clone(),
+            ret: Some(wr),
+            hir: Some(hir::Function {
+                name,
+                params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+                ret: wr,
+                locals,
+                body,
+                span,
+                captures: Some(vec![hir::Capture {
+                    ty: x.ty,
+                    boxed: false,
+                }]),
+            }),
+            this_class: None,
+            class_scope: None,
+        });
+        Some(mk(
+            ExprKind::Closure {
+                func: w,
+                captures: vec![x.clone()],
+            },
+            target,
+            span,
+        ))
+    }
+
+    /// The function converting an `any` value to `target`, a function type
+    /// or a union with one function member whose other members `any`
+    /// converts to: a function value becomes a closure of the type calling
+    /// it at run time (its arguments as `any`, its result checked); other
+    /// values convert to the other members (a `TypeError` when none fits).
+    pub(crate) fn any_to_callable(&mut self, target: Ty) -> Option<hir::FuncId> {
+        if let Some(&f) = self.any_casts.get(&target) {
+            return Some(f);
+        }
+        let members = target.flat().members();
+        let (fns, rest): (Vec<Ty>, Vec<Ty>) = members
+            .into_iter()
+            .partition(|m| m.signature().is_some() && !m.is_structural());
+        let [fty] = fns[..] else {
+            return None;
+        };
+        if fty.has_rest() {
+            return None;
+        }
+        let rest = Ty::union(rest);
+        if rest != Ty::Never && !(self.castable(rest) || rest.non_null().is_structural()) {
+            return None;
+        }
+        let span = Span::default();
+        let name = format!("<any as {target}>");
+        // Reserved first: the result of the function type may be `target`.
+        let id = self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: vec![Ty::Any],
+            ret: Some(target),
+            hir: None,
+            this_class: None,
+            class_scope: None,
+        });
+        self.any_casts.insert(target, id);
+        let value = || mk(ExprKind::Load(Place::Local(hir::LocalId(0))), Ty::Any, span);
+        let adapter = self.any_fn_adapter(value(), fty);
+        let result = if rest == Ty::Never {
+            adapter
+        } else {
+            let other = self.cast_dynamic(value(), rest);
+            // (Wrapped: a conversion that only retypes keeps the cast's own
+            // type.)
+            let ty = other.ty;
+            let other = mk(
+                ExprKind::Seq {
+                    stmts: Vec::new(),
+                    value: Box::new(other),
+                },
+                ty,
+                span,
+            );
+            let other = self.coerce(other, target);
+            let adapter = self.coerce(adapter, target);
+            mk(
+                ExprKind::Cond {
+                    cond: Box::new(mk(
+                        ExprKind::TypeTest {
+                            expr: Box::new(value()),
+                            test: hir::TypeTest::Function,
+                        },
+                        Ty::Bool,
+                        span,
+                    )),
+                    then: Box::new(adapter),
+                    else_: Box::new(other),
+                },
+                target,
+                span,
+            )
+        };
+        self.funcs[id.0 as usize].hir = Some(hir::Function {
+            name,
+            params: vec![hir::LocalId(0)],
+            ret: target,
+            locals: vec![hir::Local {
+                name: "<value>".into(),
+                ty: Ty::Any,
+                boxed: false,
+            }],
+            body: vec![hir::Stmt::Return(Some(result))],
+            span,
+            captures: None,
+        });
+        Some(id)
+    }
+
+    /// A closure of function type `fty` calling `f` (an `any` value) at
+    /// run time: its arguments as `any`, its result converted to the
+    /// type's.
+    fn any_fn_adapter(&mut self, f: hir::Expr, fty: Ty) -> hir::Expr {
+        let (params, ret) = fty.signature().expect("a function type");
+        let span = f.span;
+        let mut locals = vec![hir::Local {
+            name: "<closure>".into(),
+            ty: fty,
+            boxed: false,
+        }];
+        let mut args = vec![mk(ExprKind::Load(Place::Capture(0)), Ty::Any, span)];
+        for (i, &p) in params.iter().enumerate() {
+            locals.push(hir::Local {
+                name: format!("<arg{i}>"),
+                ty: p,
+                boxed: false,
+            });
+            args.push(mk(
+                ExprKind::Load(Place::Local(hir::LocalId(i as u32 + 1))),
+                p,
+                span,
+            ));
+        }
+        let call = self.any_prim(hir::InstPrim::ReflectApply, args, span);
+        let body = if ret == Ty::Void || ret == Ty::Undefined {
+            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
+        } else {
+            let result = if ret == Ty::Any || ret == Ty::Unknown {
+                self.coerce(call, ret)
+            } else {
+                self.cast_dynamic(call, ret)
+            };
+            vec![hir::Stmt::Return(Some(result))]
+        };
+        let name = format!("<any as {fty}>");
+        let w = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: params.clone(),
+            ret: Some(ret),
+            hir: Some(hir::Function {
+                name,
+                params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+                ret,
+                locals,
+                body,
+                span,
+                captures: Some(vec![hir::Capture {
+                    ty: Ty::Any,
+                    boxed: false,
+                }]),
+            }),
+            this_class: None,
+            class_scope: None,
+        });
+        mk(
+            ExprKind::Closure {
+                func: w,
+                captures: vec![f],
+            },
+            fty,
+            span,
+        )
+    }
+
+    /// `x`, a function with `any` (or `unknown`) parameters or result, as
+    /// one of type `target` (`(e: any) => void` as `(e: KeyEvent) => void`,
+    /// as TypeScript allows): a closure calling it with its arguments as
+    /// `any`, its `any` result checked and converted to `target`'s.
+    fn dynamic_params_adapter(&mut self, x: &hir::Expr, target: Ty) -> Option<hir::Expr> {
+        let (hp, hr) = x.ty.signature()?;
+        let (wp, wr) = target.signature()?;
+        let dynamic_param = |w: Ty, h: Ty| h.is_dynamic() && w != h;
+        let dynamic_ret = hr.is_dynamic() && wr != hr && wr != Ty::Void;
+        if hp.len() > wp.len()
+            || x.ty.has_rest()
+            || target.has_rest()
+            || !(wp.iter().zip(&hp).any(|(&w, &h)| dynamic_param(w, h)) || dynamic_ret)
+            || !(hr == wr || wr == Ty::Void || hr.is_dynamic() || self.same_repr_subtype(hr, wr))
+            || !wp
+                .iter()
+                .zip(&hp)
+                .all(|(&w, &h)| w == h || h.is_dynamic() || self.same_repr_subtype(w, h))
+        {
+            return None;
+        }
+        let span = x.span;
+        let mut locals = vec![hir::Local {
+            name: "<closure>".into(),
+            ty: target,
+            boxed: false,
+        }];
+        let mut args = Vec::new();
+        for (i, &w) in wp.iter().enumerate() {
+            locals.push(hir::Local {
+                name: format!("<arg{i}>"),
+                ty: w,
+                boxed: false,
+            });
+            let Some(&h) = hp.get(i) else {
+                continue;
+            };
+            let a = mk(
+                ExprKind::Load(Place::Local(hir::LocalId(i as u32 + 1))),
+                w,
+                span,
+            );
+            args.push(if h.is_dynamic() {
+                self.coerce(a, h)
+            } else {
+                let mut a = a;
+                a.ty = h;
+                a
+            });
+        }
+        let mut call = mk(
+            ExprKind::CallClosure {
+                callee: Box::new(mk(ExprKind::Load(Place::Capture(0)), x.ty, span)),
+                args,
+            },
+            hr,
+            span,
+        );
+        let body = if wr == Ty::Void {
+            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
+        } else if hr.is_dynamic() && hr != wr {
+            vec![hir::Stmt::Return(Some(self.cast_dynamic(call, wr)))]
+        } else {
+            call.ty = wr;
+            vec![hir::Stmt::Return(Some(call))]
+        };
+        let name = "<any parameters>".to_string();
         let w = hir::FuncId(self.funcs.len() as u32);
         self.push_synth_func(crate::SynthFunc {
             name: name.clone(),
