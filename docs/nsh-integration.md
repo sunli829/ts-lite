@@ -33,10 +33,12 @@ what a better fix looks like. Remove an entry when it is fixed.
 ## Status (2026-12-24)
 
 Examples that start: counter, desktop, embedded, host-echo,
-keyboard-capture, tasks, tray (7 of 12). hopper compiles and stops at
-`new Path2D` (canvas); extra needs node modules (`fs/promises`,
-`process`) and nsh-extra's classes; gallery many nsh APIs; post-editor
-`nsh-base` features; rust-exports its app crate's classes and `gpuView`.
+keyboard-capture, rust-exports, tasks, tray (8 of 12). rust-exports runs
+end to end on the engine (`nsh-engine` `tests/tsl.rs`: its module, class,
+callbacks and Rust signal). hopper compiles and stops at `new Path2D`
+(canvas); extra needs node modules (`fs/promises`, `process`) and
+nsh-extra registered; gallery many nsh APIs; post-editor `nsh-base`
+features.
 
 ## Build and packaging
 
@@ -159,17 +161,16 @@ keyboard-capture, tasks, tray (7 of 12). hopper compiles and stops at
   rendered by their specs) and `Input`; `{set}:decl.d.ts` the rest, with
   imports of the names it mentions of `nsh:types` / `nsh` / `nsh/desktop`
   (by words in the text, as nsh-js does); `{set}` both.
-- **Values that are not components are declarations**: modules (`Toast`),
-  classes (`RichEditor`) and functions are `undefined` or throw when
-  called. nsh-js's own values for a set (`NavStack`, `NavPage`, `Dialog`,
-  `createNavStack`, the re-exports) are not there at all.
+- **Functions of modules and classes are generated** (see below); other
+  declared values are `undefined` or throw when called.
 - **`decode_prop` misses state styles** (`headerStyle`), part classes
   (`headerClass`) and nested `ios` / `android` props ("unsupported prop").
 - **`rustComponent` reads `children` and slot getters twice**, building the
   children twice (the first copy is orphaned).
 - **Props are decoded from JSON** through a `JsHost` over JSON
-  (`json_host.rs`): render-function props, callbacks, class instances and
-  animated values do not cross; a node is an object with `id` and `tag`.
+  (`json_host.rs`): render-function props and animated values do not
+  cross, and functions inside props are dropped by `JSON.stringify`; a
+  node is an object with `id` and `tag`.
 - **Not implemented**: ref methods (the ref gets `{ node }`), `Items`
   lists, lazy children (`$children`), render functions (`$render`),
   promise-returning methods.
@@ -198,6 +199,34 @@ keyboard-capture, tasks, tray (7 of 12). hopper compiles and stops at
   cuts the declaration out of the `.d.ts` by matching braces).
 - **`NSH_TSL_DUMP=dir`** writes each set's generated impl and decl there;
   debugging only.
+
+## Class instances, callbacks and Rust signals (`json_host.rs` handles)
+
+- **Instances cross as handles** `{ $instance, $class }` of the app's
+  `HandleTable`; the generated TS class's object holds the id and its
+  members call `classCall` with JSON arguments. An instance is kept until
+  `dispose()` (ts-lite has no finalizers), and the runtime keeps each
+  instance's object in a map for identity: **both leak** without
+  `dispose()`. Fix: weak references / finalizers in ts-lite.
+- **Classes are found by name** across the UI sets (two sets' classes of
+  one name clash). An `interface` class's objects are of a generated class
+  `X$Impl`, converted to the declared interface.
+- **Functions cross as handles** `{ $callback }` only where a parameter's
+  TS type text is a function type (`(…) =>`); functions inside objects and
+  arrays do not. One function passed twice is two callbacks (Rust's "same
+  function" checks fail). `call_now` (inside a synchronous call) is posted
+  instead and runs after the call returns; a callback returning a promise
+  is not awaited (`settles`). The runtime forgets a function when Rust
+  drops its handle.
+- **Rust signals** (`Accessor<T>`) cross as `{ $signal, value }`; the
+  runtime makes a `Cell` that Rust's posted writes update. The writer
+  always answers that the signal is alive, so Rust's mirroring effect never
+  stops. Fix: weak references in ts-lite.
+- **`$name` props of native components / GPU views** are sent as JSON;
+  animated values are not bound.
+- **Core events delivered**: `JsEvent::Event` and `JsEvent::Component` (a
+  Rust component's event, to `onNativeEvent`); `LayoutListener`,
+  `Children`, `Render`, `Unrender` and `Rows` are not.
 
 ## ts-lite gaps found (worked around)
 
