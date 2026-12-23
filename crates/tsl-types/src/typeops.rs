@@ -817,6 +817,10 @@ impl Checker<'_> {
                 Ty::union(out)
             };
         }
+        // `any[K]` is `any` (as TypeScript).
+        if obj == Ty::Any {
+            return Ty::Any;
+        }
         if let Some(elems) = tuple_elems(obj) {
             if let Some(names) = self.key_names(index) {
                 let mut tys = Vec::new();
@@ -1527,7 +1531,13 @@ impl Checker<'_> {
         name: &ast::Ident,
         args: &[ast::TypeExpr],
     ) -> Option<Ty> {
-        if self.module_get(&name.name).is_some() || self.type_param(&name.name).is_some() {
+        // (`Array` is also a value: only a type of that name shadows it.)
+        let shadowed = match self.module_get(&name.name) {
+            Some(Binding::Class(_) | Binding::Interface(_) | Binding::Alias(_)) => true,
+            Some(_) => name.name != "Array",
+            None => false,
+        };
+        if shadowed || self.type_param(&name.name).is_some() {
             return None;
         }
         let span = name.span;
@@ -1584,6 +1594,17 @@ impl Checker<'_> {
             }
         };
         Some(match name.name.as_str() {
+            // `Array<T>` is `T[]` (a type apart from the value `Array`).
+            "Array" => {
+                if let Some(e) = one(self) {
+                    return Some(e);
+                }
+                let t = self.resolve_type(&args[0]);
+                if t == Ty::Error {
+                    return Some(t);
+                }
+                Ty::array(t)
+            }
             "Partial" => {
                 if let Some(e) = one(self) {
                     return Some(e);

@@ -151,6 +151,7 @@ impl SyntaxTransform for NshJsx {
             primitives: imported_primitives(module),
             templates: Vec::new(),
             template_ids: HashMap::new(),
+            host_props: None,
         };
         c.visit_module(module);
         let mut diags = std::mem::take(&mut c.diags);
@@ -598,6 +599,10 @@ struct Compiler<'s> {
     primitives: HashMap<String, Compiled>,
     templates: Vec<String>,
     template_ids: HashMap<String, usize>,
+    /// The props type of the host element whose attributes are compiled
+    /// (`Parameters<typeof View>[0]`): their values are checked against
+    /// it, which gives them their contextual types, as TSX does.
+    host_props: Option<String>,
 }
 
 fn pattern_names(p: &Pattern, out: &mut Vec<String>) {
@@ -1142,6 +1147,11 @@ impl Compiler<'_> {
     /// A host element: its statements go to `body`; returns its variable.
     fn host(&mut self, el: JsxElement, core: &str, g: &mut Gen, body: &mut String) -> String {
         let v = self.var();
+        let outer = self.host_props.take();
+        self.host_props = match &el.name {
+            Some(JsxName::Ident(i)) => Some(format!("Parameters<typeof {}>[0]", i.name)),
+            _ => None,
+        };
         let element = self.use_helper("element");
         body.push_str(&format!("const {v} = {element}({});", quote(core)));
         let has_children = el.children.iter().any(|c| match c {
@@ -1206,6 +1216,7 @@ impl Compiler<'_> {
                 }
             }
         }
+        self.host_props = outer;
         let shows_text = core == "text";
         if !shows_text {
             self.check_unshown_text(core, &el.children);
@@ -1321,7 +1332,10 @@ impl Compiler<'_> {
         } else {
             is_dynamic(&e)
         };
-        let hole = g.hole(e);
+        let mut hole = g.hole(e);
+        if let Some(props) = &self.host_props {
+            hole = format!("({hole} satisfies {props}[{}])", quote(name));
+        }
         if dynamic {
             let bind = self.use_helper("bindProp");
             body.push_str(&format!("{bind}({v}, {}, () => {hole});", quote(name)));

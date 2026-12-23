@@ -234,6 +234,35 @@ impl Checker<'_> {
         if tys.len() == 1 {
             return tys[0];
         }
+        // Over a union, of each member (as TypeScript: `A & (B | C)` is
+        // `(A & B) | (A & C)`); `null` / `undefined` with object types have
+        // no common value.
+        if let Some(i) = tys.iter().position(|t| t.is_union()) {
+            let rest: Vec<Ty> = tys
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, t)| *t)
+                .collect();
+            let mut out = Vec::new();
+            for m in tys[i].members() {
+                if m.is_nullish() && rest.iter().all(|t| t.is_structural()) {
+                    continue;
+                }
+                let mut parts = rest.clone();
+                parts.push(m);
+                match self.intersection_type(parts, span) {
+                    Ty::Error => return Ty::Error,
+                    Ty::Never => {}
+                    t => out.push(t),
+                }
+            }
+            return if out.is_empty() {
+                Ty::Never
+            } else {
+                Ty::union(out)
+            };
+        }
         // A function type with object types: a function with properties,
         // its function the hidden property `#call`.
         let is_fn = |t: &Ty| t.signature().is_some() && !t.is_structural();
@@ -365,7 +394,9 @@ impl Checker<'_> {
             merged.rest_methods.extend(m.rest_methods);
         }
         if !has_methods {
-            return Ty::object(merged.fields.into_iter().map(|(n, t, _)| (n, t)).collect());
+            let ty = Ty::object(merged.fields.into_iter().map(|(n, t, _)| (n, t)).collect());
+            self.inherit_discriminants(ty, &structural);
+            return ty;
         }
         let name = structural
             .iter()
@@ -388,7 +419,27 @@ impl Checker<'_> {
             index: None,
             index_ty: None,
         });
+        self.inherit_discriminants(ty, &structural);
         ty
+    }
+
+    /// The discriminants (literal-typed properties) of `parts` are those of
+    /// their intersection `ty` too.
+    fn inherit_discriminants(&mut self, ty: Ty, parts: &[Ty]) {
+        let found: Vec<((Ty, String), Vec<hir::Const>)> = self
+            .discriminants
+            .iter()
+            .filter(|((t, _), _)| parts.contains(t))
+            .map(|((_, n), v)| ((ty, n.clone()), v.clone()))
+            .collect();
+        for (key, values) in found {
+            let entry = self.discriminants.entry(key).or_default();
+            for v in values {
+                if !entry.contains(&v) {
+                    entry.push(v);
+                }
+            }
+        }
     }
 
     /// `class & objs` (see [`tsl_hir::TyKind::Ext`]): the properties of

@@ -1881,6 +1881,24 @@ impl Lowerer {
                 span: self.span(d.span),
             });
         }
+        // `interface A extends Array<T> {}`: an array type (the way to
+        // name a recursive one, `JSX.Element`'s).
+        let array_of = match (d.body.body.as_slice(), d.extends.as_slice()) {
+            ([], [h]) if matches!(&h.type_name, o::TSTypeName::IdentifierReference(r) if r.name == "Array") => {
+                h.type_arguments.as_deref().filter(|a| a.params.len() == 1)
+            }
+            _ => None,
+        };
+        if let Some(args) = array_of {
+            let elem = self.type_expr(&args.params[0])?;
+            let span = self.span(d.span);
+            return Some(Item::TypeAlias {
+                name: self.ident(d.id.name.as_str(), d.id.span),
+                type_params,
+                ty: TypeExpr::Array(Box::new(elem), span),
+                span,
+            });
+        }
         let mut extends = Vec::new();
         for h in &d.extends {
             match &h.type_name {

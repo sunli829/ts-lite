@@ -947,10 +947,12 @@ impl Checker<'_> {
         // expected type gives a named type it converts to (`const hs: Hop[] =
         // Array.from(..., () => ({ ... }))`): the named type, so that the
         // literals are created as it.
+        // (Also one inferred from any argument as `null` / `undefined` or
+        // literals where the expected type is wider, but one the receiver
+        // gives: `Promise.resolve(null)` for a `Promise<T | null>`, which
+        // TypeScript accepts as a subtype.)
+        let narrow = |t: Ty| t.members().iter().all(|m| m.is_nullish() || m.is_literal());
         for (k, &c) in &contextual {
-            if bound_before.contains(k) {
-                continue;
-            }
             let Some(&b) = bindings.get(k) else {
                 continue;
             };
@@ -958,7 +960,12 @@ impl Checker<'_> {
                 t.elem().unwrap_or(t).is_structural()
                     && t.elem().unwrap_or(t) != c.elem().unwrap_or(c)
             };
-            if b != c && c != Ty::Error && anon(b) && !b.is_union() && self.can_coerce_to(b, c) {
+            let widen = if bound_before.contains(k) {
+                narrow(b) && !fixed.contains_key(k)
+            } else {
+                (anon(b) && !b.is_union()) || narrow(b)
+            };
+            if b != c && c != Ty::Error && !c.is_dynamic() && widen && self.can_coerce_to(b, c) {
                 bindings.insert(k.clone(), c);
             }
         }
