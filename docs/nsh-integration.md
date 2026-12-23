@@ -12,8 +12,12 @@ what a better fix looks like. Remove an entry when it is fixed.
   `tsl-integration` (on nsh main `92c6396d6`, 2026-12-24):
   - `crates/nsh-tsl`: the runtime. TypeScript sources in `runtime/`
     (`reactive.ts` the graph, `rt.ts` the renderer `nsh:rt`, `nsh.ts`,
-    `desktop.ts`); `src/lib.rs` compiles the app with ts-lite + `NshJsx` and
-    turns the host module `native:nsh` into `nsh_core::Op`s.
+    `desktop.ts`, `components.ts` the UI sets' components); `src/lib.rs`
+    compiles the app with ts-lite + `NshJsx` and turns the host module
+    `native:nsh` into `nsh_core::Op`s; `src/payload.rs` encodes event
+    payloads; `src/ui_sets.rs` + `src/json_host.rs` serve UI sets.
+  - Tests: `tests/counter.rs`, `tests/examples.rs` (keyboard-capture, a
+    fixture with `nsh/base`'s `Button` and `Input`).
   - `nsh-engine` feature `tsl`: `BundleCode::TsLite { path, source }`,
     `Bundle::ts_lite`, `src/script_tsl.rs` (a `Script` over `nsh_tsl::App`),
     test `tests/tsl.rs` (the counter example end to end).
@@ -45,8 +49,10 @@ what a better fix looks like. Remove an entry when it is fixed.
   Structured style values (`transform` lists, shadow layers) are dropped
   with a warning. Fix: a `HostInput` over ts-lite values (needs a reflection
   API on `HostCx`: kind, field by name, keys, array items).
-- **Event payloads are not passed**: handlers get `{}`. Fix: encode
-  `EventPayload` (JSON or typed host objects).
+- **Event payloads cross as JSON** (`src/payload.rs`, a port of nsh-js's
+  `payload_object`): files are `{ name, type, size, lastModified, bytes }`
+  instead of `File`s, a drag's Rust value is dropped, non-finite numbers
+  become `null`, key order is serde_json's. Fix: typed host objects.
 - **No `Release` ops**: nodes are never released to the core (no GC hook on
   `ViewNode`). Fix: a finalizer / weak table in ts-lite, or explicit release
   on disposal.
@@ -60,11 +66,39 @@ what a better fix looks like. Remove an entry when it is fixed.
 - **`Window` is the mobile one** (returns its children); no desktop windows.
 - **Missing APIs**: timers, `fetch`, `resource`, `List`, `Loading`,
   `ErrorBoundary`, `linkedSignal`, `split`, animations, i18n, chunks, hot
-  updates, extensions, `nsh/mobile`, `nsh/web`, UI sets (`nsh/base`).
+  updates, extensions, `nsh/mobile`, `nsh/web`, desktop APIs
+  (`currentWindow`, `Menu`, `titleBar`), `platform`, `colorScheme`.
+
+## UI sets (`nsh/base`, `src/ui_sets.rs`, `runtime/components.ts`)
+
+- **The set's module is generated with `any` types**: names come from the
+  set's declarations (so `nsh-tsl` turns on nsh-core's `declarations`
+  feature, which links their text into the binary); every type is
+  `type X<A0 = any, …> = any` and every component `(props: any) => any`.
+  Apps are not type-checked against the components. Fix: ts-lite reads the
+  `.d.ts` nsh generates (needs `declare`, `Omit`, …), or nsh emits
+  ts-lite-checkable declarations.
+- **Values that are not components throw when used**: modules (`Toast`),
+  classes (`RichEditor`), functions (`createRichEditor`), and nsh-js's own
+  values but `Input` (`NavStack`, `NavPage`, `Dialog`, `createNavStack`).
+- **Props are decoded from JSON** through a `JsHost` over JSON
+  (`json_host.rs`): render-function props, callbacks, class instances and
+  animated values do not cross; a node is an object with `id` and `tag`.
+- **Not implemented**: ref methods (the ref gets `{ node }`), `Items`
+  lists, lazy children (`$children`), render functions (`$render`),
+  promise-returning methods.
+- **Host props of a component** go through the host element path (`prop`)
+  as nsh-js does, but every prop is re-read on any change (one effect).
 - **`signal` has one signature** (`signal<T>(value: T, options?)`); the
   `signal<T = undefined>()` overload is missing.
 
 ## ts-lite gaps found (worked around)
+
+- **Host elements' props are `any`** (`View(props: any)` in `nsh.ts`), so a
+  handler without a parameter type (`onLayout={(e) => …}`) is an implicit
+  `any` error, as in tsc without a contextual type. The desktop example
+  stops there. Fix: give `View`, `Text`, … nsh's prop types (port
+  `types.d.ts`'s `ViewProps` etc. into the runtime).
 
 - **Inference from an optional generic parameter**: `equalsOf(options)` with
   `options?: SignalOptions<T>` infers `T` as `unknown` (tsc: from the
@@ -112,5 +146,11 @@ what a better fix looks like. Remove an entry when it is fixed.
   cast instead of being `undefined`.
 - **`Object.keys` / `for...in` on a static object** list declared optional
   fields that are absent (as `undefined`), unlike node.
+- **Function parameters are opened when the function becomes `any`**: any
+  interface in a parameter of a function converted to `any` is open (read
+  by name), since a dynamic call may pass a `JSON.parse` object. Reads
+  through those interfaces are slower everywhere. Fix: convert at the call
+  (copy the dynamic object into the interface's layout) or open per
+  function entry.
 - **Expando functions** are only recognized when the property assignments
   of function expressions directly follow `const f = <function>`.
