@@ -982,6 +982,17 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                 }
             }
         }
+        // A function with properties (an object whose function is its
+        // `#call` field): its function.
+        if let (None, ValueKind::Object(t)) = (name, kind) {
+            if t >= e.first_class && t - e.first_class < prog.classes.len() as u32 {
+                let class = &prog.classes[(t - e.first_class) as usize];
+                if let Some((_, off, _, _)) = class.fields.iter().find(|f| f.0 == "#call") {
+                    callee = tsl_runtime::read_ref_field(callee, *off as u16);
+                    kind = e.heap.kind_of(callee);
+                }
+            }
+        }
         let orig_name = name;
         let name = if callee != args[0] { None } else { name };
         let func = match (name, kind) {
@@ -1042,17 +1053,11 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
         } else {
             args
         };
-        if sig.params.len() != call_args.len() {
-            return type_error(
-                ctx,
-                format!(
-                    "`{}` expects {} arguments, got {}",
-                    prog.funcs[func as usize].name,
-                    sig.params.len() - 1,
-                    call_args.len() - 1
-                ),
-            );
-        }
+        // As in JavaScript: extra arguments are dropped, missing ones are
+        // `undefined` (which any value may be at run time).
+        let mut padded = call_args[..call_args.len().min(sig.params.len())].to_vec();
+        padded.resize(sig.params.len(), tsl_runtime::UNDEFINED);
+        let call_args = &padded[..];
         let mut all = vec![callee];
         for (a, p) in call_args[1..].iter().zip(&sig.params[1..]) {
             match p {
@@ -1133,6 +1138,24 @@ unsafe fn dyn_prop(ctx: *mut VmCtx, obj: u64, key: u64) -> u64 {
             };
         }
         let name = tsl_runtime::str_ref(key).into_owned();
+        // An array index written as a string (`for (const k in xs) xs[k]`).
+        if e.heap.kind_of(obj) == ValueKind::Array {
+            if let Ok(i) = name.parse::<u32>() {
+                if i.to_string() == name {
+                    let index = e
+                        .heap
+                        .alloc_prim(tsl_runtime::PRIM_F64, f64::from(i).to_bits());
+                    return match crate::dynamic::dyn_index(e.heap, prog, e.first_class, obj, index)
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            raise(ctx, err);
+                            0
+                        }
+                    };
+                }
+            }
+        }
         dyn_prop_named(ctx, obj, &name)
     }
 }

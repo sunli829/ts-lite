@@ -1118,7 +1118,20 @@ pub(crate) unsafe fn program_intrinsic(
                                 keys.push(name.clone());
                             }
                         }
+                        // (Then the properties of its dynamic area, design
+                        // doc 11.17.)
+                        if let Some(d) = heap.ext_area(raw) {
+                            keys.extend(
+                                heap.shapes()
+                                    .keys(tsl_runtime::dyn_shape(d))
+                                    .iter()
+                                    .cloned(),
+                            );
+                        }
                     }
+                } else if heap.kind_of(raw) == ValueKind::Array {
+                    // An array's indices, as `for...in` / `Object.keys`.
+                    keys = (0..array_len(raw)).map(|i| i.to_string()).collect();
                 }
                 let layout = tsl_runtime::ElemLayout {
                     size: 8,

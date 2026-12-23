@@ -5,6 +5,7 @@
 //! diagnostics.
 
 pub mod ast;
+pub mod expando;
 pub mod jsx;
 mod lower;
 pub mod visit;
@@ -71,6 +72,7 @@ pub fn parse_file_with(
     if path.ends_with(".tsx") {
         diags.extend(jsx::desugar(&mut module));
     }
+    expando::rewrite(&mut module);
     (module, diags)
 }
 

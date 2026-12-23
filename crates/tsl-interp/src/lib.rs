@@ -2648,6 +2648,14 @@ fn typeof_tag(
                 // primitives.
                 Some(ClassKind::BigInt) => "bigint",
                 Some(ClassKind::Symbol) => "symbol",
+                // A function with properties (its function is `#call`).
+                _ if prog.classes[(t - first_class) as usize]
+                    .fields
+                    .iter()
+                    .any(|f| f.0 == "#call") =>
+                {
+                    "function"
+                }
                 _ => "object",
             }
         }

@@ -1079,6 +1079,29 @@ impl Checker<'_> {
                     "cannot assign an abstract class to a concrete constructor type".into(),
                 );
             }
+            // A function-valued property of an object literal's shape for a
+            // method (`{ set: (v: T) => void }` as `{ set(v: T): void }`, as
+            // TypeScript allows): a method of the shape calling it.
+            if self.classes[class].anonymous {
+                if let Some((fi, f)) = self.classes[class].field(name) {
+                    let fty = f.ty;
+                    if let Some((fps, fret)) = fty.signature() {
+                        let ret_ok = fret == *ret
+                            || self.same_repr_subtype(fret, *ret)
+                            || self.retypes_to(fret, *ret);
+                        let params_ok = fps.len() <= params.len()
+                            && fps
+                                .iter()
+                                .zip(params.iter())
+                                .all(|(&h, &w)| h == w || self.same_repr_subtype(w, h));
+                        if ret_ok && params_ok {
+                            self.shape_method(class, fi, name.clone(), fty);
+                            continue;
+                        }
+                        return Some(format!("method `{name}` has a different signature"));
+                    }
+                }
+            }
             return Some(format!("method `{name}` is missing"));
         }
         for (name, _, _, n) in &members.generic {
@@ -1151,7 +1174,39 @@ impl Checker<'_> {
                     }
                 }
                 Some(_) => return Some(format!("method `{name}` has a different signature")),
-                None => return Some(format!("method `{name}` is missing")),
+                None => {
+                    // A function-valued property for a method (`{ set: (v:
+                    // T) => void }` as `{ set(v: T): void }`), as TypeScript
+                    // allows; see `class_mismatch`.
+                    let getter = format!("get#{name}");
+                    let field = have
+                        .fields
+                        .iter()
+                        .find(|f| &f.0 == name)
+                        .map(|f| f.1)
+                        .or_else(|| {
+                            have.methods
+                                .iter()
+                                .find(|m| m.0 == getter && m.1.is_empty())
+                                .map(|m| m.2)
+                        })
+                        .and_then(|t| t.signature());
+                    if let Some((fps, fret)) = field {
+                        let ok = (fret == *ret
+                            || self.same_repr_subtype(fret, *ret)
+                            || self.retypes_to(fret, *ret))
+                            && fps.len() <= params.len()
+                            && fps
+                                .iter()
+                                .zip(params)
+                                .all(|(&h, &w)| h == w || self.same_repr_subtype(w, h));
+                        if ok {
+                            continue;
+                        }
+                        return Some(format!("method `{name}` has a different signature"));
+                    }
+                    return Some(format!("method `{name}` is missing"));
+                }
             }
         }
         for (name, _, _, n) in &want.generic {
@@ -1812,6 +1867,14 @@ impl Checker<'_> {
         expected: Option<Ty>,
         span: Span,
     ) -> hir::Expr {
+        // The functions of a function with properties made from an
+        // expando refer to it by a hidden name (see
+        // `tsl_syntax::expando`), bound as `this` is below.
+        if props.first().is_some_and(|p| p.0.name == ast::CALL_MEMBER) {
+            if let Some(name) = expando_self(props) {
+                return self.object_with_self(ctx, props, expected, span, &name);
+            }
+        }
         // Methods using `this` refer to a hidden variable holding the
         // object (see `objthis`).
         let uses_this = props
@@ -1891,8 +1954,9 @@ impl Checker<'_> {
     fn self_guess(&mut self, ctx: &mut FnCtx, props: &[(ast::Ident, ast::Expr)]) -> Ty {
         let mut fields = Vec::new();
         for (k, v) in props {
+            let expando = props.first().is_some_and(|p| p.0.name == ast::CALL_MEMBER);
             let ty = match &v.kind {
-                ast::ExprKind::Lambda(l) if !l.is_arrow => {
+                ast::ExprKind::Lambda(l) if !l.is_arrow || expando => {
                     let (params, _) = self.closure_param_types(&l.params, None);
                     let ret = match &l.ret {
                         Some(t) => self.resolve_type(t),
@@ -3020,4 +3084,34 @@ fn dispatch_sig(sigs: &[(Vec<Ty>, Ty)]) -> (Vec<Ty>, Ty) {
         .collect();
     let ret = Ty::union(sigs.iter().map(|s| s.1));
     (params, ret)
+}
+
+/// The hidden name the functions of an expando's object refer to it by,
+/// when they do (see `tsl_syntax::expando`).
+fn expando_self(props: &[(ast::Ident, ast::Expr)]) -> Option<String> {
+    use tsl_syntax::visit::{walk_expr, VisitMut};
+    struct Find(Option<String>);
+    impl VisitMut for Find {
+        fn visit_expr(&mut self, e: &mut ast::Expr) {
+            if self.0.is_some() {
+                return;
+            }
+            if let ast::ExprKind::Ident(id) = &e.kind {
+                if id.name.starts_with(tsl_syntax::expando::SELF_PREFIX) {
+                    self.0 = Some(id.name.clone());
+                }
+                return;
+            }
+            walk_expr(self, e);
+        }
+    }
+    let mut find = Find(None);
+    for (_, v) in props {
+        let mut v = v.clone();
+        find.visit_expr(&mut v);
+        if find.0.is_some() {
+            break;
+        }
+    }
+    find.0
 }

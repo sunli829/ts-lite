@@ -4719,6 +4719,22 @@ impl<'a> Checker<'a> {
         };
         let else_state = (!leaves(&else_)).then(|| ctx.narrow.clone());
         ctx.narrow = Self::merge_states(then_state, else_state);
+        // (A class and its subclasses merged: the class, as in tsc, where
+        // `if (o instanceof Sub) { ... }` leaves `o` a `Base`.)
+        for t in ctx.narrow.values_mut() {
+            let members = t.members();
+            if members.len() < 2 || members.iter().any(|m| self.class_index(*m).is_none()) {
+                continue;
+            }
+            let kept: Vec<Ty> = members
+                .iter()
+                .copied()
+                .filter(|m| !members.iter().any(|o| o != m && self.upcasts_to(*m, *o)))
+                .collect();
+            if kept.len() < members.len() {
+                *t = Ty::union(kept);
+            }
+        }
         out.push(hir::Stmt::If { cond, then, else_ });
     }
 
@@ -4943,6 +4959,20 @@ impl<'a> Checker<'a> {
                 let obj_hir = self.check_expr(ctx, object, None);
                 let keys_hir = crate::expr::mk(
                     ExprKind::DictKeys(Box::new(obj_hir)),
+                    Ty::array(Ty::Str),
+                    span,
+                );
+                self.bind_temp(ctx, keys_hir, out)
+            }
+            // Over an `any` value: its own enumerable keys at run time
+            // (`reflect.fieldNames`), as tsc / node do for any object.
+            None if matches!(t, Ty::Any) => {
+                let obj_hir = self.check_expr(ctx, object, None);
+                let keys_hir = crate::expr::mk(
+                    ExprKind::Intrinsic {
+                        op: hir::Intrinsic::AnyKeys,
+                        args: vec![obj_hir],
+                    },
                     Ty::array(Ty::Str),
                     span,
                 );
