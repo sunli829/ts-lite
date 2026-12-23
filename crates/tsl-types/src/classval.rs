@@ -139,6 +139,8 @@ impl Checker<'_> {
             template: None,
             generic_instances: Vec::new(),
             class_base: None,
+            index: None,
+            index_ty: None,
         });
         self.ctor_ifaces.insert(key, ty);
         ty
@@ -183,6 +185,8 @@ impl Checker<'_> {
             template: None,
             generic_instances: Vec::new(),
             class_base: None,
+            index: None,
+            index_ty: None,
         });
         self.class_typeofs.insert(class, ty);
 

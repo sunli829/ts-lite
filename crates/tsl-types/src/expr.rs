@@ -1145,6 +1145,23 @@ impl Checker<'_> {
                 return self.coerce(x, target);
             }
         }
+        // (Arrays of such unions, `readonly (MenuItem | null)[]` for the
+        // array of `MenuItem`'s members and `null`: the same type.)
+        if let (Some(a), Some(b)) = (e.ty.elem(), target.elem()) {
+            let (fa, fb) = (a.flat(), b.flat());
+            let (ma, mb) = (fa.members(), fb.members());
+            if a != b
+                && (fa != a || fb != b)
+                && e.ty.is_readonly_array() == target.is_readonly_array()
+                && e.ty.tuple_array().is_none()
+                && ma.iter().all(|m| mb.contains(m))
+                && mb.iter().all(|m| ma.contains(m))
+            {
+                let mut e = e;
+                e.ty = target;
+                return e;
+            }
+        }
         // A literal type is its base (the same representation).
         if e.ty.lit_within(target) {
             let mut e = e;
@@ -1455,7 +1472,13 @@ impl Checker<'_> {
                     if nullish_ok && (target.is_nullable() || rest.len() > 1) {
                         let full = e.ty;
                         e.ty = full.non_null();
-                        for s in rest.into_iter().filter(|s| s.is_structural()) {
+                        // (A `readonly` array among them for an array: its
+                        // elements read as the target's, see `open_fit`.)
+                        let array = e.ty.non_null().elem().is_some();
+                        for s in rest
+                            .into_iter()
+                            .filter(|s| s.is_structural() || (array && s.is_readonly_array()))
+                        {
                             match self.implicit_open(e, s) {
                                 Ok(mut e) => {
                                     if full.is_nullable() {
@@ -1580,7 +1603,7 @@ impl Checker<'_> {
         }
         // An array of objects lacking optional properties as a `readonly`
         // array of the object type (see `open_fit`).
-        let e = if target.is_readonly_array() && e.ty.elem().is_some() {
+        let e = if target.non_null().is_readonly_array() && e.ty.elem().is_some() {
             match self.implicit_open(e, target) {
                 Ok(e) => return e,
                 Err(e) => e,
@@ -6039,7 +6062,7 @@ impl Checker<'_> {
         if from == target || self.same_repr_subtype(from, target) {
             return true;
         }
-        if depth > 8 {
+        if depth > 16 {
             return false;
         }
         // (A union with a recursive alias among its members, `Item | null`
@@ -6139,7 +6162,15 @@ impl Checker<'_> {
                     m.is_structural() && m.elem().is_none() && m.tuple_array().is_none()
                 });
             }
-            return rest.len() == 1 && self.open_fit(from, rest[0], missing, opened, depth + 1);
+            // (Of several object types, the one it fits: `{ label }` for
+            // `{ type: "separator" } | { label?; … } | null`.)
+            return match rest[..] {
+                [t] => self.open_fit(from, t, missing, opened, depth + 1),
+                [_, _, ..] if from.is_structural() && from.elem().is_none() => {
+                    self.open_fit_one(from, &rest, missing, opened, depth + 1)
+                }
+                _ => false,
+            };
         }
         // A union of such values: each member fits.
         if from.is_union() && !target.is_union() {
@@ -6357,13 +6388,34 @@ impl Checker<'_> {
             }
         }
         // (Without an itable for `target`, all of its properties are read
-        // by name: values of types that can be checked.)
-        let readable = want.fields.iter().all(|f| self.castable(f.1))
-            && want
-                .methods
+        // by name: values of types that can be checked, or functions that
+        // `from` holds in fields of fitting types or lacks; see
+        // `hir::Iface::field_classes`.)
+        // (A property of an object type is a field of its objects' class;
+        // a class's own accessor, or an object literal's getter, is not.)
+        let from_class = self
+            .class_index(from)
+            .filter(|&c| !self.classes[c].anonymous);
+        let fn_ok = |c: &Self, n: &str, u: Ty| {
+            let g = crate::accessor::getter(n);
+            let accessor = from_class.is_some_and(|k| c.has_accessor(k, n))
+                || have.fields.iter().any(|f| f.0 == format!("{g}#fn"));
+            let have_ty = have
+                .fields
                 .iter()
-                .filter(|m| m.0.starts_with("get#"))
-                .all(|m| self.castable(m.2));
+                .find(|f| f.0 == n)
+                .map(|f| f.1)
+                .or_else(|| have.methods.iter().find(|m| m.0 == g).map(|m| m.2));
+            crate::iface::fn_like(u) && !accessor && have_ty.is_none_or(|t| c.fn_field_fits(t, u))
+        };
+        let readable = want
+            .fields
+            .iter()
+            .all(|f| self.castable(f.1) || fn_ok(self, &f.0, f.1))
+            && want.methods.iter().all(|m| match m.0.strip_prefix("get#") {
+                Some(p) => self.castable(m.2) || fn_ok(self, p, m.2),
+                None => true,
+            });
         if !readable {
             return false;
         }
@@ -6496,6 +6548,12 @@ impl Checker<'_> {
             (_, b) if src.is_structural() => b.is_some() || target.is_structural(),
             _ => false,
         }
+    }
+
+    /// Whether a function value of type `have` (a field's type) is, as it
+    /// is, a value of function type `want` (read by name without a check).
+    pub(crate) fn fn_field_fits(&self, have: Ty, want: Ty) -> bool {
+        have == want || have == want.non_null() || self.same_repr_subtype(have, want)
     }
 
     /// Whether an `any` value can be checked and converted to `t`.

@@ -1113,6 +1113,9 @@ pub struct IfaceFieldMeta {
     pub cast: DynParam,
     /// How a value of the field's type becomes `any` (to be written).
     pub boxed: DynRet,
+    /// For a function-typed field: the classes whose objects hold its
+    /// values (see `hir::Iface::field_classes`).
+    pub classes: Option<Vec<u32>>,
 }
 
 /// A method of an [`IfaceMeta`]; `get#x` / `set#x` read and write
@@ -1120,6 +1123,9 @@ pub struct IfaceFieldMeta {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IfaceMethodMeta {
     pub name: String,
+    /// For a getter of a function type: the classes whose objects hold
+    /// its values (see `hir::Iface::getter_classes`).
+    pub classes: Option<Vec<u32>>,
     /// How each argument (without `this`) becomes `any`.
     pub params: Vec<DynRet>,
     /// How the result becomes the return type (`None`: `void`).

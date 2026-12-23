@@ -70,6 +70,20 @@ pub(crate) struct IfaceInfo {
     /// Buffer extends Uint8Array`): its values are taken as instances of
     /// it, checked when converted to it (see `coerce`).
     pub class_base: Option<usize>,
+    /// The value type of its string index signature (see
+    /// `ast::InterfaceDecl::index`), as declared and as resolved.
+    pub index: Option<ast::TypeExpr>,
+    pub index_ty: Option<Ty>,
+}
+
+/// Whether `t` is a function type, or one with `null` / `undefined`.
+pub(crate) fn fn_like(t: Ty) -> bool {
+    let fns: Vec<Ty> = t
+        .members()
+        .into_iter()
+        .filter(|m| !m.is_nullish())
+        .collect();
+    !fns.is_empty() && fns.iter().all(|m| m.signature().is_some())
 }
 
 fn mk(kind: ExprKind, ty: Ty, span: Span) -> hir::Expr {
@@ -104,6 +118,9 @@ impl Checker<'_> {
             {
                 self.ifaces[i].sigs.extend(d.members.iter().cloned());
                 self.ifaces[i].extends.extend(d.extends.iter().cloned());
+                if self.ifaces[i].index.is_none() {
+                    self.ifaces[i].index = d.index.clone();
+                }
                 return;
             }
         }
@@ -126,6 +143,8 @@ impl Checker<'_> {
             template: None,
             generic_instances: Vec::new(),
             class_base: None,
+            index: d.index.clone(),
+            index_ty: None,
         });
         self.declare_module_name(&d.name, Binding::Interface(idx));
     }
@@ -187,6 +206,8 @@ impl Checker<'_> {
             template: None,
             generic_instances: Vec::new(),
             class_base: None,
+            index: None,
+            index_ty: None,
         });
         let _ = span;
         // (Its member types resolve where it is written.)
@@ -364,6 +385,8 @@ impl Checker<'_> {
             template: None,
             generic_instances: Vec::new(),
             class_base: None,
+            index: None,
+            index_ty: None,
         });
         ty
     }
@@ -441,6 +464,8 @@ impl Checker<'_> {
                     template: None,
                     generic_instances: Vec::new(),
                     class_base: None,
+                    index: None,
+                    index_ty: None,
                 });
                 self.recursive_aliases.insert(item, idx);
                 // (Its code is the alias's module's, whatever names it.)
@@ -705,6 +730,10 @@ impl Checker<'_> {
         // Host {}` with `type Host = { [K in "a"]?: P[K] }`); bases add the
         // members it does not declare.
         self.ifaces[idx].members = members.clone();
+        if let Some(t) = self.ifaces[idx].index.clone() {
+            let ty = self.resolve_type(&t);
+            self.ifaces[idx].index_ty = Some(ty);
+        }
         for (base, args) in self.ifaces[idx].extends.clone() {
             match self.module_get(&base.name) {
                 Some(Binding::Interface(b)) => {
@@ -751,6 +780,9 @@ impl Checker<'_> {
                     self.resolve_interface(b);
                     if let Some(c) = self.ifaces[b].class_base {
                         self.ifaces[idx].class_base.get_or_insert(c);
+                    }
+                    if let Some(t) = self.ifaces[b].index_ty {
+                        self.ifaces[idx].index_ty.get_or_insert(t);
                     }
                     let bm = self.ifaces[b].members.clone();
                     for f in bm.fields {
@@ -1332,6 +1364,16 @@ impl Checker<'_> {
                 property.span,
             );
             return Some(error_expr(span));
+        }
+        // A property its index signature covers: read by name (P2003).
+        if let Some(t) = self
+            .ifaces
+            .iter()
+            .find(|i| i.ty == obj.ty)
+            .and_then(|i| i.index_ty)
+            .filter(|_| !members.methods.iter().any(|m| m.0 == property.name))
+        {
+            return Some(self.ext_read(obj, &property.name, t, span));
         }
         let msg = if members.methods.iter().any(|m| m.0 == property.name) {
             "using a method as a value is not implemented yet".to_string()
@@ -2161,6 +2203,14 @@ impl Checker<'_> {
                     .map(|(n, p, r)| (format!("{n}#fn"), Ty::func(p.clone(), *r)))
                     .collect();
                 let mut values = Vec::new();
+                // (Properties an index signature covers: more fields of the
+                // object, read by name, see `iface_field_read`.)
+                let index_ty = self
+                    .ifaces
+                    .iter()
+                    .find(|i| i.ty == t)
+                    .and_then(|i| i.index_ty);
+                let mut extra: Vec<(String, Ty)> = Vec::new();
                 for (name, v) in props {
                     let hidden = format!("{}#fn", name.name);
                     let method = method_fields.iter().find(|m| m.0 == hidden).map(|m| m.1);
@@ -2172,6 +2222,11 @@ impl Checker<'_> {
                         None if method.is_some() => {
                             let e = self.check_expr_coerce(ctx, v, method.expect("method"));
                             values.push((hidden, e));
+                        }
+                        None if index_ty.is_some() => {
+                            let e = self.check_expr(ctx, v, None);
+                            extra.push((name.name.clone(), e.ty));
+                            values.push((name.name.clone(), e));
                         }
                         None => {
                             self.error(
@@ -2213,7 +2268,13 @@ impl Checker<'_> {
                         );
                     }
                 }
-                let shape = Ty::object(all_fields.into_iter().chain(method_fields).collect());
+                let shape = Ty::object(
+                    all_fields
+                        .into_iter()
+                        .chain(method_fields)
+                        .chain(extra)
+                        .collect(),
+                );
                 (shape, values)
             }
             None => {
@@ -2508,7 +2569,7 @@ impl Checker<'_> {
                     continue;
                 }
                 seen.push(x);
-                for m in x.members() {
+                for m in x.flat().members() {
                     if let Some(e) = m.elem() {
                         todo.push(e);
                     } else if let Some(es) = m.tuple_fields().filter(|_| m.tuple_array().is_some())
@@ -2536,7 +2597,33 @@ impl Checker<'_> {
                 .find(|i| i.ty == *ty)
                 .map(|i| i.generic_instances.clone())
                 .unwrap_or_default();
+            // (Function-typed fields: the classes that hold such values.)
+            let holders = |this: &Self, n: &str, t: Ty| -> Option<Vec<u32>> {
+                (!this.castable(t) && fn_like(t)).then(|| {
+                    (0..this.classes.len())
+                        .filter(|&c| {
+                            this.classes[c]
+                                .field(n)
+                                .map(|(_, f)| f.ty)
+                                .is_some_and(|h| this.fn_field_fits(h, t))
+                        })
+                        .map(|c| c as u32)
+                        .collect()
+                })
+            };
+            let field_classes = members
+                .fields
+                .iter()
+                .map(|(n, t, _)| holders(self, n, *t))
+                .collect();
+            let getter_classes = members
+                .methods
+                .iter()
+                .map(|(n, _, r)| n.strip_prefix("get#").and_then(|p| holders(self, p, *r)))
+                .collect();
             ifaces.push(hir::Iface {
+                field_classes,
+                getter_classes,
                 method_sigs: members
                     .methods
                     .iter()

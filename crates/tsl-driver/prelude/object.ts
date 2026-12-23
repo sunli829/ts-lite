@@ -43,7 +43,43 @@ type PropertyDescriptorMap = Record<string, PropertyDescriptor>;
  * `for...in` over an object with known fields runs the body once per
  * field (so `o[k]` is a field access), over a dictionary once per key.
  */
+/**
+ * `Object.prototype.hasOwnProperty`, used through `call` / `apply` (as
+ * `Object.prototype.hasOwnProperty.call(o, key)`): whether `o` has an own
+ * enumerable property named `key`, a declared one or one of its dynamic
+ * area (design doc 11.17).
+ */
+interface __HasOwnProperty {
+  call(o: unknown, key: string | number): boolean;
+  apply(o: unknown, args: [string | number]): boolean;
+}
+
+/** `Object.prototype`: only `hasOwnProperty` (see the differences document). */
+interface __ObjectPrototype {
+  readonly hasOwnProperty: __HasOwnProperty;
+}
+
+function __hasOwnProperty(o: unknown, key: string | number): boolean {
+  if (o === null || o === undefined) {
+    throw new TypeError("Cannot convert undefined or null to object");
+  }
+  const k = typeof key === "number" ? String(key) : key;
+  return __ownKeys(o).includes(k);
+}
+
 namespace Object {
+  /** The prototype of objects: only `hasOwnProperty`, through `call` / `apply`. */
+  export const prototype: __ObjectPrototype = {
+    hasOwnProperty: {
+      call(o: unknown, key: string | number): boolean {
+        return __hasOwnProperty(o, key);
+      },
+      apply(o: unknown, args: [string | number]): boolean {
+        return __hasOwnProperty(o, args[0]);
+      },
+    },
+  };
+
   /** The names of the own properties of `o`, in order. */
   export function keys<O>(o: O): string[] {
     const out: string[] = [];

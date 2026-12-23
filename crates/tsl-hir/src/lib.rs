@@ -43,6 +43,13 @@ pub struct Iface {
     /// design doc 11.17): its members are then reached by name, and a
     /// single implementing class does not make its calls direct.
     pub open: bool,
+    /// By field: for a field of a function type (which cannot be checked
+    /// at run time), the classes whose own field of its name has a type
+    /// that fits it; read by name, the field's value is taken from objects
+    /// of these classes only (others must hold `undefined` or `null`).
+    pub field_classes: Vec<Option<Vec<u32>>>,
+    /// The same by method, for getters (`get#x`) of function types.
+    pub getter_classes: Vec<Option<Vec<u32>>>,
 }
 
 /// How values of `class` implement `iface`: the class field index of

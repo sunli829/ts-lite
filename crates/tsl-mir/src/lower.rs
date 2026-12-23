@@ -563,17 +563,21 @@ fn iface_meta(
         fields: i
             .fields
             .iter()
-            .map(|f| crate::IfaceFieldMeta {
+            .enumerate()
+            .map(|(k, f)| crate::IfaceFieldMeta {
                 name: f.name.clone(),
                 cast: dyn_param(prog, f.ty, casts),
                 boxed: dyn_ret(f.ty),
+                classes: i.field_classes.get(k).cloned().flatten(),
             })
             .collect(),
         methods: i
             .methods
             .iter()
             .zip(&i.method_sigs)
-            .map(|(n, (ps, r))| crate::IfaceMethodMeta {
+            .enumerate()
+            .map(|(k, (n, (ps, r)))| crate::IfaceMethodMeta {
+                classes: i.getter_classes.get(k).cloned().flatten(),
                 name: n.clone(),
                 params: ps.iter().map(|&p| dyn_ret(p)).collect(),
                 ret: (*r != Ty::Void).then(|| dyn_param(prog, *r, casts)),

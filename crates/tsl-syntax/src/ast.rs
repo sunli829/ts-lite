@@ -248,6 +248,10 @@ pub struct InterfaceDecl {
     /// Base interfaces and their type arguments.
     pub extends: Vec<(Ident, Vec<TypeExpr>)>,
     pub members: Vec<MemberSig>,
+    /// The value type of a string index signature declared with other
+    /// members in a declaration file (`[key: string]: unknown`): the type
+    /// of the properties it does not declare, read by name.
+    pub index: Option<TypeExpr>,
     pub span: Span,
 }
 

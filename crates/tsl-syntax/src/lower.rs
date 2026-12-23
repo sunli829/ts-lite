@@ -1899,11 +1899,28 @@ impl Lowerer {
         let members = self.member_sigs(&d.body.body);
         self.this_type = outer;
         let members = members?;
+        // (A string index signature with other members, in a declaration.)
+        let index = if self.is_ambient(false) {
+            d.body.body.iter().find_map(|s| match s {
+                o::TSSignature::TSIndexSignature(sig)
+                    if matches!(
+                        sig.parameter.type_annotation.type_annotation,
+                        o::TSType::TSStringKeyword(_)
+                    ) =>
+                {
+                    self.type_expr(&sig.type_annotation.type_annotation)
+                }
+                _ => None,
+            })
+        } else {
+            None
+        };
         Some(Item::Interface(InterfaceDecl {
             name,
             type_params,
             extends,
             members,
+            index,
             span: self.span(d.span),
         }))
     }

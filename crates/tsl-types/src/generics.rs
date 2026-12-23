@@ -1958,6 +1958,8 @@ impl Checker<'_> {
             template: Some(template),
             generic_instances: Vec::new(),
             class_base: None,
+            index: None,
+            index_ty: None,
         });
         self.iface_instances.insert((template, args), ty);
         let next_depth = self.inst_depth + 1;

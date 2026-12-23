@@ -1323,7 +1323,35 @@ pub(crate) unsafe fn iface_get_dyn(ctx: *mut VmCtx, obj: u64, iface: u32, member
         if (*ctx).pending != 0 {
             return 0;
         }
+        if let Some(classes) = &f.classes {
+            return fn_read(ctx, obj, v, classes, &f.name);
+        }
         from_any(ctx, v, &f.cast, &f.name)
+    }
+}
+
+/// Value `v` of property `name` of `obj`, read by name for a function
+/// type (which cannot be checked): as it is from objects of `classes`,
+/// whose fields of that name hold such values; otherwise only `undefined`
+/// or `null`. Errors are left pending.
+///
+/// # Safety
+///
+/// As for [`iface_get_dyn`].
+unsafe fn fn_read(ctx: *mut VmCtx, obj: u64, v: u64, classes: &[u32], name: &str) -> u64 {
+    unsafe {
+        let class = type_id_of(obj).wrapping_sub(env(ctx).first_class);
+        if classes.contains(&class) || v == tsl_runtime::UNDEFINED || v == tsl_runtime::NULL {
+            return v;
+        }
+        raise(
+            ctx,
+            RuntimeError::new(
+                ErrorKind::TypeError,
+                format!("`{name}` cannot be read by name: its function type cannot be checked"),
+            ),
+        );
+        0
     }
 }
 
@@ -1379,6 +1407,9 @@ pub(crate) unsafe fn call_iface_dyn(ctx: *mut VmCtx, iface: u32, method: u32, ar
         };
         if let Some(prop) = m.name.strip_prefix("get#") {
             let v = dyn_prop_named(ctx, args[0], prop);
+            if let (Some(classes), 0) = (&m.classes, (*ctx).pending) {
+                return fn_read(ctx, args[0], v, classes, prop);
+            }
             return convert(ctx, v, prop);
         }
         let mut all = Vec::with_capacity(args.len());
