@@ -1875,6 +1875,8 @@ M5 按基准测试中与 Go 差距最大的项依次推进。
 
 **仍然抛错**（同 node）：对 `undefined` / `null` 读写属性、调用方法或函数，消息同 V8（`Cannot read properties of undefined (reading 'x')`、`f is not a function`）。空值检查由 MIR 的 `nullcheck` 遍插入并删去冗余的（类型测试给出的分支事实、模块初始化中只赋值一次的全局、非空的方法接收者）；字节码把检查并入其后的数组 / 字段指令（`Function::null_sites`，慢路径在冷函数中）；LICM 经 `NullSafeAddr` 外提可能为空的对象的字段读取。`as` 向下转型的检查、协变数组的写入检查保留。
 
+**随后对齐的差异**（2ccfe42）：类型化数组（含 `Buffer`）越界读得到 `undefined`；正则 `split` 未参与匹配的分组为 `undefined`；`JSON.stringify(undefined / 函数)` 返回 `undefined`；`JSON.parse<T>` 缺少的属性为 `undefined`（类型不符仍抛 `TypeError`）；`timers/promises` 的 `setTimeout` / `setImmediate` 用 TS 的签名。ts-differences 中已与 tsc 一致的条目（`join` 的 `undefined`、给默认参数传 `undefined`、与 `null` 比较、正则分组、`let x;` 赋值前读取等）删去。
+
 **性能**（基准程序，best of 5，与改动前 ed39bc4 对比）：多数在噪声范围内；JIT 下 spectral_norm 慢约 8%（越界读改为得到 `undefined` 后多一个分支），解释器下 nbody 慢约 5%（每条字段指令判一次空）。
 
 ## 12. 主要风险与对策
