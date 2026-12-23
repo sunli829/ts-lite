@@ -1109,6 +1109,12 @@ impl Checker<'_> {
         if e.ty == target || e.ty == Ty::Error || target == Ty::Error {
             return e;
         }
+        // `any` as `void` / `undefined` (assignable to everything, as in
+        // TypeScript): the value dropped (`resolve(v)` of a
+        // `Promise<void>`).
+        if e.ty == Ty::Any && (target == Ty::Void || target == Ty::Undefined) {
+            return self.narrow_checked(e, Ty::Void);
+        }
         // (A union with a recursive alias among its members: as the union
         // of their members, the value then of the type as written.)
         let flat = target.flat();

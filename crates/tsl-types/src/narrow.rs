@@ -288,6 +288,24 @@ impl Checker<'_> {
     /// change (fields and module variables), unlike locals. Removing
     /// `null` / `undefined` is a `!`; other narrowing a checked cast.
     pub(crate) fn narrow_checked(&mut self, e: hir::Expr, to: Ty) -> hir::Expr {
+        // (`any` as `void`: evaluated, its value dropped, as TypeScript
+        // allows: an overload returning `void` of an implementation
+        // returning `any`.)
+        if e.ty == Ty::Any && to == Ty::Void {
+            let span = e.span;
+            return crate::expr::mk(
+                ExprKind::Seq {
+                    stmts: vec![hir::Stmt::Expr(e)],
+                    value: Box::new(crate::expr::mk(
+                        ExprKind::Const(hir::Const::Undefined),
+                        Ty::Undefined,
+                        span,
+                    )),
+                },
+                Ty::Undefined,
+                span,
+            );
+        }
         // (`unknown` to a type a value cannot be tested for, as `as` reports.)
         if e.ty.is_dynamic() && !to.is_dynamic() && to != Ty::Error && !self.castable(to) {
             let span = e.span;

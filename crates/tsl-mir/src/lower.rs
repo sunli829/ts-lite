@@ -487,7 +487,8 @@ fn cast_target_in(
         ));
     }
     let t = t.flat();
-    if t.is_union() && t.non_null().is_union() {
+    // (`null | undefined`, of `x === null || x === undefined`: either.)
+    if t.is_union() && (t.non_null().is_union() || t.non_null() == Ty::Never) {
         let members = t
             .members()
             .into_iter()

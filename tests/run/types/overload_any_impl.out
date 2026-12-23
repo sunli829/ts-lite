@@ -1,0 +1,4 @@
+console.log: hi true
+console.log: started
+console.log: undefined
+console.log: void resolved

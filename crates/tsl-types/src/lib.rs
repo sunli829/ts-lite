@@ -5870,7 +5870,7 @@ impl<'a> Checker<'a> {
             });
         }
         if open {
-            if ret == Ty::Unknown || ret.members().contains(&Ty::Undefined) {
+            if ret == Ty::Unknown || ret == Ty::Any || ret.members().contains(&Ty::Undefined) {
                 let u = hir::Expr {
                     kind: ExprKind::Const(hir::Const::Undefined),
                     ty: Ty::Undefined,
