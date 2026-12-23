@@ -1300,6 +1300,12 @@ unsafe fn from_any(ctx: *mut VmCtx, v: u64, p: &tsl_mir::DynParam, what: &str) -
                     }
                 }
             }
+            // (A property absent from the object reads as `undefined`.)
+            tsl_mir::DynParam::Unsupported
+                if v == tsl_runtime::UNDEFINED || v == tsl_runtime::NULL =>
+            {
+                v
+            }
             tsl_mir::DynParam::Unsupported => {
                 raise(
                     ctx,
@@ -1347,7 +1353,7 @@ pub(crate) unsafe fn iface_get_dyn(ctx: *mut VmCtx, obj: u64, iface: u32, member
             return 0;
         }
         if let Some(classes) = &f.classes {
-            return fn_read(ctx, obj, v, classes, &f.name);
+            return fn_read(ctx, obj, v, classes, f.adapter, &f.name);
         }
         let r = from_any(ctx, v, &f.cast, &f.name);
         keep_converted(ctx, obj, &f.name, &f.cast, v, r);
@@ -1400,17 +1406,29 @@ unsafe fn keep_converted(
 
 /// Value `v` of property `name` of `obj`, read by name for a function
 /// type (which cannot be checked): as it is from objects of `classes`,
-/// whose fields of that name hold such values; otherwise only `undefined`
-/// or `null`. Errors are left pending.
+/// whose fields of that name hold such values; otherwise `undefined` or
+/// `null`, or what `adapter` makes of it (a function of the type calling
+/// `v` with its arguments and result converted; for an open interface).
+/// Errors are left pending.
 ///
 /// # Safety
 ///
 /// As for [`iface_get_dyn`].
-unsafe fn fn_read(ctx: *mut VmCtx, obj: u64, v: u64, classes: &[u32], name: &str) -> u64 {
+unsafe fn fn_read(
+    ctx: *mut VmCtx,
+    obj: u64,
+    v: u64,
+    classes: &[u32],
+    adapter: Option<u32>,
+    name: &str,
+) -> u64 {
     unsafe {
         let class = type_id_of(obj).wrapping_sub(env(ctx).first_class);
         if classes.contains(&class) || v == tsl_runtime::UNDEFINED || v == tsl_runtime::NULL {
             return v;
+        }
+        if let Some(f) = adapter {
+            return call_func(ctx, f, &[v]);
         }
         raise(
             ctx,
@@ -1476,7 +1494,7 @@ pub(crate) unsafe fn call_iface_dyn(ctx: *mut VmCtx, iface: u32, method: u32, ar
         if let Some(prop) = m.name.strip_prefix("get#") {
             let v = dyn_prop_named(ctx, args[0], prop);
             if let (Some(classes), 0) = (&m.classes, (*ctx).pending) {
-                return fn_read(ctx, args[0], v, classes, prop);
+                return fn_read(ctx, args[0], v, classes, m.adapter, prop);
             }
             let r = convert(ctx, v, prop);
             if let Some(p) = &m.ret {

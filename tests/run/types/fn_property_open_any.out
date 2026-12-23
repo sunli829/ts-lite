@@ -1,2 +1,2 @@
 console.log: b undefined
-console.log: TypeError `onSelect` cannot be read by name: its function type cannot be checked
+console.log: called

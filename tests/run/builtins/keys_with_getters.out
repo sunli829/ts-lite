@@ -1,0 +1,5 @@
+console.log: a,style,b
+console.log: key a
+console.log: key style
+console.log: key b
+console.log: a,style,b 4

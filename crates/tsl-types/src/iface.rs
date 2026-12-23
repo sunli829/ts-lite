@@ -2257,7 +2257,9 @@ impl Checker<'_> {
                         || members.methods.iter().any(|m| m.0 == format!("set#{p}"));
                     (ps.is_empty() && prop).then(|| (p.to_string(), *r))
                 }))
-                .filter(|(_, t)| t.members().contains(&Ty::Undefined))
+                .filter(|(_, t)| {
+                    *t == Ty::Any || *t == Ty::Unknown || t.members().contains(&Ty::Undefined)
+                })
                 .collect();
             for (n, t) in optional {
                 if !given(&values, &n) {
@@ -2676,7 +2678,26 @@ impl Checker<'_> {
         while k < self.opened_ifaces.len() {
             let t = self.opened_ifaces[k];
             k += 1;
-            let fields = self.members_of(t).map(|m| m.fields).unwrap_or_default();
+            let members = self.members_of(t).unwrap_or_default();
+            // (Function-typed properties: adapters for values from dynamic
+            // objects, see `hir::Iface::field_adapters`.)
+            let fn_props: Vec<Ty> = members
+                .fields
+                .iter()
+                .map(|f| f.1)
+                .chain(
+                    members
+                        .methods
+                        .iter()
+                        .filter(|m| m.0.starts_with("get#") && m.1.is_empty())
+                        .map(|m| m.2),
+                )
+                .filter(|&p| !self.castable(p) && fn_like(p))
+                .collect();
+            for p in fn_props {
+                self.any_to_callable(p);
+            }
+            let fields = members.fields;
             let mut todo: Vec<Ty> = fields.iter().map(|f| f.1).collect();
             let mut seen = Vec::new();
             while let Some(x) = todo.pop() {
@@ -2726,19 +2747,38 @@ impl Checker<'_> {
                         .collect()
                 })
             };
-            let field_classes = members
+            let field_classes: Vec<Option<Vec<u32>>> = members
                 .fields
                 .iter()
                 .map(|(n, t, _)| holders(self, n, *t))
                 .collect();
-            let getter_classes = members
+            let getter_classes: Vec<Option<Vec<u32>>> = members
                 .methods
                 .iter()
                 .map(|(n, _, r)| n.strip_prefix("get#").and_then(|p| holders(self, p, *r)))
                 .collect();
+            let adapter = |this: &Self, held: &Option<Vec<u32>>, t: Ty| {
+                held.as_ref()
+                    .filter(|_| open[k])
+                    .and_then(|_| this.any_casts.get(&t).copied())
+            };
+            let field_adapters = members
+                .fields
+                .iter()
+                .zip(&field_classes)
+                .map(|((_, t, _), held)| adapter(self, held, *t))
+                .collect();
+            let getter_adapters = members
+                .methods
+                .iter()
+                .zip(&getter_classes)
+                .map(|((_, _, r), held)| adapter(self, held, *r))
+                .collect();
             ifaces.push(hir::Iface {
                 field_classes,
                 getter_classes,
+                field_adapters,
+                getter_adapters,
                 method_sigs: members
                     .methods
                     .iter()

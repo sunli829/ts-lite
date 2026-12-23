@@ -1,5 +1,7 @@
-// A function put on an object through `any` is not read through an object
-// type it was not proven to fit: TypeError (TS does not check).
+// A function put on an object through `any`, read through an object type
+// it was not proven to fit: wrapped in the property's function type (its
+// arguments converted to `any`, its result checked), so the call goes
+// through as in JS.
 type T = { label?: string; onSelect?: () => void };
 const src: { label: string } = { label: "b" };
 const t: T = src;

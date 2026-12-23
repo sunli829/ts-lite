@@ -1118,6 +1118,9 @@ pub struct IfaceFieldMeta {
     /// For a function-typed field: the classes whose objects hold its
     /// values (see `hir::Iface::field_classes`).
     pub classes: Option<Vec<u32>>,
+    /// The function making a value from an object of another class one of
+    /// the field's type (see `hir::Iface::field_adapters`).
+    pub adapter: Option<u32>,
 }
 
 /// A method of an [`IfaceMeta`]; `get#x` / `set#x` read and write
@@ -1128,6 +1131,8 @@ pub struct IfaceMethodMeta {
     /// For a getter of a function type: the classes whose objects hold
     /// its values (see `hir::Iface::getter_classes`).
     pub classes: Option<Vec<u32>>,
+    /// The same as [`IfaceFieldMeta::adapter`], for a getter.
+    pub adapter: Option<u32>,
     /// How each argument (without `this`) becomes `any`.
     pub params: Vec<DynRet>,
     /// How the result becomes the return type (`None`: `void`).

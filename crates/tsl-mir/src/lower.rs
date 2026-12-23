@@ -570,6 +570,7 @@ fn iface_meta(
                 cast: dyn_param(prog, f.ty, casts),
                 boxed: dyn_ret(f.ty),
                 classes: i.field_classes.get(k).cloned().flatten(),
+                adapter: i.field_adapters.get(k).copied().flatten().map(|f| f.0),
             })
             .collect(),
         methods: i
@@ -579,6 +580,7 @@ fn iface_meta(
             .enumerate()
             .map(|(k, (n, (ps, r)))| crate::IfaceMethodMeta {
                 classes: i.getter_classes.get(k).cloned().flatten(),
+                adapter: i.getter_adapters.get(k).copied().flatten().map(|f| f.0),
                 name: n.clone(),
                 params: ps.iter().map(|&p| dyn_ret(p)).collect(),
                 ret: (*r != Ty::Void).then(|| dyn_param(prog, *r, casts)),

@@ -29,8 +29,10 @@
 //!
 //! **Components** are called (untracked) with a props object: static props
 //! are values, the others getters (`get title() { return … }`), children
-//! the `children` getter; spreads keep getters (`merge`). A spread whose
-//! value changes (`{...props()}`) is passed as a function.
+//! the `children` getter; spreads keep getters (`merge(Comp, ...parts)`,
+//! which calls the component, so its props type gives the literal parts'
+//! callbacks their parameter types). A spread whose value changes
+//! (`{...props()}`) is passed as a function.
 //!
 //! The code is generated as text with holes, parsed
 //! ([`tsl_syntax::parse_expr`]), given the JSX element's span, and the
@@ -112,6 +114,7 @@ pub const HELPERS: &[&str] = &[
     "bindProp",
     "spread",
     "component",
+    "bare",
     "cond",
     "each",
     "merge",
@@ -1554,17 +1557,25 @@ impl Compiler<'_> {
             };
             props.push(format!("get children() {{ return {value}; }}"));
         }
-        if !props.is_empty() || parts.is_empty() {
+        // No props: the component as it is (it may take no parameter).
+        if props.is_empty() && parts.is_empty() {
+            let bare = self.use_helper("bare");
+            return format!("{bare}({callee})");
+        }
+        if !props.is_empty() {
             parts.push(format!("{{ {} }}", props.join(", ")));
         }
-        let props = if parts.len() == 1 && !function_source {
-            parts.pop().expect("one")
-        } else {
-            let merge = self.use_helper("merge");
-            format!("{merge}({})", parts.join(", "))
-        };
+        // The component called directly (in a function the helper runs
+        // untracked), so a generic one's type arguments are inferred from
+        // the props; with spreads, by `merge`, which takes the component
+        // first (its props type is then the literal parts').
         let component = self.use_helper("component");
-        format!("{component}({callee}, {props})")
+        if parts.len() == 1 && !function_source {
+            let props = parts.pop().expect("one");
+            return format!("{component}(() => {callee}({props}))");
+        }
+        let merge = self.use_helper("merge");
+        format!("{component}(() => {merge}({callee}, {}))", parts.join(", "))
     }
 
     /// The attributes of a control flow element, by name.

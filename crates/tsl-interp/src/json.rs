@@ -1131,9 +1131,23 @@ pub(crate) unsafe fn program_intrinsic(
                         }
                     } else if t >= first_class && ((t - first_class) as usize) < prog.classes.len()
                     {
-                        for (name, ..) in &prog.classes[(t - first_class) as usize].fields {
+                        let fields = &prog.classes[(t - first_class) as usize].fields;
+                        for (name, ..) in fields {
                             if !tsl_bytecode::is_hidden_field(name) {
                                 keys.push(name.clone());
+                                continue;
+                            }
+                            // An object literal's accessor property (its
+                            // `get#x#fn` / `set#x#fn` fields), as in JS.
+                            let accessor = name.strip_suffix("#fn").and_then(|n| {
+                                n.strip_prefix("get#").or_else(|| {
+                                    let p = n.strip_prefix("set#")?;
+                                    let getter = format!("get#{p}#fn");
+                                    (!fields.iter().any(|f| f.0 == getter)).then_some(p)
+                                })
+                            });
+                            if let Some(p) = accessor {
+                                keys.push(p.to_string());
                             }
                         }
                         // (Then the properties of its dynamic area, design

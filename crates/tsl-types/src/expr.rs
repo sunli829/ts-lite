@@ -1256,6 +1256,20 @@ impl Checker<'_> {
                 return e;
             }
         }
+        // An optional callback as one of another function type
+        // (`(() => void) | undefined` as `((e: PressEvent) => void) |
+        // undefined`): through a function adapting the function member.
+        if let Some(f) = self.optional_callback_adapter(e.ty, target) {
+            let span = e.span;
+            return mk(
+                ExprKind::Call {
+                    func: f,
+                    args: vec![e],
+                },
+                target,
+                span,
+            );
+        }
         // A function taking fewer parameters (`(i: number) => string` as
         // `(value: number, index: number) => string | null`, as in
         // TypeScript): a function calling it with the first arguments.
@@ -1269,6 +1283,7 @@ impl Checker<'_> {
                 if let Some(w) = self
                     .fewer_params_adapter(&e, m)
                     .or_else(|| self.dynamic_params_adapter(&e, m))
+                    .or_else(|| self.rest_any_adapter(&e, m))
                 {
                     return if m == target {
                         w
@@ -5825,6 +5840,197 @@ impl Checker<'_> {
         Some(id)
     }
 
+    /// `x`, a function, as one of type `target` taking its last parameters
+    /// as `...args: any[]` (`setTimeout`'s callback, as TypeScript allows):
+    /// a closure calling it with the arguments, each checked and converted
+    /// to its parameter's type (`undefined` for those not passed).
+    fn rest_any_adapter(&mut self, x: &hir::Expr, target: Ty) -> Option<hir::Expr> {
+        let (hp, hr) = x.ty.signature()?;
+        let (wp, wr) = target.signature()?;
+        let rest_ty = *wp.last()?;
+        let fixed = wp.len() - 1;
+        if !target.has_rest()
+            || x.ty.has_rest()
+            || !rest_ty.elem().is_some_and(|e| e.is_dynamic())
+            || hp.len() < fixed
+            || !(hr == wr || wr == Ty::Void || self.same_repr_subtype(hr, wr))
+            || !wp[..fixed]
+                .iter()
+                .zip(&hp)
+                .all(|(&w, &h)| w == h || self.same_repr_subtype(w, h))
+        {
+            return None;
+        }
+        let elem = rest_ty.elem().expect("an array type");
+        let span = x.span;
+        let mut locals = vec![hir::Local {
+            name: "<closure>".into(),
+            ty: target,
+            boxed: false,
+        }];
+        for (i, &w) in wp.iter().enumerate() {
+            locals.push(hir::Local {
+                name: format!("<arg{i}>"),
+                ty: w,
+                boxed: false,
+            });
+        }
+        let rest_local = hir::LocalId(fixed as u32 + 1);
+        let mut args = Vec::new();
+        for (i, &h) in hp.iter().enumerate() {
+            if i < fixed {
+                let mut a = mk(
+                    ExprKind::Load(Place::Local(hir::LocalId(i as u32 + 1))),
+                    wp[i],
+                    span,
+                );
+                a.ty = h;
+                args.push(a);
+                continue;
+            }
+            let item = mk(
+                ExprKind::Load(Place::Elem {
+                    array: Box::new(mk(ExprKind::Load(Place::Local(rest_local)), rest_ty, span)),
+                    index: Box::new(mk(
+                        ExprKind::Const(Const::F64((i - fixed) as f64)),
+                        Ty::F64,
+                        span,
+                    )),
+                }),
+                elem,
+                span,
+            );
+            args.push(if h.is_dynamic() {
+                self.coerce(item, h)
+            } else {
+                let (y, d) = self.speculate(|c| c.cast_dynamic(item, h));
+                if d.has_errors() {
+                    return None;
+                }
+                y
+            });
+        }
+        let mut call = mk(
+            ExprKind::CallClosure {
+                callee: Box::new(mk(ExprKind::Load(Place::Capture(0)), x.ty, span)),
+                args,
+            },
+            hr,
+            span,
+        );
+        let body = if wr == Ty::Void {
+            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
+        } else {
+            call.ty = wr;
+            vec![hir::Stmt::Return(Some(call))]
+        };
+        let name = "<rest any parameters>".to_string();
+        let w = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: wp.clone(),
+            ret: Some(wr),
+            hir: Some(hir::Function {
+                name,
+                params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+                ret: wr,
+                locals,
+                body,
+                span,
+                captures: Some(vec![hir::Capture {
+                    ty: x.ty,
+                    boxed: false,
+                }]),
+            }),
+            this_class: None,
+            class_scope: None,
+        });
+        Some(mk(
+            ExprKind::Closure {
+                func: w,
+                captures: vec![x.clone()],
+            },
+            target,
+            span,
+        ))
+    }
+
+    /// The function converting a value of `from`, a function type and
+    /// `null` / `undefined`, to `target`, another function type (adapted,
+    /// see `coerce`) and those: `None` when `from` is not such a union or
+    /// the function does not convert.
+    fn optional_callback_adapter(&mut self, from: Ty, target: Ty) -> Option<hir::FuncId> {
+        if !from.is_union() || target.is_dynamic() || from == target {
+            return None;
+        }
+        let members = from.members();
+        let (fns, rest): (Vec<Ty>, Vec<Ty>) = members.iter().partition(|m| m.signature().is_some());
+        let [f] = fns[..] else {
+            return None;
+        };
+        let targets = target.members();
+        if targets.contains(&f)
+            || !rest.iter().all(|m| m.is_nullish() && targets.contains(m))
+            || !targets.iter().any(|m| m.signature().is_some())
+        {
+            return None;
+        }
+        let span = Span::default();
+        let value = |ty| mk(ExprKind::Load(Place::Local(hir::LocalId(0))), ty, span);
+        let (then, diags) = self.speculate(|c| c.coerce(value(f), target));
+        if diags.has_errors() {
+            return None;
+        }
+        let nullish = Ty::union(rest);
+        let other = mk(
+            ExprKind::Seq {
+                stmts: Vec::new(),
+                value: Box::new(value(from)),
+            },
+            from,
+            span,
+        );
+        let other = self.narrow_expr(other, nullish);
+        let other = self.coerce(other, target);
+        let body = mk(
+            ExprKind::Cond {
+                cond: Box::new(mk(
+                    ExprKind::TypeTest {
+                        expr: Box::new(value(from)),
+                        test: hir::TypeTest::Function,
+                    },
+                    Ty::Bool,
+                    span,
+                )),
+                then: Box::new(then),
+                else_: Box::new(other),
+            },
+            target,
+            span,
+        );
+        let name = format!("<{from} as {target}>");
+        Some(self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: vec![from],
+            ret: Some(target),
+            hir: Some(hir::Function {
+                name,
+                params: vec![hir::LocalId(0)],
+                ret: target,
+                locals: vec![hir::Local {
+                    name: "<value>".into(),
+                    ty: from,
+                    boxed: false,
+                }],
+                body: vec![hir::Stmt::Return(Some(body))],
+                span,
+                captures: None,
+            }),
+            this_class: None,
+            class_scope: None,
+        }))
+    }
+
     /// A closure of function type `fty` calling `f` (an `any` value) at
     /// run time: its arguments as `any`, its result converted to the
     /// type's.
@@ -6730,12 +6936,16 @@ impl Checker<'_> {
                 .or_else(|| have.methods.iter().find(|m| m.0 == g).map(|m| m.2));
             crate::iface::fn_like(u) && !accessor && have_ty.is_none_or(|t| c.fn_field_fits(t, u))
         };
+        // (A property `from` lacks reads as `undefined` whatever its type:
+        // a value of a type that cannot be checked found there at run time
+        // is an error.)
+        let lacked = |n: &str| lacks.iter().any(|l| l == n);
         let readable = want
             .fields
             .iter()
-            .all(|f| self.castable(f.1) || fn_ok(self, &f.0, f.1))
+            .all(|f| self.castable(f.1) || fn_ok(self, &f.0, f.1) || lacked(&f.0))
             && want.methods.iter().all(|m| match m.0.strip_prefix("get#") {
-                Some(p) => self.castable(m.2) || fn_ok(self, p, m.2),
+                Some(p) => self.castable(m.2) || fn_ok(self, p, m.2) || lacked(p),
                 None => true,
             });
         if !readable {

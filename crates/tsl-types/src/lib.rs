@@ -2513,12 +2513,14 @@ impl<'a> Checker<'a> {
                             continue;
                         }
                         let key = (d.ns.clone(), name);
-                        if let std::collections::hash_map::Entry::Vacant(e) =
-                            self.module_exports.entry(key)
-                        {
-                            e.insert(b);
-                            progress = true;
+                        if self.module_exports.contains_key(&key) {
+                            // (A type the module has since declared a value
+                            // of that name for: the value, with the type.)
+                            progress |= self.upgrade_export(&key, Some(b));
+                            continue;
                         }
+                        self.module_exports.insert(key, b);
+                        progress = true;
                     }
                 }
                 // `export { a, b as c, default as d } from "./mod"`.
@@ -4898,12 +4900,23 @@ impl<'a> Checker<'a> {
         let keys: Option<Vec<String>> = if t.dict_value().is_some() || t == Ty::Error {
             None
         } else if let Some(c) = self.class_index(t) {
+            // (With an object literal's properties with getters, its
+            // `get#x#fn` fields, as in JS.)
+            let fields = &self.classes[c].fields;
+            let accessor = |n: &str| -> Option<String> {
+                let p = n.strip_suffix("#fn")?.strip_prefix("get#")?;
+                Some(p.to_string())
+            };
             Some(
-                self.classes[c]
-                    .fields
+                fields
                     .iter()
-                    .filter(|f| !hidden_field(&f.name))
-                    .map(|f| f.name.clone())
+                    .filter_map(|f| {
+                        if hidden_field(&f.name) {
+                            accessor(&f.name)
+                        } else {
+                            Some(f.name.clone())
+                        }
+                    })
                     .collect(),
             )
         } else {

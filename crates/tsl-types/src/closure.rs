@@ -1393,8 +1393,12 @@ impl Checker<'_> {
             (child, ret, f)
         };
         // (A parameter without a type, reported (or tried speculatively, its
-        // result unused): the function is not compiled.)
-        let function = if spec.param_tys.contains(&Ty::Error) {
+        // result unused): the function is not compiled. Likewise a variable
+        // it captures from such a function: `(task) => run(() => task())`
+        // tried while inferring the call's type arguments.)
+        let function = if spec.param_tys.contains(&Ty::Error)
+            || child.captures.iter().any(|c| c.ty == Ty::Error)
+        {
             None
         } else {
             Some(function)

@@ -58,14 +58,18 @@ export function bindProp(n: Node, name: string, f: () => any): void {
 export function spread(n: Node, source: any, skip?: any): void {
   n.props.push("spread:" + show(source));
 }
-export function component<P, R>(c: (props: P) => R, props: P): R {
-  return c(props);
+export function component<R>(render: () => R): R {
+  return render();
+}
+export function bare<R>(c: (props: {}) => R): R {
+  return c({});
 }
 // (Only the parts' count and the first: enough for the tests.)
-export function merge(...parts: any[]): any {
-  const p = parts[0];
+export function merge<P extends object, R>(c: (props: P) => R, ...parts: (Partial<P> | (() => unknown))[]): R {
+  const p: any = parts[0];
   const first = typeof p === "function" ? p() : p;
-  return { first, count: parts.length };
+  const props: any = { first, count: parts.length };
+  return c(props);
 }
 export function cond(when: () => any, then: () => any, otherwise?: () => any): any {
   return when() ? then() : otherwise === undefined ? undefined : otherwise();

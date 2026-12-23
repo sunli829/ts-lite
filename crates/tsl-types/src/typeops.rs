@@ -1558,6 +1558,10 @@ impl Checker<'_> {
             if t == Ty::Error {
                 return Ty::Error;
             }
+            // (`object` has no known properties: `{}`, as in TypeScript.)
+            if t == Ty::AnyObject {
+                return Ty::object(Vec::new());
+            }
             // (Over a union, of each member, as TypeScript's homomorphic
             // mapped types: `Partial<A | B>` is `Partial<A> | Partial<B>`;
             // `null` / `undefined` stay.)

@@ -50,6 +50,13 @@ pub struct Iface {
     pub field_classes: Vec<Option<Vec<u32>>>,
     /// The same by method, for getters (`get#x`) of function types.
     pub getter_classes: Vec<Option<Vec<u32>>>,
+    /// By field, for those of `field_classes`: a function `(v: any) =>
+    /// T` making a value read from an object of another class (a dynamic
+    /// one) a function of the field's type `T` (its arguments and result
+    /// converted when called), when the interface is open.
+    pub field_adapters: Vec<Option<FuncId>>,
+    /// The same by method, for getters.
+    pub getter_adapters: Vec<Option<FuncId>>,
 }
 
 /// How values of `class` implement `iface`: the class field index of
