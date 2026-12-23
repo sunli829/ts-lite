@@ -69,6 +69,11 @@ what a better fix looks like. Remove an entry when it is fixed.
   updates, extensions, `nsh/mobile`, `nsh/web`, desktop APIs
   (`currentWindow`, `Menu`, `titleBar`), `platform`, `colorScheme`.
 
+## Assets
+
+- **Asset imports are not supported** (`import icon from "./tray.svg"`:
+  ts-lite parses the file as TypeScript). Blocks tray and gallery.
+
 ## UI sets (`nsh/base`, `src/ui_sets.rs`, `runtime/components.ts`)
 
 - **The set's module is generated with `any` types**: names come from the
@@ -94,11 +99,13 @@ what a better fix looks like. Remove an entry when it is fixed.
 
 ## ts-lite gaps found (worked around)
 
-- **Host elements' props are `any`** (`View(props: any)` in `nsh.ts`), so a
-  handler without a parameter type (`onLayout={(e) => …}`) is an implicit
-  `any` error, as in tsc without a contextual type. The desktop example
-  stops there. Fix: give `View`, `Text`, … nsh's prop types (port
-  `types.d.ts`'s `ViewProps` etc. into the runtime).
+- **`any` to a function type does not convert**, so `any` is not usable
+  where a union with a function member is expected (`{props.children}` of
+  type `any` as `JSX.Element`, which includes `() => Element`). tsc accepts
+  it. One corpus file (`guide-reactivity.tsx`) fails on it since
+  `JSX.Element` resolves fully. Fix: a cast of `any` to a function type
+  that wraps the value in a dynamic-call adapter (checked `typeof` first in
+  a union).
 
 - **Inference from an optional generic parameter**: `equalsOf(options)` with
   `options?: SignalOptions<T>` infers `T` as `unknown` (tsc: from the
@@ -121,6 +128,22 @@ what a better fix looks like. Remove an entry when it is fixed.
   bound AST, or expose binder results to transforms.
 
 ## Runtime typing (`nsh:rt`)
+
+- **`runtime/types.ts` is a copy of nsh's generated `types.d.ts`**
+  (2026-12-01, from `examples/gallery/.nsh`), with its imports from other
+  modules (`StatusBar`, `AnimatedValue`, `MenuItem`, `ScrollbarTheme`, …)
+  and `File` replaced by `any`, and `AnimatedNode` by an empty class. Fix:
+  generate it with nsh-js's `element_types()` (move that into nsh-core so
+  nsh-tsl can call it), and real types for the imported names.
+- **Host attributes are checked with `satisfies`**: the JSX compiler wraps
+  each attribute value of a host element as
+  `(v satisfies Parameters<typeof View>[0]["name"])`, which types it as TSX
+  would (contextual types for handlers, literal styles). Constant
+  attributes packed into templates are not checked. Fix: check JSX in the
+  checker (TSX's rules) before the transform.
+- **Element refs are stubs**: `ViewNode` implements `ViewRef`, `InputRef`,
+  `ScrollRef` and `ListRef` so refs type-check; the methods warn and do
+  nothing (`measure()` resolves `null`).
 
 - **Untyped renderer.** `rt.ts` takes and returns `any` for children, props
   and spread sources, so compiled JSX is checked only where it calls user
