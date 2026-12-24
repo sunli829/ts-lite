@@ -262,6 +262,20 @@ impl Writer<'_> {
                             };
                             fields.push((name.clone(), *elem, v));
                         }
+                        // Then the enumerable data properties of its dynamic
+                        // area (design doc 11.17: `const o: any = {};
+                        // o.k = v`), in the order they were added.
+                        if let Some(d) = self.heap.ext_area(raw) {
+                            for (name, p) in self.heap.dyn_props(d, false) {
+                                if !matches!(p, tsl_runtime::DynProp::Data(_))
+                                    || fields.iter().any(|f| f.0 == name)
+                                {
+                                    continue;
+                                }
+                                let v = self.heap.dyn_slot_value(d, &name).unwrap_or(0);
+                                fields.push((name, ElemKind::Ref, v));
+                            }
+                        }
                     } else {
                         return Ok(false);
                     }
