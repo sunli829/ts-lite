@@ -772,6 +772,13 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   `{ g: (x: number) => boolean }` is still TSL2001 (nsh's props are
   optional). Fix: function-typed required properties as getter entries
   too, at the cost of a call per read.
+- **Optional discriminants narrowed to `never` (fixed)**: `tone?: "danger"`
+  was recorded as a discriminant with the single value `"danger"`, so
+  `o.tone === "danger" ? … : o.variant …` narrowed `o` to `never` in the
+  `else` branch; reading through it in a closure hit "reached unreachable
+  code" (the gallery's `iconButtonGlyph` `tint` getter, `onLayout` errors
+  in the website survey). An optional property's discriminant values now
+  include `undefined` (also for unions: `{ kind?: "a" } | { kind: "b" }`).
 - **Accessor names are program-wide**: an object type's field whose name
   is an accessor's anywhere (`accessor_names`) is read through get/set
   methods on every object type; one more name used as a getter changes the
