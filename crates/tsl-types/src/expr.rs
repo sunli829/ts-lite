@@ -7033,6 +7033,11 @@ impl Checker<'_> {
                     && self.open_fit(a, b, missing, opened, depth + 1);
             }
         }
+        // A function of another signature (fewer parameters, a wider
+        // result, as TypeScript allows): read by name, so adapted when read.
+        if depth > 0 && self.fn_field_converts(from, target) {
+            return true;
+        }
         // A property's value of another type (`number` for `number |
         // string`): read by name, so converted when read.
         if depth > 0
@@ -7339,18 +7344,34 @@ impl Checker<'_> {
                 .or_else(|| have.methods.iter().find(|m| m.0 == g).map(|m| m.2));
             crate::iface::fn_like(u) && !accessor && have_ty.is_none_or(|t| c.fn_field_fits(t, u))
         };
+        // (A function of another signature, `fn_field_converts`: its class
+        // is not among those holding the property's type, so it is read by
+        // name and adapted, `hir::Iface::field_adapters`.)
+        let fn_converts = |c: &mut Self, n: &str, u: Ty| {
+            let g = crate::accessor::getter(n);
+            let have_ty = have
+                .fields
+                .iter()
+                .find(|f| f.0 == n)
+                .map(|f| f.1)
+                .or_else(|| have.methods.iter().find(|m| m.0 == g).map(|m| m.2));
+            have_ty.is_some_and(|t| c.fn_field_converts(t, u))
+        };
         // (A property `from` lacks reads as `undefined` whatever its type:
         // a value of a type that cannot be checked found there at run time
         // is an error.)
         let lacked = |n: &str| lacks.iter().any(|l| l == n);
-        let readable = want
-            .fields
-            .iter()
-            .all(|f| self.castable(f.1) || fn_ok(self, &f.0, f.1) || lacked(&f.0))
-            && want.methods.iter().all(|m| match m.0.strip_prefix("get#") {
-                Some(p) => self.castable(m.2) || fn_ok(self, p, m.2) || lacked(p),
-                None => true,
-            });
+        let readable = want.fields.iter().all(|f| {
+            self.castable(f.1)
+                || fn_ok(self, &f.0, f.1)
+                || lacked(&f.0)
+                || fn_converts(self, &f.0, f.1)
+        }) && want.methods.iter().all(|m| match m.0.strip_prefix("get#") {
+            Some(p) => {
+                self.castable(m.2) || fn_ok(self, p, m.2) || lacked(p) || fn_converts(self, p, m.2)
+            }
+            None => true,
+        });
         if !readable {
             return false;
         }
