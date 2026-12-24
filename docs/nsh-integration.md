@@ -116,8 +116,25 @@ microtasks, their futures never polled, so no `tokio` runtime); nsh-tsl's
 `nsh.json`'s size and loads its icon: `tsl_run` reads `nsh.json`'s
 `window.title` / `defaultSize` / `id`, and its asset base is the entry's
 directory (the `asset:/` URLs are paths from there; it was `assets/`).
-keyboard-capture renders. extra needs its own UI set (`nsh-extra`), which
-`tsl_run` does not register (only `nsh-base`).
+keyboard-capture renders. extra renders with no warning: `tsl_run`
+registers `nsh-extra` (share, speech, location) beside `nsh-base`.
+
+**The manifest and the app's lifecycle** (2026-12-25): `tsl_run` hands the
+rest of `nsh.json` to the bundle as `nsh dev` does: `window` (the
+gallery's hidden title bar was a black band without it), `application`,
+`schemes`, `capabilities`. The whole gallery now runs in a window with
+one warning left (a `tooltip` given as text). `Application.on("quit" | "quitRequest" |
+"reopen")` (`runtime/desktop.ts`) keeps its listeners in TS, not in the
+core's lists, so two paths changed in nsh: the core hands the root's
+`WindowEvent::QuitRequest` on to the app when none of its own listeners
+hears it (`platform_event`), and the engine asks the script whether it
+listens to quitting and runs its listeners as it stops
+(`Script::has_quit_listeners` / `quit` / `quit_pending`, ts-lite only).
+Listening to quit requests sends `SetQuitOnRequest(false)`. Debt: the
+engine's `quit` path and the core's listeners are two mechanisms (nsh-js's
+JS listeners live in the core); the web's `LocalEngine::start_quit` does
+not ask the script; a quit listener's promise is followed by a
+`quitPending` flag the runtime sets.
 
 **A spread made by a call on a component** (`<Canvas {...track(…)} />`)
 went through `merge`, which called the source again on every property read
@@ -153,8 +170,10 @@ workspace dependency has none, which hid the rich editor's exports.
 - **Props and styles cross as JSON** (`JSON.stringify` in `rt.ts`, parsed
   in Rust and decoded with the core's `HostProps` through a `HostInput` for
   JSON). Costly, and loses functions, animated values and node references.
-  Structured style values (`transform` lists, shadow layers) are dropped
-  with a warning. Fix: a `HostInput` over ts-lite values (needs a reflection
+  Structured style values (`transform` lists, shadow layers, animated
+  values) are decoded by `src/style.rs`, for host elements and (since
+  2026-12-25, the gallery's 11 warnings) for a UI set component's `style`
+  prop (`json_host.rs`, which took numbers and strings only). Fix: a `HostInput` over ts-lite values (needs a reflection
   API on `HostCx`: kind, field by name, keys, array items).
 - **Event payloads cross as JSON** (`src/payload.rs`, a port of nsh-js's
   `payload_object`): files are `{ name, type, size, lastModified, bytes }`
@@ -188,7 +207,8 @@ workspace dependency has none, which hid the rich editor's exports.
   `windows()` is `[main]`. `state()` / `titleBar()` come from the
   environment (`state().display` is `null`: displays are not passed);
   focus / mode / bounds changes are derived in TS by comparing states;
-  `displayChange` and `Application.on` never fire. `setMenuBar` warns;
+  `displayChange` never fires; of `Application.on`, only `quit`,
+  `quitRequest` and `reopen` are heard (below). `setMenuBar` warns;
   popup menus always target the root and are not closed when their owner
   goes; menu size limits are local constants; `blob:` icons unresolved.
   `launchAtLogin()` is `false` and `setLaunchAtLogin()` rejects (the core's
