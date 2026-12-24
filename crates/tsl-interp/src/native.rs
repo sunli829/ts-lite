@@ -1025,10 +1025,53 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
                                 return type_error(ctx, format!("`{n}` is not a function"));
                             }
                         } else {
-                            return type_error(
-                                ctx,
-                                format!("`{n}` is not a method of class `{}`", class.name),
-                            );
+                            // Any other property (an accessor, say): read,
+                            // then called, as in JavaScript.
+                            // A getter may collect garbage: the arguments
+                            // are pinned across it.
+                            let class_name = class.name.clone();
+                            let pinned: Vec<Option<u32>> = {
+                                let mut pins = e.pins.lock().expect("pins");
+                                args[1..]
+                                    .iter()
+                                    .map(|v| (!is_nullish(*v)).then(|| pins.pin(*v)))
+                                    .collect()
+                            };
+                            let fv = dyn_prop_named(ctx, callee, n);
+                            let rest: Vec<u64> = {
+                                let mut pins = env(ctx).pins.lock().expect("pins");
+                                pinned
+                                    .iter()
+                                    .zip(&args[1..])
+                                    .map(|(slot, v)| match slot {
+                                        Some(s) => {
+                                            let now = pins.get(*s);
+                                            pins.unpin(*s);
+                                            now
+                                        }
+                                        None => *v,
+                                    })
+                                    .collect()
+                            };
+                            if (*ctx).pending != pending::NONE {
+                                return 0;
+                            }
+                            let e = env(ctx);
+                            match e.heap.kind_of(fv) {
+                                ValueKind::Object(ct) if is_closure_type(e.closure_range, ct) => {
+                                    let mut call = Vec::with_capacity(args.len());
+                                    call.push(fv);
+                                    call.extend(rest);
+                                    return dyn_call(ctx, None, &call);
+                                }
+                                _ if fv == tsl_runtime::UNDEFINED => {
+                                    return type_error(
+                                        ctx,
+                                        format!("`{n}` is not a method of class `{class_name}`"),
+                                    )
+                                }
+                                _ => return type_error(ctx, format!("`{n}` is not a function")),
+                            }
                         }
                     }
                 }
