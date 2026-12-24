@@ -1094,12 +1094,14 @@ impl Checker<'_> {
             }
             if let Some(prop) = name.strip_prefix("get#") {
                 if let Some((_, f)) = self.classes[class].field(prop) {
-                    if f.ty == *ret {
+                    let fty = f.ty;
+                    // (A function of another signature: converted as it is
+                    // read, see `converting_field_thunk`.)
+                    if fty == *ret || self.fn_field_converts(fty, *ret) {
                         continue;
                     }
                     return Some(format!(
-                        "field `{prop}` has type `{}`, but `{ret}` is required",
-                        f.ty
+                        "field `{prop}` has type `{fty}`, but `{ret}` is required"
                     ));
                 }
                 // Optional interface method `f?(...): R`: satisfied by a real
@@ -1130,6 +1132,12 @@ impl Checker<'_> {
                     // `readonly` does not affect assignability; writes
                     // through the interface change it, as in JavaScript.)
                     if params.first().copied() == Some(f.ty) {
+                        continue;
+                    }
+                    // A function field of another signature: a write
+                    // converts the value, or throws a `TypeError` when it
+                    // cannot (TypeScript does not check writes).
+                    if fn_like(f.ty) && params.first().copied().is_some_and(fn_like) {
                         continue;
                     }
                     return Some(format!(
@@ -1247,12 +1255,26 @@ impl Checker<'_> {
                     let ret_ok = if name == "#new" {
                         self.covariant_ctor_ret(m.2, *ret)
                     } else {
-                        m.2 == *ret || self.same_repr_subtype(m.2, *ret)
+                        m.2 == *ret
+                            || self.same_repr_subtype(m.2, *ret)
+                            // A function-valued property of another
+                            // signature (see `class_mismatch`).
+                            || (name.starts_with("get#")
+                                && params.is_empty()
+                                && self.fn_field_converts(m.2, *ret))
                     };
                     if !ret_ok {
                         return Some(format!("method `{name}` has a different signature"));
                     }
                 }
+                // A function-valued property of another signature, written
+                // (see `class_mismatch`).
+                Some(m)
+                    if name.starts_with("set#")
+                        && m.1.len() == 1
+                        && params.len() == 1
+                        && fn_like(m.1[0])
+                        && fn_like(params[0]) => {}
                 Some(_) => return Some(format!("method `{name}` has a different signature")),
                 None => {
                     // A function-valued property for a method (`{ set: (v:
@@ -2874,15 +2896,25 @@ impl Checker<'_> {
                     } else if let Some(prop) = n.strip_prefix("get#") {
                         if let Some((fi, f)) = self.classes[class].field(prop) {
                             let fty = f.ty;
-                            self.make_field_accessor_thunk(class, prop, fi, fty, false)
+                            if fty == *ret {
+                                self.make_field_accessor_thunk(class, prop, fi, fty, false)
+                            } else {
+                                self.converting_field_thunk(class, prop, fi, fty, *ret, false)
+                                    .expect("a getter converts (`class_mismatch`)")
+                            }
                         } else {
                             self.opt_method_getter_thunk(class, prop, *ret)
                         }
                     } else if let Some(prop) = n.strip_prefix("set#") {
                         match self.classes[class].field(prop) {
-                            Some((fi, f)) => {
+                            Some((fi, f)) if f.ty == params[0] => {
                                 let fty = f.ty;
                                 self.make_field_accessor_thunk(class, prop, fi, fty, true)
+                            }
+                            Some((fi, f)) => {
+                                let fty = f.ty;
+                                self.converting_field_thunk(class, prop, fi, fty, params[0], true)
+                                    .unwrap_or_else(|| self.no_setter_thunk(class, prop, params))
                             }
                             None => self.no_setter_thunk(class, prop, params),
                         }
@@ -3085,11 +3117,119 @@ impl Checker<'_> {
         id
     }
 
-    /// Synthesizes (and caches) a getter thunk for an optional interface method
-    /// `f?(...): R` on `class`: returns a bound closure if `class` implements
-    /// method `f`, or `undefined` if omitted.
+    /// Whether a function value of type `have` (a field's) converts to
+    /// `want` (a property read through an interface), as TypeScript allows
+    /// a function of fewer parameters or a wider result: an adapter.
+    pub(crate) fn fn_field_converts(&mut self, have: Ty, want: Ty) -> bool {
+        if !fn_like(have) || !fn_like(want) {
+            return false;
+        }
+        if self.fn_field_trials.contains(&(have, want)) {
+            return false;
+        }
+        self.fn_field_trials.push((have, want));
+        let ok = self.can_coerce_to(have, want);
+        self.fn_field_trials.pop();
+        ok
+    }
+
+    /// The itable entry reading (or, `is_setter`, writing) field
+    /// `field_idx` of `class`, of function type `field_ty`, as interface
+    /// property type `want`: the value converted (a function adapter). A
+    /// written function whose result is wider than the field's has it
+    /// narrowed as `as` does (`undefined` passes); `None` when a written
+    /// value cannot be converted.
+    fn converting_field_thunk(
+        &mut self,
+        class: usize,
+        prop: &str,
+        field_idx: usize,
+        field_ty: Ty,
+        want: Ty,
+        is_setter: bool,
+    ) -> Option<hir::FuncId> {
+        let key = (
+            class,
+            format!("{}#{prop}", if is_setter { "cset" } else { "cget" }),
+            want,
+        );
+        if let Some(&id) = self.opt_method_thunks.get(&key) {
+            return Some(id);
+        }
+        let class_ty = self.classes[class].ty;
+        let span = Span::default();
+        let this_expr = mk(ExprKind::Load(Place::Local(LocalId(0))), class_ty, span);
+        let place = Place::Field {
+            object: Box::new(this_expr),
+            class: hir::ClassId(class as u32),
+            field: field_idx as u32,
+        };
+        let mut locals = vec![hir::Local {
+            name: "this".into(),
+            ty: class_ty,
+            boxed: false,
+        }];
+        let (name, params, ret, body) = if is_setter {
+            locals.push(hir::Local {
+                name: "v".into(),
+                ty: want,
+                boxed: false,
+            });
+            let v = mk(ExprKind::Load(Place::Local(LocalId(1))), want, span);
+            let value = if self.fn_field_converts(want, field_ty) {
+                self.coerce(v, field_ty)
+            } else {
+                self.fn_downcast(&v, field_ty, span)?
+            };
+            let assign = mk(
+                ExprKind::Assign {
+                    place,
+                    value: Box::new(value),
+                },
+                field_ty,
+                span,
+            );
+            (
+                format!("{}.cset#{prop}", self.classes[class].name),
+                vec![want],
+                Ty::Void,
+                vec![hir::Stmt::Expr(assign), hir::Stmt::Return(None)],
+            )
+        } else {
+            let load = mk(ExprKind::Load(place), field_ty, span);
+            let value = self.coerce(load, want);
+            (
+                format!("{}.cget#{prop}", self.classes[class].name),
+                Vec::new(),
+                want,
+                vec![hir::Stmt::Return(Some(value))],
+            )
+        };
+        let param_ids: Vec<LocalId> = (0..locals.len() as u32).map(LocalId).collect();
+        let id = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params,
+            ret: Some(ret),
+            hir: Some(hir::Function {
+                name,
+                params: param_ids,
+                ret,
+                locals,
+                body,
+                span,
+                captures: None,
+            }),
+            this_class: Some(class),
+            class_scope: Some(class),
+        });
+        self.opt_method_thunks.insert(key, id);
+        Some(id)
+    }
+
     /// The itable entry of interface setter `set#prop` for a class with
-    /// only a getter of `prop`: it throws a `TypeError`.
+    /// only a getter of `prop` (or a function field a write cannot convert
+    /// to): it throws a `TypeError`.
     fn no_setter_thunk(&mut self, class: usize, prop: &str, params: &[Ty]) -> hir::FuncId {
         let key = (class, format!("set#{prop}"), Ty::Void);
         if let Some(&id) = self.opt_method_thunks.get(&key) {
@@ -3146,6 +3286,9 @@ impl Checker<'_> {
         id
     }
 
+    /// Synthesizes (and caches) a getter thunk for an optional interface method
+    /// `f?(...): R` on `class`: returns a bound closure if `class` implements
+    /// method `f`, or `undefined` if omitted.
     fn opt_method_getter_thunk(&mut self, class: usize, prop: &str, ret_ty: Ty) -> hir::FuncId {
         let key = (class, prop.to_string(), ret_ty);
         if let Some(&id) = self.opt_method_thunks.get(&key) {

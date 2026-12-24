@@ -766,6 +766,9 @@ struct Checker<'a> {
     /// Synthesized getter thunks for optional interface methods implemented
     /// by real class methods or omitted (`undefined`).
     opt_method_thunks: HashMap<(usize, String, Ty), FuncId>,
+    /// The function types [`Checker::fn_field_converts`] is trying (a
+    /// signature naming the interface being matched stops there).
+    fn_field_trials: Vec<(Ty, Ty)>,
     enums: Vec<enums::EnumInfo>,
     /// The namespace of the code being checked (see `namespace`).
     ns: String,
@@ -1124,6 +1127,7 @@ impl<'a> Checker<'a> {
             fewer_params_thunks: HashMap::new(),
             override_thunks: Vec::new(),
             opt_method_thunks: HashMap::new(),
+            fn_field_trials: Vec::new(),
             enums: Vec::new(),
             ns: String::new(),
             local_types: Vec::new(),

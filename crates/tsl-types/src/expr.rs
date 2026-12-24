@@ -6559,7 +6559,12 @@ impl Checker<'_> {
         ))
     }
 
-    fn fn_downcast(&mut self, x: &hir::Expr, target: Ty, span: Span) -> Option<hir::Expr> {
+    pub(crate) fn fn_downcast(
+        &mut self,
+        x: &hir::Expr,
+        target: Ty,
+        span: Span,
+    ) -> Option<hir::Expr> {
         let (hp, hr) = x.ty.signature()?;
         let (wp, wr) = target.signature()?;
         if hp.len() != wp.len()
