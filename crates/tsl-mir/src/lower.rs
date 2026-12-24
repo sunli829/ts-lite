@@ -286,11 +286,18 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             .map(|f| dyn_param(prog, f.ty, &mut strings.casts))
             .collect();
     }
-    let funcs = prog
+    let mut funcs: Vec<Function> = prog
         .funcs
         .iter()
         .map(|f| FnBuilder::new(prog, &classes, &mut strings, sources, f).build(f))
         .collect();
+    // (Closures of functions with a rest parameter: reflective calls pass
+    // the arguments from its position on as its array.)
+    for f in std::mem::take(&mut strings.rest_funcs) {
+        if let Some(func) = funcs.get_mut(f as usize) {
+            func.dyn_sig.rest = true;
+        }
+    }
     let source_files = match sources {
         Some(sm) => (0..sm.len())
             .map(|i| sm.file(FileId(i as u32)).name.clone())
@@ -615,6 +622,8 @@ fn intern_cast(casts: &mut Vec<CastTarget>, c: CastTarget) -> u32 {
 
 #[derive(Default)]
 struct Strings {
+    /// Functions of closures whose type has a rest parameter.
+    rest_funcs: Vec<u32>,
     list: Vec<String>,
     index: HashMap<String, u32>,
     /// Targets of checked casts (shared by all functions too).
@@ -962,6 +971,7 @@ impl<'a> FnBuilder<'a> {
                 t if !t.is_reference() => DynRet::Void,
                 _ => DynRet::Ref,
             },
+            rest: false,
         };
         Function {
             dyn_sig,
@@ -2057,6 +2067,9 @@ impl<'a> FnBuilder<'a> {
                 Some(dst)
             }
             ExprKind::Closure { func, captures } => {
+                if e.ty.non_null().has_rest() {
+                    self.strings.rest_funcs.push(func.0);
+                }
                 let refs: Vec<&hir::Expr> = captures.iter().collect();
                 let captures = self.operands(&refs);
                 let dst = self.new_var(MTy::Ref);

@@ -1353,6 +1353,7 @@ mod tests {
             dyn_sig: DynSig {
                 params: Vec::new(),
                 ret: DynRet::Void,
+                rest: false,
             },
             source: SourceLoc::NONE,
         };
@@ -1437,6 +1438,7 @@ mod tests {
             dyn_sig: DynSig {
                 params: Vec::new(),
                 ret: DynRet::Void,
+                rest: false,
             },
             source: SourceLoc::NONE,
         };
@@ -1492,6 +1494,7 @@ mod tests {
             dyn_sig: DynSig {
                 params: Vec::new(),
                 ret: DynRet::Void,
+                rest: false,
             },
             source: SourceLoc::NONE,
         };

@@ -1125,6 +1125,22 @@ impl Checker<'_> {
             }
             return y;
         }
+        // A promise of another type argument, one of them `unknown` or `any`
+        // (`Promise<any>` as `Promise<string[]>` and back, as in
+        // TypeScript), or an `unknown` / `any` value as a promise (one of
+        // any type argument): a promise settled as it is, its value checked.
+        if let Some(to) = self.promise_elem(target) {
+            let retype = match self.promise_elem(e.ty) {
+                Some(from) => from != to && (from.is_dynamic() || to.is_dynamic()),
+                None => e.ty.is_dynamic(),
+            };
+            if retype {
+                let span = e.span;
+                let promise = crate::prelude::PreludeClass::Promise;
+                let x = self.call_prelude_static_hir(promise, "retype", &[to], vec![e], span);
+                return self.coerce(x, target);
+            }
+        }
         // (A value of such a union whose members are the target's, `Nodes
         // | undefined` for `Nodes`, `Nodes` itself holding `undefined`.)
         if e.ty.is_union() {
@@ -1296,6 +1312,7 @@ impl Checker<'_> {
                     .fewer_params_adapter(&f, m)
                     .or_else(|| self.dynamic_params_adapter(&f, m))
                     .or_else(|| self.rest_any_adapter(&f, m))
+                    .or_else(|| self.spread_rest_any_adapter(&f, m))
                     .or_else(|| self.widened_return_adapter(&f, m))
                 {
                     return if m == target {
@@ -6062,6 +6079,110 @@ impl Checker<'_> {
     /// as `...args: any[]` (`setTimeout`'s callback, as TypeScript allows):
     /// a closure calling it with the arguments, each checked and converted
     /// to its parameter's type (`undefined` for those not passed).
+    /// A function taking its arguments as `...args: any[]` (an overload
+    /// implementation, `readdir(...args: any[]): Promise<any>`) as one
+    /// taking fixed parameters (`(path: string, options?: O) =>
+    /// Promise<unknown>`): a function passing them as the rest, its result
+    /// converted.
+    fn spread_rest_any_adapter(&mut self, x: &hir::Expr, target: Ty) -> Option<hir::Expr> {
+        let (hp, hr) = x.ty.signature()?;
+        let (wp, wr) = target.signature()?;
+        let rest_ty = *hp.last()?;
+        let elem = rest_ty.elem().filter(|e| e.is_dynamic())?;
+        let fixed = hp.len() - 1;
+        if !x.ty.has_rest()
+            || target.has_rest()
+            || wp.len() < fixed
+            || !wp[..fixed]
+                .iter()
+                .zip(&hp)
+                .all(|(&w, &h)| w == h || self.same_repr_subtype(w, h))
+        {
+            return None;
+        }
+        let span = x.span;
+        let mut locals = vec![hir::Local {
+            name: "<closure>".into(),
+            ty: target,
+            boxed: false,
+        }];
+        for (i, &w) in wp.iter().enumerate() {
+            locals.push(hir::Local {
+                name: format!("<arg{i}>"),
+                ty: w,
+                boxed: false,
+            });
+        }
+        let load = |i: usize| {
+            mk(
+                ExprKind::Load(Place::Local(hir::LocalId(i as u32 + 1))),
+                wp[i],
+                span,
+            )
+        };
+        let mut args = Vec::new();
+        for (i, &h) in hp[..fixed].iter().enumerate() {
+            let mut a = load(i);
+            a.ty = h;
+            args.push(a);
+        }
+        let mut items = Vec::new();
+        for i in fixed..wp.len() {
+            let (y, d) = self.speculate(|c| c.coerce(load(i), elem));
+            if d.has_errors() {
+                return None;
+            }
+            items.push(y);
+        }
+        args.push(mk(ExprKind::ArrayLit(items), rest_ty, span));
+        let call = mk(
+            ExprKind::CallClosure {
+                callee: Box::new(mk(ExprKind::Load(Place::Capture(0)), x.ty, span)),
+                args,
+            },
+            hr,
+            span,
+        );
+        let body = if wr == Ty::Void {
+            vec![hir::Stmt::Expr(call), hir::Stmt::Return(None)]
+        } else {
+            let (r, d) = self.speculate(|c| c.coerce(call, wr));
+            if d.has_errors() {
+                return None;
+            }
+            vec![hir::Stmt::Return(Some(r))]
+        };
+        let name = "<into rest any parameters>".to_string();
+        let w = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: wp.clone(),
+            ret: Some(wr),
+            hir: Some(hir::Function {
+                name,
+                params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+                ret: wr,
+                locals,
+                body,
+                span,
+                captures: Some(vec![hir::Capture {
+                    ty: x.ty,
+                    boxed: false,
+                }]),
+            }),
+            this_class: None,
+            class_scope: None,
+        });
+        Some(mk(
+            ExprKind::Closure {
+                func: w,
+                captures: vec![x.clone()],
+            },
+            target,
+            span,
+        ))
+    }
+
     fn rest_any_adapter(&mut self, x: &hir::Expr, target: Ty) -> Option<hir::Expr> {
         let (hp, hr) = x.ty.signature()?;
         let (wp, wr) = target.signature()?;
@@ -6593,10 +6714,10 @@ impl Checker<'_> {
         if let Some(w) = self.fn_downcast(&x, target, span) {
             return w;
         }
-        // `unknown` as a function type (`ctx.get(key) as () => T`): as
-        // `any` is converted, through an adapter checking what it returns
-        // (a value of `unknown` is one of `any`).
-        if from == Ty::Unknown && target.members().iter().any(|t| t.signature().is_some()) {
+        // `unknown` or `any` as a function type (`ctx.get(key) as () => T`):
+        // as `any` is converted, through an adapter checking what it
+        // returns (a value of `unknown` is one of `any`).
+        if from.is_dynamic() && target.members().iter().any(|t| t.signature().is_some()) {
             let mut a = x.clone();
             a.ty = Ty::Any;
             let (y, d) = self.speculate(|c| c.coerce(a, target));
@@ -6652,7 +6773,7 @@ impl Checker<'_> {
         .with_note("`as` never converts the value: it changes the static type, or narrows to a type checked at run time (a union member, a subclass)");
         if !converted {
             diag = diag.with_help(format!(
-                "the conversion changes the value's representation; write it out instead of `as`                  (e.g. `{target}(x)` for numbers), or assign to a `{target}` variable"
+                "the conversion changes the value's representation; write it out instead of `as` (e.g. `{target}(x)` for numbers), or assign to a `{target}` variable"
             ));
         } else if from.is_numeric() && target.is_numeric() {
             diag = diag.with_help(format!("convert numbers explicitly, e.g. `{target}(x)`"));

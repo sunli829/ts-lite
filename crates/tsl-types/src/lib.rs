@@ -2821,7 +2821,17 @@ impl<'a> Checker<'a> {
             })
             .collect();
         ctx.boxed_names = closure::boxed_names(&[], &top);
-        ctx.closure_assigned = closure::closure_assigned(&top);
+        // (Module variables functions of the module assign, too: not
+        // narrowed by their initializers, as in TypeScript.)
+        let mut with_fns = top.clone();
+        with_fns.extend(module.items.iter().filter_map(|i| match i {
+            ast::Item::Function(f) => Some(ast::Stmt {
+                kind: ast::StmtKind::Function(f.clone()),
+                span: f.name.span,
+            }),
+            _ => None,
+        }));
+        ctx.closure_assigned = closure::closure_assigned(&with_fns);
         // Top-level `await` makes the module a state machine (see
         // `generator`).
         self.begin_resumable(
@@ -3250,7 +3260,19 @@ impl<'a> Checker<'a> {
                     let e = self.check_expr_for(ctx, init, t);
                     let it = e.ty;
                     let e = self.coerce_value(ctx, e, t);
-                    if let Some(n) = self.declared_narrowing(it, t) {
+                    // (Not to `null` / `undefined` alone when functions assign
+                    // it: `let sink: S | null = null` then `sink!`, which
+                    // TypeScript takes as `never` and erases.)
+                    let assigned = ctx.closure_assigned.contains(&name.name);
+                    let nullish = |n: Ty| {
+                        n.members()
+                            .iter()
+                            .all(|m| matches!(*m, Ty::Null | Ty::Undefined))
+                    };
+                    if let Some(n) = self
+                        .declared_narrowing(it, t)
+                        .filter(|&n| !(assigned && nullish(n)))
+                    {
                         ctx.narrow.insert(narrow::NKey::Global(id), n);
                     }
                     e

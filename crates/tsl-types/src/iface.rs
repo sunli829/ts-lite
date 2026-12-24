@@ -772,7 +772,16 @@ impl Checker<'_> {
                                 .entry(name.name.clone())
                                 .or_insert_with(|| vec![(m.1.clone(), m.2)]);
                             sigs.push((ps, r));
-                            let (dp, dr) = dispatch_sig(sigs);
+                            let (dp, mut dr) = dispatch_sig(sigs);
+                            // (Promises of different values,
+                            // `Promise<Dirent[]>` and `Promise<string[]>`: a
+                            // `Promise<unknown>`, retyped as each overload's
+                            // promise, as a union of promises is no promise.)
+                            let rets: Vec<Ty> = sigs.iter().map(|s| s.1).collect();
+                            if dr.is_union() && rets.iter().all(|&r| self.promise_elem(r).is_some())
+                            {
+                                dr = self.promise_of(Ty::Unknown, name.span);
+                            }
                             m.1 = dp;
                             m.2 = dr;
                         }

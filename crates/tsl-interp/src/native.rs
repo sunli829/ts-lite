@@ -1054,8 +1054,27 @@ pub(crate) unsafe fn dyn_call(ctx: *mut VmCtx, name: Option<&str>, args: &[u64])
             args
         };
         // As in JavaScript: extra arguments are dropped, missing ones are
-        // `undefined` (which any value may be at run time).
-        let mut padded = call_args[..call_args.len().min(sig.params.len())].to_vec();
+        // `undefined` (which any value may be at run time); a rest
+        // parameter gets those from its position on, as an `any[]` (then
+        // converted as the parameter is).
+        let mut padded = if sig.rest && !sig.params.is_empty() {
+            let fixed = sig.params.len() - 1;
+            let mut p = call_args[..call_args.len().min(fixed)].to_vec();
+            p.resize(fixed, tsl_runtime::UNDEFINED);
+            let extra = call_args.get(fixed..).unwrap_or(&[]);
+            let e = env(ctx);
+            let arr = e
+                .heap
+                .alloc_array(crate::dynamic::any_elem_layout(), extra.len() as u32);
+            for (i, &v) in extra.iter().enumerate() {
+                // SAFETY: `arr` was just allocated with this length.
+                tsl_runtime::array_set(arr, i as i64, v);
+            }
+            p.push(arr);
+            p
+        } else {
+            call_args[..call_args.len().min(sig.params.len())].to_vec()
+        };
         padded.resize(sig.params.len(), tsl_runtime::UNDEFINED);
         let call_args = &padded[..];
         let mut all = vec![callee];

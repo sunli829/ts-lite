@@ -62,7 +62,21 @@ export function __runMicrotasks(): void {
       f();
     }
   }
+  // Promises rejected with no handler by the time no callback is left
+  // (Node's unhandled rejections): the first one's reason thrown.
+  if (__unhandled.length > 0) {
+    const list = __unhandled;
+    __unhandled = [];
+    for (let i: i32 = 0; i >= 0 && i < list.length; i++) {
+      if (!list[i].isHandled()) {
+        throw list[i].settledReason()!;
+      }
+    }
+  }
 }
+
+/** Promises rejected while they had no handler (they may get one later). */
+let __unhandled: __AnyPromise[] = [];
 
 /**
  * Represents the eventual completion (or failure) of an asynchronous operation
@@ -107,6 +121,8 @@ abstract class __AnyPromise {
   abstract settledValue(): unknown;
   /** The rejection reason (once rejected). */
   abstract settledReason(): Error | undefined;
+  /** Whether a callback was ever registered for this promise. */
+  abstract isHandled(): boolean;
 }
 
 class Promise<T> extends __AnyPromise {
@@ -117,6 +133,7 @@ class Promise<T> extends __AnyPromise {
   private reason: Error | undefined = undefined;
   private reaction1: (() => void) | undefined = undefined;
   private reactions: (() => void)[] | undefined = undefined;
+  private handled: boolean = false;
   /**
    * Creates a new `Promise`.
    *
@@ -216,6 +233,9 @@ class Promise<T> extends __AnyPromise {
     }
     this.reason = reason;
     this.state = 2;
+    if (!this.handled) {
+      __unhandled.push(this);
+    }
     const r1 = this.reaction1;
     if (r1 !== undefined) {
       this.reaction1 = undefined;
@@ -250,6 +270,7 @@ class Promise<T> extends __AnyPromise {
    * @param f - Reaction callback to invoke after settlement.
    */
   onSettled(f: () => void): void {
+    this.handled = true;
     if (this.state !== 0) {
       __queueMicrotask(f);
     } else if (this.reaction1 === undefined) {
@@ -280,6 +301,9 @@ class Promise<T> extends __AnyPromise {
   }
   settledReason(): Error | undefined {
     return this.reason;
+  }
+  isHandled(): boolean {
+    return this.handled;
   }
   isSettled(): boolean {
     return this.state !== 0;
@@ -762,6 +786,31 @@ class Promise<T> extends __AnyPromise {
   /** `v` (a promise of any type argument) as what every promise is. */
   private static anyPromise(v: unknown): __AnyPromise {
     return v as __AnyPromise;
+  }
+  /** Promise `value` (of another type argument, one of them `unknown` or
+   * `any`) as a `Promise<T>`: settled as `value` is, its value checked as a
+   * `T` (the compiler's conversion of `Promise<any>` to `Promise<T>` and
+   * back). */
+  private static retype<T>(value: unknown): Promise<T> {
+    const p = new Promise<T>();
+    if (__isType<Promise<never>>(p)) {
+      return p;
+    }
+    Promise.anyPromise(value).followSettled(
+      (failed: boolean, x: unknown, reason: Error | undefined): void => {
+        if (failed) {
+          p.fail(reason!);
+        } else {
+          // (A value not a `T`: the promise rejected.)
+          try {
+            p.fulfill(x as T);
+          } catch (e) {
+            p.fail(e);
+          }
+        }
+      },
+    );
+    return p;
   }
   /** `x` as `V` when `V` is `unknown` or `any` (a value of a promise whose
    * type argument is not known statically). */

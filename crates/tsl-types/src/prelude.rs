@@ -22,6 +22,7 @@ pub(crate) enum PreludeClass {
     Array,
     Symbol,
     RegExp,
+    Promise,
 }
 
 impl PreludeClass {
@@ -30,6 +31,7 @@ impl PreludeClass {
             Self::Array => "__Array",
             Self::Symbol => "__symbol",
             Self::RegExp => "RegExp",
+            Self::Promise => "Promise",
         }
     }
 }

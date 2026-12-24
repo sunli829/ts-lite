@@ -115,7 +115,8 @@ async function runAll(): Promise<void> {
     slowSink.on("finish", () => resolve(undefined));
     slowSink.end();
   });
-  assert.strictEqual(drained, true);
+  // (As in Node: no "drain" once the stream is ending.)
+  assert.strictEqual(drained, false);
   assert.strictEqual(finalized, true);
   assert.deepStrictEqual(written, ["123456"]);
 

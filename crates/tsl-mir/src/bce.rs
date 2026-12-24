@@ -1206,6 +1206,7 @@ mod tests {
             dyn_sig: crate::DynSig {
                 params: Vec::new(),
                 ret: crate::DynRet::Void,
+                rest: false,
             },
             source: crate::SourceLoc::NONE,
         }

@@ -278,6 +278,7 @@ mod tests {
             dyn_sig: mir::DynSig {
                 params: Vec::new(),
                 ret: mir::DynRet::Void,
+                rest: false,
             },
             source: mir::SourceLoc::NONE,
         };

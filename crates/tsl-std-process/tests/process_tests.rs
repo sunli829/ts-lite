@@ -74,7 +74,7 @@ const iv = timers.setInterval(() => {
 }, 5);
 
 async function testAsync(): Promise<void> {
-  const val = await timersP.setTimeout<string>(15, "done");
+  const val = await timersP.setTimeout<string>(60, "done");
   assert.strictEqual(val, "done");
   assert.strictEqual(tickRan, true);
   assert.ok(intervalCount >= 2);

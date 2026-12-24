@@ -65,6 +65,20 @@ export interface WritableOptions {
  * ws.end("!");
  * ```
  */
+/** @internal A write waiting for the one in progress. */
+class _PendingWrite {
+  chunk: unknown;
+  encoding: string;
+  cb: unknown;
+  length: number;
+  constructor(chunk: unknown, encoding: string, cb: unknown, length: number) {
+    this.chunk = chunk;
+    this.encoding = encoding;
+    this.cb = cb;
+    this.length = length;
+  }
+}
+
 export class Writable extends Stream {
   /** Whether it is safe to call {@link Writable.write} on this stream. */
   writable: boolean = true;
@@ -242,19 +256,56 @@ export class Writable extends Stream {
     if (!belowHwm) {
       this.writableNeedDrain = true;
     }
-    this._write(chunk, encoding, (err?: Error | null) => {
-      this.writableLength = Math.max(0, this.writableLength - chunkLen);
+    // (As in Node: one `_write` at a time, the others buffered.)
+    if (this._writing) {
+      this._buffered.push(new _PendingWrite(chunk, encoding, cb, chunkLen));
+    } else {
+      this._doWrite(new _PendingWrite(chunk, encoding, cb, chunkLen));
+    }
+    return belowHwm;
+  }
+
+  /** @internal */
+  _writing: boolean = false;
+  /** @internal Writes waiting for the one in progress. */
+  _buffered: _PendingWrite[] = [];
+  /** @internal */
+  _finalCalled: boolean = false;
+  /** @internal `end()`'s completion, once every write is done. */
+  _finish: ((err?: Error | null) => void) | null = null;
+
+  /** @internal */
+  _doWrite(w: _PendingWrite): void {
+    this._writing = true;
+    this._write(w.chunk, w.encoding, (err?: Error | null) => {
+      this._writing = false;
+      this.writableLength = Math.max(0, this.writableLength - w.length);
       if (err !== undefined && err !== null) {
         this.emit("error", err);
-      } else if (this.writableNeedDrain && this.writableLength < this.writableHighWaterMark) {
+      }
+      if (w.cb !== null) call1(w.cb, err);
+      const next = this._buffered.shift();
+      if (next !== undefined) {
+        this._doWrite(next);
+        return;
+      }
+      // (No "drain" once ending, as in Node.)
+      if (this.writableNeedDrain && !this.writableEnded && this.writableLength < this.writableHighWaterMark) {
         this.writableNeedDrain = false;
         Promise.resolve(undefined).then(() => {
           this.emit("drain");
         });
       }
-      if (cb !== null) call1(cb, err);
+      this._maybeFinal();
     });
-    return belowHwm;
+  }
+
+  /** @internal Calls `_final` once ended and every write is done. */
+  _maybeFinal(): void {
+    const finish = this._finish;
+    if (finish === null || this._finalCalled || this._writing || this._buffered.length > 0) return;
+    this._finalCalled = true;
+    this._final(finish);
   }
 
   /**
@@ -308,7 +359,8 @@ export class Writable extends Stream {
       this.emit("finish");
       if (cb !== null) call0(cb);
     };
-    this._final(finish);
+    this._finish = finish;
+    this._maybeFinal();
     return this;
   }
 

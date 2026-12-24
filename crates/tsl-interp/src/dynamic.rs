@@ -819,6 +819,11 @@ pub(crate) unsafe fn dyn_index(
 /// A dictionary literal: `keys` are string values.
 /// The element layout of an array (or dictionary) of `elem` values (any
 /// value for `None`).
+/// The element layout of an `any[]`.
+pub(crate) fn any_elem_layout() -> tsl_runtime::ElemLayout {
+    elem_layout(None)
+}
+
 fn elem_layout(elem: Option<&CastTarget>) -> tsl_runtime::ElemLayout {
     match elem {
         Some(CastTarget::Prim(p)) => {

@@ -245,6 +245,10 @@ pub struct DynSig {
     /// closure object or `this`).
     pub params: Vec<DynParam>,
     pub ret: DynRet,
+    /// The last parameter is a rest parameter (an array of the arguments
+    /// from its position on; set for closures).
+    #[serde(default)]
+    pub rest: bool,
 }
 
 /// A static type described for the runtime library (`Program::types`,

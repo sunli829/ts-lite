@@ -1870,6 +1870,7 @@ mod tests {
             dyn_sig: DynSig {
                 params: vec![],
                 ret: DynRet::Prim(PrimKind::F64),
+                rest: false,
             },
             source: SourceLoc::NONE,
         };
@@ -1971,6 +1972,7 @@ mod tests {
             dyn_sig: DynSig {
                 params: vec![],
                 ret: DynRet::Void,
+                rest: false,
             },
             source: SourceLoc::NONE,
         };
