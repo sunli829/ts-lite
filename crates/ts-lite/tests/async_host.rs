@@ -106,6 +106,41 @@ log("loaded");
 }
 
 #[test]
+fn an_embedder_runs_the_timers() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut vm = vm_with_host(log.clone());
+    let start = std::time::Instant::now();
+    vm.load(
+        "timers.ts",
+        r#"
+import { log } from "host:io";
+let n = 0;
+const id = setInterval((): void => {
+  n++;
+  log("tick " + n);
+  if (n === 3) clearInterval(id);
+}, 1000);
+setTimeout((): void => log("once"), 1500);
+const gone = setTimeout((): void => log("never"), 500);
+clearTimeout(gone);
+"#,
+    )
+    .unwrap();
+    // No tokio runtime: the embedder asks when, then runs what is due.
+    let first = vm.next_timer().expect("a timer");
+    assert!(first >= start + std::time::Duration::from_millis(1000));
+    vm.run_timers(start).unwrap();
+    assert!(log.borrow().is_empty());
+    let mut at = start;
+    for _ in 0..5 {
+        at += std::time::Duration::from_millis(1000);
+        vm.run_timers(at).unwrap();
+    }
+    assert_eq!(*log.borrow(), ["tick 1", "once", "tick 2", "tick 3"]);
+    assert_eq!(vm.next_timer(), None);
+}
+
+#[test]
 fn run_until_idle_is_a_future() {
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut vm = vm_with_host(log.clone());
