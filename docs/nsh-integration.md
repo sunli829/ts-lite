@@ -779,6 +779,8 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   code" (the gallery's `iconButtonGlyph` `tint` getter, `onLayout` errors
   in the website survey). An optional property's discriminant values now
   include `undefined` (also for unions: `{ kind?: "a" } | { kind: "b" }`).
+  The website survey after it (2026-12-25): 86 of 87, no error at run
+  time.
 - **Accessor names are program-wide**: an object type's field whose name
   is an accessor's anywhere (`accessor_names`) is read through get/set
   methods on every object type; one more name used as a getter changes the
