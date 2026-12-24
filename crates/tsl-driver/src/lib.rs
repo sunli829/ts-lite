@@ -312,6 +312,7 @@ fn parse_with_prelude(
         merged.namespaces.extend(m.namespaces);
         merged.ns_exports.extend(m.ns_exports);
         merged.default_exports.extend(m.default_exports);
+        merged.narrowing_fns.extend(m.narrowing_fns);
     }
     merged.file = file;
     (merged, diags)
@@ -524,7 +525,15 @@ impl Loader {
                 continue;
             }
             seen.push(path.clone());
-            let text = match std::fs::read_to_string(&path) {
+            // (A module the embedder registered, `Vm::register_ts_module`,
+            // by its name: its text.)
+            let registered = (0..sources.len())
+                .map(|i| FileId(i as u32))
+                .find(|f| sources.file(*f).name == path);
+            let text = match registered
+                .map(|f| Ok(sources.file(f).text.clone()))
+                .unwrap_or_else(|| std::fs::read_to_string(&path))
+            {
                 Ok(t) => t,
                 Err(e) => {
                     diags.push(Diagnostic::error(
@@ -537,7 +546,10 @@ impl Loader {
             for r in references(&text) {
                 queue.push(resolve_file(&path, &r));
             }
-            let id = sources.add(path.clone(), text);
+            let id = match registered {
+                Some(id) => id,
+                None => sources.add(path.clone(), text),
+            };
             self.files.push(id);
             let text = sources.file(id).text.clone();
             let (m, more) =

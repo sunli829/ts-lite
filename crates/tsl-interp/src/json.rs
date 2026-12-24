@@ -1122,8 +1122,17 @@ pub(crate) unsafe fn program_intrinsic(
                 let raw = a[0];
                 let mut keys: Vec<String> = Vec::new();
                 if let ValueKind::Object(t) = heap.kind_of(raw) {
+                    // (A dynamic object's enumerable properties: accessors
+                    // by their names, not those marked hidden.)
+                    let enumerable = |heap: &mut Heap, d: Raw| -> Vec<String> {
+                        heap.shapes()
+                            .props(tsl_runtime::dyn_shape(d), false)
+                            .into_iter()
+                            .map(|(k, _)| k)
+                            .collect()
+                    };
                     if heap.is_dyn(raw) {
-                        keys = heap.shapes().keys(tsl_runtime::dyn_shape(raw)).to_vec();
+                        keys = enumerable(heap, raw);
                     } else if heap.is_dict(raw) {
                         let ks = heap.dict_keys(raw);
                         for i in 0..array_len(ks) as i64 {
@@ -1153,12 +1162,7 @@ pub(crate) unsafe fn program_intrinsic(
                         // (Then the properties of its dynamic area, design
                         // doc 11.17.)
                         if let Some(d) = heap.ext_area(raw) {
-                            keys.extend(
-                                heap.shapes()
-                                    .keys(tsl_runtime::dyn_shape(d))
-                                    .iter()
-                                    .cloned(),
-                            );
+                            keys.extend(enumerable(heap, d));
                         }
                     }
                 } else if heap.kind_of(raw) == ValueKind::Array {

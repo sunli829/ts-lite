@@ -1649,7 +1649,14 @@ impl Checker<'_> {
                     return Some(e);
                 }
                 let t = self.resolve_type(&args[0]);
-                match t.signature() {
+                // (A function with properties: its function, the hidden
+                // `#call` member.)
+                let sig = t.signature().or_else(|| {
+                    let m = self.members_of(t)?;
+                    let f = m.fields.iter().find(|f| f.0 == ast::CALL_MEMBER)?;
+                    f.1.signature()
+                });
+                match sig {
                     Some((p, r)) if name.name == "ReturnType" => {
                         let _ = p;
                         r

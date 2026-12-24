@@ -286,9 +286,11 @@ impl Checker<'_> {
         args: &[ast::Expr],
         span: Span,
     ) -> Option<(Vec<Ty>, Vec<Option<hir::Expr>>)> {
+        let mut expected_full = None;
         let expected = match self.call_expected {
             Some((s, t)) if s == span => {
                 self.call_expected = None;
+                expected_full = Some(t).filter(|t| !matches!(*t, Ty::Error | Ty::Void));
                 // (Without `null` / `undefined` an optional parameter adds:
                 // `xs.map(...)` for `entries?: [K, V][] | null`.)
                 let t = if t.is_union() && t.non_null() != Ty::Never {
@@ -785,12 +787,21 @@ impl Checker<'_> {
         // dogs.map((d) => d)` makes `U` `Animal` (each returned `Dog` is
         // converted; a `Dog[]` would not convert to `Animal[]`).
         let mut contextual = HashMap::new();
+        // (The same from the expected type with its `null` / `undefined`:
+        // a lambda's result in that context may be them, as `component(()
+        // => render())` for a nullable `R` where `render` returns `T |
+        // null`; without them the contextual check fails and the lambda is
+        // checked twice more, each nested call again, exponentially.)
+        let mut contextual_full = HashMap::new();
         if let (Some(ret), Some(expected)) = (sig.ret, expected) {
             // (With the type parameters of a generic method's class.)
             let outer = sig.outer.clone();
             self.with_ns(sig.ns.clone(), |this| {
                 this.with_type_env(&outer, |this| {
-                    this.unify_te(ret, expected, &vars, &mut contextual)
+                    this.unify_te(ret, expected, &vars, &mut contextual);
+                    if let Some(full) = expected_full.filter(|&f| f != expected) {
+                        this.unify_te(ret, full, &vars, &mut contextual_full);
+                    }
                 })
             });
         }
@@ -879,6 +890,10 @@ impl Checker<'_> {
             let mut with_context = bindings.clone();
             for (k, &v) in &contextual {
                 if v != Ty::Error {
+                    let v = match contextual_full.get(k) {
+                        Some(&f) if f.non_null() == v => f,
+                        _ => v,
+                    };
                     with_context.entry(k.clone()).or_insert(v);
                 }
             }

@@ -2671,6 +2671,28 @@ impl Checker<'_> {
     pub(crate) fn finish_ifaces(&mut self) -> (Vec<hir::Iface>, Vec<hir::ITable>) {
         let mut ifaces = Vec::new();
         let mut itables = Vec::new();
+        // The object types of functions' parameters: a function called by
+        // reflection (read from an `any`) converts its arguments to them.
+        let params: Vec<Ty> = self
+            .funcs
+            .iter()
+            .filter(|f| f.hir.is_some())
+            .flat_map(|f| f.params.iter().copied())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut todo = params;
+        while let Some(x) = todo.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            for m in x.flat().members() {
+                if let Some(e) = m.elem() {
+                    todo.push(e);
+                } else if m.is_structural() && m.signature().is_none() && !m.is_nullish() {
+                    self.iface_id(m);
+                }
+            }
+        }
         // The object types in the properties of open interfaces (read by
         // name, so checked at run time against their types: `Close[]`
         // checks its elements against `Close`'s interface).
