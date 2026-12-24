@@ -747,16 +747,20 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   representation, chosen at run time. `.name` of a function is not typed
   (`() => void` has no `name`) and functions have no inferred names (JS:
   `const g = () => {}` is `g`, a property's arrow the property's).
-- **Found with the responder, not fixed yet**: an object type is not
-  assignable to one whose function field has another signature, though
-  tsc allows it: `{ g: () => boolean }` (a variable, not a literal) as
-  `{ g?: (x: number) => boolean }` (fewer parameters), or
-  `{ g: (x: number) => boolean }` as `{ g: (x: number) => boolean | void }`
-  (TSL2001). A function value itself converts (an adapter), and an object
-  literal is built in the target's layout; a stored object's fields would
-  need adapting on read (the dynamic area's read-by-name path could take
-  it). Hit by `const h = { onResponderGrant: () => true }; <Canvas {...h} />`;
-  no nsh example or website demo writes it.
+- **Function fields of another signature** (found with the responder,
+  fixed 2026-12-25): `{ g: () => boolean }` as `{ g?: (x: number) =>
+  boolean }` (fewer parameters) or `{ g: (x: number) => boolean }` as
+  `{ g: (x: number) => boolean | void }` (a wider result), as tsc allows.
+  The interface's itable entry for the property converts what it reads
+  (`converting_field_thunk`: an adapter made per read) and what it writes
+  (the result narrowed as `as` does, `undefined` passing). Debt: an
+  adapter is allocated on every read through the interface (no cache); a
+  write that cannot be converted throws a `TypeError`, where JavaScript
+  stores it. Only optional properties (getter / setter entries) convert:
+  a required one is read by field index, so `{ g: () => boolean }` as
+  `{ g: (x: number) => boolean }` is still TSL2001 (nsh's props are
+  optional). Fix: function-typed required properties as getter entries
+  too, at the cost of a call per read.
 - **Accessor names are program-wide**: an object type's field whose name
   is an accessor's anywhere (`accessor_names`) is read through get/set
   methods on every object type; one more name used as a getter changes the
