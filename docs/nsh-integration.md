@@ -32,15 +32,14 @@ what a better fix looks like. Remove an entry when it is fixed.
 
 ## Status (2026-12-24)
 
-Examples that start: counter, desktop, embedded, extra, host-echo,
-keyboard-capture, rust-exports, tasks, tray (9 of 12). rust-exports runs
-end to end on the engine (`nsh-engine` `tests/tsl.rs`: its module, class,
-callbacks and Rust signal). hopper draws its canvases (`HopLog`, `Tilt`,
-icons) and stops at `createAnimatedValue` (the animation API is not
-ported); gallery compiles in about 290 s (the remaining errors: the
-`Tokens` augmentation, `fetch` / `URL`, `nsh`'s Rust modules, the API
-tail);
-post-editor needs its app crate.
+Examples that start: counter, desktop, embedded, extra, hopper,
+host-echo, keyboard-capture, rust-exports, tasks, tray (10 of 12).
+rust-exports runs end to end on the engine (`nsh-engine` `tests/tsl.rs`:
+its module, class, callbacks and Rust signal). hopper renders its tabs,
+canvases and animations. Gallery demos that start on their own: Updater,
+Animations; the rest mostly stop at the stale `types.ts` /
+`decl/index.d.ts` (below). The whole gallery has not been run again since
+the animation port (it took over 600 s); post-editor needs its app crate.
 
 The example tests (`crates/nsh-tsl` dev-dependency) take `nsh-base` with
 the engine's features (`rich-editor`, `term`, `emoji-picker`, ...): the
@@ -272,6 +271,56 @@ the frame's time. Debt:
 - **`fetch`, `URL`, `AbortSignal`, `process` are still missing** as
   globals (`AbortSignal` / `Blob` / `File` are `any` aliases in `nsh`).
 
+## `nsh`'s and `nsh/desktop`'s Rust modules, the environment
+
+- **`Storage`, `Clipboard`, `Image`, `Device`, `Sound`, `MediaSession`,
+  `Application`, `FileDialog`, ...** are generated from nsh-core's `nsh` /
+  `nsh/desktop` registries as `nsh:rust` / `nsh/desktop:rust`; the runtime's
+  `nsh:impl` / `nsh/desktop:impl` re-export the names they do not declare
+  or mention themselves (`with_rust_modules`, one-line `export { … } from`
+  appended to the source), so the copied declarations' stubs drop them.
+  Debt: the rule "a name the runtime mentions stays its own" is a word
+  match over the source text; types the runtime imports from the copied
+  declarations (`ApplicationModule`) stay the stale copy's.
+- **Overloaded members of a module object** (`UrlScheme.on`) are
+  `((...args: any[]) => …) as any`, converted to the declared type by an
+  adapter (checked calls, run-time cost).
+- **`windowSize`, `safeArea`, `keyboardFrame`, `fontScale`, `pixelRatio`,
+  `locale`** read `environmentJson()` (one memo, parsed again on each
+  environment change, so every reader reruns on any change);
+  `safeAreaInsets()` reads the page's / dialog's insets
+  (`nsh:navigation`'s `insetsKey`), else `safeArea`. `reservedRegions`,
+  `fpsEnabled`, `perfStats` are still stubs.
+
+## Animations (`runtime/animated.ts`, `src/animation.rs`, `src/style.rs`)
+
+`nsh:animated` (re-exported by `nsh`): `AnimatedNode` / `AnimatedValue`,
+`Animated`, `Easing`, `createMotion`, `LayoutAnimation`; ops go to the host
+module `native:nsh-animated` as JSON in nsh-js's `ANIMATION_*` encoding and
+are decoded by `nsh_core::js::animation` into `Op::Animation` /
+`Command::LayoutAnimation`; `App::animations_finished` settles promises and
+`start` callbacks. `src/style.rs` ports nsh-js's style decoding (arrays,
+`transform`, animated values in styles). Debt against nsh-js:
+
+- **Nodes and composites are never released** (no `WeakRef` /
+  `FinalizationRegistry` in ts-lite): no `Release` op; an endless loop
+  keeps running after its component unmounts.
+- **Derived nodes are deduplicated forever** (keyed by the op's `Debug`
+  text); nsh-js only among live nodes.
+- **`createMotion` makes all 9 channels and 2 scale products at once**;
+  `stop` / `reset` send ops to all of them.
+- **`LayoutAnimation`'s `onEnd` polls `performance.now()` with
+  `requestAnimationFrame`** (no timers in the engine's nsh-tsl path yet),
+  asking for frames while it waits.
+- **Every op crosses as JSON** (`JSON.stringify` and serde).
+- **No `MAX_ARRAY_ITEMS` budget** (only a nesting depth of 64); error
+  messages may differ from nsh-js's.
+- **`null` in a style is skipped** (nsh-js resets the property);
+  `bound_props` is not cleared when an element goes; no dispose path
+  settles pending promises when the app goes.
+- **`AnimatedNode`'s id is a public field `__av`**, not `#private`;
+  `Easing.in` / `out` on a `steps` object return it unchanged.
+
 ## Design tokens, fonts, `BackHandler.on`
 
 - **The app's tokens** (`src/tokens.rs`): the nearest `nsh.json` above the
@@ -350,6 +399,19 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   return type (`LinkMenu` in RichEditorDemo) cached the alias as an error
   while `f` was still waiting; a bare `return;` in a callback whose
   contextual return type is `unknown` was rejected.
+- **Fixed in ts-lite**: errors in the types of generated code
+  (`satisfies Parameters<typeof Input>[0]["contextMenu"]`) pointed into the
+  generated text (a wrong line), and inside a function checked for a
+  constant's `typeof` they left the constant's type unknown ("the type of
+  `TABS` is not known yet") and were lost; `unknown as () => T` is
+  converted as `any` is.
+- **`Promise<any>` and `Promise<T>` do not convert** either way (tsc
+  accepts); `animated.ts`'s `wait` is generic instead.
+- **`(): void => …` is not a `() => void | (() => void)`**: ts-lite
+  normalizes the result to `(() => void) | undefined` (tsc accepts a
+  `void` function). `effect((): void => …)` fails; unannotated works.
+- **`JSON.stringify` key order** of an object built in `animated.ts` came
+  out in another order than the literal once (not reproduced alone).
 - **`f.x = value` expandos** only take function expressions on the right;
   **`typeof param`** in a signature is not supported.
 
