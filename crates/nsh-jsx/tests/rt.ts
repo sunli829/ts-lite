@@ -74,6 +74,14 @@ export function merge<P extends object, R>(c: (props: P) => R, ...parts: (Partia
 export function cond(when: () => any, then: () => any, otherwise?: () => any): any {
   return when() ? then() : otherwise === undefined ? undefined : otherwise();
 }
+export function condWith<T>(when: () => T, render: (value: () => NonNullable<T>) => any, otherwise?: () => any): any {
+  let last: NonNullable<T> | undefined = undefined;
+  return cond(when, (): any => render((): NonNullable<T> => {
+    const x = when();
+    if (x) last = x as NonNullable<T>;
+    return last as NonNullable<T>;
+  }), otherwise);
+}
 export function each(of: () => any, render: any, key?: any): any {
   const xs: any[] = of();
   const out: any[] = [];

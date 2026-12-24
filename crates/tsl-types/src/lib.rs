@@ -873,6 +873,10 @@ struct FnCtx {
     is_lambda: bool,
     /// An arrow function: `this` is captured from the enclosing code.
     lexical_this: bool,
+    /// A function a transform made for an expression (see
+    /// `ast::Module::narrowing_fns`): the narrowed property paths of the
+    /// variables it captures are those of the enclosing code.
+    inherits_fields: bool,
     captures: Vec<closure::CaptureInfo>,
     /// Names of locals that must be boxed (see `closure::boxed_names`).
     boxed_names: HashSet<String>,
@@ -966,6 +970,7 @@ impl FnCtx {
             pending_setup: None,
             is_lambda: false,
             lexical_this: false,
+            inherits_fields: false,
             captures: Vec::new(),
             boxed_names: HashSet::new(),
             closure_assigned: HashSet::new(),

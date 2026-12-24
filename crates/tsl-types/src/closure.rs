@@ -748,7 +748,12 @@ impl Checker<'_> {
             boxed,
             mutable,
         });
-        Some(ctx.captures.len() as u32 - 1)
+        let index = ctx.captures.len() as u32 - 1;
+        if ctx.inherits_fields && !boxed {
+            let facts = inherited_fields(&self.outer[level], source, index);
+            ctx.narrow.extend(facts);
+        }
+        Some(index)
     }
 
     fn capture_from(
@@ -819,7 +824,14 @@ impl Checker<'_> {
             return None;
         }
         let (src, ty, boxed, mutable) = self.capture_from(level - 1, name)?;
+        let index = self.outer[level].captures.len() as u32;
+        let facts = if self.outer[level].inherits_fields && !boxed {
+            inherited_fields(&self.outer[level - 1], src, index)
+        } else {
+            Vec::new()
+        };
         let c = &mut self.outer[level];
+        c.narrow.extend(facts);
         c.captures.push(CaptureInfo {
             name: name.to_string(),
             source: src,
@@ -1168,6 +1180,7 @@ impl Checker<'_> {
                 None => Some(crate::narrow::assigned_paths(spec.stmts).0),
             };
             child.is_lambda = true;
+            child.inherits_fields = self.module.narrowing_fns.contains(&spec.span);
             child.void_from_context = self.contextual_void.contains(&spec.span);
             child.lexical_this = spec.lexical_this;
             child.class_scope = ctx.class_scope;
@@ -2010,4 +2023,29 @@ fn unused_param(i: usize, span: Span, rest: bool) -> ast::Param {
         pattern: None,
         span,
     }
+}
+
+/// The narrowed property paths of `source` in `parent` (`x.a.b`), as those
+/// of capture `index` of a function that keeps them (see
+/// `FnCtx::inherits_fields`).
+fn inherited_fields(
+    parent: &FnCtx,
+    source: CaptureSource,
+    index: u32,
+) -> Vec<(crate::narrow::NKey, Ty)> {
+    use crate::narrow::{Base, NKey};
+    let base = match source {
+        CaptureSource::Local(id) => Base::Local(id),
+        CaptureSource::Capture(i) => Base::Capture(i),
+    };
+    parent
+        .narrow
+        .iter()
+        .filter_map(|(k, &t)| match k {
+            NKey::Field(b, path) if *b == base => {
+                Some((NKey::Field(Base::Capture(index), path.clone()), t))
+            }
+            _ => None,
+        })
+        .collect()
 }

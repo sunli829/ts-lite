@@ -116,6 +116,7 @@ pub const HELPERS: &[&str] = &[
     "component",
     "bare",
     "cond",
+    "condWith",
     "each",
     "merge",
     "metaUrl",
@@ -134,6 +135,10 @@ pub struct NshJsx {
     pub components: Vec<(String, String)>,
     /// The module of the renderer's functions (`nsh:rt` when empty).
     pub runtime: String,
+    /// The module whose `JSX` namespace types the outermost JSX
+    /// expressions as `JSX.Element` (as TypeScript types them); when empty,
+    /// they keep the type of what they compile to.
+    pub jsx_types: String,
 }
 
 impl SyntaxTransform for NshJsx {
@@ -155,8 +160,12 @@ impl SyntaxTransform for NshJsx {
             templates: Vec::new(),
             template_ids: HashMap::new(),
             host_props: None,
+            jsx_type: !self.jsx_types.is_empty(),
+            jsx_typed: false,
+            narrowing: Vec::new(),
         };
         c.visit_module(module);
+        module.narrowing_fns.append(&mut c.narrowing);
         let mut diags = std::mem::take(&mut c.diags);
         if diags.has_errors() {
             return diags;
@@ -167,7 +176,7 @@ impl SyntaxTransform for NshJsx {
             .filter(|(_, used)| *used)
             .map(|(name, _)| format!("{name} as _${name}"))
             .collect();
-        if imports.is_empty() {
+        if imports.is_empty() && !c.jsx_typed {
             return diags;
         }
         let runtime = if self.runtime.is_empty() {
@@ -175,11 +184,21 @@ impl SyntaxTransform for NshJsx {
         } else {
             &self.runtime
         };
-        let mut text = format!(
-            "import {{ {} }} from {};\n",
-            imports.join(", "),
-            quote(runtime)
-        );
+        let mut text = if imports.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "import {{ {} }} from {};\n",
+                imports.join(", "),
+                quote(runtime)
+            )
+        };
+        if c.jsx_typed {
+            text.push_str(&format!(
+                "import type {{ JSX as {HOLE}JSX }} from {};\n",
+                quote(&self.jsx_types)
+            ));
+        }
         // Literals only: declared before the module's own code runs.
         for (i, desc) in c.templates.iter().enumerate() {
             text.push_str(&format!("const {HOLE}t{i} = _$template({desc});\n"));
@@ -606,6 +625,14 @@ struct Compiler<'s> {
     /// (`Parameters<typeof View>[0]`): their values are checked against
     /// it, which gives them their contextual types, as TSX does.
     host_props: Option<String>,
+    /// Whether the outermost JSX expressions are typed `JSX.Element`
+    /// ([`NshJsx::jsx_types`]), and whether one was.
+    jsx_type: bool,
+    jsx_typed: bool,
+    /// The spans of the code made for elements: its getters and render
+    /// functions stand for the source's expressions, so they keep the
+    /// narrowing around them (`Module::narrowing_fns`).
+    narrowing: Vec<Span>,
 }
 
 fn pattern_names(p: &Pattern, out: &mut Vec<String>) {
@@ -834,7 +861,11 @@ impl VisitMut for Compiler<'_> {
             unreachable!()
         };
         let mut g = Gen { holes: Vec::new() };
-        let text = self.element(*el, &mut g);
+        let mut text = self.element(*el, &mut g);
+        if self.jsx_type {
+            self.jsx_typed = true;
+            text = format!("(({text}) as {HOLE}JSX.Element)");
+        }
         *e = self.parse(&text, g.holes, span);
     }
 }
@@ -999,6 +1030,9 @@ impl Compiler<'_> {
         match tsl_syntax::parse_expr(self.file, text) {
             Ok(mut e) => {
                 tsl_syntax::set_spans(&mut e, span);
+                if self.narrowing.last() != Some(&span) {
+                    self.narrowing.push(span);
+                }
                 let mut splice = Splice {
                     holes: holes.into_iter().map(Some).collect(),
                 };
@@ -1648,9 +1682,9 @@ impl Compiler<'_> {
             self.error("<If> needs `when`", span);
             return "undefined".to_owned();
         };
-        let cond = self.use_helper("cond");
         // `{(user) => …}`: the child is called with an accessor of `when`'s
-        // value, which keeps the branch's last truthy value.
+        // value, which keeps the branch's last truthy value (`condWith<T>`:
+        // the accessor is typed `() => NonNullable<T>` from `when`).
         if lone_function_child(&el.children) {
             let mut render = String::new();
             for child in el.children {
@@ -1659,16 +1693,15 @@ impl Compiler<'_> {
                     render = g.hole(e);
                 }
             }
-            let then = format!(
-                "() => {{ let {HOLE}l; return ({render})(() => {{ const {HOLE}x = {HOLE}w(); \
-                 return {HOLE}x ? ({HOLE}l = {HOLE}x) : {HOLE}l; }}); }}"
-            );
-            let branches = match get("else") {
-                Some(otherwise) => format!("{then}, () => {otherwise}"),
-                None => then,
+            let cond_with = self.use_helper("condWith");
+            return match get("else") {
+                Some(otherwise) => {
+                    format!("{cond_with}(() => {when}, {render}, () => {otherwise})")
+                }
+                None => format!("{cond_with}(() => {when}, {render})"),
             };
-            return format!("(({HOLE}w) => {cond}({HOLE}w, {branches}))(() => {when})");
         }
+        let cond = self.use_helper("cond");
         let values = self.children(el.children, g, Mode::Value);
         let then = match values.as_slice() {
             [] => "undefined".to_owned(),

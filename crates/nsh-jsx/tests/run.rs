@@ -122,6 +122,46 @@ console.log(dump(wrap(Item)), dump(<Item n={1} />));
     );
 }
 
+#[test]
+fn props_keep_the_narrowing_around_them() {
+    // (`p.icon` is narrowed in the getter the prop becomes, as tsc reads
+    // the source.)
+    check(
+        r#"
+function Label(props: { name: string; size: "s" | "l" }): Node {
+  const out = new Node("label");
+  out.props.push(props.name + ":" + props.size);
+  return out;
+}
+const SIZES = { small: "s", large: "l" } as const;
+function Row(p: { icon?: string; size: "small" | "large" | "none" }): Node {
+  return (
+    <View>
+      {p.icon && p.size !== "none" ? <Label name={p.icon} size={SIZES[p.size]} /> : null}
+    </View>
+  );
+}
+console.log(dump(Row({ icon: "x", size: "large" })), dump(Row({ size: "small" })));
+"#,
+        "<view>{fn:<label x:l></label>}</view> <view>{fn:null}</view>",
+    );
+}
+
+#[test]
+fn if_function_child_gets_when_type() {
+    // (`entry` is `() => Entry`: `when`'s value without `null`.)
+    check(
+        r#"
+interface Entry { emoji: string }
+function Preview(p: { entry: Entry | null }): any {
+  return <If when={p.entry} else={"none"}>{(entry) => entry().emoji}</If>;
+}
+console.log(Preview({ entry: { emoji: "x" } }), Preview({ entry: null }));
+"#,
+        "x none",
+    );
+}
+
 fn error(body: &str) -> String {
     run(&format!("{HEAD}{body}")).unwrap_err()
 }

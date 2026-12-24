@@ -38,6 +38,11 @@ pub struct Module {
     /// The driver gives their interfaces to the module (see
     /// `Item::Interface`; they merge with its declarations).
     pub augmentations: Vec<(String, String)>,
+    /// Functions a syntax transform made that stand for an expression of
+    /// the source (nsh's JSX props as getters), by span: they keep the
+    /// narrowing of the code around them (`c.icon ? <Icon name={c.icon} />
+    /// : null` narrows `c.icon` in the getter, as tsc reads the source).
+    pub narrowing_fns: Vec<Span>,
 }
 
 impl Module {
