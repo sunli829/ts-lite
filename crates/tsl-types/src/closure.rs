@@ -1012,6 +1012,11 @@ impl Checker<'_> {
                 return self.check_lambda_with(ctx, &padded, expected_params, expected_ret);
             }
         }
+        if let Some(ps) = &expected_params {
+            if let Some(rewritten) = self.lambda_any_params(lam, ps, expected_ret) {
+                return self.check_lambda_with(ctx, &rewritten, expected_params, expected_ret);
+            }
+        }
         if lam.is_async || lam.is_generator {
             return self.check_resumable_lambda(ctx, lam, expected_params, expected_ret);
         }
@@ -1064,6 +1069,77 @@ impl Checker<'_> {
                 span,
             },
         )
+    }
+
+    /// `lam` where its type gives `any` for a parameter it declares of a
+    /// type an `any` value can be checked as (`xs.map((x: number) => …)`
+    /// with `xs: any[]`, as TypeScript allows): the parameter taken as
+    /// `any` and converted, checked, at the body's start (`let x: number =
+    /// #any0`). `None` when it declares none such.
+    fn lambda_any_params(
+        &mut self,
+        lam: &ast::Lambda,
+        expected: &[Ty],
+        expected_ret: Option<Ty>,
+    ) -> Option<ast::Lambda> {
+        let mut out = lam.clone();
+        let mut lets = Vec::new();
+        for (i, p) in lam.params.iter().enumerate() {
+            let Some(texpr) = &p.ty else { continue };
+            if expected.get(i) != Some(&Ty::Any)
+                || p.pattern.is_some()
+                || p.default.is_some()
+                || p.rest
+                || p.optional
+            {
+                continue;
+            }
+            let (t, d) = self.speculate(|c| c.resolve_type(texpr));
+            if d.has_errors() || t.is_dynamic() || !self.castable(t) {
+                continue;
+            }
+            let hidden = ast::Ident {
+                name: format!("#any{i}"),
+                span: p.span,
+            };
+            out.params[i].name = hidden.clone();
+            out.params[i].ty = None;
+            lets.push(ast::Stmt {
+                kind: ast::StmtKind::Let {
+                    kind: ast::LetKind::Let,
+                    name: p.name.clone(),
+                    ty: Some(texpr.clone()),
+                    init: Some(ast::Expr {
+                        kind: ast::ExprKind::Ident(hidden),
+                        span: p.span,
+                    }),
+                },
+                span: p.span,
+            });
+        }
+        if lets.is_empty() {
+            return None;
+        }
+        out.body = match &lam.body {
+            ast::LambdaBody::Block(b) => {
+                lets.extend(b.stmts.iter().cloned());
+                ast::LambdaBody::Block(ast::Block {
+                    stmts: lets,
+                    span: b.span,
+                })
+            }
+            ast::LambdaBody::Expr(e) => {
+                let span = e.span;
+                let kind = if expected_ret == Some(Ty::Void) {
+                    ast::StmtKind::Expr((**e).clone())
+                } else {
+                    ast::StmtKind::Return(Some((**e).clone()))
+                };
+                lets.push(ast::Stmt { kind, span });
+                ast::LambdaBody::Block(ast::Block { stmts: lets, span })
+            }
+        };
+        Some(out)
     }
 
     /// A nested function declaration: `const name = function name(...)`.

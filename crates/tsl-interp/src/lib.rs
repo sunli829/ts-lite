@@ -2995,6 +2995,11 @@ unsafe fn type_test(
         TypeTest::Number => matches!(kind, ValueKind::Prim(t) if t != BOOL_TAG),
         TypeTest::Str => kind == ValueKind::Str,
         TypeTest::Array => kind == ValueKind::Array,
+        // SAFETY: an array of the heap.
+        TypeTest::RefArray => {
+            kind == ValueKind::Array
+                && unsafe { tsl_runtime::array_prim(v) } == tsl_runtime::PRIM_REF
+        }
         TypeTest::Function => matches!(kind, ValueKind::Object(t) if is_closure(t)),
         TypeTest::Class(c) => instance_of(prog, v, first_class, prog.classes.len() as u32, c),
         TypeTest::Object => is_object,

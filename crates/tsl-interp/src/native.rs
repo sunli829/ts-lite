@@ -487,6 +487,7 @@ unsafe extern "C" fn type_test(ctx: *mut VmCtx, v: u64, test: u32, arg: u32) -> 
         tt::NUMBER => TypeTest::Number,
         tt::STR => TypeTest::Str,
         tt::ARRAY => TypeTest::Array,
+        tt::REF_ARRAY => TypeTest::RefArray,
         tt::FUNCTION => TypeTest::Function,
         tt::CLASS => TypeTest::Class(arg),
         tt::IFACE => TypeTest::Iface(arg),

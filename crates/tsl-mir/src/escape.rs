@@ -1240,7 +1240,8 @@ fn fold_object_typetest(classes: &[ClassLayout], class: u32, test: TypeTest) -> 
         | TypeTest::Prim(_)
         | TypeTest::Number
         | TypeTest::Str
-        | TypeTest::Array => Some(false),
+        | TypeTest::Array
+        | TypeTest::RefArray => Some(false),
         TypeTest::Class(c) => Some(is_subclass(classes, class, c)),
         TypeTest::Object => (!is_class_val).then_some(true),
         TypeTest::Function => (!is_class_val).then_some(false),

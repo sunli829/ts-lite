@@ -9232,6 +9232,103 @@ impl Checker<'_> {
         })
     }
 
+    /// `x.m(args)` on an `any` value where strings or arrays (of `any`)
+    /// have a method `m` (the call checks on them): a test of what the
+    /// value is at run time, calling
+    /// the method of the one it is (checked as a call on that type), and
+    /// the method looked up by name otherwise.
+    fn any_builtin_method_call(
+        &mut self,
+        ctx: &mut FnCtx,
+        obj: hir::Expr,
+        method: &ast::Ident,
+        type_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: Span,
+    ) -> Result<hir::Expr, hir::Expr> {
+        // (Those whose call checks: a method of theirs, the prelude's or
+        // built in, `push`.)
+        let candidates = [
+            (Ty::Str, hir::TypeTest::Str),
+            (Ty::array(Ty::Any), hir::TypeTest::Array),
+        ];
+        self.temps += 1;
+        let local = ctx.add_local(&format!("#tmp{}", self.temps), Ty::Any);
+        let load = mk(ExprKind::Load(Place::Local(local)), Ty::Any, span);
+        let mut branches = Vec::new();
+        for (t, mut test) in candidates {
+            // (A method changing an array works on the array itself, so on
+            // one of references only, as `any[]` is: one of numbers would
+            // be converted into a copy. Others read a copy as well.)
+            if t.elem().is_some() && is_array_mutator(&method.name) {
+                test = hir::TypeTest::RefArray;
+            }
+            let recv = self.narrow_checked(load.clone(), t);
+            let (call, d) =
+                self.speculate(|c| c.method_call_on(ctx, recv, method, type_args, args, span));
+            if d.has_errors() {
+                continue;
+            }
+            self.diags.extend(d);
+            let value = if call.ty == Ty::Void {
+                mk(
+                    ExprKind::Seq {
+                        stmts: vec![hir::Stmt::Expr(call)],
+                        value: Box::new(mk(ExprKind::Const(Const::Undefined), Ty::Undefined, span)),
+                    },
+                    Ty::Undefined,
+                    span,
+                )
+            } else {
+                call
+            };
+            let value = self.coerce(value, Ty::Any);
+            branches.push((test, value));
+        }
+        if branches.is_empty() {
+            return Err(obj);
+        }
+        self.perf(
+            codes::PERF_ANY_CALL,
+            format!(
+                "method `{}` of an `any` value chosen at run time",
+                method.name
+            ),
+            span,
+            "give the value a type",
+        );
+        let mut all = vec![load.clone(), Self::str_const(&method.name, method.span)];
+        all.extend(self.any_args(ctx, args));
+        let mut result = self.any_prim(hir::InstPrim::ReflectCall, all, span);
+        for (test, value) in branches.into_iter().rev() {
+            let cond = mk(
+                ExprKind::TypeTest {
+                    expr: Box::new(load.clone()),
+                    test,
+                },
+                Ty::Bool,
+                span,
+            );
+            result = mk(
+                ExprKind::Cond {
+                    cond: Box::new(cond),
+                    then: Box::new(value),
+                    else_: Box::new(result),
+                },
+                Ty::Any,
+                span,
+            );
+        }
+        Ok(mk(
+            ExprKind::Seq {
+                stmts: vec![hir::Stmt::Let { local, init: obj }],
+                value: Box::new(result),
+            },
+            Ty::Any,
+            span,
+        ))
+    }
+
     pub(crate) fn method_call_on(
         &mut self,
         ctx: &mut FnCtx,
@@ -9288,6 +9385,13 @@ impl Checker<'_> {
             return error_expr(span);
         }
         if obj.ty == Ty::Any {
+            // A method strings or arrays have: called as theirs when the
+            // value is one at run time (their methods are the prelude's
+            // functions, not looked up by name).
+            let obj = match self.any_builtin_method_call(ctx, obj, method, type_args, args, span) {
+                Ok(e) => return e,
+                Err(obj) => obj,
+            };
             // `x.m(args)` on an `any` value: the method found at run time
             // (P2002).
             self.perf(

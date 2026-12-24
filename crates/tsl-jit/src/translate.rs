@@ -2070,6 +2070,7 @@ fn translate_inst(c: &mut Ctx<'_, '_>, block: &mir::Block, inst_idx: usize, inst
                 TypeTest::Number => (tt::NUMBER, 0),
                 TypeTest::Str => (tt::STR, 0),
                 TypeTest::Array => (tt::ARRAY, 0),
+                TypeTest::RefArray => (tt::REF_ARRAY, 0),
                 TypeTest::Function => (tt::FUNCTION, 0),
                 TypeTest::Class(k) => (tt::CLASS, k as i64),
                 TypeTest::Object => (tt::OBJECT, 0),

@@ -1647,6 +1647,7 @@ impl<'a> FnBuilder<'a> {
                     hir::TypeTest::Number => TypeTest::Number,
                     hir::TypeTest::Str => TypeTest::Str,
                     hir::TypeTest::Array => TypeTest::Array,
+                    hir::TypeTest::RefArray => TypeTest::RefArray,
                     hir::TypeTest::Function => TypeTest::Function,
                     hir::TypeTest::Class(c) => TypeTest::Class(c.0),
                     hir::TypeTest::Object => TypeTest::Object,

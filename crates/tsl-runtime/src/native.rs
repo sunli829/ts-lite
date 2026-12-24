@@ -427,6 +427,7 @@ pub mod type_test {
     pub const OBJECT: u32 = 6;
     pub const IFACE: u32 = 7;
     pub const NUMBER: u32 = 8;
+    pub const REF_ARRAY: u32 = 9;
 }
 
 /// Addresses of the runtime helpers, indexed by [`Helper`].

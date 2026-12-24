@@ -494,6 +494,9 @@ pub enum TypeTest {
     Number,
     Str,
     Array,
+    /// An array whose elements are references (`any[]`, `string[]`, arrays
+    /// of objects), not numbers or booleans stored as they are.
+    RefArray,
     Function,
     /// An instance of the class or a subclass.
     Class(ClassId),

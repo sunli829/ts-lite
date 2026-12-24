@@ -361,6 +361,8 @@ pub enum TypeTest {
     Number,
     Str,
     Array,
+    /// See `tsl_hir::TypeTest::RefArray`.
+    RefArray,
     Function,
     Class(u32),
     Object,
@@ -380,6 +382,7 @@ impl TypeTest {
             | TypeTest::Nullish
             | TypeTest::Str
             | TypeTest::Array
+            | TypeTest::RefArray
             | TypeTest::Function
             | TypeTest::Class(_)
             | TypeTest::Object
