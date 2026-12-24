@@ -523,6 +523,12 @@ impl Checker<'_> {
             ast::ExprKind::Object(_) => this
                 .arg_type_expr(sig.params, i + offset)
                 .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::new())),
+            // (An empty array: typed by the type parameters the others or
+            // the expected type give, `Promise.resolve([])` for
+            // `Promise<number[]>`; only with an expected type.)
+            ast::ExprKind::Array(items) if items.is_empty() && expected.is_some() => this
+                .arg_type_expr(sig.params, i + offset)
+                .is_some_and(|te| mentions_unbound(te, &vars, &HashMap::new())),
             _ => false,
         };
         for (i, a) in args.iter().enumerate() {
@@ -812,6 +818,34 @@ impl Checker<'_> {
         for (i, a) in args.iter().enumerate() {
             if i >= rest_tuple_from || !deferred(self, ctx, a, i) {
                 continue;
+            }
+            if let (ast::ExprKind::Array(items), Some(te)) =
+                (&a.kind, self.arg_type_expr(sig.params, i + offset))
+            {
+                if items.is_empty() {
+                    let mut env = sig.outer.clone();
+                    env.extend(bindings.iter().map(|(k, &v)| (k.clone(), v)));
+                    for (k, &v) in &contextual {
+                        if v != Ty::Error && !env.iter().any(|(n, _)| n == k) {
+                            env.push((k.clone(), v));
+                        }
+                    }
+                    let bound: HashMap<String, Ty> = env.iter().cloned().collect();
+                    // (Still unbound: `never[]`, as in TypeScript.)
+                    let e = if mentions_unbound(te, &vars, &bound) {
+                        self.check_expr(ctx, a, Some(Ty::array(Ty::Never)))
+                    } else {
+                        let t = self.with_ns(sig.ns.clone(), |this| {
+                            this.with_type_env(&env, |this| this.resolve_type(te))
+                        });
+                        self.check_expr(ctx, a, Some(t))
+                    };
+                    self.with_ns(sig.ns.clone(), |this| {
+                        this.unify_te(te, e.ty, &vars, &mut bindings)
+                    });
+                    checked[i] = Some(e);
+                    continue;
+                }
             }
             if let (ast::ExprKind::Object(_), Some(te)) =
                 (&a.kind, self.arg_type_expr(sig.params, i + offset))

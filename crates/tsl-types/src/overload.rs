@@ -246,6 +246,12 @@ impl Checker<'_> {
         if impl_ret == ov_ret || impl_ret == Ty::Error || ov_ret == Ty::Error {
             return call;
         }
+        // (An `unknown` result, an interface's overloads' dispatch for
+        // `void` and a value: converted as `any` is, the same value.)
+        let mut call = call;
+        if call.ty == Ty::Unknown && !ov_ret.is_dynamic() {
+            call.ty = Ty::Any;
+        }
         let mark = self.diags.len();
         let y = self.coerce(call.clone(), ov_ret);
         if !self

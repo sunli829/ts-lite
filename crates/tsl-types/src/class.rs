@@ -1,6 +1,6 @@
 //! Classes: declaration resolution, constructors and member lookup.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, GlobalId, Place, Ty};
@@ -1778,23 +1778,51 @@ fn top_level_this_assignments(ctor: Option<&ast::CtorDecl>) -> Vec<String> {
     let Some(c) = ctor else {
         return Vec::new();
     };
-    c.body
-        .stmts
-        .iter()
-        .filter_map(|s| match &s.kind {
-            ast::StmtKind::Expr(ast::Expr {
-                kind:
-                    ast::ExprKind::Assign {
-                        op: None, target, ..
-                    },
-                ..
-            }) => match &target.kind {
-                ast::ExprKind::Member {
-                    object, property, ..
-                } if matches!(object.kind, ast::ExprKind::This) => Some(property.name.clone()),
-                _ => None,
+    // (Fields every path through the constructor assigns, as TypeScript's
+    // definite assignment: both branches of an `if`, blocks; a path that
+    // throws or returns makes no instance, so it assigns them all.)
+    match assigned_in(&c.body.stmts) {
+        Some(set) => set.into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+/// The fields `this.x = ...` assigns on every path through `stmts` that
+/// completes (`None`: no path completes, as after `throw`).
+fn assigned_in(stmts: &[ast::Stmt]) -> Option<HashSet<String>> {
+    let mut set = HashSet::new();
+    for s in stmts {
+        set.extend(assigned_by(s)?);
+    }
+    Some(set)
+}
+
+fn assigned_by(s: &ast::Stmt) -> Option<HashSet<String>> {
+    match &s.kind {
+        ast::StmtKind::Expr(ast::Expr {
+            kind: ast::ExprKind::Assign {
+                op: None, target, ..
             },
-            _ => None,
-        })
-        .collect()
+            ..
+        }) => Some(match &target.kind {
+            ast::ExprKind::Member {
+                object, property, ..
+            } if matches!(object.kind, ast::ExprKind::This) => {
+                HashSet::from([property.name.clone()])
+            }
+            _ => HashSet::new(),
+        }),
+        ast::StmtKind::Block(b) => assigned_in(&b.stmts),
+        ast::StmtKind::If {
+            then,
+            else_: Some(else_),
+            ..
+        } => match (assigned_by(then), assigned_by(else_)) {
+            (Some(a), Some(b)) => Some(a.intersection(&b).cloned().collect()),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        },
+        ast::StmtKind::Throw(_) | ast::StmtKind::Return(_) => None,
+        _ => Some(HashSet::new()),
+    }
 }

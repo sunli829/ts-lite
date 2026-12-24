@@ -149,6 +149,7 @@
 | `await x` / `Promise.resolve(x)`，`x` 为 `unknown` / `any` | 值是 promise 时跟随它（`Promise.resolve(p)` 就是 `p`） | 同样跟随（任何类型参数的 `Promise<X>`，经前导库的 `__AnyPromise` 以 `unknown` 传出值），但得到的是新的 promise，比 Node 晚两个微任务 |
 | `Promise<any>` 与 `Promise<T>` 互相赋值、`any` / `unknown` 赋给 `Promise<T>` | 只改静态类型，同一个 promise | 新的 promise 跟随原来的（`Promise.retype`），兑现值按 `T` 检查，不符时该 promise 以 `TypeError` 拒绝；多一个 promise、晚两个微任务 |
 | 接口 / 对象类型中返回不同 promise 的重载方法（`readdir(p, { withFileTypes: true }): Promise<Dirent[]>` 与 `readdir(p): Promise<string[]>`） | 各重载独立 | 合并为一个分派签名（参数为各重载对应参数的联合，结果为 `Promise<unknown>`，调用处再按所选重载转换）；由实现为 `...args: any[]` 的重载函数提供时，缺省的可选参数以 `undefined` 传入（`args.length` 为分派签名的参数个数） |
+| 接口 / 对象类型中一个返回 `void`、一个返回值的重载（`bind(k, f): void` 与 `bind(k): string \| undefined`） | 各重载独立 | 合并为一个分派签名，结果为 `unknown`，调用处按所选重载转换（视同 `any`） |
 | `Promise.withResolvers<T>()`（ES2024） | `reject(reason?: any)` | `reject` 只收 `Error`（与执行器的 `reject` 相同），`resolve` 只收 `T`（不收 `PromiseLike<T>`） |
 
 ### 3.4d bigint 与 symbol

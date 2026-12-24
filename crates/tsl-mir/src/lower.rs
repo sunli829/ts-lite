@@ -2082,7 +2082,11 @@ impl<'a> FnBuilder<'a> {
             }
             ExprKind::BoxOf(l) => Some(self.locals[l.0 as usize]),
             ExprKind::BoxValue(inner) => {
-                let src = self.expr(inner).expect("boxed value");
+                // (A `void` value, `return nothing()` for `void | (() =>
+                // void)`: `undefined`.)
+                let Some(src) = self.expr(inner) else {
+                    return Some(self.konst(Const::Undefined, MTy::Ref));
+                };
                 let dst = self.new_var(MTy::Ref);
                 self.emit(Inst::BoxPrim {
                     dst,

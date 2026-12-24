@@ -781,6 +781,12 @@ impl Checker<'_> {
                             if dr.is_union() && rets.iter().all(|&r| self.promise_elem(r).is_some())
                             {
                                 dr = self.promise_of(Ty::Unknown, name.span);
+                            } else if dr.is_union() && rets.contains(&Ty::Void) {
+                                // (`void` for one, a value for another:
+                                // `unknown`, converted to each overload's
+                                // result, as a union with `void` holds no
+                                // value.)
+                                dr = Ty::Unknown;
                             }
                             m.1 = dp;
                             m.2 = dr;

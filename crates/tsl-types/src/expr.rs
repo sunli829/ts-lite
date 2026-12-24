@@ -4492,9 +4492,15 @@ impl Checker<'_> {
                 error_expr(span)
             }
             Some(Binding::Global { id: global, .. }) => {
+                // (A `var` with a written type reads as `undefined` until its
+                // declaration runs, as in JavaScript: `var kept: T | undefined
+                // = kept`.)
+                let hoisted = self.var_globals.contains(&global)
+                    && self.globals[global.0 as usize].ty.is_some();
                 if ctx.is_init
                     && !ctx.declared_globals[global.0 as usize]
                     && self.typeof_pending.is_empty()
+                    && !hoisted
                 {
                     self.error(
                         codes::UNINITIALIZED,
@@ -6975,10 +6981,14 @@ impl Checker<'_> {
         if depth > 0 && matches!(from.kind(), hir::TyKind::Object(_)) {
             if let Some(v) = Self::dict_member(target).and_then(|d| d.dict_value()) {
                 let methods = self.members_of(from).map(|m| m.methods);
-                return methods.is_some_and(|ms| ms.iter().all(|m| m.0.starts_with("get#")))
-                    && self
-                        .fields_of(from)
-                        .is_some_and(|fs| fs.iter().all(|(_, t)| self.can_coerce_to(*t, v)));
+                // (Accessor pairs too: a name used for an accessor anywhere is
+                // one on every object type.)
+                return methods.is_some_and(|ms| {
+                    ms.iter()
+                        .all(|m| m.0.starts_with("get#") || m.0.starts_with("set#"))
+                }) && self
+                    .fields_of(from)
+                    .is_some_and(|fs| fs.iter().all(|(_, t)| self.can_coerce_to(*t, v)));
             }
         }
         // Arrays of such objects (`J[]` for `DocNode[]`), their elements

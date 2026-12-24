@@ -812,6 +812,9 @@ struct Checker<'a> {
     globals: Vec<GlobalInfo>,
     /// Maps a top-level `StmtKind::Let` module item index to its `GlobalId`.
     let_globals: HashMap<usize, GlobalId>,
+    /// Module variables declared with `var` (readable before their
+    /// declaration runs, as `undefined`, when their type is written).
+    var_globals: HashSet<GlobalId>,
     module_scope: HashMap<String, Binding>,
     /// Top-level names bound in `module_scope` by prelude declarations
     /// (user declarations may shadow them; see `declare_module_name`).
@@ -1143,6 +1146,7 @@ impl<'a> Checker<'a> {
             alias_instances: HashMap::new(),
             globals: Vec::new(),
             let_globals: HashMap::new(),
+            var_globals: HashSet::new(),
             module_scope: HashMap::new(),
             prelude_names: HashSet::new(),
             prelude_ifaces: HashSet::new(),
@@ -1553,6 +1557,9 @@ impl<'a> Checker<'a> {
                         }
                     }
                     self.let_globals.insert(index, id);
+                    if *kind == ast::LetKind::Var {
+                        self.var_globals.insert(id);
+                    }
                     if *kind == ast::LetKind::Const
                         && ty.is_none()
                         && init.as_ref().and_then(object_literal_init).is_some()
