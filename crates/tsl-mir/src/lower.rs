@@ -522,6 +522,15 @@ fn cast_target_in(
         t if t.tuple_array().is_some() => {
             return cast_target_in(prog, t.tuple_array().expect("tuple"), seen, casts);
         }
+        // A function: a closure of the same calling convention.
+        t if t.signature().is_some() => {
+            let (ps, r) = t.signature().expect("function");
+            CastTarget::Func {
+                params: ps.iter().map(|&p| mty(p)).collect::<Option<Vec<_>>>()?,
+                ret: mty(r),
+                name: t.to_string(),
+            }
+        }
         t if t.is_structural() => CastTarget::Iface(
             prog.ifaces.iter().position(|i| i.ty == t)? as u32,
             t.to_string(),

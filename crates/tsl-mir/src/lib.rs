@@ -328,6 +328,14 @@ pub enum CastTarget {
     /// The program's cast target `0` (an array or dictionary target, of
     /// a recursive type's elements: `type R = (T | R)[]`).
     Rec(u32),
+    /// A closure called as function type `name` is: its function takes
+    /// parameters of these machine types (after the closure object) and
+    /// returns `ret` (`None`: any result, ignored, for `void`).
+    Func {
+        params: Vec<MTy>,
+        ret: Option<MTy>,
+        name: String,
+    },
 }
 
 /// A runtime type test on a union value.

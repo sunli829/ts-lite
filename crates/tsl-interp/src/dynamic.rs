@@ -63,6 +63,7 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
         CastTarget::Null => "null".into(),
         CastTarget::Undefined => "undefined".into(),
         CastTarget::Class(c) => prog.classes[*c as usize].name.clone(),
+        CastTarget::Func { name, .. } => name.clone(),
         CastTarget::OrNullish {
             inner,
             null,
@@ -256,6 +257,20 @@ pub(crate) unsafe fn checked_cast(
         {
             Ok(v)
         }
+        // A closure whose function is called as the target's are (the same
+        // parameters' and result's machine types).
+        CastTarget::Func { params, ret, .. } if matches!(kind, ValueKind::Object(t) if heap.is_closure_type(t)) =>
+        {
+            // SAFETY: a live closure.
+            let f = &prog.funcs[unsafe { tsl_runtime::aux_of(v) } as usize];
+            let same_params =
+                f.param_tys.len() == params.len() + 1 && f.param_tys[1..] == params[..];
+            if same_params && (ret.is_none() || f.ret == *ret) {
+                Ok(v)
+            } else {
+                Err(fail())
+            }
+        }
         CastTarget::Prim(p) => {
             let ValueKind::Prim(k) = kind else {
                 return Err(fail());
@@ -382,6 +397,44 @@ pub(crate) unsafe fn checked_cast(
             } else {
                 Err(fail())
             }
+        }
+        // An object literal (of an object type converted to an interface
+        // with a dictionary property, read by name) converts into a new
+        // dictionary of its properties.
+        CastTarget::Dict(value)
+            if matches!(kind, ValueKind::Object(t)
+                if t >= first_class
+                    && ((t - first_class) as usize) < prog.classes.len()
+                    && prog.classes[(t - first_class) as usize].kind
+                        == ClassKind::ObjectLiteral) =>
+        {
+            let ValueKind::Object(t) = kind else {
+                unreachable!()
+            };
+            let class = &prog.classes[(t - first_class) as usize];
+            let mut keys = Vec::with_capacity(class.fields.len());
+            let mut values = Vec::with_capacity(class.fields.len());
+            for (name, ..) in &class.fields {
+                if name.contains('#') {
+                    continue;
+                }
+                // SAFETY: a live object of the heap.
+                let x = unsafe { dyn_get(heap, prog, first_class, v, name, u32::MAX) }?;
+                let y = match value.as_deref() {
+                    None => x,
+                    // SAFETY: `x` is 0 or a live object.
+                    Some(t) => unsafe { checked_cast(heap, prog, first_class, x, t) }
+                        .map_err(|_| fail())?,
+                };
+                keys.push(heap.alloc_str(name));
+                values.push(y);
+            }
+            Ok(dict_new(
+                heap,
+                elem_layout(value.as_deref()),
+                &keys,
+                &values,
+            ))
         }
         CastTarget::Iface(i, _)
             if matches!(

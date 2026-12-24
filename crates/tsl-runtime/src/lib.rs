@@ -373,6 +373,9 @@ pub struct Heap {
     /// The type ids of the program's array types (see
     /// [`Heap::register_array_types`]); other arrays have `array_ty`.
     array_types: std::ops::Range<u32>,
+    /// The type ids of closures (see [`Heap::register_closure`]), registered
+    /// one after another.
+    closure_types: std::ops::Range<u32>,
     /// The shared strings of one unit up to 0xFF (indexed by the unit),
     /// then the empty string; always live. Boxed: generated code reads it
     /// at a fixed address ([`Heap::unit_strings_ptr`]).
@@ -502,6 +505,7 @@ impl Heap {
             weak_ty,
             ephemeron_ty,
             array_types: 0..0,
+            closure_types: 0..0,
             single_chars: Box::new([0; 257]),
             scratch: StrBuilder::new(),
             ext: std::collections::HashMap::new(),
@@ -600,7 +604,19 @@ impl Heap {
         } else {
             tsl_gc::Trace::Fields(ptr_offsets.into())
         };
-        self.gc.register_type(trace)
+        let id = self.gc.register_type(trace);
+        if self.closure_types.is_empty() {
+            self.closure_types = id.0..id.0 + 1;
+        } else {
+            debug_assert_eq!(id.0, self.closure_types.end);
+            self.closure_types.end = id.0 + 1;
+        }
+        id
+    }
+
+    /// Whether type id `t` is a closure's.
+    pub fn is_closure_type(&self, t: u32) -> bool {
+        self.closure_types.contains(&t)
     }
 
     /// The inline caches, for generated code (see [`Heap::ics`]).

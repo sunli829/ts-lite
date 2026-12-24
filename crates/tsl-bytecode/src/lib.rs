@@ -970,6 +970,10 @@ pub struct Function {
     pub name: String,
     pub n_regs: u32,
     pub n_params: u32,
+    /// The parameters' machine types (what a closure passed through `any`
+    /// is checked against, see `CastTarget::Func`).
+    #[serde(default)]
+    pub param_tys: Vec<MTy>,
     pub ret: Option<MTy>,
     pub code: Vec<Op>,
     /// Extended multi-field opcodes referenced by [`Op::Ext`].

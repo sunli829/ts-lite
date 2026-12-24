@@ -1312,6 +1312,32 @@ impl Checker<'_> {
                 span,
             };
         }
+        // An `unknown` or `any` value (a promise of a type not known
+        // statically, or no promise): awaited as `Promise.resolve(v)`, as in
+        // JavaScript.
+        if v.ty.is_dynamic() {
+            let ty = v.ty;
+            let mut stmts = Vec::new();
+            let tmp = self.bind_temp(ctx, v, &mut stmts);
+            let e = |kind| ast::Expr { kind, span };
+            let promise = e(ast::ExprKind::Ident(prelude_ident("Promise", span)));
+            let resolved = e(ast::ExprKind::Call {
+                optional: false,
+                callee: Box::new(member(&promise, "resolve", span)),
+                type_args: vec![ast::TypeExpr::Internal(ty.to_raw(), span)],
+                args: vec![tmp],
+            });
+            let r = self.check_await(ctx, &resolved, span);
+            let ty = r.ty;
+            return hir::Expr {
+                kind: hir::ExprKind::Seq {
+                    stmts,
+                    value: Box::new(r),
+                },
+                ty,
+                span,
+            };
+        }
         let Some(t) = self.promise_elem(v.ty) else {
             return v;
         };

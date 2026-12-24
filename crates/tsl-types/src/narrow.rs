@@ -183,6 +183,14 @@ impl Checker<'_> {
             // topLeft?: number; bottomLeft?: number }`: that member, whose
             // properties it may lack, as TypeScript narrows to the
             // declared members.)
+            // (An object for a dictionary among them, its copy: the
+            // dictionary.)
+            if matches!(m.kind(), tsl_hir::TyKind::Object(_)) {
+                if let Some(d) = Self::dict_member(declared) {
+                    out.push(d);
+                    continue;
+                }
+            }
             if m.is_structural() && matches!(m.kind(), tsl_hir::TyKind::Object(_)) {
                 let fits: Vec<Ty> = all
                     .iter()

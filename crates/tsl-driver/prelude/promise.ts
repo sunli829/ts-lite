@@ -92,7 +92,18 @@ export function __runMicrotasks(): void {
  * console.log(await p); // 42
  * ```
  */
-class Promise<T> {
+/**
+ * What every `Promise<T>` is, whatever its `T`: a promise reached through
+ * `unknown` or `any` (its type argument not known statically) is followed
+ * through this class (`Promise.resolve`, `await`).
+ */
+abstract class __AnyPromise {
+  /** Calls `f` once this promise settles: with its value, or its reason
+   * (`failed`). */
+  abstract followSettled(f: (failed: boolean, value: unknown, reason: Error | undefined) => void): void;
+}
+
+class Promise<T> extends __AnyPromise {
   /** 0: pending, 1: fulfilled, 2: rejected. */
   private state: i32 = 0;
   /** The fulfilled value once settled (uninitialized while pending or rejected). */
@@ -128,6 +139,7 @@ class Promise<T> {
    * ```
    */
   constructor(executor?: (resolve: (value: T) => void, reject: (reason: Error) => void) => void) {
+    super();
     if (executor !== undefined) {
       this.runExecutor(executor);
     }
@@ -245,6 +257,15 @@ class Promise<T> {
    *
    * @returns `true` if settled; `false` if still pending.
    */
+  followSettled(f: (failed: boolean, value: unknown, reason: Error | undefined) => void): void {
+    this.onSettled((): void => {
+      if (this.state === 2) {
+        f(true, undefined, this.reason);
+      } else {
+        f(false, this.value, undefined);
+      }
+    });
+  }
   isSettled(): boolean {
     return this.state !== 0;
   }
@@ -439,9 +460,30 @@ class Promise<T> {
       if (__isType<Promise<T>>(value)) {
         return __sameType<Promise<T>>(value);
       }
-      // (A `value` of type `unknown`: its promise's type is not known, and
-      // it is wrapped.)
-      p.fulfill(__sameType<T>(value as unknown));
+      // (A `value` of type `unknown` or `any`: a promise of another type
+      // argument, followed through what every promise is.)
+      // (Only for `T` `unknown` or `any`: otherwise `value` is a
+      // `Promise<T>`.)
+      const any = value as unknown as __AnyPromise;
+      if (__isType<Promise<unknown>>(p)) {
+        const q = __sameType<Promise<unknown>>(p);
+        any.followSettled((failed: boolean, v: unknown, reason: Error | undefined): void => {
+          if (failed) {
+            q.fail(reason!);
+          } else {
+            q.fulfill(v);
+          }
+        });
+      } else if (__isType<Promise<any>>(p)) {
+        const q = __sameType<Promise<any>>(p);
+        any.followSettled((failed: boolean, v: unknown, reason: Error | undefined): void => {
+          if (failed) {
+            q.fail(reason!);
+          } else {
+            q.fulfill(v as any);
+          }
+        });
+      }
     } else if (value !== undefined) {
       p.fulfill(value);
     } else {

@@ -1,0 +1,6 @@
+console.log: got [ 'a', 'b' ]
+console.log: got 5
+console.log: got 3
+console.log: err boom
+console.log: any [ 'a', 'b' ]
+console.log: resolve 5

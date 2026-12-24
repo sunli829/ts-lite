@@ -1284,7 +1284,8 @@ impl Checker<'_> {
         // A function taking fewer parameters (`(i: number) => string` as
         // `(value: number, index: number) => string | null`, as in
         // TypeScript): a function calling it with the first arguments.
-        if e.ty.signature().is_some() {
+        let callable = e.ty.signature().is_some().then(|| e.clone());
+        if let Some(f) = callable {
             let members = if target.signature().is_some() {
                 vec![target]
             } else {
@@ -1292,9 +1293,10 @@ impl Checker<'_> {
             };
             for m in members {
                 if let Some(w) = self
-                    .fewer_params_adapter(&e, m)
-                    .or_else(|| self.dynamic_params_adapter(&e, m))
-                    .or_else(|| self.rest_any_adapter(&e, m))
+                    .fewer_params_adapter(&f, m)
+                    .or_else(|| self.dynamic_params_adapter(&f, m))
+                    .or_else(|| self.rest_any_adapter(&f, m))
+                    .or_else(|| self.widened_return_adapter(&f, m))
                 {
                     return if m == target {
                         w
@@ -1360,6 +1362,16 @@ impl Checker<'_> {
                 span,
             );
             return self.coerce(e, target);
+        }
+        // A value of an object type as a dictionary (`{ a: string }` for
+        // `Record<string, string> | null`): a copy (TypeScript's implicit
+        // index signature of object types).
+        if let Some(d) = Self::dict_member(target) {
+            if matches!(e.ty.kind(), hir::TyKind::Object(_)) {
+                if let Some(x) = self.dict_copy(&e, d) {
+                    return self.coerce(x, target);
+                }
+            }
         }
         // A function with properties as a function: its function.
         if target.non_null().signature().is_some() && e.ty.signature().is_none() {
@@ -1533,16 +1545,25 @@ impl Checker<'_> {
                     }
                     // A function as the one function type among the
                     // members (`() => object` for `IS | (() => IS) |
-                    // undefined`), converted to it.
-                    if e.ty.signature().is_some() {
+                    // undefined`), converted to it; a function with
+                    // properties (`Signal<T>`) by its function (`#call`).
+                    let callable = if e.ty.signature().is_some() {
+                        Some(e.clone())
+                    } else if !e.ty.is_union() && e.ty.is_structural() {
+                        self.call_member(e.clone())
+                            .filter(|f| f.ty.signature().is_some())
+                    } else {
+                        None
+                    };
+                    if let Some(fe) = callable {
                         let fns: Vec<Ty> = target
                             .members()
                             .into_iter()
                             .filter(|m| m.signature().is_some())
                             .collect();
                         if let [f] = fns[..] {
-                            if self.can_coerce_to(e.ty, f) {
-                                let x = self.coerce(e, f);
+                            if self.can_coerce_to(fe.ty, f) {
+                                let x = self.coerce(fe, f);
                                 return self.coerce(x, target);
                             }
                         }
@@ -5682,6 +5703,188 @@ impl Checker<'_> {
     /// result, a `TypeError` when it is not of the type).
     /// `x`, a function, as one of type `target` taking more parameters
     /// (see `coerce`): a closure calling it with the first arguments.
+    /// A function as one whose result is a wider type of another
+    /// representation (`() => number` as `() => number | null`, `(): void`
+    /// as `() => (() => void) | undefined`, as TypeScript allows): a
+    /// function calling it and converting what it returns (`undefined` for
+    /// a `void` one). (Also its own function when `x` is the same function,
+    /// for a function with properties.)
+    fn widened_return_adapter(&mut self, x: &hir::Expr, target: Ty) -> Option<hir::Expr> {
+        let (hp, hr) = x.ty.signature()?;
+        let (wp, wr) = target.signature()?;
+        if hp.len() > wp.len()
+            || x.ty.has_rest()
+            || target.has_rest()
+            || !wp
+                .iter()
+                .zip(&hp)
+                .all(|(&w, &h)| w == h || self.same_repr_subtype(w, h))
+        {
+            return None;
+        }
+        if hr == wr {
+            return None;
+        }
+        let void = hr == Ty::Void || hr == Ty::Undefined;
+        if void && !wr.members().contains(&Ty::Undefined) && !matches!(wr, Ty::Unknown | Ty::Any) {
+            return None;
+        }
+        let span = x.span;
+        let mut locals = vec![hir::Local {
+            name: "<closure>".into(),
+            ty: target,
+            boxed: false,
+        }];
+        let mut args = Vec::new();
+        for (i, &w) in wp.iter().enumerate() {
+            locals.push(hir::Local {
+                name: format!("<arg{i}>"),
+                ty: w,
+                boxed: false,
+            });
+            if let Some(&h) = hp.get(i) {
+                let mut a = mk(
+                    ExprKind::Load(Place::Local(hir::LocalId(i as u32 + 1))),
+                    w,
+                    span,
+                );
+                a.ty = h;
+                args.push(a);
+            }
+        }
+        let call = mk(
+            ExprKind::CallClosure {
+                callee: Box::new(mk(ExprKind::Load(Place::Capture(0)), x.ty, span)),
+                args,
+            },
+            hr,
+            span,
+        );
+        let body = if void {
+            let undefined = mk(ExprKind::Const(hir::Const::Undefined), Ty::Undefined, span);
+            let (r, d) = self.speculate(|c| c.coerce(undefined, wr));
+            if d.has_errors() {
+                return None;
+            }
+            vec![hir::Stmt::Expr(call), hir::Stmt::Return(Some(r))]
+        } else {
+            let (r, d) = self.speculate(|c| c.coerce(call, wr));
+            if d.has_errors() || r.ty != wr {
+                return None;
+            }
+            vec![hir::Stmt::Return(Some(r))]
+        };
+        let name = "<wider result>".to_string();
+        let w = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: wp.clone(),
+            ret: Some(wr),
+            hir: Some(hir::Function {
+                name,
+                params: (0..locals.len() as u32).map(hir::LocalId).collect(),
+                ret: wr,
+                locals,
+                body,
+                span,
+                captures: Some(vec![hir::Capture {
+                    ty: x.ty,
+                    boxed: false,
+                }]),
+            }),
+            this_class: None,
+            class_scope: None,
+        });
+        Some(mk(
+            ExprKind::Closure {
+                func: w,
+                captures: vec![x.clone()],
+            },
+            target,
+            span,
+        ))
+    }
+
+    /// The dictionary type of `t`: itself, or its one dictionary member
+    /// (`Record<string, V> | null`) with no other object types.
+    pub(crate) fn dict_member(t: Ty) -> Option<Ty> {
+        let dicts: Vec<Ty> = t
+            .members()
+            .into_iter()
+            .filter(|m| m.dict_value().is_some())
+            .collect();
+        match dicts[..] {
+            [d] if !t.members().iter().any(|m| m.is_structural()) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// `x`, of an object type whose properties all convert to `dict`'s
+    /// value type, as a new dictionary of them (by a synthesized function
+    /// `<dictionary of>(o)`).
+    fn dict_copy(&mut self, x: &hir::Expr, dict: Ty) -> Option<hir::Expr> {
+        let v = dict.dict_value()?;
+        let from = x.ty;
+        let members = self.members_of(from)?;
+        if members.methods.iter().any(|m| !m.0.starts_with("get#")) {
+            return None;
+        }
+        let fields = self.fields_of(from)?;
+        if !fields.iter().all(|(_, t)| self.can_coerce_to(*t, v)) {
+            return None;
+        }
+        let span = x.span;
+        let mut entries = Vec::new();
+        for (n, _) in &fields {
+            let o = mk(ExprKind::Load(Place::Local(hir::LocalId(0))), from, span);
+            let name = ast::Ident {
+                name: n.clone(),
+                span,
+            };
+            let read = self.iface_field_read(o, &name, span)?;
+            let (r, d) = self.speculate(|c| c.coerce(read, v));
+            if d.has_errors() {
+                return None;
+            }
+            entries.push((n.clone(), r));
+        }
+        let body = vec![hir::Stmt::Return(Some(mk(
+            ExprKind::DictNew(entries),
+            dict,
+            span,
+        )))];
+        let name = "<dictionary of>".to_string();
+        let f = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: vec![from],
+            ret: Some(dict),
+            hir: Some(hir::Function {
+                name,
+                params: vec![hir::LocalId(0)],
+                ret: dict,
+                locals: vec![hir::Local {
+                    name: "<o>".into(),
+                    ty: from,
+                    boxed: false,
+                }],
+                body,
+                span,
+                captures: None,
+            }),
+            this_class: None,
+            class_scope: None,
+        });
+        Some(mk(
+            ExprKind::Call {
+                func: f,
+                args: vec![x.clone()],
+            },
+            dict,
+            span,
+        ))
+    }
+
     fn fewer_params_adapter(&mut self, x: &hir::Expr, target: Ty) -> Option<hir::Expr> {
         let (hp, hr) = x.ty.signature()?;
         let (wp, wr) = target.signature()?;
@@ -6645,6 +6848,18 @@ impl Checker<'_> {
                 return self.open_fit(from.non_null(), target, missing, opened, depth);
             }
         }
+        // A property of an object type for a dictionary (`nodes: { a:
+        // string }` for `nodes?: Record<string, string> | null`): read by
+        // name, so copied into a dictionary when read.
+        if depth > 0 && matches!(from.kind(), hir::TyKind::Object(_)) {
+            if let Some(v) = Self::dict_member(target).and_then(|d| d.dict_value()) {
+                let methods = self.members_of(from).map(|m| m.methods);
+                return methods.is_some_and(|ms| ms.iter().all(|m| m.0.starts_with("get#")))
+                    && self
+                        .fields_of(from)
+                        .is_some_and(|fs| fs.iter().all(|(_, t)| self.can_coerce_to(*t, v)));
+            }
+        }
         // Arrays of such objects (`J[]` for `DocNode[]`), their elements
         // read as the target's (written ones checked, as for any array
         // used as one of a supertype's); a `readonly` one passed as such.
@@ -6902,7 +7117,13 @@ impl Checker<'_> {
                         return false;
                     }
                 }
-                None if u.members().contains(&Ty::Undefined) => lacks.push(n.clone()),
+                // (`unknown` / `any` hold `undefined` too: `dragValue?:
+                // unknown`.)
+                None if u.members().contains(&Ty::Undefined)
+                    || matches!(*u, Ty::Unknown | Ty::Any) =>
+                {
+                    lacks.push(n.clone())
+                }
                 None => return false,
             }
         }
@@ -7074,7 +7295,9 @@ impl Checker<'_> {
                     .is_some()
         };
         rest.fields.retain(|(n, t, _)| {
-            if declares(self, n) || !t.members().contains(&Ty::Undefined) {
+            let optional =
+                t.members().contains(&Ty::Undefined) || matches!(*t, Ty::Unknown | Ty::Any);
+            if declares(self, n) || !optional {
                 return true;
             }
             missing.push(n.clone());

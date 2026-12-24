@@ -1,0 +1,2 @@
+console.log: 2 21
+console.log: err cannot convert an object to `(number) => number`

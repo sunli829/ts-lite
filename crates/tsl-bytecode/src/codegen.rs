@@ -225,6 +225,7 @@ fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, Co
         name: f.name.clone(),
         n_regs: alloc.n_regs,
         n_params: f.params.len() as u32,
+        param_tys: f.params.iter().map(|p| f.vars[p.0 as usize]).collect(),
         ret: f.ret,
         code: em.code,
         ext: em.ext,

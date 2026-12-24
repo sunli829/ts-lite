@@ -1452,8 +1452,16 @@ impl Checker<'_> {
                     // the shaped members only.)
                     let mut rest = Vec::new();
                     for m in rem {
+                        // (A function with properties, `Signal<T>`, is of a
+                        // function's shape: its `#call` member.)
+                        let callable = m.signature().is_some()
+                            || self.members_of(m).is_some_and(|ms| {
+                                ms.fields
+                                    .iter()
+                                    .any(|f| f.0 == ast::CALL_MEMBER && f.1.signature().is_some())
+                            });
                         let shaped = var_parts.iter().find(|p| match p {
-                            ast::TypeExpr::Func { .. } => m.signature().is_some(),
+                            ast::TypeExpr::Func { .. } => callable,
                             ast::TypeExpr::Array(..) | ast::TypeExpr::ReadonlyArray(..) => {
                                 m.elem().is_some()
                             }
