@@ -39,8 +39,9 @@ its module, class, callbacks and Rust signal). hopper renders its tabs,
 canvases and animations. Gallery demos that start on their own: Updater,
 Animations, ReactivityDemo (`computed(async)`, `resource`,
 `linkedSignal`, `Loading`), TextViewDemo (`keymap`), System and Chat
-(web globals), RichEditorDemo; Styles, MediaSessionDemo, DragAndDropDemo
-check cleanly. post-editor needs its app crate.
+(web globals), RichEditorDemo, Images, Media, StandardActions (`fs`,
+`process`, `crypto`, `path`, `zlib`, the global `WebSocket`); Styles,
+MediaSessionDemo, DragAndDropDemo check cleanly. post-editor needs its app crate.
 
 The example tests (`crates/nsh-tsl` dev-dependency) take `nsh-base` with
 the engine's features (`rich-editor`, `term`, `emoji-picker`, ...): the
@@ -211,13 +212,18 @@ workspace dependency has none, which hid the rich editor's exports.
 - **`fs/promises`, `process`, `os`, `net`, `websocket`** are made from
   `nsh_core::runtime::registries()` as UI sets are (`RUNTIME_MODULES` in
   `nsh-tsl`): their functions run in the core, which checks the app's
-  capabilities. The default object (`import fs from "fs/promises"`) is
-  **untyped**: its declared type's overloads do not take the overloaded
-  functions' values on ts-lite. `process` is not a global.
-- **Overloaded `async` functions and members return `Promise<any>`**
-  (`readFile(path, "utf8")`): ts-lite cannot retype the implementation's
-  `Promise<any>` as each overload's promise. Fix: a promise conversion
-  checked when it settles.
+  capabilities. The default object (`import fs from "fs/promises"`) has
+  the declared type (copied from the declarations into the
+  implementation, overloads and all). `process` is not a global.
+- **Overloaded functions' implementations take `...args: any[]` and
+  return `any` / `Promise<any>`**: each overload's result is converted
+  from it (a promise by `Promise.retype`, a new promise settled with the
+  value checked: one more promise and two microtask ticks per call). An
+  overloaded member of the default object passes its optional parameters
+  as `undefined` (`readdir(path)` reaches Rust as `[path, null]`), since
+  ts-lite calls the member's dispatch signature.
+- **`path`, `crypto`, `zlib` are ts-lite's** (`tsl-std-*` extensions
+  registered on the VM), not nsh's.
 - **Functions in arguments are found at run time** (`typeof a ===
   "function"`, top-level arguments only) and called back by arity (no
   spread through `any`, at most five arguments).
@@ -286,7 +292,14 @@ the frame's time. Debt:
   - no `ReadableStream`: no `body`, bodies are read whole, no `Pause`
     (back-pressure), request bodies do not stream;
   - no `FormData`, `URLSearchParams` constructor, `TextEncoder` /
-    `TextDecoder`, `formData()`, `Blob.stream()`, `WebSocket`, `process`;
+    `TextDecoder`, `formData()`, `Blob.stream()`, `process`;
+  - `WebSocket` (`MessageEvent`, `CloseEvent`) runs over the `websocket`
+    module's connection (`web.ts`'s `SocketLink`: `connect`, then a `read`
+    loop): no subprotocols or extensions (`protocol` stays `""`),
+    `bufferedAmount` stays 0, a failed `write` only fires `error`, and the
+    `onX` handlers run before the listeners instead of in registration
+    order; tested with a stand-in connection only (`tests/web.rs`), as
+    nsh-tsl builds nsh-core without its native WebSocket client;
   - `BodyInit` is `Blob | BufferSource | string`; `HeadersInit`, `Blob`
     parts and `AbortSignal.any` take arrays, not any iterable (ts-lite: an
     array literal is not an `Iterable<[string, string]>`, an object literal
@@ -497,8 +510,16 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   constant's `typeof` they left the constant's type unknown ("the type of
   `TABS` is not known yet") and were lost; `unknown as () => T` is
   converted as `any` is.
-- **`Promise<any>` and `Promise<T>` do not convert** either way (tsc
-  accepts); `animated.ts`'s `wait` is generic instead.
+- **Fixed in ts-lite**: `Promise<any>` and `Promise<T>` convert either
+  way, and `any` / `unknown` to `Promise<T>` (a new promise following the
+  old one, its value checked; tsc only retypes). An interface's or object
+  type's overloads returning promises of different values dispatch through
+  a `Promise<unknown>`; a function taking `...args: any[]` converts to one
+  with fixed parameters. A promise rejected with no handler once the
+  microtasks are done is now an uncaught error, as in node (it was
+  silent). A module variable a closure or a module function assigns is no
+  longer narrowed by its initializer (`let sink: S | null = null` then
+  `sink!` threw). `any as (x: T) => void` converts as assignment does.
 - **Fixed in ts-lite**: `(): void => …` where `() => void | (() => void)`
   is expected, and generally a function returning a narrower type where
   one returning a wider type is expected (`() => number` as
@@ -531,16 +552,16 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
 - **Found by the keymap and web ports, not fixed yet** (repros in
   `E:/tmp-build/repro-keymap/` and `repro-web/`): a class's overloaded
   method does not implement the same overloads of an interface, and an
-  overloaded function cannot be an interface's overloaded member (ts-lite
-  merges an interface's overloads into one signature of union parameters);
+  overloaded function becomes an interface's overloaded member only when
+  its implementation takes `...args: any[]` (ts-lite merges an interface's
+  overloads into one dispatch signature of union parameters);
   a MIR panic ("boxed value", `lower.rs`) instead of a diagnostic;
   `typeof` of an `any` number passed to a function-typed parameter is
   `"function"` (it is wrapped); an array literal is not an
   `Iterable<[string, string]>`; an object literal does not go to
   `Record<string, string> | Iterable<…>`; a class's `readonly` field of a
   class type does not match an interface's `readonly` field of an
-  interface type (`web.ts` wraps the `url` module's `URL`); `.then(cb)`
-  with `cb` returning `any` fails inside `Promise.settle<any>`; a field
+  interface type (`web.ts` wraps the `url` module's `URL`); a field
   assigned on both branches of a constructor's `if` is "not initialized";
   `Promise.resolve([])` does not take its element type from the return
   type; a global file runs after the modules it imports; `var x = x` is
