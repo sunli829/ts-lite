@@ -37,9 +37,12 @@ host-echo, keyboard-capture, rust-exports, tasks, tray (10 of 12).
 rust-exports runs end to end on the engine (`nsh-engine` `tests/tsl.rs`:
 its module, class, callbacks and Rust signal). hopper renders its tabs,
 canvases and animations. Gallery demos that start on their own: Updater,
-Animations; the rest mostly stop at the stale `types.ts` /
-`decl/index.d.ts` (below). The whole gallery has not been run again since
-the animation port (it took over 600 s); post-editor needs its app crate.
+Animations, ReactivityDemo (`computed(async)`, `resource`,
+`linkedSignal`, `Loading`); Styles, MediaSessionDemo, DragAndDropDemo
+check cleanly. TextViewDemo waits for `keymap`, Chat / System for the web
+globals (both being ported), RichEditorDemo for `InputAccessoryView`. The
+whole gallery has not been run again since the animation port (it took
+over 600 s); post-editor needs its app crate.
 
 The example tests (`crates/nsh-tsl` dev-dependency) take `nsh-base` with
 the engine's features (`rich-editor`, `term`, `emoji-picker`, ...): the
@@ -264,10 +267,13 @@ the frame's time. Debt:
   ts-lite's `performance.now()` counts from the VM's start, not the
   process's.
 - **`types.ts` and `decl/index.d.ts` are copies of nsh-js's generated
-  declarations from 2026-12-01** with hand edits; nsh has moved on
-  (`ViewProps.canDrop`, `sharedElement`, `InputRef.commitComposition`,
-  `Loading`, `MediaMetadata`, ...). Fix: generate them from
-  `nsh_js::declarations::type_definitions` and keep the edits as a patch.
+  declarations with hand edits**, refreshed 2026-12-24 by a three-way
+  merge (`git merge-file`: base the first committed copy, theirs a fresh
+  dump from a throwaway nsh-js example, ours the edited copy) and stubs for
+  what the regenerated API added (`ViewNode.commitComposition`,
+  `MenuImpl.setDockMenu`, `ApplicationImpl.launch`, ...). Fix: generate them
+  from `nsh_js::declarations::type_definitions` and keep the edits as a
+  patch.
 - **`fetch`, `URL`, `AbortSignal`, `process` are still missing** as
   globals (`AbortSignal` / `Blob` / `File` are `any` aliases in `nsh`).
 
@@ -291,6 +297,33 @@ the frame's time. Debt:
   `safeAreaInsets()` reads the page's / dialog's insets
   (`nsh:navigation`'s `insetsKey`), else `safeArea`. `reservedRegions`,
   `fpsEnabled`, `perfStats` are still stubs.
+
+## Async state (`runtime/resource.ts`, `nsh:resource`)
+
+`computed(async fn)`, `resource(source?, fetcher, options?)`,
+`linkedSignal(fn)` and `<Loading fallback>`: a loader with `value` /
+`error` / `state` cells, each load aborted when a newer one supersedes it
+(its `signal`), `Loading` showing its fallback while loads made under it
+are pending. Debt:
+
+- **`computed` decides memo or resource by `fn`'s first result**: ts-lite
+  cannot tell an `async` function at run time (async functions are
+  desugared; no `util.types.isAsyncFunction`), so the first run is given
+  the load's info, which a sync `fn` gets as its `previous` value instead
+  of `undefined`. Fix: async metadata on functions and
+  `util/types.isAsyncFunction`.
+- **The load's `signal` is a small `LoadAbort` class**
+  (`addEventListener("abort")`, `aborted`, `reason`, `throwIfAborted`),
+  reached through `AbortSignal = any`, so its methods are called by
+  reflection. To be replaced by the web globals' `AbortController`.
+- **`Loading` keeps its children once shown**: a later refetch does not
+  bring the fallback back (Solid's `Suspense` with a transition behaves
+  alike; nsh-js's may differ).
+- **The overload implementations are `any`-typed** (`resource(a, b?, c?)`,
+  `computedOrResource`): the overloads type the calls, the bodies are
+  unchecked.
+- **`list` reads a `ReadonlyListSource` eagerly into an array** (`rowsOf`
+  in `rt.ts`), not lazily by index.
 
 ## Animations (`runtime/animated.ts`, `src/animation.rs`, `src/style.rs`)
 
@@ -407,9 +440,30 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   converted as `any` is.
 - **`Promise<any>` and `Promise<T>` do not convert** either way (tsc
   accepts); `animated.ts`'s `wait` is generic instead.
-- **`(): void => …` is not a `() => void | (() => void)`**: ts-lite
-  normalizes the result to `(() => void) | undefined` (tsc accepts a
-  `void` function). `effect((): void => …)` fails; unannotated works.
+- **Fixed in ts-lite**: `(): void => …` where `() => void | (() => void)`
+  is expected, and generally a function returning a narrower type where
+  one returning a wider type is expected (`() => number` as
+  `() => number | null`): converted by an adapter closure (a wrapper per
+  conversion, a call's cost). `resource(planet, (p) => …)` with `planet` a
+  `Signal<string>` (a callable interface) for a parameter
+  `S | false | (() => S | …) | …`: `S` is inferred from its call
+  signature and the signal converts by its function. An object literal
+  missing a property of type `unknown` / `any` fits an open object type
+  (Canvas's `dragValue`).
+- **Fixed in ts-lite**: `await` of an `unknown` / `any` value holding a
+  `Promise<X>` gave the promise itself, and `Promise.resolve(x)` wrapped
+  it; both now follow it (two microtask ticks later than node, where
+  `Promise.resolve(p)` is `p`). A closure passed to a method of an `any`
+  value could not be (function-typed parameters were not supported by
+  reflective calls); now it is when its calling convention matches (an
+  unannotated `(x) => …` has an `any` parameter and fails against a
+  `number` one).
+- **`x instanceof Promise` on an `unknown` narrows to a bare `Promise`**
+  with no members (tsc: `Promise<any>`), and a cast of it to
+  `Promise<unknown>` fails at run time for another instantiation:
+  `resource.ts` goes through `Promise.resolve<unknown>(x as unknown)`.
+- **`.length` of a `T[] | Iface` union** (`ReadonlyListSource`) cannot be
+  read: `rt.ts`'s `rowsOf` narrows with `Array.isArray` first.
 - **`JSON.stringify` key order** of an object built in `animated.ts` came
   out in another order than the literal once (not reproduced alone).
 - **`f.x = value` expandos** only take function expressions on the right;
@@ -510,3 +564,12 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   function entry.
 - **Expando functions** are only recognized when the property assignments
   of function expressions directly follow `const f = <function>`.
+- **Closures passed through `any` are checked by calling convention**, not
+  by type: a closure goes to a function-typed parameter of a method called
+  by reflection when its parameters' and result's machine types match
+  (`(s: string) => …` for `(x: number) => …` throws; `(o: A) => …` for
+  `(o: B) => …` passes unchecked).
+- **Promises reached through `unknown` / `any` are followed, not adopted**:
+  every `Promise<T>` extends the prelude's `__AnyPromise`, whose
+  `followSettled` passes the value on as `unknown`; `Promise.resolve` and
+  `await` of a dynamic value make a new promise settled from it.
