@@ -258,13 +258,17 @@ pub(crate) unsafe fn checked_cast(
             Ok(v)
         }
         // A closure whose function is called as the target's are (the same
-        // parameters' and result's machine types).
+        // parameters' and result's machine types, or a prefix of the
+        // parameters).
         CastTarget::Func { params, ret, .. } if matches!(kind, ValueKind::Object(t) if heap.is_closure_type(t)) =>
         {
             // SAFETY: a live closure.
             let f = &prog.funcs[unsafe { tsl_runtime::aux_of(v) } as usize];
-            let same_params =
-                f.param_tys.len() == params.len() + 1 && f.param_tys[1..] == params[..];
+            // (Fewer parameters, as in JavaScript: calls pass the rest,
+            // which the callee does not read.)
+            let same_params = !f.param_tys.is_empty()
+                && f.param_tys.len() <= params.len() + 1
+                && f.param_tys[1..] == params[..f.param_tys.len() - 1];
             if same_params && (ret.is_none() || f.ret == *ret) {
                 Ok(v)
             } else {

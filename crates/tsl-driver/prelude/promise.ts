@@ -101,6 +101,12 @@ abstract class __AnyPromise {
   /** Calls `f` once this promise settles: with its value, or its reason
    * (`failed`). */
   abstract followSettled(f: (failed: boolean, value: unknown, reason: Error | undefined) => void): void;
+  /** 0: pending, 1: fulfilled, 2: rejected. */
+  abstract settledState(): i32;
+  /** The fulfilled value (once fulfilled). */
+  abstract settledValue(): unknown;
+  /** The rejection reason (once rejected). */
+  abstract settledReason(): Error | undefined;
 }
 
 class Promise<T> extends __AnyPromise {
@@ -266,6 +272,15 @@ class Promise<T> extends __AnyPromise {
       }
     });
   }
+  settledState(): i32 {
+    return this.state;
+  }
+  settledValue(): unknown {
+    return this.value;
+  }
+  settledReason(): Error | undefined {
+    return this.reason;
+  }
   isSettled(): boolean {
     return this.state !== 0;
   }
@@ -343,13 +358,27 @@ class Promise<T> extends __AnyPromise {
   /** Settles `p` with `v`: once `v` settles if it is a promise. */
   private static settle<V>(p: Promise<V>, v: V | Promise<V>): void {
     if (v instanceof Promise) {
-      v.onSettled((): void => {
-        if (v.state === 2) {
-          p.fail(v.reason!);
-        } else {
-          p.fulfill(v.value);
-        }
-      });
+      if (__isType<Promise<V>>(v)) {
+        const q = __sameType<Promise<V>>(v);
+        q.onSettled((): void => {
+          if (q.state === 2) {
+            p.fail(q.reason!);
+          } else {
+            p.fulfill(q.value);
+          }
+        });
+      } else {
+        // (A `V` of `any` / `unknown`: a promise of any type argument.)
+        Promise.anyPromise(v).followSettled(
+          (failed: boolean, x: unknown, reason: Error | undefined): void => {
+            if (failed) {
+              p.fail(reason!);
+            } else {
+              p.fulfill(Promise.ofUnknown<V>(x));
+            }
+          },
+        );
+      }
     } else {
       p.fulfill(v);
     }
@@ -696,9 +725,11 @@ class Promise<T> extends __AnyPromise {
    */
   private static whenSettled<V>(v: V, f: (reason: Error | undefined) => void): void {
     if (v instanceof Promise) {
-      v.onSettled((): void => {
-        f(v.state === 2 ? v.reason : undefined);
-      });
+      Promise.anyPromise(v).followSettled(
+        (failed: boolean, _x: unknown, reason: Error | undefined): void => {
+          f(failed ? reason : undefined);
+        },
+      );
     } else {
       Promise.resolve(v).onSettled((): void => {
         f(undefined);
@@ -707,10 +738,42 @@ class Promise<T> extends __AnyPromise {
   }
   /** The value of `v` once it has fulfilled: its value if it is a promise. */
   private static awaitedValue<V>(v: V): Awaited<V> {
-    if (v instanceof Promise) {
-      return v.value;
+    // (A `V` of `unknown` / `any`: a promise of no known type argument.)
+    const u: unknown = v;
+    const a: any = v;
+    if (__isType<V>(u)) {
+      return Promise.dynamicAwaited<Awaited<V>>(u);
+    } else if (__isType<V>(a)) {
+      return Promise.dynamicAwaited<Awaited<V>>(u);
+    } else {
+      if (v instanceof Promise) {
+        return v.value;
+      }
+      return v;
     }
-    return v;
+  }
+  /** The value of `u` (of type `unknown` / `any`) once fulfilled. */
+  private static dynamicAwaited<A>(u: unknown): A {
+    if (u instanceof Promise) {
+      return Promise.ofUnknown<A>(Promise.anyPromise(u).settledValue());
+    }
+    return Promise.ofUnknown<A>(u);
+  }
+  /** `v` (a promise of any type argument) as what every promise is. */
+  private static anyPromise(v: unknown): __AnyPromise {
+    return v as __AnyPromise;
+  }
+  /** `x` as `V` when `V` is `unknown` or `any` (a value of a promise whose
+   * type argument is not known statically). */
+  private static ofUnknown<V>(x: unknown): V {
+    if (__isType<V>(x)) {
+      return __sameType<V>(x);
+    }
+    const a = x as any;
+    if (__isType<V>(a)) {
+      return __sameType<V>(a);
+    }
+    throw new TypeError("a promise's value of a type not known statically");
   }
   /**
    * Returns a promise that always fulfills once every promise in `values` has
@@ -770,9 +833,12 @@ class Promise<T> extends __AnyPromise {
   }
   /** The outcome of `v` once it has settled. */
   private static settledResult<V>(v: V): PromiseSettledResult<Awaited<V>> {
-    if (v instanceof Promise && v.state === 2) {
-      const rej: PromiseRejectedResult = { status: "rejected", reason: v.reason! };
-      return rej;
+    if (v instanceof Promise) {
+      const a = Promise.anyPromise(v);
+      if (a.settledState() === 2) {
+        const rej: PromiseRejectedResult = { status: "rejected", reason: a.settledReason()! };
+        return rej;
+      }
     }
     const ok: PromiseFulfilledResult<Awaited<V>> = {
       status: "fulfilled",

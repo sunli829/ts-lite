@@ -4739,6 +4739,29 @@ impl<'a> Checker<'a> {
     ) {
         let (t, f) = self.cond_facts(ctx, c);
         let cond = self.check_cond(ctx, c);
+        // `if (__isType<U>(x))` (a constant in each instance of a generic
+        // body): only the branch taken is checked, as each instance's other
+        // branch may not type-check (`v.value` of an untyped `Promise`).
+        let is_type_call = matches!(&c.kind, ast::ExprKind::Call { callee, .. }
+            if matches!(&callee.kind, ast::ExprKind::Ident(id) if id.name == "__isType"));
+        let known = match &cond.kind {
+            hir::ExprKind::Seq { value, .. } if is_type_call => match value.kind {
+                hir::ExprKind::Const(hir::Const::Bool(b)) => Some(b),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(b) = known {
+            let taken = if b { Some(then) } else { else_ };
+            let body = match taken {
+                Some(s) => self.check_body(ctx, s),
+                None => Vec::new(),
+            };
+            // (Inline: the branch's locals are resolved already.)
+            out.push(hir::Stmt::Expr(cond));
+            out.extend(body);
+            return;
+        }
         let saved = ctx.narrow.clone();
         self.apply_facts(ctx, &t);
         let then = self.check_body(ctx, then);

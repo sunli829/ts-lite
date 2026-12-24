@@ -25,3 +25,5 @@ try {
 } catch (e) {
   console.log("err", (e as Error).message);
 }
+// (Fewer parameters, as in JavaScript.)
+console.log(a.map(() => 7));
