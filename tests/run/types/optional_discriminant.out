@@ -1,0 +1,5 @@
+console.log: m d t
+console.log: none danger ghost
+console.log: not 1
+console.log: undef a2 bb
+console.log: fell through B

@@ -173,13 +173,13 @@ impl Checker<'_> {
         });
         self.declare_module_name(&c.name, Binding::Class(idx));
         let ty = self.classes[idx].ty;
-        let fields: Vec<(String, ast::TypeExpr)> = c
+        let fields: Vec<(String, ast::TypeExpr, bool)> = c
             .fields
             .iter()
             .filter(|f| !f.is_static)
-            .filter_map(|f| Some((f.name.name.clone(), f.ty.clone()?)))
+            .filter_map(|f| Some((f.name.name.clone(), f.ty.clone()?, f.optional)))
             .collect();
-        self.record_discriminants(ty, fields.iter().map(|(n, t)| (n.as_str(), t)));
+        self.record_discriminants(ty, fields.iter().map(|(n, t, o)| (n.as_str(), t, *o)));
         for m in &c.methods {
             let Some(name) = m
                 .name

@@ -604,14 +604,16 @@ impl Checker<'_> {
     }
 
     pub(crate) fn record_sig_discriminants(&mut self, ty: Ty, sigs: &[ast::MemberSig]) {
-        let props: Vec<(String, ast::TypeExpr)> = sigs
+        let props: Vec<(String, ast::TypeExpr, bool)> = sigs
             .iter()
             .filter_map(|s| match s {
-                ast::MemberSig::Property { name, ty, .. } => Some((name.name.clone(), ty.clone())),
+                ast::MemberSig::Property {
+                    name, ty, optional, ..
+                } => Some((name.name.clone(), ty.clone(), *optional)),
                 _ => None,
             })
             .collect();
-        self.record_discriminants(ty, props.iter().map(|(n, t)| (n.as_str(), t)));
+        self.record_discriminants(ty, props.iter().map(|(n, t, o)| (n.as_str(), t, *o)));
     }
 
     pub(crate) fn resolve_interface(&mut self, idx: usize) {

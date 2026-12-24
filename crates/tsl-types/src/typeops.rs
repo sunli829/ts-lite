@@ -140,10 +140,14 @@ impl Checker<'_> {
     pub(crate) fn record_discriminants<'t>(
         &mut self,
         ty: Ty,
-        props: impl Iterator<Item = (&'t str, &'t ast::TypeExpr)>,
+        props: impl Iterator<Item = (&'t str, &'t ast::TypeExpr, bool)>,
     ) {
-        for (name, te) in props {
-            if let Some(values) = literal_values(te) {
+        for (name, te, optional) in props {
+            if let Some(mut values) = literal_values(te) {
+                // (`x?: "a"` may also be `undefined`.)
+                if optional {
+                    values.push(Const::Undefined);
+                }
                 let entry = self
                     .discriminants
                     .entry((ty, name.to_string()))
