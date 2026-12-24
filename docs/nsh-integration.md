@@ -104,6 +104,21 @@ nsh-js: a handler's throw does not go to an error boundary (nsh-js's
 functions' calls are (the reply map moved from `components.ts` to
 `nsh:rt`).
 
+**Timers in the engine's loop** (2026-12-25): ts-lite's timers are host
+futures sleeping with `tokio`, which nothing polled in the engine, so
+`setTimeout` / `setInterval` never fired in a window (the tray example's
+countdown stood still). ts-lite's `Vm` now has `next_timer()` (the first
+deadline) and `run_timers(now)` (the due timers, by deadline, each with its
+microtasks, their futures never polled, so no `tokio` runtime); nsh-tsl's
+`App` and nsh-engine's `script_tsl.rs` hand them to the engine's
+`next_timer` / `run_timers`. `LayoutAnimation`'s end is a `setTimeout` now
+(it counted display frames). The tray example counts down, opens at
+`nsh.json`'s size and loads its icon: `tsl_run` reads `nsh.json`'s
+`window.title` / `defaultSize` / `id`, and its asset base is the entry's
+directory (the `asset:/` URLs are paths from there; it was `assets/`).
+keyboard-capture renders. extra needs its own UI set (`nsh-extra`), which
+`tsl_run` does not register (only `nsh-base`).
+
 **A spread made by a call on a component** (`<Canvas {...track(…)} />`)
 went through `merge`, which called the source again on every property read
 (Solid's `mergeProps`, nsh-js's `merge_live`): the `ref` and the handlers
