@@ -38,11 +38,9 @@ rust-exports runs end to end on the engine (`nsh-engine` `tests/tsl.rs`:
 its module, class, callbacks and Rust signal). hopper renders its tabs,
 canvases and animations. Gallery demos that start on their own: Updater,
 Animations, ReactivityDemo (`computed(async)`, `resource`,
-`linkedSignal`, `Loading`); Styles, MediaSessionDemo, DragAndDropDemo
-check cleanly. TextViewDemo waits for `keymap`, Chat / System for the web
-globals (both being ported), RichEditorDemo for `InputAccessoryView`. The
-whole gallery has not been run again since the animation port (it took
-over 600 s); post-editor needs its app crate.
+`linkedSignal`, `Loading`), TextViewDemo (`keymap`), System and Chat
+(web globals), RichEditorDemo; Styles, MediaSessionDemo, DragAndDropDemo
+check cleanly. post-editor needs its app crate.
 
 The example tests (`crates/nsh-tsl` dev-dependency) take `nsh-base` with
 the engine's features (`rich-editor`, `term`, `emoji-picker`, ...): the
@@ -274,8 +272,38 @@ the frame's time. Debt:
   `MenuImpl.setDockMenu`, `ApplicationImpl.launch`, ...). Fix: generate them
   from `nsh_js::declarations::type_definitions` and keep the edits as a
   patch.
-- **`fetch`, `URL`, `AbortSignal`, `process` are still missing** as
-  globals (`AbortSignal` / `Blob` / `File` are `any` aliases in `nsh`).
+- **`fetch`, `Request`, `Response`, `Headers`, `Event` / `CustomEvent` /
+  `EventTarget`, `AbortSignal` / `AbortController`, `DOMException`,
+  `Blob` / `File`, `URL`, `crypto.randomUUID`** are in `globals.ts`;
+  `runtime/web.ts` (`nsh:web`, installed by `nsh:rt` at start, as the frame
+  helpers are) hands them `native:web` and the `url` module. Requests are
+  the core's `FetchOp::Start` / `Cancel` (`App::take_network`), run by the
+  engine's `Net::pump` (capability checks, redirects, `asset:/`); events and
+  refusals come back through `App::fetch_event` / `fetch_refused` (a refusal
+  is a `TypeError` with `code: "ERR_ACCESS_DENIED"`, as in nsh-js). `data:`
+  and `blob:` URLs answer locally; Rust's files and blobs stay in Rust as
+  `{ $blob }` handles. Debt:
+  - no `ReadableStream`: no `body`, bodies are read whole, no `Pause`
+    (back-pressure), request bodies do not stream;
+  - no `FormData`, `URLSearchParams` constructor, `TextEncoder` /
+    `TextDecoder`, `formData()`, `Blob.stream()`, `WebSocket`, `process`;
+  - `BodyInit` is `Blob | BufferSource | string`; `HeadersInit`, `Blob`
+    parts and `AbortSignal.any` take arrays, not any iterable (ts-lite: an
+    array literal is not an `Iterable<[string, string]>`, an object literal
+    does not go to `Record | Iterable`);
+  - `crypto` has only `randomUUID` (a namespace, not a `var`);
+  - bytes cross as number arrays; Rust's blobs are kept until the app ends
+    (no finalizers);
+  - an abort reason that is not an `Error` becomes an `AbortError`
+    `DOMException` (ts-lite throws and rejects only `Error`s);
+  - `Request.signal` is the signal given, not one following it; relative
+    URLs are refused (no base URL); `EventTarget` has no tree;
+  - `AbortSignal.timeout` needs timers, which `script_tsl` does not run yet
+    (`next_timer` is `None`);
+  - **the global file's state lives in `__NshGlobals`** and
+    `var __nshState = __nshKept()`: ts-lite runs a global file's code after
+    the modules it imports, so its `let` / `var` initializers would reset
+    what module code stored through its functions.
 
 ## `nsh`'s and `nsh/desktop`'s Rust modules, the environment
 
@@ -312,10 +340,9 @@ are pending. Debt:
   the load's info, which a sync `fn` gets as its `previous` value instead
   of `undefined`. Fix: async metadata on functions and
   `util/types.isAsyncFunction`.
-- **The load's `signal` is a small `LoadAbort` class**
-  (`addEventListener("abort")`, `aborted`, `reason`, `throwIfAborted`),
-  reached through `AbortSignal = any`, so its methods are called by
-  reflection. To be replaced by the web globals' `AbortController`.
+- **The load's `signal` is an `AbortController`'s**; the app's async
+  function gets it through `any` (the overloads' implementation), so its
+  listener reaches `addEventListener` by a reflective call.
 - **`Loading` keeps its children once shown**: a later refetch does not
   bring the fallback back (Solid's `Suspense` with a transition behaves
   alike; nsh-js's may differ).
@@ -324,6 +351,38 @@ are pending. Debt:
   unchecked.
 - **`list` reads a `ReadonlyListSource` eagerly into an array** (`rowsOf`
   in `rt.ts`), not lazily by index.
+
+## `keymap` (`runtime/keymap.ts`, `src/keymap.rs`)
+
+`native:nsh-keymap` parses keys with the core's `Keystroke` (reserved
+keys, `label`), keeps an `ActionKeymap` (the platform's defaults, made on
+first use) for `bind(key, action)`, `load`, `keystrokesFor` and actions,
+and pushes the whole table as `Op::SetProp { id: ROOT_ID, prop:
+Prop::Keymap(..) }` on each change, as nsh-js does (root actions with
+handlers get ids from `1 << 30`). Handlers stay in TS by the host's ids;
+the root listens to `onKeyCommand` only while there are bindings or action
+handlers. Debt:
+
+- **One window**: bindings carry no window; `scope` is only checked
+  (`scope: "window"` at the app's root does not fail as in nsh-js).
+- **No HMR**: top-level bindings are not undone on a module's rerun.
+- **`bind(key, action)` returns an empty function** (nsh-js: `undefined`;
+  ts-lite's overloads, below).
+- **Checks run in another order** (the handler in TS first, then the key
+  in Rust): with several errors the one reported may differ.
+- **Only root-context actions resolve** (as nsh-js); the platform defaults
+  are fixed at first use.
+- **Each change crosses as JSON and rebuilds the whole table**; `onAction`
+  events too; handlers' `any` arguments take the dynamic path.
+
+## `nsh/mobile`'s hand-written exports (`runtime/mobile.ts`)
+
+`InputAccessoryView` (the `inputaccessory` host element on iOS, nothing
+elsewhere) and `isAvailable`, re-exported by the generated `nsh/mobile`
+(`ui_sets::HAND_WRITTEN`). Debt: `isAvailable` is true on iOS and Android
+(ts-lite's platform facts do not say whether a platform built outside NSH
+has a tab bar); `Icon` is missing. Module functions' calls now pass the
+handle table, so `defineExtension`'s `RichExtension` crosses as a handle.
 
 ## Animations (`runtime/animated.ts`, `src/animation.rs`, `src/style.rs`)
 
@@ -464,6 +523,28 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   `resource.ts` goes through `Promise.resolve<unknown>(x as unknown)`.
 - **`.length` of a `T[] | Iface` union** (`ReadonlyListSource`) cannot be
   read: `rt.ts`'s `rowsOf` narrows with `Array.isArray` first.
+- **Fixed in ts-lite**: a value of an object type (`richEditorClasses`'s
+  `nodes: { paragraph: string, ... }`) for `Record<string, string>`, also
+  as an interface's property: a copy (writes through the dictionary are
+  not seen through the object, unlike TypeScript); a closure with fewer
+  parameters for a function-typed parameter of a reflective call.
+- **Found by the keymap and web ports, not fixed yet** (repros in
+  `E:/tmp-build/repro-keymap/` and `repro-web/`): a class's overloaded
+  method does not implement the same overloads of an interface, and an
+  overloaded function cannot be an interface's overloaded member (ts-lite
+  merges an interface's overloads into one signature of union parameters);
+  a MIR panic ("boxed value", `lower.rs`) instead of a diagnostic;
+  `typeof` of an `any` number passed to a function-typed parameter is
+  `"function"` (it is wrapped); an array literal is not an
+  `Iterable<[string, string]>`; an object literal does not go to
+  `Record<string, string> | Iterable<…>`; a class's `readonly` field of a
+  class type does not match an interface's `readonly` field of an
+  interface type (`web.ts` wraps the `url` module's `URL`); `.then(cb)`
+  with `cb` returning `any` fails inside `Promise.settle<any>`; a field
+  assigned on both branches of a constructor's `if` is "not initialized";
+  `Promise.resolve([])` does not take its element type from the return
+  type; a global file runs after the modules it imports; `var x = x` is
+  "used before declaration".
 - **`JSON.stringify` key order** of an object built in `animated.ts` came
   out in another order than the literal once (not reproduced alone).
 - **`f.x = value` expandos** only take function expressions on the right;
