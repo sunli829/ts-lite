@@ -10410,9 +10410,24 @@ impl Checker<'_> {
         }
         from.members().iter().all(|&m| {
             m.is_reference()
-                && to_members
-                    .iter()
-                    .any(|&t| t == m || m.lit_within(t) || self.upcasts_to(m, t))
+                && to_members.iter().any(|&t| {
+                    t == m
+                        || m.lit_within(t)
+                        || self.upcasts_to(m, t)
+                        // (An object type, array or function as `object`, and
+                        // `object` as `{}`: the same reference.)
+                        || (t == Ty::AnyObject
+                            && matches!(
+                                m.kind(),
+                                hir::TyKind::Object(_)
+                                    | hir::TyKind::Array(_)
+                                    | hir::TyKind::Dict(_)
+                                    | hir::TyKind::Interface(_)
+                                    | hir::TyKind::Func(..)
+                            ))
+                        || (m == Ty::AnyObject
+                            && matches!(t.kind(), hir::TyKind::Object(fs) if fs.is_empty()))
+                })
         })
     }
 

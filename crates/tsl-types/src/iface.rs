@@ -1219,6 +1219,9 @@ impl Checker<'_> {
         for (name, ty, _) in &want.fields {
             match have.fields.iter().find(|f| &f.0 == name) {
                 Some(f) if f.1.within(*ty) => {}
+                // (An object type, array or function for `object`: the same
+                // reference.)
+                Some(f) if *ty == Ty::AnyObject && self.is_non_primitive(f.1) => {}
                 Some(f) => {
                     return Some(format!(
                         "property `{name}` has type `{}`, but `{ty}` is required",

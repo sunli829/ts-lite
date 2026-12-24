@@ -10,9 +10,11 @@
 //! => void }` as in tsc. ts-lite builds such a value as one object whose
 //! function is the hidden member `#call` ([`CALL_MEMBER`]), so the
 //! declaration becomes `const read = { #call: () => value, set: ... }` and
-//! the assignments go. Only assignments of function expressions directly
-//! after the declaration are taken (moving a closure up does not change
-//! what it sees then); other property writes on a function stay errors.
+//! the assignments go. Only assignments directly after the declaration
+//! are taken: of function expressions (moving a closure up does not change
+//! what it sees then), and of other values not reading the function
+//! (`read.key = key`: nothing runs between); other property writes on a
+//! function stay errors.
 
 use crate::{
     ast::*,
@@ -45,6 +47,22 @@ impl VisitMut for Rename<'_> {
         if !shadowed {
             walk_lambda(self, l);
         }
+    }
+}
+
+/// Whether an expression reads `name`.
+struct Refers<'a> {
+    name: &'a str,
+    found: bool,
+}
+
+impl VisitMut for Refers<'_> {
+    fn visit_expr(&mut self, e: &mut Expr) {
+        if let ExprKind::Ident(id) = &e.kind {
+            self.found |= id.name == self.name;
+            return;
+        }
+        walk_expr(self, e);
     }
 }
 
@@ -111,8 +129,20 @@ fn absorb(decl: &mut Stmt, s: &Stmt) -> bool {
     let ExprKind::Ident(obj) = &object.kind else {
         return false;
     };
-    if !matches!(value.kind, ExprKind::Lambda(_)) || property.name == CALL_MEMBER {
+    if property.name == CALL_MEMBER {
         return false;
+    }
+    // (A value other than a function is evaluated where the declaration
+    // is, as nothing runs between: only one not reading the function.)
+    if !matches!(value.kind, ExprKind::Lambda(_)) {
+        let mut refers = Refers {
+            name: &obj.name,
+            found: false,
+        };
+        refers.visit_expr(&mut (**value).clone());
+        if refers.found {
+            return false;
+        }
     }
     let StmtKind::Let {
         kind: LetKind::Const,
