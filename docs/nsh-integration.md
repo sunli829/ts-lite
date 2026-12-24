@@ -741,10 +741,17 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   object's dynamic area (`const out: any = {}; out[k] = v`): the deep
   `encodeValue` of a call's arguments sent `{}`, and the gallery's
   `defineExtension` lost its `name`.
-- **Found while porting, not fixed yet**: any method call on an `any`
-  array or string (`.map`, `.push`, `.toUpperCase()`: "not a method of an
-  array"); the prelude's generic methods would need instances per element
-  representation, chosen at run time. `.name` of a function is not typed
+- **Method calls on `any` strings and arrays** (fixed 2026-12-25):
+  `x.m(args)` on `any` tests at run time whether the value is a string or
+  an array and calls the method of `string` / `any[]` (checked as a call
+  on that type), the method looked up by name otherwise. A callback whose
+  parameters are expected as `any` may declare them of other types
+  (`xs.map((x: number) => …)`), converted, checked, at its start. Debt:
+  each such call is checked once per candidate type; a number array held
+  in `any` is read as a boxed copy, and a method changing it (`push`) is
+  only called on arrays of references (a new `RefArray` type test), so on
+  a number array it still throws.
+- **Found while porting, not fixed yet**: `.name` of a function is not typed
   (`() => void` has no `name`) and functions have no inferred names (JS:
   `const g = () => {}` is `g`, a property's arrow the property's).
 - **Function fields of another signature** (found with the responder,
