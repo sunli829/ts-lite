@@ -479,6 +479,15 @@ are decoded by `nsh_core::js::animation` into `Op::Animation` /
   now cross (`extensions: [StarterKit]` as `{ $class, name }`); a value
   holding none is sent as it is, but one holding one is rebuilt from
   `Object.keys` (a `Date` inside it would become `{}`).
+- **Primitives called as functions** (`View(props)` in nsh's gallery
+  helpers, `demo.ts`) make their host element (`element` + `spread` +
+  `insert`); before, only JSX made them and such calls rendered nothing.
+  Each such element has an `insert` effect for its children even when
+  it has none.
+- **Props are tested by key, not read** (`hasProp`: `Object.keys`), for
+  slots and children: reading a getter prop makes its elements, so a
+  test-then-insert made every nested subtree twice (exponential in the
+  depth; el-accordion made 3788 nodes, now 64).
 - **`context()`'s `Provider`** is a memo setting the value and reading
   the children once (nsh-js uses two memos so a changing function child
   does not re-read the children).
@@ -627,12 +636,18 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   is part of the function object; an object type, array or function for
   `object` (and `object` for `{}`) in structural checks, also through an
   accessor named so elsewhere (`get#key`).
-- **Found while porting, not fixed yet**: `any` to a tuple array
-  (`[string, boolean][]`, a JSON-parsed spec) fails at run time; `.map` on
-  an `any` array of classes fails ("not a method of an array"); an arrow
-  function assigned to a property has no `name` (JS: the property's); an
-  interface method of an `any` object whose property lives in the dynamic
-  area (`Object.defineProperty`) is "not a method".
+- **Fixed in ts-lite**: a method call on an `any` value whose property is
+  an accessor (`Object.defineProperty`, a merged props object's `ref`)
+  reads the property, then calls it (el-dock).
+- **Fixed in ts-lite**: `in` on `any` / `object` (looked up by name at run
+  time); `any` (an array, as from `JSON.parse`) to a tuple stored as an
+  object (`[string, boolean][]`), also through `JSON.parse<T>`.
+- **Found while porting, not fixed yet**: any method call on an `any`
+  array or string (`.map`, `.push`, `.toUpperCase()`: "not a method of an
+  array"); the prelude's generic methods would need instances per element
+  representation, chosen at run time. `.name` of a function is not typed
+  (`() => void` has no `name`) and functions have no inferred names (JS:
+  `const g = () => {}` is `g`, a property's arrow the property's).
 - **Accessor names are program-wide**: an object type's field whose name
   is an accessor's anywhere (`accessor_names`) is read through get/set
   methods on every object type; one more name used as a getter changes the
