@@ -32,8 +32,9 @@ what a better fix looks like. Remove an entry when it is fixed.
 
 ## Status (2026-12-24)
 
-Examples that start: counter, desktop, embedded, extra, hopper,
-host-echo, keyboard-capture, rust-exports, tasks, tray (10 of 12).
+Examples that start: counter, desktop, embedded, extra, gallery, hopper,
+host-echo, keyboard-capture, rust-exports, tasks, tray (11 of 12;
+post-editor needs its app crate).
 rust-exports runs end to end on the engine (`nsh-engine` `tests/tsl.rs`:
 its module, class, callbacks and Rust signal). hopper renders its tabs,
 canvases and animations. The whole gallery (`examples/gallery/App.tsx`,
@@ -49,9 +50,39 @@ Website demos (`website/demos/*.tsx`, the `survey_website` tool in
 `tests/examples.rs`): 86 of 87 start on the ts-lite VM. `el-split-view.tsx`
 does not: line 36 puts `hoverFill()` (a style, `{ backgroundColor }`)
 where a color goes, which tsc rejects too (nsh's demo is wrong; left as
-is). The survey only checks that they compile and mount; many render 15
-ops until a layout event (`Split` / `Panel` wait for their size). The
+is). The survey mounts each, then answers its views' layout listeners
+(three rounds, a 900×700 frame) and counts the ops and the views laid
+out; it does not compare what they draw with QuickJS's. The
 website itself is to run JS that ts-lite emits (a later stage), not the VM.
+
+**In a native window** (2026-12-25): `nsh-platform-windows`'s example
+`tsl_run` (feature `tsl`, built without `js`) runs an app's `App.tsx` on
+ts-lite in a real window, compiled from its sources on disk:
+
+```sh
+cargo run -p nsh-platform-windows --no-default-features \
+    --features tsl,shader,editor,rich-editor,plot,term,highlight,math,emoji-picker,svg,net,webview,media,webp \
+    --example tsl_run -- examples/counter/App.tsx
+```
+
+The counter renders as on QuickJS and answers clicks (its value, its
+history's `Each`). It needed the implicit first window: on a desktop
+`mount` makes a modal node in the root, renders the app into it and sends
+`OpenWindow { implicit, id: "main" }` for it (nsh-js's `begin_implicit` /
+`finish_implicit`); what the app sets and asks of the main window while it
+renders (`win.set({ title })`) goes with the opening, later commands to
+that node. Before, the content went into the root surface, which a
+desktop host never shows. A debug build compiles the app at start (the
+counter in seconds, the whole gallery in minutes). The desktop example
+draws its own title bar with its menus and search field; its
+`desktop={{ windowDrag: true }}` needed platform props (`ios={{…}}` …
+`desktop={{…}}`, set only on that platform; a key a later object drops is
+not cleared, unlike nsh-js). tasks pushes its task page on a click (the
+stack, the header's Back, a Switch); hopper draws its charts, list, canvas
+and tab bar. Not handled yet, logged as unsupported: the props
+`headerStyle`, `activeStyle` and `disabledStyle`, and the responder events
+(`onStartShouldSetResponder`, `onResponderGrant`, `onResponderMove`, …),
+so hopper's drags do nothing.
 
 The example tests (`crates/nsh-tsl` dev-dependency) take `nsh-base` with
 the engine's features (`rich-editor`, `term`, `emoji-picker`, ...): the
@@ -642,6 +673,10 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
 - **Fixed in ts-lite**: `in` on `any` / `object` (looked up by name at run
   time); `any` (an array, as from `JSON.parse`) to a tuple stored as an
   object (`[string, boolean][]`), also through `JSON.parse<T>`.
+- **Fixed in ts-lite**: `JSON.stringify` left out the properties of an
+  object's dynamic area (`const out: any = {}; out[k] = v`): the deep
+  `encodeValue` of a call's arguments sent `{}`, and the gallery's
+  `defineExtension` lost its `name`.
 - **Found while porting, not fixed yet**: any method call on an `any`
   array or string (`.map`, `.push`, `.toUpperCase()`: "not a method of an
   array"); the prelude's generic methods would need instances per element
