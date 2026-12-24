@@ -45,6 +45,14 @@ Animations, ReactivityDemo (`computed(async)`, `resource`,
 `process`, `crypto`, `path`, `zlib`, the global `WebSocket`); Styles,
 MediaSessionDemo, DragAndDropDemo check cleanly. post-editor needs its app crate.
 
+Website demos (`website/demos/*.tsx`, the `survey_website` tool in
+`tests/examples.rs`): 86 of 87 start on the ts-lite VM. `el-split-view.tsx`
+does not: line 36 puts `hoverFill()` (a style, `{ backgroundColor }`)
+where a color goes, which tsc rejects too (nsh's demo is wrong; left as
+is). The survey only checks that they compile and mount; many render 15
+ops until a layout event (`Split` / `Panel` wait for their size). The
+website itself is to run JS that ts-lite emits (a later stage), not the VM.
+
 The example tests (`crates/nsh-tsl` dev-dependency) take `nsh-base` with
 the engine's features (`rich-editor`, `term`, `emoji-picker`, ...): the
 workspace dependency has none, which hid the rich editor's exports.
@@ -461,6 +469,19 @@ are decoded by `nsh_core::js::animation` into `Op::Animation` /
 - **`fpsEnabled` / `perfStats` / `inputModality`** bump the same
   environment signal: a change re-runs every environment read.
 - **`split`** defines getters over the props (enumerable), not a proxy.
+- **Component refs with methods** (`TerminalRef`): the set's module
+  makes an object literal of typed closures per component (`ui_sets.rs`
+  `ref_factory`), each method a `componentCall` (`RustCall::Method`);
+  when the declarations name no `{Export}Ref` the ref is `{ node }`.
+- **Rust functions returned to TypeScript** (`Storage.on`'s unsubscribe)
+  cross as `{ $function }` handles kept until the app ends.
+- **Functions and UI set classes inside arguments' arrays and objects**
+  now cross (`extensions: [StarterKit]` as `{ $class, name }`); a value
+  holding none is sent as it is, but one holding one is rebuilt from
+  `Object.keys` (a `Date` inside it would become `{}`).
+- **`context()`'s `Provider`** is a memo setting the value and reading
+  the children once (nsh-js uses two memos so a changing function child
+  does not re-read the children).
 - **`PanResponder.create`** returns no handlers (responder events are not
   delivered, see Canvas below); the Shader components compile to their
   host elements as nsh-js's do.
@@ -601,6 +622,17 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
 - **Fixed in ts-lite**: a tuple (`["a", "c"] as const`) for a type
   parameter constrained to an array of a supertype of its elements
   (`readonly (keyof T)[]`, `split`'s keys).
+- **Fixed in ts-lite**: a property of a non-function value assigned right
+  after a function's declaration (`read.key = key`, nsh's `context()`)
+  is part of the function object; an object type, array or function for
+  `object` (and `object` for `{}`) in structural checks, also through an
+  accessor named so elsewhere (`get#key`).
+- **Found while porting, not fixed yet**: `any` to a tuple array
+  (`[string, boolean][]`, a JSON-parsed spec) fails at run time; `.map` on
+  an `any` array of classes fails ("not a method of an array"); an arrow
+  function assigned to a property has no `name` (JS: the property's); an
+  interface method of an `any` object whose property lives in the dynamic
+  area (`Object.defineProperty`) is "not a method".
 - **Accessor names are program-wide**: an object type's field whose name
   is an accessor's anywhere (`accessor_names`) is read through get/set
   methods on every object type; one more name used as a getter changes the
