@@ -346,6 +346,12 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
 - **Inference from an optional generic parameter**: `equalsOf(options)` with
   `options?: SignalOptions<T>` infers `T` as `unknown` (tsc: from the
   argument). Worked around with explicit type arguments in `nsh.ts`.
+- **Fixed in ts-lite**: `ReturnType<typeof f>` where `f` has an inferred
+  return type (`LinkMenu` in RichEditorDemo) cached the alias as an error
+  while `f` was still waiting; a bare `return;` in a callback whose
+  contextual return type is `unknown` was rejected.
+- **`f.x = value` expandos** only take function expressions on the right;
+  **`typeof param`** in a signature is not supported.
 
 ## JSX transform (`crates/nsh-jsx`)
 
@@ -377,6 +383,9 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   `null` / `undefined`, so a lambda returning a nullable `Element` failed
   its contextual check and was checked three times per nesting level);
   fixed in ts-lite.
+- **`ref={(el) => …}` is wrapped as `(… satisfies Props["ref"])`** so the
+  lambda's parameter is typed from the element's ref type; `ref={props.x}`
+  (forwarded refs) lowers to an IIFE whose parameters are typed `any`.
 
 ## Runtime typing (`nsh:rt`)
 
