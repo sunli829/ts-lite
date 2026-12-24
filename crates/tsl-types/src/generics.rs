@@ -144,6 +144,13 @@ impl Checker<'_> {
         {
             return true;
         }
+        // A tuple for an array of a supertype of its elements (`["a", "c"]
+        // as const` for `readonly (keyof T)[]`).
+        if let (Some(be), Some(elems)) = (bound.elem(), crate::typeops::tuple_elems(t)) {
+            if !elems.is_empty() {
+                return elems.into_iter().all(|e| self.satisfies(e, be));
+            }
+        }
         if let Some((p, be)) = self.protocol_elem(bound, Span::default()) {
             if let Some(te) = self.protocol_value_elem(t, p, Span::default()) {
                 return self.extends_ty(te, be);
