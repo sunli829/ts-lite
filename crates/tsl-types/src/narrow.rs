@@ -245,6 +245,14 @@ impl Checker<'_> {
                 seen.push(t);
                 self.register_cast_target_in(e, seen);
             }
+        } else if let (Some(elems), None) = (t.tuple_fields(), t.tuple_array()) {
+            // A tuple stored as an object: an array converts into a new one
+            // of its class.
+            let order: Vec<String> = (0..elems.len()).map(|i| i.to_string()).collect();
+            self.shape_class(t, &order);
+            for e in elems {
+                self.register_cast_target_in(e, seen);
+            }
         } else if t.is_structural() && self.class_index(t).is_none() {
             self.iface_id(t);
         }

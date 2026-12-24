@@ -62,7 +62,9 @@ fn target_name(prog: &Program, t: &CastTarget) -> String {
         CastTarget::Str => "string".into(),
         CastTarget::Null => "null".into(),
         CastTarget::Undefined => "undefined".into(),
-        CastTarget::Class(c) => prog.classes[*c as usize].name.clone(),
+        CastTarget::Class(c) | CastTarget::Tuple { class: c, .. } => {
+            prog.classes[*c as usize].name.clone()
+        }
         CastTarget::Func { name, .. } => name.clone(),
         CastTarget::OrNullish {
             inner,
@@ -211,6 +213,7 @@ pub(crate) unsafe fn checked_cast(
             }
             CastTarget::Str
             | CastTarget::Class(_)
+            | CastTarget::Tuple { .. }
             | CastTarget::Array(_)
             | CastTarget::Dict(_)
             | CastTarget::Iface(..) => {
@@ -252,10 +255,49 @@ pub(crate) unsafe fn checked_cast(
             }
             Err(fail())
         }
-        CastTarget::Class(c)
+        CastTarget::Class(c) | CastTarget::Tuple { class: c, .. }
             if instance_of(prog, v, first_class, prog.classes.len() as u32, *c) =>
         {
             Ok(v)
+        }
+        // An array (as from `JSON.parse`) converts into a new tuple object,
+        // its elements converted (a missing one `undefined`).
+        CastTarget::Tuple { class, elems } if kind == ValueKind::Array => {
+            // SAFETY: a live array.
+            let (len, tag) = unsafe { (array_len(v), array_prim(v)) };
+            let mut values = Vec::with_capacity(elems.len());
+            for (i, t) in elems.iter().enumerate() {
+                let x = if (i as u32) < len {
+                    // SAFETY: `i` is in bounds.
+                    let x = unsafe { array_get(v, i as i64) }.unwrap_or(0);
+                    if tag == PRIM_REF {
+                        x
+                    } else {
+                        heap.alloc_prim(tag, x)
+                    }
+                } else {
+                    UNDEFINED
+                };
+                values.push(match t {
+                    None => x,
+                    // SAFETY: `x` is 0 or a live object.
+                    Some(t) => unsafe { checked_cast(heap, prog, first_class, x, t) }
+                        .map_err(|_| fail())?,
+                });
+            }
+            let meta = &prog.classes[*class as usize];
+            let obj = heap.alloc_object(tsl_runtime::GcTypeId(first_class + class), meta.size);
+            // SAFETY: a new object of the class; the offsets are inside it.
+            unsafe {
+                crate::init_fields(obj, &meta.init);
+                for (i, y) in values.into_iter().enumerate() {
+                    let name = i.to_string();
+                    if let Some((_, off, ek, _)) = meta.fields.iter().find(|f| f.0 == name) {
+                        crate::json::write_field(obj, *off, *ek, y);
+                    }
+                }
+            }
+            Ok(obj)
         }
         // A closure whose function is called as the target's are (the same
         // parameters' and result's machine types, or a prefix of the

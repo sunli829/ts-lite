@@ -905,6 +905,58 @@ impl<'p> TypedParser<'_, '_, 'p> {
                 }
                 Ok(arr)
             }
+            // A tuple stored as an object, from an array: its elements in
+            // order (a missing one `undefined`, extra ones ignored).
+            TypeDesc::Object { class, fields }
+                if c == Some('[')
+                    && self.prog.classes[*class as usize].kind == ClassKind::Tuple =>
+            {
+                self.p.i += 1;
+                let meta = &self.prog.classes[*class as usize];
+                let obj = self
+                    .p
+                    .heap
+                    .alloc_object(tsl_runtime::GcTypeId(self.first_class + class), meta.size);
+                // SAFETY: a new object of the class.
+                unsafe { crate::init_fields(obj, &meta.init) };
+                self.p.ws();
+                if self.p.peek() == Some(']') {
+                    self.p.i += 1;
+                    return Ok(obj);
+                }
+                let mut n = 0usize;
+                loop {
+                    let name = n.to_string();
+                    match fields.iter().find(|(f, _)| *f == name) {
+                        Some((_, fty)) => {
+                            // SAFETY: guaranteed by the caller.
+                            let v = unsafe { self.value(*fty) };
+                            let v = v.map_err(|e| self.at(e, || format!("[{n}]")))?;
+                            let (_, off, ek, _) = meta
+                                .fields
+                                .iter()
+                                .find(|m| m.0 == name)
+                                .expect("tuple field");
+                            // SAFETY: the offset is inside the object.
+                            unsafe { write_field(obj, *off, *ek, v) };
+                        }
+                        None => {
+                            self.p.value()?;
+                        }
+                    }
+                    n += 1;
+                    self.p.ws();
+                    match self.p.peek() {
+                        Some(',') => self.p.i += 1,
+                        Some(']') => {
+                            self.p.i += 1;
+                            break;
+                        }
+                        _ => return self.p.fail(),
+                    }
+                }
+                Ok(obj)
+            }
             TypeDesc::Object { class, fields } => {
                 if c != Some('{') {
                     return self.mismatch(ty);
@@ -972,7 +1024,7 @@ impl<'p> TypedParser<'_, '_, 'p> {
 /// # Safety
 ///
 /// `obj` must be a live object with such a field at `off`.
-unsafe fn write_field(obj: Raw, off: u32, kind: ElemKind, v: Raw) {
+pub(crate) unsafe fn write_field(obj: Raw, off: u32, kind: ElemKind, v: Raw) {
     // SAFETY: guaranteed by the caller.
     unsafe {
         if kind.is_ref() {
@@ -1214,6 +1266,12 @@ pub(crate) unsafe fn program_intrinsic(
                     } else {
                         false
                     }
+                } else if heap.kind_of(raw) == ValueKind::Array {
+                    // `length` and an index below it.
+                    key == "length"
+                        || key.parse::<u32>().is_ok_and(|i| {
+                            i.to_string() == key.as_ref() && i < tsl_runtime::array_len(raw)
+                        })
                 } else {
                     false
                 };

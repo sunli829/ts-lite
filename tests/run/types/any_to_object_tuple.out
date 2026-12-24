@@ -1,0 +1,6 @@
+console.log: bold true
+console.log: size false
+console.log: n 4
+console.log: true 7
+console.log: s undefined
+console.log: JSON.parse: expected a string, got a number at $[0]

@@ -329,6 +329,13 @@ pub enum CastTarget {
     /// A value of one of the targets (none of them `OrNullish`); the
     /// result is a union value (primitives boxed).
     Union(Vec<CastTarget>),
+    /// A tuple stored as an object of class `class` (fields `0` ..
+    /// `n-1`, see `Ty::tuple_array`): an instance of it, or an array whose
+    /// elements convert to `elems` (`None`: `any`), into a new instance.
+    Tuple {
+        class: u32,
+        elems: Vec<Option<CastTarget>>,
+    },
     /// The program's cast target `0` (an array or dictionary target, of
     /// a recursive type's elements: `type R = (T | R)[]`).
     Rec(u32),

@@ -529,6 +529,26 @@ fn cast_target_in(
         t if t.tuple_array().is_some() => {
             return cast_target_in(prog, t.tuple_array().expect("tuple"), seen, casts);
         }
+        // A tuple stored as an object: an array converts into one.
+        t if t.tuple_fields().is_some() => {
+            let class = prog.classes.iter().position(|c| {
+                c.kind == hir::ClassKind::Tuple
+                    && Ty::object(c.fields.iter().map(|f| (f.name.clone(), f.ty)).collect()) == t
+            })? as u32;
+            let elems = t
+                .tuple_fields()
+                .expect("tuple")
+                .into_iter()
+                .map(|e| {
+                    if e.is_dynamic() {
+                        Some(None)
+                    } else {
+                        cast_target_in(prog, e, seen, casts).map(Some)
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
+            CastTarget::Tuple { class, elems }
+        }
         // A function: a closure of the same calling convention.
         t if t.signature().is_some() => {
             let (ps, r) = t.signature().expect("function");

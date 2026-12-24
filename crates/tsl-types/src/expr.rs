@@ -5179,6 +5179,17 @@ impl Checker<'_> {
                     span,
                 );
             }
+            // An `any` or `object` value: looked up by name at run time
+            // (`unknown` is an error, as in tsc).
+            if dict.ty == Ty::Any || dict.ty == Ty::AnyObject {
+                let any_obj = self.coerce(dict, Ty::Unknown);
+                return self.intrinsic(
+                    tsl_hir::Intrinsic::AnyHas,
+                    vec![any_obj, key],
+                    Ty::Bool,
+                    span,
+                );
+            }
             // A literal key on a statically known object or union of objects.
             if let ast::ExprKind::Str(k) = &lhs.kind {
                 if dict.ty.is_union() {
