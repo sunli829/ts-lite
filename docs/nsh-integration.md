@@ -79,10 +79,38 @@ draws its own title bar with its menus and search field; its
 `desktop={{…}}`, set only on that platform; a key a later object drops is
 not cleared, unlike nsh-js). tasks pushes its task page on a click (the
 stack, the header's Back, a Switch); hopper draws its charts, list, canvas
-and tab bar. Not handled yet, logged as unsupported: the props
-`headerStyle`, `activeStyle` and `disabledStyle`, and the responder events
-(`onStartShouldSetResponder`, `onResponderGrant`, `onResponderMove`, …),
-so hopper's drags do nothing.
+and tab bar, and runs with no warning: its state styles (`activeStyle`,
+`headerStyle`, …) are props now, and a drag across its apogee chart picks
+a hop (the responder system, `PanResponder` and `ref.measure()`, below).
+
+**Touches and the responder** (2026-12-25, `runtime/rt.ts`): nsh-js's
+`touch.rs` (and the web platform's `gesture.js`) in TypeScript. A view
+with a touch or responder handler listens to `onTouch`; the core's touch
+event (JSON: its fingers with their paths of listening views, `activated`,
+`modifiers`) goes to `dispatchTouch`: touch handlers capture then bubble,
+the responder is negotiated (`…ShouldSetResponder`, the gesture since the
+first finger as `gestureState`, `panActivation` views waiting for the
+platform), granted (`setJsResponder`, blocking native scrolls on `true`),
+moved, released, terminated (a refusal through
+`onResponderTerminationRequest`, a responder whose subtree goes).
+`PanResponder` (`runtime/nsh.ts`) follows its pan's gesture state as
+nsh-js's does. `isAncestorOf` answers from the parents the renderer's
+`insertNode` / `removeNode` recorded in Rust (`Shared::parents`); an
+insertion made outside them (none today) would not be known. Debt against
+nsh-js: a handler's throw does not go to an error boundary (nsh-js's
+`catch_listener_failure`); the event object is made per dispatch in TS
+(nsh-js shares its prototype), and the core's event crosses as JSON.
+`ref.measure()` sends `Command::Measure` and is answered as module
+functions' calls are (the reply map moved from `components.ts` to
+`nsh:rt`).
+
+**A spread made by a call on a component** (`<Canvas {...track(…)} />`)
+went through `merge`, which called the source again on every property read
+(Solid's `mergeProps`, nsh-js's `merge_live`): the `ref` and the handlers
+then came from different calls, with separate state, so hopper's `track()`
+never had its node. nsh-js's `Canvas` is a host element, whose `spread`
+reads one value of the source for all props. `merge` now holds a function
+source in a memo: made again only when the signals it reads change.
 
 The example tests (`crates/nsh-tsl` dev-dependency) take `nsh-base` with
 the engine's features (`rich-editor`, `term`, `emoji-picker`, ...): the
@@ -211,8 +239,11 @@ workspace dependency has none, which hid the rich editor's exports.
   (by words in the text, as nsh-js does); `{set}` both.
 - **Functions of modules and classes are generated** (see below); other
   declared values are `undefined` or throw when called.
-- **`decode_prop` misses state styles** (`headerStyle`), part classes
-  (`headerClass`) and nested `ios` / `android` props ("unsupported prop").
+- **State styles, part classes and platform props are decoded**
+  (`activeStyle`, `headerStyle` by nsh-core's `style_patch_prop`;
+  `headerClass` by `part_class_prop`; `ios={{…}}` … `desktop={{…}}` set
+  their keys on that platform only). A key a later platform object drops
+  is not cleared (nsh-js clears it).
 - **`rustComponent` reads `children` and slot getters twice**, building the
   children twice (the first copy is orphaned).
 - **Props are decoded from JSON** through a `JsHost` over JSON
@@ -522,9 +553,9 @@ are decoded by `nsh_core::js::animation` into `Op::Animation` /
 - **`context()`'s `Provider`** is a memo setting the value and reading
   the children once (nsh-js uses two memos so a changing function child
   does not re-read the children).
-- **`PanResponder.create`** returns no handlers (responder events are not
-  delivered, see Canvas below); the Shader components compile to their
-  host elements as nsh-js's do.
+- **`PanResponder.create`** follows the responder's events in TS (see
+  "Touches and the responder" under Status); the Shader components compile
+  to their host elements as nsh-js's do.
 
 ## Canvas (`runtime/canvas.ts`, `src/canvas.rs`)
 
@@ -549,8 +580,6 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
 - **When `draw` and the send both throw, the send's error wins**
   (`try/finally`: ts-lite cannot rethrow an `unknown`).
 - **`OffscreenCanvas` is still a declaration stub.**
-- **Responder events** (`onStartShouldSetResponder`, ...) are not
-  delivered, so hopper's drag does nothing.
 
 ## ts-lite gaps found (worked around)
 
@@ -683,6 +712,16 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   representation, chosen at run time. `.name` of a function is not typed
   (`() => void` has no `name`) and functions have no inferred names (JS:
   `const g = () => {}` is `g`, a property's arrow the property's).
+- **Found with the responder, not fixed yet**: an object type is not
+  assignable to one whose function field has another signature, though
+  tsc allows it: `{ g: () => boolean }` (a variable, not a literal) as
+  `{ g?: (x: number) => boolean }` (fewer parameters), or
+  `{ g: (x: number) => boolean }` as `{ g: (x: number) => boolean | void }`
+  (TSL2001). A function value itself converts (an adapter), and an object
+  literal is built in the target's layout; a stored object's fields would
+  need adapting on read (the dynamic area's read-by-name path could take
+  it). Hit by `const h = { onResponderGrant: () => true }; <Canvas {...h} />`;
+  no nsh example or website demo writes it.
 - **Accessor names are program-wide**: an object type's field whose name
   is an accessor's anywhere (`accessor_names`) is read through get/set
   methods on every object type; one more name used as a getter changes the
@@ -742,7 +781,7 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   checker (TSX's rules) before the transform.
 - **Element refs are stubs**: `ViewNode` implements `ViewRef`, `InputRef`,
   `ScrollRef` and `ListRef` so refs type-check; the methods warn and do
-  nothing (`measure()` resolves `null`).
+  nothing, but `measure()` (answered by the core).
 
 - **Untyped renderer.** `rt.ts` takes and returns `any` for children, props
   and spread sources, so compiled JSX is checked only where it calls user
