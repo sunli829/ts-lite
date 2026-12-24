@@ -33,8 +33,12 @@ what a better fix looks like. Remove an entry when it is fixed.
 ## Status (2026-12-24)
 
 Examples that start: counter, desktop, embedded, extra, gallery, hopper,
-host-echo, keyboard-capture, rust-exports, tasks, tray (11 of 12;
-post-editor needs its app crate).
+host-echo, keyboard-capture, post-editor, rust-exports, tasks, tray (12
+of 12). post-editor runs on the engine (`nsh-engine` `tests/tsl.rs`): its
+app crate's rich editor extensions (`richExtension("securityTag")`, which
+the set's setup registers when the core takes the registry; nsh-tsl's
+`one` tool has no core, so they are missing there) and module, the post it
+starts from going out as the HTML it came in as.
 rust-exports runs end to end on the engine (`nsh-engine` `tests/tsl.rs`:
 its module, class, callbacks and Rust signal). hopper renders its tabs,
 canvases and animations. The whole gallery (`examples/gallery/App.tsx`,
@@ -44,7 +48,7 @@ Animations, ReactivityDemo (`computed(async)`, `resource`,
 `linkedSignal`, `Loading`), TextViewDemo (`keymap`), System and Chat
 (web globals), RichEditorDemo, Images, Media, StandardActions (`fs`,
 `process`, `crypto`, `path`, `zlib`, the global `WebSocket`); Styles,
-MediaSessionDemo, DragAndDropDemo check cleanly. post-editor needs its app crate.
+MediaSessionDemo, DragAndDropDemo check cleanly.
 
 Website demos (`website/demos/*.tsx`, the `survey_website` tool in
 `tests/examples.rs`): 86 of 87 start on the ts-lite VM. `el-split-view.tsx`
@@ -156,6 +160,10 @@ workspace dependency has none, which hid the rich editor's exports.
 - **`tsl` and `js-core` exclude each other.** With both, the QuickJS
   `Script` is used and a ts-lite bundle reports a load error. Fix: make
   `Script` an enum over both VMs.
+- **`tsl_run` links only nsh-base and nsh-extra**: an app with its own
+  crate (`"rust": "native"`: rust-exports, post-editor) runs in a window
+  only from a host built with that crate, as nsh-js's CLI builds one.
+  Fix: the CLI's host build with feature `tsl`.
 - **The app is compiled on the engine thread at start**, from the entry's
   path (imports read from disk). Fix: compile in the bundler / CLI and ship
   ts-lite's compiled module (`CompiledModule` bytes) as the bundle.
