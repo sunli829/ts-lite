@@ -561,7 +561,18 @@ impl Checker<'_> {
         if let Some(n) = own {
             self.local_types.push((n, Binding::Alias(item)));
         }
+        let waits = self.typeof_waits.as_ref().map(Vec::len);
+        let later = self.typeof_later;
         let t = self.with_ns(ns.clone(), |this| this.resolve_type(ty));
+        // (Not known yet while a signature waits for a `typeof`, see
+        // `late_sigs`: resolved again then, not kept.)
+        if self.typeof_waits.as_ref().map(Vec::len) != waits || self.typeof_later != later {
+            if pushed {
+                self.local_types.pop();
+            }
+            self.resolving_aliases.pop();
+            return t;
+        }
         if pushed {
             self.local_types.pop();
         }

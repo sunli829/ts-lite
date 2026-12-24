@@ -103,6 +103,9 @@ fn elem_kind(ty: Ty) -> ElemKind {
         Ty::Never => ElemKind::U8,
         t if t.is_nullable() || t.is_union() => ElemKind::NullableRef,
         t if t.is_reference() => ElemKind::Ref,
+        // (A layout made from a type resolved before all of its parts
+        // were known, and then resolved again: never instantiated.)
+        Ty::Error => ElemKind::Ref,
         t => panic!("arrays cannot hold {t}"),
     }
 }

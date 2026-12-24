@@ -673,6 +673,10 @@ struct Checker<'a> {
     /// result `typeof` needs inferred (their bodies are checked later,
     /// see `late_sigs`).
     typeof_waits: Option<Vec<FuncId>>,
+    /// While declaring a function's signature: whether `typeof` named a
+    /// function of the module declared after it (resolved again once all
+    /// are declared, see `late_sigs`).
+    typeof_later: bool,
     /// Functions whose signatures name `typeof` of a function without a
     /// declared result: resolved during module initialization before item
     /// `ready` (after the module variables those bodies use).
@@ -1084,6 +1088,7 @@ impl<'a> Checker<'a> {
             contextual_void: HashSet::new(),
             body_diags: Vec::new(),
             typeof_waits: None,
+            typeof_later: false,
             late_sigs: Vec::new(),
             rest_specs: HashMap::new(),
             any_casts: HashMap::new(),
@@ -1485,7 +1490,7 @@ impl<'a> Checker<'a> {
                         self.pending_sigs(&f.params, f.ret.as_ref(), &f.overloads, Vec::new());
                     let id = FuncId(self.funcs.len() as u32);
                     let waits = self.typeof_waits.take().unwrap_or_default();
-                    if !waits.is_empty() {
+                    if !waits.is_empty() || std::mem::take(&mut self.typeof_later) {
                         // (Reported when resolved again.)
                         self.diags.truncate(mark);
                         let ready = self.late_sig_ready(&waits);
@@ -2885,28 +2890,34 @@ impl<'a> Checker<'a> {
         if self.late_sigs.is_empty() {
             return;
         }
-        let module = self.module;
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.late_sigs)
             .into_iter()
             .partition(|&(_, _, ready)| ready <= index);
         self.late_sigs = later;
         for (id, item, _) in now {
-            let ast::Item::Function(f) = &module.items[item] else {
-                continue;
-            };
-            let ns = self.item_ns(item);
-            self.with_ns(ns, |this| {
-                let params = this.param_list_types(&f.params);
-                let ret = f.ret.as_ref().map(|t| this.resolve_type(t));
-                let sigs = this.pending_sigs(&f.params, f.ret.as_ref(), &f.overloads, Vec::new());
-                this.register_sigs(id, sigs);
-                let info = &mut this.funcs[id.0 as usize];
-                info.params = params;
-                if ret.is_some() {
-                    info.ret = ret;
-                }
-            });
+            self.resolve_late_sig(id, item);
         }
+    }
+
+    /// Resolves the signature of function `id` (module item `item`) that
+    /// waited (see `late_sigs`).
+    fn resolve_late_sig(&mut self, id: FuncId, item: usize) {
+        let module = self.module;
+        let ast::Item::Function(f) = &module.items[item] else {
+            return;
+        };
+        let ns = self.item_ns(item);
+        self.with_ns(ns, |this| {
+            let params = this.param_list_types(&f.params);
+            let ret = f.ret.as_ref().map(|t| this.resolve_type(t));
+            let sigs = this.pending_sigs(&f.params, f.ret.as_ref(), &f.overloads, Vec::new());
+            this.register_sigs(id, sigs);
+            let info = &mut this.funcs[id.0 as usize];
+            info.params = params;
+            if ret.is_some() {
+                info.ret = ret;
+            }
+        });
     }
 
     /// The type of `init` (whose closures refer to the variable it
@@ -3723,6 +3734,12 @@ impl<'a> Checker<'a> {
                 return;
             }
             CheckState::Pending => {}
+        }
+        // (Its signature first, when it waited for others' results: the
+        // body is checked with its parameters' types.)
+        if let Some(i) = self.late_sigs.iter().position(|e| e.0 == id) {
+            let (_, item, _) = self.late_sigs.remove(i);
+            self.resolve_late_sig(id, item);
         }
         self.funcs[id.0 as usize].state = CheckState::InProgress;
         let n_diags = self.diags.len();
@@ -5953,7 +5970,11 @@ impl<'a> Checker<'a> {
                 let e = self.check_expr_coerce(ctx, v, t);
                 out.push(hir::Stmt::Return(Some(e)));
             }
-            (RetMode::Known(t), None) if t.members().contains(&Ty::Undefined) => {
+            // (`return;` gives `undefined`, which `unknown` and `any` take,
+            // as in TypeScript: a callback typed `(k) => unknown`.)
+            (RetMode::Known(t), None)
+                if t.members().contains(&Ty::Undefined) || matches!(*t, Ty::Unknown | Ty::Any) =>
+            {
                 let t = *t;
                 let u = hir::Expr {
                     kind: ExprKind::Const(hir::Const::Undefined),

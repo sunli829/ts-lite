@@ -586,6 +586,16 @@ impl Checker<'_> {
                     }
                 }
                 Some(Binding::Class(c)) => self.class_typeof(c, name.span),
+                // (A function declared after the one whose signature is
+                // being declared: resolved once all are, see `late_sigs`.)
+                None if self.typeof_waits.is_some()
+                    && self.module.items.iter().any(
+                        |it| matches!(it, ast::Item::Function(f) if f.name.name == name.name),
+                    ) =>
+                {
+                    self.typeof_later = true;
+                    Ty::Error
+                }
                 other => {
                     if let Some(t) = self.typeof_property(&name.name, other.is_none()) {
                         return t;

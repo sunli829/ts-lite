@@ -1350,7 +1350,7 @@ impl Compiler<'_> {
     fn ref_field(&mut self, object: &str, key: &str, node: &str) -> String {
         let ref_ = self.use_helper("ref");
         format!(
-            "(({HOLE}o, {HOLE}k) => {ref_}({HOLE}o[{HOLE}k], {node}) || ({HOLE}o[{HOLE}k] = {node}))({object}, {key});"
+            "(({HOLE}o: any, {HOLE}k: any) => {ref_}({HOLE}o[{HOLE}k], {node}) || ({HOLE}o[{HOLE}k] = {node}))({object}, {key});"
         )
     }
 
@@ -1359,7 +1359,12 @@ impl Compiler<'_> {
             match self.ref_target(e, v, g) {
                 Ok(statement) => body.push_str(&statement),
                 Err(e) => {
-                    let hole = g.hole(e);
+                    // (A function: checked against the props' `ref`, which
+                    // gives its parameter the node's type.)
+                    let mut hole = g.hole(e);
+                    if let Some(props) = &self.host_props {
+                        hole = format!("({hole} satisfies {props}[\"ref\"])");
+                    }
                     body.push_str(&self.prop(v, name, &hole));
                 }
             }
