@@ -35,9 +35,16 @@ what a better fix looks like. Remove an entry when it is fixed.
 Examples that start: counter, desktop, embedded, extra, host-echo,
 keyboard-capture, rust-exports, tasks, tray (9 of 12). rust-exports runs
 end to end on the engine (`nsh-engine` `tests/tsl.rs`: its module, class,
-callbacks and Rust signal). hopper compiles and stops at `new Path2D`
-(canvas); gallery many nsh APIs; post-editor `nsh-base` features and
-its app crate.
+callbacks and Rust signal). hopper draws its canvases (`HopLog`, `Tilt`,
+icons) and stops at `createAnimatedValue` (the animation API is not
+ported); gallery compiles in about 290 s (the remaining errors: the
+`Tokens` augmentation, `fetch` / `URL`, `nsh`'s Rust modules, the API
+tail);
+post-editor needs its app crate.
+
+The example tests (`crates/nsh-tsl` dev-dependency) take `nsh-base` with
+the engine's features (`rich-editor`, `term`, `emoji-picker`, ...): the
+workspace dependency has none, which hid the rich editor's exports.
 
 ## Build and packaging
 
@@ -244,7 +251,83 @@ its app crate.
   Rust component's event, to `onNativeEvent`); `LayoutListener`,
   `Children`, `Render`, `Unrender` and `Rows` are not.
 
+## Web globals (`runtime/globals.ts`, `nsh:globals`)
+
+A project global file (ts-lite's `Project::global_files` may name a
+registered TS module): `requestAnimationFrame` / `cancelAnimationFrame`
+keep the callbacks; `nsh:rt` registers `setFrames` so `App::wants_frame` /
+`App::run_frame(ago)` (the engine's `script_tsl`) run them in a batch with
+the frame's time. Debt:
+
+- **Its helpers are global names** (`__nshRunFrames`, `__nshWantsFrame`,
+  `__nshFrames`): a global file cannot import, so nothing hides them.
+- **The frame time is `performance.now() - ago`, clamped at 0**:
+  ts-lite's `performance.now()` counts from the VM's start, not the
+  process's.
+- **`types.ts` and `decl/index.d.ts` are copies of nsh-js's generated
+  declarations from 2026-12-01** with hand edits; nsh has moved on
+  (`ViewProps.canDrop`, `sharedElement`, `InputRef.commitComposition`,
+  `Loading`, `MediaMetadata`, ...). Fix: generate them from
+  `nsh_js::declarations::type_definitions` and keep the edits as a patch.
+- **`fetch`, `URL`, `AbortSignal`, `process` are still missing** as
+  globals (`AbortSignal` / `Blob` / `File` are `any` aliases in `nsh`).
+
+## Design tokens, fonts, `BackHandler.on`
+
+- **The app's tokens** (`src/tokens.rs`): the nearest `nsh.json` above the
+  entry, its `"theme"` over `nsh_base::Theme`'s default, written into the
+  `Tokens` interface of `nsh`'s declarations (nsh's bundler writes an
+  augmentation instead). nsh-tsl now depends on `nsh-base` for it.
+- **Font imports** are `font(url, family)` (family from
+  `nsh_core::font_family`); `App::take_fonts` hands the URLs to the
+  engine. The URL is the file's `asset:/` path, as for images.
+- **`BackHandler.on`** (`runtime/back.ts`): listeners on the root's
+  `onBackPress` / `onBackProgress`, `Command::Back` when none handles a
+  press. It is joined to the generated `nsh/mobile` module by a text
+  replacement of the module object's declaration (`ui_sets.rs`
+  `EXTENSIONS`); a listener that throws stops the others (nsh-js calls
+  them all and rethrows the first error).
+
+## Canvas (`runtime/canvas.ts`, `src/canvas.rs`)
+
+`Canvas`, `Path2D`, `CanvasRenderingContext2D`, `CanvasGradient` in TS
+(`nsh:canvas`, re-exported by `nsh`); the recording's op codes and
+recording-only methods are generated from nsh-core's `CanvasOp` / `PathOp`
+specs (`nsh:canvas-ops`), and the class `implements` nsh's declared
+interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
+(`drawCanvas`, `canvasHit`, `measureText`, `textExtent`) decodes with
+`nsh_core::js::canvas::decode` into `Op::Draw`. Debt against nsh-js:
+
+- **Animated values are not recorded**: an `AnimatedNode` number reads as
+  0 and a paint is dropped; hit tests have no slots.
+- **The whole recording crosses as JSON** (stringified, parsed in Rust);
+  NaN / Infinity become `null`, decoded as 0 (except `drawImage`'s natural
+  size, marked `{nan: true}`).
+- **Hit tests re-decode the recording on each call**; SVG paths are parsed
+  on each draw (nsh-js caches both).
+- **No `max_canvas_ops` / `MAX_ARRAY_ITEMS` budgets**; the context and
+  gradient classes can be constructed directly; `recorded` / `closed` /
+  `state` are visible to the app.
+- **When `draw` and the send both throw, the send's error wins**
+  (`try/finally`: ts-lite cannot rethrow an `unknown`).
+- **`OffscreenCanvas` is still a declaration stub.**
+- **Responder events** (`onStartShouldSetResponder`, ...) are not
+  delivered, so hopper's drag does nothing.
+
 ## ts-lite gaps found (worked around)
+
+- **Fixed in ts-lite**: `for...in` / `Object.keys` gave an accessor
+  defined with `Object.defineProperty` as `#get:name` (the runtime's
+  `propKey` workaround is gone); a function read from `any` whose
+  parameter is an interface used nowhere else could not be called by
+  reflection (zero-parameter `onPress` handlers).
+- **`JSON.stringify` leaves out getters** (object literals' and
+  `defineProperty`'s), unlike JS.
+- **Reading a prop of type `JSX.Element` or a function by name throws**
+  ("cannot be read by name (its type)"), and `any` no longer converts to
+  `JSX.Element`: `NavPage`'s `screen` and `Canvas` read `header`,
+  `children`, `draw`, `onLayout` through `any`; `headerItem` /
+  `withInsets` take `() => any`.
 
 - **`any` to a union with a function member and a non-castable rest**
   (`JSX.Element`: its `Element[]` member's elements include the function
@@ -279,6 +362,21 @@ its app crate.
   (`Vec<HashMap<String, bool>>`) instead of using the binder. It can disagree
   with the checker on shadowing corner cases. Fix: run the transform on a
   bound AST, or expose binder results to transforms.
+
+- **Generated getters keep the narrowing around them**: the transform
+  lists the spans of its code in `Module::narrowing_fns`, and ts-lite
+  carries the enclosing narrowed property paths (`p.icon`) into those
+  closures, as tsc reads the source without them. Variables were already
+  captured with their narrowed types.
+- **`<If when={x}>{(v) => …}</If>` calls `condWith<T>`**, so `v` is typed
+  `() => NonNullable<T>` from `when` (it was `any`).
+- **Outermost JSX is typed `JSX.Element`** (`NshJsx::jsx_types`: `(… as
+  JSX.Element)` and a type import of `nsh:types`), as tsc types JSX; the
+  `<If>` function-child lowering is typed `any`. Typing it exposed an
+  exponential check in ts-lite (a generic call's expected type lost its
+  `null` / `undefined`, so a lambda returning a nullable `Element` failed
+  its contextual check and was checked three times per nesting level);
+  fixed in ts-lite.
 
 ## Runtime typing (`nsh:rt`)
 
