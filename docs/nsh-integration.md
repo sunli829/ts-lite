@@ -753,7 +753,11 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   `{ g: (x: number) => boolean | void }` (a wider result), as tsc allows.
   The interface's itable entry for the property converts what it reads
   (`converting_field_thunk`: an adapter made per read) and what it writes
-  (the result narrowed as `as` does, `undefined` passing). Debt: an
+  (the result narrowed as `as` does, `undefined` passing). An object type
+  read by name (an alias, a union with a function, as `merge`'s spread
+  sources: `const h = { onResponderGrant: () => true }; <Canvas {...h} />`)
+  takes such a property too (`open_fit`): its class is not among the
+  property's holders, so the value is read by name and adapted. Debt: an
   adapter is allocated on every read through the interface (no cache); a
   write that cannot be converted throws a `TypeError`, where JavaScript
   stores it. Only optional properties (getter / setter entries) convert:
