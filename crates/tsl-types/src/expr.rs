@@ -6390,6 +6390,17 @@ impl Checker<'_> {
         if let Some(w) = self.fn_downcast(&x, target, span) {
             return w;
         }
+        // `unknown` as a function type (`ctx.get(key) as () => T`): as
+        // `any` is converted, through an adapter checking what it returns
+        // (a value of `unknown` is one of `any`).
+        if from == Ty::Unknown && target.members().iter().any(|t| t.signature().is_some()) {
+            let mut a = x.clone();
+            a.ty = Ty::Any;
+            let (y, d) = self.speculate(|c| c.coerce(a, target));
+            if !d.has_errors() && y.ty == target {
+                return y;
+            }
+        }
         // An object type as one with properties of narrower types (`items as
         // Item<"bold" | "italic">[]` for `Item<"bold" | "italic" | "link">[]`):
         // the target read by name, its properties checked when read.

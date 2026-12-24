@@ -14,6 +14,7 @@ fn run(app: &str) -> Result<String, String> {
         paths: vec![
             ("nsh".into(), vec![format!("{dir}/tests/nsh.ts")]),
             ("nsh-rt".into(), vec![format!("{dir}/tests/rt.ts")]),
+            ("nsh/base".into(), vec![format!("{dir}/tests/base.ts")]),
         ],
         transforms: Transforms(vec![Arc::new(NshJsx {
             runtime: "nsh-rt".into(),
@@ -179,4 +180,29 @@ fn reports_what_is_wrong() {
     assert!(e.contains("text in <View> is not shown"), "{e}");
     let e = error("const v = <Each of={[1]} />;");
     assert!(e.contains("<Each> takes one child"), "{e}");
+}
+
+#[test]
+fn errors_in_attribute_types_point_at_the_attribute() {
+    // (The checks of the props' types are generated code: their errors
+    // point into the element, so a `typeof` of a constant naming the
+    // function is not left unknown and the error is not lost.)
+    let e = error(
+        r#"import { Input } from "nsh/base";
+function Find() {
+  const q = () => "x";
+  return <Input testID={q()} missing={q()} />;
+}
+const TABS = [{ value: "x", body: Find }] as const;
+type Tab = (typeof TABS)[number]["value"];
+function demo(): string {
+  let t: Tab = "x";
+  return t;
+}
+console.log(demo());
+"#,
+    );
+    assert!(e.contains("no property `missing`"), "{e}");
+    assert!(e.contains("app.tsx:6:"), "{e}");
+    assert!(!e.contains("not known yet"), "{e}");
 }
