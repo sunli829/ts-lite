@@ -36,7 +36,9 @@ Examples that start: counter, desktop, embedded, extra, hopper,
 host-echo, keyboard-capture, rust-exports, tasks, tray (10 of 12).
 rust-exports runs end to end on the engine (`nsh-engine` `tests/tsl.rs`:
 its module, class, callbacks and Rust signal). hopper renders its tabs,
-canvases and animations. Gallery demos that start on their own: Updater,
+canvases and animations. The whole gallery (`examples/gallery/App.tsx`,
+every demo's module) compiles and starts (3573 ops). Gallery demos that
+start on their own: Updater,
 Animations, ReactivityDemo (`computed(async)`, `resource`,
 `linkedSignal`, `Loading`), TextViewDemo (`keymap`), System and Chat
 (web globals), RichEditorDemo, Images, Media, StandardActions (`fs`,
@@ -442,6 +444,27 @@ are decoded by `nsh_core::js::animation` into `Op::Animation` /
   `EXTENSIONS`); a listener that throws stops the others (nsh-js calls
   them all and rethrows the first error).
 
+## Environment, tokens, the performance monitor (`runtime/nsh.ts`)
+
+- **`token()`** reads the app's theme's tokens (`nsh.json` `"theme"` over
+  the default) until the core reports its own (`App::set_tokens`, the
+  embedding app's over them); the theme reaches the core as the root's
+  `uiTheme` at start. The Tailwind theme (`tailwindTheme`) is not sent:
+  nsh's bundler makes it, ts-lite has none.
+- **`appInfo()`** is `nsh.json`'s `id` / `name` / `version` / `build`,
+  always a development build; a verified package's header is not read.
+- **`nsh.json` `"appearance"`** applies at start; `setColorScheme` sets the
+  root's `appearance` and `colorScheme()` resolves by it.
+- **Environment accessors** (`horizontalSizeClass`, `screenReaderEnabled`,
+  `lifecycle`, ...) re-read the whole environment JSON on any change, as
+  `windowSize` does (nsh-js writes one signal per part).
+- **`fpsEnabled` / `perfStats` / `inputModality`** bump the same
+  environment signal: a change re-runs every environment read.
+- **`split`** defines getters over the props (enumerable), not a proxy.
+- **`PanResponder.create`** returns no handlers (responder events are not
+  delivered, see Canvas below); the Shader components compile to their
+  host elements as nsh-js's do.
+
 ## Canvas (`runtime/canvas.ts`, `src/canvas.rs`)
 
 `Canvas`, `Path2D`, `CanvasRenderingContext2D`, `CanvasGradient` in TS
@@ -549,23 +572,39 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   as an interface's property: a copy (writes through the dictionary are
   not seen through the object, unlike TypeScript); a closure with fewer
   parameters for a function-typed parameter of a reflective call.
+- **Fixed in ts-lite**: a MIR panic ("boxed value") on a `void` value
+  boxed; a field assigned on both branches of a constructor's `if` (or
+  before a `throw` / `return`) was "not initialized"; overloads returning
+  `void` and a value dispatch through an `unknown` result converted at the
+  call; `Promise.resolve([])` takes its element type from the expected
+  type; a typed `var x = x` reads the hoisted `undefined`; an object type's
+  field named as an accessor anywhere in the program (`code`, a JSX prop's
+  getter) made it unfit for `Record<string, string>` (the gallery's
+  RichEditorClasses errors). Rejected promises now being reported also
+  showed hidden failures in ts-lite's own std tests: `events.once` (a
+  closure with a rest parameter called by reflection; fixed), stream
+  `Writable.end` calling `_final` before pending writes finished (writes
+  are now serialized, as in node).
 - **Found by the keymap and web ports, not fixed yet** (repros in
   `E:/tmp-build/repro-keymap/` and `repro-web/`): a class's overloaded
   method does not implement the same overloads of an interface, and an
   overloaded function becomes an interface's overloaded member only when
   its implementation takes `...args: any[]` (ts-lite merges an interface's
   overloads into one dispatch signature of union parameters);
-  a MIR panic ("boxed value", `lower.rs`) instead of a diagnostic;
   `typeof` of an `any` number passed to a function-typed parameter is
   `"function"` (it is wrapped); an array literal is not an
   `Iterable<[string, string]>`; an object literal does not go to
   `Record<string, string> | Iterable<…>`; a class's `readonly` field of a
   class type does not match an interface's `readonly` field of an
-  interface type (`web.ts` wraps the `url` module's `URL`); a field
-  assigned on both branches of a constructor's `if` is "not initialized";
-  `Promise.resolve([])` does not take its element type from the return
-  type; a global file runs after the modules it imports; `var x = x` is
-  "used before declaration".
+  interface type (`web.ts` wraps the `url` module's `URL`); a global file
+  runs after the modules it imports.
+- **Fixed in ts-lite**: a tuple (`["a", "c"] as const`) for a type
+  parameter constrained to an array of a supertype of its elements
+  (`readonly (keyof T)[]`, `split`'s keys).
+- **Accessor names are program-wide**: an object type's field whose name
+  is an accessor's anywhere (`accessor_names`) is read through get/set
+  methods on every object type; one more name used as a getter changes the
+  members of unrelated object types.
 - **`JSON.stringify` key order** of an object built in `animated.ts` came
   out in another order than the literal once (not reproduced alone).
 - **`f.x = value` expandos** only take function expressions on the right;
