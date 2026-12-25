@@ -93,11 +93,14 @@ showed 200 lines of cost notes first). Debt:
   as a build failure. Fix: a server mode that only watches and signals.
 - No hot update: every change reloads the app (its state lost). The
   extension packages (`--extension`) are refused (QuickJS only).
-- `--target windows` only; apps with crates of their own (`"rust"`,
-  `"dependencies"`) are refused: the generated workspace's hosts take
-  `nsh-windows-host` with `js` (and the `hack` crate unifies features, so
-  `js-core` would come back). Fix: a `windows-host-tsl` crate there, out of
-  the feature unification.
+- `--target windows` only. An app with crates of its own (`"rust"`,
+  `"dependencies"`) runs in its generated workspace's `windows-host-tsl`
+  (`nsh-windows-host` with only `tsl`, the platform without its defaults,
+  no `hack` crate: the feature unification would bring `js-core` back;
+  `RustApp::ts_lite_host`); checked with the extra example (nsh-extra's
+  speech and share). Its first build is long (9 minutes here, another
+  feature set of nsh's crates). An app whose root is Rust (`"root"`) is
+  refused.
 - No distribution ships a ts-lite host; only a checkout builds one. Each
   build of either host relinks `target/<profile>/nsh-windows-host.exe`,
   which is why the copy.
