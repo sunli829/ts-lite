@@ -7,5 +7,6 @@ license.workspace = true
 
 [dependencies]
 tsl-mir.workspace = true
+tsl-diagnostics.workspace = true
 serde.workspace = true
 tsl-runtime.workspace = true

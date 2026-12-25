@@ -17,6 +17,17 @@ pub(crate) enum ResolveState {
     Done,
 }
 
+/// The classes by the names of their fields, for
+/// [`Checker::classes_with_field`].
+#[derive(Default)]
+pub(crate) struct ClassFields {
+    /// How many of the classes were seen.
+    indexed: usize,
+    by_name: HashMap<String, Vec<usize>>,
+    /// The classes seen but not resolved yet.
+    pending: Vec<usize>,
+}
+
 pub(crate) struct FieldInfo {
     pub name: String,
     pub ty: Ty,
@@ -335,7 +346,56 @@ impl Checker<'_> {
     /// The class of a class type.
     pub(crate) fn class_index(&self, ty: Ty) -> Option<usize> {
         let uid = ty.class()?;
-        self.classes.iter().position(|c| c.ty.class() == Some(uid))
+        let mut ids = self.class_ids.borrow_mut();
+        let (indexed, map) = &mut *ids;
+        // (The classes made since the last call; the first of an id wins,
+        // as a scan from the start would find it.)
+        while *indexed < self.classes.len() {
+            if let Some(id) = self.classes[*indexed].ty.class() {
+                map.entry(id).or_insert(*indexed);
+            }
+            *indexed += 1;
+        }
+        map.get(&uid).copied()
+    }
+
+    /// The classes that may have a field `name`, in order: those resolved
+    /// with one, and those not resolved yet (whose fields may change).
+    pub(crate) fn classes_with_field(&self, name: &str) -> Vec<usize> {
+        let mut index = self.class_fields.borrow_mut();
+        let ClassFields {
+            indexed,
+            by_name,
+            pending,
+        } = &mut *index;
+        pending.extend(*indexed..self.classes.len());
+        *indexed = self.classes.len();
+        pending.retain(|&c| {
+            if self.classes[c].state != ResolveState::Done {
+                return true;
+            }
+            for f in &self.classes[c].fields {
+                by_name.entry(f.name.clone()).or_default().push(c);
+            }
+            false
+        });
+        // (Classes resolve out of order, and a field may repeat.)
+        let mut out = by_name.get(name).cloned().unwrap_or_default();
+        out.extend(pending.iter().copied());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The interface whose type is `ty` (the first, as a scan would find).
+    pub(crate) fn iface_index(&self, ty: Ty) -> Option<usize> {
+        let mut ids = self.iface_ids.borrow_mut();
+        let (indexed, map) = &mut *ids;
+        while *indexed < self.ifaces.len() {
+            map.entry(self.ifaces[*indexed].ty).or_insert(*indexed);
+            *indexed += 1;
+        }
+        map.get(&ty).copied()
     }
 
     pub(crate) fn param_types(&mut self, params: &[ast::Param]) -> Vec<Ty> {
@@ -1512,6 +1572,10 @@ impl Checker<'_> {
     /// declares the method abstract), or else the method of `class` itself
     /// when no subclass overrides it.
     fn sole_impl(&self, class: usize, slot: u32) -> Option<FuncId> {
+        crate::prof("sole_impl", || self.sole_impl_(class, slot))
+    }
+
+    fn sole_impl_(&self, class: usize, slot: u32) -> Option<FuncId> {
         let mut found = None;
         for (k, c) in self.classes.iter().enumerate() {
             if c.state != ResolveState::Done

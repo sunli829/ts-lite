@@ -6,7 +6,7 @@
 //! Values stay plain object references; member access goes through the
 //! itable of the object's class for that interface.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tsl_diagnostics::{codes, Diagnostic, Span};
 use tsl_hir::{self as hir, ExprKind, FuncId, LocalId, Place, Ty, TyKind};
@@ -14,7 +14,7 @@ use tsl_syntax::ast;
 
 use crate::{
     class::{ClassInfo, ResolveState},
-    Binding, Checker, FnCtx,
+    prof, prof_add, Binding, Checker, FnCtx,
 };
 
 /// Construct signature of a constructor / class-value interface.
@@ -24,6 +24,49 @@ pub(crate) struct CtorSig {
     pub ret: Ty,
     pub rest: bool,
     pub is_abstract: bool,
+}
+
+/// The names under which values of a type with members `m` have
+/// properties: fields (an object literal's getter `get#n#fn` as `n`),
+/// methods, and accessors (as their properties).
+fn member_names(m: &Members) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for (n, _, _) in &m.fields {
+        if let Some(p) = n.strip_prefix("get#").and_then(|p| p.strip_suffix("#fn")) {
+            out.insert(p.to_string());
+        }
+        out.insert(n.clone());
+    }
+    for (n, _, _) in &m.methods {
+        if let Some(p) = n.strip_prefix("get#").or_else(|| n.strip_prefix("set#")) {
+            out.insert(p.to_string());
+        }
+        out.insert(n.clone());
+    }
+    out
+}
+
+/// The properties a value must have to convert to a type with members
+/// `m` (see [`member_names`]): those that cannot be `undefined`, and the
+/// methods.
+fn required_names(m: &Members) -> Vec<String> {
+    let optional =
+        |t: Ty| t.members().contains(&Ty::Undefined) || matches!(t, Ty::Unknown | Ty::Any);
+    let mut out: Vec<String> = m
+        .fields
+        .iter()
+        .filter(|f| !optional(f.1))
+        .map(|f| f.0.clone())
+        .collect();
+    for (n, ps, r) in &m.methods {
+        let required = match (n.strip_prefix("get#"), n.strip_prefix("set#")) {
+            (Some(p), _) => (!optional(*r)).then_some(p),
+            (_, Some(p)) => ps.first().is_none_or(|&t| !optional(t)).then_some(p),
+            _ => Some(n.as_str()),
+        };
+        out.extend(required.map(str::to_string));
+    }
+    out
 }
 
 /// The members of an interface-like type.
@@ -55,7 +98,8 @@ pub(crate) struct IfaceInfo {
     pub ty: Ty,
     pub sigs: Vec<ast::MemberSig>,
     pub extends: Vec<(ast::Ident, Vec<ast::TypeExpr>)>,
-    pub members: Members,
+    /// (Shared: read far more often than made.)
+    pub members: std::rc::Rc<Members>,
     pub state: ResolveState,
     /// Non-empty for generic interface templates (never resolved).
     pub type_params: Vec<ast::TypeParam>,
@@ -136,7 +180,7 @@ impl Checker<'_> {
             ty: Ty::new_interface(&d.name.name),
             sigs: d.members.clone(),
             extends: d.extends.clone(),
-            members: Members::default(),
+            members: Default::default(),
             state: ResolveState::Pending,
             type_params: d.type_params.clone(),
             type_args: Vec::new(),
@@ -199,7 +243,7 @@ impl Checker<'_> {
             ty,
             sigs: sigs.to_vec(),
             extends: Vec::new(),
-            members: Members::default(),
+            members: Default::default(),
             state: ResolveState::Pending,
             type_params: Vec::new(),
             type_args: Vec::new(),
@@ -343,7 +387,7 @@ impl Checker<'_> {
         let mut merged = Members::default();
         let mut has_methods = false;
         for &t in &structural {
-            let Some(m) = self.members_of(t) else {
+            let Some(m) = self.members_of(t).map(|m| (*m).clone()) else {
                 self.error(
                     codes::INTERSECTION,
                     format!("an intersection with `{t}` is not supported yet"),
@@ -409,7 +453,7 @@ impl Checker<'_> {
             ty,
             sigs: Vec::new(),
             extends: Vec::new(),
-            members: merged,
+            members: std::rc::Rc::new(merged),
             state: ResolveState::Done,
             type_params: Vec::new(),
             type_args: Vec::new(),
@@ -457,7 +501,7 @@ impl Checker<'_> {
             if !m.methods.is_empty() || !m.generic.is_empty() || m.ctor.is_some() {
                 return None;
             }
-            for (name, ty, _) in m.fields {
+            for (name, ty, _) in m.fields.iter().cloned() {
                 if let Some((_, f)) = self.classes[c].field(&name) {
                     if f.ty == ty || self.same_repr_subtype(f.ty, ty) {
                         continue;
@@ -508,7 +552,7 @@ impl Checker<'_> {
                     ty,
                     sigs: sigs.clone(),
                     extends: Vec::new(),
-                    members: Members::default(),
+                    members: Default::default(),
                     state: ResolveState::Pending,
                     type_params: Vec::new(),
                     type_args: Vec::new(),
@@ -808,7 +852,7 @@ impl Checker<'_> {
         // resolve (a base may refer to them: `interface P extends
         // Host {}` with `type Host = { [K in "a"]?: P[K] }`); bases add the
         // members it does not declare.
-        self.ifaces[idx].members = members.clone();
+        self.ifaces[idx].members = std::rc::Rc::new(members.clone());
         if let Some(t) = self.ifaces[idx].index.clone() {
             let ty = self.resolve_type(&t);
             self.ifaces[idx].index_ty = Some(ty);
@@ -835,10 +879,9 @@ impl Checker<'_> {
                         } else {
                             self.resolve_generic(&base, &args, base.span)
                         };
-                        match self
-                            .ifaces
-                            .iter()
-                            .position(|i| i.ty == ty && ty != Ty::Error)
+                        match Some(ty)
+                            .filter(|&t| t != Ty::Error)
+                            .and_then(|t| self.iface_index(t))
                         {
                             Some(i) => i,
                             None => {
@@ -863,7 +906,7 @@ impl Checker<'_> {
                     if let Some(t) = self.ifaces[b].index_ty {
                         self.ifaces[idx].index_ty.get_or_insert(t);
                     }
-                    let bm = self.ifaces[b].members.clone();
+                    let bm = (*self.ifaces[b].members).clone();
                     for f in bm.fields {
                         if !members.fields.iter().any(|g| g.0 == f.0) {
                             members.fields.push(f);
@@ -908,7 +951,11 @@ impl Checker<'_> {
                     if let Some(c) = self.class_index(ty) {
                         self.ifaces[idx].class_base.get_or_insert(c);
                     }
-                    let Some(bm) = self.members_of(ty).or_else(|| self.class_members(ty)) else {
+                    let Some(bm) = self
+                        .members_of(ty)
+                        .map(|m| (*m).clone())
+                        .or_else(|| self.class_members(ty))
+                    else {
                         self.error(
                             codes::NOT_A_CLASS,
                             format!("`{}` is not an interface", base.name),
@@ -941,7 +988,7 @@ impl Checker<'_> {
             }
         }
         let info = &mut self.ifaces[idx];
-        info.members = members;
+        info.members = std::rc::Rc::new(members);
         info.state = ResolveState::Done;
     }
 
@@ -995,7 +1042,11 @@ impl Checker<'_> {
     }
 
     /// The members of an interface-like type.
-    pub(crate) fn members_of(&mut self, ty: Ty) -> Option<Members> {
+    pub(crate) fn members_of(&mut self, ty: Ty) -> Option<std::rc::Rc<Members>> {
+        prof("members_of", || self.members_of_(ty))
+    }
+
+    fn members_of_(&mut self, ty: Ty) -> Option<std::rc::Rc<Members>> {
         match ty.kind() {
             TyKind::Object(fields) => {
                 let mut direct = Vec::new();
@@ -1008,18 +1059,18 @@ impl Checker<'_> {
                         direct.push((n, t, false));
                     }
                 }
-                Some(Members {
+                Some(std::rc::Rc::new(Members {
                     overloads: Default::default(),
                     fields: direct,
                     methods,
                     rest_methods: Default::default(),
                     generic: Vec::new(),
                     ctor: None,
-                })
+                }))
             }
             TyKind::Interface(uid) => {
                 let _ = uid;
-                let idx = self.ifaces.iter().position(|i| i.ty == ty)?;
+                let idx = self.iface_index(ty)?;
                 self.resolve_interface(idx);
                 Some(self.ifaces[idx].members.clone())
             }
@@ -1330,6 +1381,12 @@ impl Checker<'_> {
     /// Whether a value of type `from` may be used where `to` (an
     /// interface-like type) is expected; the reason when it may not.
     pub(crate) fn structural_mismatch(&mut self, from: Ty, to: Ty) -> Option<Option<String>> {
+        prof("structural_mismatch", || {
+            self.structural_mismatch_(from, to)
+        })
+    }
+
+    fn structural_mismatch_(&mut self, from: Ty, to: Ty) -> Option<Option<String>> {
         let want = self.members_of(to)?;
         if let Some(class) = self.class_index(from) {
             return Some(self.class_mismatch(class, &want));
@@ -1470,11 +1527,13 @@ impl Checker<'_> {
 
     /// Registers an interface-like type that is accessed dynamically.
     pub(crate) fn iface_id(&mut self, ty: Ty) -> hir::IfaceId {
-        if let Some(i) = self.used_ifaces.iter().position(|t| *t == ty) {
-            return hir::IfaceId(i as u32);
+        if let Some(&i) = self.used_iface_ids.get(&ty) {
+            return hir::IfaceId(i);
         }
+        let id = self.used_ifaces.len() as u32;
         self.used_ifaces.push(ty);
-        hir::IfaceId(self.used_ifaces.len() as u32 - 1)
+        self.used_iface_ids.insert(ty, id);
+        hir::IfaceId(id)
     }
 
     /// `object.name` on an interface-like type.
@@ -1526,10 +1585,8 @@ impl Checker<'_> {
         }
         // A property its index signature covers: read by name (P2003).
         if let Some(t) = self
-            .ifaces
-            .iter()
-            .find(|i| i.ty == obj.ty)
-            .and_then(|i| i.index_ty)
+            .iface_index(obj.ty)
+            .and_then(|i| self.ifaces[i].index_ty)
             .filter(|_| !members.methods.iter().any(|m| m.0 == property.name))
         {
             return Some(self.ext_read(obj, &property.name, t, span));
@@ -2375,11 +2432,7 @@ impl Checker<'_> {
                 let mut values = Vec::new();
                 // (Properties an index signature covers: more fields of the
                 // object, read by name, see `iface_field_read`.)
-                let index_ty = self
-                    .ifaces
-                    .iter()
-                    .find(|i| i.ty == t)
-                    .and_then(|i| i.index_ty);
+                let index_ty = self.iface_index(t).and_then(|i| self.ifaces[i].index_ty);
                 let mut extra: Vec<(String, Ty)> = Vec::new();
                 for (name, v) in props {
                     let hidden = format!("{}#fn", name.name);
@@ -2641,7 +2694,7 @@ impl Checker<'_> {
                 (ps, this.resolve_type(&ret))
             })
         });
-        let Some(owner) = self.ifaces.iter().position(|i| i.ty == obj.ty) else {
+        let Some(owner) = self.iface_index(obj.ty) else {
             return error_expr(span);
         };
         let insts = &mut self.ifaces[owner].generic_instances;
@@ -2668,7 +2721,13 @@ impl Checker<'_> {
 
     /// The classes that get an itable for interface type `ty`.
     fn itable_classes(&mut self, members: &Members) -> Vec<usize> {
-        (0..self.classes.len())
+        // (A class matches only with every field: those with the first.)
+        let candidates: Vec<usize> = match members.fields.first() {
+            Some((name, _, _)) => self.classes_with_field(name),
+            None => (0..self.classes.len()).collect(),
+        };
+        candidates
+            .into_iter()
             .filter(|&class| {
                 !(self.classes[class].is_abstract
                     || self.classes[class].state != ResolveState::Done
@@ -2680,13 +2739,49 @@ impl Checker<'_> {
             .collect()
     }
 
+    /// Which of the interfaces `used` are open: one of `opened`, or one
+    /// a value of them converts to. (A conversion needs every property
+    /// the target requires: pairs without one are not tried, a trial
+    /// costing as much as a failed conversion with its message.
+    /// `TSL_VERIFY_OPEN` tries them all, to check that.)
+    fn open_ifaces(&mut self, used: &[Ty], opened: &[Ty]) -> Vec<bool> {
+        let verify = std::env::var_os("TSL_VERIFY_OPEN").is_some();
+        let names: Vec<Option<HashSet<String>>> = opened
+            .iter()
+            .map(|&t| self.members_of(t).map(|m| member_names(&m)))
+            .collect();
+        let mut out = Vec::with_capacity(used.len());
+        for &u in used {
+            let required = self.members_of(u).map(|m| required_names(&m));
+            let mut open = false;
+            for (k, &t) in opened.iter().enumerate() {
+                let may = match (&required, &names[k]) {
+                    (Some(req), Some(have)) => req.iter().all(|n| have.contains(n)),
+                    _ => true,
+                };
+                let fits = t == u || (may && self.can_coerce_to(t, u));
+                if verify && !may && t != u && self.can_coerce_to(t, u) {
+                    panic!("`{t}` converts to `{u}` without all of its required properties");
+                }
+                if fits {
+                    open = true;
+                    if !verify {
+                        break;
+                    }
+                }
+            }
+            out.push(open);
+        }
+        out
+    }
+
     /// Instantiates the generic methods that implement the generic
     /// interface methods called so far, in every class that gets an itable;
     /// returns whether any new function was created (to be checked).
     pub(crate) fn instantiate_iface_generics(&mut self) -> bool {
         let before = self.funcs.len();
         for ty in self.used_ifaces.clone() {
-            let Some(idx) = self.ifaces.iter().position(|i| i.ty == ty) else {
+            let Some(idx) = self.iface_index(ty) else {
                 continue;
             };
             let insts = self.ifaces[idx].generic_instances.clone();
@@ -2734,18 +2829,21 @@ impl Checker<'_> {
             .collect();
         let mut seen = std::collections::HashSet::new();
         let mut todo = params;
-        while let Some(x) = todo.pop() {
-            if !seen.insert(x) {
-                continue;
-            }
-            for m in x.flat().members() {
-                if let Some(e) = m.elem() {
-                    todo.push(e);
-                } else if m.is_structural() && m.signature().is_none() && !m.is_nullish() {
-                    self.iface_id(m);
+        prof("interfaces: parameters", || {
+            while let Some(x) = todo.pop() {
+                if !seen.insert(x) {
+                    continue;
+                }
+                for m in x.flat().members() {
+                    if let Some(e) = m.elem() {
+                        todo.push(e);
+                    } else if m.is_structural() && m.signature().is_none() && !m.is_nullish() {
+                        self.iface_id(m);
+                    }
                 }
             }
-        }
+        });
+        let opened_started = std::time::Instant::now();
         // The object types in the properties of open interfaces (read by
         // name, so checked at run time against their types: `Close[]`
         // checks its elements against `Close`'s interface).
@@ -2772,7 +2870,7 @@ impl Checker<'_> {
             for p in fn_props {
                 self.any_to_callable(p);
             }
-            let fields = members.fields;
+            let fields = &members.fields;
             let mut todo: Vec<Ty> = fields.iter().map(|f| f.1).collect();
             let mut seen = Vec::new();
             while let Some(x) = todo.pop() {
@@ -2792,26 +2890,33 @@ impl Checker<'_> {
                 }
             }
         }
+        prof_add("interfaces: opened", opened_started.elapsed());
         let used = self.used_ifaces.clone();
         // Open interfaces: those an `as` gave to objects without all of
         // their members, and those such values convert to.
         let opened = self.opened_ifaces.clone();
-        let open: Vec<bool> = used
-            .iter()
-            .map(|&u| opened.iter().any(|&t| t == u || self.can_coerce_to(t, u)))
-            .collect();
+        let open: Vec<bool> = prof("interfaces: open", || self.open_ifaces(&used, &opened));
+        if crate::timing_on() {
+            eprintln!(
+                "timing     interfaces: {} used, {} opened, {} classes",
+                used.len(),
+                opened.len(),
+                self.classes.len()
+            );
+        }
         for (k, ty) in used.iter().enumerate() {
-            let members = self.members_of(*ty).unwrap_or_default();
+            let members = prof("interfaces: members", || {
+                self.members_of(*ty).unwrap_or_default()
+            });
             let insts = self
-                .ifaces
-                .iter()
-                .find(|i| i.ty == *ty)
-                .map(|i| i.generic_instances.clone())
+                .iface_index(*ty)
+                .map(|i| self.ifaces[i].generic_instances.clone())
                 .unwrap_or_default();
             // (Function-typed fields: the classes that hold such values.)
             let holders = |this: &Self, n: &str, t: Ty| -> Option<Vec<u32>> {
                 (!this.castable(t) && fn_like(t)).then(|| {
-                    (0..this.classes.len())
+                    this.classes_with_field(n)
+                        .into_iter()
                         .filter(|&c| {
                             this.classes[c]
                                 .field(n)
@@ -2822,16 +2927,25 @@ impl Checker<'_> {
                         .collect()
                 })
             };
-            let field_classes: Vec<Option<Vec<u32>>> = members
-                .fields
-                .iter()
-                .map(|(n, t, _)| holders(self, n, *t))
-                .collect();
-            let getter_classes: Vec<Option<Vec<u32>>> = members
-                .methods
-                .iter()
-                .map(|(n, _, r)| n.strip_prefix("get#").and_then(|p| holders(self, p, *r)))
-                .collect();
+            // (By member: the classes holding its function values.)
+            type Holders = Vec<Option<Vec<u32>>>;
+            let (field_classes, getter_classes): (Holders, Holders) =
+                prof("interfaces: holders", || {
+                    (
+                        members
+                            .fields
+                            .iter()
+                            .map(|(n, t, _)| holders(self, n, *t))
+                            .collect(),
+                        members
+                            .methods
+                            .iter()
+                            .map(|(n, _, r)| {
+                                n.strip_prefix("get#").and_then(|p| holders(self, p, *r))
+                            })
+                            .collect(),
+                    )
+                });
             let adapter = |this: &Self, held: &Option<Vec<u32>>, t: Ty| {
                 held.as_ref()
                     .filter(|_| open[k])
@@ -2881,7 +2995,11 @@ impl Checker<'_> {
                     )
                     .collect(),
             });
-            for class in self.itable_classes(&members) {
+            let classes = prof("interfaces: matching classes", || {
+                self.itable_classes(&members)
+            });
+            let itables_started = std::time::Instant::now();
+            for class in classes {
                 let generic: Vec<hir::FuncId> = insts
                     .iter()
                     .filter_map(|(n, tys, _, _)| self.class_generic_instance(class, n, tys))
@@ -2938,10 +3056,12 @@ impl Checker<'_> {
                     methods: method_funcs,
                 });
             }
+            prof_add("interfaces: class itables", itables_started.elapsed());
             // Built-in values: one itable per type (readonly arrays share
             // the itable of their mutable type, see `tsl_mir::ArrayType`).
             let mut seen: Vec<Option<Ty>> = Vec::new();
-            for (from, _) in self.builtin_uses(*ty) {
+            let uses = prof("interfaces: builtin uses", || self.builtin_uses(*ty));
+            for (from, _) in uses {
                 if self.builtin_mismatch(from, &members) != Some(None) {
                     continue;
                 }

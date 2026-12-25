@@ -234,6 +234,16 @@ impl Checker<'_> {
         probed: Option<Span>,
         check: impl FnOnce(&mut Self, &mut FnCtx),
     ) {
+        crate::prof("evolve probe", || self.probe_(ctx, probed, check))
+    }
+
+    fn probe_(
+        &mut self,
+        ctx: &mut FnCtx,
+        probed: Option<Span>,
+        check: impl FnOnce(&mut Self, &mut FnCtx),
+    ) {
+        let snapshot = std::time::Instant::now();
         let mut copy = ctx.clone();
         copy.probing = true;
         copy.evolving.clear();
@@ -243,7 +253,9 @@ impl Checker<'_> {
         let (temps, before) = (self.temps, self.diags.len());
         let funcs_before: Vec<(crate::CheckState, Option<Ty>)> =
             self.funcs.iter().map(|f| (f.state, f.ret)).collect();
+        crate::prof_add("evolve probe: snapshot", snapshot.elapsed());
         check(self, &mut copy);
+        let restore = std::time::Instant::now();
         // Functions checked during the probe saw its provisional types:
         // they are checked again later (their diagnostics then).
         for (i, (state, ret)) in funcs_before.into_iter().enumerate() {
@@ -262,6 +274,7 @@ impl Checker<'_> {
                 f.hir = None;
             }
         }
+        crate::prof_add("evolve probe: restore", restore.elapsed());
         for &(slot, at) in &copy.evolving {
             let ty = match slot {
                 Slot::Local(id) => Some(copy.locals[id.0 as usize].ty),

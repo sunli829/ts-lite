@@ -175,7 +175,8 @@ impl Checker<'_> {
             );
         }
         let m = self.members_of(ty)?;
-        let mut fields: Vec<(String, Ty)> = m.fields.into_iter().map(|(n, t, _)| (n, t)).collect();
+        let mut fields: Vec<(String, Ty)> =
+            m.fields.iter().map(|(n, t, _)| (n.clone(), *t)).collect();
         if m.ctor.is_none() {
             for (n, _, ret) in &m.methods {
                 if let Some(prop) = n.strip_prefix("get#") {

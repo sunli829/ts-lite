@@ -14,6 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use tsl_diagnostics::timing::part;
+
 use crate::{
     Block, BlockId, Const, FuncId, Function, InlineLoc, Inst, MTy, Program, SourceLoc, Terminator,
     TypeTest, Var,
@@ -78,13 +80,18 @@ pub fn inline_small_functions(prog: &mut Program) {
     specialize_closure_args(prog);
     let mut origins = Origins::new(std::mem::take(&mut prog.inline_locs));
     for _ in 0..4 {
-        let resolved = prog
-            .funcs
-            .iter_mut()
-            .fold(false, |c, f| resolve_function(f) | c);
-        let inlined_seq = inline_round(prog, &mut origins);
-        let inlined_const_undef = inline_undef_guard_round(prog, &mut origins);
-        let inlined_cfg = inline_small_cfg_round(prog, &mut origins);
+        let resolved = part("inline: resolve", || {
+            prog.funcs
+                .iter_mut()
+                .fold(false, |c, f| resolve_function(f) | c)
+        });
+        let inlined_seq = part("inline: round", || inline_round(prog, &mut origins));
+        let inlined_const_undef = part("inline: undef guard round", || {
+            inline_undef_guard_round(prog, &mut origins)
+        });
+        let inlined_cfg = part("inline: cfg round", || {
+            inline_small_cfg_round(prog, &mut origins)
+        });
         if !inlined_seq && !inlined_const_undef && !inlined_cfg && !resolved {
             break;
         }
@@ -105,6 +112,10 @@ fn inline_round(prog: &mut Program, origins: &mut Origins) -> bool {
     }
     let mut changed = false;
     for f in &mut prog.funcs {
+        // The closures known with all of `f`'s instructions: made when first
+        // needed, kept as calls are inlined (each call's context is them
+        // without it, see `Known::excluded`).
+        let mut all: Option<Known> = None;
         for b in 0..f.blocks.len() {
             let calls_small = f.blocks[b]
                 .insts
@@ -124,23 +135,51 @@ fn inline_round(prog: &mut Program, origins: &mut Origins) -> bool {
                         // The rest of the function, for the closures known
                         // in it (the block being rebuilt is split around
                         // the call).
-                        let context: Vec<&Inst> = out
-                            .iter()
-                            .chain(insts[i + 1..].iter())
-                            .chain(
-                                f.blocks
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(k, _)| *k != b)
-                                    .flat_map(|(_, bl)| bl.insts.iter()),
-                            )
-                            .collect();
-                        let known = Known::of(f, context.into_iter());
+                        let all_known = all.get_or_insert_with(|| {
+                            part("inline: known", || {
+                                let rest = other_blocks(f, b);
+                                Known::of(f, out.iter().chain(&insts[i..]).chain(rest))
+                            })
+                        });
+                        // (Without the call's assignment: when that leaves
+                        // its result assigned once, which may make it a
+                        // known closure, made again.)
+                        let exact;
+                        let known = match dst {
+                            Some(d) if all_known.defs.get(d) == Some(&2) => {
+                                exact = part("inline: known", || {
+                                    let rest = other_blocks(f, b);
+                                    Known::of(f, out.iter().chain(&insts[i + 1..]).chain(rest))
+                                });
+                                &exact
+                            }
+                            _ => {
+                                all_known.excluded = *dst;
+                                &*all_known
+                            }
+                        };
+                        if verify_known() {
+                            let rest = other_blocks(f, b);
+                            let want = Known::of(f, out.iter().chain(&insts[i + 1..]).chain(rest));
+                            assert!(known.same(&want), "known closures differ in `{}`", f.name);
+                        }
                         let call = (*func, *dst, args.as_slice(), loc);
-                        if let Some((region, locs)) = speculate(f, &bodies, &known, call, origins) {
+                        let fresh = f.vars.len() as u32;
+                        let speculated = part("inline: speculate", || {
+                            speculate(f, &bodies, known, call, origins)
+                        });
+                        all_known.excluded = None;
+                        if let Some((region, locs)) = speculated {
+                            let kept = all_known.replaced(*dst, &region, fresh);
                             out.extend(region);
                             out_locs.resize(out.len() - locs.len(), loc);
                             out_locs.extend(locs);
+                            if !kept {
+                                *all_known = part("inline: known", || {
+                                    let rest = other_blocks(f, b);
+                                    Known::of(f, out.iter().chain(&insts[i + 1..]).chain(rest))
+                                });
+                            }
                             changed = true;
                             continue;
                         }
@@ -156,12 +195,32 @@ fn inline_round(prog: &mut Program, origins: &mut Origins) -> bool {
     changed
 }
 
+/// `TSL_VERIFY_KNOWN`: checks the closures known at each call inlined
+/// against those of its context made again (a test of `Known::replaced`).
+fn verify_known() -> bool {
+    thread_local!(static ON: bool = std::env::var_os("TSL_VERIFY_KNOWN").is_some());
+    ON.with(|on| *on)
+}
+
+/// The instructions of `f`'s blocks but `b`.
+fn other_blocks(f: &Function, b: usize) -> Vec<&Inst> {
+    f.blocks
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| *k != b)
+        .flat_map(|(_, bl)| bl.insts.iter())
+        .collect()
+}
+
 /// The closures known in a function: variables assigned exactly once, by
 /// creating a closure or copying a known one, and the number of
 /// assignments of every variable.
 struct Known {
     defs: HashMap<Var, u32>,
     closures: HashMap<Var, (FuncId, Vec<Var>)>,
+    /// A variable with one assignment fewer than `defs` says (that of the
+    /// call being inlined, whose context these are).
+    excluded: Option<Var>,
 }
 
 impl Known {
@@ -178,13 +237,56 @@ impl Known {
         let mut k = Known {
             defs,
             closures: HashMap::new(),
+            excluded: None,
         };
         k.scan(insts);
         k
     }
 
     fn single(&self, v: Var) -> bool {
-        self.defs.get(&v) == Some(&1)
+        self.count(v) == 1
+    }
+
+    /// Whether these are the closures and assignment counts of `other`.
+    fn same(&self, other: &Known) -> bool {
+        self.closures == other.closures
+            && self
+                .defs
+                .keys()
+                .chain(other.defs.keys())
+                .all(|&v| self.count(v) == other.count(v))
+    }
+
+    fn count(&self, v: Var) -> u32 {
+        let n = self.defs.get(&v).copied().unwrap_or(0);
+        n - u32::from(self.excluded == Some(v) && n > 0)
+    }
+
+    /// Updates these closures of a function's instructions for the call
+    /// assigning `dst` replaced by `region`, whose variables from `fresh`
+    /// on are new; `false` when that may change more than the closures
+    /// `region` makes (they are then to be made again).
+    fn replaced(&mut self, dst: Option<Var>, region: &[Inst], fresh: u32) -> bool {
+        let before = dst.map(|d| self.count(d));
+        if let Some(d) = dst {
+            if let Some(n) = self.defs.get_mut(&d) {
+                *n -= 1;
+            }
+        }
+        for inst in region {
+            if let Some(v) = inst.def() {
+                if v.0 < fresh && Some(v) != dst {
+                    return false;
+                }
+                *self.defs.entry(v).or_default() += 1;
+            }
+        }
+        if dst.map(|d| self.count(d)) != before {
+            return false;
+        }
+        let had = dst.is_some_and(|d| self.closures.contains_key(&d));
+        self.scan(region.iter());
+        !dst.is_some_and(|d| !had && self.closures.contains_key(&d))
     }
 
     /// Records the closures created or copied by `insts` (in order).
@@ -282,6 +384,7 @@ fn speculate(
         let mut known = Known {
             defs: caller.defs.clone(),
             closures: caller.closures.clone(),
+            excluded: caller.excluded,
         };
         for inst in &region {
             if let Some(d) = inst.def() {

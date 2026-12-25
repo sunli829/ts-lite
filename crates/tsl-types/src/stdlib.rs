@@ -261,8 +261,11 @@ impl Checker<'_> {
         // (Warnings about dynamic paths do not count; interfaces opened by
         // the trial conversion stay closed.)
         let opened = self.opened_ifaces.len();
-        let (_, diags) = self
-            .speculate(|c| c.coerce(mk(ExprKind::Const(Const::Null), from, Span::default()), to));
+        let (_, diags) = crate::prof("can_coerce_to", || {
+            self.speculate(|c| {
+                c.coerce(mk(ExprKind::Const(Const::Null), from, Span::default()), to)
+            })
+        });
         self.opened_ifaces.truncate(opened);
         let ok = !diags
             .iter()

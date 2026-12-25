@@ -1328,6 +1328,61 @@ pub fn compile(
     compile_project(sources, file, hosts, &Project::default())
 }
 
+/// With `TSL_TIMINGS` set, how long each phase of a compilation took, on
+/// stderr (`timing <phase>: <ms>`): for finding where a large program's
+/// compilation spends its time.
+struct Timings(Option<std::time::Instant>);
+
+impl Timings {
+    fn new() -> Self {
+        Timings(std::env::var_os("TSL_TIMINGS").map(|_| std::time::Instant::now()))
+    }
+
+    /// Reports the phase `name` as ending now.
+    fn lap(&mut self, name: &str) {
+        if let Some(start) = &mut self.0 {
+            let now = std::time::Instant::now();
+            eprintln!(
+                "timing {name}: {:.1} ms",
+                (now - *start).as_secs_f64() * 1000.0
+            );
+            // (The parts of the phase, see `tsl_diagnostics::timing`.)
+            tsl_diagnostics::timing::report("  ");
+            *start = std::time::Instant::now();
+        }
+    }
+
+    /// Prints how many functions `mir` has, by the kind of their names.
+    fn functions(&mut self, mir: &tsl_mir::Program, when: &str) {
+        if self.0.is_none() {
+            return;
+        }
+        let mut kinds: std::collections::HashMap<String, (usize, usize)> = Default::default();
+        for f in &mir.funcs {
+            let kind = f
+                .name
+                .split(['<', '#', '$', '@'])
+                .skip(1)
+                .last()
+                .map_or("(plain)".to_string(), |k| k.chars().take(24).collect());
+            let insts: usize = f.blocks.iter().map(|b| b.insts.len()).sum();
+            let e = kinds.entry(kind).or_default();
+            e.0 += 1;
+            e.1 += insts;
+        }
+        let mut kinds: Vec<_> = kinds.into_iter().collect();
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.1 .0));
+        eprintln!(
+            "timing {} functions {when}, by the end of their names:",
+            mir.funcs.len()
+        );
+        for (k, (n, insts)) in kinds.iter().take(12) {
+            eprintln!("timing   {n} ({insts} instructions) {k}");
+        }
+        *self.0.as_mut().expect("on") = std::time::Instant::now();
+    }
+}
+
 /// Compiles a file of a project (see [`Project`]) to bytecode.
 pub fn compile_project(
     sources: &mut SourceMap,
@@ -1335,32 +1390,54 @@ pub fn compile_project(
     hosts: &[HostSig],
     project: &Project,
 ) -> Result<Compiled, Diagnostics> {
+    let mut t = Timings::new();
     let (module, mut diags) = parse_with_prelude(sources, file, project);
+    t.lap("parse");
+    // (The files, for the places the timings name.)
+    if t.0.is_some() {
+        for i in 0..sources.len() {
+            eprintln!("timing file {i}: {}", sources.file(FileId(i as u32)).name);
+        }
+    }
     if diags.has_errors() {
         return Err(diags);
     }
     let (hir, type_diags) = tsl_types::check(&module, hosts);
+    t.lap("check");
     diags.extend(type_diags);
     apply_allows(sources, &mut diags);
     if diags.has_errors() {
         return Err(diags);
     }
     let mut mir = tsl_mir::lower_program_with_sources(&hir, Some(sources));
+    t.lap("lower");
+    t.functions(&mir, "lowered");
     tsl_mir::insert_null_checks(&mut mir);
+    t.lap("insert_null_checks");
     tsl_mir::devirtualize_interfaces(&mut mir);
+    t.lap("devirtualize_interfaces");
     tsl_mir::eliminate_bounds_checks_dataflow(&mut mir);
+    t.lap("eliminate_bounds_checks_dataflow");
     tsl_mir::simplify_branches(&mut mir);
+    t.lap("simplify_branches");
     tsl_mir::inline_small_functions(&mut mir);
+    t.lap("inline_small_functions");
     if tsl_mir::devirtualize_interfaces(&mut mir) {
         tsl_mir::inline_small_functions(&mut mir);
     }
+    t.lap("devirtualize_interfaces 2");
     tsl_mir::scalar_replace_aggregates(&mut mir);
+    t.lap("scalar_replace_aggregates");
     tsl_mir::localize_dynamic_values(&mut mir);
+    t.lap("localize_dynamic_values");
     tsl_mir::fold_constants(&mut mir);
+    t.lap("fold_constants");
     tsl_mir::hoist_loop_invariants(&mut mir);
+    t.lap("hoist_loop_invariants");
     // `i++` lowers to `t = i; u = t + 1; i = u`: copy propagation leaves
     // `i = i + 1`, the form the narrowing passes recognize.
     tsl_mir::propagate_copies(&mut mir);
+    t.lap("propagate_copies");
     let narrowed = tsl_mir::narrow_int_loops(&mut mir);
     let (versioned, fallbacks) = tsl_mir::version_int_loops(&mut mir);
     let int_versions = tsl_mir::version_int_params(&mut mir, &fallbacks);
@@ -1371,10 +1448,16 @@ pub fn compile_project(
     {
         tsl_mir::fold_constants(&mut mir);
     }
+    t.lap("integer passes");
     tsl_mir::eliminate_bounds_checks(&mut mir);
+    t.lap("eliminate_bounds_checks");
     tsl_mir::propagate_copies(&mut mir);
+    t.lap("propagate_copies 2");
     tsl_mir::insert_null_checks(&mut mir);
+    t.lap("insert_null_checks 2");
     tsl_mir::merge_blocks(&mut mir);
+    t.lap("merge_blocks");
+    t.functions(&mir, "optimized");
     let bytecode = match tsl_bytecode::generate(&mir) {
         Ok(b) => b,
         Err(e) => {
@@ -1382,6 +1465,7 @@ pub fn compile_project(
             return Err(diags);
         }
     };
+    t.lap("bytecode");
     let exports = hir
         .exports
         .iter()

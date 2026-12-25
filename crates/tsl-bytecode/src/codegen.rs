@@ -19,7 +19,7 @@ impl std::error::Error for CodegenError {}
 
 /// Generates bytecode for a whole program.
 pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
-    let mut consts = Vec::new();
+    let mut consts = Consts::default();
     let funcs = prog
         .funcs
         .iter()
@@ -78,7 +78,7 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
                 init: c.initial_words(),
             })
             .collect(),
-        consts,
+        consts: consts.list,
         strings: prog.strings.clone(),
         globals: prog.globals.clone(),
         init: prog.init.0,
@@ -110,8 +110,9 @@ fn fit<T: TryFrom<usize>>(f: &mir::Function, x: usize, what: &str) -> Result<T, 
     T::try_from(x).map_err(|_| CodegenError(format!("in `{}`: too many {what} ({x})", f.name)))
 }
 
-fn gen_function(f: &mir::Function, consts: &mut Vec<u64>) -> Result<Function, CodegenError> {
-    let alloc = crate::regalloc::allocate(f);
+fn gen_function(f: &mir::Function, consts: &mut Consts) -> Result<Function, CodegenError> {
+    let alloc =
+        tsl_diagnostics::timing::part("bytecode: regalloc", || crate::regalloc::allocate(f));
     if alloc.n_regs >= NO_REG as u32 {
         return Err(CodegenError(format!(
             "function `{}` needs {} registers; the limit is {}",
@@ -518,7 +519,7 @@ struct Emitter<'a> {
     /// The variables that hold a single boolean constant.
     const_bools: &'a HashMap<mir::Var, bool>,
     /// The constant pool of the program.
-    consts: &'a mut Vec<u64>,
+    consts: &'a mut Consts,
     code: Vec<Op>,
     ext: Vec<ExtOp>,
     arg_pool: Vec<Reg>,
@@ -1593,14 +1594,18 @@ fn field_offset(func: &str, offset: u32) -> Result<u16, CodegenError> {
     })
 }
 
-fn const_k(consts: &mut Vec<u64>, d: Reg, bits: u64) -> Op {
-    let k = match consts.iter().position(|&c| c == bits) {
-        Some(i) => i as u32,
-        None => {
-            consts.push(bits);
-            consts.len() as u32 - 1
-        }
-    };
+/// The program's constant pool, each value once.
+#[derive(Default)]
+struct Consts {
+    list: Vec<u64>,
+    index: std::collections::HashMap<u64, u32>,
+}
+
+fn const_k(consts: &mut Consts, d: Reg, bits: u64) -> Op {
+    let k = *consts.index.entry(bits).or_insert_with(|| {
+        consts.list.push(bits);
+        consts.list.len() as u32 - 1
+    });
     Op::ConstK { d, k }
 }
 

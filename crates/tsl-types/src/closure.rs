@@ -1227,6 +1227,7 @@ impl Checker<'_> {
     }
 
     fn check_closure_body(&mut self, ctx: &mut FnCtx, spec: ClosureSpec<'_>) -> hir::Expr {
+        trace_span(spec.span, ctx.probing, self.spec_depth);
         let mut ret_mode = match spec.ret {
             Some(t) => RetMode::Known(t),
             None => RetMode::Infer(None),
@@ -2124,4 +2125,33 @@ fn inherited_fields(
             _ => None,
         })
         .collect()
+}
+
+/// `TSL_TRACE_SPAN=<file id>:<start>`: prints how the checker came to
+/// check the closure at that place, each time (a diagnostic tool, for
+/// closures checked more often than their instances need).
+fn trace_span(span: Span, probing: bool, spec_depth: u32) {
+    thread_local!(static AT: Option<(u32, u32)> = std::env::var("TSL_TRACE_SPAN").ok().and_then(|v| {
+        let (f, s) = v.split_once(':')?;
+        Some((f.parse().ok()?, s.parse().ok()?))
+    }));
+    thread_local!(static SEEN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    if AT.with(|at| *at != Some((span.file.0, span.start))) {
+        return;
+    }
+    if SEEN.with(|n| n.replace(n.get() + 1)) >= 60 {
+        return;
+    }
+    let trace = std::backtrace::Backtrace::force_capture().to_string();
+    let frames: Vec<&str> = trace
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("tsl_types::") && !l.starts_with("at "))
+        .map(|l| l.split_once("tsl_types::").map_or(l, |(_, f)| f))
+        .filter(|f| !f.contains("trace_span") && !f.contains("{{closure}}"))
+        .collect();
+    eprintln!(
+        "trace {span:?} probing={probing} speculating={spec_depth}: {}",
+        frames.join(" < ")
+    );
 }

@@ -7,6 +7,8 @@
 
 use std::fmt::{self, Write as _};
 
+pub mod timing;
+
 /// Identifies a file inside a [`SourceMap`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct FileId(pub u32);

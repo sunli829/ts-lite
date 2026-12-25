@@ -299,7 +299,7 @@ impl TypeDesc {
 }
 
 /// The target of a checked conversion from `any`.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum CastTarget {
     /// A primitive (numbers convert between numeric types).
     Prim(PrimKind),

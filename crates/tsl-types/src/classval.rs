@@ -36,7 +36,7 @@ impl Checker<'_> {
     /// Whether `ty` is a constructor / class-value type (`typeof C`,
     /// `new (...) => T`, or an interface with a construct signature).
     pub(crate) fn is_ctor_type(&self, ty: Ty) -> bool {
-        if let Some(i) = self.ifaces.iter().find(|i| i.ty == ty) {
+        if let Some(i) = self.iface_index(ty).map(|i| &self.ifaces[i]) {
             return i.members.ctor.is_some()
                 || i.sigs
                     .iter()
@@ -50,7 +50,7 @@ impl Checker<'_> {
 
     /// Construct signature of a constructor / class-value type, if any.
     pub(crate) fn ctor_sig_of(&mut self, ty: Ty) -> Option<CtorSig> {
-        self.members_of(ty).and_then(|m| m.ctor)
+        self.members_of(ty).and_then(|m| m.ctor.clone())
     }
 
     /// Whether a constructor returning `have` satisfies a construct signature
@@ -132,7 +132,7 @@ impl Checker<'_> {
             ty,
             sigs: Vec::new(),
             extends: Vec::new(),
-            members,
+            members: std::rc::Rc::new(members),
             state: ResolveState::Done,
             type_params: Vec::new(),
             type_args: Vec::new(),
@@ -178,7 +178,7 @@ impl Checker<'_> {
             ty,
             sigs: Vec::new(),
             extends: Vec::new(),
-            members: Members::default(),
+            members: Default::default(),
             state: ResolveState::InProgress,
             type_params: Vec::new(),
             type_args: Vec::new(),
@@ -255,7 +255,7 @@ impl Checker<'_> {
             methods.push((getter("name"), Vec::new(), Ty::Str));
         }
 
-        self.ifaces[iface_idx].members = Members {
+        self.ifaces[iface_idx].members = std::rc::Rc::new(Members {
             overloads: Default::default(),
             fields: Vec::new(),
             methods,
@@ -267,7 +267,7 @@ impl Checker<'_> {
                 rest: ctor_rest,
                 is_abstract,
             }),
-        };
+        });
         self.ifaces[iface_idx].state = ResolveState::Done;
         ty
     }

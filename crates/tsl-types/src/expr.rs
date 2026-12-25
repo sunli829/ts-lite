@@ -1156,10 +1156,8 @@ impl Checker<'_> {
         // extends Uint8Array`) as that class or one of its bases: checked to
         // be an instance (TypeScript, structural, does not check).
         if let Some(base) = self
-            .ifaces
-            .iter()
-            .find(|i| i.ty == e.ty)
-            .and_then(|i| i.class_base)
+            .iface_index(e.ty)
+            .and_then(|i| self.ifaces[i].class_base)
         {
             let class_ty = target.members().into_iter().find(|m| {
                 self.class_index(*m)
@@ -6918,6 +6916,10 @@ impl Checker<'_> {
         e: hir::Expr,
         target: Ty,
     ) -> Result<hir::Expr, hir::Expr> {
+        crate::prof("implicit_open", || self.implicit_open_(e, target))
+    }
+
+    fn implicit_open_(&mut self, e: hir::Expr, target: Ty) -> Result<hir::Expr, hir::Expr> {
         if self.no_implicit_open {
             return Err(e);
         }
@@ -6996,7 +6998,7 @@ impl Checker<'_> {
         // name, so copied into a dictionary when read.
         if depth > 0 && matches!(from.kind(), hir::TyKind::Object(_)) {
             if let Some(v) = Self::dict_member(target).and_then(|d| d.dict_value()) {
-                let methods = self.members_of(from).map(|m| m.methods);
+                let methods = self.members_of(from).map(|m| m.methods.clone());
                 // (Accessor pairs too: a name used for an accessor anywhere is
                 // one on every object type.)
                 return methods.is_some_and(|ms| {
@@ -7234,7 +7236,7 @@ impl Checker<'_> {
     ) -> bool {
         let have = match self.members_of(from) {
             Some(m) => Some(m),
-            None if anonymous => self.class_members(from),
+            None if anonymous => self.class_members(from).map(std::rc::Rc::new),
             None => None,
         };
         let (Some(have), Some(want)) = (have, self.members_of(target)) else {
@@ -7453,7 +7455,7 @@ impl Checker<'_> {
         if !target.is_structural() || self.classes[class].is_abstract {
             return None;
         }
-        let mut rest = self.members_of(target)?;
+        let mut rest = (*self.members_of(target)?).clone();
         let mut missing = Vec::new();
         let declares = |c: &Self, n: &str| {
             c.classes[class].field(n).is_some()

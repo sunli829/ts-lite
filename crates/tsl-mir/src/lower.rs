@@ -69,6 +69,10 @@ fn untyped_array_rows(
 /// must be checked ([`Inst::ArrayStoreCheck`]): `t` is a union, an object
 /// type or interface, a class with subclasses, or `unknown` / `object`.
 fn needs_store_check(prog: &hir::Program, t: Ty) -> bool {
+    tsl_diagnostics::timing::part("lower: needs_store_check", || needs_store_check_(prog, t))
+}
+
+fn needs_store_check_(prog: &hir::Program, t: Ty) -> bool {
     // (Strings too: an array of string literals, `"a"[]`, may be used as
     // one of `string`.)
     if !t.is_reference() || t.is_nullish() {
@@ -277,20 +281,24 @@ pub fn lower_program(prog: &hir::Program) -> Program {
 /// Lowers a type-checked program, resolving spans against `sources` to
 /// populate per-instruction source locations for runtime stack traces.
 pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMap>) -> Program {
+    use tsl_diagnostics::timing::part;
     let mut strings = Strings::default();
-    let mut classes = layouts(prog);
-    for (c, l) in classes.iter_mut().enumerate() {
-        l.field_casts = prog.classes[c]
-            .fields
+    let mut classes = part("lower: layouts", || layouts(prog));
+    part("lower: field casts", || {
+        for (c, l) in classes.iter_mut().enumerate() {
+            l.field_casts = prog.classes[c]
+                .fields
+                .iter()
+                .map(|f| dyn_param(prog, f.ty, &mut strings.casts))
+                .collect();
+        }
+    });
+    let mut funcs: Vec<Function> = part("lower: functions", || {
+        prog.funcs
             .iter()
-            .map(|f| dyn_param(prog, f.ty, &mut strings.casts))
-            .collect();
-    }
-    let mut funcs: Vec<Function> = prog
-        .funcs
-        .iter()
-        .map(|f| FnBuilder::new(prog, &classes, &mut strings, sources, f).build(f))
-        .collect();
+            .map(|f| FnBuilder::new(prog, &classes, &mut strings, sources, f).build(f))
+            .collect()
+    });
     // (Closures of functions with a rest parameter: reflective calls pass
     // the arguments from its position on as its array.)
     for f in std::mem::take(&mut strings.rest_funcs) {
@@ -330,8 +338,16 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
             },
         })
         .collect();
-    let itables = untyped_array_rows(itables, classes.len() as u32, &strings.array_types);
-    strings.array_checks(prog);
+    let itables = part("lower: untyped array rows", || {
+        untyped_array_rows(itables, classes.len() as u32, &strings.array_types)
+    });
+    part("lower: array checks", || strings.array_checks(prog));
+    let ifaces = part("lower: interfaces", || {
+        prog.ifaces
+            .iter()
+            .map(|i| iface_meta(prog, i, &mut strings.casts))
+            .collect()
+    });
     let errors = prog.errors.and_then(|e| {
         let base = &prog.classes[e.error.0 as usize];
         let offset = |name: &str| {
@@ -354,18 +370,14 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
         classes,
         n_ifaces: prog.ifaces.len() as u32,
         itables,
-        ifaces: prog
-            .ifaces
-            .iter()
-            .map(|i| iface_meta(prog, i, &mut strings.casts))
-            .collect(),
+        ifaces,
         array_types: std::mem::take(&mut strings.array_types),
         globals: prog
             .globals
             .iter()
             .map(|g| mty(g.ty).unwrap_or(MTy::I32))
             .collect(),
-        casts: std::mem::take(&mut strings.casts),
+        casts: std::mem::take(&mut strings.casts).list,
         types: prog.types.iter().map(type_desc).collect(),
         n_ics: strings.n_ics,
         key_lists: std::mem::take(&mut strings.key_lists),
@@ -433,8 +445,10 @@ fn type_desc(t: &hir::TypeDesc) -> TypeDesc {
 
 /// The checked conversion from `any` to `t`, if supported (`casts` the
 /// program's, where a recursive type's array target goes).
-fn cast_target_of(prog: &hir::Program, t: Ty, casts: &mut Vec<CastTarget>) -> Option<CastTarget> {
-    cast_target_in(prog, t, &mut Vec::new(), casts)
+fn cast_target_of(prog: &hir::Program, t: Ty, casts: &mut Casts) -> Option<CastTarget> {
+    tsl_diagnostics::timing::part("lower: cast_target_of", || {
+        cast_target_in(prog, t, &mut Vec::new(), casts)
+    })
 }
 
 /// [`cast_target_of`]; `seen` the array and dictionary types being
@@ -445,7 +459,7 @@ fn cast_target_in(
     prog: &hir::Program,
     t: Ty,
     seen: &mut Vec<(Ty, Option<u32>)>,
-    casts: &mut Vec<CastTarget>,
+    casts: &mut Casts,
 ) -> Option<CastTarget> {
     // (An array or dictionary type: its target built with its element's,
     // `wrap` making it of that one.)
@@ -454,7 +468,7 @@ fn cast_target_in(
         t: Ty,
         elem: Ty,
         seen: &mut Vec<(Ty, Option<u32>)>,
-        casts: &mut Vec<CastTarget>,
+        casts: &mut Casts,
         wrap: fn(Option<Box<CastTarget>>) -> CastTarget,
     ) -> Option<CastTarget> {
         if elem.is_dynamic() {
@@ -464,8 +478,7 @@ fn cast_target_in(
             let slot = match seen[i].1 {
                 Some(slot) => slot,
                 None => {
-                    casts.push(CastTarget::Undefined);
-                    let slot = casts.len() as u32 - 1;
+                    let slot = casts.placeholder();
                     seen[i].1 = Some(slot);
                     slot
                 }
@@ -477,7 +490,7 @@ fn cast_target_in(
         let (_, slot) = seen.pop().expect("pushed");
         let target = wrap(Some(Box::new(inner?)));
         if let Some(slot) = slot {
-            casts[slot as usize] = target.clone();
+            casts.set(slot, target.clone());
         }
         Some(target)
     }
@@ -575,7 +588,7 @@ fn cast_target_in(
 }
 
 /// How an `any` value reaches a parameter or field of type `t`.
-fn dyn_param(prog: &hir::Program, t: Ty, casts: &mut Vec<CastTarget>) -> DynParam {
+fn dyn_param(prog: &hir::Program, t: Ty, casts: &mut Casts) -> DynParam {
     if t.is_dynamic() {
         return DynParam::Any;
     }
@@ -595,11 +608,7 @@ fn dyn_ret(t: Ty) -> DynRet {
 }
 
 /// Interface `i`'s members by name (see [`crate::IfaceMeta`]).
-fn iface_meta(
-    prog: &hir::Program,
-    i: &hir::Iface,
-    casts: &mut Vec<CastTarget>,
-) -> crate::IfaceMeta {
+fn iface_meta(prog: &hir::Program, i: &hir::Iface, casts: &mut Casts) -> crate::IfaceMeta {
     crate::IfaceMeta {
         fields: i
             .fields
@@ -630,13 +639,48 @@ fn iface_meta(
     }
 }
 
-fn intern_cast(casts: &mut Vec<CastTarget>, c: CastTarget) -> u32 {
-    match casts.iter().position(|x| *x == c) {
-        Some(i) => i as u32,
+fn intern_cast(casts: &mut Casts, c: CastTarget) -> u32 {
+    tsl_diagnostics::timing::part("lower: intern_cast", || intern_cast_(casts, c))
+}
+
+fn intern_cast_(casts: &mut Casts, c: CastTarget) -> u32 {
+    match casts.first.get(&c) {
+        Some(&i) => i,
         None => {
-            casts.push(c);
-            casts.len() as u32 - 1
+            let i = casts.list.len() as u32;
+            casts.first.insert(c.clone(), i);
+            casts.list.push(c);
+            i
         }
+    }
+}
+
+/// The program's cast targets, with the first place of each.
+#[derive(Default)]
+struct Casts {
+    list: Vec<CastTarget>,
+    first: HashMap<CastTarget, u32>,
+}
+
+impl Casts {
+    /// A slot for a target made later (see [`Casts::set`]).
+    fn placeholder(&mut self) -> u32 {
+        let i = self.list.len() as u32;
+        self.first.entry(CastTarget::Undefined).or_insert(i);
+        self.list.push(CastTarget::Undefined);
+        i
+    }
+
+    fn set(&mut self, slot: u32, target: CastTarget) {
+        let old = std::mem::replace(&mut self.list[slot as usize], target.clone());
+        if self.first.get(&old) == Some(&slot) {
+            match self.list.iter().position(|x| *x == old) {
+                Some(i) => self.first.insert(old, i as u32),
+                None => self.first.remove(&old),
+            };
+        }
+        let e = self.first.entry(target).or_insert(slot);
+        *e = (*e).min(slot);
     }
 }
 
@@ -647,7 +691,7 @@ struct Strings {
     list: Vec<String>,
     index: HashMap<String, u32>,
     /// Targets of checked casts (shared by all functions too).
-    casts: Vec<CastTarget>,
+    casts: Casts,
     /// Inline cache sites allocated so far.
     n_ics: u32,
     /// Property names of dynamic object literals.
@@ -725,7 +769,7 @@ impl Strings {
     /// Sets the checks of writes to arrays of each type through sites of
     /// another type (see [`crate::ArrayType::check`]).
     fn array_checks(&mut self, prog: &hir::Program) {
-        let check = |casts: &mut Vec<CastTarget>, t: Ty| {
+        let check = |casts: &mut Casts, t: Ty| {
             if !t.is_reference() || t.is_dynamic() {
                 return None;
             }
@@ -802,6 +846,10 @@ impl<'a> FnBuilder<'a> {
     /// static type `recv`, if no subclass overrides it (the call is then
     /// direct, and the method may be inlined).
     fn devirtualize(&self, recv: Ty, slot: u32) -> Option<FuncId> {
+        tsl_diagnostics::timing::part("lower: devirtualize", || self.devirtualize_(recv, slot))
+    }
+
+    fn devirtualize_(&self, recv: Ty, slot: u32) -> Option<FuncId> {
         let recv = recv.non_null().without_ext();
         let c = self._prog.classes.iter().position(|k| k.ty == recv)? as u32;
         let f = *self.classes[c as usize].vtable.get(slot as usize)?;

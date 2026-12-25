@@ -236,21 +236,36 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     let noted = !found.is_empty();
     let hints = literal_layouts(found);
     if !noted || !diags.has_errors() {
-        return (program, diags);
+        return (finish(program), diags);
+    }
+    if std::env::var_os("TSL_TIMINGS").is_some() {
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == tsl_diagnostics::Severity::Error)
+            .collect();
+        eprintln!(
+            "timing   check again for literal layouts: {} errors, {} hints",
+            errors.len(),
+            hints.len()
+        );
+        for d in errors.iter().take(10) {
+            eprintln!("timing     error {} {} at {:?}", d.code, d.message, d.span);
+        }
     }
     // (The constants without a layout then read by name what they lack,
     // the first check having left that to the layouts.)
     if hints.is_empty() {
         let (program4, diags4, _) = check_with(module, hosts, HashMap::new(), false);
         if layouts_help(&diags, &diags4) {
-            return (program4, diags4);
+            return (finish(program4), diags4);
         }
-        return (program, diags);
+        return (finish(program), diags);
     }
     let (program2, diags2, _) = check_with(module, hosts, hints.clone(), false);
     if layouts_help(&diags, &diags2) {
-        return (program2, diags2);
+        return (finish(program2), diags2);
     }
+    drop(program2);
     // Then the layouts of the files where they removed errors without
     // adding any (one constant's layout adding errors does not keep another
     // file's from removing some).
@@ -287,15 +302,15 @@ pub fn check(module: &ast::Module, hosts: &[HostSig]) -> (hir::Program, Diagnost
     if !kept.is_empty() && kept.len() < hints.len() {
         let (program3, diags3, _) = check_with(module, hosts, kept, false);
         if layouts_help(&diags, &diags3) {
-            return (program3, diags3);
+            return (finish(program3), diags3);
         }
     }
     // Then none: the constants read by name what they lack.
     let (program4, diags4, _) = check_with(module, hosts, HashMap::new(), false);
     if layouts_help(&diags, &diags4) {
-        return (program4, diags4);
+        return (finish(program4), diags4);
     }
-    (program, diags)
+    (finish(program), diags)
 }
 
 /// Whether the diagnostics of a check with literal layouts (`after`) have
@@ -345,25 +360,47 @@ fn object_literal_init(init: &ast::Expr) -> Option<&ast::Expr> {
     }
 }
 
-fn check_with(
-    module: &ast::Module,
+fn check_with<'a>(
+    module: &'a ast::Module,
     hosts: &[HostSig],
     hints: HashMap<Span, String>,
     note_layouts: bool,
-) -> (hir::Program, Diagnostics, Vec<(Span, String)>) {
+) -> (Checker<'a>, Diagnostics, Vec<(Span, String)>) {
+    // (`TSL_TIMINGS`: how long the phases and the slowest functions took.)
+    let timing = std::env::var_os("TSL_TIMINGS").is_some();
+    let mut lap = std::time::Instant::now();
+    let mut phase = |name: &str| {
+        if timing {
+            eprintln!(
+                "timing   check {name}: {:.1} ms",
+                lap.elapsed().as_secs_f64() * 1000.0
+            );
+            lap = std::time::Instant::now();
+        }
+    };
     let mut c = Checker::new(module, hosts);
     c.layout_hints = hints;
     c.note_layouts = note_layouts;
+    phase("new");
     c.collect();
+    phase("collect");
     c.check_field_initializers();
+    phase("field initializers");
     c.check_implements();
+    phase("implements");
     c.check_init();
+    phase("init");
     // Checking can create new instances of generic functions and classes,
     // and of generic methods implementing generic interface methods.
+    let mut slowest: Vec<(std::time::Duration, String)> = Vec::new();
     let mut i = 0;
     loop {
         while i < c.funcs.len() {
+            let started = timing.then(std::time::Instant::now);
             c.ensure_checked(FuncId(i as u32), None);
+            if let Some(started) = started {
+                slowest.push((started.elapsed(), c.funcs[i].name.clone()));
+            }
             i += 1;
         }
         let generics = c.instantiate_iface_generics();
@@ -372,7 +409,65 @@ fn check_with(
             break;
         }
     }
+    phase("bodies");
+    if timing {
+        eprintln!(
+            "timing   check: {} functions, {} classes, {} interfaces",
+            c.funcs.len(),
+            c.classes.len(),
+            c.ifaces.len()
+        );
+        slowest.sort_by_key(|s| std::cmp::Reverse(s.0));
+        for (d, name) in slowest.iter().take(10) {
+            eprintln!("timing     {:.1} ms {name}", d.as_secs_f64() * 1000.0);
+        }
+        // The functions by name without type arguments: what instances of
+        // generics make most of them.
+        let mut by_base: HashMap<&str, (usize, usize)> = HashMap::new();
+        let mut lambda_spans: HashMap<Span, usize> = HashMap::new();
+        type Sig = (Vec<Ty>, Option<Ty>);
+        let mut lambda_sigs: HashMap<Span, HashSet<Sig>> = HashMap::new();
+        for f in &c.funcs {
+            let base = match f.name.find('<') {
+                Some(0) => f.name.find('>').map_or(&f.name[..], |e| &f.name[..=e]),
+                Some(i) => &f.name[..i],
+                None => &f.name[..],
+            };
+            let e = by_base.entry(base).or_default();
+            e.0 += 1;
+            e.1 += usize::from(f.hir.is_some());
+            if base == "<lambda>" {
+                if let Some(h) = &f.hir {
+                    *lambda_spans.entry(h.span).or_default() += 1;
+                    lambda_sigs
+                        .entry(h.span)
+                        .or_default()
+                        .insert((f.params.clone(), f.ret));
+                }
+            }
+        }
+        let mut spans: Vec<_> = lambda_spans.iter().collect();
+        spans.sort_by(|a, b| b.1.cmp(a.1));
+        eprintln!(
+            "timing   check: {} lambdas with bodies at {} places; most at one:",
+            lambda_spans.values().sum::<usize>(),
+            lambda_spans.len()
+        );
+        for (span, n) in spans.iter().take(15) {
+            let sigs = &lambda_sigs[*span];
+            eprintln!("timing     {n} ({} signatures) at {span:?}", sigs.len());
+        }
+        let mut by_base: Vec<_> = by_base.into_iter().collect();
+        by_base.sort_by_key(|b| std::cmp::Reverse(b.1 .0));
+        let checked = c.funcs.iter().filter(|f| f.hir.is_some()).count();
+        eprintln!("timing   check: {checked} functions with bodies, by name:");
+        for (base, (n, with_body)) in by_base.iter().take(40) {
+            eprintln!("timing     {n} ({with_body} with bodies) {base}");
+        }
+        prof_report();
+    }
     c.build_override_thunks();
+    phase("override thunks");
     // Without promises there is nothing for the host to run.
     if !c.classes.iter().any(|k| k.name.starts_with("Promise<")) {
         for f in c.funcs.iter_mut().filter(|f| f.name == "__runMicrotasks") {
@@ -406,7 +501,31 @@ fn check_with(
     // Instances of generics may report the same problem more than once.
     diags.dedup();
     let found = std::mem::take(&mut c.found_layouts);
-    (c.finish(), diags, found)
+    (c, diags, found)
+}
+
+/// The program of a check (only that of the check `check` keeps: the
+/// interfaces' itables cost as much as checking the bodies).
+fn finish(c: Checker) -> hir::Program {
+    let started = std::time::Instant::now();
+    let program = c.finish();
+    if timing_on() {
+        eprintln!(
+            "timing   check finish: {:.1} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        prof_report();
+    }
+    program
+}
+
+use tsl_diagnostics::timing::{
+    add as prof_add, enabled as timing_on, part as prof, report as timing_report,
+};
+
+/// Prints and clears the times of `prof`.
+fn prof_report() {
+    timing_report("    ");
 }
 
 /// The importer name of the prelude, for `HostSig::allowed_importers`.
@@ -555,7 +674,15 @@ struct Checker<'a> {
     diags: Diagnostics,
     funcs: Vec<FuncInfo>,
     classes: Vec<ClassInfo>,
+    /// `classes` by their types' class ids, for [`Checker::class_index`]:
+    /// the first class of each id, filled up to `classes.len()` when asked
+    /// (classes are only ever appended).
+    class_ids: std::cell::RefCell<(usize, HashMap<hir::ClassUid, usize>)>,
+    /// `classes` by the names of their fields.
+    class_fields: std::cell::RefCell<class::ClassFields>,
     ifaces: Vec<IfaceInfo>,
+    /// `ifaces` by type, for [`Checker::iface_index`], as `class_ids`.
+    iface_ids: std::cell::RefCell<(usize, HashMap<Ty, usize>)>,
     /// Resolved type aliases by module item index.
     aliases: HashMap<usize, Ty>,
     resolving_aliases: Vec<usize>,
@@ -626,6 +753,8 @@ struct Checker<'a> {
     recursive_generic_unions: HashMap<(usize, Vec<Ty>), Ty>,
     /// Interface-like types accessed dynamically (`hir::IfaceId` order).
     used_ifaces: Vec<Ty>,
+    /// `used_ifaces` by type (their ids).
+    used_iface_ids: HashMap<Ty, u32>,
     /// Interface types an `as` gave to objects without all of their
     /// members (design doc 11.17; see `hir::Iface::open`).
     opened_ifaces: Vec<Ty>,
@@ -1052,6 +1181,9 @@ impl<'a> Checker<'a> {
             diags: Diagnostics::new(),
             funcs: Vec::new(),
             classes: Vec::new(),
+            class_ids: Default::default(),
+            class_fields: Default::default(),
+            iface_ids: Default::default(),
             ifaces: Vec::new(),
             aliases: HashMap::new(),
             resolving_aliases: Vec::new(),
@@ -1077,6 +1209,7 @@ impl<'a> Checker<'a> {
             match_missing_ok: false,
             recursive_generic_unions: HashMap::new(),
             used_ifaces: Vec::new(),
+            used_iface_ids: HashMap::new(),
             opened_ifaces: Vec::new(),
             sticky_opened: HashSet::new(),
             shape_classes: HashMap::new(),
@@ -4611,9 +4744,9 @@ impl<'a> Checker<'a> {
             .members()
             .into_iter()
             .filter_map(|m| {
-                self.ifaces.iter().position(|i| {
-                    i.ty == m
-                        && i.template.is_none()
+                self.iface_index(m).filter(|&i| {
+                    let i = &self.ifaces[i];
+                    i.template.is_none()
                         && i.type_params.is_empty()
                         && !i.name.starts_with('{')
                         && !i.name.contains(" & ")
@@ -6127,8 +6260,8 @@ impl<'a> Checker<'a> {
     }
 
     fn finish(mut self) -> hir::Program {
-        self.prepend_class_value_inits();
-        let (ifaces, itables) = self.finish_ifaces();
+        prof("finish: class values", || self.prepend_class_value_inits());
+        let (ifaces, itables) = prof("finish: interfaces", || self.finish_ifaces());
         let mut funcs: Vec<hir::Function> = Vec::new();
         let mut exports = Vec::new();
         let mut exported_names: HashSet<String> = HashSet::new();

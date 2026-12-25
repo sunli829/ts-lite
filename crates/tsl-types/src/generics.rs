@@ -819,6 +819,9 @@ impl Checker<'_> {
             });
         }
         let mut retry = Vec::new();
+        // The lambdas of `retry` as their trial checked them, when it
+        // reported no error, with its warnings.
+        let mut tried: HashMap<usize, (hir::Expr, tsl_diagnostics::Diagnostics)> = HashMap::new();
         let mut obj_retry: Vec<usize> = Vec::new();
         // (The type parameters the lambdas' results give, below.)
         let bound_before: HashSet<String> = bindings.keys().cloned().collect();
@@ -955,7 +958,11 @@ impl Checker<'_> {
             if let (ast::ExprKind::Lambda(lam), Some((ps, r))) = (&a.kind, in_context.clone()) {
                 if in_context != plain {
                     let (e, diags) = self.speculate(|c| c.check_lambda_with(ctx, lam, Some(ps), r));
-                    if diags.is_empty() {
+                    count_outcome("lambda in context", &diags);
+                    // (Warnings do not make it unfit: they are the kept
+                    // lambda's.)
+                    if !diags.has_errors() {
+                        self.diags.extend(diags);
                         if let Some(p) = param_te {
                             self.with_ns(sig.ns.clone(), |this| {
                                 this.unify_te(p, e.ty, &vars, &mut bindings)
@@ -972,8 +979,12 @@ impl Checker<'_> {
                 // only, and again once the type arguments are known.
                 (ast::ExprKind::Lambda(lam), Some((ps, r))) if unbound => {
                     retry.push(i);
-                    self.speculate(|c| c.check_lambda_with(ctx, lam, Some(ps), r))
-                        .0
+                    let (e, d) = self.speculate(|c| c.check_lambda_with(ctx, lam, Some(ps), r));
+                    count_outcome("lambda trial", &d);
+                    if !d.has_errors() {
+                        tried.insert(i, (e.clone(), d));
+                    }
+                    e
                 }
                 (ast::ExprKind::Lambda(lam), Some((ps, r))) => {
                     self.check_lambda_with(ctx, lam, Some(ps), r)
@@ -982,8 +993,12 @@ impl Checker<'_> {
                 // once the type arguments are known.
                 (ast::ExprKind::Lambda(lam), None) => {
                     retry.push(i);
-                    self.speculate(|c| c.check_lambda_with(ctx, lam, None, None))
-                        .0
+                    let (e, d) = self.speculate(|c| c.check_lambda_with(ctx, lam, None, None));
+                    count_outcome("lambda trial without context", &d);
+                    if !d.has_errors() {
+                        tried.insert(i, (e.clone(), d));
+                    }
+                    e
                 }
                 // A generic function: instantiated for the known parameter
                 // types (an unknown return type does not constrain it).
@@ -1139,6 +1154,31 @@ impl Checker<'_> {
                 })
                 .and_then(|t| t.non_null().signature())
                 .map(|(ps, r)| (ps, Some(r)));
+            // The trial for inference when it had the signature now known,
+            // and no error to report: checking again would give the same
+            // function (an instance of the lambda each time, and of the
+            // lambdas in it, the nested ones as many times as they nest).
+            if let (Some((e, warnings)), Some((ps, Some(r)))) = (tried.remove(&i), &sig_now) {
+                let same =
+                    e.ty.signature()
+                        .is_some_and(|(eps, er)| eps == *ps && er == *r);
+                tsl_diagnostics::timing::add(
+                    if same {
+                        "lambda retry: reused"
+                    } else {
+                        "lambda retry: other signature"
+                    },
+                    std::time::Duration::ZERO,
+                );
+                if same {
+                    self.diags.extend(warnings);
+                    if lam.ret.is_none() && *r == Ty::Void {
+                        self.contextual_void.insert(lam.span);
+                    }
+                    checked[i] = Some(e);
+                    continue;
+                }
+            }
             checked[i] = Some(match sig_now {
                 Some((ps, r)) => self.check_lambda_with(ctx, lam, Some(ps), r),
                 None => self.check_lambda_with(ctx, lam, None, None),
@@ -1686,7 +1726,9 @@ impl Checker<'_> {
             }
             ast::TypeExpr::Object(members, _) => {
                 // (Also a class: an object literal with getters or methods.)
-                let m = self.members_of(ty).or_else(|| self.class_members(ty));
+                let m = self
+                    .members_of(ty)
+                    .or_else(|| self.class_members(ty).map(std::rc::Rc::new));
                 if let Some(m) = m {
                     for sig in members {
                         match sig {
@@ -1744,7 +1786,10 @@ impl Checker<'_> {
         {
             return;
         }
-        let Some(m) = self.members_of(ty).or_else(|| self.class_members(ty)) else {
+        let Some(m) = self
+            .members_of(ty)
+            .or_else(|| self.class_members(ty).map(std::rc::Rc::new))
+        else {
             return;
         };
         let info = &self.ifaces[template];
@@ -1798,7 +1843,7 @@ impl Checker<'_> {
         let template = match self.module_get(name)? {
             Binding::Class(c) => c,
             Binding::Interface(i) => {
-                let info = self.ifaces.iter().find(|x| x.ty == ty)?;
+                let info = &self.ifaces[self.iface_index(ty)?];
                 if info.template != Some(i) {
                     return None;
                 }
@@ -2402,4 +2447,31 @@ fn prop_read_type(m: &crate::iface::Members, name: &str) -> Option<Ty> {
                 .and_then(|f| f.1.signature())
                 .map(|(_, r)| r)
         })
+}
+
+/// Counts how a trial check of a lambda went (`TSL_TIMINGS`).
+fn count_outcome(what: &'static str, d: &tsl_diagnostics::Diagnostics) {
+    if !tsl_diagnostics::timing::enabled() {
+        return;
+    }
+    let errors = d
+        .iter()
+        .any(|x| x.severity == tsl_diagnostics::Severity::Error);
+    let name = match (errors, d.is_empty(), what) {
+        (true, _, "lambda in context") => "lambda in context: errors",
+        (false, false, "lambda in context") => "lambda in context: warnings only",
+        (_, true, "lambda in context") => "lambda in context: kept",
+        (true, _, "lambda trial") => "lambda trial: errors",
+        (false, false, "lambda trial") => "lambda trial: warnings only",
+        (_, true, "lambda trial") => "lambda trial: clean",
+        (true, _, _) => "lambda trial without context: errors",
+        (false, false, _) => "lambda trial without context: warnings only",
+        (_, true, _) => "lambda trial without context: clean",
+    };
+    tsl_diagnostics::timing::add(name, std::time::Duration::ZERO);
+    if let Some(first) = d.iter().next() {
+        let key: &'static str =
+            Box::leak(format!("{what}: first diagnostic {}", first.code).into_boxed_str());
+        tsl_diagnostics::timing::add(key, std::time::Duration::ZERO);
+    }
 }
