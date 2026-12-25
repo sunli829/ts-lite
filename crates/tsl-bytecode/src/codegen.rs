@@ -34,7 +34,11 @@ pub fn generate(prog: &mir::Program) -> Result<Program, CodegenError> {
         itable_index[(t.class * n_ifaces + t.iface) as usize] = itables.len() as u32;
         let mut fields = Vec::new();
         for &(off, elem) in &t.fields {
-            fields.push((field_offset("<itable>", off)?, elem.size(), elem.is_ref()));
+            // (Size 0: a property the class does not have, read by name.)
+            fields.push(match off {
+                mir::ABSENT_FIELD => (0, 0, false),
+                _ => (field_offset("<itable>", off)?, elem.size(), elem.is_ref()),
+            });
         }
         itables.push(crate::ITable {
             fields,

@@ -1062,7 +1062,8 @@ pub struct Handler {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ITable {
     /// Offset, size in bytes, and whether it is a reference (for the
-    /// write barrier), of each field.
+    /// write barrier), of each field (size 0: a property the class does
+    /// not have, read and written by name).
     pub fields: Vec<(u16, u8, bool)>,
     pub methods: Vec<u32>,
 }

@@ -1542,10 +1542,30 @@ impl Checker<'_> {
                         // (A `readonly` array among them for an array: its
                         // elements read as the target's, see `open_fit`.)
                         let array = e.ty.non_null().elem().is_some();
-                        for s in rest
+                        let rest: Vec<Ty> = rest
                             .into_iter()
                             .filter(|s| s.is_structural() || (array && s.is_readonly_array()))
-                        {
+                            .collect();
+                        // (One it converts to, its absent optional
+                        // properties read by name, see `conversion_mismatch`.)
+                        if !e.ty.is_union() {
+                            let fits: Vec<Ty> = rest
+                                .iter()
+                                .copied()
+                                .filter(|&s| {
+                                    s.is_structural()
+                                        && self.conversion_mismatch(e.ty, s) == Some(None)
+                                })
+                                .collect();
+                            if let [s] = fits[..] {
+                                let mut x = self.coerce(e, s);
+                                if full.is_nullable() {
+                                    x.ty = Ty::union([s, nullish]);
+                                }
+                                return self.coerce(x, target);
+                            }
+                        }
+                        for s in rest {
                             match self.implicit_open(e, s) {
                                 Ok(mut e) => {
                                     if full.is_nullable() {
@@ -1608,7 +1628,7 @@ impl Checker<'_> {
                     && (*m == target
                         || self.upcasts_to(*m, target)
                         || (target.is_structural()
-                            && self.structural_mismatch(*m, target) == Some(None)))
+                            && self.conversion_mismatch(*m, target) == Some(None)))
             })
         {
             // References to subclasses of `target`, or values of an
@@ -1643,7 +1663,7 @@ impl Checker<'_> {
             e.ty = target;
             return e;
         }
-        if let Some(mismatch) = self.structural_mismatch(e.ty, target) {
+        if let Some(mismatch) = self.conversion_mismatch(e.ty, target) {
             match mismatch {
                 None => {
                     // Object references are used as they are; member access
@@ -6641,7 +6661,7 @@ impl Checker<'_> {
         ))
     }
 
-    fn as_cast(&mut self, x: hir::Expr, target: Ty, span: Span) -> hir::Expr {
+    pub(crate) fn as_cast(&mut self, x: hir::Expr, target: Ty, span: Span) -> hir::Expr {
         if x.ty == Ty::Error || target == Ty::Error {
             return error_expr(span);
         }

@@ -322,7 +322,10 @@ pub fn lower_program_with_sources(prog: &hir::Program, sources: Option<&SourceMa
                 fields: t
                     .fields
                     .iter()
-                    .map(|&f| classes[class.0 as usize].fields[f as usize])
+                    .map(|&f| match f {
+                        hir::ABSENT_FIELD => (crate::ABSENT_FIELD, ElemKind::F64),
+                        f => classes[class.0 as usize].fields[f as usize],
+                    })
                     .collect(),
                 methods: t.methods.iter().map(|f| FuncId(f.0)).collect(),
             },

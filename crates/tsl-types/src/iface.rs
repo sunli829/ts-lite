@@ -69,6 +69,53 @@ fn required_names(m: &Members) -> Vec<String> {
     out
 }
 
+/// Whether an interface field of type `t` may be missing from a class
+/// (an optional property, as [`required_names`] has it).
+pub(crate) fn optional_field(t: Ty) -> bool {
+    t.members().contains(&Ty::Undefined)
+}
+
+/// Whether a class field of type `have`, not of interface field type
+/// `want`'s representation, is read and written by name as it: `want` is
+/// optional, and each of `have`'s members one of its (`number` for `number
+/// | undefined`).
+fn by_name_fits(have: Ty, want: Ty) -> bool {
+    let members = want.members();
+    // (A function of the parameters of one among them, returning one of
+    // the values it returns in its representation: `() => "a"` for `() =>
+    // string | undefined`; a read checks the closure's representation.)
+    let fn_fits = |m: Ty| {
+        let Some((ps, r)) = m.signature() else {
+            return false;
+        };
+        members.iter().any(|w| {
+            w.signature().is_some_and(|(wps, wr)| {
+                wps == ps
+                    && (wr == r
+                        || r.repr() == wr.repr()
+                            && r.members()
+                                .iter()
+                                .all(|x| wr.members().iter().any(|y| x == y || x.lit_within(*y))))
+            })
+        })
+    };
+    optional_field(want)
+        && have.members().iter().all(|m| {
+            m.is_value()
+                && (members.contains(m) || members.iter().any(|w| m.lit_within(*w)) || fn_fits(*m))
+        })
+}
+
+/// Whether members `m` have a field, method or accessor named `name`.
+fn has_name(m: &Members, name: &str) -> bool {
+    m.fields
+        .iter()
+        .any(|f| f.0 == name || f.0.strip_suffix("#fn") == Some(name))
+        || m.methods.iter().any(|x| {
+            x.0 == name || x.0.strip_prefix("get#").or(x.0.strip_prefix("set#")) == Some(name)
+        })
+}
+
 /// For matching classes to an interface of methods (see
 /// [`Checker::class_mismatch`]): by method, the names of the class members
 /// that decide whether a class has it.
@@ -95,7 +142,10 @@ fn method_names(m: &Members) -> MethodNames {
         let mut required = true;
         if let Some(p) = n.strip_prefix("get#") {
             names.push(p.to_string());
-            required = !(r.is_nullable() && r.non_null().signature().is_some());
+            // (An optional property a class may not have, see
+            // `class_mismatch_of`.)
+            required =
+                !(optional_field(*r) || r.is_nullable() && r.non_null().signature().is_some());
         } else if let Some(p) = n.strip_prefix("set#") {
             names.push(p.to_string());
             names.push(crate::accessor::getter(p));
@@ -1139,6 +1189,72 @@ impl Checker<'_> {
         !d.has_errors() && y.ty == to && crate::expr::same_value(&x, &y)
     }
 
+    /// Whether class `class` has a method or accessor named `name`.
+    /// [`by_name_fits`], and also with members of other representations
+    /// read by name as values of `want`: objects that convert to one of its
+    /// object types (`{ duration: 800 }` for `Motion | undefined`, checked
+    /// against its interface when read), arrays of its arrays' literal
+    /// elements (`"tabular-nums"[]` for `readonly FontVariant[]`).
+    pub(crate) fn by_name_fits_deep(&mut self, have: Ty, want: Ty) -> bool {
+        if by_name_fits(have, want) {
+            return true;
+        }
+        if !optional_field(want) || self.by_name_stack.contains(&(have, want)) {
+            return optional_field(want);
+        }
+        self.by_name_stack.push((have, want));
+        let wants = want.members();
+        let mut ok = true;
+        for m in have.members() {
+            if !m.is_value() {
+                ok = false;
+                break;
+            }
+            if wants.contains(&m) || wants.iter().any(|w| m.lit_within(*w)) || by_name_fits(m, want)
+            {
+                continue;
+            }
+            let fits = if let Some(me) = m.elem() {
+                wants.iter().any(|w| {
+                    w.elem().is_some_and(|we| {
+                        me.repr() == we.repr()
+                            && me
+                                .members()
+                                .iter()
+                                .all(|x| we.members().iter().any(|y| x == y || x.lit_within(*y)))
+                    })
+                })
+            } else if m.is_reference()
+                && m.signature().is_none()
+                && (self.class_index(m).is_some() || m.is_structural())
+            {
+                let objects: Vec<Ty> = wants
+                    .iter()
+                    .copied()
+                    .filter(|w| w.is_structural() && w.signature().is_none() && !w.is_nullish())
+                    .collect();
+                objects
+                    .into_iter()
+                    .any(|w| self.conversion_mismatch(m, w) == Some(None))
+            } else {
+                false
+            };
+            if !fits {
+                ok = false;
+                break;
+            }
+        }
+        self.by_name_stack.pop();
+        ok
+    }
+
+    fn has_member_named(&self, class: usize, name: &str) -> bool {
+        self.classes[class].methods.iter().any(|m| {
+            m.name == name
+                || m.name.strip_prefix("get#").or(m.name.strip_prefix("set#")) == Some(name)
+        })
+    }
+
     pub(crate) fn class_mismatch(&mut self, class: usize, members: &Members) -> Option<String> {
         self.class_mismatch_of(class, members, None)
     }
@@ -1159,14 +1275,23 @@ impl Checker<'_> {
             }
         }
         for (name, ty, _) in &members.fields {
-            match self.classes[class].field(name) {
-                Some((_, f)) if f.ty.within(*ty) => {}
-                Some((_, f)) => {
+            match self.classes[class].field(name).map(|(_, f)| f.ty) {
+                Some(fty) if fty.within(*ty) => {}
+                // (Of another representation, `number` for `number |
+                // undefined`: read by name too.)
+                Some(fty) if self.absent_ok && self.by_name_fits_deep(fty, *ty) => {}
+                Some(fty) => {
                     return Some(format!(
-                        "field `{name}` has type `{}`, but `{ty}` is required",
-                        f.ty
+                        "field `{name}` has type `{fty}`, but `{ty}` is required"
                     ))
                 }
+                // An optional property the class does not have (`{ opacity:
+                // 0.5 }` as a `ViewStyle`): read by name, so `undefined`,
+                // or what was written through the interface (the itable
+                // has no field for it, see `hir::ITable::fields`).
+                None if self.absent_ok
+                    && optional_field(*ty)
+                    && !self.has_member_named(class, name) => {}
                 None => return Some(format!("field `{name}` is missing")),
             }
         }
@@ -1214,7 +1339,10 @@ impl Checker<'_> {
                     let fty = f.ty;
                     // (A function of another signature: converted as it is
                     // read, see `converting_field_thunk`.)
-                    if fty == *ret || self.fn_field_converts(fty, *ret) {
+                    if fty == *ret
+                        || self.fn_field_converts(fty, *ret)
+                        || (self.absent_ok && self.by_name_fits_deep(fty, *ret))
+                    {
                         continue;
                     }
                     return Some(format!(
@@ -1241,25 +1369,40 @@ impl Checker<'_> {
                         continue;
                     }
                 }
+                // An optional property it does not have: read by name, from
+                // the dynamic area (see `opt_method_getter_thunk`).
+                if self.absent_ok && optional_field(*ret) && !self.has_member_named(class, prop) {
+                    continue;
+                }
                 return Some(format!("property `{prop}` is missing"));
             }
             if let Some(prop) = name.strip_prefix("set#") {
-                if let Some((_, f)) = self.classes[class].field(prop) {
+                if let Some(fty) = self.classes[class].field(prop).map(|(_, f)| f.ty) {
                     // (A `readonly` field too, as in TypeScript, where
                     // `readonly` does not affect assignability; writes
                     // through the interface change it, as in JavaScript.)
-                    if params.first().copied() == Some(f.ty) {
+                    if params.first().copied() == Some(fty) {
+                        continue;
+                    }
+                    // (Of a wider type, `number | undefined` for `number`:
+                    // a write converts as `as` does, see
+                    // `converting_field_thunk`.)
+                    if self.absent_ok
+                        && params
+                            .first()
+                            .is_some_and(|&t| self.by_name_fits_deep(fty, t))
+                    {
                         continue;
                     }
                     // A function field of another signature: a write
                     // converts the value, or throws a `TypeError` when it
                     // cannot (TypeScript does not check writes).
-                    if fn_like(f.ty) && params.first().copied().is_some_and(fn_like) {
+                    if fn_like(fty) && params.first().copied().is_some_and(fn_like) {
                         continue;
                     }
                     return Some(format!(
                         "field `{prop}` has type `{}`, but `{}` is required",
-                        f.ty,
+                        fty,
                         params.first().copied().unwrap_or(Ty::Error)
                     ));
                 }
@@ -1269,6 +1412,14 @@ impl Checker<'_> {
                 if self.classes[class]
                     .method(&crate::accessor::getter(prop))
                     .is_some()
+                {
+                    continue;
+                }
+                // (An optional property it does not have: written by name,
+                // into the dynamic area, see `dyn_setter_thunk`.)
+                if self.absent_ok
+                    && params.first().is_some_and(|&t| optional_field(t))
+                    && !self.has_member_named(class, prop)
                 {
                     continue;
                 }
@@ -1444,6 +1595,17 @@ impl Checker<'_> {
 
     /// Whether a value of type `from` may be used where `to` (an
     /// interface-like type) is expected; the reason when it may not.
+    /// [`Checker::structural_mismatch`] for a conversion: optional
+    /// properties of `to` that `from`'s objects lack, or have in another
+    /// representation, are read and written by name (their itables have
+    /// no field for them, see `hir::ITable::fields`).
+    pub(crate) fn conversion_mismatch(&mut self, from: Ty, to: Ty) -> Option<Option<String>> {
+        let saved = std::mem::replace(&mut self.absent_ok, true);
+        let out = self.structural_mismatch(from, to);
+        self.absent_ok = saved;
+        out
+    }
+
     pub(crate) fn structural_mismatch(&mut self, from: Ty, to: Ty) -> Option<Option<String>> {
         prof("structural_mismatch", || {
             self.structural_mismatch_(from, to)
@@ -1456,6 +1618,76 @@ impl Checker<'_> {
             return Some(self.class_mismatch(class, &want));
         }
         if let Some(have) = self.members_of(from) {
+            // An object type (an object literal's) without optional
+            // properties of `to`: they are read by name (as in
+            // `class_mismatch`, its objects' itables have no field for them).
+            if self.absent_ok && matches!(from.kind(), hir::TyKind::Object(_)) {
+                let mut read_by_name = HashSet::new();
+                for f in &want.fields {
+                    let fits = match have.fields.iter().find(|h| h.0 == f.0) {
+                        Some(h) => !h.1.within(f.1) && self.by_name_fits_deep(h.1, f.1),
+                        None => optional_field(f.1) && !has_name(&have, &f.0),
+                    };
+                    if fits {
+                        read_by_name.insert(f.0.clone());
+                    }
+                }
+                let by_name = |f: &(String, Ty, bool)| read_by_name.contains(&f.0);
+                // (Optional methods `f?(): R` it omits, or has as a field
+                // of a function its objects' itables convert, as in
+                // `class_mismatch`.)
+                let mut methods = Vec::new();
+                for (i, (n, _, r)) in want.methods.iter().enumerate() {
+                    let Some(p) = n.strip_prefix("get#") else {
+                        continue;
+                    };
+                    if !(r.is_nullable() && r.non_null().signature().is_some()) {
+                        continue;
+                    }
+                    let fits = match have.fields.iter().find(|h| h.0 == p) {
+                        Some(h) => h.1 == *r || self.fn_field_converts(h.1, *r),
+                        None => !has_name(&have, p),
+                    };
+                    if fits {
+                        methods.push(i);
+                    }
+                }
+                // (Accessors of a property of another representation, as
+                // the fields above.)
+                for (i, (n, ps, r)) in want.methods.iter().enumerate() {
+                    let (p, t) = match (n.strip_prefix("get#"), n.strip_prefix("set#")) {
+                        (Some(p), _) => (p, *r),
+                        (_, Some(p)) => match ps.first() {
+                            Some(&t) => (p, t),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    let have_ty = have
+                        .methods
+                        .iter()
+                        .find(|m| m.0 == format!("get#{p}"))
+                        .map(|m| m.2)
+                        .or_else(|| have.fields.iter().find(|f| f.0 == p).map(|f| f.1));
+                    let fits = match have_ty {
+                        Some(h) => h == t || self.by_name_fits_deep(h, t),
+                        None => optional_field(t) && !has_name(&have, p),
+                    };
+                    if fits && !methods.contains(&i) {
+                        methods.push(i);
+                    }
+                }
+                if want.fields.iter().any(by_name) || !methods.is_empty() {
+                    let mut want = (*want).clone();
+                    want.fields.retain(|f| !by_name(f));
+                    let mut i = 0;
+                    want.methods.retain(|_| {
+                        i += 1;
+                        !methods.contains(&(i - 1))
+                    });
+                    return Some(self.members_mismatch(&have, &want));
+                }
+            }
             return Some(self.members_mismatch(&have, &want));
         }
         if let Some(mismatch) = self.builtin_mismatch(from, &want) {
@@ -2785,9 +3017,34 @@ impl Checker<'_> {
 
     /// The classes that get an itable for interface type `ty`.
     fn itable_classes(&mut self, members: &Members) -> Vec<usize> {
-        // (A class matches only with every field: those with the first.)
-        let candidates: Vec<usize> = match members.fields.first() {
+        let saved = std::mem::replace(&mut self.absent_ok, true);
+        let out = self.itable_classes_(members);
+        self.absent_ok = saved;
+        out
+    }
+
+    fn itable_classes_(&mut self, members: &Members) -> Vec<usize> {
+        // (A class matches only with every field it must have: those with
+        // the first.)
+        let names = method_names(members);
+        let candidates: Vec<usize> = match members.fields.iter().find(|f| !optional_field(f.1)) {
             Some((name, _, _)) => self.classes_with_field(name),
+            // Of optional properties only (a "weak type", as the props of a
+            // component or a style): the classes with one of them, or with
+            // no members (`{}`), as TypeScript allows to convert. (Others
+            // given the type by `as` are read by name, without an itable.)
+            None if names.required.is_empty()
+                && members.ctor.is_none()
+                && members.generic.is_empty() =>
+            {
+                let all: Vec<&str> = members
+                    .fields
+                    .iter()
+                    .map(|f| f.0.as_str())
+                    .chain(names.of.iter().flatten().map(String::as_str))
+                    .collect();
+                self.classes_with_member_or_empty(&all)
+            }
             None => (0..self.classes.len()).collect(),
         };
         let candidates: Vec<usize> = candidates
@@ -2808,7 +3065,6 @@ impl Checker<'_> {
                 .collect();
         }
         let verify = std::env::var_os("TSL_VERIFY_ITABLES").is_some();
-        let names = method_names(members);
         let mut sets = std::mem::take(&mut self.class_name_sets);
         let out = candidates
             .into_iter()
@@ -2986,25 +3242,30 @@ impl Checker<'_> {
             for p in fn_props {
                 self.any_to_callable(p);
             }
-            let fields = &members.fields;
-            let mut todo: Vec<Ty> = fields.iter().map(|f| f.1).collect();
-            let mut seen = Vec::new();
-            while let Some(x) = todo.pop() {
-                if seen.contains(&x) {
-                    continue;
-                }
-                seen.push(x);
-                for m in x.flat().members() {
-                    if let Some(e) = m.elem() {
-                        todo.push(e);
-                    } else if let Some(es) = m.tuple_fields().filter(|_| m.tuple_array().is_some())
-                    {
-                        todo.extend(es);
-                    } else if m.is_structural() && m.signature().is_none() && !m.is_nullish() {
-                        self.iface_id(m);
-                    }
-                }
-            }
+            self.register_nested_ifaces(members.fields.iter().map(|f| f.1).collect());
+        }
+        // The object types in the optional properties of all of them: those
+        // a class does not have, or has of a narrower type, are read by name
+        // (`hir::ABSENT_FIELD`, `opt_method_getter_thunk`), and checked.
+        let mut k = 0;
+        while k < self.used_ifaces.len() {
+            let t = self.used_ifaces[k];
+            k += 1;
+            let members = self.members_of(t).unwrap_or_default();
+            let optional: Vec<Ty> = members
+                .fields
+                .iter()
+                .map(|f| f.1)
+                .chain(
+                    members
+                        .methods
+                        .iter()
+                        .filter(|m| m.0.starts_with("get#") && m.1.is_empty())
+                        .map(|m| m.2),
+                )
+                .filter(|&t| optional_field(t))
+                .collect();
+            self.register_nested_ifaces(optional);
         }
         prof_add("interfaces: opened", opened_started.elapsed());
         let used = self.used_ifaces.clone();
@@ -3111,9 +3372,20 @@ impl Checker<'_> {
                     )
                     .collect(),
             });
+            let match_started = std::time::Instant::now();
             let classes = prof("interfaces: matching classes", || {
                 self.itable_classes(&members)
             });
+            if crate::timing_on() && match_started.elapsed().as_millis() >= 100 {
+                eprintln!(
+                    "timing     slow match: {:.1} ms, {} classes, {} fields, {} methods: {}",
+                    match_started.elapsed().as_secs_f64() * 1000.0,
+                    classes.len(),
+                    members.fields.len(),
+                    members.methods.len(),
+                    ty
+                );
+            }
             let itables_started = std::time::Instant::now();
             for class in classes {
                 let generic: Vec<hir::FuncId> = insts
@@ -3152,7 +3424,10 @@ impl Checker<'_> {
                                 self.converting_field_thunk(class, prop, fi, fty, params[0], true)
                                     .unwrap_or_else(|| self.no_setter_thunk(class, prop, params))
                             }
-                            None => self.no_setter_thunk(class, prop, params),
+                            None if self.has_member_named(class, prop) => {
+                                self.no_setter_thunk(class, prop, params)
+                            }
+                            None => self.dyn_setter_thunk(class, prop, params[0]),
                         }
                     } else {
                         unreachable!("matched method `{n}`")
@@ -3163,7 +3438,12 @@ impl Checker<'_> {
                 let fields_idx: Vec<u32> = members
                     .fields
                     .iter()
-                    .map(|(n, _, _)| self.classes[class].field(n).expect("matched").0 as u32)
+                    .map(|(n, t, _)| {
+                        self.classes[class]
+                            .field(n)
+                            .filter(|(_, f)| f.ty.within(*t))
+                            .map_or(hir::ABSENT_FIELD, |(i, _)| i as u32)
+                    })
                     .collect();
                 itables.push(hir::ITable {
                     class: hir::Implementor::Class(hir::ClassId(class as u32)),
@@ -3416,6 +3696,9 @@ impl Checker<'_> {
             let v = mk(ExprKind::Load(Place::Local(LocalId(1))), want, span);
             let value = if self.fn_field_converts(want, field_ty) {
                 self.coerce(v, field_ty)
+            } else if self.by_name_fits_deep(field_ty, want) {
+                // (`number | undefined` for `number`: as `as` converts.)
+                self.as_cast(v, field_ty, span)
             } else {
                 self.fn_downcast(&v, field_ty, span)?
             };
@@ -3524,6 +3807,107 @@ impl Checker<'_> {
         id
     }
 
+    /// Whether the object types an `any` value converted to `t` is checked
+    /// against (its members', elements', ...) are interfaces already (as
+    /// the conversion needs; those registered while interfaces are
+    /// finished are not).
+    fn cast_ifaces_known(&self, t: Ty) -> bool {
+        let mut todo = vec![t];
+        let mut seen = Vec::new();
+        while let Some(x) = todo.pop() {
+            if seen.contains(&x) {
+                continue;
+            }
+            seen.push(x);
+            for m in x.without_ext().flat().members() {
+                if let Some(e) = m.elem() {
+                    todo.push(e);
+                } else if let Some(v) = m.dict_value() {
+                    todo.push(v);
+                } else if let Some(es) = m.tuple_fields() {
+                    todo.extend(es);
+                } else if m.is_structural()
+                    && m.signature().is_none()
+                    && !m.is_nullish()
+                    && !self.used_iface_ids.contains_key(&m)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Registers the object types in `types` (their members', elements',
+    /// tuples' elements) as interfaces, for values read by name and checked
+    /// against them.
+    fn register_nested_ifaces(&mut self, mut todo: Vec<Ty>) {
+        let mut seen = Vec::new();
+        while let Some(x) = todo.pop() {
+            if seen.contains(&x) {
+                continue;
+            }
+            seen.push(x);
+            for m in x.flat().members() {
+                if let Some(e) = m.elem() {
+                    todo.push(e);
+                } else if let Some(es) = m.tuple_fields().filter(|_| m.tuple_array().is_some()) {
+                    todo.extend(es);
+                } else if m.is_structural() && m.signature().is_none() && !m.is_nullish() {
+                    self.iface_id(m);
+                }
+            }
+        }
+    }
+
+    /// A setter thunk for an optional property `prop` the class does not
+    /// have: writes it by name, into the object's dynamic area (design doc
+    /// 11.17). One for every class (its receiver is not used as a class).
+    fn dyn_setter_thunk(&mut self, class: usize, prop: &str, param: Ty) -> hir::FuncId {
+        let key = (usize::MAX, format!("set#{prop}"), param);
+        if let Some(&id) = self.opt_method_thunks.get(&key) {
+            return id;
+        }
+        let class_ty = self.classes[class].ty;
+        let span = Span::default();
+        let locals = vec![
+            hir::Local {
+                name: "this".into(),
+                ty: class_ty,
+                boxed: false,
+            },
+            hir::Local {
+                name: "#p0".into(),
+                ty: param,
+                boxed: false,
+            },
+        ];
+        let this = mk(ExprKind::Load(Place::Local(LocalId(0))), class_ty, span);
+        let value = mk(ExprKind::Load(Place::Local(LocalId(1))), param, span);
+        let key_expr = Self::str_const(prop, span);
+        let write = self.any_prim(hir::InstPrim::ReflectSet, vec![this, key_expr, value], span);
+        let name = format!("dynset#{prop}");
+        let id = hir::FuncId(self.funcs.len() as u32);
+        self.push_synth_func(crate::SynthFunc {
+            name: name.clone(),
+            params: vec![param],
+            ret: Some(Ty::Void),
+            hir: Some(hir::Function {
+                name,
+                params: vec![LocalId(0), LocalId(1)],
+                ret: Ty::Void,
+                locals,
+                body: vec![hir::Stmt::Expr(write)],
+                span,
+                captures: None,
+            }),
+            this_class: Some(class),
+            class_scope: Some(class),
+        });
+        self.opt_method_thunks.insert(key, id);
+        id
+    }
+
     /// Synthesizes (and caches) a getter thunk for an optional interface method
     /// `f?(...): R` on `class`: returns a bound closure if `class` implements
     /// method `f`, or `undefined` if omitted.
@@ -3561,8 +3945,18 @@ impl Checker<'_> {
                 span,
             );
             self.coerce(closure, ret_ty)
-        } else {
+        } else if !(self.castable(ret_ty) && self.cast_ifaces_known(ret_ty)) {
+            // (Of a type an `any` value cannot be checked against now: as
+            // if absent.)
             mk(ExprKind::Const(hir::Const::Undefined), ret_ty, span)
+        } else {
+            // Read by name: the object's dynamic area may have it (a spread
+            // of an `object` value, `Object.assign`; design doc 11.17),
+            // `undefined` when it does not.
+            let this = mk(ExprKind::Load(Place::Local(LocalId(0))), class_ty, span);
+            let key = Self::str_const(prop, span);
+            let read = self.any_prim(hir::InstPrim::ReflectProp, vec![this, key], span);
+            self.as_cast(read, ret_ty, span)
         };
         let name = if omitted {
             format!("opt#{prop}")

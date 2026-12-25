@@ -88,6 +88,21 @@ impl Writer<'_> {
         depth: usize,
         out: &mut String,
     ) -> Result<bool, RuntimeError> {
+        // (`undefined` in a `number` or `boolean` slot: no JSON form, as
+        // the value `undefined`; `null` there is `null`.)
+        match (elem, raw) {
+            (ElemKind::F64, tsl_runtime::UNDEFINED_F64) => return Ok(false),
+            (ElemKind::F64, tsl_runtime::NULL_F64) => {
+                out.push_str("null");
+                return Ok(true);
+            }
+            (ElemKind::Bool, r) if r & 0xff == tsl_runtime::UNDEFINED_BOOL => return Ok(false),
+            (ElemKind::Bool, r) if r & 0xff == tsl_runtime::NULL_BOOL => {
+                out.push_str("null");
+                return Ok(true);
+            }
+            _ => {}
+        }
         let k = match elem {
             ElemKind::F64 => 0,
             ElemKind::F32 => 1,

@@ -2918,6 +2918,9 @@ unsafe fn iface_read(
         return Ok(None);
     };
     let (off, size, is_ref) = t.fields[member as usize];
+    if size == 0 {
+        return Ok(None);
+    }
     // SAFETY: the itable gives a field of the object's class.
     let v = unsafe {
         if is_ref {
@@ -2954,6 +2957,9 @@ unsafe fn iface_write(
         return Ok(false);
     };
     let (off, size, is_ref) = t.fields[member as usize];
+    if size == 0 {
+        return Ok(false);
+    }
     // SAFETY: as above.
     unsafe {
         if is_ref {

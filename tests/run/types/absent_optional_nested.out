@@ -1,0 +1,3 @@
+console.log: 800 easeOut 120 undefined undefined undefined undefined undefined
+console.log: red tabular-nums 12 none
+console.log: 450 easeInEaseOut opacity easeInEaseOut opacity

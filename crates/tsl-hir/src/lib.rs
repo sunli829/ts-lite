@@ -60,7 +60,9 @@ pub struct Iface {
 }
 
 /// How values of `class` implement `iface`: the class field index of
-/// each interface field and the implementation of each method.
+/// each interface field ([`ABSENT_FIELD`] for an optional property the
+/// class does not have, read and written by name) and the implementation
+/// of each method.
 #[derive(Debug, Clone)]
 pub struct ITable {
     pub class: Implementor,
@@ -68,6 +70,9 @@ pub struct ITable {
     pub fields: Vec<u32>,
     pub methods: Vec<FuncId>,
 }
+
+/// In [`ITable::fields`]: a property the class does not have.
+pub const ABSENT_FIELD: u32 = u32::MAX;
 
 /// The type of the values an [`ITable`] is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

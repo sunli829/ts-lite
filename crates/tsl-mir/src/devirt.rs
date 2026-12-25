@@ -81,7 +81,9 @@ pub fn devirtualize_interfaces(prog: &mut Program) -> bool {
                                 if let Some(&(offset, elem)) =
                                     prog.itables[ti].fields.get(*member as usize)
                                 {
-                                    if elem_matches_mty(elem, f.vars[dst.0 as usize]) {
+                                    if offset != crate::ABSENT_FIELD
+                                        && elem_matches_mty(elem, f.vars[dst.0 as usize])
+                                    {
                                         *inst = Inst::FieldGet {
                                             dst: *dst,
                                             object: *object,
@@ -106,7 +108,9 @@ pub fn devirtualize_interfaces(prog: &mut Program) -> bool {
                                 if let Some(&(offset, elem)) =
                                     prog.itables[ti].fields.get(*member as usize)
                                 {
-                                    if elem_matches_mty(elem, f.vars[value.0 as usize]) {
+                                    if offset != crate::ABSENT_FIELD
+                                        && elem_matches_mty(elem, f.vars[value.0 as usize])
+                                    {
                                         *inst = Inst::FieldSet {
                                             object: *object,
                                             offset,

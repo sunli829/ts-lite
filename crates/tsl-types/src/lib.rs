@@ -984,6 +984,12 @@ struct Checker<'a> {
     pub(crate) global_file_ifaces: HashSet<usize>,
     /// Set while `implicit_open` must not apply (see `check_expr_coerce`).
     pub(crate) no_implicit_open: bool,
+    /// Matching objects to interfaces for a conversion or an itable (see
+    /// `conversion_mismatch`).
+    pub(crate) absent_ok: bool,
+    /// The (value, property) type pairs `by_name_fits_deep` is checking
+    /// (a recursive type fits where it recurs).
+    pub(crate) by_name_stack: Vec<(Ty, Ty)>,
     /// Functions, classes and enums merged with a namespace of the same
     /// name (`function f() {}` + `namespace f { ... }`): the namespace's
     /// index in `Module::namespaces`.
@@ -1316,6 +1322,8 @@ impl<'a> Checker<'a> {
             prelude_ifaces: HashSet::new(),
             global_file_ifaces: HashSet::new(),
             no_implicit_open: false,
+            absent_ok: false,
+            by_name_stack: Vec::new(),
             ns_merges: Vec::new(),
             init: None,
             next_label: 0,

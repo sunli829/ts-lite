@@ -1117,10 +1117,14 @@ pub struct ITable {
     /// [`BUILTIN_ROWS`], or `BUILTIN_ROWS + i` for array type `i`.
     pub class: u32,
     pub iface: u32,
-    /// Offset and representation of each interface field in the class.
+    /// Offset and representation of each interface field in the class
+    /// ([`ABSENT_FIELD`]: none, the property read and written by name).
     pub fields: Vec<(u32, ElemKind)>,
     pub methods: Vec<FuncId>,
 }
+
+/// In [`ITable::fields`]: an optional property the class does not have.
+pub const ABSENT_FIELD: u32 = u32::MAX;
 
 /// An interface as values without an itable for it are used through it
 /// (an open interface, see `hir::Iface::open`): its members by name.

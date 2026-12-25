@@ -24,6 +24,11 @@ pub(crate) struct ClassFields {
     /// How many of the classes were seen.
     indexed: usize,
     by_name: HashMap<String, Vec<usize>>,
+    /// By the names of their members: fields, methods, and the properties
+    /// of accessors (`p` for `get#p`).
+    by_member: HashMap<String, Vec<usize>>,
+    /// Those without members (`{}`).
+    empty: Vec<usize>,
     /// The classes seen but not resolved yet.
     pending: Vec<usize>,
 }
@@ -362,26 +367,62 @@ impl Checker<'_> {
     /// The classes that may have a field `name`, in order: those resolved
     /// with one, and those not resolved yet (whose fields may change).
     pub(crate) fn classes_with_field(&self, name: &str) -> Vec<usize> {
+        self.indexed_classes(|f| f.by_name.get(name).cloned().unwrap_or_default())
+    }
+
+    /// The classes that may have a member named one of `names` (a field,
+    /// a method, an accessor's property), or none at all, in order (with
+    /// those not resolved yet).
+    pub(crate) fn classes_with_member_or_empty(&self, names: &[&str]) -> Vec<usize> {
+        self.indexed_classes(|f| {
+            let mut out = f.empty.clone();
+            for n in names {
+                out.extend(f.by_member.get(*n).into_iter().flatten().copied());
+            }
+            out
+        })
+    }
+
+    /// The classes `pick` gives from the index, brought up to date, and
+    /// those not resolved yet; sorted.
+    fn indexed_classes(&self, pick: impl FnOnce(&ClassFields) -> Vec<usize>) -> Vec<usize> {
         let mut index = self.class_fields.borrow_mut();
         let ClassFields {
             indexed,
             by_name,
+            by_member,
+            empty,
             pending,
         } = &mut *index;
         pending.extend(*indexed..self.classes.len());
         *indexed = self.classes.len();
         pending.retain(|&c| {
-            if self.classes[c].state != ResolveState::Done {
+            let class = &self.classes[c];
+            if class.state != ResolveState::Done {
                 return true;
             }
-            for f in &self.classes[c].fields {
+            for f in &class.fields {
                 by_name.entry(f.name.clone()).or_default().push(c);
+                by_member.entry(f.name.clone()).or_default().push(c);
+            }
+            for m in &class.methods {
+                by_member.entry(m.name.clone()).or_default().push(c);
+                if let Some(p) = m
+                    .name
+                    .strip_prefix("get#")
+                    .or_else(|| m.name.strip_prefix("set#"))
+                {
+                    by_member.entry(p.to_string()).or_default().push(c);
+                }
+            }
+            if class.fields.is_empty() && class.methods.is_empty() {
+                empty.push(c);
             }
             false
         });
-        // (Classes resolve out of order, and a field may repeat.)
-        let mut out = by_name.get(name).cloned().unwrap_or_default();
-        out.extend(pending.iter().copied());
+        // (Classes resolve out of order, and a member may repeat.)
+        let mut out = pick(&index);
+        out.extend(index.pending.iter().copied());
         out.sort_unstable();
         out.dedup();
         out
