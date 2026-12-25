@@ -252,6 +252,44 @@ Debt:
   the JSX output (27,600).
 - `itable_index` is classes × interfaces (~37 MB for the gallery).
 
+### In progress: absent optional properties (ts-lite `da0d8ce`, wip)
+
+To drop the literal-layout re-check, objects lacking an interface's
+optional properties (or holding them in a narrower representation:
+`number` for `number | null | undefined`, literals, nested objects that
+convert, literal arrays) convert to it directly. Their itables mark such
+fields `ABSENT_FIELD` (size 0 in bytecode), so reads and writes go by name
+through the dynamic area. Absent optional accessor properties get shared
+by-name getter / setter thunks. Interfaces of optional properties only
+match classes sharing a member name, or empty classes (TS weak types).
+Tests: `tests/run/types/absent_optional_*.ts`; probes in
+`E:/tmp-build/probe/`.
+
+State when handed over (2026-12-25):
+
+- The full test has **not** been run on this commit. The lang tests passed
+  before the last change (`by_name_fits_deep`); fmt and clippy are clean.
+- Gallery run 21 (`E:/tmp-build/gal-timing21.log`): 279.6 s, slower than
+  186 s. Two reasons: matching classes takes 60 s (was 7.7 s), and the
+  re-check still runs for 14 layout errors. `by_name_fits_deep` since then
+  should remove all but one of those errors. Run 22
+  (`gal-timing22.log`) prints a `slow match` line for each slow
+  interface, to find where the 60 s goes.
+- The remaining layout error is a `Live<T>` field:
+  `selected: () => boolean` as
+  `boolean | undefined | (() => boolean | undefined)`. The closure's
+  return representation (bool) differs from the target's (ref), so the
+  by-name read's cast fails. It needs an adapter, like `field_adapters`
+  of open interfaces.
+- Debt: writing through an interface a value the class field cannot hold
+  throws a `TypeError` (node writes it). Examples: `"big"` into a
+  `"small"` field, a `Motion` into a field of type `{ duration: number }`.
+- Debt: a by-name getter whose type has object types that were not
+  registered before itables are built returns `undefined`
+  (`cast_ifaces_known`).
+- Once no layout hints remain, the literal-layout machinery
+  (`note_literal_layout`, passes 2–4) can be removed.
+
 ## Build and packaging
 
 - **Absolute-ish path dependency.** `nsh-tsl` depends on ts-lite and nsh-jsx
