@@ -69,6 +69,32 @@ cargo run -p nsh-platform-windows --no-default-features \
     --example tsl_run -- examples/counter/App.tsx
 ```
 
+**`nsh run --vm tsl`** (2026-12-25): the CLI runs an app on ts-lite.
+`nsh-windows-host` has features `js` (default: QuickJS, `--dev-server` /
+`--bundle`) and `tsl` (`--ts-lite <App.tsx>`, built with
+`--no-default-features --features tsl`); `nsh_platform_windows::ts_lite_app`
+makes the app from the entry and its `nsh.json` (window, id, capabilities,
+assets in place), which `tsl_run` uses too. `nsh run --vm tsl` builds that
+host from the checkout (`runtime::ts_lite_host`, or `NSH_TSL_HOST`), copies
+it beside the QuickJS one as `nsh-windows-host-tsl.exe` and starts it with
+the entry's path, stopping it as `run_local` does (its own process group,
+a job, Ctrl-C). Debt:
+- No dev server: no hot reload (a change needs the app started again), the
+  host's log goes to the terminal, no error overlay. Fix: the dev client
+  without `js` (gate `BYTECODE_VERSION`), a bundle event making
+  `Bundle::ts_lite` from the entry, a patch taken as a full reload.
+- `--target windows` only; apps with crates of their own (`"rust"`,
+  `"dependencies"`) are refused: the generated workspace's hosts take
+  `nsh-windows-host` with `js` (and the `hack` crate unifies features, so
+  `js-core` would come back). Fix: a `windows-host-tsl` crate there, out of
+  the feature unification.
+- No distribution ships a ts-lite host; only a checkout builds one. Each
+  build of either host relinks `target/<profile>/nsh-windows-host.exe`,
+  which is why the copy.
+- Seen while checking: the visible main window's title is empty, the
+  hidden host window's is the app's name — the same on QuickJS (nsh's own,
+  not ts-lite's).
+
 The counter renders as on QuickJS and answers clicks (its value, its
 history's `Each`). It needed the implicit first window: on a desktop
 `mount` makes a modal node in the root, renders the app into it and sends
