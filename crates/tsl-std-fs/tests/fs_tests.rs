@@ -181,8 +181,12 @@ try {
           resolve();
         }
       }, 2000);
+      // (Unless an event came before: macOS also reports the write of
+      // "v1" just before the watch, and the directory is removed then.)
       setTimeout(() => {
-        writeFileSync(watchTarget, "v2");
+        if (!done) {
+          writeFileSync(watchTarget, "v2");
+        }
       }, 30);
     });
     assert.strictEqual(sawEvent, true);
