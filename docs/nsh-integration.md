@@ -8,8 +8,10 @@ what a better fix looks like. Remove an entry when it is fixed.
 
 - ts-lite side: worktree `conformance-gaps`, branch `nsh-support`
   (`crates/nsh-jsx`: nsh's JSX compiler as a ts-lite syntax transform).
-- nsh side: worktree `E:/work/nsh/.worktree/tsl-integration`, branch
-  `tsl-integration` (on nsh main `92c6396d6`, 2026-12-24):
+- nsh side: worktree `.worktree/tsl-integration` of the nsh checkout beside
+  ts-lite's (`E:/work/nsh`, `~/work/nsh`: nsh-tsl names ts-lite's crates by
+  a relative path between the two worktrees), branch `tsl-integration`
+  (on nsh main `92c6396d6`, 2026-12-24):
   - `crates/nsh-tsl`: the runtime. TypeScript sources in `runtime/`
     (`reactive.ts` the graph, `rt.ts` the renderer `nsh:rt`, `nsh.ts`,
     `desktop.ts`, `components.ts` the UI sets' components); `src/lib.rs`
@@ -30,7 +32,7 @@ what a better fix looks like. Remove an entry when it is fixed.
     `NSH_EXAMPLE=tasks/App.tsx cargo test -p nsh-tsl --test examples one --
     --ignored --nocapture`.
 
-## Status (2026-12-24)
+## Status (2026-12-25)
 
 Examples that start: counter, desktop, embedded, extra, gallery, hopper,
 host-echo, keyboard-capture, post-editor, rust-exports, tasks, tray (12
@@ -42,7 +44,8 @@ starts from going out as the HTML it came in as.
 rust-exports runs end to end on the engine (`nsh-engine` `tests/tsl.rs`:
 its module, class, callbacks and Rust signal). hopper renders its tabs,
 canvases and animations. The whole gallery (`examples/gallery/App.tsx`,
-every demo's module) compiles and starts (3573 ops). Gallery demos that
+every demo's module) compiles and starts (3787 ops), in a window on
+Windows and macOS. Gallery demos that
 start on their own: Updater,
 Animations, ReactivityDemo (`computed(async)`, `resource`,
 `linkedSignal`, `Loading`), TextViewDemo (`keymap`), System and Chat
@@ -56,8 +59,20 @@ does not: line 36 puts `hoverFill()` (a style, `{ backgroundColor }`)
 where a color goes, which tsc rejects too (nsh's demo is wrong; left as
 is). The survey mounts each, then answers its views' layout listeners
 (three rounds, a 900×700 frame) and counts the ops and the views laid
-out; it does not compare what they draw with QuickJS's. The
-website itself is to run JS that ts-lite emits (a later stage), not the VM.
+out; it does not compare what they draw with QuickJS's.
+
+**On the web** (2026-12-25): `nsh run | build | package --vm tsl --target
+web` (the CLI's feature `tsl`) type-checks the app with ts-lite and has the
+browser's engine run it: no VM there. What only ts-lite's language has is
+rewritten to TypeScript (`tsl-js`, `Vm::compile_js` with `keep_types`),
+through `nsh_tsl::check` and nsh-bundler's `Checker`; nsh's bundler does the
+rest, hot reload too (`docs/platforms.md` section 6, nsh's `docs/dev/web.md`
+"ts-lite"). Checked in Chromium: the gallery's 91 pages show the same text
+as a plain build's but for live numbers and times, with the same two errors
+(an image offline, `Tray` without a window); counter's buttons work; the dev
+server reloads a change and shows a type error until it is fixed. All 14
+examples bundle, and 86 of 87 website demos (not `el-split-view`, above).
+Not checked: other browsers, `nsh test --vm tsl --target web`.
 
 **In a native window** (2026-12-25): `nsh-platform-windows`'s example
 `tsl_run` (feature `tsl`, built without `js`) runs an app's `App.tsx` on
@@ -74,9 +89,13 @@ cargo run -p nsh-platform-windows --no-default-features \
 `--bundle`) and `tsl` (`--ts-lite <App.tsx>`, built with
 `--no-default-features --features tsl`); `nsh_platform_windows::ts_lite_app`
 makes the app from the entry and its `nsh.json` (window, id, capabilities,
-assets in place), which `tsl_run` uses too. `nsh run --vm tsl` builds that
-host from the checkout (`runtime::ts_lite_host`, or `NSH_TSL_HOST`), copies
-it beside the QuickJS one as `nsh-windows-host-tsl.exe` and starts it with
+assets in place), which `tsl_run` uses too. `nsh-macos-host` and
+`nsh_platform_macos` have the same features and functions
+(`--target macos`); what both read of the entry and its `nsh.json` is
+`nsh_engine::TsLiteApp` (an `nsh.json` that does not parse is an error).
+`nsh run --vm tsl` builds the target's host from the checkout
+(`runtime::ts_lite_host`, or `NSH_TSL_HOST`), copies it beside the QuickJS
+one as `nsh-windows-host-tsl.exe` / `nsh-macos-host-tsl` and starts it with
 the entry's path and the dev server (`--dev-server … --ts-lite <entry>`,
 through `run_local`). The platform's `dev` feature no longer implies `js`
 (the host's `js` / `tsl` features pick the VM and the parts); the dev
@@ -87,23 +106,30 @@ So the update prompt / Ctrl+R / F5, the log forwarded to the terminal and
 the error overlay work as on QuickJS (checked on a copy of the counter: an
 edit reloads, a type error shows `error[TSL2001]` in the overlay). ts-lite's
 `Error::Compile` now renders the errors before the warnings (the overlay
-showed 200 lines of cost notes first). Debt:
+showed 200 lines of cost notes first). On macOS the gallery was checked: its
+first page (Stocks) draws and updates, and an edit with `--auto-reload`
+compiles and shows it again; its other pages were not gone through. Debt:
 - The server still bundles the app's JS with oxc for every change, only to
   say when: wasted work, and a syntax oxc rejects (none known) would show
   as a build failure. Fix: a server mode that only watches and signals.
 - No hot update: every change reloads the app (its state lost). The
   extension packages (`--extension`) are refused (QuickJS only).
-- `--target windows` only. An app with crates of its own (`"rust"`,
-  `"dependencies"`) runs in its generated workspace's `windows-host-tsl`
-  (`nsh-windows-host` with only `tsl`, the platform without its defaults,
-  no `hack` crate: the feature unification would bring `js-core` back;
-  `RustApp::ts_lite_host`); checked with the extra example (nsh-extra's
-  speech and share). Its first build is long (9 minutes here, another
+- `--target windows` and `macos` only, without `--headless`. An app with
+  crates of its own (`"rust"`, `"dependencies"`) runs in its generated
+  workspace's `windows-host-tsl` or `macos-host-tsl` (the host with only
+  `tsl`, the platform without its defaults, no `hack` crate: the feature
+  unification would bring `js-core` back; `RustApp::ts_lite_host`); checked
+  on Windows with the extra example (nsh-extra's speech and share), not
+  tried on macOS. Its first build is long (9 minutes here, another
   feature set of nsh's crates). An app whose root is Rust (`"root"`) is
   refused.
 - No distribution ships a ts-lite host; only a checkout builds one. Each
-  build of either host relinks `target/<profile>/nsh-windows-host.exe`,
-  which is why the copy.
+  build of either host relinks `target/<profile>/nsh-windows-host.exe` (or
+  `nsh-macos-host`), which is why the copy.
+- After the macOS work the Windows host was only type checked (from macOS),
+  not run.
+- The gallery's process holds about 1.6 GB on macOS once started (2.1 GB
+  at its peak); what keeps it is not analyzed.
 - Seen while checking: the visible main window's title is empty, the
   hidden host window's is the app's name — the same on QuickJS (nsh's own,
   not ts-lite's).
@@ -116,7 +142,7 @@ history's `Each`). It needed the implicit first window: on a desktop
 renders (`win.set({ title })`) goes with the opening, later commands to
 that node. Before, the content went into the root surface, which a
 desktop host never shows. A debug build compiles the app at start (the
-counter in seconds, the whole gallery in minutes). The desktop example
+whole gallery in 7 s, see "Compile time"). The desktop example
 draws its own title bar with its menus and search field; its
 `desktop={{ windowDrag: true }}` needed platform props (`ios={{…}}` …
 `desktop={{…}}`, set only on that platform; a key a later object drops is
@@ -193,10 +219,65 @@ workspace dependency has none, which hid the rich editor's exports.
 
 ## Compile time (the gallery)
 
-The gallery (`examples/gallery`, ~240 files with the runtime) took 780 s
-from start to its first frame on a debug build, 13 minutes without a
-window. Now it takes 186 s: compile 168 s, top level 18 s. Every fix is to
-an algorithm, not to build settings:
+The gallery (`examples/gallery`, ~240 files with the runtime) once took
+780 s from start to its first frame on a debug build. Now, on an Apple M4:
+
+| | Debug build of nsh | Release |
+| --- | --- | --- |
+| First start: compile | 4.0 s | 3.7 s |
+| Later starts: read the compiled module | 0.09 s | 0.07 s |
+| Top level | 0.09 s | 0.09 s |
+
+(ts-lite is optimized in both.) `da0d8ce` took 163.6 s and `76303d1` 7.0 s
+on a debug build. (3.3 s and 3.0 s before the value-flow analysis, see
+"Performance against QuickJS", which takes 0.5 s.) A change to a source
+compiles everything again.
+
+**The compiled module is kept** (`Vm::load_cached`, `ts-lite/src/cache.rs`)
+in the app's cache directory, one file an app: taken as long as the sources,
+the files a changed import would now find, the registered modules and host
+functions and the program itself are the same. A file that does not read is
+compiled again.
+
+What made 7 s into 3.3 s:
+
+- **A class is matched with an interface from its rarest member**: of what
+  the interface requires, the member the fewest classes have gives the
+  candidates (3.3 million trials for 13,000 matches before;
+  `TSL_VERIFY_ITABLES` checks that no other class matches).
+- **Statement lists of the AST are shared**, not copied, and module names
+  are linked again only after one was declared.
+- **Cast targets by type** and the classes that extend one: indexes.
+- **Passes over a function without loops** make one round, and the loop
+  passes skip it; liveness keeps what a block reads and writes instead of
+  going through its instructions each round; the register allocator's
+  interference is one block of bits.
+- **Bytecode is decoded on several threads**, and unreachable functions,
+  constants and names are dropped or packed before it is written.
+
+What made 163.6 s into 7 s:
+
+- **ts-lite and Cranelift are optimized in nsh's debug builds**
+  (`[profile.dev.package.*]` in nsh's `Cargo.toml`, as QuickJS is): most of
+  it, 163.6 s to 28 s alone. A new ts-lite crate needs its entry there.
+- **One check instead of two**: a program of more than 2,000 items
+  (`LARGE_MODULE`; the gallery has 5,723) is checked again for literal
+  layouts only when constants do not convert without them, and the
+  gallery's all do since properties of a value or a function (`Live<T>`)
+  are read through adapters (`value_or_fn`).
+- **Matching classes with interfaces** looks only at the members a class
+  has, compares each pair of field types once (`field_fits`) and formats no
+  messages: 0.8 s.
+- **Itables are packed rows** (an offset by class and interface, then the
+  methods), not classes × interfaces × the most methods, which took
+  gigabytes.
+- **Passes on several threads** (`tsl_mir::par`): the MIR passes that change
+  one function, inlining and register allocation. What they compile does
+  not depend on the threads (`threads_do_not_change_the_program`).
+- **Types are looked at without copying them** (`Ty::kind_ref`), and the
+  compiler's maps hash with rustc-hash (`tsl_diagnostics::map`).
+
+The earlier fixes, to algorithms:
 
 - **Only the chosen check is finished**: `check` ran up to three passes
   (literal layouts, below) and finished each one (interfaces, itables).
@@ -229,33 +310,46 @@ Tools: `TSL_TIMINGS=1` prints each phase's time with its parts, the
 slowest functions, the functions by name and by place, and the errors
 that make `check` run again; `TSL_TRACE_SPAN=<file>:<start>` prints how a
 closure came to be checked; `TSL_WHO_REFS=<file>:<line>` what refers to
-the functions declared there.
+the functions declared there. One example's start, without a window:
+`TSL_TIMINGS=1 RUST_LOG=nsh_tsl=info NSH_EXAMPLE=gallery/App.tsx cargo test
+-p nsh-tsl --test examples one -- --ignored --nocapture` (`RUST_LOG=info`
+has Cranelift log hundreds of thousands of lines). On macOS samply profiles
+it.
 
 Debt:
 
+- **A changed source compiles everything**: 3 s for the gallery at each
+  save. What is left has no single slow part (check 2 s of 3.3); the next
+  step is to keep the check of unchanged modules.
+- **A later start still takes 0.23 s in the engine** (QuickJS: 0.04):
+  besides reading and top level, hashing the sources and making the UI
+  sets' modules. The published app could carry the compiled module.
 - **Generics are monomorphized**, each instance checked and compiled again
   (`Segmented<T>` 61 times for 61 unions of string literals; `Promise`'s
   methods 2,637 functions). Sharing instances of the same representation
   (Go's GC shapes, a dictionary for what depends on `T`) would need the
   checker to check a body with its type parameters, as tsc does; not
   done for now.
-- **Literal layouts check the program twice**: an object literal constant
+- **Literal layouts check a program twice**: an object literal constant
   used as an interface it lacks optional fields of is created in that
   interface's layout, decided by a second whole check (a third when the
-  second adds errors, a fourth without layouts).
+  second adds errors, a fourth without layouts). A large program skips it
+  when it can: its constants then have such properties read by name, which
+  is slower at run time, and one constant that does not convert brings the
+  second check back (3 s for the gallery).
 - **A lambda checked in context keeps warnings**: before, warnings made it
   fall back to the plain context.
 - The JSX transform gives the lambdas it makes the span of their
   element, so per-span statistics count different lambdas together.
-- Backend passes and register allocation are linear but heavy per
-  instruction on 1.6 million MIR instructions, most of them in lambdas of
-  the JSX output (27,600).
-- `itable_index` is classes × interfaces (~37 MB for the gallery).
+- The backend has 1.6 million MIR instructions to go through, most of them
+  in lambdas of the JSX output (27,600). Lowering and code generation are
+  on one thread, sharing their strings and constants.
+- `itable_index` and the rows' offsets are classes × interfaces (~37 MB
+  each for the gallery).
 
-### In progress: absent optional properties (ts-lite `da0d8ce`, wip)
+### Absent optional properties (ts-lite `da0d8ce`, `76303d1`)
 
-To drop the literal-layout re-check, objects lacking an interface's
-optional properties (or holding them in a narrower representation:
+Objects lacking an interface's optional properties (or holding them in a narrower representation:
 `number` for `number | null | undefined`, literals, nested objects that
 convert, literal arrays) convert to it directly. Their itables mark such
 fields `ABSENT_FIELD` (size 0 in bytecode), so reads and writes go by name
@@ -265,38 +359,135 @@ match classes sharing a member name, or empty classes (TS weak types).
 Tests: `tests/run/types/absent_optional_*.ts`; probes in
 `E:/tmp-build/probe/`.
 
-State when handed over (2026-12-25):
+A property of one function type or values (`boolean | (() => boolean)`,
+`Live<T>`) that an object holds in another type (`() => boolean`) is read
+by name and adapted, like the function properties of open interfaces
+(`read_by_adapter`, `hir::Iface::field_adapters`;
+`tests/run/types/value_or_function_by_name.ts`).
 
-- The full test has **not** been run on this commit. The lang tests passed
-  before the last change (`by_name_fits_deep`); fmt and clippy are clean.
-- Gallery run 21 (`E:/tmp-build/gal-timing21.log`): 279.6 s, slower than
-  186 s. Two reasons: matching classes takes 60 s (was 7.7 s), and the
-  re-check still runs for 14 layout errors.
-- Gallery run 22 (`gal-timing22.log`, with `by_name_fits_deep`): 165.5 s,
-  compile 143.8 s. `check` takes 85.8 s; pass 2 is still chosen, with 9
-  layout errors (`grep "error TSL" gal-timing22.log` lists them; one is
-  `Live<T>`, see below; the others are not analyzed yet). Matching classes takes 35 s and class itables 11.7 s.
-  The slow matches are the props of components: each of 77 interfaces
-  takes 0.1–1.2 s and matches 2,000–3,600 of the 3,926 classes, because
-  props share common names (`style`, `accessibility*`, …), so the
-  weak-type filter keeps nearly every class. These are real itables
-  (memory as well as time). Matching only the classes whose objects are
-  converted to the interface (recorded at the conversion) would be
-  precise.
-- The remaining layout error is a `Live<T>` field:
-  `selected: () => boolean` as
-  `boolean | undefined | (() => boolean | undefined)`. The closure's
-  return representation (bool) differs from the target's (ref), so the
-  by-name read's cast fails. It needs an adapter, like `field_adapters`
-  of open interfaces.
+- The whole test suite passes on `76303d1` (macOS), fmt and clippy are
+  clean, and `TSL_VERIFY_ITABLES` finds no difference on the gallery.
+- Debt: props interfaces share common names (`style`, `accessibility*`, …),
+  so nearly every class still matches each of them: 68,782 itables with 2.6
+  million entries. Matching only the classes whose objects are converted to
+  the interface (recorded at the conversion) would be precise.
+- Debt: a function read through an adapter is a new closure at each read, so
+  `o.selected === o.selected` is `false` (node: `true`) for an `o` read by
+  name.
 - Debt: writing through an interface a value the class field cannot hold
   throws a `TypeError` (node writes it). Examples: `"big"` into a
   `"small"` field, a `Motion` into a field of type `{ duration: number }`.
 - Debt: a by-name getter whose type has object types that were not
   registered before itables are built returns `undefined`
   (`cast_ifaces_known`).
-- Once no layout hints remain, the literal-layout machinery
-  (`note_literal_layout`, passes 2–4) can be removed.
+- The literal-layout machinery (`note_literal_layout`, passes 2–4) stays
+  for small programs, where the layouts make reads faster, and for
+  constants that do not convert otherwise.
+
+## Performance against QuickJS (macOS)
+
+Measured 2026-12-25 on an Apple M4: release `nsh-macos-host`, once with `js`
+and once with `tsl`, in turns, in a background window. QuickJS (interpreter)
+loads bytecode made beforehand (`nsh build --release`); ts-lite compiles the
+sources at the first start and keeps the result. Medians; "before" is nsh
+`710de2065` with ts-lite `76303d1`.
+
+| | QuickJS | ts-lite before | ts-lite |
+| --- | --- | --- | --- |
+| Counter, launch to first frame | 54 ms | 395 ms | 92 ms (first start 269 ms) |
+| Gallery, launch to first frame | 108 ms | 5,470 ms | 290 ms (first start 3,850 ms) |
+| Counter, memory | 17 MB | 75 MB | 33 MB |
+| Gallery (Stocks), memory | 108 MB | 1,668 MB | 381 MB |
+| Gallery (Stocks), engine thread | 8% | | 8% |
+| Gallery (Stocks), JS per commit, p50 / p95 | 2.7 / 5.1 ms | 7.3 / 13.7 ms | 2.7 / 7.7 ms |
+| Host binary | 61 MB | 70 MB | 70 MB |
+
+(Memory of QuickJS's gallery was 186 MB in the first measurement, which ran
+longer. JS per commit is over the whole run, whose first ten seconds still
+compile functions: ts-lite's p95 is of those, one commit up to 32 ms.
+QuickJS's p95 was 3.5 ms in the last run.)
+
+Engine time of one update of a list (`<Each>`, a row is a view with two
+texts):
+
+| | QuickJS | ts-lite before | ts-lite |
+| --- | --- | --- | --- |
+| Create 1,000 rows | 36.1 ms | 120.7 ms | 32.8 ms |
+| Change a text in every row | 6.1 ms | 15.1 ms | 8.7 ms |
+| Select a row (every row reads the signal) | 6.9 ms | 48.0 ms | 7.6 ms |
+| Swap two rows | 2.2 ms | 7.8 ms | 2.6 ms |
+| Append 100 rows | 9.7 ms | 24.6 ms | 7.7 ms |
+| Remove all rows | 17.4 ms | 25.3 ms | 2.9 ms |
+
+Script alone (median of 9 calls):
+
+| | QuickJS | ts-lite before | ts-lite |
+| --- | --- | --- | --- |
+| `fib(30)` | 55.5 ms | 4.1 ms | 4.1 ms |
+| Methods and fields of objects | 29.1 ms | 0.40 ms | 0.40 ms |
+| Array `map` / `filter` / `reduce` / `sort` | 25.5 ms | 5.3 ms | 5.3 ms |
+| Allocating trees | 14.0 ms | 2.5 ms | 0.76 ms |
+| `Map` with string keys | 11.1 ms | 3.0 ms | 2.9 ms |
+| String concatenation | 11.1 ms | 2.9 ms | 2.4 ms |
+| `JSON.stringify` and `parse` | 3.9 ms | 3.9 ms | 3.0 ms |
+| `RegExp.exec` | 4.2 ms | 2.0 ms | 1.9 ms |
+| 1,000 computeds of one signal, 200 writes | 16.7 ms | 1,470 ms | 18.9 ms |
+| A chain of 200 computeds, 1,000 writes | 10.4 ms | 63.8 ms | 16.7 ms |
+
+What changed besides the compile time:
+
+- **The signal graph** (`reactive.ts`): links that know their place in both
+  lists, so an update takes time in proportion to what it runs.
+- **Props, styles and canvas recordings are read from the runtime's own
+  objects** (`HostCx::value`, `src/value.rs`), not from JSON.
+- **The environment is several signals** (`runtime/nsh.ts`): the performance
+  monitor's numbers, the window's size or the input modality no longer run
+  everything that reads `colorScheme()` or `token()` (12 ms a second on the
+  gallery with `--fps`).
+- **Loops go on in native code** while they run (OSR, `tsl-mir/src/osr.rs`),
+  so a long loop of a function called once is not interpreted to its end.
+
+- **What can be decided at compile time is** (ts-lite, `docs/design.md` 3.4,
+  M4.2): a whole-program analysis of which values reach where
+  (`tsl-mir/src/flow.rs`) turns 50,169 operations of the gallery into field
+  accesses, direct calls, constants and copies. Calls of interface methods
+  left: 3,587 (8,425 before it); fields read through open interfaces: 2,907
+  (23,755). The others are inline table reads and caches, and a function that
+  went through `any` comes back as itself, without an adapter. `computed` is
+  generic (`computedOrResource<T>`), so a memo's accessor has its readers'
+  type. Code no value gets to is cut (about 2,200 of the operations that were
+  left): functions nothing calls, what follows a check only `null` can reach,
+  the side of a type test nothing passes. Where the place is known but the
+  value's type is not, the place is read directly and the value checked.
+
+What stays dynamic in the gallery, by the reason `TSL_DYNAMIC=1` gives
+(`dynamic: flow:`, before unreachable code and copies made by inlining are
+counted):
+
+| | Interface methods | Interface fields | Function values |
+| --- | --- | --- | --- |
+| Objects made by adding properties by name (`tokens()`: `defineProperty` in a loop) | 1,563 | 1,409 | |
+| Values from the host or through `any` (event data, `props[name]` in `rustComponent`, merged props) | 1,669 | 2,007 | 630 |
+| Several kinds of values (objects of different layouts, different functions) | 866 | 153 | 1,630 |
+| Never runs (no value gets there) | 0 | 0 | 0 |
+| One kind of value, looked up all the same | 0 | 0 | 0 |
+
+Of the operations on `any`, 8 have one kind of value and depend on the value
+itself: whether a string is one of a literal type's (4), `null` or
+`undefined` (1), and a property by a key computed at run time (3).
+
+The second row is not for want of precision: following calls of `any` too,
+with no limit on the size of the sets, resolved 8 more operations and took
+6.1 s. The analysis changed little of what is measured
+above: its first gains (accesses laid out alike) are in the numbers already,
+and what the hot paths did dynamically was cached.
+
+Debt: QuickJS's signals are its core's, in Rust, and stay 1.1 to 1.6 times as
+fast; a component's props (`setRustProp`) and calls' arguments still cross as
+JSON; memory is what the compiled program and its tables take.
+
+Not measured: debug builds of the QuickJS host, other gallery pages,
+scrolling and input, Windows, mobile.
 
 ## Build and packaging
 
@@ -309,10 +500,11 @@ State when handed over (2026-12-25):
 - **`tsl_run` links only nsh-base and nsh-extra**: an app with its own
   crate (`"rust": "native"`: rust-exports, post-editor) runs in a window
   only from a host built with that crate, as nsh-js's CLI builds one.
-  Fix: the CLI's host build with feature `tsl`.
-- **The app is compiled on the engine thread at start**, from the entry's
-  path (imports read from disk). Fix: compile in the bundler / CLI and ship
-  ts-lite's compiled module (`CompiledModule` bytes) as the bundle.
+  `nsh run --vm tsl` builds that host.
+- **The app is compiled on the engine thread at its first start**, from the
+  entry's path (imports read from disk). Fix: compile in the bundler / CLI
+  and ship ts-lite's compiled module (`CompiledModule` bytes) as the bundle.
+  Until then `nsh package --vm tsl` packages for the web only.
 
 ## Runtime (`crates/nsh-tsl`)
 
@@ -321,24 +513,16 @@ State when handed over (2026-12-25):
   boundaries, `effect` runs after the current flush rather than after
   rendering. Fix: either keep it in TS and complete it, or bind
   `nsh_core::reactive::Graph` through a `Host` impl for ts-lite values.
-- **Props and styles cross as JSON** (`JSON.stringify` in `rt.ts`, parsed
-  in Rust and decoded with the core's `HostProps` through a `HostInput` for
-  JSON). Costly, and loses functions, animated values and node references.
-  Structured style values (`transform` lists, shadow layers, animated
-  values) are decoded by `src/style.rs`, for host elements and (since
-  2026-12-25, the gallery's 11 warnings) for a UI set component's `style`
-  prop (`json_host.rs`, which took numbers and strings only). Fix: a `HostInput` over ts-lite values (needs a reflection
-  API on `HostCx`: kind, field by name, keys, array items).
+- **Structured style values** (`transform` lists, shadow layers, animated
+  values) are decoded by `src/style.rs`, for host elements and for a UI set
+  component's `style` prop (`json_host.rs`).
 - **Event payloads cross as JSON** (`src/payload.rs`, a port of nsh-js's
   `payload_object`): files are `{ name, type, size, lastModified, bytes }`
   instead of `File`s, a drag's Rust value is dropped, non-finite numbers
   become `null`, key order is serde_json's. Fix: typed host objects.
-- **No `Release` ops**: nodes are never released to the core (no GC hook on
-  `ViewNode`). Fix: a finalizer / weak table in ts-lite, or explicit release
-  on disposal.
-- **Children reconciliation is naive**: when a dynamic child list changes
-  other than by appending, all old nodes are removed and the new ones
-  inserted. Fix: keyed diff (as `nsh-js`'s `insert`).
+- **`Release` ops come from the collector**: a `ViewNode` holds a host
+  object (`Held`) whose drop tells the core to free the node, so a removed
+  view stays in the core until ts-lite's next collection.
 - **No templates**: `template` / `clone` build nodes one by one instead of
   `Op::CreateTemplate`.
 - **`merge` reads keys once**: a function source's keys are those of its
@@ -714,11 +898,8 @@ are decoded by `nsh_core::js::animation` into `Op::Animation` /
   always a development build; a verified package's header is not read.
 - **`nsh.json` `"appearance"`** applies at start; `setColorScheme` sets the
   root's `appearance` and `colorScheme()` resolves by it.
-- **Environment accessors** (`horizontalSizeClass`, `screenReaderEnabled`,
-  `lifecycle`, ...) re-read the whole environment JSON on any change, as
-  `windowSize` does (nsh-js writes one signal per part).
-- **`fpsEnabled` / `perfStats` / `inputModality`** bump the same
-  environment signal: a change re-runs every environment read.
+- **A change of the environment** parses its whole JSON once; each accessor
+  is a computed of its part, so only what reads a part that changed runs.
 - **`split`** defines getters over the props (enumerable), not a proxy.
 - **Component refs with methods** (`TerminalRef`): the set's module
   makes an object literal of typed closures per component (`ui_sets.rs`
@@ -758,9 +939,6 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
 
 - **Animated values are not recorded**: an `AnimatedNode` number reads as
   0 and a paint is dropped; hit tests have no slots.
-- **The whole recording crosses as JSON** (stringified, parsed in Rust);
-  NaN / Infinity become `null`, decoded as 0 (except `drawImage`'s natural
-  size, marked `{nan: true}`).
 - **Hit tests re-decode the recording on each call**; SVG paths are parsed
   on each draw (nsh-js caches both).
 - **No `max_canvas_ops` / `MAX_ARRAY_ITEMS` budgets**; the context and
@@ -1025,7 +1203,8 @@ interfaces so a mismatch fails to compile. Host module `native:nsh-canvas`
   hold it (props merged by `merge`) goes through an adapter `(v: any) => T`
   made for the field's type: each call converts the arguments to `any` and
   checks the result. Slower than a direct call, and the function read is a
-  new wrapper each time (`p.f === p.f` is false).
+  new wrapper each time (`p.f === p.f` is false). A function made with
+  exactly the field's type is read as itself.
 - **Absent optional properties of unchecked types are allowed**: an object
   converted to a type it lacks optional properties of (`as const` page
   props spread into `NavPage`, whose `children?: JSX.Element` cannot be

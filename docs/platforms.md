@@ -1,6 +1,6 @@
 # ts-lite 多平台方案：依赖、运行器、Web 与 nsh 接入
 
-> 状态：**方案**（尚未实施）。本文档描述 ts-lite 从"嵌入 Rust 的 VM"扩展为可在桌面、移动端与 Web 上发布应用的语言工具链，首要目标是替换 nsh（`e:\work\nsh`）中的 QuickJS。语言本身的设计仍以 `design.md` 为准；与 TS 的差异仍记在 `ts-differences.md`。
+> 状态：**方案**，部分已实施（nsh 接入见 `nsh-integration.md`，Web 见第 6 节）。本文档描述 ts-lite 从"嵌入 Rust 的 VM"扩展为可在桌面、移动端与 Web 上发布应用的语言工具链，首要目标是替换 nsh（`e:\work\nsh`）中的 QuickJS。语言本身的设计仍以 `design.md` 为准；与 TS 的差异仍记在 `ts-differences.md`。
 
 ---
 
@@ -17,7 +17,7 @@
 | P7 | **平台可用性可检查**：每个包、每个 API 可声明支持的平台，用到当前目标平台不支持的 API 是**编译错误** |
 | P8 | **行为一致**：同一程序在各原生平台（解释 / JIT）与 Web 上的行为尽可能一致；无法消除的差异写入 `ts-differences.md` |
 
-与 `design.md` 的关系：`design.md` 第 0 节的非目标"不把 TS 编译成 JS 再执行"指的是**执行模型**——ts-lite 不以 JS 引擎为语义基础。本方案的 Web 目标把 JS 当作**输出格式**：生成的 JS 实现的是 ts-lite 的语义（整数回绕、越界抛 `RangeError` 等），而不是把 TS 当 JS 运行。这是对该非目标的显式调整。
+与 `design.md` 的关系：`design.md` 第 0 节的非目标"不把 TS 编译成 JS 再执行"指的是**执行模型**——ts-lite 不以 JS 引擎为语义基础。Web 目标是例外：程序由 ts-lite 做类型检查，擦除类型后交给浏览器的 JS 引擎，语义是 JS 的（2026-12-25 改定，见第 6 节）。
 
 ---
 
@@ -39,8 +39,8 @@ ts-lite 照搬这个模式：运行器中的 QuickJS 换成 ts-lite 的 VM，`bu
 ## 2. 总体结构
 
 ```
-开发机：  .ts / .tsx ─ 语法 ─ 检查器 ─ HIR ─┬─ MIR ─ 字节码 ─ .tslc
-                                             └─ JS 后端 ─ app.js（Web）
+开发机：  .ts / .tsx ─ 语法 ─ 检查器 ─┬─ HIR ─ MIR ─ 字节码 ─ .tslc
+                                       └─ 改写与擦除类型 ─ JS 模块（Web）
 
 运行器（预编译，按平台）：  ts-lite VM（解释器 [+ JIT]）+ 官方 Rust 包 + 宿主（nsh 或 tsl）
 应用：                      运行器 + .tslc（+ 资源）
@@ -49,7 +49,7 @@ ts-lite 照搬这个模式：运行器中的 QuickJS 换成 ts-lite 的 VM，`bu
 
 - **开发期**（`tsl run`、`nsh dev`）：解释器 + JIT，开发版运行器内置编译器，直接加载 `.ts` / `.tsx`。
 - **发布**：运行器只加载 `.tslc`（不含编译器，见 5.2），桌面与 Android 用 JIT，iOS 用解释器。
-- **Web**：HIR 经 JS 后端输出 JS；Rust 包编成 wasm。
+- **Web**：检查通过后，源码擦除类型成为 JS 模块（第 6 节）。
 
 ---
 
@@ -200,9 +200,9 @@ CLI 专用的全局 `print(s: string)` 不属于标准库，保留为 `tsl` 命�
 ### 4.7 行为一致
 
 1. 逻辑只有一份（TS 或同一份 Rust），平台差异压缩到窄的原语层；原语接口写成规范文档。
-2. JS 版原语实现的是 **ts-lite 的语义**（例如 `localeCompare` 按码元比较、`Date` 只按 UTC），不能直接转调语义不同的浏览器 API。
+2. 编译到 JS 的程序用引擎自己的内建对象，语义以 JS 为准；差别写明（6.3）。
 3. Rust 包在原生与 wasm 上运行的是同一份 Rust 代码。
-4. 测试：lang 测试增加 `js` 模式（node 运行），与现有 6 种模式用同一份 `.out`；少量用例在无头浏览器中运行。
+4. 测试：同一批用例的 JS 输出由 node 运行，与同一份 `.out` 比较（6.3）。
 5. 无法消除的差异（CORS、浏览器禁止设置的请求头、后台标签页定时器限流、栈深度）写入 `ts-differences.md`。
 
 ---
@@ -238,57 +238,49 @@ iOS 上的性能以基准测试对照 QuickJS（nsh 现状）验证；ts-lite �
 
 ## 6. Web 目标
 
-### 6.1 从 HIR 生成 JS
+> 2026-12-25 改定并实现。原方案（从 HIR 生成 JS、在 JS 里逐项还原 ts-lite 的语义）不做：nsh 的 Web 宿主本来就把应用作为 ES 模块交给浏览器引擎，与浏览器 API、npm 包、`nsh-bundler` 的热更新共用同一套对象；另建一套值表示会让这些全部要包一层，产物也更大更慢。代价是没有 ts-lite 的运行期检查，见 6.3。
 
-- HIR 的控制流是结构化的（`If` / `Loop` / `Labeled` / `Break` / `Try` / `Await` / `Yield`），可一一对应到 JS 语句；MIR 与字节码已是控制流图，还原结构代价大。
-- 泛型已单态化，类型已定；隐式操作都是显式节点（`Convert`、`NonNull`、`CheckedCast`、`BoxValue` 等），后端逐节点翻译即可如实保留 ts-lite 的语义。
+### 6.1 输出方式
 
-新 crate `tsl-js`（Rust）实现 HIR → JS。nsh 的 Web 目标改用它输出的 JS（现在是把 TSX 直接作为浏览器 ES 模块运行）。
+新 crate `tsl-js`，由 `Vm::compile_js`（`ts-lite` 的特性 `js`）与 `tsl build --target js` 使用：
 
-### 6.2 值表示
+1. ts-lite 先按原生的规则对整个程序做类型检查，有错即停（性能提示 `TSL-P…` 不报告：它们说的是 ts-lite 自己的引擎）。
+2. 只有 ts-lite 才有的写法在**源码上**改写成 TypeScript：映射表达式 `{ [K in keyof T as …]: … }`、不带执行器的 `new Promise<T>()` 与 `fulfill` / `fail`、`reflect` 模块。它们调用一个小运行时（`tsl_js::RUNTIME`），用到的模块才导入。
+3. 其余（类型擦除、`enum`、`namespace`、参数属性、无用的导入）由 oxc 完成。某个导入的名字是不是类型，由整个程序判定（`tsl_js::Program`），不要求写 `import type`。
 
-| ts-lite | JS |
-|---------|----|
-| `number` / `f64` | `number` |
-| `f32` | `number`，运算后 `Math.fround` |
-| `i32` | `number`，运算后 `\| 0`，乘法 `Math.imul` |
-| `u8` | `number`，运算后 `& 255` |
-| `i64` | `BigInt`，运算后 `BigInt.asIntN(64, …)`（正确优先） |
-| `bigint`（前导库类） | 沿用前导库的 TS 实现，与原生一致 |
-| `boolean` / `string` | 同名 JS 类型（字符串都是 UTF-16，语义一致） |
-| `null` / `undefined` | 同名 JS 值 |
-| 数组 | JS `Array`；下标读写经检查（越界、非整数抛 `RangeError`） |
-| 类实例 | JS `class`，字段在构造函数中按固定顺序全部初始化 |
-| 接口值 | 对象本身；接口调用按 itable 分派（字符串、数组等内建值经其类型的 itable） |
-| 闭包 | JS 函数；被重新赋值的捕获变量经共享单元 |
-| 字典 `Record<K, V>` | JS `Map`（键统一转为字符串） |
-| `unknown` | 原值加必要的类型标签（使 `typeof` / `instanceof` / `reflect` 的结果与原生一致） |
-| 类型化数组、`ArrayBuffer`、`DataView` | 对应 JS 内建 |
+模块仍是模块，对象、函数、类、数组、`Promise` 都是引擎自己的。
 
-### 6.3 语义映射要点
+| 选项（`JsOptions`） | 作用 |
+|------|------|
+| `jsx` | JSX 原样保留（交给框架的编译器），或编成 `<模块>/jsx-runtime` 的调用 |
+| `files` | 输出可以直接加载的一组文件（导入写成文件名，运行时在旁边）；否则导入保持原样，给打包器 |
+| `keep_types` | 仍输出 TypeScript，只改写第 2 步的写法，每一行留在原处；没有这类写法的模块原样不动 |
+| `source_maps` | source map |
 
-- **整数**：溢出回绕、整数除法截断、除数为 0 抛 `RangeError`。
-- **异常**：只能抛 `Error` 子类，直接用 JS `throw` / `try`；JS 自身抛出的错误（如栈溢出）在 `catch` 入口转换为 ts-lite 的错误类与消息。
-- **`process.exit`**：编译器在每个 `catch` / `finally` 入口插入"遇到 Exit 标记即重新抛出"。
-- **async / 生成器**：async 函数与生成器都编为 JS 生成器函数，由前导库的调度器驱动，微任务顺序与原生一致；微任务用 `queueMicrotask`，定时器用 `setTimeout`。
-- **`console.log`**：inspect 格式按原生规则实现（或将 inspect 移入前导库 TS，经 `reflect` 实现，两个平台共用）。
-- **`JSON.parse<T>` / `reflect`**：类型描述表（HIR 的 `TypeDesc`）输出为 JS 常量。
+### 6.2 命令行
 
-### 6.4 Web 运行时
+```sh
+tsl build --target js [--jsx <模块>] [--tsconfig <tsconfig.json>] [-o <目录>] main.ts
+node <目录>/main.js
+```
 
-随 ts-lite 发布的 JS 文件（按用到的部分裁剪后内联进产物）：前导库原语、`Intrinsic`、itable 分派、错误转换、调度器、inspect、wasm 加载与胶水。
+### 6.3 与原生的差别
 
-### 6.5 Rust 包编为 wasm
+语义是 JS 引擎的语义，类型只在编译时起作用，列在 `ts-differences.md` 第 6 节。`tests/run` 与 `tests/compat` 的全部用例都在 node 中运行，与同一份 `.out` 比较（`crates/ts-lite/tests/js.rs`）；输出不同的用例逐个登记原因（`DIFFERENT`），登记了却相同也算失败。
 
-- 官方 Rust 包中支持 Web 的（`crypto`、`zlib`）预编译为一个 wasm 随 tsl 分发；带用户 Rust 包时用 cargo 以 `wasm32-unknown-unknown` 编译（rustc 自带的 `rust-lld` 链接）。
-- **胶水 JS 由 ts-lite 生成**（不用 wasm-bindgen）：`tsl-native` 的宏为每个原语生成 wasm 导出，按原语的 TS 签名生成 JS 侧的包装。
-- 值传递：数值直接传；字符串、`Buffer` / `Uint8Array` 复制进出线性内存（字符串按 UTF-16 传）；对象以句柄表示。
-- `getrandom` 在 `wasm32-unknown-unknown` 上启用 `custom` 后端，经胶水 JS 调 `crypto.getRandomValues`；`std::time::Instant` 在该目标上不可用，包内不得使用。
-- 包内不能使用 wasm 上没有的能力（线程、fs、net），不满足的包不能声明 `web`。
+### 6.4 nsh 的 Web 版本
 
-### 6.6 产物
+`nsh run | build | package --vm tsl --target web`（nsh-cli 的特性 `tsl`）：
 
-`app.js`（ES 模块，含裁剪后的运行时）与可选的 `.wasm`；HIR 层按可达性只输出用到的函数（前导库同样裁剪）；输出 source map，使 `error.stack` 可映射回 `.ts`。
+- `nsh_tsl::check` 用与原生相同的 nsh 模块声明检查应用，返回程序的文件与改写过的模块（`keep_types`）。
+- `nsh-bundler` 的 `Checker` 在打包前调用它，用改写过的源码替换相应文件，其余步骤（nsh 的 JSX、tree shaking、分包、热更新）不变。没用 ts-lite 特有写法的应用，产物与不带 `--vm tsl` 时相同。
+- 开发服务器也监视只有类型的文件；类型错误显示在页面上，改对后恢复。
+
+验证：14 个 example 都能打包，gallery 的 91 个页面在 Chromium 中与普通构建的文字相同（时间、随机数等实时内容除外）；网站 demo 87 个中 86 个可打包，`el-split-view` 是 demo 自身的类型错误（把样式对象当颜色用，tsc 也拒绝）。
+
+### 6.5 Rust 包编为 wasm（未做）
+
+nsh 应用用的是 nsh 自己的 wasm 运行时与模块，不需要这一项。独立的 ts-lite 程序在浏览器中使用 `tsl-native` 包时才需要：由宏生成 wasm 导出与 JS 包装，getrandom 用 `custom` 后端，声明 `web` 的包不能用线程、fs、net。
 
 ---
 
@@ -428,7 +420,7 @@ const forwarded = { get [K in keyof x]() { return x[K]; } };
 | 2 | 运行器：发布运行器（只加载 `.tslc`、不含编译器）与开发运行器；`tsl build` 的独立程序；`.tslc` 版本校验 | 各桌面平台独立程序运行 lang 用例；发布运行器体积报告 |
 | 3 | JSX / TSX 与 8.1 中 ts-lite 缺少的 TS 特性（调用签名、递归类型别名、`keyof` 字面量联合与泛型索引访问、泛型 `Pick` / `Omit`、可选回调的上下文定型、属性上的 `as const`、键重映射）；函数与结构兼容对齐 TS | 各特性的 check 与 run 用例；nsh 声明在 ts-lite 下通过检查（nsh 侧按 8.1 改完之后） |
 | 4 | nsh 接入（第 8 节）：宿主绑定、打包替换、nsh examples 通过、iOS 解释执行基准 | nsh 的测试与 examples 在各平台通过；基准不低于 QuickJS |
-| 5 | Web：`tsl-js` 后端、Web 运行时、wasm 胶水、两平台共有的原语（`fetch` 传输、定时器、随机数、`performance`、`console`）；nsh Web 目标改用它 | lang 测试 `js` 模式全过；crypto 包在 `js` 模式下的测试全过；nsh Web 示例运行 |
+| 5 | Web：`tsl-js` 输出 JS 模块，nsh 的 Web 目标可用 `--vm tsl`（**已完成**，第 6 节） | 用例在 node 中的输出与 `.out` 相同（差别逐个登记）；nsh Web 示例运行 |
 | 6 | Web 专有包（DOM 等）与无头浏览器测试；编译期平台常量 | — |
 | 7 | 可选：精简运行器（link kit）、AOT（第 7 节） | 视基准决定 |
 | 8 | 包仓库：用户 TS 包与 Rust 包按名字与版本分发（源码） | — |
